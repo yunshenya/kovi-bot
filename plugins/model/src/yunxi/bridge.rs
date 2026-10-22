@@ -4745,7 +4745,11 @@ impl KoviCoreObserver<'_> {
         //
         // Neuro advisor is consulted before speak intents dispatch
         // (`CognitiveRuntime::apply_neuro_speak_gate`).
-        if let Some(replay) = report.replay.as_ref()
+        // 让出去等重投的点名：同一个事件号还会再走一轮，这一轮不落回放、不结记忆。
+        let yielded = super::must_handle::take_yielded(event.id());
+        if yielded {
+            super::discard_turn_replay(event.id());
+        } else if let Some(replay) = report.replay.as_ref()
             && let Err(error) = super::record_turn_replay(event.id(), replay).await
         {
             kovi::log::warn!(
@@ -4791,7 +4795,8 @@ impl KoviCoreObserver<'_> {
                 if self.action_port.is_none() && report.autonomous_tick {
                     release_autonomous_claim_for_event(event);
                 }
-                self.record_planned(event, report, plan, actions).await;
+                self.record_planned(event, report, plan, actions, yielded)
+                    .await;
             }
             yunxi_core::TurnOutcome::Cancelled => {
                 // The claim was superseded mid-turn; the host released the
@@ -4845,6 +4850,7 @@ impl KoviCoreObserver<'_> {
         report: &TurnReport,
         plan: &yunxi_core::DecisionPlan,
         actions: &[yunxi_core::ActionResult],
+        yielded: bool,
     ) {
         let observation = report.observed.as_ref();
         let event_id = observation.map_or_else(|| event.id(), |observation| observation.event_id);
@@ -4912,6 +4918,15 @@ impl KoviCoreObserver<'_> {
         // 是空操作——那是已知缺口，见 docs/yunxi-memory-v2-writeback.md。
         // 撤回联动：这一轮在答哪条、真的发出了哪几条。群友撤回源消息时，
         // 她的回复要跟着撤（`handle_recalled_message` 消费这份登记）。
+        //
+        // 让出去等重投的那一轮什么都不结：入站暂存、承诺账、撤回联动都按事件号挂着，
+        // 留给重投那一轮（同一个事件号）照第一次就处理时那样配对。
+        if yielded {
+            if let Some(writeback) = super::memory_writeback::writeback() {
+                writeback.settle_unanswered_turn(event_id, true).await;
+            }
+            return;
+        }
         if let Some((link_scope, source_message_ids)) =
             crate::model::take_core_turn_sources(event_id).await
         {
@@ -4936,7 +4951,7 @@ impl KoviCoreObserver<'_> {
             // 否则"读过的"一小时后消失，"没被抽样的噪声"反倒留着。
             // 开关与每会话护栏都在 writeback 里，这里是空操作兜底。
             if let Some(writeback) = super::memory_writeback::writeback() {
-                writeback.record_silent_turn(event_id).await;
+                writeback.settle_unanswered_turn(event_id, false).await;
             }
             crate::own_promise::observe_silent_turn(event_id);
         }

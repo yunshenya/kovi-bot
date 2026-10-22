@@ -29,6 +29,10 @@ use crate::yunxi::mind_runtime::{
     MindBeliefCandidate, MindCandidateContext, MindCandidates, MindInterestCandidate,
     MindPreferenceCandidate,
 };
+use crate::yunxi::must_handle::{
+    DeferPolicy, DeferReason, DeferStep, MustHandleKey, MustHandleOutcome, MustHandleTrace,
+    PlannedTurn,
+};
 use anyhow::Result;
 use kovi::RuntimeBot;
 use kovi::tokio::sync::Mutex;
@@ -37,7 +41,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
 use yunxi_core::{
@@ -47,7 +51,7 @@ use yunxi_core::{
     IntrinsicGenerationControl, MessageContent, MessageId, MindDecisionProjection,
     MindDecisionReference, MindInfluenceMode, ModelBackend, ModelBackendError, ModelBackendFuture,
     PersonId, PlannerInput, ProactiveMotive, StateUpdateProposal, TextInferenceRequest,
-    ToolNotificationPolicy, VisionInferenceRequest, WorldEventKind,
+    ToolNotificationPolicy, VisionInferenceRequest, WorldEvent, WorldEventKind,
 };
 
 const FALLBACK_ROUTE_CAPACITY: usize = 256;
@@ -3003,6 +3007,8 @@ fn recent_direct_conversation_messages(
     let Some(conversation) = input.state.conversation.as_ref() else {
         return RecentConversation::default();
     };
+    // 被推迟的点名重投时，Core 的工作记忆里同一个事件号会有两份；只认一份。
+    let mut seen = HashSet::new();
     let mut history = conversation
         .recent_events
         .iter()
@@ -3012,6 +3018,7 @@ fn recent_direct_conversation_messages(
                 event.event_type,
                 EventType::MessageReceived | EventType::MessageSent
             ) && event.id != input.event.id()
+                && seen.insert(event.id)
         })
         .filter_map(|event| {
             event
@@ -3104,6 +3111,8 @@ fn recent_group_conversation_messages(
     };
     // 倒序取到**硬上限**（48 条，外加 6 小时兜底）为止，再看锚点在不在这一批里：
     // 在 ⇒ 截在锚点（窗口只往后长，前缀不断）；不在 ⇒ 按 24 条重锚。
+    // 被推迟的点名重投时，Core 的工作记忆里同一个事件号会有两份；只认一份。
+    let mut seen = HashSet::new();
     let mut history = conversation
         .recent_events
         .iter()
@@ -3114,6 +3123,7 @@ fn recent_group_conversation_messages(
                 EventType::MessageReceived | EventType::MessageSent
             ) && event.id != input.event.id()
                 && age_secs(input, event.occurred_at) <= CORE_GROUP_WINDOW_GUARD_SECS
+                && seen.insert(event.id)
         })
         .filter_map(|event| {
             event
@@ -6819,6 +6829,285 @@ async fn reclaim_addressed_or_must_handle(
     Some(reclaimed.ticket)
 }
 
+fn must_handle_key(input: &PlannerInput) -> Option<MustHandleKey> {
+    match input.event.kind() {
+        WorldEventKind::MessageReceived(message) => {
+            Some(MustHandleKey::Message(message.message_id))
+        }
+        WorldEventKind::HostDeclared(_) => Some(MustHandleKey::Event(input.event.id())),
+        _ => None,
+    }
+}
+
+fn lock_trace(trace: &StdMutex<MustHandleTrace>) -> std::sync::MutexGuard<'_, MustHandleTrace> {
+    trace
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn must_handle_log_ids(event: &WorldEvent) -> (EventId, String, String) {
+    (
+        event.id(),
+        event
+            .source_message_id()
+            .map_or_else(|| "none".to_string(), |message_id| message_id.to_string()),
+        event
+            .scope()
+            .conversation_id()
+            .map_or_else(|| "none".to_string(), |id| id.to_string()),
+    )
+}
+
+fn log_must_handle_deadline(
+    input: &PlannerInput,
+    stage: &str,
+    reason: DeferReason,
+    step: DeferStep,
+) {
+    if let DeferStep::DeadlineReached { attempts, deferred } = step {
+        kovi::log::warn!(
+            "Yunxi must-handle deferred: event_id={} message_id={} conversation_id={} stage={stage} reason={} attempt={attempts} deferred_ms={} action=deadline_handle_now",
+            input.event.id(),
+            message_id_for_log(input),
+            conversation_id_for_log(input),
+            reason.as_str(),
+            deferred.as_millis(),
+        );
+    }
+}
+
+fn log_must_handle_outcome(event: &WorldEvent, outcome: MustHandleOutcome) {
+    let (event_id, message_id, conversation_id) = must_handle_log_ids(event);
+    if outcome.alarming() {
+        kovi::log::warn!(
+            "Yunxi must-handle outcome: event_id={event_id} message_id={message_id} conversation_id={conversation_id} outcome={} reason={} defers={} reclaims={} deferred_ms={}",
+            outcome.outcome,
+            outcome.reason,
+            outcome.defers,
+            outcome.reclaims,
+            outcome.deferred_ms,
+        );
+    } else {
+        kovi::log::info!(
+            "Yunxi must-handle outcome: event_id={event_id} message_id={message_id} conversation_id={conversation_id} outcome={} reason={} defers={} reclaims={} deferred_ms={}",
+            outcome.outcome,
+            outcome.reason,
+            outcome.defers,
+            outcome.reclaims,
+            outcome.deferred_ms,
+        );
+    }
+}
+
+/// 宿主那一侧的入站资料。让出时入站许可已随这一轮放掉，重投那一轮要凭它重新登记一份。
+#[derive(Debug, Clone)]
+struct RetainedSender {
+    reply_scope: ReplyScope,
+    vision_attachments: Vec<crate::vision::ImageAttachment>,
+    sender_is_admin: bool,
+    sender_user_id: i64,
+    sender_names: super::memory_writeback::SenderNames,
+    /// 点名还差间隔时 quiet judge 留到等完再跑；让出之后它要在重投那一轮跑。
+    quiet_judge_deferred: bool,
+}
+
+/// 一条让出去、等着重投的点名：原消息事件、入站资料、到目前为止的推迟账（含去重占位）。
+#[derive(Debug)]
+struct DeferredMention {
+    original: WorldEvent,
+    sender: RetainedSender,
+    trace: MustHandleTrace,
+}
+
+/// 同时挂着等重投的点名上限。每条至多挂 30 秒，正常远到不了；满了挤掉最旧的那条，
+/// 并为它打一行 `retry_evicted` 结论，而不是让它无声消失。
+const MAX_DEFERRED_MENTIONS: usize = 256;
+
+static DEFERRED_MENTIONS: LazyLock<StdMutex<VecDeque<(EventId, DeferredMention)>>> =
+    LazyLock::new(Default::default);
+
+fn lock_deferred_mentions() -> std::sync::MutexGuard<'static, VecDeque<(EventId, DeferredMention)>>
+{
+    DEFERRED_MENTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn close_deferred_mention(mut mention: DeferredMention, reason: &'static str) {
+    mention.trace.dropped(reason);
+    let outcome = mention.trace.finish(
+        PlannedTurn::Silent {
+            model_consulted: false,
+        },
+        Instant::now(),
+    );
+    log_must_handle_outcome(&mention.original, outcome);
+}
+
+fn stash_deferred_mention(retry_id: EventId, mention: DeferredMention) {
+    let evicted = {
+        let mut stash = lock_deferred_mentions();
+        stash.push_back((retry_id, mention));
+        (stash.len() > MAX_DEFERRED_MENTIONS)
+            .then(|| stash.pop_front())
+            .flatten()
+    };
+    if let Some((_, evicted)) = evicted {
+        close_deferred_mention(evicted, "retry_evicted");
+    }
+}
+
+fn take_deferred_mention(retry_id: EventId) -> Option<DeferredMention> {
+    let mut stash = lock_deferred_mentions();
+    let index = stash.iter().position(|(id, _)| *id == retry_id)?;
+    stash.remove(index).map(|(_, mention)| mention)
+}
+
+/// 重投事件进不了 Core：这条点名到此为止，打结论、放掉去重占位。
+fn abandon_deferred_mention(retry_id: EventId, reason: &'static str) {
+    if let Some(mention) = take_deferred_mention(retry_id) {
+        close_deferred_mention(mention, reason);
+    }
+}
+
+type RetrySubmitter = Arc<
+    dyn Fn(WorldEvent) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn core_retry_submitter() -> RetrySubmitter {
+    Arc::new(|event| {
+        Box::pin(async move {
+            let Some(bridge) = super::CORE_BRIDGE.get() else {
+                return false;
+            };
+            matches!(
+                bridge.submit_event(event).await,
+                Ok(yunxi_core::Admission::Accepted)
+            )
+        })
+    })
+}
+
+/// 点名 / 必办被第二道门挡下：**不在规划器里等**，立刻让出。
+///
+/// 规划器跑在 Core 唯一的 worker 上，在这里睡多久，后面所有群的事件就排多久。
+/// 所以这一轮收尾（票据 `finish`，入站许可随 guard 放掉），入站资料和推迟账按事件号
+/// 暂存；Core 外面的计时任务在门报的时间之后把原消息事件本身投回来，那一轮接着处理。
+/// 这一轮的收尾（记忆、承诺账、撤回联动、回放行）由 `mark_yielded` 告诉宿主跳过。
+///
+/// 返回 `None`：推迟预算用完（或重投事件造不出来），调用方照常处理这一句。
+#[allow(clippy::too_many_arguments)]
+async fn yield_must_handle(
+    input: &PlannerInput,
+    ticket: Option<ReplyTicket>,
+    sender: &RetainedSender,
+    trace: &StdMutex<MustHandleTrace>,
+    stage: &'static str,
+    reason: DeferReason,
+    hint: Option<Duration>,
+    policy: DeferPolicy,
+    submit: RetrySubmitter,
+) -> Option<DecisionPlan> {
+    let step = lock_trace(trace).defer(policy, hint, Instant::now());
+    let DeferStep::Retry {
+        wait,
+        attempt,
+        budget_left,
+    } = step
+    else {
+        log_must_handle_deadline(input, stage, reason, step);
+        return None;
+    };
+    let retry = crate::yunxi::must_handle::retry_event(&input.event);
+    if let Some(ticket) = ticket {
+        crate::model::finish(ticket).await;
+    }
+    let retry_id = retry.id();
+    crate::yunxi::must_handle::mark_yielded(retry_id);
+    let handed = lock_trace(trace).hand_off();
+    stash_deferred_mention(
+        retry_id,
+        DeferredMention {
+            original: input.event.clone(),
+            sender: sender.clone(),
+            trace: handed,
+        },
+    );
+    kovi::log::info!(
+        "Yunxi must-handle deferred: event_id={retry_id} message_id={} conversation_id={} stage={stage} reason={} attempt={attempt} wait_ms={} budget_left_ms={} action=yield_retry",
+        message_id_for_log(input),
+        conversation_id_for_log(input),
+        reason.as_str(),
+        wait.as_millis(),
+        budget_left.as_millis(),
+    );
+    drop(crate::yunxi::must_handle::spawn_retry(
+        wait,
+        retry,
+        move |event| async move {
+            let accepted = submit(event).await;
+            if !accepted {
+                abandon_deferred_mention(retry_id, "retry_submit_failed");
+            }
+            accepted
+        },
+    ));
+    Some(DecisionPlan::silent())
+}
+
+/// 点名 / 必办的票据被顶掉、而会话没被别的回合占着：改认当前代（不再推进代数，
+/// 不顶掉别人还没发出的回复）。
+///
+/// 被顶掉多半是同群后来的消息交给了 Host，Host 判成改写 / 接着当前话题——那是
+/// "Host 那一轮要重写"，不是"这条 @ 不用答了"（Host 不知道 Core 这一轮的内容）。
+/// 作用域被数据删除换掉、或这里已被要求安静，才放弃。
+async fn reclaim_superseded_must_handle(
+    input: &PlannerInput,
+    ticket: ReplyTicket,
+    stage: &'static str,
+    sender_user_id: Option<i64>,
+    trace: &StdMutex<MustHandleTrace>,
+) -> Option<ReplyTicket> {
+    let Some(claim) = crate::model::reclaim_must_handle_ticket(ticket).await else {
+        lock_trace(trace).dropped("scope_erased");
+        kovi::log::info!(
+            "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} stage={stage} reason=scope_erased action=silent",
+            input.event.id(),
+            message_id_for_log(input),
+            conversation_id_for_log(input),
+        );
+        return None;
+    };
+    lock_trace(trace).reclaimed();
+    kovi::log::info!(
+        "Yunxi Core 点名回合改认当前票据: event_id={} message_id={} conversation_id={} stage={stage} reason={} released_active_incoming={} action=reclaim",
+        input.event.id(),
+        message_id_for_log(input),
+        conversation_id_for_log(input),
+        claim.reason,
+        claim.released_active_incoming,
+    );
+    if let ReplyScope::Group(group_id) = claim.ticket.scope()
+        && (crate::quiet_commitment::qq_group_is_quiet(group_id)
+            || sender_user_id.is_some_and(|user_id| {
+                crate::quiet_commitment::qq_person_is_quiet(Some(group_id), user_id)
+            }))
+    {
+        lock_trace(trace).dropped("quiet_requested");
+        kovi::log::info!(
+            "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} stage={stage} reason=quiet_requested action=silent",
+            input.event.id(),
+            message_id_for_log(input),
+            conversation_id_for_log(input),
+        );
+        crate::model::finish(claim.ticket).await;
+        return None;
+    }
+    Some(claim.ticket)
+}
+
 /// 这一轮可见回复要不要建立对话焦点（群聊、真的产出正文、知道说话人是谁）。
 ///
 /// 说话人 QQ 号必须由调用方**提前取好**传进来。`IncomingAdmissionReleaseGuard`
@@ -7326,20 +7615,20 @@ fn addressed_text_can_wait_before_context(
         && requested_message_count(message.content.as_text()).is_none()
 }
 
-/// 点名文本回合如果只差间隔，先等完再去做路由和识图。
+/// 点名文本回合如果只差间隔，还差多少毫秒（不差就是 `None`）。
 ///
-/// 返回 `true` 表示已经等过。调用方要再确认租约仍是这一轮。
+/// 只报数，不等：等由调用方让出 worker 之后在 Core 外面计时。
 /// 频率额度用完不在这里拒绝，免得把还没识别出来的工具请求提前丢掉。
-async fn wait_out_addressed_text_gap_before_context(
+async fn addressed_text_gap_wait_ms(
     input: &PlannerInput,
     sender_is_admin: bool,
     group_id: i64,
-) -> bool {
+) -> Option<u64> {
     let WorldEventKind::MessageReceived(message) = input.event.kind() else {
-        return false;
+        return None;
     };
     if !addressed_text_can_wait_before_context(message, sender_is_admin) {
-        return false;
+        return None;
     }
     let gap_secs = group_reply_gap_secs_for(message);
     let snapshot = crate::model::group_reply_budget_snapshot(
@@ -7348,25 +7637,7 @@ async fn wait_out_addressed_text_gap_before_context(
         crate::model::reply_budget_class(true, false),
     )
     .await;
-    let Some(wait_ms) = addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000)) else {
-        return false;
-    };
-    kovi::log::info!(
-        "Yunxi Core addressed reply deferred before context: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=answer_after_gap",
-        input.event.id(),
-        message.message_id,
-        message.conversation_id,
-        group_id,
-        gap_secs,
-        wait_ms,
-        snapshot.replies_in_window,
-        snapshot.rate_limit,
-    );
-    kovi::tokio::time::sleep(std::time::Duration::from_millis(
-        wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
-    ))
-    .await;
-    true
+    addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000))
 }
 
 /// 结合发言者身份给出这一轮的间隔：管理员是明确指令的发出者，间隔不该把他
@@ -7839,6 +8110,22 @@ impl ModelBackend for KoviModelBackend {
         let spoke_for_turn = std::sync::Arc::clone(&model_spoke);
         let consulted_for_turn = std::sync::Arc::clone(&model_consulted);
         let paused_for_turn = std::sync::Arc::clone(&group_paused);
+        // 重投回来的点名：同一个事件号、标成已观察过的原消息。入站资料与推迟账
+        // （截止起点、去重占位）按事件号取回接着记。没有暂存的已观察事件是决策补交，
+        // 照普通回合走。
+        let (resumed_sender, resumed_trace) = match input
+            .event
+            .already_observed()
+            .then(|| take_deferred_mention(input.event.id()))
+            .flatten()
+        {
+            Some(mention) => (Some(mention.sender), mention.trace),
+            None => (None, MustHandleTrace::default()),
+        };
+        // 点名 / 必办这一轮经历了哪些推迟、最后停在哪道门。最后那一轮在边界上恰好一行结论。
+        let must_handle = addressed_or_must_handle_turn(input);
+        let must_handle_trace = Arc::new(StdMutex::new(resumed_trace));
+        let trace_for_turn = Arc::clone(&must_handle_trace);
         let future = async move {
             // 本回合的处理起点：用于"回复延迟"遥测（从收到消息到写出可见
             // 正文），它与模型调用本身的 elapsed_ms 是两件事——中间还有
@@ -7889,6 +8176,44 @@ impl ModelBackend for KoviModelBackend {
                     !input.mind.is_empty(),
                 );
             }
+            if let Some(sender) = resumed_sender.as_ref()
+                && let WorldEventKind::MessageReceived(message) = input.event.kind()
+            {
+                if crate::model::is_active(sender.reply_scope).await
+                    && let Some(plan) = yield_must_handle(
+                        input,
+                        None,
+                        sender,
+                        &trace_for_turn,
+                        "resume",
+                        DeferReason::ScopeBusy,
+                        None,
+                        DeferPolicy::PRODUCTION,
+                        core_retry_submitter(),
+                    )
+                    .await
+                {
+                    return Ok(plan);
+                }
+                // 原来那份入站许可随让出放掉了，这一轮照入站时的样子重新登记一份。
+                let admission = ConversationCoordinator::begin_incoming(sender.reply_scope).await;
+                self.register_incoming(
+                    message.message_id,
+                    admission,
+                    sender.vision_attachments.clone(),
+                    sender.sender_is_admin,
+                    sender.sender_user_id,
+                    sender.sender_names.clone(),
+                    sender.quiet_judge_deferred,
+                )
+                .await;
+                kovi::log::info!(
+                    "Yunxi must-handle resumed: event_id={} message_id={} conversation_id={} action=resume",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                );
+            }
             let (mut incoming_guard, vision_attachments) = match input.event.kind() {
                 WorldEventKind::MessageReceived(message) => {
                     let Some(context) = self.take_host_message_context(message.message_id).await
@@ -7897,6 +8222,7 @@ impl ModelBackend for KoviModelBackend {
                         // captured before it entered either asynchronous queue.
                         // Borrowing the latest scope ticket could answer an old
                         // event after a newer turn has already arrived.
+                        lock_trace(&trace_for_turn).dropped("missing_incoming_admission");
                         if reply_expected_for_incoming(input) {
                             kovi::log::warn!(
                                 "Yunxi Core required reply fallback: event_id={} message_id={} conversation_id={} reason=missing_incoming_admission",
@@ -7916,10 +8242,24 @@ impl ModelBackend for KoviModelBackend {
                 }
                 _ => (None, Vec::new()),
             };
+            let already_claimed = lock_trace(&trace_for_turn).holds_claim();
+            if must_handle
+                && !already_claimed
+                && let Some(key) = must_handle_key(input)
+            {
+                match crate::yunxi::must_handle::claim(key) {
+                    Ok(claim) => lock_trace(&trace_for_turn).hold_claim(claim),
+                    Err(duplicate) => {
+                        lock_trace(&trace_for_turn).dropped(duplicate.as_str());
+                        return Ok(DecisionPlan::silent());
+                    }
+                }
+            }
             if let Some(plan) = pre_model_plan(input)? {
                 return Ok(plan);
             }
             if let Some(plan) = active_mind_no_output_plan(input, &mind_projection) {
+                lock_trace(&trace_for_turn).dropped("mind_defer");
                 return Ok(plan);
             }
             if let Some(plan) = ambient_group_interjection_veto(input, &mind_projection) {
@@ -7946,8 +8286,20 @@ impl ModelBackend for KoviModelBackend {
                 .as_ref()
                 .is_some_and(|guard| guard.context().quiet_judge_deferred);
             if let Some(plan) = silence_gate_plan(input, sender_is_admin) {
+                lock_trace(&trace_for_turn).dropped("silence_gate");
                 return Ok(plan);
             }
+            let retained_sender = incoming_guard
+                .as_ref()
+                .filter(|_| must_handle)
+                .map(|guard| RetainedSender {
+                    reply_scope: guard.admission().ticket.scope(),
+                    vision_attachments: vision_attachments.clone(),
+                    sender_is_admin,
+                    sender_user_id: guard.context().sender_user_id,
+                    sender_names: sender_names.clone(),
+                    quiet_judge_deferred,
+                });
             let incoming_admission = incoming_guard
                 .as_ref()
                 .map(IncomingAdmissionReleaseGuard::admission);
@@ -7957,22 +8309,29 @@ impl ModelBackend for KoviModelBackend {
                 }
                 None => None,
             };
-            // 只差间隔的点名文本：先等，再付路由和后面的识图。频率拒绝仍留在
+            // 只差间隔的点名文本：路由和识图之前就知道要等。**不在规划器里等**——让出
+            // worker 和预留，由 Core 外面的计时任务在间隔走完时把它投回来。频率拒绝仍留在
             // 后面对工具豁免知情的那一次占位上。
-            if let Some(admission) = incoming_admission
-                && let ReplyScope::Group(group_id) = admission.ticket.scope()
-                && wait_out_addressed_text_gap_before_context(input, sender_is_admin, group_id)
-                    .await
-                && !is_current(admission.ticket).await
+            if let Some(sender) = retained_sender.as_ref()
+                && let ReplyScope::Group(group_id) = sender.reply_scope
+                && let Some(wait_ms) =
+                    addressed_text_gap_wait_ms(input, sender_is_admin, group_id).await
+                && let Some(plan) = yield_must_handle(
+                    input,
+                    None,
+                    sender,
+                    &trace_for_turn,
+                    "before_context",
+                    DeferReason::ReplyGap,
+                    Some(Duration::from_millis(
+                        wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
+                    )),
+                    DeferPolicy::PRODUCTION,
+                    core_retry_submitter(),
+                )
+                .await
             {
-                kovi::log::info!(
-                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
-                    input.event.id(),
-                    message_id_for_log(input),
-                    conversation_id_for_log(input),
-                );
-                crate::model::finish(admission.ticket).await;
-                return Ok(DecisionPlan::silent());
+                return Ok(plan);
             }
             // 点名间隔等完（或排队期间间隔已经走完）之后，再做 quiet judge。
             // 轮次已经被顶掉就不再判定，避免把一句「别说了」记到已经作废的回合上。
@@ -7999,9 +8358,11 @@ impl ModelBackend for KoviModelBackend {
             let context = match self.context(input).await {
                 PersistentRouteLookup::Found(context) => context,
                 PersistentRouteLookup::AuthoritativeMiss => {
+                    lock_trace(&trace_for_turn).dropped("route_missing");
                     return Ok(defer_unroutable_due(input));
                 }
                 PersistentRouteLookup::StorageUnavailable => {
+                    lock_trace(&trace_for_turn).dropped("route_storage_unavailable");
                     // A transient database outage must keep the claimed due
                     // item retryable. Mark autonomous ticks as Continue so
                     // the host releases the claim with a bounded backoff;
@@ -8043,6 +8404,7 @@ impl ModelBackend for KoviModelBackend {
                         message.stop_requested
                     };
                     if stop_requested || message.content.as_text().trim_start().starts_with('#') {
+                        lock_trace(&trace_for_turn).dropped("stop_or_command");
                         return Ok(DecisionPlan::silent());
                     }
                     (
@@ -8111,9 +8473,11 @@ impl ModelBackend for KoviModelBackend {
                     // "这件事该占她多少注意力"，所以这里不再问"这是什么事件"。声明过任务
                     // 提示的种类才有一句话要说，其余的在"必办"档下也只是让她想一轮。
                     let Some(prompt) = host_perception::task_prompt(host.kind()) else {
+                        lock_trace(&trace_for_turn).dropped("no_task_prompt");
                         return Ok(DecisionPlan::silent());
                     };
                     let Some(reply_target) = due_reply_target(input.event.scope()) else {
+                        lock_trace(&trace_for_turn).dropped("no_reply_target");
                         return Ok(DecisionPlan::silent());
                     };
                     (
@@ -8535,6 +8899,7 @@ impl ModelBackend for KoviModelBackend {
                     // （2026-09-16 群 641996763：被点名的那条等了 18.5 秒后无声
                     // 收尾，排查时无法区分是被顶替、额度还是权限）。补上 reason，
                     // 下次直接看得见是哪一条。
+                    lock_trace(&trace_for_turn).dropped("admission_scope_mismatch");
                     kovi::log::info!(
                         "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=admission_scope_mismatch action=silent",
                         input.event.id(),
@@ -8549,9 +8914,11 @@ impl ModelBackend for KoviModelBackend {
             };
             if !mark_active(ticket).await {
                 if let Some(reclaimed) = reclaim_addressed_or_must_handle(input, ticket).await {
+                    lock_trace(&trace_for_turn).reclaimed();
                     ticket = reclaimed;
                 } else {
-                    let action = if addressed_or_must_handle_turn(input) {
+                    let action = if must_handle {
+                        lock_trace(&trace_for_turn).dropped("reclaim_failed");
                         "reclaim_failed"
                     } else {
                         "silent"
@@ -8600,9 +8967,48 @@ impl ModelBackend for KoviModelBackend {
             if degrade_vision_to_text {
                 expects_vision = false;
             }
+            // 识图那几秒里票据可能被顶掉（同群后来的消息交给 Host、被判成改写）。点名：
+            // 会话被别的回合占着就让出、稍后重投；空着（或推迟到点）就改认当前代。
+            if must_handle
+                && let Some(sender) = retained_sender.as_ref()
+                && !is_current(ticket).await
+            {
+                if crate::model::is_active(ticket.scope()).await {
+                    if let Some(plan) = yield_must_handle(
+                        input,
+                        Some(ticket),
+                        sender,
+                        &trace_for_turn,
+                        "after_vision",
+                        DeferReason::ScopeBusy,
+                        None,
+                        DeferPolicy::PRODUCTION,
+                        core_retry_submitter(),
+                    )
+                    .await
+                    {
+                        return Ok(plan);
+                    }
+                    lock_trace(&trace_for_turn).forced(DeferReason::ScopeBusy);
+                }
+                let Some(regained) = reclaim_superseded_must_handle(
+                    input,
+                    ticket,
+                    "after_vision",
+                    sender_user_id,
+                    &trace_for_turn,
+                )
+                .await
+                else {
+                    return Ok(DecisionPlan::silent());
+                };
+                ticket = regained;
+            }
             if !is_current(ticket).await {
                 // 这一条就是"被新消息顶替"的出口：等待回复间隔期间来了下一条，
                 // 租约被顶掉，旧回合以沉默收尾——以前它在日志里完全看不见。
+                // 点名 / 必办上面刚改认过当前代，还走到这里说明改认之后又被顶了一次。
+                lock_trace(&trace_for_turn).dropped("ticket_superseded");
                 kovi::log::info!(
                     "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
                     input.event.id(),
@@ -8627,6 +9033,7 @@ impl ModelBackend for KoviModelBackend {
                 && explicit_request
                 && (vision_disabled || vision_resolution_error.is_some());
             if blinded_by_missing_vision && !explicit_request {
+                lock_trace(&trace_for_turn).dropped("image_without_vision");
                 kovi::log::info!(
                     "Yunxi Core image-only turn observed without vision: event_id={} message_id={} conversation_id={} vision_disabled={} resolution_failed={} action=silent",
                     input.event.id(),
@@ -8678,6 +9085,50 @@ impl ModelBackend for KoviModelBackend {
                     .await
                 {
                     Some(at) => group_reply_slot = Some(at),
+                    // 点名被间隔 / 额度挡下：让出 worker，按门报的剩余时间在 Core 外面计时
+                    // 重投；推迟预算到点仍拿不到名额，就越过额度答这一句（照实记账）。
+                    None if must_handle => {
+                        let snapshot = crate::model::group_reply_budget_snapshot(
+                            group_id,
+                            gap_secs,
+                            budget_class,
+                        )
+                        .await;
+                        let (reason, hint_ms) = if snapshot.replies_in_window >= snapshot.rate_limit
+                        {
+                            (
+                                DeferReason::RateWindowFull,
+                                snapshot.rate_window_frees_in_ms,
+                            )
+                        } else {
+                            (DeferReason::ReplyGap, snapshot.gap_remaining_ms)
+                        };
+                        if let Some(sender) = retained_sender.as_ref()
+                            && let Some(plan) = yield_must_handle(
+                                input,
+                                Some(ticket),
+                                sender,
+                                &trace_for_turn,
+                                "group_pacing",
+                                reason,
+                                hint_ms.map(|ms| {
+                                    Duration::from_millis(ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS)
+                                }),
+                                DeferPolicy::PRODUCTION,
+                                core_retry_submitter(),
+                            )
+                            .await
+                        {
+                            return Ok(plan);
+                        }
+                        lock_trace(&trace_for_turn).forced(reason);
+                        group_reply_slot = crate::model::reserve_group_chat_reply_slot(
+                            group_id,
+                            0,
+                            crate::model::ReplyBudgetClass::AddressedUncapped,
+                        )
+                        .await;
+                    }
                     None => {
                         let snapshot = crate::model::group_reply_budget_snapshot(
                             group_id,
@@ -8685,8 +9136,8 @@ impl ModelBackend for KoviModelBackend {
                             budget_class,
                         )
                         .await;
-                        // 点名或接续、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
-                        // 旁听的防刷屏间隔不在这里空等。
+                        // 接续、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。点名不走
+                        // 这里（上面让出、在 Core 外面计时重投）；旁听的防刷屏间隔不空等。
                         // 线上 2026-09-14 20:44 就是这么丢掉一条 @ 的——只差 9.5 秒，
                         // 他连 @ 四次都没人理，最后以为被拉黑。
                         let wait_ms = group_reply_may_wait_out_gap(
@@ -10780,6 +11231,23 @@ impl ModelBackend for KoviModelBackend {
         };
         Box::pin(async move {
             let result: Result<DecisionPlan, ModelBackendError> = future.await;
+            // 让出去等重投的那一轮不打结论：账跟着原消息走，最后那一轮打。
+            let handed_off = lock_trace(&must_handle_trace).handed_off();
+            if must_handle && !handed_off {
+                let planned = match &result {
+                    Ok(plan)
+                        if code_speak_decision(plan.disposition) == ShadowSpeakDecision::Spoke =>
+                    {
+                        PlannedTurn::Spoke
+                    }
+                    Ok(_) => PlannedTurn::Silent {
+                        model_consulted: model_consulted.load(std::sync::atomic::Ordering::Relaxed),
+                    },
+                    Err(_) => PlannedTurn::Failed,
+                };
+                let outcome = lock_trace(&must_handle_trace).finish(planned, Instant::now());
+                log_must_handle_outcome(&input.event, outcome);
+            }
             // **第 3 步（决策皮层）的第一块砖**：把"权重写出来了没有"与
             // "代码发不发"并排记下来。§9 第 3 步的验收是"shadow 分歧逐条可解释"，
             // 而在这一行之前，账本里只有后者——权重那一侧的读数从来没落过地。
@@ -10846,7 +11314,10 @@ impl ModelBackend for KoviModelBackend {
             //
             // 放在这个边界上而不是各条门限里：门限有十几处，读数只该有一处。
             // 暂停群不问：那些回合按定义不开口，问了只污染限额和指标。
-            if !paused_group && let Ok(_plan) = &result {
+            if !paused_group
+                && !handed_off
+                && let Ok(_plan) = &result
+            {
                 let consulted = model_consulted.load(std::sync::atomic::Ordering::Relaxed);
                 if crate::yunxi::decision_shadow_ask::should_ask_for_event(
                     input.event.kind(),
@@ -11553,6 +12024,7 @@ mod tests {
         mark_outgoing_failed, outgoing_fingerprint, prepare_outgoing,
     };
     use crate::vision::ImageAttachment;
+    use crate::yunxi::must_handle::{MustHandleOutcome, MustHandleTrace, PlannedTurn};
     use chrono::Utc;
     use serde_json::json;
     use std::time::Duration;
@@ -12549,6 +13021,643 @@ mod tests {
             });
     }
 
+    const FAST_DEFER: crate::yunxi::must_handle::DeferPolicy =
+        crate::yunxi::must_handle::DeferPolicy {
+            budget: Duration::from_secs(5),
+            min_retry: Duration::from_millis(20),
+            max_retry: Duration::from_millis(100),
+        };
+
+    fn spoke(trace: &std::sync::Mutex<MustHandleTrace>) -> MustHandleOutcome {
+        trace
+            .lock()
+            .expect("账本锁不应中毒")
+            .outcome(PlannedTurn::Spoke, std::time::Instant::now())
+    }
+
+    fn retained_sender(group_id: i64) -> super::RetainedSender {
+        super::RetainedSender {
+            reply_scope: ReplyScope::Group(group_id),
+            vision_attachments: Vec::new(),
+            sender_is_admin: false,
+            sender_user_id: 10_001,
+            sender_names: Default::default(),
+            quiet_judge_deferred: false,
+        }
+    }
+
+    /// 测试用的重投出口：把投回来的事件和时刻交给测试，`accept` 决定"Core 收没收"。
+    fn recording_submitter(
+        accept: bool,
+    ) -> (
+        super::RetrySubmitter,
+        kovi::tokio::sync::mpsc::UnboundedReceiver<(WorldEvent, std::time::Instant)>,
+    ) {
+        let (sender, receiver) = kovi::tokio::sync::mpsc::unbounded_channel();
+        let submitter: super::RetrySubmitter = std::sync::Arc::new(move |event| {
+            let sender = sender.clone();
+            Box::pin(async move {
+                let _ = sender.send((event, std::time::Instant::now()));
+                accept
+            })
+        });
+        (submitter, receiver)
+    }
+
+    /// 2026-10-20 22:19 / 2026-10-21 15:41 那类丢失的复现：@ 她的那一轮已经
+    /// `mark_active`，还在规划器里（识图 / 等间隔）。这时同群又来一条要回的消息：
+    /// `begin_incoming` 看到活跃回合，给它 `active_reply_preserved`，于是它走 Host；
+    /// Host 的语义判定说它接着当前话题（Merge），`supersede_active_incoming_locked`
+    /// 推进代数。旧代码看到 `!is_current` 就 `ticket_superseded action=silent`——
+    /// 模型没问、shadow 没记。会话没被别的回合占着时，必须当场改认当前代，不等。
+    #[test]
+    fn addressed_turn_superseded_while_waiting_is_regained_not_dropped() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_801);
+                let mention = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(mark_active(mention.ticket).await);
+                let next = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(
+                    next.active_reply_preserved,
+                    "点名回合在途，后一条只能挂在它后面、交给 Host"
+                );
+                let replacing = ConversationCoordinator::refine_current_incoming(
+                    next,
+                    crate::model::OutgoingExecutiveContext {
+                        incoming_impact: IncomingTurnImpact::ExtendsPendingTopic,
+                        direct_reply_expected: true,
+                        carries_no_text: false,
+                    },
+                )
+                .await
+                .expect("Host 的语义判定应能接管");
+                assert_eq!(replacing.decision, OutgoingExecutiveDecision::Merge);
+                assert!(
+                    !crate::model::is_current(mention.ticket).await,
+                    "这就是旧代码的静默出口：ticket_superseded action=silent"
+                );
+                assert!(
+                    !crate::model::is_active(scope).await,
+                    "Host 那一轮还没认领：会话没被占着，不该让出"
+                );
+
+                let trace = std::sync::Mutex::new(MustHandleTrace::default());
+                let regained = super::reclaim_superseded_must_handle(
+                    &group_message_input(true),
+                    mention.ticket,
+                    "after_vision",
+                    None,
+                    &trace,
+                )
+                .await
+                .expect("点名回合必须改认当前代，不能停在 ticket_superseded");
+                assert_eq!(regained, replacing.ticket, "改认的是当前代，不再推进第二次");
+                assert!(crate::model::is_current(regained).await);
+                assert!(
+                    crate::model::is_active(scope).await,
+                    "改认之后这一轮就是活跃回合"
+                );
+                let outcome = spoke(&trace);
+                assert_eq!(outcome.outcome, "replied_after_defer");
+                assert_eq!(outcome.reclaims, 1);
+                crate::model::finish(regained).await;
+            });
+    }
+
+    /// 作用域被数据删除换掉时不复活旧实例的回合；这一条以 `scope_erased` 告警收尾，
+    /// 不是无名的沉默。
+    #[test]
+    fn an_erased_scope_is_the_only_ticket_loss_and_it_is_named() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_804);
+                let mention = ConversationCoordinator::begin_incoming(scope).await;
+                {
+                    let lock = crate::model::scope_mutex(scope);
+                    let _guard = lock.lock().await;
+                    assert!(crate::model::clear_reply_state_locked(scope).await);
+                }
+                let _ = interrupt(scope).await;
+                let trace = std::sync::Mutex::new(MustHandleTrace::default());
+                assert!(
+                    super::reclaim_superseded_must_handle(
+                        &group_message_input(true),
+                        mention.ticket,
+                        "after_vision",
+                        None,
+                        &trace,
+                    )
+                    .await
+                    .is_none()
+                );
+                let outcome = trace.lock().expect("账本锁不应中毒").outcome(
+                    PlannedTurn::Silent {
+                        model_consulted: false,
+                    },
+                    std::time::Instant::now(),
+                );
+                assert_eq!(outcome.reason, "scope_erased");
+                assert!(outcome.alarming());
+            });
+    }
+
+    /// 被挡下的点名**立刻**让出：票据收尾、这一轮返回沉默计划、账交出去；
+    /// 门报的时间之后，Core 外面的计时任务投回一条必办的重投事件，原消息与去重占位
+    /// 都还在，等那一轮接着处理。
+    #[test]
+    fn a_blocked_mention_yields_at_once_and_is_reposted_after_the_gate_delay() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 9_841_811;
+                let scope = ReplyScope::Group(group_id);
+                let input = group_message_input(true);
+                let key = super::must_handle_key(&input).expect("消息回合有去重键");
+                let trace = std::sync::Mutex::new(MustHandleTrace::default());
+                trace
+                    .lock()
+                    .expect("账本锁不应中毒")
+                    .hold_claim(crate::yunxi::must_handle::claim(key).expect("应能占住"));
+                let ticket = interrupt(scope).await;
+                assert!(mark_active(ticket).await);
+                let (submitter, mut reposted) = recording_submitter(true);
+                let gate_delay = Duration::from_millis(120);
+
+                let started = std::time::Instant::now();
+                let plan = super::yield_must_handle(
+                    &input,
+                    Some(ticket),
+                    &retained_sender(group_id),
+                    &trace,
+                    "group_pacing",
+                    crate::yunxi::must_handle::DeferReason::ReplyGap,
+                    Some(gate_delay),
+                    FAST_DEFER,
+                    submitter,
+                )
+                .await
+                .expect("预算内必须让出，而不是在规划器里等");
+                let yielded_after = started.elapsed();
+                assert!(
+                    yielded_after < gate_delay,
+                    "让出不能等门的时间：{yielded_after:?}"
+                );
+                assert_eq!(plan.disposition, DecisionDisposition::Silent);
+                assert!(
+                    !crate::model::is_active(scope).await,
+                    "让出时票据要收尾，会话留给别的回合"
+                );
+                assert!(
+                    trace.lock().expect("账本锁不应中毒").handed_off(),
+                    "这一轮不打结论，账交给重投"
+                );
+
+                let (retry, reposted_at) =
+                    kovi::tokio::time::timeout(Duration::from_secs(2), reposted.recv())
+                        .await
+                        .expect("重投必须在门的时间之后到")
+                        .expect("重投通道不应关闭");
+                assert!(reposted_at.duration_since(started) >= gate_delay);
+                assert_eq!(retry.id(), input.event.id(), "重投的就是原消息事件本身");
+                assert_eq!(retry.kind(), input.event.kind(), "原文、点名标记一字不改");
+                assert!(
+                    retry.already_observed(),
+                    "Core 不能把这条消息的减量再记一遍"
+                );
+                assert!(
+                    crate::yunxi::must_handle::take_yielded(input.event.id()),
+                    "让出的那一轮要告诉宿主收尾时别结记忆"
+                );
+
+                let mention =
+                    super::take_deferred_mention(retry.id()).expect("重投那一轮要能取回原消息");
+                assert_eq!(mention.original.id(), input.event.id());
+                assert!(mention.trace.holds_claim(), "去重占位跟着重投走");
+                assert_eq!(
+                    crate::yunxi::must_handle::claim(key).unwrap_err(),
+                    crate::yunxi::must_handle::Duplicate::InFlight,
+                    "推迟期间同一条不能被别的回合再答"
+                );
+                drop(mention);
+                assert!(crate::yunxi::must_handle::claim(key).is_ok());
+            });
+    }
+
+    /// 推迟预算（跨重投累计）用完：不再让出，交回调用方照常处理（越过额度 / 共用当前代）。
+    #[test]
+    fn past_the_deadline_the_mention_is_handled_now_not_yielded() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 9_841_812;
+                let policy = crate::yunxi::must_handle::DeferPolicy {
+                    budget: Duration::from_millis(30),
+                    ..FAST_DEFER
+                };
+                let trace = std::sync::Mutex::new(MustHandleTrace::default());
+                let _ = trace.lock().expect("账本锁不应中毒").defer(
+                    policy,
+                    None,
+                    std::time::Instant::now() - Duration::from_millis(60),
+                );
+                let (submitter, mut reposted) = recording_submitter(true);
+                assert!(
+                    super::yield_must_handle(
+                        &group_message_input(true),
+                        None,
+                        &retained_sender(group_id),
+                        &trace,
+                        "group_pacing",
+                        crate::yunxi::must_handle::DeferReason::RateWindowFull,
+                        Some(Duration::from_secs(60)),
+                        policy,
+                        submitter,
+                    )
+                    .await
+                    .is_none()
+                );
+                assert!(!trace.lock().expect("账本锁不应中毒").handed_off());
+                assert!(reposted.try_recv().is_err(), "到点之后不能再重投");
+            });
+    }
+
+    /// 重投进不了 Core（队列满 / 桥没装好）：这条点名以 `retry_submit_failed` 收尾，
+    /// 放掉去重占位，而不是挂在暂存里无声消失。
+    #[test]
+    fn a_retry_that_cannot_reach_core_ends_in_a_named_outcome() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 9_841_813;
+                let input = group_message_input(true);
+                let key = super::must_handle_key(&input).expect("消息回合有去重键");
+                let trace = std::sync::Mutex::new(MustHandleTrace::default());
+                trace
+                    .lock()
+                    .expect("账本锁不应中毒")
+                    .hold_claim(crate::yunxi::must_handle::claim(key).expect("应能占住"));
+                let (submitter, mut reposted) = recording_submitter(false);
+                assert!(
+                    super::yield_must_handle(
+                        &input,
+                        None,
+                        &retained_sender(group_id),
+                        &trace,
+                        "before_context",
+                        crate::yunxi::must_handle::DeferReason::ReplyGap,
+                        Some(Duration::from_millis(20)),
+                        FAST_DEFER,
+                        submitter,
+                    )
+                    .await
+                    .is_some()
+                );
+                let (retry, _) =
+                    kovi::tokio::time::timeout(Duration::from_secs(2), reposted.recv())
+                        .await
+                        .expect("应尝试重投")
+                        .expect("重投通道不应关闭");
+                kovi::tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    super::take_deferred_mention(retry.id()).is_none(),
+                    "投不进去的那条要从暂存里清掉"
+                );
+                assert!(
+                    crate::yunxi::must_handle::claim(key).is_ok(),
+                    "收尾时要放掉去重占位"
+                );
+            });
+    }
+
+    /// 被推迟的点名不占着 Core 唯一的 worker：它让出之后，同群和别的群的事件都照常
+    /// 被处理；门的时间到了，重投事件经同一条 Core FIFO 回来。
+    ///
+    /// 用真的 `CognitiveRuntime`（Core 的单 worker + FIFO），规划器在点名那一轮调的是
+    /// 生产用的 `retry_event` / `spawn_retry`。
+    #[test]
+    fn other_events_are_processed_while_a_mention_is_deferred() {
+        struct DeferringModel {
+            mention: MessageId,
+            ingress: yunxi_core::RuntimeIngress,
+            gate_delay: Duration,
+            seen: std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
+        }
+
+        impl yunxi_core::ModelBackend for DeferringModel {
+            fn plan<'a>(&'a self, input: &'a PlannerInput) -> yunxi_core::ModelBackendFuture<'a> {
+                let label = match input.event.kind() {
+                    WorldEventKind::MessageReceived(message)
+                        if message.message_id == self.mention && input.event.already_observed() =>
+                    {
+                        "mention_retry".to_owned()
+                    }
+                    WorldEventKind::MessageReceived(message)
+                        if message.message_id == self.mention =>
+                    {
+                        let ingress = self.ingress.clone();
+                        let retry = crate::yunxi::must_handle::retry_event(&input.event);
+                        drop(crate::yunxi::must_handle::spawn_retry(
+                            self.gate_delay,
+                            retry,
+                            move |event| async move {
+                                matches!(
+                                    ingress.submit(event).await,
+                                    Ok(yunxi_core::Admission::Accepted)
+                                )
+                            },
+                        ));
+                        "mention_yielded".to_owned()
+                    }
+                    WorldEventKind::MessageReceived(message) => {
+                        message.content.as_text().to_owned()
+                    }
+                    other => format!("{:?}", other.event_type()),
+                };
+                self.seen
+                    .lock()
+                    .expect("记录锁不应中毒")
+                    .push((label, std::time::Instant::now()));
+                Box::pin(async { Ok(yunxi_core::DecisionPlan::silent()) })
+            }
+        }
+
+        fn addressed(
+            conversation_id: ConversationId,
+            message_id: MessageId,
+            text: &str,
+        ) -> WorldEvent {
+            WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id,
+                    conversation_id,
+                    sender: PersonId::new(),
+                    content: MessageContent::text(text),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: ConversationKind::Group,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: true,
+                },
+            )
+        }
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let gate_delay = Duration::from_millis(400);
+                let mention = MessageId::new();
+                let group_a = ConversationId::new();
+                let group_b = ConversationId::new();
+                let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let (ingress, runtime) =
+                    yunxi_core::CognitiveRuntime::new(yunxi_core::RuntimeConfig::default())
+                        .expect("valid runtime");
+                let mut runtime =
+                    runtime.with_planner(yunxi_core::Planner::from_model(DeferringModel {
+                        mention,
+                        ingress: ingress.clone(),
+                        gate_delay,
+                        seen: std::sync::Arc::clone(&seen),
+                    }));
+                let started = std::time::Instant::now();
+                for event in [
+                    addressed(group_a, mention, "@芸汐 在吗"),
+                    addressed(group_a, MessageId::new(), "同群另一条"),
+                    addressed(group_b, MessageId::new(), "别的群"),
+                ] {
+                    assert!(matches!(
+                        ingress.submit(event).await,
+                        Ok(yunxi_core::Admission::Accepted)
+                    ));
+                }
+                while !seen
+                    .lock()
+                    .expect("记录锁不应中毒")
+                    .iter()
+                    .any(|(label, _)| label == "mention_retry")
+                {
+                    kovi::tokio::time::timeout(
+                        Duration::from_secs(5),
+                        runtime.process_next_with_planner(),
+                    )
+                    .await
+                    .expect("重投必须经 Core FIFO 回来")
+                    .expect("运行时不应关闭")
+                    .expect("规划应成功");
+                }
+
+                let seen = seen.lock().expect("记录锁不应中毒").clone();
+                let labels: Vec<&str> = seen.iter().map(|(label, _)| label.as_str()).collect();
+                assert_eq!(
+                    labels,
+                    ["mention_yielded", "同群另一条", "别的群", "mention_retry"],
+                    "点名让出之后，后面的事件先被处理，重投最后回来"
+                );
+                let at = |label: &str| {
+                    seen.iter()
+                        .find(|(seen_label, _)| seen_label == label)
+                        .map(|(_, at)| at.duration_since(started))
+                        .expect("每个事件都应被看到")
+                };
+                assert!(
+                    at("同群另一条") < gate_delay && at("别的群") < gate_delay,
+                    "推迟期间 worker 必须是空的：同群 {:?}、别的群 {:?}",
+                    at("同群另一条"),
+                    at("别的群"),
+                );
+                assert!(at("mention_retry") >= gate_delay, "重投不早于门报的时间");
+            });
+    }
+
+    /// 重投那一轮的召回与第一次就处理时**一样**：查询词来自原消息原文（不是空摘要），
+    /// 说话人也一样。用真的 `CognitiveRuntime` 跑两遍同一条 @：一遍直接答，一遍先让出
+    /// 再由生产用的 `retry_event` / `spawn_retry` 投回来，比较答的那一轮 Core 发给
+    /// 记忆端口的全部召回查询。
+    #[test]
+    fn a_retried_mention_recalls_with_the_original_text_like_a_first_attempt() {
+        type Recalled = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<PersonId>, bool)>>>;
+        /// 每一轮：规划开始时已有几次召回、是不是重投、看到的正文。
+        type Turns = std::sync::Arc<std::sync::Mutex<Vec<(usize, bool, Option<String>)>>>;
+
+        struct RecordingRecall {
+            recalled: Recalled,
+        }
+
+        impl yunxi_core::MemoryStore for RecordingRecall {
+            fn remember<'a>(
+                &'a self,
+                draft: &'a yunxi_core::MemoryDraft,
+            ) -> yunxi_core::MemoryStoreFuture<'a, yunxi_core::Memory> {
+                Box::pin(async move {
+                    yunxi_core::Memory::from_draft(yunxi_core::MemoryId::new(), draft, Utc::now())
+                        .map_err(|error| yunxi_core::MemoryStoreError::InvalidRequest {
+                            reason: error.to_string(),
+                        })
+                })
+            }
+
+            fn recall<'a>(
+                &'a self,
+                query: &'a yunxi_core::MemoryQuery,
+            ) -> yunxi_core::MemoryStoreFuture<'a, Vec<yunxi_core::Memory>> {
+                self.recalled.lock().expect("记录锁不应中毒").push((
+                    query.text().to_owned(),
+                    query.speakers().to_vec(),
+                    !query.kinds().is_empty(),
+                ));
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn forget(
+                &self,
+                _scope: yunxi_core::MemoryScope,
+                _id: yunxi_core::MemoryId,
+            ) -> yunxi_core::MemoryStoreFuture<'_, bool> {
+                Box::pin(async { Ok(false) })
+            }
+        }
+
+        /// 记下每一轮规划开始时已经发生了几次召回（召回在装配输入时、规划之前做完）。
+        struct MentionModel {
+            mention: MessageId,
+            defer: bool,
+            ingress: std::sync::Arc<std::sync::OnceLock<yunxi_core::RuntimeIngress>>,
+            recalled: Recalled,
+            turns: Turns,
+        }
+
+        impl yunxi_core::ModelBackend for MentionModel {
+            fn plan<'a>(&'a self, input: &'a PlannerInput) -> yunxi_core::ModelBackendFuture<'a> {
+                let recalls = self.recalled.lock().expect("记录锁不应中毒").len();
+                let replayed = input.event.already_observed();
+                self.turns.lock().expect("记录锁不应中毒").push((
+                    recalls,
+                    replayed,
+                    input.event.kind().message_text().map(str::to_owned),
+                ));
+                if self.defer
+                    && !replayed
+                    && matches!(
+                        input.event.kind(),
+                        WorldEventKind::MessageReceived(message) if message.message_id == self.mention
+                    )
+                {
+                    let ingress = self.ingress.get().expect("运行时已装好").clone();
+                    drop(crate::yunxi::must_handle::spawn_retry(
+                        Duration::from_millis(20),
+                        crate::yunxi::must_handle::retry_event(&input.event),
+                        move |event| async move {
+                            matches!(
+                                ingress.submit(event).await,
+                                Ok(yunxi_core::Admission::Accepted)
+                            )
+                        },
+                    ));
+                }
+                Box::pin(async { Ok(yunxi_core::DecisionPlan::silent()) })
+            }
+        }
+
+        let conversation_id = ConversationId::new();
+        let speaker = PersonId::new();
+        let text = "@芸汐 上次说的那家火锅店叫什么来着";
+        let answering_turn = |defer: bool| {
+            kovi::tokio::runtime::Runtime::new()
+                .expect("应创建测试运行时")
+                .block_on(async move {
+                    let recalled: Recalled = std::sync::Arc::default();
+                    let turns: Turns = std::sync::Arc::default();
+                    let ingress_slot = std::sync::Arc::new(std::sync::OnceLock::new());
+                    let mention = MessageId::new();
+                    let services = yunxi_core::CoreServices::with_model(MentionModel {
+                        mention,
+                        defer,
+                        ingress: std::sync::Arc::clone(&ingress_slot),
+                        recalled: std::sync::Arc::clone(&recalled),
+                        turns: std::sync::Arc::clone(&turns),
+                    })
+                    .with_memory(std::sync::Arc::new(RecordingRecall {
+                        recalled: std::sync::Arc::clone(&recalled),
+                    }));
+                    let (ingress, mut runtime) = yunxi_core::CognitiveRuntime::new_with_services(
+                        yunxi_core::RuntimeConfig::default(),
+                        services,
+                    )
+                    .expect("valid runtime");
+                    let _ = ingress_slot.set(ingress.clone());
+                    let event = WorldEvent::message_received(
+                        EventPriority::High,
+                        MessageReceivedEvent {
+                            message_id: mention,
+                            conversation_id,
+                            sender: speaker,
+                            content: MessageContent::text(text),
+                            reply_to: None,
+                            timestamp: Utc::now(),
+                            conversation_kind: ConversationKind::Group,
+                            addressed_to_agent: true,
+                            replies_to_agent: false,
+                            continuation_to_agent: false,
+                            stop_requested: false,
+                            explicit_request: false,
+                            visible_reply_allowed: true,
+                        },
+                    );
+                    assert!(matches!(
+                        ingress.submit(event).await,
+                        Ok(yunxi_core::Admission::Accepted)
+                    ));
+                    let wanted_turns = if defer { 2 } else { 1 };
+                    while turns.lock().expect("记录锁不应中毒").len() < wanted_turns {
+                        kovi::tokio::time::timeout(
+                            Duration::from_secs(5),
+                            runtime.process_next_with_planner(),
+                        )
+                        .await
+                        .expect("应在时限内处理完")
+                        .expect("运行时不应关闭")
+                        .expect("规划应成功");
+                    }
+                    let turns = turns.lock().expect("记录锁不应中毒").clone();
+                    let recalled = recalled.lock().expect("记录锁不应中毒").clone();
+                    let (recalls_before, replayed, current_text) = turns[wanted_turns - 1].clone();
+                    let recalls_from = if defer { turns[0].0 } else { 0 };
+                    assert_eq!(replayed, defer, "延后那一遍答的必须是重投回来的那一轮");
+                    (
+                        recalled[recalls_from..recalls_before].to_vec(),
+                        current_text,
+                    )
+                })
+        };
+
+        let (first_attempt, first_text) = answering_turn(false);
+        let (retried, retried_text) = answering_turn(true);
+        assert!(
+            first_attempt
+                .iter()
+                .any(|(query, _, profile)| !profile && query.contains("火锅店")),
+            "前提：第一次就答时召回查询里有这句原文：{first_attempt:?}"
+        );
+        assert_eq!(
+            retried_text.as_deref(),
+            Some(text),
+            "重投那一轮看到的是原文"
+        );
+        assert_eq!(retried_text, first_text);
+        assert_eq!(
+            retried, first_attempt,
+            "重投那一轮发给记忆端口的召回查询（查询词、说话人、档案查询）必须与第一次就答时一样"
+        );
+    }
+
     /// 管理员豁免的是"等待间隔"，不是频率上限：线上 2026-09-14 16:18 管理员
     /// 那条点名指令被 20 秒间隔静默丢掉（只差 110 毫秒），所以管理员发言一律
     /// 按 0 秒间隔放行；总额度仍由 `reply_rate_limit` 把守。
@@ -12563,6 +13672,7 @@ mod tests {
                 gap_remaining_ms,
                 replies_in_window,
                 rate_limit: 10,
+                rate_window_frees_in_ms: None,
             }
         };
         // 生产点名档 60 秒时，剩余 42 秒正是原先被 25 秒硬顶丢掉的那一档。

@@ -97,6 +97,16 @@ pub(crate) struct InboundAttribution {
     pub conversation_kind: Option<ConversationKind>,
 }
 
+/// 一轮投递出去之后要写进长期记忆的那几行：入站行（第一次认领时）+ 她的回复。
+#[derive(Debug, Clone, PartialEq)]
+struct DeliveredMemory {
+    scope: MemoryScope,
+    lines: Vec<(String, DateTime<Utc>)>,
+    reply: String,
+    speaker: Option<PersonId>,
+    conversation_kind: Option<ConversationKind>,
+}
+
 /// [`MemoryWriteback::claim_pending`] 的结果。
 enum PendingClaim {
     /// 第一次认领：入站行还没写过，这条给你，连同她的回复一起写。
@@ -195,6 +205,39 @@ impl MemoryWriteback {
         if !crate::config::get().memory().core_writeback_enabled() {
             return;
         }
+        let Some(pair) = self.delivered_memory(event_id, reply) else {
+            return;
+        };
+        let Some(store) = super::memory_store() else {
+            kovi::log::warn!("Yunxi memory writeback skipped: memory store is unavailable");
+            return;
+        };
+        for (line, occurred_at) in &pair.lines {
+            match write_memory(
+                store.as_ref(),
+                pair.scope,
+                line,
+                MemoryKind::Conversation,
+                WRITEBACK_IMPORTANCE,
+                *occurred_at,
+                writeback_line_tags(line, &pair.reply, pair.speaker, pair.conversation_kind),
+                MindSource::Conversation,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(error) => kovi::log::warn!(
+                    "Yunxi memory writeback failed: event_id={event_id} scope={:?} error={error}",
+                    pair.scope
+                ),
+            }
+        }
+    }
+
+    /// 这一轮投递出去之后要写进长期记忆的那几行（认领入站暂存；只算、不落库）。
+    ///
+    /// `None` = 没有可写的（没有暂存，或既没有入站行也没有回复）。
+    fn delivered_memory(&self, event_id: EventId, reply: &str) -> Option<DeliveredMemory> {
         let reply = reply_line(reply);
         let claim = self.claim_pending(event_id);
         let scope = match &claim {
@@ -205,15 +248,11 @@ impl MemoryWriteback {
                         "Yunxi memory writeback skipped: no stashed inbound line for event_id={event_id} (her reply is not entering history)"
                     );
                 }
-                return;
+                return None;
             }
         };
-        let Some(store) = super::memory_store() else {
-            kovi::log::warn!("Yunxi memory writeback skipped: memory store is unavailable");
-            return;
-        };
-        let mut lines: Vec<(&str, DateTime<Utc>)> = Vec::new();
-        let (speaker, conversation_kind) = match &claim {
+        let mut lines: Vec<(String, DateTime<Utc>)> = Vec::new();
+        let (speaker, conversation_kind) = match claim {
             PendingClaim::Fresh {
                 line,
                 occurred_at,
@@ -221,36 +260,31 @@ impl MemoryWriteback {
                 conversation_kind,
                 ..
             } => {
-                lines.push((line.as_str(), *occurred_at));
-                (*speaker, *conversation_kind)
+                lines.push((line, occurred_at));
+                (speaker, conversation_kind)
             }
             PendingClaim::FollowUp { .. } | PendingClaim::Missing => (None, None),
         };
         if !reply.is_empty() {
-            lines.push((reply.as_str(), Utc::now()));
+            lines.push((reply.clone(), Utc::now()));
         }
-        if lines.is_empty() {
+        (!lines.is_empty()).then_some(DeliveredMemory {
+            scope,
+            lines,
+            reply,
+            speaker,
+            conversation_kind,
+        })
+    }
+
+    /// 回合收尾时什么都没发出去。`yielded` = 这一轮是被推迟、等重投的点名：同一个
+    /// 事件号还会再走一轮，入站暂存要原样留给那一轮与回复配对，不能在这里按
+    /// "读过、没说"结掉。
+    pub(crate) async fn settle_unanswered_turn(&self, event_id: EventId, yielded: bool) {
+        if yielded {
             return;
         }
-        for (line, occurred_at) in lines {
-            match write_memory(
-                store.as_ref(),
-                scope,
-                line,
-                MemoryKind::Conversation,
-                WRITEBACK_IMPORTANCE,
-                occurred_at,
-                writeback_line_tags(line, &reply, speaker, conversation_kind),
-                MindSource::Conversation,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(error) => kovi::log::warn!(
-                    "Yunxi memory writeback failed: event_id={event_id} scope={scope:?} error={error}"
-                ),
-            }
-        }
+        self.record_silent_turn(event_id).await;
     }
 
     /// 回合结束了，但什么都没发出去：把入站行按"她读到过"落档。
@@ -1388,6 +1422,72 @@ mod tests {
         );
         assert!(writeback.take_pending(event_id).is_some());
         assert!(writeback.take_pending(event_id).is_none());
+    }
+
+    /// 被推迟的点名：让出的那一轮收尾时不能把入站行按"读过、没说"结掉，重投那一轮
+    /// （同一个事件号）投递出去后，写进长期记忆的那一对与第一次就答时一模一样。
+    #[test]
+    fn a_deferred_mention_stores_the_same_memory_pair_as_a_first_attempt() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        let writeback = MemoryWriteback::new();
+        let scope = MemoryScope::Conversation(yunxi_core::ConversationId::new());
+        let attribution = InboundAttribution {
+            speaker: Some(PersonId::new()),
+            conversation_kind: Some(ConversationKind::Group),
+        };
+        let inbound_at = Utc::now();
+        let stash = |event_id| {
+            writeback.stash_inbound(
+                event_id,
+                scope,
+                "七七: @芸汐 明天几点集合".to_string(),
+                inbound_at,
+                true,
+                attribution,
+            );
+        };
+        let first_attempt = EventId::new();
+        let deferred = EventId::new();
+        let settled_as_silent = EventId::new();
+        stash(first_attempt);
+        stash(deferred);
+        stash(settled_as_silent);
+
+        runtime.block_on(writeback.settle_unanswered_turn(deferred, true));
+        let expected = writeback
+            .delivered_memory(first_attempt, "八点，别迟到")
+            .expect("第一次就答：入站行 + 回复");
+        let retried = writeback
+            .delivered_memory(deferred, "八点，别迟到")
+            .expect("重投那一轮必须还能拿到原来的入站行");
+        assert_eq!(retried.scope, expected.scope);
+        assert_eq!(retried.speaker, expected.speaker);
+        assert_eq!(retried.conversation_kind, expected.conversation_kind);
+        assert_eq!(retried.reply, expected.reply);
+        let texts = |memory: &DeliveredMemory| {
+            memory
+                .lines
+                .iter()
+                .map(|(line, _)| line.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(&retried),
+            texts(&expected),
+            "同样的一对：原入站行 + 她的回复"
+        );
+        assert_eq!(
+            retried.lines[0], expected.lines[0],
+            "入站行连时间都是原消息的，不是重投那一刻"
+        );
+
+        // 旧行为：让出那一轮按沉默结掉，重投之后她的回复就配不上入站行了。
+        runtime.block_on(writeback.settle_unanswered_turn(settled_as_silent, false));
+        assert!(
+            writeback
+                .delivered_memory(settled_as_silent, "八点，别迟到")
+                .is_none()
+        );
     }
 
     #[test]
