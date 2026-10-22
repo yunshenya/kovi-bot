@@ -315,6 +315,17 @@ reply_rate_limit = 10
 # 两者都受这份额度封顶，避免"手里全是点名"时无上限。
 addressed_reply_rate_limit = 20
 
+[shadow]
+# 决策 shadow 的反事实提问限额（每道门各一把桶）。
+ask_per_hour = 2
+ask_burst = 1
+# 阳性对照：她真的决定开口、或被 @ / 必办的回合上，按这个百分比旁路问一次
+# 同一句 shadow 问题（只记录不发，不等它、不改回复）。读数写进回放表的
+# shadow_control='positive' / shadow_control_decision，维护轮打一行
+# 「影子阳性对照（control=positive）」，与被挡下那批的 yes 率并排。
+# 抽中后仍受上面的限额（自己一把桶）与模型报错退避管着。0 = 关。
+positive_control_percent = 15
+
 [memory]
 # 数据库连接池：全进程共用。默认 5 条 / 等 30 秒，与一直以来的行为一致。
 # 巡检报告（docs/known-issues-log-review-2026-09-12.md P0-3）记录过一次"5 条不够"的

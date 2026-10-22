@@ -28,11 +28,21 @@ pub struct ShadowConfig {
     ask_per_hour: u32,
     /// 桶容量：一次最多连着问几条。
     ask_burst: u32,
+    /// **阳性对照**的抽样百分比（0–100，0 = 关）。
+    ///
+    /// 在她**真的决定开口**或被 @ / 必办的回合上，按这个比例旁路问一次同一句
+    /// shadow 问题，只记录（`shadow_control = 'positive'`）。被挡下那批几乎全是
+    /// "不会回"，没有阳性对照就分不清是提问偏向 no 还是那批消息本来就不该回。
+    /// 抽中之后仍要过同一套令牌桶（自己一把，参数同 `ask_per_hour` / `ask_burst`）
+    /// 与模型报错退避。
+    positive_control_percent: u8,
 }
 
 /// 突发的上限：桶再大也只是"一次多问几条"，但它乘的是每条几千 token 的上下文，
 /// 所以给一个硬上限，免得配置里一个笔误把账单放大两个量级。
 const MAX_ASK_BURST: u32 = 64;
+
+const DEFAULT_POSITIVE_CONTROL_PERCENT: u8 = 15;
 
 impl Default for ShadowConfig {
     fn default() -> Self {
@@ -41,6 +51,7 @@ impl Default for ShadowConfig {
         Self {
             ask_per_hour: 2,
             ask_burst: 1,
+            positive_control_percent: DEFAULT_POSITIVE_CONTROL_PERCENT,
         }
     }
 }
@@ -62,10 +73,19 @@ impl ShadowConfig {
         self.ask_burst
     }
 
+    pub fn positive_control_percent(&self) -> u8 {
+        self.positive_control_percent
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.ask_burst > MAX_ASK_BURST {
             return Err(anyhow::anyhow!(
                 "shadow.ask_burst 不能大于 {MAX_ASK_BURST}（它是「一次一连问几条」的容量，每条都要带几千 token 的上下文）"
+            ));
+        }
+        if self.positive_control_percent > 100 {
+            return Err(anyhow::anyhow!(
+                "shadow.positive_control_percent 是百分比，只能写 0–100（0 = 关掉阳性对照）"
             ));
         }
         Ok(())
@@ -130,6 +150,7 @@ mod tests {
         let config = ShadowConfig {
             ask_per_hour: 0,
             ask_burst: 1,
+            ..ShadowConfig::default()
         };
         assert!(
             config.validate().is_ok(),
@@ -166,5 +187,27 @@ mod tests {
             .expect("候选配置应合法");
         assert_eq!(config.shadow().ask_per_hour(), 12);
         assert_eq!(config.shadow().ask_burst(), 1, "没写的那个键仍是默认值");
+        assert_eq!(
+            config.shadow().positive_control_percent(),
+            super::DEFAULT_POSITIVE_CONTROL_PERCENT
+        );
+    }
+
+    /// 阳性对照默认开着一小部分（10–20%），写 0 能关掉，超过 100 拒掉。
+    #[test]
+    fn the_positive_control_rate_is_a_bounded_percentage() {
+        let default = ShadowConfig::default().positive_control_percent();
+        assert!((10..=20).contains(&default), "默认抽样比例 {default}");
+
+        let off = crate::config::validate_candidate("[shadow]\npositive_control_percent = 0\n")
+            .expect("0 是合法关断");
+        assert_eq!(off.shadow().positive_control_percent(), 0);
+        assert_eq!(off.shadow().ask_per_hour(), 2, "关掉对照不动被挡下那两道门");
+
+        let config = ShadowConfig {
+            positive_control_percent: 101,
+            ..ShadowConfig::default()
+        };
+        assert!(config.validate().is_err());
     }
 }

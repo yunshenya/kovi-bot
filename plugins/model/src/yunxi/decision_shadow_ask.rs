@@ -48,12 +48,17 @@ pub(crate) enum ShadowAskChannel {
     AttentionGate,
     /// 进了规划器，但采样 / 预算 / 冷却没让它调模型。
     PlannerBoundary,
+    /// **阳性对照**：这一轮她真的决定开口，或被 @ / 必办。不是门，是对照组——
+    /// 被挡下那批的"会回"比例只有和它并排才读得出提示词是不是偏向 no。
+    PositiveControl,
 }
 
 /// 第一道门（注意力判据）的令牌桶。
 static ATTENTION_GATE_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
 /// 第二道门（规划器内部）的令牌桶。
 static PLANNER_BOUNDARY_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
+/// 阳性对照的令牌桶。和两道门分开：对照不能吃掉被挡下那批的读数。
+static POSITIVE_CONTROL_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
 
 /// 这个频道的桶。抽成函数是为了让"两个频道**不共用**一个桶"能被断言——
 /// 共用只会表现为小的那个总体一条读数都攒不出来，而那要等很久才看得出来。
@@ -61,6 +66,7 @@ fn bucket_for(channel: ShadowAskChannel) -> &'static std::sync::Mutex<Option<Buc
     match channel {
         ShadowAskChannel::AttentionGate => &ATTENTION_GATE_BUCKET,
         ShadowAskChannel::PlannerBoundary => &PLANNER_BOUNDARY_BUCKET,
+        ShadowAskChannel::PositiveControl => &POSITIVE_CONTROL_BUCKET,
     }
 }
 
@@ -247,6 +253,170 @@ pub(crate) fn spawn_ask(
             }
         }
     });
+}
+
+/// 阳性对照写进 `shadow_control` 那一列的标签。
+pub(crate) const POSITIVE_CONTROL_LABEL: &str = "positive";
+
+/// 阳性对照发车前等空闲并发名额：最多查几次、每次隔多久。等不到就不问。
+const CONTROL_CAPACITY_CHECKS: u32 = 6;
+const CONTROL_CAPACITY_WAIT: Duration = Duration::from_secs(5);
+/// 占掉一个名额之后至少还空着几个，留给真回复与它后面的工具回合。
+const CONTROL_CAPACITY_RESERVE: usize = 1;
+
+/// 开口的回合收尾更晚（投递、工具回合），回放行可能在读数之后十几秒才插入。
+const CONTROL_UPDATE_ATTEMPTS: u32 = 30;
+const CONTROL_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// **这一轮算不算阳性对照**：可能开口的事件、这一轮真的问过模型，而且
+/// 代码裁决是开口，或者这是点名 / 必办。
+///
+/// 要求 `consulted`：没问过模型的回合由第二道门那一处提问，同一行不该被问两次。
+#[must_use]
+pub(crate) fn is_positive_control_turn(
+    event_may_reply: bool,
+    consulted: bool,
+    code_spoke: bool,
+    addressed_or_must_handle: bool,
+) -> bool {
+    event_may_reply && consulted && (code_spoke || addressed_or_must_handle)
+}
+
+/// 抽样判据：`roll` 取自 `0..100`，小于百分比就抽中。0 = 关。
+#[must_use]
+fn sampled_for_positive_control(percent: u8, roll: u8) -> bool {
+    roll < percent.min(100)
+}
+
+/// **阳性对照**：按配置的比例，在她真的要开口 / 被点名的回合上问同一句 shadow 问题。
+///
+/// 与 [`spawn_ask`] 共用提问正文、令牌桶算法、模型报错退还与退避；不同的是：
+///
+/// - 先按 `[shadow].positive_control_percent` 抽样，没抽中连上下文都不组；
+/// - 发车前等到模型并发还有空余名额，等不到就退回令牌、不问——它绝不能挤到真回复；
+/// - 读数写进 `shadow_control` / `shadow_control_decision`，**不碰** `shadow_decision`
+///   （那一格这一轮已经是真读数 `spoke`/`silent`），也**不走延后晋升**。
+pub(crate) fn spawn_positive_control<F>(event_id: EventId, context: F)
+where
+    F: FnOnce() -> Vec<crate::model::BotMemory>,
+{
+    let percent = crate::config::shadow_positive_control_percent().unwrap_or(0);
+    if !sampled_for_positive_control(percent, rand::random_range(0..100u8)) {
+        return;
+    }
+    if backoff_still_active(current_backoff(), Instant::now()) {
+        kovi::log::info!(
+            "决策 shadow 阳性对照跳过（模型报错退避中，不消耗限额）：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+        );
+        return;
+    }
+    let channel = ShadowAskChannel::PositiveControl;
+    let policy = ShadowAskPolicy::from_config();
+    if !take_allowance(channel, policy) {
+        return;
+    }
+    let mut messages = context();
+    kovi::tokio::spawn(async move {
+        if !wait_for_spare_model_capacity().await {
+            refund_allowance(channel, policy);
+            kovi::log::info!(
+                "决策 shadow 阳性对照跳过（模型并发没有空余，已退回限额）：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+            );
+            return;
+        }
+        kovi::log::info!(
+            "决策 shadow 阳性对照已发出（只记录不发）：event_id={event_id} control={POSITIVE_CONTROL_LABEL} 抽样={percent}%"
+        );
+        let response = crate::model::llm_trace::with_purpose(
+            "decision_shadow_control",
+            crate::model::ModelGateway::complete_detached_outcome(
+                &mut messages,
+                SHADOW_MAX_OUTPUT_TOKENS,
+            ),
+        )
+        .await;
+        let (cell, raw) = match response {
+            crate::model::DetachedOutcome::Answer(response) => {
+                let cell = ledger_cell(&response.content);
+                let raw =
+                    (cell == UNREADABLE_READING).then(|| bounded_raw_answer(&response.content));
+                (cell, raw)
+            }
+            crate::model::DetachedOutcome::ModelError(response) => {
+                refund_allowance(channel, policy);
+                begin_model_backoff(Instant::now());
+                kovi::log::info!(
+                    "决策 shadow 阳性对照遇到模型报错，已退回限额并开始退避：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+                );
+                (
+                    MODEL_ERROR_READING,
+                    Some(bounded_raw_answer(&response.content)),
+                )
+            }
+        };
+        write_control_reading(event_id, cell, raw).await;
+    });
+}
+
+async fn wait_for_spare_model_capacity() -> bool {
+    for _ in 0..CONTROL_CAPACITY_CHECKS {
+        kovi::tokio::time::sleep(CONTROL_CAPACITY_WAIT).await;
+        if crate::model::utils::model_has_spare_capacity(CONTROL_CAPACITY_RESERVE) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn write_control_reading(event_id: EventId, decision: &'static str, raw: Option<String>) {
+    let Some(pool) = super::database::pool_ref().cloned() else {
+        kovi::log::warn!(
+            "决策 shadow 阳性对照读数没地方写（数据库连接池未初始化）：event_id={event_id} control={POSITIVE_CONTROL_LABEL} 答案={decision}"
+        );
+        return;
+    };
+    let mut outcome = Ok(0);
+    for attempt in 0..CONTROL_UPDATE_ATTEMPTS {
+        outcome = update_control_reading(&pool, event_id, decision, raw.as_deref()).await;
+        if !matches!(outcome, Ok(0)) {
+            break;
+        }
+        if attempt + 1 < CONTROL_UPDATE_ATTEMPTS {
+            kovi::tokio::time::sleep(CONTROL_UPDATE_RETRY_DELAY).await;
+        }
+    }
+    match outcome {
+        Ok(0) => kovi::log::warn!(
+            "决策 shadow 阳性对照读数没写进去（按 event_id 没找到那一行）：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+        ),
+        Ok(_) => kovi::log::info!(
+            "决策 shadow 阳性对照读数已写入：event_id={event_id} control={POSITIVE_CONTROL_LABEL} 答案={decision}"
+        ),
+        Err(error) => kovi::log::warn!(
+            "决策 shadow 阳性对照读数落库失败: event_id={event_id} control={POSITIVE_CONTROL_LABEL} error={error}"
+        ),
+    }
+}
+
+/// 只写对照那三列：`shadow_decision` 这一轮已是真读数，`model_consulted` 也不动。
+async fn update_control_reading(
+    pool: &PgPool,
+    event_id: EventId,
+    decision: &str,
+    raw_answer: Option<&str>,
+) -> Result<u64, sqlx_core::error::Error> {
+    let outcome = sqlx_core::query::query(&format!(
+        "UPDATE {} SET shadow_control = $2, shadow_control_decision = $3, \
+         shadow_control_answer = $4 WHERE event_id = $1",
+        replay_store::TABLE
+    ))
+    .bind(event_id.into_uuid())
+    .bind(POSITIVE_CONTROL_LABEL)
+    .bind(decision.to_owned())
+    .bind(raw_answer.map(str::to_owned))
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
 }
 
 /// **问了、但答案不是那三个词**时写进账本的那一格。
@@ -1123,6 +1293,175 @@ mod tests {
             UNREADABLE_READING, UNAVAILABLE_READING,
             "两种『没产出读数』的收场必须分得开，否则库里又要靠猜"
         );
+    }
+
+    /// **阳性对照只挑"她真的开口 / 被点名"且真问过模型的回合。**
+    ///
+    /// 变异：去掉 `consulted` ⇒ 第三条红（同一行会被第二道门和对照各问一次）；
+    /// `||` 改 `&&` ⇒ 第一、二条红。
+    #[test]
+    fn the_positive_control_picks_speaking_or_addressed_consulted_turns() {
+        use super::is_positive_control_turn;
+        assert!(
+            is_positive_control_turn(true, true, true, false),
+            "决定开口"
+        );
+        assert!(
+            is_positive_control_turn(true, true, false, true),
+            "被 @ / 必办"
+        );
+        assert!(
+            !is_positive_control_turn(true, false, true, true),
+            "没问过模型的回合归第二道门"
+        );
+        assert!(
+            !is_positive_control_turn(true, true, false, false),
+            "既没开口也没被点名的不是阳性"
+        );
+        assert!(
+            !is_positive_control_turn(false, true, true, true),
+            "记录性事件不问"
+        );
+    }
+
+    /// 抽样比例：0 关掉、100 全抽、15 恰好抽中 0..15 那 15 个点。
+    #[test]
+    fn the_positive_control_sampling_rate_is_exact_and_can_be_off() {
+        use super::sampled_for_positive_control;
+        let hits = |percent| {
+            (0..100u8)
+                .filter(|roll| sampled_for_positive_control(percent, *roll))
+                .count()
+        };
+        assert_eq!(hits(0), 0, "0 = 关");
+        assert_eq!(hits(15), 15);
+        assert_eq!(hits(100), 100);
+        assert_eq!(hits(255), 100, "超过 100 按 100 算");
+    }
+
+    /// 阳性对照有自己的桶：它不能吃掉被挡下那批的读数。
+    #[test]
+    fn the_positive_control_has_its_own_allowance_bucket() {
+        use super::{ShadowAskChannel, bucket_for};
+        let control = bucket_for(ShadowAskChannel::PositiveControl);
+        for gate in [
+            ShadowAskChannel::AttentionGate,
+            ShadowAskChannel::PlannerBoundary,
+        ] {
+            assert!(!std::ptr::eq(control, bucket_for(gate)), "{gate:?}");
+        }
+        assert!(std::ptr::eq(
+            control,
+            bucket_for(ShadowAskChannel::PositiveControl)
+        ));
+    }
+
+    /// **对照读数写进对照那三列，不动本轮真读数与 `model_consulted`。**
+    ///
+    /// 变异：`update_control_reading` 写成 `SET shadow_decision = $3` ⇒ 这条红。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_positive_control_reading_lands_beside_the_real_reading() {
+        use super::super::decision_shadow_log::ShadowRecord;
+        use super::replay_store::{self, TABLE};
+        use super::{POSITIVE_CONTROL_LABEL, update_control_reading};
+        use sqlx_core::query::query;
+        use sqlx_core::row::Row;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let policy_version = format!("{REPLAY_POLICY_VERSION}+control-{tag}");
+                let replay = TurnReplay {
+                    policy_version: policy_version.clone(),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["speak".to_owned()],
+                    chosen_action: "speak".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "must_handle".to_owned(),
+                    attention_reason: "fixture".to_owned(),
+                    salience: 80,
+                    state_delta: String::new(),
+                    delivered: true,
+                    action_results: 1,
+                    expression_disposition: None,
+                    decision_source: None,
+                    decision_reason: None,
+                    hour_of_day: None,
+                    pre_decision: None,
+                };
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                replay_store::append(
+                    &pool,
+                    chrono::Utc::now(),
+                    &replay,
+                    Some(ShadowRecord {
+                        consulted: true,
+                        decision: Some("spoke"),
+                    }),
+                    Some(event_id.into_uuid()),
+                )
+                .await
+                .expect("append");
+
+                assert_eq!(
+                    update_control_reading(&pool, event_id, "would_stay_silent", None)
+                        .await
+                        .expect("update"),
+                    1
+                );
+                let row = query(&format!(
+                    "SELECT shadow_decision, model_consulted, shadow_control,
+                            shadow_control_decision, shadow_control_answer
+                       FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(&policy_version)
+                .fetch_one(&pool)
+                .await
+                .expect("read back");
+                assert_eq!(
+                    row.get::<Option<String>, _>("shadow_decision").as_deref(),
+                    Some("spoke"),
+                    "本轮真读数不能被对照覆盖"
+                );
+                assert!(row.get::<bool, _>("model_consulted"));
+                assert_eq!(
+                    row.get::<Option<String>, _>("shadow_control").as_deref(),
+                    Some(POSITIVE_CONTROL_LABEL)
+                );
+                assert_eq!(
+                    row.get::<Option<String>, _>("shadow_control_decision")
+                        .as_deref(),
+                    Some("would_stay_silent")
+                );
+                assert_eq!(row.get::<Option<String>, _>("shadow_control_answer"), None);
+
+                let agreement =
+                    crate::yunxi::eval_metrics::shadow_agreement(&pool, chrono::Utc::now(), 1)
+                        .await
+                        .expect("agreement");
+                assert!(agreement.positive_control.would_stay_silent >= 1);
+
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version = $1"))
+                    .bind(&policy_version)
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
     }
 
     /// 当前消息为空时**不硬塞一条空的**（空 user 消息会让模型去猜要回什么）。

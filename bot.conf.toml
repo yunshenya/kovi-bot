@@ -159,6 +159,16 @@ reply_rate_limit = 10
 # should_suppress_direct_trigger 防着；30 条/10 分钟仍是明确的硬上限。
 addressed_reply_rate_limit = 30
 
+[shadow]
+# 决策 shadow 的阳性对照：她真的决定开口、或被 @ / 必办的回合上，按这个百分比
+# 旁路问一次与被挡下那批**同一句** shadow 问题（只记录不发，不等它、不改回复）。
+# 读数写进 yunxi_turn_replays 的 shadow_control='positive' / shadow_control_decision，
+# 维护轮打一行「影子阳性对照（control=positive）」：拿它的 yes 率与被挡下那批比，
+# 才分得清「被挡下的全是不会回」是门挡对了，还是提问本身偏向 no。
+# 抽中后仍受 ask_per_hour / ask_burst 限额（自己一把桶）与模型报错退避管着。
+# 0 = 关；可 POST /api/config/reload 热改。
+positive_control_percent = 15
+
 [memory]
 # 数据库连接池：全进程共用。
 # 2026-09-14 21:16 线上一次群聊发送卡了整整 30 秒（日志只有 action execution

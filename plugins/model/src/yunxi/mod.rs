@@ -1988,13 +1988,13 @@ pub(crate) fn shadow_promotion_status() -> String {
 /// 与 `decision_coverage` 分工：那个报"**有没有问到她**"（分母），这个报
 /// "**问到的那些她怎么答**"（分子）。两个都缺的话，`would_*` 那一列就只是
 /// 一本没有读者的账。
-pub(crate) async fn shadow_agreement(window_days: i64) -> Result<String, String> {
+pub(crate) async fn shadow_agreement(window_days: i64) -> Result<[String; 2], String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
     eval_metrics::shadow_agreement(pool, chrono::Utc::now(), window_days)
         .await
-        .map(|agreement| agreement.describe())
+        .map(|agreement| [agreement.describe(), agreement.describe_positive_control()])
         .map_err(|error| error.to_string())
 }
 

@@ -976,6 +976,12 @@ pub fn shadow_ask_limits() -> Option<(u32, u32)> {
     Some((shadow.ask_burst(), shadow.ask_per_hour()))
 }
 
+/// 阳性对照的抽样百分比；配置没装好时返回 `None`（调用方按"不抽"处理）。
+pub fn shadow_positive_control_percent() -> Option<u8> {
+    let config = MODEL_CONFIG.read().ok()?;
+    Some(config.shadow().positive_control_percent())
+}
+
 pub fn promote_shadow_candidates_scope() -> ShadowPromotionScope {
     MODEL_CONFIG
         .read()
