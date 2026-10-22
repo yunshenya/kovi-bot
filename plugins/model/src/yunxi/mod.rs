@@ -34,6 +34,7 @@ mod memory_trace_store;
 pub(crate) mod memory_writeback;
 mod mind_runtime;
 mod mind_store;
+mod must_handle;
 pub(crate) mod oauth;
 mod open_loop_scheduler;
 mod open_loop_store;

@@ -2211,6 +2211,8 @@ pub(crate) struct GroupReplyBudgetSnapshot {
     pub(crate) gap_remaining_ms: Option<u64>,
     pub(crate) replies_in_window: usize,
     pub(crate) rate_limit: usize,
+    /// 额度窗口已满时，最早要等多久才腾出一格；没满是 `None`。
+    pub(crate) rate_window_frees_in_ms: Option<u64>,
 }
 
 pub(crate) async fn group_reply_budget_snapshot(
@@ -2236,14 +2238,25 @@ pub(crate) async fn group_reply_budget_snapshot(
             gap_remaining_ms: None,
             replies_in_window: 0,
             rate_limit,
+            rate_window_frees_in_ms: None,
         };
     };
-    let replies_in_window = state
+    let counted: Vec<Instant> = state
         .visible_replies
         .iter()
         .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
         .filter(|slot| !class.is_addressed() || slot.addressed)
-        .count();
+        .map(|slot| slot.at)
+        .collect();
+    let replies_in_window = counted.len();
+    let rate_window_frees_in_ms = replies_in_window
+        .checked_sub(rate_limit)
+        .and_then(|surplus| counted.get(surplus))
+        .map(|at| {
+            (*at + rate_window)
+                .saturating_duration_since(now)
+                .as_millis() as u64
+        });
     let gap_remaining_ms = state.visible_replies.back().and_then(|last| {
         let seen = now.saturating_duration_since(last.at);
         (seen < gap).then(|| (gap - seen).as_millis() as u64)
@@ -2252,6 +2265,7 @@ pub(crate) async fn group_reply_budget_snapshot(
         gap_remaining_ms,
         replies_in_window,
         rate_limit,
+        rate_window_frees_in_ms,
     }
 }
 

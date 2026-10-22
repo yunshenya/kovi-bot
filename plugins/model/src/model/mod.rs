@@ -34,20 +34,19 @@ pub(crate) mod utils;
 pub(crate) mod waiting_room;
 mod world_commands;
 
-#[cfg(feature = "integration-tests")]
-pub(crate) use interrupt::is_active;
 pub(crate) use interrupt::{
     OutgoingCommitRejection, OutgoingSource, OutgoingToken, ReplyScope, ReplyTicket,
     action_outgoing_fingerprint, begin_outgoing_commit, contextual_outgoing_fingerprint,
-    find_prepared_outgoing, find_prepared_outgoing_by_fingerprint, finish, interrupt, is_current,
-    mark_active, mark_outgoing_failed, outgoing_fingerprint,
+    find_prepared_outgoing, find_prepared_outgoing_by_fingerprint, finish, interrupt, is_active,
+    is_current, mark_active, mark_outgoing_failed, outgoing_fingerprint,
     prepare_outgoing_batch_with_semantic_preview,
     prepare_proactive_outgoing_if_idle_with_semantic_preview, reclaim_must_handle_ticket,
     restore_message_collisions, take_message_collisions,
 };
 #[cfg(test)]
 pub(crate) use interrupt::{
-    OutgoingState, commit_outgoing, mark_outgoing_sent, prepare_outgoing, test_outgoing_state,
+    OutgoingState, clear_reply_state_locked, commit_outgoing, mark_outgoing_sent, prepare_outgoing,
+    scope_mutex, test_outgoing_state,
 };
 pub(crate) use message_actions::{
     LEGACY_FOLLOW_UP_MARKER, MessageDestination, ReplyPlan, bubbles_are_near_duplicates,
