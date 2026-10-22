@@ -1463,7 +1463,11 @@ async fn main() {
                 // 没有读者的账（本仓库最主导的一类缺口）。
                 for window in [7_i64, 30] {
                     match yunxi::shadow_agreement(window).await {
-                        Ok(line) => info!("{line}"),
+                        Ok(lines) => {
+                            for line in lines {
+                                info!("{line}");
+                            }
+                        }
                         Err(error) => {
                             warn!("影子对拍（近 {window} 天）失败: {error}")
                         }

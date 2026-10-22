@@ -903,6 +903,40 @@ pub(crate) struct ShadowAgreement {
     /// 与 `unavailable` 分开：报错既不是「她会开口」也不是「她不会」，
     /// 而且提问限额会退回。停机期间不该再把它算进成品率的分母缺口里冒充「没答」。
     pub(crate) model_error: usize,
+    /// **阳性对照**（`shadow_control = 'positive'`）：她真的开口 / 被点名的回合上
+    /// 问同一句得到的读数。与上面被挡下那批的 yes 率并排读。
+    pub(crate) positive_control: ControlReadings,
+}
+
+/// 一组对照的读数（`shadow_control_decision` 按值数出来）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ControlReadings {
+    pub(crate) would_speak: usize,
+    pub(crate) would_stay_silent: usize,
+    pub(crate) unreadable: usize,
+    pub(crate) model_error: usize,
+}
+
+impl ControlReadings {
+    #[must_use]
+    pub(crate) fn readings(&self) -> usize {
+        self.would_speak + self.would_stay_silent
+    }
+
+    /// yes 率 = `would_speak ÷ (would_speak + would_stay_silent)`；没有读数时 `None`。
+    #[must_use]
+    pub(crate) fn yes_rate(&self) -> Option<f64> {
+        yes_rate(self.would_speak, self.readings())
+    }
+}
+
+#[must_use]
+fn yes_rate(would_speak: usize, readings: usize) -> Option<f64> {
+    (readings > 0).then(|| would_speak as f64 / readings as f64)
+}
+
+fn percent_or_dash(rate: Option<f64>) -> String {
+    rate.map_or_else(|| "-".to_owned(), |rate| format!("{:.1}%", rate * 100.0))
 }
 
 /// **一次提问没产出读数**的三种收场（外加"根本没问过"，那一类不在这个结构里）。
@@ -945,6 +979,35 @@ impl ShadowAgreement {
         let upper_den = self.readings + self.unreadable;
         let upper = (self.diverged + self.unreadable) as f64 / upper_den as f64;
         Some((lower, upper))
+    }
+
+    /// 被挡下那批（两道门合计）的 yes 率；没有读数时 `None`。
+    #[must_use]
+    pub(crate) fn blocked_yes_rate(&self) -> Option<f64> {
+        yes_rate(self.would_speak, self.would_speak + self.would_stay_silent)
+    }
+
+    /// **阳性对照那一句**：被挡下 vs 阳性对照的 yes 率并排。
+    ///
+    /// 怎么读：阳性对照的 yes 率也很低 ⇒ 提问本身偏向 no，被挡下那批的
+    /// "全是不会回"不能当成门挡对了的证据；阳性对照的 yes 率高、被挡下的低 ⇒
+    /// 提问分得开两者，被挡下那批的读数可信。
+    #[must_use]
+    pub(crate) fn describe_positive_control(&self) -> String {
+        let control = self.positive_control;
+        format!(
+            "影子阳性对照（近 {} 天，control=positive）：读数 {} 条——会回 {}、不会回 {}\
+             （另有认不出 {}、模型报错 {}）；yes 率 阳性对照 {} vs 被挡下 {}（{} 条）",
+            self.window_days,
+            control.readings(),
+            control.would_speak,
+            control.would_stay_silent,
+            control.unreadable,
+            control.model_error,
+            percent_or_dash(control.yes_rate()),
+            percent_or_dash(self.blocked_yes_rate()),
+            self.would_speak + self.would_stay_silent,
+        )
     }
 
     /// 一行人读摘要。
@@ -1105,6 +1168,7 @@ pub(crate) fn shadow_agreement_of(
         unavailable: misses.unavailable,
         unreadable: misses.unreadable,
         model_error: misses.model_error,
+        positive_control: ControlReadings::default(),
     };
     for row in rows {
         agreement.readings += 1;
@@ -1181,7 +1245,7 @@ pub(crate) async fn shadow_agreement(
         use sqlx_core::row::Row;
         usize::try_from(miss_row.get::<i64, _>(name)).unwrap_or(usize::MAX)
     };
-    Ok(shadow_agreement_of(
+    let mut agreement = shadow_agreement_of(
         window_days,
         &rows,
         ShadowMisses {
@@ -1190,7 +1254,39 @@ pub(crate) async fn shadow_agreement(
             unreadable: count("unreadable"),
             model_error: count("model_error"),
         },
+    );
+    agreement.positive_control = positive_control_readings(pool, since).await?;
+    Ok(agreement)
+}
+
+/// 阳性对照那几格，一条 SQL 数完。
+async fn positive_control_readings(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<ControlReadings, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let row = sqlx_core::query::query(&format!(
+        "SELECT
+           COUNT(*) FILTER (WHERE shadow_control_decision = 'would_speak') AS would_speak,
+           COUNT(*) FILTER (WHERE shadow_control_decision = 'would_stay_silent') AS would_stay_silent,
+           COUNT(*) FILTER (WHERE shadow_control_decision = $3) AS unreadable,
+           COUNT(*) FILTER (WHERE shadow_control_decision = $4) AS model_error
+         FROM {} WHERE occurred_at >= $1 AND shadow_control = $2",
+        replay_store::TABLE
     ))
+    .bind(since)
+    .bind(super::decision_shadow_ask::POSITIVE_CONTROL_LABEL)
+    .bind(super::decision_shadow_ask::UNREADABLE_READING)
+    .bind(super::decision_shadow_ask::MODEL_ERROR_READING)
+    .fetch_one(pool)
+    .await?;
+    let count = |name: &str| usize::try_from(row.get::<i64, _>(name)).unwrap_or(usize::MAX);
+    Ok(ControlReadings {
+        would_speak: count("would_speak"),
+        would_stay_silent: count("would_stay_silent"),
+        unreadable: count("unreadable"),
+        model_error: count("model_error"),
+    })
 }
 
 /// 三条要人判的指标的**抽样框**：事件类型 × 注意处置 × 选中动作。
@@ -1722,6 +1818,52 @@ mod tests {
             !degenerate.describe().contains("分歧率的区间"),
             "零宽区间不该印进摘要：{}",
             degenerate.describe()
+        );
+    }
+
+    /// **阳性对照与被挡下那批的 yes 率并排，分母只含能读出来的。**
+    ///
+    /// 变异：`yes_rate` 的分母加上 `unreadable` ⇒ 这条红。
+    #[test]
+    fn the_positive_control_yes_rate_sits_beside_the_blocked_one() {
+        use super::ControlReadings;
+        let blocked: Vec<ShadowRow> = (0..49)
+            .map(|_| ShadowRow {
+                decision: "would_stay_silent".to_owned(),
+                delivered: false,
+                attention: "observe_only".to_owned(),
+            })
+            .collect();
+        let mut agreement = shadow_agreement_of(2, &blocked, ShadowMisses::default());
+        assert!(
+            agreement
+                .describe_positive_control()
+                .contains("yes 率 阳性对照 - vs 被挡下 0.0%（49 条）"),
+            "{}",
+            agreement.describe_positive_control()
+        );
+        assert_eq!(agreement.positive_control.yes_rate(), None);
+
+        agreement.positive_control = ControlReadings {
+            would_speak: 6,
+            would_stay_silent: 2,
+            unreadable: 3,
+            model_error: 1,
+        };
+        assert_eq!(agreement.positive_control.readings(), 8);
+        assert_eq!(agreement.positive_control.yes_rate(), Some(0.75));
+        assert_eq!(agreement.blocked_yes_rate(), Some(0.0));
+        let line = agreement.describe_positive_control();
+        assert!(line.contains("control=positive"), "{line}");
+        assert!(line.contains("读数 8 条——会回 6、不会回 2"), "{line}");
+        assert!(line.contains("认不出 3、模型报错 1"), "{line}");
+        assert!(
+            line.contains("yes 率 阳性对照 75.0% vs 被挡下 0.0%"),
+            "{line}"
+        );
+        assert_eq!(
+            agreement.readings, 49,
+            "对照读数不进被挡下那批的读数与分歧率"
         );
     }
 

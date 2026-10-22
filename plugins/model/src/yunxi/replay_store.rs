@@ -90,7 +90,7 @@ pub(super) fn ddl() -> String {
 /// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
 /// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
 /// （没进规划器），但语义不同，别把推断当读数。
-pub(super) const COLUMN_MIGRATIONS: [&str; 9] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 12] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
     // **这一格是把三本账串起来的那个键。**
@@ -150,6 +150,16 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 9] = [
     // NULL = 没有原文（老行，或这一格本来就是 would_* / spoke / silent）。
     // Nullable, no DEFAULT: existing rows stay in place.
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_answer TEXT NULL",
+    // **阳性对照**（`decision_shadow_ask::spawn_positive_control`）：在她真的开口 /
+    // 被点名的回合上，按抽样比例旁路问同一句 shadow 问题。
+    // `shadow_control` = 标签（目前只有 `positive`；NULL = 这一行没做对照）；
+    // `shadow_control_decision` 的取值与 `shadow_decision` 的提问收场相同
+    // （`would_speak` / `would_stay_silent` / `unreadable` / `model_error`）；
+    // `shadow_control_answer` = 认不出或报错时的原文。
+    // 单独成列：这些行的 `shadow_decision` 已经是本轮真读数 `spoke`/`silent`。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_control TEXT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_control_decision TEXT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_control_answer TEXT NULL",
 ];
 
 /// Pre-decision feature columns. Nullable `ADD COLUMN IF NOT EXISTS`, no
@@ -663,6 +673,26 @@ mod tests {
         assert!(upper.contains(" NULL"));
         assert!(!upper.contains("NOT NULL"));
         assert!(!upper.contains("DEFAULT"));
+    }
+
+    #[test]
+    fn the_positive_control_columns_are_nullable_and_apart_from_the_shadow_reading() {
+        for column in [
+            "shadow_control ",
+            "shadow_control_decision ",
+            "shadow_control_answer ",
+        ] {
+            let sql = COLUMN_MIGRATIONS
+                .iter()
+                .find(|sql| sql.contains(column))
+                .unwrap_or_else(|| panic!("{column} migration"));
+            let upper = sql.to_ascii_uppercase();
+            assert!(upper.contains("ADD COLUMN IF NOT EXISTS"), "{sql}");
+            assert!(
+                !upper.contains("NOT NULL") && !upper.contains("DEFAULT"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

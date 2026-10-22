@@ -186,6 +186,13 @@ pub(crate) fn model_load_percent() -> u8 {
     active_load.max(queue_load).min(100) as u8
 }
 
+/// 没人排队、且占掉一个并发名额之后仍留着 `reserve` 个空名额。
+/// 给"绝不能挤到真回复"的旁路调用用。
+pub(crate) fn model_has_spare_capacity(reserve: usize) -> bool {
+    MODEL_QUEUE_DEPTH.load(Ordering::Acquire) == 0
+        && MODEL_REQUEST_LIMIT.available_permits() > reserve
+}
+
 struct ModelQueueGuard;
 
 impl Drop for ModelQueueGuard {

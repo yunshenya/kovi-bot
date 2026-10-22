@@ -10866,6 +10866,31 @@ impl ModelBackend for KoviModelBackend {
                     );
                 }
             }
+            // **阳性对照**：她这一轮真的要开口、或被点名 / 必办时，按抽样比例问同一句。
+            // 只发车不等待；上下文只在抽中时才组。
+            if !paused_group && let Ok(plan) = &result {
+                let consulted = model_consulted.load(std::sync::atomic::Ordering::Relaxed);
+                if crate::yunxi::decision_shadow_ask::is_positive_control_turn(
+                    crate::yunxi::decision_shadow_ask::should_ask_for_event(
+                        input.event.kind(),
+                        false,
+                    ),
+                    consulted,
+                    code_speak_decision(plan.disposition) == ShadowSpeakDecision::Spoke,
+                    addressed_or_must_handle_turn(input),
+                ) {
+                    crate::yunxi::decision_shadow_ask::spawn_positive_control(
+                        input.event.id(),
+                        || {
+                            crate::yunxi::decision_shadow_ask::shadow_context(
+                                crate::config::get().prompt().persona(),
+                                &recent_turns_for_shadow(input),
+                                current_message_text(input).as_deref(),
+                            )
+                        },
+                    );
+                }
+            }
             result
         })
     }
