@@ -2,14 +2,20 @@
 //!
 //! 第二道门（规划器里的票据、会话忙碌、回复间隔、点名额度）以前对 @ 和宿主必办
 //! 也是"挡下就收成 `DecisionPlan::silent()`"，模型没问、shadow 也没记
-//! （2026-10-20 22:19、2026-10-21 15:41 各丢过一条 @）。最容易撞上的一处：@ 还在
+//! （2026-10-20 22:19、2026-10-21 15:41 各丢过一条 @）。最容易撞上的一处：@ 在
 //! 规划器里等回复间隔时同群又来一条要回的消息，它被交给 Host，Host 的语义判定
 //! 说它改写 / 接着当前话题，于是代数被推进，回合醒来看到 `ticket_superseded`；
 //! 另一处是点名额度窗口满了直接 `rate_limited`。
 //!
-//! 这里只放与 QQ 无关、可单测的三样东西：
-//! - [`DeferPolicy`] / [`MustHandleTrace::defer`]：被挡下时推迟多久、推迟到哪一刻为止；
-//! - [`MustHandleTrace::outcome`]：每一条必办回合收尾时**恰好一行**结论；
+//! 被挡下时**不在规划器里等**：规划器跑在 Core 唯一的 worker 上，在里面睡多久，
+//! 后面所有群的事件就排多久（#73 刚拆掉的那种堵塞）。这一轮立刻让出 worker 和预留，
+//! 由 Core 外面的计时任务在门报的时间之后投一条宿主声明的必办事件
+//! （[`RETRY_EVENT_KIND`]）回来，宿主在那一轮里把原消息接着处理。
+//!
+//! 这里只放与 QQ 无关、可单测的东西：
+//! - [`DeferPolicy`] / [`MustHandleTrace::defer`]：推迟多久、推迟到哪一刻为止；
+//! - [`retry_event`] / [`spawn_retry`]：在 Core 外面计时、投回 Core；
+//! - [`MustHandleTrace::outcome`]：每一条必办收尾时**恰好一行**结论（推迟的那几轮不打）；
 //! - [`claim`]：同一条必办只答一次（推迟和改认不能变成两次回复）。
 
 use std::collections::{HashMap, VecDeque};
@@ -19,9 +25,7 @@ use std::time::{Duration, Instant};
 /// 第二道门为什么把这一轮往后推。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeferReason {
-    /// 等待期间群里来了新入站，票据被推进到下一代。
-    TicketSuperseded,
-    /// 当前代正被别的回合占着（在生成或在发）。
+    /// 票据被顶掉、或重投回来时，当前代正被别的回合占着（在生成或在发）。
     ScopeBusy,
     /// 同群回复间隔还没走完。
     ReplyGap,
@@ -32,7 +36,6 @@ pub(crate) enum DeferReason {
 impl DeferReason {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::TicketSuperseded => "ticket_superseded",
             Self::ScopeBusy => "scope_busy",
             Self::ReplyGap => "reply_gap",
             Self::RateWindowFull => "rate_window_full",
@@ -40,11 +43,10 @@ impl DeferReason {
     }
 }
 
-/// 推迟的上限与重试节奏。
+/// 推迟的上限与重投节奏。
 ///
-/// 规划器跑在 Core 唯一的 worker 上，推迟期间同一条 FIFO 后面的事件都在等，
-/// 所以上限必须是一个小常数，而不是"等到额度回来"。到点之后不再推迟：
-/// 调用方照常去答这一句（越过额度 / 与占着的回合共用当前代），并把这一点记进结论。
+/// 预算从第一次推迟算起、跨所有重投累计。到点之后不再推迟：调用方照常去答这一句
+/// （越过额度 / 与占着的回合共用当前代），并把这一点记进结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeferPolicy {
     pub(crate) budget: Duration,
@@ -63,7 +65,7 @@ impl DeferPolicy {
 /// 一次推迟请求的答复。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeferStep {
-    /// 睡 `wait` 之后再试。
+    /// `wait` 之后再投一次。
     Retry {
         wait: Duration,
         attempt: u32,
@@ -76,6 +78,8 @@ pub(crate) enum DeferStep {
 /// 一条必办回合在规划器里经历了什么。每个回合一份，收尾时变成一行结论。
 #[derive(Debug, Default)]
 pub(crate) struct MustHandleTrace {
+    /// 这一轮把账交给了重投：结论由最后那一轮打，这一轮不打。
+    handed_off: bool,
     first_defer_at: Option<Instant>,
     defers: u32,
     reclaims: u32,
@@ -142,6 +146,23 @@ impl MustHandleTrace {
         self.claim = Some(claim);
     }
 
+    #[must_use]
+    pub(crate) fn holds_claim(&self) -> bool {
+        self.claim.is_some()
+    }
+
+    /// 把整本账（推迟计数、截止起点、去重占位）交给下一次重投，这一轮只留一个标记。
+    pub(crate) fn hand_off(&mut self) -> Self {
+        let moved = std::mem::take(self);
+        self.handed_off = true;
+        moved
+    }
+
+    #[must_use]
+    pub(crate) fn handed_off(&self) -> bool {
+        self.handed_off
+    }
+
     /// 收尾：算结论、结清去重账。`spoke` = 这一轮的计划要发可见正文。
     pub(crate) fn finish(&mut self, planned: PlannedTurn, now: Instant) -> MustHandleOutcome {
         let outcome = self.outcome(planned, now);
@@ -187,6 +208,49 @@ impl MustHandleTrace {
     }
 }
 
+/// 重投用的宿主声明种类。Core 只按声明的"必办"档让它进规划器，不认识这个名字。
+pub(crate) const RETRY_EVENT_KIND: &str = "yunxi.must_handle.retry";
+
+/// 一条重投事件：与原消息同一个作用域，必办档。
+///
+/// 摘要留空：宿主声明的摘要会进会话的宿主事件历史，"这条点名推迟过"不是她该看到的事。
+pub(crate) fn retry_event(
+    scope: yunxi_core::EventScope,
+) -> Result<yunxi_core::WorldEvent, yunxi_core::EventValidationError> {
+    let declared = yunxi_core::HostDeclaredEvent::new(
+        RETRY_EVENT_KIND,
+        yunxi_core::AttentionDisposition::MustHandle,
+        "",
+    )?;
+    Ok(yunxi_core::WorldEvent::new(
+        chrono::Utc::now(),
+        scope,
+        yunxi_core::EventPriority::High,
+        yunxi_core::WorldEventKind::HostDeclared(declared),
+    ))
+}
+
+#[must_use]
+pub(crate) fn is_retry_event(kind: &yunxi_core::WorldEventKind) -> bool {
+    matches!(kind, yunxi_core::WorldEventKind::HostDeclared(host) if host.kind() == RETRY_EVENT_KIND)
+}
+
+/// 在 Core 外面等 `wait`，再把重投事件交给 `submit`。返回是否投进去了。
+pub(crate) fn spawn_retry<Submit, Fut>(
+    wait: Duration,
+    event: yunxi_core::WorldEvent,
+    submit: Submit,
+) -> kovi::tokio::task::JoinHandle<bool>
+where
+    Submit: FnOnce(yunxi_core::WorldEvent) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    kovi::tokio::spawn(async move {
+        kovi::tokio::time::sleep(wait).await;
+        submit(event).await
+    })
+}
+
 /// 没有任何一道门认领的沉默。出现就说明又有一条静默出口没接上账本。
 pub(crate) const UNATTRIBUTED: &str = "unattributed";
 
@@ -200,6 +264,8 @@ const GATE_DROP_REASONS: &[&str] = &[
     "ticket_superseded",
     "route_storage_unavailable",
     "planner_error",
+    "retry_submit_failed",
+    "retry_evicted",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,6 +538,29 @@ mod tests {
             Duplicate::AlreadyAnswered,
             "答过的同一条不能因为推迟 / 改认再答一次"
         );
+    }
+
+    #[test]
+    fn handing_off_moves_the_whole_trace_to_the_retry() {
+        let start = Instant::now();
+        let key = MustHandleKey::Message(yunxi_core::MessageId::new());
+        let mut yielded = MustHandleTrace::default();
+        let _ = yielded.defer(POLICY, None, start);
+        yielded.hold_claim(claim(key).expect("应能占住"));
+        let mut resumed = yielded.hand_off();
+        assert!(yielded.handed_off(), "让出的那一轮只留标记、不打结论");
+        assert!(!yielded.holds_claim());
+        assert!(!resumed.handed_off());
+        assert!(resumed.holds_claim(), "去重占位跟着重投走");
+        assert!(
+            matches!(
+                resumed.defer(POLICY, None, start + POLICY.budget),
+                DeferStep::DeadlineReached { attempts: 1, .. }
+            ),
+            "截止时间从第一次推迟算起，跨重投累计"
+        );
+        drop(resumed);
+        assert!(claim(key).is_ok());
     }
 
     #[test]
