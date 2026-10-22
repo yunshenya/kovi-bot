@@ -2144,6 +2144,15 @@ pub(crate) async fn record_turn_replay(
     .map_err(|error| error.to_string())
 }
 
+/// 让出去等重投的点名那一轮：不写回放行（它不是"她选择了沉默"，同一个事件号还会
+/// 再走一轮、由那一轮落那一行），但这一轮留下的旁路读数要取走，不能漏给别的回合。
+pub(crate) fn discard_turn_replay(event_id: yunxi_core::EventId) {
+    let _ = decision_shadow_log::take(event_id);
+    let _ = crate::media_context::take_gate_reason(event_id);
+    let _ = retrieval_audit::take();
+    let _ = paused_metrics::take(event_id);
+}
+
 /// 按保留期清理回放账本（维护轮调用）。失败返回错误字符串，由调用方决定怎么报。
 pub(crate) async fn prune_turn_replays() -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {

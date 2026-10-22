@@ -9,12 +9,14 @@
 //!
 //! 被挡下时**不在规划器里等**：规划器跑在 Core 唯一的 worker 上，在里面睡多久，
 //! 后面所有群的事件就排多久（#73 刚拆掉的那种堵塞）。这一轮立刻让出 worker 和预留，
-//! 由 Core 外面的计时任务在门报的时间之后投一条宿主声明的必办事件
-//! （[`RETRY_EVENT_KIND`]）回来，宿主在那一轮里把原消息接着处理。
+//! 由 Core 外面的计时任务在门报的时间之后把**原消息事件本身**（同一个事件号，标成
+//! `already_observed`）投回 Core。于是重投那一轮的召回、提示词历史、长期记忆配对
+//! 都与第一次就处理时一样：它们全按事件号与原文走。
 //!
 //! 这里只放与 QQ 无关、可单测的东西：
 //! - [`DeferPolicy`] / [`MustHandleTrace::defer`]：推迟多久、推迟到哪一刻为止；
 //! - [`retry_event`] / [`spawn_retry`]：在 Core 外面计时、投回 Core；
+//! - [`mark_yielded`] / [`take_yielded`]：让出的那一轮收尾时不结记忆、不写回放；
 //! - [`MustHandleTrace::outcome`]：每一条必办收尾时**恰好一行**结论（推迟的那几轮不打）；
 //! - [`claim`]：同一条必办只答一次（推迟和改认不能变成两次回复）。
 
@@ -208,31 +210,54 @@ impl MustHandleTrace {
     }
 }
 
-/// 重投用的宿主声明种类。Core 只按声明的"必办"档让它进规划器，不认识这个名字。
-pub(crate) const RETRY_EVENT_KIND: &str = "yunxi.must_handle.retry";
-
-/// 一条重投事件：与原消息同一个作用域，必办档。
+/// 重投的事件：**就是原消息事件**（同一个事件号），标成"已经观察过"。
 ///
-/// 摘要留空：宿主声明的摘要会进会话的宿主事件历史，"这条点名推迟过"不是她该看到的事。
-pub(crate) fn retry_event(
-    scope: yunxi_core::EventScope,
-) -> Result<yunxi_core::WorldEvent, yunxi_core::EventValidationError> {
-    let declared = yunxi_core::HostDeclaredEvent::new(
-        RETRY_EVENT_KIND,
-        yunxi_core::AttentionDisposition::MustHandle,
-        "",
-    )?;
-    Ok(yunxi_core::WorldEvent::new(
-        chrono::Utc::now(),
-        scope,
-        yunxi_core::EventPriority::High,
-        yunxi_core::WorldEventKind::HostDeclared(declared),
-    ))
+/// 同一个事件号让提示词历史（按事件号排除当前这条）、长期记忆暂存、撤回联动都自然
+/// 对上；原文让 Core 的召回查询与第一次处理时一样。"已经观察过"让 Core 不再跑一次
+/// 情绪 / 关系减量（§9.87 那条补交走的是同一个标记）。
+#[must_use]
+pub(crate) fn retry_event(original: &yunxi_core::WorldEvent) -> yunxi_core::WorldEvent {
+    original.clone().mark_already_observed()
 }
 
+const YIELDED_CAPACITY: usize = 512;
+
+#[derive(Default)]
+struct Yielded {
+    ids: std::collections::HashSet<yunxi_core::EventId>,
+    order: VecDeque<yunxi_core::EventId>,
+}
+
+static YIELDED: LazyLock<Mutex<Yielded>> = LazyLock::new(Mutex::default);
+
+/// 这个事件的这一轮让出去了：收尾时不能把它当成"读过、没说"结掉，
+/// 同一个事件号还会再走一轮。
+pub(crate) fn mark_yielded(event_id: yunxi_core::EventId) {
+    let Ok(mut yielded) = YIELDED.lock() else {
+        return;
+    };
+    if !yielded.ids.insert(event_id) {
+        return;
+    }
+    yielded.order.push_back(event_id);
+    while yielded.order.len() > YIELDED_CAPACITY {
+        if let Some(oldest) = yielded.order.pop_front() {
+            yielded.ids.remove(&oldest);
+        }
+    }
+}
+
+/// 取走"这一轮让出去了"的标记（每一轮收尾只问一次）。
 #[must_use]
-pub(crate) fn is_retry_event(kind: &yunxi_core::WorldEventKind) -> bool {
-    matches!(kind, yunxi_core::WorldEventKind::HostDeclared(host) if host.kind() == RETRY_EVENT_KIND)
+pub(crate) fn take_yielded(event_id: yunxi_core::EventId) -> bool {
+    let Ok(mut yielded) = YIELDED.lock() else {
+        return false;
+    };
+    let present = yielded.ids.remove(&event_id);
+    if present {
+        yielded.order.retain(|candidate| *candidate != event_id);
+    }
+    present
 }
 
 /// 在 Core 外面等 `wait`，再把重投事件交给 `submit`。返回是否投进去了。
