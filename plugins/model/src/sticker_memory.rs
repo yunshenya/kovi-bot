@@ -592,7 +592,7 @@ pub(crate) async fn quoted_message_context(
     let images = extract_image_attachments(&quoted.message);
     let labels = known_labels(&stickers, scope).await?;
     let voice = message_has_voice(&quoted.message);
-    let image_desc = describe_quoted_images(&images);
+    let image_desc = describe_quoted_images_awaiting(&images).await;
     let content = if !labels.is_empty() {
         append_quoted_image_desc(&with_sticker_context(&text, &labels), &image_desc)
     } else if !text.is_empty() && voice {
@@ -634,6 +634,24 @@ fn describe_quoted_images(images: &[ImageAttachment]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Same binding as [`describe_quoted_images`], but wait briefly when the
+/// quoted picture is still `[图片，未查看]` so an addressed reply does not
+/// guess from other same-sender captions in history.
+async fn describe_quoted_images_awaiting(images: &[ImageAttachment]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let keys: Vec<String> = images.iter().map(|image| image.key.clone()).collect();
+    if keys.iter().any(|key| caption_memo().peek(key).is_none()) {
+        let _ = crate::media_context::await_caption_memo_keys(
+            &keys,
+            crate::media_context::reply_image_caption_wait_ms(),
+        )
+        .await;
+    }
+    describe_quoted_images(images)
 }
 
 fn append_quoted_image_desc(base: &str, image_desc: &str) -> String {

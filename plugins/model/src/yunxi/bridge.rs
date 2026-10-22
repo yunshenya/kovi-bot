@@ -5506,6 +5506,12 @@ async fn resolve_and_submit_inner(
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
     crate::media_context::remember_images(conversation_id, &message.vision_attachments);
+    crate::media_context::bind_message_images(
+        conversation_id,
+        message_id,
+        message.external_message_id,
+        &message.vision_attachments,
+    );
     if let Some(external_message_id) = message.external_message_id
         && let Some(message_store) = message_store
         && let Err(error) = message_store

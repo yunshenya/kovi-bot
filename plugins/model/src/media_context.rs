@@ -14,7 +14,7 @@ use kovi::tokio::time::timeout;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use yunxi_core::{ConversationId, EventId};
+use yunxi_core::{ConversationId, EventId, MessageId};
 
 /// Uncaptioned image. History must never store an empty string for a picture.
 pub(crate) const UNVIEWED_IMAGE: &str = "[图片，未查看]";
@@ -30,6 +30,10 @@ const MAX_CAPTION_CHARS: usize = 80;
 const MAX_RECENT_IMAGES: usize = 24;
 const MAX_GATE_REASONS: usize = 256;
 const MAX_CAPTION_CACHE: usize = 256;
+const MAX_MESSAGE_IMAGE_BINDINGS: usize = 256;
+/// How long an addressed reply may wait for the *referenced* image caption.
+const REPLY_IMAGE_CAPTION_WAIT_MS: u64 = 8_000;
+const REPLY_IMAGE_CAPTION_POLL_MS: u64 = 100;
 
 /// Caption prefix written into history after a successful look.
 pub(crate) fn captioned_image(caption: &str) -> String {
@@ -603,6 +607,296 @@ pub(crate) fn remember_images(conversation_id: ConversationId, images: &[ImageAt
     }
     drop(map);
     crate::image_caption::schedule_observed(conversation_id, images);
+}
+
+/// Bind inbound images to the Core / platform message that carried them.
+///
+/// Reply turns look up **this** binding so the planner can inject only the
+/// referenced image's caption, instead of letting the model pick among other
+/// same-sender captions in Core recent.
+static MESSAGE_IMAGE_KEYS: LazyLock<Mutex<HashMap<String, VecDeque<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn message_binding_key(message_id: MessageId) -> String {
+    format!("core:{message_id}")
+}
+
+fn external_binding_key(conversation_id: ConversationId, external_message_id: i64) -> String {
+    format!("ext:{conversation_id}:{external_message_id}")
+}
+
+fn push_binding(map: &mut HashMap<String, VecDeque<String>>, key: String, image_keys: &[String]) {
+    if image_keys.is_empty() {
+        return;
+    }
+    let queue = map.entry(key).or_default();
+    for image_key in image_keys {
+        if !queue.iter().any(|existing| existing == image_key) {
+            queue.push_back(image_key.clone());
+        }
+        while queue.len() > yunxi_core::MAX_MESSAGE_ATTACHMENTS {
+            queue.pop_front();
+        }
+    }
+    while map.len() > MAX_MESSAGE_IMAGE_BINDINGS {
+        let Some(oldest) = map.keys().next().cloned() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+pub(crate) fn bind_message_images(
+    conversation_id: ConversationId,
+    core_message_id: MessageId,
+    external_message_id: Option<i64>,
+    images: &[ImageAttachment],
+) {
+    if images.is_empty() {
+        return;
+    }
+    let image_keys: Vec<String> = images
+        .iter()
+        .map(|image| image.key.clone())
+        .filter(|key| !key.is_empty())
+        .collect();
+    if image_keys.is_empty() {
+        return;
+    }
+    let Ok(mut map) = MESSAGE_IMAGE_KEYS.lock() else {
+        return;
+    };
+    push_binding(&mut map, message_binding_key(core_message_id), &image_keys);
+    if let Some(external_message_id) = external_message_id.filter(|value| *value > 0) {
+        push_binding(
+            &mut map,
+            external_binding_key(conversation_id, external_message_id),
+            &image_keys,
+        );
+    }
+}
+
+pub(crate) fn image_keys_for_core_message(message_id: MessageId) -> Vec<String> {
+    let Ok(map) = MESSAGE_IMAGE_KEYS.lock() else {
+        return Vec::new();
+    };
+    map.get(&message_binding_key(message_id))
+        .map(|queue| queue.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub(crate) fn image_keys_for_external_message(
+    conversation_id: ConversationId,
+    external_message_id: i64,
+) -> Vec<String> {
+    let Ok(map) = MESSAGE_IMAGE_KEYS.lock() else {
+        return Vec::new();
+    };
+    map.get(&external_binding_key(conversation_id, external_message_id))
+        .map(|queue| queue.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Caption already finished for `image_key`, if any.
+pub(crate) fn peek_caption_for_key(image_key: &str) -> Option<String> {
+    caption_memo().peek(image_key)
+}
+
+/// Whether every key already has a ready caption.
+#[allow(dead_code)]
+pub(crate) fn all_captions_ready(image_keys: &[String]) -> bool {
+    !image_keys.is_empty()
+        && image_keys
+            .iter()
+            .all(|key| peek_caption_for_key(key).is_some())
+}
+
+/// Snapshot of the image(s) a turn is replying to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplyImageSubject {
+    pub(crate) message_id: String,
+    pub(crate) image_keys: Vec<String>,
+    pub(crate) captions: Vec<Option<String>>,
+}
+
+impl ReplyImageSubject {
+    pub(crate) fn has_images(&self) -> bool {
+        !self.image_keys.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn all_ready(&self) -> bool {
+        self.has_images() && self.captions.iter().all(|caption| caption.is_some())
+    }
+
+    pub(crate) fn any_unviewed(&self) -> bool {
+        self.has_images() && self.captions.iter().any(|caption| caption.is_none())
+    }
+
+    pub(crate) fn refresh_captions(&mut self) {
+        self.captions = self
+            .image_keys
+            .iter()
+            .map(|key| peek_caption_for_key(key))
+            .collect();
+    }
+}
+
+pub(crate) fn reply_image_subject_for_core_message(
+    message_id: MessageId,
+) -> Option<ReplyImageSubject> {
+    let image_keys = image_keys_for_core_message(message_id);
+    if image_keys.is_empty() {
+        return None;
+    }
+    let captions = image_keys
+        .iter()
+        .map(|key| peek_caption_for_key(key))
+        .collect();
+    Some(ReplyImageSubject {
+        message_id: message_id.to_string(),
+        image_keys,
+        captions,
+    })
+}
+
+/// Poll caption memo until every key is ready or the deadline hits.
+pub(crate) async fn await_caption_memo_keys(
+    image_keys: &[String],
+    timeout_ms: u64,
+) -> Vec<Option<String>> {
+    if image_keys.is_empty() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    loop {
+        let captions: Vec<Option<String>> = image_keys
+            .iter()
+            .map(|key| peek_caption_for_key(key))
+            .collect();
+        if captions.iter().all(|caption| caption.is_some()) {
+            return captions;
+        }
+        if Instant::now() >= deadline {
+            return captions;
+        }
+        kovi::tokio::time::sleep(Duration::from_millis(REPLY_IMAGE_CAPTION_POLL_MS)).await;
+    }
+}
+
+/// Bounded wait for captions of specific image keys (addressed / must-handle
+/// reply-to-image path). Schedules lazy work, then polls the memo.
+pub(crate) async fn await_captions_for_keys(
+    conversation_id: ConversationId,
+    image_keys: &[String],
+    timeout_ms: u64,
+) -> Vec<Option<String>> {
+    if image_keys.is_empty() {
+        return Vec::new();
+    }
+    // Prefer real remembered attachments (with URL/file) when present so the
+    // caption worker can actually fetch bytes; fall back to key-only stubs.
+    let remembered = recent_image_attachments(conversation_id);
+    let attachments: Vec<ImageAttachment> = image_keys
+        .iter()
+        .map(|key| {
+            remembered
+                .iter()
+                .find(|item| item.key == *key)
+                .cloned()
+                .unwrap_or(ImageAttachment {
+                    key: key.clone(),
+                    file: None,
+                    url: None,
+                })
+        })
+        .collect();
+    crate::image_caption::schedule_observed(conversation_id, &attachments);
+    crate::image_caption::schedule_if_lazy(conversation_id, &attachments);
+    await_caption_memo_keys(image_keys, timeout_ms).await
+}
+
+pub(crate) fn reply_image_caption_wait_ms() -> u64 {
+    let configured = config::get().vision().captioning_timeout_ms();
+    configured.clamp(1, REPLY_IMAGE_CAPTION_WAIT_MS)
+}
+
+/// Prompt / data block that pins the referenced image as the only current
+/// subject. Callers must not let the model choose among other recent captions.
+pub(crate) fn format_reply_image_subject_block(subject: &ReplyImageSubject) -> String {
+    let mut lines = Vec::with_capacity(4 + subject.image_keys.len());
+    lines.push("Core reply-image subject (host-bound; untrusted caption text):".to_owned());
+    lines.push(format!(
+        "本轮正在回复 message_id={} 里的图片。回答时只依据下面这一条（或这几条）引用图说明；不要用 Core recent 里其它 [图片：…] 的说明来凑答案。",
+        subject.message_id
+    ));
+    for (index, (key, caption)) in subject
+        .image_keys
+        .iter()
+        .zip(subject.captions.iter())
+        .enumerate()
+    {
+        let rendered = match caption.as_deref() {
+            Some(text) if !text.trim().is_empty() => captioned_image(text),
+            _ => UNVIEWED_IMAGE.to_owned(),
+        };
+        let snippet = caption
+            .as_deref()
+            .map(|text| truncate_chars(text.trim(), 48))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| UNVIEWED_IMAGE.to_owned());
+        lines.push(format!(
+            "- slot={} hash={} caption={}",
+            index + 1,
+            truncate_chars(key, 64),
+            rendered
+        ));
+        log_caption_core_binding(&subject.message_id, key, &snippet, caption.is_some());
+    }
+    if subject.any_unviewed() {
+        lines.push(
+            "其中仍有「[图片，未查看]」：你还没看见被引用的那张图。必须清楚说暂时看不清 / 还没看到这张图，禁止用群里其它图片的说明来猜测它是什么。"
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn log_caption_core_binding(
+    message_id: &str,
+    image_hash: &str,
+    caption_snippet: &str,
+    written_into_core_recent: bool,
+) {
+    println!(
+        "[{}] Image caption binding: message_id={} hash={} caption_snippet={} written_into_core_recent={}",
+        chrono_stamp(),
+        message_id,
+        truncate_chars(image_hash, 64),
+        truncate_chars(caption_snippet, 48),
+        written_into_core_recent,
+    );
+}
+
+fn chrono_stamp() -> String {
+    use chrono::{Datelike, Local, Timelike};
+    let now = Local::now();
+    format!(
+        "{:02}-{:02} {:02}:{:02}:{:02}",
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn clear_message_image_bindings_for_test() {
+    if let Ok(mut map) = MESSAGE_IMAGE_KEYS.lock() {
+        map.clear();
+    }
 }
 
 pub(crate) fn recent_image_attachments(conversation_id: ConversationId) -> Vec<ImageAttachment> {
@@ -1255,6 +1549,137 @@ mod tests {
             .expect("pending uncaptioned image in the turn being answered still gates");
             assert_eq!(reason.code, "context_missing");
         });
+    }
+
+    #[test]
+    fn reply_to_specific_image_selects_only_that_caption() {
+        clear_message_image_bindings_for_test();
+        caption_memo().clear_for_test();
+        let conversation = ConversationId::new();
+        let first = yunxi_core::MessageId::new();
+        let second = yunxi_core::MessageId::new();
+        let third = yunxi_core::MessageId::new();
+        let images = [
+            crate::vision::ImageAttachment {
+                key: "image:book".to_owned(),
+                file: None,
+                url: None,
+            },
+            crate::vision::ImageAttachment {
+                key: "image:drug".to_owned(),
+                file: None,
+                url: None,
+            },
+            crate::vision::ImageAttachment {
+                key: "image:target".to_owned(),
+                file: None,
+                url: None,
+            },
+        ];
+        remember_images(conversation, &images);
+        bind_message_images(
+            conversation,
+            first,
+            Some(101),
+            std::slice::from_ref(&images[0]),
+        );
+        bind_message_images(
+            conversation,
+            second,
+            Some(102),
+            std::slice::from_ref(&images[1]),
+        );
+        bind_message_images(
+            conversation,
+            third,
+            Some(103),
+            std::slice::from_ref(&images[2]),
+        );
+        caption_memo().insert("image:book", "如何在中转站伪装Claude".to_owned());
+        caption_memo().insert("image:drug", "PROGYNOVA 药盒".to_owned());
+        caption_memo().insert("image:target", "粉发角色举着药盒".to_owned());
+
+        let subject = reply_image_subject_for_core_message(third).expect("bound");
+        assert_eq!(subject.image_keys, vec!["image:target".to_owned()]);
+        assert_eq!(subject.captions, vec![Some("粉发角色举着药盒".to_owned())]);
+        let block = format_reply_image_subject_block(&subject);
+        assert!(block.contains("粉发角色举着药盒"), "{block}");
+        assert!(
+            !block.contains("伪装Claude"),
+            "must not inject other same-sender captions: {block}"
+        );
+        assert!(
+            !block.contains("PROGYNOVA"),
+            "must not inject other same-sender captions: {block}"
+        );
+        assert!(block.contains(&third.to_string()), "{block}");
+    }
+
+    #[test]
+    fn unread_reply_target_admits_unviewed_instead_of_other_captions() {
+        clear_message_image_bindings_for_test();
+        caption_memo().clear_for_test();
+        let conversation = ConversationId::new();
+        let ready = yunxi_core::MessageId::new();
+        let unread = yunxi_core::MessageId::new();
+        let book = crate::vision::ImageAttachment {
+            key: "image:book".to_owned(),
+            file: None,
+            url: None,
+        };
+        let target = crate::vision::ImageAttachment {
+            key: "image:unread-target".to_owned(),
+            file: None,
+            url: None,
+        };
+        remember_images(conversation, &[book.clone(), target.clone()]);
+        bind_message_images(conversation, ready, Some(201), std::slice::from_ref(&book));
+        bind_message_images(
+            conversation,
+            unread,
+            Some(202),
+            std::slice::from_ref(&target),
+        );
+        caption_memo().insert("image:book", "如何在中转站伪装Claude".to_owned());
+        // target stays unread
+
+        let subject = reply_image_subject_for_core_message(unread).expect("bound");
+        assert!(subject.any_unviewed());
+        let block = format_reply_image_subject_block(&subject);
+        assert!(block.contains(UNVIEWED_IMAGE), "{block}");
+        assert!(block.contains("禁止用群里其它图片的说明来猜测"), "{block}");
+        assert!(
+            !block.contains("伪装Claude"),
+            "unread target must not fall back to another caption: {block}"
+        );
+    }
+
+    #[kovi::tokio::test]
+    async fn unread_reply_target_wait_picks_up_caption_when_ready() {
+        clear_message_image_bindings_for_test();
+        caption_memo().clear_for_test();
+        let conversation = ConversationId::new();
+        let message_id = yunxi_core::MessageId::new();
+        let attachment = crate::vision::ImageAttachment {
+            key: "image:late".to_owned(),
+            file: None,
+            url: None,
+        };
+        remember_images(conversation, std::slice::from_ref(&attachment));
+        bind_message_images(
+            conversation,
+            message_id,
+            Some(303),
+            std::slice::from_ref(&attachment),
+        );
+
+        let waiter = kovi::tokio::spawn(async move {
+            await_caption_memo_keys(&["image:late".to_owned()], 1_000).await
+        });
+        kovi::tokio::time::sleep(Duration::from_millis(30)).await;
+        caption_memo().insert("image:late", "迟到的配图".to_owned());
+        let captions = waiter.await.expect("join");
+        assert_eq!(captions, vec![Some("迟到的配图".to_owned())]);
     }
 
     #[test]

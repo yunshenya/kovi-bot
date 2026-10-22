@@ -8957,8 +8957,39 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 (Vec::new(), None)
             };
+            let mut reply_image_subject_block: Option<String> = None;
             if let Some(conversation_id) = input.event.scope().conversation_id() {
                 overlay_cached_captions(conversation_id, &mut dialogue);
+                // When this turn replies to a specific image message, pin that
+                // image's caption (only) into planner context. Core recent may
+                // still show other same-sender captions next to unread
+                // placeholders; without this bind the model guesses the wrong
+                // picture (prod 2026-10-22 16:39–16:41).
+                if let Some(message) = message
+                    && let Some(reply_to) = message.reply_to
+                    && let Some(mut subject) =
+                        crate::media_context::reply_image_subject_for_core_message(reply_to)
+                {
+                    let must_see = must_handle
+                        || message.addressed_to_agent
+                        || message.replies_to_agent
+                        || message.continuation_to_agent
+                        || message.conversation_kind == ConversationKind::Direct;
+                    if subject.any_unviewed() && must_see {
+                        let captions = crate::media_context::await_captions_for_keys(
+                            conversation_id,
+                            &subject.image_keys,
+                            crate::media_context::reply_image_caption_wait_ms(),
+                        )
+                        .await;
+                        subject.captions = captions;
+                    } else {
+                        subject.refresh_captions();
+                    }
+                    reply_image_subject_block = Some(
+                        crate::media_context::format_reply_image_subject_block(&subject),
+                    );
+                }
             }
             // A failed vision lookup must not suppress an ordinary text+image turn.
             // The explicit image path still receives the bounded failure sentence below.
@@ -9518,6 +9549,16 @@ impl ModelBackend for KoviModelBackend {
             // 紧跟逐轮块之后，这里一并归入尾段——**相对顺序一个字都不动**，
             // 只是整段挪到用户原文之后。
             turn_blocks.extend(reply_context);
+            if let Some(block) = reply_image_subject_block {
+                turn_blocks.push(BotMemory {
+                    role: Roles::System,
+                    content: "Core 引用图约束：随后 data 块是本轮 reply 指向的那一张（或几张）图的宿主配图与 message_id。只依据它回答本轮；Core recent 里其它 [图片：…] 说明不能当作本轮所指的图。".to_owned(),
+                });
+                turn_blocks.push(BotMemory {
+                    role: Roles::Data,
+                    content: block,
+                });
+            }
             // **三段各占多少块**（只增读数，见 `prompt_prefix::block_count`）。
             //
             // 为什么单记这一格：`wire_prompt_*` 只说"复用了 99/664 块"，但回答不了
