@@ -382,6 +382,17 @@
         "active"
       ]
     },
+    "poke.fold_ttl_secs": {
+      "doc": "`coalesce` 时一条戳一戳最多保留多久（秒）。超时还没并进下一条就丢掉，不另开回复。"
+    },
+    "poke.strategy": {
+      "doc": "醒来策略：`immediate` / `coalesce` / `quiet`。",
+      "options": [
+        "immediate",
+        "coalesce",
+        "quiet"
+      ]
+    },
     "proactive.autonomous_conversation_check_interval_secs": {
       "doc": "自主会话循环的检查间隔（秒）。"
     },
@@ -1103,6 +1114,7 @@
     "gag_ledger": "Gag-ledger (梗账本) config: structured \"promises / running gags / grudges\" the bot owes or holds. Additive and bounded by default.",
     "group_interjection": "控制机器人在未被点名的群聊中偶尔自然接话的频率。",
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",
+    "poke": "戳一戳醒来策略。",
     "proactive.motive_scoring": "主动打分的判据表：每个动机的门限与权重。 为什么搬进配置：它们决定\"什么样的状态值得主动开口\"，是产品判断。原来写在 `yunxi_core::proactive::score_candidate` 里当常量，改一次要发一次版，而且 **好奇那一支的 75 从来没被真正审视过**（生产 `curiosity_level × 10 = 60`， 平时根本到不了 75，只有 mood=curious 把它抬到 80 才开门）。 默认值 = 搬进配置之前的那些常量，所以这次搬家不改变行为。",
     "prompt": "提示词配置结构体 `persona` 是私聊陪伴口径；群聊身份走 [`Self::group_prompt`]。 `system_prompt` / `private_prompt` 只写各自场景的差异。",
     "qq_call": "QQ 实时语音通话配置。 通话媒体链路完全由服务器上的 NapCat AV 桥负责（来电信令、自动接听、 PulseAudio 虚拟声卡）；本插件只做三件事：轮询桥的通话状态、对 PulseAudio 设备收发 PCM、调用本机语音服务做 ASR/TTS。默认关闭， 未配置时不影响任何现有链路。",

@@ -590,6 +590,18 @@ max_wait_ms = 5000
 max_parts = 6
 max_chars = 500
 
+# QQ 戳一戳（通知 notice_type=notify、sub_type=poke，或 notice_type=poke）。
+# 没有总开关。strategy 就是全部行为；平台没送来时这一节什么都不做。
+#
+# immediate — 立刻当作一下轻触碰开一轮回复。不是命令，她可以短短应一声，也可以不说。
+# coalesce  — 记下，并进下一条消息/回合，不单独开回复。（默认：群里连戳不为此另开一轮）
+# quiet     — 只记进知觉，不回复。安静承诺还在生效时，immediate 也会降成这一档。
+#
+# fold_ttl_secs 只对 coalesce 有意义：超时还没并进下一条就丢掉，不另开回复。
+[poke]
+strategy = "coalesce"
+fold_ttl_secs = 180
+
 # 回复配速：第一条气泡之前的「读 + 打字」停顿。
 #
 # 为什么要有它：她原先的思考时间中位 2.36 秒，且与对方那条消息多长无关——

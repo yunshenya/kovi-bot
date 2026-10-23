@@ -10,6 +10,7 @@ pub(crate) use crate::config::group_interjection::GroupInterjectionConfig;
 use crate::config::memory::MemoryConfig;
 use crate::config::message_batch::MessageBatchConfig;
 use crate::config::mood::MoodConfig;
+use crate::config::poke::PokeConfig;
 pub use crate::config::proactive::{MotiveScoringConfig, ProactiveConfig};
 use crate::config::prompt::Prompt;
 pub(crate) use crate::config::server::ServerConfig;
@@ -43,6 +44,7 @@ mod memory;
 mod message_batch;
 mod mind;
 mod mood;
+mod poke;
 mod proactive;
 pub(crate) mod prompt;
 mod qq_call;
@@ -74,6 +76,7 @@ pub use feeling::FeelingConfig;
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
 pub use mind::MindConfig;
+pub use poke::PokeStrategy;
 pub use qq_call::QqCallConfig;
 pub use qq_sing::QqSingConfig;
 pub use qq_sticker::QqStickerConfig;
@@ -127,6 +130,8 @@ pub struct ModelConfig {
     mind: MindConfig,
     /// 连续消息气泡的本地合并配置
     message_batch: MessageBatchConfig,
+    /// QQ 戳一戳的醒来策略（立刻 / 并进下一条 / 只记录）。
+    poke: PokeConfig,
     /// 情绪缓存与自然漂移配置
     mood: MoodConfig,
     /// Core 接管回合的会话理解（情绪 / 兴趣 / 画像）配置
@@ -215,6 +220,7 @@ impl ModelConfig {
         self.memory.validate()?;
         self.mind.validate()?;
         self.message_batch.validate()?;
+        self.poke.validate()?;
         self.mood.validate()?;
         self.understanding.validate()?;
         self.topic.validate()?;
@@ -305,6 +311,10 @@ impl ModelConfig {
 
     pub fn message_batch(&self) -> &MessageBatchConfig {
         &self.message_batch
+    }
+
+    pub fn poke(&self) -> &PokeConfig {
+        &self.poke
     }
 
     pub fn mood(&self) -> &MoodConfig {

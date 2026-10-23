@@ -926,7 +926,10 @@ pub async fn control_model(
     }
     messages.push(BotMemory {
         role: Roles::User,
-        content: attributed_transcript(&sender_identity, message, folded, ":"),
+        content: crate::poke::append_folded_note(
+            crate::poke::PokeChat::Group(group_id),
+            attributed_transcript(&sender_identity, message, folded, ":"),
+        ),
     });
     let server_config = config::get().server_config().clone();
     let thinking_reporter = ThinkingReporter::new(
@@ -4221,7 +4224,10 @@ async fn private_chat_inner(
     // 添加用户消息后才判断是否需要压缩，使本轮消息也会进入滚动摘要的范围。
     history.push(BotMemory {
         role: Roles::User,
-        content: model_user_message,
+        content: crate::poke::append_folded_note(
+            crate::poke::PokeChat::Private(user_id),
+            model_user_message,
+        ),
     });
     let server_config = config::get().server_config().clone();
     let thinking_reporter = ThinkingReporter::new(

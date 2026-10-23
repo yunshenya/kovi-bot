@@ -191,6 +191,18 @@ pub(crate) async fn record_call_ended(
     }
 }
 
+/// 戳一戳的发起人或所在群是不是正处在数据删除屏障里。
+///
+/// 桥还没装上时当没挡住：通知处理不能因为认知层没就绪就 panic，后续提交自己会记日志。
+#[must_use]
+pub(crate) fn qq_poke_is_blocked(actor_id: i64, group_id: Option<i64>) -> bool {
+    let Some(bridge) = super::CORE_BRIDGE.get() else {
+        return false;
+    };
+    bridge.is_user_blocked(actor_id)
+        || group_id.is_some_and(|group_id| bridge.is_group_blocked(group_id))
+}
+
 /// Project semantic evidence already produced by a legacy handler. The
 /// conversion into [`InteractionCues`] happens at the semantic boundary; this
 /// function only resolves the canonical Person and admits a bounded event.

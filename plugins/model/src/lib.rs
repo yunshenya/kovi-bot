@@ -74,6 +74,9 @@ mod open_thread;
 mod own_promise;
 mod private_image_memory;
 mod public_ip;
+// QQ 戳一戳：立刻醒、并进下一条，或只记录。
+mod poke;
+
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
 mod proactive_reception;
 pub(crate) mod qq_call;
@@ -1124,7 +1127,8 @@ async fn main() {
         move |event| {
             let bot = Arc::clone(&recall_bot);
             async move {
-                recall_notice_event(event, bot).await;
+                recall_notice_event(Arc::clone(&event), bot).await;
+                poke::handle_notice(event).await;
             }
         }
     });
