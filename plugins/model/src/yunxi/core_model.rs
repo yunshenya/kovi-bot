@@ -835,7 +835,7 @@ fn just_completed_sticker_list(kind: &WorldEventKind) -> bool {
 /// （每轮的 `affect_tone_guidance` 按设计只给定性语气、不给数值），不查就是真的没有，
 /// 所以这一格必须显式写出来——与表情包那句"想发哪张就先调 sticker_list"同一个写法：
 /// 把"用户要看"这个动作直接绑到工具上。
-const CORE_ADDRESSED_RELATION_INSTRUCTION: &str = "被点名（@ 你或叫你的名字）就是要回应：这几条是对你说的，默认接住。拿不准该不该接、该用什么语气时，可以先调用 relation_lookup 查一下你和这个人的关系，再自己决定怎么说——关系只是给你参考的依据，不是替你做决定的开关；**不要因为关系冷就假装没看见。**有人直接问你和他的关系怎么样、好感度是多少、熟不熟时，**先调 relation_lookup 查，再按查到的说**：五维数值就在这个工具里，查得到——不要凭感觉回答，也不要声称自己看不到或者查不出来。";
+const CORE_ADDRESSED_RELATION_INSTRUCTION: &str = "被点名（@ 你或叫你的名字）就是要回应：这几条是对你说的，默认接住。拿不准该用什么语气、怎么接时，可以先调用 relation_lookup 查一下你和这个人的关系，再自己决定怎么说——关系只是给你参考的依据，不是替你做决定的开关；**不要因为关系冷就假装没看见。**有人直接问你和他的关系怎么样、好感度是多少、熟不熟时，**先调 relation_lookup 查，再按查到的说**：五维数值就在这个工具里，查得到——不要凭感觉回答，也不要声称自己看不到或者查不出来。";
 
 /// 普通可见回合要不要单独带上 `sticker.list`。
 ///
@@ -3264,10 +3264,12 @@ fn group_turn_state(
         let last_sent = history
             .iter()
             .rposition(|line| line.0 == EventType::MessageSent);
+        // 模型失败而"没有发生"的回合，其触发消息不算看过（零副作用，见 `turn_failure`）。
         let unanswered = history
             .iter()
             .skip(last_sent.map_or(0, |index| index + 1))
             .filter(|line| line.0 == EventType::MessageReceived)
+            .filter(|line| !crate::model::turn_failure::turn_event_failed(line.2))
             .map(turn_state_line)
             .collect::<Vec<_>>();
         if !unanswered.is_empty() {
@@ -10142,6 +10144,8 @@ impl ModelBackend for KoviModelBackend {
                         if crate::model::utils::is_model_error_response(&response.content)
                             && is_current(ticket).await =>
                     {
+                        // 零副作用：这一回合的触发消息不算"看过没接"（见 `turn_failure`）。
+                        crate::model::turn_failure::note_failed_turn_event(input.event.id());
                         if ambient_group_turn {
                             crate::model::finish(ticket).await;
                             return Ok(DecisionPlan::silent());
@@ -19324,6 +19328,92 @@ mod tests {
             .iter()
             .position(|m| m.content.starts_with(CORE_GROUP_TURN_STATE_PREFIX));
         assert!(history_index < turn_index);
+    }
+
+    #[test]
+    fn group_turn_state_does_not_mark_a_model_failed_turn_as_seen() {
+        let conversation_id = ConversationId::new();
+        let (a, b, c, d) = (
+            PersonId::new(),
+            PersonId::new(),
+            PersonId::new(),
+            PersonId::new(),
+        );
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let base = Utc::now() - chrono::Duration::seconds(60);
+        let received = |sender: PersonId, text: &str, offset: i64| {
+            WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender,
+                    content: MessageContent::text(text),
+                    reply_to: None,
+                    timestamp: base + chrono::Duration::seconds(offset),
+                    conversation_kind: ConversationKind::Group,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: true,
+                    visible_reply_allowed: true,
+                },
+            )
+        };
+        let sent_at = base + chrono::Duration::seconds(10);
+        let sent = WorldEvent::new(
+            sent_at,
+            EventScope::Conversation { conversation_id },
+            EventPriority::High,
+            WorldEventKind::MessageSent(MessageSentEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                timestamp: sent_at,
+                content: Some(MessageContent::text("她的回答")),
+            }),
+        );
+        let current = received(c, "C 这一条", 30);
+        let failed_b = received(b, "B 的图[图片：一只猫]", 20);
+        // B 那一轮的模型调用失败：回合当作没发生，B 不能被标成"看过没接"。
+        crate::model::turn_failure::note_failed_turn_event(failed_b.id());
+        for event in [
+            received(a, "A 的话", 0),
+            sent,
+            failed_b,
+            current.clone(),
+            received(d, "D 后来发的图[图片：一只狗]", 40),
+        ] {
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe");
+        }
+        let input = PlannerInput::new(
+            current,
+            PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
+        );
+        let recent = recent_group_conversation_messages(&input, None);
+        let payload = |prefix: &str| {
+            recent
+                .messages
+                .iter()
+                .find_map(|message| message.content.strip_prefix(prefix))
+                .map(|json| serde_json::from_str::<serde_json::Value>(json).expect("json"))
+        };
+        let history = payload(CORE_GROUP_HISTORY_PREFIX).expect("history");
+        let history_text = history.to_string();
+        assert!(history_text.contains("B 的图"));
+        assert!(
+            !history_text.contains("D 后来"),
+            "思考期间才到的消息不该混进历史段：{history_text}"
+        );
+        let turn = payload(CORE_GROUP_TURN_STATE_PREFIX).expect("turn state");
+        assert!(
+            turn.get("seen_without_reply").is_none(),
+            "模型失败的回合不能留下看过没接标记：{turn}"
+        );
+        assert_eq!(turn["your_sent_messages"]["count"], 1, "失败不改变发言密度");
     }
 
     /// 没有可说的事实时不加这一段（安静的新群不多一条噪声）。

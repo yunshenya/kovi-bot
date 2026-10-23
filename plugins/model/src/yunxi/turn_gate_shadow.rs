@@ -182,11 +182,30 @@ fn maybe_log_summary(scope: TurnScope) {
     }
 }
 
+/// 模型失败的批次：**不配对**，只把它对应的网关判断从配对队列里拿掉。
+///
+/// 模型失败不是"沉默"——把它记成 actual_silent 会凭空制造一条"会答但沉默"的
+/// 误接（FP），而且这条批次的判断留在队列里还会错位配给下一次真实走向。
+/// 失败次数本身由 `model::turn_failure` 记指标。
+pub(crate) fn record_model_failure(scope: TurnScope) {
+    let dropped = pending()
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.get_mut(&scope).and_then(VecDeque::pop_front));
+    kovi::log::debug!(
+        "Yunxi TurnGate shadow: scope={:?} model failure, unpaired verdict={:?}",
+        scope,
+        dropped,
+    );
+}
+
 /// Drop 时自动记录真实走向的守卫:批次形成后创建,回复分支标记 replied,
-/// 其余退出路径(沉默)由 Drop 默认记录。
+/// 其余退出路径(沉默)由 Drop 默认记录。模型失败的回合标记 `mark_model_failed`,
+/// Drop 时不配对(见 [`record_model_failure`])。
 pub(crate) struct OutcomeGuard {
     scope: TurnScope,
     replied: bool,
+    model_failed: bool,
 }
 
 impl OutcomeGuard {
@@ -194,22 +213,40 @@ impl OutcomeGuard {
         Self {
             scope,
             replied: false,
+            model_failed: false,
         }
     }
 
     pub(crate) fn mark_replied(&mut self, replied: bool) {
         self.replied = replied;
     }
+
+    /// 这一回合因模型失败当作没发生。
+    pub(crate) fn mark_model_failed(&mut self) {
+        self.model_failed = true;
+    }
+
+    /// 按回合结局一次标记（见 `model::turn_failure::TurnOutcome`）。
+    pub(crate) fn mark_outcome(&mut self, outcome: crate::model::turn_failure::TurnOutcome) {
+        self.replied = outcome.replied();
+        self.model_failed = outcome.model_failed();
+    }
 }
 
 impl Drop for OutcomeGuard {
     fn drop(&mut self) {
-        record_outcome(self.scope, self.replied);
+        if self.model_failed && !self.replied {
+            record_model_failure(self.scope);
+        } else {
+            record_outcome(self.scope, self.replied);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// 计数器是进程级的：同一作用域的用例串行跑，避免互相看到对方的增量。
+    static SCOPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     fn output(decision: TurnResponseDecision) -> ResponseOutput {
@@ -246,11 +283,33 @@ mod tests {
 
     #[test]
     fn guard_records_silent_by_default() {
+        let _serial = SCOPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scope = TurnScope::Private;
         let before = summary(scope);
         {
             let _guard = OutcomeGuard::new(scope);
         }
         assert_eq!(summary(scope).actual_silent - before.actual_silent, 1);
+    }
+
+    #[test]
+    fn model_failure_is_not_paired_as_silence() {
+        let _serial = SCOPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = TurnScope::Private;
+        let before = summary(scope);
+        record_batch(scope, &output(TurnResponseDecision::Answer));
+        {
+            let mut guard = OutcomeGuard::new(scope);
+            guard.mark_model_failed();
+        }
+        let after = summary(scope);
+        assert_eq!(
+            after.actual_silent, before.actual_silent,
+            "失败不能记成沉默"
+        );
+        assert_eq!(
+            after.would_reply_but_silent, before.would_reply_but_silent,
+            "失败不能制造误接"
+        );
     }
 }

@@ -30,6 +30,7 @@ mod thinking;
 pub(crate) mod tool_access;
 mod tracked_send;
 mod traffic;
+pub(crate) mod turn_failure;
 pub(crate) mod utils;
 pub(crate) mod waiting_room;
 mod world_commands;

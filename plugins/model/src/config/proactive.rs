@@ -182,6 +182,8 @@ pub struct ProactiveConfig {
     target_cooldown_secs: u64,
     /// 用户最近主动互动后，暂不追加主动私聊的时间。
     recent_interaction_cooldown_secs: u64,
+    /// 她在某个会话里正常回过话之后，多少秒内不在那里主动开新话题（0 = 关闭）。
+    post_reply_calm_secs: u64,
     /// 群聊随机主动消息的“在场”窗口（秒）。只有在这个窗口内确实有人
     /// 说过话时，芸汐才会挑一个话题插进去；冷清的群不会被冷不丁打扰。
     group_activity_window_secs: u64,
@@ -298,6 +300,10 @@ impl ProactiveConfig {
 
     pub fn recent_interaction_cooldown_secs(&self) -> u64 {
         self.recent_interaction_cooldown_secs
+    }
+
+    pub fn post_reply_calm_secs(&self) -> u64 {
+        self.post_reply_calm_secs
     }
 
     pub fn group_activity_window_secs(&self) -> u64 {
@@ -420,6 +426,9 @@ impl ProactiveConfig {
         if self.recent_interaction_cooldown_secs == 0 {
             return Err(anyhow::anyhow!("主动消息互动抑制时间必须大于0秒"));
         }
+        if self.post_reply_calm_secs > 86_400 {
+            return Err(anyhow::anyhow!("回复后缓和窗口不能超过 86400 秒"));
+        }
         if self.group_activity_window_secs == 0 {
             return Err(anyhow::anyhow!("群聊主动消息在场窗口必须大于0秒"));
         }
@@ -493,6 +502,7 @@ impl Default for ProactiveConfig {
             main_admin_daily_limit: 2,
             target_cooldown_secs: 21_600,
             recent_interaction_cooldown_secs: 7_200,
+            post_reply_calm_secs: 1_800,
             group_activity_window_secs: 300,
             group_activity_min_messages: 2,
             prepared_grace_ms: 500,

@@ -184,6 +184,10 @@ impl MoodSystem {
         subject_id: Option<i64>,
         understanding: &MessageUnderstanding,
     ) -> Result<Mood> {
+        // 零副作用：判定调用失败的兜底快照不推进情绪（见 `model::turn_failure`）。
+        if understanding.model_unavailable {
+            anyhow::bail!("会话理解调用失败，本轮不更新情绪");
+        }
         let _update_guard = self.update_lock.lock().await;
         let cache_key = mood_cache_key(message, context);
         let subject_key = subject_id.map(|subject_id| format!("{}:{}", context, subject_id));

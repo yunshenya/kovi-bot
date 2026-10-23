@@ -23,6 +23,9 @@ pub(crate) async fn get_or_create_proactive_manager_with_bridge(
         kovi::log::warn!(
             "Yunxi proactive manager 未创建：Core 身份/记忆存储尚未就绪（主动消息保持关闭）"
         );
+        // 没建成就把启动权还回去，下一次事件还能再试；真正防双循环的是
+        // `calm::LoopGuard`（循环内的进程级占位）。
+        IS_STARTED.store(false, Ordering::Release);
         return None;
     };
     let manager = Arc::new(ProactiveChatManager::new_with_bridge(

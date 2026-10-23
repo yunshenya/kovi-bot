@@ -230,6 +230,15 @@ impl<'a> MessageTransport<'a> {
             // 而不是只能靠低概率插话抽样。
             crate::model::group::mark_group_reply_sent(group_id).await;
         }
+        // 平台受理才开启"回复后缓一缓"窗口：失败 / 被拒的回合不会留下这笔。
+        match destination {
+            MessageDestination::Group(group_id) => {
+                crate::proactive_chat::calm::note_visible_reply("group", group_id);
+            }
+            MessageDestination::Private(user_id) => {
+                crate::proactive_chat::calm::note_visible_reply("private", user_id);
+            }
+        }
         Ok(message_id)
     }
 }

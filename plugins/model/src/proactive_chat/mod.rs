@@ -91,6 +91,7 @@ async fn qq_user_id_for_person(person_id: PersonId) -> Option<i64> {
         .ok()
 }
 
+pub(crate) mod calm;
 mod observation;
 pub mod startup;
 
@@ -442,6 +443,10 @@ impl ProactiveChatManager {
     }
 
     pub async fn start_proactive_chat_loop(&self) {
+        let Some(_running) = calm::LoopGuard::acquire(&calm::PROACTIVE_LOOP_RUNNING) else {
+            kovi::log::warn!("Yunxi proactive loop already running; duplicate start ignored");
+            return;
+        };
         // 服务重启后先等待一个检查周期，避免启动瞬间把重启误判成新的主动时机。
         let initial_interval = crate::config::get().proactive().check_interval_secs();
         sleep(Duration::from_secs(initial_interval)).await;
@@ -520,6 +525,10 @@ impl ProactiveChatManager {
     /// Neuro-sama 风格的自主会话心跳。它和低频随机主动消息分开运行，
     /// 只处理已经有真实对话、且最近收到过芸汐回复的会话。
     pub async fn start_autonomous_conversation_loop(&self) {
+        let Some(_running) = calm::LoopGuard::acquire(&calm::AUTONOMOUS_LOOP_RUNNING) else {
+            kovi::log::warn!("Yunxi autonomous loop already running; duplicate start ignored");
+            return;
+        };
         let initial_interval = crate::config::get()
             .proactive()
             .autonomous_conversation_check_interval_secs();
@@ -1231,6 +1240,14 @@ impl ProactiveChatManager {
             return ProactiveGate::Blocked(ProactiveBlock::DailyLimit);
         }
 
+        if calm::in_calm_window(
+            "private",
+            main_admin,
+            proactive_config.post_reply_calm_secs(),
+        ) {
+            return ProactiveGate::Blocked(ProactiveBlock::Other);
+        }
+
         // "最近刚私聊过就先别主动"——从事实推导（person 作用域最近一条对话记忆），
         // 不再读一个会被别处写歪的档案字段。
         let interaction_boundary = now
@@ -1623,6 +1640,11 @@ impl ProactiveChatManager {
 
         if !suppress_recent_interaction {
             return ProactiveGate::Allowed;
+        }
+
+        // 刚在这里正常回过话：calm 窗口内不主动开新话题（群聊、私聊都算）。
+        if calm::in_calm_window(scope, subject_id, proactive_config.post_reply_calm_secs()) {
+            return ProactiveGate::Blocked(ProactiveBlock::Other);
         }
 
         let interaction_boundary = now

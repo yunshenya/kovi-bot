@@ -680,24 +680,29 @@ pub(crate) async fn private_message_event_after_ingress(
     } else {
         understand(batch_request.clone()).await
     };
-    crate::yunxi::events::project_interaction_cues(user_id, understanding.interaction_cues());
-    // 这一条是 **Host 自己的回复路径**（它不经过 Core 的回合），宿主手里只有 QQ 的
-    // `ReplyScope`，没有 Core 侧的 `MessageId` / `ConversationId`，所以两个因果字段
-    // 只能是 `None`：这条解释按人归属落进全局，只服务画像与关系，不进任何会话上下文。
-    // 走 Core 的那条路（`yunxi::events::observe_core_owned_message`）带得出这两个字段。
-    crate::yunxi::events::project_interpretation(
-        user_id,
-        None,
-        None,
-        understanding.interpretation(),
-    );
-    if understanding.future_event {
-        let label = understanding.future_event_label.as_str();
-        crate::yunxi::world_model::note_future_event(
-            crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id(),
-            crate::yunxi::world_model::ShadowScope::Person(user_id).person_id(),
-            (!label.is_empty()).then_some(label),
+    // 判定调用失败时这份快照只是中性兜底：私聊照旧回复（对方在直接跟她说话），
+    // 但不投影情绪/关系、不记将来安排、不学画像（见 `model::turn_failure`）。
+    let understanding_usable = !understanding.model_unavailable;
+    if understanding_usable {
+        crate::yunxi::events::project_interaction_cues(user_id, understanding.interaction_cues());
+        // 这一条是 **Host 自己的回复路径**（它不经过 Core 的回合），宿主手里只有 QQ 的
+        // `ReplyScope`，没有 Core 侧的 `MessageId` / `ConversationId`，所以两个因果字段
+        // 只能是 `None`：这条解释按人归属落进全局，只服务画像与关系，不进任何会话上下文。
+        // 走 Core 的那条路（`yunxi::events::observe_core_owned_message`）带得出这两个字段。
+        crate::yunxi::events::project_interpretation(
+            user_id,
+            None,
+            None,
+            understanding.interpretation(),
         );
+        if understanding.future_event {
+            let label = understanding.future_event_label.as_str();
+            crate::yunxi::world_model::note_future_event(
+                crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id(),
+                crate::yunxi::world_model::ShadowScope::Person(user_id).person_id(),
+                (!label.is_empty()).then_some(label),
+            );
+        }
     }
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
@@ -888,7 +893,12 @@ pub(crate) async fn private_message_event_after_ingress(
         understanding,
     )
     .await;
-    shadow_guard.mark_replied(true);
+    // 生成调用失败的回合不配对成"回了"，按未发生处理（只留日志与指标）。
+    if crate::model::turn_failure::take_model_failure(reply_ticket) {
+        shadow_guard.mark_model_failed();
+    } else {
+        shadow_guard.mark_replied(true);
+    }
     drain_pending_private_messages(
         user_id,
         Arc::clone(&bot),
@@ -1652,6 +1662,7 @@ async fn drain_pending_private_messages(
                     pending.understanding,
                 )
                 .await;
+                let _ = crate::model::turn_failure::take_model_failure(ticket);
                 waiting_room::TurnWatch::step(waiting_room::TurnStep::Finish);
             })
             .await;
