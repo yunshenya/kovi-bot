@@ -89,11 +89,11 @@ pub(crate) struct QuotedMessageContext {
 }
 
 #[derive(Debug)]
-struct FetchedMessage {
-    message: Message,
-    message_id: i32,
-    sender_id: Option<i64>,
-    sender_label: Option<String>,
+pub(crate) struct FetchedMessage {
+    pub(crate) message: Message,
+    pub(crate) message_id: i32,
+    pub(crate) sender_id: Option<i64>,
+    pub(crate) sender_label: Option<String>,
 }
 
 /// 创建独立表情包表。该表不属于 JSON 记忆快照，因此可单独查询和更新。
@@ -381,26 +381,41 @@ async fn fetch_replied_message(
         .get_msg(message_id)
         .await
         .map_err(|response| anyhow!("读取被引用消息失败: {}", response.retcode))?;
-    validate_fetched_message_scope(&response.data, message_id, scope)?;
-    let original_message = response
-        .data
+    Ok(Some(fetched_message_from_get_msg(
+        &response.data,
+        message_id,
+        scope,
+    )?))
+}
+
+/// Parse a OneBot `get_msg` payload after the scope check. Core ingress uses
+/// the same parser when the quoted id is not already in the local cache.
+pub(crate) fn fetched_message_from_get_msg(
+    data: &Value,
+    requested_message_id: i32,
+    scope: StickerScope,
+) -> Result<FetchedMessage> {
+    validate_fetched_message_scope(data, requested_message_id, scope)?;
+    let original_message = data
         .get("message")
         .cloned()
         .ok_or_else(|| anyhow!("被引用消息缺少消息内容"))?;
     let original_message = message_from_onebot_value(original_message)?;
-    let sender_id = response
-        .data
+    let sender_id = data
         .pointer("/sender/user_id")
         .and_then(value_as_i64)
-        .or_else(|| response.data.get("user_id").and_then(value_as_i64));
-    let sender_label = quoted_sender_label(&response.data);
-
-    Ok(Some(FetchedMessage {
+        .or_else(|| data.get("user_id").and_then(value_as_i64));
+    let sender_label = quoted_sender_label(data);
+    Ok(FetchedMessage {
         message: original_message,
-        message_id,
+        message_id: requested_message_id,
         sender_id,
         sender_label,
-    }))
+    })
+}
+
+pub(crate) fn quoted_message_plain_text(message: &Message) -> String {
+    extract_text(message)
 }
 
 fn validate_fetched_message_scope(
@@ -645,11 +660,17 @@ async fn describe_quoted_images_awaiting(images: &[ImageAttachment]) -> String {
     }
     let keys: Vec<String> = images.iter().map(|image| image.key.clone()).collect();
     if keys.iter().any(|key| caption_memo().peek(key).is_none()) {
-        let _ = crate::media_context::await_caption_memo_keys(
-            &keys,
-            crate::media_context::reply_image_caption_wait_ms(),
-        )
-        .await;
+        // A reply that only carries the quoted message id never observed those
+        // images itself. Start captioning, then wait only while a job is in flight.
+        crate::media_context::kickoff_caption_jobs(yunxi_core::ConversationId::new(), images);
+        let waiting = crate::media_context::in_flight_caption_keys(&keys);
+        if !waiting.is_empty() {
+            let _ = crate::media_context::await_caption_memo_keys(
+                &waiting,
+                crate::media_context::reply_image_caption_wait_ms(),
+            )
+            .await;
+        }
     }
     describe_quoted_images(images)
 }
@@ -2275,5 +2296,46 @@ mod tests {
         assert!(list.contains("#驳回表情 104"));
         assert!(list.contains("无语"));
         assert!(!list.contains("private-key"));
+    }
+
+    #[kovi::tokio::test]
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide caption memo for the whole wait
+    async fn quote_id_images_start_captioning_before_the_host_describes_them() {
+        let _lock = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut installed = previous.clone();
+        installed.set_vision_for_test(|section| {
+            section.set_captioning_for_test("always", "host", false, 2_000, 50, 0, 8);
+        });
+        crate::config::install(installed).expect("install captioning");
+        crate::image_caption::reset_for_test();
+        crate::media_context::clear_message_image_bindings_for_test();
+        crate::media_context::caption_memo().forget_for_test("image:host-quote");
+
+        let images = vec![crate::vision::ImageAttachment {
+            key: "image:host-quote".to_owned(),
+            file: None,
+            url: Some("https://example.test/host-quote.png".to_owned()),
+        }];
+        let waiter =
+            kovi::tokio::spawn(
+                async move { super::describe_quoted_images_awaiting(&images).await },
+            );
+        kovi::tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            crate::media_context::caption_in_flight("image:host-quote"),
+            "host quote path must kick off captioning for a message-id image"
+        );
+        crate::media_context::caption_memo().insert("image:host-quote", "引用图说明".to_owned());
+        let text = waiter.await.expect("join");
+        assert!(
+            text.contains("引用图说明"),
+            "host quote must wait for the caption instead of leaving the image unseen: {text}"
+        );
+
+        crate::media_context::caption_memo().forget_for_test("image:host-quote");
+        crate::image_caption::reset_for_test();
+        crate::media_context::clear_message_image_bindings_for_test();
+        crate::config::install(previous).expect("restore config");
     }
 }

@@ -2308,7 +2308,10 @@ impl CoreBridge {
             return EnqueueOutcome::SkippedInvalid;
         };
         message.quiet_judge_deferred = quiet_judge_deferred;
-        message.text = expand_inbound_forwards(message.text, event).await;
+        let expanded = expand_inbound_media(&message.text, &event.message, &event.api_tx).await;
+        message.text = expanded.text;
+        message.vision_attachments = expanded.images;
+        attach_quoted_snapshot(&mut message, &event.api_tx).await;
         message.incoming_admission = Some(incoming_admission);
         message.sender_is_admin = sender_is_admin;
         self.send_reliably(message).await
@@ -2341,6 +2344,10 @@ impl CoreBridge {
         let Some(mut message) = InboundMessage::from_private(event) else {
             return EnqueueOutcome::SkippedInvalid;
         };
+        let expanded = expand_inbound_media(&message.text, &event.message, &event.api_tx).await;
+        message.text = expanded.text;
+        message.vision_attachments = expanded.images;
+        attach_quoted_snapshot(&mut message, &event.api_tx).await;
         message.incoming_admission = Some(incoming_admission);
         self.send_reliably(message).await
     }
@@ -3201,6 +3208,9 @@ struct InboundMessage {
     /// are bound to the Core MessageId in a bounded one-shot cache and never
     /// enter the platform-neutral event or persistent state.
     vision_attachments: Vec<crate::vision::ImageAttachment>,
+    /// Quoted message resolved before the Core turn: the local seen-message
+    /// cache, or `get_msg` when the quote is only a platform id.
+    quoted: Option<crate::media_context::QuotedSnapshot>,
     timestamp: DateTime<Utc>,
     addressed_to_agent: bool,
     /// 消息带着 at/reply 段、但那些段落指向的是别人（不是芸汐）。
@@ -3322,6 +3332,7 @@ impl InboundMessage {
             text,
             attachments,
             vision_attachments,
+            quoted: None,
             sender_names: crate::yunxi::memory_writeback::SenderNames::from_raw(
                 event.sender.card.as_deref(),
                 event.sender.nickname.as_deref(),
@@ -3372,6 +3383,7 @@ impl InboundMessage {
             text,
             attachments,
             vision_attachments,
+            quoted: None,
             sender_names: crate::yunxi::memory_writeback::SenderNames::from_raw(
                 None,
                 Some(&event.get_sender_nickname()),
@@ -3438,6 +3450,7 @@ impl InboundMessage {
             text,
             attachments,
             vision_attachments,
+            quoted: None,
             sender_names,
             timestamp,
         })
@@ -5512,6 +5525,30 @@ async fn resolve_and_submit_inner(
         message.external_message_id,
         &message.vision_attachments,
     );
+    if let Some(external_message_id) = message.external_message_id {
+        crate::media_context::remember_seen_message(
+            quote_scope(message.address),
+            external_message_id,
+            &message.text,
+            &message.vision_attachments,
+        );
+    }
+    if let Some(quoted) = message.quoted.clone() {
+        let quoted_core_message_id = reply_reference.map(|reference| reference.message_id);
+        kovi::log::info!(
+            "Yunxi quote caption kickoff: turn_message_id={} reply_external_id={} quoted_core_bound={} images={}",
+            message_id,
+            quoted.external_message_id,
+            quoted_core_message_id.is_some(),
+            quoted.images.len(),
+        );
+        crate::media_context::adopt_quoted_snapshot(
+            conversation_id,
+            message_id,
+            quoted_core_message_id,
+            quoted,
+        );
+    }
     if let Some(external_message_id) = message.external_message_id
         && let Some(message_store) = message_store
         && let Err(error) = message_store
@@ -5967,25 +6004,176 @@ fn bounded_text(value: &str) -> String {
     bounded
 }
 
-async fn expand_inbound_forwards(text: String, event: &GroupMsgEvent) -> String {
+struct ExpandedInbound {
+    text: String,
+    images: Vec<crate::vision::ImageAttachment>,
+}
+
+async fn expand_inbound_media(
+    text: &str,
+    message: &Message,
+    api_tx: &mpsc::Sender<kovi::types::ApiAndOneshot>,
+) -> ExpandedInbound {
+    let direct = crate::vision::extract_image_attachments(message);
     let config = crate::config::get();
     let vision = config.vision();
     if !vision.forward_expand_enabled() {
-        return text;
+        return ExpandedInbound {
+            text: text.to_owned(),
+            images: direct,
+        };
     }
-    let ids = crate::media_context::forward_ids(&event.message);
+    let ids = crate::media_context::forward_ids(message);
     if ids.is_empty() {
-        return text;
+        return ExpandedInbound {
+            text: text.to_owned(),
+            images: direct,
+        };
     }
-    crate::media_context::expand_forwards_in_text(
-        &text,
+    let expansion = crate::media_context::expand_forwards_in_text(
+        text,
         &ids,
         vision.forward_expand_timeout_ms(),
         vision.forward_expand_max_nodes() as usize,
         vision.forward_expand_max_chars() as usize,
-        |id| fetch_forward_msg(&event.api_tx, id),
+        |id| fetch_forward_msg(api_tx, id),
     )
-    .await
+    .await;
+    ExpandedInbound {
+        text: bounded_text(&expansion.text),
+        images: crate::media_context::ordered_inbound_images(
+            message,
+            &expansion.images_per_forward,
+        ),
+    }
+}
+
+fn quote_scope(address: ConversationAddress) -> crate::media_context::QuoteScope {
+    match address {
+        ConversationAddress::Group { group_id } => crate::media_context::QuoteScope {
+            is_private: false,
+            scope_id: group_id,
+        },
+        ConversationAddress::Direct { peer_user_id, .. } => crate::media_context::QuoteScope {
+            is_private: true,
+            scope_id: peer_user_id,
+        },
+    }
+}
+
+fn sticker_scope_for(address: ConversationAddress) -> crate::sticker_memory::StickerScope {
+    match address {
+        ConversationAddress::Group { group_id } => {
+            crate::sticker_memory::StickerScope::Group(group_id)
+        }
+        ConversationAddress::Direct { peer_user_id, .. } => {
+            crate::sticker_memory::StickerScope::Private(peer_user_id)
+        }
+    }
+}
+
+const QUOTE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Quote segments carry only a message id. Use the seen-message cache, and
+/// `get_msg` when the body and images are not there, so captioning can start
+/// before the Core turn.
+async fn attach_quoted_snapshot(
+    message: &mut InboundMessage,
+    api_tx: &mpsc::Sender<kovi::types::ApiAndOneshot>,
+) {
+    let Some(reply_id) = message.reply_to_external_message_id else {
+        return;
+    };
+    let scope = quote_scope(message.address);
+    let cached = crate::media_context::lookup_seen_message(scope, reply_id);
+    if let Some(hit) = cached
+        .clone()
+        .filter(crate::media_context::quote_snapshot_usable)
+    {
+        kovi::log::info!(
+            "Yunxi quoted message: reply_external_id={} source=cache images={} chars={}",
+            reply_id,
+            hit.images.len(),
+            hit.text.chars().count(),
+        );
+        message.quoted = Some(hit);
+        return;
+    }
+    let fetched = fetch_quote_snapshot(api_tx, reply_id, message.address).await;
+    let Some(snapshot) = crate::media_context::prefer_cached_quote(cached, fetched) else {
+        kovi::log::info!(
+            "Yunxi quoted message unavailable: reply_external_id={} action=continue_without_quote_body",
+            reply_id,
+        );
+        return;
+    };
+    kovi::log::info!(
+        "Yunxi quoted message: reply_external_id={} source=get_msg images={} chars={}",
+        reply_id,
+        snapshot.images.len(),
+        snapshot.text.chars().count(),
+    );
+    message.quoted = Some(snapshot);
+}
+
+async fn fetch_quote_snapshot(
+    api_tx: &mpsc::Sender<kovi::types::ApiAndOneshot>,
+    reply_id: i64,
+    address: ConversationAddress,
+) -> Option<crate::media_context::QuotedSnapshot> {
+    let requested = i32::try_from(reply_id).ok()?;
+    let data = match kovi::tokio::time::timeout(QUOTE_LOOKUP_TIMEOUT, fetch_msg(api_tx, reply_id))
+        .await
+    {
+        Ok(Ok(data)) => data,
+        Ok(Err(error)) => {
+            kovi::log::info!("Yunxi get_msg failed: reply_external_id={reply_id} error={error}");
+            return None;
+        }
+        Err(_) => {
+            kovi::log::info!("Yunxi get_msg timed out: reply_external_id={reply_id}");
+            return None;
+        }
+    };
+    let fetched = crate::sticker_memory::fetched_message_from_get_msg(
+        &data,
+        requested,
+        sticker_scope_for(address),
+    )
+    .ok()?;
+    let plain = crate::sticker_memory::quoted_message_plain_text(&fetched.message);
+    let composed = crate::media_context::compose_inbound_text(&plain, &fetched.message);
+    let expanded = expand_inbound_media(&composed, &fetched.message, api_tx).await;
+    Some(crate::media_context::QuotedSnapshot {
+        external_message_id: reply_id,
+        text: bounded_text(&expanded.text),
+        images: expanded.images,
+    })
+}
+
+async fn fetch_msg(
+    api_tx: &mpsc::Sender<kovi::types::ApiAndOneshot>,
+    message_id: i64,
+) -> Result<kovi::serde_json::Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    let request = kovi::bot::SendApi::new(
+        "get_msg",
+        kovi::serde_json::json!({ "message_id": message_id }),
+    );
+    api_tx
+        .send((request, Some(response_tx)))
+        .await
+        .map_err(|_| "get_msg queue closed".to_owned())?;
+    let response = response_rx
+        .await
+        .map_err(|_| "get_msg no response".to_owned())?
+        .map_err(|rejected| {
+            format!(
+                "get_msg status={} retcode={}",
+                rejected.status, rejected.retcode
+            )
+        })?;
+    Ok(response.data)
 }
 
 async fn fetch_forward_msg(
@@ -6914,6 +7102,7 @@ mod tests {
             text: "hello".to_string(),
             attachments: Vec::new(),
             vision_attachments: Vec::new(),
+            quoted: None,
             sender_names: crate::yunxi::memory_writeback::SenderNames::from_raw(
                 Some("测试说话人"),
                 None,
@@ -6933,6 +7122,136 @@ mod tests {
             sender_is_admin: false,
             quiet_judge_deferred: false,
         }
+    }
+
+    /// A reply that only carries a message id must `get_msg` when the body is
+    /// not cached, keep that message's images, and skip the call once cached.
+    /// A payload from another chat is dropped.
+    #[kovi::tokio::test]
+    #[allow(clippy::await_holding_lock)] // serializes config and the seen-message cache for the whole lookup
+    async fn quote_id_cache_miss_calls_get_msg_and_keeps_the_image() {
+        let _lock = crate::config::config_test_lock();
+        let peer = 880_023_i64;
+        let reply_id = 880_023_001_i64;
+        let scope = crate::media_context::QuoteScope {
+            is_private: true,
+            scope_id: peer,
+        };
+        assert!(
+            crate::media_context::lookup_seen_message(scope, reply_id).is_none(),
+            "this id must start as a cache miss"
+        );
+
+        let mut message = inbound(
+            ConversationAddress::Direct {
+                self_id: 1,
+                peer_user_id: peer,
+            },
+            true,
+        );
+        message.reply_to_external_message_id = Some(reply_id);
+        let (api_tx, mut api_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(2);
+        let responder = kovi::tokio::spawn(async move {
+            let (request, reply) = api_rx.recv().await.expect("get_msg request");
+            assert_eq!(request.action, "get_msg");
+            assert_eq!(request.params["message_id"].as_i64(), Some(reply_id));
+            let payload = json!({
+                "message_id": reply_id,
+                "message_type": "private",
+                "user_id": peer,
+                "sender": {"user_id": peer, "nickname": "甲"},
+                "message": [
+                    {"type": "text", "data": {"text": "这是什么"}},
+                    {"type": "image", "data": {
+                        "file_unique": "quoted-gap",
+                        "url": "https://example.test/quoted-gap.png"
+                    }}
+                ]
+            });
+            reply
+                .expect("get_msg oneshot")
+                .send(Ok(kovi::bot::ApiReturn {
+                    status: "ok".to_owned(),
+                    retcode: 0,
+                    data: payload,
+                    echo: String::new(),
+                }))
+                .expect("get_msg response");
+            assert!(
+                api_rx.try_recv().is_err(),
+                "a cache miss fetches the quoted message once"
+            );
+        });
+        super::attach_quoted_snapshot(&mut message, &api_tx).await;
+        responder.await.expect("responder");
+        let quoted = message.quoted.expect("fetched quote");
+        assert_eq!(quoted.external_message_id, reply_id);
+        assert!(quoted.text.contains("这是什么"), "{}", quoted.text);
+        assert!(
+            quoted.text.contains(crate::media_context::UNVIEWED_IMAGE),
+            "{}",
+            quoted.text
+        );
+        assert_eq!(quoted.images.len(), 1);
+        assert_eq!(quoted.images[0].key, "image:quoted-gap");
+
+        crate::media_context::remember_seen_message(scope, reply_id, &quoted.text, &quoted.images);
+        let (api_tx, mut api_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+        let mut again = inbound(
+            ConversationAddress::Direct {
+                self_id: 1,
+                peer_user_id: peer,
+            },
+            true,
+        );
+        again.reply_to_external_message_id = Some(reply_id);
+        super::attach_quoted_snapshot(&mut again, &api_tx).await;
+        assert!(
+            api_rx.try_recv().is_err(),
+            "a usable cache must not call get_msg"
+        );
+        assert_eq!(
+            again.quoted.expect("cached quote").images[0].key,
+            "image:quoted-gap"
+        );
+
+        let foreign = reply_id + 1;
+        let mut foreign_message = inbound(
+            ConversationAddress::Direct {
+                self_id: 1,
+                peer_user_id: peer,
+            },
+            true,
+        );
+        foreign_message.reply_to_external_message_id = Some(foreign);
+        let (api_tx, mut api_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+        let responder = kovi::tokio::spawn(async move {
+            let (request, reply) = api_rx.recv().await.expect("get_msg request");
+            assert_eq!(request.action, "get_msg");
+            reply
+                .expect("get_msg oneshot")
+                .send(Ok(kovi::bot::ApiReturn {
+                    status: "ok".to_owned(),
+                    retcode: 0,
+                    data: json!({
+                        "message_id": foreign,
+                        "message_type": "group",
+                        "group_id": 999,
+                        "message": [{
+                            "type": "image",
+                            "data": {"file_unique": "other-chat", "file": "x.png"}
+                        }]
+                    }),
+                    echo: String::new(),
+                }))
+                .expect("get_msg response");
+        });
+        super::attach_quoted_snapshot(&mut foreign_message, &api_tx).await;
+        responder.await.expect("responder");
+        assert!(
+            foreign_message.quoted.is_none(),
+            "a quote from another chat must not become this turn's image"
+        );
     }
 
     /// 宿主那份**规则读法**与 Core 的**退回推导**必须给出同一个答案。
