@@ -17,10 +17,10 @@ use crate::model::tool_access::{
 use crate::model::{
     MessageDestination, MessageTransport, OutgoingCommitRejection, OutgoingSource, OutgoingToken,
     ReplyScope, ToolExecutionContext, action_outgoing_fingerprint, begin_outgoing_commit,
-    contextual_outgoing_fingerprint, find_prepared_outgoing, find_prepared_outgoing_by_fingerprint,
-    finish, is_current, mark_active, mark_outgoing_failed, outgoing_fingerprint,
-    prepare_proactive_outgoing_if_idle_with_semantic_preview, record_standalone_bot_message,
-    tool_registry,
+    begin_protected_outgoing_commit, contextual_outgoing_fingerprint, find_prepared_outgoing,
+    find_prepared_outgoing_by_fingerprint, finish, is_current, mark_active, mark_outgoing_failed,
+    outgoing_fingerprint, prepare_proactive_outgoing_if_idle_with_semantic_preview,
+    record_standalone_bot_message, tool_registry,
 };
 use kovi::bot::message::Segment;
 use kovi::serde_json::json;
@@ -907,11 +907,22 @@ impl QqActionAdapter {
                 None => {}
             }
         }
+        // 必办 / 本轮产出已经准入。Host 上的后续回合仍握着 `active_incoming`，
+        // 语义改写会换代；普通提交会把这条已生成的回复标成 Superseded，然后记
+        // `outgoing_superseded_before_revalidation`（2026-10-23 群 784469488）。
+        // 保护提交在换代时改挂当前票据，前面的回复继续发出去。主动消息不走这条。
+        // 不能在提交里拆预留：拆掉之后后续回合的语义判定会过期，跟进本身被丢掉。
         let precommit = match with_send_stage_budget(
             SEND_STAGE_COMMIT,
             SEND_STAGE_COMMIT_BUDGET,
             expected_conversation_id,
-            begin_outgoing_commit(outgoing),
+            async {
+                if must_handle {
+                    begin_protected_outgoing_commit(outgoing).await
+                } else {
+                    begin_outgoing_commit(outgoing).await
+                }
+            },
         )
         .await
         .ok_or_else(|| send_stage_timeout_error(SEND_STAGE_COMMIT))?
