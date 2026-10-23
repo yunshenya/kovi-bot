@@ -432,6 +432,18 @@ exclude_own_outgoing_secs = 300
 # 召回账本：过线候选 ∪ 综合分最高的 N 行，再截到硬上限。评估仍看得到近失。
 recall_ledger_top_n = 16
 recall_ledger_max_rows = 48
+# 词面证据门槛（千分比，默认 250 ≈ 0.25）。只计候选池里不够常见的命中词：
+# 铺满候选池的常见词贡献 0，不能单靠它们过门。新鲜度和重要度只给已经过门的
+# 结果排序，不能把弱匹配抬进去。语义相似度仍走 retrieval_min_score_millis，
+# 够高时可以单独过门。调高则更挑剔（要更罕见的命中），调低则更容易放过弱重叠。
+retrieval_evidence_min_millis = 250
+# 对话 / 事件 / 情绪的新鲜度半衰期（天）。分数约等于 2^(-天数/半衰期)。
+# 默认 30：一个月前的闲聊大约还剩一半，两个月大约四分之一。
+retrieval_freshness_half_life_days = 30
+# 档案 / 事实 / 偏好用更长的半衰期，不跟闲聊一起淡。默认 3650 天，一个月几乎不动。
+# 填 0 表示这类完全不随时间变淡。
+# 同一 fact key 只留最新一条：档案的 subject，或偏好/事实上的标签 fact_key:<键>。
+retrieval_fact_freshness_half_life_days = 3650
 
 [mind]
 enabled = true

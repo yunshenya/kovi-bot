@@ -166,6 +166,20 @@ pub struct MemoryConfig {
     recall_ledger_top_n: usize,
     /// 单次召回写入账本的硬上限（默认 48）。过线 ∪ top N 之后再截断。
     recall_ledger_max_rows: usize,
+    /// 词面证据门槛（千分比，默认 250 ≈ 0.25）。
+    ///
+    /// 只统计候选池里不够常见的命中词。铺满候选池的常见词贡献 0，新鲜度和重要度
+    /// 只负责给已经过门的结果排序，不能单独把弱匹配放进来。语义相似度仍走
+    /// [`Self::retrieval_min_score_millis`]，够高时可以单独过门。
+    retrieval_evidence_min_millis: u32,
+    /// 对话、事件、情绪的新鲜度半衰期（天，默认 30）。
+    ///
+    /// 新鲜度约为 `2^(-天数/半衰期)`。调大则旧闲聊掉得慢，调小则更快让位给新对话。
+    retrieval_freshness_half_life_days: f32,
+    /// 档案、事实、偏好的新鲜度半衰期（天，默认 3650）。
+    ///
+    /// 长期事实不跟闲聊用同一条衰减。填 0 表示这类完全不随时间变淡。
+    retrieval_fact_freshness_half_life_days: f32,
 }
 
 impl MemoryConfig {
@@ -299,6 +313,9 @@ impl MemoryConfig {
         policy.exclude_own_outgoing_secs = self.exclude_own_outgoing_secs.clamp(0, 3_600);
         policy.recall_ledger_top_n = self.recall_ledger_top_n.clamp(1, 128);
         policy.recall_ledger_max_rows = self.recall_ledger_max_rows.clamp(1, 256);
+        policy.evidence_min = self.retrieval_evidence_min_millis.min(1_000) as f32 / 1_000.0;
+        policy.freshness_half_life_days = self.retrieval_freshness_half_life_days;
+        policy.fact_freshness_half_life_days = self.retrieval_fact_freshness_half_life_days;
         policy
     }
 
@@ -517,6 +534,25 @@ impl MemoryConfig {
                 "memory.recall_ledger_max_rows 必须在 1 到 256 之间"
             ));
         }
+        if !(1..=1_000).contains(&self.retrieval_evidence_min_millis) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_evidence_min_millis 必须在 1 到 1000 之间"
+            ));
+        }
+        if !self.retrieval_freshness_half_life_days.is_finite()
+            || !(1.0..=3_650.0).contains(&self.retrieval_freshness_half_life_days)
+        {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_freshness_half_life_days 必须在 1 到 3650 天之间"
+            ));
+        }
+        if !self.retrieval_fact_freshness_half_life_days.is_finite()
+            || !(0.0..=36_500.0).contains(&self.retrieval_fact_freshness_half_life_days)
+        {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_fact_freshness_half_life_days 必须在 0 到 36500 天之间（0 表示长期事实不衰减）"
+            ));
+        }
         Ok(())
     }
 }
@@ -574,6 +610,9 @@ impl Default for MemoryConfig {
             exclude_own_outgoing_secs: 300,
             recall_ledger_top_n: 16,
             recall_ledger_max_rows: 48,
+            retrieval_evidence_min_millis: 250,
+            retrieval_freshness_half_life_days: 30.0,
+            retrieval_fact_freshness_half_life_days: 3_650.0,
         }
     }
 }
@@ -627,6 +666,10 @@ mod tests {
         assert_eq!(policy.exclude_own_outgoing_secs, 300);
         assert_eq!(policy.recall_ledger_top_n, 16);
         assert_eq!(policy.recall_ledger_max_rows, 48);
+        assert!((policy.evidence_min - 0.25).abs() < f32::EPSILON);
+        assert!((policy.freshness_half_life_days - 30.0).abs() < f32::EPSILON);
+        assert!((policy.fact_freshness_half_life_days - 3_650.0).abs() < f32::EPSILON);
+        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -641,6 +684,9 @@ mod tests {
         assert_eq!(policy.exclude_own_outgoing_secs, 300);
         assert_eq!(policy.recall_ledger_top_n, 16);
         assert_eq!(policy.recall_ledger_max_rows, 48);
+        assert!((policy.evidence_min - 0.25).abs() < f32::EPSILON);
+        assert!((policy.freshness_half_life_days - 30.0).abs() < f32::EPSILON);
+        assert!((policy.fact_freshness_half_life_days - 3_650.0).abs() < f32::EPSILON);
         assert!((policy.near_duplicate_jaccard - 0.8).abs() < f32::EPSILON);
         assert!((policy.near_duplicate_cosine - 0.95).abs() < f32::EPSILON);
 

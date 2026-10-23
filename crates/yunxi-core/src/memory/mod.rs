@@ -31,12 +31,14 @@ pub use promotion::{
     promote_episodes_into, promoted_memory,
 };
 pub use retrieval::{
-    DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
-    DEFAULT_RETRIEVAL_WINDOW_TURNS, FormedRetrievalQuery, LEGACY_RETRIEVAL_POLICY,
-    OWN_OUTGOING_TAG, RetrievalDecision, RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts,
-    SEMANTIC_RETRIEVAL_POLICY, ScoredMemory, apply_injection_budget, discovery_terms,
-    eval_selection, form_retrieval_query, is_recent_own_outgoing, ledger_records_for_eval,
-    legacy_select_memories, query_information, query_is_uninformative, select_memories,
+    DEFAULT_EVIDENCE_MIN, DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_FACT_FRESHNESS_HALF_LIFE_DAYS,
+    DEFAULT_FRESHNESS_HALF_LIFE_DAYS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, FACT_KEY_TAG_PREFIX, FormedRetrievalQuery,
+    LEGACY_RETRIEVAL_POLICY, OWN_OUTGOING_TAG, RetrievalDecision, RetrievalEvalScores,
+    RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY, ScoredMemory,
+    apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
+    is_recent_own_outgoing, latest_by_fact_key, ledger_records_for_eval, legacy_select_memories,
+    query_information, query_is_uninformative, select_memories,
 };
 
 use crate::identity::{ConversationId, MemoryId, PersonId};
@@ -1003,7 +1005,7 @@ pub async fn remember_standing_requirement(
 /// 的措辞（怎么向模型交代这一段）仍然归宿主。
 #[must_use]
 pub fn profile_lines(profile: &[Memory]) -> Vec<String> {
-    profile
+    retrieval::latest_by_fact_key(profile)
         .iter()
         .take(MAX_PERSON_PROFILE_FACTS)
         .map(|memory| {
