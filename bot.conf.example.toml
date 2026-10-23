@@ -67,6 +67,13 @@ main_admin_daily_limit = 2
 # 好奇在动机选择上是最后一位，不会挤掉 check_in / follow_up；它挤占的是当日总预算
 # ——多发一条好奇，后面就少一条额度给真正要紧的关怀与跟进。默认 50 = 最多用掉一半。
 curiosity_share_percent = 50
+# 主动开口的反响反馈：开口后 uptake_window 内有人接就短暂缩短下次间隔，没人接就拉长；
+# 连续状态按半衰期回落，不是开关。乘数范围 [min_multiplier, max_backoff]。
+reception_feedback_enabled = true
+reception_uptake_window_secs = 1800
+reception_half_life_secs = 21600
+reception_max_backoff = 3.0
+reception_min_multiplier = 0.6
 target_cooldown_secs = 21600
 # 私聊：对方最近主动互动过就先不追加主动消息。
 recent_interaction_cooldown_secs = 7200

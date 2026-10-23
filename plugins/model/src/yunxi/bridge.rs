@@ -5721,6 +5721,21 @@ async fn resolve_and_submit_inner(
         );
     }
     if matches!(admission, Admission::Accepted) {
+        // 主动开口的反响：私聊里对方回话、群里有人冲她来，都算"接住了"。
+        let (reception_target, engaged) = match message.address {
+            ConversationAddress::Group { group_id } => (
+                crate::proactive_reception::group_target(group_id),
+                message.addressed_to_agent
+                    || message.explicit_request
+                    || message.planner_attention_requested
+                    || recent_agent_reply,
+            ),
+            ConversationAddress::Direct { peer_user_id, .. } => (
+                crate::proactive_reception::private_target(peer_user_id),
+                true,
+            ),
+        };
+        crate::proactive_reception::note_inbound(&reception_target, message.timestamp, engaged);
         if message.address.kind() == ConversationKind::Group {
             super::autonomous::observe_group_activity(conversation_id, message.timestamp);
         }

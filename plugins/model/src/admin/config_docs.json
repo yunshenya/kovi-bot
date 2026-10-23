@@ -501,6 +501,22 @@
       "doc": "用户最近主动互动后，暂不追加主动私聊的时间。",
       "hint": "私聊：对方最近主动互动过就先不追加主动消息。"
     },
+    "proactive.reception_feedback_enabled": {
+      "doc": "主动开口的\"反响\"反馈（默认开）。 每个目标（群 / 人）一条连续状态 `reception ∈ [-1, 1]`，按半衰期回落到 0： 主动开口后 `reception_uptake_window_secs` 内有人接（私聊：对方回话；群聊： 有人点名 / 引用 / 明确对她说）就往正向拉，窗口过了没人接就往负向拉。 目标冷却乘上 `max_backoff^(-r)`（r<0）或 `min_multiplier^r`（r>0）—— 没人接时下一次间隔变长，刚被接住时短暂变短。是连续调制，不是开关。",
+      "hint": "主动开口的反响反馈：开口后 uptake_window 内有人接就短暂缩短下次间隔，没人接就拉长； 连续状态按半衰期回落，不是开关。乘数范围 [min_multiplier, max_backoff]。"
+    },
+    "proactive.reception_half_life_secs": {
+      "doc": "`reception` 回落到一半所需时间（秒）。"
+    },
+    "proactive.reception_max_backoff": {
+      "doc": "一直没人接时，目标冷却最多拉长到几倍（≥ 1）。"
+    },
+    "proactive.reception_min_multiplier": {
+      "doc": "刚被热情接住时，目标冷却最多缩到几倍（0 < x ≤ 1）。"
+    },
+    "proactive.reception_uptake_window_secs": {
+      "doc": "主动开口后，多久之内的回应算\"接住了\"（秒）。"
+    },
     "proactive.target_cooldown_secs": {
       "doc": "同一个群组或用户再次收到主动消息前的最短间隔。"
     },
