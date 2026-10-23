@@ -34,6 +34,7 @@ OUTPUT = os.path.join(REPO_ROOT, "plugins", "model", "src", "admin", "config_doc
 # 结构体 -> TOML 分区路径。这份映射是配置树的形状本身（`ModelConfig` 的字段名 +
 # serde rename），只能人工维护；字段说明则全部由脚本提取。
 STRUCT_TO_SECTION = {
+    "CircadianConfig": "circadian",
     "IdentityConfig": "identity",
     "Prompt": "prompt",
     "ServerConfig": "server_config",

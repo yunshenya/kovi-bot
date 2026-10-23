@@ -32,6 +32,7 @@ use tracing::info;
 mod admin;
 mod agent_runs;
 mod agent_tasks;
+mod circadian;
 mod cognition;
 mod cognitive_model;
 mod consent;
@@ -72,6 +73,7 @@ mod world_sensors;
 pub use admin::AdminConfig;
 pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
+pub use circadian::CircadianConfig;
 pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use consent::ConsentConfig;
@@ -128,6 +130,8 @@ pub struct ModelConfig {
     silence: SilenceConfig,
     /// Lasting feelings toward people / group atmosphere (speak + proactive).
     feeling: FeelingConfig,
+    /// 双过程睡眠模型（作息）。没有开关，一直运行。
+    circadian: CircadianConfig,
     /// Dated shared experiences (behavioral episodes). Kill switch included.
     episode: EpisodeConfig,
     /// 长期记忆与短期上下文配置
@@ -224,6 +228,7 @@ impl ModelConfig {
         self.shadow.validate()?;
         self.silence.validate()?;
         self.feeling.validate()?;
+        self.circadian.validate()?;
         self.episode.validate()?;
         self.memory.validate()?;
         self.mind.validate()?;
@@ -300,6 +305,10 @@ impl ModelConfig {
 
     pub fn silence(&self) -> &SilenceConfig {
         &self.silence
+    }
+
+    pub fn circadian(&self) -> &CircadianConfig {
+        &self.circadian
     }
 
     pub fn feeling(&self) -> &FeelingConfig {

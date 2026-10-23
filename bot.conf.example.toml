@@ -1338,3 +1338,31 @@ max_burst_turns = 24
 callback_enabled = false
 callback_min_salience = 0.8
 callback_min_relationship_level = 3
+
+[circadian]
+# 作息：Borbély 双过程睡眠模型（过程 S 睡眠压力 × 过程 C 昼夜节律，带滞回）。
+# 没有开关——和人一样一直在运行；紧急回退靠回滚部署。
+# 睡着时：消息先收着不回，醒来按会话挑着回；主人短时间内连叫 urgent_owner_mentions
+# 次（其他人 urgent_other_mentions 次）会把她叫醒。困时不主动开口、插话变少。
+# qq_call.outgoing_quiet_hours 仍是主动开口/外呼的显式覆盖，与作息取并集。
+# sleep_midpoint_hour 只是**先验**：首次建状态时写入，之后相位按她社交世界的
+# 活跃时段缓慢自我校准（多日平均、可塑性随时间下降、最多偏离先验 ±3 小时）。
+# 改它不会覆盖已学到的相位（存档在 Redis `circadian` 哈希里）。
+sleep_midpoint_hour = 5.0
+utc_offset_hours = 8
+daily_jitter_minutes = 30.0
+upper_threshold = 0.6
+lower_threshold = 0.17
+circadian_amplitude = 0.1
+wake_rise_half_life_hours = 12.6
+sleep_decay_half_life_hours = 2.9
+load_per_message = 0.0015
+arousal_per_message = 0.01
+arousal_cap = 0.3
+arousal_half_life_minutes = 20.0
+drowsy_alertness = 0.25
+urgent_owner_mentions = 2
+urgent_other_mentions = 5
+urgent_window_secs = 300
+wake_reply_max_scopes = 4
+tick_secs = 60

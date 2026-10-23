@@ -52,6 +52,8 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
         // 卡住时页面要能自己说出来：哪个会话、排队几条、最老一条等了多久、
         // 排空任务还在不在、这个回合活了多久。
         "waiting_room": waiting_room,
+        // 作息（双过程睡眠模型）：S / C / 警觉度 / 学到的相位 / 睡着时扣下的消息数。
+        "circadian": crate::circadian::status_json(),
         "cognitive": {
             "recent_state_transitions": recent_state_transitions(),
             "capacity": STATE_TRANSITION_CAPACITY,

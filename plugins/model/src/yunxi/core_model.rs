@@ -9947,6 +9947,13 @@ impl ModelBackend for KoviModelBackend {
             // 紧跟逐轮块之后，这里一并归入尾段——**相对顺序一个字都不动**，
             // 只是整段挪到用户原文之后。
             turn_blocks.extend(reply_context);
+            // 作息：困 / 刚醒时把警觉度当一条事实放进尾段（不在稳定头里，不破前缀缓存）。
+            if let Some(fact) = crate::circadian::context_fact() {
+                turn_blocks.push(BotMemory {
+                    role: Roles::Data,
+                    content: fact,
+                });
+            }
             if let Some(block) = reply_image_subject_block {
                 turn_blocks.push(BotMemory {
                     role: Roles::System,
