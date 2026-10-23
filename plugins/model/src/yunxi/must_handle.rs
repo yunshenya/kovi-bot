@@ -279,6 +279,9 @@ where
 /// 没有任何一道门认领的沉默。出现就说明又有一条静默出口没接上账本。
 pub(crate) const UNATTRIBUTED: &str = "unattributed";
 
+/// 规划器说要发，投递却没有 `[sent]`。不是模型选择沉默。
+pub(crate) const DELIVERY_NOT_SENT: &str = "delivery_not_sent";
+
 /// 第二道门的票据 / 节奏出口：它们不是"她选择不说"，而是基础设施没让她说。
 const GATE_DROP_REASONS: &[&str] = &[
     UNATTRIBUTED,
@@ -291,6 +294,7 @@ const GATE_DROP_REASONS: &[&str] = &[
     "planner_error",
     "retry_submit_failed",
     "retry_evicted",
+    DELIVERY_NOT_SENT,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +420,49 @@ impl Drop for LedgerClaim {
             ledger.settle(key, false);
         }
     }
+}
+
+static PENDING_DELIVERY: LazyLock<Mutex<HashMap<yunxi_core::EventId, MustHandleTrace>>> =
+    LazyLock::new(Mutex::default);
+
+/// 规划器已经决定开口，但消息还没进发送。结论先押在这里，等观察者看到
+/// 真正的 `[sent]` 再写成 `replied*`。没发出去就记 [`DELIVERY_NOT_SENT`] 并放掉占位。
+pub(crate) fn stash_pending_delivery(event_id: yunxi_core::EventId, trace: MustHandleTrace) {
+    let mut pending = PENDING_DELIVERY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.insert(event_id, trace);
+}
+
+/// `delivered` 为真才算答过。否则按没发出去结账，占位释放，同一条还能再答。
+pub(crate) fn outcome_after_delivery(
+    mut trace: MustHandleTrace,
+    delivered: bool,
+    now: Instant,
+) -> MustHandleOutcome {
+    if delivered {
+        trace.finish(PlannedTurn::Spoke, now)
+    } else {
+        trace.dropped(DELIVERY_NOT_SENT);
+        trace.finish(
+            PlannedTurn::Silent {
+                model_consulted: true,
+            },
+            now,
+        )
+    }
+}
+
+/// 取走押着的必办账。没有押账（普通沉默、已经在规划器里结过）返回 `None`。
+pub(crate) fn take_pending_delivery(
+    event_id: yunxi_core::EventId,
+    delivered: bool,
+) -> Option<MustHandleOutcome> {
+    let mut pending = PENDING_DELIVERY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let trace = pending.remove(&event_id)?;
+    Some(outcome_after_delivery(trace, delivered, Instant::now()))
 }
 
 /// 占住这条必办。账本锁坏了就放行：去重只是防重复，不能反过来挡住回复。
@@ -603,5 +650,53 @@ mod tests {
         let again = claim(key).expect("没答的那一轮要放掉占位，后面还能再处理");
         drop(again);
         assert!(claim(key).is_ok(), "回合被取消（占位被丢弃）也要放掉");
+    }
+
+    /// 规划器说开口不等于已经发出去。2026-10-23 的账本在 `[sent]` 之前就写了
+    /// `replied_after_deadline`，同时静默记忆又记了一轮没说。
+    #[test]
+    fn ledger_is_not_answered_until_a_real_send() {
+        let withheld_key = MustHandleKey::Message(yunxi_core::MessageId::new());
+        let mut withheld_trace = MustHandleTrace::default();
+        withheld_trace.forced(DeferReason::ScopeBusy);
+        withheld_trace.hold_claim(claim(withheld_key).expect("应能占住"));
+        let withheld = super::outcome_after_delivery(withheld_trace, false, Instant::now());
+        assert_eq!(withheld.outcome, "not_replied");
+        assert_eq!(withheld.reason, super::DELIVERY_NOT_SENT);
+        assert!(!withheld.answered());
+        assert!(withheld.alarming(), "没发出去是门的问题，不是模型沉默");
+        assert!(
+            claim(withheld_key).is_ok(),
+            "没发出去必须把占位放掉，同一条还能再答"
+        );
+
+        let sent_key = MustHandleKey::Message(yunxi_core::MessageId::new());
+        let mut sent_trace = MustHandleTrace::default();
+        sent_trace.forced(DeferReason::RateWindowFull);
+        sent_trace.hold_claim(claim(sent_key).expect("应能占住"));
+        let sent = super::outcome_after_delivery(sent_trace, true, Instant::now());
+        assert_eq!(sent.outcome, "replied_after_deadline");
+        assert!(sent.answered());
+        assert_ne!(sent.reason, "model_silent");
+        assert_eq!(
+            claim(sent_key).unwrap_err(),
+            Duplicate::AlreadyAnswered,
+            "真的发出去之后同一条不能再答一次"
+        );
+
+        let event_id = yunxi_core::EventId::new();
+        let stashed_key = MustHandleKey::Event(event_id);
+        let mut stashed = MustHandleTrace::default();
+        stashed.hold_claim(claim(stashed_key).expect("应能占住"));
+        super::stash_pending_delivery(event_id, stashed);
+        assert_eq!(
+            claim(stashed_key).unwrap_err(),
+            Duplicate::InFlight,
+            "发出去之前占位还在，不能被当成已经答过"
+        );
+        let taken = super::take_pending_delivery(event_id, false).expect("应能取回押着的账");
+        assert_eq!(taken.reason, super::DELIVERY_NOT_SENT);
+        assert!(claim(stashed_key).is_ok());
+        assert!(super::take_pending_delivery(event_id, true).is_none());
     }
 }

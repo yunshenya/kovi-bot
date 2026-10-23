@@ -4777,6 +4777,22 @@ impl CognitiveTurnObserver for KoviCoreObserver<'_> {
 impl KoviCoreObserver<'_> {
     /// Applies Core's verdict to the host's delivery, memory, and lease state.
     async fn on_turn_inner(&mut self, event: &WorldEvent, report: &TurnReport) {
+        // 规划器说开口时账先押着。这里才看有没有真的 `[sent]`：发出去才写
+        // `replied*`，没发出去记 `delivery_not_sent`，并且不要再补一条静默回合记忆。
+        let delivered = !report.delivered_replies.is_empty();
+        let mut skip_silent_memory = false;
+        let mut settle_delivery = |event_id| {
+            if let Some(outcome) = super::must_handle::take_pending_delivery(event_id, delivered) {
+                super::core_model::log_must_handle_outcome(event, outcome);
+                skip_silent_memory |= !outcome.answered();
+            }
+        };
+        settle_delivery(event.id());
+        if let Some(observed) = report.observed.as_ref()
+            && observed.event_id != event.id()
+        {
+            settle_delivery(observed.event_id);
+        }
         // **补交的回合走完了：她到底开没开口。**
         //
         // 补交那条路的日志到"已交给 Core 当候选"就断了，而**候选不等于开口**：
@@ -4868,7 +4884,7 @@ impl KoviCoreObserver<'_> {
                 if self.action_port.is_none() && report.autonomous_tick {
                     release_autonomous_claim_for_event(event);
                 }
-                self.record_planned(event, report, plan, actions, yielded)
+                self.record_planned(event, report, plan, actions, yielded, skip_silent_memory)
                     .await;
             }
             yunxi_core::TurnOutcome::Cancelled => {
@@ -4924,6 +4940,7 @@ impl KoviCoreObserver<'_> {
         plan: &yunxi_core::DecisionPlan,
         actions: &[yunxi_core::ActionResult],
         yielded: bool,
+        skip_silent_memory: bool,
     ) {
         let observation = report.observed.as_ref();
         let event_id = observation.map_or_else(|| event.id(), |observation| observation.event_id);
@@ -5019,6 +5036,12 @@ impl KoviCoreObserver<'_> {
                 writeback.record_delivered_turn(event_id, &reply).await;
             }
             crate::own_promise::observe_delivered_reply(event_id, &reply);
+        } else if skip_silent_memory {
+            // 正文生成了但没进 `[sent]`（例如出站被换代丢掉）。账本已经是
+            // `delivery_not_sent`，再写一条静默回合会让"没说"和"说了没发出去"叠在一起。
+            kovi::log::warn!(
+                "Yunxi silent turn memory skipped: event_id={event_id} reason=delivery_not_sent"
+            );
         } else {
             // 什么都没发出去：她读过、判了沉默的回合也留一条入站行，
             // 否则"读过的"一小时后消失，"没被抽样的噪声"反倒留着。

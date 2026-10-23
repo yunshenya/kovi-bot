@@ -31,7 +31,7 @@ use crate::yunxi::mind_runtime::{
 };
 use crate::yunxi::must_handle::{
     DeferPolicy, DeferReason, DeferStep, MustHandleKey, MustHandleOutcome, MustHandleTrace,
-    PlannedTurn,
+    PlannedTurn, stash_pending_delivery,
 };
 use anyhow::Result;
 use kovi::RuntimeBot;
@@ -1363,6 +1363,17 @@ pub(super) fn reply_text_leaks_internal_reasoning(content: &str) -> bool {
 #[cfg(test)]
 fn reply_text_is_turn_abstention(_content: &str) -> bool {
     false
+}
+
+/// 必办 / 点名回合上，模型写出的弃权说明不能当成沉默。
+///
+/// 线上 2026-10-23 群 784469488：@「你怎么不回她」被判成弃权，账本记
+/// `must-handle outcome=not_replied reason=model_silent`。普通回合仍走沉默；
+/// 必办留下一句短回复，让这一轮有可见正文，而不是再记一次模型沉默。
+pub(super) const MUST_HANDLE_ABSTENTION_REPLY: &str = "刚没接上，我在。";
+
+pub(super) fn visible_text_after_abstention(must_handle: bool) -> Option<&'static str> {
+    must_handle.then_some(MUST_HANDLE_ABSTENTION_REPLY)
 }
 
 /// Phrase lists are gone. Production uses the async outbound classifier.
@@ -7027,7 +7038,7 @@ fn log_must_handle_deadline(
     }
 }
 
-fn log_must_handle_outcome(event: &WorldEvent, outcome: MustHandleOutcome) {
+pub(crate) fn log_must_handle_outcome(event: &WorldEvent, outcome: MustHandleOutcome) {
     let (event_id, message_id, conversation_id) = must_handle_log_ids(event);
     if outcome.alarming() {
         kovi::log::warn!(
@@ -10452,17 +10463,34 @@ impl ModelBackend for KoviModelBackend {
                 )
                 .await
             {
-                crate::model::finish(ticket).await;
-                kovi::log::info!(
-                    "Yunxi Core abstention notice treated as silence: event_id={} conversation_id={} chars={}",
-                    input.event.id(),
-                    conversation_id_for_log(input),
-                    parsed_response.content.chars().count(),
-                );
-                return Ok(silent_with_interaction_cues(
-                    input,
-                    parsed_response.interaction_cues,
-                ));
+                match visible_text_after_abstention(must_handle) {
+                    Some(text) => {
+                        kovi::log::info!(
+                            "Yunxi Core must-handle abstention kept visible: event_id={} conversation_id={} chars={} action=short_reply",
+                            input.event.id(),
+                            conversation_id_for_log(input),
+                            parsed_response.content.chars().count(),
+                        );
+                        parsed_response.content = text.to_owned();
+                        spoke_for_turn.store(
+                            reply_text_has_semantic_content(&parsed_response.content),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    None => {
+                        crate::model::finish(ticket).await;
+                        kovi::log::info!(
+                            "Yunxi Core abstention notice treated as silence: event_id={} conversation_id={} chars={}",
+                            input.event.id(),
+                            conversation_id_for_log(input),
+                            parsed_response.content.chars().count(),
+                        );
+                        return Ok(silent_with_interaction_cues(
+                            input,
+                            parsed_response.interaction_cues,
+                        ));
+                    }
+                }
             }
             let refined_admission = if let Some(initial) = incoming_admission {
                 let incoming_impact = if explicit_message_count.is_some() {
@@ -11443,8 +11471,16 @@ impl ModelBackend for KoviModelBackend {
                     },
                     Err(_) => PlannedTurn::Failed,
                 };
-                let outcome = lock_trace(&must_handle_trace).finish(planned, Instant::now());
-                log_must_handle_outcome(&input.event, outcome);
+                // 开口先不结 `replied*`：投递可能还在等准入，最后被
+                // `outgoing_superseded_before_revalidation` 丢掉。等观察者看见
+                // 真正发出去，再写账；没发出去记 `delivery_not_sent`。
+                if matches!(planned, PlannedTurn::Spoke) {
+                    let trace = std::mem::take(&mut *lock_trace(&must_handle_trace));
+                    stash_pending_delivery(input.event.id(), trace);
+                } else {
+                    let outcome = lock_trace(&must_handle_trace).finish(planned, Instant::now());
+                    log_must_handle_outcome(&input.event, outcome);
+                }
             }
             // **第 3 步（决策皮层）的第一块砖**：把"权重写出来了没有"与
             // "代码发不发"并排记下来。§9 第 3 步的验收是"shadow 分歧逐条可解释"，
@@ -21126,6 +21162,31 @@ mod tests {
                 "无括号的正文不能被词表误杀：{text:?}"
             );
         }
+    }
+
+    /// 必办上的弃权要留下可见正文，不能再记成 `model_silent`。
+    /// 普通回合的弃权仍然没有替换文本，规划器继续走沉默。
+    #[test]
+    fn must_handle_abstention_stays_visible_and_is_not_model_silent() {
+        assert!(super::visible_text_after_abstention(false).is_none());
+        let visible = super::visible_text_after_abstention(true).expect("必办弃权要留下可见回复");
+        assert_ne!(visible, "留空。");
+        assert!(
+            reply_text_has_semantic_content(visible),
+            "短回复必须能当正文，否则这一轮还是会被收成沉默"
+        );
+        let spoke =
+            MustHandleTrace::default().outcome(PlannedTurn::Spoke, std::time::Instant::now());
+        assert_eq!(spoke.outcome, "replied");
+        assert_ne!(spoke.reason, "model_silent");
+        let silent = MustHandleTrace::default().outcome(
+            PlannedTurn::Silent {
+                model_consulted: true,
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(silent.reason, "model_silent");
+        assert_eq!(silent.outcome, "not_replied");
     }
 
     #[test]
