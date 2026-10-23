@@ -19,7 +19,7 @@ use yunxi_core::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
     MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStore, MemoryStoreError,
     MemoryStoreFuture, MindSource, RetrievalPolicy, SEMANTIC_RETRIEVAL_POLICY, discovery_terms,
-    lexical_terms, query_is_uninformative, select_memories,
+    latest_by_fact_key, lexical_terms, query_is_uninformative, select_memories,
 };
 
 /// 建表语句：**白名单与边界全部由 Core 拼出来**。
@@ -1214,6 +1214,7 @@ impl MemoryStore for PostgresMemoryStore {
                 }
                 return Ok(selected);
             }
+            memories = latest_by_fact_key(&memories);
             rank_memories(&mut memories, query.text(), &semantic_scores);
             memories.truncate(query.limit());
             record_recall(&memories);
@@ -1716,7 +1717,8 @@ fn recall_event_from_decision(
         .map(|(rank, item)| super::memory_recall_log::RecallRecord {
             memory_id: item.memory.id().into_uuid(),
             rank: u16::try_from(rank).unwrap_or(u16::MAX),
-            lexical: (item.idf * 100.0).round().clamp(0.0, 200.0) as u16,
+            // 词面分量是罕见命中证据（0..=100），不是 IDF 余弦。
+            lexical: (item.evidence * 100.0).round().clamp(0.0, 200.0) as u16,
             semantic_millis: (item.semantic * 1_000.0).round().clamp(0.0, 1_000.0) as i32,
             importance: item.memory.importance(),
             freshness: (item.recency * 100.0).round().clamp(0.0, 100.0) as u16,
