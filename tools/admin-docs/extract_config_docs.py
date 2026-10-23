@@ -43,6 +43,7 @@ STRUCT_TO_SECTION = {
     "MemoryConfig": "memory",
     "MindConfig": "mind",
     "MessageBatchConfig": "message_batch",
+    "PokeConfig": "poke",
     "MoodConfig": "mood",
     "TopicConfig": "topic",
     "TrafficConfig": "traffic",
@@ -90,6 +91,7 @@ ENUM_FIELDS = {
     "world_model.mode": ["disabled", "shadow", "active"],
     "model.turn_gate.mode": ["disabled", "shadow", "active"],
     "model.turn_gate.response_mode": ["disabled", "shadow", "active"],
+    "poke.strategy": ["immediate", "coalesce", "quiet"],
 }
 
 STRUCT_RE = re.compile(r"^pub struct ([A-Za-z0-9_]+)\b.*\{\s*$")

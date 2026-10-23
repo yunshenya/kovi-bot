@@ -1628,12 +1628,14 @@ pub(crate) fn refresh_executive_capability() {
 
 pub(crate) async fn begin_qq_user_data_erasure(user_id: i64) -> Result<bridge::UserDataErasure> {
     crate::quiet_commitment::erase_qq_user(user_id);
+    crate::poke::forget_user(user_id);
     let bridge = CORE_BRIDGE.get().context("Yunxi CoreBridge 尚未安装")?;
     bridge.begin_user_data_erasure(user_id).await
 }
 
 pub(crate) async fn begin_qq_group_data_erasure(group_id: i64) -> Result<bridge::GroupDataErasure> {
     crate::quiet_commitment::erase_qq_group(group_id);
+    crate::poke::forget_group(group_id);
     let bridge = CORE_BRIDGE.get().context("Yunxi CoreBridge 尚未安装")?;
     bridge.begin_group_data_erasure(group_id).await
 }

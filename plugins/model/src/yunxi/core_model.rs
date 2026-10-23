@@ -8541,7 +8541,17 @@ impl ModelBackend for KoviModelBackend {
                                 Some(message.message_id)
                             },
                         },
-                        core_message_prompt(message, sender_user_id, &sender_names),
+                        crate::poke::append_folded_note(
+                            match &conversation {
+                                QqConversation::Group { group_id } => {
+                                    crate::poke::PokeChat::Group(*group_id)
+                                }
+                                QqConversation::Private { user_id } => {
+                                    crate::poke::PokeChat::Private(*user_id)
+                                }
+                            },
+                            core_message_prompt(message, sender_user_id, &sender_names),
+                        ),
                         OutgoingSource::Reply,
                         message_turn_allows_tool_call(message),
                     )
@@ -8591,7 +8601,7 @@ impl ModelBackend for KoviModelBackend {
                     // 档位与话术都来自宿主自己的声明（`host_perception`）：Core 只知道
                     // "这件事该占她多少注意力"，所以这里不再问"这是什么事件"。声明过任务
                     // 提示的种类才有一句话要说，其余的在"必办"档下也只是让她想一轮。
-                    let Some(prompt) = host_perception::task_prompt(host.kind()) else {
+                    let Some(prompt) = host_perception::task_prompt(host) else {
                         lock_trace(&trace_for_turn).dropped("no_task_prompt");
                         return Ok(DecisionPlan::silent());
                     };
@@ -8599,13 +8609,7 @@ impl ModelBackend for KoviModelBackend {
                         lock_trace(&trace_for_turn).dropped("no_reply_target");
                         return Ok(DecisionPlan::silent());
                     };
-                    (
-                        None,
-                        reply_target,
-                        prompt.to_owned(),
-                        OutgoingSource::Proactive,
-                        false,
-                    )
+                    (None, reply_target, prompt, OutgoingSource::Proactive, false)
                 }
                 WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up => {
                     let Some(reply_target) = due_reply_target(input.event.scope()) else {
