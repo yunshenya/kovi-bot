@@ -42,6 +42,7 @@ mod owner_lock;
 mod paused_metrics;
 pub(crate) mod peer_context;
 pub(crate) mod planted_truth;
+mod portrait_prefix;
 pub(crate) mod proactive;
 pub(crate) mod proactive_state_store;
 mod prompt_gates;

@@ -162,7 +162,7 @@ pub(super) const INDEXES: [&str; 3] = [
 /// 前九条是"这一轮的形状"，后四条是"这条路今天开着吗"。放在同一张词表里，
 /// 是因为判据要问的是同一件事：**这条承载点这一窗口有没有机会出现**。
 /// 唱歌关掉的那一周，`core_sing` 不在场与"退役"无关。
-pub(super) const TURN_PATHS: [&str; 25] = [
+pub(super) const TURN_PATHS: [&str; 26] = [
     // **词表版本标记**：每一行都带它。它的用途只有一个——**判断这一行的路径
     // 是用哪一版词表写的**。
     //
@@ -177,6 +177,10 @@ pub(super) const TURN_PATHS: [&str; 25] = [
     // 2026-09-22：加了 `memory_injected` ⇒ 词表从 `paths_v2` 升到 `paths_v3`。
     // 代价照写：**旧行（v2）从此不能用来证伪声明**，退役判定会安静一阵，
     // 直到新词表的行攒够——这正是版本标记存在的意义（§9.50 那三条假警报）。
+    //
+    // `portrait_present` 是在 v3 上**加的或条件**，不是把已有声明收窄成一个
+    // 旧行没有的必填标记：短画像这条承载点仍然可以由 `profile_present` 满足。
+    // 所以这里不加 `paths_v4`。旧行里「有长期要求且下发了档案」照旧对得上。
     "paths_v3",
     "direct",
     "group",
@@ -203,6 +207,7 @@ pub(super) const TURN_PATHS: [&str; 25] = [
     "relation_present",
     "goals_present",
     "profile_present",
+    "portrait_present",
     "host_history_present",
     "pending_outgoing_present",
     // **她面前有没有记忆**（第 4 步的验收数用得着，§9.110）：
@@ -267,6 +272,9 @@ pub(crate) struct TurnShape {
     pub goals_present: bool,
     /// 这一轮真的有这个人自己的长期要求。
     pub profile_present: bool,
+    /// 这一轮真的下发了短画像（关系 / 称呼 / 长期要求至少有一段；关掉画像时
+    /// 与 `profile_present` 重合）。
+    pub portrait_present: bool,
     /// 这一轮真的有"最近发生过的事"。
     pub host_history_present: bool,
     /// 这一轮真的有一份冻住的旧候选。
@@ -369,6 +377,9 @@ pub(super) fn turn_paths(shape: &TurnShape) -> Vec<&'static str> {
     }
     if shape.profile_present {
         paths.push("profile_present");
+    }
+    if shape.portrait_present {
+        paths.push("portrait_present");
     }
     if shape.host_history_present {
         paths.push("host_history_present");

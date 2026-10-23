@@ -249,8 +249,8 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 53] = [
     ),
     needs(
         "core_person_profile",
-        &[&["profile_present"]],
-        "`!input.person_profile.is_empty()`：这个人有长期要求才下发",
+        &[&["portrait_present"], &["profile_present"]],
+        "`person_portrait_messages`：短画像开着且关系/称呼/长期要求至少有一段才下发；关掉后只在 `profile_present`（有长期要求）时走旧档案块",
     ),
     data_conditional(
         "core_memory_identity",
@@ -1158,7 +1158,17 @@ mod tests {
         assert_eq!(
             state_of(&progress, "core_person_profile"),
             CarrierState::Retired,
-            "数据在、指令不在 ⇒ 这才是退役"
+            "长期要求在、指令不在 ⇒ 这才是退役"
+        );
+        let with_portrait = vec![row(
+            &["group", "plain_round", "portrait_present"],
+            &["core_plain_turn"],
+        )];
+        let progress = classify_carriers(&CARRIER_PATHS, &with_portrait);
+        assert_eq!(
+            state_of(&progress, "core_person_profile"),
+            CarrierState::Retired,
+            "短画像标记在、指令不在 ⇒ 同样是退役"
         );
         // 同一行里没有 flags 的那几条仍然判不了。
         assert!(matches!(
