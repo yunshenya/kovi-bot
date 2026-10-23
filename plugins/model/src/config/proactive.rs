@@ -218,6 +218,22 @@ pub struct ProactiveConfig {
     /// 它挤占的是**当日总预算**——多发一条好奇，后面就少一条额度给真正要紧的关怀与
     /// 跟进。默认 50 就是"最多用掉一半"。
     curiosity_share_percent: u8,
+    /// 主动开口的"反响"反馈（默认开）。
+    ///
+    /// 每个目标（群 / 人）一条连续状态 `reception ∈ [-1, 1]`，按半衰期回落到 0：
+    /// 主动开口后 `reception_uptake_window_secs` 内有人接（私聊：对方回话；群聊：
+    /// 有人点名 / 引用 / 明确对她说）就往正向拉，窗口过了没人接就往负向拉。
+    /// 目标冷却乘上 `max_backoff^(-r)`（r<0）或 `min_multiplier^r`（r>0）——
+    /// 没人接时下一次间隔变长，刚被接住时短暂变短。是连续调制，不是开关。
+    reception_feedback_enabled: bool,
+    /// 主动开口后，多久之内的回应算"接住了"（秒）。
+    reception_uptake_window_secs: u64,
+    /// `reception` 回落到一半所需时间（秒）。
+    reception_half_life_secs: u64,
+    /// 一直没人接时，目标冷却最多拉长到几倍（≥ 1）。
+    reception_max_backoff: f64,
+    /// 刚被热情接住时，目标冷却最多缩到几倍（0 < x ≤ 1）。
+    reception_min_multiplier: f64,
 }
 
 impl ProactiveConfig {
@@ -349,6 +365,16 @@ impl ProactiveConfig {
     }
 
     /// "因好奇主动开口"能占当日主动总量的百分比上限。
+    pub(crate) fn reception_params(&self) -> Option<crate::proactive_reception::ReceptionParams> {
+        self.reception_feedback_enabled
+            .then_some(crate::proactive_reception::ReceptionParams {
+                uptake_window_secs: self.reception_uptake_window_secs,
+                half_life_secs: self.reception_half_life_secs,
+                max_backoff: self.reception_max_backoff,
+                min_multiplier: self.reception_min_multiplier,
+            })
+    }
+
     pub fn curiosity_share_percent(&self) -> u8 {
         self.curiosity_share_percent
     }
@@ -424,6 +450,23 @@ impl ProactiveConfig {
             return Err(anyhow::anyhow!("自主会话连续续聊上限必须大于0"));
         }
         self.motive_scoring.validate()?;
+        if self.reception_uptake_window_secs == 0 || self.reception_half_life_secs == 0 {
+            return Err(anyhow::anyhow!(
+                "proactive.reception_uptake_window_secs 与 reception_half_life_secs 必须大于0秒"
+            ));
+        }
+        if !(1.0..=10.0).contains(&self.reception_max_backoff) {
+            return Err(anyhow::anyhow!(
+                "proactive.reception_max_backoff 必须在 1 到 10 之间（当前 {}）",
+                self.reception_max_backoff
+            ));
+        }
+        if !(self.reception_min_multiplier > 0.0 && self.reception_min_multiplier <= 1.0) {
+            return Err(anyhow::anyhow!(
+                "proactive.reception_min_multiplier 必须在 (0, 1] 之间（当前 {}）",
+                self.reception_min_multiplier
+            ));
+        }
         if self.curiosity_share_percent > 100 {
             return Err(anyhow::anyhow!(
                 "proactive.curiosity_share_percent 必须在 0 到 100 之间（当前 {}）",
@@ -463,6 +506,11 @@ impl Default for ProactiveConfig {
             autonomous_conversation_group_max_turns: 0,
             motive_scoring: MotiveScoringConfig::default(),
             curiosity_share_percent: 50,
+            reception_feedback_enabled: true,
+            reception_uptake_window_secs: 1_800,
+            reception_half_life_secs: 21_600,
+            reception_max_backoff: 3.0,
+            reception_min_multiplier: 0.6,
         }
     }
 }

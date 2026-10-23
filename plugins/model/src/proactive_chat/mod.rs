@@ -263,6 +263,7 @@ pub(crate) async fn settle_reach_out_turn(
     let ReachOutDelivery::Delivered(line) = delivery else {
         return;
     };
+    crate::proactive_reception::note_reach_out(&target);
     if let Some(motive) = motive {
         ProactiveOutcome::Spoke(motive).record(&target);
     }
@@ -1188,10 +1189,17 @@ impl ProactiveChatManager {
         let proactive_config = crate::config::get().proactive().clone();
         let now = Local::now();
         let today = now.format("%Y-%m-%d").to_string();
-        let boundary =
-            now - chrono::Duration::seconds(proactive_config.main_admin_cooldown_secs() as i64);
-        let target_boundary =
-            now - chrono::Duration::seconds(proactive_config.target_cooldown_secs() as i64);
+        let reception_target = crate::proactive_reception::private_target(main_admin);
+        let boundary = now
+            - chrono::Duration::seconds(crate::proactive_reception::scaled_cooldown_secs(
+                &reception_target,
+                proactive_config.main_admin_cooldown_secs(),
+            ) as i64);
+        let target_boundary = now
+            - chrono::Duration::seconds(crate::proactive_reception::scaled_cooldown_secs(
+                &reception_target,
+                proactive_config.target_cooldown_secs(),
+            ) as i64);
         let global_boundary =
             now - chrono::Duration::seconds(proactive_config.cooldown_secs() as i64);
         let main_key = main_admin_state_key(main_admin);
@@ -1596,8 +1604,13 @@ impl ProactiveChatManager {
     ) -> ProactiveGate {
         let proactive_config = crate::config::get().proactive().clone();
         let now = Local::now();
-        let boundary =
-            now - chrono::Duration::seconds(proactive_config.target_cooldown_secs() as i64);
+        // 目标冷却按这个目标最近的"反响"连续调制（没人接 → 变长，刚被接住 → 短暂变短）。
+        let reception_target = format!("{scope}:{subject_id}");
+        let boundary = now
+            - chrono::Duration::seconds(crate::proactive_reception::scaled_cooldown_secs(
+                &reception_target,
+                proactive_config.target_cooldown_secs(),
+            ) as i64);
         let state_key = target_state_key(scope, subject_id);
         if self
             .proactive_state(&state_key)
