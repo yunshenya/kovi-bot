@@ -111,6 +111,20 @@ pub(crate) async fn private_message_event_after_ingress(
         send_private_direct_response(&bot, user_id, initial_admission, command_help()).await;
         return;
     }
+    if crate::model::consent::is_confirmation_command(message) {
+        // 只签发同意，不执行动作。跨群发言 / 私聊 / 外呼仍要等模型再调一次工具。
+        let reply = if !is_main_admin(&bot, user_id) {
+            "只有主人能签发这次同意。副管理员确认不会放行。".to_string()
+        } else {
+            match crate::model::consent::resolve_owner(Some(&bot)) {
+                Err(error) => error.to_string(),
+                Ok(owner) if owner.qq != user_id => "只有主人能签发这次同意。".to_string(),
+                Ok(owner) => crate::model::consent::handle_owner_confirmation(&owner, message),
+            }
+        };
+        send_private_direct_response(&bot, user_id, initial_admission, reply).await;
+        return;
+    }
     if group_access::is_authorization_command(message) {
         let reply = group_access::handle_command(&bot, message, None, user_id)
             .await

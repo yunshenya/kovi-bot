@@ -1,8 +1,8 @@
 # QQ 高风险动作分级同意 + TTL（设计草案）
 
-**状态：** 草案，供评审。本文只盘点现有入口并提议分级，**没有实现同意闸**。
+**状态：** 分级仍然按本文。第一期已经实现的闸见文末「已实现范围」；其余动作没有加闸。
 
-不接 LLM 同意对话，不改 `send_msg` / `delete_msg` / 外呼的执行路径，不改 `crates/yunxi-core`。键鼠控制同意、`PARTNER.md`+git、`pet_quiet`、fork session 不在范围内。本文是本仓库原创说明，不包含需要另授权的外部实现文本。
+不接 LLM 同意对话，不把闸放进 `send_msg` / `delete_msg` / `dial_peer`，不改 `crates/yunxi-core`。键鼠控制同意、`PARTNER.md`+git、`pet_quiet`、fork session 不在范围内。本文是本仓库原创说明，不包含需要另授权的外部实现文本。
 
 盘点日期以本文件提交时的 `main` 为准。每一行都能回到下面写明的函数；仓库里搜不到的 OneBot 写 API 集中在第 4 节，避免把「没做」写成「已有」。
 
@@ -203,6 +203,8 @@ MCP：`tools.mcp_servers` 里 `allowed_tools` 点名的远程工具可以有任�
 
 ## 7. 将来闸放哪（本 PR 不放）
 
+第一期已经按下面三个调用点落地，见文末「已实现范围」。设计当时没有放闸。
+
 不要放进 `MessageTransport::send` 或 `dial_peer` 内部。那两个是所有文字回复和 `#打给我` 的汇合点，放进去会把低档回复和「命令即同意」一起闸住。
 
 将来只在分类好的调用点、排在现有 `revalidate_tool_effect` / `authorize_main_admin_commit` **之后**、平台调用之前：
@@ -219,8 +221,10 @@ MCP：`tools.mcp_servers` 里 `allowed_tools` 点名的远程工具可以有任�
 
 ## 8. 明确不在范围
 
-- 实现同意的存储、查询、过期清理、工具返回文案、QQ 里的确认对话。
-- 改任何发送、撤回、外呼、白名单、管理端写配置的行为。
+以下是设计草案当时的非目标。同意闸的第一期已经落地，见文末；这一节其余各项仍然不做。
+
+- 三个模型工具以外的同意存储、查询和确认对话。第一期只覆盖文末那三行。
+- 改 `MessageTransport::send`、撤回、`dial_peer`、白名单或管理端写配置的行为。`#打给我` 仍直接外呼。
 - 改 `bot.conf.override.toml` 的语义、路径或备份规则。
 - 改 `crates/yunxi-core`。
 - 键鼠同意。
@@ -238,3 +242,34 @@ MCP：`tools.mcp_servers` 里 `allowed_tools` 点名的远程工具可以有任�
 3. `#删除…确认` 要不要另加 10 分钟确认窗。本草案只指出今天没有过期。
 4. 副管理员维持现状（能改群白名单和通话名单，不能签发同意记录）。
 5. 主动开口、提醒投递、跨群汇报、监测通知第一期不询问。反对的话需要单独说它们停在哪一步，否则功能会断。
+
+---
+
+## 已实现范围
+
+第一期只给三个**模型工具**加了单次同意闸。闸在 `plugins/model/src/model/tool_access.rs` 的 `execute_builtin`，排在 `revalidate_tool_effect` 之后、平台调用之前：
+
+| 工具 | 挂载点 | 动作类 | 默认 TTL |
+| --- | --- | --- | --- |
+| `group.message.send` | `BuiltinTool::GroupMessageSend`：复核之后，`send_tracked_plain_text` 或 `agent_runtime::execute_action` 之前 | `qq.group.message.send` | 600 秒 |
+| `private.message.send` | `BuiltinTool::PrivateMessageSend`：好友校验与复核之后，`send_tracked_plain_text` 之前 | `qq.private.message.send` | 600 秒 |
+| `call.start` | `start_call`（只由 `BuiltinTool::CallStart` 调用）：复核之后，`qq_call::dial_peer` 之前 | `qq.call.dial` | 300 秒 |
+
+没有放进 `MessageTransport::send` 或 `dial_peer`。`#打给我`、`#群问答`、`#禁言`、管理端写配置都不经过这道闸。
+
+可选配置（缺省即上表，不写进 `bot.conf.override.toml` 也不会改变覆盖层语义）：
+
+```toml
+[consent]
+group_message_ttl_secs = 600
+private_message_ttl_secs = 600
+call_ttl_secs = 300
+```
+
+三个键都要在 30 到 3600 秒之间。写成 0 不会把闸关掉。
+
+**签发。** 只有主人。模型调用被拒绝时，工具结果里带一个 8 位确认码，绑着动作类、目标、正文指纹（外呼没有正文，指纹是通话对端；跨群还会带上是否收集回复）。确认码的有效期和动作窗口一样，重复同一次请求不会把确认码往后延。主人在私聊发送 `#同意 <确认码>`。副管理员和非主人发了也不签发，确认码仍然留给主人。过期的码不会补签，也不会把旧记录的 `expires_at` 往后推。签发成功后，从确认时刻起再开一段同样长度的单次窗口。
+
+**消费。** 工具在调用 `send_tracked_plain_text`、`execute_action` 或 `dial_peer` 之前把记录标成已消费。对得上的同意用过一次就不能再用。过期、指纹不符、已消费、主人 QQ 或 `owner_person_id` 对不上：不执行、不续期、不改发。发送结果不确定时也已经消费，避免超时后重试再发一条。模型看到的是明确的失败或待确认说明，不是静默成功。
+
+记录在宿主进程内存里（`plugins/model/src/model/consent.rs`），字段包括谁同意、动作类、目标、正文指纹、`expires_at`、是否已消费。重启即失效。不进 `yunxi-core`。

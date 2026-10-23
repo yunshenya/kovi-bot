@@ -543,7 +543,7 @@ pub(crate) const RELATION_TOOL_DESCRIPTION: &str = "查你和某个人现在的�
 fn push_call_tool_definitions(definitions: &mut Vec<ToolDefinition>) {
     definitions.push(ToolDefinition {
         name: CALL_TOOL_NAME.to_string(),
-        description: "给当前正在跟你说话的人打一通 QQ 语音电话。只在对方明确要你打的时候用，例如“给我打个电话”“打给我”“打电话跟我说”；对方只是提到电话、问你会不会打电话、或讨论通话功能时不要调用。目标由程序绑定到本轮说话的人，你没有参数可以填，也不能指定号码。对方不在可通话名单里会被拒绝，照实告诉对方就行。拨出去之后电话会响在对方手机上，你只能确认邀请有没有真的发出去，所以结果怎么说要跟工具返回一致。"
+        description: "给当前正在跟你说话的人打一通 QQ 语音电话。只在对方明确要你打的时候用，例如“给我打个电话”“打给我”“打电话跟我说”；对方只是提到电话、问你会不会打电话、或讨论通话功能时不要调用。目标由程序绑定到本轮说话的人，你没有参数可以填，也不能指定号码。对方不在可通话名单里会被拒绝，照实告诉对方就行。每次拨出还要主人的单次同意；工具返回未同意时电话没有拨出，把确认码交给主人，等对方在私聊确认后再调用一次。拨出去之后电话会响在对方手机上，你只能确认邀请有没有真的发出去，所以结果怎么说要跟工具返回一致。"
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -782,7 +782,7 @@ pub(crate) async fn initialize() -> Result<()> {
     });
     definitions.push(ToolDefinition {
         name: "group.message.send".to_string(),
-        description: "主管理员专用、仅限私聊：把一条纯文本消息发送到指定的已授权群聊。只有主管理员明确要求你现在去另一个群发言、通知、提醒、提问或转述时才调用。group_id 必须是主管理员明确给出的群号，或 group_message_targets 返回的唯一匹配；content 是最终直接发到群里的自然正文，不要包含执行说明。若用户要求去群里提问、调查或征集意见，提问默认需要收集一小段时间的回复并汇总，必须填写 collect_replies_minutes；这会创建持久化收集任务，达到最低有效回复数且安静一段时间后可提前汇总，否则到等待上限后汇总。没有唯一目标或没有明确要表达的内容时先询问，不能猜测。"
+        description: "主管理员专用、仅限私聊：把一条纯文本消息发送到指定的已授权群聊。只有主管理员明确要求你现在去另一个群发言、通知、提醒、提问或转述时才调用。group_id 必须是主管理员明确给出的群号，或 group_message_targets 返回的唯一匹配；content 是最终直接发到群里的自然正文，不要包含执行说明。若用户要求去群里提问、调查或征集意见，提问默认需要收集一小段时间的回复并汇总，必须填写 collect_replies_minutes；这会创建持久化收集任务，达到最低有效回复数且安静一段时间后可提前汇总，否则到等待上限后汇总。没有唯一目标或没有明确要表达的内容时先询问，不能猜测。每次发送还要主人的单次同意；工具返回未同意时消息没有发出，把确认码交给主人，等对方在私聊确认后再用同样的参数调用一次。"
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -828,7 +828,7 @@ pub(crate) async fn initialize() -> Result<()> {
     });
     definitions.push(ToolDefinition {
         name: "private.message.send".to_string(),
-        description: "主管理员专用、仅限私聊或通话：以机器人身份给某个好友发一条私聊消息。只会发给机器人好友列表里的人，陌生号码会被拒绝——这是为了不让机器人变成给任何人发消息的工具。目标是名字时先调用 private_contacts_search，只有唯一匹配才能发。content 必须是准备让对方看到的最终正文，不要带\"告诉他说\"这类转述包装。只有工具返回成功后才能说已经发出。".to_string(),
+        description: "主管理员专用、仅限私聊或通话：以机器人身份给某个好友发一条私聊消息。只会发给机器人好友列表里的人，陌生号码会被拒绝——这是为了不让机器人变成给任何人发消息的工具。目标是名字时先调用 private_contacts_search，只有唯一匹配才能发。content 必须是准备让对方看到的最终正文，不要带\"告诉他说\"这类转述包装。每次发送还要主人的单次同意；工具返回未同意时消息没有发出，把确认码交给主人，等对方在私聊确认后再用同样的参数调用一次。只有工具返回成功后才能说已经发出。".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1288,8 +1288,8 @@ pub(crate) const TOOL_GATE_STICKER_TEACHING: &str = "\n\n当前消息带有可�
 pub(crate) const TOOL_GATE_GROUP_PAUSED: &str = "\n\n当前群聊处于暂停回复状态。只有管理员明确要求恢复回复、结束禁言或解除暂停时，才调用 group_resume；如果当前消息没有明确要求恢复，必须保持静默，不要调用其他工具，也不要输出可见正文。";
 pub(crate) const TOOL_GATE_BUILTIN_HELP: &str = "\n\n如果管理员明确要求查看帮助、系统信息、健康状态，或暂停/恢复当前群的回复，必须优先调用对应的内置工具，不要凭记忆编造运行状态或权限结果。";
 pub(crate) const TOOL_GATE_GROUP_MENTION: &str = "\n\n群成员 @ 规则：用户要求 @ 某个群成员时，先判断动作候选里是否已经有明确的目标；没有时调用 group_members_search，query 只填名字或昵称。不要用当前消息发送者的 is_current_sender 候选代替其他人，也不要在正文里伪造 @。搜索结果只有 unique 才能把 at_user_ref 放进 at_user_ids；ambiguous 时列出候选并请用户澄清。";
-pub(crate) const TOOL_GATE_CROSS_CONVERSATION: &str = "\n\n跨会话动作规则：主管理员明确要求你现在去另一个群发消息时，必须执行 group_message_send，不能只口头答应。目标是明确群号时可直接调用；目标是群名、简称或描述时先调用 group_message_targets，只能采用唯一匹配，无法唯一确定就自然询问。content 必须是准备给目标群看到的最终正文。若用户要求“去群里问/征集意见/等待回复/之后告诉我结果”，这是闭环任务，必须在 group_message_send 中填写 collect_replies_minutes（不确定时使用默认时长），不能只发送普通消息；系统会在最低有效回复后安静一段时间提前汇总，或到等待上限汇总。工具返回中会给出 task_id，后续询问进度时调用 group_question_status，明确要求停止时调用 group_question_cancel；也可以告诉主管理员可用 #群问答状态 任务编号或 #取消群问答 任务编号。群问题或私聊汇报正在发送的短暂阶段不能取消，其余未完成阶段可以取消。只有工具返回 completed 或 already_completed 后才能说已经发出；工具失败时如实说明没有成功，不要自行重试或伪造结果。";
-pub(crate) const TOOL_GATE_PRIVATE_MESSAGE: &str = "\n\n给好友发私聊消息规则：主管理员明确要求你给某个人发条消息时，必须执行 private_message_send，不能只口头答应。目标是 QQ 号就直接调用；目标是名字、昵称或备注时先调用 private_contacts_search，只有唯一匹配才能把 user_id 填进去，候选不唯一就列出候选请用户确认，找不到就如实说找不到。对方不在好友列表里时发送会被拒绝，如实说明而不是换个说法假装发了。content 必须是准备让对方看到的最终正文，不要写成“告诉他说……”这类转述。只有工具返回 completed 后才能说已经发出。";
+pub(crate) const TOOL_GATE_CROSS_CONVERSATION: &str = "\n\n跨会话动作规则：主管理员明确要求你现在去另一个群发消息时，必须执行 group_message_send，不能只口头答应。目标是明确群号时可直接调用；目标是群名、简称或描述时先调用 group_message_targets，只能采用唯一匹配，无法唯一确定就自然询问。content 必须是准备给目标群看到的最终正文。若用户要求“去群里问/征集意见/等待回复/之后告诉我结果”，这是闭环任务，必须在 group_message_send 中填写 collect_replies_minutes（不确定时使用默认时长），不能只发送普通消息；系统会在最低有效回复后安静一段时间提前汇总，或到等待上限汇总。工具返回中会给出 task_id，后续询问进度时调用 group_question_status，明确要求停止时调用 group_question_cancel；也可以告诉主管理员可用 #群问答状态 任务编号或 #取消群问答 任务编号。群问题或私聊汇报正在发送的短暂阶段不能取消，其余未完成阶段可以取消。只有工具返回 completed 或 already_completed 后才能说已经发出；若返回需要主人同意，先把确认码交给主人，等对方在私聊确认后再调用一次同样的工具；其它失败如实说明没有成功，不要在没有新的同意时重试或伪造结果。";
+pub(crate) const TOOL_GATE_PRIVATE_MESSAGE: &str = "\n\n给好友发私聊消息规则：主管理员明确要求你给某个人发条消息时，必须执行 private_message_send，不能只口头答应。目标是 QQ 号就直接调用；目标是名字、昵称或备注时先调用 private_contacts_search，只有唯一匹配才能把 user_id 填进去，候选不唯一就列出候选请用户确认，找不到就如实说找不到。对方不在好友列表里时发送会被拒绝，如实说明而不是换个说法假装发了。content 必须是准备让对方看到的最终正文，不要写成“告诉他说……”这类转述。每次发送还要主人的单次同意；返回未同意时先把确认码交给主人，等对方在私聊确认后再调用一次。只有工具返回 completed 后才能说已经发出。";
 pub(crate) const TOOL_GATE_CONTINUOUS_TASK: &str = "\n\n持续任务规则：主管理员要求“每隔一段时间请求公开 URL，直到满足条件后告诉我”时，必须调用 agent_run_create，不能用 reminder_create 或口头承诺代替。一次性读取仍使用 web_fetch；查看和停止持续任务分别使用 agent_run_status 与 agent_run_cancel。创建时从用户原话提取间隔、条件、截止时间和通知正文；用户没有指定截止时间或最大次数时允许使用系统默认值。只有工具成功后才能说已经开始监测。";
 
 /// `instruction_for_native` 能发出的**全部** system 正文。见上方那段说明。
@@ -2452,7 +2452,7 @@ async fn execute_builtin(
                 &["group_id", "content", "collect_replies_minutes"],
             )?;
             let group_id = required_positive_i64(&arguments, "group_id")?;
-            let content = required_string(&arguments, "content", 1_000)?;
+            let content = normalize_outgoing_text(&required_string(&arguments, "content", 1_000)?)?;
             let requested_collect_minutes = arguments
                 .get("collect_replies_minutes")
                 .map(|value| {
@@ -2474,23 +2474,29 @@ async fn execute_builtin(
                     config::get().agent_tasks().max_collect_minutes()
                 ));
             }
-            let bot = tool_context
-                .runtime_bot
-                .as_deref()
-                .ok_or_else(|| anyhow!("跨群动作没有可用的机器人运行时"))?;
+            let action = crate::model::consent::HighRiskAction::group_message(
+                group_id,
+                &content,
+                collect_replies_minutes,
+            );
+            let bot = tool_context.runtime_bot.as_deref();
             // 通话里没有"来源消息"，也就没有幂等键、更没有 goal 台账可挂——那条路
             // 是为聊天里的消息设计的（跨群问答要按消息编号去重和追踪回复）。所以
             // 通话里退化成一次性直发：发得出去就是发出去了，没有等待回复的能力。
+            // 同意闸在复核之后、平台发送之前：没有对得上的单次同意就不发送。
             let Some(source_message_id) = tool_context.source_message_id else {
                 ensure!(
                     collect_replies_minutes.is_none(),
                     "通话里没法等待群成员回复（那需要聊天里的消息编号来追踪）。\n                     请如实说明这一点：消息可以现在就发，但收集回复要等他挂断后在私聊里再说一次。"
                 );
                 revalidate_tool_effect(&tool_context, reply_ticket, revalidator).await?;
+                crate::model::consent::take_now(bot, &action)
+                    .map_err(|blocked| anyhow!("{blocked}"))?;
+                let bot = bot.ok_or_else(|| anyhow!("跨群动作没有可用的机器人运行时，没有发送"))?;
                 let message_id = super::tracked_send::send_tracked_plain_text(
                     bot,
                     MessageDestination::Group(group_id),
-                    normalize_outgoing_text(&content)?,
+                    content,
                 )
                 .await
                 .map_err(|error| anyhow!("跨群消息发送失败：{error}"))?;
@@ -2504,6 +2510,9 @@ async fn execute_builtin(
             };
             let tool_context =
                 revalidate_tool_effect(&tool_context, reply_ticket, revalidator).await?;
+            crate::model::consent::take_now(bot, &action)
+                .map_err(|blocked| anyhow!("{blocked}"))?;
+            let bot = bot.ok_or_else(|| anyhow!("跨群动作没有可用的机器人运行时，没有发送"))?;
             crate::agent_runtime::execute_action(
                 bot,
                 crate::agent_runtime::AgentActionContext {
@@ -2526,23 +2535,32 @@ async fn execute_builtin(
         BuiltinTool::PrivateMessageSend => {
             reject_unknown_arguments(&arguments, &["user_id", "content"])?;
             let target_user_id = required_positive_i64(&arguments, "user_id")?;
-            let content = required_string(&arguments, "content", 1_000)?;
-            let bot = tool_context
-                .runtime_bot
-                .as_deref()
-                .ok_or_else(|| anyhow!("私聊动作没有可用的机器人运行时"))?;
+            let content = normalize_outgoing_text(&required_string(&arguments, "content", 1_000)?)?;
+            let bot = tool_context.runtime_bot.as_deref();
             // 先确认目标真的是好友：机器人不该成为"给任意 QQ 号发消息"的工具。
-            let friend = friend_by_user_id(bot, target_user_id).await?;
-            let Some(friend) = friend else {
-                return Err(anyhow!(
-                    "对方（{target_user_id}）不在我的好友列表里，发不了私聊消息。"
-                ));
+            // 没有运行时时先走同意闸，避免缺运行时把「没同意」吞成别的错误。
+            let friend = if let Some(bot) = bot {
+                let Some(friend) = friend_by_user_id(bot, target_user_id).await? else {
+                    return Err(anyhow!(
+                        "对方（{target_user_id}）不在我的好友列表里，发不了私聊消息。"
+                    ));
+                };
+                Some(friend)
+            } else {
+                None
             };
             revalidate_tool_effect(&tool_context, reply_ticket, revalidator).await?;
+            let action =
+                crate::model::consent::HighRiskAction::private_message(target_user_id, &content);
+            crate::model::consent::take_now(bot, &action)
+                .map_err(|blocked| anyhow!("{blocked}"))?;
+            let bot = bot.ok_or_else(|| anyhow!("私聊动作没有可用的机器人运行时，没有发送"))?;
+            let friend =
+                friend.ok_or_else(|| anyhow!("私聊动作没有可用的机器人运行时，没有发送"))?;
             let message_id = super::tracked_send::send_tracked_plain_text(
                 bot,
                 MessageDestination::Private(target_user_id),
-                normalize_outgoing_text(&content)?,
+                content,
             )
             .await
             .map_err(|error| anyhow!("私聊消息发送失败：{error}"))?;
@@ -4674,6 +4692,10 @@ async fn start_call(
             "外呼工具这一轮拿不到说话的人（actor 缺失），不能拨号"
         ));
     }
+    // 闸在这里，不在 `dial_peer`：`#打给我` 也走 `dial_peer`，命令本身就是同意。
+    let action = crate::model::consent::HighRiskAction::call(peer);
+    crate::model::consent::take_now(tool_context.runtime_bot.as_deref(), &action)
+        .map_err(|blocked| anyhow!("{blocked}"))?;
     let config = config::get().qq_call().clone();
     let main_admin = tool_context
         .runtime_bot
@@ -6541,5 +6563,228 @@ mod tests {
         let scheduled_names = names(ToolAllowance::Full, &scheduled);
         assert!(!scheduled_names.contains(&"message_recall".to_string()));
         assert!(!scheduled_names.contains(&"message_recall_candidates".to_string()));
+    }
+
+    fn high_risk_registry() -> ToolRegistry {
+        let definition = |name: &str, tool: BuiltinTool| ToolDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: json!({}),
+            source: ToolSource::Builtin(tool),
+        };
+        ToolRegistry {
+            definitions: vec![
+                definition("group.message.send", BuiltinTool::GroupMessageSend),
+                definition("private.message.send", BuiltinTool::PrivateMessageSend),
+                definition("call.start", BuiltinTool::CallStart),
+            ],
+            timeout: Duration::from_secs(2),
+            max_result_chars: 4_000,
+        }
+    }
+
+    fn confirmation_code(content: &str) -> String {
+        let marker = "#同意 ";
+        let start = content
+            .find(marker)
+            .unwrap_or_else(|| panic!("结果里应有确认码：{content}"))
+            + marker.len();
+        content[start..].chars().take(8).collect()
+    }
+
+    fn accept_code(code: &str) {
+        let owner = crate::model::consent::OwnerIdentity::new(424_242, None);
+        crate::model::consent::global()
+            .accept_confirmation(true, &owner, code, std::time::SystemTime::now())
+            .unwrap_or_else(|error| panic!("主人确认应成功：{error}"));
+    }
+
+    /// 三个高风险工具都走 `execute_builtin` 上的同意闸。
+    ///
+    /// 没有 `RuntimeBot` 时发不出去，所以「窗口内成功」在群发/私聊上表现为闸已打开、
+    /// 卡在运行时，而不是卡在同意；外呼默认关闭，打开闸之后会走到 `dial_peer` 的
+    /// 关闭结果。消费发生在进入平台调用之前，所以下一次同样的调用不能复用。
+    #[test]
+    fn builtin_high_risk_tools_require_single_use_owner_consent() {
+        assert!(
+            !crate::config::get().qq_call().enabled(),
+            "这个用例假设外呼默认关闭，避免真的拨号"
+        );
+        let owner = crate::model::consent::OwnerIdentity::new(424_242, None);
+        let _owner_guard = crate::model::consent::set_test_owner(owner);
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let registry = high_risk_registry();
+            let mut context = ToolExecutionContext::private_for_test(9_100_424);
+            context.is_admin = true;
+            context.is_main_admin = true;
+            context.actor_user_id = 555;
+            let ticket = crate::model::interrupt::interrupt(
+                crate::model::interrupt::ReplyScope::Private(9_100_424),
+            )
+            .await;
+
+            let missing = registry
+                .execute(
+                    "group.message.send",
+                    arguments(json!({"group_id": 880_011, "content": "原句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(!missing.succeeded, "{}", missing.content);
+            assert!(missing.content.contains("没有发送"), "{}", missing.content);
+            assert!(missing.content.contains("#同意 "), "{}", missing.content);
+            assert!(
+                !missing.content.contains("机器人运行时"),
+                "没同意时不该走到发送：{}",
+                missing.content
+            );
+
+            let code = confirmation_code(&missing.content);
+            accept_code(&code);
+
+            let mismatched = registry
+                .execute(
+                    "group.message.send",
+                    arguments(json!({"group_id": 880_011, "content": "另一句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(!mismatched.succeeded, "{}", mismatched.content);
+            assert!(
+                mismatched.content.contains("对不上"),
+                "{}",
+                mismatched.content
+            );
+            assert!(
+                !mismatched.content.contains("机器人运行时"),
+                "指纹不符不能降级成发送：{}",
+                mismatched.content
+            );
+
+            let opened = registry
+                .execute(
+                    "group.message.send",
+                    arguments(json!({"group_id": 880_011, "content": "原句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(!opened.succeeded, "{}", opened.content);
+            assert!(
+                opened.content.contains("机器人运行时"),
+                "主人同意后应放过闸，再卡在没有运行时：{}",
+                opened.content
+            );
+
+            let reused = registry
+                .execute(
+                    "group.message.send",
+                    arguments(json!({"group_id": 880_011, "content": "原句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(!reused.succeeded, "{}", reused.content);
+            assert!(reused.content.contains("用过"), "{}", reused.content);
+            assert!(reused.content.contains("没有发送"), "{}", reused.content);
+            assert!(
+                !reused.content.contains("机器人运行时"),
+                "用过的同意不能再打开发送：{}",
+                reused.content
+            );
+
+            let private_missing = registry
+                .execute(
+                    "private.message.send",
+                    arguments(json!({"user_id": 880_012, "content": "私聊原句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(!private_missing.succeeded, "{}", private_missing.content);
+            assert!(
+                private_missing.content.contains("没有发送"),
+                "{}",
+                private_missing.content
+            );
+            accept_code(&confirmation_code(&private_missing.content));
+            let private_opened = registry
+                .execute(
+                    "private.message.send",
+                    arguments(json!({"user_id": 880_012, "content": "私聊原句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(
+                private_opened.content.contains("机器人运行时"),
+                "私聊同意后应放过闸：{}",
+                private_opened.content
+            );
+            let private_reused = registry
+                .execute(
+                    "private.message.send",
+                    arguments(json!({"user_id": 880_012, "content": "私聊原句"})),
+                    context.clone(),
+                    ticket,
+                )
+                .await;
+            assert!(
+                private_reused.content.contains("用过"),
+                "{}",
+                private_reused.content
+            );
+
+            let call_missing = registry
+                .execute("call.start", Map::new(), context.clone(), ticket)
+                .await;
+            assert!(!call_missing.succeeded, "{}", call_missing.content);
+            assert!(
+                call_missing.content.contains("没有拨出"),
+                "{}",
+                call_missing.content
+            );
+            assert!(
+                !call_missing.content.contains("没启用"),
+                "没同意时不能走到拨号：{}",
+                call_missing.content
+            );
+            accept_code(&confirmation_code(&call_missing.content));
+            let call_opened = registry
+                .execute("call.start", Map::new(), context.clone(), ticket)
+                .await;
+            assert!(
+                call_opened.succeeded,
+                "同意后应进入 dial_peer，默认关闭算策略性结果：{}",
+                call_opened.content
+            );
+            assert!(
+                call_opened.content.contains("没启用"),
+                "{}",
+                call_opened.content
+            );
+            assert!(
+                !call_opened.content.contains("已经拨出去"),
+                "{}",
+                call_opened.content
+            );
+            let call_reused = registry
+                .execute("call.start", Map::new(), context, ticket)
+                .await;
+            assert!(!call_reused.succeeded, "{}", call_reused.content);
+            assert!(
+                call_reused.content.contains("没有拨出"),
+                "{}",
+                call_reused.content
+            );
+            assert!(
+                !call_reused.content.contains("没启用"),
+                "用过的外呼同意不能再拨：{}",
+                call_reused.content
+            );
+        });
     }
 }
