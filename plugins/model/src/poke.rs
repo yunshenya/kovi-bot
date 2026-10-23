@@ -553,8 +553,8 @@ mod tests {
         ledger.note_at(PokeChat::Group(4), 222, start);
         ledger.note_at(PokeChat::Group(4), 333, start);
         ledger.forget_user(222);
-        assert!(ledger.chats.get(&PokeChat::Private(222)).is_none());
-        assert!(ledger.chats.get(&chat).is_none());
+        assert!(!ledger.chats.contains_key(&PokeChat::Private(222)));
+        assert!(!ledger.chats.contains_key(&chat));
         let left = &ledger.chats[&PokeChat::Group(4)].taps;
         assert_eq!(
             left,

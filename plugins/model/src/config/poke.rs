@@ -5,12 +5,15 @@
 use serde::{Deserialize, Serialize};
 
 /// 戳了她一下之后，要不要为这件事开一轮回复。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PokeStrategy {
     /// 立刻当作一下轻触碰开一轮回复。不是命令，她可以短短应一声，也可以不说。
     Immediate,
     /// 记下，并进下一条消息或回合，不单独开回复。
+    ///
+    /// 群里连戳很常见。默认不为此另开一轮；想让她马上应一声再改 immediate。
+    #[default]
     Coalesce,
     /// 只记进知觉（工作记忆里能看见），不回复。
     Quiet,
@@ -24,13 +27,6 @@ impl PokeStrategy {
             Self::Coalesce => "coalesce",
             Self::Quiet => "quiet",
         }
-    }
-}
-
-impl Default for PokeStrategy {
-    fn default() -> Self {
-        // 群里连戳很常见。默认不为此另开一轮；想让她马上应一声再改 immediate。
-        Self::Coalesce
     }
 }
 
@@ -122,10 +118,15 @@ mod tests {
 
     #[test]
     fn fold_ttl_outside_the_window_is_rejected() {
-        let mut config = PokeConfig::default();
-        config.fold_ttl_secs = 0;
-        assert!(config.validate().is_err());
-        config.fold_ttl_secs = 3_601;
-        assert!(config.validate().is_err());
+        let zero = PokeConfig {
+            fold_ttl_secs: 0,
+            ..PokeConfig::default()
+        };
+        assert!(zero.validate().is_err());
+        let too_long = PokeConfig {
+            fold_ttl_secs: 3_601,
+            ..PokeConfig::default()
+        };
+        assert!(too_long.validate().is_err());
     }
 }
