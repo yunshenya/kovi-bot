@@ -8,20 +8,36 @@
 //! - 情绪缓存和性能优化
 //! - 人格特征动态调整
 
+mod discipline;
+
+pub(crate) use discipline::{MoodOrigin, injection_clause, judge_framing};
+
 use crate::model::semantic::{MessageUnderstanding, UnderstandingRequest, understand};
 use crate::yunxi::bot_state::BotPersonality;
 use anyhow::Result;
 use chrono::{Duration, Local, Timelike};
+use discipline::{
+    GateDecision, GatePolicy, InjectionState, MoodAxes, decide, step_baseline, to_centi,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
-use std::sync::LazyLock;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const MAX_MOOD_CACHE_ENTRIES: usize = 2_048;
 const MAX_APPLIED_SUBJECTS_PER_ENTRY: usize = 64;
+
+kovi::tokio::task_local! {
+    static MOOD_ORIGIN: MoodOrigin;
+}
+
+kovi::tokio::task_local! {
+    static MOOD_NONCE: u64;
+}
+
+static NEXT_MOOD_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// 所有聊天与后台漂移共享同一份情绪缓存和人格更新入口。
 ///
@@ -215,17 +231,23 @@ impl MoodSystem {
         }
 
         let current_personality = crate::yunxi::bot_state::bot_state().await;
+        note_judgment_confidence(understanding.mood_confidence);
+        remember_personality(&current_personality);
         let (new_mood, new_intensity) = if let Some((mood, false)) = cached_mood {
-            (mood, understanding.mood_intensity.clamp(1, 10))
+            stepped_baseline(
+                &current_personality,
+                mood,
+                understanding.mood_intensity,
+                understanding.mood_confidence,
+            )
         } else {
             self.resolve_understanding(understanding, &current_personality)
         };
-        let recently_same_mood = current_personality.current_mood == new_mood.to_string()
-            && (i16::from(current_personality.mood_intensity) - i16::from(new_intensity)).abs() < 2
-            && now.signed_duration_since(current_personality.last_mood_change)
-                < Duration::minutes(30);
+        // 三分之一没走出去，基线就还是原来那一格：不写库，人格水位也不跟着抖。
+        let unchanged = current_personality.current_mood == new_mood.to_string()
+            && current_personality.mood_intensity == new_intensity;
 
-        if recently_same_mood {
+        if unchanged {
             self.remember_cached_mood(
                 cache_key,
                 new_mood.clone(),
@@ -237,20 +259,28 @@ impl MoodSystem {
         }
 
         let mood_name = new_mood.to_string();
+        let label_changed = current_personality.current_mood != mood_name;
+        let intensity_step = current_personality.mood_intensity.abs_diff(new_intensity);
         // 状态本体与情绪记录都在 Core：状态是单行表（读改写带行锁），
         // 情绪记录是一条记忆（与其它记忆同一套限额与保留期）。
         //
         // 两条写入**不再是同一个事务**（以前 legacy 的表能在一条事务里改两处）。
         // 代价与方向都是可接受的：状态先落，情绪记录失败只丢一条历史记录——
         // 反过来（记录写了、状态没写）会让"她此刻的心情"与历史对不上。
-        crate::yunxi::bot_state::mutate_bot_state(|mut personality| {
+        //
+        // 精力 / 社交 / 好奇是已经分开的维度，标签变了或强度一步走了两格以上
+        // 才按原有的 ±1/±2 走；纯强度的一小步不再把它们越抬越高。
+        let updated = crate::yunxi::bot_state::mutate_bot_state(|mut personality| {
             personality.current_mood = mood_name.clone();
             personality.mood_intensity = new_intensity;
             personality.last_mood_change = now;
-            self.adjust_personality_traits(&mut personality, &new_mood);
+            if label_changed || intensity_step >= 2 {
+                self.adjust_personality_traits(&mut personality, &new_mood);
+            }
             personality
         })
         .await?;
+        remember_personality(&updated);
         self.record_emotion_memory(&mood_name, new_intensity, context, subject_key.as_deref())
             .await;
 
@@ -355,14 +385,12 @@ impl MoodSystem {
         understanding: &MessageUnderstanding,
         current_personality: &BotPersonality,
     ) -> (Mood, u8) {
-        let candidate = Mood::from_string(&understanding.mood);
-        let mood = if understanding.mood_confidence < 35 {
-            Mood::from_string(&current_personality.current_mood)
-        } else {
-            candidate
-        };
-        let intensity = understanding.mood_intensity.clamp(1, 10);
-        (mood, intensity)
+        stepped_baseline(
+            current_personality,
+            Mood::from_string(&understanding.mood),
+            understanding.mood_intensity,
+            understanding.mood_confidence,
+        )
     }
 
     fn adjust_personality_traits(&self, personality: &mut BotPersonality, mood: &Mood) {
@@ -432,9 +460,11 @@ impl MoodSystem {
             _ => Mood::Neutral,
         };
 
-        crate::yunxi::bot_state::mutate_bot_state(|mut personality| {
+        // 闲置时钟仍按钟点给心情一个名字；强度不再一把拽到 4，跟判断走同一条
+        // 三分之一。这次没有把握，注入闸不会把它说进提示词。
+        let updated = crate::yunxi::bot_state::mutate_bot_state(|mut personality| {
             personality.current_mood = new_mood.to_string();
-            personality.mood_intensity = 4;
+            personality.mood_intensity = step_baseline(personality.mood_intensity, 4);
             personality.energy_level = move_toward(personality.energy_level, 6);
             personality.social_confidence = move_toward(personality.social_confidence, 6);
             personality.curiosity_level = move_toward(personality.curiosity_level, 6);
@@ -442,6 +472,8 @@ impl MoodSystem {
             personality
         })
         .await?;
+        remember_personality(&updated);
+        note_judgment_confidence(0);
 
         Ok(())
     }
@@ -493,6 +525,246 @@ impl MoodSystem {
         }
         let _ = context;
     }
+}
+
+/// 把握不够时基线不动。够了的话，强度最多走判断差值的三分之一；
+/// 这一步是 0 时，心情标签也留在原地。
+fn stepped_baseline(
+    current: &BotPersonality,
+    judged_mood: Mood,
+    judged_intensity: u8,
+    confidence: u8,
+) -> (Mood, u8) {
+    let current_mood = Mood::from_string(&current.current_mood);
+    let current_intensity = current.mood_intensity.min(10);
+    if confidence < baseline_min_confidence() {
+        return (current_mood, current_intensity);
+    }
+    let stepped = step_baseline(current_intensity, judged_intensity.clamp(1, 10));
+    if stepped == current_intensity {
+        (current_mood, current_intensity)
+    } else {
+        (judged_mood, stepped)
+    }
+}
+
+fn baseline_min_confidence() -> u8 {
+    loaded_gate_policy()
+        .map(|policy| policy.baseline_min_confidence)
+        .unwrap_or(35)
+}
+
+/// 这一回合的心情口径。没人设置时按「对方在说话」。
+#[must_use]
+pub(crate) fn current_origin() -> MoodOrigin {
+    MOOD_ORIGIN
+        .try_with(|origin| *origin)
+        .unwrap_or(MoodOrigin::User)
+}
+
+/// 自主开口走「自己想说」，其余回合走「对方在说话」。
+/// 定时兴趣由调用方显式套 [`with_origin`]，不从正文里猜。
+#[must_use]
+pub(crate) fn origin_for_turn(autonomous_tick: bool) -> MoodOrigin {
+    if autonomous_tick {
+        MoodOrigin::SpeakUp
+    } else {
+        MoodOrigin::User
+    }
+}
+
+pub(crate) async fn with_origin<F, T>(origin: MoodOrigin, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let nonce = NEXT_MOOD_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+    MOOD_ORIGIN
+        .scope(origin, MOOD_NONCE.scope(nonce, future))
+        .await
+}
+
+fn current_nonce() -> u64 {
+    MOOD_NONCE.try_with(|nonce| *nonce).unwrap_or(0)
+}
+
+/// 进程内的注入账。每日上限和「说过一次」在重启后清零：账本不进核心状态行，
+/// 避免和人格读写缠在一起。配置说明里写了这一点。
+struct InjectionCache {
+    hydrated: bool,
+    state: InjectionState,
+    confidence: u8,
+    personality: Option<MoodAxes>,
+    affect: Option<AffectSample>,
+    /// 这一回合已经决定把心情说出去时的记号。同一回合的另一段提示词跟着放行，不再计数。
+    turn_permit: Option<u64>,
+}
+
+struct AffectSample {
+    valence_centi: i16,
+    arousal_centi: i16,
+    social_energy_centi: i16,
+}
+
+struct LoadedPolicy {
+    gate: GatePolicy,
+    baseline_min_confidence: u8,
+}
+
+static INJECTION_CACHE: LazyLock<Mutex<InjectionCache>> = LazyLock::new(|| {
+    Mutex::new(InjectionCache {
+        hydrated: false,
+        state: InjectionState::default(),
+        confidence: 0,
+        personality: None,
+        affect: None,
+        turn_permit: None,
+    })
+});
+
+fn injection_cache() -> std::sync::MutexGuard<'static, InjectionCache> {
+    INJECTION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn loaded_gate_policy() -> Option<LoadedPolicy> {
+    let mood = crate::config::loaded_mood_config()?;
+    Some(LoadedPolicy {
+        gate: GatePolicy {
+            enabled: mood.injection_gates_enabled(),
+            min_confidence: mood.injection_min_confidence(),
+            min_intensity_delta: mood.injection_min_intensity_delta(),
+            min_dimension_delta: mood.injection_min_dimension_delta(),
+            daily_cap: mood.injection_daily_cap(),
+        },
+        baseline_min_confidence: mood.baseline_min_confidence(),
+    })
+}
+
+fn gate_policy() -> GatePolicy {
+    loaded_gate_policy()
+        .map(|policy| policy.gate)
+        .unwrap_or_default()
+}
+
+/// 回合开始时把「闸门可以判了」标上。没有库时按空账，仍然可以判。
+pub(crate) async fn hydrate_for_turn() {
+    let personality = crate::yunxi::bot_state::bot_state().await;
+    let mut cache = injection_cache();
+    if cache.personality.is_none() {
+        cache.personality = Some(personality_axes(&personality));
+    }
+    cache.hydrated = true;
+}
+
+pub(crate) fn note_judgment_confidence(confidence: u8) {
+    injection_cache().confidence = confidence.min(100);
+}
+
+/// 相处证据里的效价 / 唤醒。社交电量这条维度不在 cues 里，沿用上一次读数。
+pub(crate) fn note_affect_evidence(valence: f32, arousal: f32, confidence: f32) {
+    if !confidence.is_finite() || confidence <= 0.0 {
+        return;
+    }
+    let mut cache = injection_cache();
+    let social = cache
+        .affect
+        .as_ref()
+        .map(|sample| sample.social_energy_centi)
+        .unwrap_or(100);
+    cache.affect = Some(AffectSample {
+        valence_centi: to_centi(valence),
+        arousal_centi: to_centi(arousal),
+        social_energy_centi: social,
+    });
+    cache.confidence = (confidence.clamp(0.0, 1.0) * 100.0).round() as u8;
+}
+
+fn remember_personality(personality: &BotPersonality) {
+    injection_cache().personality = Some(personality_axes(personality));
+}
+
+fn personality_axes(personality: &BotPersonality) -> MoodAxes {
+    MoodAxes {
+        mood: Mood::from_string(&personality.current_mood).to_string(),
+        intensity: personality.mood_intensity.min(10),
+        energy: personality.energy_level.min(10),
+        social: personality.social_confidence.min(10),
+        curiosity: personality.curiosity_level.min(10),
+        ..MoodAxes::resting()
+    }
+}
+
+fn overlay_affect(mut axes: MoodAxes, affect: Option<&AffectSample>) -> MoodAxes {
+    if let Some(affect) = affect {
+        axes.valence_centi = affect.valence_centi;
+        axes.arousal_centi = affect.arousal_centi;
+        axes.social_energy_centi = affect.social_energy_centi;
+        axes.affect_known = true;
+    }
+    axes
+}
+
+/// 人格语气里的心情句子。
+#[must_use]
+pub(crate) fn allow_personality_clause(personality: &BotPersonality) -> bool {
+    let mut cache = injection_cache();
+    cache.personality = Some(personality_axes(personality));
+    cache.hydrated = true;
+    let axes = overlay_affect(
+        cache.personality.clone().unwrap_or_else(MoodAxes::resting),
+        cache.affect.as_ref(),
+    );
+    drop(cache);
+    admit(axes)
+}
+
+/// 情绪语气里的那几句。效价 / 唤醒用 -1..=1，社交电量用 0..=1。
+///
+/// 本回合还没读过人格时不放行，免得用静息值把额度花掉。
+#[must_use]
+pub(crate) fn allow_affect_clause(valence: f32, arousal: f32, social_energy: f32) -> bool {
+    let sample = AffectSample {
+        valence_centi: to_centi(valence),
+        arousal_centi: to_centi(arousal),
+        social_energy_centi: to_centi(social_energy.clamp(0.0, 1.0)),
+    };
+    let mut cache = injection_cache();
+    if !cache.hydrated {
+        cache.affect = Some(sample);
+        return false;
+    }
+    cache.affect = Some(sample);
+    let base = cache.personality.clone().unwrap_or_else(MoodAxes::resting);
+    let axes = overlay_affect(base, cache.affect.as_ref());
+    drop(cache);
+    admit(axes)
+}
+
+fn admit(axes: MoodAxes) -> bool {
+    let policy = gate_policy();
+    if !policy.enabled {
+        return true;
+    }
+    let nonce = current_nonce();
+    let mut cache = injection_cache();
+    if nonce != 0 && cache.turn_permit == Some(nonce) {
+        return true;
+    }
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let (decision, next) = decide(
+        &cache.state,
+        &axes,
+        cache.confidence,
+        &today,
+        nonce,
+        &policy,
+    );
+    cache.state = next;
+    if decision == GateDecision::Speak && nonce != 0 {
+        cache.turn_permit = Some(nonce);
+    }
+    decision == GateDecision::Speak
 }
 
 fn mood_cache_key(message: &str, context: &str) -> String {
@@ -567,7 +839,29 @@ mod tests {
         let resolved =
             system.resolve_understanding(&understanding, &personality_with_mood("neutral", 5));
         assert_eq!(resolved.0, Mood::Happy);
-        assert_eq!(resolved.1, 8, "高强度应当被直接采用");
+        assert_eq!(resolved.1, 6, "差值 3，基线只走三分之一");
+
+        let far = MessageUnderstanding {
+            mood: "sad".to_string(),
+            mood_intensity: 10,
+            mood_confidence: 90,
+            ..MessageUnderstanding::default()
+        };
+        let (mood, intensity) =
+            system.resolve_understanding(&far, &personality_with_mood("calm", 2));
+        assert_eq!(mood, Mood::Sad);
+        assert_eq!(intensity, 4, "差值 8，只走 2");
+
+        let tiny = MessageUnderstanding {
+            mood: "angry".to_string(),
+            mood_intensity: 5,
+            mood_confidence: 90,
+            ..MessageUnderstanding::default()
+        };
+        let (mood, intensity) =
+            system.resolve_understanding(&tiny, &personality_with_mood("calm", 4));
+        assert_eq!(mood, Mood::Calm, "差值不够一步时标签也不翻");
+        assert_eq!(intensity, 4);
 
         let weak = MessageUnderstanding {
             mood: "sad".to_string(),
@@ -575,12 +869,10 @@ mod tests {
             mood_confidence: 5,
             ..MessageUnderstanding::default()
         };
-        // 低置信度的判断不该直接盖掉她此刻的心情：解析结果仍是一个合法情绪，
-        // 但不会把强度抬到理解给出的那个值。
         let (mood, intensity) =
             system.resolve_understanding(&weak, &personality_with_mood("calm", 4));
-        assert!(matches!(mood, Mood::Calm | Mood::Sad));
-        assert!(intensity <= 10);
+        assert_eq!(mood, Mood::Calm);
+        assert_eq!(intensity, 4, "把握不够时强度也不跟着判断走");
     }
 
     /// 情绪变化会带动人格水位：`adjust_personality_traits` 是这条链路里唯一的

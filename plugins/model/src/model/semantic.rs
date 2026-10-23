@@ -356,7 +356,8 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
     let mut messages = vec![
         BotMemory {
             role: Roles::System,
-            content: r#"你是芸汐的内部会话理解层，只做语义分析，不直接回复用户。
+            content: {
+                let mut content = r#"你是芸汐的内部会话理解层，只做语义分析，不直接回复用户。
 请结合完整语境、否定、反讽、语气、上下文和对话关系判断，不要因为某个词单独出现就下结论。
 尤其注意：用户可能是在引用别人、转述、开玩笑，或者表达与字面相反的意思。
 
@@ -427,7 +428,14 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
 - sticker_reaction：如果为 true，这是一条紧跟芸汐发言的表情回应；不要把它当成无内容消息，结合上一条芸汐消息判断是否自然接住。
 - interests、personality_traits、topics：只有从整体语义中有足够把握时才填写，最多各 6 项。
 - group_atmosphere：用很短的描述概括当前群聊氛围，不确定就留空。"#
-                .to_string(),
+                    .to_string();
+                // 场合说明接在 JSON 示例之后。不要用 format!：示例里的花括号会被当成占位符。
+                content.push_str("\n\n心情判断的场合：");
+                content.push_str(crate::mood_system::judge_framing(
+                    crate::mood_system::current_origin(),
+                ));
+                content
+            },
         },
         BotMemory {
             role: Roles::User,

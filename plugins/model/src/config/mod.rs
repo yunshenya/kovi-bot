@@ -9,7 +9,7 @@
 pub(crate) use crate::config::group_interjection::GroupInterjectionConfig;
 use crate::config::memory::MemoryConfig;
 use crate::config::message_batch::MessageBatchConfig;
-use crate::config::mood::MoodConfig;
+pub(crate) use crate::config::mood::MoodConfig;
 use crate::config::poke::PokeConfig;
 pub(crate) use crate::config::proactive::ParsedSpeakWindow;
 pub use crate::config::proactive::{
@@ -1025,6 +1025,11 @@ pub fn qq_sticker_enabled() -> bool {
         .read()
         .map(|config| config.qq_sticker().enabled())
         .unwrap_or(false)
+}
+
+/// 配置还没装好时返回 `None`，调用方用代码里的默认闸门。
+pub(crate) fn loaded_mood_config() -> Option<MoodConfig> {
+    MODEL_CONFIG.read().ok().map(|config| config.mood().clone())
 }
 
 #[cfg(test)]
