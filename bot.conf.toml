@@ -358,11 +358,29 @@ max_chars = 500
 strategy = "coalesce"
 fold_ttl_secs = 180
 
+# 心情基线慢走，以及心情句子什么时候才进提示词。
+# 注入账记在进程里：重启后当日次数和「这句说过了」会清零。
 [mood]
+# 同一句话的判断结果保留多久。调大能少打模型，调小则更跟手。
 cache_ttl_secs = 300
+# 过期条目再留多久才从内存清掉。必须不小于 cache_ttl_secs。
 cache_retention_secs = 3600
+# 多久没有新的心情判断，才允许按钟点慢慢漂一次。
 natural_drift_after_secs = 7200
+# 隔多久看一次是不是已经闲置到该漂。
 natural_drift_check_secs = 1800
+# 把握低于此值不改心情基线。35 与相处证据里「不确定就不采信」的那一档对齐。
+baseline_min_confidence = 35
+# 关掉后每轮都把心情句子放进提示词，也不再计当日次数。排障时用，平时保持 true。
+injection_gates_enabled = true
+# 把握低于此值，心情句子不进提示词。可以高于基线门槛。默认 60。
+injection_min_confidence = 60
+# 相对上次入账，心情强度至少变这么多才算明显变化；心情标签变了也算。不能写成 0。
+injection_min_intensity_delta = 2
+# 精力、社交、好奇，或效价/唤醒/社交电量（按 10 分一刻）至少变这么多才算明显变化。不能写成 0。
+injection_min_dimension_delta = 1
+# 每个本地日最多把心情句子放进提示词多少次。不想限制就关掉上面的闸门，不要写成 0。
+injection_daily_cap = 6
 
 [understanding]
 # Core 接管回合的会话理解（情绪 / 兴趣 / 性格 / 关系等级与关系证据）。

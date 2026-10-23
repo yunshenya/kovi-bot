@@ -382,6 +382,46 @@
         "active"
       ]
     },
+    "mood.baseline_min_confidence": {
+      "doc": "把握低于此值（0..=100）时，不改心情基线。",
+      "hint": "把握低于此值不改心情基线。35 与相处证据里「不确定就不采信」的那一档对齐。 想更稳就把这里抬高；想让弱判断也能慢慢走，就放低。"
+    },
+    "mood.cache_retention_secs": {
+      "doc": "过期缓存最多再留多久（秒），之后从内存里清掉。不能小于 cache_ttl_secs。",
+      "hint": "过期条目再留多久才从内存清掉。必须不小于 cache_ttl_secs。"
+    },
+    "mood.cache_ttl_secs": {
+      "doc": "同一句话的心情判断缓存多久（秒）。这段时间内相同文本不再重新判断。",
+      "hint": "同一句话的判断结果保留多久。调大能少打模型，调小则更跟手。"
+    },
+    "mood.injection_daily_cap": {
+      "doc": "每个本地日最多把心情句子放进提示词多少次。",
+      "hint": "每个本地日最多把心情句子放进提示词多少次。默认 6。 不想限制就关掉 injection_gates_enabled，不要写成 0。"
+    },
+    "mood.injection_gates_enabled": {
+      "doc": "关掉后每轮都带心情句子，也不再计注入次数。",
+      "hint": "关掉后每轮都把心情句子放进提示词，也不再计当日次数。排障时用，平时保持 true。"
+    },
+    "mood.injection_min_confidence": {
+      "doc": "把握低于此值（0..=100）时，心情句子不进提示词。可以高于基线门槛。",
+      "hint": "把握低于此值，心情句子不进提示词。可以高于 baseline_min_confidence： 基线可以悄悄走，句子仍要更有把握才说。默认 60。调高则更少提起心情。"
+    },
+    "mood.injection_min_dimension_delta": {
+      "doc": "精力、社交、好奇，或效价/唤醒/社交电量（按 10 分一刻）至少变这么多才算明显变化。",
+      "hint": "精力、社交、好奇，或效价/唤醒/社交电量（按 10 分一刻）至少变这么多才算明显变化。 默认 1，所以这些维度可以比心情基线更早被说出来。不能写成 0。"
+    },
+    "mood.injection_min_intensity_delta": {
+      "doc": "相对上次入账的读数，心情强度至少变这么多才算明显变化。标签变了也算。",
+      "hint": "相对上次入账，心情强度至少变这么多才算明显变化；心情标签变了也算。 默认 2。想更少提起心情就加大；想更敏感就改成 1。不能写成 0。"
+    },
+    "mood.natural_drift_after_secs": {
+      "doc": "多久没有新的心情判断（秒），才允许按钟点慢慢漂一次。",
+      "hint": "多久没有新的心情判断，才允许按钟点慢慢漂一次。"
+    },
+    "mood.natural_drift_check_secs": {
+      "doc": "隔多久检查一次是不是已经闲置到该漂（秒）。",
+      "hint": "隔多久看一次是不是已经闲置到该漂。"
+    },
     "poke.fold_ttl_secs": {
       "doc": "`coalesce` 时一条戳一戳最多保留多久（秒）。超时还没并进下一条就丢掉，不另开回复。"
     },
@@ -1114,6 +1154,7 @@
     "gag_ledger": "Gag-ledger (梗账本) config: structured \"promises / running gags / grudges\" the bot owes or holds. Additive and bounded by default.",
     "group_interjection": "控制机器人在未被点名的群聊中偶尔自然接话的频率。",
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",
+    "mood": "心情基线怎么慢走，以及心情句子什么时候才进提示词。 注入账记在进程里：重启后当日次数和「这句说过了」会清零。",
     "poke": "戳一戳醒来策略。",
     "proactive.motive_scoring": "主动打分的判据表：每个动机的门限与权重。 为什么搬进配置：它们决定\"什么样的状态值得主动开口\"，是产品判断。原来写在 `yunxi_core::proactive::score_candidate` 里当常量，改一次要发一次版，而且 **好奇那一支的 75 从来没被真正审视过**（生产 `curiosity_level × 10 = 60`， 平时根本到不了 75，只有 mood=curious 把它抬到 80 才开门）。 默认值 = 搬进配置之前的那些常量，所以这次搬家不改变行为。",
     "prompt": "提示词配置结构体 `persona` 是私聊陪伴口径；群聊身份走 [`Self::group_prompt`]。 `system_prompt` / `private_prompt` 只写各自场景的差异。",

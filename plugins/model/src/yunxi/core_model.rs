@@ -3470,7 +3470,13 @@ fn recent_tool_follow_up_messages(
 /// *steers the register* (be quieter / lighter / warmer / more curious) rather
 /// than dictating "you are sad, act sad", and never reveals internal numbers or
 /// state names.
+/// 测试用：闸门关掉时的完整语气，用来钉住措辞本身，不跟「这句进不进提示词」缠在一起。
+#[cfg(test)]
 fn affect_tone_guidance(input: &PlannerInput) -> String {
+    compose_affect_tone(input, true, false)
+}
+
+fn compose_affect_tone(input: &PlannerInput, include_mood: bool, with_framing: bool) -> String {
     // 三段分开收集：身份底层、当下的情绪、跟这个人的关系。合流规则见
     // `compose_state_clauses`——**每一类都保底一条**，不按数组顺序硬截。
     let mut persona: Vec<String> = Vec::new();
@@ -3506,20 +3512,29 @@ fn affect_tone_guidance(input: &PlannerInput) -> String {
         }
     }
 
-    // Present mood/energy.
+    // Present mood/energy. 闸门没开时这几句不进提示词；身份和关系照旧。
     let affect = input.affect;
-    if affect.valence >= 0.35 {
-        mood.push("情绪偏积极、轻快".to_owned());
-    } else if affect.valence <= -0.35 {
-        mood.push("情绪偏低落、有点沉".to_owned());
-    }
-    if affect.arousal >= 0.45 {
-        mood.push("比较有精神、反应快".to_owned());
-    } else if affect.arousal <= -0.45 {
-        mood.push("很平静、有点提不起劲".to_owned());
-    }
-    if affect.social_energy <= 0.35 {
-        mood.push("社交能量低、话少偏内敛".to_owned());
+    if include_mood {
+        if affect.valence >= 0.35 {
+            mood.push("情绪偏积极、轻快".to_owned());
+        } else if affect.valence <= -0.35 {
+            mood.push("情绪偏低落、有点沉".to_owned());
+        }
+        if affect.arousal >= 0.45 {
+            mood.push("比较有精神、反应快".to_owned());
+        } else if affect.arousal <= -0.45 {
+            mood.push("很平静、有点提不起劲".to_owned());
+        }
+        if affect.social_energy <= 0.35 {
+            mood.push("社交能量低、话少偏内敛".to_owned());
+        }
+        // 口径贴在已经要说的那一句上。单独再占一条会被身份底层的名额挤掉。
+        if with_framing && let Some(clause) = mood.last_mut() {
+            clause.push('。');
+            clause.push_str(crate::mood_system::injection_clause(
+                crate::mood_system::current_origin(),
+            ));
+        }
     }
 
     // Relation warmth. 好感是"她多喜欢这个人"的长期刻度，熟悉度是"见过多少次"，
@@ -3639,7 +3654,13 @@ fn strongest_value_voice(values: &yunxi_core::ValueProfile) -> Option<String> {
 /// Wrap the affect-derived tone guidance into a single system message, used
 /// alongside the Mind context so the reply voice reflects the current mood.
 fn affect_tone_messages(input: &PlannerInput) -> Vec<BotMemory> {
-    let guidance = affect_tone_guidance(input);
+    let affect = input.affect;
+    let include_mood = crate::mood_system::allow_affect_clause(
+        affect.valence,
+        affect.arousal,
+        affect.social_energy,
+    );
+    let guidance = compose_affect_tone(input, include_mood, include_mood);
     if guidance.is_empty() {
         return Vec::new();
     }
@@ -8277,7 +8298,10 @@ impl ModelBackend for KoviModelBackend {
         let must_handle = addressed_or_must_handle_turn(input);
         let must_handle_trace = Arc::new(StdMutex::new(resumed_trace));
         let trace_for_turn = Arc::clone(&must_handle_trace);
+        let mood_origin =
+            crate::mood_system::origin_for_turn(is_autonomous_conversation_tick(input));
         let future = async move {
+            crate::mood_system::hydrate_for_turn().await;
             // 本回合的处理起点：用于"回复延迟"遥测（从收到消息到写出可见
             // 正文），它与模型调用本身的 elapsed_ms 是两件事——中间还有
             // 语义判定、admission 和限流。
@@ -11454,7 +11478,8 @@ impl ModelBackend for KoviModelBackend {
             })
         };
         Box::pin(async move {
-            let result: Result<DecisionPlan, ModelBackendError> = future.await;
+            let result: Result<DecisionPlan, ModelBackendError> =
+                crate::mood_system::with_origin(mood_origin, future).await;
             // 让出去等重投的那一轮不打结论：账跟着原消息走，最后那一轮打。
             let handed_off = lock_trace(&must_handle_trace).handed_off();
             if must_handle && !handed_off {

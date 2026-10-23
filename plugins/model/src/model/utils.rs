@@ -3628,12 +3628,29 @@ async fn generate_reply_guidance(messages: &[BotMemory]) -> String {
     let has_contextual_memories = messages
         .iter()
         .any(|message| message.content.contains("<参考上下文"));
+    let include_mood = crate::mood_system::allow_personality_clause(&personality);
+    render_reply_guidance(&personality, has_contextual_memories, include_mood)
+}
+
+fn render_reply_guidance(
+    personality: &crate::yunxi::bot_state::BotPersonality,
+    has_contextual_memories: bool,
+    include_mood: bool,
+) -> String {
+    let state = if include_mood {
+        format!(
+            "当前状态仅作为语气参考：情绪={}，强度={}/10，能量={}/10，社交信心={}/10。{}。",
+            plain_style_label(&personality.current_mood),
+            personality.mood_intensity.clamp(0, 10),
+            personality.energy_level.clamp(0, 10),
+            personality.social_confidence.clamp(0, 10),
+            crate::mood_system::injection_clause(crate::mood_system::current_origin()),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "本轮回复要求：先直接回应用户当前真正想问或表达的内容。当前状态仅作为语气参考：情绪={}，强度={}/10，能量={}/10，社交信心={}/10。让这些状态自然影响用词和节奏，不要在正文中说明状态、复述思考过程或表演犹豫。语气始终温柔、真诚：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处或失败开玩笑。历史参考资料={}；有资料时只使用确实相关的部分，不要为了体现记忆而专门提起。按真实内容决定气泡数量，不要固定追加自我解释、道歉或开放式追问。",
-        personality.current_mood,
-        personality.mood_intensity,
-        personality.energy_level,
-        personality.social_confidence,
+        "本轮回复要求：先直接回应用户当前真正想问或表达的内容。{state}让用词和节奏保持自然，不要在正文中说明状态、复述思考过程或表演犹豫。语气始终温柔、真诚：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处或失败开玩笑。历史参考资料={}；有资料时只使用确实相关的部分，不要为了体现记忆而专门提起。按真实内容决定气泡数量，不要固定追加自我解释、道歉或开放式追问。",
         if has_contextual_memories {
             "有"
         } else {
@@ -3649,24 +3666,44 @@ async fn generate_reply_guidance(messages: &[BotMemory]) -> String {
 /// output envelope or protocol vocabulary belongs in this context.
 async fn generate_plain_style_context(messages: &[BotMemory]) -> String {
     let personality = crate::yunxi::bot_state::bot_state().await;
+    crate::mood_system::hydrate_for_turn().await;
     let has_contextual_memories = messages.iter().any(|message| {
         message.content.contains("<参考上下文")
             || (matches!(message.role, Roles::Data) && !message.content.trim().is_empty())
     });
-    format_plain_style_context(&personality, has_contextual_memories)
+    let include_mood = crate::mood_system::allow_personality_clause(&personality);
+    format_plain_style_context_with(&personality, has_contextual_memories, include_mood)
 }
 
+/// 测试用：闸门打开时的语气参考。线上走 [`generate_plain_style_context`]，会先问闸门。
+#[cfg(test)]
 fn format_plain_style_context(
     personality: &crate::yunxi::bot_state::BotPersonality,
     has_contextual_memories: bool,
 ) -> String {
-    let mood = plain_style_label(&personality.current_mood);
+    format_plain_style_context_with(personality, has_contextual_memories, true)
+}
+
+fn format_plain_style_context_with(
+    personality: &crate::yunxi::bot_state::BotPersonality,
+    has_contextual_memories: bool,
+    include_mood: bool,
+) -> String {
+    let mood_sentence = if include_mood {
+        format!(
+            "此刻心情是{}，心情强度为{}/10，精力为{}/10，社交主动性为{}/10，好奇心为{}/10。{}。这些只用于调整用词和节奏，不要在回复中解释它们。",
+            plain_style_label(&personality.current_mood),
+            personality.mood_intensity.clamp(0, 10),
+            personality.energy_level.clamp(0, 10),
+            personality.social_confidence.clamp(0, 10),
+            personality.curiosity_level.clamp(0, 10),
+            crate::mood_system::injection_clause(crate::mood_system::current_origin()),
+        )
+    } else {
+        "不要在回复中解释自己的心情或状态。".to_owned()
+    };
     format!(
-        "芸汐语气参考：直接回应用户当前真正想问或表达的内容，保持自然、具体、像真实聊天。此刻心情是{mood}，心情强度为{}/10，精力为{}/10，社交主动性为{}/10，好奇心为{}/10；这些只用于调整用词和节奏，不要在回复中解释它们。语气始终温柔、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处开玩笑。历史资料{}时只引用确实相关的部分，不要为了体现记忆而专门提起。按内容决定长度和停顿，不要机械道歉、追问或追加无关话题，不要写思考过程。",
-        personality.mood_intensity.clamp(0, 10),
-        personality.energy_level.clamp(0, 10),
-        personality.social_confidence.clamp(0, 10),
-        personality.curiosity_level.clamp(0, 10),
+        "芸汐语气参考：直接回应用户当前真正想问或表达的内容，保持自然、具体、像真实聊天。{mood_sentence}语气始终温柔、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处开玩笑。历史资料{}时只引用确实相关的部分，不要为了体现记忆而专门提起。按内容决定长度和停顿，不要机械道歉、追问或追加无关话题，不要写思考过程。",
         if has_contextual_memories {
             "可用"
         } else {

@@ -336,6 +336,12 @@ pub(crate) fn project_interaction_cues(user_id: i64, cues: InteractionCues) {
     if !has_interaction_evidence(cues) {
         return;
     }
+    // 维度可以比心情基线走得快。注入闸用的是这份把握，不从正文里猜。
+    crate::mood_system::note_affect_evidence(
+        cues.sentiment_valence,
+        cues.sentiment_arousal,
+        cues.sentiment_confidence,
+    );
     kovi::tokio::spawn(async move {
         match timeout(
             NORMAL_EVENT_TIMEOUT,
