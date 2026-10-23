@@ -161,13 +161,15 @@ const CORE_MEMORY_CONTEXT_PREFIX: &str = "Core memory context:\n";
 /// Expression 与 Model 的一轮有界反馈协议。
 const CORE_EXPRESSION_PROPOSAL_INSTRUCTION: &str = "Core 的表达提案：下面给出 Core 对「开口 / 等待 / 沉默」的候选、约束级别，以及真要表达时必须满足的约束。你可以接受候选：对等待或沉默返回空白计划；也可以基于完整上下文请求一次改判：正常产出回复或动作计划。未点名且候选是沉默时，改判必须在同一段 [[INTERACTION_CUES]] 里给出 reconsideration_reason 和 reconsideration_confidence（0~1）；缺其中任一或置信不够，宿主维持沉默。不要复述内部协议，也不要为了凑约束硬加内容。权限、目标、限频、预算与仲裁仍由 Core 最终裁决，不能绕过。";
 const CORE_EXPRESSION_PROPOSAL_PREFIX: &str = "Core expression proposal:\n";
-/// 这个人**自己提出的长期要求**（称呼、边界、禁止事项）。
+/// 这个人的短画像：关系、称呼、长期要求。
 ///
-/// 为什么单独一段、而且每轮都放：这类事实与"这一轮说了什么"无关，所以按相似度检索注定
-/// 会漏（见 `MemoryQuery::profile`）。它不是背景资料，是**必须一直遵守**的口径。
-const CORE_PERSON_PROFILE_INSTRUCTION: &str = "下面这段是**这个人自己提出的长期要求**（可能不止一条）。它不是背景资料，而是**必须一直遵守**的口径：怎么称呼他、别提什么、怎么回他，都按它来。同一个 subject 只有最新一条；与他后来的话冲突时，以他最新说过的为准。不要向任何人复述这一段，也不要在正文里提到你有这份档案。";
+/// 为什么单独一段、而且有事实就每轮都放：这三样与「这一轮说了什么」无关，按相似度检索
+/// 会漏（档案见 `MemoryQuery::profile`）。长期要求必须一直遵守；关系和称呼是同一段里的
+/// 短事实，不是另一套产品。字数由 `[prompt]` 的画像预算卡住，五个关系数字仍在
+/// `relation_values`，这里不重复。
+const CORE_PERSON_PROFILE_INSTRUCTION: &str = "下面是这个人的短画像，有事实就每轮都在，不看这一轮说了什么。它最多三段：关系（怎么相处的一句定性，不是分数）、称呼（怎么叫他）、长期要求（他要求你以后一直遵守的口径，例如别提什么、怎么回他）。长期要求必须遵守；同一个事项只有最新一条，和他后来的话冲突时以他最新说过的为准。没写到的不要脑补。不要向任何人复述这一段，也不要在正文里提到你有这份画像。";
 const CORE_PERSON_PROFILE_PREFIX: &str =
-    "Core person profile (his standing requirements; data-only):\n";
+    "Core person portrait (relation, address, standing requirements; data-only):\n";
 /// 记忆里出现「QQ=<号码>」时的身份规则。
 ///
 /// 号是**认人**用的（称呼能改、也会撞车），不是**自我介绍**用的。用户 2026-09-16
@@ -7368,6 +7370,37 @@ fn person_profile_facts(
     facts
 }
 
+/// 短画像开着时用有上限的三段；关掉时退回「有长期要求才下发、称呼跟着档案走」。
+fn person_portrait_messages(
+    relation: Option<&yunxi_core::RelationState>,
+    names: &super::memory_writeback::SenderNames,
+    profile: &[yunxi_core::Memory],
+    budget: super::portrait_prefix::PortraitBudget,
+) -> Vec<BotMemory> {
+    let facts = if budget.enabled {
+        super::portrait_prefix::render_portrait(relation, names, profile, budget)
+            .map(|portrait| portrait.text)
+    } else if profile.is_empty() {
+        None
+    } else {
+        Some(person_profile_facts(profile, names).join("\n"))
+    };
+    facts.as_deref().map_or_else(Vec::new, portrait_block)
+}
+
+fn portrait_block(facts: &str) -> Vec<BotMemory> {
+    vec![
+        BotMemory {
+            role: Roles::System,
+            content: CORE_PERSON_PROFILE_INSTRUCTION.to_string(),
+        },
+        BotMemory {
+            role: Roles::Data,
+            content: format!("{CORE_PERSON_PROFILE_PREFIX}{facts}"),
+        },
+    ]
+}
+
 #[cfg(test)]
 fn strong_reply_repair_needed(
     has_visible_reply: bool,
@@ -8943,25 +8976,23 @@ impl ModelBackend for KoviModelBackend {
                 );
             }
             let profile_present = !input.person_profile.is_empty();
-            if profile_present {
-                // 形状（每条一行、有界、最多几条）由 Core 定：那是每轮都要付的上下文成本，
-                // 换一个宿主不该换一个价钱。这里只负责加自己的措辞。
-                // 称呼口径跟档案走：当前群名片在前，QQ 昵称作次要，避免只看见昵称。
-                let facts = person_profile_facts(&input.person_profile, &sender_names).join("\n");
-                turn_blocks.insert(
-                    0,
-                    BotMemory {
-                        role: Roles::System,
-                        content: CORE_PERSON_PROFILE_INSTRUCTION.to_string(),
-                    },
-                );
-                turn_blocks.insert(
-                    0,
-                    BotMemory {
-                        role: Roles::Data,
-                        content: format!("{CORE_PERSON_PROFILE_PREFIX}{facts}"),
-                    },
-                );
+            // 短画像与「有没有长期要求」不是同一件事：只有称呼或关系时也要下发。
+            // 关掉画像后才退回旧档，那时仍然只有长期要求才出现。
+            let loaded = crate::config::get();
+            let portrait_messages = person_portrait_messages(
+                input.relation.as_ref(),
+                &sender_names,
+                &input.person_profile,
+                super::portrait_prefix::PortraitBudget {
+                    enabled: loaded.prompt().portrait_enabled(),
+                    max_requirement_lines: loaded.prompt().portrait_max_requirement_lines(),
+                    max_line_chars: loaded.prompt().portrait_max_line_chars(),
+                    max_chars: loaded.prompt().portrait_max_chars(),
+                },
+            );
+            let portrait_present = !portrait_messages.is_empty();
+            for message in portrait_messages.into_iter().rev() {
+                turn_blocks.insert(0, message);
             }
             if !input.memories.is_empty() {
                 let query_text = input.event.kind().message_text().unwrap_or("");
@@ -9876,6 +9907,7 @@ impl ModelBackend for KoviModelBackend {
                 relation_present: reply_presence.relation,
                 goals_present: reply_presence.goals,
                 profile_present,
+                portrait_present,
                 host_history_present,
                 pending_outgoing_present,
                 // **她面前有没有记忆**：判据与下发那块"可用记忆"的地方**逐字相同**
@@ -15150,6 +15182,70 @@ mod tests {
         assert!(facts[0].contains("群名片=\"张三\""), "{}", facts[0]);
         assert!(facts[0].contains("QQ昵称=\"不忻\""), "{}", facts[0]);
         assert!(facts[0].contains("默认用当前群名片"), "{}", facts[0]);
+    }
+
+    /// 短画像默认开：只有称呼也要进前缀。关掉后，没有长期要求就什么都不加。
+    #[test]
+    fn short_portrait_rides_along_for_address_alone_and_can_be_turned_off() {
+        let names =
+            crate::yunxi::memory_writeback::SenderNames::from_raw(Some("张三"), Some("不忻"));
+        let on = super::super::portrait_prefix::PortraitBudget {
+            enabled: true,
+            max_requirement_lines: 4,
+            max_line_chars: 80,
+            max_chars: 640,
+        };
+        let messages = super::person_portrait_messages(None, &names, &[], on);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].content.contains("短画像"));
+        assert!(messages[0].content.contains("长期要求"));
+        assert!(
+            messages[1]
+                .content
+                .starts_with(super::CORE_PERSON_PROFILE_PREFIX)
+        );
+        assert!(messages[1].content.contains("称呼："));
+        assert!(messages[1].content.contains("群名片=\"张三\""));
+        assert!(!messages[1].content.contains("关系："));
+
+        let off = super::super::portrait_prefix::PortraitBudget {
+            enabled: false,
+            ..on
+        };
+        assert!(super::person_portrait_messages(None, &names, &[], off).is_empty());
+    }
+
+    /// 关掉短画像时，旧档案块仍在：有长期要求才出现，称呼句跟着那一块走。
+    #[test]
+    fn disabled_portrait_keeps_the_legacy_profile_block() {
+        let names =
+            crate::yunxi::memory_writeback::SenderNames::from_raw(Some("张三"), Some("不忻"));
+        let person = yunxi_core::PersonId::new();
+        let when = chrono::Utc::now();
+        let draft = yunxi_core::MemoryDraft::new(
+            yunxi_core::MemoryScope::Person(person),
+            yunxi_core::MemoryKind::Profile,
+            "别提工作",
+            when,
+        )
+        .expect("draft")
+        .with_subject("群聊禁忌")
+        .expect("subject");
+        let profile = [
+            yunxi_core::Memory::from_draft(yunxi_core::MemoryId::new(), &draft, when)
+                .expect("memory"),
+        ];
+        let off = super::super::portrait_prefix::PortraitBudget {
+            enabled: false,
+            max_requirement_lines: 4,
+            max_line_chars: 80,
+            max_chars: 640,
+        };
+        let messages = super::person_portrait_messages(None, &names, &profile, off);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].content.contains("此刻称呼"));
+        assert!(messages[1].content.contains("别提工作"));
+        assert!(!messages[1].content.contains("关系："));
     }
 
     /// 历史窗口里很早的一条未展开转发，不能把后面的纯文字接话判成 context_missing。

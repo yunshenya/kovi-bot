@@ -19,6 +19,34 @@ pub struct Prompt {
     system_prompt: String,
     /// 私聊场景差异（人格由 `persona` 提供，这里只写私聊特有的部分）。
     private_prompt: String,
+    /// 每轮短画像。关掉后只在这个人有长期要求时下发旧档案块，称呼不再单独出现。
+    #[serde(default = "default_portrait_enabled")]
+    portrait_enabled: bool,
+    /// 短画像里长期要求最多几条。默认 4，不能超过 Core 档案上限。
+    #[serde(default = "default_portrait_max_requirement_lines")]
+    portrait_max_requirement_lines: usize,
+    /// 短画像里每一条长期要求最多多少字。默认 80。
+    #[serde(default = "default_portrait_max_line_chars")]
+    portrait_max_line_chars: usize,
+    /// 短画像整段最多多少字。关系和称呼优先留下，装不下的长期要求从末尾丢掉。默认 640。
+    #[serde(default = "default_portrait_max_chars")]
+    portrait_max_chars: usize,
+}
+
+fn default_portrait_enabled() -> bool {
+    true
+}
+
+fn default_portrait_max_requirement_lines() -> usize {
+    4
+}
+
+fn default_portrait_max_line_chars() -> usize {
+    80
+}
+
+fn default_portrait_max_chars() -> usize {
+    640
 }
 
 impl Prompt {
@@ -35,6 +63,30 @@ impl Prompt {
     /// 私聊场景差异（不含人格）。
     pub fn private_prompt(&self) -> &str {
         self.private_prompt.as_str()
+    }
+
+    /// 每轮短画像是否下发。默认开。
+    #[must_use]
+    pub fn portrait_enabled(&self) -> bool {
+        self.portrait_enabled
+    }
+
+    /// 短画像里长期要求最多几条。
+    #[must_use]
+    pub fn portrait_max_requirement_lines(&self) -> usize {
+        self.portrait_max_requirement_lines
+    }
+
+    /// 短画像里每一条长期要求最多多少字。
+    #[must_use]
+    pub fn portrait_max_line_chars(&self) -> usize {
+        self.portrait_max_line_chars
+    }
+
+    /// 短画像整段最多多少字。
+    #[must_use]
+    pub fn portrait_max_chars(&self) -> usize {
+        self.portrait_max_chars
     }
 
     /// 群聊完整提示词：群友身份 + 群聊场景差异。
@@ -77,6 +129,26 @@ impl Prompt {
 
         if self.private_prompt.len() < 10 {
             return Err(anyhow::anyhow!("私聊提示词太短，至少需要10个字符"));
+        }
+
+        if self.portrait_max_requirement_lines == 0
+            || self.portrait_max_requirement_lines > yunxi_core::MAX_PERSON_PROFILE_FACTS
+        {
+            return Err(anyhow::anyhow!(
+                "prompt.portrait_max_requirement_lines 必须在 1 到 {} 之间",
+                yunxi_core::MAX_PERSON_PROFILE_FACTS
+            ));
+        }
+        if !(16..=200).contains(&self.portrait_max_line_chars) {
+            return Err(anyhow::anyhow!(
+                "prompt.portrait_max_line_chars 必须在 16 到 200 之间"
+            ));
+        }
+        if self.portrait_max_chars < self.portrait_max_line_chars || self.portrait_max_chars > 2_000
+        {
+            return Err(anyhow::anyhow!(
+                "prompt.portrait_max_chars 必须不小于单条上限，且不超过 2000"
+            ));
         }
 
         info!("提示配置验证通过");
@@ -133,6 +205,10 @@ impl Default for Prompt {
                              宿主决定进入可见回复回合时，直接写自然聊天正文；不要输出静默控制词、JSON、当前提示未明确列出的动作标记或其他消息包装。\
                              你写的正文就是要发出去的那条消息：只写真正要说的内容，不要在正文里评论这一轮，也不要说明自己为什么回这句话。"
                 .to_string(),
+            portrait_enabled: default_portrait_enabled(),
+            portrait_max_requirement_lines: default_portrait_max_requirement_lines(),
+            portrait_max_line_chars: default_portrait_max_line_chars(),
+            portrait_max_chars: default_portrait_max_chars(),
         }
     }
 }
@@ -269,5 +345,64 @@ mod tests {
             ..Prompt::default()
         };
         assert!(prompt.validate().is_err());
+    }
+
+    #[test]
+    fn portrait_defaults_survive_a_prompt_table_that_does_not_mention_them() {
+        let prompt = Prompt::default();
+        assert!(prompt.portrait_enabled());
+        assert_eq!(prompt.portrait_max_requirement_lines(), 4);
+        assert_eq!(prompt.portrait_max_line_chars(), 80);
+        assert_eq!(prompt.portrait_max_chars(), 640);
+        assert!(prompt.validate().is_ok());
+
+        let raw = r#"{
+            "persona": "你叫芸汐，测试用的人格足够长。",
+            "system_prompt": "群聊场景：测试场景差异足够长。",
+            "private_prompt": "私聊场景：测试场景差异足够长。"
+        }"#;
+        let parsed: Prompt = serde_json::from_str(raw).expect("缺省画像键仍应能读");
+        assert!(parsed.portrait_enabled());
+        assert_eq!(parsed.portrait_max_requirement_lines(), 4);
+        assert_eq!(parsed.portrait_max_line_chars(), 80);
+        assert_eq!(parsed.portrait_max_chars(), 640);
+
+        let broken = Prompt {
+            portrait_max_requirement_lines: 0,
+            ..Prompt::default()
+        };
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn example_config_documents_the_portrait_defaults() {
+        let example: toml_edit::DocumentMut = include_str!("../../../../bot.conf.example.toml")
+            .parse()
+            .expect("示例配置");
+        let prompt = example.get("prompt").expect("prompt");
+        assert_eq!(
+            prompt
+                .get("portrait_enabled")
+                .and_then(toml_edit::Item::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            prompt
+                .get("portrait_max_requirement_lines")
+                .and_then(toml_edit::Item::as_integer),
+            Some(4)
+        );
+        assert_eq!(
+            prompt
+                .get("portrait_max_line_chars")
+                .and_then(toml_edit::Item::as_integer),
+            Some(80)
+        );
+        assert_eq!(
+            prompt
+                .get("portrait_max_chars")
+                .and_then(toml_edit::Item::as_integer),
+            Some(640)
+        );
     }
 }
