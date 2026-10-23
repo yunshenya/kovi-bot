@@ -44,7 +44,7 @@ mod message_batch;
 mod mind;
 mod mood;
 mod proactive;
-mod prompt;
+pub(crate) mod prompt;
 mod qq_call;
 mod qq_sing;
 mod qq_sticker;

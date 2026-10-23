@@ -21,6 +21,7 @@ use crate::model::recall::{
 use crate::model::reply::{clear_reply_targets, record_reply_target};
 use crate::model::semantic::{MessageUnderstanding, UnderstandingRequest, understand};
 use crate::model::traffic::{InboundScope, bounded_input, should_suppress};
+use crate::model::turn_failure::TurnOutcome;
 use crate::model::utils::{
     clear_group_runtime_data, command_help, is_agent_task_command, is_bot_admin, is_group_paused,
     is_help_command, is_private_only_command, is_restricted_command,
@@ -1053,15 +1054,35 @@ pub(crate) async fn group_message_event_after_ingress(
     } else {
         MessageUnderstanding::default()
     };
-    crate::yunxi::events::project_interaction_cues(event.user_id, understanding.interaction_cues());
-    // Host 自己的回复路径：手里只有 QQ 的 `group_id`，没有 Core 侧的 `MessageId` /
-    // `ConversationId`，两个因果字段只能是 `None`（见 `private.rs` 同一处的说明）。
-    crate::yunxi::events::project_interpretation(
-        event.user_id,
-        None,
-        None,
-        understanding.interpretation(),
-    );
+    // 判定调用失败（超时 / 429 / 报错 / 无法解析）：这次判定当作没发生。
+    // 抽样额度原样还回去；未点名的抽样回合直接结束（不回、不记"看见没回"）；
+    // 被点名 / 接续语境的回合照旧回复，但失败快照不写画像、不投影情绪关系。
+    if understanding.model_unavailable {
+        if let Some(attempt) = sampled_for_interjection.take() {
+            attempt.rollback_model_failure().await;
+        }
+        if !semantic_required {
+            shadow_guard.mark_model_failed();
+            info!(
+                "群聊判定调用失败，本回合按未发生处理 (群组: {}, 消息: {:?})",
+                group_id, source_message_ids
+            );
+            return;
+        }
+    } else {
+        crate::yunxi::events::project_interaction_cues(
+            event.user_id,
+            understanding.interaction_cues(),
+        );
+        // Host 自己的回复路径：手里只有 QQ 的 `group_id`，没有 Core 侧的 `MessageId` /
+        // `ConversationId`，两个因果字段只能是 `None`（见 `private.rs` 同一处的说明）。
+        crate::yunxi::events::project_interpretation(
+            event.user_id,
+            None,
+            None,
+            understanding.interpretation(),
+        );
+    }
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         if let Some(attempt) = sampled_for_interjection.take() {
@@ -1152,7 +1173,7 @@ pub(crate) async fn group_message_event_after_ingress(
     } else {
         Vec::new()
     };
-    if !message.trim().is_empty() {
+    if !message.trim().is_empty() && !understanding.model_unavailable {
         update_group_profile(group_id, event.user_id, &understanding).await;
         learn_user_profile_from_message(event.user_id, message, &nickname, false, &understanding)
             .await;
@@ -1319,7 +1340,8 @@ pub(crate) async fn group_message_event_after_ingress(
             true,
         )
         .await;
-        shadow_guard.mark_replied(replied);
+        let outcome = TurnOutcome::settle(ticket, replied);
+        shadow_guard.mark_outcome(outcome);
         release_unconfirmed_reply_slot(group_id, group_reply_slot, replied).await;
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
@@ -1372,7 +1394,8 @@ pub(crate) async fn group_message_event_after_ingress(
             true,
         )
         .await;
-        shadow_guard.mark_replied(replied);
+        let outcome = TurnOutcome::settle(ticket, replied);
+        shadow_guard.mark_outcome(outcome);
         release_unconfirmed_reply_slot(group_id, group_reply_slot, replied).await;
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
@@ -1432,10 +1455,15 @@ pub(crate) async fn group_message_event_after_ingress(
             false,
         )
         .await;
+        let outcome = TurnOutcome::settle(ticket, replied);
         if let Some(attempt) = sampled_for_interjection.take() {
-            attempt.complete(replied).await;
+            if outcome.model_failed() {
+                attempt.rollback_model_failure().await;
+            } else {
+                attempt.complete(replied).await;
+            }
         }
-        shadow_guard.mark_replied(replied);
+        shadow_guard.mark_outcome(outcome);
         release_unconfirmed_reply_slot(group_id, group_reply_slot, replied).await;
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
@@ -2924,6 +2952,7 @@ async fn reserve_interjection_decision(
     if !config.enabled() || !has_interjection_candidate(message, config.min_message_chars()) {
         return None;
     }
+    let prior_eligible: u32;
 
     {
         let mut states = GROUP_INTERJECTION_STATE.lock().await;
@@ -2960,6 +2989,7 @@ async fn reserve_interjection_decision(
             return None;
         }
         // 每积累一批候选消息才抽样一次；未抽中也重新累计，避免逐条消耗 token。
+        prior_eligible = state.eligible_messages_since_sample;
         state.eligible_messages_since_sample = 0;
         // 先占住这一轮尝试：下面要放开锁去读群级压力。
         state.interjection_in_flight = true;
@@ -2967,9 +2997,11 @@ async fn reserve_interjection_decision(
     // 从这一刻起"有插话在途"就挂在这个凭据上：调用方要么显式 complete，要么在
     // 任何一条早退路径上由 Drop 兜底解掉。原先靠调用方记得手写 finish，漏一条
     // 这个群就永久停在"有插话在途"，再也采样不到（prune 又刻意保留在途项）。
-    let attempt = InterjectionAttempt {
+    let mut attempt = InterjectionAttempt {
         group_id,
         completed: false,
+        sampled_at: None,
+        prior_eligible,
     };
 
     let _ = group_cooling_gate(group_id).await;
@@ -2984,7 +3016,9 @@ async fn reserve_interjection_decision(
 
     let mut states = GROUP_INTERJECTION_STATE.lock().await;
     let state = states.entry(group_id).or_default();
-    state.decision_attempts.push_back(Instant::now());
+    let sampled_at = Instant::now();
+    state.decision_attempts.push_back(sampled_at);
+    attempt.sampled_at = Some(sampled_at);
     Some(attempt)
 }
 
@@ -3173,6 +3207,10 @@ fn decision_budget_available(
 struct InterjectionAttempt {
     group_id: i64,
     completed: bool,
+    /// 这一轮抽样记进 `decision_attempts` 的那一格；模型失败时要原样撤掉。
+    sampled_at: Option<Instant>,
+    /// 抽样前累计的候选条数；模型失败时还回去，下一条有效消息即可再抽。
+    prior_eligible: u32,
 }
 
 impl InterjectionAttempt {
@@ -3180,6 +3218,35 @@ impl InterjectionAttempt {
         self.completed = true;
         finish_interjection_attempt(self.group_id, replied).await;
     }
+
+    /// 决策 / 生成调用因模型失败而落空：这一轮抽样当作没发生。
+    ///
+    /// 与 `complete(false)` 的区别：沉默是一次真实的判断，照常吃掉决策额度；
+    /// 失败不是判断，额度、候选累计、冷却都恢复到抽样之前。
+    async fn rollback_model_failure(mut self) {
+        self.completed = true;
+        let mut states = GROUP_INTERJECTION_STATE.lock().await;
+        if let Some(state) = states.get_mut(&self.group_id) {
+            rollback_interjection_attempt(state, self.sampled_at, self.prior_eligible);
+        }
+    }
+}
+
+/// [`InterjectionAttempt::rollback_model_failure`] 的纯状态部分（便于测试）。
+fn rollback_interjection_attempt(
+    state: &mut GroupInterjectionState,
+    sampled_at: Option<Instant>,
+    prior_eligible: u32,
+) {
+    state.interjection_in_flight = false;
+    if let Some(at) = sampled_at
+        && let Some(index) = state.decision_attempts.iter().rposition(|a| *a == at)
+    {
+        state.decision_attempts.remove(index);
+    }
+    state.eligible_messages_since_sample = state
+        .eligible_messages_since_sample
+        .saturating_add(prior_eligible);
 }
 
 impl Drop for InterjectionAttempt {
@@ -3371,6 +3438,7 @@ async fn update_group_profile(group_id: i64, user_id: i64, understanding: &Messa
 
 #[cfg(test)]
 mod tests {
+    use super::rollback_interjection_attempt;
     use super::{
         Addressing, DirectTriggerState, GROUP_INTERJECTION_STATE, GroupConversationFocus,
         GroupInterjectionState, GroupSenderIdentity, InterjectionAttempt, PENDING_WINDOW_MESSAGES,
@@ -3408,6 +3476,7 @@ mod tests {
     use kovi::Message;
     use kovi::bot::message::Segment;
     use kovi::serde_json::json;
+    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -4121,6 +4190,80 @@ mod tests {
             });
     }
 
+    /// 零副作用：判定 / 生成调用因模型失败落空时，抽样额度、候选累计、冷却与
+    /// "被晾着"观察都恢复到抽样之前；而模型**选择沉默**仍照常吃掉额度。
+    #[test]
+    fn model_failure_rolls_back_interjection_sampling_but_silence_does_not() {
+        let now = Instant::now();
+        let earlier = now - Duration::from_secs(900);
+        let fresh = || GroupInterjectionState {
+            interjection_in_flight: true,
+            eligible_messages_since_sample: 0,
+            decision_attempts: VecDeque::from([earlier, now]),
+            ..GroupInterjectionState::default()
+        };
+
+        let mut failed = fresh();
+        rollback_interjection_attempt(&mut failed, Some(now), 3);
+        assert!(!failed.interjection_in_flight);
+        assert_eq!(failed.decision_attempts, VecDeque::from([earlier]));
+        assert_eq!(failed.eligible_messages_since_sample, 3);
+        assert!(failed.last_interjection.is_none(), "失败不能开始插话冷却");
+        assert!(failed.ambient_watch.is_none(), "失败不能开始被晾着观察");
+        assert!(
+            decision_budget_available(&failed, now, Duration::from_secs(600), 2),
+            "失败的那次不占决策额度"
+        );
+
+        let mut silent = fresh();
+        complete_interjection_attempt(&mut silent, false, now);
+        assert_eq!(
+            silent.decision_attempts.len(),
+            2,
+            "沉默是真实判断，照常记账"
+        );
+        assert!(!decision_budget_available(
+            &silent,
+            now,
+            Duration::from_secs(600),
+            2
+        ));
+    }
+
+    #[test]
+    fn model_failure_rollback_through_the_attempt_handle_restores_global_state() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 987_650_001_i64;
+                let sampled_at = Instant::now();
+                {
+                    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+                    states.insert(
+                        group_id,
+                        GroupInterjectionState {
+                            interjection_in_flight: true,
+                            decision_attempts: VecDeque::from([sampled_at]),
+                            ..GroupInterjectionState::default()
+                        },
+                    );
+                }
+                let attempt = InterjectionAttempt {
+                    group_id,
+                    completed: false,
+                    sampled_at: Some(sampled_at),
+                    prior_eligible: 2,
+                };
+                attempt.rollback_model_failure().await;
+                let mut states = GROUP_INTERJECTION_STATE.lock().await;
+                let state = states.remove(&group_id).expect("状态还在");
+                assert!(!state.interjection_in_flight);
+                assert!(state.decision_attempts.is_empty());
+                assert_eq!(state.eligible_messages_since_sample, 2);
+                assert!(state.last_interjection.is_none());
+            });
+    }
+
     #[test]
     fn interjection_cooldown_starts_only_after_a_visible_reply() {
         let mut state = GroupInterjectionState {
@@ -4170,6 +4313,8 @@ mod tests {
                     let _attempt = InterjectionAttempt {
                         group_id,
                         completed: false,
+                        sampled_at: None,
+                        prior_eligible: 0,
                     };
                 }
                 // Drop 里是 spawn，让运行时有机会跑它。

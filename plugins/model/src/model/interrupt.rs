@@ -48,7 +48,7 @@ pub(crate) enum ReplyScope {
     Call(i64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ReplyTicket {
     scope: ReplyScope,
     scope_epoch: u64,
@@ -57,6 +57,17 @@ pub(crate) struct ReplyTicket {
 }
 
 impl ReplyTicket {
+    /// 测试专用：直接构造一张票据（不经过回合状态机）。
+    #[cfg(test)]
+    pub(crate) const fn for_test(scope: ReplyScope, generation: u64) -> Self {
+        Self {
+            scope,
+            scope_epoch: 0,
+            generation,
+            conversation_version: 0,
+        }
+    }
+
     pub(crate) fn scope(self) -> ReplyScope {
         self.scope
     }

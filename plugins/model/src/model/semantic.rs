@@ -134,6 +134,13 @@ pub(crate) struct MessageUnderstanding {
     pub(crate) personality_traits: Vec<String>,
     pub(crate) topics: Vec<String>,
     pub(crate) group_atmosphere: String,
+    /// 这份快照**不是**模型的判断，而是模型失败（超时 / 429 / provider 报错 /
+    /// 输出无法解析 / 越过协议边界）之后的中性兜底。
+    ///
+    /// 为 `true` 时其余字段只是默认值，调用方**不得**拿它推进任何会话状态
+    /// （画像学习、情绪/关系投影、会话开合、插话额度……）：这一次判定当作没发生。
+    /// 默认 `false`——"没跑理解层"（命令、纯观察）与"跑了但失败"是两回事。
+    pub(crate) model_unavailable: bool,
 }
 
 impl Default for MessageUnderstanding {
@@ -169,11 +176,20 @@ impl Default for MessageUnderstanding {
             personality_traits: Vec::new(),
             topics: Vec::new(),
             group_atmosphere: String::new(),
+            model_unavailable: false,
         }
     }
 }
 
 impl MessageUnderstanding {
+    /// 模型失败时的中性兜底快照（见 [`Self::model_unavailable`]）。
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            model_unavailable: true,
+            ..Self::default()
+        }
+    }
+
     /// Normalize the existing semantic pass into the platform-neutral Core
     /// cue vocabulary. This is a pure conversion and never triggers another
     /// model call.
@@ -433,7 +449,14 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
         ),
     )
     .await;
-    parse_understanding(&response.content, &request)
+    let understanding = parse_understanding(&response.content, &request);
+    if understanding.model_unavailable {
+        super::turn_failure::note_model_failure(
+            None,
+            super::turn_failure::ModelFailureStage::Decision,
+        );
+    }
+    understanding
 }
 
 fn build_prompt(request: &UnderstandingRequest) -> String {
@@ -467,13 +490,13 @@ fn parse_understanding(content: &str, request: &UnderstandingRequest) -> Message
     // prompt boundaries. Treat the whole snapshot as unavailable instead of
     // partially accepting fields from the mixed response.
     if crosses_reply_or_tool_protocol(content) {
-        return MessageUnderstanding::default();
+        return MessageUnderstanding::unavailable();
     }
     let Some(value) = extract_json(content) else {
-        return MessageUnderstanding::default();
+        return MessageUnderstanding::unavailable();
     };
     let Ok(raw) = serde_json::from_str::<RawUnderstanding>(value) else {
-        return MessageUnderstanding::default();
+        return MessageUnderstanding::unavailable();
     };
 
     let mut understanding = MessageUnderstanding {
@@ -522,6 +545,7 @@ fn parse_understanding(content: &str, request: &UnderstandingRequest) -> Message
         personality_traits: normalize_list(raw.personality_traits),
         topics: normalize_list(raw.topics),
         group_atmosphere: truncate(raw.group_atmosphere.trim(), MAX_LIST_ITEM_CHARS),
+        model_unavailable: false,
     };
     if understanding.mood_intensity == 0 {
         understanding.mood_intensity = 3;
@@ -935,5 +959,19 @@ mod tests {
             .await;
             assert!(!off.needs_tool_protocol());
         });
+    }
+
+    /// 模型失败（无 JSON / provider 错误信封 / 越过协议边界）必须标成不可用，
+    /// 调用方据此跳过一切状态推进；解析成功的快照不能被误标。
+    #[test]
+    fn unparseable_or_failed_classifier_output_is_marked_unavailable() {
+        let request = UnderstandingRequest::text("在吗", "test");
+        for content in ["", "不是 JSON", "{ broken", "[[MODEL_FAILURE]]超时"] {
+            let parsed = super::parse_understanding(content, &request);
+            assert!(parsed.model_unavailable, "应标为不可用: {content:?}");
+        }
+        let ok = super::parse_understanding(r#"{"mood":"happy"}"#, &request);
+        assert!(!ok.model_unavailable);
+        assert!(!MessageUnderstanding::default().model_unavailable);
     }
 }

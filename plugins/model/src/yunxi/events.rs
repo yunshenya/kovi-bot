@@ -215,12 +215,18 @@ pub(crate) fn observe_core_owned_message(
                 kovi::log::warn!(
                     "Yunxi core-owned understanding timed out (user: {user_id}, context: {context})"
                 );
-                (true, MessageUnderstanding::default())
+                crate::model::turn_failure::note_model_failure(
+                    None,
+                    crate::model::turn_failure::ModelFailureStage::Decision,
+                );
+                (true, MessageUnderstanding::unavailable())
             }
         };
         // 规划器可能在等这一格：分类失败也要解开等待，让闸门落中性，而不是挂到超时。
         let _ = tx.send(Some(understanding.clone()));
-        if timed_out {
+        // 超时与"跑了但失败"（429 / 报错 / 输出无法解析）同等对待：这次理解当作没发生，
+        // 情绪、关系、画像（含 interaction_count）与将来安排一律不写。
+        if !understanding_may_mutate_state(timed_out, &understanding) {
             return;
         }
         project_interaction_cues(user_id, understanding.interaction_cues());
@@ -263,6 +269,14 @@ pub(crate) fn observe_core_owned_message(
 /// 最后一条是"恰好一次"的关键：观察型消息（未点名的群聊背景流量）由 Host 处理，
 /// 而那两条入站处理器自己会跑一次同样的理解——在这里再跑一次，同一个人的
 /// `interaction_count` 就会涨两次、关系等级跟着多涨一级。
+/// 这次理解的结果能不能拿来推进会话状态（见 `turn_failure` 的零副作用约定）。
+pub(crate) fn understanding_may_mutate_state(
+    timed_out: bool,
+    understanding: &MessageUnderstanding,
+) -> bool {
+    !timed_out && !understanding.model_unavailable
+}
+
 pub(crate) fn should_observe_core_owned(
     visible_reply_allowed: bool,
     text: &str,
@@ -600,5 +614,14 @@ mod tests {
             sentiment_confidence: 0.9,
             ..InteractionCues::default()
         }));
+    }
+
+    #[test]
+    fn failed_or_timed_out_understanding_never_mutates_state() {
+        let ok = crate::model::semantic::MessageUnderstanding::default();
+        let failed = crate::model::semantic::MessageUnderstanding::unavailable();
+        assert!(super::understanding_may_mutate_state(false, &ok));
+        assert!(!super::understanding_may_mutate_state(true, &ok));
+        assert!(!super::understanding_may_mutate_state(false, &failed));
     }
 }
