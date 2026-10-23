@@ -31,6 +31,12 @@ pub struct Prompt {
     /// 短画像整段最多多少字。关系和称呼优先留下，装不下的长期要求从末尾丢掉。默认 640。
     #[serde(default = "default_portrait_max_chars")]
     portrait_max_chars: usize,
+    /// 上下文交接。关掉后历史仍按条数裁，但不再注入交接块。
+    #[serde(default = "default_handoff_enabled")]
+    handoff_enabled: bool,
+    /// 交接正文的字符上限。装不下时从末尾截断。默认 480。
+    #[serde(default = "default_handoff_max_chars")]
+    handoff_max_chars: usize,
 }
 
 fn default_portrait_enabled() -> bool {
@@ -47,6 +53,14 @@ fn default_portrait_max_line_chars() -> usize {
 
 fn default_portrait_max_chars() -> usize {
     640
+}
+
+fn default_handoff_enabled() -> bool {
+    true
+}
+
+fn default_handoff_max_chars() -> usize {
+    480
 }
 
 impl Prompt {
@@ -87,6 +101,18 @@ impl Prompt {
     #[must_use]
     pub fn portrait_max_chars(&self) -> usize {
         self.portrait_max_chars
+    }
+
+    /// 历史顶到窗口或被按条数裁切时，是否注入交接块。默认开。
+    #[must_use]
+    pub fn handoff_enabled(&self) -> bool {
+        self.handoff_enabled
+    }
+
+    /// 交接正文最多多少字。
+    #[must_use]
+    pub fn handoff_max_chars(&self) -> usize {
+        self.handoff_max_chars
     }
 
     /// 群聊完整提示词：群友身份 + 群聊场景差异。
@@ -150,6 +176,11 @@ impl Prompt {
                 "prompt.portrait_max_chars 必须不小于单条上限，且不超过 2000"
             ));
         }
+        if !(64..=2_000).contains(&self.handoff_max_chars) {
+            return Err(anyhow::anyhow!(
+                "prompt.handoff_max_chars 必须在 64 到 2000 之间"
+            ));
+        }
 
         info!("提示配置验证通过");
         Ok(())
@@ -209,6 +240,8 @@ impl Default for Prompt {
             portrait_max_requirement_lines: default_portrait_max_requirement_lines(),
             portrait_max_line_chars: default_portrait_max_line_chars(),
             portrait_max_chars: default_portrait_max_chars(),
+            handoff_enabled: default_handoff_enabled(),
+            handoff_max_chars: default_handoff_max_chars(),
         }
     }
 }
@@ -404,5 +437,40 @@ mod tests {
                 .and_then(toml_edit::Item::as_integer),
             Some(640)
         );
+        assert_eq!(
+            prompt
+                .get("handoff_enabled")
+                .and_then(toml_edit::Item::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            prompt
+                .get("handoff_max_chars")
+                .and_then(toml_edit::Item::as_integer),
+            Some(480)
+        );
+    }
+
+    #[test]
+    fn handoff_defaults_survive_a_prompt_table_that_does_not_mention_them() {
+        let prompt = Prompt::default();
+        assert!(prompt.handoff_enabled());
+        assert_eq!(prompt.handoff_max_chars(), 480);
+        assert!(prompt.validate().is_ok());
+
+        let raw = r#"{
+            "persona": "你叫芸汐，测试用的人格足够长。",
+            "system_prompt": "群聊场景：测试场景差异足够长。",
+            "private_prompt": "私聊场景：测试场景差异足够长。"
+        }"#;
+        let parsed: Prompt = serde_json::from_str(raw).expect("缺省交接键仍应能读");
+        assert!(parsed.handoff_enabled());
+        assert_eq!(parsed.handoff_max_chars(), 480);
+
+        let broken = Prompt {
+            handoff_max_chars: 8,
+            ..Prompt::default()
+        };
+        assert!(broken.validate().is_err());
     }
 }

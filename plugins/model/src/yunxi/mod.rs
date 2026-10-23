@@ -41,6 +41,7 @@ mod open_loop_store;
 mod owner_lock;
 mod paused_metrics;
 pub(crate) mod peer_context;
+mod persona_handoff;
 pub(crate) mod planted_truth;
 mod portrait_prefix;
 pub(crate) mod proactive;

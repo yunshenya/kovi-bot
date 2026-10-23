@@ -18,6 +18,12 @@ portrait_max_requirement_lines = 4
 portrait_max_line_chars = 80
 # 整段最多多少字。关系和称呼优先留下，装不下的长期要求从末尾丢掉。默认 640，不超过 2000。
 portrait_max_chars = 640
+# 上下文交接：历史按条数顶到窗口或被裁切时，在历史后面加一块短摘录
+# （正在聊 / 未了 / 要记住）。不新开会话，也不让 Core 按语义挑消息。
+# 关掉后历史仍按条数裁，只是不再注入这块。
+handoff_enabled = true
+# 交接正文最多多少字。装不下从末尾截断。默认 480，范围 64 到 2000。
+handoff_max_chars = 480
 
 
 [server_config]

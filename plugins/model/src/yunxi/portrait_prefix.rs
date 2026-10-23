@@ -67,7 +67,9 @@ pub(crate) fn render_portrait(
 
 /// 定性分档与语气档里的关系句同一套顺序（张力优先）。
 /// 中间那一档语气句会留空，短画像仍给一句，避免「这个人」在前缀里消失。
-fn relation_portrait_clause(relation: &RelationState) -> String {
+///
+/// 交接块也用这一句当「要记住」的短约束，不把整段画像再贴一遍。
+pub(crate) fn relation_portrait_clause(relation: &RelationState) -> String {
     if relation.tension >= 0.35 {
         "和对方还有点生分、需要分寸".to_owned()
     } else if relation.affinity >= 0.6 {
