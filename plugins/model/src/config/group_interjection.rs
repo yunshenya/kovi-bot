@@ -183,6 +183,19 @@ pub struct GroupInterjectionConfig {
     /// 防重复刷，这里给她更宽的一份额度，未点名接话仍按 `reply_rate_limit` 收着。
     /// 取值必须 ≥ `reply_rate_limit`。
     addressed_reply_rate_limit: usize,
+    /// 群聊回合上下文里的"回合状态"数据段（默认开）。
+    ///
+    /// 开启后，Core 群聊回合在历史段之后多一条 `Core group turn state` 数据：
+    /// - `seen_without_reply`：她上一次发言之后、本条之前，她看到过但没有接的消息；
+    /// - `arrived_while_deciding`：本条消息之后、她还在决定时才到的消息，单独成段，
+    ///   并标明发送者可能不是当前对话对象（不再混进历史段）；
+    /// - `your_sent_messages`：她在 `self_density_window_secs` 内在本群发言了几次。
+    ///
+    /// 都是事实投影，不是硬门禁：要不要说、对谁说仍由模型判断。
+    turn_state_context_enabled: bool,
+    /// `your_sent_messages` 的统计窗口（秒）。只数 Core 工作记忆里可见的那些事件，
+    /// 所以是下限而不是全量。
+    self_density_window_secs: u64,
 }
 
 impl GroupInterjectionConfig {
@@ -252,6 +265,14 @@ impl GroupInterjectionConfig {
 
     pub fn sticker_reaction_rate_limit(&self) -> usize {
         self.sticker_reaction_rate_limit
+    }
+
+    pub fn turn_state_context_enabled(&self) -> bool {
+        self.turn_state_context_enabled
+    }
+
+    pub fn self_density_window_secs(&self) -> u64 {
+        self.self_density_window_secs.max(1)
     }
 
     pub fn familiar_admit_enabled(&self) -> bool {
@@ -520,6 +541,8 @@ impl Default for GroupInterjectionConfig {
             reply_rate_window_secs: 600,
             reply_rate_limit: 4,
             addressed_reply_rate_limit: 12,
+            turn_state_context_enabled: true,
+            self_density_window_secs: 600,
         }
     }
 }
