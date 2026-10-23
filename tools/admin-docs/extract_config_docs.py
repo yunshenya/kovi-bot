@@ -39,6 +39,8 @@ STRUCT_TO_SECTION = {
     "ServerConfig": "server_config",
     "ProactiveConfig": "proactive",
     "MotiveScoringConfig": "proactive.motive_scoring",
+    "SpeakGateConfig": "proactive.speak_gate",
+    "SpeakGateWindow": "proactive.speak_gate.peak_windows[]",
     "GroupInterjectionConfig": "group_interjection",
     "MemoryConfig": "memory",
     "MindConfig": "mind",

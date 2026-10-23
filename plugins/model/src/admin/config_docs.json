@@ -506,7 +506,8 @@
       "doc": "主动消息进入 Prepared 后的短竞争窗口；0 关闭，否则限 300-1000ms。"
     },
     "proactive.push_probability_percent": {
-      "doc": "每次满足条件后实际发送的概率（0-100）。"
+      "doc": "无依据主动的固定命中概率（0-100）。 `[proactive.speak_gate] enabled = true`（默认）时，无依据主动改走峰谷闸门， 这个数不参与那一次掷骰。关掉闸门才回到这里。到期承诺、未闭合线索、纪念日 和唤醒本来就不看这枚骰子。",
+      "hint": "固定概率。speak_gate.enabled = true（默认）时，无依据主动改走下面的峰谷闸门， 这个数不掷。关掉闸门才回到这里。有由头的跟进本来就不看这枚骰子。"
     },
     "proactive.recent_interaction_cooldown_secs": {
       "doc": "用户最近主动互动后，暂不追加主动私聊的时间。",
@@ -531,6 +532,61 @@
     },
     "proactive.reception_uptake_window_secs": {
       "doc": "主动开口后，多久之内的回应算\"接住了\"（秒）。"
+    },
+    "proactive.speak_gate": {
+      "doc": "无依据主动开口前的本地峰谷闸门。没过闸门就不把回合交进 Core。"
+    },
+    "proactive.speak_gate.dry_run": {
+      "doc": "试运行：掷中也只记账，不提交回合、不发出去。生产默认关。",
+      "hint": "生产默认关。想先看她「会不会开口」而不真的花 token，把这一项改成 true。"
+    },
+    "proactive.speak_gate.enabled": {
+      "doc": "关掉之后，无依据主动回到 `push_probability_percent` 那枚固定骰子。"
+    },
+    "proactive.speak_gate.long_silence_factor": {
+      "doc": "冷了很久的乘数，[1, 5]。1 = 不抬高。"
+    },
+    "proactive.speak_gate.long_silence_secs": {
+      "doc": "距她上一次可见回复达到此秒数时，命中线乘 `long_silence_factor`。",
+      "hint": "冷了很久：6 小时没见她发过可见回复，命中线 ×1.5。"
+    },
+    "proactive.speak_gate.miss_boost_cap_points": {
+      "doc": "上面那项加成的上限（百分点）。"
+    },
+    "proactive.speak_gate.miss_boost_points": {
+      "doc": "连着没掷中一次，命中线加这么多个百分点。0 = 关掉加成。",
+      "hint": "连着没掷中：每次 +10 个百分点，最多 +40。0 = 关掉加成。"
+    },
+    "proactive.speak_gate.peak_percent": {
+      "doc": "峰时基础命中线（0–100）。越低越不容易开口。",
+      "hint": "峰时（贵）少开口，谷时（便宜）多开口。两格填成一样就全天一个命中线。"
+    },
+    "proactive.speak_gate.peak_windows": {
+      "doc": "峰时窗口。空数组 = 全天都是谷时。",
+      "hint": "峰时窗口，含起点、不含终点。weekdays_only = true 时周末整天算谷时。 默认是 DeepSeek 官方工作日 09:00–12:00 与 14:00–18:00；午休、夜里、周末都是谷时。 空数组 = 全天谷时。不支持跨午夜，要跨午夜就拆成两段。"
+    },
+    "proactive.speak_gate.peak_windows[].end": {
+      "doc": "窗口终点，`HH:MM`，不含这一分钟。`24:00` 表示当天结束。 不支持跨午夜：要跨午夜就拆成两段，避免一段窗口被读成反的。"
+    },
+    "proactive.speak_gate.peak_windows[].start": {
+      "doc": "窗口起点，`HH:MM`，含这一分钟。"
+    },
+    "proactive.speak_gate.peak_windows[].weekdays_only": {
+      "doc": "为真时只在周一到周五生效。周末全天算谷时就保持 true。"
+    },
+    "proactive.speak_gate.recent_chat_factor": {
+      "doc": "刚聊过的乘数，(0, 1]。1 = 不压低。"
+    },
+    "proactive.speak_gate.recent_chat_secs": {
+      "doc": "距她上一次可见回复少于此秒数时，命中线乘 `recent_chat_factor`。0 = 不看刚聊过。",
+      "hint": "刚说过话：20 分钟内命中线 ×0.15。0 = 不看「刚聊过」。"
+    },
+    "proactive.speak_gate.timezone": {
+      "doc": "峰谷窗口用这个 IANA 时区的钟面，不跟机器本地时区走。",
+      "hint": "峰谷用这个时区的钟面，不跟机器本地时区走。DeepSeek 官方窗口是北京时间。"
+    },
+    "proactive.speak_gate.valley_percent": {
+      "doc": "谷时基础命中线（0–100）。越高越容易开口。"
     },
     "proactive.target_cooldown_secs": {
       "doc": "同一个群组或用户再次收到主动消息前的最短间隔。"
@@ -1116,6 +1172,8 @@
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",
     "poke": "戳一戳醒来策略。",
     "proactive.motive_scoring": "主动打分的判据表：每个动机的门限与权重。 为什么搬进配置：它们决定\"什么样的状态值得主动开口\"，是产品判断。原来写在 `yunxi_core::proactive::score_candidate` 里当常量，改一次要发一次版，而且 **好奇那一支的 75 从来没被真正审视过**（生产 `curiosity_level × 10 = 60`， 平时根本到不了 75，只有 mood=curious 把它抬到 80 才开门）。 默认值 = 搬进配置之前的那些常量，所以这次搬家不改变行为。",
+    "proactive.speak_gate": "无依据主动开口之前的本地闸门。 掷骰子、看钟、看她多久没说话，都不调用模型。没放行就不把回合交进 Core。 有由头的跟进不读这份配置。",
+    "proactive.speak_gate.peak_windows[]": "峰谷闸门里的一段钟面窗口。",
     "prompt": "提示词配置结构体 `persona` 是私聊陪伴口径；群聊身份走 [`Self::group_prompt`]。 `system_prompt` / `private_prompt` 只写各自场景的差异。",
     "qq_call": "QQ 实时语音通话配置。 通话媒体链路完全由服务器上的 NapCat AV 桥负责（来电信令、自动接听、 PulseAudio 虚拟声卡）；本插件只做三件事：轮询桥的通话状态、对 PulseAudio 设备收发 PCM、调用本机语音服务做 ASR/TTS。默认关闭， 未配置时不影响任何现有链路。",
     "qq_sing": "芸汐唱歌的配置。 唱歌走一个独立的本地服务（`tools/sing-service`）：它逐字调用本机 TTS，再用 Praat 的 PSOLA 把每个字的基频换成音符、时长对齐到音符时值。这里只放\"怎么找到 它\"和\"多久算超时\"这类接线参数；旋律模板由服务自己维护并通过 `GET /v1/templates` 暴露，避免两处各存一份歌单。 默认关闭。开启时要求 `qq_voice.enabled = true`：音频暂存目录与 NapCat 路径映射 都复用语音消息那一套，不重复配置两份路径。",

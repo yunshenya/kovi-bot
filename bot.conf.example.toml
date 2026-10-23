@@ -57,6 +57,8 @@ cooldown_secs = 7200
 # 模型在生成话题时挑；默认只有 check_in——"担心他最近怎么样"，打电话贴切，其余发消息就够。
 # 拼错的理由名会在启动时报错，不会静默失效。
 call_motives = ["check_in"]
+# 固定概率。speak_gate.enabled = true（默认）时，无依据主动改走下面的峰谷闸门，
+# 这个数不掷。关掉闸门才回到这里。有由头的跟进本来就不看这枚骰子。
 push_probability_percent = 35
 # 可选：部署者可在自己的运行时配置中填写 main_admin。
 main_admin_decision_interval_secs = 10800
@@ -129,6 +131,48 @@ share_divisor = 4
 # 强度）。所以调低它不等于"让她因为情绪好奇就开口"。
 curiosity_salience = 75
 curiosity_divisor = 10
+
+# 无依据主动开口之前的本地闸门：先按峰/谷命中线掷一枚骰子，没掷中就不把回合
+# 交进 Core，模型 token 一个都不花。有由头的跟进（承诺、未闭合线索、纪念日、
+# 唤醒、主人关怀）不走这枚骰子，仍用原来的配额、回复后缓和、动机打分和夜间限制。
+#
+# 这是按「峰时少开口、谷时多开口、刚聊过压低、冷太久抬高、连着没中略加一点」
+# 重写的，不是把别的插件搬进来。不看关键词，也不另起一条主动循环。
+#
+# 命中线 = min(100%, 峰或谷的基础命中线 × 时机因子
+#                 + min(加成上限, 连着没中次数 × 每次加成))
+# 骰子掷到命中线以下才放行。时机因子：距她上一次可见回复 < recent_chat_secs
+# 时乘 recent_chat_factor；≥ long_silence_secs 时乘 long_silence_factor；
+# 没有回复记录或落在中间时为 1。连着没中只记在进程内存里，重启归零；
+# 掷中（含试运行掷中）清零。后面的配额或缓和仍可能拦住，那一次不算没掷中。
+#
+# 试运行 dry_run：掷中也只记一行 [SPEAK_GATE] outcome=would_speak，不提交、不发。
+# 生产默认关。灰度时改成 true，看几天日志里的命中线再改回 false。
+[proactive.speak_gate]
+enabled = true
+# 生产默认关。想先看她「会不会开口」而不真的花 token，把这一项改成 true。
+dry_run = false
+# 峰谷用这个时区的钟面，不跟机器本地时区走。DeepSeek 官方窗口是北京时间。
+timezone = "Asia/Shanghai"
+# 峰时（贵）少开口，谷时（便宜）多开口。两格填成一样就全天一个命中线。
+peak_percent = 20
+valley_percent = 60
+# 刚说过话：20 分钟内命中线 ×0.15。0 = 不看「刚聊过」。
+recent_chat_secs = 1200
+recent_chat_factor = 0.15
+# 冷了很久：6 小时没见她发过可见回复，命中线 ×1.5。
+long_silence_secs = 21600
+long_silence_factor = 1.5
+# 连着没掷中：每次 +10 个百分点，最多 +40。0 = 关掉加成。
+miss_boost_points = 10
+miss_boost_cap_points = 40
+# 峰时窗口，含起点、不含终点。weekdays_only = true 时周末整天算谷时。
+# 默认是 DeepSeek 官方工作日 09:00–12:00 与 14:00–18:00；午休、夜里、周末都是谷时。
+# 空数组 = 全天谷时。不支持跨午夜，要跨午夜就拆成两段。
+peak_windows = [
+  { start = "09:00", end = "12:00", weekdays_only = true },
+  { start = "14:00", end = "18:00", weekdays_only = true },
+]
 
 [traffic]
 enabled = true

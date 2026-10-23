@@ -143,6 +143,298 @@ impl Default for MotiveScoringConfig {
     }
 }
 
+fn default_weekdays_only() -> bool {
+    true
+}
+
+/// 把 `HH:MM` 折成当天第几分钟。`24:00` 只作为窗口终点，表示一天结束。
+pub(crate) fn speak_gate_clock_minute(text: &str) -> Option<u16> {
+    let text = text.trim();
+    let (hour_text, minute_text) = text.split_once(':')?;
+    if minute_text.len() != 2 || hour_text.is_empty() || hour_text.len() > 2 {
+        return None;
+    }
+    if !hour_text
+        .chars()
+        .all(|character| character.is_ascii_digit())
+        || !minute_text
+            .chars()
+            .all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u16 = hour_text.parse().ok()?;
+    let minute: u16 = minute_text.parse().ok()?;
+    if hour == 24 && minute == 0 {
+        return Some(24 * 60);
+    }
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+/// 一段已经校验过的峰时窗口，单位是当天分钟，含起点、不含终点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedSpeakWindow {
+    pub(crate) start_minute: u16,
+    pub(crate) end_minute: u16,
+    pub(crate) weekdays_only: bool,
+}
+
+/// 峰谷闸门里的一段钟面窗口。
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct SpeakGateWindow {
+    /// 窗口起点，`HH:MM`，含这一分钟。
+    start: String,
+    /// 窗口终点，`HH:MM`，不含这一分钟。`24:00` 表示当天结束。
+    ///
+    /// 不支持跨午夜：要跨午夜就拆成两段，避免一段窗口被读成反的。
+    end: String,
+    /// 为真时只在周一到周五生效。周末全天算谷时就保持 true。
+    #[serde(default = "default_weekdays_only")]
+    weekdays_only: bool,
+}
+
+impl SpeakGateWindow {
+    pub fn start(&self) -> &str {
+        &self.start
+    }
+
+    pub fn end(&self) -> &str {
+        &self.end
+    }
+
+    pub fn weekdays_only(&self) -> bool {
+        self.weekdays_only
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(start: &str, end: &str, weekdays_only: bool) -> Self {
+        Self {
+            start: start.to_owned(),
+            end: end.to_owned(),
+            weekdays_only,
+        }
+    }
+}
+
+/// 无依据主动开口之前的本地闸门。
+///
+/// 掷骰子、看钟、看她多久没说话，都不调用模型。没放行就不把回合交进 Core。
+/// 有由头的跟进不读这份配置。
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct SpeakGateConfig {
+    /// 关掉之后，无依据主动回到 `push_probability_percent` 那枚固定骰子。
+    enabled: bool,
+    /// 试运行：掷中也只记账，不提交回合、不发出去。生产默认关。
+    dry_run: bool,
+    /// 峰谷窗口用这个 IANA 时区的钟面，不跟机器本地时区走。
+    timezone: String,
+    /// 峰时基础命中线（0–100）。越低越不容易开口。
+    peak_percent: u8,
+    /// 谷时基础命中线（0–100）。越高越容易开口。
+    valley_percent: u8,
+    /// 距她上一次可见回复少于此秒数时，命中线乘 `recent_chat_factor`。0 = 不看刚聊过。
+    recent_chat_secs: u64,
+    /// 刚聊过的乘数，(0, 1]。1 = 不压低。
+    recent_chat_factor: f64,
+    /// 距她上一次可见回复达到此秒数时，命中线乘 `long_silence_factor`。
+    long_silence_secs: u64,
+    /// 冷了很久的乘数，[1, 5]。1 = 不抬高。
+    long_silence_factor: f64,
+    /// 连着没掷中一次，命中线加这么多个百分点。0 = 关掉加成。
+    miss_boost_points: u8,
+    /// 上面那项加成的上限（百分点）。
+    miss_boost_cap_points: u8,
+    /// 峰时窗口。空数组 = 全天都是谷时。
+    peak_windows: Vec<SpeakGateWindow>,
+}
+
+impl SpeakGateConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    pub fn timezone(&self) -> &str {
+        &self.timezone
+    }
+
+    pub fn peak_percent(&self) -> u8 {
+        self.peak_percent
+    }
+
+    pub fn valley_percent(&self) -> u8 {
+        self.valley_percent
+    }
+
+    pub fn recent_chat_secs(&self) -> u64 {
+        self.recent_chat_secs
+    }
+
+    pub fn recent_chat_factor(&self) -> f64 {
+        self.recent_chat_factor
+    }
+
+    pub fn long_silence_secs(&self) -> u64 {
+        self.long_silence_secs
+    }
+
+    pub fn long_silence_factor(&self) -> f64 {
+        self.long_silence_factor
+    }
+
+    pub fn miss_boost_points(&self) -> u8 {
+        self.miss_boost_points
+    }
+
+    pub fn miss_boost_cap_points(&self) -> u8 {
+        self.miss_boost_cap_points
+    }
+
+    pub fn peak_windows(&self) -> &[SpeakGateWindow] {
+        &self.peak_windows
+    }
+
+    pub(crate) fn resolved_timezone(&self) -> Option<chrono_tz::Tz> {
+        self.timezone.parse().ok()
+    }
+
+    pub(crate) fn parsed_windows(&self) -> Option<Vec<ParsedSpeakWindow>> {
+        let mut parsed = Vec::with_capacity(self.peak_windows.len());
+        for window in &self.peak_windows {
+            let start = speak_gate_clock_minute(&window.start)?;
+            let end = speak_gate_clock_minute(&window.end)?;
+            if start >= 24 * 60 || start >= end || end > 24 * 60 {
+                return None;
+            }
+            parsed.push(ParsedSpeakWindow {
+                start_minute: start,
+                end_minute: end,
+                weekdays_only: window.weekdays_only,
+            });
+        }
+        Some(parsed)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.resolved_timezone().is_none() {
+            return Err(anyhow::anyhow!(
+                "proactive.speak_gate.timezone 不是有效的 IANA 时区（当前 {:?}）",
+                self.timezone
+            ));
+        }
+        if self.peak_percent > 100 || self.valley_percent > 100 {
+            return Err(anyhow::anyhow!(
+                "proactive.speak_gate 的 peak_percent / valley_percent 必须在 0 到 100 之间（当前 {} / {}）",
+                self.peak_percent,
+                self.valley_percent
+            ));
+        }
+        if !(self.recent_chat_factor > 0.0 && self.recent_chat_factor <= 1.0) {
+            return Err(anyhow::anyhow!(
+                "proactive.speak_gate.recent_chat_factor 必须在 (0, 1] 之间（当前 {}）",
+                self.recent_chat_factor
+            ));
+        }
+        if !(self.long_silence_factor >= 1.0 && self.long_silence_factor <= 5.0) {
+            return Err(anyhow::anyhow!(
+                "proactive.speak_gate.long_silence_factor 必须在 [1, 5] 之间（当前 {}）",
+                self.long_silence_factor
+            ));
+        }
+        if self.long_silence_secs == 0 || self.recent_chat_secs >= self.long_silence_secs {
+            return Err(anyhow::anyhow!(
+                "proactive.speak_gate.long_silence_secs 必须大于 recent_chat_secs，且大于 0（当前 recent={} long={}）",
+                self.recent_chat_secs,
+                self.long_silence_secs
+            ));
+        }
+        if self.miss_boost_points > 100 || self.miss_boost_cap_points > 100 {
+            return Err(anyhow::anyhow!(
+                "proactive.speak_gate 的没中加成必须在 0 到 100 个百分点之间（当前 {} / {}）",
+                self.miss_boost_points,
+                self.miss_boost_cap_points
+            ));
+        }
+        for (index, window) in self.peak_windows.iter().enumerate() {
+            let start = speak_gate_clock_minute(&window.start);
+            let end = speak_gate_clock_minute(&window.end);
+            let valid = match (start, end) {
+                (Some(start), Some(end)) => start < 24 * 60 && start < end && end <= 24 * 60,
+                _ => false,
+            };
+            if !valid {
+                return Err(anyhow::anyhow!(
+                    "proactive.speak_gate.peak_windows[{index}] 必须是 HH:MM，含起点不含终点，且不能跨午夜（当前 {}–{}）",
+                    window.start,
+                    window.end
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timezone(mut self, timezone: impl Into<String>) -> Self {
+        self.timezone = timezone.into();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_windows(mut self, windows: Vec<SpeakGateWindow>) -> Self {
+        self.peak_windows = windows;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disabled(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
+}
+
+impl Default for SpeakGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dry_run: false,
+            timezone: "Asia/Shanghai".to_owned(),
+            peak_percent: 20,
+            valley_percent: 60,
+            recent_chat_secs: 1_200,
+            recent_chat_factor: 0.15,
+            long_silence_secs: 21_600,
+            long_silence_factor: 1.5,
+            miss_boost_points: 10,
+            miss_boost_cap_points: 40,
+            peak_windows: vec![
+                SpeakGateWindow {
+                    start: "09:00".to_owned(),
+                    end: "12:00".to_owned(),
+                    weekdays_only: true,
+                },
+                SpeakGateWindow {
+                    start: "14:00".to_owned(),
+                    end: "18:00".to_owned(),
+                    weekdays_only: true,
+                },
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct ProactiveConfig {
@@ -165,7 +457,11 @@ pub struct ProactiveConfig {
     /// 收不回来；动机则是 Core 已经算好、可审计的结构化输入。真要放开/收紧，改配置
     /// 即可，不必碰提示词。
     call_motives: Vec<String>,
-    /// 每次满足条件后实际发送的概率（0-100）。
+    /// 无依据主动的固定命中概率（0-100）。
+    ///
+    /// `[proactive.speak_gate] enabled = true`（默认）时，无依据主动改走峰谷闸门，
+    /// 这个数不参与那一次掷骰。关掉闸门才回到这里。到期承诺、未闭合线索、纪念日
+    /// 和唤醒本来就不看这枚骰子。
     push_probability_percent: u8,
     /// 旧版最信任用户 QQ 号。配置 canonical `identity.owner_person_id`
     /// 后不再承担 owner 语义，仅作为未迁移部署的兼容回退。
@@ -236,6 +532,8 @@ pub struct ProactiveConfig {
     reception_max_backoff: f64,
     /// 刚被热情接住时，目标冷却最多缩到几倍（0 < x ≤ 1）。
     reception_min_multiplier: f64,
+    /// 无依据主动开口前的本地峰谷闸门。没过闸门就不把回合交进 Core。
+    speak_gate: SpeakGateConfig,
 }
 
 impl ProactiveConfig {
@@ -385,6 +683,11 @@ impl ProactiveConfig {
         self.curiosity_share_percent
     }
 
+    /// 无依据主动开口前的本地峰谷闸门。
+    pub fn speak_gate(&self) -> &SpeakGateConfig {
+        &self.speak_gate
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.check_interval_secs == 0 {
             return Err(anyhow::anyhow!("主动消息检查间隔必须大于0秒"));
@@ -482,6 +785,7 @@ impl ProactiveConfig {
                 self.curiosity_share_percent
             ));
         }
+        self.speak_gate.validate()?;
         Ok(())
     }
 }
@@ -521,13 +825,14 @@ impl Default for ProactiveConfig {
             reception_half_life_secs: 21_600,
             reception_max_backoff: 3.0,
             reception_min_multiplier: 0.6,
+            speak_gate: SpeakGateConfig::default(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MotiveScoringConfig, ProactiveConfig};
+    use super::{MotiveScoringConfig, ProactiveConfig, SpeakGateConfig, SpeakGateWindow};
 
     #[test]
     fn defaults_are_valid() {
@@ -687,5 +992,111 @@ mod tests {
             ..ProactiveConfig::default()
         };
         assert!(too_long.validate().is_err());
+    }
+
+    /// 默认按 DeepSeek 官方工作日峰时：09:00–12:00 与 14:00–18:00，北京时间。
+    /// 试运行默认关，免得生产配置一升级就只记账不发。
+    #[test]
+    fn speak_gate_defaults_to_deepseek_weekday_peaks_and_live_sends() {
+        let gate = SpeakGateConfig::default();
+        assert!(gate.validate().is_ok());
+        assert!(gate.enabled());
+        assert!(!gate.dry_run());
+        assert_eq!(gate.timezone(), "Asia/Shanghai");
+        assert_eq!(gate.peak_percent(), 20);
+        assert_eq!(gate.valley_percent(), 60);
+        assert!(gate.valley_percent() > gate.peak_percent());
+        assert_eq!(gate.recent_chat_secs(), 1_200);
+        assert!((gate.recent_chat_factor() - 0.15).abs() < 1e-9);
+        assert_eq!(gate.long_silence_secs(), 21_600);
+        assert!((gate.long_silence_factor() - 1.5).abs() < 1e-9);
+        assert_eq!(gate.miss_boost_points(), 10);
+        assert_eq!(gate.miss_boost_cap_points(), 40);
+        let windows = gate.parsed_windows().expect("默认窗口必须能解析");
+        assert_eq!(
+            windows,
+            vec![
+                super::ParsedSpeakWindow {
+                    start_minute: 9 * 60,
+                    end_minute: 12 * 60,
+                    weekdays_only: true,
+                },
+                super::ParsedSpeakWindow {
+                    start_minute: 14 * 60,
+                    end_minute: 18 * 60,
+                    weekdays_only: true,
+                },
+            ]
+        );
+    }
+
+    /// 省略 `weekdays_only` 时按工作日窗口处理，试运行仍是关。
+    #[test]
+    fn speak_gate_toml_omitted_weekday_flag_defaults_on_and_dry_run_stays_off() {
+        let config: ProactiveConfig = kovi::toml::from_str(
+            r#"
+            [speak_gate]
+            dry_run = false
+            peak_windows = [
+              { start = "09:00", end = "12:00" },
+              { start = "14:00", end = "18:00", weekdays_only = true },
+            ]
+            "#,
+        )
+        .expect("片段必须能反序列化");
+        assert!(!config.speak_gate().dry_run());
+        assert!(config.speak_gate().enabled());
+        assert!(config.speak_gate().peak_windows()[0].weekdays_only());
+        assert!(config.speak_gate().validate().is_ok());
+    }
+
+    #[test]
+    fn speak_gate_rejects_a_bad_clock_a_wrapped_window_and_an_inverted_factor() {
+        let bad_zone = ProactiveConfig {
+            speak_gate: SpeakGateConfig::default().with_timezone("Not/AZone"),
+            ..ProactiveConfig::default()
+        };
+        let error = bad_zone.validate().expect_err("非法时区必须拒绝");
+        assert!(error.to_string().contains("timezone"), "{error}");
+
+        let wrapped = ProactiveConfig {
+            speak_gate: SpeakGateConfig::default()
+                .with_windows(vec![SpeakGateWindow::at("22:00", "02:00", true)]),
+            ..ProactiveConfig::default()
+        };
+        let error = wrapped.validate().expect_err("跨午夜必须拒绝");
+        assert!(error.to_string().contains("peak_windows"), "{error}");
+
+        let loud_recent = ProactiveConfig {
+            speak_gate: SpeakGateConfig {
+                recent_chat_factor: 1.5,
+                ..SpeakGateConfig::default()
+            },
+            ..ProactiveConfig::default()
+        };
+        assert!(loud_recent.validate().is_err());
+
+        let flat_long = ProactiveConfig {
+            speak_gate: SpeakGateConfig {
+                long_silence_factor: 0.5,
+                ..SpeakGateConfig::default()
+            },
+            ..ProactiveConfig::default()
+        };
+        assert!(flat_long.validate().is_err());
+
+        let overlap = ProactiveConfig {
+            speak_gate: SpeakGateConfig {
+                recent_chat_secs: 21_600,
+                long_silence_secs: 21_600,
+                ..SpeakGateConfig::default()
+            },
+            ..ProactiveConfig::default()
+        };
+        assert!(overlap.validate().is_err());
+
+        let evening = SpeakGateConfig::default()
+            .with_windows(vec![SpeakGateWindow::at("18:00", "24:00", false)]);
+        assert!(evening.validate().is_ok(), "24:00 是合法的当天终点");
     }
 }
