@@ -57,6 +57,7 @@ mod qq_sticker;
 mod qq_voice;
 mod reminders;
 mod reply_pacing;
+pub(crate) mod self_tune;
 mod server;
 mod shadow;
 mod silence;

@@ -106,6 +106,8 @@ OneBot 写调用在本仓库里只有三条，外加一条不走 OneBot、走通
 
 `bot.conf.override.toml` 的合并、路径、备份隐藏规则保持现状。同意记录不得写进这个文件，也不得改变「覆盖层叠在主配置之上」的语义。
 
+模型自调配置不走上面这张管理端表，也不并进 QQ 动作同意表。窄域白名单、`#同意配置` 和「只 patch 覆盖文件」见 [`docs/self-config.md`](self-config.md)。`#同意` 仍然只签发跨群发言、好友私聊和外呼，确认之后不写配置。管理端改 `world_sensors.sensors` / `tools.mcp_servers` 继续用 120 秒 nonce。
+
 MCP：`tools.mcp_servers` 里 `allowed_tools` 点名的远程工具可以有任意副作用。`read_only` 服务器会丢掉未明确只读的工具；名字像 `send` / `delete` / `approve` 的会被 `tool_name_looks_destructive` 当成破坏性。它们不是 QQ 动作，第一期不折进动作类。若以后要闸，默认高档单次，不能因为远程描述写得温和就降档。
 
 ### 3.4 仓库里没有的动作（禁止虚报）

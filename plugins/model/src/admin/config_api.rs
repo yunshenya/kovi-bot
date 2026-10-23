@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
 
 /// 主配置文件名（唯一做类型化校验与热重载的文件）。
@@ -1375,6 +1375,110 @@ fn write_config_file(path: &Path, text: &str) -> std::io::Result<()> {
     } else {
         write_atomically(path, text)
     }
+}
+
+fn self_tune_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct PreparedOverride {
+    raw: String,
+    existed: bool,
+    candidate: String,
+    config: config::ModelConfig,
+    applied: Vec<String>,
+}
+
+/// 自调提案的校验：和 [`apply_self_tune_override`] 同一条准备路径，但不落盘。
+pub(crate) fn preview_self_tune_override(
+    path: &Path,
+    changes: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let _guard = self_tune_write_lock();
+    prepare_self_tune_override(path, changes).map(|_| ())
+}
+
+/// 把白名单键写进运行时覆盖配置。
+///
+/// 和 `POST /api/config/patch` 走同一套：`toml_edit` 只改点名的键、先校验、先备份、
+/// 0600 原子写、再 `config::install`。不接受整份文本。宿主执行面内容若有变化，
+/// 直接拒绝，不发行管理端 nonce——模型这条路碰不到那两个键。
+///
+/// 热更新失败时把覆盖文件写回准备前的文本（原先没有文件就删掉），内存配置保持
+/// 写入前的样子。
+pub(crate) fn apply_self_tune_override(
+    path: &Path,
+    changes: &BTreeMap<String, Value>,
+) -> Result<Vec<String>, String> {
+    let _guard = self_tune_write_lock();
+    let prepared = prepare_self_tune_override(path, changes)?;
+    let _backup = backup(path).map_err(api_text)?;
+    if let Err(error) = write_atomically_private(path, &prepared.candidate) {
+        return Err(api_text(write_hint(path, &error)));
+    }
+    if let Err(error) = config::install(prepared.config) {
+        let restored = restore_override_text(path, prepared.existed, &prepared.raw);
+        return Err(format!(
+            "热更新失败，覆盖文件{}：{error:#}",
+            if restored {
+                "已回到写入前"
+            } else {
+                "回滚也失败了"
+            }
+        ));
+    }
+    println!(
+        "[INFO] 主人确认自调配置：已写入覆盖配置（{}）",
+        prepared.applied.join("、")
+    );
+    Ok(prepared.applied)
+}
+
+fn prepare_self_tune_override(
+    path: &Path,
+    changes: &BTreeMap<String, Value>,
+) -> Result<PreparedOverride, String> {
+    let changes = crate::config::self_tune::normalize(changes)?;
+    let file = managed_file(OVERRIDE_CONFIG).map_err(api_text)?;
+    let raw = read_config_text(path, file).map_err(api_text)?;
+    let existed = path.is_file();
+    let (candidate, applied, _skipped) = changed_document(&raw, &changes).map_err(api_text)?;
+    if applied.is_empty() {
+        return Err("没有实际改动，没有写入".to_string());
+    }
+    if candidate.len() > MAX_CONFIG_BYTES {
+        return Err("配置文本过大，没有写入".to_string());
+    }
+    if let Some((changed, _)) = host_execution_change(&raw, &candidate) {
+        return Err(format!(
+            "自调不能改宿主执行面（{}），没有写入",
+            changed.join("、")
+        ));
+    }
+    let validated = validate_candidate(file, &candidate).map_err(api_text)?;
+    let Some(config) = validated else {
+        return Err("覆盖配置没有通过校验，没有写入".to_string());
+    };
+    Ok(PreparedOverride {
+        raw,
+        existed,
+        candidate,
+        config,
+        applied,
+    })
+}
+
+fn restore_override_text(path: &Path, existed: bool, raw: &str) -> bool {
+    if existed {
+        write_atomically_private(path, raw).is_ok()
+    } else {
+        fs::remove_file(path).is_ok()
+    }
+}
+
+fn api_text(error: ApiError) -> String {
+    error.message
 }
 
 /// 启动时把已存在的覆盖配置收紧到 0600（以及它的备份）。

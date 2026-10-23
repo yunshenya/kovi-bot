@@ -26,6 +26,8 @@ mod status_api;
 mod task_api;
 mod truth_api;
 
+/// 主人确认后的窄域自调：和按字段 patch 同一条覆盖写入。
+pub(crate) use config_api::{apply_self_tune_override, preview_self_tune_override};
 /// 给聊天任务那一侧用：把 Core 本轮的状态迁移记进诊断环（面板上读得到）。
 pub(crate) use status_api::record_state_transitions;
 mod sticker_api;
