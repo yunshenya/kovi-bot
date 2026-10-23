@@ -1352,6 +1352,13 @@ enum IngressCommand {
         address: ConversationAddress,
         acknowledge: oneshot::Sender<anyhow::Result<usize>>,
     },
+    /// 宿主私聊路径自己发出去的回复，作为一条 `MessageSent` 记进 Core 的私聊会话。
+    RecordHostPrivateReply {
+        self_id: i64,
+        user_id: i64,
+        text: String,
+        acknowledge: oneshot::Sender<Result<Admission, String>>,
+    },
     #[cfg(test)]
     DispatchAction {
         user_id: i64,
@@ -2262,6 +2269,41 @@ impl CoreBridge {
             .submit(event)
             .await
             .map(|admission| (event_id, admission))
+    }
+
+    /// 把宿主私聊路径（命令、Core 不接的载荷、cutover 关闭）真正发出去的回复记进
+    /// Core 的私聊会话。
+    ///
+    /// 不记的话，Core 的工作记忆里只有对方那句话（宿主路径会先投一条观察），没有她的
+    /// 回复：下一轮 Core 会把那句当成"看过没接"再答一遍（2026-10-23 私聊 `oi`）。
+    /// 以 `Normal` 优先级提交，注意力只观察、不会因此再起一轮回复。
+    pub(crate) async fn record_host_private_reply(
+        &self,
+        self_id: i64,
+        user_id: i64,
+        text: String,
+    ) -> Result<Admission, String> {
+        if text.trim().is_empty() {
+            return Ok(Admission::Accepted);
+        }
+        if self.is_user_blocked(user_id) {
+            return Err("Yunxi destination is blocked by a data-erasure barrier".to_string());
+        }
+        let (acknowledge, acknowledged) = oneshot::channel();
+        send_ingress_command_with_ack(
+            &self.ingress,
+            IngressCommand::RecordHostPrivateReply {
+                self_id,
+                user_id,
+                text,
+                acknowledge,
+            },
+            acknowledged,
+            CORE_INGRESS_COMMAND_TIMEOUT,
+            "host private reply record",
+        )
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub(crate) async fn project_destination(
@@ -3675,6 +3717,37 @@ async fn run_ingress(
                         );
                     }
                 }
+            }
+            IngressCommand::RecordHostPrivateReply {
+                self_id,
+                user_id,
+                text,
+                acknowledge,
+            } => {
+                let result = if blocked_at_ingress.contains(&user_id) {
+                    Err("Yunxi destination is blocked by a data-erasure barrier".to_string())
+                } else {
+                    match kovi::tokio::time::timeout(
+                        CORE_INGRESS_PROCESSING_TIMEOUT,
+                        record_host_private_reply_inner(
+                            self_id,
+                            user_id,
+                            text,
+                            store.as_ref(),
+                            message_store.as_deref(),
+                            &runtime,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(format!(
+                            "Yunxi host reply record timed out after {}ms",
+                            CORE_INGRESS_PROCESSING_TIMEOUT.as_millis()
+                        )),
+                    }
+                };
+                let _ = acknowledge.send(result);
             }
             IngressCommand::ProjectDestination {
                 destination,
@@ -5139,6 +5212,60 @@ async fn submit_runtime_with_timeout(
     }
 }
 
+/// 与入站同一套解析：私聊会话按"这个人 + direct 地址"落点，保证宿主回复和对方的
+/// 消息进的是同一个 `ConversationId`。
+async fn record_host_private_reply_inner(
+    self_id: i64,
+    user_id: i64,
+    text: String,
+    store: &dyn IdentityStore,
+    message_store: Option<&super::identity_store::PostgresIdentityStore>,
+    runtime: &RuntimeIngress,
+) -> Result<Admission, String> {
+    let external_identity = qq::person(user_id).map_err(|error| error.to_string())?;
+    let external_conversation = qq::direct(self_id, user_id).map_err(|error| error.to_string())?;
+    let person_id = store
+        .resolve_external_identity(&external_identity)
+        .await
+        .map_err(|error| error.to_string())?;
+    let conversation_id = match message_store {
+        Some(message_store) => message_store
+            .resolve_direct_for_person(person_id, &external_conversation)
+            .await
+            .map_err(|error| error.to_string())?,
+        None => store
+            .resolve_external_conversation(&external_conversation)
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    submit_runtime_with_timeout(
+        runtime,
+        host_private_reply_event(conversation_id, text, Utc::now()),
+        CORE_RUNTIME_SUBMIT_TIMEOUT,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+fn host_private_reply_event(
+    conversation_id: ConversationId,
+    text: String,
+    sent_at: DateTime<Utc>,
+) -> WorldEvent {
+    WorldEvent::new(
+        sent_at,
+        EventScope::Conversation { conversation_id },
+        // Normal ⇒ 注意力只观察：记账，不起新回合。
+        EventPriority::Normal,
+        WorldEventKind::MessageSent(yunxi_core::MessageSentEvent {
+            message_id: MessageId::new(),
+            conversation_id,
+            timestamp: sent_at,
+            content: Some(MessageContent::text(text)),
+        }),
+    )
+}
+
 async fn resolve_projected_destination(
     destination: crate::model::MessageDestination,
     priority: EventPriority,
@@ -6222,6 +6349,22 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// 宿主私聊回复记进 Core 的是一条观察级 `MessageSent`：记账、带原文、不起新回合。
+    #[test]
+    fn host_private_reply_is_recorded_as_an_observe_only_message_sent() {
+        let conversation_id = ConversationId::new();
+        let event = super::host_private_reply_event(conversation_id, "嗯？".to_owned(), Utc::now());
+        let yunxi_core::WorldEventKind::MessageSent(sent) = event.kind() else {
+            panic!("expected MessageSent");
+        };
+        assert_eq!(sent.conversation_id, conversation_id);
+        assert_eq!(sent.content.as_ref().map(|c| c.as_text()), Some("嗯？"));
+        assert_eq!(
+            yunxi_core::AttentionSystem.evaluate(&event).disposition,
+            yunxi_core::AttentionDisposition::ObserveOnly
+        );
+    }
+
     use super::{
         PromotionBlock, PromotionGate, ambient_tally_snapshot, ambient_tally_summary,
         delivered_qq_message_ids, promotion_block, report_ambient_decision, reset_ambient_tally,

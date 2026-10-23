@@ -285,6 +285,19 @@ where
     (owner, admission)
 }
 
+/// 私聊里 Core 能接的消息**永远**归 Core，哪怕上一轮回复还在进行。
+///
+/// 这里曾经是 `admission.active_reply_preserved`：上一轮（比如一张图）还没发完时
+/// 到的第二条，被整条送去宿主的旧私聊路径（`private_chat_claimed`）另起一次模型
+/// 调用；那条回复不在 Core 的会话里，Core 下一轮便把它再答一遍、漏掉第三条
+/// （2026-10-23 21:45 私聊 `oi` / `怎么说？`）。私聊每一条都是对她说的，语义上
+/// 等同群聊的显式合批（#75/#78）：进 Core FIFO，由选择器交还活跃预留，前一轮
+/// 先发完，这一条在 Core 里作为下一回合（并在上一轮的 `arrived_while_deciding`
+/// 里可见）。
+fn private_routes_to_host(_admission: &crate::model::IncomingAdmission) -> bool {
+    false
+}
+
 /// Select an owner for a visible event whose Core ingress may wait for
 /// capacity. Observation-only traffic deliberately keeps the synchronous
 /// selector above; a message that is expected to receive a reply must not be
@@ -1034,6 +1047,7 @@ async fn main() {
                 info!("私聊数据删除屏障期间丢弃入站 (用户: {user_id})");
                 return;
             }
+            crate::yunxi::events::note_host_self_id(event.self_id);
             // 入站级副作用：与这一轮最后归 Host 还是归 Core 无关。普通私聊文本归
             // Core，而 Core 那条路既不跑语义理解也没有相处证据通道，所以在入站这里
             // 补一次判据——否则私聊（信号最强的那条路）对关系与情绪完全没有输入。
@@ -1071,7 +1085,7 @@ async fn main() {
                     ))
                     .await
                 },
-                |admission| admission.active_reply_preserved,
+                private_routes_to_host,
                 |admission| bridge.enqueue_private_reliably(&event, *admission),
             )
             .await;
@@ -1834,6 +1848,72 @@ mod tests {
                 "后续回合仍要能认领同一张票据"
             );
             crate::model::finish(admission.ticket).await;
+        });
+    }
+
+    /// 2026-10-23 21:45 私聊：图片回合还在进行（活跃回复），`oi` 与 `怎么说？` 先后到。
+    /// 两条都必须归 Core、各入队一次、从不落到宿主旧私聊路径；前一轮仍能提交出站。
+    #[test]
+    fn private_messages_during_an_active_core_turn_stay_on_the_core_fifo() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Private(9_841_726);
+            let image_turn = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(image_turn).await);
+            let enqueued = std::cell::RefCell::new(Vec::new());
+            let mut admissions = Vec::new();
+            for text in ["oi", "怎么说？"] {
+                let (owner, admission) = select_message_owner_with_async_admission_policy(
+                    true,
+                    || async { crate::model::ConversationCoordinator::begin_incoming(scope).await },
+                    super::private_routes_to_host,
+                    |_| async {
+                        enqueued.borrow_mut().push(text);
+                        EnqueueOutcome::Accepted
+                    },
+                )
+                .await;
+                assert_eq!(owner, MessageOwner::Core, "{text} 不能落到宿主旧私聊路径");
+                assert!(!admission.active_reply_preserved, "{text} 必须交还活跃预留");
+                admissions.push(admission);
+            }
+            assert_eq!(*enqueued.borrow(), vec!["oi", "怎么说？"], "每条只入队一次");
+
+            let outgoing = crate::model::prepare_outgoing(
+                image_turn,
+                crate::model::outgoing_fingerprint("图片那一轮的回复"),
+                crate::model::OutgoingSource::Reply,
+            )
+            .await
+            .expect("图片回合应能准备出站");
+            let committed = kovi::tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::model::begin_outgoing_commit(outgoing),
+            )
+            .await
+            .expect("后到消息进 Core FIFO 后，图片回合的提交不该被挡");
+            assert!(committed.is_ok());
+            crate::model::finish(image_turn).await;
+            for admission in admissions {
+                if crate::model::mark_active(admission.ticket).await {
+                    crate::model::finish(admission.ticket).await;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn private_policy_never_routes_core_capable_messages_to_the_host() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Private(9_841_727);
+            let active = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(active).await);
+            let admission = crate::model::ConversationCoordinator::begin_incoming(scope).await;
+            assert!(admission.active_reply_preserved);
+            assert!(!super::private_routes_to_host(&admission));
+            assert!(crate::model::ConversationCoordinator::abandon_incoming(admission).await);
+            crate::model::finish(active).await;
         });
     }
 

@@ -4415,6 +4415,9 @@ async fn private_chat_inner(
         return;
     }
     let stored_reply = execution.sent_messages.join("\n");
+    // 宿主路径发出去的话同样要进 Core 的私聊会话，否则下一轮 Core 会把对方那句
+    // 当成没接过的再答一遍。
+    crate::yunxi::events::record_host_private_reply(user_id, stored_reply.clone()).await;
     println!(
         "[INFO] 私聊消息已发送 (用户: {}, 已发: {}, 取消: {})",
         user_id,

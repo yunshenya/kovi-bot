@@ -67,6 +67,41 @@ pub(crate) async fn await_core_owned_understanding(message_id: MessageId) -> Mes
     }
 }
 
+/// 私聊入站时记下的本机 QQ 号：宿主回复要落到 `direct:{self_id}:{peer}` 这个会话。
+static HOST_SELF_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub(crate) fn note_host_self_id(self_id: i64) {
+    if self_id > 0 {
+        HOST_SELF_ID.store(self_id, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 宿主私聊路径发出的回复记进 Core 私聊会话（见 `bridge::record_host_private_reply`）。
+/// 任何一条路径发出去的话，Core 都必须知道"她已经说过"。
+pub(crate) async fn record_host_private_reply(user_id: i64, text: String) {
+    let self_id = HOST_SELF_ID.load(std::sync::atomic::Ordering::Relaxed);
+    if self_id <= 0 {
+        kovi::log::warn!("Yunxi host private reply record skipped: bot self_id not observed yet");
+        return;
+    }
+    let Some(bridge) = super::CORE_BRIDGE.get() else {
+        return;
+    };
+    match timeout(
+        projection_timeout(EventPriority::Normal),
+        bridge.record_host_private_reply(self_id, user_id, text),
+    )
+    .await
+    {
+        Ok(Ok(Admission::Accepted)) => {}
+        Ok(Ok(Admission::DroppedAtCapacity)) => {
+            kovi::log::warn!("Yunxi host private reply record dropped at runtime capacity");
+        }
+        Ok(Err(error)) => kovi::log::warn!("Yunxi host private reply record failed: {error}"),
+        Err(_) => kovi::log::warn!("Yunxi host private reply record timed out"),
+    }
+}
+
 /// Project an event associated with an existing QQ destination. Identity and
 /// admission failures are observations only: legacy execution remains the
 /// source of truth throughout this migration phase.
