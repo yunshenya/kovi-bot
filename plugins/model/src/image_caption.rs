@@ -5,7 +5,8 @@
 //! never ride the speak path as native vision, only as `[图片：…]` text once a
 //! background job finishes.
 //!
-//! Observe schedules work. The reply path only reads the cache.
+//! Observe schedules work. A turn that still needs one of those captions waits
+//! a bounded interval and reads the cache; it does not call the model early.
 
 use crate::config;
 use crate::media_context::CaptionLook;
@@ -1125,6 +1126,7 @@ pub(crate) fn reset_for_test() {
     if let Ok(mut counters) = COUNTERS.lock() {
         *counters = None;
     }
+    crate::media_context::clear_caption_status_for_test();
     STARTUP_LOGGED.store(false, Ordering::SeqCst);
     WORKER_RUNNING.store(false, Ordering::SeqCst);
 }

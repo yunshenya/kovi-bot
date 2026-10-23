@@ -18,7 +18,7 @@ pub struct VisionConfig {
     /// **不**把主回复改成原生视觉。
     captioning_profile: String,
     /// true = 只在开口候选时后台排队（省调用）；false = 观察到图就后台配。
-    /// 无论哪边，回复路径都不等待配图结果。
+    /// 本轮依赖配文时（引用图、转发里的图、这条消息自己的图）回复路径会有界等待。
     captioning_lazy: bool,
     /// 单张配图超时（毫秒）。超时 fail-soft，历史里留下 `[图片，未查看]`。
     captioning_timeout_ms: u64,

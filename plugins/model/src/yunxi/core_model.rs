@@ -9115,34 +9115,60 @@ impl ModelBackend for KoviModelBackend {
             let mut reply_image_subject_block: Option<String> = None;
             if let Some(conversation_id) = input.event.scope().conversation_id() {
                 overlay_cached_captions(conversation_id, &mut dialogue);
-                // When this turn replies to a specific image message, pin that
-                // image's caption (only) into planner context. Core recent may
-                // still show other same-sender captions next to unread
-                // placeholders; without this bind the model guesses the wrong
-                // picture (prod 2026-10-22 16:39–16:41).
-                if let Some(message) = message
-                    && let Some(reply_to) = message.reply_to
-                    && let Some(mut subject) =
-                        crate::media_context::reply_image_subject_for_core_message(reply_to)
-                {
-                    let must_see = must_handle
+                // Pin the reply-to image (#76). A quote that arrived as only a
+                // message id is resolved at ingress (cache or get_msg) into the
+                // same subject. If a caption this turn needs is still in flight,
+                // wait — otherwise the model answers as if the picture never
+                // arrived (prod 2026-10-23 ~21:45, caption landed ~1s later).
+                let mut subject = message.and_then(|message| {
+                    crate::media_context::resolve_reply_subject(
+                        message.message_id,
+                        message.reply_to,
+                    )
+                });
+                let must_see = message.is_some_and(|message| {
+                    must_handle
                         || message.addressed_to_agent
                         || message.replies_to_agent
                         || message.continuation_to_agent
-                        || message.conversation_kind == ConversationKind::Direct;
-                    if subject.any_unviewed() && must_see {
-                        let captions = crate::media_context::await_captions_for_keys(
-                            conversation_id,
+                        || message.conversation_kind == ConversationKind::Direct
+                });
+                if must_see {
+                    let mut keys = crate::media_context::in_flight_caption_keys(
+                        &vision_attachments
+                            .iter()
+                            .map(|image| image.key.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    if let Some(subject) = subject.as_ref() {
+                        keys.extend(crate::media_context::in_flight_caption_keys(
                             &subject.image_keys,
+                        ));
+                    }
+                    if !keys.is_empty() {
+                        kovi::log::info!(
+                            "Yunxi caption wait: conversation_id={} keys={} timeout_ms={}",
+                            conversation_id,
+                            keys.len(),
+                            crate::media_context::reply_image_caption_wait_ms(),
+                        );
+                        let _captions = crate::media_context::await_captions_for_keys(
+                            conversation_id,
+                            &keys,
                             crate::media_context::reply_image_caption_wait_ms(),
                         )
                         .await;
-                        subject.captions = captions;
-                    } else {
-                        subject.refresh_captions();
+                        overlay_cached_captions(conversation_id, &mut dialogue);
                     }
+                }
+                if let Some(subject) = subject.as_mut() {
+                    subject.refresh_captions();
+                }
+                if let Some(subject) = subject.as_ref()
+                    && (subject.has_images() || !subject.quoted_text.trim().is_empty())
+                {
                     reply_image_subject_block = Some(
-                        crate::media_context::format_reply_image_subject_block(&subject),
+                        crate::media_context::format_reply_image_subject_block(subject),
                     );
                 }
             }
