@@ -25,6 +25,7 @@ pub(crate) mod relevance;
 pub(crate) mod reply;
 mod reply_disposition;
 pub(crate) mod reply_pacing;
+mod self_config;
 pub(crate) mod semantic;
 pub(crate) mod send_guard;
 mod thinking;

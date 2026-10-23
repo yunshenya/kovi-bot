@@ -125,6 +125,22 @@ pub(crate) async fn private_message_event_after_ingress(
         send_private_direct_response(&bot, user_id, initial_admission, reply).await;
         return;
     }
+    if crate::model::self_config::is_config_confirmation_command(message) {
+        // 确认本身才落盘。没确认、过期、非主人都不会写覆盖配置。
+        let reply = if !is_main_admin(&bot, user_id) {
+            "只有主人能确认配置提案。这次没有写入。".to_string()
+        } else {
+            match crate::model::consent::resolve_owner(Some(&bot)) {
+                Err(error) => error.to_string(),
+                Ok(owner) if owner.qq != user_id => {
+                    "只有主人能确认配置提案。这次没有写入。".to_string()
+                }
+                Ok(_owner) => crate::model::self_config::handle_owner_confirmation(message),
+            }
+        };
+        send_private_direct_response(&bot, user_id, initial_admission, reply).await;
+        return;
+    }
     if group_access::is_authorization_command(message) {
         let reply = group_access::handle_command(&bot, message, None, user_id)
             .await

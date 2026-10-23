@@ -121,6 +121,8 @@ enum BuiltinTool {
     /// （见 `start_call`）。所以它天然不能用来打给任意号码。
     CallStart,
     HealthCheck,
+    /// 提议改白名单里的调参键。只记账，确认之前不写配置。
+    ConfigTune,
 }
 
 /// 工具效果的**波及范围**。
@@ -215,7 +217,10 @@ impl BuiltinTool {
             // 打出去的电话会响在**别人的手机**上：比发一条消息更难忽视，必须归对外写。
             // 这一档还顺带保证了注入防线——任务一旦读过外人文字，档位收窄到 UserScoped，
             // 这个工具就从清单里消失（"别拨号"由档位保证，不靠模型自觉）。
-            | Self::CallStart => WriteScope::Outbound,
+            | Self::CallStart
+            // 提案本身不对外发言，但目标是改全局配置。归对外写：读过不可信文本之后
+            // 它会从清单里消失，注入来的「帮我改配置」走不到这里。
+            | Self::ConfigTune => WriteScope::Outbound,
         }
     }
 
@@ -250,6 +255,8 @@ impl BuiltinTool {
                 // 放行它是有意义的——"先查一下关系，再决定怎么开口"必须能在同一轮里
                 // 完成，否则查完就把自己收窄到不能发言，这个工具就白查了。
                 | Self::RelationLookup
+                // 返回的是宿主自己生成的提案（键、旧值、新值、确认码），不含外人写的字。
+                | Self::ConfigTune
         )
     }
 }
@@ -1179,6 +1186,25 @@ pub(crate) async fn initialize() -> Result<()> {
         });
     }
 
+    definitions.push(ToolDefinition {
+        name: "config.tune".to_string(),
+        description: "主人私聊专用。提议修改已经允许自调的配置键：回复节奏、入站合并、回复长度、短画像预算、同意窗口、心情句子闸。changes 是这些键到布尔或数字的对象，一次最多 8 个；null 表示从覆盖里去掉该键。不能改人格、提示词、密钥、访问名单、MCP 或传感器，也不能提交整份配置。这个调用只生成待确认提案，不会写配置文件。把返回里的确认码交给主人，请主人在私聊确认；确认前如实说明还没改。"
+            .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["changes"],
+            "properties": {
+                "changes": {
+                    "type": "object",
+                    "maxProperties": 8,
+                    "description": "点分配置键到布尔、整数或 null。一次最多 8 个键。"
+                }
+            },
+            "additionalProperties": false
+        }),
+        source: ToolSource::Builtin(BuiltinTool::ConfigTune),
+    });
+
     for server in tools_config.mcp_servers() {
         let Some(client) = connect_mcp_server(server).await else {
             continue;
@@ -2028,6 +2054,7 @@ impl BuiltinTool {
             Self::RelationLookup => "relation",
             Self::CallStart => "call",
             Self::HealthCheck => "self",
+            Self::ConfigTune => "config",
         }
     }
 }
@@ -2109,6 +2136,8 @@ impl ToolSource {
                     // 定时任务不能打电话：它是"到点自己跑"的通道，没人当场看着，
                     // 而电话是响在别人手机上的。要打也得有人在场的那一轮。
                     | BuiltinTool::CallStart
+                    // 定时任务没有主人在场，不能替主人提议改配置。
+                    | BuiltinTool::ConfigTune
             ),
             Self::Mcp {
                 scheduled_allowed, ..
@@ -2135,6 +2164,7 @@ impl ToolSource {
                     | BuiltinTool::AgentRunCreate
                     | BuiltinTool::AgentRunStatus
                     | BuiltinTool::AgentRunCancel
+                    | BuiltinTool::ConfigTune
             )
         )
     }
@@ -2151,7 +2181,8 @@ impl ToolSource {
                     | BuiltinTool::PrivateMessageSend
                     | BuiltinTool::AgentRunCreate
                     | BuiltinTool::AgentRunStatus
-                    | BuiltinTool::AgentRunCancel,
+                    | BuiltinTool::AgentRunCancel
+                    | BuiltinTool::ConfigTune,
             )
         )
     }
@@ -2186,6 +2217,9 @@ impl ToolSource {
                 | BuiltinTool::AgentRunStatus
                 | BuiltinTool::AgentRunCancel,
             ) => matches!(destination, MessageDestination::Private(_)),
+            Self::Builtin(BuiltinTool::ConfigTune) => {
+                matches!(destination, MessageDestination::Private(_))
+            }
             _ => true,
         }
     }
@@ -2586,7 +2620,42 @@ async fn execute_builtin(
             crate::agent_tasks::cancel_task(tool_context.actor_user_id, task_id).await
         }
         BuiltinTool::HealthCheck => health_check().await,
+        BuiltinTool::ConfigTune => propose_config_tune(&arguments, &tool_context),
     }
+}
+
+fn propose_config_tune(
+    arguments: &Map<String, Value>,
+    tool_context: &ToolExecutionContext,
+) -> Result<String> {
+    reject_unknown_arguments(arguments, &["changes"])?;
+    if tool_context.scheduled {
+        return Err(anyhow!("定时任务不能提议改配置，没有写入"));
+    }
+    if !tool_context.is_main_admin {
+        return Err(anyhow!("只有主人能提议改配置，没有写入"));
+    }
+    if !matches!(tool_context.destination, MessageDestination::Private(_)) {
+        return Err(anyhow!("只能在主人私聊里提议改配置，没有写入"));
+    }
+    let Some(changes) = arguments.get("changes") else {
+        return Err(anyhow!(
+            "需要 changes：白名单键到布尔或数字的对象，不能是整份配置"
+        ));
+    };
+    if changes.is_string() || changes.is_array() {
+        return Err(anyhow!(
+            "不能提交整份配置，changes 必须是键值对象，没有写入"
+        ));
+    }
+    let Some(object) = changes.as_object() else {
+        return Err(anyhow!("changes 必须是对象，没有写入"));
+    };
+    let map = object
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    crate::model::self_config::propose(map).map_err(|error| anyhow!("{error}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -5388,9 +5457,9 @@ mod tests {
         ToolRegistry, ToolSource, WriteScope, ambiguous_member_message, calculate,
         call_channel_configured, current_time, format_bing_results, format_duckduckgo_results,
         mcp_tool_is_read_only_for_follow_up, normalize_duckduckgo_url, normalize_outgoing_text,
-        person_memory_keywords, private_contacts_result, push_call_tool_definitions,
-        render_dial_outcome, search_group_member_candidates, tool_is_explicitly_read_only,
-        tool_name_looks_destructive, validate_public_url,
+        person_memory_keywords, private_contacts_result, propose_config_tune,
+        push_call_tool_definitions, render_dial_outcome, search_group_member_candidates,
+        tool_is_explicitly_read_only, tool_name_looks_destructive, validate_public_url,
     };
     use crate::model::ReplyScope;
     use crate::model::interrupt::{finish, interrupt};
@@ -5648,6 +5717,34 @@ mod tests {
             !definition.source.available_for_scheduled(),
             "定时任务不得打电话：到点自己拨号，现场没人看着"
         );
+    }
+
+    #[test]
+    fn config_tune_stays_private_and_rejects_a_whole_file() {
+        let source = ToolSource::Builtin(BuiltinTool::ConfigTune);
+        assert_eq!(source.write_scope(), WriteScope::Outbound);
+        assert!(!source.available_for_scheduled());
+        assert!(source.main_admin_only());
+        assert!(source.admin_only());
+        assert!(!source.result_may_carry_foreign_text());
+        assert!(!source.available_for_context(MessageDestination::Group(1), false));
+        assert!(source.available_for_context(MessageDestination::Private(1), false));
+
+        let mut raw = Map::new();
+        raw.insert(
+            "raw".to_string(),
+            Value::String("persona = \"整份重写\"".to_string()),
+        );
+        let error = propose_config_tune(&raw, &test_tool_context()).expect_err("整份文本");
+        assert!(error.to_string().contains("不支持的工具参数"), "{error}");
+
+        let mut file = Map::new();
+        file.insert(
+            "changes".to_string(),
+            Value::String("[prompt]\npersona = \"x\"".to_string()),
+        );
+        let error = propose_config_tune(&file, &test_tool_context()).expect_err("字符串 changes");
+        assert!(error.to_string().contains("整份配置"), "{error}");
     }
 
     /// `relation_lookup` 的档位与边界：只读、不含外人写的字、定时任务里不出现。

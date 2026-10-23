@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-const CONFIRM_CODE_LEN: usize = 8;
+pub(crate) const CONFIRM_CODE_LEN: usize = 8;
 const MAX_LIVE: usize = 64;
 const PREVIEW_CHARS: usize = 40;
 
@@ -761,6 +761,7 @@ pub(crate) fn take_now(
     global().take(&owner, action, SystemTime::now(), ttl)
 }
 
+/// `#同意配置` 不是这条命令。配置自调会写盘，和「签发一次 QQ 动作、先不执行」不是同一件事。
 #[must_use]
 pub(crate) fn is_confirmation_command(message: &str) -> bool {
     let text = message.trim();
