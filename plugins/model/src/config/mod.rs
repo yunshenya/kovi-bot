@@ -11,7 +11,10 @@ use crate::config::memory::MemoryConfig;
 use crate::config::message_batch::MessageBatchConfig;
 use crate::config::mood::MoodConfig;
 use crate::config::poke::PokeConfig;
-pub use crate::config::proactive::{MotiveScoringConfig, ProactiveConfig};
+pub(crate) use crate::config::proactive::ParsedSpeakWindow;
+pub use crate::config::proactive::{
+    MotiveScoringConfig, ProactiveConfig, SpeakGateConfig, SpeakGateWindow,
+};
 use crate::config::prompt::Prompt;
 pub(crate) use crate::config::server::ServerConfig;
 use crate::config::topic::TopicConfig;

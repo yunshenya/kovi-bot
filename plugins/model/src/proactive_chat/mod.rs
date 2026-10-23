@@ -93,6 +93,7 @@ async fn qq_user_id_for_person(person_id: PersonId) -> Option<i64> {
 
 pub(crate) mod calm;
 mod observation;
+mod speak_gate;
 pub mod startup;
 
 /// 一次已经提交给 Core、还没有回音的主动接触。
@@ -505,8 +506,9 @@ impl ProactiveChatManager {
                 }
             };
 
-            // 无依据的主动才掷 35% 骰子。到期承诺、未闭合线索和唤醒在上面已经走完，
-            // 不进 should_initiate_chat。
+            // 无依据的主动才看开口骰子。峰谷闸门开着时，这一步是本地掷骰，没放行
+            // 就不提交回合；关掉闸门才回到固定的 push_probability_percent。
+            // 到期承诺、未闭合线索和唤醒在上面已经走完，不进 should_initiate_chat。
             if !main_admin_message_sent
                 && !due_promise_sent
                 && !due_thread_sent
@@ -811,10 +813,21 @@ impl ProactiveChatManager {
     }
 
     async fn should_initiate_chat(&self) -> bool {
+        // 预算（精力、全局冷却、当日上限）先于骰子：配额已经用完时不再掷，
+        // 也不把「没掷中」的连击往上加。
         if !self.can_send_within_budget().await.is_allowed() {
             return false;
         }
-        push_dice_allows(OutreachGround::Ungrounded)
+        let gate = crate::config::get().proactive().speak_gate().clone();
+        if !gate.enabled() {
+            return push_dice_allows(OutreachGround::Ungrounded);
+        }
+        // 本地闸门先于 `try_initiate_chat`。后者才会挑目标并把 tick 交进 Core，
+        // 那一步才会花模型 token。没掷中、试运行、时钟不可用都停在这里。
+        let decision = speak_gate::sample(&gate, calm::secs_since_latest_visible_reply());
+        let admit = speak_gate::admits_proactive_model_call(&decision);
+        speak_gate::record(&decision);
+        admit
     }
 
     /// 全局预算：人设能量、全局冷却与每日上限。它与"群里是不是有人在聊天"
@@ -2143,7 +2156,8 @@ mod tests {
     };
     use yunxi_core::{EventId, PersonId};
 
-    /// 无依据主动仍看 35% 骰子。到期承诺、未闭合线索、唤醒不看这枚骰子。
+    /// 峰谷闸门关掉时，无依据主动仍看 35% 骰子。闸门开着时不走这里
+    /// （见 `speak_gate`）。到期承诺、未闭合线索、唤醒不看这枚骰子。
     #[test]
     fn ungrounded_outreach_keeps_the_push_dice_and_grounded_work_pierces_it() {
         assert_eq!(

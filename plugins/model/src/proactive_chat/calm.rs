@@ -51,6 +51,24 @@ pub(crate) fn in_calm_window(scope: &str, subject_id: i64, calm_secs: u64) -> bo
     in_calm_window_at(scope, subject_id, calm_secs, Instant::now())
 }
 
+/// 距她**任意**会话里最近一次可见回复过了多少秒。
+///
+/// 峰谷闸门用它做时机因子：刚说过话就压低命中线，冷了很久再抬高。没有记录
+/// （进程刚起来，或还没发过可见消息）时返回 `None`，调用方按「不偏不倚」处理，
+/// 不把启动当成已经沉默了很久。回复后的硬性缓和窗口仍按会话单独算。
+pub(crate) fn secs_since_latest_visible_reply() -> Option<u64> {
+    let now = Instant::now();
+    let map = LAST_VISIBLE_REPLY.lock().ok()?;
+    secs_since_latest_at(map.values().copied(), now)
+}
+
+fn secs_since_latest_at(stamps: impl IntoIterator<Item = Instant>, now: Instant) -> Option<u64> {
+    stamps
+        .into_iter()
+        .map(|at| now.saturating_duration_since(at).as_secs())
+        .min()
+}
+
 fn in_calm_window_at(scope: &str, subject_id: i64, calm_secs: u64, now: Instant) -> bool {
     if calm_secs == 0 {
         return false;
@@ -112,6 +130,20 @@ mod tests {
             !in_calm_window_at("private", id, 600, t0),
             "群和私聊互不影响"
         );
+    }
+
+    #[test]
+    fn the_youngest_visible_reply_is_the_silence_the_speak_gate_sees() {
+        let now = Instant::now();
+        assert_eq!(secs_since_latest_at([], now), None);
+        let age = secs_since_latest_at(
+            [
+                now - Duration::from_secs(100),
+                now - Duration::from_secs(10),
+            ],
+            now,
+        );
+        assert_eq!(age, Some(10), "刚说过话的那一次才算，不是更早的那次");
     }
 
     #[test]

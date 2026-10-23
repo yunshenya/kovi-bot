@@ -28,6 +28,7 @@ enabled = true
 check_interval_secs = 300
 inactivity_threshold_secs = 7200
 cooldown_secs = 7200
+# 固定概率。speak_gate 开着时无依据主动不掷这个数；关掉闸门才回到这里。
 push_probability_percent = 35
 main_admin_decision_interval_secs = 10800
 main_admin_cooldown_secs = 21600
@@ -58,6 +59,26 @@ autonomous_conversation_max_turns = 2
 autonomous_conversation_group_idle_secs = 12
 autonomous_conversation_group_cooldown_secs = 12
 autonomous_conversation_group_max_turns = 1
+
+# 无依据主动开口前的本地峰谷闸门。没掷中不交回合、不花模型 token。
+# 有由头的跟进不走这里。调参看 bot.conf.example.toml 里同名段的说明。
+# 试运行默认关：dry_run = true 时掷中只记 [SPEAK_GATE] outcome=would_speak，不发送。
+[proactive.speak_gate]
+enabled = true
+dry_run = false
+timezone = "Asia/Shanghai"
+peak_percent = 20
+valley_percent = 60
+recent_chat_secs = 1200
+recent_chat_factor = 0.15
+long_silence_secs = 21600
+long_silence_factor = 1.5
+miss_boost_points = 10
+miss_boost_cap_points = 40
+peak_windows = [
+  { start = "09:00", end = "12:00", weekdays_only = true },
+  { start = "14:00", end = "18:00", weekdays_only = true },
+]
 
 [group_interjection]
 enabled = true
