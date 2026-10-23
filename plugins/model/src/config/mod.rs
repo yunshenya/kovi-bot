@@ -34,6 +34,7 @@ mod agent_runs;
 mod agent_tasks;
 mod cognition;
 mod cognitive_model;
+mod consent;
 mod episode;
 mod executive;
 mod expression;
@@ -72,6 +73,7 @@ pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
 pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
+pub use consent::ConsentConfig;
 pub use episode::EpisodeConfig;
 pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
 pub use expression::ExpressionConfig;
@@ -182,6 +184,8 @@ pub struct ModelConfig {
     model: CognitiveModelConfig,
     /// 自带 Web 管理后台（配置 + 记忆）。
     admin: AdminConfig,
+    /// 高风险 QQ 动作的单次同意窗口。缺省即文档里的 10 分钟 / 5 分钟。
+    consent: ConsentConfig,
 }
 
 impl ModelConfig {
@@ -251,6 +255,7 @@ impl ModelConfig {
         self.cognition.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
+        self.consent.validate()?;
         if !self.vision.mcp_server().is_empty() && !self.tools.enabled() {
             return Err(anyhow::anyhow!(
                 "配置 vision.mcp_server 时必须启用 tools.enabled"
@@ -461,6 +466,11 @@ impl ModelConfig {
 
     pub fn admin(&self) -> &AdminConfig {
         &self.admin
+    }
+
+    #[must_use]
+    pub const fn consent(&self) -> &ConsentConfig {
+        &self.consent
     }
 
     fn create_default_config_file(config_path: &Path) -> anyhow::Result<()> {

@@ -1,6 +1,7 @@
 pub(crate) mod chat_style;
 pub(crate) mod chinese_time;
 pub(crate) mod coalesce;
+mod consent;
 mod conversation_coordinator;
 mod conversation_state;
 mod gag_commands;
