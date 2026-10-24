@@ -79,6 +79,61 @@
     "agent_tasks.quiet_period_secs": {
       "doc": "达到最少有效回复后，连续没有新有效回复多久就提前收尾（秒）。"
     },
+    "circadian.arousal_cap": {
+      "doc": "唤醒度上限（也是被叫醒时的唤醒度）。"
+    },
+    "circadian.arousal_half_life_minutes": {
+      "doc": "唤醒度半衰期（分钟）。"
+    },
+    "circadian.arousal_per_message": {
+      "doc": "每条消息带来的唤醒度。"
+    },
+    "circadian.circadian_amplitude": {
+      "doc": "过程 C 对两条阈值的调制幅度 a。"
+    },
+    "circadian.daily_jitter_minutes": {
+      "doc": "每日相位抖动幅度（分钟），每个节律日抽一次并持久化。"
+    },
+    "circadian.drowsy_alertness": {
+      "doc": "警觉度低于它读作\"困\"：主动开口暂停、插话变少。"
+    },
+    "circadian.load_per_message": {
+      "doc": "每条点名 / 私聊消息带来的额外睡眠压力（推向 1 的比例）。"
+    },
+    "circadian.lower_threshold": {
+      "doc": "醒来阈值基线 L₀。"
+    },
+    "circadian.sleep_decay_half_life_hours": {
+      "doc": "睡着时睡眠压力回落的半衰期（小时）。"
+    },
+    "circadian.sleep_midpoint_hour": {
+      "doc": "睡眠中点（本地小时）。默认 5.0 ⇒ 无负荷时约 1:00 睡、9:00 醒。",
+      "hint": "作息：Borbély 双过程睡眠模型（过程 S 睡眠压力 × 过程 C 昼夜节律，带滞回）。 没有开关——和人一样一直在运行；紧急回退靠回滚部署。 睡着时：消息先收着不回，醒来按会话挑着回；主人短时间内连叫 urgent_owner_mentions 次（其他人 urgent_other_mentions 次）会把她叫醒。困时不主动开口、插话变少。 qq_call.outgoing_quiet_hours 仍是主动开口/外呼的显式覆盖，与作息取并集。 sleep_midpoint_hour 只是**先验**：首次建状态时写入，之后相位按她社交世界的 活跃时段缓慢自我校准（多日平均、可塑性随时间下降、最多偏离先验 ±3 小时）。 改它不会覆盖已学到的相位（存档在 Redis `circadian` 哈希里）。"
+    },
+    "circadian.tick_secs": {
+      "doc": "节拍间隔（秒）。"
+    },
+    "circadian.upper_threshold": {
+      "doc": "入睡阈值基线 H₀。"
+    },
+    "circadian.urgent_other_mentions": {
+      "doc": "睡着时其他人在窗口内叫她这么多次就会醒。"
+    },
+    "circadian.urgent_owner_mentions": {
+      "doc": "睡着时主人（bot 管理员）在这个窗口内叫她这么多次就会醒。"
+    },
+    "circadian.urgent_window_secs": {
+      "doc": "叫醒判据的窗口（秒）。"
+    },
+    "circadian.utc_offset_hours": {
+      "doc": "本地时区相对 UTC 的小时数（Asia/Shanghai = 8）。"
+    },
+    "circadian.wake_reply_max_scopes": {
+      "doc": "醒来后最多回几个会话（其余只当\"看过了\"）。"
+    },
+    "circadian.wake_rise_half_life_hours": {
+      "doc": "醒着时睡眠压力上涨的半衰期（小时）。"
+    },
     "executive.shadow_mode": {
       "hint": "shadow_mode 与 model.intrinsic.shadow_routing **取或**，一起决定 core_model 里 那个 shadow_routing：任一为 true，路由即便算出\"这轮该用本机模型\"，只要 DeepSeek 可用就仍然走 DeepSeek。生产 2026-09-12 起两个都为 false（见下方说明：目前 还不会真的把任何一轮交给本机模型，因为没有任何代码会把 preferred_tier 降到 Standard 以下）。"
     },
@@ -542,6 +597,10 @@
     "proactive.motive_scoring.share_salience": {
       "doc": "分享一条值得说的记忆：`memory_salience` 到多少算值得开口。"
     },
+    "proactive.post_reply_calm_secs": {
+      "doc": "她在某个会话（群或私聊）里正常回过话之后，多少秒内不在那里主动开新话题。0 表示关闭，上限 86400。只影响主动开口，不影响自主会话心跳与到期承诺跟进。",
+      "hint": "回复后缓一缓：刚聊过的会话暂不主动搭话（0 = 关闭）。"
+    },
     "proactive.prepared_grace_ms": {
       "doc": "主动消息进入 Prepared 后的短竞争窗口；0 关闭，否则限 300-1000ms。"
     },
@@ -552,10 +611,6 @@
     "proactive.recent_interaction_cooldown_secs": {
       "doc": "用户最近主动互动后，暂不追加主动私聊的时间。",
       "hint": "私聊：对方最近主动互动过就先不追加主动消息。"
-    },
-    "proactive.post_reply_calm_secs": {
-      "doc": "她在某个会话（群或私聊）里正常回过话之后，多少秒内不在那里主动开新话题。0 表示关闭，上限 86400。只影响主动开口，不影响自主会话心跳与到期承诺跟进。",
-      "hint": "回复后缓一缓：刚聊过的会话暂不主动搭话（0 = 关闭）。"
     },
     "proactive.reception_feedback_enabled": {
       "doc": "主动开口的\"反响\"反馈（默认开）。 每个目标（群 / 人）一条连续状态 `reception ∈ [-1, 1]`，按半衰期回落到 0： 主动开口后 `reception_uptake_window_secs` 内有人接（私聊：对方回话；群聊： 有人点名 / 引用 / 明确对她说）就往正向拉，窗口过了没人接就往负向拉。 目标冷却乘上 `max_backoff^(-r)`（r<0）或 `min_multiplier^r`（r>0）—— 没人接时下一次间隔变长，刚被接住时短暂变短。是连续调制，不是开关。",
@@ -1223,6 +1278,7 @@
     "admin": "管理后台配置结构体 默认只监听回环地址并要求 Token 登录：后台能改全部配置、能读全部记忆， 等同于机器人本身的控制面，因此默认不接受远程连接。确实需要跨主机访问 时应显式打开 `allow_non_loopback`，并且只暴露在受控私网 / VPN / 反向代理 之后。",
     "agent_runs": "通用持久化 Agent Run 的资源与恢复边界。",
     "agent_tasks": "跨群问答任务配置。 这类任务会在群里发出一个问题，收集一段时间的成员回复，再把汇总 发回发起任务的主管理员私聊。所有上限都在这里集中约束，避免模型参数 直接扩大任务的资源和数据范围。",
+    "circadian": "作息：Borbély 双过程睡眠模型（睡眠压力 S × 昼夜节律 C，带滞回）。没有开关，一直运行；睡眠中点只是先验，之后按社交世界的活跃时段缓慢自我校准。",
     "gag_ledger": "Gag-ledger (梗账本) config: structured \"promises / running gags / grudges\" the bot owes or holds. Additive and bounded by default.",
     "group_interjection": "控制机器人在未被点名的群聊中偶尔自然接话的频率。",
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",

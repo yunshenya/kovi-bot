@@ -63,6 +63,7 @@ mod group_access;
 // 群级降温信号（只降未点名插话频率，默认影子）
 mod group_cooling;
 // 张力 / 群降温对未点名与接续插话的平滑降权（不到 0.6 硬静默）
+pub(crate) mod circadian;
 mod episode;
 mod feeling;
 mod image_caption;
@@ -657,6 +658,9 @@ async fn main() {
     // 群禁言状态已接入 Redis 持久层：重启后恢复，避免 #禁言 静默失效。
     model::utils::restore_group_pause_state().await;
 
+    // 作息状态（睡眠压力、是否睡着、当天抖动、学到的相位）跨重启保留。
+    circadian::restore().await;
+
     if let Err(error) = model::tool_access::initialize().await {
         error!("模型工具初始化失败，工具调用功能暂不可用: {}", error);
     }
@@ -1116,10 +1120,102 @@ async fn main() {
         }
     };
 
+    // 作息门（`circadian`）包在原处理器外面：睡着时消息先收着不回，醒来再挑着回。
+    // 原处理器一个字没改；醒后重放就是把原事件再交给它。
+    let group_message = Arc::new(group_message);
+    let private_message = Arc::new(private_message);
+    let gated_group_message = {
+        let bridge = Arc::clone(&yunxi_bridge);
+        let bot = Arc::clone(&proactive_bot);
+        move |event: Arc<kovi::event::GroupMsgEvent>| {
+            let inner = Arc::clone(&group_message);
+            let bridge = Arc::clone(&bridge);
+            let bot = Arc::clone(&bot);
+            async move {
+                if event.user_id == event.self_id {
+                    return (*inner)(event).await;
+                }
+                let text = event.borrow_text().unwrap_or_default();
+                let inbound = circadian::Inbound {
+                    scope: circadian::Scope::Group(event.group_id),
+                    sender: event.user_id,
+                    sender_is_owner: crate::model::utils::is_bot_admin(&bot, event.user_id),
+                    must_reply: crate::yunxi::bridge::group_message_directly_addressed(&event),
+                    command: text.trim_start().starts_with('#'),
+                };
+                let observe: circadian::Observe = {
+                    let event = Arc::clone(&event);
+                    Box::new(move || {
+                        let raw = event.borrow_text().unwrap_or_default();
+                        if !crate::model::qq_reply_notice(&event.message, raw) {
+                            crate::model::note_group_message(
+                                event.group_id,
+                                Some(event.message_id),
+                                &crate::yunxi::memory_writeback::sender_label(
+                                    event.sender.card.as_deref(),
+                                    event.sender.nickname.as_deref(),
+                                ),
+                                &crate::media_context::compose_inbound_text(raw, &event.message),
+                            );
+                        }
+                        if !bridge.is_user_blocked(event.user_id) {
+                            let _ = bridge.enqueue_group_observation(&event, None);
+                        }
+                    })
+                };
+                let replay: circadian::Replay = {
+                    let inner = Arc::clone(&inner);
+                    let event = Arc::clone(&event);
+                    Box::new(move || Box::pin(async move { (*inner)(event).await }))
+                };
+                if circadian::admit(inbound, observe, replay) == circadian::Admission::Pass {
+                    (*inner)(event).await;
+                }
+            }
+        }
+    };
+    let gated_private_message = {
+        let bridge = Arc::clone(&yunxi_bridge);
+        let bot = Arc::clone(&proactive_bot);
+        move |event: Arc<kovi::event::PrivateMsgEvent>| {
+            let inner = Arc::clone(&private_message);
+            let bridge = Arc::clone(&bridge);
+            let bot = Arc::clone(&bot);
+            async move {
+                if event.user_id == event.self_id {
+                    return (*inner)(event).await;
+                }
+                let text = event.borrow_text().unwrap_or_default();
+                let inbound = circadian::Inbound {
+                    scope: circadian::Scope::Private(event.user_id),
+                    sender: event.user_id,
+                    sender_is_owner: crate::model::utils::is_bot_admin(&bot, event.user_id),
+                    must_reply: true,
+                    command: text.trim_start().starts_with('#'),
+                };
+                let observe: circadian::Observe = {
+                    let event = Arc::clone(&event);
+                    Box::new(move || {
+                        if !bridge.is_user_blocked(event.user_id) {
+                            let _ = bridge.enqueue_private_observation(&event);
+                        }
+                    })
+                };
+                let replay: circadian::Replay = {
+                    let inner = Arc::clone(&inner);
+                    let event = Arc::clone(&event);
+                    Box::new(move || Box::pin(async move { (*inner)(event).await }))
+                };
+                if circadian::admit(inbound, observe, replay) == circadian::Admission::Pass {
+                    (*inner)(event).await;
+                }
+            }
+        }
+    };
     // 注册群聊消息处理器
-    PluginBuilder::on_group_msg(group_message);
+    PluginBuilder::on_group_msg(gated_group_message);
     // 注册私聊消息处理器
-    PluginBuilder::on_private_msg(private_message);
+    PluginBuilder::on_private_msg(gated_private_message);
 
     // 插件启动即启动主动消息循环，不需要等待第一条群聊或私聊事件。
     let recall_bot = Arc::clone(&proactive_bot);
@@ -1150,6 +1246,7 @@ async fn main() {
         kovi::tokio::spawn(async move {
             reminders::start_scheduler(reminder_bot).await;
         });
+        kovi::tokio::spawn(circadian::run_loop());
 
         let world_sensor_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
