@@ -350,6 +350,18 @@
     "memory.recall_log_retention_days": {
       "doc": "召回账本的保留天数（默认 30）。它是训练数据不是事实来源，所以比记忆的 `retention_days` 短；填 0 表示不清理（只建议在离线分析期间这样设）。"
     },
+    "memory.retrieval_evidence_min_millis": {
+      "doc": "词面证据门槛（千分比，默认 250 ≈ 0.25）。 只统计候选池里不够常见的命中词。铺满候选池的常见词贡献 0，新鲜度和重要度 只负责给已经过门的结果排序，不能单独把弱匹配放进来。语义相似度仍走 [`Self::retrieval_min_score_millis`]，够高时可以单独过门。",
+      "hint": "词面证据门槛（千分比，默认 250 ≈ 0.25）。只计候选池里不够常见的命中词： 铺满候选池的常见词贡献 0，不能单靠它们过门。新鲜度和重要度只给已经过门的 结果排序，不能把弱匹配抬进去。语义相似度仍走 retrieval_min_score_millis， 够高时可以单独过门。调高则更挑剔（要更罕见的命中），调低则更容易放过弱重叠。"
+    },
+    "memory.retrieval_fact_freshness_half_life_days": {
+      "doc": "档案、事实、偏好的新鲜度半衰期（天，默认 3650）。 长期事实不跟闲聊用同一条衰减。填 0 表示这类完全不随时间变淡。",
+      "hint": "档案 / 事实 / 偏好用更长的半衰期，不跟闲聊一起淡。默认 3650 天，一个月几乎不动。 填 0 表示这类完全不随时间变淡。 同一 fact key 只留最新一条：档案的 subject，或偏好/事实上的标签 fact_key:<键>。"
+    },
+    "memory.retrieval_freshness_half_life_days": {
+      "doc": "对话、事件、情绪的新鲜度半衰期（天，默认 30）。 新鲜度约为 `2^(-天数/半衰期)`。调大则旧闲聊掉得慢，调小则更快让位给新对话。",
+      "hint": "对话 / 事件 / 情绪的新鲜度半衰期（天）。分数约等于 2^(-天数/半衰期)。 默认 30：一个月前的闲聊大约还剩一半，两个月大约四分之一。"
+    },
     "memory.retrieval_min_score_millis": {
       "doc": "普通查询的综合分地板（千分比，默认 350 ≈ 0.35）。低于此分的候选不进提示词。"
     },
@@ -598,8 +610,8 @@
       "doc": "分享一条值得说的记忆：`memory_salience` 到多少算值得开口。"
     },
     "proactive.post_reply_calm_secs": {
-      "doc": "她在某个会话（群或私聊）里正常回过话之后，多少秒内不在那里主动开新话题。0 表示关闭，上限 86400。只影响主动开口，不影响自主会话心跳与到期承诺跟进。",
-      "hint": "回复后缓一缓：刚聊过的会话暂不主动搭话（0 = 关闭）。"
+      "doc": "她在某个会话里正常回过话之后，多少秒内不在那里主动开新话题（0 = 关闭）。",
+      "hint": "她在某个群 / 私聊里正常回过话后，多少秒内不在那里主动开新话题（0 = 关闭）。"
     },
     "proactive.prepared_grace_ms": {
       "doc": "主动消息进入 Prepared 后的短竞争窗口；0 关闭，否则限 300-1000ms。"
@@ -685,6 +697,14 @@
     },
     "proactive.target_cooldown_secs": {
       "doc": "同一个群组或用户再次收到主动消息前的最短间隔。"
+    },
+    "prompt.handoff_enabled": {
+      "doc": "上下文交接。关掉后历史仍按条数裁，但不再注入交接块。",
+      "hint": "上下文交接：历史按条数顶到窗口或被裁切时，在历史后面加一块短摘录 （正在聊 / 未了 / 要记住）。不新开会话，也不让 Core 按语义挑消息。 关掉后历史仍按条数裁，只是不再注入这块。"
+    },
+    "prompt.handoff_max_chars": {
+      "doc": "交接正文的字符上限。装不下时从末尾截断。默认 480。",
+      "hint": "交接正文最多多少字。装不下从末尾截断。默认 480，范围 64 到 2000。"
     },
     "prompt.persona": {
       "doc": "人格：她是谁、什么脾气、怎么说话。私聊用这一份；群聊用群友身份。",
@@ -970,8 +990,15 @@
     "reminders.max_pending_per_user": {
       "doc": "单个用户最多保留多少条未完成私聊提醒。"
     },
+    "reminders.max_pending_self_alarms": {
+      "doc": "单个会话最多保留多少条未完成的自设闹钟。"
+    },
     "reminders.max_pending_total": {
       "doc": "所有会话最多保留多少条未完成提醒。"
+    },
+    "reminders.max_self_alarm_note_chars": {
+      "doc": "自设闹钟的备注（到点后她想做的事/想说的话）最大字符数。",
+      "hint": "自设闹钟备注（到点她想做的事/想说的话）最大字符数。"
     },
     "reminders.max_task_instruction_chars": {
       "doc": "通用定时任务指令最大字符数。"
@@ -981,6 +1008,10 @@
     },
     "reminders.poll_interval_secs": {
       "doc": "调度器扫描到期任务的间隔（秒）。"
+    },
+    "reminders.self_alarm_grace_secs": {
+      "doc": "芸汐给自己设的闹钟（self_alarm）到点后，停机错过多久内仍然补发。 超过这个宽限期的过期闹钟不再补发，而是直接置为已取消——她自己的 闹钟不该在重启后倒出一周前的\"该起床了\"。",
+      "hint": "自设闹钟（芸汐给自己设的叫醒）停机错过多久内仍补发；超过则置为已取消。"
     },
     "server_config.actor_authorization": {
       "doc": "可选的自定义请求头 x-openai-actor-authorization",
@@ -1153,7 +1184,7 @@
       "doc": "一天最多配几张图。0 = 不限制张数。"
     },
     "vision.captioning_lazy": {
-      "doc": "true = 只在开口候选时后台排队（省调用）；false = 观察到图就后台配。 无论哪边，回复路径都不等待配图结果。"
+      "doc": "true = 只在开口候选时后台排队（省调用）；false = 观察到图就后台配。 本轮依赖配文时（引用图、转发里的图、这条消息自己的图）回复路径会有界等待。"
     },
     "vision.captioning_max_chars": {
       "doc": "配图正文上限（汉字）。提示词也按这个数要求模型。"
@@ -1278,7 +1309,6 @@
     "admin": "管理后台配置结构体 默认只监听回环地址并要求 Token 登录：后台能改全部配置、能读全部记忆， 等同于机器人本身的控制面，因此默认不接受远程连接。确实需要跨主机访问 时应显式打开 `allow_non_loopback`，并且只暴露在受控私网 / VPN / 反向代理 之后。",
     "agent_runs": "通用持久化 Agent Run 的资源与恢复边界。",
     "agent_tasks": "跨群问答任务配置。 这类任务会在群里发出一个问题，收集一段时间的成员回复，再把汇总 发回发起任务的主管理员私聊。所有上限都在这里集中约束，避免模型参数 直接扩大任务的资源和数据范围。",
-    "circadian": "作息：Borbély 双过程睡眠模型（睡眠压力 S × 昼夜节律 C，带滞回）。没有开关，一直运行；睡眠中点只是先验，之后按社交世界的活跃时段缓慢自我校准。",
     "gag_ledger": "Gag-ledger (梗账本) config: structured \"promises / running gags / grudges\" the bot owes or holds. Additive and bounded by default.",
     "group_interjection": "控制机器人在未被点名的群聊中偶尔自然接话的频率。",
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",

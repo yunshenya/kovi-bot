@@ -798,6 +798,12 @@ max_attempts = 3
 lease_secs = 180
 max_task_instruction_chars = 2000
 max_task_output_chars = 4000
+# 自设闹钟（芸汐给自己设的叫醒）停机错过多久内仍补发；超过则置为已取消。
+self_alarm_grace_secs = 3600
+# 单个会话最多保留多少条未完成的自设闹钟。
+max_pending_self_alarms = 8
+# 自设闹钟备注（到点她想做的事/想说的话）最大字符数。
+max_self_alarm_note_chars = 200
 
 [agent_runs]
 # 持续 Agent Run：有开始、预算、截止条件和取消入口的长期任务（例如"每 30 秒

@@ -128,6 +128,33 @@ pub(crate) fn outreach_suppressed() -> bool {
     reading.asleep || reading.drowsy
 }
 
+/// 芸汐给自己设的闹钟到点了：把它当作一次结构性的醒来，而不是陌生人叫她。
+///
+/// 与入站门里"被反复叫醒"不同，自设闹钟是她自己安排的——它一响就该醒，不需要
+/// 等到叫够次数。醒过来后唤醒度拉满、并重重地记一笔授时因子（世界在这个钟点
+/// 需要她醒着），相位会因此慢慢向"她常给自己设闹钟的时段"靠拢。已经醒着时是
+/// 无操作：闹钟照样投递，但作息状态不变。
+///
+/// 返回是否真的发生了 asleep → awake 的转换，供调度器决定要不要在投递上下文里
+/// 告诉她"你刚被自己的闹钟叫醒"。
+#[must_use]
+pub(crate) fn force_wake_for_self_alarm() -> bool {
+    let now = Utc::now();
+    let woke = with_state(now, |state, params| {
+        let woke = state.force_wake(params, now);
+        // 自己的闹钟：世界在这个钟点需要她醒着，重重记一笔授时因子。
+        state.record_zeitgeber(params, now, 8.0);
+        woke.map(|t| (t, state.reading(params), state.midpoint_hour))
+    });
+    if let Some((transition, reading, midpoint)) = woke {
+        DIRTY.store(true, Ordering::Relaxed);
+        log_transitions(&[transition], &reading, midpoint);
+        true
+    } else {
+        false
+    }
+}
+
 /// 未点名插话的倍率：警觉度连续地压低，而不是一刀切。
 #[must_use]
 pub(crate) fn interjection_scale() -> f32 {
@@ -681,5 +708,31 @@ mod tests {
         assert!(!STATE.lock().unwrap().as_ref().unwrap().asleep);
         let pass = admit(stranger, observe(&observed), counting(&replays));
         assert_eq!(pass, Admission::Pass, "醒着照常放行");
+    }
+
+    /// 自设闹钟到点：把她从睡眠里结构性地叫醒，不需要像陌生人那样叫够次数。
+    /// 已经醒着时是 no-op（返回 false，作息状态不变）。
+    #[test]
+    fn self_alarm_force_wakes_her_from_sleep() {
+        let p = params();
+        let now = Utc::now();
+        let mut state = SleepState::cold_start(&p, now, &mut || 0.0);
+        state.asleep = true;
+        state.pressure = 0.65;
+        *STATE.lock().unwrap() = Some(state);
+        INBOX.lock().unwrap().scopes.clear();
+        CALLS.lock().unwrap().clear();
+
+        let woke = force_wake_for_self_alarm();
+        assert!(woke, "睡着时自设闹钟应当把她叫醒");
+        assert!(
+            !STATE.lock().unwrap().as_ref().unwrap().asleep,
+            "叫醒后不再睡着"
+        );
+
+        // 已经醒着再响一次：no-op，不重复记一笔"刚醒"。
+        let woke_again = force_wake_for_self_alarm();
+        assert!(!woke_again, "醒着时自设闹钟是 no-op");
+        assert!(!STATE.lock().unwrap().as_ref().unwrap().asleep);
     }
 }
