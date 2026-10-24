@@ -554,7 +554,9 @@ jobs:
         run: |
           for test in \
             reminders::tests::postgres_claim_is_atomic_across_concurrent_workers \
-            reminders::tests::postgres_restart_settles_expired_sending_without_replay
+            reminders::tests::postgres_restart_settles_expired_sending_without_replay \
+            reminders::tests::postgres_self_alarm_create_carries_note_and_self_kind \
+            reminders::tests::postgres_self_alarm_bounded_catchup_after_downtime
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
