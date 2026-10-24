@@ -610,7 +610,10 @@ mod tests {
         // 造一个此刻必然睡着的状态（S 远高于任何阈值）。
         let mut state = SleepState::cold_start(&p, now, &mut || 0.0);
         state.asleep = true;
-        state.pressure = 0.7;
+        // 取一个在任意节律相位都"既已睡着、被叫醒后也不会立刻又睡过去"的压力：
+        // 谷相 upper=0.50、arousal_cap=0.30 时，醒后门槛约 0.50+0.30*(1-p)/(1-0.50)，
+        // p<0.6875 才稳；峰相 lower=0.27，p>0.27 才不会在叫醒前被自然醒顶掉。0.65 同时满足。
+        state.pressure = 0.65;
         *STATE.lock().unwrap() = Some(state);
         INBOX.lock().unwrap().scopes.clear();
         CALLS.lock().unwrap().clear();
