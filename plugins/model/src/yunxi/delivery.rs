@@ -1810,8 +1810,17 @@ impl ActionPort for QqActionAdapter {
                     //
                     // 等的时候顺手把私聊原生的"对方正在输入…"点亮（群聊没有这个状态）。
                     // 它只活在等待窗口里，发完就停；发送本身只有一处调用。
+                    //
+                    // 气泡**之间**的间隔：Core 一次回合里逐条发气泡，每条都进这里，
+                    // 手里没有"第几条"的下标。靠 `recent_bubble_sent` 认出"第一条已经
+                    // 发过、这一条是后续"——后续条改走气泡间延迟（只算打字，不再读
+                    // 一遍对方那条），第一条仍走"读 + 打字"。私聊才区分；群聊两条都
+                    // 走第一条那一档，群聊行为不变。
+                    let reply_scope = destination.reply_scope();
                     let typing = if pace_this_reply(speak) {
                         let pacing = crate::config::get().reply_pacing().clone();
+                        let is_subsequent = matches!(destination, QqDestination::Private(_))
+                            && crate::model::reply_pacing::recent_bubble_sent(reply_scope).await;
                         let typing = match destination {
                             QqDestination::Private(user_id) => {
                                 crate::model::reply_pacing::TypingIndicator::start(
@@ -1820,14 +1829,24 @@ impl ActionPort for QqActionAdapter {
                             }
                             QqDestination::Group(_) => None,
                         };
-                        crate::model::reply_pacing::pace_first_bubble(
-                            &pacing,
-                            destination.reply_scope(),
-                            speak.content.as_text().chars().count(),
-                            None,
-                            "core",
-                        )
-                        .await;
+                        if is_subsequent {
+                            crate::model::reply_pacing::pace_subsequent_bubble(
+                                &pacing,
+                                reply_scope,
+                                speak.content.as_text().chars().count(),
+                                "core",
+                            )
+                            .await;
+                        } else {
+                            crate::model::reply_pacing::pace_first_bubble(
+                                &pacing,
+                                reply_scope,
+                                speak.content.as_text().chars().count(),
+                                None,
+                                "core",
+                            )
+                            .await;
+                        }
                         typing
                     } else {
                         None
@@ -1846,6 +1865,10 @@ impl ActionPort for QqActionAdapter {
                             must_handle: speak.is_turn_output,
                         })
                         .await;
+                    // 发成功之后记一笔：下一条进这里时就能被认成"后续条"。
+                    if sent.is_ok() && matches!(destination, QqDestination::Private(_)) {
+                        crate::model::reply_pacing::note_bubble_sent(reply_scope).await;
+                    }
                     if let Some(typing) = typing {
                         typing.stop();
                     }
