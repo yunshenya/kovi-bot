@@ -58,6 +58,17 @@ pub struct ReplyPacingConfig {
     /// 刷新的间隔（毫秒）。太小会被客户端丢掉（实测 2 秒一刷会一闪一闪），
     /// 太大则接不上（指示灯先灭了）。3 秒是实测下来既不闪也接得住的档位。
     input_status_refresh_ms: u64,
+    /// 气泡**之间**的投递延迟：每写一个字再加多少毫秒（像打字）。
+    ///
+    /// 只对私聊生效：群聊气泡之间的间隔仍由 `message_actions::follow_up_delay`
+    /// 按心情算，群聊行为不变。第一条气泡之前的"读 + 打字"停顿仍走上面的
+    /// `read_ms` / `type_ms_per_char`，这一项只管第二条与第一条之间、以及之后
+    /// 每两条之间。
+    bubble_type_ms_per_char: u64,
+    /// 气泡间延迟下限（毫秒）。两条之间再快也要停这一下。
+    bubble_min_ms: u64,
+    /// 气泡间延迟上限（毫秒）。再慢也不能拖到像掉线。
+    bubble_max_ms: u64,
 }
 
 impl ReplyPacingConfig {
@@ -93,6 +104,21 @@ impl ReplyPacingConfig {
         self.input_status_refresh_ms
     }
 
+    /// 气泡之间每写一个字的毫秒数（私聊生效）。
+    pub fn bubble_type_ms_per_char(&self) -> u64 {
+        self.bubble_type_ms_per_char
+    }
+
+    /// 气泡间延迟下限（毫秒）。
+    pub fn bubble_min_ms(&self) -> u64 {
+        self.bubble_min_ms
+    }
+
+    /// 气泡间延迟上限（毫秒）。
+    pub fn bubble_max_ms(&self) -> u64 {
+        self.bubble_max_ms
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.min_ms == 0 {
             return Err(anyhow::anyhow!("reply_pacing.min_ms 必须大于 0"));
@@ -124,6 +150,28 @@ impl ReplyPacingConfig {
                 "reply_pacing 的读底时不得超过 max_ms、单字耗时不得超过 1000ms"
             ));
         }
+        // 气泡间延迟：下限必须为正、不超过上限、不超过 30 秒（与第一条停顿同一口径）。
+        if self.bubble_min_ms == 0 {
+            return Err(anyhow::anyhow!("reply_pacing.bubble_min_ms 必须大于 0"));
+        }
+        if self.bubble_min_ms > self.bubble_max_ms {
+            return Err(anyhow::anyhow!(
+                "reply_pacing 必须满足 bubble_min_ms <= bubble_max_ms（当前 {} > {}）",
+                self.bubble_min_ms,
+                self.bubble_max_ms
+            ));
+        }
+        if self.bubble_max_ms > 30_000 {
+            return Err(anyhow::anyhow!(
+                "reply_pacing.bubble_max_ms 不得超过 30000（当前 {}）",
+                self.bubble_max_ms
+            ));
+        }
+        if self.bubble_type_ms_per_char > 1_000 {
+            return Err(anyhow::anyhow!(
+                "reply_pacing.bubble_type_ms_per_char 不得超过 1000ms"
+            ));
+        }
         Ok(())
     }
 }
@@ -149,6 +197,12 @@ impl Default for ReplyPacingConfig {
             max_ms: 6_000,
             input_status: true,
             input_status_refresh_ms: 3_000,
+            // 气泡间延迟标定：私聊里第二条比第一条晚"打这一条字"的时间，
+            // 再加一点抖动。35ms/字 ≈ 一条 20 字的气泡多等 0.7 秒；上下限
+            // 收在 [500, 4000]，既不像秒发，也不会拖到像掉线。
+            bubble_type_ms_per_char: 35,
+            bubble_min_ms: 500,
+            bubble_max_ms: 4_000,
         }
     }
 }
@@ -170,6 +224,9 @@ impl ReplyPacingConfig {
             max_ms: 60,
             input_status: false,
             input_status_refresh_ms: 3_000,
+            bubble_type_ms_per_char: 1,
+            bubble_min_ms: 5,
+            bubble_max_ms: 40,
         }
     }
 
@@ -207,6 +264,32 @@ mod tests {
             "默认下限要够短，别把快对话也拖住"
         );
         assert_eq!(config.max_ms(), 6_000, "上限就是上限，改了要一起改标定表");
+        // 气泡间延迟默认值钉死：改了要一起改标定说明。
+        assert_eq!(config.bubble_type_ms_per_char(), 35);
+        assert_eq!(config.bubble_min_ms(), 500);
+        assert_eq!(config.bubble_max_ms(), 4_000);
+    }
+
+    #[test]
+    fn an_out_of_range_inter_bubble_pacing_is_rejected() {
+        let zero = ReplyPacingConfig {
+            bubble_min_ms: 0,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(zero.validate().is_err(), "气泡间下限 0 必须拒收");
+
+        let inverted = ReplyPacingConfig {
+            bubble_min_ms: 5_000,
+            bubble_max_ms: 1_000,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(inverted.validate().is_err(), "气泡间 min > max 必须拒收");
+
+        let absurd = ReplyPacingConfig {
+            bubble_max_ms: 60_000,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(absurd.validate().is_err(), "气泡间超过 30 秒必须拒收");
     }
 
     #[test]

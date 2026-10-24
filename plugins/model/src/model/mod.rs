@@ -13,6 +13,7 @@ pub(crate) mod judgment;
 #[cfg(test)]
 pub(crate) mod llm_mock;
 pub(crate) mod llm_trace;
+pub(crate) mod later_followup;
 mod memory_query;
 mod message_actions;
 mod message_transport;

@@ -414,7 +414,23 @@ pub(crate) async fn execute_reply_plan(
             break;
         }
         if index > 0 {
-            kovi::tokio::time::sleep(follow_up_delay(personality, index)).await;
+            // 气泡之间的间隔：私聊按"这一条要打多少字 + 抖动"配速（像打字），
+            // 群聊仍走原来的心情表，群聊行为不变。
+            match destination {
+                MessageDestination::Private(_) => {
+                    let pacing = crate::config::get().reply_pacing().clone();
+                    crate::model::reply_pacing::pace_subsequent_bubble(
+                        &pacing,
+                        scope,
+                        bubble.chars().count(),
+                        "host",
+                    )
+                    .await;
+                }
+                MessageDestination::Group(_) => {
+                    kovi::tokio::time::sleep(follow_up_delay(personality, index)).await;
+                }
+            }
             if !is_current(reply_ticket).await {
                 break;
             }

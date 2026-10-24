@@ -4383,10 +4383,21 @@ async fn private_chat_inner(
     }
     let reply_scope = super::interrupt::ReplyScope::Private(user_id);
     crate::model::waiting_room::TurnWatch::step(crate::model::waiting_room::TurnStep::Compose);
-    let mut plan = if allow_reply_actions {
-        ReplyPlan::from_reply_turn(reply_scope, &bot_content, None).await
+    // 先把"补一刀"剥出来：可见气泡里不许留 `[[LATER]]`，补的那一句延时发。
+    let (visible_content, later_followup_content) =
+        crate::model::later_followup::split_later_followup(&bot_content.content);
+    let bot_content_for_plan = if later_followup_content.is_some() {
+        ReplyTurn {
+            content: visible_content,
+            ..bot_content.clone()
+        }
     } else {
-        plain_reply_plan_for_host(reply_scope, &bot_content)
+        bot_content.clone()
+    };
+    let mut plan = if allow_reply_actions {
+        ReplyPlan::from_reply_turn(reply_scope, &bot_content_for_plan, None).await
+    } else {
+        plain_reply_plan_for_host(reply_scope, &bot_content_for_plan)
     };
     if !is_current(reply_ticket).await {
         limit_memory_size(&mut history);
@@ -4429,6 +4440,12 @@ async fn private_chat_inner(
         Some(message.chars().count()),
     )
     .await;
+    // 私聊发完一轮后，看情况补一刀（低概率、延时、对方说话即取消）。
+    if let Some(later) = later_followup_content.as_deref()
+        && !execution.sent_messages.is_empty()
+    {
+        schedule_private_later_followup(&bot, user_id, reply_scope, later);
+    }
     let _ = set_pending_image_request_for_reply(
         ImageRequestScope::Private(user_id),
         plan.requests_image && !execution.sent_messages.is_empty(),
@@ -4499,6 +4516,60 @@ async fn private_chat_inner(
 
     // 限制私聊记忆大小
     limit_memory_size(&mut history);
+}
+
+/// 私聊发完一轮后，看情况延时补一句"补刀"。
+///
+/// 概率与延迟的骰子在这里摇（生产路径），决策与限额由 `later_followup` 算。
+/// 发送走 `MessageTransport` 的私聊通道，与正常气泡同一条出站路；补刀不挂引用、
+/// 不带表情，只是一句纯文本，所以不必走回复动作那套结构。
+fn schedule_private_later_followup(
+    bot: &Arc<RuntimeBot>,
+    user_id: i64,
+    scope: super::interrupt::ReplyScope,
+    content: &str,
+) {
+    use rand::RngExt;
+    let config = crate::config::get().later_followup().clone();
+    let roll_percent: u8 = rand::rng().random_range(0..=100);
+    let jitter_01: f64 = rand::rng().random_range(0..=1000) as f64 / 1_000.0;
+    let now = std::time::Instant::now();
+    let bot = Arc::clone(bot);
+    // 把补的那一句 owned 进来：detached 任务可能比调用方活得更久，借用的 `&str` 不能跨过去。
+    let content = content.to_owned();
+    let sender: crate::model::later_followup::LaterSender =
+        std::sync::Arc::new(move |text: String| {
+            let bot = Arc::clone(&bot);
+            Box::pin(async move {
+                let message = crate::model::reply::build_outbound_message(
+                    &text,
+                    &crate::model::reply::ReplyAction::default(),
+                    true,
+                );
+                if let Err(error) = crate::model::message_transport::MessageTransport::new(&bot)
+                    .send(MessageDestination::Private(user_id), message)
+                    .await
+                {
+                    error!("补刀发送失败 (用户: {}): {:?}", user_id, error);
+                } else {
+                    // 补刀也要进 Core 的私聊会话，否则下一轮 Core 会把它当成没发生过。
+                    crate::yunxi::events::record_host_private_reply(user_id, text).await;
+                }
+            })
+        });
+    // try_schedule_private 是 async（要锁限额表），起一个短任务跑它，免得阻塞回复收尾。
+    kovi::tokio::spawn(async move {
+        crate::model::later_followup::try_schedule_private(
+            &config,
+            scope,
+            &content,
+            roll_percent,
+            jitter_01,
+            now,
+            sender,
+        )
+        .await;
+    });
 }
 
 fn generate_private_system_prompt(relationship_level: Option<u8>) -> String {

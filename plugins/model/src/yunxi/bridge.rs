@@ -5817,6 +5817,11 @@ async fn resolve_and_submit_inner(
     // 只有"要说什么"，拿不到"对方说了多长"）。按作用域记，投递时按同一个作用域取回。
     // 记的是**合并后**的正文长度——她实际要读的就是这一份。
     crate::model::reply_pacing::note_inbound(reply_scope, message.text.chars().count()).await;
+    // 新一轮入站：上一轮"刚发过气泡"的登记作废，下一条该被当成第一条
+    // （否则上一轮的后续条判定会跨轮串到这一轮的第一条）。
+    crate::model::reply_pacing::clear_bubble_sent(reply_scope).await;
+    // 对方在补刀窗口里说话：取消这个会话待发的补刀（她已经在接着聊了，再补就是抢话）。
+    crate::model::later_followup::cancel(reply_scope).await;
     let admission = match submit_runtime_with_timeout(runtime, event, CORE_RUNTIME_SUBMIT_TIMEOUT)
         .await
     {
