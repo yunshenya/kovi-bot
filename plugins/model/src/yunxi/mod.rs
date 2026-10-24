@@ -7,6 +7,11 @@ pub(crate) mod bot_state;
 pub(crate) mod bridge;
 mod calibration_store;
 mod core_model;
+/// `[[LATER]]` 补刀标记：供 `model::later_followup` 与 leak_scan 引用同一份拼写。
+pub(crate) use core_model::CORE_LATER_MARKER;
+/// 已登记的内部协议标记清单：供 `model::later_followup` 的不泄漏判据对齐同一份词表。
+#[cfg(test)]
+pub(crate) use leak_scan::INTERNAL_MARKERS;
 pub(crate) mod corpus_export;
 pub(crate) mod database;
 mod decision_shadow_ask;

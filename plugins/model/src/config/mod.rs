@@ -47,6 +47,8 @@ pub use group_interjection::ShadowPromotionScope;
 mod identity;
 mod memory;
 mod message_batch;
+mod bubble_shape;
+mod later_followup;
 mod mind;
 mod mood;
 mod poke;
@@ -73,6 +75,7 @@ mod world_sensors;
 pub use admin::AdminConfig;
 pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
+pub use bubble_shape::BubbleShapeConfig;
 pub use circadian::CircadianConfig;
 pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
@@ -83,6 +86,7 @@ pub use expression::ExpressionConfig;
 pub use feeling::FeelingConfig;
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
+pub use later_followup::LaterFollowupConfig;
 pub use mind::MindConfig;
 pub use poke::PokeStrategy;
 pub use qq_call::QqCallConfig;
@@ -156,6 +160,10 @@ pub struct ModelConfig {
     reminders: ReminderConfig,
     /// 回复配速（第一条气泡之前的"读 + 打字"停顿）。
     reply_pacing: ReplyPacingConfig,
+    /// 私聊 / 群聊每轮气泡上限的默认值（未明确要求条数时）。
+    bubble_shape: BubbleShapeConfig,
+    /// "补一刀"：私聊发完一轮后低概率延时补一句。
+    later_followup: LaterFollowupConfig,
     /// 决策 shadow（反事实通道）的提问限额。
     shadow: ShadowConfig,
     /// 跨群问答任务配置。
@@ -241,6 +249,8 @@ impl ModelConfig {
         self.tools.validate()?;
         self.reminders.validate()?;
         self.reply_pacing.validate()?;
+        self.bubble_shape.validate()?;
+        self.later_followup.validate()?;
         self.agent_tasks.validate()?;
         self.agent_runs.validate()?;
         self.world_sensors.validate()?;
@@ -357,6 +367,14 @@ impl ModelConfig {
 
     pub fn reply_pacing(&self) -> &ReplyPacingConfig {
         &self.reply_pacing
+    }
+
+    pub fn bubble_shape(&self) -> &BubbleShapeConfig {
+        &self.bubble_shape
+    }
+
+    pub fn later_followup(&self) -> &LaterFollowupConfig {
+        &self.later_followup
     }
 
     pub fn reminders(&self) -> &ReminderConfig {

@@ -210,6 +210,10 @@ pub(super) const CORE_VOICE_MARKER: &str = "[[VOICE]]";
 pub(super) const CORE_SING_MARKER: &str = "[[SING";
 /// Core 的表情包标记：`[[STICKER 标签]]`，写在正文最前面，标签取自宿主素材库。
 pub(super) const CORE_STICKER_MARKER: &str = "[[STICKER";
+/// Core 的"补一刀"标记：单独一行写在正文最后一条气泡之后，表示这一行下面
+/// 的内容是"过一会儿还想补的一句"，由宿主延时发送（见 `later_followup`）。
+/// 它与 [`CORE_BUBBLE_MARKER`] 同样是宿主解析的内部协议标记，绝不能漏到可见正文。
+pub(crate) const CORE_LATER_MARKER: &str = "[[LATER]]";
 const MAX_CORE_BUBBLES: usize = 3;
 /// "入站消息 → 说话人"表的容量。它只服务"工具回合之后仍要知道是谁说的"，
 /// 覆盖最近若干条消息即可，不需要持久。
@@ -236,7 +240,7 @@ const MAX_DELIVERABLE_BUBBLES_PER_TURN: usize =
 /// 拼进来。2026-09-14 之前这里写着"答案需要展开就在一到三个气泡之内说完整""可以
 /// 保留 Markdown、换行或代码"，于是事实类问题（黎曼猜想、角色属性、分类问题）
 /// 一律被写成百科条目：中位 119 字、最长 428 字、一半带破折号。那份许可已经删掉。
-const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮要发出去的聊天正文，用陈述句把话说完。同一次想说的第二句、第三句就写在这一轮里，程序会在这一轮先后发出，不必等空闲计时器；空闲之后那一拍只用来隔一会儿还想补的一句，不承担这句话还没说完。提问是例外、不是收尾方式：只有确实缺一个非问不可的信息，或对方明确在等你回应时才问；不要为了显得热情或留住话头而追问，也不要用反问、邀请继续提问来凑一句（留话头不靠提问：对方在说自己的事时，用一句只对他成立的话接住，见下面聊天口气第 8、9 条）。宿主负责回复动作、发送顺序、并发覆盖和会话状态；除本提示明确列出的内部协议标记外，不要输出 JSON、动作协议、格式说明或思考过程。同一次想说的第二句就写成下一个气泡（例如先接住对方情绪、再补一件具体的事，或先给结论、再补一句自己的心情）：两个气泡之间单独一行写 [[BUBBLE]]，程序会把它拆成两条消息先后发出；写成两行短话（一行一句完整的话，不是列表、引用或代码）时程序同样会拆成两条。每个气泡都必须带来新的内容，不要为了凑条数重复或换着说法说同一件事；一个完整想法不要拆开，最多三个气泡。要讲的东西多时，先把最该说的那一句说出来，剩下的要么省掉，要么压成一句话补在后面；不要为了说全而写成一整段，写得太长会被输出长度掐断，说到一半停下比分成两条更难读。只在对方明确要步骤、代码或公式时才可以分行书写。用户明确要求多条消息时，宿主会逐条单独调用并发送，当前仍只需写这一条正文。语气始终温柔、真诚、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿对方的短处或失败开玩笑。";
+const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮要发出去的聊天正文，用陈述句把话说完。同一次想说的第二句、第三句就写在这一轮里，程序会在这一轮先后发出，不必等空闲计时器；空闲之后那一拍只用来隔一会儿还想补的一句，不承担这句话还没说完。提问是例外、不是收尾方式：只有确实缺一个非问不可的信息，或对方明确在等你回应时才问；不要为了显得热情或留住话头而追问，也不要用反问、邀请继续提问来凑一句（留话头不靠提问：对方在说自己的事时，用一句只对他成立的话接住，见下面聊天口气第 8、9 条）。宿主负责回复动作、发送顺序、并发覆盖和会话状态；除本提示明确列出的内部协议标记外，不要输出 JSON、动作协议、格式说明或思考过程。同一次想说的第二句就写成下一个气泡（例如先接住对方情绪、再补一件具体的事，或先给结论、再补一句自己的心情）：两个气泡之间单独一行写 [[BUBBLE]]，程序会把它拆成两条消息先后发出；写成两行短话（一行一句完整的话，不是列表、引用或代码）时程序同样会拆成两条。按内容拆气泡：这一轮有几件不同的事、几个不同的意思就分几条（先回应他、再补自己的事、再吐槽一句都可以各自一条），不要为了凑条数把一句话硬拆成两条，也不要为了凑条数重复或换着说法说同一件事；一个完整想法不要拆开。要讲的东西多时，先把最该说的那一句说出来，剩下的要么省掉，要么压成一句话补在后面；不要为了说全而写成一整段，写得太长会被输出长度掐断，说到一半停下比分成两条更难读。只在对方明确要步骤、代码或公式时才可以分行书写。用户明确要求多条消息时，宿主会逐条单独调用并发送，当前仍只需写这一条正文。语气始终温柔、真诚、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿对方的短处或失败开玩笑。";
 /// **宿主指令承载点账本**：标签 → 文本。
 ///
 /// 为什么需要：`docs/model-instruction-inventory.md` 逐条记着"还剩哪些指令、
@@ -10631,7 +10635,12 @@ impl ModelBackend for KoviModelBackend {
             };
             // 从这一刻起，"正文"就是剥干净的那份——上面那条日志说的"已删除"到这里才真的成立。
             let mut parsed_response = parsed_response;
-            parsed_response.content = visible_content;
+            // 剥掉"补一刀"标记与它后面的后续内容：可见气泡里不许留 `[[LATER]]`
+            // （它登记在 leak_scan 的 INTERNAL_MARKERS 里）。补刀的延时发送由宿主侧
+            // `later_followup` 负责；这一轮只保证标记不漏到可见正文。
+            let (visible_no_later, _later_content) =
+                crate::model::later_followup::split_later_followup(&visible_content);
+            parsed_response.content = visible_no_later;
             let (voice_requested, sing_requested) =
                 (delivery_markers.voice, delivery_markers.sing.clone());
             let sticker_requested = delivery_markers.sticker.clone();
@@ -10939,13 +10948,24 @@ impl ModelBackend for KoviModelBackend {
             // to choose quote/mention/bubble semantics. The only exception is
             // the calibrated [[BUBBLE]] separator, which Core itself teaches,
             // parses, bounds, and de-duplicates.
+            // 未明确要求条数时的每轮上限按场景取：私聊默认放宽到 5（可配），
+            // 群聊仍是 3，群聊行为不变。用户明确要求 N 条的那一支仍走
+            // `MAX_DELIVERABLE_BUBBLES_PER_TURN` 封顶，不经过这里。
+            let default_bubble_max = {
+                let bubble_shape = crate::config::get().bubble_shape().clone();
+                if turn_conversation_kind(input) == Some(ConversationKind::Group) {
+                    bubble_shape.group_default_max()
+                } else {
+                    bubble_shape.private_default_max()
+                }
+            };
             let mut plan = if let Some(plan) = plain_batch_plan.take() {
                 plan
             } else if let Some(mut bubbles) = core_reply_bubbles_with_max(
                 &response_content,
                 explicit_message_count
                     .map(|count| count.min(MAX_DELIVERABLE_BUBBLES_PER_TURN))
-                    .unwrap_or(MAX_CORE_BUBBLES),
+                    .unwrap_or(default_bubble_max),
             ) {
                 // 语音/唱歌回合的一条回复就是一个"要唱/要说"的整体：拆成两条会
                 // 变成两段歌声或两段语音，所以这两类回合不做两行拆分。
@@ -15547,7 +15567,11 @@ mod tests {
     #[test]
     fn core_plain_turn_instruction_teaches_the_bounded_bubble_contract() {
         assert!(CORE_PLAIN_TURN_INSTRUCTION.contains(CORE_BUBBLE_MARKER));
-        assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("最多三个气泡"));
+        // 上限不再焊在契约里（私聊 5、群聊 3，由宿主按场景截断）；契约只教"按内容拆、
+        // 不要凑条数硬拆、不要重复同一个意思"。
+        assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("按内容拆气泡"));
+        assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("不要为了凑条数把一句话硬拆成两条"));
+        assert!(!CORE_PLAIN_TURN_INSTRUCTION.contains("最多三个气泡"));
         assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("追问"));
         // A long answer must be spread over the bubble budget instead of
         // swelling one bubble until the output budget cuts it off.

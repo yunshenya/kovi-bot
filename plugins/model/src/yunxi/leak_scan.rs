@@ -27,8 +27,8 @@
 //! 由调用方决定怎么办（今天是记一条门禁红）。
 
 use super::core_model::{
-    CORE_BUBBLE_MARKER, CORE_SING_MARKER, CORE_STICKER_MARKER, CORE_VOICE_MARKER,
-    reply_text_leaks_internal_reasoning,
+    CORE_BUBBLE_MARKER, CORE_LATER_MARKER, CORE_SING_MARKER, CORE_STICKER_MARKER,
+    CORE_VOICE_MARKER, reply_text_leaks_internal_reasoning,
 };
 use crate::model::{
     LEGACY_FOLLOW_UP_MARKER, LEGACY_SILENCE_MARKER, REPLY_OR_TOOL_PROTOCOL_MARKERS,
@@ -38,12 +38,13 @@ use crate::model::{
 ///
 /// 那些在源码里本来就只以字面量存在的标记，在这里落成字面量并注明出处；
 /// 将来把它们提成常量时，这里应当跟着改成引用。
-pub(super) const INTERNAL_MARKERS: &[&str] = &[
+pub(crate) const INTERNAL_MARKERS: &[&str] = &[
     // Core 的动作标记（core_model.rs 的常量）。
     CORE_BUBBLE_MARKER,
     CORE_VOICE_MARKER,
     CORE_SING_MARKER,
     CORE_STICKER_MARKER,
+    CORE_LATER_MARKER,
     // 回复/工具协议标记（semantic.rs 的常量）。
     // 注意：这是一个**切片**，展开写会让"常量改了这里不跟着变"重新出现，
     // 所以下面单独用一个函数把它并进来。
@@ -158,6 +159,7 @@ mod tests {
             "[[VOICE]]",
             "[[SING",
             "[[STICKER",
+            "[[LATER]]",
             // 历史遗留
             "[[NEXT_MESSAGE]]",
             "[sp]",
