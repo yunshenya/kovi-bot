@@ -34,7 +34,7 @@ unicode-properties = "0.1.4"
 yunxi-core.workspace = true
 yunxi-neuro = { version = "0.1.0", path = "../../crates/yunxi-neuro" }
 axum = "0.8"
-toml_edit = "0.22"
+toml_edit = "0.23"
 tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 tracing.workspace = true
 
