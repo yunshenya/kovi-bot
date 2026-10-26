@@ -25,9 +25,9 @@
 //!
 //! # 问的是这一条，不是「稍后有没有想法」
 //!
-//! 提问正文是 [`SHADOW_REPLY_QUESTION`]：面对上面这一条消息，现在回不回。
+//! 提问正文是 [`SHADOW_REPLY_QUESTION`]：按上面整段对话，现在回不回最新这一条。
 //! 只认 `yes` / `no`。这和自主回合那份 `continue` / `wait` / `end` 协议不是同一件事，
-//! 不再复用那份提示词。
+//! 不再复用那份提示词。范围是已经放进上下文的整段对话，不是孤立的一句。
 
 use super::decision_shadow_log::ShadowAskPolicy;
 use super::replay_store;
@@ -630,8 +630,12 @@ async fn update_reading(
     Ok(outcome.rows_affected())
 }
 
-/// 只问这一条消息现在回不回。不是「有没有值得稍后发出的想法」。
-pub(crate) const SHADOW_REPLY_QUESTION: &str = "只看上面这一条对方刚发来的消息。如果是你，你现在会回这一句吗？只输出一个英文单词 yes 或 no，不要输出解释、标点或其他词。";
+/// 按上面整段对话，问现在回不回最新这一条。
+///
+/// 不是「有没有值得稍后发出的想法」，也不是「只看孤立的一句、如果是你会不会回」。
+/// 后一种问法叠在害羞、慢热的人设上：阳性对照（她这一轮已经开口）也会几乎全答 no，
+/// 被挡下那批的「不会回」就没法读。yes/no → `would_speak` / `would_stay_silent` 不变。
+pub(crate) const SHADOW_REPLY_QUESTION: &str = "根据上面整段对话（包括你自己说过的话）判断你现在会不会回复最新这一条。会回复输出 yes，不会回复输出 no。以整段对话为准，害羞或慢热不是默认不回复的理由。只输出一个英文单词 yes 或 no，不要输出解释、标点或其他词。";
 
 /// **这一条 shadow 提问值不值得发**（事件是类型化的那一种写法）。
 ///
@@ -1204,6 +1208,32 @@ mod tests {
             });
     }
 
+    /// **提问用整段对话问「现在回不回」，不能收成孤立的一句。**
+    ///
+    /// 阳性对照和被挡下的回合走同一条 `shadow_context`（人设 + 最近对话 +
+    /// 当前正文 + 同一句提问）。#70 那句「只看上面这一条 / 如果是你」把已经
+    /// 在上下文里的对话丢掉，再叠上害羞人设，开口回合也会答 no。
+    /// 变异：把常量改回那句 ⇒ 这条红。映射仍是 yes/no，不是 continue/wait/end。
+    #[test]
+    fn the_shadow_question_asks_this_turn_from_the_whole_dialogue() {
+        let question = SHADOW_REPLY_QUESTION;
+        assert_eq!(
+            question,
+            "根据上面整段对话（包括你自己说过的话）判断你现在会不会回复最新这一条。会回复输出 yes，不会回复输出 no。以整段对话为准，害羞或慢热不是默认不回复的理由。只输出一个英文单词 yes 或 no，不要输出解释、标点或其他词。"
+        );
+        assert!(question.contains("整段对话"), "{question}");
+        assert!(question.contains("现在会不会回复"), "{question}");
+        assert!(question.contains("最新这一条"), "{question}");
+        assert!(question.contains("yes") && question.contains(" no"));
+        assert!(!question.contains("continue"));
+        assert!(!question.contains("只看上面这一条"), "{question}");
+        assert!(!question.contains("如果是你"), "{question}");
+        assert!(
+            !question.contains("稍后"),
+            "不是「稍后有没有想法」：{question}"
+        );
+    }
+
     /// **yes / no 翻成两档，方向不能反。**
     ///
     /// 变异：把 `yes` 那一支并进 `no` ⇒ 这条红。
@@ -1232,6 +1262,11 @@ mod tests {
         assert!(
             SHADOW_REPLY_QUESTION.contains("yes") && !SHADOW_REPLY_QUESTION.contains("continue"),
             "提问是 yes/no，不再复用自主回合协议"
+        );
+        assert!(
+            !SHADOW_REPLY_QUESTION.contains("只看上面这一条")
+                && !SHADOW_REPLY_QUESTION.contains("如果是你"),
+            "孤立一句加「如果是你」会把已经开口的回合问成 no"
         );
         let long = "x".repeat(RAW_ANSWER_CHARS + 40);
         assert_eq!(bounded_raw_answer(&long).chars().count(), RAW_ANSWER_CHARS);
