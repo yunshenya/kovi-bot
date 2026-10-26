@@ -413,6 +413,29 @@ pub struct BotMemory {
     pub(crate) content: String,
 }
 
+/// 一次纯文本模型完成，带上 provider 的 `finish_reason`。
+///
+/// 只要正文的调用方继续拿 [`BotMemory`]。群气泡整形要区分 `stop` 和 `length`，
+/// 所以这条结果把结束原因留在正文旁边，而不是写进会话历史。
+pub(crate) struct PlainModelTurn {
+    pub(crate) memory: BotMemory,
+    /// `Some("length")` 表示输出预算把这一轮掐断了。失败信封是 `None`。
+    pub(crate) finish_reason: Option<String>,
+}
+
+impl PlainModelTurn {
+    fn new(memory: BotMemory, finish_reason: Option<String>) -> Self {
+        Self {
+            memory,
+            finish_reason,
+        }
+    }
+
+    fn error(message: &str) -> Self {
+        Self::new(model_error(message), None)
+    }
+}
+
 /// 一次由 API 原生 function-calling 返回的工具调用。
 ///
 /// 与历史文本协议（[[TOOL_CALL]] 标记）不同，这是 provider 在 `tool_calls`
@@ -1059,6 +1082,7 @@ pub async fn control_model(
     }
     crate::model::waiting_room::TurnWatch::step(crate::model::waiting_room::TurnStep::Compose);
     let reply_scope = super::interrupt::ReplyScope::Group(group_id);
+    let mut shaping_finish = response.finish_reason.clone();
     let mut plan = if allow_reply_actions {
         ReplyPlan::from_reply_turn(reply_scope, &response, Some(user_id)).await
     } else {
@@ -1082,9 +1106,10 @@ pub async fn control_model(
         )
         .await
         {
-            Some(repaired_plan) => {
+            Some((repaired_plan, repaired_finish)) => {
                 info!("群聊空回复已完成协议修复 (群组: {})", group_id);
                 plan = repaired_plan;
+                shaping_finish = repaired_finish;
             }
             None => {
                 println!("[WARN] 群聊空回复协议修复失败 (群组: {})", group_id);
@@ -1095,7 +1120,7 @@ pub async fn control_model(
     let group_char_budget = max_output_tokens
         .unwrap_or_else(|| config::get().group_interjection().group_max_output_tokens())
         as usize;
-    plan.reshape_group_bubbles(group_char_budget, 3);
+    plan.reshape_group_bubbles(group_char_budget, 3, shaping_finish.as_deref());
     let personality = crate::yunxi::bot_state::bot_state().await;
     // `execute_reply_plan` 内部依次做"提交出站"与"交给 QQ 发送"；卡死时这两步要分得清。
     crate::model::waiting_room::TurnWatch::step(crate::model::waiting_room::TurnStep::Commit);
@@ -1349,7 +1374,7 @@ async fn repair_empty_reply(
     reply_ticket: ReplyTicket,
     progress: Option<Arc<ThinkingReporter>>,
     allow_reply_actions: bool,
-) -> Option<ReplyPlan> {
+) -> Option<(ReplyPlan, Option<String>)> {
     let mut repair_messages = request_messages.to_vec();
     repair_messages.push(BotMemory {
         role: Roles::System,
@@ -1379,17 +1404,15 @@ async fn repair_empty_reply(
         )
         .await?
     } else {
-        ReplyTurn::plain(
-            params_model_with_plain_style_context(
-                &mut repair_messages,
-                max_output_tokens,
-                vision_images,
-                None,
-                Some(reply_ticket),
-            )
-            .await
-            .content,
+        let completed = params_model_plain_style_turn(
+            &mut repair_messages,
+            max_output_tokens,
+            vision_images,
+            None,
+            Some(reply_ticket),
         )
+        .await;
+        ReplyTurn::with_finish(completed.memory.content, completed.finish_reason)
     };
     if is_model_error_response(&turn.content)
         || vision_failure_detail(&turn.content).is_some()
@@ -1404,7 +1427,7 @@ async fn repair_empty_reply(
         plain_reply_plan(scope, &turn.content).unwrap_or_else(ReplyPlan::empty_reply)
     };
     if plan.has_visible_reply() || plan.is_silent() {
-        Some(plan)
+        Some((plan, turn.finish_reason))
     } else {
         log_unusable_reply_protocol(scope, "协议修复", &turn.content);
         None
@@ -1995,6 +2018,19 @@ pub(crate) async fn params_model_with_plain_style_context(
     progress: Option<Arc<ThinkingReporter>>,
     reply_ticket: Option<ReplyTicket>,
 ) -> BotMemory {
+    params_model_plain_style_turn(messages, max_tokens, vision_images, progress, reply_ticket)
+        .await
+        .memory
+}
+
+/// 与 [`params_model_with_plain_style_context`] 同一次调用，但留下 `finish_reason`。
+pub(crate) async fn params_model_plain_style_turn(
+    messages: &mut [BotMemory],
+    max_tokens: Option<u32>,
+    vision_images: &[VisionImage],
+    progress: Option<Arc<ThinkingReporter>>,
+    reply_ticket: Option<ReplyTicket>,
+) -> PlainModelTurn {
     params_model_with_token_limit_and_progress_for_reply_mode(
         messages,
         max_tokens,
@@ -2027,6 +2063,7 @@ pub(crate) async fn params_model_with_plain_style_context_allow_empty(
         DEFAULT_TEMPERATURE,
     )
     .await
+    .memory
 }
 
 /// 普通回合的采样温度（与 2026-09 之前写死的那个字面量相同）。
@@ -2058,6 +2095,7 @@ pub(crate) async fn params_model_without_reply_guidance_at_probe_temperature(
         PROBE_TEMPERATURE,
     )
     .await
+    .memory
 }
 
 /// 反事实探测的采样温度：**0**（见 `params_model_without_reply_guidance_at_probe_temperature`）。
@@ -2080,6 +2118,7 @@ pub(crate) async fn params_model_without_reply_guidance(
         DEFAULT_TEMPERATURE,
     )
     .await
+    .memory
 }
 
 /// 原生 function-calling 请求：把工具声明透传给 OpenAI 兼容的 chat
@@ -2383,7 +2422,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode(
     reply_ticket: Option<ReplyTicket>,
     prompt_mode: ModelPromptMode,
     temperature: f32,
-) -> BotMemory {
+) -> PlainModelTurn {
     let response = params_model_with_token_limit_and_progress_for_reply_mode_inner(
         messages,
         max_tokens,
@@ -2396,7 +2435,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode(
         temperature,
     )
     .await;
-    let failed = is_model_error_response(&response.content);
+    let failed = is_model_error_response(&response.memory.content);
     crate::yunxi::world_model::record_model_health(if failed {
         yunxi_core::ServiceHealth::Unavailable
     } else {
@@ -2423,7 +2462,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     // 采样温度：**普通回合固定 0.7**；反事实探测那条路传 0.0——见 §9.85：
     // 同一份上下文在 0.7 上问五遍，6 个里有 4 个会翻。
     temperature: f32,
-) -> BotMemory {
+) -> PlainModelTurn {
     let config = config::get();
     let server_config = config.server_config();
 
@@ -2439,7 +2478,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     // bounded model-error envelope used for an unavailable upstream, before
     // building a request body or touching the HTTP client.
     if !server_config.enabled() {
-        return model_error("外部对话模型已禁用");
+        return PlainModelTurn::error("外部对话模型已禁用");
     }
 
     // 语气参考只用于本次请求，不写回长期会话，避免 system 消息不断累积。
@@ -2536,12 +2575,12 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     #[cfg(not(test))]
     let tokenless_request_ok = false;
     if server_config.requires_auth() && token.is_none() && !tokenless_request_ok {
-        return model_error(&server_config.missing_api_key_message());
+        return PlainModelTurn::error(&server_config.missing_api_key_message());
     }
     let queue_depth = MODEL_QUEUE_DEPTH.fetch_add(1, Ordering::AcqRel) + 1;
     if queue_depth > config.traffic().max_model_queue() {
         MODEL_QUEUE_DEPTH.fetch_sub(1, Ordering::AcqRel);
-        return model_error("模型请求队列已满，请稍后再试");
+        return PlainModelTurn::error("模型请求队列已满，请稍后再试");
     }
     let queue_guard = ModelQueueGuard;
     let queue_started = Instant::now();
@@ -2553,8 +2592,8 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     drop(queue_guard);
     let _permit = match permit {
         Ok(Ok(permit)) => permit,
-        Ok(Err(error)) => return model_error(&format!("模型请求队列已关闭: {error}")),
-        Err(_) => return model_error("等待模型请求配额超时，请稍后再试"),
+        Ok(Err(error)) => return PlainModelTurn::error(&format!("模型请求队列已关闭: {error}")),
+        Err(_) => return PlainModelTurn::error("等待模型请求配额超时，请稍后再试"),
     };
     let queue_wait_ms = queue_started.elapsed().as_millis();
     let payload = round_trip_model_request(
@@ -2571,22 +2610,28 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     .await;
     let payload = match payload {
         Ok(payload) => payload,
-        Err(failure) => return failure.into_model_error(),
+        Err(failure) => return PlainModelTurn::new(failure.into_model_error(), None),
     };
     let bot_content = payload.content.replace("芸汐：", "");
     if bot_content.trim().is_empty() {
         if matches!(prompt_mode, ModelPromptMode::PlainStyleContextAllowEmpty) {
-            return BotMemory {
-                role: Roles::Assistant,
-                content: String::new(),
-            };
+            return PlainModelTurn::new(
+                BotMemory {
+                    role: Roles::Assistant,
+                    content: String::new(),
+                },
+                payload.finish_reason,
+            );
         }
-        return model_error("模型响应中缺少可读内容");
+        return PlainModelTurn::error("模型响应中缺少可读内容");
     }
-    BotMemory {
-        role: Roles::Assistant,
-        content: bot_content,
-    }
+    PlainModelTurn::new(
+        BotMemory {
+            role: Roles::Assistant,
+            content: bot_content,
+        },
+        payload.finish_reason,
+    )
 }
 
 /// 发送一次模型请求并读取结构化响应（正文 + 原生工具调用），按重试
@@ -4417,7 +4462,7 @@ async fn private_chat_inner(
         )
         .await
         {
-            Some(repaired_plan) => {
+            Some((repaired_plan, _)) => {
                 info!("私聊空回复已完成协议修复 (用户: {})", user_id);
                 plan = repaired_plan;
             }

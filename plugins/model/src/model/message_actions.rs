@@ -224,15 +224,25 @@ impl ReplyPlan {
         })
     }
 
-    /// Pack group-chat bubbles at clause boundaries instead of cutting a sentence.
-    pub(crate) fn reshape_group_bubbles(&mut self, max_chars: usize, max_bubbles: usize) {
+    /// Split group bubbles on newlines and drop whole trailing bubbles past the
+    /// count or per-bubble character budget. Never cuts inside a line.
+    ///
+    /// `finish_reason` of `"length"` also drops the last bubble when another
+    /// one remains. `"stop"` and a missing reason do not.
+    pub(crate) fn reshape_group_bubbles(
+        &mut self,
+        max_chars: usize,
+        max_bubbles: usize,
+        finish_reason: Option<&str>,
+    ) {
         if self.voice || self.sing.is_some() || self.bubbles.is_empty() {
             return;
         }
-        let packed = crate::model::group_reply_shape::pack_group_reply_bubbles(
+        let packed = crate::model::group_reply_shape::shape_group_reply_bubbles(
             std::mem::take(&mut self.bubbles),
             max_chars,
             max_bubbles,
+            finish_reason,
         );
         if packed.is_empty() {
             return;
@@ -784,6 +794,7 @@ mod tests {
         ReplyTurn {
             content: content.to_string(),
             action: Some(call),
+            finish_reason: None,
         }
     }
 
@@ -817,6 +828,28 @@ mod tests {
         );
         assert_eq!(split_reply("第一句\n第二句"), vec!["第一句\n第二句"]);
         assert!(follow_up_delay_millis(&personality, 1, 0) > 0);
+        let mut stopped = ReplyPlan::from_plain_bubbles(
+            ReplyScope::Group(1),
+            vec!["刷屏的话，就会被禁言\n别连着发".to_owned()],
+        )
+        .expect("plan");
+        stopped.reshape_group_bubbles(60, 3, Some("stop"));
+        assert_eq!(
+            stopped.bubbles,
+            vec!["刷屏的话，就会被禁言".to_owned(), "别连着发".to_owned()]
+        );
+        assert!(
+            !stopped.bubbles.iter().any(|bubble| bubble.ends_with('，')),
+            "reshape must not leave a shaper-cut comma: {:?}",
+            stopped.bubbles
+        );
+        let mut cut = ReplyPlan::from_plain_bubbles(
+            ReplyScope::Group(1),
+            vec!["刷屏的话，就会被禁言\n别连着".to_owned()],
+        )
+        .expect("plan");
+        cut.reshape_group_bubbles(60, 3, Some("length"));
+        assert_eq!(cut.bubbles, vec!["刷屏的话，就会被禁言".to_owned()]);
         let _ = ReplyPlan {
             content: "你好".to_string(),
             disposition: ReplyDisposition::Reply,

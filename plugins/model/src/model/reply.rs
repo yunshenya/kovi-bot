@@ -343,14 +343,26 @@ pub(crate) fn reply_action_from_tool_calls(
 pub(crate) struct ReplyTurn {
     pub(crate) content: String,
     pub(crate) action: Option<ReplyActionCall>,
+    /// Provider `finish_reason` for the completion that produced `content`.
+    ///
+    /// `Some("length")` means the provider stopped because the output budget
+    /// ran out. `None` means this turn was not that completion: host-authored
+    /// text, an intentional silence, or a path that never observed a reason.
+    pub(crate) finish_reason: Option<String>,
 }
 
 impl ReplyTurn {
-    /// 只有正文、没有任何结构化动作。
+    /// 只有正文、没有任何结构化动作，也没有观察到 `finish_reason`。
     pub(crate) fn plain(content: impl Into<String>) -> Self {
+        Self::with_finish(content, None)
+    }
+
+    /// 正文加上这一轮模型调用的 `finish_reason`。
+    pub(crate) fn with_finish(content: impl Into<String>, finish_reason: Option<String>) -> Self {
         Self {
             content: content.into(),
             action: None,
+            finish_reason,
         }
     }
 
@@ -359,6 +371,7 @@ impl ReplyTurn {
         Self {
             content: String::new(),
             action: Some(ReplyActionCall::silent()),
+            finish_reason: None,
         }
     }
 

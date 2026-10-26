@@ -10,8 +10,8 @@ use super::tool_access::ToolAllowance;
 use super::tool_access::{ToolExecutionContext, ToolExecutionResult, tool_registry};
 use super::utils::{
     BotMemory, ModelPayload, NativeToolStyle, Roles, assistant_tool_calls_wire,
-    fold_old_tool_results, is_model_error_response, params_model_with_native_tools,
-    params_model_with_native_tools_and_plain_style,
+    fold_old_tool_results, is_model_error_response, params_model_plain_style_turn,
+    params_model_with_native_tools, params_model_with_native_tools_and_plain_style,
     params_model_with_native_tools_and_reply_guidance, params_model_with_plain_style_context,
     params_model_with_plain_style_context_allow_empty, params_model_without_reply_guidance,
     plain_assistant_wire, system_wire, tool_result_wire, vision_failure_detail,
@@ -173,7 +173,7 @@ pub(crate) async fn params_model_with_tool_access(
     if !tool_turn && !sticker_only_turn && reply_action_tool.is_none() {
         // 走到这里的这一轮既没有工具、也没有 `reply_action`（等价于
         // `!allow_reply_actions`），就是一条普通可见回复：一次模型调用、带 plain 语气参考。
-        return interruptible_model_call_with_plain_style_context(
+        return interruptible_plain_style_turn(
             messages,
             reply_ticket,
             max_output_tokens,
@@ -181,7 +181,6 @@ pub(crate) async fn params_model_with_tool_access(
             None,
         )
         .await
-        .map(ReplyTurn::from)
         .unwrap_or_else(interrupted_turn);
     }
     // 挂了 `reply_action` 的回合即使不是工具轮也要进循环：那里统一负责"这一轮挂了哪些
@@ -249,7 +248,7 @@ pub(crate) async fn params_model_with_tool_access(
             .unwrap_or_else(ReplyTurn::silent);
         }
         // 既没有注册表、也没有 `reply_action`（等价于 `!allow_reply_actions`）：普通可见回复。
-        return interruptible_model_call_with_plain_style_context(
+        return interruptible_plain_style_turn(
             messages,
             reply_ticket,
             max_output_tokens,
@@ -257,7 +256,6 @@ pub(crate) async fn params_model_with_tool_access(
             None,
         )
         .await
-        .map(ReplyTurn::from)
         .unwrap_or_else(interrupted_turn);
     };
 
@@ -399,7 +397,11 @@ pub(crate) async fn params_model_with_tool_access(
                 if tool_context.group_paused {
                     return ReplyTurn::silent();
                 }
-                return finish_reply_action_turn(payload.content, classified.action);
+                return finish_reply_action_turn(
+                    payload.content,
+                    classified.action,
+                    payload.finish_reason,
+                );
             }
             let registry_calls = classified.registry;
             // ===== 原生 function-calling 轮：执行全部调用，结果回灌后让
@@ -680,7 +682,7 @@ pub(crate) async fn params_model_with_tool_access(
                 round + 1
             );
         }
-        return response.into();
+        return ReplyTurn::with_finish(response.content, payload.finish_reason);
     }
 
     if tool_context.requires_reminder_create && !reminder_tool_succeeded {
@@ -764,9 +766,11 @@ pub(crate) async fn params_model_with_tool_access(
         return interrupted_turn();
     };
     // 收尾轮同样是终止轮：动作在这一轮提交，不再有后续往返。
+    let finish_reason = payload.finish_reason.clone();
     let turn = finish_reply_action_turn(
         payload.content,
-        reply_action_from_tool_calls(&payload.tool_calls, payload.finish_reason.as_deref()),
+        reply_action_from_tool_calls(&payload.tool_calls, finish_reason.as_deref()),
+        finish_reason,
     );
     // 轮次耗尽后的收尾：允许模型使用已有结果给出最终回复，但 required
     // 工具（跨群发送/持续任务）失败时仍不得伪造成功。
@@ -1014,6 +1018,38 @@ pub(crate) async fn interruptible_model_call_with_plain_style_context(
         ModelPromptMode::PlainStyleContext,
     )
     .await
+}
+
+/// 普通可见回复，并带上 provider 的 `finish_reason`。
+///
+/// 群气泡整形只在 `finish_reason=length` 时丢掉最后一条没写完的气泡；这条路
+/// 不能把结束原因丢掉，否则 `stop` 和截断分不开。
+async fn interruptible_plain_style_turn(
+    messages: &mut [BotMemory],
+    reply_ticket: ReplyTicket,
+    max_output_tokens: Option<u32>,
+    vision_images: &[VisionImage],
+    progress: Option<Arc<ThinkingReporter>>,
+) -> Option<ReplyTurn> {
+    if !is_current(reply_ticket).await {
+        return None;
+    }
+    let turn = kovi::tokio::select! {
+        response = params_model_plain_style_turn(
+            messages,
+            max_output_tokens,
+            vision_images,
+            progress,
+            Some(reply_ticket),
+        ) => {
+            is_current(reply_ticket).await.then_some(response)
+        }
+        () = wait_until_interrupted(reply_ticket) => None,
+    }?;
+    Some(ReplyTurn::with_finish(
+        turn.memory.content,
+        turn.finish_reason,
+    ))
 }
 
 /// Run a plain-text completion where an empty successful response means that
@@ -1335,7 +1371,11 @@ fn classify_turn_tool_calls(
 ///
 /// `Invalid` 只记日志、降级成"这一轮没有结构化动作"：畸形参数绝不能变成一次静默、
 /// 一次撤回或一次 @。正文该发照发；正文为空时由空回复修复那条路接管。
-fn finish_reply_action_turn(content: String, outcome: ReplyActionOutcome) -> ReplyTurn {
+fn finish_reply_action_turn(
+    content: String,
+    outcome: ReplyActionOutcome,
+    finish_reason: Option<String>,
+) -> ReplyTurn {
     let action = match outcome {
         ReplyActionOutcome::Absent => None,
         ReplyActionOutcome::Submitted(action) => Some(action),
@@ -1344,7 +1384,11 @@ fn finish_reply_action_turn(content: String, outcome: ReplyActionOutcome) -> Rep
             None
         }
     };
-    ReplyTurn { content, action }
+    ReplyTurn {
+        content,
+        action,
+        finish_reason,
+    }
 }
 
 /// 一次挂了 `reply_action` 的原生调用，直接返回可执行的一轮回复。
@@ -1384,9 +1428,13 @@ pub(crate) async fn interruptible_reply_action_turn(
             other.name
         );
     }
-    let outcome =
-        reply_action_from_tool_calls(&payload.tool_calls, payload.finish_reason.as_deref());
-    Some(finish_reply_action_turn(payload.content, outcome))
+    let finish_reason = payload.finish_reason.clone();
+    let outcome = reply_action_from_tool_calls(&payload.tool_calls, finish_reason.as_deref());
+    Some(finish_reply_action_turn(
+        payload.content,
+        outcome,
+        finish_reason,
+    ))
 }
 
 #[cfg(test)]
