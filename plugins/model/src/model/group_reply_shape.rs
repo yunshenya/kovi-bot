@@ -1,200 +1,235 @@
-//! Group-chat reply shaping: keep complete clauses instead of cutting mid-sentence.
+//! Group-chat reply shaping: bubbles are the lines the model wrote.
 //!
 //! This is structural packing, not a content filter. It does not scan for
-//! intents, emotions, or banned phrases. It only looks at clause-ending
-//! punctuation so a long or token-truncated group reply is sent as finished
-//! clauses (possibly several bubbles) rather than a half-finished sentence.
+//! intents, emotions, or banned phrases, and it does not guess clause
+//! boundaries. A group bubble is one non-empty line, the same idea the group
+//! prompt already asks for ("第二句写成下一行"). The private multi-bubble path
+//! (`split_two_short_lines` in the core adapter) only splits exactly two short
+//! plain lines and refuses lists, code, and longer replies, so it is not this
+//! rule. Group and private still share the principle that the model defines
+//! the bubble boundary and the host never cuts inside one.
+//!
+//! Limits drop whole trailing bubbles. A single bubble that is longer than
+//! `max_chars` is kept whole: cutting it would send a half clause. The last
+//! bubble is treated as an unfinished token tail only when the provider
+//! actually stopped with `finish_reason=length`.
 
-/// Punctuation that ends a spoken clause in QQ group chat.
-const CLAUSE_ENDS: [char; 9] = ['，', '。', '！', '？', '；', '!', '?', '~', '～'];
+/// Provider stop reason that means the output budget cut the completion off.
+const LENGTH_FINISH_REASON: &str = "length";
 
-/// Split a group reply into complete clauses packed into short bubbles.
+/// Split group text into line bubbles and apply whole-bubble limits.
 ///
-/// - Short replies (within `max_chars`) stay one bubble, including unpunctuated
-///   ones like「嗯」or「好啊」.
-/// - A complete clause followed by a dangling tail is trimmed even inside
-///   `max_chars`. That tail is a token cut, not her ending.
-/// - Longer replies are packed at clause boundaries, never mid-clause.
-/// - A trailing fragment with no clause ending is dropped when earlier complete
-///   clauses exist (typical token-limit truncation). A lone fragment with no
-///   punctuation is kept, because that is ordinary group-chat shape.
+/// `finish_reason == Some("length")` drops the last bubble when another bubble
+/// remains. `"stop"`, any other reason, and `None` never drop a bubble for
+/// truncation. `max_bubbles == 0` leaves the input untouched (no split, no
+/// cap), matching the previous "do not pack" sentinel. `max_chars == 0` means
+/// no per-bubble character cap.
 #[must_use]
-pub(crate) fn split_group_reply_at_clauses(text: &str, max_chars: usize) -> Vec<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || max_chars == 0 {
-        return if trimmed.is_empty() {
-            Vec::new()
-        } else {
-            vec![trimmed.to_owned()]
-        };
+pub(crate) fn shape_group_reply_bubbles(
+    bubbles: Vec<String>,
+    max_chars: usize,
+    max_bubbles: usize,
+    finish_reason: Option<&str>,
+) -> Vec<String> {
+    if bubbles.is_empty() || max_bubbles == 0 {
+        return bubbles;
     }
-    let clauses = split_clauses(trimmed);
-    let dangling_tail = clauses.iter().any(|clause| clause.complete)
-        && clauses.iter().any(|clause| !clause.complete);
-    if trimmed.chars().count() <= max_chars && !dangling_tail {
-        return vec![trimmed.to_owned()];
+    let mut lines = lines_as_bubbles(&bubbles);
+    if lines.is_empty() {
+        // An empty placeholder (a structured @ with no text) must survive.
+        return bubbles;
     }
-
-    if clauses.is_empty() {
-        return vec![trimmed.to_owned()];
+    if finish_reason == Some(LENGTH_FINISH_REASON) && lines.len() > 1 {
+        lines.pop();
     }
-
-    let mut bubbles = Vec::new();
-    let mut current = String::new();
-    for clause in &clauses {
-        if !clause.complete {
-            if current.is_empty() && bubbles.is_empty() {
-                bubbles.push(clause.text.clone());
-            }
-            break;
-        }
-        let extra = clause.text.chars().count();
-        if extra == 0 {
-            continue;
-        }
-        if current.is_empty() {
-            current.clone_from(&clause.text);
-            continue;
-        }
-        let combined = current.chars().count().saturating_add(extra);
-        if combined <= max_chars {
-            current.push_str(&clause.text);
-        } else {
-            bubbles.push(std::mem::take(&mut current));
-            current.clone_from(&clause.text);
-        }
-    }
-    if !current.is_empty() {
-        bubbles.push(current);
-    }
-    if bubbles.is_empty() {
-        vec![trimmed.to_owned()]
-    } else {
-        bubbles
-    }
+    apply_whole_bubble_limits(lines, max_chars, max_bubbles)
 }
 
-/// Pack already-split bubbles at clause boundaries and cap how many go out.
+/// Pack group bubbles without a truncation signal.
+///
+/// Callers that do not have `finish_reason` (the core adapter drops it before
+/// this layer) must not guess a cut. This never trims a trailing line.
 #[must_use]
 pub(crate) fn pack_group_reply_bubbles(
     bubbles: Vec<String>,
     max_chars: usize,
     max_bubbles: usize,
 ) -> Vec<String> {
-    if bubbles.is_empty() || max_bubbles == 0 {
-        return bubbles;
-    }
-    let mut packed = Vec::new();
-    for bubble in &bubbles {
-        for piece in split_group_reply_at_clauses(bubble, max_chars) {
-            if packed.len() >= max_bubbles {
-                packed.truncate(max_bubbles);
-                return packed;
-            }
-            packed.push(piece);
-        }
-    }
-    if packed.is_empty() { bubbles } else { packed }
+    shape_group_reply_bubbles(bubbles, max_chars, max_bubbles, None)
 }
 
-struct Clause {
-    text: String,
-    complete: bool,
-}
-
-fn split_clauses(text: &str) -> Vec<Clause> {
-    let mut clauses = Vec::new();
-    let mut current = String::new();
-    for character in text.chars() {
-        current.push(character);
-        if CLAUSE_ENDS.contains(&character) || character == '\n' {
-            let piece = std::mem::take(&mut current);
-            if !piece.trim().is_empty() {
-                clauses.push(Clause {
-                    text: piece,
-                    complete: true,
-                });
+fn lines_as_bubbles(bubbles: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for bubble in bubbles {
+        for line in bubble.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                lines.push(line.to_owned());
             }
         }
     }
-    if !current.trim().is_empty() {
-        clauses.push(Clause {
-            text: current,
-            complete: false,
-        });
+    lines
+}
+
+/// Drop trailing bubbles past `max_bubbles`, then drop from the first later
+/// bubble that exceeds `max_chars`. The first bubble is never sliced.
+fn apply_whole_bubble_limits(
+    mut bubbles: Vec<String>,
+    max_chars: usize,
+    max_bubbles: usize,
+) -> Vec<String> {
+    if max_bubbles > 0 && bubbles.len() > max_bubbles {
+        bubbles.truncate(max_bubbles);
     }
-    clauses
+    if max_chars > 0
+        && let Some(overflow_at) = bubbles
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, bubble)| bubble.chars().count() > max_chars)
+            .map(|(index, _)| index)
+    {
+        bubbles.truncate(overflow_at);
+    }
+    bubbles
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_group_reply_at_clauses;
+    use super::{pack_group_reply_bubbles, shape_group_reply_bubbles};
+
+    fn shape(
+        text: &str,
+        max_chars: usize,
+        max_bubbles: usize,
+        finish_reason: Option<&str>,
+    ) -> Vec<String> {
+        shape_group_reply_bubbles(vec![text.to_owned()], max_chars, max_bubbles, finish_reason)
+    }
 
     #[test]
     fn short_unpunctuated_group_replies_stay_intact() {
+        assert_eq!(shape("嗯", 60, 3, Some("stop")), vec!["嗯".to_owned()]);
+        assert_eq!(shape("好啊", 60, 3, Some("stop")), vec!["好啊".to_owned()]);
+    }
+
+    #[test]
+    fn stopped_reply_with_an_internal_comma_is_sent_intact() {
+        let text = "刷屏的话，就会被禁言";
+        assert_eq!(shape(text, 60, 3, Some("stop")), vec![text.to_owned()]);
         assert_eq!(
-            split_group_reply_at_clauses("嗯", 60),
-            vec!["嗯".to_owned()]
+            shape(text, 4, 3, Some("stop")),
+            vec![text.to_owned()],
+            "the only bubble stays whole even when it exceeds max chars"
+        );
+    }
+
+    #[test]
+    fn multiline_group_reply_splits_only_on_newlines() {
+        assert_eq!(
+            shape("刷屏的话，就会被禁言\n别连着发", 60, 3, Some("stop")),
+            vec!["刷屏的话，就会被禁言".to_owned(), "别连着发".to_owned()]
         );
         assert_eq!(
-            split_group_reply_at_clauses("好啊", 60),
-            vec!["好啊".to_owned()]
+            shape("第一句\n\n第二句\r\n第三句", 60, 3, None),
+            vec![
+                "第一句".to_owned(),
+                "第二句".to_owned(),
+                "第三句".to_owned()
+            ]
         );
     }
 
     #[test]
-    fn long_replies_split_on_clause_boundaries_not_mid_sentence() {
-        let text = "今天天气不错，我们晚点见，记得带伞啊。对了那件事我再想想";
-        let bubbles = split_group_reply_at_clauses(text, 12);
-        assert!(!bubbles.is_empty(), "{bubbles:?}");
-        for bubble in &bubbles {
-            assert!(
-                bubble.ends_with('，') || bubble.ends_with('。') || bubble.ends_with('啊'),
-                "bubbles must end on a clause boundary, got {bubble:?} from {bubbles:?}"
-            );
-            assert!(
-                !bubble.contains("天气不") || bubble.contains("天气不错"),
-                "must not emit a mid-clause stub: {bubbles:?}"
-            );
+    fn over_limit_drops_whole_trailing_bubbles() {
+        assert_eq!(
+            shape(
+                "短句\n这是第二句比较长的话不要从中间切开\n第三句",
+                4,
+                3,
+                Some("stop")
+            ),
+            vec!["短句".to_owned()]
+        );
+        assert_eq!(
+            shape("一\n二\n三\n四", 10, 2, Some("stop")),
+            vec!["一".to_owned(), "二".to_owned()]
+        );
+        let oversized = "这是一句没有逗号也没有句号但是很长的话放到群里";
+        assert_eq!(
+            shape(oversized, 8, 3, Some("stop")),
+            vec![oversized.to_owned()]
+        );
+    }
+
+    #[test]
+    fn length_truncation_drops_the_last_bubble_only() {
+        let text = "第一句说完了\n第二句也说完了\n第三句被掐";
+        assert_eq!(
+            shape(text, 60, 3, Some("length")),
+            vec!["第一句说完了".to_owned(), "第二句也说完了".to_owned()]
+        );
+        assert_eq!(
+            shape(text, 60, 3, Some("stop")),
+            vec![
+                "第一句说完了".to_owned(),
+                "第二句也说完了".to_owned(),
+                "第三句被掐".to_owned()
+            ]
+        );
+        assert_eq!(
+            shape("刷屏的话，就会被禁言", 60, 3, Some("length")),
+            vec!["刷屏的话，就会被禁言".to_owned()],
+            "a single length-cut bubble is kept whole"
+        );
+        assert_eq!(
+            shape("一\n二\n三\n四被掐", 60, 2, Some("length")),
+            vec!["一".to_owned(), "二".to_owned()],
+            "the unfinished tail is dropped before the bubble cap"
+        );
+    }
+
+    #[test]
+    fn missing_finish_reason_does_not_trim_a_clause() {
+        let packed = pack_group_reply_bubbles(vec!["先这样吧，那我回头".to_owned()], 60, 3);
+        assert_eq!(packed, vec!["先这样吧，那我回头".to_owned()]);
+    }
+
+    #[test]
+    fn an_empty_placeholder_bubble_is_left_alone() {
+        assert_eq!(
+            pack_group_reply_bubbles(vec![String::new()], 60, 3),
+            vec![String::new()]
+        );
+    }
+
+    #[test]
+    fn shaper_never_manufactures_a_dangling_comma() {
+        let samples = [
+            "刷屏的话，就会被禁言",
+            "今天天气不错，我们晚点见，记得带伞啊。对了那件事我再想想",
+            "先这样吧，那我回头",
+            "刷屏的话，\n就会被禁言",
+        ];
+        for sample in samples {
+            for reason in [None, Some("stop"), Some("length"), Some("tool_calls")] {
+                let bubbles = shape(sample, 8, 3, reason);
+                for bubble in &bubbles {
+                    assert!(
+                        sample.lines().any(|line| line.trim() == bubble),
+                        "shaper emitted a fragment that was not a model line: {bubble:?} from {sample:?} reason={reason:?} bubbles={bubbles:?}"
+                    );
+                }
+                assert!(
+                    bubbles.iter().all(|bubble| {
+                        !bubble.ends_with('，')
+                            || sample
+                                .lines()
+                                .any(|line| line.trim() == bubble && line.trim().ends_with('，'))
+                    }),
+                    "dangling comma produced by the shaper: sample={sample:?} reason={reason:?} bubbles={bubbles:?}"
+                );
+            }
         }
-        assert!(bubbles.iter().any(|bubble| bubble.contains("天气不错")));
-        assert!(
-            !bubbles.iter().any(|bubble| bubble.contains("我再想想")),
-            "truncated tail after a complete clause must be dropped: {bubbles:?}"
-        );
-    }
-
-    #[test]
-    fn truncated_tail_is_dropped_after_complete_clauses() {
-        let text = "先这样吧，那我回头";
-        let bubbles = split_group_reply_at_clauses(text, 20);
-        assert_eq!(bubbles, vec!["先这样吧，".to_owned()]);
-        assert!(!bubbles.iter().any(|bubble| bubble.contains("回头")));
-    }
-
-    #[test]
-    fn an_oversized_single_clause_is_kept_whole() {
-        let text = "这是一句没有逗号也没有句号但是很长的话放到群里";
-        let bubbles = split_group_reply_at_clauses(text, 8);
-        assert_eq!(bubbles, vec![text.to_owned()]);
-    }
-
-    #[test]
-    fn packing_caps_bubbles_and_keeps_clause_ends() {
-        use super::pack_group_reply_bubbles;
-        let packed = pack_group_reply_bubbles(
-            vec!["今天天气不错，我们晚点见，记得带伞啊。对了那件事我再想想".to_owned()],
-            12,
-            2,
-        );
-        assert_eq!(packed.len(), 2, "{packed:?}");
-        for bubble in &packed {
-            let last = bubble.chars().last();
-            assert!(
-                last == Some('，') || last == Some('。') || last == Some('啊'),
-                "packed bubble must end on a clause: {packed:?}"
-            );
-        }
-        assert!(!packed.iter().any(|bubble| bubble.contains("我再想想")));
     }
 }

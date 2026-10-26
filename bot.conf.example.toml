@@ -276,7 +276,9 @@ decision_rate_window_secs = 600
 decision_rate_limit = 3
 interjection_max_output_tokens = 60
 # 群聊可见回复（点名/接续/Core 群回合）token 上限。私聊仍用 [server_config] max_output_tokens。
-# 60 大约够一句口语；写长了会按逗号句号拆开发，而不是在半句处掐断。
+# 60 大约够一句口语。群回复按换行拆成气泡；超出条数或单条字数时丢掉后面的整条，
+# 不在逗号或半句处切开。只有模型因长度上限停住（finish_reason=length）时才丢掉
+# 最后一条没写完的气泡。
 group_max_output_tokens = 60
 # 连发点名封锁：同一个人在一个窗口内反复点名她（超过 direct_rate_limit 次）后，
 # 接下来 direct_spam_cooldown_secs 内他的点名一律静默。
