@@ -28,9 +28,12 @@
 //! 提问正文是 [`SHADOW_REPLY_QUESTION`]：按上面整段对话，现在回不回最新这一条。
 //! 只认 `yes` / `no`。这和自主回合那份 `continue` / `wait` / `end` 协议不是同一件事，
 //! 不再复用那份提示词。范围是已经放进上下文的整段对话，不是孤立的一句。
+//! 对话后面另有一条事实：最新这一条之前谁最后开口、她有没有接过那之前的话。
+//! 那一条只陈述，不改开口门。
 
 use super::decision_shadow_log::ShadowAskPolicy;
 use super::replay_store;
+use crate::model::{BotMemory, Roles};
 use sqlx_postgres::PgPool;
 use std::time::{Duration, Instant};
 use yunxi_core::EventId;
@@ -671,17 +674,86 @@ pub(crate) fn should_ask(event_type: &str, model_consulted: bool) -> bool {
 /// 这一条是"给一个词的答案看的最小充分上下文"，故意更短。
 pub(super) const MAX_RECENT: usize = 12;
 
+/// 一条给 shadow 看的近期发言。
+///
+/// `from_agent` 仍决定角色（她的话是 assistant）。`speaker_label` 只标别人：
+/// 群里不同的人不能都变成同一个 user，否则别人互相说话看起来像在对她说。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowTurn {
+    pub(crate) text: String,
+    pub(crate) from_agent: bool,
+    /// 群成员是 `群成员 <id>`，私聊是 `对方`。她自己的发言留空。
+    pub(crate) speaker_label: Option<String>,
+}
+
+/// 最新这一条之前的窗口里，谁最后开口、她有没有接过。
+///
+/// 口径与 `group_turn_state` 的 `seen_without_reply` 相同：从她上次发言之后数别人的话。
+/// 最后一条是她自己 ⇒ 已经接过；否则那几条还没接。只陈述，不写该不该开口。
+fn shadow_dialogue_facts(turns: &[ShadowTurn]) -> String {
+    if turns.is_empty() {
+        return "对话事实：最新这一条之前没有近期发言。最后开口的人未知。你还没有在上面这段里回复过。"
+            .to_owned();
+    }
+    let last = &turns[turns.len() - 1];
+    let last_speaker = if last.from_agent {
+        "你自己（芸汐）".to_owned()
+    } else {
+        last.speaker_label
+            .clone()
+            .unwrap_or_else(|| "对方".to_owned())
+    };
+    let her_lines = turns.iter().filter(|turn| turn.from_agent).count();
+    let unanswered = turns
+        .iter()
+        .rev()
+        .take_while(|turn| !turn.from_agent)
+        .count();
+    let reply = if last.from_agent {
+        "你已经回复过这之前的话。".to_owned()
+    } else if her_lines == 0 {
+        "上面这段里还没有你的回复。".to_owned()
+    } else {
+        format!("自你上次发言之后还有 {unanswered} 条别人的话没有接。")
+    };
+    let mut peers = Vec::new();
+    for turn in turns.iter().filter(|turn| !turn.from_agent) {
+        let label = turn.speaker_label.as_deref().unwrap_or("对方");
+        if !peers.iter().any(|seen| seen == &label) {
+            peers.push(label);
+        }
+    }
+    let speakers = if peers.len() > 1 {
+        format!("这些话来自 {} 个不同的发言者。", peers.len())
+    } else {
+        String::new()
+    };
+    format!("对话事实：在最新这一条之前，最后开口的是{last_speaker}。{reply}{speakers}")
+}
+
+fn shadow_turn_body(turn: &ShadowTurn) -> String {
+    if turn.from_agent {
+        return turn.text.clone();
+    }
+    match turn.speaker_label.as_deref() {
+        Some(label) if !label.is_empty() => format!("{label}：{}", turn.text),
+        _ => turn.text.clone(),
+    }
+}
+
 /// 把"最近对话 + 这一条"折成给 shadow 提问看的那几段。
 ///
 /// 只带**有界的最近几条**：这是"她会怎么回应这个场合"的最小充分上下文，
 /// 而不是把生产请求那一整份搬过来（那既贵又不必要——按定义这一轮压根没组装过它）。
+/// 当前消息之后另放一条 system 事实（谁最后开口、她接过没有），再把问题放在最后一条 user 上。
+/// 事实不能做成 user：问题写的是「回复最新这一条」，多一条 user 会把事实当成那一条。
 #[must_use]
 pub(crate) fn shadow_context(
     persona: &str,
-    recent: &[(String, bool)],
+    recent: &[ShadowTurn],
     current: Option<&str>,
-) -> Vec<crate::model::BotMemory> {
-    use crate::model::{BotMemory, Roles};
+) -> Vec<BotMemory> {
+    let kept = &recent[recent.len().saturating_sub(MAX_RECENT)..];
     let mut messages = vec![
         BotMemory {
             role: Roles::System,
@@ -692,14 +764,14 @@ pub(crate) fn shadow_context(
             content: SHADOW_REPLY_QUESTION.to_owned(),
         },
     ];
-    for (text, from_agent) in recent.iter().rev().take(MAX_RECENT).rev() {
+    for turn in kept {
         messages.push(BotMemory {
-            role: if *from_agent {
+            role: if turn.from_agent {
                 Roles::Assistant
             } else {
                 Roles::User
             },
-            content: text.clone(),
+            content: shadow_turn_body(turn),
         });
     }
     if let Some(current) = current.filter(|text| !text.trim().is_empty()) {
@@ -708,6 +780,10 @@ pub(crate) fn shadow_context(
             content: current.to_owned(),
         });
     }
+    messages.push(BotMemory {
+        role: Roles::System,
+        content: shadow_dialogue_facts(kept),
+    });
     // 问题再放一次在最后一条 user 上。开头那条 system 在历史里有她自己的发言时，
     // 模型会转去续写聊天；末尾这条才是它要回答的问题。正文只有这一份常量。
     messages.push(BotMemory {
@@ -721,10 +797,10 @@ pub(crate) fn shadow_context(
 mod tests {
     use super::{
         Bucket, MAX_RECENT, MODEL_ERROR_READING, MODEL_OUTAGE_BACKOFF, RAW_ANSWER_CHARS,
-        SHADOW_MAX_OUTPUT_TOKENS, SHADOW_REPLY_QUESTION, UNAVAILABLE_READING, UNREADABLE_READING,
-        backoff_still_active, bounded_raw_answer, decide, ledger_cell, reading_for_answer,
-        restore_token, shadow_context, should_ask, spend_allowance, update_reading,
-        update_reading_with_retry,
+        SHADOW_MAX_OUTPUT_TOKENS, SHADOW_REPLY_QUESTION, ShadowTurn, UNAVAILABLE_READING,
+        UNREADABLE_READING, backoff_still_active, bounded_raw_answer, decide, ledger_cell,
+        reading_for_answer, restore_token, shadow_context, should_ask, spend_allowance,
+        update_reading, update_reading_with_retry,
     };
     use crate::model::Roles;
     use crate::yunxi::decision_shadow_log::ShadowAskPolicy;
@@ -884,15 +960,26 @@ mod tests {
         assert!(!should_ask("message_received", true));
     }
 
-    /// 上下文：人设 + 协议打头，最近对话有界，当前消息在最后。
+    fn turn(text: &str, from_agent: bool, speaker_label: Option<&str>) -> ShadowTurn {
+        ShadowTurn {
+            text: text.to_owned(),
+            from_agent,
+            speaker_label: speaker_label.map(str::to_owned),
+        }
+    }
+
+    /// 上下文：人设 + 协议打头，最近对话有界，当前消息仍在问题之前。
+    ///
+    /// 问题与当前消息之间多了一条 system 事实。它不能是 user：问题要模型回的是
+    /// 「最新这一条」，再塞一条 user 会把事实当成那一条。
     #[test]
     fn the_shadow_context_is_bounded_and_keeps_the_current_message_last() {
-        let recent: Vec<(String, bool)> = (0..MAX_RECENT + 5)
-            .map(|index| (format!("第 {index} 句"), index % 2 == 1))
+        let recent: Vec<ShadowTurn> = (0..MAX_RECENT + 5)
+            .map(|index| turn(&format!("第 {index} 句"), index % 2 == 1, None))
             .collect();
         let messages = shadow_context("你叫芸汐。", &recent, Some("现在这一句"));
-        // 两段系统（人设 + 协议）+ 有界的最近 + 当前 + **末尾那条协议**
-        assert_eq!(messages.len(), 2 + MAX_RECENT + 1 + 1);
+        // 两段系统（人设 + 协议）+ 有界的最近 + 当前 + 对话事实 + **末尾那条协议**
+        assert_eq!(messages.len(), 2 + MAX_RECENT + 1 + 1 + 1);
         assert_eq!(messages[0].role, Roles::System);
         assert!(messages[0].content.contains("芸汐"));
         assert!(
@@ -912,11 +999,96 @@ mod tests {
             super::SHADOW_REPLY_QUESTION,
             "末尾那条必须是提问正文，模型真正回答的是它"
         );
-        let conversation_tail = messages.get(messages.len() - 2).expect("倒数第二条");
+        let facts = messages.get(messages.len() - 2).expect("倒数第二条是事实");
+        assert_eq!(facts.role, Roles::System);
+        assert!(
+            facts.content.contains("对话事实") && facts.content.contains("最后开口的是"),
+            "事实要写明谁最后开口：{}",
+            facts.content
+        );
+        let conversation_tail = messages.get(messages.len() - 3).expect("倒数第三条");
         assert_eq!(conversation_tail.role, Roles::User);
         assert_eq!(conversation_tail.content, "现在这一句");
         // 最近那几条取的是**最新的**那些（旧的被丢掉）。
         assert!(messages[2].content.contains(&format!("第 {} 句", 5)));
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("第 0 句")),
+            "窗口之外的旧话不该留下"
+        );
+    }
+
+    /// 最后开口的人、以及她接过没有，必须写进事实里，发言者也不能并成同一个人。
+    ///
+    /// 变异：事实改回只看角色、不写「已经回复 / 没有接」⇒ 下面两条断言红。
+    /// 变异：别人的正文不再加发言者前缀 ⇒ 「群成员 a / b」那条红。
+    #[test]
+    fn shadow_facts_name_who_spoke_last_and_whether_she_already_replied() {
+        let already = vec![
+            turn("在吗", false, Some("群成员 a")),
+            turn("在的", true, None),
+        ];
+        let messages = shadow_context("你叫芸汐。", &already, Some("群成员 b：又来了"));
+        let facts = messages.get(messages.len() - 2).expect("事实在问题前面");
+        assert!(
+            facts.content.contains("最后开口的是你自己（芸汐）"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("你已经回复过这之前的话"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            !facts.content.contains("没有接"),
+            "她自己说完不该再写成没接：{}",
+            facts.content
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| { message.role == Roles::Assistant && message.content == "在的" })
+        );
+        assert!(messages.iter().any(|message| {
+            message.role == Roles::User && message.content == "群成员 a：在吗"
+        }));
+
+        let waiting = vec![
+            turn("在的", true, None),
+            turn("哈哈", false, Some("群成员 a")),
+            turn("确实", false, Some("群成员 b")),
+        ];
+        let messages = shadow_context("", &waiting, Some("群成员 c：最新"));
+        let facts = messages.get(messages.len() - 2).expect("事实在问题前面");
+        assert!(
+            facts.content.contains("最后开口的是群成员 b"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("还有 2 条别人的话没有接"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("2 个不同的发言者"),
+            "{}",
+            facts.content
+        );
+        assert!(messages.iter().any(|message| {
+            message.role == Roles::User && message.content == "群成员 b：确实"
+        }));
+        let current = messages
+            .iter()
+            .position(|message| message.content == "群成员 c：最新")
+            .expect("当前这条还在");
+        assert_eq!(messages[current + 1].role, Roles::System);
+        assert_eq!(
+            messages.last().expect("问题").content,
+            super::SHADOW_REPLY_QUESTION
+        );
     }
 
     /// **反事实读数真的写得进去，而且不动"这一轮问过没有"那一列。**
@@ -1500,11 +1672,27 @@ mod tests {
     }
 
     /// 当前消息为空时**不硬塞一条空的**（空 user 消息会让模型去猜要回什么）。
+    /// 没有近期发言时，事实要写明最后开口的人未知，而不是假装有人说过。
     #[test]
     fn an_empty_current_message_is_not_appended() {
         let messages = shadow_context("", &[], None);
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
+        assert!(
+            messages.iter().any(|message| {
+                message.role == Roles::System && message.content.contains("没有近期发言")
+            }),
+            "空窗口也要说明没有近期发言"
+        );
+        assert_eq!(
+            messages.last().expect("问题").content,
+            super::SHADOW_REPLY_QUESTION
+        );
         let messages = shadow_context("", &[], Some("   "));
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.role == Roles::User && message.content.trim().is_empty())
+        );
     }
 }
