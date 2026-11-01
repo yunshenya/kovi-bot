@@ -22,6 +22,7 @@ use crate::model::{
 // 会漂开。
 use crate::model::tool_access::{CALL_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME, RELATION_TOOL_NAME};
 use crate::sticker_library::TOOL_NAME as STICKER_TOOL_NAME;
+use crate::yunxi::decision_shadow_ask::ShadowTurn;
 use crate::yunxi::host_perception;
 use crate::yunxi::identity_store::PostgresIdentityStore;
 use crate::yunxi::intrinsic_runtime::IntrinsicHostRuntime;
@@ -8454,7 +8455,7 @@ impl ModelBackend for KoviModelBackend {
             crate::yunxi::decision_shadow_ask::shadow_context(
                 crate::config::get().prompt().persona(),
                 &recent_turns_for_shadow(input),
-                current_message_text(input).as_deref(),
+                current_line_for_shadow(input).as_deref(),
             ),
             // 规则名直接进提问那一行：省掉"按 event_id 去入站日志里反查"那一步
             // （§9.78 那条路仍然有效，两条互为印证）。
@@ -11827,7 +11828,7 @@ impl ModelBackend for KoviModelBackend {
                         crate::yunxi::decision_shadow_ask::shadow_context(
                             crate::config::get().prompt().persona(),
                             &recent_turns_for_shadow(input),
-                            current_message_text(input).as_deref(),
+                            current_line_for_shadow(input).as_deref(),
                         ),
                         // 第二道门不按采样规则分：走到这里就说明它进了规划器，
                         // 规则名留给第一道门那条路（`ambient_kind_of_event`）。
@@ -11854,7 +11855,7 @@ impl ModelBackend for KoviModelBackend {
                             crate::yunxi::decision_shadow_ask::shadow_context(
                                 crate::config::get().prompt().persona(),
                                 &recent_turns_for_shadow(input),
-                                current_message_text(input).as_deref(),
+                                current_line_for_shadow(input).as_deref(),
                             )
                         },
                     );
@@ -11963,37 +11964,90 @@ fn conversation_id_of(input: &PlannerInput) -> Option<ConversationId> {
         .or_else(|| input.event.scope().conversation_id())
 }
 
-/// 最近几轮对话（正文 + 是不是她说的），供 shadow 提问组上下文用。
+/// 最近几轮对话，供 shadow 提问组上下文用。
 ///
-/// **有界**：只取最近那几条（上限在 `shadow_context` 里），因为这一问要的是
-/// "这个场合她会不会接话"，不是把整段历史搬过去——那既贵又不必要。
-fn recent_turns_for_shadow(input: &PlannerInput) -> Vec<(String, bool)> {
+/// 窗口跟生产历史同一条（`recent_group_conversation_messages` /
+/// `recent_direct_conversation_messages`）：不算本条、不算本条之后才到的，
+/// 只留收到的和已经发出去的。上限仍在 `shadow_context` 里。
+/// 别人带上发言者，是为了群里两个人说话不会并成同一个 user。
+/// 「谁最后开口、她接过没有」由这些行交给 `shadow_dialogue_facts`，
+/// 口径与 `group_turn_state` 的 `seen_without_reply` 相同，不另开一套窗口。
+fn recent_turns_for_shadow(input: &PlannerInput) -> Vec<ShadowTurn> {
     let Some(conversation) = input.state.conversation.as_ref() else {
         return Vec::new();
     };
+    let current_id = input.event.id();
+    let now = input.event.occurred_at();
+    let group = shadow_conversation_is_group(input);
     conversation
         .recent_events
         .iter()
+        .filter(|event| {
+            event.id != current_id
+                && event.occurred_at <= now
+                && matches!(
+                    event.event_type,
+                    EventType::MessageReceived | EventType::MessageSent
+                )
+        })
         .filter_map(|event| {
             let text = event.text.as_deref()?.trim();
             if text.is_empty() {
                 return None;
             }
-            let from_agent = matches!(event.event_type, EventType::MessageSent);
-            Some((text.to_owned(), from_agent))
+            let from_agent = event.event_type == EventType::MessageSent;
+            let speaker_label = (!from_agent).then(|| shadow_peer_label(group, event.person_id));
+            Some(ShadowTurn {
+                text: text.to_owned(),
+                from_agent,
+                speaker_label,
+            })
         })
         .collect()
 }
 
-/// 这一轮那条消息的正文（shadow 提问要把它放在最后）。
-fn current_message_text(input: &PlannerInput) -> Option<String> {
-    match input.event.kind() {
-        WorldEventKind::MessageReceived(message) => {
-            let text = message.content.as_text().trim();
-            (!text.is_empty()).then(|| text.to_owned())
-        }
-        _ => None,
+/// 这一轮是不是群。消息看本条的会话种类；其余看快照，跟历史窗口同一条。
+fn shadow_conversation_is_group(input: &PlannerInput) -> bool {
+    if let WorldEventKind::MessageReceived(message) = input.event.kind() {
+        return message.conversation_kind == ConversationKind::Group;
     }
+    if let WorldEventKind::AutonomousConversationTick(tick) = input.event.kind()
+        && let Some(kind) = tick.conversation_kind
+    {
+        return kind == ConversationKind::Group;
+    }
+    input
+        .state
+        .conversation
+        .as_ref()
+        .and_then(|conversation| conversation.conversation_kind)
+        == Some(ConversationKind::Group)
+}
+
+fn shadow_peer_label(group: bool, person_id: Option<PersonId>) -> String {
+    if !group {
+        return "对方".to_owned();
+    }
+    match person_id {
+        Some(person_id) => format!("群成员 {person_id}"),
+        None => "未知发言者".to_owned(),
+    }
+}
+
+/// 这一轮那条消息，带上是谁说的。shadow 要把它放在事实和问题之前。
+fn current_line_for_shadow(input: &PlannerInput) -> Option<String> {
+    let WorldEventKind::MessageReceived(message) = input.event.kind() else {
+        return None;
+    };
+    let text = message.content.as_text().trim();
+    if text.is_empty() {
+        return None;
+    }
+    let label = shadow_peer_label(
+        message.conversation_kind == ConversationKind::Group,
+        Some(message.sender),
+    );
+    Some(format!("{label}：{text}"))
 }
 
 fn defer_unroutable_due(input: &PlannerInput) -> DecisionPlan {
@@ -19757,6 +19811,188 @@ mod tests {
             }
         }
         sizes
+    }
+
+    /// shadow 用的近期对话跟生产历史同一扇窗口：本条和本条之后才到的不在里面，
+    /// 群成员各自留名，她已经说过的话仍是她的。
+    ///
+    /// 变异：去掉 `event.id != current_id` ⇒ 当前正文进了历史。
+    /// 变异：去掉 `occurred_at <= now` ⇒ 「D 后来」进了历史。
+    /// 变异：别人的 `speaker_label` 留空 ⇒ 事实里看不到「群成员」。
+    #[test]
+    fn shadow_history_names_speakers_and_omits_the_current_and_later_lines() {
+        let conversation_id = ConversationId::new();
+        let (a, b, c, d) = (
+            PersonId::new(),
+            PersonId::new(),
+            PersonId::new(),
+            PersonId::new(),
+        );
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let base = Utc::now() - chrono::Duration::seconds(60);
+        let received = |sender: PersonId, text: &str, offset: i64| {
+            WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender,
+                    content: MessageContent::text(text),
+                    reply_to: None,
+                    timestamp: base + chrono::Duration::seconds(offset),
+                    conversation_kind: ConversationKind::Group,
+                    addressed_to_agent: false,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: true,
+                },
+            )
+        };
+        let sent_at = base + chrono::Duration::seconds(10);
+        let sent = WorldEvent::new(
+            sent_at,
+            EventScope::Conversation { conversation_id },
+            EventPriority::High,
+            WorldEventKind::MessageSent(MessageSentEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                timestamp: sent_at,
+                content: Some(MessageContent::text("她的回答")),
+            }),
+        );
+        let current = received(c, "C 这一条", 30);
+        for event in [
+            received(a, "A 的话", 0),
+            sent,
+            received(b, "B 的话", 20),
+            current.clone(),
+            received(d, "D 后来发的", 40),
+        ] {
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe");
+        }
+        let input = PlannerInput::new(
+            current,
+            PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
+        );
+        let turns = super::recent_turns_for_shadow(&input);
+        let bodies: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+        assert_eq!(bodies, ["A 的话", "她的回答", "B 的话"]);
+        assert!(turns[1].from_agent);
+        assert_eq!(turns[0].speaker_label, Some(format!("群成员 {a}")));
+        assert_eq!(turns[2].speaker_label, Some(format!("群成员 {b}")));
+        assert!(turns[1].speaker_label.is_none());
+        let current_line = super::current_line_for_shadow(&input).expect("current");
+        assert_eq!(current_line, format!("群成员 {c}：C 这一条"));
+        let messages =
+            crate::yunxi::decision_shadow_ask::shadow_context("芸汐", &turns, Some(&current_line));
+        let facts = messages.iter().rev().nth(1).expect("事实在问题前面");
+        assert!(
+            facts.content.contains(&format!("最后开口的是群成员 {b}")),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("还有 1 条别人的话没有接"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("2 个不同的发言者"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("D 后来")),
+            "本条之后才到的不该进 shadow 上下文"
+        );
+        let current_copies = messages
+            .iter()
+            .filter(|message| message.content.contains("C 这一条"))
+            .count();
+        assert_eq!(current_copies, 1, "当前这条只出现一次");
+    }
+
+    /// 私聊里最后一条是她自己时，事实要写成已经回复，发言者是「对方」不是群成员。
+    #[test]
+    fn shadow_direct_history_says_she_already_replied_when_she_spoke_last() {
+        let conversation_id = ConversationId::new();
+        let person = PersonId::new();
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let base = Utc::now() - chrono::Duration::seconds(30);
+        let received = |text: &str, offset: i64| {
+            WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender: person,
+                    content: MessageContent::text(text),
+                    reply_to: None,
+                    timestamp: base + chrono::Duration::seconds(offset),
+                    conversation_kind: ConversationKind::Direct,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: true,
+                },
+            )
+        };
+        let sent_at = base + chrono::Duration::seconds(10);
+        let sent = WorldEvent::new(
+            sent_at,
+            EventScope::Conversation { conversation_id },
+            EventPriority::High,
+            WorldEventKind::MessageSent(MessageSentEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                timestamp: sent_at,
+                content: Some(MessageContent::text("在的")),
+            }),
+        );
+        let current = received("又一句", 20);
+        for event in [received("在吗", 0), sent, current.clone()] {
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe");
+        }
+        let input = PlannerInput::new(
+            current,
+            PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
+        );
+        let turns = super::recent_turns_for_shadow(&input);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].speaker_label.as_deref(), Some("对方"));
+        assert!(turns[1].from_agent);
+        let current_line = super::current_line_for_shadow(&input).expect("current");
+        assert_eq!(current_line, "对方：又一句");
+        let messages =
+            crate::yunxi::decision_shadow_ask::shadow_context("芸汐", &turns, Some(&current_line));
+        let facts = messages.iter().rev().nth(1).expect("事实");
+        assert!(
+            facts.content.contains("最后开口的是你自己（芸汐）"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("你已经回复过这之前的话"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            !facts.content.contains("群成员"),
+            "私聊不该标成群成员：{}",
+            facts.content
+        );
     }
 
     /// 群聊回合状态：看过没接的、思考期间才到的、她自己最近说了几次——三件事各归其位。
