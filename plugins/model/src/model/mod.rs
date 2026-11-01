@@ -10,10 +10,10 @@ mod group_context;
 pub(crate) mod group_reply_shape;
 mod interrupt;
 pub(crate) mod judgment;
+pub(crate) mod later_followup;
 #[cfg(test)]
 pub(crate) mod llm_mock;
 pub(crate) mod llm_trace;
-pub(crate) mod later_followup;
 mod memory_query;
 mod message_actions;
 mod message_transport;

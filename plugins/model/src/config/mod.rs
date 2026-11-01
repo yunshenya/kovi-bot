@@ -44,11 +44,11 @@ mod gag_ledger;
 mod group_interjection;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
 pub use group_interjection::ShadowPromotionScope;
+mod bubble_shape;
 mod identity;
+mod later_followup;
 mod memory;
 mod message_batch;
-mod bubble_shape;
-mod later_followup;
 mod mind;
 mod mood;
 mod poke;

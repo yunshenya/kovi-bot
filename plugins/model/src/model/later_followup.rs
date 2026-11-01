@@ -107,8 +107,9 @@ struct FireRecord {
 
 impl FireRecord {
     fn prune(&mut self, now: Instant) {
-        self.stamps
-            .retain(|stamp| now.saturating_duration_since(*stamp) < Duration::from_millis(DAY_MS as u64));
+        self.stamps.retain(|stamp| {
+            now.saturating_duration_since(*stamp) < Duration::from_millis(DAY_MS as u64)
+        });
     }
 
     fn under_caps(&self, config: &LaterFollowupConfig, now: Instant) -> bool {
@@ -174,7 +175,10 @@ pub(crate) async fn schedule(
             kovi::log::info!("补一刀已取消（对方在窗口内说话）: scope={scope:?}");
             return;
         }
-        kovi::log::info!("补刀发出: scope={scope:?} chars={}", content.chars().count());
+        kovi::log::info!(
+            "补刀发出: scope={scope:?} chars={}",
+            content.chars().count()
+        );
         sender(content).await;
     });
 }
@@ -241,7 +245,8 @@ mod tests {
 
     #[test]
     fn splits_a_later_followup_off_the_visible_reply() {
-        let raw = "先接住你。\n[[BUBBLE]]\n我今晚也有点闷。\n[[LATER]]\n对了，你那件事后来怎么样了？";
+        let raw =
+            "先接住你。\n[[BUBBLE]]\n我今晚也有点闷。\n[[LATER]]\n对了，你那件事后来怎么样了？";
         let (visible, later) = split_later_followup(raw);
         assert_eq!(visible, "先接住你。\n[[BUBBLE]]\n我今晚也有点闷。");
         assert_eq!(later.as_deref(), Some("对了，你那件事后来怎么样了？"));
@@ -276,7 +281,8 @@ mod tests {
     /// 后续那一句里也不得残留它（后续是要发出去的话，不是协议）。
     #[test]
     fn the_later_marker_never_leaks_into_the_visible_reply() {
-        let raw = "先接住你。\n[[BUBBLE]]\n我今晚也有点闷。\n[[LATER]]\n对了，你那件事后来怎么样了？";
+        let raw =
+            "先接住你。\n[[BUBBLE]]\n我今晚也有点闷。\n[[LATER]]\n对了，你那件事后来怎么样了？";
         let (visible, later) = split_later_followup(raw);
         assert!(later.is_some(), "这一格的前提是确实剥出了后续");
         assert!(
@@ -284,7 +290,10 @@ mod tests {
             "可见正文里残留了 [[LATER]]：{visible}"
         );
         if let Some(later) = &later {
-            assert!(!later.contains(LATER_MARKER), "后续那一句里不该残留 [[LATER]]");
+            assert!(
+                !later.contains(LATER_MARKER),
+                "后续那一句里不该残留 [[LATER]]"
+            );
         }
         // 顺手对齐 leak_scan 的标记词表：[[LATER]] 必须在已登记清单里，
         // 否则防泄漏那一侧根本不会扫它。
@@ -331,8 +340,16 @@ mod tests {
 
                 // 概率没中：不安排。
                 assert!(
-                    !try_schedule_private(&config(), scope, "补一句", 100, 0.5, now, Arc::clone(&sender))
-                        .await
+                    !try_schedule_private(
+                        &config(),
+                        scope,
+                        "补一句",
+                        100,
+                        0.5,
+                        now,
+                        Arc::clone(&sender)
+                    )
+                    .await
                 );
                 // 关掉：不安排。
                 let off = LaterFollowupConfig::testing_disabled();
@@ -342,8 +359,16 @@ mod tests {
                 );
                 // 命中且在线额内：安排。
                 assert!(
-                    try_schedule_private(&config(), scope, "补一句", 0, 0.0, now, Arc::clone(&sender))
-                        .await
+                    try_schedule_private(
+                        &config(),
+                        scope,
+                        "补一句",
+                        0,
+                        0.0,
+                        now,
+                        Arc::clone(&sender)
+                    )
+                    .await
                 );
             });
     }
@@ -384,12 +409,10 @@ mod tests {
                 // 每小时上限 2、每日上限 8（默认）。
                 let cfg = config();
                 assert!(
-                    try_schedule_private(&cfg, scope, "一", 0, 0.0, now, Arc::clone(&sender))
-                        .await
+                    try_schedule_private(&cfg, scope, "一", 0, 0.0, now, Arc::clone(&sender)).await
                 );
                 assert!(
-                    try_schedule_private(&cfg, scope, "二", 0, 0.0, now, Arc::clone(&sender))
-                        .await
+                    try_schedule_private(&cfg, scope, "二", 0, 0.0, now, Arc::clone(&sender)).await
                 );
                 // 第三次：小时额度用完，不再安排。
                 assert!(
