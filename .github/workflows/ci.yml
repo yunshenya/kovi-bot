@@ -18,8 +18,13 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Push to main stays on the cheap job below. Pull requests and manual runs
+  # keep this full suite: Postgres/Redis gates, named integration tests, and
+  # the release build. Skipping the job (rather than `if` on each step) also
+  # skips the service containers.
   rust:
     name: Format, lint, and test
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     # Increased from 25 to 45 minutes: new sqlx dependencies in yunxi-cli (export-eval-dataset)
     # caused cache misses in release builds, extending total job time to ~25 min.
@@ -606,6 +611,85 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+  # Main pushes skip `rust` (service containers, ignored-test gates, release
+  # build). These steps are the ones that were already cheap, plus clippy and
+  # `cargo test` (which does not run `#[ignore]`).
+  lint-and-unit:
+    name: Format, lint, and unit tests
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify docs discipline
+        run: python3 scripts/check-docs.py
+
+      - name: Verify log-problem matchers
+        run: ./scripts/test-log-problem-pattern.sh
+
+      - name: Verify config keys have consumers
+        run: python3 scripts/ci-check-config-readers.py
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Verify Yunxi platform dependency boundaries
+        shell: bash
+        run: |
+          # yunxi-core must stay platform-agnostic (no kovi/onebot/sqlx/postgres).
+          # yunxi-cli is allowed sqlx-core/sqlx-postgres for the export-eval-dataset tool
+          # (offline evaluation from production DB), but forbidden everything else.
+          for package in yunxi-core; do
+            forbidden="$({
+              cargo tree -p "$package" --edges normal --prefix none --format '{p}' |
+                awk '{ name = tolower($1); if (name ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/) print }'
+            })"
+            if [[ -n "$forbidden" ]]; then
+              echo "$package contains forbidden platform or storage dependencies:"
+              echo "$forbidden"
+              exit 1
+            fi
+          done
+          # yunxi-cli: allow only sqlx-core/sqlx-postgres (for export tool), forbid kovi/onebot/sea-orm/diesel
+          forbidden="$({
+            cargo tree -p yunxi-cli --edges normal --prefix none --format '{p}' |
+              awk '{ name = tolower($1); if (name ~ /^(kovi|onebot|sea-orm|diesel|tokio-postgres)(-|$)/) print }'
+          })"
+          if [[ -n "$forbidden" ]]; then
+            echo "yunxi-cli contains forbidden platform dependencies (sqlx-core/sqlx-postgres are allowed):"
+            echo "$forbidden"
+            exit 1
+          fi
+
+      - name: Verify no new unwired public surface
+        run: ./scripts/ci-check-wired.sh
+
+      - name: Run TurnGate trainer tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/turngate-venv"
+          "$RUNNER_TEMP/turngate-venv/bin/python" -m pip install --quiet --disable-pip-version-check "numpy==2.0.2"
+          "$RUNNER_TEMP/turngate-venv/bin/python" -m unittest discover -s tools/turngate -t tools/turngate -p 'test_*.py'
+
+      - name: Run tests
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Check instruction catalogue covers every instruction constant
+        run: python3 scripts/ci-check-instruction-catalogue.py
+
   supply-chain:
     name: Dependencies and secrets
     runs-on: ubuntu-latest
@@ -635,8 +719,8 @@ jobs:
         run: ripsecrets --strict-ignore .
 
       - name: Check advisories
-        # paste is transitive from candle-core/tokenizers; see deny.toml for the review rationale.
-        run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436
+        # Exceptions live in .cargo/audit.toml and are repeated, with reasons, in deny.toml.
+        run: cargo audit --deny warnings
 
       - name: Check licenses, sources, and dependency policy
         run: cargo deny --all-features check
