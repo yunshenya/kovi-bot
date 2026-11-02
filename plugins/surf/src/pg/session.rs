@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! One process's surf inbound session: load the Postgres write-back caches,
+//! run [`crate::inbound::Host`], flush at the end of the turn.
+//!
+//! The LLM is not called and nothing is sent. A wake arms `pendingWakeDueAt`;
+//! [`Session::pump`] (the adapter waits out `batchWindowMs`, then calls it)
+//! assembles the prompt and stores it on the conversation.
+
+use chrono::{DateTime, TimeZone, Utc};
+use sqlx_core::query::query;
+use sqlx_core::query_as::query_as;
+use sqlx_core::query_scalar::query_scalar;
+use sqlx_core::types::Json;
+use sqlx_postgres::{PgPool, Postgres};
+
+use crate::export;
+use crate::inbound::{Host, HostCfg, TurnReport};
+use crate::js::Val;
+use crate::memory_fold::{self, flat_memory_paths};
+use crate::persona::RolePack;
+use crate::pg::{self, PgMemoryCardStore};
+use crate::rng::Rng;
+use crate::runtime::InboundMessage;
+use crate::slang::normalize_slang_entry;
+use crate::social::export_conversation;
+use crate::sticker::ensure_sticker_index;
+
+pub struct Session {
+    pub host: Host,
+    pool: PgPool,
+    memory: PgMemoryCardStore,
+}
+
+impl Session {
+    pub async fn open(
+        pool: PgPool,
+        pack: RolePack,
+        rng: Box<dyn Rng + Send>,
+    ) -> Result<Self, sqlx_core::Error> {
+        pg::migrate(&pool).await?;
+        let character = pack.id.clone();
+        let mut memory = PgMemoryCardStore::load(pool.clone(), &character).await?;
+        let records = load_records(&pool, &character).await?;
+        let prompt = memory_fold::merge_records_into_store(&mut memory, &records, now_fallback());
+        memory.flush().await?;
+        let mut cfg = HostCfg::from_pack(&pack);
+        load_mode(&pool, &mut cfg).await?;
+        load_access(&pool, &mut cfg).await?;
+        cfg.daily_cost_cny = daily_qq_cost(&pool).await?;
+        let mut host = Host::new(pack, cfg, rng);
+        host.memory_prompt = prompt;
+        host.slang_entries = load_slang(&pool).await?;
+        host.stickers = load_stickers(&pool).await?;
+        let (indexed, changed) = ensure_sticker_index(&host.stickers);
+        host.stickers = indexed;
+        if changed {
+            save_stickers(&pool, &host.stickers).await?;
+        }
+        host.initial_prompts = load_initial_prompts(&pool).await?;
+        Ok(Self { host, pool, memory })
+    }
+
+    pub async fn handle(
+        &mut self,
+        msg: &InboundMessage,
+        now: f64,
+    ) -> Result<TurnReport, sqlx_core::Error> {
+        let key = msg.key();
+        if !self.host.conversations.contains_key(&key)
+            && let Some(st) = load_conversation(&self.pool, &key).await?
+        {
+            self.host.conversations.insert(key.clone(), st);
+        }
+        let report = self.host.handle_message(msg, &mut self.memory, now);
+        self.flush_key(&key).await?;
+        self.memory.flush().await?;
+        self.flush_side().await?;
+        Ok(report)
+    }
+
+    /// Re-read allow lists (surf_access_list and, when present, kovi's tables).
+    pub async fn reload_access(&mut self) -> Result<(), sqlx_core::Error> {
+        self.host.cfg.allow_groups.clear();
+        self.host.cfg.allow_private.clear();
+        load_access(&self.pool, &mut self.host.cfg).await
+    }
+
+    /// Fold `surf_memory_records` into the card again and refresh the prompt block.
+    pub async fn reload_memory(&mut self, now: f64) -> Result<(), sqlx_core::Error> {
+        let records = load_records(&self.pool, &self.host.cfg.character_id).await?;
+        self.host.memory_prompt =
+            memory_fold::merge_records_into_store(&mut self.memory, &records, now);
+        self.memory.flush().await
+    }
+
+    pub async fn allow(&mut self, kind: &str, id: i64) -> Result<(), sqlx_core::Error> {
+        query(
+            "INSERT INTO surf_access_list (kind, target_id) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(kind)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.reload_access().await
+    }
+
+    pub async fn insert_memory_record(
+        &mut self,
+        record: &Val,
+        now: f64,
+    ) -> Result<(), sqlx_core::Error> {
+        let id = record.get("id").to_string_or_empty();
+        let scope = record.get("scope").to_string_or_empty();
+        let scope = if scope.is_empty() {
+            "qq"
+        } else {
+            scope.as_str()
+        };
+        let importance = record.get("importance").to_number().clamp(1.0, 100.0) as i16;
+        let created = ms_to_dt(now).unwrap_or_else(Utc::now);
+        query(
+            "INSERT INTO surf_memory_records (
+                character_id, id, scope, text, importance, clarity, pinned, owner_related,
+                created_at, record, origin
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'surf')
+             ON CONFLICT (character_id, id) DO UPDATE SET record = EXCLUDED.record, text = EXCLUDED.text",
+        )
+        .bind(&self.host.cfg.character_id)
+        .bind(&id)
+        .bind(scope)
+        .bind(record.get("text").to_string_or_empty())
+        .bind(importance)
+        .bind(record.get("clarity").to_string_or_empty())
+        .bind(record.get("pinned").is_true())
+        .bind(record.get("source").to_string_or_empty().contains("owner"))
+        .bind(created)
+        .bind(Json(record.to_json()))
+        .execute(&self.pool)
+        .await?;
+        self.reload_memory(now).await
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn note_ledger(&mut self, line: Val) -> Result<(), sqlx_core::Error> {
+        self.host.ledger.push(line);
+        self.flush_side().await
+    }
+
+    pub async fn pump(&mut self, now: f64) -> Result<Vec<TurnReport>, sqlx_core::Error> {
+        let reports = self.host.pump(now);
+        let keys: Vec<String> = reports.iter().map(|r| r.key.clone()).collect();
+        for key in keys {
+            self.flush_key(&key).await?;
+        }
+        self.flush_side().await?;
+        Ok(reports)
+    }
+
+    /// surfcore-shaped documents for the parity harness.
+    pub fn documents(&self) -> Documents {
+        let convs: Vec<(String, Val)> = self
+            .host
+            .conversations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Documents {
+            social_v2: export::social_v2_document(self.host.cfg.paused, &convs),
+            slang: export::slang_document(&self.host.slang_entries),
+            stickers: export::stickers_document(&self.host.stickers),
+            memory_prompt: self.host.memory_prompt.clone(),
+        }
+    }
+
+    async fn flush_key(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
+        match self.host.conversations.get(key) {
+            Some(st) => save_conversation(&self.pool, key, st).await?,
+            None => {
+                query("DELETE FROM surf_conversations WHERE key = $1")
+                    .bind(key)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        if let Some(text) = self.host.initial_prompts.get(key) {
+            query(
+                "INSERT INTO surf_initial_prompts (key, text) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET text = EXCLUDED.text, updated_at = NOW()",
+            )
+            .bind(key)
+            .bind(text)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_side(&mut self) -> Result<(), sqlx_core::Error> {
+        let audits = std::mem::take(&mut self.host.audits);
+        for (stream, payload) in audits {
+            let at = ms_to_dt(parse_at(payload.get("at"))).unwrap_or_else(Utc::now);
+            query("INSERT INTO surf_audit_events (stream, at, payload) VALUES ($1, $2, $3)")
+                .bind(stream)
+                .bind(at)
+                .bind(Json(payload.to_json()))
+                .execute(&self.pool)
+                .await?;
+        }
+        let ledger = std::mem::take(&mut self.host.ledger);
+        for line in ledger {
+            insert_ledger(&self.pool, &line).await?;
+        }
+        save_mode(&self.pool, &self.host.cfg).await?;
+        Ok(())
+    }
+}
+
+pub struct Documents {
+    pub social_v2: String,
+    pub slang: String,
+    pub stickers: String,
+    pub memory_prompt: String,
+}
+
+fn now_fallback() -> f64 {
+    Utc::now().timestamp_millis() as f64
+}
+
+fn ms_to_dt(ms: f64) -> Option<DateTime<Utc>> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return None;
+    }
+    Utc.timestamp_millis_opt(ms as i64).single()
+}
+
+fn parse_at(v: &Val) -> f64 {
+    let s = v.to_string_or_empty();
+    if s.is_empty() {
+        return v.to_number();
+    }
+    chrono::DateTime::parse_from_rfc3339(&s)
+        .map(|t| t.timestamp_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+async fn load_records(pool: &PgPool, character: &str) -> Result<Vec<Val>, sqlx_core::Error> {
+    let rows: Vec<(Json<serde_json::Value>,)> = query_as(
+        "SELECT record FROM surf_memory_records WHERE character_id = $1 ORDER BY created_at ASC, id ASC",
+    )
+    .bind(character)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(Json(v),)| Val::from_json(&v))
+        .collect())
+}
+
+async fn load_conversation(pool: &PgPool, key: &str) -> Result<Option<Val>, sqlx_core::Error> {
+    let row: Option<(Json<serde_json::Value>,)> =
+        query_as("SELECT runtime FROM surf_conversations WHERE key = $1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(Json(v),)| {
+        let val = Val::from_json(&v);
+        val.get("wakeConfig").is_object().then_some(val)
+    }))
+}
+
+async fn save_conversation(pool: &PgPool, key: &str, st: &Val) -> Result<(), sqlx_core::Error> {
+    let saved = export_conversation(st);
+    let wake = Json(st.get("wakeConfig").to_json());
+    let closure = Json(if st.get("closure").is_object() {
+        st.get("closure").to_json()
+    } else {
+        serde_json::json!({})
+    });
+    let topics = Json(st.get("activeTopics").to_json());
+    let thoughts = Json(st.get("pendingThoughts").to_json());
+    let impressions = Json(st.get("memberImpressions").to_json());
+    let bypass = Json(if st.get("fishGuardBypass").is_object() {
+        st.get("fishGuardBypass").to_json()
+    } else {
+        serde_json::json!({})
+    });
+    query(
+        "INSERT INTO surf_conversations (
+            key, wake_config, closure, bootstrap_sent, last_wake_reason,
+            last_ai_reply_at, last_action_at, last_incoming_at, wake_suspended_until,
+            send_failure_streak, last_unread_seq, last_read_through_seq,
+            active_topics, pending_thoughts, member_impressions, fish_guard_bypass, runtime
+         ) VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9,
+            $10, $11, $12,
+            $13, $14, $15, $16, $17
+         )
+         ON CONFLICT (key) DO UPDATE SET
+            wake_config = EXCLUDED.wake_config,
+            closure = EXCLUDED.closure,
+            bootstrap_sent = EXCLUDED.bootstrap_sent,
+            last_wake_reason = EXCLUDED.last_wake_reason,
+            last_ai_reply_at = EXCLUDED.last_ai_reply_at,
+            last_action_at = EXCLUDED.last_action_at,
+            last_incoming_at = EXCLUDED.last_incoming_at,
+            wake_suspended_until = EXCLUDED.wake_suspended_until,
+            send_failure_streak = EXCLUDED.send_failure_streak,
+            last_unread_seq = EXCLUDED.last_unread_seq,
+            last_read_through_seq = EXCLUDED.last_read_through_seq,
+            active_topics = EXCLUDED.active_topics,
+            pending_thoughts = EXCLUDED.pending_thoughts,
+            member_impressions = EXCLUDED.member_impressions,
+            fish_guard_bypass = EXCLUDED.fish_guard_bypass,
+            runtime = EXCLUDED.runtime,
+            updated_at = NOW()",
+    )
+    .bind(key)
+    .bind(wake)
+    .bind(closure)
+    .bind(st.get("bootstrapSent").is_true())
+    .bind({
+        let reason = saved.get("lastWakeReason").to_string_or_empty();
+        if reason.is_empty() {
+            None
+        } else {
+            Some(reason)
+        }
+    })
+    .bind(ms_to_dt(saved.get("lastAiReplyAt").to_number()))
+    .bind(ms_to_dt(saved.get("lastActionAt").to_number()))
+    .bind(ms_to_dt(saved.get("lastIncomingAt").to_number()))
+    .bind(ms_to_dt(saved.get("wakeSuspendedUntil").to_number()))
+    .bind(saved.get("sendFailureStreak").to_number() as i32)
+    .bind(saved.get("lastUnreadSeq").to_number() as i64)
+    .bind(saved.get("lastReadThroughSeq").to_number() as i64)
+    .bind(topics)
+    .bind(thoughts)
+    .bind(impressions)
+    .bind(bypass)
+    .bind(Json(st.to_json()))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn load_mode(pool: &PgPool, cfg: &mut HostCfg) -> Result<(), sqlx_core::Error> {
+    let row: Option<(String, Option<String>, Json<serde_json::Value>)> =
+        query_as("SELECT mode, role, payload FROM surf_mode WHERE singleton")
+            .fetch_optional(pool)
+            .await?;
+    if let Some((mode, role, Json(payload))) = row {
+        cfg.role_mode = mode;
+        if let Some(role) = role.filter(|r| !r.is_empty()) {
+            cfg.role_name = role;
+        }
+        let payload = Val::from_json(&payload);
+        let current = payload.get("currentMode").to_string_or_empty();
+        if current == "reserved2" || current == "closed-agent" {
+            cfg.current_mode = current;
+        }
+        cfg.paused = payload.get("paused").is_true();
+    }
+    Ok(())
+}
+
+async fn save_mode(pool: &PgPool, cfg: &HostCfg) -> Result<(), sqlx_core::Error> {
+    let payload = Json(serde_json::json!({
+        "currentMode": cfg.current_mode,
+        "paused": cfg.paused,
+    }));
+    let role: Option<&str> = if cfg.role_name.is_empty() {
+        None
+    } else {
+        Some(cfg.role_name.as_str())
+    };
+    query(
+        "INSERT INTO surf_mode (singleton, mode, role, payload) VALUES (TRUE, $1, $2, $3)
+         ON CONFLICT (singleton) DO UPDATE SET mode = EXCLUDED.mode, role = EXCLUDED.role, payload = EXCLUDED.payload, updated_at = NOW()",
+    )
+    .bind(&cfg.role_mode)
+    .bind(role)
+    .bind(payload)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn load_access(pool: &PgPool, cfg: &mut HostCfg) -> Result<(), sqlx_core::Error> {
+    let rows: Vec<(String, i64)> = query_as("SELECT kind, target_id FROM surf_access_list")
+        .fetch_all(pool)
+        .await?;
+    for (kind, id) in rows {
+        let id = id.to_string();
+        if kind == "group" {
+            cfg.allow_groups.push(id);
+        } else if kind == "friend" {
+            cfg.allow_private.push(id);
+        }
+    }
+    if let Ok(extra) =
+        query_scalar::<Postgres, i64>("SELECT group_id FROM kovi_bot_authorized_groups")
+            .fetch_all(pool)
+            .await
+    {
+        for id in extra {
+            let id = id.to_string();
+            if !cfg.allow_groups.contains(&id) {
+                cfg.allow_groups.push(id);
+            }
+        }
+    }
+    if let Ok(extra) =
+        query_scalar::<Postgres, i64>("SELECT user_id FROM kovi_bot_authorized_friends")
+            .fetch_all(pool)
+            .await
+    {
+        for id in extra {
+            let id = id.to_string();
+            if !cfg.allow_private.contains(&id) {
+                cfg.allow_private.push(id);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn load_slang(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
+    let rows: Vec<(Json<serde_json::Value>,)> =
+        query_as("SELECT payload FROM surf_slang ORDER BY term")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(Json(v),)| normalize_slang_entry(&Val::from_json(&v)))
+        .filter(|e| !e.get("content").to_string_or_empty().is_empty())
+        .collect())
+}
+
+async fn load_stickers(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
+    let rows: Vec<(Json<serde_json::Value>,)> =
+        query_as("SELECT payload FROM surf_stickers ORDER BY number NULLS LAST, id")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(Json(v),)| Val::from_json(&v))
+        .collect())
+}
+
+async fn save_stickers(pool: &PgPool, entries: &[Val]) -> Result<(), sqlx_core::Error> {
+    for entry in entries {
+        let id = entry.get("id").to_string_or_empty();
+        if id.is_empty() {
+            continue;
+        }
+        let number = entry.get("no").to_number();
+        let number = if number > 0.0 && number.is_finite() {
+            Some(number as i32)
+        } else {
+            None
+        };
+        let status_emotions = Json(entry.get("emotionAlt").to_json());
+        query(
+            "INSERT INTO surf_stickers (id, number, remark, emotions, payload)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (id) DO UPDATE SET
+                number = EXCLUDED.number,
+                remark = EXCLUDED.remark,
+                emotions = EXCLUDED.emotions,
+                payload = EXCLUDED.payload,
+                updated_at = NOW()",
+        )
+        .bind(&id)
+        .bind(number)
+        .bind(entry.get("desc").to_string_or_empty())
+        .bind(status_emotions)
+        .bind(Json(entry.to_json()))
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn load_initial_prompts(
+    pool: &PgPool,
+) -> Result<std::collections::HashMap<String, String>, sqlx_core::Error> {
+    let rows: Vec<(String, String)> = query_as("SELECT key, text FROM surf_initial_prompts")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+async fn daily_qq_cost(pool: &PgPool) -> Result<f64, sqlx_core::Error> {
+    let start = crate::token_guard::local_day_start(now_fallback(), crate::token_guard::DEFAULT_TZ);
+    let at = ms_to_dt(start).unwrap_or_else(Utc::now);
+    let cost: f64 = query_scalar(
+        "SELECT COALESCE(SUM(cny), 0)::float8 FROM surf_token_ledger WHERE bucket = 'qq' AND at >= $1",
+    )
+    .bind(at)
+    .fetch_one(pool)
+    .await?;
+    Ok(cost)
+}
+
+async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error> {
+    let bucket = if line.get("key").to_string_or_empty().starts_with("group:")
+        || line.get("key").to_string_or_empty().starts_with("private:")
+    {
+        "qq"
+    } else {
+        "other"
+    };
+    let cny = line.get("cny").to_number();
+    let cny = if cny.is_finite() { cny } else { 0.0 };
+    let at = ms_to_dt(line.get("t").to_number()).unwrap_or_else(Utc::now);
+    query(
+        "INSERT INTO surf_token_ledger (at, bucket, model, input_tokens, output_tokens, cny, payload)
+         VALUES ($1, $2, $3, $4, $5, $6::float8, $7)",
+    )
+    .bind(at)
+    .bind(bucket)
+    .bind(line.get("model").to_string_or_empty())
+    .bind(line.get("b").get("input").to_number() as i64)
+    .bind(line.get("b").get("output").to_number() as i64)
+    .bind(cny)
+    .bind(Json(line.to_json()))
+    .execute(pool)
+    .await?;
+    let day = export::today_key(line.get("t").to_number());
+    let pair = Json(serde_json::json!({ "cost": cny, "tokens": 0 }));
+    query(
+        "INSERT INTO surf_token_daily (day, bucket, payload) VALUES ($1::date, $2, $3)
+         ON CONFLICT (day, bucket) DO UPDATE SET
+            payload = jsonb_build_object(
+                'cost', COALESCE((surf_token_daily.payload->>'cost')::float8, 0) + COALESCE(($3::jsonb->>'cost')::float8, 0),
+                'tokens', COALESCE((surf_token_daily.payload->>'tokens')::float8, 0) + COALESCE(($3::jsonb->>'tokens')::float8, 0)
+            )",
+    )
+    .bind(&day)
+    .bind(bucket)
+    .bind(pair)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Read the four audit streams back as JSONL, in insertion order.
+pub async fn export_audit_jsonl(pool: &PgPool, stream: &str) -> Result<String, sqlx_core::Error> {
+    let rows: Vec<(Json<serde_json::Value>,)> =
+        query_as("SELECT payload FROM surf_audit_events WHERE stream = $1 ORDER BY id")
+            .bind(stream)
+            .fetch_all(pool)
+            .await?;
+    let vals: Vec<Val> = rows
+        .into_iter()
+        .map(|(Json(v),)| Val::from_json(&v))
+        .collect();
+    Ok(export::jsonl(&vals))
+}
+
+/// `token-usage.jsonl` from the ledger.
+pub async fn export_ledger_jsonl(pool: &PgPool) -> Result<String, sqlx_core::Error> {
+    let rows: Vec<(Json<serde_json::Value>,)> =
+        query_as("SELECT payload FROM surf_token_ledger ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    let vals: Vec<Val> = rows
+        .into_iter()
+        .map(|(Json(v),)| Val::from_json(&v))
+        .collect();
+    Ok(export::jsonl(&vals))
+}
+
+pub fn memory_paths() -> Val {
+    flat_memory_paths()
+}

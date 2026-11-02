@@ -648,7 +648,7 @@ async fn main() {
     match crate::config::get().engine() {
         crate::config::Engine::Legacy => info!("社交引擎: legacy"),
         crate::config::Engine::Surf => {
-            info!("社交引擎: surf（P2 骨架：群聊/私聊消息只记录准入与唤醒决定，不发送、不调 LLM）")
+            info!("社交引擎: surf（P4：入站决定写入 surf_* 并组装唤醒提示词，不发送、不调 LLM）")
         }
     }
 
@@ -1143,7 +1143,7 @@ async fn main() {
             let bot = Arc::clone(&bot);
             async move {
                 if crate::config::get().engine() == crate::config::Engine::Surf {
-                    surf_entry::on_group_message(&bot, &bridge, &event);
+                    surf_entry::on_group_message(&bot, &bridge, &event).await;
                     return;
                 }
                 if event.user_id == event.self_id {
@@ -1197,7 +1197,7 @@ async fn main() {
             let bot = Arc::clone(&bot);
             async move {
                 if crate::config::get().engine() == crate::config::Engine::Surf {
-                    surf_entry::on_private_message(&bot, &bridge, &event);
+                    surf_entry::on_private_message(&bot, &bridge, &event).await;
                     return;
                 }
                 if event.user_id == event.self_id {
