@@ -1,3 +1,7 @@
+# 社交引擎："legacy"（现有链路，默认）或 "surf"（surfcore 机制移植，见 plugins/surf）。
+# 目前只解析并在启动日志里打印；surf 尚未接入运行时，选 surf 也仍走 legacy。
+engine = "legacy"
+
 [identity]
 # 可选：canonical Yunxi PersonId。配置后优先用该 PersonId 的唯一 QQ ExternalIdentity
 # 作为 owner；未配置时兼容 Kovi 的主管理员 QQ。

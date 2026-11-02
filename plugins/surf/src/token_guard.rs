@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! M19 token guard: per-session wake budget and per-turn outbound cap.
+//! Port of surfcore `src/token-guard.js` (59ec306).
+//!
+//! The fish guard decides whether the group is too crowded with bots; this
+//! module only decides whether one more model call / one more message is
+//! worth it. Either side refusing means no send.
+
+use chrono::{Datelike, LocalResult, NaiveDate, TimeZone};
+use chrono_tz::Tz;
+use serde::Serialize;
+
+use crate::js::{self, Val};
+
+/// Local timezone used for day boundaries (kovi runs in Asia/Shanghai).
+pub const DEFAULT_TZ: Tz = chrono_tz::Asia::Shanghai;
+
+/// `DEFAULT_TOKEN_GUARD.maxWakesPerDay` — surfcore `src/token-guard.js:11`.
+pub const DEFAULT_MAX_WAKES_PER_DAY: f64 = 20.0;
+/// `DEFAULT_TOKEN_GUARD.privateMaxWakesPerDay` — surfcore `src/token-guard.js:12`.
+pub const DEFAULT_PRIVATE_MAX_WAKES_PER_DAY: f64 = 10.0;
+/// `DEFAULT_TOKEN_GUARD.minWakeGapMs` — surfcore `src/token-guard.js:13`.
+pub const DEFAULT_MIN_WAKE_GAP_MS: f64 = 120_000.0;
+/// `DEFAULT_TOKEN_GUARD.directBypassGap` — surfcore `src/token-guard.js:14`.
+pub const DEFAULT_DIRECT_BYPASS_GAP: bool = true;
+/// `DEFAULT_TOKEN_GUARD.directBypassDay` — surfcore `src/token-guard.js:16`.
+pub const DEFAULT_DIRECT_BYPASS_DAY: bool = true;
+/// `DEFAULT_TOKEN_GUARD.maxOutboundPerTurn` — surfcore `src/token-guard.js:17`.
+pub const DEFAULT_MAX_OUTBOUND_PER_TURN: f64 = 8.0;
+/// `DEFAULT_TOKEN_GUARD.maxDailyCostCNY` — surfcore `src/token-guard.js:18`.
+pub const DEFAULT_MAX_DAILY_COST_CNY: f64 = 8.0;
+
+/// `{ ...DEFAULT_TOKEN_GUARD, ...guard }` with each field already passed
+/// through `Number()` (booleans keep JS `=== false` / `!== false` semantics).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenGuard {
+    pub enabled: bool,
+    pub max_wakes_per_day: f64,
+    pub private_max_wakes_per_day: f64,
+    pub min_wake_gap_ms: f64,
+    pub direct_bypass_gap: bool,
+    pub direct_bypass_day: bool,
+    pub max_outbound_per_turn: f64,
+    pub max_daily_cost_cny: f64,
+}
+
+impl Default for TokenGuard {
+    fn default() -> Self {
+        TokenGuard {
+            enabled: true,
+            max_wakes_per_day: DEFAULT_MAX_WAKES_PER_DAY,
+            private_max_wakes_per_day: DEFAULT_PRIVATE_MAX_WAKES_PER_DAY,
+            min_wake_gap_ms: DEFAULT_MIN_WAKE_GAP_MS,
+            direct_bypass_gap: DEFAULT_DIRECT_BYPASS_GAP,
+            direct_bypass_day: DEFAULT_DIRECT_BYPASS_DAY,
+            max_outbound_per_turn: DEFAULT_MAX_OUTBOUND_PER_TURN,
+            max_daily_cost_cny: DEFAULT_MAX_DAILY_COST_CNY,
+        }
+    }
+}
+
+impl TokenGuard {
+    /// surfcore `src/token-guard.js:46` — merge a raw config object over defaults.
+    pub fn from_val(guard: &Val) -> TokenGuard {
+        let d = TokenGuard::default();
+        let num = |key: &str, default: f64| {
+            if guard.has(key) {
+                guard.get(key).to_number()
+            } else {
+                default
+            }
+        };
+        TokenGuard {
+            enabled: !guard.get("enabled").is_false(),
+            max_wakes_per_day: num("maxWakesPerDay", d.max_wakes_per_day),
+            private_max_wakes_per_day: num("privateMaxWakesPerDay", d.private_max_wakes_per_day),
+            min_wake_gap_ms: num("minWakeGapMs", d.min_wake_gap_ms),
+            direct_bypass_gap: !guard.get("directBypassGap").is_false(),
+            direct_bypass_day: !guard.get("directBypassDay").is_false(),
+            max_outbound_per_turn: num("maxOutboundPerTurn", d.max_outbound_per_turn),
+            max_daily_cost_cny: num("maxDailyCostCNY", d.max_daily_cost_cny),
+        }
+    }
+}
+
+/// `num(v, fallback)` — surfcore `src/token-guard.js:21`.
+fn num(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn local_midnight(date: NaiveDate, tz: Tz) -> f64 {
+    let naive = date.and_hms_opt(0, 0, 0).unwrap_or_default();
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => t.timestamp_millis() as f64,
+        // midnight skipped by a DST jump: JS moves forward to the first valid instant
+        LocalResult::None => tz
+            .from_local_datetime(&(naive + chrono::Duration::hours(1)))
+            .earliest()
+            .map_or(0.0, |t| t.timestamp_millis() as f64),
+    }
+}
+
+fn local_date(now: f64, tz: Tz) -> NaiveDate {
+    tz.timestamp_millis_opt(now as i64)
+        .earliest()
+        .map(|t| t.date_naive())
+        .unwrap_or_default()
+}
+
+/// `localDayStart` — surfcore `src/token-guard.js:27`.
+pub fn local_day_start(now: f64, tz: Tz) -> f64 {
+    local_midnight(local_date(now, tz), tz)
+}
+
+/// `msUntilNextLocalDay` — surfcore `src/token-guard.js:39`.
+pub fn ms_until_next_local_day(now: f64, tz: Tz) -> f64 {
+    let d = local_date(now, tz);
+    let next = d.succ_opt().unwrap_or(d);
+    let _ = d.year();
+    (local_midnight(next, tz) - now).max(1_000.0)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeBudget {
+    pub blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_count: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_day: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `evaluateWakeBudget` — surfcore `src/token-guard.js:45`.
+///
+/// `wake_times` is the raw stored list (coerced with `Number`), `cost` the
+/// rolling 24h spend (`null` → `Number(null) = 0`), `direct` must be a hard
+/// direct wake (see [`crate::wake_policy`]).
+pub fn evaluate_wake_budget(
+    key: &str,
+    wake_times: &Val,
+    now: f64,
+    guard: &TokenGuard,
+    cost: &Val,
+    direct: bool,
+    tz: Tz,
+) -> WakeBudget {
+    if !guard.enabled {
+        return WakeBudget::default();
+    }
+    let times: Vec<f64> = wake_times
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .map(Val::to_number)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .collect();
+    let is_private = key.starts_with("private:");
+    let max_day = js::round(num(
+        if is_private {
+            guard.private_max_wakes_per_day
+        } else {
+            guard.max_wakes_per_day
+        },
+        0.0,
+    ))
+    .max(0.0);
+    let day_start = local_day_start(now, tz);
+    let day_count = times.iter().filter(|t| **t >= day_start).count() as f64;
+    let bypass_day = direct && guard.direct_bypass_day;
+    if max_day > 0.0 && day_count >= max_day && !bypass_day {
+        return WakeBudget {
+            blocked: true,
+            reason: Some("day"),
+            day_count: Some(day_count),
+            max_day: Some(max_day),
+            retry_after_ms: Some(ms_until_next_local_day(now, tz).max(60_000.0)),
+            error: Some(format!(
+                "Token 防爆破：这个会话今天已经醒了 {}/{} 次，今天不再自动唤醒（@ / 叫名字 / 提问不受限）",
+                js::num_to_string(day_count),
+                js::num_to_string(max_day)
+            )),
+            ..WakeBudget::default()
+        };
+    }
+    let gap = js::round(num(guard.min_wake_gap_ms, 0.0)).max(0.0);
+    let last = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let last = if times.is_empty() { 0.0 } else { last };
+    let bypass_gap = direct && guard.direct_bypass_gap;
+    if !bypass_gap && gap > 0.0 && last != 0.0 && now - last < gap {
+        return WakeBudget {
+            blocked: true,
+            reason: Some("gap"),
+            retry_after_ms: Some(gap - (now - last)),
+            error: Some(format!(
+                "Token 防爆破：同一会话两次苏醒至少隔 {} 秒",
+                js::num_to_string(js::round(gap / 1000.0))
+            )),
+            ..WakeBudget::default()
+        };
+    }
+    let max_cost = num(guard.max_daily_cost_cny, 0.0).max(0.0);
+    let cost_n = cost.to_number();
+    if max_cost > 0.0 && cost_n.is_finite() && cost_n >= max_cost {
+        return WakeBudget {
+            blocked: true,
+            reason: Some("cost"),
+            cost: Some(cost_n),
+            max_cost: Some(max_cost),
+            error: Some(format!(
+                "Token 防爆破：近 24 小时花费 ¥{} ≥ ¥{}，暂停唤醒",
+                js::to_fixed(cost_n, 2),
+                js::to_fixed(max_cost, 2)
+            )),
+            ..WakeBudget::default()
+        };
+    }
+    WakeBudget {
+        blocked: false,
+        day_count: Some(day_count),
+        max_day: Some(max_day),
+        ..WakeBudget::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OutboundCheck {
+    pub blocked: bool,
+    pub next: f64,
+    pub max: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `evaluateOutbound` — surfcore `src/token-guard.js:95`. `used`/`count` are
+/// raw values (`Number()`-coerced; `undefined` → defaults 0 / 1 by caller).
+pub fn evaluate_outbound(used: f64, count: f64, guard: &TokenGuard) -> OutboundCheck {
+    let max = js::round(num(guard.max_outbound_per_turn, 8.0)).max(1.0);
+    let n = js::round(num(count, 1.0)).max(1.0);
+    let before = js::round(num(used, 0.0)).max(0.0);
+    let next = before + n;
+    if !guard.enabled || next <= max {
+        return OutboundCheck {
+            blocked: false,
+            next,
+            max,
+            error: None,
+        };
+    }
+    OutboundCheck {
+        blocked: true,
+        next,
+        max,
+        error: Some(format!(
+            "Token 防爆破：本次醒来最多发 {m} 条（已发 {b} 条）。内容太长请先总结/挑重点，不要拆成 10 条刷屏；超过 {m} 条会被硬拦，合并成几句或下次再说。",
+            m = js::num_to_string(max),
+            b = js::num_to_string(before)
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: f64 = 1_793_000_000_000.0;
+
+    #[test]
+    fn day_start_is_shanghai_midnight() {
+        let start = local_day_start(NOW, DEFAULT_TZ);
+        assert_eq!((start as i64 + 8 * 3_600_000) % 86_400_000, 0);
+        assert_eq!(
+            ms_until_next_local_day(NOW, DEFAULT_TZ),
+            start + 86_400_000.0 - NOW
+        );
+    }
+
+    #[test]
+    fn gap_blocks_unless_direct() {
+        let times = Val::Arr(vec![Val::Num(NOW - 30_000.0)]);
+        let g = TokenGuard::default();
+        let b = evaluate_wake_budget("group:1", &times, NOW, &g, &Val::Null, false, DEFAULT_TZ);
+        assert_eq!(b.reason, Some("gap"));
+        assert_eq!(b.retry_after_ms, Some(90_000.0));
+        let b = evaluate_wake_budget("group:1", &times, NOW, &g, &Val::Null, true, DEFAULT_TZ);
+        assert!(!b.blocked);
+    }
+
+    #[test]
+    fn outbound_cap() {
+        let g = TokenGuard::default();
+        assert!(!evaluate_outbound(7.0, 1.0, &g).blocked);
+        assert!(evaluate_outbound(8.0, 1.0, &g).blocked);
+    }
+}

@@ -114,12 +114,27 @@ static MODEL_CONFIG: LazyLock<Arc<RwLock<ModelConfig>>> = LazyLock::new(|| {
     ))
 });
 
+/// 社交引擎。`surf` 是 surfcore 机制的 1:1 移植（`plugins/surf`），尚未接入
+/// 运行时：P0 只解析这个键，值不改变任何行为。
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// 现有链路（默认）。
+    #[default]
+    Legacy,
+    /// surfcore 机制移植（未接线）。
+    Surf,
+}
+
 /// 模型配置结构体
 ///
 /// 包含机器人的所有配置信息，包括提示词和服务器配置
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[serde(default)]
 pub struct ModelConfig {
+    /// 社交引擎选择：`legacy`（现有链路，默认）或 `surf`（surfcore 机制移植，
+    /// 见 `plugins/surf`）。P0 只解析，不切换任何运行时行为。
+    engine: Engine,
     /// Canonical Yunxi identity and owner mapping.
     identity: IdentityConfig,
     /// 提示词配置
@@ -490,6 +505,11 @@ impl ModelConfig {
 
     pub fn model(&self) -> &CognitiveModelConfig {
         &self.model
+    }
+
+    /// 配置的社交引擎（`engine = "legacy" | "surf"`）。P0 仅用于启动日志。
+    pub fn engine(&self) -> Engine {
+        self.engine
     }
 
     pub fn admin(&self) -> &AdminConfig {
@@ -1075,6 +1095,20 @@ mod tests {
     use super::{ModelConfig, Prompt, ShadowPromotionScope};
     use config::{Config, FileFormat};
     use std::path::Path;
+
+    /// `engine` 缺省为 legacy；`surf` 可解析；其他值拒绝（P0 只解析）。
+    #[test]
+    fn engine_key_parses_and_defaults_to_legacy() {
+        use super::Engine;
+        let empty: ModelConfig = kovi::toml::from_str("").expect("空配置可解析");
+        assert_eq!(empty.engine(), Engine::Legacy);
+        let surf: ModelConfig = kovi::toml::from_str("engine = \"surf\"\n").expect("surf 可解析");
+        assert_eq!(surf.engine(), Engine::Surf);
+        let legacy: ModelConfig =
+            kovi::toml::from_str("engine = \"legacy\"\n").expect("legacy 可解析");
+        assert_eq!(legacy.engine(), Engine::Legacy);
+        assert!(kovi::toml::from_str::<ModelConfig>("engine = \"other\"\n").is_err());
+    }
 
     /// 主配置写入必须叠加磁盘上的运行时覆盖——那才是写完重新加载会得到的配置。
     ///

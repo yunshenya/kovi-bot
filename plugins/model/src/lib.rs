@@ -642,6 +642,14 @@ async fn main() {
         panic!("表情包记忆库初始化失败，拒绝写入 readiness: {error}");
     }
 
+    // 社交引擎选择（P0：只解析、只记录，不切换行为）。
+    match crate::config::get().engine() {
+        crate::config::Engine::Legacy => info!("社交引擎: legacy"),
+        crate::config::Engine::Surf => {
+            info!("社交引擎: surf（已配置，但 surf 引擎尚未接入运行时，仍走 legacy 链路）")
+        }
+    }
+
     // 表情包素材库目录：缺了就补建（幂等），部署完可以直接把素材丢进去，不必先
     // 手工 mkdir。建不出来**不 panic**——发表情包是可选能力，目录不可用只让她少一个
     // 出口，不该把整个机器人拦在 readiness 之外；但要在启动时把原因喊清楚。
