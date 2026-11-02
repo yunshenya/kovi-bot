@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! surfcore default configuration constants (reserved2 engine), copied
+//! verbatim from `loadConfig()` in surfcore `src/bridge.js` (59ec306).
+//! Each item cites the defining line. Persona-specific defaults
+//! (surfcore's 小鲸鱼 keyword list) are kept only as the parity reference;
+//! the live vocabulary comes from the role pack ([`crate::persona`]).
+
+/// `socialV2.autoReplyCheckMs` — surfcore `src/bridge.js:892`.
+pub const AUTO_REPLY_CHECK_MS: f64 = 30000.0;
+/// `socialV2.wake.defaultMode` — surfcore `src/bridge.js:928`.
+pub const WAKE_DEFAULT_MODE: &str = "diving";
+/// `socialV2.wake.preSleepWaitMs` — surfcore `src/bridge.js:930`.
+pub const PRE_SLEEP_WAIT_MS: f64 = 300000.0;
+/// `socialV2.wake.recommendedDefaultInfinite` — surfcore `src/bridge.js:931`.
+pub const RECOMMENDED_DEFAULT_INFINITE: bool = true;
+/// `socialV2.wake.sleepMinMs` — surfcore `src/bridge.js:932`.
+pub const SLEEP_MIN_MS: f64 = 60000.0;
+/// `socialV2.wake.recommendedSleepMinMs` — surfcore `src/bridge.js:934`.
+pub const RECOMMENDED_SLEEP_MIN_MS: f64 = 300000.0;
+/// `socialV2.wake.recommendedSleepMaxMs` — surfcore `src/bridge.js:935`.
+pub const RECOMMENDED_SLEEP_MAX_MS: f64 = 7200000.0;
+/// `socialV2.wake.recommendedProbability` — surfcore `src/bridge.js:936`.
+pub const RECOMMENDED_PROBABILITY: f64 = 0.05;
+/// `socialV2.wake.maxWakePerMinute` — surfcore `src/bridge.js:944`.
+pub const MAX_WAKE_PER_MINUTE: f64 = 1.0;
+/// `socialV2.wake.maxWakePerHour` — surfcore `src/bridge.js:945`.
+pub const MAX_WAKE_PER_HOUR: f64 = 12.0;
+/// `socialV2.wake.noActionLimit` — surfcore `src/bridge.js:946`.
+pub const NO_ACTION_LIMIT: f64 = 3.0;
+/// `socialV2.wake.backlogMaxSessions` — surfcore `src/bridge.js:949`.
+pub const BACKLOG_MAX_SESSIONS: f64 = 3.0;
+/// `socialV2.wake.maxWakeConfigReminders` — surfcore `src/bridge.js:950`.
+pub const MAX_WAKE_CONFIG_REMINDERS: f64 = 2.0;
+/// `socialV2.send.burstMaxMessages` — surfcore `src/bridge.js:954`.
+pub const BURST_MAX_MESSAGES: f64 = 8.0;
+/// `socialV2.send.burstIntervalMinMs` — surfcore `src/bridge.js:955`.
+pub const BURST_INTERVAL_MIN_MS: f64 = 1000.0;
+/// `socialV2.send.burstIntervalMaxMs` — surfcore `src/bridge.js:956`.
+pub const BURST_INTERVAL_MAX_MS: f64 = 3000.0;
+/// `socialV2.send.longGapProbability` — surfcore `src/bridge.js:957`.
+pub const LONG_GAP_PROBABILITY: f64 = 0.2;
+/// `socialV2.send.longGapMinMs` — surfcore `src/bridge.js:958`.
+pub const LONG_GAP_MIN_MS: f64 = 5000.0;
+/// `socialV2.send.longGapMaxMs` — surfcore `src/bridge.js:959`.
+pub const LONG_GAP_MAX_MS: f64 = 10000.0;
+/// `socialV2.send.maxSendPerMinute` — surfcore `src/bridge.js:960`.
+pub const MAX_SEND_PER_MINUTE: f64 = 8.0;
+/// `socialV2.send.maxSendPerHour` — surfcore `src/bridge.js:961`.
+pub const MAX_SEND_PER_HOUR: f64 = 60.0;
+/// `socialV2.send.maxMessageChars` — surfcore `src/bridge.js:962`.
+pub const MAX_MESSAGE_CHARS: f64 = 500.0;
+/// `socialV2.send.maxGapMs` — surfcore `src/bridge.js:963`.
+pub const MAX_GAP_MS: f64 = 10000.0;
+/// `socialV2.send.gapBaseMs` — surfcore `src/bridge.js:964`.
+pub const GAP_BASE_MS: f64 = 800.0;
+/// `socialV2.send.gapPerCharMs` — surfcore `src/bridge.js:965`.
+pub const GAP_PER_CHAR_MS: f64 = 20.0;
+/// `socialV2.wait.defaultMs` — surfcore `src/bridge.js:979`.
+pub const WAIT_DEFAULT_MS: f64 = 30000.0;
+/// `socialV2.wait.minMs` — surfcore `src/bridge.js:980`.
+pub const WAIT_MIN_MS: f64 = 5000.0;
+/// `socialV2.wait.maxMs` — surfcore `src/bridge.js:981`.
+pub const WAIT_MAX_MS: f64 = 600000.0;
+/// `socialV2.wait.defaultQuietMs` — surfcore `src/bridge.js:982`.
+pub const WAIT_DEFAULT_QUIET_MS: f64 = 8000.0;
+/// `socialV2.wait.minQuietAfterNewMs` — surfcore `src/bridge.js:983`.
+pub const WAIT_MIN_QUIET_AFTER_NEW_MS: f64 = 10000.0;
+/// `socialV2.sticker.promptMaxStickers` — surfcore `src/bridge.js:990`.
+pub const STICKER_PROMPT_MAX: f64 = 8.0;
+/// `socialV2.proactive.checkIntervalMinMs` — surfcore `src/bridge.js:1000`.
+pub const PROACTIVE_CHECK_MIN_MS: f64 = 1_800_000.0;
+/// `socialV2.proactive.checkIntervalMaxMs` — surfcore `src/bridge.js:1001`.
+pub const PROACTIVE_CHECK_MAX_MS: f64 = 5_400_000.0;
+/// `socialV2.proactive.idleThresholdMs` — surfcore `src/bridge.js:1002`.
+pub const PROACTIVE_IDLE_THRESHOLD_MS: f64 = 900_000.0;
+/// `socialV2.proactive.probability` — surfcore `src/bridge.js:1003`.
+pub const PROACTIVE_PROBABILITY: f64 = 0.3;
+/// `socialV2.context.recentLimit` — surfcore `src/bridge.js:1010`.
+pub const CONTEXT_RECENT_LIMIT: f64 = 100.0;
+/// `socialV2.context.unreadLimit` — surfcore `src/bridge.js:1011`.
+pub const CONTEXT_UNREAD_LIMIT: f64 = 30.0;
+/// `socialV2.context.contextWindow` — surfcore `src/bridge.js:1012`.
+pub const CONTEXT_WINDOW: f64 = 20.0;
+/// `socialV2.context.wakeMessageLimit` — surfcore `src/bridge.js:1014`.
+pub const WAKE_MESSAGE_LIMIT: f64 = 12.0;
+/// `socialV2.context.wakeRecentLimit` — surfcore `src/bridge.js:1015`.
+pub const WAKE_RECENT_LIMIT: f64 = 4.0;
+/// `socialV2.context.wakeMaxChars` — surfcore `src/bridge.js:1016`.
+pub const WAKE_MAX_CHARS: f64 = 6000.0;
+/// `socialV2.context.wakeFoldOld` — surfcore `src/bridge.js:1019`.
+pub const WAKE_FOLD_OLD: bool = true;
+/// `socialV2.history.limit` — surfcore `src/bridge.js:1025`.
+pub const HISTORY_LIMIT: f64 = 30.0;
+/// `socialV2.history.maxAgeMinutes` — surfcore `src/bridge.js:1026`.
+pub const HISTORY_MAX_AGE_MINUTES: f64 = 720.0;
+/// `socialV2.initialPromptMaxChars` — surfcore `src/bridge.js:1032`.
+pub const INITIAL_PROMPT_MAX_CHARS: f64 = 2000.0;
+/// `socialV2.media.maxBytes` — surfcore `src/bridge.js:1036`.
+pub const MEDIA_MAX_BYTES: f64 = 8_388_608.0;
+/// `socialV2.media.maxPixels` — surfcore `src/bridge.js:1037`.
+pub const MEDIA_MAX_PIXELS: f64 = 64_000_000.0;
+/// `socialV2.media.maxCount` — surfcore `src/bridge.js:1038`.
+pub const MEDIA_MAX_COUNT: f64 = 5.0;
+/// `socialV2.wake.recommendedKeywords` (小鲸鱼 persona; parity reference only) — surfcore `src/bridge.js:937`.
+pub const SURFCORE_RECOMMENDED_KEYWORDS: [&str; 16] = [
+    "小鲸鱼",
+    "DeepSeek",
+    "deepseek",
+    "DS",
+    "D老师",
+    "d老师",
+    "D指导",
+    "d指导",
+    "D师傅",
+    "d师傅",
+    "深度求索",
+    "大肥鱼",
+    "鲸鱼",
+    "DeepSeek V3",
+    "DeepSeek R1",
+    "R1",
+];
+/// `social.mustReplyKeywords` (小鲸鱼 persona; parity reference only) — surfcore `src/bridge.js:880`.
+pub const SURFCORE_MUST_REPLY_KEYWORDS: [&str; 6] =
+    ["deepseek", "小鲸鱼", "大肥鱼", "鲸鱼", "d指导", "在吗"];
+/// per-session media store cap — surfcore `src/bridge.js:9377`.
+pub const MAX_MEDIA_STORE_PER_KEY: f64 = 500.0;
+/// busy-period pending wake reasons cap — surfcore `src/bridge.js:13741`.
+pub const PENDING_WAKE_REASONS_MAX: usize = 20;
+/// mode refresh / health poll — surfcore `src/bridge.js:3698`.
+pub const CHECK_DSH_INTERVAL_MS: f64 = 5000.0;
+/// history catch-up throttle — surfcore `src/bridge.js:14052`.
+pub const HISTORY_CATCHUP_THROTTLE_MS: f64 = 10000.0;
+/// `SLANG_MAX_ENTRIES` — surfcore `src/slang-learner.js:46`.
+pub const SLANG_MAX_ENTRIES: f64 = 2000.0;

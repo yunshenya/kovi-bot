@@ -1,0 +1,5555 @@
+{
+ "surfcoreCommit": "59ec306",
+ "sources": {
+  "bridge.js:randInt": 9931,
+  "bridge.js:WAKE_PRIORITY": 13924,
+  "bridge.js:computeGapsV2": 9693,
+  "bridge.js:splitLongSegment": 8984,
+  "bridge.js:isDirectedAtAi": 11188,
+  "bridge.js:evaluateWakeTriggerV2": 13280,
+  "bridge.js:rateLimit": 13753,
+  "bridge.js:batchMs": 13989
+ },
+ "results": {
+  "0001-isHardDirectWakeReason": {
+   "ok": true
+  },
+  "0002-isHardDirectWakeReason": {
+   "ok": true
+  },
+  "0003-isHardDirectWakeReason": {
+   "ok": true
+  },
+  "0004-isHardDirectWakeReason": {
+   "ok": true
+  },
+  "0005-isHardDirectWakeReason": {
+   "ok": true
+  },
+  "0006-isHardDirectWakeReason": {
+   "ok": false
+  },
+  "0007-isHardDirectWakeReason": {
+   "ok": false
+  },
+  "0008-isHardDirectWakeReason": {
+   "ok": true
+  },
+  "0009-isHardDirectWakeReason": {
+   "ok": false
+  },
+  "0010-isHardDirectWakeReason": {
+   "ok": false
+  },
+  "0011-isHardDirectWakeReason": {
+   "ok": false
+  },
+  "0012-isHardDirectWakeReason": {
+   "ok": false
+  },
+  "0013-hasStrictDirectUnread": {
+   "ok": false
+  },
+  "0014-hasStrictDirectUnread": {
+   "ok": true
+  },
+  "0015-hasStrictDirectUnread": {
+   "ok": false
+  },
+  "0016-hasStrictDirectUnread": {
+   "ok": true
+  },
+  "0017-hasStrictDirectUnread": {
+   "ok": false
+  },
+  "0018-hasStrictDirectUnread": {
+   "ok": true
+  },
+  "0019-hasStrictDirectUnread": {
+   "ok": false
+  },
+  "0020-hasStrictDirectUnread": {
+   "ok": true
+  },
+  "0021-hasStrictDirectUnread": {
+   "ok": false
+  },
+  "0022-normalizeGroupPolicy": {
+   "ok": {
+    "version": 1,
+    "enabled": true,
+    "largeThreshold": 200,
+    "activeWindowMs": 600000,
+    "activeMessageThreshold": 60,
+    "overrides": {}
+   }
+  },
+  "0023-normalizeGroupPolicy": {
+   "ok": {
+    "version": 1,
+    "enabled": true,
+    "largeThreshold": 200,
+    "activeWindowMs": 600000,
+    "activeMessageThreshold": 60,
+    "overrides": {}
+   }
+  },
+  "0024-normalizeGroupPolicy": {
+   "ok": {
+    "version": 1,
+    "enabled": false,
+    "largeThreshold": 200,
+    "activeWindowMs": 600000,
+    "activeMessageThreshold": 60,
+    "overrides": {}
+   }
+  },
+  "0025-normalizeGroupPolicy": {
+   "ok": {
+    "version": 1,
+    "enabled": true,
+    "largeThreshold": 20,
+    "activeWindowMs": 60000,
+    "activeMessageThreshold": 5000,
+    "overrides": {}
+   }
+  },
+  "0026-normalizeGroupPolicy": {
+   "ok": {
+    "version": 1,
+    "enabled": true,
+    "largeThreshold": 300,
+    "activeWindowMs": 600000,
+    "activeMessageThreshold": 60,
+    "overrides": {
+     "group:123": "large"
+    }
+   }
+  },
+  "0027-normalizeGroupPolicy": {
+   "ok": {
+    "version": 1,
+    "enabled": true,
+    "largeThreshold": 200,
+    "activeWindowMs": 600000,
+    "activeMessageThreshold": 13,
+    "overrides": {}
+   }
+  },
+  "0028-groupTier": {
+   "ok": {
+    "tier": "small",
+    "source": "default",
+    "large": false,
+    "memberCount": 10,
+    "activityCount": 5
+   }
+  },
+  "0029-groupTier": {
+   "ok": {
+    "tier": "large",
+    "source": "memberCount",
+    "large": true,
+    "memberCount": 200,
+    "activityCount": 0
+   }
+  },
+  "0030-groupTier": {
+   "ok": {
+    "tier": "large",
+    "source": "activity",
+    "large": true,
+    "memberCount": 199,
+    "activityCount": 60
+   }
+  },
+  "0031-groupTier": {
+   "ok": {
+    "tier": "small",
+    "source": "default",
+    "large": false,
+    "memberCount": 199,
+    "activityCount": 59
+   }
+  },
+  "0032-groupTier": {
+   "ok": {
+    "tier": "large",
+    "source": "override",
+    "large": true,
+    "memberCount": 1,
+    "activityCount": 0
+   }
+  },
+  "0033-groupTier": {
+   "ok": {
+    "tier": "small",
+    "source": "override",
+    "large": false,
+    "memberCount": 900,
+    "activityCount": 0
+   }
+  },
+  "0034-groupTier": {
+   "ok": {
+    "tier": "small",
+    "source": "disabled",
+    "large": false,
+    "memberCount": 900,
+    "activityCount": 900
+   }
+  },
+  "0035-shouldSkipTriggerForTier": {
+   "ok": true
+  },
+  "0036-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0037-shouldSkipTriggerForTier": {
+   "ok": true
+  },
+  "0038-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0039-shouldSkipTriggerForTier": {
+   "ok": true
+  },
+  "0040-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0041-shouldSkipTriggerForTier": {
+   "ok": true
+  },
+  "0042-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0043-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0044-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0045-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0046-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0047-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0048-shouldSkipTriggerForTier": {
+   "ok": false
+  },
+  "0049-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0050-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0051-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0052-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0053-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0054-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0055-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0056-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0057-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0058-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0059-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0060-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0061-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0062-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0063-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0064-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0065-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0066-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0067-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0068-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0069-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0070-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0071-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0072-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0073-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0074-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0075-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0076-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0077-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0078-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0079-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0080-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0081-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0082-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0083-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0084-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0085-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0086-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0087-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0088-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0089-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0090-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0091-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0092-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0093-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0094-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0095-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0096-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0097-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0098-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0099-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0100-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0101-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0102-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0103-looksLikeUnfinished": {
+   "ok": false
+  },
+  "0104-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0105-looksLikeUnfinished": {
+   "ok": true
+  },
+  "0106-sensitiveTest": {
+   "ok": false
+  },
+  "0107-sensitiveTest": {
+   "ok": false
+  },
+  "0108-sensitiveTest": {
+   "ok": false
+  },
+  "0109-sensitiveTest": {
+   "ok": false
+  },
+  "0110-sensitiveTest": {
+   "ok": false
+  },
+  "0111-sensitiveTest": {
+   "ok": false
+  },
+  "0112-sensitiveTest": {
+   "ok": false
+  },
+  "0113-sensitiveTest": {
+   "ok": false
+  },
+  "0114-sensitiveTest": {
+   "ok": false
+  },
+  "0115-sensitiveTest": {
+   "ok": false
+  },
+  "0116-sensitiveTest": {
+   "ok": false
+  },
+  "0117-sensitiveTest": {
+   "ok": false
+  },
+  "0118-sensitiveTest": {
+   "ok": false
+  },
+  "0119-sensitiveTest": {
+   "ok": false
+  },
+  "0120-sensitiveTest": {
+   "ok": false
+  },
+  "0121-sensitiveTest": {
+   "ok": false
+  },
+  "0122-sensitiveTest": {
+   "ok": false
+  },
+  "0123-sensitiveTest": {
+   "ok": false
+  },
+  "0124-sensitiveTest": {
+   "ok": false
+  },
+  "0125-sensitiveTest": {
+   "ok": false
+  },
+  "0126-sensitiveTest": {
+   "ok": false
+  },
+  "0127-sensitiveTest": {
+   "ok": false
+  },
+  "0128-sensitiveTest": {
+   "ok": false
+  },
+  "0129-sensitiveTest": {
+   "ok": false
+  },
+  "0130-sensitiveTest": {
+   "ok": false
+  },
+  "0131-sensitiveTest": {
+   "ok": false
+  },
+  "0132-sensitiveTest": {
+   "ok": false
+  },
+  "0133-sensitiveTest": {
+   "ok": false
+  },
+  "0134-sensitiveTest": {
+   "ok": false
+  },
+  "0135-sensitiveTest": {
+   "ok": false
+  },
+  "0136-sensitiveTest": {
+   "ok": false
+  },
+  "0137-sensitiveTest": {
+   "ok": false
+  },
+  "0138-sensitiveTest": {
+   "ok": false
+  },
+  "0139-sensitiveTest": {
+   "ok": false
+  },
+  "0140-sensitiveTest": {
+   "ok": false
+  },
+  "0141-sensitiveTest": {
+   "ok": false
+  },
+  "0142-sensitiveTest": {
+   "ok": false
+  },
+  "0143-sensitiveTest": {
+   "ok": false
+  },
+  "0144-sensitiveTest": {
+   "ok": true
+  },
+  "0145-sensitiveTest": {
+   "ok": true
+  },
+  "0146-sensitiveTest": {
+   "ok": true
+  },
+  "0147-sensitiveTest": {
+   "ok": true
+  },
+  "0148-sensitiveTest": {
+   "ok": true
+  },
+  "0149-sensitiveTest": {
+   "ok": false
+  },
+  "0150-sensitiveTest": {
+   "ok": true
+  },
+  "0151-sensitiveTest": {
+   "ok": true
+  },
+  "0152-sensitiveTest": {
+   "ok": true
+  },
+  "0153-sensitiveTest": {
+   "ok": false
+  },
+  "0154-sensitiveTest": {
+   "ok": false
+  },
+  "0155-sensitiveTest": {
+   "ok": false
+  },
+  "0156-sensitiveTest": {
+   "ok": false
+  },
+  "0157-sensitiveTest": {
+   "ok": false
+  },
+  "0158-sensitiveTest": {
+   "ok": false
+  },
+  "0159-sensitiveTest": {
+   "ok": false
+  },
+  "0160-sensitiveTest": {
+   "ok": false
+  },
+  "0161-sensitiveTest": {
+   "ok": false
+  },
+  "0162-sensitiveTest": {
+   "ok": false
+  },
+  "0163-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 0,
+    "maxDay": 20
+   }
+  },
+  "0164-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "day",
+    "dayCount": 20,
+    "maxDay": 20,
+    "retryAfterMs": 30400000,
+    "error": "Token 防爆破：这个会话今天已经醒了 20/20 次，今天不再自动唤醒（@ / 叫名字 / 提问不受限）"
+   }
+  },
+  "0165-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 20,
+    "maxDay": 20
+   }
+  },
+  "0166-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "day",
+    "dayCount": 20,
+    "maxDay": 20,
+    "retryAfterMs": 30400000,
+    "error": "Token 防爆破：这个会话今天已经醒了 20/20 次，今天不再自动唤醒（@ / 叫名字 / 提问不受限）"
+   }
+  },
+  "0167-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "day",
+    "dayCount": 10,
+    "maxDay": 10,
+    "retryAfterMs": 30400000,
+    "error": "Token 防爆破：这个会话今天已经醒了 10/10 次，今天不再自动唤醒（@ / 叫名字 / 提问不受限）"
+   }
+  },
+  "0168-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 9,
+    "maxDay": 10
+   }
+  },
+  "0169-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "gap",
+    "retryAfterMs": 90000,
+    "error": "Token 防爆破：同一会话两次苏醒至少隔 120 秒"
+   }
+  },
+  "0170-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 1,
+    "maxDay": 20
+   }
+  },
+  "0171-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "gap",
+    "retryAfterMs": 90000,
+    "error": "Token 防爆破：同一会话两次苏醒至少隔 120 秒"
+   }
+  },
+  "0172-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "cost",
+    "cost": 8,
+    "maxCost": 8,
+    "error": "Token 防爆破：近 24 小时花费 ¥8.00 ≥ ¥8.00，暂停唤醒"
+   }
+  },
+  "0173-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 1,
+    "maxDay": 20
+   }
+  },
+  "0174-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "cost",
+    "cost": 12.345,
+    "maxCost": 10.5,
+    "error": "Token 防爆破：近 24 小时花费 ¥12.35 ≥ ¥10.50，暂停唤醒"
+   }
+  },
+  "0175-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false
+   }
+  },
+  "0176-evaluateWakeBudget": {
+   "ok": {
+    "blocked": true,
+    "reason": "gap",
+    "retryAfterMs": 119000,
+    "error": "Token 防爆破：同一会话两次苏醒至少隔 120 秒"
+   }
+  },
+  "0177-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 0,
+    "maxDay": 1
+   }
+  },
+  "0178-evaluateWakeBudget": {
+   "ok": {
+    "blocked": false,
+    "dayCount": 0,
+    "maxDay": 0
+   }
+  },
+  "0179-evaluateOutbound": {
+   "ok": {
+    "blocked": false,
+    "next": 1,
+    "max": 8
+   }
+  },
+  "0180-evaluateOutbound": {
+   "ok": {
+    "blocked": false,
+    "next": 8,
+    "max": 8
+   }
+  },
+  "0181-evaluateOutbound": {
+   "ok": {
+    "blocked": true,
+    "next": 9,
+    "max": 8,
+    "error": "Token 防爆破：本次醒来最多发 8 条（已发 8 条）。内容太长请先总结/挑重点，不要拆成 10 条刷屏；超过 8 条会被硬拦，合并成几句或下次再说。"
+   }
+  },
+  "0182-evaluateOutbound": {
+   "ok": {
+    "blocked": true,
+    "next": 9,
+    "max": 8,
+    "error": "Token 防爆破：本次醒来最多发 8 条（已发 3 条）。内容太长请先总结/挑重点，不要拆成 10 条刷屏；超过 8 条会被硬拦，合并成几句或下次再说。"
+   }
+  },
+  "0183-evaluateOutbound": {
+   "ok": {
+    "blocked": false,
+    "next": 1,
+    "max": 8
+   }
+  },
+  "0184-evaluateOutbound": {
+   "ok": {
+    "blocked": false,
+    "next": 5,
+    "max": 8
+   }
+  },
+  "0185-evaluateOutbound": {
+   "ok": {
+    "blocked": false,
+    "next": 101,
+    "max": 8
+   }
+  },
+  "0186-evaluateOutbound": {
+   "ok": {
+    "blocked": true,
+    "next": 2,
+    "max": 1,
+    "error": "Token 防爆破：本次醒来最多发 1 条（已发 1 条）。内容太长请先总结/挑重点，不要拆成 10 条刷屏；超过 1 条会被硬拦，合并成几句或下次再说。"
+   }
+  },
+  "0187-evaluateOutbound": {
+   "ok": {
+    "blocked": false,
+    "next": 2,
+    "max": 2
+   }
+  },
+  "0188-localDayStart": {
+   "ok": 1792944000000
+  },
+  "0189-msUntilNextLocalDay": {
+   "ok": 30400000
+  },
+  "0190-localDayStart": {
+   "ok": 1792944000000
+  },
+  "0191-msUntilNextLocalDay": {
+   "ok": 86400000
+  },
+  "0192-localDayStart": {
+   "ok": 1792857600000
+  },
+  "0193-msUntilNextLocalDay": {
+   "ok": 1000
+  },
+  "0194-localDayStart": {
+   "ok": 1792944000000
+  },
+  "0195-msUntilNextLocalDay": {
+   "ok": 1000
+  },
+  "0196-localDayStart": {
+   "ok": 1798732800000
+  },
+  "0197-msUntilNextLocalDay": {
+   "ok": 86400000
+  },
+  "0198-turnGuardScript": {
+   "ok": [
+    {
+     "config": {
+      "maxSteps": 40,
+      "maxRepeatedErrors": 3
+     }
+    },
+    {
+     "op": "begin",
+     "result": {
+      "steps": 0,
+      "stopped": false
+     },
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 1,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 2,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 3,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 4,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 5,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 6,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 7,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 8,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 9,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 10,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 11,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 12,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 13,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 14,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 15,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 16,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 17,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 18,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 19,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 20,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 21,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 22,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 23,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 24,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 25,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 26,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 27,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 28,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 29,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 30,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 31,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 32,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 33,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 34,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 35,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 36,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 37,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 38,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 39,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 40,
+     "stopped": false
+    },
+    {
+     "op": "step",
+     "result": {
+      "code": "TURN_STEPS_EXCEEDED",
+      "reason": "单轮工具步数超过 40",
+      "evidence": {
+       "steps": 41,
+       "maxSteps": 40
+      }
+     },
+     "steps": 41,
+     "stopped": true
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 41,
+     "stopped": true
+    }
+   ]
+  },
+  "0199-turnGuardScript": {
+   "ok": [
+    {
+     "config": {
+      "maxSteps": 3,
+      "maxRepeatedErrors": 2
+     }
+    },
+    {
+     "op": "begin",
+     "result": {
+      "steps": 0,
+      "stopped": false
+     },
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": {
+      "code": "TURN_REPEATED_TOOL_ERROR",
+      "reason": "同一工具错误连续出现 2 次",
+      "evidence": {
+       "tool": "qq_x",
+       "fingerprint": "qq_x:timeout after # ms",
+       "count": 2,
+       "maxRepeatedErrors": 2
+      }
+     },
+     "steps": 0,
+     "stopped": true
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 0,
+     "stopped": true
+    }
+   ]
+  },
+  "0200-turnGuardScript": {
+   "ok": [
+    {
+     "config": {
+      "maxSteps": 40,
+      "maxRepeatedErrors": 3
+     }
+    },
+    {
+     "op": "begin",
+     "result": {
+      "steps": 0,
+      "stopped": false
+     },
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": {
+      "code": "TURN_REPEATED_TOOL_ERROR",
+      "reason": "同一工具错误连续出现 3 次",
+      "evidence": {
+       "tool": "qq_y",
+       "fingerprint": "qq_y:ECONNRESET #",
+       "count": 3,
+       "maxRepeatedErrors": 3
+      }
+     },
+     "steps": 0,
+     "stopped": true
+    }
+   ]
+  },
+  "0201-turnGuardScript": {
+   "ok": [
+    {
+     "config": {
+      "maxSteps": 40,
+      "maxRepeatedErrors": 3
+     }
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": null,
+     "stopped": null
+    },
+    {
+     "op": "begin",
+     "result": {
+      "steps": 0,
+      "stopped": false
+     },
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "budget",
+     "result": {
+      "code": "TURN_BUDGET_EXHAUSTED",
+      "reason": "回合进行中每日额度已耗尽",
+      "evidence": {
+       "hits": [
+        {
+         "scope": "qq"
+        }
+       ]
+      }
+     },
+     "steps": 0,
+     "stopped": true
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": 0,
+     "stopped": true
+    },
+    {
+     "op": "budget",
+     "result": null,
+     "steps": 0,
+     "stopped": true
+    },
+    {
+     "op": "end",
+     "result": null,
+     "steps": null,
+     "stopped": null
+    },
+    {
+     "op": "step",
+     "result": null,
+     "steps": null,
+     "stopped": null
+    },
+    {
+     "op": "begin",
+     "result": {
+      "steps": 0,
+      "stopped": false
+     },
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    }
+   ]
+  },
+  "0202-turnGuardScript": {
+   "ok": [
+    {
+     "config": {
+      "maxSteps": 40,
+      "maxRepeatedErrors": 1
+     }
+    },
+    {
+     "op": "begin",
+     "result": {
+      "steps": 0,
+      "stopped": false
+     },
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": null,
+     "steps": 0,
+     "stopped": false
+    },
+    {
+     "op": "error",
+     "result": {
+      "code": "TURN_REPEATED_TOOL_ERROR",
+      "reason": "同一工具错误连续出现 1 次",
+      "evidence": {
+       "tool": "t",
+       "fingerprint": "t:some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err x some err ",
+       "count": 1,
+       "maxRepeatedErrors": 1
+      }
+     },
+     "steps": 0,
+     "stopped": true
+    }
+   ]
+  },
+  "0203-isExpectedToolError": {
+   "ok": true
+  },
+  "0204-isExpectedToolError": {
+   "ok": true
+  },
+  "0205-isExpectedToolError": {
+   "ok": true
+  },
+  "0206-isExpectedToolError": {
+   "ok": false
+  },
+  "0207-isExpectedToolError": {
+   "ok": false
+  },
+  "0208-isExpectedToolError": {
+   "ok": false
+  },
+  "0209-isExpectedToolError": {
+   "ok": true
+  },
+  "0210-isExpectedToolError": {
+   "ok": false
+  },
+  "0211-normalizeQqFishGuard": {
+   "ok": {
+    "enabled": true,
+    "windowMs": 600000,
+    "cooldownMs": 600000,
+    "maxFish": 5,
+    "maxConsecutiveFish": 5,
+    "singleFishMaxConsecutive": 5,
+    "maxFishMessages": 8,
+    "maxFishRatio": 0.6,
+    "minSample": 8,
+    "minFishSendersForRatio": 2,
+    "groupNestMaxFish": 3,
+    "groupNestIds": [],
+    "namePrefixes": [],
+    "nameContains": [
+     "肥鱼"
+    ],
+    "nameSuffixes": [
+     "肥鱼",
+     "fish",
+     "鱼"
+    ],
+    "groupNameSuffixes": [
+     "肥鱼",
+     "fish"
+    ],
+    "exemptNames": [],
+    "exemptIds": [],
+    "fishIds": [],
+    "bypassDirectAddress": true,
+    "blockSends": true
+   }
+  },
+  "0212-normalizeQqFishGuard": {
+   "ok": {
+    "enabled": true,
+    "windowMs": 600000,
+    "cooldownMs": 600000,
+    "maxFish": 5,
+    "maxConsecutiveFish": 5,
+    "singleFishMaxConsecutive": 5,
+    "maxFishMessages": 8,
+    "maxFishRatio": 0.6,
+    "minSample": 8,
+    "minFishSendersForRatio": 2,
+    "groupNestMaxFish": 3,
+    "groupNestIds": [],
+    "namePrefixes": [],
+    "nameContains": [
+     "肥鱼"
+    ],
+    "nameSuffixes": [
+     "肥鱼",
+     "fish",
+     "鱼"
+    ],
+    "groupNameSuffixes": [
+     "肥鱼",
+     "fish"
+    ],
+    "exemptNames": [],
+    "exemptIds": [],
+    "fishIds": [],
+    "bypassDirectAddress": true,
+    "blockSends": true
+   }
+  },
+  "0213-normalizeQqFishGuard": {
+   "ok": {
+    "enabled": true,
+    "windowMs": 60000,
+    "cooldownMs": 600000,
+    "maxFish": 20,
+    "maxConsecutiveFish": 5,
+    "singleFishMaxConsecutive": 5,
+    "maxFishMessages": 8,
+    "maxFishRatio": 1,
+    "minSample": 8,
+    "minFishSendersForRatio": 2,
+    "groupNestMaxFish": 3,
+    "groupNestIds": [
+     "987654"
+    ],
+    "namePrefixes": [
+     "鲸",
+     "鲨"
+    ],
+    "nameContains": [
+     "肥鱼"
+    ],
+    "nameSuffixes": [
+     "肥鱼",
+     "fish",
+     "鱼"
+    ],
+    "groupNameSuffixes": [
+     "肥鱼",
+     "fish"
+    ],
+    "exemptNames": [],
+    "exemptIds": [
+     "10001"
+    ],
+    "fishIds": [
+     "12345"
+    ],
+    "bypassDirectAddress": true,
+    "blockSends": true
+   }
+  },
+  "0214-normalizeQqFishGuard": {
+   "ok": {
+    "enabled": true,
+    "windowMs": 600000,
+    "cooldownMs": 60000,
+    "maxFish": 5,
+    "maxConsecutiveFish": 5,
+    "singleFishMaxConsecutive": 5,
+    "maxFishMessages": 8,
+    "maxFishRatio": 0.6,
+    "minSample": 8,
+    "minFishSendersForRatio": 2,
+    "groupNestMaxFish": 3,
+    "groupNestIds": [],
+    "namePrefixes": [],
+    "nameContains": [
+     "肥鱼"
+    ],
+    "nameSuffixes": [],
+    "groupNameSuffixes": [
+     "肥鱼",
+     "fish"
+    ],
+    "exemptNames": [],
+    "exemptIds": [],
+    "fishIds": [],
+    "bypassDirectAddress": false,
+    "blockSends": true
+   }
+  },
+  "0215-normalizeQqFishGuard": {
+   "ok": {
+    "enabled": true,
+    "windowMs": 1800000,
+    "cooldownMs": 1800000,
+    "maxFish": 5,
+    "maxConsecutiveFish": 5,
+    "singleFishMaxConsecutive": 5,
+    "maxFishMessages": 8,
+    "maxFishRatio": 0.6,
+    "minSample": 8,
+    "minFishSendersForRatio": 2,
+    "groupNestMaxFish": 3,
+    "groupNestIds": [],
+    "namePrefixes": [],
+    "nameContains": [
+     "肥鱼"
+    ],
+    "nameSuffixes": [
+     "肥鱼",
+     "fish",
+     "鱼"
+    ],
+    "groupNameSuffixes": [
+     "肥鱼",
+     "fish"
+    ],
+    "exemptNames": [],
+    "exemptIds": [],
+    "fishIds": [],
+    "bypassDirectAddress": true,
+    "blockSends": true
+   }
+  },
+  "0216-isFishName": {
+   "ok": true
+  },
+  "0217-isFishName": {
+   "ok": true
+  },
+  "0218-isFishName": {
+   "ok": true
+  },
+  "0219-isFishName": {
+   "ok": true
+  },
+  "0220-isFishName": {
+   "ok": true
+  },
+  "0221-isFishName": {
+   "ok": true
+  },
+  "0222-isFishName": {
+   "ok": false
+  },
+  "0223-isFishName": {
+   "ok": false
+  },
+  "0224-isFishName": {
+   "ok": true
+  },
+  "0225-isFishName": {
+   "ok": true
+  },
+  "0226-isFishName": {
+   "ok": false
+  },
+  "0227-isFishName": {
+   "ok": true
+  },
+  "0228-isFishName": {
+   "ok": true
+  },
+  "0229-isFishName": {
+   "ok": false
+  },
+  "0230-isFishName": {
+   "ok": true
+  },
+  "0231-isFishGroupName": {
+   "ok": false
+  },
+  "0232-isFishGroupName": {
+   "ok": true
+  },
+  "0233-isFishGroupName": {
+   "ok": true
+  },
+  "0234-isFishGroupName": {
+   "ok": false
+  },
+  "0235-isFishGroupName": {
+   "ok": false
+  },
+  "0236-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 4,
+    "fishMessages": 5,
+    "totalMessages": 6,
+    "fishRatio": 0.8333333333333334,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼",
+     "摸鱼",
+     "鱿鱼",
+     "肥鱼a",
+     "小fish"
+    ]
+   }
+  },
+  "0237-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": true,
+    "reason": "fish-streak-single",
+    "fishCount": 1,
+    "fishMessages": 5,
+    "totalMessages": 5,
+    "fishRatio": 1,
+    "consecutiveFish": 5,
+    "consecutiveFishSenders": 1,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼"
+    ]
+   }
+  },
+  "0238-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": true,
+    "reason": "fish-streak",
+    "fishCount": 2,
+    "fishMessages": 5,
+    "totalMessages": 5,
+    "fishRatio": 1,
+    "consecutiveFish": 5,
+    "consecutiveFishSenders": 2,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼",
+     "摸鱼"
+    ]
+   }
+  },
+  "0239-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": true,
+    "reason": "fish-ratio",
+    "fishCount": 2,
+    "fishMessages": 10,
+    "totalMessages": 13,
+    "fishRatio": 0.7692307692307693,
+    "consecutiveFish": 1,
+    "consecutiveFishSenders": 1,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼",
+     "摸鱼"
+    ]
+   }
+  },
+  "0240-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 2,
+    "fishMessages": 2,
+    "totalMessages": 3,
+    "fishRatio": 0.6666666666666666,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼",
+     "摸鱼"
+    ]
+   }
+  },
+  "0241-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": true,
+    "reason": "fish-count",
+    "fishCount": 3,
+    "fishMessages": 3,
+    "totalMessages": 3,
+    "fishRatio": 1,
+    "consecutiveFish": 3,
+    "consecutiveFishSenders": 3,
+    "groupIsFishNest": true,
+    "effectiveMaxFish": 3,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼",
+     "摸鱼",
+     "鱿鱼"
+    ]
+   }
+  },
+  "0242-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 4,
+    "fishMessages": 5,
+    "totalMessages": 5,
+    "fishRatio": 1,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "咸鱼",
+     "摸鱼",
+     "鱿鱼",
+     "肥鱼a",
+     "小fish"
+    ]
+   }
+  },
+  "0243-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 0,
+    "fishMessages": 0,
+    "totalMessages": 0,
+    "fishRatio": 0,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": []
+   }
+  },
+  "0244-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 2,
+    "fishMessages": 2,
+    "totalMessages": 3,
+    "fishRatio": 0.6666666666666666,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": [
+     "人",
+     "人2"
+    ]
+   }
+  },
+  "0245-assessFishDensity": {
+   "ok": {
+    "enabled": false,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 0,
+    "fishMessages": 0,
+    "totalMessages": 0,
+    "fishRatio": 0,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": []
+   }
+  },
+  "0246-assessFishDensity": {
+   "ok": {
+    "enabled": true,
+    "blocked": false,
+    "reason": "",
+    "fishCount": 0,
+    "fishMessages": 0,
+    "totalMessages": 0,
+    "fishRatio": 0,
+    "consecutiveFish": 0,
+    "consecutiveFishSenders": 0,
+    "groupIsFishNest": false,
+    "effectiveMaxFish": 5,
+    "windowMs": 600000,
+    "fishNames": []
+   }
+  },
+  "0247-fishGuardReasonText": {
+   "ok": ""
+  },
+  "0248-fishGuardPromptLine": {
+   "ok": ""
+  },
+  "0249-fishGuardPromptLine": {
+   "ok": ""
+  },
+  "0250-fishGuardReasonText": {
+   "ok": ""
+  },
+  "0251-fishGuardPromptLine": {
+   "ok": ""
+  },
+  "0252-fishGuardPromptLine": {
+   "ok": "【鱼群保护】鱼群密度保护生效。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0253-fishGuardReasonText": {
+   "ok": "上一轮鱼群保护的冷却还没结束（还剩约 3 分钟）"
+  },
+  "0254-fishGuardPromptLine": {
+   "ok": ""
+  },
+  "0255-fishGuardPromptLine": {
+   "ok": "【鱼群保护】上一轮鱼群保护的冷却还没结束（还剩约 3 分钟）。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0256-fishGuardReasonText": {
+   "ok": "上一轮鱼群保护的冷却还没结束（还剩约 1 分钟）"
+  },
+  "0257-fishGuardPromptLine": {
+   "ok": ""
+  },
+  "0258-fishGuardPromptLine": {
+   "ok": "【鱼群保护】上一轮鱼群保护的冷却还没结束（还剩约 1 分钟）。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0259-fishGuardReasonText": {
+   "ok": "最近 10 分钟有 5 条不同的鱼在说话（阈值 3，本群像鱼窝）"
+  },
+  "0260-fishGuardPromptLine": {
+   "ok": "【鱼群保护】最近 10 分钟有 5 条不同的鱼在说话（阈值 3，本群像鱼窝）。保护期内不要主动发言；只有被直接 @ / 引用 / 管理员点名时才回，且只回一句。"
+  },
+  "0261-fishGuardPromptLine": {
+   "ok": "【鱼群保护】最近 10 分钟有 5 条不同的鱼在说话（阈值 3，本群像鱼窝）。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0262-fishGuardReasonText": {
+   "ok": "最近连续 6 条消息都来自鱼（2 条鱼）"
+  },
+  "0263-fishGuardPromptLine": {
+   "ok": "【鱼群保护】最近连续 6 条消息都来自鱼（2 条鱼）。保护期内不要主动发言；只有被直接 @ / 引用 / 管理员点名时才回，且只回一句。"
+  },
+  "0264-fishGuardPromptLine": {
+   "ok": "【鱼群保护】最近连续 6 条消息都来自鱼（2 条鱼）。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0265-fishGuardReasonText": {
+   "ok": "同一只鱼最近连续发了 5 条消息"
+  },
+  "0266-fishGuardPromptLine": {
+   "ok": "【鱼群保护】同一只鱼最近连续发了 5 条消息。保护期内不要主动发言；只有被直接 @ / 引用 / 管理员点名时才回，且只回一句。"
+  },
+  "0267-fishGuardPromptLine": {
+   "ok": "【鱼群保护】同一只鱼最近连续发了 5 条消息。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0268-fishGuardReasonText": {
+   "ok": "最近 9/13 条消息来自鱼（占比 69%）"
+  },
+  "0269-fishGuardPromptLine": {
+   "ok": "【鱼群保护】最近 9/13 条消息来自鱼（占比 69%）。保护期内不要主动发言；只有被直接 @ / 引用 / 管理员点名时才回，且只回一句。"
+  },
+  "0270-fishGuardPromptLine": {
+   "ok": "【鱼群保护】最近 9/13 条消息来自鱼（占比 69%）。你是因为被直接叫到/管理员点名才获准发言的：只回这一句，不要主动展开、不要接别人的闲聊，回完就收尾。"
+  },
+  "0271-appendFishGuardTrigger": {
+   "ok": {
+    "fishGuardLog": [
+     {
+      "at": 1793000000000,
+      "groupId": "42",
+      "groupName": "测试群",
+      "reason": "fish-count",
+      "fishCount": 5,
+      "fishMessages": 6,
+      "totalMessages": 7,
+      "fishRatio": 0.8571428571428571,
+      "consecutiveFish": 2,
+      "until": 1793000600000
+     }
+    ]
+   }
+  },
+  "0272-appendFishGuardTrigger": {
+   "ok": {
+    "fishGuardLog": [
+     {
+      "at": 1
+     },
+     {
+      "at": 2
+     },
+     {
+      "at": 3
+     },
+     {
+      "at": 4
+     },
+     {
+      "at": 5
+     },
+     {
+      "at": 6
+     },
+     {
+      "at": 7
+     },
+     {
+      "at": 8
+     },
+     {
+      "at": 9
+     },
+     {
+      "at": 10
+     },
+     {
+      "at": 11
+     },
+     {
+      "at": 12
+     },
+     {
+      "at": 13
+     },
+     {
+      "at": 14
+     },
+     {
+      "at": 15
+     },
+     {
+      "at": 16
+     },
+     {
+      "at": 17
+     },
+     {
+      "at": 18
+     },
+     {
+      "at": 19
+     },
+     {
+      "at": 20
+     },
+     {
+      "at": 21
+     },
+     {
+      "at": 22
+     },
+     {
+      "at": 23
+     },
+     {
+      "at": 24
+     },
+     {
+      "at": 25
+     },
+     {
+      "at": 26
+     },
+     {
+      "at": 27
+     },
+     {
+      "at": 28
+     },
+     {
+      "at": 29
+     },
+     {
+      "at": 1793000000000,
+      "groupId": "",
+      "groupName": "",
+      "reason": "",
+      "fishCount": 0,
+      "fishMessages": 0,
+      "totalMessages": 0,
+      "fishRatio": 0,
+      "consecutiveFish": 0,
+      "until": 0
+     }
+    ]
+   }
+  },
+  "0273-normalizeClosureConfig": {
+   "ok": {
+    "enabled": true,
+    "cooldownMs": 1200000,
+    "requireNoOpenQuestion": true,
+    "maxSummaryChars": 160,
+    "maxNextOpeningChars": 120,
+    "promptInWake": true
+   }
+  },
+  "0274-normalizeClosureConfig": {
+   "ok": {
+    "enabled": true,
+    "cooldownMs": 1200000,
+    "requireNoOpenQuestion": true,
+    "maxSummaryChars": 160,
+    "maxNextOpeningChars": 120,
+    "promptInWake": true
+   }
+  },
+  "0275-normalizeClosureConfig": {
+   "ok": {
+    "enabled": true,
+    "cooldownMs": 1200000,
+    "requireNoOpenQuestion": true,
+    "maxSummaryChars": 160,
+    "maxNextOpeningChars": 120,
+    "promptInWake": true
+   }
+  },
+  "0276-normalizeClosureConfig": {
+   "ok": {
+    "enabled": true,
+    "cooldownMs": 60000,
+    "requireNoOpenQuestion": true,
+    "maxSummaryChars": 500,
+    "maxNextOpeningChars": 50,
+    "promptInWake": false
+   }
+  },
+  "0277-classifyMessage": {
+   "ok": {
+    "kind": "silence",
+    "text": "",
+    "length": 0,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0278-classifyMessage": {
+   "ok": {
+    "kind": "silence",
+    "text": "",
+    "length": 0,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0279-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "嗯",
+    "length": 1,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0280-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "嗯嗯",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0281-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "好的~",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0282-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "哈哈哈哈",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0283-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "ok",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0284-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "OK!",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0285-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "收到",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0286-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "谢谢",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0287-classifyMessage": {
+   "ok": {
+    "kind": "ending",
+    "text": "晚安",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0288-classifyMessage": {
+   "ok": {
+    "kind": "ending",
+    "text": "拜拜啦",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0289-classifyMessage": {
+   "ok": {
+    "kind": "ending",
+    "text": "先这样吧，我去吃饭了",
+    "length": 10,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0290-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "今天天气怎么样？",
+    "length": 8,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0291-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "你吃了吗",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0292-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "这个是什么",
+    "length": 5,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0293-classifyMessage": {
+   "ok": {
+    "kind": "request",
+    "text": "帮我查一下明天的车票",
+    "length": 10,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0294-classifyMessage": {
+   "ok": {
+    "kind": "request",
+    "text": "推荐一首歌",
+    "length": 5,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0295-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "我跟你讲",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0296-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "然后",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0297-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "等一下，",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0298-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "说好了，就这么定",
+    "length": 8,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": true
+   }
+  },
+  "0299-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "这是一段很普通的陈述句，没有问题也没有请求。",
+    "length": 22,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0300-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "[图片]",
+    "length": 4,
+    "hasMedia": true,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0301-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "？",
+    "length": 1,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0302-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "??",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0303-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "666",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0304-classifyMessage": {
+   "ok": {
+    "kind": "ending",
+    "text": "睡了",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0305-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "你是不是机器人",
+    "length": 7,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0306-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "芸汐在吗",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0307-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "你是真人吗",
+    "length": 5,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0308-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "AI 能不能写诗？",
+    "length": 9,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0309-classifyMessage": {
+   "ok": {
+    "kind": "question",
+    "text": "ds 是什么",
+    "length": 6,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0310-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "DSL 好难",
+    "length": 6,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0311-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "怎么不说话",
+    "length": 5,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0312-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "你比他强",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0313-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "模型今天好慢吧",
+    "length": 7,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0314-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "这是 https://example.com/a/b?c=1 的链接，记得看",
+    "length": 38,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0315-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "代码在 C:\\Users\\demo\\x.txt 里",
+    "length": 25,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0316-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "password=hunter22",
+    "length": 17,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0317-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "token: abcdef123",
+    "length": 16,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0318-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "/home/demo/secret",
+    "length": 17,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0319-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "api_key 是 sk-test-1234",
+    "length": 22,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0320-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "普通句子 token 而已",
+    "length": 13,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0321-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "我的密码是 abc",
+    "length": 9,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0322-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "authorization bearer xyz123",
+    "length": 27,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0323-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "\\\\server\\share\\f",
+    "length": 16,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0324-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "😀😀😀",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0325-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "你知道",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0326-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "对了",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0327-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "其实吧",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0328-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "回头说",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0329-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "hello world.",
+    "length": 12,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0330-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "结束了。",
+    "length": 4,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0331-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "今天好累啊…",
+    "length": 6,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0332-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "这句没说完，",
+    "length": 6,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0333-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "还有：",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": false
+   }
+  },
+  "0334-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "",
+    "length": 0,
+    "hasMedia": true,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0335-classifyMessage": {
+   "ok": {
+    "kind": "ack",
+    "text": "好的",
+    "length": 2,
+    "hasMedia": false,
+    "atSelf": true,
+    "quoteSelf": true,
+    "settled": false
+   }
+  },
+  "0336-classifyMessage": {
+   "ok": {
+    "kind": "substantive",
+    "text": "说好了",
+    "length": 3,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false,
+    "settled": true
+   }
+  },
+  "0337-classifyMessage": {
+   "ok": {
+    "kind": "silence",
+    "text": "",
+    "length": 0,
+    "hasMedia": false,
+    "atSelf": false,
+    "quoteSelf": false
+   }
+  },
+  "0338-assessConversationClosure": {
+   "ok": {
+    "verdict": "continue",
+    "score": 0,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": null,
+     "lastSelfKind": null,
+     "ownIntent": 0,
+     "theirIntent": 0,
+     "topicClosure": 0,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 0,
+     "sinceLastOtherMs": null,
+     "sinceLastSelfMs": null
+    },
+    "reasons": [
+     "没有可判断的近期对话"
+    ],
+    "advice": "没有正在进行的对话，不用做收尾判断。",
+    "lastOther": null,
+    "lastSelf": null
+   }
+  },
+  "0339-assessConversationClosure": {
+   "ok": {
+    "verdict": "continue",
+    "score": 0,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "question",
+     "lastSelfKind": null,
+     "lastOtherText": "你吃了吗",
+     "lastSelfText": "",
+     "ownIntent": 0,
+     "theirIntent": 1,
+     "topicClosure": 0.08,
+     "fatigue": 0,
+     "openLoops": 1,
+     "explicitEnd": false,
+     "directAddress": true,
+     "awaitingTheirAnswer": true,
+     "turns": 1,
+     "sinceLastOtherMs": 120000,
+     "sinceLastSelfMs": null,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：在问你",
+     "对方明确在提问/求助，还没答",
+     "对方明显还想继续"
+    ],
+    "advice": "先回答对方，不要收尾逃避。",
+    "lastOther": {
+     "text": "你吃了吗",
+     "kind": "question",
+     "time": 1792999880000
+    },
+    "lastSelf": null
+   }
+  },
+  "0340-assessConversationClosure": {
+   "ok": {
+    "verdict": "linger",
+    "score": 0.59,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "ack",
+     "lastSelfKind": "substantive",
+     "lastOtherText": "嗯嗯",
+     "lastSelfText": "在看书",
+     "ownIntent": 0,
+     "theirIntent": 0.18,
+     "topicClosure": 0.62,
+     "fatigue": 0.25,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": true,
+     "awaitingTheirAnswer": false,
+     "turns": 2,
+     "sinceLastOtherMs": 180000,
+     "sinceLastSelfMs": 240000,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：纯附和/应答",
+     "我最后一句：有实际内容"
+    ],
+    "advice": "先别急着补话；等对方补充，或过一会儿再看。",
+    "lastOther": {
+     "text": "嗯嗯",
+     "kind": "ack",
+     "time": 1792999820000
+    },
+    "lastSelf": {
+     "text": "在看书",
+     "kind": "substantive",
+     "time": 1792999760000
+    }
+   }
+  },
+  "0341-assessConversationClosure": {
+   "ok": {
+    "verdict": "close",
+    "score": 0.92,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "ack",
+     "lastSelfKind": "ack",
+     "lastOtherText": "哈哈",
+     "lastSelfText": "是啊",
+     "ownIntent": 0,
+     "theirIntent": 0.18,
+     "topicClosure": 0.9,
+     "fatigue": 0.25,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 0,
+     "sinceLastOtherMs": 2100000,
+     "sinceLastSelfMs": 2400000,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：纯附和/应答",
+     "我最后一句：纯附和/应答",
+     "话题已基本闭环"
+    ],
+    "advice": "可以自然收尾：不必再补一句。",
+    "lastOther": {
+     "text": "哈哈",
+     "kind": "ack",
+     "time": 1792997900000
+    },
+    "lastSelf": {
+     "text": "是啊",
+     "kind": "ack",
+     "time": 1792997600000
+    }
+   }
+  },
+  "0342-assessConversationClosure": {
+   "ok": {
+    "verdict": "close",
+    "score": 1,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "ending",
+     "lastSelfKind": "ending",
+     "lastOtherText": "晚安",
+     "lastSelfText": "晚安~",
+     "ownIntent": 0,
+     "theirIntent": 0.02,
+     "topicClosure": 1,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": true,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 1,
+     "sinceLastOtherMs": 60000,
+     "sinceLastSelfMs": 30000,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：道别/结束语",
+     "我最后一句：道别/结束语",
+     "对方已经明确道别/收束",
+     "话题已基本闭环"
+    ],
+    "advice": "可以自然收尾：不必再补一句。",
+    "lastOther": {
+     "text": "晚安",
+     "kind": "ending",
+     "time": 1792999940000
+    },
+    "lastSelf": {
+     "text": "晚安~",
+     "kind": "ending",
+     "time": 1792999970000
+    }
+   }
+  },
+  "0343-assessConversationClosure": {
+   "ok": {
+    "verdict": "continue",
+    "score": 0,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "request",
+     "lastSelfKind": null,
+     "lastOtherText": "帮我查一下天气",
+     "lastSelfText": "",
+     "ownIntent": 0,
+     "theirIntent": 1,
+     "topicClosure": 0.08,
+     "fatigue": 0,
+     "openLoops": 1,
+     "explicitEnd": false,
+     "directAddress": true,
+     "awaitingTheirAnswer": true,
+     "turns": 1,
+     "sinceLastOtherMs": 60000,
+     "sinceLastSelfMs": null,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：在请你帮忙",
+     "对方明确在提问/求助，还没答",
+     "对方明显还想继续"
+    ],
+    "advice": "先回答对方，不要收尾逃避。",
+    "lastOther": {
+     "text": "帮我查一下天气",
+     "kind": "request",
+     "time": 1792999940000
+    },
+    "lastSelf": null
+   }
+  },
+  "0344-assessConversationClosure": {
+   "ok": {
+    "verdict": "close",
+    "score": 0.78,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "ack",
+     "lastSelfKind": "ending",
+     "lastOtherText": "好",
+     "lastSelfText": "那我先去忙？",
+     "ownIntent": 0.2,
+     "theirIntent": 0.18,
+     "topicClosure": 0.9,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": true,
+     "awaitingTheirAnswer": false,
+     "turns": 1,
+     "sinceLastOtherMs": 120000,
+     "sinceLastSelfMs": 60000,
+     "thoughtCount": 1,
+     "pendingQuestionCount": 1
+    },
+    "reasons": [
+     "对方最后一句：纯附和/应答",
+     "我最后一句：道别/结束语",
+     "还有 1 条想说没说的",
+     "有 1 个话题在等追问",
+     "话题已基本闭环"
+    ],
+    "advice": "可以自然收尾：不必再补一句。",
+    "lastOther": {
+     "text": "好",
+     "kind": "ack",
+     "time": 1792999880000
+    },
+    "lastSelf": {
+     "text": "那我先去忙？",
+     "kind": "ending",
+     "time": 1792999940000
+    }
+   }
+  },
+  "0345-assessConversationClosure": {
+   "ok": {
+    "verdict": "close",
+    "score": 0.99,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "ack",
+     "lastSelfKind": "ack",
+     "lastOtherText": "哦",
+     "lastSelfText": "嗯",
+     "ownIntent": 0,
+     "theirIntent": 0.28,
+     "topicClosure": 1,
+     "fatigue": 0.75,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 7,
+     "sinceLastOtherMs": 60000,
+     "sinceLastSelfMs": 30000,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：纯附和/应答",
+     "我最后一句：纯附和/应答",
+     "来回节奏已经偏疲",
+     "话题已基本闭环"
+    ],
+    "advice": "可以自然收尾：不必再补一句。",
+    "lastOther": {
+     "text": "哦",
+     "kind": "ack",
+     "time": 1792999940000
+    },
+    "lastSelf": {
+     "text": "嗯",
+     "kind": "ack",
+     "time": 1792999970000
+    }
+   }
+  },
+  "0346-assessConversationClosure": {
+   "ok": {
+    "verdict": "close",
+    "score": 0.78,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "substantive",
+     "lastSelfKind": "ack",
+     "lastOtherText": "说好了，就这么定",
+     "lastSelfText": "好",
+     "ownIntent": 0,
+     "theirIntent": 0.62,
+     "topicClosure": 0.85,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 1,
+     "sinceLastOtherMs": 120000,
+     "sinceLastSelfMs": 60000,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：有实际内容",
+     "我最后一句：纯附和/应答",
+     "话题已基本闭环"
+    ],
+    "advice": "可以自然收尾：不必再补一句。",
+    "lastOther": {
+     "text": "说好了，就这么定",
+     "kind": "substantive",
+     "time": 1792999880000
+    },
+    "lastSelf": {
+     "text": "好",
+     "kind": "ack",
+     "time": 1792999940000
+    }
+   }
+  },
+  "0347-assessConversationClosure": {
+   "ok": {
+    "verdict": "continue",
+    "score": 0.35,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "substantive",
+     "lastSelfKind": null,
+     "lastOtherText": "这是一段很普通的陈述句，没有问题也没有请求。",
+     "lastSelfText": "",
+     "ownIntent": 0,
+     "theirIntent": 0.82,
+     "topicClosure": 0.42,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": true,
+     "awaitingTheirAnswer": false,
+     "turns": 1,
+     "sinceLastOtherMs": 120000,
+     "sinceLastSelfMs": null,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：有实际内容"
+    ],
+    "advice": "还在聊，正常接。",
+    "lastOther": {
+     "text": "这是一段很普通的陈述句，没有问题也没有请求。",
+     "kind": "substantive",
+     "time": 1792999880000
+    },
+    "lastSelf": null
+   }
+  },
+  "0348-assessConversationClosure": {
+   "ok": {
+    "verdict": "linger",
+    "score": 0.47,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": null,
+     "lastSelfKind": "question",
+     "lastOtherText": "",
+     "lastSelfText": "你们在聊什么？",
+     "ownIntent": 0.35,
+     "theirIntent": 0.1,
+     "topicClosure": 0.35,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 0,
+     "sinceLastOtherMs": null,
+     "sinceLastSelfMs": 180000,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "我最后一句：在问你"
+    ],
+    "advice": "先别急着补话；等对方补充，或过一会儿再看。",
+    "lastOther": null,
+    "lastSelf": {
+     "text": "你们在聊什么？",
+     "kind": "question",
+     "time": 1792999820000
+    }
+   }
+  },
+  "0349-assessConversationClosure": {
+   "ok": {
+    "verdict": "linger",
+    "score": 0.62,
+    "configured": true,
+    "signals": {
+     "lastOtherKind": "ack",
+     "lastSelfKind": null,
+     "lastOtherText": "[图片]",
+     "lastSelfText": "",
+     "ownIntent": 0,
+     "theirIntent": 0.18,
+     "topicClosure": 0.62,
+     "fatigue": 0,
+     "openLoops": 0,
+     "explicitEnd": false,
+     "directAddress": false,
+     "awaitingTheirAnswer": false,
+     "turns": 1,
+     "sinceLastOtherMs": 60000,
+     "sinceLastSelfMs": null,
+     "thoughtCount": 0,
+     "pendingQuestionCount": 0
+    },
+    "reasons": [
+     "对方最后一句：纯附和/应答"
+    ],
+    "advice": "先别急着补话；等对方补充，或过一会儿再看。",
+    "lastOther": {
+     "text": "[图片]",
+     "kind": "ack",
+     "time": 1792999940000
+    },
+    "lastSelf": null
+   }
+  },
+  "0350-formatClosureRecord": {
+   "ok": ""
+  },
+  "0351-formatClosureRecord": {
+   "ok": ""
+  },
+  "0352-formatClosureRecord": {
+   "ok": "上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0353-formatClosureRecord": {
+   "ok": "上次这段在25 分钟前自然收尾。"
+  },
+  "0354-formatClosureRecord": {
+   "ok": "上次这段在1 分钟前各自去忙。"
+  },
+  "0355-formatClosureRecord": {
+   "ok": "上次这段在3 小时前对方道别。"
+  },
+  "0356-closurePromptBlock": {
+   "ok": ""
+  },
+  "0357-closurePromptBlock": {
+   "ok": ""
+  },
+  "0358-closurePromptBlock": {
+   "ok": ""
+  },
+  "0359-closurePromptBlock": {
+   "ok": ""
+  },
+  "0360-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在问你；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。"
+  },
+  "0361-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在问你；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0362-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在问你；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段刚收过尾，现在对方又开口了：这是新的开始，别复读上次的结尾。上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0363-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在问你；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0364-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：有实际内容。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：中；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：先等一等，别急着补话。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。"
+  },
+  "0365-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：有实际内容。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：中；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：先等一等，别急着补话。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0366-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：有实际内容。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：中；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：先等一等，别急着补话。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段刚收过尾，现在对方又开口了：这是新的开始，别复读上次的结尾。上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0367-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：有实际内容。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：中；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：先等一等，别急着补话。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0368-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：纯附和/应答。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。"
+  },
+  "0369-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：纯附和/应答。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0370-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：纯附和/应答。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段刚收过尾，现在对方又开口了：这是新的开始，别复读上次的结尾。上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0371-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：纯附和/应答；我最后一句：纯附和/应答。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：中。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0372-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：道别/结束语；我最后一句：道别/结束语。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：低。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。"
+  },
+  "0373-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：道别/结束语；我最后一句：道别/结束语。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：低。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0374-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：道别/结束语；我最后一句：道别/结束语。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：低。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段刚收过尾，现在对方又开口了：这是新的开始，别复读上次的结尾。上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0375-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：道别/结束语；我最后一句：道别/结束语。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：低；话题闭环：高；节奏疲劳：低。\n- 未完成：没有未答的提问。判断：可以自然收尾。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0376-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在请你帮忙；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。"
+  },
+  "0377-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在请你帮忙；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0378-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在请你帮忙；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段刚收过尾，现在对方又开口了：这是新的开始，别复读上次的结尾。上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0379-closurePromptBlock": {
+   "ok": "【对话收尾判断】先判断这段是否已经自然走到终点，再决定要不要开口。\n- 对方最后一句：在请你帮忙；我最后一句：暂无。\n- 我的继续意愿：低（想说没说的 0 条）；对方的继续意愿：高；话题闭环：低；节奏疲劳：低。\n- 未完成：有未答的提问/请求。判断：还在聊，正常接。\n如果判断可以收尾：不要再补一句，调用 qq_close_conversation（可留 summary / nextOpening）。这不是潜水，不用沉睡前观察；对方再找你、开新话题仍会照常醒。如果还要聊就正常回；只是等对方补充，用 qq_wait_for_messages(purpose=\"reply\")。不要用收尾逃避提问/求助，也不要每轮都收尾。\n上次这段在25 分钟前话题聊完；收在「聊完了周末计划」；下次可以这样接「问问去没去成」。"
+  },
+  "0380-closurePromptBlock": {
+   "ok": ""
+  },
+  "0381-makeClosureRecord": {
+   "ok": {
+    "at": 1793000000000,
+    "key": "group:7",
+    "kind": "group",
+    "reason": "explicit-end",
+    "summary": "长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长…",
+    "nextOpening": "下次问问",
+    "cooldownUntil": 1793001200000,
+    "turns": 1,
+    "lastOtherKind": "ending",
+    "lastSelfKind": null,
+    "reopenedAt": 0,
+    "reopenReason": ""
+   }
+  },
+  "0382-makeClosureRecord": {
+   "ok": {
+    "at": 1793000000000,
+    "key": "private:3",
+    "kind": "private",
+    "reason": "busy",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 1793000120000,
+    "turns": 1,
+    "lastOtherKind": "ack",
+    "lastSelfKind": null,
+    "reopenedAt": 0,
+    "reopenReason": ""
+   }
+  },
+  "0383-makeClosureRecord": {
+   "ok": {
+    "at": 1793000000000,
+    "key": "5",
+    "kind": "group",
+    "reason": "natural",
+    "summary": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…",
+    "nextOpening": "",
+    "cooldownUntil": 1793001200000,
+    "turns": 0,
+    "lastOtherKind": null,
+    "lastSelfKind": null,
+    "reopenedAt": 0,
+    "reopenReason": ""
+   }
+  },
+  "0384-normalizeClosureRecord": {
+   "ok": null
+  },
+  "0385-normalizeClosureRecord": {
+   "ok": null
+  },
+  "0386-normalizeClosureRecord": {
+   "ok": null
+  },
+  "0387-normalizeClosureRecord": {
+   "ok": null
+  },
+  "0388-normalizeClosureRecord": {
+   "ok": {
+    "at": 1793000000000,
+    "key": "",
+    "kind": "group",
+    "reason": "tired",
+    "summary": "s",
+    "nextOpening": "",
+    "cooldownUntil": 1793001200000,
+    "turns": 4,
+    "lastOtherKind": null,
+    "lastSelfKind": null,
+    "reopenedAt": 0,
+    "reopenReason": "原因原因原因原因原因原因原因原因原因原因原因原因原因原因原因原因原因原因原因原因…"
+   }
+  },
+  "0389-normalizeClosureRecord": {
+   "ok": {
+    "at": 1793000000000,
+    "key": "",
+    "kind": "private",
+    "reason": "natural",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 1793001200000.4,
+    "turns": 0,
+    "lastOtherKind": null,
+    "lastSelfKind": "ack",
+    "reopenedAt": 0,
+    "reopenReason": ""
+   }
+  },
+  "0390-closureSuppressesWake": {
+   "ok": false
+  },
+  "0391-closureSuppressesWake": {
+   "ok": true
+  },
+  "0392-closureSuppressesWake": {
+   "ok": false
+  },
+  "0393-closureSuppressesWake": {
+   "ok": false
+  },
+  "0394-closureSuppressesWake": {
+   "ok": false
+  },
+  "0395-closureSuppressesWake": {
+   "ok": true
+  },
+  "0396-closureSuppressesWake": {
+   "ok": false
+  },
+  "0397-closureSuppressesWake": {
+   "ok": false
+  },
+  "0398-closureSuppressesWake": {
+   "ok": false
+  },
+  "0399-closureSuppressesWake": {
+   "ok": true
+  },
+  "0400-closureSuppressesWake": {
+   "ok": false
+  },
+  "0401-closureSuppressesWake": {
+   "ok": false
+  },
+  "0402-closureSuppressesWake": {
+   "ok": false
+  },
+  "0403-closureSuppressesWake": {
+   "ok": false
+  },
+  "0404-closureSuppressesWake": {
+   "ok": false
+  },
+  "0405-closureSuppressesWake": {
+   "ok": false
+  },
+  "0406-closureSuppressesWake": {
+   "ok": false
+  },
+  "0407-closureSuppressesWake": {
+   "ok": false
+  },
+  "0408-closureSuppressesWake": {
+   "ok": false
+  },
+  "0409-closureSuppressesWake": {
+   "ok": false
+  },
+  "0410-closureSuppressesWake": {
+   "ok": false
+  },
+  "0411-closureSuppressesWake": {
+   "ok": false
+  },
+  "0412-closureSuppressesWake": {
+   "ok": false
+  },
+  "0413-closureSuppressesWake": {
+   "ok": false
+  },
+  "0414-reopenClosure": {
+   "ok": null
+  },
+  "0415-reopenClosure": {
+   "ok": {
+    "at": 1792998500000,
+    "reason": "topic-done",
+    "summary": "聊完了周末计划",
+    "nextOpening": "问问去没去成",
+    "cooldownUntil": 1792999700000,
+    "reopenedAt": 1793000000000,
+    "reopenReason": "新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新…"
+   }
+  },
+  "0416-reopenClosure": {
+   "ok": {
+    "at": 1792998500000,
+    "reason": "topic-done",
+    "summary": "聊完了周末计划",
+    "nextOpening": "问问去没去成",
+    "cooldownUntil": 1792999700000,
+    "reopenedAt": 1792999970000
+   }
+  },
+  "0417-reopenClosure": {
+   "ok": {
+    "at": 1792998500000,
+    "reason": "topic-done",
+    "summary": "聊完了周末计划",
+    "nextOpening": "问问去没去成",
+    "cooldownUntil": 1792999700000,
+    "reopenedAt": 1793000000000,
+    "reopenReason": "新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新消息新…"
+   }
+  },
+  "0418-closeGate": {
+   "ok": {
+    "blocked": true,
+    "reason": "disabled",
+    "error": "对话收尾判断已关闭"
+   }
+  },
+  "0419-closeGate": {
+   "ok": {
+    "blocked": false
+   }
+  },
+  "0420-closeGate": {
+   "ok": {
+    "blocked": false
+   }
+  },
+  "0421-closeGate": {
+   "ok": {
+    "blocked": true,
+    "reason": "open-question",
+    "error": "对方最后一句是在提问/求助，还没回答；先用 qq_send_message 回完再收尾。如果已经答完，先发出去，再调用 qq_close_conversation。"
+   }
+  },
+  "0422-closeGate": {
+   "ok": {
+    "blocked": false
+   }
+  },
+  "0423-closeGate": {
+   "ok": {
+    "blocked": false
+   }
+  },
+  "0424-closeGate": {
+   "ok": {
+    "blocked": false
+   }
+  },
+  "0425-buildContextSnapshot": {
+   "ok": {
+    "ok": true,
+    "version": 1,
+    "snapshotId": "snap_1793000000000_4fzzzx",
+    "key": "group:7",
+    "fetchedAt": 1793000000000,
+    "caps": {
+     "unread": 12,
+     "recent": 10,
+     "activeMembers": 8,
+     "textChars": 200
+    },
+    "counts": {
+     "unread": 3,
+     "unreadAfterSeq": 3,
+     "recent": 6,
+     "activeMembers": 4
+    },
+    "refs": [
+     {
+      "type": "message",
+      "seq": 6,
+      "detailTool": "qq_get_message_detail",
+      "reason": "textTruncated"
+     },
+     {
+      "type": "message",
+      "seq": 5,
+      "detailTool": "qq_get_message_detail",
+      "reason": "textTruncated"
+     }
+    ],
+    "unread": {
+     "items": [
+      {
+       "seq": 5,
+       "messageId": "-9005",
+       "at": 1792999820000,
+       "sender": "甲",
+       "text": "第一条未读",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": []
+      },
+      {
+       "seq": 6,
+       "messageId": "-9006",
+       "at": 1792999880000,
+       "sender": "乙",
+       "text": "长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长",
+       "textTruncated": true,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": [
+        "quoteSelf"
+       ]
+      },
+      {
+       "seq": 8,
+       "messageId": "-9008",
+       "at": 1792999970000,
+       "sender": "甲",
+       "text": "有 空格",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": [
+        "media"
+       ]
+      }
+     ],
+     "total": 3,
+     "truncated": false,
+     "nextAfterSeq": 8
+    },
+    "recent": {
+     "items": [
+      {
+       "seq": 1,
+       "messageId": "-9001",
+       "at": 1792999460000,
+       "sender": "甲",
+       "text": "a",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": []
+      },
+      {
+       "seq": 2,
+       "messageId": "-9002",
+       "at": 1792999520000,
+       "sender": "乙",
+       "text": "b",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": []
+      },
+      {
+       "seq": 3,
+       "messageId": "-9003",
+       "at": 1792999580000,
+       "sender": "甲",
+       "text": "c",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": []
+      },
+      {
+       "seq": 4,
+       "messageId": "-9004",
+       "at": 1792999640000,
+       "sender": "芸汐",
+       "text": "d",
+       "textTruncated": false,
+       "isSelf": true,
+       "isOwner": false,
+       "flags": []
+      },
+      {
+       "seq": 5,
+       "messageId": "-9005",
+       "at": 1792999700000,
+       "sender": "丙",
+       "text": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+       "textTruncated": true,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": [
+        "media"
+       ]
+      },
+      {
+       "seq": 9,
+       "messageId": "",
+       "at": 1792999999999,
+       "sender": "777",
+       "text": "x",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": []
+      }
+     ],
+     "total": 6,
+     "truncated": false
+    },
+    "social": {
+     "lastWakeReason": "atMention",
+     "lastAiReplyAt": 1792999940000,
+     "lastActionAt": 0,
+     "unreadCount": 3,
+     "recents": 6,
+     "closure": {
+      "at": 1792999820000,
+      "reason": "natural",
+      "summary": "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+      "nextOpening": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+     },
+     "wake": {
+      "mode": "diving",
+      "infinite": false,
+      "sleepUntil": 1793003600000,
+      "triggers": {
+       "atMention": true
+      }
+     }
+    },
+    "activeMembers": [
+     {
+      "name": "甲",
+      "count": 2
+     },
+     {
+      "name": "乙",
+      "count": 1
+     },
+     {
+      "name": "丙",
+      "count": 1
+     },
+     {
+      "name": "777",
+      "count": 1
+     }
+    ]
+   }
+  },
+  "0426-buildContextSnapshot": {
+   "ok": {
+    "ok": true,
+    "version": 1,
+    "snapshotId": "snap_1793000000000_zk0000",
+    "key": "group:7",
+    "fetchedAt": 1793000000000,
+    "caps": {
+     "unread": 1,
+     "recent": 2,
+     "activeMembers": 1,
+     "textChars": 40
+    },
+    "counts": {
+     "unread": 3,
+     "unreadAfterSeq": 2,
+     "recent": 6,
+     "activeMembers": 1
+    },
+    "refs": [
+     {
+      "type": "message",
+      "seq": 5,
+      "detailTool": "qq_get_message_detail",
+      "reason": "textTruncated"
+     }
+    ],
+    "unread": {
+     "items": [
+      {
+       "seq": 8,
+       "messageId": "-9008",
+       "at": 1792999970000,
+       "sender": "甲",
+       "text": "有 空格",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": [
+        "media"
+       ]
+      }
+     ],
+     "total": 2,
+     "truncated": true,
+     "nextAfterSeq": 8
+    },
+    "social": {
+     "lastWakeReason": "atMention",
+     "lastAiReplyAt": 1792999940000,
+     "lastActionAt": 0,
+     "unreadCount": 3,
+     "recents": 6,
+     "closure": {
+      "at": 1792999820000,
+      "reason": "natural",
+      "summary": "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+      "nextOpening": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+     },
+     "wake": {
+      "mode": "diving",
+      "infinite": false,
+      "sleepUntil": 1793003600000,
+      "triggers": {
+       "atMention": true
+      }
+     }
+    }
+   }
+  },
+  "0427-buildContextSnapshot": {
+   "ok": {
+    "ok": true,
+    "version": 1,
+    "snapshotId": "snap_1793000000000_i",
+    "key": "private:1",
+    "fetchedAt": 1793000000000,
+    "caps": {
+     "unread": 12,
+     "recent": 10,
+     "activeMembers": 8,
+     "textChars": 200
+    },
+    "counts": {
+     "unread": 0,
+     "unreadAfterSeq": 0,
+     "recent": 0,
+     "activeMembers": 0
+    },
+    "refs": [],
+    "unread": {
+     "items": [],
+     "total": 0,
+     "truncated": false,
+     "nextAfterSeq": 0
+    },
+    "recent": {
+     "items": [],
+     "total": 0,
+     "truncated": false
+    },
+    "social": {
+     "lastWakeReason": "",
+     "lastAiReplyAt": 0,
+     "lastActionAt": 0,
+     "unreadCount": 0,
+     "recents": 0,
+     "closure": null,
+     "wake": null
+    },
+    "activeMembers": []
+   }
+  },
+  "0428-buildContextSnapshot": {
+   "ok": {
+    "ok": true,
+    "version": 1,
+    "snapshotId": "snap_1793000000000_0001og",
+    "key": "private:1",
+    "fetchedAt": 1793000000000,
+    "caps": {
+     "unread": 1,
+     "recent": 10,
+     "activeMembers": 8,
+     "textChars": 2000
+    },
+    "counts": {
+     "unread": 1,
+     "unreadAfterSeq": 1,
+     "recent": 0,
+     "activeMembers": 0
+    },
+    "refs": [],
+    "unread": {
+     "items": [
+      {
+       "seq": 1,
+       "messageId": "-9001",
+       "at": 1792999999999,
+       "sender": "甲",
+       "text": "x",
+       "textTruncated": false,
+       "isSelf": false,
+       "isOwner": false,
+       "flags": []
+      }
+     ],
+     "total": 1,
+     "truncated": false,
+     "nextAfterSeq": 1
+    },
+    "recent": {
+     "items": [],
+     "total": 0,
+     "truncated": false
+    },
+    "social": {
+     "lastWakeReason": "",
+     "lastAiReplyAt": 0,
+     "lastActionAt": 0,
+     "unreadCount": 1,
+     "recents": 0,
+     "closure": null,
+     "wake": null
+    },
+    "activeMembers": []
+   }
+  },
+  "0429-jsRadix36": {
+   "ok": "0"
+  },
+  "0430-jsRadix36": {
+   "ok": "0.3lllllllllm"
+  },
+  "0431-jsRadix36": {
+   "ok": "0.9"
+  },
+  "0432-jsRadix36": {
+   "ok": "0.c"
+  },
+  "0433-jsRadix36": {
+   "ok": "0.pgerv2yaow"
+  },
+  "0434-jsRadix36": {
+   "ok": "0.zzzzzzzzzza"
+  },
+  "0435-jsRadix36": {
+   "ok": "0.0000007u3zudtyhc3"
+  },
+  "0436-jsRadix36": {
+   "ok": "0.f9rh3uxiu2g"
+  },
+  "0437-compactModelMessage": {
+   "ok": {
+    "seq": 21,
+    "messageId": "-2026",
+    "sender": "小明",
+    "userId": "10001",
+    "text": "笑死",
+    "time": 0
+   }
+  },
+  "0438-compactModelMessage": {
+   "ok": {
+    "seq": 22,
+    "text": "好",
+    "plain": "好 ",
+    "tail": " 好",
+    "quote": {
+     "sender": "我",
+     "text": "等"
+    },
+    "quoteTargetIsSelf": true
+   }
+  },
+  "0439-compactModelMessage": {
+   "ok": {
+    "seq": 3,
+    "media": [
+     {
+      "type": "image",
+      "index": 1
+     },
+     {
+      "type": "face",
+      "index": 2
+     },
+     "raw",
+     {
+      "type": "image",
+      "index": 7
+     }
+    ]
+   }
+  },
+  "0440-compactModelMessage": {
+   "ok": {
+    "seq": 0,
+    "messageId": "m",
+    "media": [
+     {
+      "type": "image",
+      "url": "u"
+     },
+     {
+      "type": "image",
+      "file": "a",
+      "url": "b",
+      "faceId": 12
+     }
+    ]
+   }
+  },
+  "0441-compactModelMessage": {
+   "ok": {
+    "seq": 1.5,
+    "media": [
+     {}
+    ]
+   }
+  },
+  "0442-compactModelMessage": {
+   "ok": {
+    "isSelf": true
+   }
+  },
+  "0443-compactModelMessage": {
+   "ok": [
+    1,
+    2
+   ]
+  },
+  "0444-compactModelMessage": {
+   "ok": "str"
+  },
+  "0445-compactModelData": {
+   "ok": {
+    "ok": true,
+    "messages": [
+     {
+      "seq": 21,
+      "messageId": "-2026",
+      "sender": "小明",
+      "userId": "10001",
+      "text": "笑死",
+      "time": 0
+     },
+     {
+      "seq": 22,
+      "text": "好",
+      "plain": "好 ",
+      "tail": " 好",
+      "quote": {
+       "sender": "我",
+       "text": "等"
+      },
+      "quoteTargetIsSelf": true
+     }
+    ],
+    "nested": {
+     "newMessages": [
+      {
+       "seq": 3,
+       "media": [
+        {
+         "type": "image",
+         "index": 1
+        },
+        {
+         "type": "face",
+         "index": 2
+        },
+        "raw",
+        {
+         "type": "image",
+         "index": 7
+        }
+       ]
+      }
+     ],
+     "other": [
+      {
+       "messages": "not-array"
+      }
+     ]
+    }
+   }
+  },
+  "0446-compactModelData": {
+   "ok": [
+    {
+     "messages": [
+      {
+       "seq": 0,
+       "messageId": "m",
+       "media": [
+        {
+         "type": "image",
+         "url": "u"
+        },
+        {
+         "type": "image",
+         "file": "a",
+         "url": "b",
+         "faceId": 12
+        }
+       ]
+      }
+     ]
+    },
+    5,
+    null
+   ]
+  },
+  "0447-serializeModelData": {
+   "ok": "{\"messages\":[{\"seq\":21,\"messageId\":\"-2026\",\"sender\":\"小明\",\"userId\":\"10001\",\"text\":\"笑死\",\"time\":0}],\"n\":1.5,\"s\":\"中文\"}"
+  },
+  "0448-mdToPlain": {
+   "ok": "标题\n\n粗体 和 斜体 以及 代码"
+  },
+  "0449-mdToPlain": {
+   "ok": "const a = 1;\n后面"
+  },
+  "0450-mdToPlain": {
+   "ok": "链接 (https://example.com) 图 http://i/y.png"
+  },
+  "0451-mdToPlain": {
+   "ok": "• 列表一\n• 列表二\n• 列表三\n1. 第一\n12. 第二"
+  },
+  "0452-mdToPlain": {
+   "ok": "引用\n不带空格"
+  },
+  "0453-mdToPlain": {
+   "ok": "a | b \n 1 | 2"
+  },
+  "0454-mdToPlain": {
+   "ok": "2 * 3 * 4 = 24"
+  },
+  "0455-mdToPlain": {
+   "ok": "三星 删 下划"
+  },
+  "0456-mdToPlain": {
+   "ok": "一\n\n二"
+  },
+  "0457-mdToPlain": {
+   "ok": "前后空白"
+  },
+  "0458-mdToPlain": {
+   "ok": "• 不是斜体*"
+  },
+  "0459-mdToPlain": {
+   "ok": "*斜体跨\n行*"
+  },
+  "0460-mdToPlain": {
+   "ok": ""
+  },
+  "0461-mdToPlain": {
+   "ok": "正常文本没有任何标记"
+  },
+  "0462-splitForQQ": {
+   "ok": [
+    "第一行内容\n",
+    "甲甲甲甲甲甲甲甲甲甲",
+    "甲甲甲甲甲甲甲甲甲甲",
+    "甲甲甲甲甲甲甲甲甲甲",
+    "\n😀😀😀😀",
+    "😀😀😀😀😀",
+    "😀😀😀\n尾巴"
+   ]
+  },
+  "0463-truncateText": {
+   "ok": "第一行内容\n甲甲甲甲"
+  },
+  "0464-truncateTextTail": {
+   "ok": "😀😀😀😀\n尾巴"
+  },
+  "0465-splitForQQ": {
+   "ok": [
+    "第",
+    "一",
+    "行",
+    "内",
+    "容",
+    "\n",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "甲",
+    "\n",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "😀",
+    "\n",
+    "尾",
+    "巴"
+   ]
+  },
+  "0466-truncateText": {
+   "ok": "第"
+  },
+  "0467-truncateTextTail": {
+   "ok": "巴"
+  },
+  "0468-splitForQQ": {
+   "ok": [
+    "第一行内容\n甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲\n",
+    "😀😀😀😀😀😀😀😀😀😀😀😀\n尾巴"
+   ]
+  },
+  "0469-truncateText": {
+   "ok": "第一行内容\n甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲\n😀"
+  },
+  "0470-truncateTextTail": {
+   "ok": "甲甲甲甲甲甲甲甲甲甲甲甲\n😀😀😀😀😀😀😀😀😀😀😀😀\n尾巴"
+  },
+  "0471-splitForQQ": {
+   "ok": [
+    "😀",
+    "😀",
+    "😀"
+   ]
+  },
+  "0472-truncateText": {
+   "ok": "😀"
+  },
+  "0473-truncateTextTail": {
+   "ok": "😀"
+  },
+  "0474-splitForQQ": {
+   "ok": [
+    "abc"
+   ]
+  },
+  "0475-truncateText": {
+   "ok": ""
+  },
+  "0476-truncateTextTail": {
+   "ok": ""
+  },
+  "0477-splitForQQ": {
+   "ok": [
+    "abc\n",
+    "def"
+   ]
+  },
+  "0478-truncateText": {
+   "ok": "abc\n"
+  },
+  "0479-truncateTextTail": {
+   "ok": "\ndef"
+  },
+  "0480-splitForQQ": {
+   "ok": [
+    "\nab",
+    "cde",
+    "f"
+   ]
+  },
+  "0481-truncateText": {
+   "ok": "\nab"
+  },
+  "0482-truncateTextTail": {
+   "ok": "def"
+  },
+  "0483-splitForQQ": {
+   "ok": [
+    "短"
+   ]
+  },
+  "0484-truncateText": {
+   "ok": "短"
+  },
+  "0485-truncateTextTail": {
+   "ok": "短"
+  },
+  "0486-splitForQQ": {
+   "ok": [
+    "第一行内容\n甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲\n😀😀😀😀😀😀😀😀😀😀😀😀\n尾巴"
+   ]
+  },
+  "0487-truncateText": {
+   "ok": ""
+  },
+  "0488-truncateTextTail": {
+   "ok": ""
+  },
+  "0489-splitLongSegment": {
+   "ok": [
+    "你好，世界；",
+    "这是一段，",
+    "很长的、",
+    "需要拆分的文本：",
+    "看看效果,ok;",
+    "yes"
+   ]
+  },
+  "0490-splitLongSegment": {
+   "ok": [
+    "链接 ",
+    "https://example.com/very/long/path?query=1",
+    " 后面，",
+    "还有内容"
+   ]
+  },
+  "0491-splitLongSegment": {
+   "ok": [
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀",
+    "😀😀"
+   ]
+  },
+  "0492-splitLongSegment": {
+   "ok": [
+    "aaaaaaa",
+    "aaaaaaa",
+    "aaaaaaa",
+    "aaaa"
+   ]
+  },
+  "0493-splitLongSegment": {
+   "ok": []
+  },
+  "0494-splitLongSegment": {
+   "ok": [
+    "短句"
+   ]
+  },
+  "0495-splitLongSegment": {
+   "ok": [
+    "甲",
+    "，",
+    "乙"
+   ]
+  },
+  "0496-splitLongSegment": {
+   "ok": [
+    "xxxx",
+    "xxxx",
+    "xx",
+    "https://a.b/cyyyyyyyyyy"
+   ]
+  },
+  "0497-splitLongSegment": {
+   "ok": [
+    "A，B，C，D"
+   ]
+  },
+  "0498-singleLineForQQ": {
+   "ok": "a b c"
+  },
+  "0499-singleLineForQQ": {
+   "ok": "x y"
+  },
+  "0500-singleLineForQQ": {
+   "ok": ""
+  },
+  "0501-singleLineForQQ": {
+   "ok": ""
+  },
+  "0502-computeGapsV2": {
+   "ok": [
+    1840,
+    9950
+   ]
+  },
+  "0503-computeGapsV2": {
+   "ok": [
+    6500,
+    1000
+   ]
+  },
+  "0504-computeGapsV2": {
+   "ok": [
+    2998,
+    1002
+   ]
+  },
+  "0505-computeGapsV2": {
+   "ok": [
+    1000,
+    1000
+   ]
+  },
+  "0506-computeGapsV2": {
+   "ok": [
+    10000
+   ]
+  },
+  "0507-computeGapsV2": {
+   "ok": [
+    2500,
+    2500
+   ]
+  },
+  "0508-computeGapsV2": {
+   "ok": [
+    1000,
+    10000
+   ]
+  },
+  "0509-computeGapsV2": {
+   "ok": [
+    1000,
+    1000
+   ]
+  },
+  "0510-computeGapsV2": {
+   "ok": []
+  },
+  "0511-computeGapsV2": {
+   "ok": [
+    3000,
+    3000
+   ]
+  },
+  "0512-wakePriorityV2": {
+   "ok": 100
+  },
+  "0513-wakePriorityV2": {
+   "ok": 90
+  },
+  "0514-wakePriorityV2": {
+   "ok": 80
+  },
+  "0515-wakePriorityV2": {
+   "ok": 75
+  },
+  "0516-wakePriorityV2": {
+   "ok": 70
+  },
+  "0517-wakePriorityV2": {
+   "ok": 60
+  },
+  "0518-wakePriorityV2": {
+   "ok": 50
+  },
+  "0519-wakePriorityV2": {
+   "ok": 40
+  },
+  "0520-wakePriorityV2": {
+   "ok": 30
+  },
+  "0521-wakePriorityV2": {
+   "ok": 25
+  },
+  "0522-wakePriorityV2": {
+   "ok": 22
+  },
+  "0523-wakePriorityV2": {
+   "ok": 20
+  },
+  "0524-wakePriorityV2": {
+   "ok": 0
+  },
+  "0525-wakePriorityV2": {
+   "ok": 0
+  },
+  "0526-wakePriorityV2": {
+   "ok": 0
+  },
+  "0527-wakePriorityV2": {
+   "ok": 0
+  },
+  "0528-isDirectedAtAi": {
+   "ok": false
+  },
+  "0529-isDirectedAtAi": {
+   "ok": false
+  },
+  "0530-isDirectedAtAi": {
+   "ok": false
+  },
+  "0531-isDirectedAtAi": {
+   "ok": false
+  },
+  "0532-isDirectedAtAi": {
+   "ok": false
+  },
+  "0533-isDirectedAtAi": {
+   "ok": false
+  },
+  "0534-isDirectedAtAi": {
+   "ok": false
+  },
+  "0535-isDirectedAtAi": {
+   "ok": false
+  },
+  "0536-isDirectedAtAi": {
+   "ok": false
+  },
+  "0537-isDirectedAtAi": {
+   "ok": false
+  },
+  "0538-isDirectedAtAi": {
+   "ok": false
+  },
+  "0539-isDirectedAtAi": {
+   "ok": false
+  },
+  "0540-isDirectedAtAi": {
+   "ok": false
+  },
+  "0541-isDirectedAtAi": {
+   "ok": false
+  },
+  "0542-isDirectedAtAi": {
+   "ok": true
+  },
+  "0543-isDirectedAtAi": {
+   "ok": false
+  },
+  "0544-isDirectedAtAi": {
+   "ok": false
+  },
+  "0545-isDirectedAtAi": {
+   "ok": false
+  },
+  "0546-isDirectedAtAi": {
+   "ok": false
+  },
+  "0547-isDirectedAtAi": {
+   "ok": false
+  },
+  "0548-isDirectedAtAi": {
+   "ok": false
+  },
+  "0549-isDirectedAtAi": {
+   "ok": false
+  },
+  "0550-isDirectedAtAi": {
+   "ok": false
+  },
+  "0551-isDirectedAtAi": {
+   "ok": false
+  },
+  "0552-isDirectedAtAi": {
+   "ok": false
+  },
+  "0553-isDirectedAtAi": {
+   "ok": false
+  },
+  "0554-isDirectedAtAi": {
+   "ok": false
+  },
+  "0555-isDirectedAtAi": {
+   "ok": false
+  },
+  "0556-isDirectedAtAi": {
+   "ok": true
+  },
+  "0557-isDirectedAtAi": {
+   "ok": false
+  },
+  "0558-isDirectedAtAi": {
+   "ok": true
+  },
+  "0559-isDirectedAtAi": {
+   "ok": true
+  },
+  "0560-isDirectedAtAi": {
+   "ok": false
+  },
+  "0561-isDirectedAtAi": {
+   "ok": false
+  },
+  "0562-isDirectedAtAi": {
+   "ok": true
+  },
+  "0563-isDirectedAtAi": {
+   "ok": true
+  },
+  "0564-isDirectedAtAi": {
+   "ok": true
+  },
+  "0565-isDirectedAtAi": {
+   "ok": false
+  },
+  "0566-isDirectedAtAi": {
+   "ok": false
+  },
+  "0567-isDirectedAtAi": {
+   "ok": false
+  },
+  "0568-isDirectedAtAi": {
+   "ok": false
+  },
+  "0569-isDirectedAtAi": {
+   "ok": false
+  },
+  "0570-isDirectedAtAi": {
+   "ok": false
+  },
+  "0571-isDirectedAtAi": {
+   "ok": false
+  },
+  "0572-isDirectedAtAi": {
+   "ok": false
+  },
+  "0573-isDirectedAtAi": {
+   "ok": false
+  },
+  "0574-isDirectedAtAi": {
+   "ok": false
+  },
+  "0575-isDirectedAtAi": {
+   "ok": false
+  },
+  "0576-isDirectedAtAi": {
+   "ok": false
+  },
+  "0577-isDirectedAtAi": {
+   "ok": false
+  },
+  "0578-isDirectedAtAi": {
+   "ok": false
+  },
+  "0579-isDirectedAtAi": {
+   "ok": false
+  },
+  "0580-isDirectedAtAi": {
+   "ok": false
+  },
+  "0581-isDirectedAtAi": {
+   "ok": false
+  },
+  "0582-isDirectedAtAi": {
+   "ok": false
+  },
+  "0583-isDirectedAtAi": {
+   "ok": false
+  },
+  "0584-isDirectedAtAi": {
+   "ok": false
+  },
+  "0585-isDirectAddress": {
+   "ok": true
+  },
+  "0586-isDirectAddress": {
+   "ok": true
+  },
+  "0587-isDirectAddress": {
+   "ok": true
+  },
+  "0588-isDirectAddress": {
+   "ok": true
+  },
+  "0589-isDirectAddress": {
+   "ok": true
+  },
+  "0590-isDirectAddress": {
+   "ok": true
+  },
+  "0591-isDirectAddress": {
+   "ok": true
+  },
+  "0592-isDirectAddress": {
+   "ok": true
+  },
+  "0593-isDirectAddress": {
+   "ok": false
+  },
+  "0594-isDirectAddress": {
+   "ok": true
+  },
+  "0595-isDirectAddress": {
+   "ok": true
+  },
+  "0596-isDirectAddress": {
+   "ok": true
+  },
+  "0597-evaluateWakeTriggerV2": {
+   "ok": "private"
+  },
+  "0598-evaluateWakeTriggerV2": {
+   "ok": "anyMessage"
+  },
+  "0599-evaluateWakeTriggerV2": {
+   "ok": "anyMessage"
+  },
+  "0600-evaluateWakeTriggerV2": {
+   "ok": "atMention"
+  },
+  "0601-evaluateWakeTriggerV2": {
+   "ok": "speaker:路人乙"
+  },
+  "0602-evaluateWakeTriggerV2": {
+   "ok": "nameMention"
+  },
+  "0603-evaluateWakeTriggerV2": {
+   "ok": "keyword:DS"
+  },
+  "0604-evaluateWakeTriggerV2": {
+   "ok": "speaker:路人乙"
+  },
+  "0605-evaluateWakeTriggerV2": {
+   "ok": "keyword:芸汐酱"
+  },
+  "0606-evaluateWakeTriggerV2": {
+   "ok": "question"
+  },
+  "0607-evaluateWakeTriggerV2": {
+   "ok": "probability"
+  },
+  "0608-evaluateWakeTriggerV2": {
+   "ok": "probability"
+  },
+  "0609-evaluateWakeTriggerV2": {
+   "ok": null
+  },
+  "0610-evaluateWakeTriggerV2": {
+   "ok": null
+  },
+  "0611-evaluateWakeTriggerV2": {
+   "ok": null
+  },
+  "0612-rateLimitGateV2": {
+   "ok": {
+    "deferred": false
+   }
+  },
+  "0613-rateLimitGateV2": {
+   "ok": {
+    "deferred": true,
+    "retryInMs": 30500
+   }
+  },
+  "0614-rateLimitGateV2": {
+   "ok": {
+    "deferred": false
+   }
+  },
+  "0615-rateLimitGateV2": {
+   "ok": {
+    "deferred": true,
+    "retryInMs": 30500
+   }
+  },
+  "0616-rateLimitGateV2": {
+   "ok": {
+    "deferred": true,
+    "retryInMs": 30500
+   }
+  },
+  "0617-rateLimitGateV2": {
+   "ok": {
+    "deferred": true,
+    "retryInMs": 60000
+   }
+  },
+  "0618-rateLimitGateV2": {
+   "ok": {
+    "deferred": true,
+    "retryInMs": 60000
+   }
+  },
+  "0619-rateLimitGateV2": {
+   "ok": {
+    "deferred": false
+   }
+  },
+  "0620-rateLimitGateV2": {
+   "ok": {
+    "deferred": false
+   }
+  },
+  "0621-rateLimitGateV2": {
+   "ok": {
+    "deferred": true,
+    "retryInMs": 1500
+   }
+  },
+  "0622-batchWindowMs": {
+   "ok": 8000
+  },
+  "0623-batchWindowMs": {
+   "ok": 8000
+  },
+  "0624-batchWindowMs": {
+   "ok": 1000
+  },
+  "0625-batchWindowMs": {
+   "ok": 8000
+  },
+  "0626-batchWindowMs": {
+   "ok": 20000
+  },
+  "0627-batchWindowMs": {
+   "ok": 3000
+  },
+  "0628-batchWindowMs": {
+   "ok": 8000
+  },
+  "0629-personaSceneFromKey": {
+   "ok": "qq-group"
+  },
+  "0630-personaSceneFromKey": {
+   "ok": "qq-private"
+  },
+  "0631-personaSceneFromKey": {
+   "ok": "bili"
+  },
+  "0632-personaSceneFromKey": {
+   "ok": "pet"
+  },
+  "0633-personaSceneFromKey": {
+   "ok": ""
+  },
+  "0634-personaSceneFromKey": {
+   "ok": ""
+  },
+  "0635-composePersonaLayers": {
+   "ok": {
+    "text": "# 你是谁\n你是测试角色。\n## 说话\n用工具发言。\n## 通用\n温柔一点。",
+    "chars": 38,
+    "layers": {
+     "identity": 0,
+     "core": 38,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": ""
+   }
+  },
+  "0636-composePersonaLayers": {
+   "ok": {
+    "text": "# 你是谁\n你是测试角色。\n## 分条\n用空格分条。\n## 通用\n温柔一点。",
+    "chars": 38,
+    "layers": {
+     "identity": 0,
+     "core": 38,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": ""
+   }
+  },
+  "0637-composePersonaLayers": {
+   "ok": {
+    "text": "# 你是谁\n你是测试角色。\n## 说话\n用工具发言。\n## 通用\n温柔一点。",
+    "chars": 38,
+    "layers": {
+     "identity": 0,
+     "core": 38,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": ""
+   }
+  },
+  "0638-composePersonaLayers": {
+   "ok": {
+    "text": "【身份底座】\n我是测试角色，主人是测试主人\n\n【人格核心】\n# 你是谁\n你是测试角色。\n## 说话\n用工具发言。\n## 通用\n温柔一点。\n\n【场景人格｜QQ 群聊】\n群聊短一点\n\n【人格日常】\n今天有点困",
+    "chars": 102,
+    "layers": {
+     "identity": 21,
+     "core": 45,
+     "tone": 0,
+     "scene": 18,
+     "daily": 12
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": "qq-group"
+   }
+  },
+  "0639-composePersonaLayers": {
+   "ok": {
+    "text": "【身份底座】\n底座\n\n【人格语气】\n轻声细语\n\n【场景人格｜QQ 私聊】\n群聊短一点\n\n【人格日常】\n今天有点困",
+    "chars": 56,
+    "layers": {
+     "identity": 9,
+     "core": 0,
+     "tone": 11,
+     "scene": 18,
+     "daily": 12
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": "qq-private"
+   }
+  },
+  "0640-composePersonaLayers": {
+   "ok": {
+    "text": "【身份底座】\n底座\n\n【人格核心】\n# 你是谁\n你是测试角色。\n## 说话\n用工具发言。\n## 通用\n温柔一点。",
+    "chars": 56,
+    "layers": {
+     "identity": 9,
+     "core": 45,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [
+     "scene",
+     "daily"
+    ],
+    "truncated": false,
+    "sceneId": "bili"
+   }
+  },
+  "0641-composePersonaLayers": {
+   "ok": {
+    "text": "【人格核心】\n# 你是谁\n你是测试角色。\n## 说",
+    "chars": 25,
+    "layers": {
+     "identity": 0,
+     "core": 25,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [
+     "scene",
+     "daily"
+    ],
+    "truncated": true,
+    "sceneId": ""
+   }
+  },
+  "0642-composePersonaLayers": {
+   "ok": {
+    "text": "只有核心",
+    "chars": 4,
+    "layers": {
+     "identity": 0,
+     "core": 4,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": ""
+   }
+  },
+  "0643-composePersonaLayers": {
+   "ok": {
+    "text": "",
+    "chars": 0,
+    "layers": {
+     "identity": 0,
+     "core": 0,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": ""
+   }
+  },
+  "0644-composePersonaLayers": {
+   "ok": {
+    "text": "",
+    "chars": 0,
+    "layers": {
+     "identity": 0,
+     "core": 0,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": ""
+   }
+  },
+  "0645-composePersonaLayers": {
+   "ok": {
+    "text": "【人格核心】\n😀😀😀😀",
+    "chars": 15,
+    "layers": {
+     "identity": 0,
+     "core": 15,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [
+     "scene"
+    ],
+    "truncated": true,
+    "sceneId": ""
+   }
+  },
+  "0646-composePersonaLayers": {
+   "ok": {
+    "text": "核心",
+    "chars": 2,
+    "layers": {
+     "identity": 0,
+     "core": 2,
+     "tone": 0,
+     "scene": 0,
+     "daily": 0
+    },
+    "omitted": [],
+    "truncated": false,
+    "sceneId": "unknown"
+   }
+  },
+  "0647-parseRoleSections": {
+   "ok": [
+    {
+     "mode": "all",
+     "heading": "你是谁",
+     "lines": [
+      "# 你是谁",
+      "你是测试角色。"
+     ]
+    },
+    {
+     "mode": "v2",
+     "heading": "说话",
+     "lines": [
+      "## 说话",
+      "用工具发言。"
+     ]
+    },
+    {
+     "mode": "v1",
+     "heading": "分条",
+     "lines": [
+      "## 分条",
+      "用空格分条。"
+     ]
+    },
+    {
+     "mode": "all",
+     "heading": "通用",
+     "lines": [
+      "## 通用",
+      "温柔一点。"
+     ]
+    }
+   ]
+  },
+  "0648-selectRoleText": {
+   "ok": "# 你是谁\n你是测试角色。\n## 说话\n用工具发言。\n## 通用\n温柔一点。"
+  },
+  "0649-selectRoleText": {
+   "ok": "# 你是谁\n你是测试角色。\n## 分条\n用空格分条。\n## 通用\n温柔一点。"
+  },
+  "0650-parseRoleSections": {
+   "ok": [
+    {
+     "mode": "all",
+     "heading": null,
+     "lines": [
+      "无标题正文"
+     ]
+    },
+    {
+     "mode": "v2",
+     "heading": "H1",
+     "lines": [
+      "# H1",
+      "二代内容"
+     ]
+    },
+    {
+     "mode": "v1",
+     "heading": "H3",
+     "lines": [
+      "### H3",
+      "v1 内容"
+     ]
+    }
+   ]
+  },
+  "0651-selectRoleText": {
+   "ok": "无标题正文\n# H1\n二代内容"
+  },
+  "0652-selectRoleText": {
+   "ok": "无标题正文\n### H3\nv1 内容"
+  },
+  "0653-parseRoleSections": {
+   "ok": [
+    {
+     "mode": "all",
+     "heading": null,
+     "lines": [
+      ""
+     ]
+    }
+   ]
+  },
+  "0654-selectRoleText": {
+   "ok": ""
+  },
+  "0655-selectRoleText": {
+   "ok": ""
+  },
+  "0656-parseRoleSections": {
+   "ok": [
+    {
+     "mode": "all",
+     "heading": null,
+     "lines": [
+      "#没空格不是标题"
+     ]
+    },
+    {
+     "mode": "v2",
+     "heading": "多 空格",
+     "lines": [
+      "## 多 空格"
+     ]
+    }
+   ]
+  },
+  "0657-selectRoleText": {
+   "ok": "#没空格不是标题\n## 多 空格"
+  },
+  "0658-selectRoleText": {
+   "ok": "#没空格不是标题"
+  },
+  "0659-parseCnyText": {
+   "ok": 8
+  },
+  "0660-parseCnyText": {
+   "ok": 8.5
+  },
+  "0661-parseCnyText": {
+   "ok": 8
+  },
+  "0662-parseCnyText": {
+   "ok": 8
+  },
+  "0663-parseCnyText": {
+   "ok": null
+  },
+  "0664-parseCnyText": {
+   "ok": 1234.5
+  },
+  "0665-parseCnyText": {
+   "ok": null
+  },
+  "0666-parseCnyText": {
+   "ok": null
+  },
+  "0667-parseCnyText": {
+   "ok": null
+  },
+  "0668-parseCnyText": {
+   "ok": 8.1235
+  },
+  "0669-parseCnyText": {
+   "ok": null
+  },
+  "0670-parseTokenText": {
+   "ok": 8000000
+  },
+  "0671-parseTokenText": {
+   "ok": 8000000
+  },
+  "0672-parseTokenText": {
+   "ok": 8000000
+  },
+  "0673-parseTokenText": {
+   "ok": 8000000
+  },
+  "0674-parseTokenText": {
+   "ok": 20000
+  },
+  "0675-parseTokenText": {
+   "ok": 150000000
+  },
+  "0676-parseTokenText": {
+   "ok": 3000
+  },
+  "0677-parseTokenText": {
+   "ok": 10
+  },
+  "0678-parseTokenText": {
+   "ok": null
+  },
+  "0679-parseTokenText": {
+   "ok": null
+  },
+  "0680-parseTokenText": {
+   "ok": null
+  },
+  "0681-parseTokenText": {
+   "ok": 1
+  },
+  "0682-normalizeLimitPair": {
+   "ok": {
+    "cny": null,
+    "tokens": null
+   }
+  },
+  "0683-normalizeLimitPair": {
+   "ok": {
+    "cny": 8,
+    "tokens": null
+   }
+  },
+  "0684-normalizeLimitPair": {
+   "ok": {
+    "cny": 9,
+    "tokens": null
+   }
+  },
+  "0685-normalizeLimitPair": {
+   "error": "无法识别人民币额度：bad"
+  },
+  "0686-normalizeLimitPair": {
+   "ok": {
+    "cny": null,
+    "tokens": 20000
+   }
+  },
+  "0687-normalizeLimitPair": {
+   "ok": {
+    "cny": 5,
+    "tokens": null
+   }
+  },
+  "0688-normalizeLimitPair": {
+   "ok": {
+    "cny": 3,
+    "tokens": 1000
+   }
+  },
+  "0689-normalizeLimitPair": {
+   "ok": {
+    "cny": 2,
+    "tokens": 51
+   }
+  },
+  "0690-normalizeLimitPair": {
+   "ok": {
+    "cny": null,
+    "tokens": null
+   }
+  },
+  "0691-normalizeLimitPair": {
+   "ok": {
+    "cny": null,
+    "tokens": null
+   }
+  },
+  "0692-normalizeLimitPair": {
+   "error": "无法识别 token 额度：zzz"
+  },
+  "0693-normalizeLimits": {
+   "ok": {
+    "qq": {
+     "cny": 8,
+     "tokens": null
+    },
+    "bili": {
+     "cny": null,
+     "tokens": null
+    },
+    "other": {
+     "cny": null,
+     "tokens": null
+    },
+    "total": {
+     "cny": null,
+     "tokens": null
+    }
+   }
+  },
+  "0694-normalizeLimits": {
+   "ok": {
+    "qq": {
+     "cny": 8,
+     "tokens": null
+    },
+    "bili": {
+     "cny": null,
+     "tokens": null
+    },
+    "other": {
+     "cny": null,
+     "tokens": null
+    },
+    "total": {
+     "cny": null,
+     "tokens": null
+    }
+   }
+  },
+  "0695-normalizeLimits": {
+   "ok": {
+    "qq": {
+     "cny": 3,
+     "tokens": null
+    },
+    "bili": {
+     "cny": null,
+     "tokens": null
+    },
+    "other": {
+     "cny": null,
+     "tokens": null
+    },
+    "total": {
+     "cny": null,
+     "tokens": 1000000
+    }
+   }
+  },
+  "0696-normalizeLimits": {
+   "ok": {
+    "qq": {
+     "cny": 8,
+     "tokens": null
+    },
+    "bili": {
+     "cny": 5,
+     "tokens": null
+    },
+    "other": {
+     "cny": null,
+     "tokens": null
+    },
+    "total": {
+     "cny": null,
+     "tokens": null
+    }
+   }
+  },
+  "0697-normalizeUsage": {
+   "ok": {
+    "qq": {
+     "cost": 6.5,
+     "tokens": 900000
+    },
+    "bili": {
+     "cost": 1,
+     "tokens": 100
+    },
+    "other": {
+     "cost": 0,
+     "tokens": 0
+    },
+    "total": {
+     "cost": 7.5,
+     "tokens": 900100
+    }
+   }
+  },
+  "0698-normalizeUsage": {
+   "ok": {
+    "qq": {
+     "cost": 0,
+     "tokens": 0
+    },
+    "bili": {
+     "cost": 0,
+     "tokens": 0
+    },
+    "other": {
+     "cost": 0,
+     "tokens": 0
+    },
+    "total": {
+     "cost": 0,
+     "tokens": 0
+    }
+   }
+  },
+  "0699-collectHits": {
+   "ok": [
+    {
+     "scope": "bili",
+     "scopeLabel": "B站",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 1,
+     "limit": 1,
+     "ratio": 1,
+     "threshold": 0.8
+    },
+    {
+     "scope": "total",
+     "scopeLabel": "总额",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 7.5,
+     "limit": 7.5,
+     "ratio": 1,
+     "threshold": 0.8
+    },
+    {
+     "scope": "qq",
+     "scopeLabel": "QQ",
+     "unit": "tokens",
+     "unitLabel": "token",
+     "used": 900000,
+     "limit": 1000000,
+     "ratio": 0.9,
+     "threshold": 0.8
+    },
+    {
+     "scope": "qq",
+     "scopeLabel": "QQ",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 6.5,
+     "limit": 8,
+     "ratio": 0.8125,
+     "threshold": 0.8
+    }
+   ]
+  },
+  "0700-collectHits": {
+   "ok": [
+    {
+     "scope": "total",
+     "scopeLabel": "总额",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 7.5,
+     "limit": 7.5,
+     "ratio": 1,
+     "threshold": 1
+    }
+   ]
+  },
+  "0701-evaluateBudget": {
+   "ok": {
+    "blocked": true,
+    "hits": [
+     {
+      "scope": "bili",
+      "scopeLabel": "B站",
+      "unit": "cny",
+      "unitLabel": "元",
+      "used": 1,
+      "limit": 1,
+      "ratio": 1,
+      "threshold": 1
+     },
+     {
+      "scope": "total",
+      "scopeLabel": "总额",
+      "unit": "cny",
+      "unitLabel": "元",
+      "used": 7.5,
+      "limit": 7.5,
+      "ratio": 1,
+      "threshold": 1
+     }
+    ],
+    "scopes": {
+     "qq": false,
+     "bili": true,
+     "other": false,
+     "total": true
+    }
+   }
+  },
+  "0702-evaluateBudget": {
+   "ok": {
+    "blocked": false,
+    "hits": [],
+    "scopes": {
+     "qq": false
+    }
+   }
+  },
+  "0703-evaluateBudget": {
+   "ok": {
+    "blocked": false,
+    "hits": [],
+    "scopes": {
+     "qq": false,
+     "bili": false,
+     "other": false,
+     "total": false
+    }
+   }
+  },
+  "0704-collectAlerts": {
+   "ok": [
+    {
+     "scope": "bili",
+     "scopeLabel": "B站",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 1,
+     "limit": 1,
+     "ratio": 1,
+     "threshold": 0.8
+    },
+    {
+     "scope": "total",
+     "scopeLabel": "总额",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 7.5,
+     "limit": 7.5,
+     "ratio": 1,
+     "threshold": 0.8
+    },
+    {
+     "scope": "qq",
+     "scopeLabel": "QQ",
+     "unit": "tokens",
+     "unitLabel": "token",
+     "used": 900000,
+     "limit": 1000000,
+     "ratio": 0.9,
+     "threshold": 0.8
+    },
+    {
+     "scope": "qq",
+     "scopeLabel": "QQ",
+     "unit": "cny",
+     "unitLabel": "元",
+     "used": 6.5,
+     "limit": 8,
+     "ratio": 0.8125,
+     "threshold": 0.8
+    }
+   ]
+  },
+  "0705-formatMoney": {
+   "ok": "¥0.00"
+  },
+  "0706-formatMoney": {
+   "ok": "¥1.00"
+  },
+  "0707-formatMoney": {
+   "ok": "¥0.13"
+  },
+  "0708-formatMoney": {
+   "ok": "¥1.00"
+  },
+  "0709-formatMoney": {
+   "ok": "¥1,234,567.89"
+  },
+  "0710-formatMoney": {
+   "ok": "¥0.00"
+  },
+  "0711-formatMoney": {
+   "ok": "¥0.00"
+  },
+  "0712-formatMoney": {
+   "ok": "¥8.00"
+  },
+  "0713-formatMoney": {
+   "ok": "¥0.01"
+  },
+  "0714-formatMoney": {
+   "ok": "¥2.67"
+  },
+  "0715-formatTokens": {
+   "ok": "0"
+  },
+  "0716-formatTokens": {
+   "ok": "999"
+  },
+  "0717-formatTokens": {
+   "ok": "1,000"
+  },
+  "0718-formatTokens": {
+   "ok": "1,234,568"
+  },
+  "0719-formatTokens": {
+   "ok": "0"
+  },
+  "0720-blockMessage": {
+   "ok": "Token 额度：B站：¥1.00 / ¥1.00（100.0%）；总额：¥7.50 / ¥7.50（100.0%）"
+  },
+  "0721-blockMessage": {
+   "ok": "Token 额度"
+  },
+  "0722-localDayKey": {
+   "ok": "2026-10-26"
+  },
+  "0723-localDayKey": {
+   "ok": "2026-12-31"
+  },
+  "0724-localDayKey": {
+   "ok": "2027-01-01"
+  }
+ }
+}
