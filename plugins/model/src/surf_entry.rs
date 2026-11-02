@@ -3,10 +3,14 @@
 //!
 //! Group and private messages are decided by the surfcore reserved2 gates,
 //! persisted in the `surf_*` Postgres tables, and — when a wake is due —
-//! turned into the assembled wake prompt. Nothing is sent and the model is
-//! not called (`engine = "legacy"` never enters this module).
+//! turned into the assembled wake prompt. P5 then runs that prompt through the
+//! existing tool-calling client. Tool sends are queued, not delivered.
+//! `engine = "legacy"` never enters this module.
+//!
+//! OneBot reads (`get_msg`, `get_group_info`, `get_group_member_list`) use the
+//! same `RuntimeBot` the legacy path already holds.
 
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use kovi::RuntimeBot;
@@ -15,8 +19,11 @@ use surf::inbound::describe_report;
 use surf::js::Val;
 use surf::persona::RolePack;
 use surf::pg::session::Session;
+use surf::qq_port::{member_count_of, quoted_sender_is_self, reply_message_id};
 use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
+
+use crate::surf_agent::{GatewayCompleter, KoviPort};
 
 use crate::yunxi::bridge::CoreBridge;
 
@@ -90,6 +97,13 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     let session = slot.as_mut().expect("session");
     session.host.cfg.self_user_id = msg.self_id.to_string();
     session.host.cfg.self_display_name = RolePack::yunxi().name;
+    if msg.kind == Kind::Group
+        && let Ok(info) = bot.get_group_info(msg.conversation_id, false).await
+        && info.status == "ok"
+        && let Some(count) = member_count_of(&Val::from_json(&info.data))
+    {
+        session.host.cfg.member_count = count;
+    }
     if let Ok(owner) = bot.get_main_admin() {
         let owner = owner.to_string();
         if session.host.cfg.owner_qq.is_empty() {
@@ -130,6 +144,7 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     };
     let wait_ms = wait.max(0.0) as u64;
     drop(slot);
+    let bot = Arc::clone(bot);
     kovi::tokio::spawn(async move {
         kovi::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         let mut slot = session_slot().lock().await;
@@ -140,12 +155,30 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
             Ok(reports) => {
                 for report in reports {
                     info!("{}", describe_report(&report));
-                    if let Some(prompt) = &report.prompt {
-                        info!(
-                            "[surf] {} wake prompt ready ({} chars), not sent",
+                    let Some(prompt) = report.prompt.clone() else {
+                        continue;
+                    };
+                    info!(
+                        "[surf] {} wake prompt ready ({} chars), entering agent loop",
+                        report.key,
+                        prompt.chars().count()
+                    );
+                    let mut completer = GatewayCompleter::new();
+                    let mut port = KoviPort {
+                        bot: Arc::clone(&bot),
+                    };
+                    match session
+                        .run_agent(&report.key, &prompt, &mut completer, &mut port, now_ms())
+                        .await
+                    {
+                        Ok(agent) => info!(
+                            "[surf] {} loop steps={} held={} stopped={}",
                             report.key,
-                            prompt.chars().count()
-                        );
+                            agent.steps,
+                            agent.held,
+                            agent.stopped.unwrap_or_else(|| "none".into())
+                        ),
+                        Err(error) => warn!("surf: agent 循环落库失败: {error}"),
                     }
                 }
             }
@@ -154,8 +187,36 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     });
 }
 
-/// 群聊事件。引用段里如果带了自己的 QQ 号就当成在叫自己；只有 message id、
-/// 需要再向 OneBot 拉原文的情况留到 P5（这里保持 false）。
+/// Quote segments often carry only a message id. Resolve the sender through
+/// the same `get_msg` the legacy ingress uses, and only then decide the
+/// message is aimed at us.
+async fn quote_is_self(bot: &RuntimeBot, segments: &Val, self_id: i64) -> bool {
+    if quote_targets_self(segments, self_id) {
+        return true;
+    }
+    let Some(id) = reply_message_id(segments) else {
+        return false;
+    };
+    let Ok(id) = i32::try_from(id) else {
+        return false;
+    };
+    match bot.get_msg(id).await {
+        Ok(response) if response.status == "ok" => {
+            quoted_sender_is_self(&Val::from_json(&response.data), self_id)
+        }
+        Ok(response) => {
+            info!("[surf] get_msg status={} message_id={id}", response.status);
+            false
+        }
+        Err(error) => {
+            info!("[surf] get_msg retcode={} message_id={id}", error.retcode);
+            false
+        }
+    }
+}
+
+/// 群聊事件。引用段里如果带了自己的 QQ 号就当成在叫自己；只有 message id 时
+/// 走现有 `RuntimeBot::get_msg`。
 pub(crate) async fn on_group_message(
     bot: &std::sync::Arc<RuntimeBot>,
     bridge: &std::sync::Arc<CoreBridge>,
@@ -178,7 +239,7 @@ pub(crate) async fn on_group_message(
         plain: event.borrow_text().unwrap_or_default().to_string(),
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
-        quote_target_is_self: quote_targets_self(&segs, event.self_id),
+        quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
         sender_blocked: bridge.is_user_blocked(event.user_id),
     };
     dispatch(bot, &msg).await;
@@ -204,7 +265,7 @@ pub(crate) async fn on_private_message(
         plain: event.borrow_text().unwrap_or_default().to_string(),
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
-        quote_target_is_self: quote_targets_self(&segs, event.self_id),
+        quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
         sender_blocked: bridge.is_user_blocked(event.user_id),
     };
     dispatch(bot, &msg).await;

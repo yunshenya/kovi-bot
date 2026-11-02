@@ -88,7 +88,8 @@ mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
 pub(crate) mod reminders;
 mod speech;
-// engine = "surf" 的入站适配（P2：只记录决定，不发送）
+// engine = "surf" 的入站适配。P5 在唤醒提示词之后跑 agent loop，发送只排队。
+mod surf_agent;
 mod surf_entry;
 mod vision;
 mod vision_router;
