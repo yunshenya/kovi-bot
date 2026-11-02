@@ -4,20 +4,25 @@
 //! The loop calls `params_model_with_native_tools`, the same tool-calling
 //! request the legacy path uses, so the configured model (production:
 //! deepseek-flash / deepseek-v4-flash) and the existing OneBot connection stay
-//! in place. This module never calls a send action.
+//! in place. Sends go through the same `MessageTransport` / `api_tx` channel.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use kovi::RuntimeBot;
-use serde_json::{Map, Value};
+use kovi::bot::SendApi;
+use kovi::bot::message::Segment;
+use kovi::tokio::sync::{Mutex, oneshot};
+use kovi::{Message, RuntimeBot};
+use serde_json::{Map, Value, json};
 use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, ProviderUsage, ToolCall};
-use surf::qq_port::{BoxFuture, QqAnswer, QqPort, QqQuery};
+use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
 
 use crate::model::llm_trace::with_purpose;
 use crate::model::utils::{
     BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, is_model_error_response,
     params_model_with_native_tools, tool_result_wire,
 };
+use crate::model::{MessageDestination, MessageTransport, MessageTransportError};
 use crate::vision::VisionImage;
 
 pub(crate) struct GatewayCompleter;
@@ -133,12 +138,20 @@ fn wire_message(message: &ChatMessage) -> Value {
 
 pub(crate) struct KoviPort {
     pub(crate) bot: Arc<RuntimeBot>,
+    images_left: usize,
 }
 
-impl QqPort for KoviPort {
-    fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {
-        let bot = Arc::clone(&self.bot);
-        Box::pin(async move { query_onebot(&bot, query).await })
+impl KoviPort {
+    pub(crate) fn new(bot: Arc<RuntimeBot>) -> Self {
+        let media = crate::config::get()
+            .model()
+            .intrinsic()
+            .runtime_config()
+            .media;
+        Self {
+            bot,
+            images_left: media.max_images_per_turn.clamp(1, 5),
+        }
     }
 }
 
@@ -185,13 +198,55 @@ async fn query_onebot(bot: &RuntimeBot, query: QqQuery) -> QqAnswer {
             Ok(response) => QqAnswer::Error(format!("get_login_info status={}", response.status)),
             Err(error) => QqAnswer::Error(format!("get_login_info retcode={}", error.retcode)),
         },
-        QqQuery::Forward { id } => {
-            let _ = id;
-            QqAnswer::Error(
-                "get_forward_msg 仍走现有 OneBot 连接，但 RuntimeBot 没有对应方法；P6 再接到同一条 API 通道"
-                    .into(),
+        QqQuery::Forward { id } => match raw_api(bot, "get_forward_msg", json!({"id": id})).await {
+            Ok(data) => QqAnswer::Json(data),
+            Err(error) => QqAnswer::Error(error),
+        },
+        QqQuery::GroupHistory { group_id, count } => {
+            match raw_api(
+                bot,
+                "get_group_msg_history",
+                json!({"group_id": group_id, "count": count}),
             )
+            .await
+            {
+                Ok(data) => QqAnswer::Json(data),
+                Err(error) => QqAnswer::Error(error),
+            }
         }
+        QqQuery::Image { .. } => QqAnswer::Error("图片查询必须走带额度的端口".into()),
+    }
+}
+
+impl QqPort for KoviPort {
+    fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {
+        let bot = Arc::clone(&self.bot);
+        if let QqQuery::Image { file, url } = query {
+            if self.images_left == 0 {
+                return Box::pin(async {
+                    QqAnswer::Error("超过当前模型的单轮图片张数上限，其余图片只保留元数据".into())
+                });
+            }
+            let limits = crate::config::get()
+                .model()
+                .intrinsic()
+                .runtime_config()
+                .media;
+            self.images_left = self.images_left.saturating_sub(1);
+            return Box::pin(async move {
+                fetch_image_bytes(&bot, file, url, limits.max_bytes, limits.max_pixels).await
+            });
+        }
+        Box::pin(async move { query_onebot(&bot, query).await })
+    }
+
+    fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
+        if crate::config::get().engine() != crate::config::Engine::Surf {
+            return Box::pin(async { DeliverResult::Unsupported });
+        }
+        let bot = Arc::clone(&self.bot);
+        let item = item.clone();
+        Box::pin(async move { deliver_onebot(&bot, &item).await })
     }
 }
 
@@ -210,4 +265,244 @@ fn member_ids(data: &Value) -> QqAnswer {
         })
         .collect();
     QqAnswer::MemberIds(ids)
+}
+
+fn send_chain() -> &'static Mutex<()> {
+    static CHAIN: OnceLock<Mutex<()>> = OnceLock::new();
+    CHAIN.get_or_init(|| Mutex::new(()))
+}
+
+async fn raw_api(bot: &RuntimeBot, action: &str, params: Value) -> Result<Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    let request = SendApi::new(action, params);
+    match kovi::tokio::time::timeout(
+        Duration::from_secs(5),
+        bot.api_tx.send((request, Some(response_tx))),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        _ => return Err(format!("{action} 请求队列不可用")),
+    }
+    match kovi::tokio::time::timeout(Duration::from_secs(15), response_rx).await {
+        Ok(Ok(Ok(response))) => Ok(response.data),
+        Ok(Ok(Err(rejected))) => Err(format!(
+            "{action} status={} retcode={}",
+            rejected.status, rejected.retcode
+        )),
+        Ok(Err(_)) => Err(format!("{action} 响应通道关闭")),
+        Err(_) => Err(format!("{action} 超时")),
+    }
+}
+
+async fn deliver_onebot(bot: &RuntimeBot, item: &Outbound) -> DeliverResult {
+    let _guard = send_chain().lock().await;
+    match item {
+        Outbound::Text {
+            key,
+            text,
+            reply_to,
+            at_user,
+        } => {
+            let Some(destination) = destination(key) else {
+                return DeliverResult::Failed {
+                    error: "key 格式应为 group:群号 或 private:QQ号".into(),
+                };
+            };
+            let mut message = Message::new();
+            if let Some(reply) = reply_to {
+                message.push(Segment::new("reply", json!({"id": reply})));
+            }
+            if let Some(at) = at_user {
+                message.push(Segment::new("at", json!({"qq": at})));
+            }
+            message.push(Segment::new("text", json!({"text": text})));
+            transport_result(MessageTransport::new(bot).send(destination, message).await)
+        }
+        Outbound::Poke {
+            key,
+            target_user_id,
+        } => {
+            let Some((kind, id)) = split_key(key) else {
+                return DeliverResult::Failed {
+                    error: "key 格式应为 group:群号 或 private:QQ号".into(),
+                };
+            };
+            let (action, params) = if kind == "group" {
+                let Ok(user_id) = target_user_id.parse::<i64>() else {
+                    return DeliverResult::Failed {
+                        error: "targetUserId 必须是正整数 QQ 号".into(),
+                    };
+                };
+                ("group_poke", json!({"group_id": id, "user_id": user_id}))
+            } else {
+                ("send_poke", json!({"user_id": id}))
+            };
+            match raw_api(bot, action, params).await {
+                Ok(_) => DeliverResult::Sent { message_id: None },
+                Err(error) => DeliverResult::Failed { error },
+            }
+        }
+        Outbound::Sticker {
+            key,
+            sticker_id,
+            image_base64,
+            image_url,
+        } => {
+            let Some(destination) = destination(key) else {
+                return DeliverResult::Failed {
+                    error: "key 格式应为 group:群号 或 private:QQ号".into(),
+                };
+            };
+            let limits = crate::config::get()
+                .model()
+                .intrinsic()
+                .runtime_config()
+                .media;
+            let Some(payload) = sticker_base64(
+                bot,
+                image_base64,
+                image_url,
+                limits.max_bytes,
+                limits.max_pixels,
+            )
+            .await
+            else {
+                return DeliverResult::Failed {
+                    error: format!("表情 {sticker_id} 没有可发送的图片"),
+                };
+            };
+            let mut message = Message::new();
+            message.push(Segment::new(
+                "image",
+                json!({"file": format!("base64://{payload}")}),
+            ));
+            transport_result(MessageTransport::new(bot).send(destination, message).await)
+        }
+    }
+}
+
+fn transport_result(result: Result<i32, MessageTransportError>) -> DeliverResult {
+    match result {
+        Ok(id) => DeliverResult::Sent {
+            message_id: Some(i64::from(id)),
+        },
+        Err(error) => {
+            let text = error.to_string();
+            DeliverResult::Failed {
+                error: if error.is_indeterminate() {
+                    format!("投递结果不确定，已保留未记为已发送，不会自动重试：{text}")
+                } else {
+                    text
+                },
+            }
+        }
+    }
+}
+
+fn destination(key: &str) -> Option<MessageDestination> {
+    let (kind, id) = split_key(key)?;
+    match kind {
+        "group" => Some(MessageDestination::Group(id)),
+        "private" => Some(MessageDestination::Private(id)),
+        _ => None,
+    }
+}
+
+fn split_key(key: &str) -> Option<(&str, i64)> {
+    let (kind, id) = key.split_once(':')?;
+    let id = id.parse().ok()?;
+    (id > 0).then_some((kind, id))
+}
+
+async fn sticker_base64(
+    bot: &RuntimeBot,
+    image_base64: &Option<String>,
+    image_url: &Option<String>,
+    max_bytes: usize,
+    max_pixels: u64,
+) -> Option<String> {
+    if let Some(raw) = image_base64.as_deref().filter(|raw| !raw.is_empty()) {
+        return Some(raw.trim().trim_start_matches("base64://").to_string());
+    }
+    let url = image_url.as_deref().filter(|url| !url.is_empty())?;
+    match fetch_image_bytes(bot, None, Some(url.to_string()), max_bytes, max_pixels).await {
+        QqAnswer::Image { base64, .. } => Some(base64),
+        _ => None,
+    }
+}
+
+async fn fetch_image_bytes(
+    bot: &RuntimeBot,
+    file: Option<String>,
+    url: Option<String>,
+    max_bytes: usize,
+    max_pixels: u64,
+) -> QqAnswer {
+    let mut resolved = url.filter(|value| !value.is_empty());
+    if let Some(file) = file
+        .as_deref()
+        .filter(|file| crate::image_security::is_safe_onebot_image_file(file))
+    {
+        match bot.get_image(file).await {
+            Ok(response) => {
+                if let Some(found) = response.data.get("url").and_then(Value::as_str) {
+                    resolved = Some(found.to_string());
+                } else if let Some(encoded) = response
+                    .data
+                    .get("base64")
+                    .or_else(|| response.data.get("file"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.starts_with("http"))
+                {
+                    return bounded_base64("image/jpeg", encoded, max_bytes);
+                }
+            }
+            Err(error) => {
+                if resolved.is_none() {
+                    return QqAnswer::Error(format!("get_image retcode={}", error.retcode));
+                }
+            }
+        }
+    }
+    let Some(url) = resolved.filter(|value| crate::image_security::is_supported_url(value)) else {
+        return QqAnswer::Missing;
+    };
+    let materialized = match crate::image_security::materialize_image_url(&url, max_bytes).await {
+        Ok(image) => image,
+        Err(error) => return QqAnswer::Error(error.to_string()),
+    };
+    let data_url = materialized.data_url;
+    let scaled = match kovi::tokio::task::spawn_blocking(move || {
+        crate::image_security::downscale_image_data_url_to_pixel_limit(
+            &data_url, max_bytes, max_pixels,
+        )
+    })
+    .await
+    {
+        Ok(Ok(url)) => url,
+        Ok(Err(error)) => return QqAnswer::Error(error.to_string()),
+        Err(error) => return QqAnswer::Error(format!("图片解码任务失败: {error}")),
+    };
+    let Some((header, payload)) = scaled.split_once(',') else {
+        return QqAnswer::Error("图片数据不是 data URL".into());
+    };
+    let mime = header
+        .trim_start_matches("data:")
+        .split(';')
+        .next()
+        .unwrap_or("image/jpeg")
+        .to_string();
+    bounded_base64(&mime, payload, max_bytes)
+}
+
+fn bounded_base64(mime: &str, payload: &str, max_bytes: usize) -> QqAnswer {
+    let payload = payload.trim().trim_start_matches("base64://");
+    if payload.len().saturating_mul(3) / 4 > max_bytes {
+        return QqAnswer::Error(format!("图片超过 {max_bytes} 字节上限"));
+    }
+    QqAnswer::Image {
+        mime: mime.to_string(),
+        base64: payload.to_string(),
+    }
 }

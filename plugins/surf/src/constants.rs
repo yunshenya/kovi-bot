@@ -55,6 +55,9 @@ pub const MAX_GAP_MS: f64 = 10000.0;
 pub const GAP_BASE_MS: f64 = 800.0;
 /// `socialV2.send.gapPerCharMs` — surfcore `src/bridge.js:965`.
 pub const GAP_PER_CHAR_MS: f64 = 20.0;
+/// Consecutive OneBot failures before auto-wakes pause. surfcore
+/// `SEND_CHANNEL_SUSPEND_MS` — `src/bridge.js:3770`.
+pub const SEND_CHANNEL_SUSPEND_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// `socialV2.wait.defaultMs` — surfcore `src/bridge.js:979`.
 pub const WAIT_DEFAULT_MS: f64 = 30000.0;
 /// `socialV2.wait.minMs` — surfcore `src/bridge.js:980`.

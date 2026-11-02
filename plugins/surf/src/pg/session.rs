@@ -2,7 +2,8 @@
 //! One process's surf inbound session: load the Postgres write-back caches,
 //! run [`crate::inbound::Host`], flush at the end of the turn.
 //!
-//! The LLM is not called and nothing is sent. A wake arms `pendingWakeDueAt`;
+//! A wake arms `pendingWakeDueAt`. P6 drains held sends when the host asks,
+//! and a parked wait is resumed after the caller drops the session lock.
 //! [`Session::pump`] (the adapter waits out `batchWindowMs`, then calls it)
 //! assembles the prompt and stores it on the conversation.
 
@@ -13,7 +14,7 @@ use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::types::Json;
 use sqlx_postgres::{PgPool, Postgres};
 
-use crate::agent::{self, AgentOptions, AgentReport, Completer};
+use crate::agent::{self, AgentOptions, Completer, LoopOutcome, ParkedLoop};
 use crate::export;
 use crate::inbound::{Host, HostCfg, TurnReport};
 use crate::js::Val;
@@ -153,7 +154,9 @@ impl Session {
     }
 
     /// Run the agent loop for a stored wake prompt, then flush tool state.
-    /// Sends stay on `heldOutbound`. The completer is the caller's model client.
+    /// When `deliver_outbound` is set, held sends are drained before the flush.
+    /// A [`LoopOutcome::Parked`] wait must be resumed with [`Self::resume_agent`]
+    /// after the caller drops the session lock.
     pub async fn run_agent<C: Completer, Q: QqPort>(
         &mut self,
         key: &str,
@@ -161,8 +164,8 @@ impl Session {
         completer: &mut C,
         qq: &mut Q,
         now: f64,
-    ) -> Result<AgentReport, sqlx_core::Error> {
-        let report = agent::run(
+    ) -> Result<LoopOutcome, sqlx_core::Error> {
+        let outcome = agent::run(
             &mut self.host,
             key,
             prompt,
@@ -172,6 +175,24 @@ impl Session {
             AgentOptions::default(),
         )
         .await;
+        self.flush_agent(key).await?;
+        Ok(outcome)
+    }
+
+    pub async fn resume_agent<C: Completer, Q: QqPort>(
+        &mut self,
+        parked: ParkedLoop,
+        completer: &mut C,
+        qq: &mut Q,
+        now: f64,
+    ) -> Result<LoopOutcome, sqlx_core::Error> {
+        let key = parked.key.clone();
+        let outcome = agent::resume(&mut self.host, parked, completer, qq, now).await;
+        self.flush_agent(&key).await?;
+        Ok(outcome)
+    }
+
+    async fn flush_agent(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
         self.flush_key(key).await?;
         self.flush_side().await?;
         if self.host.slang_dirty {
@@ -187,7 +208,7 @@ impl Session {
             insert_reminder(&self.pool, row).await?;
         }
         upsert_session(&self.pool, key).await?;
-        Ok(report)
+        Ok(())
     }
 
     pub async fn pump(&mut self, now: f64) -> Result<Vec<TurnReport>, sqlx_core::Error> {

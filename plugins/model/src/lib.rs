@@ -88,7 +88,7 @@ mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
 pub(crate) mod reminders;
 mod speech;
-// engine = "surf" 的入站适配。P5 在唤醒提示词之后跑 agent loop，发送只排队。
+// engine = "surf" 的入站适配。P6 在唤醒后跑 agent loop，并经现有 OneBot 发送。
 mod surf_agent;
 mod surf_entry;
 mod vision;
@@ -649,7 +649,9 @@ async fn main() {
     match crate::config::get().engine() {
         crate::config::Engine::Legacy => info!("社交引擎: legacy"),
         crate::config::Engine::Surf => {
-            info!("社交引擎: surf（P4：入站决定写入 surf_* 并组装唤醒提示词，不发送、不调 LLM）")
+            info!(
+                "社交引擎: surf（P6：入站后跑 agent，heldOutbound 经现有 OneBot 发送；legacy 不发送）"
+            )
         }
     }
 
