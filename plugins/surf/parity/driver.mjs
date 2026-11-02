@@ -193,6 +193,8 @@ const H = {
   localDayKey: (a) => budget.localDayKey(a.now),
 };
 
+for (const m of [await import('./p2-memory.mjs'), await import('./p2-purpose.mjs')]) Object.assign(H, await m.handlers({ src, SURF }));
+
 const expected = {};
 const counts = {};
 for (const c of table.cases) {

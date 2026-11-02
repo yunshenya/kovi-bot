@@ -300,5 +300,8 @@ add('blockMessage', { usage, limits });
 add('blockMessage', { usage: {}, limits });
 for (const t of [NOW, 1798732800000 - 1, 1798732800000]) add('localDayKey', { now: t });
 
+// ── P2 engines (appended so earlier case ids stay stable) ───────────────────
+for (const m of [await import('./p2-memory.mjs'), await import('./p2-purpose.mjs')]) m.genCases({ add, NOW, MIN, msg });
+
 fs.writeFileSync(OUT, JSON.stringify({ version: 1, surfcoreCommit: '59ec306', now: NOW, timezone: 'Asia/Shanghai', cases }, null, 1) + '\n');
 console.log(`wrote ${cases.length} cases -> ${path.relative(process.cwd(), OUT)}`);
