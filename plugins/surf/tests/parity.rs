@@ -414,6 +414,7 @@ fn run(fname: &str, a: &Val, case: &Val) -> Result<Val, String> {
             token_budget::block_message(&v.hits, token_budget::BLOCK_MESSAGE_PREFIX).into()
         }
         "localDayKey" => token_budget::local_day_key(a.get("now").to_number(), DEFAULT_TZ).into(),
+        "closureStatus" => closure::closure_status(a.get("record"), now).unwrap_or(Val::Null),
         other => p2_memory::run(other, a, case)
             .or_else(|| p2_purpose::run(other, a, case))
             .unwrap_or_else(|| panic!("no Rust handler for {other}"))?,

@@ -10629,6 +10629,116 @@
     "now": 1798732800000
    },
    "now": 1793000000000
+  },
+  {
+   "id": "0725-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": null
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0726-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {}
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0727-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": 0
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0728-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": 1792999700000,
+     "reason": "farewell",
+     "summary": "聊完了",
+     "nextOpening": "下次问问考试",
+     "cooldownUntil": 1793000900000,
+     "reopenedAt": 0
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0729-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": "1792998200000",
+     "cooldownUntil": 1792999940000
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0730-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": 1793000000000,
+     "cooldownUntil": 1793000000000
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0731-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": "x",
+     "reason": null,
+     "cooldownUntil": "y",
+     "reopenedAt": "z"
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0732-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": 1792946000000
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0733-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": 28800000,
+     "reason": 0,
+     "summary": 0
+    }
+   },
+   "now": 1793000000000
+  },
+  {
+   "id": "0734-closureStatus",
+   "fn": "closureStatus",
+   "args": {
+    "record": {
+     "at": 1798732799999,
+     "cooldownUntil": 1798732800001,
+     "reopenedAt": 1793000000000
+    }
+   },
+   "now": 1793000000000
   }
  ]
 }

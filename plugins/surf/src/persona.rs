@@ -33,12 +33,30 @@ pub struct WakeVocabulary {
     pub ai_mention_pattern: String,
 }
 
+/// One literal persona substitution applied to a verbatim preset
+/// (`character.json` → `presetSubstitutions`). The preset asset itself stays
+/// byte-identical to surfcore; only the rendered system prompt differs.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PresetSubstitution {
+    pub from: String,
+    pub to: String,
+}
+
+/// Persona words of surfcore's default 小鲸鱼 character that must not survive
+/// into a rendered preset for another persona.
+pub const SURFCORE_PERSONA_WORDS: &[&str] = &["小鲸鱼"];
+
+/// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`, verbatim.
+pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct CharacterJson {
     id: String,
     name: String,
     wake: WakeVocabulary,
+    preset_substitutions: Vec<PresetSubstitution>,
 }
 
 /// A loaded role pack.
@@ -47,6 +65,7 @@ pub struct RolePack {
     pub id: String,
     pub name: String,
     pub wake: WakeVocabulary,
+    pub preset_substitutions: Vec<PresetSubstitution>,
     pub core: String,
     pub tone: String,
     pub daily: String,
@@ -73,6 +92,7 @@ impl RolePack {
             id: c.id,
             name: c.name,
             wake: c.wake,
+            preset_substitutions: c.preset_substitutions,
             core,
             tone,
             daily,
@@ -125,6 +145,24 @@ impl RolePack {
         )
     }
 
+    /// Render a verbatim surfcore preset for this persona: apply every
+    /// `presetSubstitutions` entry (each `from` must occur at least once, so a
+    /// drifted baseline fails loudly) and reject any leftover
+    /// [`SURFCORE_PERSONA_WORDS`]. Mechanism text is never touched.
+    pub fn render_preset(&self, preset: &str) -> Result<String, String> {
+        let mut out = preset.to_string();
+        for sub in &self.preset_substitutions {
+            if sub.from.is_empty() || !out.contains(&sub.from) {
+                return Err(format!("preset substitution not found: {:?}", sub.from));
+            }
+            out = out.replace(&sub.from, &sub.to);
+        }
+        if let Some(w) = SURFCORE_PERSONA_WORDS.iter().find(|w| out.contains(**w)) {
+            return Err(format!("preset still contains surfcore persona word {w:?}"));
+        }
+        Ok(out)
+    }
+
     /// Compose the injected persona for a scene (`compose_persona_layers`).
     pub fn compose(&self, scene_id: &str, identity: &str, max_chars: f64) -> ComposedPersona {
         let opts = Val::obj()
@@ -158,5 +196,18 @@ mod tests {
         assert!(!m.is_directed_at_ai(&Val::str("小鲸鱼怎么样")));
         let p = pack.compose("qq-group", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
         assert!(!p.text.is_empty());
+    }
+
+    #[test]
+    fn qq_chat_v2_preset_renders_for_yunxi() {
+        assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "asset stays verbatim");
+        let pack = RolePack::yunxi();
+        let out = pack.render_preset(QQ_CHAT_V2_PRESET).unwrap();
+        assert!(!out.contains("小鲸鱼"));
+        assert!(out.contains("qq_get_self_image 可看自己的默认 Q 版形象（芸汐）。"));
+        // Only the persona phrase changed: same text once it is reverted.
+        assert_eq!(out.replace("（芸汐）", "（DeepSeek 小鲸鱼）"), QQ_CHAT_V2_PRESET);
+        let bare = RolePack { preset_substitutions: vec![], ..pack };
+        assert!(bare.render_preset(QQ_CHAT_V2_PRESET).is_err());
     }
 }

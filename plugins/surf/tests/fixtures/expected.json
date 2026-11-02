@@ -5550,6 +5550,99 @@
   },
   "0724-localDayKey": {
    "ok": "2027-01-01"
+  },
+  "0725-closureStatus": {
+   "ok": null
+  },
+  "0726-closureStatus": {
+   "ok": null
+  },
+  "0727-closureStatus": {
+   "ok": null
+  },
+  "0728-closureStatus": {
+   "ok": {
+    "at": 1792999700000,
+    "atText": "10/26/2026, 3:28:20 PM",
+    "reason": "farewell",
+    "summary": "聊完了",
+    "nextOpening": "下次问问考试",
+    "cooldownUntil": 1793000900000,
+    "cooldownActive": true,
+    "reopenedAt": 0
+   }
+  },
+  "0729-closureStatus": {
+   "ok": {
+    "at": 1792998200000,
+    "atText": "10/26/2026, 3:03:20 PM",
+    "reason": "natural",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 1792999940000,
+    "cooldownActive": false,
+    "reopenedAt": 0
+   }
+  },
+  "0730-closureStatus": {
+   "ok": {
+    "at": 1793000000000,
+    "atText": "10/26/2026, 3:33:20 PM",
+    "reason": "natural",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 1793000000000,
+    "cooldownActive": false,
+    "reopenedAt": 0
+   }
+  },
+  "0731-closureStatus": {
+   "ok": {
+    "at": 0,
+    "atText": "1/1/1970, 8:00:00 AM",
+    "reason": "natural",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 0,
+    "cooldownActive": false,
+    "reopenedAt": 0
+   }
+  },
+  "0732-closureStatus": {
+   "ok": {
+    "at": 1792946000000,
+    "atText": "10/26/2026, 12:33:20 AM",
+    "reason": "natural",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 0,
+    "cooldownActive": false,
+    "reopenedAt": 0
+   }
+  },
+  "0733-closureStatus": {
+   "ok": {
+    "at": 28800000,
+    "atText": "1/1/1970, 4:00:00 PM",
+    "reason": 0,
+    "summary": 0,
+    "nextOpening": "",
+    "cooldownUntil": 0,
+    "cooldownActive": false,
+    "reopenedAt": 0
+   }
+  },
+  "0734-closureStatus": {
+   "ok": {
+    "at": 1798732799999,
+    "atText": "12/31/2026, 11:59:59 PM",
+    "reason": "natural",
+    "summary": "",
+    "nextOpening": "",
+    "cooldownUntil": 1798732800001,
+    "cooldownActive": true,
+    "reopenedAt": 1793000000000
+   }
   }
  }
 }
