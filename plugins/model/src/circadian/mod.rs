@@ -520,6 +520,13 @@ mod tests {
         }
     }
 
+    /// `STATE` / `INBOX` / `CALLS` are process-global. The two tests below both
+    /// reset them, and `cargo test` runs them on different threads.
+    fn lock_runtime_globals() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn counting(counter: &Arc<AtomicU32>) -> Replay {
         let counter = Arc::clone(counter);
         Box::new(move || {
@@ -632,6 +639,7 @@ mod tests {
     /// 运行时整条链：睡着 → 点名被扣 → 不用回的当看过 → 主人连叫两次醒来并放行。
     #[test]
     fn asleep_holds_must_reply_then_owner_repeat_wakes_her() {
+        let _globals = lock_runtime_globals();
         let p = params();
         let now = Utc::now();
         // 造一个此刻必然睡着的状态（S 远高于任何阈值）。
@@ -714,6 +722,7 @@ mod tests {
     /// 已经醒着时是 no-op（返回 false，作息状态不变）。
     #[test]
     fn self_alarm_force_wakes_her_from_sleep() {
+        let _globals = lock_runtime_globals();
         let p = params();
         let now = Utc::now();
         let mut state = SleepState::cold_start(&p, now, &mut || 0.0);
