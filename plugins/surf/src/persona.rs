@@ -206,8 +206,14 @@ mod tests {
         assert!(!out.contains("小鲸鱼"));
         assert!(out.contains("qq_get_self_image 可看自己的默认 Q 版形象（芸汐）。"));
         // Only the persona phrase changed: same text once it is reverted.
-        assert_eq!(out.replace("（芸汐）", "（DeepSeek 小鲸鱼）"), QQ_CHAT_V2_PRESET);
-        let bare = RolePack { preset_substitutions: vec![], ..pack };
+        assert_eq!(
+            out.replace("（芸汐）", "（DeepSeek 小鲸鱼）"),
+            QQ_CHAT_V2_PRESET
+        );
+        let bare = RolePack {
+            preset_substitutions: vec![],
+            ..pack
+        };
         assert!(bare.render_preset(QQ_CHAT_V2_PRESET).is_err());
     }
 }

@@ -972,7 +972,11 @@ pub fn closure_status(record: &Val, now: f64) -> Option<Val> {
     let num0 = |k: &str| js::or_num(record.get(k).to_number(), 0.0);
     let nullish_or = |k: &str, d: &str| {
         let v = record.get(k);
-        if v.is_nullish() { Val::str(d) } else { v.clone() }
+        if v.is_nullish() {
+            Val::str(d)
+        } else {
+            v.clone()
+        }
     };
     let at = num0("at");
     Some(
@@ -983,7 +987,10 @@ pub fn closure_status(record: &Val, now: f64) -> Option<Val> {
             .with("summary", nullish_or("summary", ""))
             .with("nextOpening", nullish_or("nextOpening", ""))
             .with("cooldownUntil", num0("cooldownUntil"))
-            .with("cooldownActive", record.get("cooldownUntil").to_number() > now)
+            .with(
+                "cooldownActive",
+                record.get("cooldownUntil").to_number() > now,
+            )
             .with("reopenedAt", num0("reopenedAt")),
     )
 }
