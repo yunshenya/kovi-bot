@@ -55,6 +55,12 @@ pub struct HostCfg {
     pub role_mode: String,
     pub role_name: String,
     pub paused: bool,
+    /// Drain `heldOutbound` through the OneBot port. Live surf sets this
+    /// because `engine = "surf"` entered this path; legacy never does.
+    pub deliver_outbound: bool,
+    /// Skip inter-message gaps. Tests keep this true. The live adapter sets
+    /// it false so reserved2 gaps actually elapse.
+    pub instant_outbound: bool,
 }
 
 impl HostCfg {
@@ -80,6 +86,8 @@ impl HostCfg {
             role_mode: "active".into(),
             role_name: pack.name.clone(),
             paused: false,
+            deliver_outbound: false,
+            instant_outbound: true,
         }
     }
 }
@@ -671,8 +679,49 @@ impl Host {
         with_slang_context(&with_snap, &slang_entries, enabled, now)
     }
 
+    /// After a busy turn, arm the strongest wake that arrived while the agent
+    /// held the session. `pump` sends it once `agentBusy` is clear.
+    pub fn release_deferred_wakes(&mut self, now: f64) {
+        let keys: Vec<String> = self.conversations.keys().cloned().collect();
+        for key in keys {
+            let Some(st) = self.conversations.get_mut(&key) else {
+                continue;
+            };
+            let mut reasons = st
+                .get("pendingWakeReasons")
+                .as_array()
+                .map(|items| items.to_vec())
+                .unwrap_or_default();
+            if reasons.is_empty() || st.get("agentBusy").is_true() {
+                continue;
+            }
+            reasons.sort_by(|left, right| {
+                wake_priority_v2(right)
+                    .partial_cmp(&wake_priority_v2(left))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let best = reasons[0].to_string_or_empty();
+            st.set("pendingWakeReasons", Val::Arr(vec![]));
+            st.set("pendingWakeReason", Val::str(best));
+            st.set("pendingWakeDueAt", Val::Num(now));
+        }
+    }
+
     fn schedule(&mut self, key: &str, reason: &str, now: f64) -> Option<f64> {
         let st = self.conversations.get_mut(key).unwrap();
+        if st.get("agentBusy").is_true() {
+            let mut reasons = st
+                .get("pendingWakeReasons")
+                .as_array()
+                .map(|items| items.to_vec())
+                .unwrap_or_default();
+            reasons.push(Val::str(reason));
+            if reasons.len() > 20 {
+                reasons = reasons.split_off(reasons.len() - 20);
+            }
+            st.set("pendingWakeReasons", Val::Arr(reasons));
+            return None;
+        }
         let batch = {
             let n = st.get("wakeConfig").get("batchWindowMs").to_number();
             if n.is_finite() && n >= 1000.0 {

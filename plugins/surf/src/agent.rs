@@ -150,6 +150,47 @@ pub struct AgentReport {
     pub text: String,
 }
 
+pub enum LoopOutcome {
+    Done(AgentReport),
+    Parked(ParkedLoop),
+}
+
+impl LoopOutcome {
+    pub fn expect_done(self) -> AgentReport {
+        match self {
+            Self::Done(report) => report,
+            Self::Parked(park) => panic!(
+                "agent parked on {} until {}; the session lock must be dropped before this wait elapses",
+                park.key, park.resume_at
+            ),
+        }
+    }
+}
+
+/// A turn paused inside `qq_wait_for_messages`. Holding this does not borrow
+/// the host, so the session lock can be released until [`resume`].
+pub struct ParkedLoop {
+    pub key: String,
+    pub resume_at: f64,
+    state: Box<Drive>,
+}
+
+struct Drive {
+    key: String,
+    session_id: String,
+    messages: Vec<ChatMessage>,
+    guard: TurnGuard,
+    steps: u32,
+    held: usize,
+    text: String,
+    closed: bool,
+    step_no: f64,
+    pending_tools: Vec<ToolCall>,
+    parked_call: Option<ToolCall>,
+    stopped: Option<String>,
+    halt: bool,
+}
+
 pub async fn run<C: Completer, Q: QqPort>(
     host: &mut Host,
     key: &str,
@@ -158,7 +199,7 @@ pub async fn run<C: Completer, Q: QqPort>(
     qq: &mut Q,
     now: f64,
     options: AgentOptions,
-) -> AgentReport {
+) -> LoopOutcome {
     let session_id = format!("surf:{key}");
     if let Some(st) = host.conversations.get_mut(key) {
         if st.get("agentSessionId").to_string_or_empty().is_empty() {
@@ -172,152 +213,253 @@ pub async fn run<C: Completer, Q: QqPort>(
             .with("maxRepeatedErrors", options.max_repeated_errors),
     ));
     guard.begin(&session_id, key, now);
-    let tools = tools::tool_specs();
-    let mut messages = vec![
-        ChatMessage {
-            role: "system".into(),
-            content: reserved2_system_prompt().to_string(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-        },
-        ChatMessage {
-            role: "user".into(),
-            content: prompt.to_string(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-        },
-    ];
-    let mut steps = 0u32;
-    let mut held = 0usize;
-    let mut stopped: Option<String> = None;
-    let mut text = String::new();
-    let mut closed = false;
-    let mut step_no = 0.0;
+    let state = Drive {
+        key: key.to_string(),
+        session_id,
+        messages: vec![
+            ChatMessage {
+                role: "system".into(),
+                content: reserved2_system_prompt().to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: String::new(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: prompt.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: String::new(),
+            },
+        ],
+        guard,
+        steps: 0,
+        held: 0,
+        text: String::new(),
+        closed: false,
+        step_no: 0.0,
+        pending_tools: Vec::new(),
+        parked_call: None,
+        stopped: None,
+        halt: false,
+    };
+    drive(host, completer, qq, state, now).await
+}
+
+pub async fn resume<C: Completer, Q: QqPort>(
+    host: &mut Host,
+    mut parked: ParkedLoop,
+    completer: &mut C,
+    qq: &mut Q,
+    now: f64,
+) -> LoopOutcome {
+    let key = parked.state.key.clone();
+    match tools::settle_wait(host, &key, now) {
+        tools::WaitSettle::Later(until) => {
+            parked.resume_at = until;
+            LoopOutcome::Parked(parked)
+        }
+        tools::WaitSettle::Ready(outcome) => {
+            let Some(call) = parked.state.parked_call.take() else {
+                return finish_drive(host, *parked.state, now);
+            };
+            account_tool(host, &mut parked.state, &call, &outcome, now);
+            if parked.state.halt {
+                return finish_drive(host, *parked.state, now);
+            }
+            drive(host, completer, qq, *parked.state, now).await
+        }
+    }
+}
+
+async fn drive<C: Completer, Q: QqPort>(
+    host: &mut Host,
+    completer: &mut C,
+    qq: &mut Q,
+    mut state: Drive,
+    now: f64,
+) -> LoopOutcome {
+    let specs = tools::tool_specs();
     loop {
+        if let Some(until) = drain_pending(host, qq, &mut state, now).await {
+            return LoopOutcome::Parked(ParkedLoop {
+                key: state.key.clone(),
+                resume_at: until,
+                state: Box::new(state),
+            });
+        }
+        if state.halt {
+            break;
+        }
         let request = CompletionRequest {
-            messages: messages.clone(),
-            tools: tools.clone(),
+            messages: state.messages.clone(),
+            tools: specs.clone(),
         };
         let completion = match completer.complete(&request).await {
             Ok(completion) => completion,
             Err(error) => {
-                record_turn(host, key, now, &error, &[], None);
-                stopped = Some(error);
+                record_turn(host, &state.key, now, &error, &[], None);
+                state.stopped = Some(error);
                 break;
             }
         };
-        steps += 1;
-        step_no += 1.0;
-        text = completion.content.clone();
-        record_usage(host, key, &session_id, &completion, now, step_no);
+        state.steps += 1;
+        state.step_no += 1.0;
+        state.text = completion.content.clone();
+        record_usage(
+            host,
+            &state.key,
+            &state.session_id,
+            &completion,
+            now,
+            state.step_no,
+        );
         let max_cost = host.cfg.token_guard.max_daily_cost_cny;
         if host.cfg.token_guard.enabled
             && max_cost > 0.0
             && host.cfg.daily_cost_cny >= max_cost
-            && let Some(reason) = guard.note_budget_exhausted(&session_id, Val::obj())
+            && let Some(reason) = state
+                .guard
+                .note_budget_exhausted(&state.session_id.clone(), Val::obj())
         {
-            stopped = Some(reason.reason);
-            record_gate(host, key, now, "TURN_BUDGET_EXHAUSTED");
+            state.stopped = Some(reason.reason);
+            record_gate(host, &state.key, now, "TURN_BUDGET_EXHAUSTED");
             break;
         }
         record_turn(
             host,
-            key,
+            &state.key,
             now,
             &completion.content,
             &completion.tool_calls,
             completion.finish_reason.as_deref(),
         );
-        if let Some(reason) = guard.note_step(&session_id) {
-            stopped = Some(reason.reason);
-            record_gate(host, key, now, reason.code);
+        let session_id = state.session_id.clone();
+        if let Some(reason) = state.guard.note_step(&session_id) {
+            state.stopped = Some(reason.reason);
+            record_gate(host, &state.key, now, reason.code);
             break;
         }
         if completion.tool_calls.is_empty() {
-            if closed {
+            if state.closed {
                 break;
             }
             let miss = host
                 .conversations
-                .get(key)
+                .get(&state.key)
                 .map(|st| st.get("wakeConfigMissCount").to_number())
                 .unwrap_or(0.0)
                 + 1.0;
             if miss < MAX_WAKE_CONFIG_REMINDERS {
-                if let Some(st) = host.conversations.get_mut(key) {
+                if let Some(st) = host.conversations.get_mut(&state.key) {
                     st.set("wakeConfigMissCount", Val::Num(miss));
                 }
-                messages.push(ChatMessage {
+                state.messages.push(ChatMessage {
                     role: "assistant".into(),
                     content: completion.content,
                     tool_calls: Vec::new(),
                     tool_call_id: String::new(),
                 });
-                messages.push(ChatMessage {
+                let prompt = reminder_prompt(host, &state.key);
+                state.messages.push(ChatMessage {
                     role: "user".into(),
-                    content: reminder_prompt(host, key),
+                    content: prompt,
                     tool_calls: Vec::new(),
                     tool_call_id: String::new(),
                 });
                 continue;
             }
-            if let Some(st) = host.conversations.get_mut(key) {
+            if let Some(st) = host.conversations.get_mut(&state.key) {
                 st.set("wakeConfig", default_wake_config(&host.pack));
                 st.set("wakeConfigMissCount", Val::Num(0.0));
             }
             break;
         }
-        messages.push(ChatMessage {
+        state.messages.push(ChatMessage {
             role: "assistant".into(),
             content: completion.content.clone(),
             tool_calls: completion.tool_calls.clone(),
             tool_call_id: String::new(),
         });
-        let mut halt = false;
-        for call in &completion.tool_calls {
-            log_call(host, key, &session_id, call, now);
-            let outcome = tools::invoke(host, qq, &call.name, &call.arguments, now).await;
-            if outcome.sent_held {
-                held += 1;
-            }
-            if outcome.closed_turn {
-                closed = true;
-            }
-            log_result(host, key, &session_id, &call.name, &outcome, now);
-            if outcome.is_error {
-                let error = outcome.value.get("error").to_string_or_empty();
-                if let Some(reason) = guard.note_tool_error(&session_id, &call.name, &error) {
-                    stopped = Some(reason.reason);
-                    record_gate(host, key, now, reason.code);
-                    halt = true;
-                }
-            }
-            messages.push(ChatMessage {
-                role: "tool".into(),
-                content: outcome.value.to_json_string(),
-                tool_calls: Vec::new(),
-                tool_call_id: call.id.clone(),
-            });
-            if halt {
-                break;
-            }
+        state.pending_tools = completion.tool_calls;
+    }
+    finish_drive(host, state, now)
+}
+
+async fn drain_pending<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    state: &mut Drive,
+    now: f64,
+) -> Option<f64> {
+    while !state.pending_tools.is_empty() {
+        let call = state.pending_tools.remove(0);
+        log_call(host, &state.key, &state.session_id, &call, now);
+        let outcome = tools::invoke(host, qq, &call.name, &call.arguments, now).await;
+        if let Some(until) = outcome.defer_until {
+            state.parked_call = Some(call);
+            return Some(until);
         }
-        if halt {
-            break;
+        account_tool(host, state, &call, &outcome, now);
+        if state.halt {
+            return None;
         }
     }
-    finish_no_action(host, key, now, closed);
-    if let Some(st) = host.conversations.get_mut(key) {
+    None
+}
+
+fn account_tool(
+    host: &mut Host,
+    state: &mut Drive,
+    call: &ToolCall,
+    outcome: &ToolOutcome,
+    now: f64,
+) {
+    if outcome.sent_held {
+        state.held += 1;
+    }
+    if outcome.closed_turn {
+        state.closed = true;
+    }
+    log_result(
+        host,
+        &state.key,
+        &state.session_id,
+        &call.name,
+        outcome,
+        now,
+    );
+    if outcome.is_error {
+        let error = outcome.value.get("error").to_string_or_empty();
+        let session_id = state.session_id.clone();
+        if let Some(reason) = state.guard.note_tool_error(&session_id, &call.name, &error) {
+            state.stopped = Some(reason.reason);
+            record_gate(host, &state.key, now, reason.code);
+            state.halt = true;
+        }
+    }
+    state.messages.push(ChatMessage {
+        role: "tool".into(),
+        content: outcome.value.to_json_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: call.id.clone(),
+    });
+}
+
+fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {
+    finish_no_action(host, &state.key, now, state.closed);
+    if let Some(st) = host.conversations.get_mut(&state.key) {
         st.set("agentBusy", Val::Bool(false));
+        if st.get("pendingWait").is_object() {
+            st.set("pendingWait", Val::Null);
+        }
     }
-    guard.end(&session_id);
-    AgentReport {
-        key: key.to_string(),
-        steps,
-        held,
-        stopped,
-        text,
-    }
+    state.guard.end(&state.session_id);
+    LoopOutcome::Done(AgentReport {
+        key: state.key,
+        steps: state.steps,
+        held: state.held,
+        stopped: state.stopped,
+        text: state.text,
+    })
 }
 
 fn reminder_prompt(host: &Host, key: &str) -> String {

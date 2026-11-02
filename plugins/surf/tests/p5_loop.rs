@@ -124,7 +124,8 @@ async fn allow_list_rejects_shell_and_repeated_legacy_reads_stop_the_turn() {
             max_repeated_errors: 3.0,
         },
     )
-    .await;
+    .await
+    .expect_done();
     assert_eq!(report.stopped.as_deref(), Some("同一工具错误连续出现 3 次"));
     let audits: Vec<_> = host
         .audits
@@ -194,7 +195,8 @@ async fn send_memory_and_reminder_are_held_then_the_turn_closes() {
         now,
         AgentOptions::default(),
     )
-    .await;
+    .await
+    .expect_done();
     assert!(report.stopped.is_none(), "{:?}", report.stopped);
     assert_eq!(report.held, 1);
     let st = host.conversations.get(&key).unwrap();
@@ -247,7 +249,8 @@ async fn reply_target_uses_get_msg_when_the_id_is_not_local() {
         now,
         AgentOptions::default(),
     )
-    .await;
+    .await
+    .expect_done();
     assert!(report.stopped.is_none(), "{:?}", report.stopped);
     let held = host
         .conversations
@@ -302,7 +305,8 @@ async fn closed_agent_runs_the_same_loop_for_the_owner_only() {
         at,
         AgentOptions::default(),
     )
-    .await;
+    .await
+    .expect_done();
     assert!(report.stopped.is_none(), "{:?}", report.stopped);
     assert!(
         !host
@@ -378,7 +382,8 @@ async fn postgres_persists_the_loop() {
     session
         .run_agent(&key, &prompt, &mut completer, &mut NoQq, now + 8_000.0)
         .await
-        .expect("loop");
+        .expect("loop")
+        .expect_done();
     let held: i64 = sqlx_core::query_scalar::query_scalar(
         "SELECT jsonb_array_length(runtime->'heldOutbound') FROM surf_conversations WHERE key = $1",
     )

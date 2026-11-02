@@ -3,7 +3,7 @@
 //! member list). The live adapter is kovi's existing `RuntimeBot`; tests pass
 //! a scripted port. Nothing here opens a socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -13,12 +13,62 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, Debug)]
 pub enum QqQuery {
-    GetMsg { message_id: i64 },
-    GroupMemberCount { group_id: i64 },
-    GroupMembers { group_id: i64 },
+    GetMsg {
+        message_id: i64,
+    },
+    GroupMemberCount {
+        group_id: i64,
+    },
+    GroupMembers {
+        group_id: i64,
+    },
     GroupList,
     LoginInfo,
-    Forward { id: String },
+    Forward {
+        id: String,
+    },
+    /// `get_group_msg_history`. `count` is the adapter's page size.
+    GroupHistory {
+        group_id: i64,
+        count: u32,
+    },
+    /// One image, already bounded by the caller. `file` is an OneBot cache id.
+    Image {
+        file: Option<String>,
+        url: Option<String>,
+    },
+}
+
+/// One outbound OneBot action. The live adapter is `RuntimeBot`'s existing
+/// `send_msg` / poke actions; tests answer with [`DeliverResult`].
+#[derive(Clone, Debug)]
+pub enum Outbound {
+    Text {
+        key: String,
+        text: String,
+        reply_to: Option<String>,
+        at_user: Option<String>,
+    },
+    Poke {
+        key: String,
+        target_user_id: String,
+    },
+    Sticker {
+        key: String,
+        sticker_id: String,
+        /// Raw base64, no `base64://` prefix.
+        image_base64: Option<String>,
+        image_url: Option<String>,
+    },
+}
+
+/// Result of one [`Outbound`]. `Unsupported` means this port does not send
+/// (P5 hold-only). A failure is not a receipt: callers must not mark it sent.
+#[derive(Clone, Debug)]
+pub enum DeliverResult {
+    Unsupported,
+    Sent { message_id: Option<i64> },
+    Failed { error: String },
 }
 
 #[derive(Clone, Debug)]
@@ -29,11 +79,22 @@ pub enum QqAnswer {
     Count(u64),
     /// `user_id` list from `get_group_member_list`.
     MemberIds(Vec<i64>),
+    /// Image bytes that already fit the caller's media cap. `base64` is raw.
+    Image {
+        mime: String,
+        base64: String,
+    },
     Error(String),
 }
 
 pub trait QqPort: Send {
     fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer>;
+
+    /// Send one queued item. The default does not touch OneBot.
+    fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
+        let _ = item;
+        Box::pin(async { DeliverResult::Unsupported })
+    }
 }
 
 /// Port that never reaches OneBot. Reply targets then resolve only from the
@@ -53,6 +114,14 @@ pub struct MapPort {
     pub messages: HashMap<i64, serde_json::Value>,
     pub member_counts: HashMap<i64, u64>,
     pub members: HashMap<i64, Vec<i64>>,
+    pub forwards: HashMap<String, serde_json::Value>,
+    pub history: HashMap<i64, serde_json::Value>,
+    /// Keyed by OneBot file id, else by URL.
+    pub images: HashMap<String, (String, String)>,
+    /// When false, [`QqPort::deliver`] is `Unsupported` and sends stay held.
+    pub deliver: bool,
+    pub receipts: VecDeque<DeliverResult>,
+    pub sent: Vec<Outbound>,
 }
 
 impl QqPort for MapPort {
@@ -76,9 +145,45 @@ impl QqPort for MapPort {
                 .cloned()
                 .map(QqAnswer::MemberIds)
                 .unwrap_or(QqAnswer::Missing),
-            QqQuery::GroupList | QqQuery::LoginInfo | QqQuery::Forward { .. } => QqAnswer::Missing,
+            QqQuery::GroupList | QqQuery::LoginInfo => QqAnswer::Missing,
+            QqQuery::Forward { id } => self
+                .forwards
+                .get(&id)
+                .cloned()
+                .map(QqAnswer::Json)
+                .unwrap_or(QqAnswer::Missing),
+            QqQuery::GroupHistory { group_id, .. } => self
+                .history
+                .get(&group_id)
+                .cloned()
+                .map(QqAnswer::Json)
+                .unwrap_or(QqAnswer::Missing),
+            QqQuery::Image { file, url } => {
+                let hit = file
+                    .as_ref()
+                    .and_then(|file| self.images.get(file))
+                    .or_else(|| url.as_ref().and_then(|url| self.images.get(url)));
+                match hit {
+                    Some((mime, base64)) => QqAnswer::Image {
+                        mime: mime.clone(),
+                        base64: base64.clone(),
+                    },
+                    None => QqAnswer::Missing,
+                }
+            }
         };
         Box::pin(async move { answer })
+    }
+
+    fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
+        if !self.deliver {
+            return Box::pin(async { DeliverResult::Unsupported });
+        }
+        self.sent.push(item.clone());
+        let result = self.receipts.pop_front().unwrap_or(DeliverResult::Sent {
+            message_id: Some(1),
+        });
+        Box::pin(async move { result })
     }
 }
 

@@ -3,15 +3,19 @@
 //!
 //! Group and private messages are decided by the surfcore reserved2 gates,
 //! persisted in the `surf_*` Postgres tables, and — when a wake is due —
-//! turned into the assembled wake prompt. P5 then runs that prompt through the
-//! existing tool-calling client. Tool sends are queued, not delivered.
-//! `engine = "legacy"` never enters this module.
+//! turned into the assembled wake prompt. P6 runs that prompt through the
+//! existing tool-calling client and drains held sends on this `RuntimeBot`.
+//! A `qq_wait_for_messages` park drops the session lock, the same way the
+//! inbound batch window does. `engine = "legacy"` never enters this module.
 //!
 //! OneBot reads (`get_msg`, `get_group_info`, `get_group_member_list`) use the
 //! same `RuntimeBot` the legacy path already holds.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
+
+use kovi::tokio::sync::Notify;
 
 use kovi::RuntimeBot;
 use kovi::log::{info, warn};
@@ -95,6 +99,8 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         }
     }
     let session = slot.as_mut().expect("session");
+    session.host.cfg.deliver_outbound = true;
+    session.host.cfg.instant_outbound = false;
     session.host.cfg.self_user_id = msg.self_id.to_string();
     session.host.cfg.self_display_name = RolePack::yunxi().name;
     if msg.kind == Kind::Group
@@ -130,6 +136,14 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         }
     };
     info!("{}", describe_report(&report));
+    if session
+        .host
+        .conversations
+        .get(&report.key)
+        .is_some_and(|st| st.get("pendingWait").is_object())
+    {
+        notify_waiter(&report.key);
+    }
     if let Decision::Wake { .. } = &report.decision
         && let Some(prompt) = &report.prompt
     {
@@ -151,40 +165,153 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         let Some(session) = slot.as_mut() else {
             return;
         };
-        match session.pump(now_ms()).await {
-            Ok(reports) => {
-                for report in reports {
+        let prompts = match session.pump(now_ms()).await {
+            Ok(reports) => reports
+                .into_iter()
+                .filter_map(|report| {
                     info!("{}", describe_report(&report));
-                    let Some(prompt) = report.prompt.clone() else {
-                        continue;
-                    };
-                    info!(
-                        "[surf] {} wake prompt ready ({} chars), entering agent loop",
-                        report.key,
-                        prompt.chars().count()
-                    );
-                    let mut completer = GatewayCompleter::new();
-                    let mut port = KoviPort {
-                        bot: Arc::clone(&bot),
-                    };
-                    match session
-                        .run_agent(&report.key, &prompt, &mut completer, &mut port, now_ms())
-                        .await
-                    {
-                        Ok(agent) => info!(
-                            "[surf] {} loop steps={} held={} stopped={}",
-                            report.key,
-                            agent.steps,
-                            agent.held,
-                            agent.stopped.unwrap_or_else(|| "none".into())
-                        ),
-                        Err(error) => warn!("surf: agent 循环落库失败: {error}"),
-                    }
-                }
+                    report.prompt.map(|prompt| (report.key, prompt))
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                warn!("surf: 批窗口收尾失败: {error}");
+                Vec::new()
             }
-            Err(error) => warn!("surf: 批窗口收尾失败: {error}"),
+        };
+        drop(slot);
+        for (key, prompt) in prompts {
+            info!(
+                "[surf] {} wake prompt ready ({} chars), entering agent loop",
+                key,
+                prompt.chars().count()
+            );
+            drive_prompt(Arc::clone(&bot), key, prompt).await;
         }
     });
+}
+
+async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String) {
+    for _ in 0..4 {
+        let mut outcome = {
+            let mut slot = session_slot().lock().await;
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            session.host.cfg.deliver_outbound = true;
+            session.host.cfg.instant_outbound = false;
+            let mut completer = GatewayCompleter::new();
+            let mut port = KoviPort::new(Arc::clone(&bot));
+            match session
+                .run_agent(&key, &prompt, &mut completer, &mut port, now_ms())
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    warn!("surf: agent 循环落库失败: {error}");
+                    return;
+                }
+            }
+        };
+        loop {
+            let park = match outcome {
+                surf::agent::LoopOutcome::Done(report) => {
+                    info!(
+                        "[surf] {} loop steps={} held={} stopped={}",
+                        report.key,
+                        report.steps,
+                        report.held,
+                        report.stopped.unwrap_or_else(|| "none".into())
+                    );
+                    break;
+                }
+                surf::agent::LoopOutcome::Parked(park) => park,
+            };
+            let waiter = arm_waiter(&park.key);
+            let notified = waiter.notified();
+            kovi::tokio::pin!(notified);
+            let until = {
+                let slot = session_slot().lock().await;
+                slot.as_ref()
+                    .and_then(|session| surf::tools::peek_wait(&session.host, &park.key, now_ms()))
+            };
+            if let Some(until) = until {
+                let wait_ms = ((until - now_ms()).max(0.0) as u64).min(600_000);
+                kovi::tokio::select! {
+                    _ = kovi::tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    _ = &mut notified => {}
+                }
+            }
+            clear_waiter(&park.key);
+            outcome = {
+                let mut slot = session_slot().lock().await;
+                let Some(session) = slot.as_mut() else {
+                    return;
+                };
+                let mut completer = GatewayCompleter::new();
+                let mut port = KoviPort::new(Arc::clone(&bot));
+                match session
+                    .resume_agent(park, &mut completer, &mut port, now_ms())
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        warn!("surf: 等待后续落库失败: {error}");
+                        return;
+                    }
+                }
+            };
+        }
+        let next = {
+            let mut slot = session_slot().lock().await;
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            session.host.release_deferred_wakes(now_ms());
+            match session.pump(now_ms()).await {
+                Ok(reports) => reports
+                    .into_iter()
+                    .find_map(|report| report.prompt.map(|prompt| (report.key, prompt))),
+                Err(error) => {
+                    warn!("surf: 忙碌期间暂存唤醒失败: {error}");
+                    None
+                }
+            }
+        };
+        match next {
+            Some((next_key, next_prompt)) => {
+                key = next_key;
+                prompt = next_prompt;
+            }
+            None => break,
+        }
+    }
+}
+
+fn waiters() -> &'static StdMutex<HashMap<String, Arc<Notify>>> {
+    static WAITERS: OnceLock<StdMutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+    WAITERS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn arm_waiter(key: &str) -> Arc<Notify> {
+    let notify = Arc::new(Notify::new());
+    if let Ok(mut map) = waiters().lock() {
+        map.insert(key.to_string(), Arc::clone(&notify));
+    }
+    notify
+}
+
+fn notify_waiter(key: &str) {
+    if let Ok(map) = waiters().lock()
+        && let Some(notify) = map.get(key)
+    {
+        notify.notify_one();
+    }
+}
+
+fn clear_waiter(key: &str) {
+    if let Ok(mut map) = waiters().lock() {
+        map.remove(key);
+    }
 }
 
 /// Quote segments often carry only a message id. Resolve the sender through

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `surf`: a 1:1 port of surfcore's QQ social mechanisms (reserved2 engine,
-//! closed-agent mode). P4 wires the inbound path (gates, wake decision, wake
-//! prompt) through the Postgres stores. P5 runs the agent loop and queues
-//! sends; the outbound pipeline is later.
+//! closed-agent mode). P4 wires the inbound path. P5 runs the agent loop.
+//! P6 drains held sends on the caller's OneBot port and parks
+//! `qq_wait_for_messages` instead of sleeping inside the session lock.
 //!
 //! Portions derived from surfcore (MIT); see `NOTICE`.
 
@@ -14,6 +14,7 @@ pub mod constants;
 pub mod context_snapshot;
 pub mod export;
 pub mod fish_guard;
+pub mod forward_view;
 pub mod group_policy;
 pub mod inbound;
 pub mod journal;
@@ -23,6 +24,7 @@ pub mod md_to_plain;
 pub mod memory_card;
 pub mod memory_fold;
 pub mod model_view;
+pub mod outbound;
 pub mod persona;
 pub mod persona_layers;
 pub mod pg;

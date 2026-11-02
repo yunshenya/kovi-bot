@@ -37,24 +37,37 @@ pub struct ToolOutcome {
     pub is_error: bool,
     pub sent_held: bool,
     pub closed_turn: bool,
+    /// When set, the agent loop parks and does not show `value` to the model
+    /// until [`settle_wait`] runs at this clock time (or a new inbound wakes it).
+    pub defer_until: Option<f64>,
 }
 
 impl ToolOutcome {
     fn ok(value: Val) -> Self {
-        Self {
-            value,
-            is_error: false,
-            sent_held: false,
-            closed_turn: false,
-        }
+        Self::from_parts(value, false, false, false)
     }
 
     fn err(message: impl Into<String>) -> Self {
+        Self::from_parts(
+            Val::obj().with("ok", false).with("error", message.into()),
+            true,
+            false,
+            false,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        value: Val,
+        is_error: bool,
+        sent_held: bool,
+        closed_turn: bool,
+    ) -> Self {
         Self {
-            value: Val::obj().with("ok", false).with("error", message.into()),
-            is_error: true,
-            sent_held: false,
-            closed_turn: false,
+            value,
+            is_error,
+            sent_held,
+            closed_turn,
+            defer_until: None,
         }
     }
 }
@@ -206,7 +219,7 @@ fn schema_of(name: &str) -> Schema {
             props.push(("timeoutMs", "number", "等待预算"));
             props.push(("quietMs", "number", "静默窗口"));
             (
-                "按当前时钟判断静默是否已满足；不在进程内长轮询。",
+                "静默不够时挂起本回合，到点或来新消息再继续；不占着会话锁睡完 timeoutMs。",
                 required,
                 props,
             )
@@ -259,7 +272,7 @@ pub async fn invoke<Q: QqPort>(
             send_addressed(host, qq, name, &args, now).await
         }
         "qq_send_poke" => send_poke(host, qq, &args, now).await,
-        "qq_send_sticker" => send_sticker(host, &args, now),
+        "qq_send_sticker" => send_sticker(host, qq, &args, now).await,
         "qq_collect_sticker" => collect_sticker(host, &args, now),
         "qq_send_voice" => ToolOutcome::err("工具未启用"),
         "qq_list_voices" => ToolOutcome::err("语音功能已关闭"),
@@ -381,6 +394,7 @@ fn hold(
     messages: &[String],
     extra: Val,
     now: f64,
+    book_action: bool,
 ) -> ToolOutcome {
     let count = messages.len().max(1) as f64;
     if let Some(block) = fish_block(host, key, now) {
@@ -411,11 +425,13 @@ fn hold(
         times = times.split_off(times.len() - 500);
     }
     st.set("heldSendTimes", Val::Arr(times));
-    st.set("lastActionAt", Val::Num(now));
-    if let Val::Obj(_) = st.get("wakeConfig") {
-        let mut wc = st.get("wakeConfig").clone();
-        wc.set("noActionCount", Val::Num(0.0));
-        st.set("wakeConfig", wc);
+    if book_action {
+        st.set("lastActionAt", Val::Num(now));
+        if let Val::Obj(_) = st.get("wakeConfig") {
+            let mut wc = st.get("wakeConfig").clone();
+            wc.set("noActionCount", Val::Num(0.0));
+            st.set("wakeConfig", wc);
+        }
     }
     let mut item = Val::obj()
         .with("kind", kind)
@@ -449,12 +465,22 @@ fn hold(
     if let Some(warn) = cjk_space_warning(messages) {
         value.set("warn", Val::str(warn));
     }
-    ToolOutcome {
-        value,
-        is_error: false,
-        sent_held: true,
-        closed_turn: false,
+    ToolOutcome::from_parts(value, false, true, false)
+}
+
+async fn finish_held<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    queued: f64,
+    outcome: ToolOutcome,
+    now: f64,
+) -> ToolOutcome {
+    if !outcome.sent_held || !host.cfg.deliver_outbound {
+        return outcome;
     }
+    let effect = crate::outbound::drain_latest(host, qq, key, now).await;
+    crate::outbound::into_tool(effect, key, queued, outcome)
 }
 
 fn fish_block(host: &Host, key: &str, now: f64) -> Option<String> {
@@ -736,7 +762,17 @@ async fn send_messages<Q: QqPort>(
         "delays",
         Val::Arr(delays.into_iter().map(Val::Num).collect()),
     );
-    hold(host, &key, "send", &messages, extra, now)
+    let queued = messages.len() as f64;
+    let outcome = hold(
+        host,
+        &key,
+        "send",
+        &messages,
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    finish_held(host, qq, &key, queued, outcome, now).await
 }
 
 async fn send_reply<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
@@ -804,7 +840,7 @@ async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64)
             QqAnswer::Error(error) => {
                 return ToolOutcome::err(format!("无法获取群 {id} 的成员列表：{error}"));
             }
-            QqAnswer::Missing | QqAnswer::Json(_) | QqAnswer::Count(_) => {
+            QqAnswer::Missing | QqAnswer::Json(_) | QqAnswer::Count(_) | QqAnswer::Image { .. } => {
                 return ToolOutcome::err(format!("无法获取群 {id} 的成员列表：OneBot 未返回"));
             }
         }
@@ -815,10 +851,19 @@ async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64)
         "[拍一拍] 我拍了拍你".into()
     };
     let extra = Val::obj().with("targetUserId", target);
-    hold(host, &key, "poke", &[text], extra, now)
+    let outcome = hold(
+        host,
+        &key,
+        "poke",
+        &[text],
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    finish_held(host, qq, &key, 1.0, outcome, now).await
 }
 
-fn send_sticker(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+async fn send_sticker<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
     let key = match auth(host, args, true) {
         Ok(key) => key,
         Err(err) => return err,
@@ -831,14 +876,17 @@ fn send_sticker(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         return ToolOutcome::err("key 和 stickerId 不能为空");
     }
     let extra = Val::obj().with("stickerId", sticker_id.trim());
-    hold(
+    let outcome = hold(
         host,
         &key,
         "sticker",
         &[format!("[表情 {}]", sticker_id.trim())],
         extra,
         now,
-    )
+        !host.cfg.deliver_outbound,
+    );
+    // Sticker delivery only needs the port; `qq` is unused when delivery is off.
+    finish_held(host, qq, &key, 1.0, outcome, now).await
 }
 
 fn collect_sticker(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
@@ -932,6 +980,7 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         is_error: false,
         sent_held: false,
         closed_turn: true,
+        defer_until: None,
     }
 }
 
@@ -1243,6 +1292,7 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         is_error: false,
         sent_held: false,
         closed_turn: true,
+        defer_until: None,
     }
 }
 
@@ -1370,7 +1420,28 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         is_error: false,
         sent_held: false,
         closed_turn: true,
+        defer_until: None,
     }
+}
+
+const ACTIVE_WAIT_LEASE_MS: f64 = 15.0 * 60.0 * 1000.0;
+
+struct WaitSpec {
+    reply: bool,
+    timeout: f64,
+    quiet_ms: f64,
+    started: f64,
+    baseline: i64,
+}
+
+enum WaitPlan {
+    Ready,
+    Park { until: f64 },
+}
+
+pub enum WaitSettle {
+    Ready(ToolOutcome),
+    Later(f64),
 }
 
 fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
@@ -1432,63 +1503,238 @@ fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         };
         raw.clamp(WAIT_MIN_QUIET_AFTER_NEW_MS, 120_000.0)
     };
+    let spec = WaitSpec {
+        reply,
+        timeout,
+        quiet_ms,
+        started: now,
+        baseline,
+    };
+    let open = host.conversations.get(&key).and_then(pending_spec);
+    if let Some(open) = open
+        && now - open.started < ACTIVE_WAIT_LEASE_MS
+    {
+        return ToolOutcome::err("该会话已有一个等待中的 qq_wait_for_messages，请等待它结束");
+    }
+    let plan = host
+        .conversations
+        .get(&key)
+        .map(|st| decide(st, &spec, now))
+        .unwrap_or(WaitPlan::Ready);
+    let st = host.conversations.get_mut(&key).unwrap();
+    st.set("waitStreakCount", Val::Num(streak));
+    st.set("waitStreakAt", Val::Num(now));
+    match plan {
+        WaitPlan::Park { until } => {
+            st.set("pendingWait", spec_value(&spec));
+            let mut outcome = ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("parked", true)
+                    .with("key", key.as_str()),
+            );
+            outcome.defer_until = Some(until);
+            outcome
+        }
+        WaitPlan::Ready => finish_wait(host, &key, &spec, now),
+    }
+}
+
+/// `None` when the parked wait is ready to return a tool result.
+pub fn peek_wait(host: &Host, key: &str, now: f64) -> Option<f64> {
+    let st = host.conversations.get(key)?;
+    let spec = pending_spec(st)?;
+    match decide(st, &spec, now) {
+        WaitPlan::Park { until } => Some(until),
+        WaitPlan::Ready => None,
+    }
+}
+
+pub fn settle_wait(host: &mut Host, key: &str, now: f64) -> WaitSettle {
+    let Some(spec) = host.conversations.get(key).and_then(pending_spec) else {
+        return WaitSettle::Ready(ToolOutcome::err(
+            "等待期间会话已重置或权限已变化，请重新读取会话",
+        ));
+    };
+    match host
+        .conversations
+        .get(key)
+        .map(|st| decide(st, &spec, now))
+        .unwrap_or(WaitPlan::Ready)
+    {
+        WaitPlan::Park { until } => WaitSettle::Later(until),
+        WaitPlan::Ready => WaitSettle::Ready(finish_wait(host, key, &spec, now)),
+    }
+}
+
+fn pending_spec(st: &Val) -> Option<WaitSpec> {
+    let pending = st.get("pendingWait");
+    if !pending.is_object() {
+        return None;
+    }
+    Some(WaitSpec {
+        reply: pending.get("reply").is_true() || pending.get("purpose").as_str() == Some("reply"),
+        timeout: pending.get("timeoutMs").to_number(),
+        quiet_ms: pending.get("quietMs").to_number(),
+        started: pending.get("startedAt").to_number(),
+        baseline: pending.get("baseline").to_number() as i64,
+    })
+}
+
+fn spec_value(spec: &WaitSpec) -> Val {
+    Val::obj()
+        .with("purpose", if spec.reply { "reply" } else { "messages" })
+        .with("reply", spec.reply)
+        .with("timeoutMs", spec.timeout)
+        .with("quietMs", spec.quiet_ms)
+        .with("startedAt", spec.started)
+        .with("baseline", spec.baseline as f64)
+}
+
+fn decide(st: &Val, spec: &WaitSpec, now: f64) -> WaitPlan {
+    let arrived = !messages_after(st, spec.baseline).is_empty();
     let incoming = st.get("lastIncomingAt").to_number();
+    let deadline = spec.started + spec.timeout;
+    let cap = deadline + spec.quiet_ms + 5_000.0;
     let quiet_for = if incoming > 0.0 {
         (now - incoming).max(0.0)
+    } else if spec.reply {
+        spec.quiet_ms
     } else {
-        quiet_ms
+        0.0
     };
-    let pending = messages_after(st, baseline);
+    if spec.reply {
+        if quiet_for >= spec.quiet_ms || now >= deadline {
+            return WaitPlan::Ready;
+        }
+        let until = if incoming > 0.0 {
+            incoming + spec.quiet_ms
+        } else {
+            spec.started + spec.quiet_ms
+        };
+        return WaitPlan::Park {
+            until: until.min(deadline).max(now),
+        };
+    }
+    if !arrived {
+        if now >= deadline {
+            return WaitPlan::Ready;
+        }
+        return WaitPlan::Park { until: deadline };
+    }
+    if quiet_for >= spec.quiet_ms || now >= cap {
+        return WaitPlan::Ready;
+    }
+    WaitPlan::Park {
+        until: (incoming + spec.quiet_ms).min(cap).max(now),
+    }
+}
+
+fn finish_wait(host: &mut Host, key: &str, spec: &WaitSpec, now: f64) -> ToolOutcome {
+    let pending = host
+        .conversations
+        .get(key)
+        .map(|st| messages_after(st, spec.baseline))
+        .unwrap_or_default();
     let arrived = !pending.is_empty();
-    let quiet = if reply {
-        quiet_for >= quiet_ms
+    let incoming = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("lastIncomingAt").to_number())
+        .unwrap_or(0.0);
+    let quiet_for = if incoming > 0.0 {
+        (now - incoming).max(0.0)
+    } else if spec.reply {
+        spec.quiet_ms
     } else {
-        arrived && quiet_for >= quiet_ms
+        0.0
     };
-    let new_messages: Vec<Val> = if reply || arrived {
+    let quiet = if spec.reply {
+        quiet_for >= spec.quiet_ms
+    } else {
+        arrived && quiet_for >= spec.quiet_ms
+    };
+    let waited = (now - spec.started).max(0.0);
+    let new_messages: Vec<Val> = if spec.reply || arrived {
         pending.iter().map(compact_model_message).collect()
     } else {
         Vec::new()
     };
     let last_unfinished = pending
         .last()
-        .is_some_and(|m| looks_like_unfinished(&text_of(m)));
-    let unread_count = host
-        .conversations
-        .get(&key)
-        .and_then(|st| st.get("unread").as_array().map(|a| a.len()))
-        .unwrap_or(0) as f64;
-    let remaining = if reply {
-        0.0
-    } else if pre_sleep_blocked(host, &key, now) {
-        pre_sleep_remaining(host, &key, now)
-    } else {
-        0.0
-    };
-    let st = host.conversations.get_mut(&key).unwrap();
-    st.set("waitStreakCount", Val::Num(streak));
-    st.set("waitStreakAt", Val::Num(now));
-    let through = note_seen(st, &pending);
+        .is_some_and(|message| looks_like_unfinished(&text_of(message)));
+    let pre_satisfied = !spec.reply
+        && if !arrived {
+            waited >= PRE_SLEEP_WAIT_MS
+        } else {
+            quiet && incoming > 0.0 && now - incoming >= PRE_SLEEP_WAIT_MS
+        };
+    let pre_attempt = !spec.reply && spec.timeout >= PRE_SLEEP_WAIT_MS;
+    let st = host.conversations.get_mut(key).unwrap();
     if arrived {
         st.set("waitStreakCount", Val::Num(0.0));
     }
+    if pre_satisfied {
+        st.set("preSleepWaitSatisfiedAt", Val::Num(now));
+        st.set("preSleepWaitObservedAt", Val::Num(0.0));
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    } else if !spec.reply && arrived && pre_attempt {
+        st.set("preSleepWaitObservedAt", Val::Num(now));
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    } else if !spec.reply {
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    }
+    let through = note_seen(st, &pending);
+    st.set("pendingWait", Val::Null);
+    let unread_count = st
+        .get("unread")
+        .as_array()
+        .map(|items| items.len())
+        .unwrap_or(0) as f64;
     let mut value = Val::obj()
         .with("ok", true)
         .with("key", key)
-        .with("purpose", if reply { "reply" } else { "messages" })
+        .with("purpose", if spec.reply { "reply" } else { "messages" })
         .with("arrived", arrived)
         .with("quiet", quiet)
-        .with("quietMs", quiet_ms)
-        .with("timeout", !quiet && !(arrived && !reply))
-        .with("waitedMs", 0.0)
+        .with("quietMs", spec.quiet_ms)
+        .with(
+            "timeout",
+            if spec.reply {
+                !quiet
+            } else {
+                !arrived || (!quiet && waited >= spec.timeout)
+            },
+        )
+        .with("waitedMs", waited)
         .with("newMessages", Val::Arr(new_messages))
         .with("readThroughSeq", through as f64)
         .with("unreadCount", unread_count)
         .with("lastMessageUnfinished", last_unfinished)
-        .with("note", "P5 按当前时钟判断，不在进程里睡满 timeoutMs。");
-    if !reply {
+        .with(
+            "note",
+            if waited > 0.0 {
+                "等待已结束。这段时间没有占着会话锁。"
+            } else {
+                "静默已满足，未挂起等待。"
+            },
+        );
+    if !spec.reply {
+        let remaining = if pre_sleep_blocked(host, key, now) {
+            pre_sleep_remaining(host, key, now)
+        } else {
+            0.0
+        };
         value.set("preSleepWaitMs", Val::Num(PRE_SLEEP_WAIT_MS));
         value.set("preSleepWaitRemainingMs", Val::Num(remaining));
+        value.set("preSleepWaitSatisfied", Val::Bool(pre_satisfied));
+        if pre_satisfied {
+            value.set("shouldSleep", Val::Bool(true));
+        }
+    }
+    let hint = crate::sticker::sticker_match_for(&pending, &host.stickers, now);
+    if !hint.is_empty() {
+        value.set("stickerMatch", Val::obj().with("hint", hint));
     }
     ToolOutcome::ok(value)
 }
@@ -2105,48 +2351,101 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
         .get(&key)
         .cloned()
         .unwrap_or_else(Val::obj);
-    if let Some(msg) = find_message(&st, &id)
-        && (msg.get("hasMedia").is_true()
-            || msg.get("media").as_array().is_some_and(|m| !m.is_empty()))
-    {
-        return ToolOutcome::ok(
-            Val::obj()
-                .with("ok", true)
-                .with("messageId", id)
-                .with("images", msg.get("media").clone())
-                .with("imageBytes", false)
-                .with(
-                    "note",
-                    "P5 不把图片字节塞进模型上下文；媒体元数据在 images 里。",
-                ),
-        );
-    }
-    if let Ok(mid) = id.parse::<i64>()
+    let mut media = find_message(&st, &id)
+        .map(|msg| array(msg.get("media")))
+        .unwrap_or_default();
+    if media.is_empty()
+        && let Ok(mid) = id.parse::<i64>()
         && let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await
     {
-        let data = Val::from_json(&data);
-        let text = plain_of_onebot(&data);
-        if text.contains("[图片]")
-            || text.contains("[表情]")
-            || data.get("message").as_array().is_some_and(|segs| {
-                segs.iter()
-                    .any(|s| matches!(s.get("type").as_str(), Some("image" | "mface" | "face")))
+        media = image_media_from_message(&Val::from_json(&data));
+    }
+    if media.is_empty() {
+        return ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"));
+    }
+    let mut images = Vec::new();
+    let mut notes = Vec::new();
+    let mut with_bytes = false;
+    for item in media.iter().take(5) {
+        let file = nonempty_owned(item.get("file"));
+        let url = nonempty_owned(item.get("url"));
+        if file.is_none() && url.is_none() {
+            images.push(item.clone());
+            continue;
+        }
+        match qq
+            .query(QqQuery::Image {
+                file: file.clone(),
+                url: url.clone(),
             })
+            .await
         {
-            return ToolOutcome::ok(
-                Val::obj()
-                    .with("ok", true)
-                    .with("messageId", id)
-                    .with("imageBytes", false)
-                    .with("text", text)
-                    .with(
-                        "note",
-                        "OneBot 返回了消息，图片字节留到发送阶段之前的看图管线。",
-                    ),
-            );
+            QqAnswer::Image { mime, base64 } => {
+                with_bytes = true;
+                let bytes = (base64.len() * 3) / 4;
+                images.push(
+                    item.clone()
+                        .with("mime", mime)
+                        .with("base64", base64)
+                        .with("bytes", bytes as f64),
+                );
+            }
+            QqAnswer::Error(error) => {
+                notes.push(error);
+                images.push(item.clone());
+            }
+            QqAnswer::Missing | QqAnswer::Json(_) | QqAnswer::Count(_) | QqAnswer::MemberIds(_) => {
+                images.push(item.clone());
+            }
         }
     }
-    ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"))
+    let mut value = Val::obj()
+        .with("ok", true)
+        .with("messageId", id)
+        .with("images", Val::Arr(images))
+        .with("imageBytes", with_bytes);
+    if !with_bytes {
+        value.set(
+            "note",
+            Val::str("适配器没有返回图片字节；images 里仍是这条消息的媒体元数据。"),
+        );
+    }
+    if !notes.is_empty() {
+        value.set(
+            "imageErrors",
+            Val::Arr(notes.into_iter().map(Val::str).collect()),
+        );
+    }
+    ToolOutcome::ok(value)
+}
+
+fn nonempty_owned(value: &Val) -> Option<String> {
+    let text = value.to_string_or_empty();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn image_media_from_message(data: &Val) -> Vec<Val> {
+    let Some(segs) = data.get("message").as_array() else {
+        return Vec::new();
+    };
+    segs.iter()
+        .filter(|seg| matches!(seg.get("type").as_str(), Some("image" | "mface" | "face")))
+        .map(|seg| {
+            let data = seg.get("data");
+            Val::obj()
+                .with(
+                    "kind",
+                    if seg.get("type").as_str() == Some("face") {
+                        "face"
+                    } else {
+                        "image"
+                    },
+                )
+                .with("file", data.get("file").to_string_or_empty())
+                .with("url", data.get("url").to_string_or_empty())
+        })
+        .collect()
 }
 
 async fn forward_msg<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
@@ -2168,10 +2467,39 @@ async fn forward_msg<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> Tool
         return ToolOutcome::err("拒绝：只能查看本会话收到过的合并转发");
     }
     match qq.query(QqQuery::Forward { id: id.clone() }).await {
-        QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
+        QqAnswer::Json(data) => {
+            let view = crate::forward_view::format_forward(&Val::from_json(&data));
+            remember_forward_ids(host, &key, &view);
+            ToolOutcome::ok(view.with("ok", true).with("id", id))
+        }
         QqAnswer::Error(error) => ToolOutcome::err(format!("获取转发消息失败：{error}")),
-        _ => ToolOutcome::err("获取转发消息失败：OneBot 未返回"),
+        QqAnswer::Missing => {
+            ToolOutcome::err("获取转发消息失败：当前 OneBot 适配器未接 get_forward_msg（P5 延后）")
+        }
+        QqAnswer::Count(_) | QqAnswer::MemberIds(_) | QqAnswer::Image { .. } => {
+            ToolOutcome::err("获取转发消息失败：OneBot 未返回")
+        }
     }
+}
+
+fn remember_forward_ids(host: &mut Host, key: &str, view: &Val) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    let mut seen = array(st.get("seenForwardIds"));
+    let mut known: HashSet<String> = seen.iter().map(Val::to_js_string).collect();
+    if let Some(ids) = view.get("nestedForwardIds").as_array() {
+        for id in ids {
+            let id = id.to_string_or_empty();
+            if !id.is_empty() && known.insert(id.clone()) {
+                seen.push(Val::str(id));
+            }
+        }
+    }
+    if seen.len() > 1000 {
+        seen = seen.split_off(seen.len() - 1000);
+    }
+    st.set("seenForwardIds", Val::Arr(seen));
 }
 
 async fn legacy_read<Q: QqPort>(
@@ -2233,7 +2561,28 @@ async fn legacy_read<Q: QqPort>(
             }
         }
         "qq_get_group_history" => {
-            ToolOutcome::err("查询失败：当前 OneBot 适配器未接 get_group_msg_history（P5 延后）")
+            let gid = args.get("groupId").to_js_string();
+            let Ok(group_id) = gid.parse::<i64>() else {
+                return ToolOutcome::err("群号格式不对");
+            };
+            // closed-agent 的会话闸只放行主人私聊，但这条只读工具的错误文案是
+            // 「只读白名单」。按 allow/deny groups 判断，主人才能在封闭模式下补读已授权的群。
+            let allowed = host.cfg.allow_groups.iter().any(|group| group == &gid)
+                || (host.cfg.allow_groups.is_empty() && host.cfg.allow_all_when_empty);
+            if host.cfg.deny_groups.iter().any(|group| group == &gid) || !allowed {
+                return ToolOutcome::err(format!("拒绝：群 {gid} 不在只读白名单中"));
+            }
+            let count = limit_of(args, 20.0, 100.0) as u32;
+            match qq.query(QqQuery::GroupHistory { group_id, count }).await {
+                QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
+                QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
+                QqAnswer::Missing => ToolOutcome::err(
+                    "查询失败：当前 OneBot 适配器未接 get_group_msg_history（P5 延后）",
+                ),
+                QqAnswer::Count(_) | QqAnswer::MemberIds(_) | QqAnswer::Image { .. } => {
+                    ToolOutcome::err("查询失败：OneBot 未返回")
+                }
+            }
         }
         _ => ToolOutcome::err(allowlist::reject_tool(name)),
     }
@@ -2388,7 +2737,7 @@ fn array(v: &Val) -> Vec<Val> {
     v.as_array().map(|a| a.to_vec()).unwrap_or_default()
 }
 
-fn redact(host: &Host, text: &str) -> String {
+pub(crate) fn redact(host: &Host, text: &str) -> String {
     let mut out = text.to_string();
     for st in host.conversations.values() {
         let token = st.get("agentToken").to_string_or_empty();
