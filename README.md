@@ -219,8 +219,10 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 > 会立刻失败）：它会用模板整份重生成生产配置并写入访问白名单，而 `KOVI_ALLOWED_FRIENDS` /
 > `KOVI_ALLOWED_GROUPS` 未配置时会收窄名单。发布一律走 `scripts/deploy-local.sh`。
 
-[`CI`](.github/workflows/ci.yml) 会在 PR 与 `main` 推送时执行格式、Clippy、PostgreSQL
-集成测试、release 构建、RustSec 审计、许可证/来源策略和密钥扫描。
+[`CI`](.github/workflows/ci.yml) 在 pull request 与手动触发时跑全套：格式、轻量检查、
+Clippy、单元测试、PostgreSQL/Redis 集成与具名门禁、release 构建、RustSec 审计、
+许可证/来源策略和密钥扫描。推送到 `main` 保留格式、轻量检查、Clippy、单元测试，
+以及审计、许可证和密钥扫描。
 
 [`Deploy production`](.github/workflows/deploy.yml) 不再随 CI 自动触发，只保留手动 dispatch
 作为兜底（本机不可用、或需要按 GitHub Secrets 重新生成生产配置时）。它仍然使用受保护的
