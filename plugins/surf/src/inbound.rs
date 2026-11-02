@@ -96,7 +96,15 @@ pub struct Host {
     pub memory_prompt: String,
     pub initial_prompts: HashMap<String, String>,
     pub prompts: HashMap<String, String>,
-    rng: Box<dyn Rng + Send>,
+    /// Slang rows changed by `qq_slang_submit` and not yet flushed.
+    pub slang_dirty: bool,
+    /// Sticker notes changed by `qq_sticker_note` and not yet flushed.
+    pub stickers_dirty: bool,
+    /// Reminder rows waiting for `surf_reminders`.
+    pub pending_reminders: Vec<Val>,
+    /// Next `seq` for a token-ledger line.
+    pub ledger_seq: f64,
+    rng: Box<dyn Rng + Send + Sync>,
     audit_at: HashMap<String, f64>,
 }
 
@@ -111,7 +119,7 @@ pub struct TurnReport {
 }
 
 impl Host {
-    pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send>) -> Self {
+    pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send + Sync>) -> Self {
         let matcher = pack.address_matcher();
         Self {
             cfg,
@@ -125,9 +133,44 @@ impl Host {
             memory_prompt: String::new(),
             initial_prompts: HashMap::new(),
             prompts: HashMap::new(),
+            slang_dirty: false,
+            stickers_dirty: false,
+            pending_reminders: Vec::new(),
+            ledger_seq: 0.0,
             rng,
             audit_at: HashMap::new(),
         }
+    }
+
+    pub(crate) fn rng_mut(&mut self) -> &mut dyn Rng {
+        self.rng.as_mut()
+    }
+
+    /// `reserved2` and `closed-agent` share the inbound path and the agent loop.
+    pub(crate) fn engine_live(&self) -> bool {
+        matches!(self.cfg.current_mode.as_str(), "reserved2" | "closed-agent")
+    }
+
+    /// Allow-list check for a `group:<id>` / `private:<id>` key.
+    pub(crate) fn key_allowed(&self, key: &str) -> bool {
+        if self.cfg.current_mode == "closed-agent" {
+            return key == format!("private:{}", self.cfg.owner_qq);
+        }
+        let Some((kind, id)) = key.split_once(':') else {
+            return false;
+        };
+        let (deny, allow) = match kind {
+            "group" => (&self.cfg.deny_groups, &self.cfg.allow_groups),
+            "private" => (&self.cfg.deny_private, &self.cfg.allow_private),
+            _ => return false,
+        };
+        if deny.iter().any(|d| d == id) {
+            return false;
+        }
+        if !allow.is_empty() {
+            return allow.iter().any(|a| a == id);
+        }
+        self.cfg.allow_all_when_empty
     }
 
     fn conv_mut(&mut self, key: &str) -> &mut Val {
@@ -164,6 +207,24 @@ impl Host {
             return report(&key, Decision::Drop { reason: "self" }, None, None);
         }
         if !self.session_allowed(&key, msg) {
+            if self.cfg.current_mode == "closed-agent"
+                && self.audit_once("closed-agent-deny", &key, now, 60_000.0)
+            {
+                self.audits.push((
+                    "owner-audit",
+                    owner_audit(
+                        "closed-agent.access",
+                        &msg.user_id.to_string(),
+                        msg.is_owner,
+                        "closed-agent",
+                        "deny",
+                        false,
+                        "not-owner",
+                        &key,
+                        now,
+                    ),
+                ));
+            }
             return report(&key, Decision::Drop { reason: "unauth" }, None, None);
         }
         let plain = msg.plain.trim();
@@ -199,7 +260,7 @@ impl Host {
         if plain.starts_with('/') {
             return self.command(msg, plain, &key, now);
         }
-        if self.cfg.current_mode != "reserved2" {
+        if !self.engine_live() {
             return report(&key, Decision::Ingest, None, None);
         }
         let owner_label = format!(
@@ -399,7 +460,7 @@ impl Host {
             st.set("pendingWakeReason", Val::str(""));
             st.set("pendingWakeDueAt", Val::Num(0.0));
         }
-        if self.cfg.paused || self.cfg.current_mode != "reserved2" {
+        if self.cfg.paused || !self.engine_live() {
             return None;
         }
         let auto = matches!(
@@ -709,7 +770,7 @@ impl Host {
             && (b.get("direct").is_true() || b.get("owner").is_true())
     }
 
-    fn fish_eval(&mut self, key: &str, directed: bool, is_owner: bool, now: f64) -> Val {
+    pub(crate) fn fish_eval(&mut self, key: &str, directed: bool, is_owner: bool, now: f64) -> Val {
         if !key.starts_with("group:") || !self.cfg.fish.enabled {
             return Val::obj()
                 .with("enabled", false)
@@ -1076,7 +1137,7 @@ impl Host {
         key: &str,
         now: f64,
     ) -> TurnReport {
-        if self.cfg.current_mode != "reserved2" {
+        if !self.engine_live() {
             return report(key, Decision::Ingest, None, None);
         }
         let sender_is_fish =

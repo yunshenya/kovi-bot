@@ -831,6 +831,38 @@ pub fn append_snapshot(st: &mut Val, prompt: &str) -> String {
         packet.to_json_string()
     );
     text.push_str(&folded_notice(packet.get("folded")));
+    // The snapshot was just handed to the model, so those seqs are seen.
+    // Done after the prompt string is built, so the text stays the same.
+    let shown: Vec<Val> = arr(packet.get("messages"))
+        .iter()
+        .chain(arr(packet.get("recent")))
+        .cloned()
+        .collect();
+    let unread: std::collections::HashSet<i64> = arr(st.get("unread"))
+        .iter()
+        .filter_map(|m| {
+            let seq = m.get("seq");
+            (js::is_safe_integer(seq) && seq.to_number() > 0.0).then_some(seq.to_number() as i64)
+        })
+        .collect();
+    let mut seen: Vec<i64> = seen_set(st)
+        .into_iter()
+        .filter(|seq| unread.contains(seq))
+        .collect();
+    for msg in &shown {
+        let seq = msg.get("seq");
+        if js::is_safe_integer(seq) && seq.to_number() > 0.0 {
+            let n = seq.to_number() as i64;
+            if unread.contains(&n) && !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+    }
+    seen.sort_unstable();
+    st.set(
+        "modelSeenSeqs",
+        Val::Arr(seen.into_iter().map(|n| Val::Num(n as f64)).collect()),
+    );
     text
 }
 

@@ -13,12 +13,14 @@ use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::types::Json;
 use sqlx_postgres::{PgPool, Postgres};
 
+use crate::agent::{self, AgentOptions, AgentReport, Completer};
 use crate::export;
 use crate::inbound::{Host, HostCfg, TurnReport};
 use crate::js::Val;
 use crate::memory_fold::{self, flat_memory_paths};
 use crate::persona::RolePack;
 use crate::pg::{self, PgMemoryCardStore};
+use crate::qq_port::QqPort;
 use crate::rng::Rng;
 use crate::runtime::InboundMessage;
 use crate::slang::normalize_slang_entry;
@@ -35,7 +37,7 @@ impl Session {
     pub async fn open(
         pool: PgPool,
         pack: RolePack,
-        rng: Box<dyn Rng + Send>,
+        rng: Box<dyn Rng + Send + Sync>,
     ) -> Result<Self, sqlx_core::Error> {
         pg::migrate(&pool).await?;
         let character = pack.id.clone();
@@ -148,6 +150,44 @@ impl Session {
     pub async fn note_ledger(&mut self, line: Val) -> Result<(), sqlx_core::Error> {
         self.host.ledger.push(line);
         self.flush_side().await
+    }
+
+    /// Run the agent loop for a stored wake prompt, then flush tool state.
+    /// Sends stay on `heldOutbound`. The completer is the caller's model client.
+    pub async fn run_agent<C: Completer, Q: QqPort>(
+        &mut self,
+        key: &str,
+        prompt: &str,
+        completer: &mut C,
+        qq: &mut Q,
+        now: f64,
+    ) -> Result<AgentReport, sqlx_core::Error> {
+        let report = agent::run(
+            &mut self.host,
+            key,
+            prompt,
+            completer,
+            qq,
+            now,
+            AgentOptions::default(),
+        )
+        .await;
+        self.flush_key(key).await?;
+        self.flush_side().await?;
+        if self.host.slang_dirty {
+            save_slang(&self.pool, &self.host.slang_entries).await?;
+            self.host.slang_dirty = false;
+        }
+        if self.host.stickers_dirty {
+            save_stickers(&self.pool, &self.host.stickers).await?;
+            self.host.stickers_dirty = false;
+        }
+        let reminders = std::mem::take(&mut self.host.pending_reminders);
+        for row in &reminders {
+            insert_reminder(&self.pool, row).await?;
+        }
+        upsert_session(&self.pool, key).await?;
+        Ok(report)
     }
 
     pub async fn pump(&mut self, now: f64) -> Result<Vec<TurnReport>, sqlx_core::Error> {
@@ -578,4 +618,75 @@ pub async fn export_ledger_jsonl(pool: &PgPool) -> Result<String, sqlx_core::Err
 
 pub fn memory_paths() -> Val {
     flat_memory_paths()
+}
+
+async fn save_slang(pool: &PgPool, entries: &[Val]) -> Result<(), sqlx_core::Error> {
+    for entry in entries {
+        let term = entry.get("content").to_string_or_empty();
+        if term.is_empty() {
+            continue;
+        }
+        let status = entry.get("status").to_string_or_empty();
+        let status = if matches!(
+            status.as_str(),
+            "candidate" | "pending" | "confirmed" | "rejected"
+        ) {
+            status
+        } else {
+            "candidate".into()
+        };
+        query(
+            "INSERT INTO surf_slang (term, status, payload) VALUES ($1, $2, $3)
+             ON CONFLICT (term) DO UPDATE SET status = EXCLUDED.status, payload = EXCLUDED.payload, updated_at = NOW()",
+        )
+        .bind(&term)
+        .bind(status)
+        .bind(Json(entry.to_json()))
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_reminder(pool: &PgPool, row: &Val) -> Result<(), sqlx_core::Error> {
+    let id = row.get("id").to_string_or_empty();
+    if id.is_empty() {
+        return Ok(());
+    }
+    let due = ms_to_dt(row.get("dueAt").to_number()).unwrap_or_else(Utc::now);
+    let created = ms_to_dt(row.get("createdAt").to_number()).unwrap_or_else(Utc::now);
+    query(
+        "INSERT INTO surf_reminders (
+            id, key, creator_user_id, kind, message, payload, due_at, timezone, repeat_kind, status, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(row.get("key").to_string_or_empty())
+    .bind(row.get("creatorUserId").to_number() as i64)
+    .bind(row.get("kind").to_string_or_empty())
+    .bind(row.get("message").to_string_or_empty())
+    .bind(Json(row.to_json()))
+    .bind(due)
+    .bind(row.get("timezone").to_string_or_empty())
+    .bind(row.get("repeatKind").to_string_or_empty())
+    .bind(row.get("status").to_string_or_empty())
+    .bind(created)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_session(pool: &PgPool, key: &str) -> Result<(), sqlx_core::Error> {
+    query(
+        "INSERT INTO surf_sessions (key, dsh_session_id, policy_signature)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (key) DO UPDATE SET updated_at = NOW()",
+    )
+    .bind(key)
+    .bind(format!("surf:{key}"))
+    .bind("reserved2-qq40")
+    .execute(pool)
+    .await?;
+    Ok(())
 }
