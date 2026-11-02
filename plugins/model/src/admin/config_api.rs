@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use surf::config_stamps;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
 
 /// 主配置文件名（唯一做类型化校验与热重载的文件）。
@@ -337,7 +338,7 @@ pub(crate) async fn write_raw(
     let validated = validate_candidate(file, &candidate_text)?;
 
     let backup = backup(&path)?;
-    write_config_file(&path, &candidate_text).map_err(|error| write_hint(&path, &error))?;
+    write_config_file(&path, &candidate_text)?;
 
     let mut reloaded = false;
     if let Some(config) = validated {
@@ -573,7 +574,7 @@ pub(crate) async fn apply_changes(
     }
 
     let backup = backup(&path)?;
-    write_config_file(&path, &candidate).map_err(|error| write_hint(&path, &error))?;
+    write_config_file(&path, &candidate)?;
 
     let mut reloaded = false;
     if let Some(config) = validated {
@@ -686,7 +687,7 @@ pub(crate) async fn restore_backup(
     let validated = validate_candidate(file, &raw)?;
 
     let backup = backup(&target)?;
-    write_config_file(&target, &raw).map_err(|error| write_hint(&target, &error))?;
+    write_config_file(&target, &raw)?;
     let mut reloaded = false;
     if let Some(config) = validated {
         config::install(config).map_err(ApiError::internal)?;
@@ -1369,11 +1370,32 @@ pub(crate) fn write_atomically_private(path: &Path, text: &str) -> std::io::Resu
 }
 
 /// 按目标文件选写入方式：运行时覆盖配置一律 0600，其余沿用原行为。
-fn write_config_file(path: &Path, text: &str) -> std::io::Result<()> {
-    if path == config::override_file_path() {
+///
+/// 本进程已经采纳过的主配置 / 覆盖配置，如果磁盘戳变了，拒绝写入（409）。
+/// 没采纳过的路径（测试用的临时文件）照常写。
+fn write_config_file(path: &Path, text: &str) -> Result<(), ApiError> {
+    if let Some(name) = stamp_name(path) {
+        config_stamps::ensure_current(name, path).map_err(ApiError::conflict)?;
+    }
+    let wrote = if path == config::override_file_path() {
         write_atomically_private(path, text)
     } else {
         write_atomically(path, text)
+    };
+    wrote.map_err(|error| write_hint(path, &error))?;
+    if let Some(name) = stamp_name(path) {
+        config_stamps::adopt_named(name, path);
+    }
+    Ok(())
+}
+
+fn stamp_name(path: &Path) -> Option<&'static str> {
+    if config_stamps::same_file(path, &config::main_config_path()) {
+        Some(config_stamps::MAIN_CONFIG)
+    } else if config_stamps::same_file(path, &config::override_file_path()) {
+        Some(config_stamps::OVERRIDE_CONFIG)
+    } else {
+        None
     }
 }
 
@@ -1414,8 +1436,14 @@ pub(crate) fn apply_self_tune_override(
     let _guard = self_tune_write_lock();
     let prepared = prepare_self_tune_override(path, changes)?;
     let _backup = backup(path).map_err(api_text)?;
+    if let Some(name) = stamp_name(path) {
+        config_stamps::ensure_current(name, path)?;
+    }
     if let Err(error) = write_atomically_private(path, &prepared.candidate) {
         return Err(api_text(write_hint(path, &error)));
+    }
+    if let Some(name) = stamp_name(path) {
+        config_stamps::adopt_named(name, path);
     }
     if let Err(error) = config::install(prepared.config) {
         let restored = restore_override_text(path, prepared.existed, &prepared.raw);

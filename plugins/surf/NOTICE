@@ -1,7 +1,8 @@
 plugins/surf is a port of surfcore (baseline commit
 59ec306). Files under assets/presets/ are copied verbatim from
 surfcore/dsh/agent-presets/, and the Rust modules under src/ are translations of
-surfcore/src/*.js. surfcore is distributed under the MIT license below; that
+surfcore/src/*.js (including `src/config-stamps.js` and the social-v2
+`size:mtimeMs` fingerprint). surfcore is distributed under the MIT license below; that
 notice is retained for the copied and derived portions. The crate as a whole is
 distributed under GPL-3.0-only as part of kovi-bot.
 

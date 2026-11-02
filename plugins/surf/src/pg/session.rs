@@ -14,7 +14,9 @@ use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::types::Json;
 use sqlx_postgres::{PgPool, Postgres};
 
+use super::stamps;
 use crate::agent::{self, AgentOptions, Completer, LoopOutcome, ParkedLoop};
+use crate::config_stamps::{Reconcile, StampBook};
 use crate::export;
 use crate::inbound::{Host, HostCfg, TurnReport};
 use crate::js::Val;
@@ -143,6 +145,22 @@ impl Session {
         self.memory.flush().await?;
         self.flush_side().await?;
         Ok(report)
+    }
+
+    /// Compare the adopted config stamps with disk and persist `config-stamps`
+    /// when memory and disk agree and the document is behind. A file edit since
+    /// adopt is returned and not written.
+    pub async fn reconcile_config_stamps(
+        &self,
+        adopted: &StampBook,
+        disk: &StampBook,
+    ) -> Result<Reconcile, sqlx_core::Error> {
+        let stored = stamps::load_config_stamps(&self.pool).await?;
+        let decision = crate::config_stamps::reconcile(adopted, disk, &stored);
+        if let Reconcile::PersistDisk = decision {
+            stamps::store_config_stamps(&self.pool, disk).await?;
+        }
+        Ok(decision)
     }
 
     /// Re-read allow lists (surf_access_list and, when present, kovi's tables).

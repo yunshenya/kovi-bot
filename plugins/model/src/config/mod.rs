@@ -134,8 +134,11 @@ pub enum Engine {
 #[serde(default)]
 pub struct ModelConfig {
     /// 社交引擎选择：`legacy`（现有链路，默认）或 `surf`（surfcore 机制移植，
-    /// 见 `plugins/surf`）。`surf` 时群聊/私聊消息改走 `surf_entry`（P6：落库、跑 agent、经现有 OneBot 发送）。
+    /// 见 `plugins/surf`）。`legacy` 在拿 surf 会话锁之前返回。`surf` 还要
+    /// `[surf] stage` 不是 `off` 才会接手对应会话，见 `docs/surf-rollout.md`。
     engine: Engine,
+    /// P8 灰度。缺省 `stage = "off"`，即使 `engine = "surf"` 也不接手会话。
+    surf: surf::rollout::RolloutConfig,
     /// Canonical Yunxi identity and owner mapping.
     identity: IdentityConfig,
     /// 提示词配置
@@ -236,11 +239,17 @@ impl ModelConfig {
         };
         let config = Self::try_deserialize_config()?;
         config.validate()?;
+        surf::config_stamps::adopt_named(surf::config_stamps::MAIN_CONFIG, &Self::config_path());
+        surf::config_stamps::adopt_named(
+            surf::config_stamps::OVERRIDE_CONFIG,
+            &override_file_path(),
+        );
         Ok(config)
     }
 
     /// 验证配置的有效性
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.surf.validate()?;
         // 验证服务器配置
         self.server_config.validate()?;
 
@@ -511,6 +520,11 @@ impl ModelConfig {
     /// 配置的社交引擎（`engine = "legacy" | "surf"`）。legacy 时入站链路完全不变。
     pub fn engine(&self) -> Engine {
         self.engine
+    }
+
+    /// P8 灰度阶段和四个独立的后台开关。
+    pub fn surf_rollout(&self) -> &surf::rollout::RolloutConfig {
+        &self.surf
     }
 
     pub fn admin(&self) -> &AdminConfig {
@@ -918,6 +932,11 @@ pub fn sticker_library_path() -> PathBuf {
     }
 }
 
+/// 主配置文件路径。测试里优先用仓库根的 `bot.conf.toml`。
+pub fn main_config_path() -> PathBuf {
+    ModelConfig::config_path()
+}
+
 /// 把内存中的配置替换为给定实例。
 ///
 /// 只应由管理后台在「候选配置已经通过 `validate_candidate` 校验并原子落盘」
@@ -1109,6 +1128,55 @@ mod tests {
             kovi::toml::from_str("engine = \"legacy\"\n").expect("legacy 可解析");
         assert_eq!(legacy.engine(), Engine::Legacy);
         assert!(kovi::toml::from_str::<ModelConfig>("engine = \"other\"\n").is_err());
+    }
+
+    /// 灰度缺省是 off，且 `engine = "surf"` 单独并不打开 tick。阶段值写错则拒绝解析。
+    #[test]
+    fn surf_stage_defaults_off_and_does_not_open_the_tick() {
+        use surf::rollout::RolloutStage;
+        let empty: ModelConfig = kovi::toml::from_str("").expect("空配置可解析");
+        assert_eq!(empty.engine(), super::Engine::Legacy);
+        assert_eq!(empty.surf_rollout().stage(), RolloutStage::Off);
+        assert!(!empty.surf_rollout().tick_open(false));
+        assert!(!empty.surf_rollout().tick_open(true));
+        assert!(empty.surf_rollout().purpose_enabled());
+        assert!(!empty.surf_rollout().greetings_enabled());
+        assert!(empty.surf_rollout().history_enabled());
+        assert!(!empty.surf_rollout().slang_auto_apply());
+
+        let owner: ModelConfig = kovi::toml::from_str(
+            "engine = \"surf\"\n[surf]\nstage = \"owner\"\npurpose_enabled = false\n",
+        )
+        .expect("owner 阶段可解析");
+        assert!(owner.surf_rollout().tick_open(true));
+        assert!(!owner.surf_rollout().tick_open(false));
+        assert!(owner.surf_rollout().claims_private(7, "7"));
+        assert!(!owner.surf_rollout().claims_group(1));
+        assert!(!owner.surf_rollout().purpose_enabled());
+        assert!(owner.surf_rollout().history_enabled());
+
+        let group: ModelConfig =
+            kovi::toml::from_str("[surf]\nstage = \"group\"\npilot_group = 99\n")
+                .expect("group 阶段可解析");
+        assert!(group.surf_rollout().claims_group(99));
+        assert!(!group.surf_rollout().claims_group(100));
+        assert!(group.surf_rollout().claims_private(5, "5"));
+        assert!(!group.surf_rollout().claims_private(6, "5"));
+
+        let full: ModelConfig =
+            kovi::toml::from_str("[surf]\nstage = \"full\"\n").expect("full 阶段可解析");
+        assert!(full.surf_rollout().claims_group(1));
+        assert!(full.surf_rollout().claims_private(1, ""));
+        assert!(
+            super::unknown_keys_in_source(
+                "engine = \"legacy\"\n[surf]\nstage = \"off\"\npilot_group = 0\npurpose_enabled = true\ngreetings_enabled = false\nhistory_enabled = true\nslang_auto_apply = false\n"
+            )
+            .is_empty()
+        );
+        assert!(kovi::toml::from_str::<ModelConfig>("[surf]\nstage = \"everyone\"\n").is_err());
+        let negative: ModelConfig =
+            kovi::toml::from_str("[surf]\npilot_group = -1\n").expect("负数仍能反序列化");
+        assert!(negative.surf_rollout().validate().is_err());
     }
 
     /// 主配置写入必须叠加磁盘上的运行时覆盖——那才是写完重新加载会得到的配置。

@@ -13,6 +13,7 @@ use surf::persona::RolePack;
 use surf::pg::session::Session;
 use surf::qq_port::{MapPort, NoQq};
 use surf::rng::SeqRng;
+use surf::rollout::RolloutStage;
 use surf::runtime::{Decision, InboundMessage, Kind};
 use surf::store::memory::InMemoryMemoryCardStore;
 
@@ -23,6 +24,7 @@ fn host(mode: &str) -> Host {
     cfg.allow_groups = vec!["42".into()];
     cfg.allow_private = vec!["10001".into()];
     cfg.self_user_id = "90000".into();
+    cfg.rollout = RolloutStage::Full;
     cfg.current_mode = mode.into();
     Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.2; 8])))
 }
@@ -350,6 +352,7 @@ async fn postgres_persists_the_loop() {
     let mut session = Session::open(db.pool.clone(), pack, Box::new(SeqRng::new(vec![0.2; 8])))
         .await
         .expect("open");
+    session.host.cfg.rollout = RolloutStage::Full;
     session.allow("group", 42).await.expect("allow");
     session.host.cfg.owner_qq = "10001".into();
     session.host.cfg.self_user_id = "90000".into();

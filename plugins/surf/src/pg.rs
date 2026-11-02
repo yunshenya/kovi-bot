@@ -10,6 +10,7 @@
 pub mod memory;
 pub mod purpose;
 pub mod session;
+pub mod stamps;
 
 use std::borrow::Cow;
 

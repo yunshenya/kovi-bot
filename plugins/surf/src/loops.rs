@@ -18,6 +18,7 @@ use crate::memory_card::maintain_memory_card;
 use crate::memory_fold::flat_memory_paths;
 use crate::purpose_engine::{self, default_purpose_config};
 use crate::qq_port::QqPort;
+use crate::rollout::RolloutStage;
 use crate::slang::{self, ResearchSlang};
 use crate::social::new_conversation;
 use crate::store::memory::{FILE_INBOX, MemoryCardStore};
@@ -110,7 +111,7 @@ pub struct GreetingDelivery {
 }
 
 fn background(host: &Host) -> bool {
-    host.cfg.background && host.engine_live()
+    host.cfg.background && host.engine_live() && host.cfg.rollout != RolloutStage::Off
 }
 
 /// One purpose decision at `now`. Mutates purpose state on skip and deliver.

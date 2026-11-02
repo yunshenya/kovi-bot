@@ -7,8 +7,9 @@
 //! existing tool-calling client and drains held sends on this `RuntimeBot`.
 //! A `qq_wait_for_messages` park drops the session lock, the same way the
 //! inbound batch window does. P7's background passes live in this module too.
-//! `engine = "legacy"` never sets `HostCfg::background` and never drains a
-//! surf send.
+//! `engine = "legacy"` returns before the session lock and never drains a
+//! surf send. `[surf] stage = "off"` does the same. Other stages are explicit
+//! config; nothing here promotes a session. See `docs/surf-rollout.md`.
 //!
 //! OneBot reads (`get_msg`, `get_group_info`, `get_group_member_list`) use the
 //! same `RuntimeBot` the legacy path already holds.
@@ -58,6 +59,43 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
+fn current_rollout() -> (bool, surf::rollout::RolloutConfig) {
+    let cfg = crate::config::get();
+    let engine_surf = cfg.engine() == crate::config::Engine::Surf;
+    (engine_surf, cfg.surf_rollout().clone())
+}
+
+/// `engine = "legacy"` and stage `off` are closed. Callers must check this
+/// before `session_slot().lock()` and before any OneBot send.
+fn surf_tick_open() -> bool {
+    let (engine_surf, rollout) = current_rollout();
+    rollout.tick_open(engine_surf)
+}
+
+pub(crate) fn claims_group(group_id: i64) -> bool {
+    let (engine_surf, rollout) = current_rollout();
+    engine_surf && rollout.claims_group(group_id)
+}
+
+pub(crate) fn claims_private(user_id: i64, owner_qq: impl FnOnce() -> String) -> bool {
+    let (engine_surf, rollout) = current_rollout();
+    if !engine_surf {
+        return false;
+    }
+    match rollout.stage() {
+        surf::rollout::RolloutStage::Off => false,
+        surf::rollout::RolloutStage::Full => true,
+        surf::rollout::RolloutStage::Owner | surf::rollout::RolloutStage::Group => {
+            rollout.claims_private(user_id, &owner_qq())
+        }
+    }
+}
+
+fn apply_rollout(host: &mut surf::inbound::Host) {
+    let rollout = crate::config::get().surf_rollout().clone();
+    host.cfg.apply_rollout(&rollout);
+}
+
 fn segments(original: &serde_json::Value) -> Val {
     Val::from_json(original.get("message").unwrap_or(&serde_json::Value::Null))
 }
@@ -82,6 +120,9 @@ fn fallback_decide(m: &InboundMessage) {
 }
 
 async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
+    if !surf_tick_open() {
+        return;
+    }
     let Some(pool) = crate::yunxi::database::pool() else {
         warn!("surf: DATABASE_URL 未就绪，本条只在内存里做决定");
         fallback_decide(msg);
@@ -101,7 +142,11 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
             }
         }
     }
+    if !surf_tick_open() {
+        return;
+    }
     let session = slot.as_mut().expect("session");
+    apply_rollout(&mut session.host);
     session.host.cfg.deliver_outbound = true;
     session.host.cfg.instant_outbound = false;
     session.host.cfg.self_user_id = msg.self_id.to_string();
@@ -206,8 +251,14 @@ async fn drive_chain(
     mut prompt: String,
     chain: bool,
 ) -> Option<surf::agent::AgentReport> {
+    if !surf_tick_open() {
+        return None;
+    }
     let mut first = None;
     for _ in 0..4 {
+        if !surf_tick_open() {
+            return first;
+        }
         let mut outcome = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
@@ -258,6 +309,9 @@ async fn drive_chain(
                 }
             }
             clear_waiter(&park.key);
+            if !surf_tick_open() {
+                return first;
+            }
             outcome = {
                 let mut slot = session_slot().lock().await;
                 let Some(session) = slot.as_mut() else {
@@ -422,13 +476,13 @@ pub(crate) async fn on_private_message(
 }
 
 /// 60s background passes. The task is started with the other plugin loops.
-/// Each tick checks `engine` first, so `legacy` never takes the session lock
-/// and never sends.
+/// `engine = "legacy"` and stage `off` return before the session lock and
+/// never send.
 pub(crate) fn spawn_background(bot: Arc<RuntimeBot>) {
     kovi::tokio::spawn(async move {
         kovi::tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
-            if crate::config::get().engine() == crate::config::Engine::Surf {
+            if surf_tick_open() {
                 background_once(Arc::clone(&bot)).await;
             }
             kovi::tokio::time::sleep(Duration::from_secs(60)).await;
@@ -454,9 +508,10 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
         }
     }
     let session = slot.as_mut().expect("session");
+    apply_rollout(&mut session.host);
     session.host.cfg.deliver_outbound = true;
     session.host.cfg.instant_outbound = false;
-    session.host.cfg.background = true;
+    session.host.cfg.background = surf_tick_open();
     if let Ok(owner) = bot.get_main_admin() {
         let owner = owner.to_string();
         if session.host.cfg.owner_qq.is_empty() {
@@ -476,9 +531,43 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
     true
 }
 
+async fn sync_config_stamps(session: &surf::pg::session::Session) {
+    let mut disk = surf::config_stamps::StampBook::default();
+    disk.capture(
+        surf::config_stamps::MAIN_CONFIG,
+        &crate::config::main_config_path(),
+    );
+    disk.capture(
+        surf::config_stamps::OVERRIDE_CONFIG,
+        &crate::config::override_file_path(),
+    );
+    let adopted = surf::config_stamps::adopted_book();
+    match session.reconcile_config_stamps(&adopted, &disk).await {
+        Ok(surf::config_stamps::Reconcile::FileEdited { stale }) => {
+            warn!(
+                "surf: 配置文件在本进程读入之后被改过（{}）。内存里的保存会被拒绝，直到重新加载",
+                stale.join(", ")
+            );
+        }
+        Ok(
+            surf::config_stamps::Reconcile::PersistDisk | surf::config_stamps::Reconcile::InSync,
+        ) => {}
+        Err(error) => warn!("surf: 配置戳落库失败: {error}"),
+    }
+}
+
 async fn background_once(bot: Arc<RuntimeBot>) {
+    if !surf_tick_open() {
+        return;
+    }
     if !ensure_session(&bot).await {
         return;
+    }
+    {
+        let slot = session_slot().lock().await;
+        if let Some(session) = slot.as_ref() {
+            sync_config_stamps(session).await;
+        }
     }
     if session_self_id().await.is_empty()
         && let Ok(info) = bot.get_login_info().await
@@ -644,7 +733,7 @@ fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
     kovi::tokio::spawn(async move {
         let wait_ms = wait_ms.max(0.0) as u64;
         kovi::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        if crate::config::get().engine() != crate::config::Engine::Surf {
+        if !surf_tick_open() {
             return;
         }
         let prompts = {
