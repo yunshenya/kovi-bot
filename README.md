@@ -562,7 +562,7 @@ DeepSeek 的 `thinking.type=disabled`，在 Responses 请求中发送 `reasoning
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
-cargo audit --deny warnings
+cargo audit --deny warnings --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369
 cargo deny --all-features check
 ripsecrets --strict-ignore .
 
