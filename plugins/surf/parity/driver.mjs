@@ -147,6 +147,7 @@ const H = {
   normalizeClosureRecord: (a) => closure.normalizeClosureRecord(a.raw, a.config),
   closureSuppressesWake: (a, c) => closure.closureSuppressesWake(a.record, a.reason, c.now),
   reopenClosure: (a, c) => closure.reopenClosure(a.record, { now: c.now, ...a.opts }),
+  closureStatus: (a, c) => closure.closureStatus(a.record, c.now),
   closeGate: (a) => closure.closeGate(assess(a.input), a.config),
   buildContextSnapshot: (a) => snapshot.buildContextSnapshot(a.opts),
   jsRadix36: (a) => a.value.toString(36),
@@ -192,6 +193,8 @@ const H = {
   blockMessage: (a) => budget.blockMessage(budget.evaluateBudget(a.usage, budget.normalizeLimits(a.limits)).hits),
   localDayKey: (a) => budget.localDayKey(a.now),
 };
+
+for (const m of [await import('./p2-memory.mjs'), await import('./p2-purpose.mjs')]) Object.assign(H, await m.handlers({ src, SURF }));
 
 const expected = {};
 const counts = {};

@@ -1,5 +1,5 @@
 # 社交引擎："legacy"（现有链路，默认）或 "surf"（surfcore 机制移植，见 plugins/surf）。
-# 目前只解析并在启动日志里打印；surf 尚未接入运行时，选 surf 也仍走 legacy。
+# surf 目前是骨架：群聊/私聊消息只在日志里记录准入/唤醒决定，不回复（legacy 链路不运行）。
 engine = "legacy"
 
 [identity]

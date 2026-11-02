@@ -300,5 +300,14 @@ add('blockMessage', { usage, limits });
 add('blockMessage', { usage: {}, limits });
 for (const t of [NOW, 1798732800000 - 1, 1798732800000]) add('localDayKey', { now: t });
 
+// ── P2: closureStatus ────────────────────────────────────────────────────────
+for (const record of [null, {}, { at: 0 }, { at: NOW - 5 * MIN, reason: 'farewell', summary: '聊完了', nextOpening: '下次问问考试', cooldownUntil: NOW + 15 * MIN, reopenedAt: 0 },
+  { at: String(NOW - 30 * MIN), cooldownUntil: NOW - MIN }, { at: NOW, cooldownUntil: NOW }, { at: 'x', reason: null, summary: undefined, cooldownUntil: 'y', reopenedAt: 'z' },
+  { at: 1793000000000 - 15 * 3600_000 }, { at: 86_400_000 / 3, reason: 0, summary: 0 }, { at: 1798732800000 - 1, cooldownUntil: 1798732800000 + 1, reopenedAt: NOW }])
+  add('closureStatus', { record });
+
+// ── P2 engines (appended so earlier case ids stay stable) ───────────────────
+for (const m of [await import('./p2-memory.mjs'), await import('./p2-purpose.mjs')]) m.genCases({ add, NOW, MIN, msg });
+
 fs.writeFileSync(OUT, JSON.stringify({ version: 1, surfcoreCommit: '59ec306', now: NOW, timezone: 'Asia/Shanghai', cases }, null, 1) + '\n');
 console.log(`wrote ${cases.length} cases -> ${path.relative(process.cwd(), OUT)}`);

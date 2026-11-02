@@ -88,6 +88,8 @@ mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
 pub(crate) mod reminders;
 mod speech;
+// engine = "surf" 的入站适配（P2：只记录决定，不发送）
+mod surf_entry;
 mod vision;
 mod vision_router;
 // 芸汐主动发语音消息（复用本机 TTS）
@@ -646,7 +648,7 @@ async fn main() {
     match crate::config::get().engine() {
         crate::config::Engine::Legacy => info!("社交引擎: legacy"),
         crate::config::Engine::Surf => {
-            info!("社交引擎: surf（已配置，但 surf 引擎尚未接入运行时，仍走 legacy 链路）")
+            info!("社交引擎: surf（P2 骨架：群聊/私聊消息只记录准入与唤醒决定，不发送、不调 LLM）")
         }
     }
 
@@ -1140,6 +1142,10 @@ async fn main() {
             let bridge = Arc::clone(&bridge);
             let bot = Arc::clone(&bot);
             async move {
+                if crate::config::get().engine() == crate::config::Engine::Surf {
+                    surf_entry::on_group_message(&bot, &bridge, &event);
+                    return;
+                }
                 if event.user_id == event.self_id {
                     return (*inner)(event).await;
                 }
@@ -1190,6 +1196,10 @@ async fn main() {
             let bridge = Arc::clone(&bridge);
             let bot = Arc::clone(&bot);
             async move {
+                if crate::config::get().engine() == crate::config::Engine::Surf {
+                    surf_entry::on_private_message(&bot, &bridge, &event);
+                    return;
+                }
                 if event.user_id == event.self_id {
                     return (*inner)(event).await;
                 }
