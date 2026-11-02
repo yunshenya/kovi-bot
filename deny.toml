@@ -9,6 +9,17 @@ version = 2
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is a transitive proc-macro dependency of candle-core/tokenizers; no compatible maintained replacement is available in the current dependency versions. Revisit when those upstream crates update." },
+    # zip 8.6.0 is required by candle-core 0.11.0 (`zip = "8.6.0"`). No 8.x release
+    # fixes these; the patched line is zip >= 9, which that requirement cannot select.
+    # candle-core 0.11.1 does depend on zip 9, but it is a broad runtime change consumed
+    # through crates/yunxi-core, not a lockfile bump. candle-core only reads archive
+    # entries (`ZipArchive::by_name` / `by_index`) and writes npz (`ZipWriter`). It does
+    # not call `ZipArchive::extract` or `ZipStreamReader::extract`, which is the whole
+    # of these three advisories (symlink escape, SUID/SGID preservation, permission
+    # writes through symlinks). Revisit when candle-core is intentionally upgraded.
+    { id = "RUSTSEC-2026-0367", reason = "zip extract() SUID/SGID preservation. Unreachable: candle-core 0.11.0 reads entries and writes npz; it never calls extract(). zip 9 is semver-incompatible with that crate. See the comment above." },
+    { id = "RUSTSEC-2026-0368", reason = "zip extract() symlink escape. Unreachable for the same reason as RUSTSEC-2026-0367." },
+    { id = "RUSTSEC-2026-0369", reason = "zip extract() applies Unix permissions through symlinks. Unreachable for the same reason as RUSTSEC-2026-0367." },
 ]
 
 [licenses]

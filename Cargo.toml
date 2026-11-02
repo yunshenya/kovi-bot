@@ -36,7 +36,8 @@ sha2 = "0.11"
 thiserror = "2.0"
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 toml = "1.1.4"
-tokio = { version = "1.53.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+# Floor is the RUSTSEC-2026-0386 patch (AsyncFd I/O-safety). 1.54 is a larger bump and is not required.
+tokio = { version = "1.53.3", default-features = false, features = ["macros", "rt", "sync", "time"] }
 url = "2.5.8"
 uuid = { version = "1.18", features = ["serde", "v4", "v5"] }
 yunxi-core = { version = "0.1.0", path = "crates/yunxi-core" }
