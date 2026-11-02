@@ -20,6 +20,7 @@ use crate::memory_card::append_memory_inbox_event;
 use crate::memory_fold::flat_memory_paths;
 use crate::persona::RolePack;
 use crate::rng::Rng;
+use crate::rollout::{RolloutConfig, RolloutStage};
 use crate::runtime::{Decision, InboundMessage, Kind};
 use crate::slang::{self, with_slang_context};
 use crate::social::{self, append_message, limits, new_conversation};
@@ -83,6 +84,12 @@ pub struct HostCfg {
     /// `background` is set.
     pub history_enabled: bool,
     pub history_include_private: bool,
+    /// Gray-rollout stage. `Off` admits nobody, which is the safe default when
+    /// the adapter has not applied `[surf]`. Tests that want the pre-P8
+    /// allow-list set [`RolloutStage::Full`].
+    pub rollout: RolloutStage,
+    /// Stage B group id. `None` admits no group on that stage.
+    pub pilot_group: Option<i64>,
 }
 
 impl HostCfg {
@@ -120,7 +127,21 @@ impl HostCfg {
             memory_maintain: true,
             history_enabled: true,
             history_include_private: true,
+            rollout: RolloutStage::Off,
+            pilot_group: None,
         }
+    }
+
+    /// Copy `[surf]` onto this host. Does not change `current_mode`, so a
+    /// stage flip is not written back as a mode promotion.
+    pub fn apply_rollout(&mut self, rollout: &RolloutConfig) {
+        self.rollout = rollout.stage();
+        let pilot = rollout.pilot_group();
+        self.pilot_group = (pilot > 0).then_some(pilot);
+        self.purpose_enabled = rollout.purpose_enabled();
+        self.greetings_enabled = rollout.greetings_enabled();
+        self.history_enabled = rollout.history_enabled();
+        self.slang_auto_apply = rollout.slang_auto_apply();
     }
 }
 
@@ -228,26 +249,11 @@ impl Host {
         matches!(self.cfg.current_mode.as_str(), "reserved2" | "closed-agent")
     }
 
-    /// Allow-list check for a `group:<id>` / `private:<id>` key.
+    /// Allow-list check for a `group:<id>` / `private:<id>` key, after the
+    /// rollout stage. Stage `full` keeps the pre-P8 rules, including
+    /// closed-agent.
     pub(crate) fn key_allowed(&self, key: &str) -> bool {
-        if self.cfg.current_mode == "closed-agent" {
-            return key == format!("private:{}", self.cfg.owner_qq);
-        }
-        let Some((kind, id)) = key.split_once(':') else {
-            return false;
-        };
-        let (deny, allow) = match kind {
-            "group" => (&self.cfg.deny_groups, &self.cfg.allow_groups),
-            "private" => (&self.cfg.deny_private, &self.cfg.allow_private),
-            _ => return false,
-        };
-        if deny.iter().any(|d| d == id) {
-            return false;
-        }
-        if !allow.is_empty() {
-            return allow.iter().any(|a| a == id);
-        }
-        self.cfg.allow_all_when_empty
+        matches!(self.admit(key), Admit::In)
     }
 
     fn conv_mut(&mut self, key: &str) -> &mut Val {
@@ -283,26 +289,33 @@ impl Host {
         if msg.user_id == msg.self_id {
             return report(&key, Decision::Drop { reason: "self" }, None, None);
         }
-        if !self.session_allowed(&key, msg) {
-            if self.cfg.current_mode == "closed-agent"
-                && self.audit_once("closed-agent-deny", &key, now, 60_000.0)
-            {
-                self.audits.push((
-                    "owner-audit",
-                    owner_audit(
-                        "closed-agent.access",
-                        &msg.user_id.to_string(),
-                        msg.is_owner,
-                        "closed-agent",
-                        "deny",
-                        false,
-                        "not-owner",
-                        &key,
-                        now,
-                    ),
-                ));
+        match self.admit(&key) {
+            Admit::In => {}
+            Admit::Stage => {
+                return report(&key, Decision::Drop { reason: "rollout" }, None, None);
             }
-            return report(&key, Decision::Drop { reason: "unauth" }, None, None);
+            Admit::List => {
+                if self.cfg.rollout == RolloutStage::Full
+                    && self.cfg.current_mode == "closed-agent"
+                    && self.audit_once("closed-agent-deny", &key, now, 60_000.0)
+                {
+                    self.audits.push((
+                        "owner-audit",
+                        owner_audit(
+                            "closed-agent.access",
+                            &msg.user_id.to_string(),
+                            msg.is_owner,
+                            "closed-agent",
+                            "deny",
+                            false,
+                            "not-owner",
+                            &key,
+                            now,
+                        ),
+                    ));
+                }
+                return report(&key, Decision::Drop { reason: "unauth" }, None, None);
+            }
         }
         let plain = msg.plain.trim();
         if plain.is_empty() && !msg.quote_target_is_self {
@@ -1310,20 +1323,89 @@ impl Host {
         report(key, Decision::Ingest, None, None)
     }
 
-    fn session_allowed(&self, key: &str, msg: &InboundMessage) -> bool {
-        if self.cfg.current_mode == "closed-agent" {
-            return key == format!("private:{}", self.cfg.owner_qq);
+    fn admit(&self, key: &str) -> Admit {
+        match self.cfg.rollout {
+            RolloutStage::Off => Admit::Stage,
+            RolloutStage::Owner => {
+                if self.owner_private(key) {
+                    Admit::In
+                } else {
+                    Admit::Stage
+                }
+            }
+            RolloutStage::Group => {
+                if self.owner_private(key) {
+                    if self.explicitly_denied(key) {
+                        Admit::List
+                    } else {
+                        Admit::In
+                    }
+                } else if self.pilot_key(key) {
+                    if self.listed(key) {
+                        Admit::In
+                    } else {
+                        Admit::List
+                    }
+                } else {
+                    Admit::Stage
+                }
+            }
+            RolloutStage::Full => {
+                if self.mode_allow_list(key) {
+                    Admit::In
+                } else {
+                    Admit::List
+                }
+            }
         }
-        let id = msg.conversation_id.to_string();
-        let (deny, allow) = match msg.kind {
-            Kind::Group => (&self.cfg.deny_groups, &self.cfg.allow_groups),
-            Kind::Private => (&self.cfg.deny_private, &self.cfg.allow_private),
+    }
+
+    fn owner_private(&self, key: &str) -> bool {
+        let owner = self.cfg.owner_qq.trim();
+        !owner.is_empty() && key == format!("private:{owner}")
+    }
+
+    fn pilot_key(&self, key: &str) -> bool {
+        match self.cfg.pilot_group {
+            Some(id) if id > 0 => key == format!("group:{id}"),
+            _ => false,
+        }
+    }
+
+    fn explicitly_denied(&self, key: &str) -> bool {
+        let Some((kind, id)) = key.split_once(':') else {
+            return true;
         };
-        if deny.iter().any(|d| d == &id) {
+        let deny = match kind {
+            "group" => &self.cfg.deny_groups,
+            "private" => &self.cfg.deny_private,
+            _ => return true,
+        };
+        deny.iter().any(|item| item == id)
+    }
+
+    /// Pre-P8 allow-list. Closed-agent still admits only the owner private chat.
+    fn mode_allow_list(&self, key: &str) -> bool {
+        if self.cfg.current_mode == "closed-agent" {
+            return self.owner_private(key);
+        }
+        self.listed(key)
+    }
+
+    fn listed(&self, key: &str) -> bool {
+        let Some((kind, id)) = key.split_once(':') else {
+            return false;
+        };
+        let (deny, allow) = match kind {
+            "group" => (&self.cfg.deny_groups, &self.cfg.allow_groups),
+            "private" => (&self.cfg.deny_private, &self.cfg.allow_private),
+            _ => return false,
+        };
+        if deny.iter().any(|item| item == id) {
             return false;
         }
         if !allow.is_empty() {
-            return allow.iter().any(|a| a == &id);
+            return allow.iter().any(|item| item == id);
         }
         self.cfg.allow_all_when_empty
     }
@@ -1364,6 +1446,14 @@ fn fish_owner(st: Option<&Val>) -> bool {
     })
 }
 
+enum Admit {
+    In,
+    /// The rollout stage does not include this key.
+    Stage,
+    /// Stage would allow it, but the mode or access list does not.
+    List,
+}
+
 fn report(
     key: &str,
     decision: Decision,
@@ -1398,6 +1488,7 @@ mod tests {
         cfg.allow_groups = vec!["42".into()];
         cfg.allow_private = vec!["10001".into()];
         cfg.owner_qq = "10001".into();
+        cfg.rollout = RolloutStage::Full;
         cfg.admin = Val::obj()
             .with("qq", "10001")
             .with("displayName", "甲")

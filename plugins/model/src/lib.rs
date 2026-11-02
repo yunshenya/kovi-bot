@@ -645,13 +645,12 @@ async fn main() {
         panic!("表情包记忆库初始化失败，拒绝写入 readiness: {error}");
     }
 
-    // 社交引擎选择（P0：只解析、只记录，不切换行为）。
+    // 社交引擎。legacy 不进入 surf。surf 还要 stage 不是 off 才接手对应会话。
     match crate::config::get().engine() {
-        crate::config::Engine::Legacy => info!("社交引擎: legacy"),
+        crate::config::Engine::Legacy => info!("社交引擎: legacy（surf 不拿锁、不发送）"),
         crate::config::Engine::Surf => {
-            info!(
-                "社交引擎: surf（P7：入站后跑 agent，后台循环经现有 OneBot 发送；legacy 不进入这些循环）"
-            )
+            let stage = crate::config::get().surf_rollout().stage().as_str();
+            info!("社交引擎: surf，灰度 stage={stage}（off 不接手；改回 legacy 即停）");
         }
     }
 
@@ -1145,7 +1144,7 @@ async fn main() {
             let bridge = Arc::clone(&bridge);
             let bot = Arc::clone(&bot);
             async move {
-                if crate::config::get().engine() == crate::config::Engine::Surf {
+                if surf_entry::claims_group(event.group_id) {
                     surf_entry::on_group_message(&bot, &bridge, &event).await;
                     return;
                 }
@@ -1199,7 +1198,12 @@ async fn main() {
             let bridge = Arc::clone(&bridge);
             let bot = Arc::clone(&bot);
             async move {
-                if crate::config::get().engine() == crate::config::Engine::Surf {
+                if surf_entry::claims_private(event.user_id, || {
+                    bot.get_main_admin()
+                        .ok()
+                        .map(|id| id.to_string())
+                        .unwrap_or_default()
+                }) {
                     surf_entry::on_private_message(&bot, &bridge, &event).await;
                     return;
                 }
@@ -1267,8 +1271,8 @@ async fn main() {
         kovi::tokio::spawn(async move {
             reminders::start_scheduler(reminder_bot).await;
         });
-        // surf 的 60 秒循环自己判断 engine。legacy 时每次 tick 直接返回，
-        // 不拿会话锁，也不经 OneBot 发消息。
+        // surf 的 60 秒循环自己判断 engine 和 stage。legacy（以及 stage=off）
+        // 每次 tick 在拿会话锁之前返回，也不经 OneBot 发消息。
         surf_entry::spawn_background(Arc::clone(&proactive_bot));
         kovi::tokio::spawn(circadian::run_loop());
 

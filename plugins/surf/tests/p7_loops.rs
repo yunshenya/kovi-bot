@@ -19,6 +19,7 @@ use surf::pg::session::Session;
 use surf::purpose_engine::{self, create_purpose_state};
 use surf::qq_port::{DeliverResult, MapPort};
 use surf::rng::SeqRng;
+use surf::rollout::RolloutStage;
 use surf::slang::{self, ResearchSlang, apply_research};
 use surf::social::new_conversation;
 use surf::store::memory::InMemoryMemoryCardStore;
@@ -38,6 +39,7 @@ fn host() -> Host {
     cfg.allow_private = vec!["10001".into()];
     cfg.allow_groups = vec!["42".into()];
     cfg.self_user_id = "90000".into();
+    cfg.rollout = RolloutStage::Full;
     cfg.background = true;
     cfg.deliver_outbound = true;
     cfg.instant_outbound = true;
@@ -584,6 +586,7 @@ async fn postgres_records_a_fired_reminder_and_a_purpose_skip() {
     .expect("open");
     session.allow("friend", 10001).await.expect("allow");
     session.host.cfg.owner_qq = "10001".into();
+    session.host.cfg.rollout = RolloutStage::Full;
     session.host.cfg.background = true;
     session.host.cfg.deliver_outbound = true;
     session.host.cfg.instant_outbound = true;

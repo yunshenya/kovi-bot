@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Gray rollout for the surf engine (P8).
+//!
+//! Stages are explicit config. Nothing here promotes a session on its own.
+//! `engine = "legacy"` is the kill switch: [`RolloutConfig::tick_open`] is
+//! false, and the adapter returns before it takes the session lock or sends.
+//! Stage `off` does the same even when the engine key is `surf`.
+//!
+//! Hosts constructed in process default to [`RolloutStage::Off`], so a missed
+//! `apply` admits nobody. Tests that exercise the pre-P8 allow-list set
+//! [`RolloutStage::Full`] themselves.
+
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
+
+fn enabled() -> bool {
+    true
+}
+
+/// Who surf may serve. The process default is [`RolloutStage::Off`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RolloutStage {
+    /// Admit nobody. Safe default.
+    #[default]
+    Off,
+    /// Stage A: only `private:<ownerQQ>`, the closed-agent slice.
+    Owner,
+    /// Stage B: that private chat, plus one group that is also on the access list.
+    Group,
+    /// Stage C: the existing allow-list (and closed-agent, if that mode is stored).
+    Full,
+}
+
+impl RolloutStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolloutStage::Off => "off",
+            RolloutStage::Owner => "owner",
+            RolloutStage::Group => "group",
+            RolloutStage::Full => "full",
+        }
+    }
+}
+
+/// `[surf]` in `bot.conf.toml`. Missing table means stage `off` and the
+/// surfcore defaults for the four independent loop toggles.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RolloutConfig {
+    stage: RolloutStage,
+    /// Stage B group number. `0` means unset (no group is admitted).
+    pilot_group: i64,
+    /// surfcore `purpose.enabled`. Independent of `stage`.
+    #[serde(default = "enabled")]
+    purpose_enabled: bool,
+    /// Morning greeting. surfcore's default is off.
+    greetings_enabled: bool,
+    /// History catch-up. Independent of `stage`; the stage still filters keys.
+    #[serde(default = "enabled")]
+    history_enabled: bool,
+    /// Write researched slang meanings. Never confirms a row by itself.
+    slang_auto_apply: bool,
+}
+
+impl Default for RolloutConfig {
+    fn default() -> Self {
+        Self {
+            stage: RolloutStage::Off,
+            pilot_group: 0,
+            purpose_enabled: true,
+            greetings_enabled: false,
+            history_enabled: true,
+            slang_auto_apply: false,
+        }
+    }
+}
+
+impl RolloutConfig {
+    pub fn stage(&self) -> RolloutStage {
+        self.stage
+    }
+
+    pub fn pilot_group(&self) -> i64 {
+        self.pilot_group
+    }
+
+    pub fn purpose_enabled(&self) -> bool {
+        self.purpose_enabled
+    }
+
+    pub fn greetings_enabled(&self) -> bool {
+        self.greetings_enabled
+    }
+
+    pub fn history_enabled(&self) -> bool {
+        self.history_enabled
+    }
+
+    pub fn slang_auto_apply(&self) -> bool {
+        self.slang_auto_apply
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.pilot_group < 0 {
+            bail!("surf.pilot_group 不能为负数");
+        }
+        Ok(())
+    }
+
+    /// `false` means the adapter must return before the session lock and
+    /// before any QQ send. `engine = "legacy"` is always false.
+    pub fn tick_open(&self, engine_is_surf: bool) -> bool {
+        engine_is_surf && self.stage != RolloutStage::Off
+    }
+
+    /// Stage A does not take groups. Stage B takes only the pilot group.
+    /// Stage C takes every group; surf's allow-list still applies afterwards.
+    pub fn claims_group(&self, group_id: i64) -> bool {
+        match self.stage {
+            RolloutStage::Off | RolloutStage::Owner => false,
+            RolloutStage::Group => self.pilot_group > 0 && group_id == self.pilot_group,
+            RolloutStage::Full => true,
+        }
+    }
+
+    /// Stage A and B take only the owner's private chat. Stage C takes every
+    /// private chat; the allow-list still applies afterwards.
+    pub fn claims_private(&self, user_id: i64, owner_qq: &str) -> bool {
+        match self.stage {
+            RolloutStage::Off => false,
+            RolloutStage::Owner | RolloutStage::Group => {
+                let owner = owner_qq.trim();
+                !owner.is_empty() && user_id.to_string() == owner
+            }
+            RolloutStage::Full => true,
+        }
+    }
+}

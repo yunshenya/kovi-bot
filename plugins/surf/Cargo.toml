@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "1:1 port of surfcore's QQ social mechanisms (reserved2 / closed-agent). P7 adds background loops behind engine=surf."
+description = "1:1 port of surfcore's QQ social mechanisms (reserved2 / closed-agent). P8 adds gray-rollout stages and config stamps; engine=legacy stays the kill switch."
 
 [dependencies]
 serde = { version = "1.0.219", features = ["derive"] }

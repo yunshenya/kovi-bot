@@ -10,6 +10,7 @@ use surf::js::Val;
 use surf::persona::RolePack;
 use surf::pg::session::Session;
 use surf::rng::SeqRng;
+use surf::rollout::RolloutStage;
 use surf::runtime::{Decision, InboundMessage, Kind};
 use surf::social::{export_conversation, export_social_v2};
 
@@ -33,6 +34,7 @@ fn exporter_matches_the_social_v2_save_shape() {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.allow_groups = vec!["42".into()];
+    cfg.rollout = RolloutStage::Full;
     cfg.self_user_id = "90000".into();
     cfg.self_display_name = pack.name.clone();
     let mut host = Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.99])));
@@ -124,6 +126,7 @@ async fn postgres_turn_reloads_and_exports() {
     )
     .await
     .expect("open");
+    session.host.cfg.rollout = RolloutStage::Full;
     session.allow("group", 42).await.expect("allow");
     let now = 1_793_000_000_000.0;
     let record = Val::obj()
@@ -213,6 +216,7 @@ async fn postgres_turn_reloads_and_exports() {
     let mut again = Session::open(db.pool.clone(), pack, Box::new(SeqRng::new(vec![])))
         .await
         .expect("reload");
+    again.host.cfg.rollout = RolloutStage::Full;
     again.reload_access().await.ok();
     let loaded = again.host.conversations.get("group:42");
     // open() does not preload every conversation; the next handle loads it.

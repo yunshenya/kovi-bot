@@ -1,6 +1,15 @@
 # 社交引擎："legacy"（现有链路，默认）或 "surf"（surfcore 机制移植，见 plugins/surf）。
-# surf 目前是骨架：群聊/私聊消息只在日志里记录准入/唤醒决定，不回复（legacy 链路不运行）。
+# legacy 是总开关：surf 不拿会话锁、不发送。改成 surf 之前先读 docs/surf-rollout.md。
+# 只改这一行不会全量切换；[surf] stage 缺省是 off，消息仍走 legacy。
 engine = "legacy"
+
+# [surf]
+# stage = "off"            # off | owner | group | full
+# pilot_group = 0          # stage = "group" 时的那一个群号
+# purpose_enabled = true   # 主动找主人。安静试运行设 false
+# greetings_enabled = false
+# history_enabled = true   # 安静试运行设 false
+# slang_auto_apply = false
 
 [identity]
 # 可选：canonical Yunxi PersonId。配置后优先用该 PersonId 的唯一 QQ ExternalIdentity
