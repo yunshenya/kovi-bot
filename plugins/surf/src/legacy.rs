@@ -327,7 +327,7 @@ pub async fn plan(source: &PgPool, opts: &Options) -> anyhow::Result<Plan> {
                 origin_id: id.to_string(),
                 scope: "qq".into(),
                 text: record["text"].as_str().unwrap_or_default().to_string(),
-                importance: record["importance"].as_i64().unwrap_or(20) as i16,
+                importance: record["importance"].as_f64().unwrap_or(20.0).round() as i16,
                 clarity: clarity.into(),
                 owner_related,
                 created_at: occurred_at,

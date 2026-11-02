@@ -4,7 +4,8 @@
 //! URL from `SURF_TEST_DATABASE_URL`, else `DATABASE_URL`. Without either the
 //! Postgres half of a test prints a skip message and returns. Each call gets
 //! its own fresh schema (dropped at the end by `TestDb::drop_schema`), so
-//! tests never touch each other's rows or any pre-existing table.
+//! tests never touch each other's rows or any pre-existing table. CI sets
+//! `SURF_REQUIRE_DB=1` so a missing URL fails instead of silently skipping.
 #![allow(dead_code)]
 
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -28,6 +29,9 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub async fn test_db(tag: &str) -> Option<TestDb> {
     let Some(url) = database_url() else {
+        if std::env::var_os("SURF_REQUIRE_DB").is_some() {
+            panic!("SURF_REQUIRE_DB is set but no SURF_TEST_DATABASE_URL / DATABASE_URL");
+        }
         eprintln!(
             "SKIP {tag}: set SURF_TEST_DATABASE_URL or DATABASE_URL to run the Postgres half"
         );
