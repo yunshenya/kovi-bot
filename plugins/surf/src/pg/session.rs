@@ -60,7 +60,71 @@ impl Session {
             save_stickers(&pool, &host.stickers).await?;
         }
         host.initial_prompts = load_initial_prompts(&pool).await?;
+        if let Some(state) = load_purpose(&pool, &character).await? {
+            host.purpose_state = state;
+        }
+        host.reminders = load_pending_reminders(&pool).await?;
+        host.greeting_sent_date = load_greeting_date(&pool).await?;
         Ok(Self { host, pool, memory })
+    }
+
+    /// Persist purpose state, reminder receipts, greeting date, and slang rows
+    /// touched by a background pass.
+    pub async fn save_background(&mut self) -> Result<(), sqlx_core::Error> {
+        if self.host.purpose_dirty {
+            save_purpose(
+                &self.pool,
+                &self.host.cfg.character_id,
+                &self.host.purpose_state,
+            )
+            .await?;
+            self.host.purpose_dirty = false;
+        }
+        if self.host.reminders_dirty {
+            save_reminders(&self.pool, &self.host.reminders).await?;
+            self.host.reminders_dirty = false;
+        }
+        if self.host.greeting_dirty {
+            save_greeting(
+                &self.pool,
+                &self.host.greeting_sent_date,
+                self.host.greeting_retry_delay_ms,
+            )
+            .await?;
+            self.host.greeting_dirty = false;
+        }
+        if self.host.slang_dirty {
+            save_slang(&self.pool, &self.host.slang_entries).await?;
+            self.host.slang_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Replace the in-memory reminder list with pending rows from Postgres.
+    /// Dirty receipts are written first so a fired row is not loaded back.
+    pub async fn reload_reminders(&mut self) -> Result<(), sqlx_core::Error> {
+        self.save_background().await?;
+        self.host.reminders = load_pending_reminders(&self.pool).await?;
+        Ok(())
+    }
+
+    pub fn memory_records(&self, now: f64) -> Val {
+        let paths = flat_memory_paths();
+        crate::memory_card::load_memory_card(&self.memory, &paths, now)
+            .map(|card| card.get("records").clone())
+            .unwrap_or_else(|| Val::Arr(vec![]))
+    }
+
+    pub async fn flush_conversation(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
+        self.flush_key(key).await
+    }
+
+    pub async fn maintain_memory(&mut self, now: f64) -> Result<bool, sqlx_core::Error> {
+        let ran = crate::loops::maintain_memory_if_due(&mut self.host, &mut self.memory, now);
+        if ran {
+            self.memory.flush().await?;
+        }
+        Ok(ran)
     }
 
     pub async fn handle(
@@ -666,6 +730,149 @@ async fn save_slang(pool: &PgPool, entries: &[Val]) -> Result<(), sqlx_core::Err
         .execute(pool)
         .await?;
     }
+    Ok(())
+}
+
+async fn load_purpose(pool: &PgPool, character: &str) -> Result<Option<Val>, sqlx_core::Error> {
+    let row: Option<Json<serde_json::Value>> =
+        query_scalar("SELECT state FROM surf_purpose_state WHERE character_id = $1")
+            .bind(character)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|Json(value)| Val::from_json(&value)))
+}
+
+async fn save_purpose(pool: &PgPool, character: &str, state: &Val) -> Result<(), sqlx_core::Error> {
+    query(
+        "INSERT INTO surf_purpose_state (character_id, state) VALUES ($1, $2)
+         ON CONFLICT (character_id) DO UPDATE SET state = EXCLUDED.state, updated_at = NOW()",
+    )
+    .bind(character)
+    .bind(Json(state.to_json()))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn load_pending_reminders(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
+    type Row = (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Json<serde_json::Value>,
+        DateTime<Utc>,
+        String,
+        String,
+        String,
+        DateTime<Utc>,
+    );
+    let rows: Vec<Row> = query_as(
+        "SELECT id, key, creator_user_id, kind, message, payload, due_at, timezone,
+                repeat_kind, status, created_at
+         FROM surf_reminders WHERE status = 'pending' ORDER BY due_at, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                key,
+                creator,
+                kind,
+                message,
+                Json(payload),
+                due,
+                timezone,
+                repeat,
+                status,
+                created,
+            )| {
+                Val::obj()
+                    .with("id", id)
+                    .with("key", key)
+                    .with("creatorUserId", creator as f64)
+                    .with("kind", kind)
+                    .with("message", message)
+                    .with("payload", Val::from_json(&payload))
+                    .with("dueAt", due.timestamp_millis() as f64)
+                    .with("timezone", timezone)
+                    .with("repeatKind", repeat)
+                    .with("status", status)
+                    .with("createdAt", created.timestamp_millis() as f64)
+            },
+        )
+        .collect())
+}
+
+async fn save_reminders(pool: &PgPool, rows: &[Val]) -> Result<(), sqlx_core::Error> {
+    for row in rows {
+        let id = row.get("id").to_string_or_empty();
+        if id.is_empty() {
+            continue;
+        }
+        let due = ms_to_dt(row.get("dueAt").to_number()).unwrap_or_else(Utc::now);
+        let created = ms_to_dt(row.get("createdAt").to_number()).unwrap_or_else(Utc::now);
+        let payload = if row.get("payload").is_object() {
+            row.get("payload").to_json()
+        } else {
+            row.to_json()
+        };
+        query(
+            "INSERT INTO surf_reminders (
+                id, key, creator_user_id, kind, message, payload, due_at, timezone,
+                repeat_kind, status, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (id) DO UPDATE SET
+                status = EXCLUDED.status, due_at = EXCLUDED.due_at, message = EXCLUDED.message,
+                payload = EXCLUDED.payload",
+        )
+        .bind(&id)
+        .bind(row.get("key").to_string_or_empty())
+        .bind(row.get("creatorUserId").to_number() as i64)
+        .bind(row.get("kind").to_string_or_empty())
+        .bind(row.get("message").to_string_or_empty())
+        .bind(Json(payload))
+        .bind(due)
+        .bind(row.get("timezone").to_string_or_empty())
+        .bind(row.get("repeatKind").to_string_or_empty())
+        .bind(row.get("status").to_string_or_empty())
+        .bind(created)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn load_greeting_date(pool: &PgPool) -> Result<String, sqlx_core::Error> {
+    let row: Option<Json<serde_json::Value>> =
+        query_scalar("SELECT value FROM surf_documents WHERE name = 'greetings'")
+            .fetch_optional(pool)
+            .await?;
+    Ok(row
+        .map(|Json(value)| {
+            Val::from_json(&value)
+                .get("lastMorningDate")
+                .to_string_or_empty()
+        })
+        .unwrap_or_default())
+}
+
+async fn save_greeting(pool: &PgPool, date: &str, retry_ms: f64) -> Result<(), sqlx_core::Error> {
+    let value = serde_json::json!({
+        "lastMorningDate": date,
+        "retryDelayMs": retry_ms,
+    });
+    query(
+        "INSERT INTO surf_documents (name, value) VALUES ('greetings', $1)
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+    )
+    .bind(Json(value))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

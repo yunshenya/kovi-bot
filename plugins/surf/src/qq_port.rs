@@ -32,6 +32,11 @@ pub enum QqQuery {
         group_id: i64,
         count: u32,
     },
+    /// `get_friend_msg_history`. Same page size as the group history call.
+    FriendHistory {
+        user_id: i64,
+        count: u32,
+    },
     /// One image, already bounded by the caller. `file` is an OneBot cache id.
     Image {
         file: Option<String>,
@@ -116,6 +121,7 @@ pub struct MapPort {
     pub members: HashMap<i64, Vec<i64>>,
     pub forwards: HashMap<String, serde_json::Value>,
     pub history: HashMap<i64, serde_json::Value>,
+    pub friend_history: HashMap<i64, serde_json::Value>,
     /// Keyed by OneBot file id, else by URL.
     pub images: HashMap<String, (String, String)>,
     /// When false, [`QqPort::deliver`] is `Unsupported` and sends stay held.
@@ -155,6 +161,12 @@ impl QqPort for MapPort {
             QqQuery::GroupHistory { group_id, .. } => self
                 .history
                 .get(&group_id)
+                .cloned()
+                .map(QqAnswer::Json)
+                .unwrap_or(QqAnswer::Missing),
+            QqQuery::FriendHistory { user_id, .. } => self
+                .friend_history
+                .get(&user_id)
                 .cloned()
                 .map(QqAnswer::Json)
                 .unwrap_or(QqAnswer::Missing),

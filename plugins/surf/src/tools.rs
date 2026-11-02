@@ -195,7 +195,7 @@ fn schema_of(name: &str) -> Schema {
             props.push(("delayMs", "number", "从现在起的延迟"));
             props.push(("dueAtMs", "number", "绝对到期时间（毫秒）"));
             (
-                "记下一条提醒（写入提醒表，到点发送留给后续阶段）。",
+                "记下一条提醒。到点由后台循环经同一条发送路径发出，成功后标为 fired。",
                 &["key", "token", "message"],
                 props,
             )
@@ -466,6 +466,42 @@ fn hold(
         value.set("warn", Val::str(warn));
     }
     ToolOutcome::from_parts(value, false, true, false)
+}
+
+/// Queue one plain text and, when `deliver_outbound` is set, drain it on the
+/// P6 path. Reminders use this so they share rate limits, the sensitive-text
+/// check, and the receipt rules with `qq_send_message`.
+pub async fn deliver_plain<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    text: &str,
+    now: f64,
+) -> ToolOutcome {
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    let text = text.trim().to_string();
+    let messages = vec![text];
+    if let Err(err) = check_texts(&messages) {
+        return err;
+    }
+    if !host.conversations.contains_key(key) {
+        let pack = host.pack.clone();
+        host.conversations
+            .insert(key.to_string(), crate::social::new_conversation(&pack));
+    }
+    let queued = messages.len() as f64;
+    let outcome = hold(
+        host,
+        key,
+        "send",
+        &messages,
+        Val::obj(),
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    finish_held(host, qq, key, queued, outcome, now).await
 }
 
 async fn finish_held<Q: QqPort>(
