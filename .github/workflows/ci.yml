@@ -21,32 +21,9 @@ jobs:
   rust:
     name: Format, lint, and test
     runs-on: ubuntu-latest
-    # Increased from 25 to 45 minutes: new sqlx dependencies in yunxi-cli (export-eval-dataset)
-    # caused cache misses in release builds, extending total job time to ~25 min.
+    # Every trigger, including a push to main: formatting, light static checks,
+    # Clippy, and workspace unit tests.
     timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: kovi_test
-          POSTGRES_PASSWORD: integration-test
-          POSTGRES_DB: kovi_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U kovi_test -d kovi_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,12 +91,11 @@ jobs:
       - name: Verify no new unwired public surface
         run: ./scripts/ci-check-wired.sh
 
-      # 门禁自检：下面这些步骤是**按测试名**跑单个用例的，一旦测试被删/改名而这里没
-      # 跟着改，那个 job 就会报"一条测试都没跑"（2026-09-16 真发生过，而且人工核对
-      # 用的正则漏掉了列表块的最后一行）。所以先花几秒把全部门禁名向 cargo 核对一遍
-      # ——`cargo test -- --list` 是编译器自己产出的权威列表，不靠正则猜。
-      - name: Verify CI gate test names exist
-        run: ./scripts/ci-check-gate-names.sh
+      # 漏登记 system 正文犯过三次（三段生成式正文、工具轮两段）：后果不是崩溃，
+      # 而是请求审计把它算成"没人认领的 system 正文"——假告警，而假告警会让
+      # 人不再相信那道门。这条只承诺窄但真的一句：新提的指令常量不会漏登记。
+      - name: Check instruction catalogue covers every instruction constant
+        run: python3 scripts/ci-check-instruction-catalogue.py
 
       # TurnGate 训练器是 Python，它在 CI 里从来没有过覆盖：`train.py` 曾把
       # 「子集内行号」当「全局样本 id」去索引全量特征矩阵，特征与标签因此逐条错位，
@@ -136,6 +112,57 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
+
+  integration:
+    name: Integration and release
+    # Pull requests and manual runs. A push to main skips this job.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Increased from 25 to 45 minutes: new sqlx dependencies in yunxi-cli (export-eval-dataset)
+    # caused cache misses in release builds, extending total job time to ~25 min.
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: kovi_test
+          POSTGRES_PASSWORD: integration-test
+          POSTGRES_DB: kovi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kovi_test -d kovi_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      # 门禁自检：下面这些步骤是**按测试名**跑单个用例的，一旦测试被删/改名而这里没
+      # 跟着改，那个 job 就会报"一条测试都没跑"（2026-09-16 真发生过，而且人工核对
+      # 用的正则漏掉了列表块的最后一行）。所以先花几秒把全部门禁名向 cargo 核对一遍
+      # ——`cargo test -- --list` 是编译器自己产出的权威列表，不靠正则猜。
+      - name: Verify CI gate test names exist
+        run: ./scripts/ci-check-gate-names.sh
 
       # Plugin mount used to panic here: Kovi's logger is already installed, and
       # `tracing_subscriber::...init()` also takes the `log` logger slot.
@@ -417,24 +444,6 @@ jobs:
               cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
-      # P0 三件旁路日志（请求审计 / 回合回放 / 召回账本）与两域门禁（记忆卫生 / 零提示词）。
-      #
-      # 为什么单独一条：这四条以前**只在本机手工跑过，CI 里一条都没有**——那等于没有网，
-      # 改坏 schema、改错保留期、把判定写坏，CI 全绿。它们的建表、落库、保留期、
-      # 级联与判定都只在真库上成立，单测看不见，所以必须逐条按名字跑。
-      #
-      # `activity_tests::the_disposition_reading_counts_the_ledger_by_spelling` 是
-      # 冲动处置那一列的**读者**门禁（2026-09-25）：读的是 `expression_disposition`
-      # 四种拼写 + `NULL` 那一格。判错的方式全是静默的——数错一档、或把"没有读数"
-      # 并进"没有冲动"，那一行照样打出来，只是再也答不上"她今天为什么这么安静"。
-      # 它自己建 replay / dialogue / verdict 三张表：干净库上逐条 `--exact` 跑，
-      # 指望"前面某条用例建过表"就是「本地绿、CI 红」的形状。
-      # 漏登记 system 正文犯过三次（三段生成式正文、工具轮两段）：后果不是崩溃，
-      # 而是请求审计把它算成"没人认领的 system 正文"——假告警，而假告警会让
-      # 人不再相信那道门。这条只承诺窄但真的一句：新提的指令常量不会漏登记。
-      - name: Check instruction catalogue covers every instruction constant
-        run: python3 scripts/ci-check-instruction-catalogue.py
-
       # **每条 `#[ignore]` 必须有门禁，或者有写下来的理由**（2026-09-26）。
       #
       # 数了一遍才发现：`-p model --lib` 有 103 条 `#[ignore]`，CI 只点名了 75 条，
@@ -503,6 +512,18 @@ jobs:
               cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
+      # P0 三件旁路日志（请求审计 / 回合回放 / 召回账本）与两域门禁（记忆卫生 / 零提示词）。
+      #
+      # 为什么单独一条：这四条以前**只在本机手工跑过，CI 里一条都没有**——那等于没有网，
+      # 改坏 schema、改错保留期、把判定写坏，CI 全绿。它们的建表、落库、保留期、
+      # 级联与判定都只在真库上成立，单测看不见，所以必须逐条按名字跑。
+      #
+      # `activity_tests::the_disposition_reading_counts_the_ledger_by_spelling` 是
+      # 冲动处置那一列的**读者**门禁（2026-09-25）：读的是 `expression_disposition`
+      # 四种拼写 + `NULL` 那一格。判错的方式全是静默的——数错一档、或把"没有读数"
+      # 并进"没有冲动"，那一行照样打出来，只是再也答不上"她今天为什么这么安静"。
+      # 它自己建 replay / dialogue / verdict 三张表：干净库上逐条 `--exact` 跑，
+      # 指望"前面某条用例建过表"就是「本地绿、CI 红」的形状。
       - name: Run P0 ledger and verifier gate integration tests
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
