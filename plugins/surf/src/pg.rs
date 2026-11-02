@@ -31,6 +31,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "surf slang candidate",
         include_str!("../migrations/20261103000002_surf_slang_candidate.sql"),
     ),
+    (
+        20261103000003,
+        "surf audit sends",
+        include_str!("../migrations/20261103000003_surf_audit_sends.sql"),
+    ),
 ];
 
 /// The sqlx migrator for surf's own tables.

@@ -621,7 +621,7 @@ async fn postgres_persists_a_successful_drain() {
         .expect("loop")
         .expect_done();
     let sent: i64 = sqlx_core::query_scalar::query_scalar(
-        "SELECT jsonb_array_length(runtime->'sendTimes') FROM surf_conversations WHERE key = $1",
+        "SELECT jsonb_array_length(runtime->'sendTimes')::bigint FROM surf_conversations WHERE key = $1",
     )
     .bind(&key)
     .fetch_one(session.pool())

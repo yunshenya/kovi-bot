@@ -6,7 +6,9 @@
 //! turned into the assembled wake prompt. P6 runs that prompt through the
 //! existing tool-calling client and drains held sends on this `RuntimeBot`.
 //! A `qq_wait_for_messages` park drops the session lock, the same way the
-//! inbound batch window does. `engine = "legacy"` never enters this module.
+//! inbound batch window does. P7's background passes live in this module too.
+//! `engine = "legacy"` never sets `HostCfg::background` and never drains a
+//! surf send.
 //!
 //! OneBot reads (`get_msg`, `get_group_info`, `get_group_member_list`) use the
 //! same `RuntimeBot` the legacy path already holds.
@@ -21,9 +23,10 @@ use kovi::RuntimeBot;
 use kovi::log::{info, warn};
 use surf::inbound::describe_report;
 use surf::js::Val;
+use surf::loops::{self, PurposeEnd, ReminderEffect};
 use surf::persona::RolePack;
 use surf::pg::session::Session;
-use surf::qq_port::{member_count_of, quoted_sender_is_self, reply_message_id};
+use surf::qq_port::{self, QqPort, member_count_of, quoted_sender_is_self, reply_message_id};
 use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
@@ -190,12 +193,25 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     });
 }
 
-async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String) {
+async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: String) {
+    let _ = drive_chain(bot, key, prompt, true).await;
+}
+
+/// One wake, including a parked `qq_wait_for_messages`. `chain` follows wakes
+/// that arrived while the agent held the session. Purpose outreach passes
+/// `false` so its receipt is settled before the next wake starts.
+async fn drive_chain(
+    bot: Arc<RuntimeBot>,
+    mut key: String,
+    mut prompt: String,
+    chain: bool,
+) -> Option<surf::agent::AgentReport> {
+    let mut first = None;
     for _ in 0..4 {
         let mut outcome = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
-                return;
+                return first;
             };
             session.host.cfg.deliver_outbound = true;
             session.host.cfg.instant_outbound = false;
@@ -208,11 +224,11 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String)
                 Ok(outcome) => outcome,
                 Err(error) => {
                     warn!("surf: agent 循环落库失败: {error}");
-                    return;
+                    return first;
                 }
             }
         };
-        loop {
+        let finished = loop {
             let park = match outcome {
                 surf::agent::LoopOutcome::Done(report) => {
                     info!(
@@ -220,9 +236,9 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String)
                         report.key,
                         report.steps,
                         report.held,
-                        report.stopped.unwrap_or_else(|| "none".into())
+                        report.stopped.clone().unwrap_or_else(|| "none".into())
                     );
-                    break;
+                    break report;
                 }
                 surf::agent::LoopOutcome::Parked(park) => park,
             };
@@ -245,7 +261,7 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String)
             outcome = {
                 let mut slot = session_slot().lock().await;
                 let Some(session) = slot.as_mut() else {
-                    return;
+                    return first;
                 };
                 let mut completer = GatewayCompleter::new();
                 let mut port = KoviPort::new(Arc::clone(&bot));
@@ -256,15 +272,21 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String)
                     Ok(outcome) => outcome,
                     Err(error) => {
                         warn!("surf: 等待后续落库失败: {error}");
-                        return;
+                        return first;
                     }
                 }
             };
+        };
+        if first.is_none() {
+            first = Some(finished);
+        }
+        if !chain {
+            break;
         }
         let next = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
-                return;
+                return first;
             };
             session.host.release_deferred_wakes(now_ms());
             match session.pump(now_ms()).await {
@@ -285,6 +307,7 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, mut key: String, mut prompt: String)
             None => break,
         }
     }
+    first
 }
 
 fn waiters() -> &'static StdMutex<HashMap<String, Arc<Notify>>> {
@@ -396,4 +419,268 @@ pub(crate) async fn on_private_message(
         sender_blocked: bridge.is_user_blocked(event.user_id),
     };
     dispatch(bot, &msg).await;
+}
+
+/// 60s background passes. The task is started with the other plugin loops.
+/// Each tick checks `engine` first, so `legacy` never takes the session lock
+/// and never sends.
+pub(crate) fn spawn_background(bot: Arc<RuntimeBot>) {
+    kovi::tokio::spawn(async move {
+        kovi::tokio::time::sleep(Duration::from_secs(8)).await;
+        loop {
+            if crate::config::get().engine() == crate::config::Engine::Surf {
+                background_once(Arc::clone(&bot)).await;
+            }
+            kovi::tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+}
+
+async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
+    let Some(pool) = crate::yunxi::database::pool() else {
+        return false;
+    };
+    let mut slot = session_slot().lock().await;
+    if slot.is_none() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+        match Session::open(pool, RolePack::yunxi(), Box::new(SplitMix64::new(seed))).await {
+            Ok(session) => *slot = Some(session),
+            Err(error) => {
+                warn!("surf: 后台循环打不开 Postgres 会话: {error}");
+                return false;
+            }
+        }
+    }
+    let session = slot.as_mut().expect("session");
+    session.host.cfg.deliver_outbound = true;
+    session.host.cfg.instant_outbound = false;
+    session.host.cfg.background = true;
+    if let Ok(owner) = bot.get_main_admin() {
+        let owner = owner.to_string();
+        if session.host.cfg.owner_qq.is_empty() {
+            session.host.cfg.owner_qq = owner.clone();
+        }
+        if session
+            .host
+            .cfg
+            .admin
+            .get("qq")
+            .to_string_or_empty()
+            .is_empty()
+        {
+            session.host.cfg.admin = Val::obj().with("qq", owner).with("gentle", true);
+        }
+    }
+    true
+}
+
+async fn background_once(bot: Arc<RuntimeBot>) {
+    if !ensure_session(&bot).await {
+        return;
+    }
+    if session_self_id().await.is_empty()
+        && let Ok(info) = bot.get_login_info().await
+        && info.status == "ok"
+        && let Some(id) = json_user_id(&info.data)
+    {
+        let mut slot = session_slot().lock().await;
+        if let Some(session) = slot.as_mut()
+            && session.host.cfg.self_user_id.is_empty()
+        {
+            session.host.cfg.self_user_id = id;
+        }
+    }
+    let purpose = {
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        session.host.cfg.background = true;
+        let now = now_ms();
+        let records = session.memory_records(now);
+        let scan = loops::scan_purpose(&mut session.host, &records, now, None);
+        let delivery = match scan {
+            loops::PurposeScan::Deliver { key, prompt } => Some((key, prompt)),
+            loops::PurposeScan::Off | loops::PurposeScan::Skip { .. } => None,
+        };
+        if let Some((key, _)) = &delivery {
+            let key = key.clone();
+            if let Err(error) = session.flush_conversation(&key).await {
+                warn!("surf: 目的会话落库失败: {error}");
+            }
+        }
+        if let Err(error) = session.save_background().await {
+            warn!("surf: 目的状态落库失败: {error}");
+        }
+        delivery
+    };
+    if let Some((key, prompt)) = purpose {
+        let report = drive_chain(Arc::clone(&bot), key, prompt, false).await;
+        let mut slot = session_slot().lock().await;
+        if let Some(session) = slot.as_mut() {
+            let end = match report {
+                Some(report) if report.stopped.is_none() => {
+                    PurposeEnd::Completed { text: report.text }
+                }
+                Some(report) => PurposeEnd::Failed { text: report.text },
+                None => PurposeEnd::DeliveryFailed,
+            };
+            loops::settle_purpose(&mut session.host, now_ms(), end);
+            if let Err(error) = session.save_background().await {
+                warn!("surf: 目的回执落库失败: {error}");
+            }
+        }
+    }
+    for _ in 0..32 {
+        let effect = {
+            let mut slot = session_slot().lock().await;
+            let Some(session) = slot.as_mut() else {
+                break;
+            };
+            session.host.cfg.background = true;
+            let mut port = KoviPort::new(Arc::clone(&bot));
+            let effect = loops::fire_next_reminder(&mut session.host, &mut port, now_ms()).await;
+            if effect.is_some()
+                && let Err(error) = session.save_background().await
+            {
+                warn!("surf: 提醒回执落库失败: {error}");
+            }
+            effect
+        };
+        match effect {
+            None | Some(ReminderEffect::LeftPending { .. }) => break,
+            Some(ReminderEffect::Fired { .. } | ReminderEffect::Cancelled { .. }) => {}
+        }
+    }
+    {
+        let mut slot = session_slot().lock().await;
+        if let Some(session) = slot.as_mut() {
+            session.host.cfg.background = true;
+            let _ = loops::slang_pass(&mut session.host, &[], now_ms());
+            if let Err(error) = session.maintain_memory(now_ms()).await {
+                warn!("surf: 记忆卡维护失败: {error}");
+            }
+            if let Err(error) = session.save_background().await {
+                warn!("surf: 后台状态落库失败: {error}");
+            }
+        }
+    }
+    let jobs = {
+        let mut slot = session_slot().lock().await;
+        match slot.as_mut() {
+            Some(session) => {
+                session.host.cfg.background = true;
+                loops::plan_history(&mut session.host, now_ms())
+            }
+            None => Vec::new(),
+        }
+    };
+    let mut wake_wait: Option<f64> = None;
+    for job in jobs {
+        let mut port = KoviPort::new(Arc::clone(&bot));
+        let answer = match job.kind.as_str() {
+            "group" => {
+                port.query(qq_port::QqQuery::GroupHistory {
+                    group_id: job.id,
+                    count: job.limit,
+                })
+                .await
+            }
+            "private" => {
+                port.query(qq_port::QqQuery::FriendHistory {
+                    user_id: job.id,
+                    count: job.limit,
+                })
+                .await
+            }
+            _ => qq_port::QqAnswer::Missing,
+        };
+        let qq_port::QqAnswer::Json(data) = answer else {
+            continue;
+        };
+        let raw = Val::from_json(&data);
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            break;
+        };
+        let applied =
+            loops::apply_history(&mut session.host, &job.key, &raw, job.watermark, now_ms());
+        if let Some(wait) = applied.batch_wait_ms {
+            wake_wait = Some(wake_wait.map_or(wait, |current| current.max(wait)));
+        }
+        if let Err(error) = session.flush_conversation(&job.key).await {
+            warn!("surf: 补历史落库失败: {error}");
+        }
+    }
+    if let Some(wait) = wake_wait {
+        spawn_due_wakes(Arc::clone(&bot), wait);
+    }
+    let greeting = {
+        let mut slot = session_slot().lock().await;
+        slot.as_mut().and_then(|session| {
+            session.host.cfg.background = true;
+            loops::plan_greeting(&mut session.host, now_ms())
+        })
+    };
+    if let Some(greeting) = greeting {
+        let report = drive_chain(bot, greeting.key, greeting.prompt, false).await;
+        let mut slot = session_slot().lock().await;
+        if let Some(session) = slot.as_mut() {
+            if report.is_some() {
+                loops::note_greeting_sent(&mut session.host, now_ms());
+            } else {
+                loops::note_greeting_retry(&mut session.host);
+            }
+            if let Err(error) = session.save_background().await {
+                warn!("surf: 问候状态落库失败: {error}");
+            }
+        }
+    }
+}
+
+fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
+    kovi::tokio::spawn(async move {
+        let wait_ms = wait_ms.max(0.0) as u64;
+        kovi::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        if crate::config::get().engine() != crate::config::Engine::Surf {
+            return;
+        }
+        let prompts = {
+            let mut slot = session_slot().lock().await;
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            match session.pump(now_ms()).await {
+                Ok(reports) => reports
+                    .into_iter()
+                    .filter_map(|report| report.prompt.map(|prompt| (report.key, prompt)))
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    warn!("surf: 补历史唤醒失败: {error}");
+                    Vec::new()
+                }
+            }
+        };
+        for (key, prompt) in prompts {
+            drive_chain(Arc::clone(&bot), key, prompt, true).await;
+        }
+    });
+}
+
+async fn session_self_id() -> String {
+    let slot = session_slot().lock().await;
+    slot.as_ref()
+        .map(|session| session.host.cfg.self_user_id.clone())
+        .unwrap_or_default()
+}
+
+fn json_user_id(data: &serde_json::Value) -> Option<String> {
+    let value = data.get("user_id")?;
+    let text = value
+        .as_i64()
+        .map(|id| id.to_string())
+        .or_else(|| value.as_str().map(str::to_string))?;
+    (!text.is_empty() && text != "0").then_some(text)
 }

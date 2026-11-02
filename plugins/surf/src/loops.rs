@@ -1,0 +1,1101 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Background passes for `engine = "surf"`: purpose outreach, due reminders,
+//! slang candidates, memory-card maintenance, history catch-up, and (off by
+//! default) morning greetings.
+//!
+//! Nothing here sleeps and nothing here opens a socket. The live adapter calls
+//! these under a short session lock, drops the lock for the agent loop and for
+//! OneBot, then comes back to record the receipt. `HostCfg::background` stays
+//! false on the legacy engine, and every entry point returns without writing.
+
+use crate::admin_identity::admin_marker;
+use crate::fish_guard;
+use crate::greeting::{self, GreetingMode};
+use crate::history::{self, HistoryConfig, HistorySummary};
+use crate::inbound::Host;
+use crate::js::Val;
+use crate::memory_card::maintain_memory_card;
+use crate::memory_fold::flat_memory_paths;
+use crate::purpose_engine::{self, default_purpose_config};
+use crate::qq_port::QqPort;
+use crate::slang::{self, ResearchSlang};
+use crate::social::new_conversation;
+use crate::store::memory::{FILE_INBOX, MemoryCardStore};
+use crate::token_guard::{self, DEFAULT_TZ};
+use crate::tools;
+
+/// `setInterval(purposeTick, 60s)` — surfcore `src/bridge.js:11824`.
+pub const PURPOSE_TICK_MS: f64 = 60_000.0;
+/// Receipt watchdog — surfcore `src/bridge.js:11714`.
+pub const PURPOSE_RECEIPT_MS: f64 = 20.0 * 60.0 * 1000.0;
+/// Memory-card merge cadence — spec M27, plugin writer every 10 minutes.
+pub const MEMORY_MAINTAIN_INTERVAL_MS: f64 = 10.0 * 60.0 * 1000.0;
+/// kovi's default self-alarm grace. surfcore has no reminder file; a self-alarm
+/// older than this is cancelled instead of dumped after a restart.
+pub const REMINDER_SELF_ALARM_GRACE_MS: f64 = 3_600_000.0;
+
+const MINUTE: f64 = 60_000.0;
+const HOUR: f64 = 60.0 * MINUTE;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PurposeScan {
+    /// Loops are off (`engine = "legacy"`) or this pass does not apply.
+    Off,
+    Skip {
+        reason: String,
+        next_fire_at: f64,
+    },
+    Deliver {
+        key: String,
+        prompt: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PurposeEnd {
+    /// The agent turn finished. `text` is the model's last message (the memo).
+    Completed { text: String },
+    /// The turn stopped without a normal completion.
+    Failed { text: String },
+    /// The prompt never reached the agent.
+    DeliveryFailed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReminderEffect {
+    Fired {
+        id: String,
+        key: String,
+    },
+    Cancelled {
+        id: String,
+        reason: String,
+    },
+    /// Rate, silence, or a port that does not send. Try again next tick.
+    LeftPending {
+        id: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlangReport {
+    pub key: String,
+    pub due: bool,
+    pub applied: bool,
+    pub added: u32,
+    pub updated: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryJob {
+    pub key: String,
+    pub kind: String,
+    pub id: i64,
+    pub watermark: f64,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryApply {
+    pub summary: HistorySummary,
+    pub batch_wait_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GreetingDelivery {
+    pub key: String,
+    pub prompt: String,
+    pub catch_up: bool,
+}
+
+fn background(host: &Host) -> bool {
+    host.cfg.background && host.engine_live()
+}
+
+/// One purpose decision at `now`. Mutates purpose state on skip and deliver.
+/// A run already in flight returns [`PurposeScan::Skip`] with reason `busy`
+/// and does not start another one.
+pub fn scan_purpose(
+    host: &mut Host,
+    memory_records: &Val,
+    now: f64,
+    friend_ok: Option<bool>,
+) -> PurposeScan {
+    if !background(host) {
+        return PurposeScan::Off;
+    }
+    if settle_overdue_run(host, now) {
+        // The watchdog consumed the in-flight run. This tick may start another
+        // only when the schedule says it is due.
+    } else if host.purpose_run.is_object() {
+        let at = host.purpose_run.get("at").to_number();
+        return PurposeScan::Skip {
+            reason: "busy".into(),
+            next_fire_at: at + PURPOSE_RECEIPT_MS,
+        };
+    }
+    let owner = digits(&host.cfg.owner_qq);
+    if owner.is_empty() {
+        return PurposeScan::Skip {
+            reason: "no-owner".into(),
+            next_fire_at: 0.0,
+        };
+    }
+    if !host.cfg.purpose_enabled {
+        return PurposeScan::Skip {
+            reason: "disabled".into(),
+            next_fire_at: 0.0,
+        };
+    }
+    if host.cfg.current_mode != "reserved2" {
+        return PurposeScan::Skip {
+            reason: "mode".into(),
+            next_fire_at: now + 5.0 * MINUTE,
+        };
+    }
+    let key = format!("private:{owner}");
+    if !host.key_allowed(&key) {
+        return PurposeScan::Skip {
+            reason: "owner-not-allowed".into(),
+            next_fire_at: now + HOUR,
+        };
+    }
+    let config = purpose_config(host);
+    prepare_state(host, now, &config);
+    let idle = owner_idle(host, &key, now);
+    let busy = host
+        .conversations
+        .get(&key)
+        .is_some_and(|st| st.get("agentBusy").is_true());
+    let env = Val::obj()
+        .with("enabled", true)
+        .with("modeOk", true)
+        .with("dshReady", true)
+        .with("paused", host.cfg.paused)
+        .with("ownerAllowed", true)
+        .with("busy", busy)
+        .with("ownerIdleMs", idle)
+        .with("friendOk", true)
+        .with("budgetBlocked", false);
+    let mut state = std::mem::take(&mut host.purpose_state);
+    let decision =
+        purpose_engine::evaluate_purpose_tick(now, &config, &mut state, &env, host.rng_mut());
+    host.purpose_state = state;
+    if decision.get("action").as_str() != Some("run") {
+        let reason = decision.get("reason").to_string_or_empty();
+        let next = decision.get("nextFireAt").to_number();
+        return mark_skip(host, now, &reason, next);
+    }
+    let times = host
+        .conversations
+        .get(&key)
+        .map(|st| st.get("wakeTimes").clone())
+        .unwrap_or_else(|| Val::Arr(vec![]));
+    let budget = token_guard::evaluate_wake_budget(
+        &key,
+        &times,
+        now,
+        &host.cfg.token_guard,
+        &Val::Num(host.cfg.daily_cost_cny),
+        false,
+        DEFAULT_TZ,
+    );
+    if budget.blocked {
+        let reason = format!(
+            "budget: {}",
+            budget.error.unwrap_or_else(|| "token guard".into())
+        );
+        return mark_skip(host, now, &reason, now + 30.0 * MINUTE);
+    }
+    if friend_ok == Some(false) {
+        return mark_skip(host, now, "not-friend", now + 6.0 * HOUR);
+    }
+    let prompt = prepare_delivery(host, &config, memory_records, &key, &owner, now);
+    match prompt {
+        Ok(prompt) => PurposeScan::Deliver { key, prompt },
+        Err(skip) => skip,
+    }
+}
+
+fn purpose_config(host: &Host) -> Val {
+    purpose_engine::normalize_purpose_config(
+        &Val::obj().with("enabled", host.cfg.purpose_enabled),
+        &Val::obj().with("ownerQQ", host.cfg.owner_qq.as_str()),
+    )
+}
+
+fn prepare_state(host: &mut Host, now: f64, config: &Val) {
+    if !host.purpose_state.is_object() || !host.purpose_state.get("version").truthy() {
+        host.purpose_state = purpose_engine::create_purpose_state(now);
+    } else {
+        host.purpose_state = purpose_engine::normalize_purpose_state(&host.purpose_state, now);
+    }
+    let mut state = std::mem::take(&mut host.purpose_state);
+    purpose_engine::ensure_purpose_schedule(&mut state, now, config, host.rng_mut());
+    host.purpose_state = state;
+}
+
+fn mark_skip(host: &mut Host, now: f64, reason: &str, next: f64) -> PurposeScan {
+    purpose_engine::mark_purpose_skip(&mut host.purpose_state, now, &Val::str(reason), next);
+    host.purpose_dirty = true;
+    PurposeScan::Skip {
+        reason: reason.to_string(),
+        next_fire_at: next,
+    }
+}
+
+fn prepare_delivery(
+    host: &mut Host,
+    config: &Val,
+    memory_records: &Val,
+    key: &str,
+    owner: &str,
+    now: f64,
+) -> Result<String, PurposeScan> {
+    let last_master = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("lastIncomingAt").to_number())
+        .unwrap_or(0.0);
+    let persona_text = host.pack.core.clone();
+    let persona = purpose_engine::analyze_persona(&Val::str(persona_text.as_str()));
+    let packet = purpose_engine::collect_materials(
+        now,
+        config,
+        &Val::str(owner),
+        host.cfg.role_name.as_str(),
+        &purpose_conversations(host),
+        &Val::Arr(vec![]),
+        memory_records,
+    );
+    let materials = packet.get("items").clone();
+    let has_self = persona.get("hasText").is_true()
+        || materials.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| matches!(item.get("kind").as_str(), Some("memory") | Some("thought")))
+        });
+    let fresh = fresh_materials(&host.purpose_state, &materials);
+    let derived = purpose_engine::derive_drives(
+        host.purpose_state.get("drives"),
+        host.purpose_state.get("drivesAt").to_number(),
+        &fresh,
+        now,
+        last_master,
+        persona.get("bias"),
+    );
+    let drives = derived.get("drives").clone();
+    let formed = purpose_engine::form_goal_hypotheses(
+        &materials,
+        host.purpose_state.get("goals"),
+        host.purpose_state.get("observations"),
+        &drives,
+        now,
+        last_master,
+        config,
+        host.cfg.role_name.as_str(),
+        &persona,
+    );
+    host.purpose_state.set("drives", drives.clone());
+    host.purpose_state
+        .set("drivesAt", derived.get("drivesAt").clone());
+    host.purpose_state.set("goals", formed.get("goals").clone());
+    host.purpose_state
+        .set("observations", formed.get("observations").clone());
+    host.purpose_state.set(
+        "lastMaterialCount",
+        Val::Num(materials.as_array().map(|items| items.len()).unwrap_or(0) as f64),
+    );
+    let material_count = materials.as_array().map(|items| items.len()).unwrap_or(0);
+    let pending_len = host
+        .purpose_state
+        .get("pending")
+        .as_array()
+        .map(|items| items.len())
+        .unwrap_or(0);
+    let min_materials = config
+        .get("minMaterials")
+        .to_number()
+        .max(default_purpose_config().get("minMaterials").to_number());
+    if (material_count as f64) < min_materials && pending_len == 0 && !has_self {
+        let next = {
+            let state = host.purpose_state.clone();
+            purpose_engine::plan_next_fire(
+                now,
+                config,
+                state.get("lastRunAt").to_number(),
+                state.get("countToday").to_number(),
+                host.rng_mut(),
+            )
+        };
+        let reason = format!("no-material({material_count})");
+        return Err(mark_skip(host, now, &reason, next));
+    }
+    let seeds = purpose_engine::mine_purpose_seeds(
+        &materials,
+        now,
+        host.cfg.role_name.as_str(),
+        config,
+        &drives,
+        host.purpose_state.get("history"),
+        last_master,
+    );
+    let selection = {
+        let pending = host.purpose_state.get("pending").clone();
+        let history = host.purpose_state.get("history").clone();
+        let goals = formed.get("goals").clone();
+        purpose_engine::select_purpose(
+            &Val::Arr(seeds),
+            &goals,
+            &pending,
+            &history,
+            config,
+            &drives,
+            now,
+            last_master,
+            host.rng_mut(),
+        )
+    };
+    let candidate_count = selection
+        .get("candidates")
+        .as_array()
+        .map(|items| items.len())
+        .unwrap_or(0) as f64;
+    host.purpose_state
+        .set("lastCandidateCount", Val::Num(candidate_count));
+    if !selection.get("purpose").truthy() {
+        let next = {
+            let state = host.purpose_state.clone();
+            purpose_engine::plan_next_fire(
+                now,
+                config,
+                state.get("lastRunAt").to_number(),
+                state.get("countToday").to_number(),
+                host.rng_mut(),
+            )
+        };
+        return Err(mark_skip(host, now, "no-purpose", next));
+    }
+    let planned = selection.get("purpose").clone();
+    ensure_conversation(host, key);
+    let token = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("agentToken").to_string_or_empty())
+        .unwrap_or_default();
+    let prompt = purpose_engine::build_purpose_prompt(
+        &Val::obj()
+            .with("now", now)
+            .with("config", config.clone())
+            .with("mode", "reserved2")
+            .with("ownerUin", owner)
+            .with("ownerName", "主人")
+            .with("token", token)
+            .with("contextBlocks", Val::Arr(context_blocks(host)))
+            .with("materials", materials)
+            .with("candidates", selection.get("candidates").clone())
+            .with("selected", planned.clone())
+            .with("pending", host.purpose_state.get("pending").clone())
+            .with("history", host.purpose_state.get("history").clone())
+            .with("stats", packet.get("stats").clone())
+            .with("drives", drives),
+    );
+    purpose_engine::mark_purpose_delivered(&mut host.purpose_state, now, &planned);
+    host.purpose_state.set("nextFireAt", Val::Num(0.0));
+    host.purpose_dirty = true;
+    host.purpose_run = Val::obj()
+        .with("at", now)
+        .with("key", key)
+        .with("planned", planned);
+    note_purpose_wake(host, key, now, &prompt);
+    Ok(prompt)
+}
+
+fn note_purpose_wake(host: &mut Host, key: &str, now: f64, prompt: &str) {
+    let st = host.conversations.get_mut(key).unwrap();
+    let mut times = st
+        .get("wakeTimes")
+        .as_array()
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    times.push(Val::Num(now));
+    if times.len() > 200 {
+        times = times.split_off(times.len() - 200);
+    }
+    st.set("wakeTimes", Val::Arr(times));
+    st.set("lastWakeReason", Val::str("purpose"));
+    st.set("lastWakePrompt", Val::str(prompt));
+    st.set("lastWakePromptReason", Val::str("purpose"));
+}
+
+fn fresh_materials(state: &Val, materials: &Val) -> Val {
+    let mut seen = std::collections::HashSet::new();
+    if let Some(observations) = state.get("observations").as_array() {
+        for observation in observations {
+            if let Some(ids) = observation.get("seenIds").as_array() {
+                for id in ids {
+                    seen.insert(id.to_string_or_empty());
+                }
+            }
+        }
+    }
+    let fresh: Vec<Val> = materials
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|item| {
+            let id = item.get("id").to_string_or_empty();
+            id.is_empty() || !seen.contains(&id)
+        })
+        .cloned()
+        .collect();
+    Val::Arr(fresh)
+}
+
+fn purpose_conversations(host: &Host) -> Val {
+    let mut list = Vec::new();
+    for (key, st) in &host.conversations {
+        list.push(
+            Val::obj()
+                .with("key", key.as_str())
+                .with("recentMessages", st.get("recentMessages").clone())
+                .with("unread", st.get("unread").clone())
+                .with("activeTopics", st.get("activeTopics").clone())
+                .with("pendingThoughts", st.get("pendingThoughts").clone())
+                .with("lastIncomingAt", st.get("lastIncomingAt").clone()),
+        );
+    }
+    Val::Arr(list)
+}
+
+fn context_blocks(host: &Host) -> Vec<Val> {
+    let mut blocks = Vec::new();
+    if !host.cfg.role_name.is_empty() {
+        blocks.push(Val::str(format!("【当前角色】{}", host.cfg.role_name)));
+    }
+    let persona: String = host.pack.core.chars().take(2200).collect();
+    if !persona.trim().is_empty() {
+        blocks.push(Val::str(format!(
+            "【人格卡（你是这样的人）】\n{}",
+            persona.trim()
+        )));
+    }
+    if !host.memory_prompt.is_empty() {
+        let memory: String = host.memory_prompt.chars().take(2400).collect();
+        blocks.push(Val::str(format!("【记忆卡】\n{memory}")));
+    }
+    blocks
+}
+
+fn ensure_conversation(host: &mut Host, key: &str) {
+    if !host.conversations.contains_key(key) {
+        let pack = host.pack.clone();
+        host.conversations
+            .insert(key.to_string(), new_conversation(&pack));
+    }
+}
+
+fn owner_idle(host: &Host, key: &str, now: f64) -> f64 {
+    let Some(st) = host.conversations.get(key) else {
+        return now;
+    };
+    let last_in = finite_positive(st.get("lastIncomingAt"));
+    let last_ai = finite_positive(st.get("lastAiReplyAt"));
+    now - last_in.max(last_ai)
+}
+
+fn finite_positive(value: &Val) -> f64 {
+    let n = value.to_number();
+    if n.is_finite() && n > 0.0 { n } else { 0.0 }
+}
+
+fn digits(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(12)
+        .collect()
+}
+
+/// Close a purpose run after the agent returns. `None` when nothing was in flight.
+pub fn settle_purpose(host: &mut Host, now: f64, end: PurposeEnd) -> Option<String> {
+    if !host.purpose_run.is_object() {
+        return None;
+    }
+    let run = std::mem::replace(&mut host.purpose_run, Val::Null);
+    let key = run.get("key").to_string_or_empty();
+    let planned = run.get("planned").clone();
+    let texts = sent_since(host, &key, run.get("at").to_number());
+    let (outcome, memo_text) = match &end {
+        PurposeEnd::DeliveryFailed => {
+            let count = host.purpose_state.get("countToday").to_number();
+            host.purpose_state
+                .set("countToday", Val::Num((count - 1.0).max(0.0)));
+            ("delivery-failed", String::new())
+        }
+        PurposeEnd::Completed { text } => {
+            if texts.is_empty() {
+                ("silent", text.clone())
+            } else {
+                ("sent", text.clone())
+            }
+        }
+        PurposeEnd::Failed { text } => {
+            if texts.is_empty() {
+                ("failed", text.clone())
+            } else {
+                ("sent", text.clone())
+            }
+        }
+    };
+    let memo =
+        purpose_engine::parse_purpose_memo(&Val::str(memo_text.as_str())).unwrap_or_else(Val::obj);
+    let text = texts.first().cloned().unwrap_or_default();
+    let config = purpose_config(host);
+    let mut state = std::mem::take(&mut host.purpose_state);
+    purpose_engine::apply_purpose_outcome(
+        &mut state,
+        now,
+        &config,
+        &Val::str(outcome),
+        &Val::str(text.as_str()),
+        &memo,
+        &planned,
+        host.rng_mut(),
+    );
+    host.purpose_state = state;
+    host.purpose_dirty = true;
+    Some(outcome.to_string())
+}
+
+fn settle_overdue_run(host: &mut Host, now: f64) -> bool {
+    if !host.purpose_run.is_object() {
+        return false;
+    }
+    let at = host.purpose_run.get("at").to_number();
+    if now - at < PURPOSE_RECEIPT_MS {
+        return false;
+    }
+    let _ = settle_purpose(
+        host,
+        now,
+        PurposeEnd::Failed {
+            text: String::new(),
+        },
+    );
+    true
+}
+
+fn sent_since(host: &Host, key: &str, since: f64) -> Vec<String> {
+    let Some(st) = host.conversations.get(key) else {
+        return Vec::new();
+    };
+    st.get("recentMessages")
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|message| {
+            message.get("isSelf").is_true() && message.get("time").to_number() + 0.5 >= since
+        })
+        .map(|message| message.get("text").to_string_or_empty())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Send the earliest due reminder through the P6 drain. One row per call so
+/// the session lock can be dropped between sends.
+pub async fn fire_next_reminder<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    now: f64,
+) -> Option<ReminderEffect> {
+    if !background(host) {
+        return None;
+    }
+    let index = host
+        .reminders
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.get("status").as_str() == Some("pending") && row.get("dueAt").to_number() <= now
+        })
+        .min_by(|(_, left), (_, right)| {
+            left.get("dueAt")
+                .to_number()
+                .partial_cmp(&right.get("dueAt").to_number())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)?;
+    let row = host.reminders[index].clone();
+    let id = row.get("id").to_string_or_empty();
+    let key = row.get("key").to_string_or_empty();
+    let message = row.get("message").to_string_or_empty();
+    let message = message.trim().to_string();
+    if message.is_empty() {
+        return Some(cancel(host, index, &id, "empty"));
+    }
+    if !host.key_allowed(&key) {
+        return Some(cancel(host, index, &id, "not-allowed"));
+    }
+    let kind = row.get("kind").to_string_or_empty();
+    let due = row.get("dueAt").to_number();
+    if kind == "self_alarm" && now - due > REMINDER_SELF_ALARM_GRACE_MS {
+        return Some(cancel(host, index, &id, "stale"));
+    }
+    ensure_conversation(host, &key);
+    let outcome = tools::deliver_plain(host, qq, &key, &message, now).await;
+    if outcome.is_error {
+        let error = outcome.value.get("error").to_string_or_empty();
+        if retry_later(&error) {
+            return Some(ReminderEffect::LeftPending { id, reason: error });
+        }
+        return Some(cancel(host, index, &id, "send-failed"));
+    }
+    if outcome.value.get("sent").to_number() > 0.0 {
+        return Some(mark_fired(host, index, &id, &key, now));
+    }
+    Some(ReminderEffect::LeftPending {
+        id,
+        reason: "not-delivered".into(),
+    })
+}
+
+fn retry_later(error: &str) -> bool {
+    error.contains("频率")
+        || error.contains("额度")
+        || error.contains("鱼群")
+        || error.contains("静默")
+        || error.contains("暂停")
+}
+
+fn cancel(host: &mut Host, index: usize, id: &str, reason: &str) -> ReminderEffect {
+    if let Some(row) = host.reminders.get_mut(index) {
+        row.set("status", Val::str("cancelled"));
+        row.set("cancelReason", Val::str(reason));
+    }
+    host.reminders_dirty = true;
+    ReminderEffect::Cancelled {
+        id: id.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn mark_fired(host: &mut Host, index: usize, id: &str, key: &str, now: f64) -> ReminderEffect {
+    let repeat = host
+        .reminders
+        .get(index)
+        .map(|row| row.get("repeatKind").to_string_or_empty())
+        .unwrap_or_default();
+    let due = host
+        .reminders
+        .get(index)
+        .map(|row| row.get("dueAt").to_number())
+        .unwrap_or(now);
+    let timezone = host
+        .reminders
+        .get(index)
+        .map(|row| row.get("timezone").to_string_or_empty())
+        .unwrap_or_default();
+    if let Some(next) = next_occurrence(due, &repeat, &timezone, now) {
+        if let Some(row) = host.reminders.get_mut(index) {
+            row.set("dueAt", Val::Num(next));
+            row.set("status", Val::str("pending"));
+            row.set("lastFiredAt", Val::Num(now));
+        }
+    } else if let Some(row) = host.reminders.get_mut(index) {
+        row.set("status", Val::str("fired"));
+        row.set("firedAt", Val::Num(now));
+    }
+    host.reminders_dirty = true;
+    ReminderEffect::Fired {
+        id: id.to_string(),
+        key: key.to_string(),
+    }
+}
+
+fn next_occurrence(due: f64, repeat: &str, timezone: &str, now: f64) -> Option<f64> {
+    let step = match repeat {
+        "daily" => 86_400_000.0,
+        "weekly" => 7.0 * 86_400_000.0,
+        _ => return None,
+    };
+    let _ = timezone;
+    let mut next = due + step;
+    let mut hops = 0;
+    while next <= now && hops < 8 {
+        next += step;
+        hops += 1;
+    }
+    (next > now).then_some(next)
+}
+
+/// Slang windows that have reached the extract threshold and cooled down.
+/// Passing no learner text leaves the window in place (no model, no confirm).
+pub fn slang_pass(host: &mut Host, outputs: &[(&str, Option<&str>)], now: f64) -> Vec<SlangReport> {
+    if !background(host) || !host.cfg.slang_enabled {
+        return Vec::new();
+    }
+    let keys: Vec<String> = host.conversations.keys().cloned().collect();
+    let mut reports = Vec::new();
+    for key in keys {
+        let len = host
+            .conversations
+            .get(&key)
+            .and_then(|st| st.get("slangWindow").as_array())
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let last = host.slang_extract_at.get(&key).copied().unwrap_or(0.0);
+        if !slang::window_due(len, last, now, true) {
+            continue;
+        }
+        let Some(text) = outputs
+            .iter()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, text)| *text)
+        else {
+            reports.push(SlangReport {
+                key,
+                due: true,
+                applied: false,
+                added: 0,
+                updated: 0,
+            });
+            continue;
+        };
+        let window = host
+            .conversations
+            .get(&key)
+            .and_then(|st| st.get("slangWindow").as_array())
+            .map(|items| items.to_vec())
+            .unwrap_or_default();
+        let (added, updated) = write_candidates(host, &key, &window, text, now);
+        if let Some(st) = host.conversations.get_mut(&key) {
+            let mut win = st
+                .get("slangWindow")
+                .as_array()
+                .map(|items| items.to_vec())
+                .unwrap_or_default();
+            if win.len() >= window.len() {
+                win.drain(..window.len());
+            } else {
+                win.clear();
+            }
+            st.set("slangWindow", Val::Arr(win));
+        }
+        host.slang_extract_at.insert(key.clone(), now);
+        host.slang_dirty = true;
+        reports.push(SlangReport {
+            key,
+            due: true,
+            applied: true,
+            added,
+            updated,
+        });
+    }
+    reports
+}
+
+fn write_candidates(
+    host: &mut Host,
+    key: &str,
+    window: &[Val],
+    text: &str,
+    now: f64,
+) -> (u32, u32) {
+    let items = slang::parse_extraction_json(text);
+    let mut added = 0;
+    let mut updated = 0;
+    let mut seen = std::collections::HashSet::new();
+    for (offset, item) in items.into_iter().enumerate() {
+        if !seen.insert(item.content.clone()) {
+            continue;
+        }
+        let index = item
+            .source_id
+            .parse::<usize>()
+            .ok()
+            .and_then(|id| id.checked_sub(1));
+        let evidence = index
+            .and_then(|index| window.get(index))
+            .map(|source| {
+                Val::Arr(vec![
+                    Val::obj()
+                        .with("key", key)
+                        .with("sender", source.get("sender").to_string_or_empty())
+                        .with("text", source.get("text").to_string_or_empty())
+                        .with("time", source.get("time").to_number()),
+                ])
+            })
+            .unwrap_or_else(|| Val::Arr(vec![]));
+        let created = slang::upsert_slang_entry(
+            &mut host.slang_entries,
+            &item.content,
+            evidence,
+            now + offset as f64,
+        );
+        if created {
+            added += 1;
+        } else {
+            updated += 1;
+        }
+    }
+    let (capped, _) =
+        slang::cap_slang_entries(&host.slang_entries, crate::constants::SLANG_MAX_ENTRIES);
+    host.slang_entries = capped;
+    if host.cfg.slang_auto_apply {
+        let research: Vec<ResearchSlang> = slang::parse_research_json(text);
+        slang::apply_research(&mut host.slang_entries, &research, true, now);
+    }
+    (added, updated)
+}
+
+/// Merge the memory inbox when the 10-minute mark has passed. Daily decay is
+/// inside `maintain_memory_card` (04:00, Shanghai). Returns whether it ran.
+pub fn maintain_memory_if_due(host: &mut Host, store: &mut dyn MemoryCardStore, now: f64) -> bool {
+    if !background(host) || !host.cfg.memory_maintain {
+        return false;
+    }
+    if host.last_memory_maintain_at > 0.0
+        && now - host.last_memory_maintain_at < MEMORY_MAINTAIN_INTERVAL_MS
+    {
+        return false;
+    }
+    let paths = flat_memory_paths();
+    let inbox = inbox_lines(store);
+    let result = maintain_memory_card(
+        store,
+        &paths,
+        &Val::Undefined,
+        &Val::Arr(vec![]),
+        &inbox,
+        now,
+        false,
+        Some(&paths),
+        &Val::Undefined,
+    );
+    let prompt = result.get("promptQq").to_string_or_empty();
+    if !prompt.is_empty() {
+        host.memory_prompt = prompt;
+    }
+    host.last_memory_maintain_at = now;
+    true
+}
+
+fn inbox_lines(store: &dyn MemoryCardStore) -> Val {
+    let mut lines = Vec::new();
+    for name in [FILE_INBOX, &format!("{FILE_INBOX}.1")] {
+        if let Some(text) = store.read(name) {
+            for line in text.lines() {
+                if !line.trim().is_empty() {
+                    lines.push(Val::str(line));
+                }
+            }
+        }
+    }
+    Val::Arr(lines)
+}
+
+/// Sessions that still need a history page. The watermark is taken before the
+/// caller awaits OneBot. Empty when the 10s throttle has not elapsed.
+pub fn plan_history(host: &mut Host, now: f64) -> Vec<HistoryJob> {
+    if !background(host) || !host.cfg.history_enabled {
+        return Vec::new();
+    }
+    if host.cfg.self_user_id.trim().is_empty() {
+        return Vec::new();
+    }
+    if host.last_history_catchup_at > 0.0
+        && now - host.last_history_catchup_at < crate::constants::HISTORY_CATCHUP_THROTTLE_MS
+    {
+        return Vec::new();
+    }
+    host.last_history_catchup_at = now;
+    let config = history::normalize_history_config(
+        &Val::obj().with("includePrivate", host.cfg.history_include_private),
+    );
+    let mut jobs = Vec::new();
+    let keys: Vec<String> = host.conversations.keys().cloned().collect();
+    for key in keys {
+        let Some(st) = host.conversations.get(&key) else {
+            continue;
+        };
+        if !st.get("bootstrapSent").is_true() {
+            continue;
+        }
+        let Some((kind, id)) = key.split_once(':') else {
+            continue;
+        };
+        let kind = kind.to_string();
+        let id = id.to_string();
+        if kind == "private" && !config.include_private {
+            continue;
+        }
+        if !host.key_allowed(&key) {
+            continue;
+        }
+        let Ok(id) = id.parse::<i64>() else {
+            continue;
+        };
+        let watermark = history::history_watermark(st, now, config.max_age_ms());
+        jobs.push(HistoryJob {
+            key,
+            kind,
+            id,
+            watermark,
+            limit: config.limit as u32,
+        });
+    }
+    jobs
+}
+
+pub fn apply_history(
+    host: &mut Host,
+    key: &str,
+    raw: &Val,
+    watermark: f64,
+    now: f64,
+) -> HistoryApply {
+    let config = HistoryConfig::default();
+    let mut candidates = Vec::new();
+    for item in history::onebot_messages(raw) {
+        if let Some(candidate) =
+            history::candidate_from_onebot(&item, &host.cfg.self_user_id, &host.cfg.owner_qq)
+        {
+            candidates.push(candidate);
+        }
+    }
+    for candidate in &mut candidates {
+        let fish = !candidate.get("isSelf").is_true()
+            && !candidate.get("isOwner").is_true()
+            && fish_guard::is_fish_name(
+                &candidate.get("sender").to_string_or_empty(),
+                &host.cfg.fish,
+            );
+        candidate.set("fish", Val::Bool(fish));
+    }
+    let existing = existing_ids(host, key);
+    let picked = history::select_missed_history(
+        &candidates,
+        watermark,
+        now,
+        config.max_age_ms(),
+        config.limit,
+        &existing,
+        &host.cfg.deny_users,
+    );
+    let Some(st) = host.conversations.get_mut(key) else {
+        return HistoryApply {
+            summary: HistorySummary {
+                incoming: 0.0,
+                self_count: 0.0,
+                total: 0.0,
+            },
+            batch_wait_ms: None,
+        };
+    };
+    let owner_label = format!(
+        "{}管理员（ownerQQ {}）",
+        admin_marker(&host.cfg.admin),
+        host.cfg.owner_qq
+    );
+    let summary = history::append_picked(
+        st,
+        &picked,
+        &candidates,
+        now,
+        "background",
+        candidates.len() as f64,
+        &owner_label,
+    );
+    let wake = summary.incoming > 0.0 && config.wake;
+    let batch_wait_ms = if wake {
+        host.arm_wake(key, "history", now)
+    } else {
+        None
+    };
+    HistoryApply {
+        summary,
+        batch_wait_ms,
+    }
+}
+
+fn existing_ids(host: &Host, key: &str) -> Vec<String> {
+    let Some(st) = host.conversations.get(key) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for field in ["recentMessages", "unread"] {
+        if let Some(items) = st.get(field).as_array() {
+            for message in items {
+                let id = message.get("messageId").to_string_or_empty();
+                let id = id.trim().to_string();
+                if !id.is_empty() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Morning greeting. Stays off unless `greetings_enabled` is set.
+pub fn plan_greeting(host: &mut Host, now: f64) -> Option<GreetingDelivery> {
+    if !background(host) || !host.cfg.greetings_enabled {
+        return None;
+    }
+    let uin = if host.cfg.greeting_uin.trim().is_empty() {
+        digits(&host.cfg.owner_qq)
+    } else {
+        digits(&host.cfg.greeting_uin)
+    };
+    if uin.is_empty() {
+        return None;
+    }
+    let key = format!("private:{uin}");
+    if !host.key_allowed(&key) {
+        return None;
+    }
+    let (hh, mm, text) = greeting::parse_greeting_time(&host.cfg.greeting_hhmm);
+    let sent = greeting::sent_today(&host.greeting_sent_date, now);
+    let plan = greeting::plan_morning_greeting(now, hh, mm, sent, host.greeting_retry_delay_ms);
+    let due = match plan.mode {
+        GreetingMode::Catchup | GreetingMode::Retry => true,
+        GreetingMode::Scheduled => plan.fire_at <= now + 1_000.0,
+        GreetingMode::Tomorrow => false,
+    };
+    if !due {
+        return None;
+    }
+    ensure_conversation(host, &key);
+    let token = host
+        .conversations
+        .get(&key)
+        .map(|st| st.get("agentToken").to_string_or_empty())
+        .unwrap_or_default();
+    let theme = greeting::pick_theme(host.rng_mut());
+    let prompt = greeting::build_morning_greeting_prompt(
+        &host.cfg.greeting_name,
+        &uin,
+        &text,
+        theme,
+        plan.mode == GreetingMode::Catchup,
+        &token,
+    );
+    Some(GreetingDelivery {
+        key,
+        prompt,
+        catch_up: plan.mode == GreetingMode::Catchup,
+    })
+}
+
+pub fn note_greeting_sent(host: &mut Host, now: f64) {
+    host.greeting_sent_date = purpose_engine::local_date_key(now);
+    host.greeting_retry_delay_ms = 0.0;
+    host.greeting_dirty = true;
+}
+
+pub fn note_greeting_retry(host: &mut Host) {
+    host.greeting_retry_delay_ms = greeting::GREETING_RETRY_MS;
+    host.greeting_dirty = true;
+}

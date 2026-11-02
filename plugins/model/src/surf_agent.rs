@@ -214,6 +214,18 @@ async fn query_onebot(bot: &RuntimeBot, query: QqQuery) -> QqAnswer {
                 Err(error) => QqAnswer::Error(error),
             }
         }
+        QqQuery::FriendHistory { user_id, count } => {
+            match raw_api(
+                bot,
+                "get_friend_msg_history",
+                json!({"user_id": user_id, "count": count}),
+            )
+            .await
+            {
+                Ok(data) => QqAnswer::Json(data),
+                Err(error) => QqAnswer::Error(error),
+            }
+        }
         QqQuery::Image { .. } => QqAnswer::Error("图片查询必须走带额度的端口".into()),
     }
 }

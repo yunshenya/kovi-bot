@@ -337,6 +337,12 @@ pub(crate) async fn start_scheduler(bot: Arc<RuntimeBot>) {
         reminder_config.poll_interval_secs()
     );
     loop {
+        // `engine = "surf"` 的到点提醒走 `surf_reminders` 和现有 OneBot 发送路径。
+        // 这里继续跑会把 `kovi_bot_reminders` 再发一遍。
+        if crate::config::get().engine() == crate::config::Engine::Surf {
+            sleep(Duration::from_secs(reminder_config.poll_interval_secs())).await;
+            continue;
+        }
         if let Err(error) = dispatch_due(&bot).await {
             error!("提醒调度失败: {error}");
         }

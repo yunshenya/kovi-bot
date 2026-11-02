@@ -385,7 +385,7 @@ async fn postgres_persists_the_loop() {
         .expect("loop")
         .expect_done();
     let held: i64 = sqlx_core::query_scalar::query_scalar(
-        "SELECT jsonb_array_length(runtime->'heldOutbound') FROM surf_conversations WHERE key = $1",
+        "SELECT jsonb_array_length(runtime->'heldOutbound')::bigint FROM surf_conversations WHERE key = $1",
     )
     .bind(&key)
     .fetch_one(session.pool())

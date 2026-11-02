@@ -61,6 +61,28 @@ pub struct HostCfg {
     /// Skip inter-message gaps. Tests keep this true. The live adapter sets
     /// it false so reserved2 gaps actually elapse.
     pub instant_outbound: bool,
+    /// Background loops (purpose, reminders, slang, memory, history).
+    /// The live adapter sets this only while `engine = "surf"`. Legacy leaves
+    /// it false and the loops do not read or write state.
+    pub background: bool,
+    /// surfcore `purpose.enabled`. Default on; the loop still stays idle
+    /// until `background` is set.
+    pub purpose_enabled: bool,
+    /// Morning greeting. surfcore's default is off unless config turns it on.
+    pub greetings_enabled: bool,
+    /// `"HH:MM"` in Asia/Shanghai. Used only when greetings are enabled.
+    pub greeting_hhmm: String,
+    pub greeting_uin: String,
+    pub greeting_name: String,
+    /// Write researched meanings onto slang rows. Never promotes a candidate
+    /// to confirmed; that stays an owner action. Default off.
+    pub slang_auto_apply: bool,
+    /// 10-minute memory-card merge. Inbox stays inbox until this runs.
+    pub memory_maintain: bool,
+    /// Online history catch-up. Default on, matching surfcore, but only when
+    /// `background` is set.
+    pub history_enabled: bool,
+    pub history_include_private: bool,
 }
 
 impl HostCfg {
@@ -88,6 +110,16 @@ impl HostCfg {
             paused: false,
             deliver_outbound: false,
             instant_outbound: true,
+            background: false,
+            purpose_enabled: true,
+            greetings_enabled: false,
+            greeting_hhmm: "08:00".into(),
+            greeting_uin: String::new(),
+            greeting_name: String::new(),
+            slang_auto_apply: false,
+            memory_maintain: true,
+            history_enabled: true,
+            history_include_private: true,
         }
     }
 }
@@ -110,6 +142,23 @@ pub struct Host {
     pub stickers_dirty: bool,
     /// Reminder rows waiting for `surf_reminders`.
     pub pending_reminders: Vec<Val>,
+    /// Working copy of `surf_reminders` (pending plus rows this process just
+    /// fired or cancelled). The session flushes `reminders_dirty`.
+    pub reminders: Vec<Val>,
+    pub reminders_dirty: bool,
+    /// Purpose-outreach state (`surf_purpose_state`).
+    pub purpose_state: Val,
+    pub purpose_dirty: bool,
+    /// In-flight purpose delivery `{ at, key, planned }`, or null.
+    pub purpose_run: Val,
+    /// Per-conversation slang extraction cooldown (`extractCooldownMs`).
+    pub slang_extract_at: HashMap<String, f64>,
+    pub last_memory_maintain_at: f64,
+    pub last_history_catchup_at: f64,
+    /// `greetings.json` `lastMorningDate` (`YYYY-MM-DD`, Asia/Shanghai).
+    pub greeting_sent_date: String,
+    pub greeting_retry_delay_ms: f64,
+    pub greeting_dirty: bool,
     /// Next `seq` for a token-ledger line.
     pub ledger_seq: f64,
     rng: Box<dyn Rng + Send + Sync>,
@@ -144,6 +193,17 @@ impl Host {
             slang_dirty: false,
             stickers_dirty: false,
             pending_reminders: Vec::new(),
+            reminders: Vec::new(),
+            reminders_dirty: false,
+            purpose_state: Val::obj(),
+            purpose_dirty: false,
+            purpose_run: Val::Null,
+            slang_extract_at: HashMap::new(),
+            last_memory_maintain_at: 0.0,
+            last_history_catchup_at: 0.0,
+            greeting_sent_date: String::new(),
+            greeting_retry_delay_ms: 0.0,
+            greeting_dirty: false,
             ledger_seq: 0.0,
             rng,
             audit_at: HashMap::new(),
@@ -152,6 +212,15 @@ impl Host {
 
     pub(crate) fn rng_mut(&mut self) -> &mut dyn Rng {
         self.rng.as_mut()
+    }
+
+    /// Arm a wake the way an inbound message does, without waiting out the
+    /// batch here. The caller sleeps `batchWindowMs` outside the session lock.
+    pub(crate) fn arm_wake(&mut self, key: &str, reason: &str, now: f64) -> Option<f64> {
+        if !self.conversations.contains_key(key) {
+            return None;
+        }
+        self.schedule(key, reason, now)
     }
 
     /// `reserved2` and `closed-agent` share the inbound path and the agent loop.

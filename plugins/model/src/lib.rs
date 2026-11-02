@@ -650,7 +650,7 @@ async fn main() {
         crate::config::Engine::Legacy => info!("社交引擎: legacy"),
         crate::config::Engine::Surf => {
             info!(
-                "社交引擎: surf（P6：入站后跑 agent，heldOutbound 经现有 OneBot 发送；legacy 不发送）"
+                "社交引擎: surf（P7：入站后跑 agent，后台循环经现有 OneBot 发送；legacy 不进入这些循环）"
             )
         }
     }
@@ -1267,6 +1267,9 @@ async fn main() {
         kovi::tokio::spawn(async move {
             reminders::start_scheduler(reminder_bot).await;
         });
+        // surf 的 60 秒循环自己判断 engine。legacy 时每次 tick 直接返回，
+        // 不拿会话锁，也不经 OneBot 发消息。
+        surf_entry::spawn_background(Arc::clone(&proactive_bot));
         kovi::tokio::spawn(circadian::run_loop());
 
         let world_sensor_bot = Arc::clone(&proactive_bot);
