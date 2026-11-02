@@ -115,7 +115,7 @@ static MODEL_CONFIG: LazyLock<Arc<RwLock<ModelConfig>>> = LazyLock::new(|| {
 });
 
 /// 社交引擎。`surf` 是 surfcore 机制的 1:1 移植（`plugins/surf`）。P2 骨架：选
-/// `surf` 时群聊/私聊消息只交给 `surf_entry` 记录准入/唤醒决定；默认 `legacy` 行为不变。
+/// `surf` 时群聊/私聊消息交给 `surf_entry`（决定写入 Postgres，组装唤醒提示词，不发送）；默认 `legacy` 行为不变。
 #[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
@@ -133,7 +133,7 @@ pub enum Engine {
 #[serde(default)]
 pub struct ModelConfig {
     /// 社交引擎选择：`legacy`（现有链路，默认）或 `surf`（surfcore 机制移植，
-    /// 见 `plugins/surf`）。P2 起 `surf` 时群聊/私聊消息改走 `surf_entry`（只记日志）。
+    /// 见 `plugins/surf`）。`surf` 时群聊/私聊消息改走 `surf_entry`（P4：落库并组装提示词，不发送）。
     engine: Engine,
     /// Canonical Yunxi identity and owner mapping.
     identity: IdentityConfig,

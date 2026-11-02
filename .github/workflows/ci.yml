@@ -308,7 +308,23 @@ jobs:
           ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading \
             cargo test -p model --lib --locked \
             yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading -- --ignored --exact
+          ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::the_positive_control_reading_lands_beside_the_real_reading \
             cargo test -p model --lib --locked \
+            yunxi::decision_shadow_ask::tests::the_positive_control_reading_lands_beside_the_real_reading -- --ignored --exact
+          ./scripts/ci-assert-tests-ran.sh yunxi::dialogue_store::speaker_attribution_tests::speaker_attribution_rows_age_out_on_their_own_window \
+            cargo test -p model --lib --locked \
+            yunxi::dialogue_store::speaker_attribution_tests::speaker_attribution_rows_age_out_on_their_own_window -- --ignored --exact
+          ./scripts/ci-assert-tests-ran.sh yunxi::eval_metrics::tests::dialogue_reply_leaks_skips_speaker_attribution_rows \
+            cargo test -p model --lib --locked \
+            yunxi::eval_metrics::tests::dialogue_reply_leaks_skips_speaker_attribution_rows -- --ignored --exact
+
+      # surf（P3）：surf_* 迁移、Postgres 存储契约、旧表迁移 CLI 都对真库跑；
+      # SURF_REQUIRE_DB=1 让"没有库就跳过"在 CI 里变成失败，而不是静默变绿。
+      - name: Run surf Postgres store and legacy-migration tests
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+          SURF_REQUIRE_DB: "1"
+        run: cargo test -p surf --locked --test store_contract --test legacy_migration --test p4_roundtrip
 
       # 人物档案那条路：纯文本召回**带不上**滑出最近窗口的稳定事实，档案查询带得上，
       # 而且达到保护阈值的那条不会被保留期清掉（台账 §18）。

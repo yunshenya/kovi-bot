@@ -26,7 +26,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Kind::Group => "group",
             Kind::Private => "private",
@@ -70,6 +70,9 @@ pub enum Decision {
     Blocked { gate: &'static str, detail: String },
     /// Would schedule a wake (`scheduleWakeV2(key, reason)`).
     Wake { reason: String },
+    /// A command or role-control line surfcore would answer directly. P4 logs
+    /// the reply and does not send it (sending is P6).
+    Held { gate: &'static str, detail: String },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -235,6 +238,7 @@ pub fn describe(key: &str, d: &Decision) -> String {
         Decision::Wake { reason } => {
             format!("[surf] {key} wake ({reason}) — dry run, nothing sent")
         }
+        Decision::Held { gate, detail } => format!("[surf] {key} held by {gate}: {detail}"),
     }
 }
 

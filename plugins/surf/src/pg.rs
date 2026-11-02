@@ -9,6 +9,7 @@
 
 pub mod memory;
 pub mod purpose;
+pub mod session;
 
 use std::borrow::Cow;
 
@@ -19,11 +20,18 @@ pub use memory::PgMemoryCardStore;
 pub use purpose::PgPurposeStateStore;
 
 /// `(version, description, sql)` for every surf migration, in order.
-pub const MIGRATIONS: &[(i64, &str, &str)] = &[(
-    20261103000001,
-    "surf initial",
-    include_str!("../migrations/20261103000001_surf_initial.sql"),
-)];
+pub const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        20261103000001,
+        "surf initial",
+        include_str!("../migrations/20261103000001_surf_initial.sql"),
+    ),
+    (
+        20261103000002,
+        "surf slang candidate",
+        include_str!("../migrations/20261103000002_surf_slang_candidate.sql"),
+    ),
+];
 
 /// The sqlx migrator for surf's own tables.
 pub fn migrator() -> Migrator {

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "1:1 port of surfcore's QQ social mechanisms (reserved2 / closed-agent). Not wired into the runtime yet."
+description = "1:1 port of surfcore's QQ social mechanisms (reserved2 / closed-agent). P4 inbound path persists wake decisions and prompts."
 
 [dependencies]
 serde = { version = "1.0.219", features = ["derive"] }
