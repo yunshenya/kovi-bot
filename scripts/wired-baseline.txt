@@ -6,6 +6,10 @@
 #   with_consolidated_limitations_and_beliefs（同一次修订、同一实现），
 #   所以它当前只有测试在用。留着是因为它承载"新建或修订"这条契约的文档；
 #   若长期无人从生产路径调用，应按门禁的第二条出路撤成私有。
+# - fn max_follow_up_turns @ crates/yunxi-core/src/conversation.rs
+#   只在 conversation.rs 自己的生命周期里调用（跨文件引用计数是 0）。
+#   公开是为了让跟话上限可读。可见性留在 core 里，这里只把这条记下来。
+# - fn process_next_with_planner 已从基线删掉：plugins/model 的 core_model.rs 会调用它。
 enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
 fn activation_at @ crates/yunxi-core/src/memory_trace.rs
 fn activity_state @ crates/yunxi-core/src/runtime/mod.rs
@@ -42,6 +46,7 @@ fn is_stale_against @ crates/yunxi-core/src/world_model/simulation.rs
 fn is_suppressed @ crates/yunxi-core/src/impulse.rs
 fn is_valid_at @ crates/yunxi-core/src/world_model/entity.rs
 fn matches_kind_and_links @ crates/yunxi-core/src/world_model/entity.rs
+fn max_follow_up_turns @ crates/yunxi-core/src/conversation.rs
 fn next_tick_at @ crates/yunxi-core/src/runtime/mod.rs
 fn nominal_probability @ crates/yunxi-core/src/world_model/prediction.rs
 fn observe_expectations @ crates/yunxi-core/src/executive/mod.rs
@@ -55,7 +60,6 @@ fn predicted_outcomes @ crates/yunxi-core/src/world_model/simulation.rs
 fn proactive_with_metadata @ crates/yunxi-core/src/action/types.rs
 fn process_event_with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_event @ crates/yunxi-core/src/runtime/mod.rs
-fn process_next_with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_planner_and_actions_with_event_and_guard @ crates/yunxi-core/src/runtime/mod.rs
 fn proposed_scope @ crates/yunxi-core/src/world_model/causal.rs
 fn push_timeline_entry @ crates/yunxi-core/src/world_model/mod.rs

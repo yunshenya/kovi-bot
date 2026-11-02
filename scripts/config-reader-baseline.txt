@@ -16,20 +16,16 @@
 # warm_recovery_count、group_interjection 的三个 sticker_reaction_*、proactive.call_motives）
 # 都有真实消费者——当初是按"字段名 == 访问器名"grep 的，漏掉了带额外参数的访问器
 # （`pub fn may_call_for(&self, motive)` 这类）。门禁按访问器函数体判定，就是为了不再犯这个错。
+# `pub(crate) fn` 同样算访问器（2026-11-02）：`apply` / `tick_tuning` /
+# `confidence_tuning` / `reception_params` 都在 config/ 之外被调用，所以 expression
+# 的五个阈值、`cognition.ticks` / `cognition.evidence`、`reception_feedback_enabled`
+# 不再记在这里。群聊续聊上限也已有 `autonomous.rs` 在读。
 #
-ambient_impulse_ceiling (plugins/model/src/config/expression.rs)
-# **故意保留**：字段文档写明是旧版配置的反序列化兼容位（未知键会被拒收，删了会让旧配置启动失败）
-autonomous_conversation_group_max_turns (plugins/model/src/config/proactive.rs)
 # 功能未接线：EmbeddingClient::rerank 挂着 #[allow(dead_code)]，只有它自己的测试调用（roadmap 的 P3 学习型 reranker 还没做）
 embedding_rerank_enabled (plugins/model/src/config/memory.rs)
 # 同上：随 rerank 一起未接线
 embedding_rerank_top_n (plugins/model/src/config/memory.rs)
-evidence (plugins/model/src/config/cognition.rs)
-expectation_pressure_ceiling (plugins/model/src/config/expression.rs)
-expectation_pressure_gain (plugins/model/src/config/expression.rs)
 explicit_user_info (plugins/model/src/config/cognition.rs)
-expression_threshold (plugins/model/src/config/expression.rs)
-low_energy_floor (plugins/model/src/config/expression.rs)
 # 只有 validate() 的范围校验读它，没有任何消费者
 max_pending_per_scope (plugins/model/src/config/executive.rs)
 observation (plugins/model/src/config/cognition.rs)
@@ -40,4 +36,3 @@ promote_shadow_candidates (plugins/model/src/config/group_interjection.rs)
 recent_limit (plugins/model/src/config/executive.rs)
 repeated_evidence (plugins/model/src/config/cognition.rs)
 sample_inertia (plugins/model/src/config/cognition.rs)
-ticks (plugins/model/src/config/cognition.rs)
