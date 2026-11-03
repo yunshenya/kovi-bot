@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """工坊里的小型 coding loop：读/改/跑测试，用 DeepSeek 的 OpenAI 兼容接口。
 
-它不接触生产配置：容器只挂载 /work（仓库副本）和 cargo 缓存；模型 key 只在
-环境变量里，`run` 工具执行命令时不会把它传给子进程。
+它只改一个独立工作副本（`WORKSHOP_WORKSPACE`）；模型 key 只在环境变量里，
+`run` 工具执行命令时不会把它传给子进程。
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-WORKSPACE = Path(os.environ.get("WORKSHOP_WORKSPACE", "/work")).resolve()
+WORKSPACE = Path(os.environ.get("WORKSHOP_WORKSPACE", ".")).resolve()
 API_URL = os.environ.get(
     "WORKSHOP_API_URL", "https://api.deepseek.com/chat/completions"
 )
@@ -55,7 +55,7 @@ def tool_specs() -> list[dict]:
             "read_file",
             "Read a UTF-8 file in the workspace, with line numbers.",
             {
-                "path": {"type": "string", "description": "Relative path under /work"},
+                "path": {"type": "string", "description": "Relative path under the workspace root"},
                 "offset": {"type": "integer", "minimum": 1, "default": 1},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 600, "default": 200},
             },
@@ -71,14 +71,14 @@ def tool_specs() -> list[dict]:
             "write_file",
             "Create or replace a UTF-8 text file in the workspace.",
             {
-                "path": {"type": "string", "description": "Relative path under /work"},
+                "path": {"type": "string", "description": "Relative path under the workspace root"},
                 "content": {"type": "string"},
             },
             ["path", "content"],
         ),
         fn(
             "run",
-            "Run a shell command in /work (cargo, git, rg, tests). Returns exit code and output.",
+            "Run a shell command in the workspace root (cargo, git, rg, tests). Returns exit code and output.",
             {
                 "command": {"type": "string"},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 900, "default": 180},
@@ -99,7 +99,7 @@ def resolve_path(raw: str) -> Path:
         raise ValueError("path 不能为空")
     path = (WORKSPACE / raw).resolve()
     if path != WORKSPACE and WORKSPACE not in path.parents:
-        raise ValueError("path 必须位于 /work 内")
+        raise ValueError("path 必须位于工作区内")
     return path
 
 
@@ -222,12 +222,13 @@ def call_model(messages: list[dict]) -> dict:
     fail(f"模型请求失败: {last}")
 
 
-SYSTEM = """你是芸汐的工坊 agent，在一次性容器里修改她自己的 Rust 仓库（/work）。
+SYSTEM = """你是芸汐的工坊 agent，在一个独立的工作副本里修改她自己的 Rust 仓库。
 
 规则：
 - 先读相关文件，做最小、正确的改动；不要大范围重写。
 - 工具调用要省：用 `rg`/`git log`/`sed` 一次拿一批证据，不要逐文件读。
   单任务最多 24 轮；到第 20 轮必须决定"改"还是"不改"，然后 finish。
+- `run` 已经以工作区根目录为 cwd，不要再 `cd /work`；工作区实际路径见用户消息。
 - 改完运行验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`，
   以及受影响的 `cargo test -p <crate> <test>`。
 - 不要改 `.git/`；不要读取或输出任何密钥；没有生产数据库/QQ 凭据。
@@ -243,7 +244,7 @@ def main() -> None:
         fail(f"工作区不存在: {WORKSPACE}")
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": TASK},
+        {"role": "user", "content": f"工作区根目录：{WORKSPACE}\n\n{TASK}"},
     ]
     for step in range(1, MAX_ROUNDS + 1):
         if time.time() - STARTED > MAX_SECONDS:

@@ -101,6 +101,14 @@ if [ "$deploy" -eq 0 ]; then
   exit 0
 fi
 
+# 自部署的提交必须进入 main，否则下一次自我维护从旧 main clone，会把这次
+# 改动丢掉。快进失败（main 已前进）就停下，不部署一个不在 main 上的二进制。
+if ! git -C "$run" push --quiet origin "HEAD:refs/heads/main"; then
+  echo "[workshop] main 已前进，无法快进；保留分支 workshop/$id，不部署。" >&2
+  exit 1
+fi
+echo "[workshop] main 已快进到 $revision"
+
 binary="$run/target/release/kovi-bot"
 [ -x "$binary" ] || { echo "缺少 $binary" >&2; exit 1; }
 sha="$(sha256sum "$binary" | awk '{print $1}')"
