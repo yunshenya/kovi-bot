@@ -214,3 +214,14 @@ fn truncate(text: &str, max_chars: usize) -> String {
     out.push('…');
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_counts_characters_not_bytes() {
+        assert_eq!(truncate("小鲸鱼", 2), "小…");
+        assert_eq!(truncate("abc", 5), "abc");
+    }
+}
