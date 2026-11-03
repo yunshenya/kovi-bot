@@ -12,8 +12,7 @@ use std::collections::HashSet;
 
 use crate::js::Val;
 use crate::memory_card::{
-    create_empty_card, load_memory_card, normalize_card, render_memory_card,
-    save_memory_card_outputs,
+    create_empty_card, normalize_card, render_memory_card, save_memory_card_outputs,
 };
 use crate::store::memory::{
     FILE_CARD, FILE_FULL_JSONL, FILE_FULL_MARKDOWN, FILE_FULL_STATS, FILE_INBOX, FILE_MARKDOWN,
@@ -70,7 +69,8 @@ pub fn fold_records(existing: &Val, rows: &[Val], now: f64) -> Val {
 /// trailing newline the file stores).
 pub fn merge_records_into_store(store: &mut dyn MemoryCardStore, rows: &[Val], now: f64) -> String {
     let paths = flat_memory_paths();
-    let existing = load_memory_card(store, &paths, now).unwrap_or_else(Val::obj);
+    let existing =
+        crate::memory_card::load_memory_card_for_write(store, &paths, now).unwrap_or_else(Val::obj);
     let card = fold_records(&existing, rows, now);
     let rendered = save_memory_card_outputs(store, &paths, &card, &Val::Undefined, now);
     rendered.get("promptQq").to_js_string()
@@ -102,6 +102,7 @@ pub fn prompt_bili(card: &Val, now: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_card::load_memory_card;
     use crate::store::memory::InMemoryMemoryCardStore;
 
     fn fixture_records() -> Vec<Val> {

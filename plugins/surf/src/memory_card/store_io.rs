@@ -101,11 +101,47 @@ pub(crate) fn json_pretty_string(v: &Val) -> String {
     out
 }
 
-/// `loadMemoryCard(paths)` — surfcore `src/memory-card.js:313`.
+/// `loadMemoryCard(paths)` — surfcore `src/memory-card.js:313`（只读版本）。
+///
+/// 读不到或解析失败都返回 `None`；**写回路径不要用它**：那会把坏文件当空卡
+/// 覆盖掉。写回请用 [`load_memory_card_for_write`]。
 pub fn load_memory_card(store: &dyn MemoryCardStore, paths: &Val, now: f64) -> Option<Val> {
-    let raw = store.read(&path(paths, "json"))?;
-    let parsed: Val = serde_json::from_str(&raw).ok()?;
-    Some(normalize_card(&parsed, now))
+    load_memory_card_checked(store, paths, now).ok().flatten()
+}
+
+/// 区分"文件不存在"与"JSON 坏了"：坏的那条把原文带回来。
+fn load_memory_card_checked(
+    store: &dyn MemoryCardStore,
+    paths: &Val,
+    now: f64,
+) -> Result<Option<Val>, String> {
+    let Some(raw) = store.read(&path(paths, "json")) else {
+        return Ok(None);
+    };
+    let parsed: Val = serde_json::from_str(&raw).map_err(|_| raw)?;
+    Ok(Some(normalize_card(&parsed, now)))
+}
+
+/// 写回路径专用：坏卡先把原文隔离到 `<file>.corrupt.<ms>`，再返回 `None`
+/// （调用方会从空卡重建并在末尾写回）。
+///
+/// 为什么不能直接 `unwrap_or_else(create_empty_card)`：那会在下一次维护时用空卡
+/// 盖掉唯一一份原文，而且**没有任何痕迹**。隔离后至少还能人工恢复。
+pub(crate) fn load_memory_card_for_write(
+    store: &mut dyn MemoryCardStore,
+    paths: &Val,
+    now: f64,
+) -> Option<Val> {
+    match load_memory_card_checked(store, paths, now) {
+        Ok(card) => card,
+        Err(raw) => {
+            let file = path(paths, "json");
+            let quarantine = format!("{file}.corrupt.{}", now as i64);
+            store.write(&quarantine, &raw);
+            tracing::warn!("记忆卡 JSON 解析失败，原文已隔离到 {quarantine}，本次从空卡重建");
+            None
+        }
+    }
 }
 
 /// `createEmptyFullStats(now)` — surfcore `src/memory-card.js:669`.
@@ -815,7 +851,8 @@ pub fn maintain_memory_card(
 ) -> Val {
     let cfg_val = normalize_memory_card_config(config).to_val();
     let full_cfg_val = normalize_memory_card_config(full_config).to_val();
-    let mut card = load_memory_card(store, paths, now).unwrap_or_else(|| create_empty_card(now));
+    let mut card =
+        load_memory_card_for_write(store, paths, now).unwrap_or_else(|| create_empty_card(now));
     let mut changed = false;
 
     let bili = ingest_bili_entries(&mut card, bili_entries, &cfg_val, now);
@@ -1080,5 +1117,39 @@ mod tests {
         assert!(js::len16(&saved.get("promptQq").to_js_string()) <= 900);
         assert!(js::len16(&saved.get("promptBili").to_js_string()) <= 700);
         assert!(saved.get("full").to_js_string().contains("记忆卡"));
+    }
+
+    /// 坏卡不能被空卡静默覆盖：先隔离原文，再从空卡重建。
+    ///
+    /// 变异：把 maintain 里的 `load_memory_card_for_write` 换回
+    /// `load_memory_card` ⇒ 隔离文件不存在，本用例红。
+    #[test]
+    fn corrupt_card_is_quarantined_before_rebuild() {
+        let mut store = InMemoryMemoryCardStore::new();
+        let p = paths();
+        let file = path(&p, "json");
+        store.write(&file, "{ this is not json");
+        let c = cfg();
+        let _ = maintain_memory_card(
+            &mut store,
+            &p,
+            &c,
+            &Val::Arr(vec![]),
+            &Val::Arr(vec![]),
+            NOW,
+            false,
+            Some(&p),
+            &c,
+        );
+        let quarantine = format!("{file}.corrupt.{}", NOW as i64);
+        assert_eq!(
+            store.text(&quarantine),
+            Some("{ this is not json"),
+            "原文必须先隔离，不能被空卡覆盖"
+        );
+        assert!(
+            load_memory_card(&store, &p, NOW).is_some(),
+            "隔离之后应从空卡重建出合法 JSON"
+        );
     }
 }
