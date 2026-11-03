@@ -27,12 +27,9 @@ mod task_api;
 mod truth_api;
 
 /// 主人确认后的窄域自调：和按字段 patch 同一条覆盖写入。
-pub(crate) use config_api::{apply_self_tune_override, preview_self_tune_override};
 /// 给聊天任务那一侧用：把 Core 本轮的状态迁移记进诊断环（面板上读得到）。
-pub(crate) use status_api::record_state_transitions;
 mod sticker_api;
 mod token;
-mod waiting_room_api;
 
 use crate::config::AdminConfig;
 use axum::Json;
@@ -533,7 +530,6 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/model", get(model_api::state))
         .route("/api/model/apply", post(model_api::apply))
         .route("/api/model/test", post(model_api::test))
-        .route("/api/waiting-room/reclaim", post(waiting_room_api::reclaim))
         .route(
             "/api/model/profiles/{id}",
             axum::routing::delete(model_api::remove_profile),

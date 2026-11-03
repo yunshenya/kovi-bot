@@ -110,11 +110,8 @@ pub(crate) async fn record_success(group_id: i64) {
     }
 }
 
-/// 显式清除某群的发送退避。
-///
-/// 给"管理员解禁"用：`#结束禁言` 清的是显式暂停，而 `is_group_paused` 把发送退避一起
-/// OR 进来，退避又只有发送成功才会清——被 QQ 拒一次之后管理员再怎么解禁，群里都继续
-/// 静默，且没有任何回执告诉他。这个入口让解禁动作把两半一起清掉。
+/// 清掉这个群的退避（一次成功发送，或管理员手动解除）。
+#[cfg(test)]
 pub(crate) async fn clear(group_id: i64) {
     if let Ok(mut guard) = guard().lock() {
         guard.record_success(group_id);

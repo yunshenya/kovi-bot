@@ -15,6 +15,87 @@ use uuid::Uuid;
 
 const MODEL_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../model/src/");
 
+const RELATION_NOTES_DDL: &str = r#"CREATE TABLE IF NOT EXISTS yunxi_relation_notes (
+                scope_kind TEXT NOT NULL
+                    CHECK (scope_kind IN ('global', 'person', 'conversation')),
+                scope_id UUID,
+                scope_key TEXT NOT NULL
+                    CHECK (octet_length(scope_key) BETWEEN 1 AND 256
+                       AND btrim(scope_key) <> ''),
+                target_key TEXT NOT NULL
+                    CHECK (octet_length(target_key) BETWEEN 1 AND 512
+                       AND btrim(target_key) <> ''),
+                target_label TEXT NOT NULL
+                    CHECK (octet_length(target_label) BETWEEN 1 AND 512
+                       AND btrim(target_label) <> ''),
+                note TEXT NOT NULL
+                    CHECK (octet_length(note) BETWEEN 1 AND 1024
+                       AND btrim(note) <> ''),
+                confidence_milli INTEGER NOT NULL
+                    CHECK (confidence_milli BETWEEN 0 AND 200),
+                source_event_id UUID,
+                observed_at TIMESTAMPTZ NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (scope_key, target_key),
+                CHECK (
+                    (scope_kind = 'global' AND scope_id IS NULL)
+                    OR (scope_kind <> 'global' AND scope_id IS NOT NULL)
+                )
+            )"#;
+
+const GAG_ENTRIES_DDL: &str = r#"CREATE TABLE IF NOT EXISTS yunxi_gag_entries (
+                id UUID PRIMARY KEY,
+                scope_kind TEXT NOT NULL,
+                scope_id TEXT,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'open',
+                occurrence BIGINT NOT NULL DEFAULT 1,
+                importance INTEGER NOT NULL DEFAULT 50,
+                created_at TIMESTAMPTZ NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL,
+                last_mentioned_at TIMESTAMPTZ
+            )"#;
+
+const STICKER_MEMORY_DDL: &str = r#"CREATE TABLE IF NOT EXISTS kovi_bot_sticker_memory (
+            sticker_key TEXT NOT NULL,
+            scope_type TEXT NOT NULL DEFAULT 'global',
+            scope_id BIGINT NOT NULL DEFAULT 0,
+            label TEXT NOT NULL,
+            learned_by BIGINT NOT NULL,
+            learned_in_group BIGINT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (sticker_key, scope_type, scope_id)
+        )"#;
+
+const REMINDERS_DDL: &str = r#"CREATE TABLE IF NOT EXISTS kovi_bot_reminders (
+        id BIGSERIAL PRIMARY KEY,
+        scope_type TEXT NOT NULL CHECK (scope_type IN ('private', 'group')),
+        scope_id BIGINT NOT NULL,
+        creator_user_id BIGINT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'message'
+            CHECK (kind IN ('message', 'task', 'self_alarm')),
+        message TEXT NOT NULL,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        due_at TIMESTAMPTZ NOT NULL,
+        timezone TEXT NOT NULL,
+        repeat_kind TEXT NOT NULL DEFAULT 'none'
+            CHECK (repeat_kind IN ('none', 'daily', 'weekly')),
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'delivering', 'sending', 'sent', 'cancelled', 'failed')),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        lease_token TEXT,
+        lease_until TIMESTAMPTZ,
+        delivery_key TEXT,
+        delivery_started_at TIMESTAMPTZ,
+        delivery_message_id INTEGER,
+        last_error TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        delivered_at TIMESTAMPTZ
+    )"#;
+
 /// `CREATE TABLE IF NOT EXISTS <name> ( ... )` out of a Rust source file.
 fn extract_create(file: &str, table: &str) -> String {
     let text = std::fs::read_to_string(format!("{MODEL_SRC}{file}")).expect("model source");
@@ -54,10 +135,10 @@ fn legacy_schema() -> Vec<String> {
         extract_create("yunxi/identity_store.rs", "yunxi_conversations"),
         extract_create("yunxi/identity_store.rs", "yunxi_external_conversations"),
         memories,
-        extract_create("yunxi/relation_note_store.rs", "yunxi_relation_notes"),
-        extract_create("yunxi/gag_store.rs", "yunxi_gag_entries"),
-        extract_create("sticker_memory.rs", "kovi_bot_sticker_memory"),
-        extract_create("reminders.rs", "kovi_bot_reminders"),
+        RELATION_NOTES_DDL.to_string(),
+        GAG_ENTRIES_DDL.to_string(),
+        STICKER_MEMORY_DDL.to_string(),
+        REMINDERS_DDL.to_string(),
     ]
 }
 

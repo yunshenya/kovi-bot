@@ -18,10 +18,10 @@ use super::ProgressSink;
 use super::output::{strip_prompt_echo, strip_thinking_notices};
 use crate::host::llm::payload::{ModelCallFailure, ModelPayload, ModelUsage, extract_usage};
 use crate::host::llm::wire::NativeToolCall;
+use crate::host::vision::extract_response_content;
 use crate::model::utils::{
     called_tool_names, complete_truncated_json_object, offered_memory_search,
 };
-use crate::vision::extract_response_content;
 
 /// 发送一次模型请求并读取结构化响应（正文 + 原生工具调用），按重试
 /// 策略与日志约定处理失败。所有走网关的模型调用（普通对话与原生
@@ -65,10 +65,6 @@ pub(crate) async fn round_trip_model_request(
     // 放一处就等于全覆盖。代价是仍会先占一次队列配额再立刻归还——那点开销换的是
     // 「不会有人漏加一处闸」。
     if let Some(error) = crate::host::llm::health::breaker_error() {
-        // **照样进轨迹**：它没出网，所以不计入用量与 token，但"调用被本地闸挡下了"
-        // 必须看得见——否则事故期间 `#llm-trace` 会读成"这段时间她没调用过模型"，
-        // 而真相是"调用被挡下了 N 次"，两者的下一步动作完全不同。
-        crate::host::llm::trace::record_suppressed(request_body, &error);
         // 已经报过：进入不可用那一刻喊过一次，之后每 `SUPPRESSED_LOG_WINDOW` 汇总一次。
         return Err(ModelCallFailure::already_reported(error));
     }
@@ -79,7 +75,6 @@ pub(crate) async fn round_trip_model_request(
     // 它是 [`crate::host::llm::health`] 的唯一输入：只有终态拒绝才说明供应商不可用，
     // 5xx/429/超时会自己变好，接进去就是误报。
     let mut terminal_status: Option<u16> = None;
-    let attempt_started_total = Instant::now();
     let max_attempts = model_attempt_count(configured_retries);
     for attempt in 0..max_attempts {
         let attempt_started = Instant::now();
@@ -107,13 +102,6 @@ pub(crate) async fn round_trip_model_request(
                 .await
                 {
                     Ok(payload) => {
-                        crate::host::llm::trace::record_success(
-                            request_body,
-                            &payload,
-                            attempt_started.elapsed(),
-                            (attempt + 1) as u32,
-                            max_attempts as u32,
-                        );
                         crate::host::llm::health::record_call_success();
                         kovi::log::info!(
                             "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=success response_chars={} tool_calls={} finish_reason={} memory_tool={} called={}",
@@ -230,15 +218,6 @@ pub(crate) async fn round_trip_model_request(
     match payload_response {
         Some(payload) => Ok(payload),
         None => {
-            // 整次调用彻底失败（重试耗尽）也进轨迹：否则 `#llm-trace` 里
-            // 只看得到成功的调用，"她为什么不回话"就还是没有线索。
-            crate::host::llm::trace::record_failure(
-                request_body,
-                attempt_started_total.elapsed(),
-                max_attempts as u32,
-                max_attempts as u32,
-                &last_error,
-            );
             // 终态拒绝（上游明确不收，重试也不会变）进供应商可用性那一层。
             // 这是它**唯一**的写入点，所以写在最后、且只在真的发生过终态拒绝时：
             // 可重试失败（5xx/429/超时）不进——它们会自己变好，接进去就是误报。

@@ -73,14 +73,6 @@ impl ModelPayload {
             usage: None,
         }
     }
-
-    /// 把正文转换为历史文本消息（工具调用被剥离后仍可作为 assistant 正文）。
-    pub(crate) fn as_bot_memory(&self) -> BotMemory {
-        BotMemory {
-            role: Roles::Assistant,
-            content: self.content.clone(),
-        }
-    }
 }
 
 /// 网关一次调用失败的两种形态。
@@ -116,25 +108,7 @@ impl ModelCallFailure {
         }
     }
 
-    /// 失败原文。调用方若需要判断内容，用这一处而不是自己去拼。
-    ///
-    /// 只给用例：生产侧不解析这段文本（那正是「结构化失败」要避免的事），
-    /// 而用例需要断言文案里带没带状态码、有没有写清「未发出」。
-    #[cfg(test)]
-    pub(crate) fn message(&self) -> &str {
-        &self.message
-    }
-
     /// 变成回复链路认得的错误信封（`[[MODEL_FAILURE]]…`），并决定打不打那行 `[ERROR]`。
-    /// 供应商层是否已经就这次失败报过结论。
-    ///
-    /// 调用方据此决定要不要再打一行 `[ERROR]`——同一个失败被每个调用点各说一遍，
-    /// 会把供应商层那条真正有用的结论淹掉。
-    #[cfg(test)]
-    pub(crate) fn was_already_reported(&self) -> bool {
-        self.already_reported
-    }
-
     pub(crate) fn into_model_error(self) -> BotMemory {
         if self.already_reported {
             model_error_content(&self.message)

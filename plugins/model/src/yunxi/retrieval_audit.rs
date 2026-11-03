@@ -19,21 +19,3 @@ pub(super) fn record(trace: impl Into<String>) {
         }
     }
 }
-
-pub(super) fn take() -> Option<String> {
-    LAST_TRACE.lock().ok().and_then(|mut slot| slot.take())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{record, take};
-
-    #[test]
-    fn traces_accumulate_then_clear() {
-        let _ = take();
-        record("first");
-        record("second");
-        assert_eq!(take().as_deref(), Some("first | second"));
-        assert_eq!(take(), None);
-    }
-}

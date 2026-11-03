@@ -28,7 +28,6 @@ static IMAGE_DOWNLOAD_LIMIT: LazyLock<Semaphore> =
 #[derive(Debug)]
 pub(crate) struct MaterializedImage {
     pub(crate) data_url: String,
-    pub(crate) byte_len: usize,
 }
 
 pub(crate) fn is_supported_url(raw_url: &str) -> bool {
@@ -69,7 +68,6 @@ pub(crate) async fn materialize_image_url(
             let (mime_type, bytes) = decode_validated_image_data_url(&raw_url, max_bytes)?;
             Ok(MaterializedImage {
                 data_url: encode_image_data_url(&mime_type, &bytes),
-                byte_len: bytes.len(),
             })
         })
         .await
@@ -136,7 +134,6 @@ pub(crate) async fn materialize_image_url(
         };
         Ok(MaterializedImage {
             data_url: encode_image_data_url(&mime_type, &bytes),
-            byte_len: bytes.len(),
         })
     })
     .await

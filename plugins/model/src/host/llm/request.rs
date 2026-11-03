@@ -57,7 +57,7 @@ pub(crate) fn build_model_messages(
         .map(|(index, message)| {
             let role = match message.role {
                 Roles::System => "system",
-                Roles::User | Roles::Data => "user",
+                Roles::User => "user",
                 Roles::Assistant => "assistant",
             };
             let content = if Some(index) == latest_user && !vision_images.is_empty() {

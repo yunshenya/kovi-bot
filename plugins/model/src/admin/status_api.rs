@@ -16,7 +16,6 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
 
     let (database, redis) = kovi::tokio::join!(database_health(), redis_health());
     let counts = super::memory_api::counts().await;
-    let waiting_room = waiting_room_report().await;
 
     let snapshot = kovi::tokio::task::spawn_blocking(system_snapshot)
         .await
@@ -48,12 +47,6 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
             // 已保存、但要重启才生效的分区。
             "pending_restart": state.pending_restart(),
         },
-        // 等待房间 / 会话票据的实时状态（2026-09-15 那次"群静默十小时"之后加的）。
-        // 卡住时页面要能自己说出来：哪个会话、排队几条、最老一条等了多久、
-        // 排空任务还在不在、这个回合活了多久。
-        "waiting_room": waiting_room,
-        // 作息（双过程睡眠模型）：S / C / 警觉度 / 学到的相位 / 睡着时扣下的消息数。
-        "circadian": crate::circadian::status_json(),
         "cognitive": {
             "recent_state_transitions": recent_state_transitions(),
             "capacity": STATE_TRANSITION_CAPACITY,
@@ -97,13 +90,7 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
             "turn_gate_mode": config.model().turn_gate().mode(),
         },
         "scheduler": {
-            "proactive_enabled": config.proactive().enabled(),
-            "group_interjection_enabled": config.group_interjection().enabled(),
-            "tools_enabled": config.tools().enabled(),
             "vision_provider": config.vision().provider(),
-            "qq_call_enabled": config.qq_call().enabled(),
-            "voice_enabled": config.qq_voice().enabled(),
-            "sing_enabled": config.qq_sing().enabled(),
             // 表情包素材库：她"能不能发表情"取决于开关**和**素材数量，两个都给。
             "sticker_enabled": config.qq_sticker().enabled(),
             "sticker_files": crate::sticker_library::listing().len(),
@@ -111,70 +98,6 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
             "sticker_ready": crate::sticker_library::is_available(),
         },
     })))
-}
-
-/// 等待房间与会话票据的实时快照。
-///
-/// 口径在 `model::waiting_room` 里统一（判定"卡住"的阈值来自配置），这里只负责
-/// 把它摊成 JSON。只报有内容的会话：空闲会话不占版面，页面上一眼就能看出
-/// "现在到底有没有人在等、等了多久"。
-async fn waiting_room_report() -> Value {
-    let stalled_after =
-        std::time::Duration::from_secs(crate::config::get().traffic().window_stall_secs());
-    let reports = crate::model::waiting_room::report(stalled_after).await;
-    let scopes: Vec<Value> = reports
-        .iter()
-        .map(|report| {
-            json!({
-                "kind": report.kind,
-                "subject_id": report.subject_id,
-                "queued": report.queued,
-                "oldest_queued_secs": report.oldest_queued_secs,
-                "oldest_sender": report.oldest_sender,
-                "oldest_preview": report.oldest_preview,
-                "processing": report.processing,
-                "drain_active": report.drain_active,
-                "drain_drained": report.drain_drained,
-                "drain_last_progress_secs": report.drain_last_progress_secs,
-                // 这一轮做到哪一步、停在这一步多久（影子档与"卡在哪"都看它）。
-                "turn_step": report.turn_step,
-                "turn_step_secs": report.turn_step_secs,
-                "turn_waiting_secs": report.turn_waiting_secs,
-                "ticket": report.ticket.as_ref().map(|ticket| json!({
-                    "generation": ticket.generation,
-                    "age_secs": ticket.age_secs,
-                })),
-                "reply": {
-                    "generation": report.reply.generation,
-                    "conversation_version": report.reply.conversation_version,
-                    "active_secs": report.reply.active_secs,
-                    "pending_incoming": report.reply.pending_incoming,
-                    "active_incoming": report.reply.active_incoming,
-                    "pending_incoming_expires_in_secs":
-                        report.reply.pending_incoming_expires_in_secs,
-                    "prepared_outgoing": report.reply.prepared_outgoing,
-                    "oldest_prepared_secs": report.reply.oldest_prepared_secs,
-                    "precommit_armed": report.reply.precommit_armed,
-                    "collision_count": report.reply.collision_count,
-                    "last_seen_secs": report.reply.last_seen_secs,
-                },
-                "stuck": report.stuck,
-                "stuck_reason": report.stuck_reason,
-                "summary": report.summary,
-            })
-        })
-        .collect();
-    let traffic = crate::config::get().traffic().clone();
-    json!({
-        "stalled_after_secs": stalled_after.as_secs(),
-        "stuck": reports.iter().filter(|report| report.stuck).count(),
-        // 自动回收的状态要一起给：卡片上那句"卡住了需要人来点"是否成立，取决于它。
-        "auto_reclaim_enabled": traffic.turn_reclaim_enabled(),
-        "reclaim_after_secs": traffic.turn_reclaim_secs(),
-        // 一轮的硬性时长上限（0 = 关闭）；卡片上要说清"这一轮最多能活多久"。
-        "turn_deadline_secs": traffic.turn_deadline_secs(),
-        "scopes": scopes,
-    })
 }
 
 async fn database_health() -> Value {
@@ -232,22 +155,6 @@ static STATE_TRANSITIONS: std::sync::LazyLock<
 
 /// 诊断环的容量：够看清最近几轮，又不至于把内存吊在历史上。
 const STATE_TRANSITION_CAPACITY: usize = 200;
-
-/// 记下**这一轮**产出的状态迁移（有界，最新的在后）。
-pub(crate) fn record_state_transitions(lines: &[String]) {
-    if lines.is_empty() {
-        return;
-    }
-    let Ok(mut ring) = STATE_TRANSITIONS.lock() else {
-        return;
-    };
-    for line in lines {
-        if ring.len() >= STATE_TRANSITION_CAPACITY {
-            ring.pop_front();
-        }
-        ring.push_back(line.clone());
-    }
-}
 
 /// 最近的状态迁移，**由新到旧**。
 pub(crate) fn recent_state_transitions() -> Vec<String> {
@@ -437,41 +344,4 @@ pub(crate) async fn system(State(state): State<Arc<AdminState>>) -> Result<Json<
         );
     }
     Ok(Json(payload))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{STATE_TRANSITION_CAPACITY, recent_state_transitions, record_state_transitions};
-
-    /// 面板上那本账：**由新到旧**、**有界**、空输入不动它。
-    ///
-    /// 这三条都是"看得见"的前提：顺序反了读日志的人会以为时间倒流；没有界的话
-    /// 一个长跑进程会把历史吊在内存里；空输入不判就会把每一轮都写一条空行。
-    #[test]
-    fn the_transition_ring_is_newest_first_and_bounded() {
-        let before = recent_state_transitions().len();
-        record_state_transitions(&[]);
-        assert_eq!(
-            recent_state_transitions().len(),
-            before,
-            "空输入不该往环里写东西"
-        );
-
-        record_state_transitions(&["较早的一行".to_string(), "较晚的一行".to_string()]);
-        let recent = recent_state_transitions();
-        assert_eq!(recent[0], "较晚的一行", "最新的在最前");
-        assert_eq!(recent[1], "较早的一行");
-
-        // 灌满到超过容量，环必须截断到容量、且留下的是最新的那些。
-        let flood: Vec<String> = (0..STATE_TRANSITION_CAPACITY + 25)
-            .map(|index| format!("灌水 {index}"))
-            .collect();
-        record_state_transitions(&flood);
-        let recent = recent_state_transitions();
-        assert_eq!(recent.len(), STATE_TRANSITION_CAPACITY, "有界");
-        assert_eq!(
-            recent[0],
-            format!("灌水 {}", STATE_TRANSITION_CAPACITY + 24)
-        );
-    }
 }

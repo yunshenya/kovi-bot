@@ -137,41 +137,6 @@ pub(crate) fn record(metric: Metric, amount: u64) {
     record_key(metric.key(), amount);
 }
 
-/// 记一笔**由调用方命名**的计数。
-///
-/// 与 [`record`] 共用同一张表与同一条刷写路径，区别只是名字由调用方给。名字必须是
-/// `'static`（来自静态表，不能是运行时拼出来的字符串）：缓冲区键集合因此仍然有界，
-/// [`MAX_BUFFERED_METRICS`] 那条护栏才成立。主动链路的观测（每个动机的开口次数、
-/// 被冷却/日上限拦下的次数）走这里——它不参与判定，只是把数字攒起来给调参用。
-///
-/// 落库后这些键不会出现在后台的用量卡上（卡片是 [`Metric::ALL`] 策展的），
-/// 要用 SQL 或 `scripts/proactive-observation.sh` 读。
-pub(crate) fn record_named(key: &'static str, amount: u64) {
-    record_key(key, amount);
-}
-
-/// 测试用只读访问器：读某指标今天已累计的量，不改动缓冲。
-///
-/// 生产不需要它（读数是 [`weekly_cards`] 从库里聚合出来的），但"记账这一步有没有
-/// 真的发生"只有贴着缓冲断言才测得准——否则只能等到落库之后。
-#[cfg(test)]
-pub(crate) fn recorded_today(metric: Metric) -> i64 {
-    recorded_today_named(metric.key())
-}
-
-/// 同上，但按**字面量键名**读——`record_named` 那一类（前缀读数等）只有名字。
-///
-/// 与 [`recorded_today`] 同样是**测试用**只读访问器：生产读数是 `weekly_cards`
-/// 从库里聚合出来的。
-#[cfg(test)]
-pub(crate) fn recorded_today_named(key: &str) -> i64 {
-    let today = Local::now().date_naive();
-    BUFFER
-        .lock()
-        .map(|buffer| buffer.get(&(today, key)).copied().unwrap_or(0))
-        .unwrap_or(0)
-}
-
 fn record_key(key: &'static str, amount: u64) {
     if amount == 0 {
         return;

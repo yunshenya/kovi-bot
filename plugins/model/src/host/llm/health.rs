@@ -311,15 +311,6 @@ pub(crate) fn reset_for_test() -> MutexGuard<'static, ()> {
     guard
 }
 
-/// 把冷却窗口推到过去，模拟"到点了"。测试专用——否则验半开探活要真等 60 秒。
-#[cfg(test)]
-pub(crate) fn force_cooldown_elapsed_for_test() {
-    let mut state = lock();
-    if state.open_until.is_some() {
-        state.open_until = Some(Instant::now() - Duration::from_secs(1));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

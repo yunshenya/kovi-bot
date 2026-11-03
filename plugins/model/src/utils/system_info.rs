@@ -45,12 +45,6 @@ pub fn system_snapshot() -> SystemSnapshot {
     }
 }
 
-/// 兼容老接口：`#系统信息` 那条命令要的就是"开机时长 + 进程内存"两行字。
-pub fn system_info_get() -> (String, String) {
-    let snapshot = system_snapshot();
-    (snapshot.host_uptime, snapshot.process_memory)
-}
-
 /// 进程运行时长给人看的写法（"5 分钟" / "2 小时 13 分钟" / "6 天 1 小时"）。
 ///
 /// 与 [`format_uptime`] 分开：那个是主机的三位写法（天/小时/分钟），这个给进程用，

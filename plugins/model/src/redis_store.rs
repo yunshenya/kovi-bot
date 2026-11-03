@@ -7,9 +7,8 @@ use kovi::tokio::runtime::{Handle, Id as RuntimeId};
 use kovi::tokio::sync::Mutex;
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, Script};
-use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const DEFAULT_KEY_PREFIX: &str = "kovi";
@@ -54,20 +53,6 @@ pub(crate) struct RedisStore {
     connection: ConnectionManager,
     key_prefix: String,
     runtime_id: RuntimeId,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RedisBotMessage {
-    pub(crate) message_id: i32,
-    pub(crate) content: String,
-    pub(crate) sent_at_ms: i64,
-}
-
-#[derive(Debug, Serialize)]
-struct RedisBotMessagePayload<'a> {
-    message_id: i32,
-    content: &'a str,
-    sent_at_ms: i64,
 }
 
 /// 初始化 Redis。未设置 `REDIS_URL` 时保持纯本地运行，不阻断机器人启动。
@@ -230,10 +215,6 @@ impl RedisStore {
         format!("{}:v1:{}", self.key_prefix, suffix)
     }
 
-    fn scope_suffix(scope: &str, subject_id: i64) -> String {
-        format!("{}:{}", scope, subject_id)
-    }
-
     async fn ping(&self) -> Result<()> {
         let mut connection = self.connection.clone();
         let _: String = kovi::tokio::time::timeout(
@@ -292,55 +273,8 @@ impl RedisStore {
     }
 
     /// 写入一个无 TTL 的哈希字段（用于跨重启保留的小状态，如群禁言）。
-    pub(crate) async fn hash_set(&self, suffix: &str, field: &str, value: &str) -> Result<()> {
-        let mut connection = self.connection.clone();
-        let _: i64 = kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::cmd("HSET")
-                .arg(self.key(suffix))
-                .arg(field)
-                .arg(value)
-                .query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 写入哈希超时"))?
-        .context("Redis 写入哈希失败")?;
-        Ok(())
-    }
-
     /// 删除一个哈希字段。
-    pub(crate) async fn hash_del(&self, suffix: &str, field: &str) -> Result<()> {
-        let mut connection = self.connection.clone();
-        let _: i64 = kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::cmd("HDEL")
-                .arg(self.key(suffix))
-                .arg(field)
-                .query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 删除哈希字段超时"))?
-        .context("Redis 删除哈希字段失败")?;
-        Ok(())
-    }
-
     /// 读取整个哈希（field -> value）。
-    pub(crate) async fn hash_get_all(
-        &self,
-        suffix: &str,
-    ) -> Result<std::collections::HashMap<String, String>> {
-        let mut connection = self.connection.clone();
-        kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::cmd("HGETALL")
-                .arg(self.key(suffix))
-                .query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 读取哈希超时"))?
-        .context("Redis 读取哈希失败")
-    }
-
     /// 在时间窗口内原子递增计数；返回窗口内当前次数。
     pub(crate) async fn increment_expiring(&self, suffix: &str, window: Duration) -> Result<i64> {
         let mut connection = self.connection.clone();
@@ -363,152 +297,14 @@ impl RedisStore {
         .map_err(|_| anyhow!("Redis 限流计数超时"))?
         .context("Redis 限流计数失败")
     }
-
-    pub(crate) async fn record_bot_message(
-        &self,
-        scope: &str,
-        subject_id: i64,
-        message_id: i32,
-        content: &str,
-        ttl: Duration,
-    ) -> Result<()> {
-        let sent_at_ms = now_millis()?;
-        let scope_suffix = Self::scope_suffix(scope, subject_id);
-        let index_key = self.key(&format!("bot_messages:{scope_suffix}"));
-        let entry_key = self.key(&format!("bot_message:{scope_suffix}:{message_id}"));
-        let payload = serde_json::to_string(&RedisBotMessagePayload {
-            message_id,
-            content,
-            sent_at_ms,
-        })?;
-        let cutoff = sent_at_ms.saturating_sub(ttl.as_millis().try_into().unwrap_or(i64::MAX));
-        let mut connection = self.connection.clone();
-        kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::pipe()
-                .atomic()
-                .cmd("ZREMRANGEBYSCORE")
-                .arg(&index_key)
-                .arg(0)
-                .arg(cutoff)
-                .ignore()
-                .cmd("SET")
-                .arg(&entry_key)
-                .arg(payload)
-                .arg("EX")
-                .arg(ttl.as_secs().max(1))
-                .ignore()
-                .cmd("ZADD")
-                .arg(&index_key)
-                .arg(sent_at_ms)
-                .arg(message_id)
-                .ignore()
-                .cmd("EXPIRE")
-                .arg(&index_key)
-                .arg(ttl.as_secs().max(1))
-                .ignore()
-                .query_async::<()>(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 记录芸汐消息超时"))?
-        .context("Redis 记录芸汐消息失败")
-    }
-
-    pub(crate) async fn recent_bot_messages(
-        &self,
-        scope: &str,
-        subject_id: i64,
-        limit: usize,
-        ttl: Duration,
-    ) -> Result<Vec<RedisBotMessage>> {
-        let now = now_millis()?;
-        let cutoff = now.saturating_sub(ttl.as_millis().try_into().unwrap_or(i64::MAX));
-        let index_key = self.key(&format!(
-            "bot_messages:{}",
-            Self::scope_suffix(scope, subject_id)
-        ));
-        let mut connection = self.connection.clone();
-        let ids: Vec<String> = kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::cmd("ZREVRANGEBYSCORE")
-                .arg(&index_key)
-                .arg(now)
-                .arg(cutoff)
-                .arg("LIMIT")
-                .arg(0)
-                .arg(limit)
-                .query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 读取芸汐消息索引超时"))?
-        .context("Redis 读取芸汐消息索引失败")?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let keys = ids
-            .iter()
-            .map(|message_id| {
-                self.key(&format!(
-                    "bot_message:{}:{}",
-                    Self::scope_suffix(scope, subject_id),
-                    message_id
-                ))
-            })
-            .collect::<Vec<_>>();
-        let payloads: Vec<Option<String>> = kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::cmd("MGET").arg(keys).query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 读取芸汐消息超时"))?
-        .context("Redis 读取芸汐消息失败")?;
-        let messages = payloads
-            .into_iter()
-            .flatten()
-            .filter_map(|payload| serde_json::from_str(&payload).ok())
-            .collect::<Vec<_>>();
-        Ok(messages)
-    }
-
-    pub(crate) async fn remove_bot_messages(
-        &self,
-        scope: &str,
-        subject_id: i64,
-        message_ids: &[i32],
-    ) -> Result<()> {
-        if message_ids.is_empty() {
-            return Ok(());
-        }
-        let scope_suffix = Self::scope_suffix(scope, subject_id);
-        let index_key = self.key(&format!("bot_messages:{scope_suffix}"));
-        let entry_keys = message_ids
-            .iter()
-            .map(|message_id| self.key(&format!("bot_message:{scope_suffix}:{message_id}")))
-            .collect::<Vec<_>>();
-        let mut connection = self.connection.clone();
-        kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            redis::pipe()
-                .atomic()
-                .cmd("DEL")
-                .arg(entry_keys)
-                .ignore()
-                .cmd("ZREM")
-                .arg(index_key)
-                .arg(message_ids)
-                .ignore()
-                .query_async::<()>(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 删除芸汐消息候选超时"))?
-        .context("Redis 删除芸汐消息候选失败")
-    }
 }
 
+#[cfg(test)]
 fn now_millis() -> Result<i64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
         .map_err(|error| anyhow!("系统时间异常: {error}"))
 }
 

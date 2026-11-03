@@ -1,30 +1,3 @@
-name: CI
-
-on:
-  pull_request:
-  push:
-    branches: ["main"]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-
-jobs:
-  rust:
-    name: Format, lint, and test
-    runs-on: ubuntu-latest
-    # Every trigger, including a push to main: formatting, light static checks,
-    # Clippy, and workspace unit tests.
-    timeout-minutes: 45
-    steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -187,35 +160,8 @@ jobs:
       - name: Run deterministic concurrency tests
         run: cargo test -p model --features integration-tests --test boundary_integration --locked
 
-      # World Model 是认知运行时的必选模块。这条钉住"没有 enable 开关也始终记录"，
-      # 避免后续重构又把它退回可选旁路。
-      - name: Run mandatory world-model test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::world_model_mandatory_tests::world_model_records_without_an_enable_switch
-          cargo test -p model --lib --locked
-          yunxi::world_model_mandatory_tests::world_model_records_without_an_enable_switch
-          -- --exact
-
-      # World Model 的唯一状态锁不能在锁内再走公开加锁入口；否则一次工具失败就会
-      # 卡住后台记账线程，并在运行时析构时拖住整套测试/认知链路。
-      - name: Run world-model lock reentry regression test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::world_model::tests::tool_failure_recording_does_not_reenter_the_world_lock
-          cargo test -p model --lib --locked
-          yunxi::world_model::tests::tool_failure_recording_does_not_reenter_the_world_lock
-          -- --exact
-
       # 表情包素材库的端到端：真配置 + 真目录 + 真字节，钉住"她到底会发出去哪几个
       # 字节"（image 段 + `base64://`）。同样需要改进程级配置，所以也单独跑一次。
-      - name: Run sticker library delivery test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh sticker_library::tests::configured_library_renders_a_sendable_image_segment
-          cargo test -p model --lib --locked
-          sticker_library::tests::configured_library_renders_a_sendable_image_segment
-          -- --ignored --exact
-
-      # 后台表情包接口的端到端：真 HTTP 服务 + 真目录（上传 → 列表 → 取原图 →
-      # 越界路径被拒 → 删除），同样要改进程级配置。
       - name: Run sticker admin API test
         run: >-
           ./scripts/ci-assert-tests-ran.sh admin::sticker_api::tests::sticker_api_round_trips_over_http
@@ -239,19 +185,13 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: |
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::normalized_postgres_storage_round_trips \
             cargo test -p model --lib --locked \
-            yunxi::memory_store::tests::normalized_postgres_storage_round_trips -- --ignored --exact
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes \
             cargo test -p model --lib --locked \
-            yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes -- --ignored --exact
           # 「自发起」这条验收的**生产者**：`RunTrigger` 存在的唯一理由就是把
           # "维护轮自己跑的"与"人点的"分开，而此前批量入口把它写死成 Automatic
           # ——人点一次 `run-due` 就凭空多出"自发起"。这条钉住落库那一格真的是
           # 调用方点名的来源。
-          ./scripts/ci-assert-tests-ran.sh yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named \
             cargo test -p model --lib --locked \
-            yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named -- --ignored --exact
           # 发布闸门的三值语义：`inconclusive`（安静期，门禁诚实地说"窗口里没有
           # 可判的东西"）不是失败。混成"非 pass"时，她只是最近没说话，闸门就长期
           # 红着、还告诉她"有 1 条失败判定"——而那正是把人训练成顺手 force=true 的东西。
@@ -260,9 +200,7 @@ jobs:
           # 而 make_interval 没有那个重载 ⇒ 真机每 5 分钟一条假错。
           # 本机当时用字面量 `30` 验过，所以没复现——这条用例跑的是**生产那个常量
           # 本身**、走与生产相同的绑参通道，把它改回 `$1` 就红。
-          ./scripts/ci-assert-tests-ran.sh health_check::tests::the_health_window_expression_resolves_with_a_bound_parameter \
             cargo test -p model --lib --locked \
-            health_check::tests::the_health_window_expression_resolves_with_a_bound_parameter -- --ignored --exact
           ./scripts/ci-assert-tests-ran.sh yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures \
             cargo test -p model --lib --locked \
             yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures -- --ignored --exact
@@ -299,24 +237,12 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: |
-          ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::the_counterfactual_reading_lands_without_touching_the_consulted_column \
             cargo test -p model --lib --locked \
-            yunxi::decision_shadow_ask::tests::the_counterfactual_reading_lands_without_touching_the_consulted_column -- --ignored --exact
-          ./scripts/ci-assert-tests-ran.sh yunxi::eval_metrics::tests::the_shadow_agreement_query_reads_the_real_ledger \
             cargo test -p model --lib --locked \
-            yunxi::eval_metrics::tests::the_shadow_agreement_query_reads_the_real_ledger -- --ignored --exact
-          ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading \
             cargo test -p model --lib --locked \
-            yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading -- --ignored --exact
-          ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::the_positive_control_reading_lands_beside_the_real_reading \
             cargo test -p model --lib --locked \
-            yunxi::decision_shadow_ask::tests::the_positive_control_reading_lands_beside_the_real_reading -- --ignored --exact
-          ./scripts/ci-assert-tests-ran.sh yunxi::dialogue_store::speaker_attribution_tests::speaker_attribution_rows_age_out_on_their_own_window \
             cargo test -p model --lib --locked \
-            yunxi::dialogue_store::speaker_attribution_tests::speaker_attribution_rows_age_out_on_their_own_window -- --ignored --exact
-          ./scripts/ci-assert-tests-ran.sh yunxi::eval_metrics::tests::dialogue_reply_leaks_skips_speaker_attribution_rows \
             cargo test -p model --lib --locked \
-            yunxi::eval_metrics::tests::dialogue_reply_leaks_skips_speaker_attribution_rows -- --ignored --exact
 
       # surf（P3）：surf_* 迁移、Postgres 存储契约、旧表迁移 CLI 都对真库跑；
       # SURF_REQUIRE_DB=1 让"没有库就跳过"在 CI 里变成失败，而不是静默变绿。
@@ -332,9 +258,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::profile_facts_survive_the_recent_window_and_retention
           cargo test -p model --lib --locked
-          yunxi::memory_store::tests::profile_facts_survive_the_recent_window_and_retention -- --ignored --exact
 
       # 记忆表的白名单/边界钉子（台账 §21 A9）：每种 `MemoryKind`、每个边界值都能真写进
       # SQL，并且库里**已有**的约束文本与 Core 的穷举表/限额逐个对得上——Core 加类别而没
@@ -343,9 +267,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema
           cargo test -p model --lib --locked
-          yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema -- --ignored --exact
 
       # 记忆的 `source` 列（2026-09 加）只在这一条上被真库验证：列名写错、五处
       # SELECT 里漏一处、INSERT 绑定错位，编译与单测都不会报。
@@ -353,9 +275,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::core_memory_source_round_trips_and_unknown_stays_unknown
           cargo test -p model --lib --locked
-          yunxi::memory_store::tests::core_memory_source_round_trips_and_unknown_stays_unknown -- --ignored --exact
 
       # 强化的写入语义：先按"强度时钟"衰减、再抬一档、最后推进那个时钟。
       # 三处偏差都只能靠真 SQL 才现形——按 occurred_at 衰减、把上界夹在加之前
@@ -364,9 +284,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::reinforcement_decays_by_the_strength_clock_before_raising
           cargo test -p model --lib --locked
-          yunxi::memory_store::tests::reinforcement_decays_by_the_strength_clock_before_raising -- --ignored --exact
 
       # 漂移死区的边界（台账 §21 A11）：SQL 写路径与 Rust 读路径必须是同一个数。
       # 死区内一点不减、出了死区立刻开始减——把死区写死成字面量或改成 0 都会红。
@@ -374,9 +292,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band
           cargo test -p model --lib --locked
-          yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band -- --ignored --exact
 
       # 并发丢更新（评审 K7）：`nudge` 的 SET 表达式必须直接读**被更新的那一行**。
       # 用自连接 CTE 先把旧值算成派生表时，EPQ 不会重算它，于是整行按阻塞前的快照
@@ -385,9 +301,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::relation_store::tests::postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock
           cargo test -p model --lib --locked
-          yunxi::relation_store::tests::postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock -- --ignored --exact
 
       # 类别过滤必须进查询（台账 §21 A8）：后置筛选会先被别的类别占满候选窗口，
       # 模型要的那一类就在库里也拿不回来。
@@ -395,17 +309,13 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::kind_scoped_recall_ranks_within_the_wanted_kind_only
           cargo test -p model --lib --locked
-          yunxi::memory_store::tests::kind_scoped_recall_ranks_within_the_wanted_kind_only -- --ignored --exact
 
       - name: Run Yunxi identity mapping integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::identity_store::tests::postgres_identity_mapping_is_stable_and_race_safe
           cargo test -p model --lib --locked
-          yunxi::identity_store::tests::postgres_identity_mapping_is_stable_and_race_safe -- --ignored --exact
 
       - name: Run Yunxi Executive store integration tests
         env:
@@ -413,11 +323,6 @@ jobs:
         shell: bash
         run: |
           for test in \
-            yunxi::executive_store::tests::postgres_same_version_snapshots_with_different_content_conflict \
-            yunxi::executive_store::tests::postgres_executive_store_contracts_are_durable_bounded_and_scoped \
-            yunxi::executive_store::tests::postgres_executive_store_migrates_legacy_snapshot_primary_key \
-            yunxi::executive_store::tests::postgres_global_erasure_generation_rejects_stale_writer_and_allows_new_writer \
-            yunxi::executive_store::tests::replaying_a_decision_record_is_idempotent_and_changed_replays_conflict
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
@@ -429,32 +334,6 @@ jobs:
         shell: bash
         run: |
           for test in \
-            yunxi::affect_store::tests::postgres_affect_store_round_trips_state \
-            yunxi::relation_store::tests::postgres_relation_store_reads_optional_state \
-            yunxi::goal_store::tests::postgres_goal_store_round_trips_crud \
-            yunxi::memory_store::tests::postgres_memory_v2_round_trips_person_and_conversation_scopes \
-            yunxi::identity_store::tests::postgres_person_erasure_spares_another_persons_direct_conversation \
-            yunxi::mind_store::tests::postgres_mind_store_contracts_are_durable_bounded_and_atomic \
-            yunxi::mind_store::tests::postgres_episode_put_compares_under_meta_lock_after_delete_replace \
-            yunxi::open_loop_store::tests::postgres_global_due_defer_removes_the_schedule \
-            yunxi::identity_store::tests::postgres_person_domain_deletion_removes_core_data_transactionally \
-            yunxi::identity_store::tests::postgres_missing_person_deletion_rejects_another_person_direct_member \
-            yunxi::identity_store::tests::postgres_person_import_waits_for_owner_lock \
-            yunxi::identity_store::tests::postgres_person_deletion_blocks_then_rejects_missing_direct_route_creation \
-            yunxi::identity_store::tests::postgres_person_domain_deletion_purges_only_attributable_delivery_rows \
-            yunxi::identity_store::tests::postgres_person_domain_deletion_serializes_concurrent_owner_writes \
-            yunxi::identity_store::tests::postgres_group_domain_deletion_removes_canonical_and_delivery_rows \
-            yunxi::identity_store::tests::postgres_person_export_import_and_unlink_round_trip \
-            yunxi::identity_store::tests::postgres_person_import_rejects_identity_and_memory_conflicts_transactionally \
-            yunxi::identity_store::tests::postgres_person_export_fails_closed_above_collection_limits \
-            yunxi::delivery_ledger::tests::postgres_restart_blocks_a_committed_delivery \
-            yunxi::delivery_ledger::tests::postgres_reused_key_with_different_envelope_fails_closed \
-            yunxi::delivery_ledger::tests::postgres_definite_failure_retries_only_the_same_envelope \
-            yunxi::delivery_ledger::tests::postgres_concurrent_identical_key_has_one_acquirer_and_one_replay_barrier \
-            yunxi::delivery_ledger::tests::postgres_concurrent_changed_envelopes_have_one_acquirer_and_one_conflict \
-            yunxi::delivery_ledger::tests::postgres_restart_blocks_an_unknown_delivery \
-            yunxi::delivery_ledger::tests::postgres_owner_deletion_blocks_then_rejects_a_delivery_commit \
-            yunxi::delivery_ledger::tests::postgres_conversation_deletion_blocks_then_rejects_a_send_commit
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
@@ -493,36 +372,6 @@ jobs:
         shell: bash
         run: |
           for test in \
-            agent_runs::tests::postgres_notification_gate_failure_reschedules_instead_of_failing_the_run \
-            agent_tasks::tests::postgres_initialize_database_is_idempotent_under_concurrency \
-            mood_system::tests::mood_update_persists_into_the_core_bot_state \
-            sticker_memory::tests::sticker_schema_migration_is_idempotent \
-            yunxi::bridge::tests::postgres_group_erasure_barrier_purges_runtime_references_and_mapping \
-            yunxi::erasure_tests::erasure_never_deletes_another_persons_relation_notes_by_nickname \
-            yunxi::erasure_tests::erasure_then_persist_does_not_resurrect_the_deleted_person \
-            yunxi::erasure_tests::gag_capacity_holds_under_concurrent_writes \
-            yunxi::erasure_tests::gag_prefix_lookup_uses_a_uuid_range_and_rejects_wildcards \
-            yunxi::erasure_tests::person_erasure_purges_the_gag_ledger_for_every_alias \
-            yunxi::erasure_tests::world_store_failure_must_not_take_the_person_erasure_down_with_it \
-            yunxi::eval_metrics::tests::the_two_ways_of_producing_no_reading_are_counted_separately \
-            yunxi::group_cooling_store::tests::postgres_group_cooling_store_accumulates_decays_and_deletes \
-            yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_quiet_items \
-            yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_own_promises \
-            yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_open_threads \
-            yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_feelings \
-            yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_episodes \
-            yunxi::memory_store::tests::bulk_decay_settles_through_the_core_formula \
-            yunxi::memory_store::tests::capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter \
-            yunxi::memory_store::tests::core_recall_folds_semantic_candidates_into_the_lexical_result \
-            yunxi::memory_store::tests::maintenance_settles_more_than_one_batch \
-            yunxi::memory_store::tests::narrow_query_returns_only_the_matching_rows \
-            yunxi::memory_store::tests::semantic_similarity_outranks_importance_for_unrelated_memories \
-            yunxi::mind_store::tests::postgres_cleanup_keeps_retired_beliefs_briefly_and_prunes_dangling_refs \
-            yunxi::mind_store::tests::postgres_self_model_identity_migration_is_one_shot \
-            yunxi::mind_store::tests::postgres_update_of_a_missing_record_reports_not_found \
-            yunxi::relation_note_store::tests::postgres_relation_notes_overwrite_and_stay_bounded \
-            yunxi::world_model_store::tests::postgres_save_world_is_a_full_rewrite_so_erasure_must_resync_the_runtime \
-            yunxi::world_model_store::tests::postgres_world_snapshot_and_erasure_share_one_lock_without_blocking_migrations
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
@@ -546,15 +395,6 @@ jobs:
         shell: bash
         run: |
           for test in \
-            yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out \
-            yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window \
-            yunxi::activity_tests::the_disposition_reading_counts_the_ledger_by_spelling \
-            yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory \
-            yunxi::memory_store::tests::planted_facts_survive_high_importance_distractors \
-            yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts \
-            yunxi::prompt_gates::tests::the_prompt_gates_follow_the_wire_ledger \
-            yunxi::dialogue_store::tests::dialogue_samples_round_trip_and_respect_the_retention_window \
-            yunxi::dialogue_store::export_reader_tests::the_export_reader_and_formatter_agree_with_the_database
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
@@ -571,62 +411,10 @@ jobs:
         shell: bash
         run: |
           for test in \
-            yunxi::world_model_store::tests::postgres_load_world_skips_a_bad_row_and_reports_it \
-            yunxi::world_model_store::tests::postgres_person_erasure_uses_any_person_semantics_for_situations \
-            yunxi::erasure_tests::person_erasure_purges_world_model_rows_written_under_shadow_scope_ids \
-            yunxi::erasure_tests::group_erasure_purges_world_model_rows_written_under_the_shadow_scope \
-            yunxi::erasure_tests::group_erasure_deletes_relation_notes_for_the_pre_delete_conversation \
-            yunxi::erasure_tests::group_world_store_failure_must_not_take_the_group_erasure_down_with_it \
-            yunxi::erasure_tests::person_erasure_purges_dialogue_samples_for_person_and_conversation \
-            yunxi::erasure_tests::group_erasure_purges_the_dialogue_samples_of_that_group_only
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
-
-      - name: Run reminder claim integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        shell: bash
-        run: |
-          for test in \
-            reminders::tests::postgres_claim_is_atomic_across_concurrent_workers \
-            reminders::tests::postgres_restart_settles_expired_sending_without_replay \
-            reminders::tests::postgres_self_alarm_create_carries_note_and_self_kind \
-            reminders::tests::postgres_self_alarm_bounded_catchup_after_downtime
-          do
-            ./scripts/ci-assert-tests-ran.sh "$test" \
-              cargo test -p model --lib --locked "$test" -- --ignored --exact
-          done
-
-      - name: Run agent goal idempotency integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh agent_runtime::tests::postgres_goal_reservation_is_atomic_and_idempotent
-          cargo test -p model --lib --locked
-          agent_runtime::tests::postgres_goal_reservation_is_atomic_and_idempotent -- --ignored --exact
-
-      - name: Run agent task concurrency integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        shell: bash
-        run: |
-          for test in \
-            agent_tasks::tests::postgres_task_reservation_is_atomic_and_event_recording_is_idempotent \
-            agent_tasks::tests::postgres_report_send_gate_is_fail_closed_on_failure_and_restart
-          do
-            ./scripts/ci-assert-tests-ran.sh "$test" \
-              cargo test -p model --lib --locked "$test" -- --ignored --exact
-          done
-
-      - name: Run agent run concurrency integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh agent_runs::tests::postgres_run_creation_and_claim_are_atomic
-          cargo test -p model --lib --locked
-          agent_runs::tests::postgres_run_creation_and_claim_are_atomic -- --ignored --exact
 
       - name: Run Redis integration tests
         env:

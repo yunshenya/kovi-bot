@@ -25,24 +25,6 @@ pub(crate) static MODEL_REQUEST_LIMIT: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MODEL_CONCURRENCY_LIMIT));
 pub(crate) static MODEL_QUEUE_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn model_load_percent() -> u8 {
-    let active = MODEL_CONCURRENCY_LIMIT.saturating_sub(MODEL_REQUEST_LIMIT.available_permits());
-    let active_load = active.saturating_mul(100) / MODEL_CONCURRENCY_LIMIT;
-    let queue_limit = crate::config::get().traffic().max_model_queue().max(1);
-    let queue_load = MODEL_QUEUE_DEPTH
-        .load(Ordering::Acquire)
-        .saturating_mul(100)
-        / queue_limit;
-    active_load.max(queue_load).min(100) as u8
-}
-
-/// 没人排队、且占掉一个并发名额之后仍留着 `reserve` 个空名额。
-/// 给"绝不能挤到真回复"的旁路调用用。
-pub(crate) fn model_has_spare_capacity(reserve: usize) -> bool {
-    MODEL_QUEUE_DEPTH.load(Ordering::Acquire) == 0
-        && MODEL_REQUEST_LIMIT.available_permits() > reserve
-}
-
 pub(crate) struct ModelQueueGuard;
 
 impl Drop for ModelQueueGuard {

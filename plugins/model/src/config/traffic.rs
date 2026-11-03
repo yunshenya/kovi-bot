@@ -43,12 +43,6 @@ pub struct TrafficConfig {
     ///
     /// 默认 0（关闭）：阈值要拿影子档量出来的"正常回合最长多久"来定，不能拍脑袋。
     turn_deadline_secs: u64,
-    /// 自动回收卡死的回合。**默认关闭**，要先跑够影子档再说。
-    ///
-    /// 打开之后：等待房间看门狗每轮扫描时，对"静默超过 `turn_reclaim_secs` 且没有
-    /// 推进"的会话执行回收——判死的回合让位，队列里的原文按顺序补答。
-    /// 打开前请先确认 `[STALL]` 日志里 `would_reclaim=true` 没有误报。
-    turn_reclaim_enabled: bool,
     max_input_chars: usize,
     max_model_response_bytes: usize,
     max_model_queue: usize,
@@ -94,10 +88,6 @@ impl TrafficConfig {
 
     pub fn turn_reclaim_secs(&self) -> u64 {
         self.turn_reclaim_secs
-    }
-
-    pub fn turn_reclaim_enabled(&self) -> bool {
-        self.turn_reclaim_enabled
     }
 
     pub fn turn_deadline_secs(&self) -> u64 {
@@ -199,7 +189,6 @@ impl Default for TrafficConfig {
             turn_stall_secs: 300,
             turn_reclaim_secs: 600,
             turn_deadline_secs: 0,
-            turn_reclaim_enabled: false,
             max_input_chars: 6_000,
             max_model_response_bytes: 2 * 1024 * 1024,
             max_model_queue: 64,
@@ -289,7 +278,6 @@ mod tests {
     #[test]
     fn automatic_reclaim_is_off_by_default() {
         let config = TrafficConfig::default();
-        assert!(!config.turn_reclaim_enabled());
         assert_eq!(
             config.turn_deadline_secs(),
             0,

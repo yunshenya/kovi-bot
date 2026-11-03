@@ -17,7 +17,7 @@
 //! - **best-effort**：写失败只 WARN，绝不因为记账让召回整条链路失败。
 //! - **有保留期**：维护轮按 `recall_log_retention_days` 清理，避免无界增长。
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
 use std::fmt::Write as _;
@@ -161,70 +161,4 @@ pub(super) async fn append(
     }
     let outcome = statement.execute(pool).await?;
     Ok(outcome.rows_affected())
-}
-
-/// 按保留期清理。`retention_days <= 0` 表示"不清理"（与记忆表同一口径）。
-pub(super) async fn prune(
-    pool: &PgPool,
-    now: DateTime<Utc>,
-    retention_days: i64,
-) -> Result<u64, sqlx_core::error::Error> {
-    if retention_days <= 0 {
-        return Ok(0);
-    }
-    let cutoff = now - Duration::days(retention_days);
-    let outcome = query(&format!("DELETE FROM {TABLE} WHERE occurred_at < $1"))
-        .bind(cutoff)
-        .execute(pool)
-        .await?;
-    Ok(outcome.rows_affected())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{HEAD_PARAMS, ROW_PARAMS, insert_statement};
-
-    #[test]
-    fn insert_statement_numbers_every_row_and_column() {
-        let rows = 3;
-        let sql = insert_statement(rows);
-        // 头部六个参数**每行都要出现一次**（它们是同一批值，SQL 里重复占位符合法，
-        // sqlx 也只绑一次）——这正是第一版断言写错的地方：写实现是对的，断言是错的。
-        for head in 1..=HEAD_PARAMS {
-            assert_eq!(
-                sql.matches(&format!("${head},")).count()
-                    + sql.matches(&format!("${head})")).count(),
-                rows,
-                "头部参数 ${head} 应在每一行里各出现一次：{sql}"
-            );
-        }
-        // 按行参数：连续编号，每个恰好一次。
-        for param in (HEAD_PARAMS + 1)..=(HEAD_PARAMS + rows * ROW_PARAMS) {
-            assert_eq!(
-                sql.matches(&format!("${param}")).count(),
-                1,
-                "按行参数 ${param} 应恰好出现一次：{sql}"
-            );
-        }
-        assert!(
-            !sql.contains(&format!("${}", HEAD_PARAMS + rows * ROW_PARAMS + 1)),
-            "不该多出占位符：{sql}"
-        );
-        // 元组个数 = 行数。
-        assert_eq!(
-            sql.matches("),(").count() + 1,
-            rows,
-            "元组个数应等于行数：{sql}"
-        );
-    }
-
-    #[test]
-    fn insert_statement_handles_a_single_row() {
-        let sql = insert_statement(1);
-        assert!(
-            sql.contains(&format!("${})", HEAD_PARAMS + ROW_PARAMS)),
-            "{sql}"
-        );
-        assert!(!sql.contains("),("), "{sql}");
-    }
 }

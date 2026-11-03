@@ -89,34 +89,6 @@ pub struct ServerConfig {
     request_timeout_secs: u64,
     /// 可重试错误的额外重试次数
     max_retries: u8,
-    /// 发出去之前把**多段 system 合成一段**。
-    ///
-    /// # 为什么需要它
-    ///
-    /// Core 一轮下来是十几段 system（人格 + 各条宿主指令 + 世界/关系/情绪口径）。
-    /// 而**不少模型的 chat template 拒绝多条 system，或者拒绝不在开头的 system**：
-    /// 实测 `Qwen3.5-4B` 直接 500（`System message must be at the beginning`），
-    /// `scripts/probe-model-endpoint.py` 就是量这个的。
-    ///
-    /// 合与不合，**信息完全一样**（同样的文本、同样的次序，只换个装法），
-    /// 所以这是一次纯粹的装法转换，不改任何一条正文。
-    ///
-    /// # 打开它会失去上游的前缀缓存
-    ///
-    /// 合成会把**整段 system 拉回最前**，包括排在用户原文之后的那一段逐轮块
-    /// （装法见 `assemble_core_messages`）。那些块本来就逐轮在变，拉回最前之后
-    /// 人格后面紧跟的就是它们，于是"到上一轮为止的历史"不再落在命中前缀里——
-    /// DeepSeek 的上下文缓存与 llama.cpp 的 KV 前缀复用都会从那里断开。
-    ///
-    /// 换句话说：**这个开关拿前缀命中换端点兼容**。只有路由指向自建/本地端点
-    /// （那条 template 硬要求 system 在最前）时才值得开。
-    ///
-    /// # 默认关
-    ///
-    /// 关着 = 当前生产收到的报文一个字都不变。要用本地/自建端点时再打开
-    /// （见计划 §9.18：路由指向 GPU 机器时，把它一起打开）。
-    #[serde(default)]
-    merge_system_messages: bool,
     /// 流式请求里带上 `stream_options.include_usage`，让上游在最后一个 chunk 报用量。
     ///
     /// # 为什么默认关
@@ -272,10 +244,6 @@ impl ServerConfig {
         self.thinking_mode.as_str()
     }
 
-    pub fn merge_system_messages(&self) -> bool {
-        self.merge_system_messages
-    }
-
     /// 是否在流式请求里要求上游上报用量（默认关，见字段文档）。
     pub fn stream_include_usage(&self) -> bool {
         self.stream_include_usage
@@ -400,7 +368,6 @@ impl Default for ServerConfig {
             request_timeout_secs: 60,
             max_retries: 2,
             // 关着 = 当前生产收到的报文一个字都不变。要用自建端点时再打开。
-            merge_system_messages: false,
             // 同样默认关：改的是出网请求体，个别端点对未知字段是硬拒。
             stream_include_usage: false,
         }

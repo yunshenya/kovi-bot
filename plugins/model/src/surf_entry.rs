@@ -36,7 +36,6 @@ use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
 
-use crate::host::blocklist::{self, CoreBridge};
 use sqlx_core::Error as SqlxError;
 
 fn fallback_runtime() -> &'static StdMutex<SurfRuntime> {
@@ -74,25 +73,6 @@ fn current_rollout() -> (bool, surf::rollout::RolloutConfig) {
 fn surf_tick_open() -> bool {
     let (engine_surf, rollout) = current_rollout();
     rollout.tick_open(engine_surf)
-}
-
-pub(crate) fn claims_group(group_id: i64) -> bool {
-    let (engine_surf, rollout) = current_rollout();
-    engine_surf && rollout.claims_group(group_id)
-}
-
-pub(crate) fn claims_private(user_id: i64, owner_qq: impl FnOnce() -> String) -> bool {
-    let (engine_surf, rollout) = current_rollout();
-    if !engine_surf {
-        return false;
-    }
-    match rollout.stage() {
-        surf::rollout::RolloutStage::Off => false,
-        surf::rollout::RolloutStage::Full => true,
-        surf::rollout::RolloutStage::Owner | surf::rollout::RolloutStage::Group => {
-            rollout.claims_private(user_id, &owner_qq())
-        }
-    }
 }
 
 fn apply_rollout(host: &mut surf::inbound::Host) {
@@ -493,7 +473,6 @@ async fn quote_is_self(bot: &RuntimeBot, segments: &Val, self_id: i64) -> bool {
 /// 走现有 `RuntimeBot::get_msg`。
 pub(crate) async fn on_group_message(
     bot: &std::sync::Arc<RuntimeBot>,
-    bridge: &std::sync::Arc<CoreBridge>,
     event: &kovi::event::GroupMsgEvent,
 ) {
     let segs = segments(&event.original_json);
@@ -515,7 +494,7 @@ pub(crate) async fn on_group_message(
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
         quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
-        sender_blocked: blocklist::is_blocked(bridge, event.user_id),
+        sender_blocked: false,
     };
     dispatch(bot, &msg).await;
 }
@@ -523,7 +502,6 @@ pub(crate) async fn on_group_message(
 /// 私聊事件。
 pub(crate) async fn on_private_message(
     bot: &std::sync::Arc<RuntimeBot>,
-    bridge: &std::sync::Arc<CoreBridge>,
     event: &kovi::event::PrivateMsgEvent,
 ) {
     let segs = segments(&event.original_json);
@@ -542,7 +520,7 @@ pub(crate) async fn on_private_message(
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
         quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
-        sender_blocked: blocklist::is_blocked(bridge, event.user_id),
+        sender_blocked: false,
     };
     dispatch(bot, &msg).await;
 }

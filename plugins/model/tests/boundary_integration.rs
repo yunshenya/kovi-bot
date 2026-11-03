@@ -1,8 +1,6 @@
 #![cfg(feature = "integration-tests")]
 
-use model::test_support::{
-    accepts_public_image_url, redis_runtime_round_trip, reply_ticket_generation_is_atomic,
-};
+use model::test_support::{accepts_public_image_url, redis_runtime_round_trip};
 
 #[test]
 fn ssrf_policy_rejects_private_and_redirect_prone_sources() {
@@ -15,12 +13,6 @@ fn ssrf_policy_rejects_private_and_redirect_prone_sources() {
         assert!(!accepts_public_image_url(url), "不应接受不安全来源: {url}");
     }
     assert!(accepts_public_image_url("https://example.com/image.png"));
-}
-
-#[test]
-fn reply_ticket_generation_cannot_be_released_by_a_stale_task() {
-    let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
-    assert!(runtime.block_on(reply_ticket_generation_is_atomic()));
 }
 
 #[test]

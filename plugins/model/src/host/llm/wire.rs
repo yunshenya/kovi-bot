@@ -20,9 +20,6 @@ pub enum Roles {
     System,
     /// 用户消息：来自用户的消息
     User,
-    /// 不可信的辅助资料；在线路协议中仍按 user 角色发送，避免提升为系统指令。
-    #[serde(rename = "user")]
-    Data,
     /// 助手消息：机器人的回复
     Assistant,
 }

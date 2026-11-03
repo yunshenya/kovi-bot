@@ -13,13 +13,6 @@ pub struct VisionConfig {
     timeout_secs: u64,
     /// 近期窗口配图：`auto` = 配得上视觉端点时启用；`always` / `never` 强制。
     captioning: String,
-    /// 配图端点：`auto` / `host` / `builtin` / `intrinsic` / 档案 id。
-    /// `host` 与 `auto` 在 `[server_config]` 可用时复用同一把 DeepSeek key，
-    /// **不**把主回复改成原生视觉。
-    captioning_profile: String,
-    /// true = 只在开口候选时后台排队（省调用）；false = 观察到图就后台配。
-    /// 本轮依赖配文时（引用图、转发里的图、这条消息自己的图）回复路径会有界等待。
-    captioning_lazy: bool,
     /// 单张配图超时（毫秒）。超时 fail-soft，历史里留下 `[图片，未查看]`。
     captioning_timeout_ms: u64,
     /// 一天最多配几张图。0 = 不限制张数。
@@ -36,8 +29,6 @@ pub struct VisionConfig {
     captioning_max_chars: u32,
     /// 送进配图模型前的像素上限；更大的图先缩小。
     captioning_max_pixels: u32,
-    /// 是否用 OneBot `get_forward_msg` 展开转发。关掉则只留 `[转发消息]`。
-    forward_expand_enabled: bool,
     /// 展开转发的超时（毫秒）。超时 fail-soft。
     forward_expand_timeout_ms: u64,
     /// 转发展开最多保留几条节点。
@@ -73,14 +64,6 @@ impl VisionConfig {
         &self.captioning
     }
 
-    pub fn captioning_profile(&self) -> &str {
-        &self.captioning_profile
-    }
-
-    pub fn captioning_lazy(&self) -> bool {
-        self.captioning_lazy
-    }
-
     pub fn captioning_timeout_ms(&self) -> u64 {
         self.captioning_timeout_ms
     }
@@ -113,10 +96,6 @@ impl VisionConfig {
         self.captioning_max_pixels
     }
 
-    pub fn forward_expand_enabled(&self) -> bool {
-        self.forward_expand_enabled
-    }
-
     pub fn forward_expand_timeout_ms(&self) -> u64 {
         self.forward_expand_timeout_ms
     }
@@ -139,27 +118,6 @@ impl VisionConfig {
             self.captioning.as_str(),
             "never" | "off" | "disabled" | "false"
         )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn set_captioning_for_test(
-        &mut self,
-        captioning: &str,
-        profile: &str,
-        lazy: bool,
-        timeout_ms: u64,
-        daily_cap: u32,
-        rate_per_minute: u32,
-        queue_size: u32,
-    ) {
-        self.captioning = captioning.to_owned();
-        self.captioning_profile = profile.to_owned();
-        self.captioning_lazy = lazy;
-        self.captioning_timeout_ms = timeout_ms;
-        self.captioning_daily_cap = daily_cap;
-        self.captioning_rate_per_minute = rate_per_minute;
-        self.captioning_queue_size = queue_size;
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -237,15 +195,6 @@ impl VisionConfig {
                 "vision.captioning_max_pixels 必须在 10000 到 4000000 之间"
             ));
         }
-        if self
-            .captioning_profile
-            .chars()
-            .any(|character| character.is_control())
-        {
-            return Err(anyhow::anyhow!(
-                "vision.captioning_profile 不能包含控制字符"
-            ));
-        }
         if self.forward_expand_timeout_ms == 0 || self.forward_expand_timeout_ms > 15_000 {
             return Err(anyhow::anyhow!(
                 "vision.forward_expand_timeout_ms 必须在 1 到 15000 毫秒之间"
@@ -280,8 +229,6 @@ impl Default for VisionConfig {
             mcp_tool: "analyze_image".to_string(),
             timeout_secs: 60,
             captioning: "auto".to_string(),
-            captioning_profile: "auto".to_string(),
-            captioning_lazy: false,
             captioning_timeout_ms: 20_000,
             captioning_daily_cap: 200,
             captioning_rate_per_minute: 8,
@@ -290,7 +237,6 @@ impl Default for VisionConfig {
             captioning_window_images: 8,
             captioning_max_chars: 80,
             captioning_max_pixels: 1_000_000,
-            forward_expand_enabled: true,
             forward_expand_timeout_ms: 1_500,
             forward_expand_max_nodes: 8,
             forward_expand_max_chars: 800,
@@ -323,15 +269,12 @@ mod tests {
     fn captioning_defaults_are_background_auto_with_kill_switch() {
         let config = VisionConfig::default();
         assert_eq!(config.captioning(), "auto");
-        assert_eq!(config.captioning_profile(), "auto");
-        assert!(!config.captioning_lazy());
         assert_eq!(config.captioning_timeout_ms(), 20_000);
         assert_eq!(config.captioning_daily_cap(), 200);
         assert_eq!(config.captioning_rate_per_minute(), 8);
         assert_eq!(config.captioning_queue_size(), 16);
         assert_eq!(config.captioning_max_chars(), 80);
         assert_eq!(config.captioning_max_images(), 4);
-        assert!(config.forward_expand_enabled());
         assert!(config.captioning_enabled_effective());
         assert!(config.validate().is_ok());
 

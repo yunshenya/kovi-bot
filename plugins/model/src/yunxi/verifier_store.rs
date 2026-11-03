@@ -168,14 +168,6 @@ pub(crate) struct GateAlert {
     pub(crate) reason: Option<String>,
 }
 
-impl GateAlert {
-    /// 是不是"真的出事了"（而不是"这一轮判不了"）。
-    #[must_use]
-    pub(crate) fn is_failure(&self) -> bool {
-        self.verdict == "fail"
-    }
-}
-
 /// 验证器种类的稳定拼写。与 [`VerifierKind::as_str`] 同源，这里只为集中一处调用。
 fn kind_label(kind: VerifierKind) -> &'static str {
     kind.as_str()

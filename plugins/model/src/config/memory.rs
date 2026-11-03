@@ -11,12 +11,6 @@ pub struct MemoryConfig {
     embedding_model: String,
     /// 单次嵌入请求超时（秒）。
     embedding_timeout_secs: u64,
-    /// 一轮维护最多回填多少条记忆的向量（避免维护任务卡住）。
-    embedding_backfill_batch: usize,
-    /// 是否用交叉编码器对融合后的候选重排（默认开）。关掉即只用融合顺序。
-    embedding_rerank_enabled: bool,
-    /// 最多重排几条候选。重排是两段文本一起过模型，只该用在已经筛出来的少量候选上。
-    embedding_rerank_top_n: usize,
     /// 语义那一路的最低相似度（千分比，默认 450 ≈ 0.45）。
     ///
     /// **这条阈值是必须的，不是调优**：语义检索总会返回 top-K，而 BGE 的分数是压缩的
@@ -80,7 +74,6 @@ pub struct MemoryConfig {
     /// 旧配置里残留的键会被往返判据报成未知键（启动只 WARN、后台保存会拒收），所以
     /// 删键的同一批里也把 `bot.conf.toml` / `bot.conf.example.toml` 里的键清掉了。
     sticker_ttl_days: i64,
-    data_minimization: bool,
     runtime_history_ttl_secs: u64,
     max_conversation_messages: usize,
     max_conversation_tokens: usize,
@@ -89,39 +82,12 @@ pub struct MemoryConfig {
     summary_keep_recent_messages: usize,
     summary_max_chars: usize,
     /// 是否允许模型在上下文不足时自主检索当前会话范围内的长期记忆。
-    autonomous_query_enabled: bool,
     /// 单次回复最多允许执行多少轮自主记忆查询。
     autonomous_query_max_rounds: u8,
     /// 每轮自主查询最多返回多少条记忆。
     autonomous_query_max_results: usize,
     /// 自主查询允许回看的最长天数。
     autonomous_query_max_days: u32,
-    /// 是否把 Core 回合写进长期记忆（默认开）。
-    ///
-    /// Core 是线上回复主力，但聊天的记忆写入一直只有 V1 那条链路（`MEMORY_REPOSITORY`
-    /// 写 `kovi_bot_memories`）。Core 接管之后 V1 只剩极少数回合，长期记忆于是停止增长，
-    /// 而 Core 召回又按 context 前缀读旧表——两头都停在旧世界。打开这个开关，Core 会把
-    /// 「对方说的 + 她回的」写成 v2 记忆，并借适配器自动生成的 legacy 投影回到旧表。
-    ///
-    /// 设计与取舍见 [docs/yunxi-memory-v2-writeback.md](../../docs/yunxi-memory-v2-writeback.md)。
-    /// 关掉即立刻停写（已写入的行不受影响，按 `retention_days` 自然老去）。
-    core_writeback_enabled: bool,
-    /// 是否让模型自己决定记什么（`memory.remember` 工具，默认开）。
-    ///
-    /// [`Self::core_writeback_enabled`] 记的是"聊过什么"（每个投递成功的回合照抄一遍），
-    /// 这个开关记的是"她判断值得留下的东西"——用户说出的偏好、身份细节、约定。
-    /// 关掉只是不再提供这个工具，机械留档不受影响。
-    model_memory_enabled: bool,
-    /// 是否把"读过但没回"的回合也写进长期记忆（默认开）。
-    ///
-    /// Core 路的长期记忆是"投递成功才写"：被抽样进语义评估、最后判沉默的回合
-    /// 什么都不留——她**读过了**（模型判定、短期上下文里也有），一小时后却像从没
-    /// 发生过；反倒是没被抽样的噪声会被 Host 那条观察流留档。打开这个开关，沉默
-    /// 回合也留一条入站行（不含回复行），语义上就是"她看到过"。
-    ///
-    /// 与 [`Self::core_writeback_enabled`] 的关系：那个开关决定"写不写"，这个决定
-    /// "沉默回合算不算数"，关掉即回到旧行为（只写投递成功的回合）。
-    silent_turn_writeback_enabled: bool,
     /// 沉默回合落档的重要度（0..=100，默认 15）。
     ///
     /// 故意压得比对话行低：召回是查询驱动的，低重要度让它们只在语义/字面命中
@@ -207,18 +173,6 @@ impl MemoryConfig {
         self.database_acquire_timeout_secs
     }
 
-    pub fn embedding_backfill_batch(&self) -> usize {
-        self.embedding_backfill_batch.max(1)
-    }
-
-    pub fn embedding_rerank_enabled(&self) -> bool {
-        self.embedding_rerank_enabled
-    }
-
-    pub fn embedding_rerank_top_n(&self) -> usize {
-        self.embedding_rerank_top_n.clamp(1, 32)
-    }
-
     pub fn embedding_min_similarity(&self) -> f32 {
         self.embedding_min_similarity_millis.min(1_000) as f32 / 1_000.0
     }
@@ -257,22 +211,6 @@ impl MemoryConfig {
 
     pub fn sticker_ttl_days(&self) -> i64 {
         self.sticker_ttl_days
-    }
-
-    pub fn data_minimization(&self) -> bool {
-        self.data_minimization
-    }
-
-    pub fn core_writeback_enabled(&self) -> bool {
-        self.core_writeback_enabled
-    }
-
-    pub fn model_memory_enabled(&self) -> bool {
-        self.model_memory_enabled
-    }
-
-    pub fn silent_turn_writeback_enabled(&self) -> bool {
-        self.silent_turn_writeback_enabled
     }
 
     pub fn silent_turn_importance(&self) -> u8 {
@@ -345,10 +283,6 @@ impl MemoryConfig {
 
     pub fn summary_max_chars(&self) -> usize {
         self.summary_max_chars
-    }
-
-    pub fn autonomous_query_enabled(&self) -> bool {
-        self.autonomous_query_enabled
     }
 
     pub fn autonomous_query_max_rounds(&self) -> u8 {
@@ -564,12 +498,9 @@ impl Default for MemoryConfig {
             embedding_url: "http://127.0.0.1:6112".to_string(),
             embedding_model: "bge-small-zh-v1.5".to_string(),
             embedding_timeout_secs: 20,
-            embedding_backfill_batch: 128,
             embedding_min_similarity_millis: 450,
             database_pool_max_connections: 5,
             database_acquire_timeout_secs: 30,
-            embedding_rerank_enabled: true,
-            embedding_rerank_top_n: 12,
             max_entries: 50_000,
             recall_log_enabled: true,
             recall_log_retention_days: 30,
@@ -579,7 +510,6 @@ impl Default for MemoryConfig {
             episode_max_per_scope: 128,
             episode_protected_salience: 0.7,
             sticker_ttl_days: 90,
-            data_minimization: true,
             runtime_history_ttl_secs: 3_600,
             max_conversation_messages: 25,
             max_conversation_tokens: 6_000,
@@ -587,13 +517,9 @@ impl Default for MemoryConfig {
             maintenance_interval_secs: 86_400,
             summary_keep_recent_messages: 15,
             summary_max_chars: 1_500,
-            autonomous_query_enabled: true,
             autonomous_query_max_rounds: 2,
             autonomous_query_max_results: 8,
             autonomous_query_max_days: 3_650,
-            core_writeback_enabled: true,
-            model_memory_enabled: true,
-            silent_turn_writeback_enabled: true,
             silent_turn_importance: 15,
             silent_turn_hourly_limit: 20,
             semantic_retrieval_enabled: true,
@@ -655,7 +581,7 @@ mod tests {
     #[test]
     fn older_memory_configuration_uses_episode_defaults() {
         let config: MemoryConfig = kovi::toml::from_str(
-            "max_entries = 50000\nretention_days = 30\nsticker_ttl_days = 90\nruntime_history_ttl_secs = 3600\nmax_conversation_messages = 25\nmax_conversation_tokens = 6000\ncontextual_memory_limit = 5\nmaintenance_interval_secs = 86400\nsummary_keep_recent_messages = 15\nsummary_max_chars = 1500\nautonomous_query_enabled = true\nautonomous_query_max_rounds = 2\nautonomous_query_max_results = 8\nautonomous_query_max_days = 3650\n",
+            "max_entries = 50000\nretention_days = 30\nsticker_ttl_days = 90\nruntime_history_ttl_secs = 3600\nmax_conversation_messages = 25\nmax_conversation_tokens = 6000\ncontextual_memory_limit = 5\nmaintenance_interval_secs = 86400\nsummary_keep_recent_messages = 15\nsummary_max_chars = 1500\nautonomous_query_max_rounds = 2\nautonomous_query_max_results = 8\nautonomous_query_max_days = 3650\n",
         )
         .expect("older memory configuration should remain compatible");
         assert_eq!(config.episode_retention_days(), 365);

@@ -118,6 +118,7 @@ pub(crate) async fn check(Json(request): Json<ProbeRequest>) -> Result<Json<Valu
     let mut retrieved = 0usize;
     let mut detail: Vec<Value> = Vec::new();
     for fact in &facts {
+        let needle: &str = fact;
         let query = query_of(fact);
         let memories = peer
             .recall_filtered(target, &query, PER_FACT_LIMIT, &[MemoryKind::Fact], None)
@@ -127,7 +128,7 @@ pub(crate) async fn check(Json(request): Json<ProbeRequest>) -> Result<Json<Valu
         // 找回的判据：这一条**自己**在结果里（不是"结果非空"——那是另一件事）。
         let hit = memories
             .iter()
-            .any(|memory| memory.content().contains(fact.as_str()));
+            .any(|memory| memory.content().contains(needle));
         if hit {
             found += 1;
         }

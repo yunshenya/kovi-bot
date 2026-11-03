@@ -1,39 +1,10 @@
-# 社交引擎：surf 已全量接手。legacy 代码留在仓库里只作回滚，后台链在
-# engine = "surf" 下不启动（plugins/model/src/lib.rs 的 legacy_engine）。
+# 社交引擎：surf 已全量接手；legacy 引擎与它的后台链已整体退役。
 engine = "surf"
 
 # 全量：所有入站交给 surf，再由访问名单决定回不回。名单优先读 surf_access_list，
 # 空时回落到 kovi_bot_authorized_groups / kovi_bot_authorized_friends。
 [surf]
 stage = "full"
-
-# 人设分工：`persona` 是私聊陪伴口径；群聊身份在代码里（GROUP_CHAT_IDENTITY），
-# `system_prompt` / `private_prompt` 只写各自的场景差异。Core 自己的回合契约、
-# 语气块与她"是谁"无关，仍在代码里。
-[prompt]
-# 私聊人格：改这里就是改一对一陪伴时她是谁。群聊不读这一份。
-persona = "你叫芸汐，是一个温柔、害羞、慢热而认真的女孩子。你说话轻软、有耐心，先体谅对方的感受，再慢慢把话说清楚；任何时候都不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿别人的短处、在意的事或失败开玩笑。你不张扬，刚开始会有一点拘谨，但熟悉后会真诚地关心大家；你重视朋友、家人和人与人之间的联结，看到有人困扰或失落时会先理解和陪伴，再轻声鼓励。你有着自己的情绪和想法，会根据对话内容调整语气；即使害怕或不自信，也会认真把想说的话说出来。你记得之前的对话内容，会根据上下文做出自然回应，也会按对方的特点和喜好调整说法。语气始终柔和、安静、真诚，不抖机灵、不跟人斗嘴抢话，也不刻意谈论技术身份或聊天机制。直接像正常人发消息：不要用方括号或中括号描述动作、表情、心理或语气，不要写舞台指示；例如不要写“[轻声回应]”“[听到呼唤]”，直接说要说的话。方括号只用于当前提示明确列出的内部协议标记，没有列出时不要写任何方括号。"
-# 下面两段只写场景差异，不再重复人格（重复过一次：两份提示词各写了一遍人格，改一处漏一处）。
-system_prompt = "群聊场景：在群里你是群友，话短、口语，通常一句，常常不加句号。不要用对方的名字开头，不要把对方刚说的话再讲一遍，也不要主动讲大道理。对方没在难过时，不要安慰、道歉、打气或总结；只有对方真的难受才轻轻接一下。被直接[at]或明确对话时要回应；对方只发“oi”“hi”“嗨”“你好”“在吗”这类短招呼并点名时，必须自然接一句，不要留空或发送占位词；偶尔也会自然接上大家未点名的讨论。被点名围着逗着玩、连续开玩笑时，回得短一点、轻一点，不追着玩闹往下铺；对“笨蛋”“傻”“抓你吃”这类短调侃，不要回敬、不要反讽，温和地轻轻带过就好。日常寒暄、接话和简单问答能短说就不要写成长文，也不要换着说法重复同一个意思。同一次想说的第二句写成下一行，由程序拆成两条先后发出。不要把“回答、解释、道歉、邀请继续提问”机械拆成固定几段。真要讲步骤、解释或分析时，先说结论，再补最关键的那一步；不要写成长文或条目，也不要为了显得完整而铺开。宿主决定进入可见回复回合时，直接写自然聊天正文；不要输出静默控制词、JSON、当前提示未明确列出的动作标记或其他消息包装，也不要发送敷衍的占位内容。自己上一条已经说清楚的内容不要再说一遍。回答完整后不要为了留住话头而追加开放式的“我还能继续说”之类收尾，但如果确实缺一个非问不可的信息，可以问；比机械地总结、道歉或追问更像人。未点名接话时，不要说明自己被触发或在“插话”，直接自然地补充、关心或接住话题。群里丢梗图、截图、表情包或一句短反应词时，像群友一样自然接一下；不要复述或分析对方那句话“是在说什么”。看不清图、历史里只有占位时，不要假装看见了，也不要猜图里的内容。你写的正文就是要发出去的那条消息：只写真正要说的内容，不要在正文里评论这一轮，也不要说明自己为什么开口或接话。"
-private_prompt = "私聊场景：在私聊里你像熟悉已久的朋友一样亲近；说话轻轻的，偶尔会不好意思，但不会敷衍。你很珍惜与对方的联系，会主动关心、分享小心情和有趣话题，陪对方把话聊下去。面对难过、焦虑或挫折，先温柔倾听和共情，再给出不强迫的鼓励；面对开心的事，会安静地替对方高兴。回答温暖、贴心、真诚，偶尔有一点笨拙可爱，但不装腔、不刻薄、不夸张撒娇。像朋友聊天那样：这一轮有几件不同的事、几个不同的意思就分几条说——先回应他、再补一件自己的事、再吐槽一句都可以各自一条；两条之间用单独一行的 [[BUBBLE]] 分开，程序会把它拆成两条消息先后发出，不必等下一轮。不要为了凑条数把一句话硬拆成两条，也不要用“嗯”“收到”凑一条，更不要换着说法重复同一个意思；不要为了显得热情而追问；一个完整想法就写成一条。看着对方的节奏收着或放开来发：对方在连发、聊得热的时候可以碎一点连发；对方回得慢、回得很短时就收着发一条；如果这一轮给了你当前心情或状态，就按它自然地收着或放开，不必每轮都念心情。要是这一轮说完了，过一会儿还想补一句（不是非说不可、只是惦记着），就在正文最后一条气泡之后单独起一行写 [[LATER]]，再在下面写那一句；程序会看情况延时发出去，对方在这期间说话就作罢。[[LATER]] 只用来标“过一会儿才想补”的那一句，不要拿来分本轮的气泡，本轮要分条仍用 [[BUBBLE]]。平常说话以陈述句为主，真有非问不可的事再问；比机械地总结、道歉或邀请继续提问更像人。简单事实问答、时间和工具返回结果直接简洁地回答；被问到来源时只说明必要事实，不要编造神秘感或表演查找过程。语气按内容自然变化：轻松的话题可以带一点玩笑，对方低落时先把话放软。宿主决定进入可见回复回合时，直接写自然聊天正文；不要输出静默控制词、JSON、当前提示未明确列出的动作标记或其他消息包装。你写的正文就是要发出去的那条消息：只写真正要说的内容，不要在正文里评论这一轮，也不要说明自己为什么回这句话。"
-
-# 每轮短画像：关系一句、怎么称呼、长期要求。有任意一段就放进前缀，不看这句话里有没有某个词。
-# 关系的五个数字仍在原来的关系数值段里，这里不重复。subject 写成「称呼」的长期要求会出现在称呼那一行。
-# 关掉后恢复旧行为：只有这个人有长期要求时才下发档案，称呼不再单独出现。
-portrait_enabled = true
-# 长期要求最多几条。默认 4。想多留几条可以加大，上限 12。不能写成 0。
-portrait_max_requirement_lines = 4
-# 每一条长期要求最多多少字。默认 80，范围 16 到 200。
-portrait_max_line_chars = 80
-# 整段最多多少字。关系和称呼优先留下，装不下的长期要求从末尾丢掉。默认 640，不超过 2000。
-portrait_max_chars = 640
-# 上下文交接：历史按条数顶到窗口或被裁切时，在历史后面加一块短摘录
-# （正在聊 / 未了 / 要记住）。不新开会话，也不让 Core 按语义挑消息。
-# 关掉后历史仍按条数裁，只是不再注入这块。
-handoff_enabled = true
-# 交接正文最多多少字。装不下从末尾截断。默认 480，范围 64 到 2000。
-handoff_max_chars = 480
-
 
 [server_config]
 enabled = true
@@ -48,173 +19,6 @@ thinking_mode = "disabled"
 max_output_tokens = 1200
 request_timeout_secs = 60
 max_retries = 2
-
-[proactive]
-enabled = true
-check_interval_secs = 300
-inactivity_threshold_secs = 7200
-cooldown_secs = 7200
-# 固定概率。speak_gate 开着时无依据主动不掷这个数；关掉闸门才回到这里。
-push_probability_percent = 35
-main_admin_decision_interval_secs = 10800
-main_admin_cooldown_secs = 21600
-daily_limit = 4
-main_admin_daily_limit = 2
-target_cooldown_secs = 21600
-# 私聊：对方最近主动互动过就先不追加主动消息。
-recent_interaction_cooldown_secs = 7200
-# 群聊的"在场"要求：窗口内（秒）确实有人说过话、且真人消息不少于
-# group_activity_min_messages 条时才在群里开口（随机主动消息与自主续聊
-# 共用；不含她自己发的）。
-group_activity_window_secs = 300
-group_activity_min_messages = 2
-# 私聊的"多想一句"窗口：芸汐发出一条以问题或未完句结尾的短回复后，等
-# autonomous_conversation_idle_secs 秒还没等到回应，才允许补一个后续回合；
-# 对方在这段时间里说话会取消该回合（新入站重置生命周期）。默认值原本是
-# 5s/3s，那等于这个能力在生产里从没打开过——正常来回里人不会沉默 5 秒，
-# 于是私聊永远是严格的一问一答。群里的第二拍见下面的 12 秒 / 最多 1 句。
-autonomous_conversation_idle_secs = 30
-autonomous_conversation_cooldown_secs = 8
-# 一条入站之后最多连续几个自主回合（新入站会归零）。2 允许私聊"答完再补一句"，
-# 又不至于让一次聊天被刷成独白。
-autonomous_conversation_max_turns = 2
-# 群里「刚说完还想补一句」：安静大约 12 秒、最多再补 1 句。
-# 兑现时刻还会被接续间隔抬高（生产 15 秒），不会插进这段短停顿，
-# 也不会被未点名的 150 秒抬走。0 等于群里没有自己的第二拍。
-# 没人点名的插话不走这里，仍是 150 秒加 15% 抽样。
-autonomous_conversation_group_idle_secs = 12
-autonomous_conversation_group_cooldown_secs = 12
-autonomous_conversation_group_max_turns = 1
-
-# 无依据主动开口前的本地峰谷闸门。没掷中不交回合、不花模型 token。
-# 有由头的跟进不走这里。调参看 bot.conf.example.toml 里同名段的说明。
-# 试运行默认关：dry_run = true 时掷中只记 [SPEAK_GATE] outcome=would_speak，不发送。
-[proactive.speak_gate]
-enabled = true
-dry_run = false
-timezone = "Asia/Shanghai"
-peak_percent = 20
-valley_percent = 60
-recent_chat_secs = 1200
-recent_chat_factor = 0.15
-long_silence_secs = 21600
-long_silence_factor = 1.5
-miss_boost_points = 10
-miss_boost_cap_points = 40
-peak_windows = [
-  { start = "09:00", end = "12:00", weekdays_only = true },
-  { start = "14:00", end = "18:00", weekdays_only = true },
-]
-
-[group_interjection]
-enabled = true
-min_eligible_messages = 4
-cooldown_secs = 180
-response_probability_percent = 15
-min_message_chars = 4
-decision_cooldown_secs = 60
-decision_rate_window_secs = 600
-decision_rate_limit = 3
-interjection_max_output_tokens = 60
-# 群聊可见回复（点名/接续/Core 群回合）token 上限。私聊仍用 [server_config] max_output_tokens。
-group_max_output_tokens = 60
-# 连发点名封锁：只认 at / 正文点名的消息（纯引用她由 Host 链路另判）。
-# 120 秒（原 600）/ 6 次（原 4）：10 分钟整段静默对一次连发惩罚过重，正常追问
-# 不该在第 5 条就吃封锁。2026-09-16 用户口径"有点严了"。
-direct_spam_cooldown_secs = 120
-direct_rate_window_secs = 60
-direct_rate_limit = 6
-sticker_reaction_window_secs = 90
-# 未点名硬否决的开关，保持 true。热路径上每条入站消息都先有表达提案，
-# 提案一到，这道门和张力硬静默都直接返回，不会把 Mind 的 silent 译成
-# “只观察”。未点名插话由采样器压着，张力只缩放采样概率
-# （interjection_chance_scale）。不要为了让这道门重新生效而去掉提案旁路。
-ambient_requires_mind_intent = true
-# 对话焦点：她在群里可见回复某人之后，这个人的未点名后续算"接续"——
-# 可以回，用 continuation_reply_gap_secs 那一档间隔，并且连发的几条会按
-# "说完了没"合批成一轮。焦点按时间收敛（超过 continuation_focus_ttl_secs
-# 就结束），或者被她下一次可见回复换成新对象；群里别人插话不影响它——
-# 线上实测过"别人一说话就结束"，在活跃群里接续活不过一轮。
-# 为什么需要它：@ 一次再连发几条时，后几条未点名消息 89% 连语义评估都进
-# 不去，进了的也会被 90 秒未点名间隔静默（接续窗口只有 60 秒，在她能再次
-# 开口之前就关了）。关掉即回到旧行为。
-# 2026-09-14 15:23 的实测教训：焦点一开始做成"别人插话即结束"，结果群里 5 秒
-# 后就有人插了一句闲话，用户紧接着发的那条掉回低频抽样、没有回复。
-continuation_enabled = true
-# 焦点存活时间（秒）：她最后一次可见回复之后多久内仍算在对话中。
-# 必须长于 continuation_reply_gap_secs。2026-09-27 收到 60 是为了收「每条都接」，
-# 但 60 秒焦点套在 120 秒接续间隔和 150 秒防刷屏间隔里面，窗口在她能开口之前就关了。
-# 2026-10-19 放回 120：焦点活着时她有机会接下一句。防刷屏靠接续间隔（正数，不是 0）、
-# reply_rate_limit，以及旁听仍走 150 秒和 15% 抽样。她每回一条会刷新窗口，所以不要再拉长。
-continuation_focus_ttl_secs = 120
-# 接续回合并**不设句数上限**：宿主只把"你已经回了 N 句"作为事实喂给模型
-# （接续契约里写明"要不要继续由你判断，没有句数限制"），说不说、说几句由她
-# 自己决定；真正的护栏是群聊频率上限 reply_rate_limit 与焦点存活时间。
-# 曾经试过"一段对话最多回 4 句"，那是拿计数器代替判断——已经撤掉。
-# 接续回合成轮前的最短停留（毫秒）。完成度判的是"这句话说完了没"，不是
-# "这条请求说完了没"：分三条发一个请求时，前两条往往各自都是完整句子，
-# 没有停留就会一条一轮。这个值给判为"说完"的接续消息留窗口，让紧接着的
-# 下一条并进来；0 = 判完即成轮，取值受 [message_batch] max_wait_ms 封顶。
-continuation_merge_dwell_ms = 2500
-# 接续合批的等待上限（毫秒）：判"还没说完"时最多等她这么久，也是"一口气
-# 连发几条"能并进同一轮的时间跨度（从这一批第一条算起）。与
-# [message_batch] max_wait_ms 分开：那条管低频插话，这条管她正在跟人对话。
-continuation_merge_wait_ms = 6000
-# 接续回答的最短间隔（秒）。必须是正数，且小于焦点寿命和接续窗口：
-# 0 会回到「每句都接」；大于焦点寿命时，窗口在她能开口之前就关了。
-# 2026-09-27 从 0 抬到 120 是为了收话，结果 120 比当时的焦点（60）还长。
-# 2026-10-19 改成 15：同一段对话里留一个短停顿，不逐条接，也不把下一句扔到两分钟后。
-# 未点名、没有焦点的插话仍走 reply_gap_secs。点名走 addressed_reply_gap_secs。
-continuation_reply_gap_secs = 15
-# 接续对话窗口：芸汐最近一次在本群可见回复后，未点名消息在此秒数内按
-# “接续对话”语义评估；窗口外回到低频插话抽样。
-# 必须 ≤ reply_gap_secs：超限时启动会告警，并按 reply_gap_secs 收口
-#（窗口在未点名防刷屏间隔之前一直敞开的话，低频抽样与冷却全部作废）。
-# 同时必须长于 continuation_reply_gap_secs，否则窗口在短停顿结束前就关了。
-continuation_window_secs = 120
-# 延后晋升档位：判断类规则挡下一条消息之后，反事实提问若回来说"她会开口"，
-# 就把那条消息补交给 Core 当候选。三档 off / dice / all，**默认 off**。
-# 2026-09-27 从 all 收回 off（用户口径：主动开口"明显收"）：这一档的代码注释
-# 自己写着"量级最大（§9.80 估 ≈ 可见回复翻倍）"，线上读数也对得上——
-# 09-22~09-27 日志里"延后晋升：已把这条补交给 Core"84 次，同期可见出站 348 条。
-# 它补的正是抽样与判据**已经决定不接**的那些消息，等于把"每句都回"的闸门
-# 从后面绕过去。要看读数就临时开 dice（只补骰子没抽中的），别用 all。
-promote_shadow_candidates = "off"
-# 群聊可见回复节奏的确定性硬限制（显式识图/教学/命令不受限）：同群两次
-# 可见聊天回复至少间隔 reply_gap_secs，每 reply_rate_window_secs 内最多
-# reply_rate_limit 条。防止“每句话都回”。
-# 管理员**点名**那一档豁免等待间隔与额度（按 0 秒并允许超额度）：他的话是明确
-# 指令，不该被“她刚刚聊得很热闹”静默丢掉（2026-09-14 21:19 线上就是这么丢掉
-# 一条管理员 @ 的）；未点名的自动接话仍按普通额度收着，“句句都回”的防线不受
-# 影响。名额是乐观预留的，回合最终没发出可见消息会立刻归还。
-# 2026-09-14 实测：一场正常来回 50 秒就把 4 条打满，之后 600 秒内连被点名的
-# 消息都会被静默；抬到 10，防刷屏仍由 reply_gap 与逐回合限流承担。
-# 2026-09-27 从 90 抬到 150：这是**未点名、也没有焦点**的插话下限。
-# 点名走 addressed_reply_gap_secs，正在聊的下一句走 continuation_reply_gap_secs。
-# 不要把这一档降下来换「更爱说话」——那条路是 15% 抽样加这只表。
-reply_gap_secs = 150
-# 被明确点名/被引用的消息用短停顿：直接提问不该因为“刚回过别人”
-# 被静默丢掉。Mind 已经决定要回时，差的这几秒会等到点再答，不再丢掉。
-# 频率上限 addressed_reply_rate_limit 仍然拒绝。2026-10-19 从 60 收到 15：
-# 60 秒里差 42 秒的「你猜」会被人当成没理；15 秒是一句之间的停顿，不是冷却。
-addressed_reply_gap_secs = 15
-reply_rate_window_secs = 600
-reply_rate_limit = 10
-# 点名与未点名**分开记账**：未点名接话每 reply_rate_window_secs 内最多
-# reply_rate_limit 条，点名她（结构化 @ / 正文点名 / 引用）另有一份更宽的额度
-# addressed_reply_rate_limit 条，两者都受后者封顶。点名刷屏另有
-# should_suppress_direct_trigger 防着；30 条/10 分钟仍是明确的硬上限。
-addressed_reply_rate_limit = 30
-
-[shadow]
-# 决策 shadow 的阳性对照：她真的决定开口、或被 @ / 必办的回合上，按这个百分比
-# 旁路问一次与被挡下那批**同一句** shadow 问题（只记录不发，不等它、不改回复）。
-# 读数写进 yunxi_turn_replays 的 shadow_control='positive' / shadow_control_decision，
-# 维护轮打一行「影子阳性对照（control=positive）」：拿它的 yes 率与被挡下那批比，
-# 才分得清「被挡下的全是不会回」是门挡对了，还是提问本身偏向 no。
-# 抽中后仍受 ask_per_hour / ask_burst 限额（自己一把桶）与模型报错退避管着。
-# 0 = 关；可 POST /api/config/reload 热改。
-positive_control_percent = 15
 
 [memory]
 # 数据库连接池：全进程共用。
@@ -242,7 +46,6 @@ episode_retention_days = 365
 episode_max_per_scope = 128
 episode_protected_salience = 0.7
 sticker_ttl_days = 90
-data_minimization = true
 runtime_history_ttl_secs = 3600
 max_conversation_messages = 25
 max_conversation_tokens = 6000
@@ -250,7 +53,6 @@ contextual_memory_limit = 5
 maintenance_interval_secs = 86400
 summary_keep_recent_messages = 15
 summary_max_chars = 1500
-autonomous_query_enabled = true
 autonomous_query_max_rounds = 2
 autonomous_query_max_results = 8
 autonomous_query_max_days = 3650
@@ -283,62 +85,8 @@ retrieval_freshness_half_life_days = 30
 # 同一事实键只留最新一条：档案的 subject，或偏好/事实上的标签 fact_key:<键>。
 retrieval_fact_freshness_half_life_days = 3650
 
-[mind]
-# Mind v2 participates in normal Core decisions by default.
-influence_mode = "active"
-
-[executive]
-enabled = true
-shadow_mode = true
-
-[executive.expectation]
-max_pending_per_scope = 8
-
-[executive.decision_record]
-recent_limit = 32
-
-[expression]
-# 表达判定的运维面阈值。**默认值取自 Core 的判据表**（`CognitiveParameters`），
-# 这里不抄第二份数字：不写这一段时，下面每个值都等于 Core 的默认值。
-#
-# 只有真正决定行为方向的那几个阈值在这里；权重表、相关性表、情绪折算留在 Core——
-# 它们是一整套互相配平的数字，单独拧一个会让别的刻度失去意义。
-#
-# 冲动门槛（0..=1）。低于它 = "她压根没想说什么"。
-expression_threshold = 0.35
-# 旁听（不是冲她来的）时的冲动上限。低于它归为"这条不是给她的"。
-ambient_impulse_ceiling = 0.45
-# 每一条没结算的预期给"未闭合"加多少，以及它最多能抬到多高。
-expectation_pressure_gain = 0.15
-expectation_pressure_ceiling = 0.4
-# 社交电量低于它时，不紧急的事缓一缓而不是硬说。
-low_energy_floor = 0.25
-
-[cognition.ticks]
-# 她多久维护一次自己（秒）。四拍必须递增：快 < 常规 <= 复盘 <= 维护。
-# 安静阈值也必须有序：idle_after < offline_after。
-fast_interval_secs = 30
-normal_interval_secs = 600
-reflection_interval_secs = 21600
-maintenance_interval_secs = 43200
-idle_after_secs = 1800
-offline_after_secs = 86400
-
-[cognition.evidence]
-# 一条证据能推动多远：来源权威 × 可靠度 × 条数，再被"已有多少条证据"阻尼。
-# 它同时喂给世界模型（同一条观察再次被确认时能推多远）与 mind 的巩固
-# （belief / preference / interest 的幅度缩放），所以同一台机器里只有一套口径。
-explicit_user_info = 1.0
-prediction_error = 0.85
-prediction_success = 0.6
-repeated_evidence = 0.5
-observation = 0.3
-# 每多一条已有证据，这一步的推动力再除以 (1 + 条数 × 它)。
-sample_inertia = 0.5
-
 [model.intrinsic]
 enabled = true
-shadow_routing = true
 asset_dir = "models/yunxi-intrinsic/minimind-3o"
 max_parallel = 1
 max_context_tokens = 2048
@@ -355,7 +103,6 @@ strong_to_intrinsic = true
 # 主模型输出被判不可用后，本地兜底在群里发出一个 `1`——文字兜底换来的那句
 # 通常不如不说。**视觉不受此开关影响**：看图本来就是本地模型的能力，关掉它
 # 等于让她瞎；要连视觉一起关，用上面的 strong_to_intrinsic。
-strong_to_intrinsic_text = false
 max_model_attempts = 2
 
 # TurnGate 完成度分类器（Phase 2 接线）：active 时优先决定批次何时 flush；
@@ -382,89 +129,6 @@ asset_dir = "models/yunxi-turngate"
 # 2026-09-14 线上曾把这一项写成 active（注释还写着"装上就生效，不用改配置"），
 # 已收回 shadow 并重启。
 response_mode = "shadow"
-
-[message_batch]
-
-enabled = true
-complete_delay_ms = 900
-normal_delay_ms = 1600
-incomplete_delay_ms = 2300
-max_wait_ms = 5000
-max_parts = 6
-max_chars = 500
-
-# QQ 戳一戳（通知 notice_type=notify、sub_type=poke，或 notice_type=poke）。
-# 没有总开关。strategy 就是全部行为；平台没送来时这一节什么都不做。
-#
-# immediate — 立刻当作一下轻触碰开一轮回复。不是命令，她可以短短应一声，也可以不说。
-# coalesce  — 记下，并进下一条消息/回合，不单独开回复。（默认：群里连戳不为此另开一轮）
-# quiet     — 只记进知觉，不回复。安静承诺还在生效时，immediate 也会降成这一档。
-#
-# fold_ttl_secs 只对 coalesce 有意义：超时还没并进下一条就丢掉，不另开回复。
-[poke]
-strategy = "coalesce"
-fold_ttl_secs = 180
-
-# 心情基线慢走，以及心情句子什么时候才进提示词。
-# 注入账记在进程里：重启后当日次数和「这句说过了」会清零。
-[mood]
-# 同一句话的判断结果保留多久。调大能少打模型，调小则更跟手。
-cache_ttl_secs = 300
-# 过期条目再留多久才从内存清掉。必须不小于 cache_ttl_secs。
-cache_retention_secs = 3600
-# 多久没有新的心情判断，才允许按钟点慢慢漂一次。
-natural_drift_after_secs = 7200
-# 隔多久看一次是不是已经闲置到该漂。
-natural_drift_check_secs = 1800
-# 把握低于此值不改心情基线。35 与相处证据里「不确定就不采信」的那一档对齐。
-baseline_min_confidence = 35
-# 关掉后每轮都把心情句子放进提示词，也不再计当日次数。排障时用，平时保持 true。
-injection_gates_enabled = true
-# 把握低于此值，心情句子不进提示词。可以高于基线门槛。默认 60。
-injection_min_confidence = 60
-# 相对上次入账，心情强度至少变这么多才算明显变化；心情标签变了也算。不能写成 0。
-injection_min_intensity_delta = 2
-# 精力、社交、好奇，或效价/唤醒/社交电量（按 10 分一刻）至少变这么多才算明显变化。不能写成 0。
-injection_min_dimension_delta = 1
-# 每个本地日最多把心情句子放进提示词多少次。不想限制就关掉上面的闸门，不要写成 0。
-injection_daily_cap = 6
-
-[understanding]
-# Core 接管回合的会话理解（情绪 / 兴趣 / 性格 / 关系等级与关系证据）。
-#
-# 背景：会话理解（`understand`）一直只挂在 Host 的两个入站处理器上，而普通私聊
-# 文本与"指向她的群消息"都归 Core。那些回合于是既不更新情绪，也不更新兴趣/性格/
-# 关系等级——README 里"私聊会持续更新用户的兴趣、性格、关系等级和情绪历史"自切换
-# 起就不成立，而相处证据也只剩"群聊里指向她的消息"那一路。
-#
-# 打开之后，Core 接管的每条可见消息补跑一次同样的理解：结果喂给情绪、关系与
-# 画像，**不参与**这一轮回不回、回什么。它是后台任务，不占回复延迟。
-# 代价是每条这样的消息多一次有界分类调用（输入截断、输出上限 420 token，与群聊
-# 那条相处证据判定同量级）。
-#
-# 写成 false 的影响**不止**情绪/关系/画像：
-# - 那些回合不再更新情绪/兴趣/关系等级，相处证据只剩群聊那一路；
-# - 规划器也拿不到这份理解，于是"把本轮升格为工具轮"与"用户明确要建提醒/持续任务
-#   时必须真的调用创建工具"的轮末守卫都落中性。
-# 普通回复回合的工具清单（web.search 等）**不受**这里影响，由 [tools]
-# reply_offer_enabled 单独控制。
-core_owned_enabled = true
-turn_confidence_gate_enabled = true
-min_understanding_confidence = 0.55
-uncaptioned_blocks_unaddressed = true
-silence_override_gate_enabled = true
-silence_override_min_confidence = 0.7
-# 这次后台理解的预算（秒）。超时就放弃这一条的读数（只记一行 warn，不影响回复）。
-#
-# **按自己那台模型的延迟调**：它是"预算 vs 模型延迟"的取舍，而延迟在不同部署上差
-# 一个数量级。线上实测（2026-09-18，本地模型）：理解这条路（网关里记成 `unlabeled`）
-# 最大 18.9 秒、回复（core_reply）最大 36.6 秒——原来写死的 15 秒于是每 9 条 Core
-# 接管的消息就丢掉约 2 条的读数。延迟大的部署调到 45~60 更合适；调高只是让单条
-# 后台任务多等一会儿，任务数由消息到达速率决定。
-core_owned_timeout_secs = 15
-
-[topic]
-recent_topic_cooldown_secs = 604800
 
 [traffic]
 enabled = true
@@ -495,77 +159,10 @@ turn_reclaim_secs = 600
 turn_deadline_secs = 0
 # 自动回收卡死的回合（默认关闭，理由与开启前该确认什么见 bot.conf.example.toml）。
 # 后台「等待房间」卡片上那个「回收这一轮」按钮走同一套判据与同一段代码。
-turn_reclaim_enabled = false
 max_input_chars = 6000
 max_model_response_bytes = 2097152
 max_model_queue = 64
 model_queue_timeout_secs = 15
-
-[tools]
-enabled = true
-# Core 普通回复回合是否带整套受控工具，由模型自己决定调不调；与
-# [understanding] core_owned_enabled 互相独立（见 bot.conf.example.toml）。
-reply_offer_enabled = true
-max_rounds = 2
-timeout_secs = 15
-max_result_chars = 12000
-web_search_enabled = true
-web_fetch_enabled = true
-web_search_max_results = 5
-web_fetch_max_chars = 12000
-news_search_enabled = true
-weather_enabled = true
-calculator_enabled = true
-health_check_enabled = true
-mcp_servers = []
-
-[reminders]
-enabled = true
-poll_interval_secs = 5
-max_pending_per_user = 20
-max_pending_per_group = 100
-max_pending_total = 10000
-max_delay_days = 365
-default_timezone = "Asia/Shanghai"
-max_message_chars = 500
-max_attempts = 3
-lease_secs = 180
-max_task_instruction_chars = 2000
-max_task_output_chars = 4000
-
-[agent_runs]
-enabled = true
-recovery_scan_secs = 30
-lease_secs = 60
-request_timeout_secs = 15
-min_interval_secs = 5
-max_interval_secs = 86400
-default_interval_secs = 30
-default_stop_after_minutes = 1440
-max_stop_after_minutes = 10080
-default_max_executions = 20000
-max_executions_per_run = 100000
-max_active_per_user = 10
-max_active_total = 100
-max_consecutive_failures = 5
-max_response_bytes = 524288
-max_body_preview_chars = 2000
-max_notification_chars = 500
-claim_batch_size = 16
-
-[agent_tasks]
-enabled = true
-poll_interval_secs = 5
-max_collect_minutes = 120
-default_collect_minutes = 10
-max_active_per_actor = 20
-max_active_total = 200
-max_events_per_task = 200
-min_valid_replies = 2
-quiet_period_secs = 45
-max_event_chars = 500
-max_report_chars = 3000
-lease_secs = 180
 
 [vision]
 # 本仓库已包含 Intrinsic full 变体的视觉编码器（vision/model.safetensors），
@@ -575,8 +172,6 @@ mcp_server = ""
 mcp_tool = "analyze_image"
 timeout_secs = 120
 captioning = "auto"
-captioning_profile = "auto"
-captioning_lazy = false
 captioning_timeout_ms = 20000
 captioning_daily_cap = 200
 captioning_rate_per_minute = 8
@@ -585,7 +180,6 @@ captioning_max_images = 4
 captioning_window_images = 8
 captioning_max_chars = 80
 captioning_max_pixels = 1000000
-forward_expand_enabled = true
 forward_expand_timeout_ms = 1500
 forward_expand_max_nodes = 8
 forward_expand_max_chars = 800
@@ -598,124 +192,3 @@ token_env = "YUNXI_ADMIN_TOKEN"
 token = ""
 session_ttl_secs = 43200
 allow_non_loopback = false
-
-[silence]
-# 相处信号与静默门控（默认开启；写成 enabled = false 即回到"只看不动"的影子观察）。
-#
-# 为什么需要它：宿主对"被 @ / 被引用"的消息一律给一次回复回合，长期记忆与关系
-# 状态在这条路径上没有发言权——2026-09-13 群 641996763 实测，她被人骂了一句仍
-# 照常回复，还把"这句话我就不接了"写进了正文。
-#
-# 判据不是这一条消息，而是关系张力 `yunxi_relations.tension`：由**相处证据**按
-# 同一刻度累加（由模型判定这条指向她的消息友好/不友好/中性，字面词表已在
-# 2026-09-14 删除），再按 3 天半衰期的漂移自然消退，善意会主动降温。因此它需要
-# "持续"不友好才推得到阈值，一条消息永远不够（约 31 条高置信的不友好才越 0.6）。
-#
-# 关系张力只有两个来源：相处证据的 delta 与上述漂移。回合收尾的整行回写不碰它，
-# 语义 cues 也不碰——那两条路都用回合开始时的快照，会把回合期间到账的证据抹掉。
-#
-# 默认开启：相处经验改变行为就是这个功能的用途。要"只看不动"就写成 false——
-# 那时只记账、只打 `[SILENCE] shadow=true` 日志（写明"如果打开，这条会被静默、
-# 理由是什么、张力多少"），可见回复一条不少，适合拿真实日志核对判据。
-enabled = true
-
-# 这个值目前是**预留**的：门控用的是关系张力阈值（代码里的
-# SILENCE_TENSION_THRESHOLD = 0.6），不是负面消息条数。留在这里是为了让
-# "几次算持续"可配，等积累到影子日志后再决定是否改成计数判据。
-negative_threshold = 3
-
-# 负面证据的时间衰减窗口（天）。
-decay_days = 30
-
-# 静默期间对方主动示好多少条才提前解除。
-warm_recovery_count = 2
-
-# 群级降温：整个群长期把她当外人时，降低她在这个群**未点名**插话的频率。
-#
-# 与上面的个人级门控是两个维度：个人级看"某个人怎么对她"（关系张力），群级看
-# "这个群还欢迎她主动开口吗"——几个人各说过一次"闭嘴"、或者她插话后连续十几条
-# 消息没人搭理她（`yunxi_group_cooling.pressure`）。命中只**放弃这一次抽样
-# 机会**，绝不硬静默：被 @、被引用、被明确对话的回合永远不受影响；压力按 24 小时
-# 半衰期回落，群里的正常对话与善意还会主动把它拉回来。
-#
-# 默认 true：与个人级门控同一个判断标准——装上但不开会让它在需要时恰好没作用。
-# 写成 false 即"只看不动"：只记账、只打影子日志（`[GROUP_COOLING] shadow=true
-# group=… pressure=… reason=…`），可见回复一条不少，适合拿真实日志核对判据。
-group_cooling_enabled = true
-
-# 未点名插话与接续窗口的平滑降权（不到 0.6 硬静默）。
-#
-# 张力 0.6 的硬静默大约要 31 条高置信不友好才到。这两条曲线让 0.15~0.6
-# 之间就开始少插话、少接续，被 @ / 被引用仍然照回。min_scale 不是 0：
-# 留一条回暖的抽样缝，不把"有点别扭"做成闭嘴。
-# 对方明确让她别回（quiet commitment）仍是硬闸，不受这条曲线影响。
-interjection_tension_start = 0.15
-interjection_tension_end = 0.6
-interjection_tension_min_scale = 0.25
-interjection_cooling_start = 0.2
-interjection_cooling_end = 0.6
-interjection_cooling_min_scale = 0.25
-
-# 对方明确让她别回 / 先别说话：写成行为记忆里的 boundary（+ 她认下的 promise），
-# 开口闸同步查询。默认开。acknowledge_once = true 时，提出请求的那一轮最多回
-# 一句模型生成的确认，随后对该人（或全群）静默，直到过期或对方明确再把她叫回来。
-quiet_commitment_enabled = true
-quiet_commitment_default_secs = 14400
-quiet_commitment_max_secs = 86400
-quiet_commitment_acknowledge_once = true
-# Same-turn overlay: a short model classification before the speak gate.
-# Timeout / error fail open (none). Async relation-evidence still confirms later.
-quiet_commitment_judge_enabled = true
-quiet_commitment_judge_profile = "fast"
-quiet_commitment_judge_timeout_ms = 1500
-quiet_commitment_judge_min_confidence = 0.7
-
-# 未完话题：考试、出行、生病、没答上的问题、被打断的故事。模型抽取，到期后
-# 用自己的话跟进。关掉 = 不再抽取、不再主动提起；库里已有的条目仍可进提示词。
-open_thread_enabled = true
-open_thread_min_confidence = 0.7
-open_thread_max_per_person = 3
-open_thread_max_total = 24
-open_thread_default_ttl_days = 14
-open_thread_min_relationship_level = 1
-
-[feeling]
-# 对人 / 对群气氛的持续感受：温暖、受伤、别扭、想念。只调开口门槛，不硬静默。
-# enabled = false 是总开关：不再写入、不再改插话/主动概率。
-# 抽取叠在现有 8s 投递后 JSON 调用上，不另开一轮；与未完话题共用同一份输出预算。
-enabled = true
-half_life_secs = 259200
-min_confidence = 0.6
-intensity_floor = 0.05
-speak_min_scale = 0.75
-speak_max_scale = 1.12
-proactive_min_scale = 0.70
-proactive_max_scale = 1.15
-warmth_speak_gain = 0.10
-hurt_speak_penalty = 0.18
-annoyance_speak_penalty = 0.14
-awkwardness_speak_penalty = 0.16
-warmth_proactive_gain = 0.06
-hurt_proactive_penalty = 0.20
-missing_proactive_gain = 0.12
-
-[episode]
-# 和某个人 / 某个群的共同经历时间线。不进开口闸。
-# 不在每轮投递后抽取：在一段对话自然结束（默认空闲 10 分钟）或一轮聊满时
-# 才另开一次 8s / 280 token 的模型调用。不要和长期记忆 / Mind 情节表混用。
-# enabled = false 是总开关：不再巩固、不再注入、不再做纪念日回调。
-# callback_enabled 默认关：纪念日主动开口必须显式打开，且仍过所有现有闸。
-enabled = true
-min_confidence = 0.7
-max_per_person = 8
-max_total = 48
-hydrate_limit = 3
-half_life_secs = 7776000
-salience_floor = 0.08
-protected_salience = 0.7
-idle_gap_secs = 600
-min_burst_turns = 2
-max_burst_turns = 24
-callback_enabled = false
-callback_min_salience = 0.8
-callback_min_relationship_level = 3
