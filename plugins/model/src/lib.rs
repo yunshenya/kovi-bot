@@ -206,6 +206,16 @@ pub mod test_support {
 
 /// 后台任务启动标志，确保只启动一次
 static BACKGROUND_TASK_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// 这次启动是否由 legacy 引擎接管。
+///
+/// 下面这批后台循环读写的都是 `yunxi_*`：主动聊天、节律、世界模型、提醒、
+/// agent 任务、记忆回填与清理。surf 一个都不读（它写 `surf_*`），两套同时跑
+/// 就是两台状态机各说各话。切换是一次性的、没有双跑期，所以这里按引擎整体
+/// 关门，而不是逐会话让位。
+fn legacy_engine() -> bool {
+    config::get().engine() == config::Engine::Legacy
+}
 const DATABASE_INIT_MAX_ATTEMPTS: u32 = 8;
 /// waiting room 看门狗单轮的上限：一次扫几个群、每群最多几条回合，正常是
 /// 毫秒级；超过这个时间说明某一环卡住了，丢掉这一轮比卡死整条看门狗好。
@@ -1253,11 +1263,12 @@ async fn main() {
             }
         }
     });
-    if proactive_chat::startup::get_or_create_proactive_manager_with_bridge(Some(Arc::clone(
-        &yunxi_bridge,
-    )))
-    .await
-    .is_some()
+    if legacy_engine()
+        && proactive_chat::startup::get_or_create_proactive_manager_with_bridge(Some(Arc::clone(
+            &yunxi_bridge,
+        )))
+        .await
+        .is_some()
     {
         info!("主动消息管理器已启动");
     }
@@ -1269,27 +1280,42 @@ async fn main() {
     {
         let reminder_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             reminders::start_scheduler(reminder_bot).await;
         });
         // surf 的 60 秒循环自己判断 engine 和 stage。legacy（以及 stage=off）
         // 每次 tick 在拿会话锁之前返回，也不经 OneBot 发消息。
         surf_entry::spawn_background(Arc::clone(&proactive_bot));
-        kovi::tokio::spawn(circadian::run_loop());
+        kovi::tokio::spawn(async move {
+            if legacy_engine() {
+                circadian::run_loop().await;
+            }
+        });
 
         let world_sensor_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             world_sensors::start_scheduler(world_sensor_bot).await;
         });
 
-        // World Model v4 is always live. Persistence is a separate storage
-        // policy and never blocks chat.
+        // World Model v4 只喂 legacy 链路；surf 有自己的 ctx/purpose 组装。
+        // 持久化是独立策略，失败也不阻塞对话。
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             yunxi::world_model::persistence_loop().await;
         });
 
         // World Model runtime status (observability only; the runtime itself
         // is fed from inbound events and world facts).
-        println!("[INFO] World Model v4 已启用");
+        if legacy_engine() {
+            println!("[INFO] World Model v4 已启用");
+        }
         if let Some((burst, per_hour)) = config::shadow_ask_limits()
             && let Some(warning) = config::shadow_probe_off_warning(burst, per_hour)
         {
@@ -1298,11 +1324,17 @@ async fn main() {
 
         let agent_task_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             agent_tasks::start_scheduler(agent_task_bot).await;
         });
 
         let agent_run_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             agent_runs::start_scheduler(agent_run_bot).await;
         });
 
@@ -1312,9 +1344,12 @@ async fn main() {
             qq_call::start_scheduler(qq_call_bot).await;
         });
 
-        // 在后台异步任务中执行定期任务
-        // 主动聊天循环由 startup 模块单独管理。
+        // 情绪漂移也只服务 legacy：surf 的节奏由 pacing/wake 自己算。
+        // 主动聊天循环由 startup 模块单独管理（同样按引擎关门）。
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             // 定期执行自然情绪变化
             loop {
                 if let Err(e) = mood_system::MOOD_SYSTEM.natural_mood_drift().await {
@@ -1338,6 +1373,9 @@ async fn main() {
         // 循环上踩过同一个坑），超时只丢这一轮，下一轮照常。
         let window_drain_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             loop {
                 // 下限兜一层：配置校验已经拒绝 0，但这里再夹一次，避免任何
                 // 热重载路径把它变成 0 之后这条循环变成空转。
@@ -1419,6 +1457,9 @@ async fn main() {
         //
         // 单独跑一条**快**循环而不是并进每日维护：回填 1000 条按批 128 算要八天。
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             let mut consecutive_failures = 0_u32;
             let mut first_tick = true;
             loop {
@@ -1454,6 +1495,9 @@ async fn main() {
         // 旧表退役后它维护的是一份没有读者的副本，而 Core 的 `cleanup` 早就在同一
         // 个循环里跑（见下）。少一趟全表读写，也少一次"两个库各自清理"的漂移机会。
         kovi::tokio::spawn(async move {
+            if !legacy_engine() {
+                return;
+            }
             loop {
                 if let Some(store) = yunxi::memory_store() {
                     match store.cleanup(chrono::Utc::now()).await {
