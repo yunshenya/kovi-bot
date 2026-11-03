@@ -200,9 +200,11 @@ async fn main() {
     }
 
     // Redis 只承载可丢失的运行态；连接失败时各模块会继续使用本地兜底。
+    // 因此 readiness 失败只告警、不 panic：panic 会让 readiness 文件不落盘、
+    // 部署回滚，而机器人本来可以带着内存兜底继续跑（README 的承诺）。
     redis_store::initialize().await;
     if let Err(error) = redis_store::check_readiness().await {
-        panic!("Redis readiness 检查失败，拒绝写入 readiness: {error}");
+        error!("Redis readiness 检查失败，短期运行态回退到进程内: {error}");
     }
 
     // 注册聊天功能宏，定义消息处理函数映射。
