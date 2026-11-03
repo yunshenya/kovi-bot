@@ -147,7 +147,9 @@ fn schema_of(name: &str) -> Schema {
             ));
             props.push(("atUserId", "string", "要 @ 的群成员 QQ 号（群聊可选）"));
             (
-                "统一发送。字符串=一条，数组=多条。本阶段只排队，不发到 QQ。",
+                "统一发送。字符串=一条，数组=多条。发送会立即经 OneBot 投递；\
+                 返回里 sent/failed 是这次的真实结果。投递结果不确定（indeterminate）\
+                 时不要重试，否则可能重复。",
                 &["key", "token", "messages"],
                 props,
             )
@@ -156,37 +158,35 @@ fn schema_of(name: &str) -> Schema {
             props.push(("message", "string", "要发送的文本"));
             props.push(("replyToMessageId", "string", "被引用消息 id"));
             (
-                "引用一条消息回复。本阶段只排队。",
+                "引用一条消息回复。发送会立即经 OneBot 投递。",
                 &["key", "token", "message", "replyToMessageId"],
                 props,
             )
         }
         "qq_send_group_message" => {
-            props.push(("groupId", "string", "群号"));
             props.push(("message", "string", "文本"));
             (
-                "向指定群发一条文本。本阶段只排队。",
+                "向当前群会话发一条文本（只能发到本会话；跨会话发送会被拒绝）。",
                 &["key", "token", "message"],
                 props,
             )
         }
         "qq_send_private_message" => {
-            props.push(("userId", "string", "QQ 号"));
             props.push(("message", "string", "文本"));
             (
-                "向指定好友发一条私聊。本阶段只排队。",
+                "向当前私聊会话发一条文本（只能发到本会话；跨会话发送会被拒绝）。",
                 &["key", "token", "message"],
                 props,
             )
         }
         "qq_send_poke" => {
             props.push(("targetUserId", "string", "群聊必填：要拍的 QQ 号"));
-            ("拍一拍。本阶段只排队。", required, props)
+            ("拍一拍。发送会立即经 OneBot 投递。", required, props)
         }
         "qq_send_sticker" => {
             props.push(("stickerId", "string", "表情编号 #NN 或 id"));
             (
-                "发表情。一条只能一张，不能附文字。本阶段只排队。",
+                "发表情。一条只能一张，不能附文字。发送会立即经 OneBot 投递。",
                 &["key", "token", "stickerId"],
                 props,
             )
@@ -893,11 +893,35 @@ async fn send_addressed<Q: QqPort>(
         Ok(key) => key,
         Err(err) => return err,
     };
-    if name == "qq_send_group_message" && !key.starts_with("group:") {
-        return ToolOutcome::err("qq_send_group_message 只能用于群会话");
+    let Some((kind, id)) = parse_key(&key) else {
+        return ToolOutcome::err("key 格式应为 group:群号 或 private:QQ号");
+    };
+    if name == "qq_send_group_message" {
+        if kind != "group" {
+            return ToolOutcome::err("qq_send_group_message 只能用于群会话");
+        }
+        // 这两个工具**只能发到本会话**：token 是按会话签发的，跨会话发送没有凭据。
+        // 参数里若还带着旧版的目标 id（schema 已删），必须报错而不是静默改发当前会话
+        // ——静默改地址比拒绝更难发现。
+        let requested = owned.get("groupId").to_string_or_empty();
+        let requested = requested.trim();
+        if !requested.is_empty() && requested != id.to_string() {
+            return ToolOutcome::err(
+                "qq_send_group_message 只能发到当前群会话；跨会话发送会被拒绝",
+            );
+        }
     }
-    if name == "qq_send_private_message" && !key.starts_with("private:") {
-        return ToolOutcome::err("qq_send_private_message 只能用于私聊会话");
+    if name == "qq_send_private_message" {
+        if kind != "private" {
+            return ToolOutcome::err("qq_send_private_message 只能用于私聊会话");
+        }
+        let requested = owned.get("userId").to_string_or_empty();
+        let requested = requested.trim();
+        if !requested.is_empty() && requested != id.to_string() {
+            return ToolOutcome::err(
+                "qq_send_private_message 只能发到当前私聊会话；跨会话发送会被拒绝",
+            );
+        }
     }
     send_messages(host, qq, name, &owned, now).await
 }
@@ -3614,5 +3638,125 @@ mod tests {
             WaitSettle::Later(until) => assert_eq!(until, now + 300_000.0),
             WaitSettle::Ready(_) => panic!("还没人回答，不该返回结果"),
         }
+    }
+
+    /// 模型在 tool schema 里读到的描述必须与 P6 的真实投递路径一致。
+    ///
+    /// 2026-11-03 之前这里还写着"本阶段只排队，不发到 QQ"，而 `deliver_onebot`
+    /// 已经会真的发；系统提示词又写着"发言用 qq_send_message"。模型同一次请求里
+    /// 同时看到这两句话，会得到相反结论。变异：把任意一条描述改回"只排队"即红。
+    #[test]
+    fn send_tool_descriptions_match_the_delivery_path() {
+        let specs = super::tool_specs();
+        for name in [
+            "qq_send_message",
+            "qq_send_burst",
+            "qq_reply",
+            "qq_send_group_message",
+            "qq_send_private_message",
+            "qq_send_poke",
+            "qq_send_sticker",
+        ] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.pointer("/function/name").and_then(|v| v.as_str()) == Some(name))
+                .unwrap_or_else(|| panic!("工具 {name} 不在 schema 里"));
+            let description = spec
+                .pointer("/function/description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            for stale in ["只排队", "不发到", "本阶段"] {
+                assert!(
+                    !description.contains(stale),
+                    "{name} 的描述仍含 `{stale}`：{description}"
+                );
+            }
+        }
+    }
+
+    /// "发到指定群/指定好友"的参数已删除：鉴权只认当前会话的 token，留着参数
+    /// 会让模型以为换一个 id 就能发到别处。变异：把 `groupId`/`userId` 加回
+    /// schema 即红。
+    #[test]
+    fn addressed_send_tools_do_not_advertise_cross_conversation_targets() {
+        let specs = super::tool_specs();
+        for (name, forbidden, expected) in [
+            ("qq_send_group_message", "groupId", "当前群会话"),
+            ("qq_send_private_message", "userId", "当前私聊会话"),
+        ] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.pointer("/function/name").and_then(|v| v.as_str()) == Some(name))
+                .unwrap_or_else(|| panic!("工具 {name} 不在 schema 里"));
+            let properties = spec
+                .pointer("/function/parameters/properties")
+                .and_then(|value| value.as_object())
+                .unwrap_or_else(|| panic!("{name} 缺少 parameters.properties"));
+            assert!(
+                !properties.contains_key(forbidden),
+                "{name} 仍暴露跨会话目标参数 {forbidden}"
+            );
+            let description = spec
+                .pointer("/function/description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            assert!(
+                description.contains(expected),
+                "{name} 的描述应说明只能发到 {expected}：{description}"
+            );
+            assert!(
+                !description.contains("指定"),
+                "{name} 的描述仍暗示可以指定目标：{description}"
+            );
+        }
+    }
+
+    /// 旧 prompt / 缓存的调用仍可能带 `groupId`：必须拒绝，不能静默改发当前群。
+    #[tokio::test]
+    async fn group_send_rejects_a_stale_cross_conversation_target() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_send_group_message",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "message": "hi",
+                "groupId": "43"
+            }),
+            0.0,
+        )
+        .await;
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        assert!(
+            outcome
+                .value
+                .get("error")
+                .to_string_or_empty()
+                .contains("只能发到当前群会话")
+        );
+    }
+
+    /// 目标 id 与当前会话一致时是兼容写法：不拒绝，照常投递。
+    #[tokio::test]
+    async fn group_send_accepts_the_current_conversation_id() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_send_group_message",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "message": "hi",
+                "groupId": "42"
+            }),
+            0.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
     }
 }
