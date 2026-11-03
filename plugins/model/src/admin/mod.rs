@@ -13,7 +13,6 @@
 //!
 //! 前端是无构建的静态资源（`include_str!` 内嵌），因此发布仍然只有一个二进制。
 
-mod annotation_api;
 mod assets;
 mod auth;
 mod config_api;
@@ -44,7 +43,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 /// 后台运行期共享状态。
 pub(crate) struct AdminState {
@@ -330,14 +329,6 @@ pub(crate) fn spawn(config: &AdminConfig, bot: Option<Arc<RuntimeBot>>) {
     ));
     let session_hours = config.session_ttl_secs() / 3_600;
 
-    // 标注目录由 admin.annotation_dir 推导，启动时就建好：运维部署完要能把批次
-    // scp 进来（scp 到不存在的目录会直接失败），不该先让人手工 mkdir。建不出来
-    // 只告警，标注页会把原因显示出来。
-    match annotation_api::ensure_dir() {
-        Ok(path) => info!("数据标注目录: {}", path.display()),
-        Err(error) => warn!("数据标注目录不可用: {}", error.message),
-    }
-
     // 运行时覆盖配置可能装着 `server.api_key` 这类密钥（后台的模型页会往里写），
     // 历史版本可能以更宽的权限留下过它，启动时统一收紧到 0600。
     let tightened = config_api::tighten_private_config_permissions();
@@ -388,7 +379,6 @@ async fn index(
         let target = match query.page.as_deref() {
             Some("config") => "/#/config",
             Some("memory") => "/#/memory",
-            Some("annotation") => "/#/annotation",
             Some("system") => "/#/system",
             _ => "/",
         };
@@ -494,12 +484,6 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/assets/register", post(task_api::asset_register))
         .route("/api/assets/switch", post(task_api::asset_switch))
         .route("/api/assets/release-gate", get(task_api::release_gate))
-        .route("/api/annotation/batches", get(annotation_api::batches))
-        .route("/api/annotation/queue", get(annotation_api::queue))
-        .route("/api/annotation/sample", get(annotation_api::sample))
-        .route("/api/annotation/mark", post(annotation_api::mark))
-        .route("/api/annotation/export", post(annotation_api::export))
-        .route("/api/annotation/download", get(annotation_api::download))
         .route(
             "/api/stickers",
             get(sticker_api::list).post(sticker_api::upload).layer(

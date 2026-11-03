@@ -239,77 +239,11 @@ strong_to_intrinsic = true
 # 等于让她瞎；要连视觉一起关，用上面的 strong_to_intrinsic。
 max_model_attempts = 2
 
-# TurnGate 完成度分类器（Phase 2 接线）：active 时优先决定批次何时 flush；
-# 没有 bundle / 加载失败时自动回退现有 lexical + MiniMind 路径（fail-soft，
-# 不会改变生产行为）。训练与导出见 tools/turngate/train.py；bundle 放稳定
-# 目录 models/yunxi-turngate/（manifest.toml + turn_gate.bin）。
-# mode: disabled / shadow（记录分歧不改变路由）/ active
-[model.turn_gate]
-enabled = true
-mode = "active"
-asset_dir = "models/yunxi-turngate"
-# response head (Phase 3-4)：shadow 只记录不改变发送；active 才允许
-# answer/continue/ack 参与路由。
-# 注意 active 还有一道前置条件：代码判的是
-# `response_mode == "active" && engine_available()`，而 engine_available 取决于
-# models/yunxi-turngate 那个**训练出来的** bundle。没有 bundle 时 active 等于
-# 就位待命（bundle 一装上立即生效），不会凭空改变行为。
-#
-# ⚠️ 装上第一个 bundle 之前先想清楚灰度顺序：这个字段设成 active 时，
-# **没有影子阶段**——bundle 一放进 asset_dir 重启就立刻参与路由，而且群聊和
-# 私聊一起生效。设计文档 §7.4 E 规划的放开顺序是"先 completion，再 response；
-# response 先私聊，再谨慎开群聊"。所以正式训练出第一版之后，建议先把这里拨回
-# "shadow" 跑一段，用 #turn-gate-status 看 FP(误接)/FN(漏接) 记账，再按
-# 私聊 → 群聊的顺序放开；下面 completion 的 `mode` 同理。
-response_mode = "active"
-
-[vision]
-# 视觉 Provider：intrinsic（本机推理）/ auto（先试 VISION_API_URL 再退本机）/
-# builtin（只走 VISION_API_URL）/ mcp / disabled（完全不解析图片）。
-#
-# 本模板默认 disabled：它是给**新机器**的默认值，而新机器上
-# `models/yunxi-intrinsic` 是空的——那时开 intrinsic 每次来图都会失败并留下
-# "视觉不可用"的错误，disabled 则是安静地按纯文本处理。
-#
-# 要用视觉必须先装 full 变体（含 SigLIP2 编码器，约 400MB）：
-#   ./scripts/download-model.sh --variant full
-# 装完改成 intrinsic 即可（生产 2026-09-12 起就是 intrinsic）。
-# 别用 auto 去配一个不可用的 VISION_API_URL：实测那个中转站现在未带 key 回 401、
-# 带上 key 回 404，auto 会每次白打一遍再退回本地。
-provider = "disabled"
-mcp_server = ""
-mcp_tool = "analyze_image"
-timeout_secs = 120
-# 近期窗口配图。auto = 配得上端点时启用；always / never 强制。
-# 端点（captioning_profile）：
-#   auto = 优先复用 [server_config] 的 DeepSeek 地址与同一把 key（不把主回复
-#          改成原生视觉；supports_vision 可以继续是 false）；
-#          否则 VISION_API_URL，再否则 intrinsic。
-#   host = 强制走 [server_config]（生产 DeepSeek 就写这个或留 auto）
-#   builtin / intrinsic / 档案 id（runtime/model_profiles.toml）
-# 观察到图就在后台配，回复路径不等待；没配完仍是 [图片，未查看] 并走把握闸门。
-captioning = "auto"
-captioning_timeout_ms = 20000
-captioning_daily_cap = 200
-captioning_rate_per_minute = 8
-captioning_queue_size = 16
-captioning_max_images = 4
-captioning_window_images = 8
-captioning_max_chars = 80
-captioning_max_pixels = 1000000
-# 用 OneBot get_forward_msg 展开转发；超时 fail-soft 只留 [转发消息]。
-forward_expand_timeout_ms = 1500
-forward_expand_max_nodes = 8
-forward_expand_max_chars = 800
-
-# World Model v4 是认知运行时的必选模块：观察/情境/场景始终在进程内维护，
-# 并在数据库可用时初始化 additive 持久化表。是否落盘、是否注入回复、是否影响
-# 行为分别由下面三个策略控制，不再提供关闭整个 World Model 的总开关。
 [qq_sticker]
 enabled = false
-# 素材目录。相对路径以运行时目录为基准（与 admin.annotation_dir 一致）；
+# 素材目录。相对路径以运行时目录为基准；
 # 生产部署建议写绝对路径，例如 "/home/ubuntu/yunxi-stickers"。
-# 目录不存在会自动补建（与标注目录同一约定）：部署完直接把图丢进去就行，不必先 mkdir。
+# 目录不存在会自动补建：部署完直接把图丢进去就行，不必先 mkdir。
 # 也可以在管理后台的「表情包」页直接上传/删除——写的就是这个目录，两边是同一批文件。
 dir = "stickers"
 # 最多收录多少个素材文件；超出部分按路径排序截断。
@@ -348,9 +282,3 @@ token = ""
 session_ttl_secs = 43200
 # 监听非回环地址必须显式打开这一项，否则配置校验直接拒绝。
 allow_non_loopback = false
-# 数据标注批次目录（「标注」页读写 TurnGate 待复核 JSONL 的地方）。后台启动时
-# 自动创建，缺了也会在读/写时补建，所以部署完可以直接把批次 scp 进来。
-# 相对路径以运行时目录为基准：生产部署里 current/ 是只读发布目录，只有
-# runtime/ 可写，指到别处会直接得到 EROFS；开发机上没有 KOVI_READY_FILE，
-# 于是落在工作目录下。
-annotation_dir = "turngate"

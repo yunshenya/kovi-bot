@@ -109,9 +109,9 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 已有的 `.yunxi-admin-token` → 首次启动现场生成（权限 600，启动日志打印一次）。浏览器用一次性
 挑战提交，原始 Token 不上网；脚本可以带 `Authorization: Bearer <token>`。
 
-页面包括概览 / 配置 / 记忆 / 模型 / 表情包 / 标注 / 系统：配置页读写 `bot.conf.toml` 与
+页面包括概览 / 配置 / 记忆 / 模型 / 表情包 / 系统：配置页读写 `bot.conf.toml` 与
 `bot.conf.override.toml`，模型页负责选服务商、填密钥、测试连接与切换档案，记忆页读
-PostgreSQL 里的长期记忆与语料，标注页给蒸馏语料打分。逐页说明见
+PostgreSQL 里的长期记忆与语料。逐页说明见
 [`docs/admin-dashboard.md`](docs/admin-dashboard.md)。
 
 后台等同于机器人自身的控制面，默认拒绝监听非回环地址；确需远程访问时设置

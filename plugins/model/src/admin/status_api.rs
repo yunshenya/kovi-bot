@@ -87,10 +87,8 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
                 config.server_config().requires_auth(),
             ),
             "intrinsic_enabled": config.model().intrinsic().enabled(),
-            "turn_gate_mode": config.model().turn_gate().mode(),
         },
         "scheduler": {
-            "vision_provider": config.vision().provider(),
             // 表情包素材库：她"能不能发表情"取决于开关**和**素材数量，两个都给。
             "sticker_enabled": config.qq_sticker().enabled(),
             "sticker_files": crate::sticker_library::listing().len(),
@@ -334,12 +332,11 @@ pub(crate) async fn system(State(state): State<Arc<AdminState>>) -> Result<Json<
         object.insert(
             "model".to_string(),
             json!({
-                "model_name": config.server_config().model_name(),
-                "endpoint": config.server_config().endpoint(),
-                "wire_api": config.server_config().wire_api(),
-                "thinking_mode": config.server_config().thinking_mode(),
-                "intrinsic_asset_dir": config.model().intrinsic().asset_dir(),
-                "turn_gate_mode": config.model().turn_gate().mode(),
+            "model_name": config.server_config().model_name(),
+            "endpoint": config.server_config().endpoint(),
+            "wire_api": config.server_config().wire_api(),
+            "thinking_mode": config.server_config().thinking_mode(),
+            "intrinsic_asset_dir": config.model().intrinsic().asset_dir(),
             }),
         );
     }

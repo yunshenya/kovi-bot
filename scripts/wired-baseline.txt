@@ -15,9 +15,13 @@
 # 下列 crates/yunxi-core 的公开项原先由这些宿主适配器引用；宿主删除后暂时没有
 # 消费者，但 Core 仍是独立领域层（自带用例覆盖这些入口），因此本轮不把它们降级
 # 为私有，只在此记账。后续若确认某条在 Core 内也无用，再单独删除。
+# 2026-11-04：TurnGate / 后台标注页删除后，`fn accuracy`（world_model 预测）与
+# `fn into_string`（identity）失去了最后的调用点；Core 内仍自带用例覆盖，
+# 先记账，确认领域层也不需要时再删。
 enum InconclusiveCause @ crates/yunxi-core/src/verifier.rs
 enum TimePrecision @ crates/yunxi-core/src/world_model/temporal.rs
 enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
+fn accuracy @ crates/yunxi-core/src/world_model/prediction.rs
 fn acknowledge_wake_request @ crates/yunxi-core/src/runtime/mod.rs
 fn activation_at @ crates/yunxi-core/src/memory_trace.rs
 fn activity_state @ crates/yunxi-core/src/runtime/mod.rs
@@ -47,7 +51,6 @@ fn changes_baseline @ crates/yunxi-core/src/mind/decision.rs
 fn charge_tool @ crates/yunxi-core/src/state/tick.rs
 fn claim_autonomous_for_wake @ crates/yunxi-core/src/conversation.rs
 fn classify_completion_with_control @ crates/yunxi-core/src/model/intrinsic/runtime.rs
-fn classify_response @ crates/yunxi-core/src/model/turn_gate.rs
 fn clear_due @ crates/yunxi-core/src/behavioral.rs
 fn clear_for_data_erasure @ crates/yunxi-core/src/executive/mod.rs
 fn clear_for_scope_data_erasure @ crates/yunxi-core/src/executive/mod.rs
@@ -65,7 +68,6 @@ fn expecting_event @ crates/yunxi-core/src/executive/plan.rs
 fn expecting_host_event @ crates/yunxi-core/src/executive/plan.rs
 fn expire_stale_situations @ crates/yunxi-core/src/world_model/mod.rs
 fn facet @ crates/yunxi-core/src/world_model/observation.rs
-fn feature_signature @ crates/yunxi-core/src/model/turn_gate.rs
 fn feeling @ crates/yunxi-core/src/behavioral.rs
 fn for_scopes @ crates/yunxi-core/src/executive/arbiter.rs
 fn form_stands_alone @ crates/yunxi-core/src/perception/event.rs
@@ -86,6 +88,7 @@ fn into_decision @ crates/yunxi-core/src/expression.rs
 fn into_outcome @ crates/yunxi-core/src/executive/arbiter.rs
 fn into_parts @ crates/yunxi-core/src/identity.rs
 fn into_state @ crates/yunxi-core/src/state/cognitive.rs
+fn into_string @ crates/yunxi-core/src/identity.rs
 fn is_active_now @ crates/yunxi-core/src/behavioral.rs
 fn is_ambient_group_message @ crates/yunxi-core/src/executive/plan.rs
 fn is_due @ crates/yunxi-core/src/behavioral.rs
@@ -100,7 +103,6 @@ fn is_suppressed @ crates/yunxi-core/src/impulse.rs
 fn is_valid_at @ crates/yunxi-core/src/world_model/entity.rs
 fn lift_id @ crates/yunxi-core/src/behavioral.rs
 fn lift_matching @ crates/yunxi-core/src/behavioral.rs
-fn load_from_path @ crates/yunxi-core/src/model/turn_gate.rs
 fn long_term_goals @ crates/yunxi-core/src/mind/self_model.rs
 fn matches_kind_and_links @ crates/yunxi-core/src/world_model/entity.rs
 fn max_follow_up_turns @ crates/yunxi-core/src/conversation.rs
@@ -133,12 +135,9 @@ fn quiet_boundary @ crates/yunxi-core/src/behavioral.rs
 fn quiet_promise @ crates/yunxi-core/src/behavioral.rs
 fn recent_speaking_order @ crates/yunxi-core/src/world_model/social_scene.rs
 fn recent_transitions @ crates/yunxi-core/src/runtime/mod.rs
-fn record_completion @ crates/yunxi-core/src/model/turn_gate.rs
 fn record_decision @ crates/yunxi-core/src/executive/mod.rs
 fn record_prediction @ crates/yunxi-core/src/world_model/mod.rs
 fn record_prediction_error @ crates/yunxi-core/src/world_model/mod.rs
-fn record_request @ crates/yunxi-core/src/model/turn_gate.rs
-fn record_response @ crates/yunxi-core/src/model/turn_gate.rs
 fn reference_is_present @ crates/yunxi-core/src/mind/decision.rs
 fn reflection_worthiness @ crates/yunxi-core/src/mind/reflection.rs
 fn register_conversation_expectation @ crates/yunxi-core/src/runtime/mod.rs
@@ -158,7 +157,6 @@ fn snapshot_active @ crates/yunxi-core/src/behavioral.rs
 fn snapshot_open_threads @ crates/yunxi-core/src/behavioral.rs
 fn source_candidate @ crates/yunxi-core/src/world_model/prediction.rs
 fn source_events @ crates/yunxi-core/src/mind/episode.rs
-fn thresholds @ crates/yunxi-core/src/model/turn_gate.rs
 fn tick_log @ crates/yunxi-core/src/runtime/mod.rs
 fn to_confidence_evidence @ crates/yunxi-core/src/mind/self_model.rs
 fn tool_health_at @ crates/yunxi-core/src/world_model/environment.rs

@@ -105,31 +105,6 @@ strong_to_intrinsic = true
 # 等于让她瞎；要连视觉一起关，用上面的 strong_to_intrinsic。
 max_model_attempts = 2
 
-# TurnGate 完成度分类器（Phase 2 接线）：active 时优先决定批次何时 flush；
-# 没有 bundle / 加载失败时自动回退现有 lexical + MiniMind 路径（fail-soft，
-# 不会改变生产行为）。训练与导出见 tools/turngate/train.py；bundle 放稳定
-# 目录 models/yunxi-turngate/（manifest.toml + turn_gate.bin）。
-# mode: disabled / shadow（记录分歧不改变路由）/ active
-[model.turn_gate]
-enabled = true
-mode = "active"
-asset_dir = "models/yunxi-turngate"
-# response head 影子 (Phase 3):只记录"会怎么选"与真实走向的分歧,不改变
-# 发送;Phase 4 才会允许 answer/continue/ack 参与路由(先私聊灰度)。
-#
-# **保持 shadow，别在 bundle 出现之前改成 active。** bundle 是训练产物、不是
-# 可下载资产，现在还没有（标注闭环只走了 13/6302 条），所以启动日志里一直是
-# `bundle 不可用 (回退 lexical+MiniMind)`——这句是 fail-soft 提示，不是故障：
-# engine 不在时 `classify_completion` 必走 legacy，Phase 4 的抑制也被
-# `response_mode == "active" && engine_available()` 挡住，整体零影响。
-# 但把 response_mode 提前写成 active，等于**把灰度的决定权提前花掉**：将来
-# 某次把 bundle 放进 models/yunxi-turngate/，她会从"零运行"直接跳到全面参与
-# （群聊未点名时 Ignore/Wait 会抑制可见回复），没有中间档可退。README 的
-# Phase 5 计划是"先私聊灰度 active，再群聊"，那应当是一次显式决定。
-# 2026-09-14 线上曾把这一项写成 active（注释还写着"装上就生效，不用改配置"），
-# 已收回 shadow 并重启。
-response_mode = "shadow"
-
 [traffic]
 enabled = true
 window_secs = 60
@@ -163,26 +138,6 @@ max_input_chars = 6000
 max_model_response_bytes = 2097152
 max_model_queue = 64
 model_queue_timeout_secs = 15
-
-[vision]
-# 本仓库已包含 Intrinsic full 变体的视觉编码器（vision/model.safetensors），
-# 默认直接启用本地视觉链；无可用资产时启动自检会把它降为不可用并保留失败日志。
-provider = "intrinsic"
-mcp_server = ""
-mcp_tool = "analyze_image"
-timeout_secs = 120
-captioning = "auto"
-captioning_timeout_ms = 20000
-captioning_daily_cap = 200
-captioning_rate_per_minute = 8
-captioning_queue_size = 16
-captioning_max_images = 4
-captioning_window_images = 8
-captioning_max_chars = 80
-captioning_max_pixels = 1000000
-forward_expand_timeout_ms = 1500
-forward_expand_max_nodes = 8
-forward_expand_max_chars = 800
 
 [admin]
 enabled = true

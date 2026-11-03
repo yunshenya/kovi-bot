@@ -27,14 +27,12 @@ mod memory;
 mod qq_sticker;
 mod server;
 mod traffic;
-mod vision;
 
 pub use admin::AdminConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use identity::IdentityConfig;
 pub use qq_sticker::QqStickerConfig;
 pub use server::ApiKeySource;
-pub use vision::VisionConfig;
 
 /// 全局配置实例
 ///
@@ -80,7 +78,6 @@ pub struct ModelConfig {
     /// 入站流量、排队和模型响应资源上限。
     traffic: TrafficConfig,
     /// 图片理解 Provider 路由配置。
-    vision: VisionConfig,
     /// 芸汐发表情包的自有素材库配置（默认关闭）。
     qq_sticker: QqStickerConfig,
     /// Intrinsic model and bounded fallback configuration.
@@ -127,7 +124,6 @@ impl ModelConfig {
 
         self.memory.validate()?;
         self.traffic.validate()?;
-        self.vision.validate()?;
         self.qq_sticker.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
@@ -149,10 +145,6 @@ impl ModelConfig {
 
     pub fn traffic(&self) -> &TrafficConfig {
         &self.traffic
-    }
-
-    pub fn vision(&self) -> &VisionConfig {
-        &self.vision
     }
 
     pub fn qq_sticker(&self) -> &QqStickerConfig {
@@ -406,32 +398,6 @@ pub fn override_file_path() -> PathBuf {
 
 /// 运行时覆盖配置的文件名。
 pub const OVERRIDE_FILE: &str = "bot.conf.override.toml";
-
-/// 数据标注批次目录的默认名（相对运行时目录）。
-pub const DEFAULT_ANNOTATION_DIR: &str = "turngate";
-
-/// 数据标注批次目录（管理后台的「标注」页读写它）。
-///
-/// 相对路径以运行时目录为基准：生产部署里 `current/` 是只读发布目录
-/// （systemd `ProtectSystem=strict`），只有运行时目录可写；开发机上没有
-/// `KOVI_READY_FILE`，于是落在工作目录下。配置为绝对路径时原样使用。
-pub fn annotation_dir_path() -> PathBuf {
-    let configured = MODEL_CONFIG
-        .read()
-        .map(|config| config.admin().annotation_dir().trim().to_owned())
-        .unwrap_or_default();
-    let configured = if configured.is_empty() {
-        DEFAULT_ANNOTATION_DIR.to_owned()
-    } else {
-        configured
-    };
-    let path = Path::new(&configured);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        runtime_dir().join(path)
-    }
-}
 
 /// 表情包素材目录的默认名（相对运行时目录）。
 pub const DEFAULT_STICKER_DIR: &str = "stickers";

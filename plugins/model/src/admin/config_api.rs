@@ -59,13 +59,7 @@ const SECRET_KEY_HINTS: &[&str] = &[
 /// `model.fallback` 见 `yunxi/intrinsic_runtime.rs::load`（`OnceLock`），
 /// `model.turn_gate` 见 `yunxi/turn_gate_runtime.rs::install`（`OnceLock`），
 /// `admin` 是本模块自己的监听地址。其余分区都在用到的当刻 `config::get()`。
-const RESTART_SECTIONS: &[&str] = &[
-    "admin",
-    "tools",
-    "model.intrinsic",
-    "model.fallback",
-    "model.turn_gate",
-];
+const RESTART_SECTIONS: &[&str] = &["admin", "tools", "model.intrinsic", "model.fallback"];
 /// 备份保留份数。
 const MAX_BACKUPS: usize = 20;
 /// 单次写入的文本上限，避免把配置文件换成别的东西。
@@ -1472,8 +1466,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kovi-admin-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("应建临时目录");
         let override_path = dir.join("bot.conf.override.toml");
-        std::fs::write(&override_path, "[vision]\nprovider = \"intrinsic\"\n")
-            .expect("应写临时覆盖");
+        std::fs::write(&override_path, "[memory]\nretention_days = 7\n").expect("应写临时覆盖");
 
         let file = managed_file("bot.conf.toml").expect("主配置应在白名单里");
         let validated = validate_candidate_with_override(
@@ -1484,8 +1477,8 @@ mod tests {
         .expect("候选主配置应通过校验")
         .expect("类型化文件应返回解析结果");
         assert_eq!(
-            validated.vision().provider(),
-            "intrinsic",
+            validated.memory().retention_days(),
+            7,
             "写主配置不能把运行时覆盖丢掉"
         );
 
@@ -1494,7 +1487,7 @@ mod tests {
         assert!(
             validate_candidate_with_override(
                 override_file,
-                "[vision]\nprovider = \"intrinsic\"\n",
+                "[memory]\nretention_days = 7\n",
                 &override_path,
             )
             .is_ok()
@@ -1768,8 +1761,8 @@ mod tests {
             vec!["tools".to_string()]
         );
         assert_eq!(
-            restart_sections_hit(&["model.turn_gate.mode".to_string()]),
-            vec!["model.turn_gate".to_string()]
+            restart_sections_hit(&["model.intrinsic.enabled".to_string()]),
+            vec!["model.intrinsic".to_string()]
         );
         // 热加载分区不该被误报。
         assert!(restart_sections_hit(&["mood.cache_ttl_secs".to_string()]).is_empty());

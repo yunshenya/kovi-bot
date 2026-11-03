@@ -240,8 +240,8 @@ def main():
     ))
     if missing:
         print("警告：源码里找不到这些结构体: %s" % ", ".join(missing), file=sys.stderr)
-    if len(fields) < 80:
-        print("提取失败：字段数 %d 明显少于预期（legacy 退役后基线 93），提取逻辑没跟上代码改动" % len(fields),
+    if len(fields) < 70:
+        print("提取失败：字段数 %d 明显少于预期（legacy 退役并清掉 vision/turn_gate/标注后基线 73），提取逻辑没跟上代码改动" % len(fields),
               file=sys.stderr)
         return 1
     return 0
