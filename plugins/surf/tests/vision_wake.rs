@@ -15,7 +15,7 @@ use surf::store::memory::InMemoryMemoryCardStore;
 
 /// 1x1 PNG. The port returns these bytes; the model client wraps them as a
 /// data URL. Nothing here downloads a picture.
-const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="; // pragma: allowlist secret (1x1 PNG test fixture)
 
 struct Recording {
     seen: Vec<Vec<ImageBytes>>,

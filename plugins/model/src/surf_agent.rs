@@ -582,7 +582,7 @@ mod tests {
     use crate::model::llm_mock::{MockPayload, with_mock_payload_model};
 
     /// Same 1x1 PNG the surf wake test feeds the OneBot port.
-    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="; // pragma: allowlist secret (1x1 PNG test fixture)
 
     struct Restore(crate::config::ModelConfig);
 

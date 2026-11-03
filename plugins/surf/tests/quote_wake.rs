@@ -14,7 +14,7 @@ use surf::runtime::{Decision, InboundMessage, Kind};
 use surf::store::memory::InMemoryMemoryCardStore;
 use surf::tools;
 
-const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="; // pragma: allowlist secret (1x1 PNG test fixture)
 
 struct Recording {
     seen_prompts: Vec<String>,
