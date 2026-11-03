@@ -168,7 +168,7 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
 CI 正本是 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)；本地按同一套跑：
 
 ```bash
-scripts/ci-local.sh            # 13 步：fmt / clippy / 平台依赖 / wired / 门禁名 / 测试 /
+scripts/ci-local.sh            # 15 步：workflow 结构+自检 / fmt / clippy / 平台依赖 / wired / 门禁名 / 测试 /
                                # SSRF / boundary / 忽略用例 / 文档 / 日志 / 配置读者 /
                                # release / 供应链 / 真库门禁（用完删临时库）
 scripts/ci-local.sh --keep-db  # 留下 kovi_local_ci 供事后查
