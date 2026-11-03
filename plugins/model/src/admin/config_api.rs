@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use surf::config_stamps;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
 
@@ -36,6 +37,17 @@ const MANAGED_FILES: &[&str] = &[
 ];
 /// 打码后回显的占位值。写回时等于这个值表示"不修改"。
 const MASK: &str = "********";
+
+/// 配置写入的进程级串行锁。
+///
+/// 写路径是"读当前文件 → 还原 MASK → 校验 → 备份 → 写盘 → install"。
+/// `ensure_current` 只防**跨进程**改文件；同进程两个保存（配置页 + 模型页、
+/// 两个标签页）仍会各自读到同一份旧文本，后写的覆盖先写的。锁覆盖整个
+/// 读-改-写；配置保存本来就是低频人工动作，串行的代价可以忽略。
+static CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 临时文件名序号：固定用 `.tmp.<pid>` 时，同进程的并发写会互相截断。
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 掩码占位值（模型页也要认它：前端只能拿到掩码，"填了掩码"= 不改密钥）。
 pub(crate) fn mask_placeholder() -> &'static str {
@@ -305,6 +317,7 @@ pub(crate) async fn write_raw(
 ) -> Result<Json<Value>, ApiError> {
     let file = managed_file(&name)?;
     let path = config_path(&name)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().await;
     if body.raw.len() > MAX_CONFIG_BYTES {
         return Err(ApiError::bad_request("配置文本过大"));
     }
@@ -541,6 +554,7 @@ pub(crate) async fn apply_changes(
 ) -> Result<Value, ApiError> {
     let file = managed_file(name)?;
     let path = config_path(name)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().await;
     if changes.is_empty() {
         return Err(ApiError::bad_request("没有要修改的字段"));
     }
@@ -663,6 +677,7 @@ pub(crate) async fn restore_backup(
         .ok_or_else(|| ApiError::bad_request("无法从备份名推断目标文件"))?;
     let file = managed_file(&target_name)?;
     let target = config_path(&target_name)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().await;
 
     let raw = fs::read_to_string(&backup_path)
         .map_err(|error| ApiError::internal(format!("无法读取备份: {error}")))?;
@@ -1310,24 +1325,18 @@ fn resolve_backup_in(directory: &Path, name: &str) -> Result<PathBuf, ApiError> 
     Ok(path)
 }
 
-/// 原子写：同目录临时文件 + rename，避免半截配置被读到。
+/// 临时文件名：`<path>.tmp.<pid>.<seq>`。
 ///
-/// 标注接口（`annotation_api`）复用它：改一份 JSONL 批次和改配置一样，
-/// 都不能让读者（例如离线训练器）看到写了一半的文件。
-pub(crate) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
-    fs::write(&temp, text)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        // 保留原有权限（配置里可能有 Token，通常是 600）。
-        let _ = fs::set_permissions(&temp, metadata.permissions());
-    }
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            Err(error)
-        }
-    }
+/// 固定 `.tmp.<pid>` 会让同进程的两个写者打开同一个临时文件：一个截断、
+/// 一个写入，rename 之后落盘的是交错内容。序号是进程内原子递增，保证唯一。
+fn temp_path(path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    PathBuf::from(format!(
+        "{}.tmp.{}.{}",
+        path.display(),
+        std::process::id(),
+        seq
+    ))
 }
 
 /// 0600 权限位（只管属主读写）。非 Unix 平台没有这套位，返回 `None` 表示不设。
@@ -1343,13 +1352,13 @@ fn private_permissions() -> Option<fs::Permissions> {
     }
 }
 
-/// 私密写：与 [`write_atomically`] 相同，但**强制** 0600，而不是保留原权限。
+/// 原子写 + **强制** 0600：同目录临时文件、先设权限再 rename。
 ///
-/// 给运行时覆盖配置用：它可能装着 `server.api_key` 这类密钥，而"保留原权限"在
-/// 文件本来就是 0644 时等于把密钥交出去。先设临时文件的权限再 rename，所以文件
-/// 从出现的第一刻就是 0600，中间没有窗口。
+/// 配置可能装着 `server.api_key` / OneBot token，而"保留原权限"在文件本来就是
+/// 0644 时等于把密钥交出去。先设临时文件的权限再 rename，所以文件从出现的第一刻
+/// 就是 0600，中间没有窗口。
 pub(crate) fn write_atomically_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    let temp = temp_path(path);
     fs::write(&temp, text)?;
     if let Some(permissions) = private_permissions() {
         fs::set_permissions(&temp, permissions)?;
@@ -1363,7 +1372,11 @@ pub(crate) fn write_atomically_private(path: &Path, text: &str) -> std::io::Resu
     }
 }
 
-/// 按目标文件选写入方式：运行时覆盖配置一律 0600，其余沿用原行为。
+/// 写配置文件，**一律 0600**。
+///
+/// 主配置里也可能有 `server.api_key`、OneBot 的 `access_token`；以前只有
+/// 运行时覆盖配置走 private，主配置新建时是 0644。既然这是控制面文件，
+/// 就按控制面处理，不再区分主/覆盖。
 ///
 /// 本进程已经采纳过的主配置 / 覆盖配置，如果磁盘戳变了，拒绝写入（409）。
 /// 没采纳过的路径（测试用的临时文件）照常写。
@@ -1371,11 +1384,7 @@ fn write_config_file(path: &Path, text: &str) -> Result<(), ApiError> {
     if let Some(name) = stamp_name(path) {
         config_stamps::ensure_current(name, path).map_err(ApiError::conflict)?;
     }
-    let wrote = if path == config::override_file_path() {
-        write_atomically_private(path, text)
-    } else {
-        write_atomically(path, text)
-    };
+    let wrote = write_atomically_private(path, text);
     wrote.map_err(|error| write_hint(path, &error))?;
     if let Some(name) = stamp_name(path) {
         config_stamps::adopt_named(name, path);
@@ -2015,5 +2024,46 @@ env = { BRAVE_API_KEY = "sk-live-plaintext" }
             "还原读不到磁盘上的旧值，`{MASK}` 就会被当成 API key 写进磁盘：\n{saved}"
         );
         assert!(!saved.contains(MASK), "还原之后不该再有 MASK：\n{saved}");
+    }
+
+    /// 临时文件名必须逐次唯一：固定 `.tmp.<pid>` 会让同进程两个写者互相截断。
+    ///
+    /// 变异：把 `temp_path` 改回固定 `format!("{}.tmp.{}", path, pid)` ⇒ 本用例红。
+    #[test]
+    fn temp_paths_are_unique_and_process_scoped() {
+        let path = Path::new("/tmp/kovi-config.toml");
+        let first = super::temp_path(path);
+        let second = super::temp_path(path);
+        assert_ne!(first, second, "两次写的临时文件不能同名");
+        assert!(
+            first
+                .to_string_lossy()
+                .contains(&std::process::id().to_string())
+        );
+    }
+
+    /// 配置写入必须是 0600：主配置里也可能有 `server.api_key` / OneBot token。
+    ///
+    /// 变异：把 `write_config_file` 改回 `write_atomically`（保留原权限），
+    /// 预先建一个 0644 文件后本用例红。
+    #[cfg(unix)]
+    #[test]
+    fn config_writes_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kovi-config-perms-{}-{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("bot.conf.toml");
+        fs::write(&path, "old").expect("seed");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("seed mode");
+
+        write_config_file(&path, "new").expect("write config");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "配置写入后应是 0600，实际 {mode:o}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
