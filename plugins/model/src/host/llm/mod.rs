@@ -9,6 +9,7 @@
 pub(crate) mod health;
 pub(crate) mod payload;
 pub(crate) mod request;
+pub(crate) mod transport;
 pub(crate) mod wire;
 
 pub(crate) use wire::{

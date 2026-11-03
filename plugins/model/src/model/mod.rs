@@ -30,7 +30,7 @@ pub(crate) mod reply_pacing;
 mod self_config;
 pub(crate) mod semantic;
 pub(crate) mod send_guard;
-mod thinking;
+pub(crate) mod thinking;
 pub(crate) mod tool_access;
 mod tracked_send;
 mod traffic;
