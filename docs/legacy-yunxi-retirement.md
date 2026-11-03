@@ -43,6 +43,8 @@
 
 - `revision = 8a697d1e`，`public.yunxi_* = 0`，`public.surf_* = 16`，服务 active；
 - 启动日志有 `legacy yunxi_* 存储已退役` 与 `legacy 用量表已退役`，重启不会重建。
+- 2026-11-04 03:06 工坊用自部署通道发布 `89b0ef7a`（同代码 + README 单行）；
+  再次确认 `yunxi_* = 0`、`surf_* = 16`、服务 active。
 
 如果将来**回滚到 `5de41dc7` 或更早**，那个版本启动时会在 `public` 重建以下 **14 张空表**
 （只有结构、没有数据）；重跑 `scripts/retire-legacy-db.sh --yes` 即可再次清掉：
@@ -55,7 +57,7 @@ yunxi_dialogue_samples / yunxi_asset_versions / yunxi_asset_switches /
 yunxi_task_entries / yunxi_verifier_verdicts / yunxi_metrics_daily
 ```
 
-它们只有表结构、没有数据。当前 `8a697d1e` 已包含门禁，正常重启不会建表。
+它们只有表结构、没有数据。当前 `89b0ef7a`（与 `8a697d1e` 同一代码）已包含门禁，正常重启不会建表。
 
 ## 恢复
 
