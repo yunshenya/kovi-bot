@@ -266,6 +266,8 @@ async fn drive_chain(
             };
             session.host.cfg.deliver_outbound = true;
             session.host.cfg.instant_outbound = false;
+            session.host.cfg.attach_inbound_images =
+                crate::config::get().server_config().supports_vision();
             let mut completer = GatewayCompleter::new();
             let mut port = KoviPort::new(Arc::clone(&bot));
             match session
@@ -317,6 +319,8 @@ async fn drive_chain(
                 let Some(session) = slot.as_mut() else {
                     return first;
                 };
+                session.host.cfg.attach_inbound_images =
+                    crate::config::get().server_config().supports_vision();
                 let mut completer = GatewayCompleter::new();
                 let mut port = KoviPort::new(Arc::clone(&bot));
                 match session
@@ -439,6 +443,7 @@ pub(crate) async fn on_group_message(
         conversation_id: event.group_id,
         user_id: event.user_id,
         self_id: event.self_id,
+        message_id: i64::from(event.message_id),
         display_name,
         plain: event.borrow_text().unwrap_or_default().to_string(),
         segments: segs.clone(),
@@ -461,6 +466,7 @@ pub(crate) async fn on_private_message(
         conversation_id: event.user_id,
         user_id: event.user_id,
         self_id: event.self_id,
+        message_id: i64::from(event.message_id),
         display_name: event
             .sender
             .nickname

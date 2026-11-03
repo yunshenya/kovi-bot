@@ -20,6 +20,7 @@ fn msg() -> InboundMessage {
         conversation_id: 42,
         user_id: 10002,
         self_id: 90000,
+        message_id: 0,
         display_name: "乙".into(),
         plain: "芸汐在吗".into(),
         segments: Val::Arr(vec![]),

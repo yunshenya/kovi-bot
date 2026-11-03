@@ -19,6 +19,7 @@ use crate::js::{self, Val};
 use crate::memory_card::append_memory_inbox_event;
 use crate::memory_fold::flat_memory_paths;
 use crate::persona::RolePack;
+use crate::qq_port::reply_message_id;
 use crate::rng::Rng;
 use crate::rollout::{RolloutConfig, RolloutStage};
 use crate::runtime::{Decision, InboundMessage, Kind};
@@ -90,6 +91,10 @@ pub struct HostCfg {
     pub rollout: RolloutStage,
     /// Stage B group id. `None` admits no group on that stage.
     pub pilot_group: Option<i64>,
+    /// When the chat model accepts images, the agent loop fetches inbound and
+    /// quoted pictures (under the OneBot port's media cap) and puts the bytes
+    /// on the wake user message. Legacy stays off this path.
+    pub attach_inbound_images: bool,
 }
 
 impl HostCfg {
@@ -129,6 +134,7 @@ impl HostCfg {
             history_include_private: true,
             rollout: RolloutStage::Off,
             pilot_group: None,
+            attach_inbound_images: false,
         }
     }
 
@@ -263,6 +269,57 @@ impl Host {
             .or_insert_with(|| new_conversation(&pack))
     }
 
+    /// Store one inbound turn, including image locators and the quoted
+    /// message id. Bytes are fetched later, when the wake is sent.
+    fn record_inbound(
+        &mut self,
+        key: &str,
+        msg: &InboundMessage,
+        plain: &str,
+        sender_is_fish: bool,
+        now: f64,
+    ) {
+        let owner_label = format!(
+            "{}管理员（ownerQQ {}）",
+            admin_marker(&self.cfg.admin),
+            self.cfg.owner_qq
+        );
+        let text = if plain.is_empty() && social::segments_have_image(&msg.segments) {
+            "[图片]"
+        } else {
+            plain
+        };
+        let message_id = if msg.message_id == 0 {
+            String::new()
+        } else {
+            msg.message_id.to_string()
+        };
+        let reply_id = reply_message_id(&msg.segments)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let media = social::media_from_segments(&msg.segments);
+        let st = self.conv_mut(key);
+        let (recent, unread) = limits();
+        append_message(
+            st,
+            &msg.display_name,
+            text,
+            plain,
+            msg.quote_target_is_self,
+            msg.is_owner,
+            &message_id,
+            &reply_id,
+            &media,
+            &msg.user_id.to_string(),
+            &[],
+            sender_is_fish,
+            &owner_label,
+            now,
+            recent,
+            unread,
+        );
+    }
+
     pub fn handle_message(
         &mut self,
         msg: &InboundMessage,
@@ -318,7 +375,12 @@ impl Host {
             }
         }
         let plain = msg.plain.trim();
-        if plain.is_empty() && !msg.quote_target_is_self {
+        // A picture with no caption is still a message. Faces and mall
+        // stickers are not: those stay on the old empty-text drop.
+        if plain.is_empty()
+            && !msg.quote_target_is_self
+            && !social::segments_have_image(&msg.segments)
+        {
             return report(&key, Decision::Drop { reason: "empty" }, None, None);
         }
         self.note_inbox(store, msg, &key, now);
@@ -353,11 +415,6 @@ impl Host {
         if !self.engine_live() {
             return report(&key, Decision::Ingest, None, None);
         }
-        let owner_label = format!(
-            "{}管理员（ownerQQ {}）",
-            admin_marker(&self.cfg.admin),
-            self.cfg.owner_qq
-        );
         let sender_is_fish = !msg.is_owner
             && (fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish)
                 || self
@@ -368,26 +425,8 @@ impl Host {
                     .any(|id| id == &msg.user_id.to_string()));
         {
             let members = self.cfg.member_count;
-            let st = self.conv_mut(&key);
-            let (recent, unread) = limits();
-            append_message(
-                st,
-                &msg.display_name,
-                plain,
-                plain,
-                msg.quote_target_is_self,
-                msg.is_owner,
-                "",
-                &Val::Arr(vec![]),
-                &msg.user_id.to_string(),
-                &[],
-                sender_is_fish,
-                &owner_label,
-                now,
-                recent,
-                unread,
-            );
-            st.set("memberCount", Val::Num(members));
+            self.record_inbound(&key, msg, plain, sender_is_fish, now);
+            self.conv_mut(&key).set("memberCount", Val::Num(members));
         }
         if msg.kind == Kind::Group && self.cfg.slang_enabled {
             let mut win =
@@ -1022,11 +1061,21 @@ impl Host {
         key: &str,
         now: f64,
     ) {
-        let text = msg.plain.trim();
+        let plain = msg.plain.trim();
+        let has_image = social::segments_have_image(&msg.segments);
+        // The inbox used to require typed text, so a bare image never got
+        // here. Record it as a picture instead of dropping the turn.
+        let text = if plain.is_empty() && has_image {
+            "[图片]"
+        } else {
+            plain
+        };
         if text.is_empty() || text.starts_with('/') {
             return;
         }
-        if js::test(&js::regex(r"^\[(图片|表情|转发消息|拍一拍)\]", ""), text) {
+        if !(plain.is_empty() && has_image)
+            && js::test(&js::regex(r"^\[(图片|表情|转发消息|拍一拍)\]", ""), text)
+        {
             return;
         }
         let direct = msg.quote_target_is_self
@@ -1040,6 +1089,7 @@ impl Host {
         if !msg.is_owner {
             if msg.kind == Kind::Group
                 && !direct
+                && !(plain.is_empty() && has_image)
                 && !crate::memory_card::looks_noteworthy_message(
                     &Val::str(text),
                     &Val::obj().with(
@@ -1053,7 +1103,7 @@ impl Host {
             {
                 return;
             }
-            if msg.kind == Kind::Private && text.chars().count() < 8 {
+            if msg.kind == Kind::Private && !has_image && text.chars().count() < 8 {
                 return;
             }
         }
@@ -1273,32 +1323,7 @@ impl Host {
         }
         let sender_is_fish =
             !msg.is_owner && fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish);
-        let owner_label = format!(
-            "{}管理员（ownerQQ {}）",
-            admin_marker(&self.cfg.admin),
-            self.cfg.owner_qq
-        );
-        {
-            let st = self.conv_mut(key);
-            let (recent, unread) = limits();
-            append_message(
-                st,
-                &msg.display_name,
-                plain,
-                plain,
-                msg.quote_target_is_self,
-                msg.is_owner,
-                "",
-                &Val::Arr(vec![]),
-                &msg.user_id.to_string(),
-                &[],
-                sender_is_fish,
-                &owner_label,
-                now,
-                recent,
-                unread,
-            );
-        }
+        self.record_inbound(key, msg, plain, sender_is_fish, now);
         if !self
             .conversations
             .get(key)
@@ -1503,6 +1528,7 @@ mod tests {
             conversation_id: if kind == Kind::Private { uid } else { 42 },
             user_id: uid,
             self_id: 90000,
+            message_id: 0,
             display_name: name.into(),
             plain: text.into(),
             segments: Val::Arr(vec![]),
@@ -1568,5 +1594,66 @@ mod tests {
         );
         assert!(h.conversations.is_empty());
         assert!(store.read(crate::store::memory::FILE_INBOX).is_none());
+    }
+
+    #[test]
+    fn image_only_private_message_wakes_and_enters_the_inbox() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let blank = h.handle_message(&msg(Kind::Private, 10001, "甲", "   "), &mut store, now);
+        assert_eq!(
+            blank.decision,
+            Decision::Drop { reason: "empty" },
+            "whitespace is still empty"
+        );
+        assert!(store.read(crate::store::memory::FILE_INBOX).is_none());
+        assert!(h.conversations.is_empty());
+
+        let mut picture = msg(Kind::Private, 10001, "甲", "");
+        picture.message_id = 42;
+        picture.segments = Val::Arr(vec![
+            Val::obj()
+                .with("type", "image")
+                .with("data", Val::obj().with("file", "pic-1").with("url", "")),
+        ]);
+        let woke = h.handle_message(&picture, &mut store, now + 1_000.0);
+        match &woke.decision {
+            Decision::Wake { reason } => assert_eq!(reason, "bootstrap"),
+            other => panic!("image-only private should wake, got {other:?}"),
+        }
+        let inbox = store
+            .read(crate::store::memory::FILE_INBOX)
+            .unwrap_or_default();
+        assert!(
+            inbox.contains("[图片]"),
+            "image-only private should be ingested into the inbox: {inbox}"
+        );
+        let unread = h
+            .conversations
+            .get("private:10001")
+            .unwrap()
+            .get("unread")
+            .as_array()
+            .unwrap();
+        let last = unread.last().unwrap();
+        assert_eq!(last.get("text").as_str(), Some("[图片]"));
+        assert_eq!(last.get("messageId").as_str(), Some("42"));
+        assert_eq!(
+            last.get("media").as_array().unwrap()[0]
+                .get("file")
+                .as_str(),
+            Some("pic-1")
+        );
+
+        let _ = h.pump(now + 10_000.0);
+        let mut again = msg(Kind::Private, 10001, "甲", "");
+        again.message_id = 43;
+        again.segments = picture.segments.clone();
+        let later = h.handle_message(&again, &mut store, now + 20_000.0);
+        match &later.decision {
+            Decision::Wake { reason } => assert_eq!(reason, "private"),
+            other => panic!("a later image-only private should wake, got {other:?}"),
+        }
     }
 }
