@@ -18,8 +18,8 @@ use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, Provide
 use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
 
 use crate::host::llm::{
-    BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, is_model_error_response,
-    params_model_with_native_tools_chat_vision, tool_result_wire, with_purpose,
+    BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, complete_chat_vision,
+    is_model_error_response, tool_result_wire, with_purpose,
 };
 use crate::host::transport::{MessageDestination, MessageTransport, MessageTransportError};
 use crate::host::vision::VisionImage;
@@ -57,15 +57,7 @@ impl Completer for GatewayCompleter {
             }
             let payload = with_purpose(
                 "surf_wake",
-                params_model_with_native_tools_chat_vision(
-                    &mut messages,
-                    &extra,
-                    &specs,
-                    None,
-                    &images,
-                    None,
-                    None,
-                ),
+                complete_chat_vision(&mut messages, &extra, &specs, None, &images),
             )
             .await;
             if is_model_error_response(&payload.content) {

@@ -37,5 +37,5 @@ pub(crate) use wire::{
     tool_result_wire,
 };
 
-pub(crate) use gateway::params_model_with_native_tools_chat_vision;
+pub(crate) use gateway::complete_chat_vision;
 pub(crate) use trace::with_purpose;

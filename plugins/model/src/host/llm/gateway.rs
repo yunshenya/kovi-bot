@@ -56,18 +56,20 @@ pub(crate) async fn params_model_with_native_tools(
     .await
 }
 
-/// Surf wake turns. When `[server_config] supports_vision` is on, pictures
-/// ride this chat completion as `image_url` parts. They are not diverted to
-/// the separate vision provider, and a text-only model does not start a
-/// caption job. `engine = "legacy"` keeps [`params_model_with_native_tools`].
-pub(crate) async fn params_model_with_native_tools_chat_vision(
+/// surf 的模型调用入口：不出现任何 legacy 类型。
+///
+/// 签名里没有 `ReplyTicket`（打断票）也没有 `ThinkingReporter`（流式播报），
+/// 两者都固定传 `None`——surf 的回合由它自己的 agent loop 管，不需要宿主这两样。
+///
+/// 图片走 `VisionDelivery::ChatCompletionOnly`：`[server_config] supports_vision`
+/// 打开时它们作为 `image_url` 片段搭这次 chat completion，不转投独立的视觉
+/// provider，纯文本模型也不会因此起一个 caption 任务。
+pub(crate) async fn complete_chat_vision(
     messages: &mut [BotMemory],
     extra_wire: &[Value],
     tool_specs: &[Value],
     max_tokens: Option<u32>,
     vision_images: &[VisionImage],
-    progress: Option<Arc<ThinkingReporter>>,
-    reply_ticket: Option<ReplyTicket>,
 ) -> ModelPayload {
     params_model_with_native_tools_mode(
         messages,
@@ -75,8 +77,8 @@ pub(crate) async fn params_model_with_native_tools_chat_vision(
         tool_specs,
         max_tokens,
         vision_images,
-        progress,
-        reply_ticket,
+        None,
+        None,
         NativeToolStyle::None,
         VisionDelivery::ChatCompletionOnly,
     )
