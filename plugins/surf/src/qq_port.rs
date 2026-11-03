@@ -112,6 +112,11 @@ pub trait QqPort: Send {
         let _ = item;
         Box::pin(async { DeliverResult::Unsupported })
     }
+
+    /// Spend later [`QqQuery::Image`] fetches from the on-demand tool pool
+    /// instead of the wake-preload pool. Default is a no-op (test ports and
+    /// ports without a split budget ignore it).
+    fn prefer_tool_image_budget(&mut self) {}
 }
 
 /// Port that never reaches OneBot. Reply targets then resolve only from the

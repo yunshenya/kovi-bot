@@ -340,7 +340,8 @@ async fn drive_chain(
                         };
                         session.host.cfg.attach_inbound_images =
                             crate::config::get().server_config().supports_vision();
-                        let mut port = KoviPort::new(Arc::clone(&bot));
+                        // On-demand tool fetches must not share the wake preload budget.
+                        let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
                         let now = now_ms();
                         let prep =
                             surf::agent::resume_prep(&mut session.host, park, &mut port, now).await;
@@ -365,7 +366,8 @@ async fn drive_chain(
                         };
                         session.host.cfg.attach_inbound_images =
                             crate::config::get().server_config().supports_vision();
-                        let mut port = KoviPort::new(Arc::clone(&bot));
+                        // Tool image fetches get their own max_images_per_turn pool.
+                        let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
                         let now = now_ms();
                         let prep = surf::agent::absorb_completion(
                             &mut session.host,

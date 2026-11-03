@@ -322,3 +322,107 @@ async fn vision_attachment_stays_off_unless_the_host_asks_for_it() {
     .expect_done();
     assert!(completer.seen[0].is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_prefers_newest_message_images_when_budget_is_tight() {
+    let mut host = host();
+    let key = "group:42";
+    let mut st = surf::js::Val::obj();
+    st.set(
+        "unread",
+        surf::js::Val::Arr(vec![
+            surf::js::Val::obj()
+                .with("seq", 1_i64)
+                .with("messageId", "1")
+                .with(
+                    "media",
+                    surf::js::Val::Arr(vec![
+                        surf::js::Val::obj()
+                            .with("kind", "image")
+                            .with("file", "old-pic")
+                            .with("url", ""),
+                    ]),
+                ),
+            surf::js::Val::obj()
+                .with("seq", 2_i64)
+                .with("messageId", "2")
+                .with(
+                    "media",
+                    surf::js::Val::Arr(vec![
+                        surf::js::Val::obj()
+                            .with("kind", "image")
+                            .with("file", "new-pic")
+                            .with("url", ""),
+                    ]),
+                ),
+        ]),
+    );
+    host.conversations.insert(key.into(), st);
+
+    // BudgetPort returns success for the first Image query only.
+    let mut port = BudgetPort { left: 1 };
+    let images = surf::tools::load_wake_images(&mut host, &mut port, key).await;
+    assert_eq!(images.len(), 1);
+    let ids = host
+        .conversations
+        .get(key)
+        .unwrap()
+        .get("wakeAttachedImageMessageIds");
+    let ids: Vec<_> = ids.as_array().unwrap_or(&[]).to_vec();
+    assert_eq!(
+        ids.iter()
+            .map(|v| v.to_string_or_empty())
+            .collect::<Vec<_>>(),
+        vec!["2".to_string()],
+        "newest message should win the single wake slot, got {ids:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qq_get_message_images_reports_already_in_context_without_refetch() {
+    let mut host = host();
+    let mut picture = message(Kind::Private, 10001, 10001, "", true);
+    picture.message_id = 42;
+    picture.segments = Val::Arr(vec![image_segment("pic-1")]);
+    let (key, prompt, now) = wake(&mut host, &picture);
+    let tok = token(&host, &key);
+    let mut port = surf::qq_port::MapPort::default();
+    port.images
+        .insert("pic-1".into(), ("image/png".into(), TINY_PNG.into()));
+    let mut completer = Recording {
+        seen: Vec::new(),
+        turns: vec![Completion {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "img".into(),
+                name: "qq_get_message_images".into(),
+                arguments: serde_json::json!({
+                    "key": key,
+                    "token": tok,
+                    "messageId": "42"
+                }),
+            }],
+            finish_reason: Some("tool_calls".into()),
+            usage: Some(ProviderUsage {
+                prompt_tokens: 10.0,
+                completion_tokens: 5.0,
+                cached_tokens: 0.0,
+            }),
+            model: "deepseek-flash".into(),
+        }],
+    };
+    run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    // Wake attached the picture; second completion still has it.
+    assert_eq!(completer.seen[0].len(), 1);
+    assert_eq!(completer.seen[1].len(), 1);
+}
