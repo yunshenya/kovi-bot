@@ -70,7 +70,6 @@ mod traffic;
 mod understanding;
 mod vision;
 mod world_model;
-mod world_sensors;
 
 pub use admin::AdminConfig;
 pub use agent_runs::AgentRunConfig;
@@ -102,7 +101,6 @@ pub use tools::{McpServerConfig, ToolsConfig};
 pub use understanding::UnderstandingConfig;
 pub use vision::VisionConfig;
 pub use world_model::WorldModelConfig;
-pub use world_sensors::{WorldSensorConfig, WorldSensorsConfig};
 
 /// 全局配置实例
 ///
@@ -189,8 +187,6 @@ pub struct ModelConfig {
     agent_tasks: AgentTaskConfig,
     /// 通用持久化 Agent Run 配置。
     agent_runs: AgentRunConfig,
-    /// 世界传感器框架配置（默认关闭，增量化）。
-    world_sensors: WorldSensorsConfig,
     /// World Model v4 运行时配置（shadow 模式，默认关闭）。
     world_model: WorldModelConfig,
     /// 梗账本配置（许诺/常驻梗/记仇的结构化有界状态）。
@@ -278,7 +274,6 @@ impl ModelConfig {
         self.later_followup.validate()?;
         self.agent_tasks.validate()?;
         self.agent_runs.validate()?;
-        self.world_sensors.validate()?;
         self.world_model.validate()?;
         self.gag_ledger.validate()?;
         self.vision.validate()?;
@@ -463,10 +458,6 @@ impl ModelConfig {
 
     pub fn agent_runs(&self) -> &AgentRunConfig {
         &self.agent_runs
-    }
-
-    pub fn world_sensors(&self) -> &WorldSensorsConfig {
-        &self.world_sensors
     }
 
     pub fn world_model(&self) -> &WorldModelConfig {

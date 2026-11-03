@@ -640,7 +640,7 @@ impl WorldModel {
         Ok(())
     }
 
-    pub fn apply_entity_update(
+    pub(crate) fn apply_entity_update(
         &mut self,
         proposal: EntityUpdateProposal,
     ) -> Result<EntityId, WorldValidationError> {

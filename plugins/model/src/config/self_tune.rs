@@ -207,7 +207,7 @@ const KEYS: &[TuneKey] = &[
 ];
 
 /// 宿主执行面。即使将来有人把它们写进 [`KEYS`]，这里仍然拒绝。
-const HOST_EXECUTION_PREFIXES: &[&str] = &["world_sensors.sensors", "tools.mcp_servers"];
+const HOST_EXECUTION_PREFIXES: &[&str] = &["tools.mcp_servers"];
 
 #[cfg(test)]
 pub(crate) fn paths() -> impl Iterator<Item = &'static str> {
@@ -308,8 +308,6 @@ mod tests {
             "admin.token",
             "tools.mcp_servers",
             "tools.mcp_servers.0.command",
-            "world_sensors.sensors",
-            "world_sensors.sensors.0.command",
             "bot.conf.toml",
             "bot.conf.override.toml",
         ] {

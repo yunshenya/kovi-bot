@@ -14,9 +14,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use yunxi_core::PersonId;
 use yunxi_core::world_model::{
-    EntityKind, EntityUpdateAction, EntityUpdateProposal, ObservationDraft, ObservationId,
-    ObservationKind, ObservationPayload, ObservationSource, SocialSceneKind, SocialSceneUpdate,
-    StateProperty, WorldModel, WorldScope,
+    ObservationDraft, ObservationId, ObservationKind, ObservationPayload, ObservationSource,
+    SocialSceneKind, SocialSceneUpdate, WorldModel, WorldScope,
 };
 
 const WORLD_LOG_PREFIX: &str = "[YUNXI_WORLD]";
@@ -300,58 +299,6 @@ pub(crate) fn record_observation(
                 );
             }
             Err(error) => eprintln!("{WORLD_LOG_PREFIX} observe failed: {error}"),
-        }
-    });
-}
-
-/// Record a deterministic entity-property update (host/tool availability,
-/// owner state) without needing the model to propose anything.
-pub(crate) fn record_entity_property(
-    kind: EntityKind,
-    linked_person: Option<PersonId>,
-    linked_conversation: Option<yunxi_core::ConversationId>,
-    key: &str,
-    value: &str,
-    confidence: f32,
-) {
-    with_world(|world, _max_scenes| {
-        let now = chrono::Utc::now();
-        let proposal = match EntityUpdateProposal::new(
-            None,
-            kind,
-            linked_person,
-            linked_conversation,
-            confidence,
-            vec![EntityUpdateAction::Set(
-                match StateProperty::new(
-                    key,
-                    value,
-                    confidence,
-                    ObservationSource::SystemState,
-                    now,
-                    None,
-                ) {
-                    Ok(property) => property,
-                    Err(error) => {
-                        eprintln!("{WORLD_LOG_PREFIX} entity property rejected: {error}");
-                        return;
-                    }
-                },
-            )],
-            now,
-        ) {
-            Ok(proposal) => proposal,
-            Err(error) => {
-                eprintln!("{WORLD_LOG_PREFIX} entity proposal rejected: {error}");
-                return;
-            }
-        };
-        match world.apply_entity_update(proposal) {
-            Ok(_entity_id) => println!(
-                "{WORLD_LOG_PREFIX} entity_update kind={kind:?} key={key} version={}",
-                world.version()
-            ),
-            Err(error) => eprintln!("{WORLD_LOG_PREFIX} entity update failed: {error}"),
         }
     });
 }

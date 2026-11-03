@@ -99,7 +99,6 @@ mod vision_router;
 mod voice_reply;
 // 芸汐唱歌（本机歌声合成服务：逐字 TTS + PSOLA 变调对齐音符）
 mod sing_reply;
-mod world_sensors;
 pub(crate) mod yunxi;
 
 /// Entry point for the offline persona-distillation candidate extractor.
@@ -1296,14 +1295,6 @@ async fn main() {
             }
         });
 
-        let world_sensor_bot = Arc::clone(&proactive_bot);
-        kovi::tokio::spawn(async move {
-            if !legacy_engine() {
-                return;
-            }
-            world_sensors::start_scheduler(world_sensor_bot).await;
-        });
-
         // World Model v4 只喂 legacy 链路；surf 有自己的 ctx/purpose 组装。
         // 持久化是独立策略，失败也不阻塞对话。
         kovi::tokio::spawn(async move {
@@ -2259,11 +2250,11 @@ mod tests {
         remove_ready_marker_at(&path).expect("应清理临时标记");
         assert!(!path.exists());
         // 清理必须容忍"本来就不存在"——启动路径无条件先清一次。
-        assert!(
+        assert_eq!(
             remove_ready_marker_at(&path)
                 .expect_err("重复清理应报 NotFound")
-                .kind()
-                == std::io::ErrorKind::NotFound
+                .kind(),
+            std::io::ErrorKind::NotFound
         );
     }
 }
