@@ -239,6 +239,34 @@ pub struct TurnReport {
     pub prompt: Option<String>,
 }
 
+/// After a restart, held sends older than this are dropped instead of delivered.
+///
+/// A held send is normally drained within the same turn (seconds). Persisting it
+/// across a restart is useful only if the restart is immediate; replaying a
+/// ten-minute-old message out of nowhere is worse than losing it.
+const HELD_OUTBOUND_MAX_AGE_MS: f64 = 10.0 * 60_000.0;
+
+/// Drop held-outbound items whose `at` is older than the restart grace window.
+/// Returns how many were dropped (items without a usable `at` count as stale).
+fn prune_stale_held_outbound(st: &mut Val, now: f64) -> usize {
+    let Some(items) = st.get("heldOutbound").as_array() else {
+        return 0;
+    };
+    let kept: Vec<Val> = items
+        .iter()
+        .filter(|item| {
+            let at = item.get("at").to_number();
+            at.is_finite() && now - at <= HELD_OUTBOUND_MAX_AGE_MS
+        })
+        .cloned()
+        .collect();
+    let dropped = items.len() - kept.len();
+    if dropped > 0 {
+        st.set("heldOutbound", Val::Arr(kept));
+    }
+    dropped
+}
+
 impl Host {
     pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send + Sync>) -> Self {
         let matcher = pack.address_matcher();
@@ -1086,6 +1114,12 @@ impl Host {
     /// behind the dead loop is re-armed. Returns whether stale state was reset.
     pub fn restore_conversation(&mut self, key: &str, mut st: Val, now: f64) -> bool {
         pacing::clear_process_timers(&mut st);
+        let dropped = prune_stale_held_outbound(&mut st, now);
+        if dropped > 0 {
+            tracing::warn!(
+                "surf: 重启后丢弃 {dropped} 条超过 10 分钟的暂存发送，不把过时内容补发出去"
+            );
+        }
         let stale = st.get("agentBusy").is_true() || st.get("pendingWait").is_object();
         if stale {
             st.set("agentBusy", Val::Bool(false));
@@ -1866,6 +1900,35 @@ mod tests {
         assert!(!h.restore_conversation("private:10001", st, 5000.0));
         let got = h.conversations.get("private:10001").unwrap();
         assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+    }
+
+    /// 重启时超过 10 分钟的暂存发送必须丢弃：补发等于把过时内容突然发出去。
+    ///
+    /// 变异：把 `prune_stale_held_outbound` 的过滤条件改成恒真 ⇒ 两条都留下，本条红。
+    #[test]
+    fn restore_drops_stale_held_outbound_but_keeps_recent() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set(
+            "heldOutbound",
+            Val::Arr(vec![
+                Val::obj().with("at", 1_000.0).with("status", "held"),
+                Val::obj().with("at", 699_000.0).with("status", "held"),
+            ]),
+        );
+        h.restore_conversation("private:10001", st, 700_000.0);
+        let held = h
+            .conversations
+            .get("private:10001")
+            .and_then(|st| {
+                st.get("heldOutbound")
+                    .as_array()
+                    .map(|items| items.to_vec())
+            })
+            .expect("heldOutbound 应存在");
+        assert_eq!(held.len(), 1, "只保留 10 分钟内的那条");
+        assert_eq!(held[0].get("at").to_number(), 699_000.0);
     }
 
     /// 忙碌期间到达的消息被压进 `pendingWakeReasons`；回合结束后必须释放。
