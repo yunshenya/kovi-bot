@@ -234,6 +234,15 @@ fn normalize_duckduckgo_url(raw_url: &str) -> Option<String> {
 /// 网页正文抓取：先做 SSRF 校验，再把连接钉在校验过的地址上（关闭 DNS rebinding 窗口）。
 async fn fetch_page(raw_url: &str, max_chars: usize) -> Result<String> {
     let url = validate_public_url(raw_url)?;
+    fetch_page_with_url(url, max_chars).await
+}
+
+/// 已经过 `validate_public_url` 的 URL 走这里。
+///
+/// 拆出来是为了让测试能直接驱动"重定向策略"这一层：测试用的本地服务器在
+/// 127.0.0.1 上，必然过不了公网校验；这里只验证**客户端不会跟随 302**，
+/// 校验本身由 `validate_public_url` 的用例覆盖。
+async fn fetch_page_with_url(url: url::Url, max_chars: usize) -> Result<String> {
     let client = pinned_client(&url).await?;
     let response = client
         .get(url.as_str())
@@ -309,41 +318,51 @@ fn validate_public_url(raw_url: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+/// 构造**不跟随重定向**、不使用系统代理的抓取客户端。
+///
+/// 两条分支必须用同一条重定向策略：IP 字面量曾经直接返回共享的 `CLIENT`
+/// （默认跟随最多 10 跳），于是 `http://<攻击者公网 IP>/x` 只要回一个
+/// `302 Location: http://169.254.169.254/...`，抓取就会跟到内网去。
+/// 域名分支一直是对的，IP 分支是漏的那一半。
 async fn pinned_client(url: &url::Url) -> Result<reqwest::Client> {
     use url::Host;
-    let host = match url.host().ok_or_else(|| anyhow!("URL 缺少主机名"))? {
-        Host::Domain(host) => host,
-        Host::Ipv4(_) | Host::Ipv6(_) => return Ok(CLIENT.clone()),
-    };
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("URL 缺少端口"))?;
-    let addresses = kovi::tokio::time::timeout(
-        Duration::from_secs(5),
-        kovi::tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| anyhow!("解析网页主机超时"))?
-    .map_err(|_| anyhow!("无法解析网页主机"))?;
-    let mut first = None;
-    for address in addresses {
-        if !crate::public_ip::is_public_ip(address.ip()) {
-            return Err(anyhow!("网页主机解析到了内网 IP"));
-        }
-        if first.is_none() {
-            first = Some(address);
-        }
-    }
-    let Some(address) = first else {
-        return Err(anyhow!("网页主机没有可用的公网地址"));
-    };
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        // URL 保留原域名用于 Host/SNI，只固定底层连接地址。
-        .resolve_to_addrs(host, &[address])
+        .timeout(Duration::from_secs(15));
+
+    let builder = match url.host().ok_or_else(|| anyhow!("URL 缺少主机名"))? {
+        // 字面量地址不需要解析，也不能跟随重定向；公网性已由调用方校验。
+        Host::Ipv4(_) | Host::Ipv6(_) => builder,
+        Host::Domain(host) => {
+            let port = url
+                .port_or_known_default()
+                .ok_or_else(|| anyhow!("URL 缺少端口"))?;
+            let addresses = kovi::tokio::time::timeout(
+                Duration::from_secs(5),
+                kovi::tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| anyhow!("解析网页主机超时"))?
+            .map_err(|_| anyhow!("无法解析网页主机"))?;
+            let mut first = None;
+            for address in addresses {
+                if !crate::public_ip::is_public_ip(address.ip()) {
+                    return Err(anyhow!("网页主机解析到了内网 IP"));
+                }
+                if first.is_none() {
+                    first = Some(address);
+                }
+            }
+            let Some(address) = first else {
+                return Err(anyhow!("网页主机没有可用的公网地址"));
+            };
+            // URL 保留原域名用于 Host/SNI，只固定底层连接地址。
+            builder.resolve_to_addrs(host, &[address])
+        }
+    };
+    builder
         .build()
         .map_err(|error| anyhow!("无法创建固定解析的网页客户端: {error}"))
 }
@@ -385,6 +404,8 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 mod tests {
     use super::{format_brave_results, format_duckduckgo_results, normalize_duckduckgo_url};
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn fetch_rejects_local_and_internal_targets() {
@@ -435,6 +456,44 @@ mod tests {
             normalize_duckduckgo_url("https://example.com/y").as_deref(),
             Some("https://example.com/y")
         );
+    }
+
+    /// IP 字面量分支必须同样不跟随重定向。
+    ///
+    /// 变异：把 `pinned_client` 的 `Host::Ipv4(_) | Host::Ipv6(_)` 分支改回
+    /// `return Ok(CLIENT.clone())`，目标服务器会收到请求，本用例变红。
+    #[tokio::test]
+    async fn ip_literal_redirects_are_not_followed() {
+        let target = TcpListener::bind("127.0.0.1:0").expect("target listener");
+        let target_port = target.local_addr().expect("target addr").port();
+        let redirect = TcpListener::bind("127.0.0.1:0").expect("redirect listener");
+        let redirect_port = redirect.local_addr().expect("redirect addr").port();
+
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/secret\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut stream, _) = redirect.accept().expect("redirect accept");
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(response.as_bytes())
+                .expect("redirect write");
+        });
+
+        let url = url::Url::parse(&format!("http://127.0.0.1:{redirect_port}/start")).expect("url");
+        let result = super::fetch_page_with_url(url, 1_000).await;
+        redirect_thread.join().expect("redirect thread");
+
+        target.set_nonblocking(true).expect("nonblocking");
+        let followed = target.accept().is_ok();
+        assert!(
+            !followed,
+            "web_fetch 不应跟随 IP 字面量 URL 的 302 到内网地址"
+        );
+        let error = result.expect_err("302 不是 2xx，应返回错误");
+        assert!(error.to_string().contains("302"), "{error}");
     }
 
     #[test]
