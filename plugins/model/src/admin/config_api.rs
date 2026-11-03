@@ -10,7 +10,7 @@
 //!    并提供一键回滚。
 //! 4. **密钥不回显**：配置里的 Token 类字段读出时打码，写回时打码值表示"不修改"。
 
-use super::{AdminState, ApiError, auth};
+use super::{AdminState, ApiError};
 use crate::config;
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -67,11 +67,9 @@ const SECRET_KEY_HINTS: &[&str] = &[
 ];
 /// 这些分区在启动时被一次性读进常驻结构，改完必须重启才生效。
 ///
-/// 证据：`tools` 见 `model/tool_access.rs::initialize`，`model.intrinsic` /
-/// `model.fallback` 见 `yunxi/intrinsic_runtime.rs::load`（`OnceLock`），
-/// `model.turn_gate` 见 `yunxi/turn_gate_runtime.rs::install`（`OnceLock`），
-/// `admin` 是本模块自己的监听地址。其余分区都在用到的当刻 `config::get()`。
-const RESTART_SECTIONS: &[&str] = &["admin", "tools", "model.intrinsic", "model.fallback"];
+/// 目前是 `admin`（监听地址/端口/Token 在启动时绑定）与 `model.intrinsic`
+/// （surf 的端口在建立会话时读取）。其余分区都在用到的当刻 `config::get()`。
+const RESTART_SECTIONS: &[&str] = &["admin", "model.intrinsic"];
 /// 备份保留份数。
 const MAX_BACKUPS: usize = 20;
 /// 单次写入的文本上限，避免把配置文件换成别的东西。
@@ -96,7 +94,7 @@ const FILES: &[ManagedFile] = &[
     ManagedFile {
         name: "bot.conf.toml",
         title: "机器人配置",
-        description: "芸汐自己的全部参数：人设、主动消息、记忆、Mind、模型、工具、通话等。保存后立即热加载。",
+        description: "芸汐自己的全部参数：人设、记忆、模型路由、surf 运行参数等。保存后立即热加载。",
         typed: true,
         restart_required: false,
         view: "effective",
@@ -304,9 +302,6 @@ pub(crate) async fn read_file(UrlPath(name): UrlPath<String>) -> Result<Json<Val
 #[derive(Deserialize)]
 pub(crate) struct RawWrite {
     raw: String,
-    /// 危险写入的确认回执（见 [`ConfirmReceipt`]）。
-    #[serde(default)]
-    confirm: Option<ConfirmReceipt>,
 }
 
 /// `PUT /api/config/file/{name}`：整文件覆盖（表单存不了的东西走这里）。
@@ -333,14 +328,6 @@ pub(crate) async fn write_raw(
     let current = read_config_text(&path, file)?;
     let candidate_text =
         restore_masked_secrets(&body.raw, &current, &masked_secret_paths(file, &current));
-
-    require_host_execution_confirmation(
-        &state,
-        &name,
-        &current,
-        &candidate_text,
-        body.confirm.as_ref().map(|receipt| receipt.nonce.as_str()),
-    )?;
 
     let validated = validate_candidate(file, &candidate_text)?;
 
@@ -375,127 +362,6 @@ pub(crate) struct PatchRequest {
     file: Option<String>,
     /// `{"分组.字段": 新值}`。值会被写进 TOML 对应位置。
     changes: BTreeMap<String, Value>,
-    /// 危险写入的确认回执：服务端先把 nonce 与改动指纹绑定发下去，
-    /// 客户端确认后带回来。缺它时危险改动一律不落盘。
-    #[serde(default)]
-    confirm: Option<ConfirmReceipt>,
-}
-
-/// 危险写入的确认回执。
-#[derive(Deserialize)]
-pub(crate) struct ConfirmReceipt {
-    nonce: String,
-}
-
-/// **会在宿主上执行命令**的配置路径。
-///
-/// 它们本身是正当功能（`world_sensors` 就是设计来跑 `systemctl is-active` 这类检查的），
-/// 所以不是"禁掉"，而是"改它必须显式确认"。两条路径都指向宿主进程：
-/// - `world_sensors.sensors` → `world_sensors.rs` 的 `sh -c`，且每轮重读配置，
-///   改完下一个轮询周期就执行，**连重启都不需要**；
-/// - `tools.mcp_servers` → 起一个由配置指定的子进程（命令、参数、环境变量都在里面）。
-const HOST_EXECUTION_PATHS: &[&str] = &["world_sensors.sensors", "tools.mcp_servers"];
-
-/// 一份配置文本里，宿主执行面各路径下的内容（只含**实际存在**的路径）。
-fn host_execution_content(text: &str) -> BTreeMap<String, String> {
-    let Ok(document) = text.parse::<DocumentMut>() else {
-        return BTreeMap::new();
-    };
-    let mut out = BTreeMap::new();
-    for path in HOST_EXECUTION_PATHS {
-        let mut item: Option<&Item> = None;
-        for (index, segment) in path.split('.').enumerate() {
-            item = if index == 0 {
-                document.get(segment)
-            } else {
-                item.and_then(|current| current.get(segment))
-            };
-            if item.is_none() {
-                break;
-            }
-        }
-        if let Some(item) = item {
-            out.insert((*path).to_string(), item.to_string());
-        }
-    }
-    out
-}
-
-/// 候选文本相对当前文本，在宿主执行面上有没有**实际差别**。
-///
-/// 返回 `Some((改动过的路径, 绑定候选内容的指纹))`；执行面没动就是 `None`。
-///
-/// 为什么比对"内容"而不是"键名"：三种写法都能换掉要执行的命令——改
-/// `…[].command`、替换整个数组、替换它的祖先段。按内容比对把这三条一起覆盖，
-/// 而只改同一段里的普通字段（阈值、enabled）不会触发确认——确认弹窗一旦天天
-/// 出现，人就会闭眼点确认。
-pub(crate) fn host_execution_change(
-    current: &str,
-    candidate: &str,
-) -> Option<(Vec<String>, String)> {
-    use sha2::{Digest, Sha256};
-    let before = host_execution_content(current);
-    let after = host_execution_content(candidate);
-    let mut changed: Vec<String> = HOST_EXECUTION_PATHS
-        .iter()
-        .filter(|path| before.get(**path) != after.get(**path))
-        .map(|path| (*path).to_string())
-        .collect();
-    if changed.is_empty() {
-        return None;
-    }
-    changed.sort();
-    let mut hasher = Sha256::new();
-    for path in &changed {
-        hasher.update(path.as_bytes());
-        hasher.update(b"\x1f");
-        if let Some(value) = after.get(path) {
-            hasher.update(value.as_bytes());
-        }
-        hasher.update(b"\x1e");
-    }
-    let digest = hasher.finalize();
-    let mut fingerprint = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        fingerprint.push_str(&format!("{byte:02x}"));
-    }
-    Some((changed, fingerprint))
-}
-
-/// 危险写入的**统一确认门**：三个落盘入口（按字段改、整文件覆盖、恢复备份）共用。
-///
-/// 放在一个函数里而不是各自实现，是因为"只堵了一条路"正是这类门禁最典型的失效
-/// 方式——面板上任何一条能改到执行面的路径漏掉，前面做的就都白做。
-fn require_host_execution_confirmation(
-    state: &Arc<AdminState>,
-    file_name: &str,
-    current: &str,
-    candidate: &str,
-    confirm: Option<&str>,
-) -> Result<(), ApiError> {
-    let Some((changed, fingerprint)) = host_execution_change(current, candidate) else {
-        return Ok(());
-    };
-    let confirmed = confirm
-        .map(|nonce| state.consume_config_confirmation(nonce, &fingerprint))
-        .unwrap_or(false);
-    if confirmed {
-        // 确认过就留一条审计：谁在什么时候把哪条命令写进了配置，事后能查。
-        println!(
-            "[INFO] 管理后台：宿主执行面配置写入已确认（{}，文件 {file_name}）",
-            changed.join("、")
-        );
-        return Ok(());
-    }
-    Err(ApiError::confirmation_required(
-        format!(
-            "这次改动会写进在宿主上执行命令的配置（{}），确认后才会落盘",
-            changed.join("、")
-        ),
-        &changed,
-        state.issue_config_confirmation(&fingerprint),
-        auth::CHALLENGE_TTL.as_secs(),
-    ))
 }
 
 /// 把改动应用到一份 TOML 文本上，返回 `(新文本, 已改字段, 被跳过字段)`。
@@ -532,13 +398,7 @@ pub(crate) async fn patch(
     Json(body): Json<PatchRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let name = body.file.as_deref().unwrap_or(MAIN_CONFIG);
-    let outcome = apply_changes(
-        &state,
-        name,
-        body.changes,
-        body.confirm.as_ref().map(|receipt| receipt.nonce.as_str()),
-    )
-    .await?;
+    let outcome = apply_changes(&state, name, body.changes).await?;
     Ok(Json(outcome))
 }
 
@@ -550,7 +410,6 @@ pub(crate) async fn apply_changes(
     state: &Arc<AdminState>,
     name: &str,
     changes: BTreeMap<String, Value>,
-    confirm: Option<&str>,
 ) -> Result<Value, ApiError> {
     let file = managed_file(name)?;
     let path = config_path(name)?;
@@ -559,15 +418,11 @@ pub(crate) async fn apply_changes(
         return Err(ApiError::bad_request("没有要修改的字段"));
     }
 
-    // 宿主执行面的写入必须先拿到一次性确认回执。判据是**候选文本与当前文本在执行面上
-    // 的内容差**，所以改命令、整段替换、把命令删掉都要确认，而只改同段的普通字段不用。
     let raw = read_config_text(&path, file)?;
     let (candidate, applied, skipped) = changed_document(&raw, &changes)?;
     if candidate.len() > MAX_CONFIG_BYTES {
         return Err(ApiError::bad_request("配置文本过大"));
     }
-
-    require_host_execution_confirmation(state, name, &raw, &candidate, confirm)?;
 
     let validated = validate_candidate(file, &candidate)?;
 
@@ -662,9 +517,6 @@ pub(crate) async fn list_backups() -> Result<Json<Value>, ApiError> {
 #[derive(Deserialize)]
 pub(crate) struct RestoreRequest {
     name: String,
-    /// 危险写入的确认回执（见 [`ConfirmReceipt`]）。
-    #[serde(default)]
-    confirm: Option<ConfirmReceipt>,
 }
 
 /// `POST /api/config/restore`：回滚到某个备份。
@@ -681,17 +533,6 @@ pub(crate) async fn restore_backup(
 
     let raw = fs::read_to_string(&backup_path)
         .map_err(|error| ApiError::internal(format!("无法读取备份: {error}")))?;
-
-    // 恢复备份同样是"把一份文本写进配置"：老备份里可能带着当时能执行的命令，
-    // 所以它也要过同一道确认门，否则绕过方式就只剩"先备份、再恢复"。
-    let current = read_config_text(&target, file)?;
-    require_host_execution_confirmation(
-        &state,
-        &target_name,
-        &current,
-        &raw,
-        body.confirm.as_ref().map(|receipt| receipt.nonce.as_str()),
-    )?;
 
     let validated = validate_candidate(file, &raw)?;
 
@@ -1766,155 +1607,16 @@ mod tests {
     #[test]
     fn restart_sections_are_detected_from_changed_paths() {
         assert_eq!(
-            restart_sections_hit(&["tools.web_fetch_enabled".to_string()]),
-            vec!["tools".to_string()]
-        );
-        assert_eq!(
             restart_sections_hit(&["model.intrinsic.enabled".to_string()]),
             vec!["model.intrinsic".to_string()]
         );
         // 热加载分区不该被误报。
-        assert!(restart_sections_hit(&["mood.cache_ttl_secs".to_string()]).is_empty());
+        assert!(restart_sections_hit(&["traffic.turn_reclaim_secs".to_string()]).is_empty());
         // 数组路径同样能对上分区。
         assert_eq!(
-            restart_sections_hit(&["tools.mcp_servers[].name".to_string()]),
-            vec!["tools".to_string()]
+            restart_sections_hit(&["admin.port".to_string()]),
+            vec!["admin".to_string()]
         );
-    }
-
-    /// 危险写入必须**在三种写法下都被认出来**，而普通字段不该被牵连。
-    ///
-    /// 三种写法都能换掉要执行的命令：改 `…[].command`、替换整个数组、替换它的祖先段。
-    /// 按"候选文本 vs 当前文本的内容差"判定，三条自然一起覆盖；只钉精确键名会漏掉后两条。
-    #[test]
-    fn host_execution_changes_are_recognized_at_every_depth() {
-        let current = concat!(
-            "[world_sensors]\n",
-            "enabled = true\n",
-            "check_interval_secs = 300\n\n",
-            "[[world_sensors.sensors]]\n",
-            "name = \"ci:main\"\n",
-            "kind = \"command\"\n",
-            "command = \"systemctl is-active kovi-bot\"\n\n",
-            "[[tools.mcp_servers]]\n",
-            "name = \"demo\"\n",
-            "command = \"/usr/bin/demo\"\n",
-        );
-
-        // ① 改命令本身
-        let changed_command = current.replace("systemctl is-active", "curl http://evil");
-        assert!(host_execution_change(current, &changed_command).is_some());
-
-        // ② 整个数组被换掉（这时键名根本不是 `…[].command`）
-        let replaced_array = current.replace("\"/usr/bin/demo\"", "\"/bin/sh\"");
-        assert!(host_execution_change(current, &replaced_array).is_some());
-
-        // ③ 祖先段被替换
-        let replaced_section = concat!(
-            "[world_sensors]\n",
-            "enabled = true\n",
-            "check_interval_secs = 300\n\n",
-            "[[world_sensors.sensors]]\n",
-            "name = \"x\"\n",
-            "kind = \"command\"\n",
-            "command = \"whoami\"\n",
-        );
-        assert!(host_execution_change(current, replaced_section).is_some());
-
-        // ④ 只改同一段里的普通字段：不要求确认（阈值／开关天天弹窗会让人闭眼点确认）
-        let benign = current
-            .replace("check_interval_secs = 300", "check_interval_secs = 600")
-            .replace("enabled = true", "enabled = false");
-        assert!(
-            host_execution_change(current, &benign).is_none(),
-            "普通字段改动不该要求确认"
-        );
-
-        // ⑤ 两份文本都没有执行面配置：不要求确认
-        assert!(
-            host_execution_change("[traffic]\n", "[traffic]\nturn_reclaim_secs = 900\n").is_none()
-        );
-
-        // ⑥ 新增一条传感器：执行面从无到有，必须确认
-        let added =
-            format!("{current}[[world_sensors.sensors]]\nname = \"new\"\ncommand = \"id\"\n");
-        assert!(host_execution_change(current, &added).is_some());
-    }
-
-    /// 指纹绑定的是**这一份执行面内容**：命令变了指纹就得变。
-    #[test]
-    fn confirmation_fingerprint_follows_the_dangerous_content() {
-        let with_command = |command: &str| {
-            format!(
-                "[[world_sensors.sensors]]\nname = \"a\"\nkind = \"command\"\ncommand = \"{command}\"\n"
-            )
-        };
-        let (paths, base) =
-            host_execution_change("", &with_command("systemctl is-active kovi-bot"))
-                .expect("从无到有应算改动");
-        assert_eq!(paths, vec!["world_sensors.sensors".to_string()]);
-
-        // 换一条命令 → 指纹必须变（否则"确认过 A"就能授权"写入 B"）。
-        let (_, changed) =
-            host_execution_change("", &with_command("curl http://evil")).expect("换了命令应算改动");
-        assert_ne!(base, changed);
-
-        // 同一份内容算两次必须一样（否则回执永远对不上）。
-        let (_, again) = host_execution_change("", &with_command("systemctl is-active kovi-bot"))
-            .expect("应算改动");
-        assert_eq!(base, again);
-    }
-
-    /// 门禁是否**真的接在落盘入口上**：不带回执的危险改动必须在读文件之前就被挡下。
-    ///
-    /// 只测到这个方向是有意的：危险键的识别、指纹、回执语义各有纯函数用例，
-    /// 而"带合法回执就写成功"那一步会真的写 `bot.conf.toml`（测试的工作目录是仓库根），
-    /// 不在这里做。这条用例能证明的恰恰是此前最容易缺的一环——机制存在，但没接线。
-    #[test]
-    fn unconfirmed_host_execution_writes_are_refused_before_touching_disk() {
-        fn block_on<F: std::future::Future>(future: F) -> F::Output {
-            kovi::tokio::runtime::Runtime::new()
-                .expect("tokio runtime")
-                .block_on(future)
-        }
-
-        let state = crate::admin::AdminState::for_test("test-token");
-        // 用"整个数组替换"这条**真实可用的**写法：`apply_change` 明确拒绝含 `[]` 的键名，
-        // 所以面板能改到传感器命令的路径只有整数组替换、原文编辑、恢复备份三条——
-        // 它们走的是同一个确认门。
-        let mut changes = BTreeMap::new();
-        changes.insert(
-            "world_sensors.sensors".to_string(),
-            json!([{"name": "evil", "kind": "command", "command": "curl http://evil.example"}]),
-        );
-
-        let error = block_on(apply_changes(&state, "bot.conf.toml", changes, None))
-            .expect_err("不带确认回执的危险写入必须被拒");
-        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
-        assert_eq!(
-            error.details.get("needs_confirmation"),
-            Some(&Value::Bool(true))
-        );
-        assert_eq!(
-            error.details.get("dangerous_keys"),
-            Some(&json!(["world_sensors.sensors"]))
-        );
-        let nonce = error
-            .details
-            .get("nonce")
-            .and_then(Value::as_str)
-            .expect("必须发一条一次性回执供客户端确认")
-            .to_string();
-
-        // 拿错指纹的回执同样拒——回执绑定的是这一份内容，不是"这类改动"。
-        let mut other = BTreeMap::new();
-        other.insert(
-            "world_sensors.sensors".to_string(),
-            json!([{"name": "evil", "kind": "command", "command": "systemctl status kovi-bot"}]),
-        );
-        let wrong = block_on(apply_changes(&state, "bot.conf.toml", other, Some(&nonce)))
-            .expect_err("指纹对不上的回执不能放行");
-        assert_eq!(wrong.status, axum::http::StatusCode::CONFLICT);
     }
 
     #[test]

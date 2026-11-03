@@ -83,8 +83,8 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>   # 服务器上跑时先做
 生产环境的 `current/` 是只读发布目录，网页上的改动写不进去也不该写进去。后台为此多了一层
 **运行时覆盖配置** `bot.conf.override.toml`（放在 `KOVI_READY_FILE` 所在的运行时目录，
 `YUNXI_CONFIG_OVERRIDE` 可改路径）：它叠在主配置之上、同名参数以它为准，发布新版本不会把它
-冲掉，保存后立即热加载。`tools` / `model.intrinsic` / `model.fallback` / `model.turn_gate` /
-`admin` 这几段是启动时一次性读进常驻结构的，改完需要重启进程，页面上会明确标出来。
+冲掉，保存后立即热加载。`model.intrinsic` / `admin` 这几段是启动时读进常驻结构的，
+改完需要重启进程，页面上会明确标出来。
 
 后台等同于机器人自身的控制面，因此默认拒绝监听非回环地址；确实需要远程访问时设置
 `admin.allow_non_loopback = true`，并只暴露在受控私网、VPN 或反向代理之后。
@@ -94,5 +94,5 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>   # 服务器上跑时先做
 ## 与机器人的关系
 
 后台等同于机器人自身的控制面，它写的是同一份配置、同一份记忆——没有"另一套真相"。
-改配置前会自动备份并可一键回滚；`tools` / `model.intrinsic` / `model.fallback` /
-`model.turn_gate` / `admin` 这几段是启动时读进常驻结构的，改完需要重启。
+改配置前会自动备份并可一键回滚；`model.intrinsic` / `admin` 这几段
+是启动时读进常驻结构的，改完需要重启。

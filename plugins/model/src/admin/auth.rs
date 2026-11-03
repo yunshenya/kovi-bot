@@ -28,86 +28,46 @@ const LOCKOUT_MAX: Duration = Duration::from_secs(15 * 60);
 const MAX_SESSIONS: usize = 64;
 /// 一个来源 IP 的失败记录最多保留多久。
 const FAILURE_TTL: Duration = Duration::from_secs(30 * 60);
-/// 登录挑战的有效期。危险写入的确认回执同用这个时长。
+/// 登录挑战的有效期。
 pub(crate) const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 /// 同时最多保留多少个未使用的挑战。
 const MAX_CHALLENGES: usize = 64;
 
-/// 一次性挑战的用途域。
-///
-/// 登录挑战与危险写入的确认回执共用同一张表，但**两者不可互换**：登录 nonce 拿去
-/// 确认配置写入、或把确认回执拿去登录，都必须失败。混用的后果不是"少一道门"——
-/// 确认回执本来就要发到浏览器，能当登录凭据用等于把 Token 绕过去了。
-#[derive(Clone, PartialEq, Eq)]
-enum ChallengeScope {
-    /// 登录：客户端用 `sha256(nonce + ":" + token)` 证明它持有 Token。
-    Login,
-    /// 危险配置写入的确认：把被改内容的指纹绑进 nonce。
-    ConfigChange(String),
-}
-
-/// 一次性登录挑战。
-///
-/// 浏览器先用 `sha256(nonce + ":" + token)` 做应答，服务端再算一遍比对，
-/// 于是**原始 Token 不上网**（参考实现里 NapCat 也做客户端摘要）。nonce 单次
-/// 使用且两分钟过期，因此抓到的应答无法重放。取不到 `crypto.subtle` 的老浏览器
-/// 会退回明文提交，此时至少还有回环监听与失败限速兜底。
+/// 登录用的一次性挑战表。
 #[derive(Default)]
 pub(crate) struct Challenges {
-    inner: Mutex<HashMap<String, (Instant, ChallengeScope)>>,
+    inner: Mutex<HashMap<String, Instant>>,
 }
 
 impl Challenges {
-    fn issue_for(&self, scope: ChallengeScope) -> String {
+    /// 签发一个登录挑战（单次使用，`CHALLENGE_TTL` 过期）。
+    pub(crate) fn issue(&self) -> String {
         let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         if let Ok(mut guard) = self.inner.lock() {
             let now = Instant::now();
-            guard.retain(|_, (expires_at, _)| *expires_at > now);
+            guard.retain(|_, expires_at| *expires_at > now);
             if guard.len() >= MAX_CHALLENGES
                 && let Some(oldest) = guard
                     .iter()
-                    .min_by_key(|(_, (expires_at, _))| *expires_at)
+                    .min_by_key(|(_, expires_at)| **expires_at)
                     .map(|(nonce, _)| nonce.clone())
             {
                 guard.remove(&oldest);
             }
-            guard.insert(nonce.clone(), (now + CHALLENGE_TTL, scope));
+            guard.insert(nonce.clone(), now + CHALLENGE_TTL);
         }
         nonce
     }
 
-    fn consume_for(&self, nonce: &str, expected: &ChallengeScope) -> bool {
+    /// 校验并消费一个挑战；过期、未知或重复使用都返回 false。
+    fn consume(&self, nonce: &str) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
         match guard.remove(nonce) {
-            // 用途域对不上也算用掉了：nonce 已从表里摘除，不能拿它再试另一条路。
-            Some((expires_at, scope)) => expires_at > Instant::now() && scope == *expected,
+            Some(expires_at) => expires_at > Instant::now(),
             None => false,
         }
-    }
-
-    pub(crate) fn issue(&self) -> String {
-        self.issue_for(ChallengeScope::Login)
-    }
-
-    /// 为一个**具体的改动指纹**签发确认回执：换一份改动就换一个 nonce，
-    /// 于是"确认"针对的是这一次写入，而不是"以后这类写入都放行"。
-    pub(crate) fn issue_for_config_change(&self, fingerprint: &str) -> String {
-        self.issue_for(ChallengeScope::ConfigChange(fingerprint.to_string()))
-    }
-
-    /// 校验并消费一个挑战；过期、未知或重复使用都返回 false。
-    fn consume(&self, nonce: &str) -> bool {
-        self.consume_for(nonce, &ChallengeScope::Login)
-    }
-
-    /// 校验并消费一个**绑定到指定改动指纹**的确认回执。
-    pub(crate) fn consume_config_change(&self, nonce: &str, fingerprint: &str) -> bool {
-        self.consume_for(
-            nonce,
-            &ChallengeScope::ConfigChange(fingerprint.to_string()),
-        )
     }
 }
 
@@ -475,40 +435,12 @@ mod tests {
         assert!(!sessions.touch(&id));
     }
 
-    /// 确认回执的四个必须性质：绑定指纹、单次使用、与登录挑战双向不通用。
-    ///
-    /// 放在这里而不是 config_api：`Challenges` 的用途域是私有的，这条性质属于
-    /// 挑战本身。混用的后果不是"少一道门"——确认回执本来就要发到浏览器，
-    /// 能当登录凭据用等于把 Token 绕过去了。
     #[test]
-    fn config_change_receipts_are_bound_single_use_and_scoped() {
+    fn login_nonces_are_single_use() {
         let challenges = Challenges::default();
-
-        // 指纹对不上：拒绝。
-        let nonce = challenges.issue_for_config_change("指纹A");
-        assert!(!challenges.consume_config_change(&nonce, "指纹B"));
-
-        // 用途域不匹配也拒绝，且**nonce 已被摘除**：一次误用不留可重试的凭据。
-        // 这条偏严是有意的——两条路都要求先过鉴权，误用只可能来自代码写错，
-        // 那时"安静地失效"比"留着再试一次"好。
-        let login_nonce = challenges.issue();
-        assert!(!challenges.consume_config_change(&login_nonce, "指纹A"));
-        assert!(
-            !challenges.consume(&login_nonce),
-            "被误用过的 nonce 不该还能用"
-        );
-        // 正常签发的登录 nonce 照常可用。
-        let fresh_login = challenges.issue();
-        assert!(challenges.consume(&fresh_login));
-
-        // 正常路径通过，且只能用一次。
-        let ok_nonce = challenges.issue_for_config_change("指纹A");
-        assert!(challenges.consume_config_change(&ok_nonce, "指纹A"));
-        assert!(!challenges.consume_config_change(&ok_nonce, "指纹A"));
-
-        // 反过来：确认回执不能当登录凭据。
-        let config_nonce = challenges.issue_for_config_change("指纹A");
-        assert!(!challenges.consume(&config_nonce));
+        let nonce = challenges.issue();
+        assert!(challenges.consume(&nonce));
+        assert!(!challenges.consume(&nonce), "同一个 nonce 不能重放");
     }
 
     #[test]

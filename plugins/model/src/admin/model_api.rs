@@ -216,7 +216,7 @@ pub(crate) async fn apply(
         return Err(ApiError::bad_request("模型名不能为空"));
     }
     let changes = profile.changes();
-    let outcome = config_api::apply_changes(&state, TARGET_CONFIG, changes, None).await?;
+    let outcome = config_api::apply_changes(&state, TARGET_CONFIG, changes).await?;
 
     // 存档案是可选的第二步：先让设置生效，再记下来，顺序反了会留下"档案里有、配置里没有"。
     let saved = match request

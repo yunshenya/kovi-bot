@@ -971,7 +971,7 @@
         h('dd', { class: model.has_key ? 'ok-text' : 'warn-text', text: model.key_source_text || '未知' }),
         h('dt', { text: '本地能力' }),
         h('dd', {
-          text: `Intrinsic ${model.intrinsic_enabled ? '启用' : '关闭'} · TurnGate ${model.turn_gate_mode || '—'}`,
+          text: `Intrinsic ${model.intrinsic_enabled ? '启用' : '关闭'}`,
         })),
       h('div', { class: 'cap-block' },
         h('div', { class: 'cap-title', text: '表达能力' }),
@@ -1457,7 +1457,7 @@
         hint ? h('div', { class: 'field-hint', text: hint }) : null));
   }
 
-  /** 数组元素的路径形如 `tools.mcp_servers[].name`，是否"写进文件"取决于数组本身。 */
+  /** 数组元素的路径形如 `section.items[].name`，是否"写进文件"取决于数组本身。 */
   function filePrefix(docPath) {
     const index = docPath.indexOf('[]');
     return index === -1 ? docPath : docPath.slice(0, index).replace(/\.$/, '');
@@ -1507,30 +1507,9 @@
     return bar;
   }
 
-  /** 提交配置改动；遇到"要确认的危险写入"时问一次，确认后带一次性回执重投。
-   *
-   *  服务端是硬门：不带回执时它**一个字节都不写**，所以这里的弹窗只是把服务端的
-   *  要求翻译成人话。回执与这次改动的内容绑定、两分钟过期、只能用一次。 */
-  async function postConfigPatch(changes, nonce) {
-    const body = { file: config.name, changes };
-    if (nonce) body.confirm = { nonce };
-    try {
-      return await api('/api/config/patch', { method: 'POST', body });
-    } catch (problem) {
-      const details = problem.details;
-      if (!details || !details.needs_confirmation) throw problem;
-      const keys = (details.dangerous_keys || []).join('\n· ');
-      const ok = window.confirm(
-        '这次改动会写进「在宿主上执行命令」的配置：\n\n· ' + keys
-        + '\n\n· 保存后机器人所在主机会按新内容执行它们；world_sensors 下一个轮询周期'
-        + '就生效，连重启都不需要\n'
-        + '· 确认只对这一次改动有效，改别的内容要重新确认\n\n确认写入？');
-      if (!ok) {
-        toast('已取消：这次改动没有写入任何内容', 'warn', 6000);
-        return null;
-      }
-      return postConfigPatch(changes, details.nonce);
-    }
+  /** 提交配置改动。 */
+  async function postConfigPatch(changes) {
+    return api('/api/config/patch', { method: 'POST', body: { file: config.name, changes } });
   }
 
   async function saveConfig() {
@@ -1538,7 +1517,6 @@
     for (const [key, value] of config.dirty) changes[key.replace(/\.\d+(?=\.|$)/g, '[]')] = value;
     try {
       const result = await postConfigPatch(changes);
-      if (!result) return;
       config.dirty.clear();
       // 保存会写一份备份，左栏「备份 (N)」得跟着变。
       config.staleFiles = true;
@@ -1713,27 +1691,6 @@
 
   // 原始 TOML 编辑器
 
-  /** 服务端要求确认时问一次，确认后带一次性回执重投（三条写盘路径共用）。
-   *
-   *  服务端是硬门：不带回执它一个字节都不写。回执与这次要写入的执行面内容绑定、
-   *  两分钟过期、只能用一次，所以"确认"针对的是这一份内容。 */
-  async function withHostExecutionConfirmation(run) {
-    try {
-      return { result: await run(null) };
-    } catch (problem) {
-      const details = problem.details;
-      if (!details || !details.needs_confirmation) throw problem;
-      const keys = (details.dangerous_keys || []).join('\n· ');
-      const ok = window.confirm(
-        '这次改动会写进「在宿主上执行命令」的配置：\n\n· ' + keys
-        + '\n\n· 保存后机器人所在主机会按新内容执行它们；world_sensors 下一个轮询周期'
-        + '就生效，连重启都不需要\n'
-        + '· 确认只对这一次内容有效，改了内容要重新确认\n\n确认写入？');
-      if (!ok) return { cancelled: true };
-      return { result: await run(details.nonce) };
-    }
-  }
-
   function openRawEditor() {
     const area = h('textarea', { class: 'textarea', spellcheck: 'false', value: config.data.raw });
     openModal(`原始 TOML · ${config.name}`, area,
@@ -1742,14 +1699,9 @@
         onclick: async (event) => {
           event.target.disabled = true;
           try {
-            const outcome = await withHostExecutionConfirmation((nonce) => api(
+            const result = await api(
               `/api/config/file/${encodeURIComponent(config.name)}`,
-              { method: 'PUT', body: nonce ? { raw: area.value, confirm: { nonce } } : { raw: area.value } }));
-            if (outcome.cancelled) {
-              toast('已取消：这次改动没有写入任何内容', 'warn', 6000);
-              return;
-            }
-            const result = outcome.result;
+              { method: 'PUT', body: { raw: area.value } });
             closeModal();
             await loadConfigFile(config.name);
             await renderConfigPage();
@@ -1779,13 +1731,7 @@
           onclick: async () => {
             if (!confirm(`确定回滚到 ${backup.name}？当前内容会先备份。`)) return;
             try {
-              const outcome = await withHostExecutionConfirmation((nonce) => api(
-                '/api/config/restore',
-                { method: 'POST', body: nonce ? { name: backup.name, confirm: { nonce } } : { name: backup.name } }));
-              if (outcome.cancelled) {
-                toast('已取消：没有回滚任何内容', 'warn', 6000);
-                return;
-              }
+              await api('/api/config/restore', { method: 'POST', body: { name: backup.name } });
               closeModal();
               await loadConfigFile(config.name);
               await renderConfigPage();

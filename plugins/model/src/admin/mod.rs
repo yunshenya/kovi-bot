@@ -25,8 +25,6 @@ mod status_api;
 mod task_api;
 mod truth_api;
 
-/// 主人确认后的窄域自调：和按字段 patch 同一条覆盖写入。
-/// 给聊天任务那一侧用：把 Core 本轮的状态迁移记进诊断环（面板上读得到）。
 mod sticker_api;
 mod token;
 
@@ -128,21 +126,6 @@ impl AdminState {
             .unwrap_or_default()
     }
 
-    /// 为一次**危险配置写入**签发确认回执。
-    ///
-    /// 为什么要有这道门：`world_sensors.sensors[].command` 与 `tools.mcp_servers[].command`
-    /// 都会在宿主上起进程，一次误点、一个被诱导的会话、一次粘贴错行，后果都不是"配置错了"
-    /// 而是"宿主上执行了别人的命令"。确认回执把"人要为此点一次头"变成服务端的硬要求，
-    /// 而不是前端的一个可选弹窗。
-    pub(crate) fn issue_config_confirmation(&self, fingerprint: &str) -> String {
-        self.challenges.issue_for_config_change(fingerprint)
-    }
-
-    /// 消费确认回执：指纹对不上、过期、重复使用、或拿的是登录 nonce 都返回 false。
-    pub(crate) fn consume_config_confirmation(&self, nonce: &str, fingerprint: &str) -> bool {
-        self.challenges.consume_config_change(nonce, fingerprint)
-    }
-
     pub(crate) fn token_matches(&self, candidate: &str) -> bool {
         // 配置失误导致 Token 为空时，绝不能退化成"空 Token 就能登录"。
         if self.token.is_empty() || candidate.is_empty() {
@@ -216,31 +199,6 @@ impl ApiError {
     /// 乐观并发冲突：调用方拿着过期的文件版本提交改动。
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::plain(StatusCode::CONFLICT, message)
-    }
-
-    /// 需要显式确认才能落盘的写入（当前只有"会在宿主上执行命令的配置键"）。
-    ///
-    /// 用 409 而不是 200 + 标志位：**这次请求什么都没写**，把它回成成功会让脚本、
-    /// 日志与页面提示三处都以为改完了。回执 nonce 与被改内容的指纹绑定、单次使用、
-    /// 两分钟过期，所以"确认"针对的是这一份改动，不是"以后都允许"。
-    pub(crate) fn confirmation_required(
-        message: impl Into<String>,
-        dangerous_keys: &[String],
-        nonce: String,
-        expires_in_seconds: u64,
-    ) -> Self {
-        let mut error = Self::plain(StatusCode::CONFLICT, message);
-        error
-            .details
-            .insert("needs_confirmation".to_string(), json!(true));
-        error
-            .details
-            .insert("dangerous_keys".to_string(), json!(dangerous_keys));
-        error.details.insert("nonce".to_string(), json!(nonce));
-        error
-            .details
-            .insert("expires_in_seconds".to_string(), json!(expires_in_seconds));
-        error
     }
 
     /// 服务暂时不可用，且**原因本身就是给运维看的**（例如数据库连接池还没起来）。

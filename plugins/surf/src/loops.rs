@@ -40,7 +40,7 @@ const HOUR: f64 = 60.0 * MINUTE;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PurposeScan {
-    /// Loops are off (`engine = "legacy"`) or this pass does not apply.
+    /// 主动扫描关闭（`purpose_enabled = false`），或这一轮不适用。
     Off,
     Skip {
         reason: String,
