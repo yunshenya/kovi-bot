@@ -259,6 +259,9 @@ pub fn candidate_from_onebot(raw: &Val, self_id: &str, owner_qq: &str) -> Option
     if let Some(reply) = reply_message_id(raw.get("message")) {
         candidate.set("replyMessageId", Val::str(reply.to_string()));
     }
+    if crate::pacing::segment_mentions_self(raw.get("message"), self_id) {
+        candidate.set("atSelf", Val::Bool(true));
+    }
     Some(candidate)
 }
 
@@ -307,6 +310,7 @@ pub fn append_picked(
             .with("plain", plain)
             .with("tail", tail)
             .with("quoteTargetIsSelf", false)
+            .with("atSelf", candidate.get("atSelf").is_true())
             .with("isOwner", is_owner)
             .with("ownerLabel", if is_owner { owner_label } else { "" })
             .with("isSelf", is_self)

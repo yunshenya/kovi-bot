@@ -169,7 +169,7 @@ async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() 
 #[tokio::test(flavor = "multi_thread")]
 async fn quoted_image_is_loaded_with_get_msg_and_a_face_is_not() {
     let mut host = host();
-    let mut msg = message(Kind::Group, 42, 10002, "看这张", false);
+    let mut msg = message(Kind::Group, 42, 10002, "芸汐看这张", false);
     msg.message_id = 8;
     msg.segments = Val::Arr(vec![
         Val::obj()
@@ -274,7 +274,7 @@ async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_port_image_budget_stops_further_fetches() {
     let mut host = host();
-    let mut msg = message(Kind::Group, 42, 10002, "两张图", false);
+    let mut msg = message(Kind::Group, 42, 10002, "芸汐两张图", false);
     msg.segments = Val::Arr(vec![image_segment("a"), image_segment("b")]);
     let (key, prompt, now) = wake(&mut host, &msg);
     let mut completer = Recording {

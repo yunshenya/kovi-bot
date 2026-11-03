@@ -18,6 +18,7 @@ use crate::journal::owner_audit;
 use crate::js::{self, Val};
 use crate::memory_card::append_memory_inbox_event;
 use crate::memory_fold::flat_memory_paths;
+use crate::pacing;
 use crate::persona::RolePack;
 use crate::qq_port::reply_message_id;
 use crate::rng::Rng;
@@ -318,6 +319,216 @@ impl Host {
             recent,
             unread,
         );
+        if pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string()) {
+            stamp_last_at_self(st);
+        }
+    }
+
+    /// Cold group lines do not spend a bootstrap wake. The first message that
+    /// actually calls her still carries the bootstrap prompt, once.
+    fn choose_wake(
+        &mut self,
+        msg: &InboundMessage,
+        plain: &str,
+        addressed: bool,
+        now: f64,
+    ) -> TurnReport {
+        let key = msg.key();
+        let bootstrap_pending = !self
+            .conversations
+            .get(&key)
+            .unwrap()
+            .get("bootstrapSent")
+            .is_true();
+        if bootstrap_pending && (msg.kind != Kind::Group || addressed) {
+            self.conversations
+                .get_mut(&key)
+                .unwrap()
+                .set("bootstrapSent", Val::Bool(true));
+            let wait = self.schedule(&key, "bootstrap", now);
+            return report(
+                &key,
+                Decision::Wake {
+                    reason: "bootstrap".into(),
+                },
+                wait,
+                None,
+            );
+        }
+        let reason = self.trigger(msg, plain, now);
+        if let Some(reason) = reason {
+            if bootstrap_pending && pacing::cold_bootstrap_skips(&reason) {
+                return report(&key, Decision::Ingest, None, None);
+            }
+            if closure::closure_suppresses_wake(
+                self.conversations.get(&key).unwrap().get("closure"),
+                Some(&reason),
+                now,
+            ) {
+                return report(
+                    &key,
+                    Decision::Blocked {
+                        gate: "closureCooldown",
+                        detail: reason,
+                    },
+                    None,
+                    None,
+                );
+            }
+            let reason = if bootstrap_pending {
+                self.conversations
+                    .get_mut(&key)
+                    .unwrap()
+                    .set("bootstrapSent", Val::Bool(true));
+                "bootstrap".to_string()
+            } else {
+                reason
+            };
+            let wait = self.schedule(&key, &reason, now);
+            return report(&key, Decision::Wake { reason }, wait, None);
+        }
+        report(&key, Decision::Ingest, None, None)
+    }
+
+    fn observe_pacing(&mut self, key: &str, addressed: bool) {
+        if !key.starts_with("group:") {
+            return;
+        }
+        let Some(st) = self.conversations.get_mut(key) else {
+            return;
+        };
+        if addressed {
+            pacing::clear_reply_check(st);
+        } else {
+            pacing::note_undirected(st);
+        }
+    }
+
+    pub(crate) fn arm_reply_check(&mut self, key: &str, now: f64) {
+        let suppressed = self.conversations.get(key).is_some_and(|st| {
+            closure::closure_suppresses_wake(st.get("closure"), Some("replyCheck"), now)
+        });
+        if suppressed {
+            return;
+        }
+        let Some(st) = self.conversations.get_mut(key) else {
+            return;
+        };
+        pacing::arm_reply_check(st, now);
+    }
+
+    /// Reply checks, proactive chances, and finite-sleep timeouts. Message
+    /// batch windows stay on [`Self::schedule`]; these timers fire as soon as
+    /// they are due so a later quiet stretch cannot reopen them.
+    fn arm_due_pacing(&mut self, now: f64) {
+        if !self.engine_live() {
+            return;
+        }
+        let keys: Vec<String> = self.conversations.keys().cloned().collect();
+        for key in keys {
+            let reply = self
+                .conversations
+                .get(&key)
+                .map(|st| pacing::reply_check_action(st, now))
+                .unwrap_or(pacing::ReplyCheck::Keep);
+            match reply {
+                pacing::ReplyCheck::Keep => {}
+                pacing::ReplyCheck::Drop => {
+                    if let Some(st) = self.conversations.get_mut(&key) {
+                        pacing::clear_reply_check(st);
+                    }
+                }
+                pacing::ReplyCheck::Fire => {
+                    let suppressed = self.conversations.get(&key).is_some_and(|st| {
+                        closure::closure_suppresses_wake(st.get("closure"), Some("replyCheck"), now)
+                    });
+                    let armed = !suppressed && self.arm_immediate(&key, "replyCheck", now);
+                    if (suppressed || armed)
+                        && let Some(st) = self.conversations.get_mut(&key)
+                    {
+                        pacing::clear_reply_check(st);
+                    }
+                }
+            }
+            let timeout = self
+                .conversations
+                .get(&key)
+                .is_some_and(|st| pacing::timeout_due(st, now));
+            if timeout {
+                let _ = self.arm_immediate(&key, "timeout", now);
+            }
+            if !key.starts_with("group:") {
+                continue;
+            }
+            let bootstrapped = self
+                .conversations
+                .get(&key)
+                .is_some_and(|st| st.get("bootstrapSent").is_true());
+            if !bootstrapped {
+                continue;
+            }
+            let needs_roll = self.conversations.get(&key).is_some_and(|st| {
+                let next = st.get("proactiveNextCheckAt").to_number();
+                next > 0.0 && now >= next
+            });
+            let roll = if needs_roll {
+                Some(self.rng.as_mut().random())
+            } else {
+                None
+            };
+            let fire = {
+                let Some(st) = self.conversations.get_mut(&key) else {
+                    continue;
+                };
+                let busy = st.get("agentBusy").is_true()
+                    || st.get("pendingWait").is_object()
+                    || (!st.get("pendingWakeReason").to_string_or_empty().is_empty()
+                        && st.get("pendingWakeDueAt").to_number() > now);
+                let suppressed = closure::closure_suppresses_wake(
+                    st.get("closure"),
+                    Some("proactiveCheck"),
+                    now,
+                );
+                pacing::poll_proactive(st, now, roll, busy, suppressed)
+            };
+            if fire {
+                let _ = self.arm_immediate(&key, "proactiveCheck", now);
+            }
+        }
+    }
+
+    /// Put a timer wake on the pump queue without the message batch window.
+    fn arm_immediate(&mut self, key: &str, reason: &str, now: f64) -> bool {
+        let Some(st) = self.conversations.get_mut(key) else {
+            return false;
+        };
+        if st.get("agentBusy").is_true() || st.get("pendingWait").is_object() {
+            return false;
+        }
+        let pending = st.get("pendingWakeReason").to_string_or_empty();
+        let due = st.get("pendingWakeDueAt").to_number();
+        if !pending.is_empty() && due > 0.0 {
+            let pending_base = pending.split(':').next().unwrap_or("");
+            let new_base = reason.split(':').next().unwrap_or("");
+            let pending_timer = matches!(
+                pending_base,
+                "replyCheck" | "proactiveCheck" | "timeout" | "history"
+            );
+            let new_timer = matches!(
+                new_base,
+                "replyCheck" | "proactiveCheck" | "timeout" | "history"
+            );
+            if (pending_timer || !new_timer)
+                && wake_priority_v2(&Val::str(reason))
+                    > wake_priority_v2(&Val::str(pending.as_str()))
+            {
+                st.set("pendingWakeReason", Val::str(reason));
+            }
+            return true;
+        }
+        st.set("pendingWakeReason", Val::str(reason));
+        st.set("pendingWakeDueAt", Val::Num(now));
+        true
     }
 
     pub fn handle_message(
@@ -490,52 +701,16 @@ impl Host {
             }
         }
         self.reopen(&key, plain, msg.quote_target_is_self, directed, now);
-        let bootstrap = !self
-            .conversations
-            .get(&key)
-            .unwrap()
-            .get("bootstrapSent")
-            .is_true();
-        if bootstrap {
-            self.conversations
-                .get_mut(&key)
-                .unwrap()
-                .set("bootstrapSent", Val::Bool(true));
-            let wait = self.schedule(&key, "bootstrap", now);
-            return report(
-                &key,
-                Decision::Wake {
-                    reason: "bootstrap".into(),
-                },
-                wait,
-                None,
-            );
-        }
-        let reason = self.trigger(msg, plain, now);
-        if let Some(reason) = reason {
-            if closure::closure_suppresses_wake(
-                self.conversations.get(&key).unwrap().get("closure"),
-                Some(&reason),
-                now,
-            ) {
-                return report(
-                    &key,
-                    Decision::Blocked {
-                        gate: "closureCooldown",
-                        detail: reason,
-                    },
-                    None,
-                    None,
-                );
-            }
-            let wait = self.schedule(&key, &reason, now);
-            return report(&key, Decision::Wake { reason }, wait, None);
-        }
-        report(&key, Decision::Ingest, None, None)
+        let addressed = msg.kind != Kind::Group
+            || directed
+            || pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string());
+        self.observe_pacing(&key, addressed);
+        self.choose_wake(msg, plain, addressed, now)
     }
 
     /// Close batch windows and rate-limit retries whose due time has arrived.
     pub fn pump(&mut self, now: f64) -> Vec<TurnReport> {
+        self.arm_due_pacing(now);
         let keys: Vec<String> = self.conversations.keys().cloned().collect();
         let mut out = Vec::new();
         for key in keys {
@@ -709,6 +884,8 @@ impl Host {
             st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
             st.set("preSleepWaitObservedAt", Val::Num(0.0));
             st.set("preSleepWaitAccumMs", Val::Num(0.0));
+            st.set("pacingSpeakHold", Val::Bool(false));
+            st.set("wakeConfigTouches", Val::Num(0.0));
             let mut times = st
                 .get("wakeTimes")
                 .as_array()
@@ -805,6 +982,7 @@ impl Host {
     /// waiter survives a restart, so both are cleared and any wake deferred
     /// behind the dead loop is re-armed. Returns whether stale state was reset.
     pub fn restore_conversation(&mut self, key: &str, mut st: Val, now: f64) -> bool {
+        pacing::clear_process_timers(&mut st);
         let stale = st.get("agentBusy").is_true() || st.get("pendingWait").is_object();
         if stale {
             st.set("agentBusy", Val::Bool(false));
@@ -847,6 +1025,9 @@ impl Host {
 
     fn schedule(&mut self, key: &str, reason: &str, now: f64) -> Option<f64> {
         let st = self.conversations.get_mut(key).unwrap();
+        if reason != "replyCheck" {
+            pacing::clear_reply_check(st);
+        }
         if st.get("agentBusy").is_true() {
             let mut reasons = st
                 .get("pendingWakeReasons")
@@ -1341,13 +1522,23 @@ impl Host {
         let sender_is_fish =
             !msg.is_owner && fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish);
         self.record_inbound(key, msg, plain, sender_is_fish, now);
-        if !self
+        let addressed = msg.kind != Kind::Group
+            || msg.quote_target_is_self
+            || pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string())
+            || self.matcher.is_direct_address(
+                &Val::str(plain),
+                &Val::str(msg.self_id.to_string()),
+                msg.kind.as_str(),
+                &self.pack.name.to_lowercase(),
+            );
+        self.observe_pacing(key, addressed);
+        let bootstrap_pending = !self
             .conversations
             .get(key)
             .unwrap()
             .get("bootstrapSent")
-            .is_true()
-        {
+            .is_true();
+        if bootstrap_pending && (msg.kind != Kind::Group || addressed) {
             self.conversations
                 .get_mut(key)
                 .unwrap()
@@ -1496,6 +1687,16 @@ enum Admit {
     List,
 }
 
+fn stamp_last_at_self(st: &mut Val) {
+    for field in ["unread", "recentMessages"] {
+        let mut items = social::array_of(st.get(field));
+        if let Some(last) = items.last_mut() {
+            last.set("atSelf", Val::Bool(true));
+        }
+        st.set(field, Val::Arr(items));
+    }
+}
+
 fn report(
     key: &str,
     decision: Decision,
@@ -1600,12 +1801,25 @@ mod tests {
         h.memory_prompt = "【记忆卡 · 测试】甲喝过水".into();
         let mut store = InMemoryMemoryCardStore::new();
         let now = 1_793_000_000_000.0;
-        let first = h.handle_message(&msg(Kind::Group, 10002, "乙", "今天好热"), &mut store, now);
+        let cold = h.handle_message(&msg(Kind::Group, 10002, "乙", "有什么用"), &mut store, now);
+        assert_eq!(cold.decision, Decision::Ingest);
+        assert!(
+            !h.conversations
+                .get("group:42")
+                .unwrap()
+                .get("bootstrapSent")
+                .is_true()
+        );
+        let first = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "芸汐在吗"),
+            &mut store,
+            now + 1_000.0,
+        );
         assert!(matches!(first.decision, Decision::Wake { ref reason } if reason == "bootstrap"));
         assert!(first.prompt.is_none());
         assert!(first.batch_wait_ms.unwrap() >= 1000.0);
-        assert!(h.pump(now).is_empty(), "window still open");
-        let fired = h.pump(now + 8000.0);
+        assert!(h.pump(now + 1_000.0).is_empty(), "window still open");
+        let fired = h.pump(now + 9_000.0);
         assert_eq!(fired.len(), 1);
         let prompt = fired[0].prompt.clone().unwrap();
         assert!(prompt.contains("【引导唤醒】"), "{prompt}");
@@ -1614,7 +1828,7 @@ mod tests {
         assert!(prompt.contains("【会话令牌】"));
         let saved = social::export_conversation(h.conversations.get("group:42").unwrap());
         assert!(saved.get("bootstrapSent").is_true());
-        assert_eq!(saved.get("recentMessages").as_array().unwrap().len(), 1);
+        assert_eq!(saved.get("recentMessages").as_array().unwrap().len(), 2);
         assert!(!saved.get("agentToken").to_string_or_empty().is_empty());
         // Inbox recorded the group line (noteworthy? "今天好热" may not be). Direct? no.
         // Owner line is always recorded.
@@ -1632,6 +1846,87 @@ mod tests {
                 .read(crate::store::memory::FILE_INBOX)
                 .unwrap_or_default()
                 .contains("记得喝水")
+        );
+    }
+
+    #[test]
+    fn reply_check_drops_when_the_group_moves_on_and_fires_when_it_stays_quiet() {
+        let mut quiet = host(vec![]);
+        quiet.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let _ = quiet.handle_message(&msg(Kind::Group, 10002, "乙", "芸汐在吗"), &mut store, now);
+        let _ = quiet.pump(now + 8_000.0);
+        quiet
+            .conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("wakeTimes", Val::Arr(vec![]));
+        quiet.arm_reply_check("group:42", now + 8_000.0);
+        let fired = quiet.pump(now + 8_000.0 + crate::constants::AUTO_REPLY_CHECK_MS);
+        assert!(
+            fired.iter().any(|report| matches!(
+                &report.decision,
+                Decision::Wake { reason } if reason == "replyCheck"
+            )),
+            "{fired:?}"
+        );
+
+        let mut moved = host(vec![0.9; 8]);
+        moved.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let _ = moved.handle_message(&msg(Kind::Group, 10002, "乙", "芸汐在吗"), &mut store, now);
+        let _ = moved.pump(now + 8_000.0);
+        moved.arm_reply_check("group:42", now + 8_000.0);
+        for step in 1..=3 {
+            let report = moved.handle_message(
+                &msg(Kind::Group, 10003, "丙", "体测不及格"),
+                &mut store,
+                now + 8_000.0 + step as f64 * 1_000.0,
+            );
+            assert_eq!(report.decision, Decision::Ingest);
+        }
+        assert_eq!(
+            moved
+                .conversations
+                .get("group:42")
+                .unwrap()
+                .get("replyCheckDueAt")
+                .to_number(),
+            0.0
+        );
+        let late = moved.pump(now + 8_000.0 + crate::constants::AUTO_REPLY_CHECK_MS);
+        assert!(
+            late.iter().all(|report| !matches!(
+                &report.decision,
+                Decision::Wake { reason } if reason == "replyCheck"
+            )),
+            "{late:?}"
+        );
+    }
+
+    #[test]
+    fn finite_sleep_wakes_when_the_timer_is_due() {
+        let mut h = host(vec![]);
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let _ = h.handle_message(&msg(Kind::Group, 10002, "乙", "芸汐在吗"), &mut store, now);
+        let _ = h.pump(now + 8_000.0);
+        let st = h.conversations.get_mut("group:42").unwrap();
+        st.set("wakeTimes", Val::Arr(vec![]));
+        let mut wake = st.get("wakeConfig").clone();
+        wake.set("mode", Val::str("diving"));
+        wake.set("infinite", Val::Bool(false));
+        wake.set("sleepUntil", Val::str(crate::memory_card::iso(now)));
+        st.set("wakeConfig", wake);
+        let fired = h.pump(now + 9_000.0);
+        assert!(
+            fired.iter().any(|report| matches!(
+                &report.decision,
+                Decision::Wake { reason } if reason == "timeout"
+            )),
+            "{fired:?}"
         );
     }
 
