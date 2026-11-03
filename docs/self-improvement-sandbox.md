@@ -239,6 +239,8 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 - `kovi-workshop-review.timer` 每日 04:30 跑自我维护；`KOVI_SELF_REVIEW_DIAGNOSE=1`
   可只诊断不改代码。
 
+2026-11-04：工坊 runner 的完整自部署路径已实测。
+
 ## 6. 评测：不要只看 `cargo test`
 
 `cargo test` 证明"代码自洽"，不证明"她还是她"。至少四类评测：
