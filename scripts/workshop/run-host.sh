@@ -61,11 +61,16 @@ export WORKSHOP_MODEL="${WORKSHOP_MODEL:-deepseek-v4-flash}"
 export WORKSHOP_MAX_ROUNDS="$max_rounds"
 export WORKSHOP_MAX_SECONDS="$((minutes * 60))"
 
+log_dir="$ROOT/workshop/logs/$id"
+mkdir -p "$log_dir"
+agent_log="$log_dir/agent.log"
+gate_log="$log_dir/gates.log"
 echo "[workshop] run=$run"
+echo "[workshop] logs=$log_dir"
 echo "[workshop] task=$task"
 echo "[workshop] rust=$(rustc --version)"
 set +e
-nice -n 15 python3 "$AGENT" 2>&1 | tee "$run/agent.log"
+nice -n 15 python3 "$AGENT" 2>&1 | tee "$agent_log"
 agent_status=${PIPESTATUS[0]}
 set -e
 [ "$agent_status" -eq 0 ] || { echo "[workshop] agent 失败（$agent_status）" >&2; exit "$agent_status"; }
@@ -80,10 +85,10 @@ revision="$(git -C "$run" rev-parse HEAD)"
 echo "[workshop] commit=$revision"
 
 gate() {
-  echo "[workshop] gate: $*" | tee -a "$run/gates.log"
+  echo "[workshop] gate: $*" | tee -a "$gate_log"
   local status
   set +e
-  ( cd "$run" && nice -n 19 timeout 1800 "$@" ) 2>&1 | tee -a "$run/gates.log"
+  ( cd "$run" && nice -n 19 timeout 1800 "$@" ) 2>&1 | tee -a "$gate_log"
   status=${PIPESTATUS[0]}
   set -e
   [ "$status" -eq 0 ] || { echo "[workshop] gate 失败（$status）: $*" >&2; exit "$status"; }
@@ -101,15 +106,7 @@ if [ "$deploy" -eq 0 ]; then
   exit 0
 fi
 
-# 自部署的提交必须进入 main，否则下一次自我维护从旧 main clone，会把这次
-# 改动丢掉。快进失败（main 已前进）就停下，不部署一个不在 main 上的二进制。
-if ! git -C "$run" push --quiet origin "HEAD:refs/heads/main"; then
-  echo "[workshop] main 已前进，无法快进；保留分支 workshop/$id，不部署。" >&2
-  exit 1
-fi
-echo "[workshop] main 已快进到 $revision"
-
-binary="$run/target/release/kovi-bot"
+binary="${CARGO_TARGET_DIR:-$ROOT/workshop/target}/release/kovi-bot"
 [ -x "$binary" ] || { echo "缺少 $binary" >&2; exit 1; }
 sha="$(sha256sum "$binary" | awk '{print $1}')"
 staged="$INCOMING/kovi-bot-$revision-$sha"
@@ -118,3 +115,10 @@ chmod 0644 "$staged"
 echo "[workshop] 自部署 revision=$revision sha=$sha"
 sudo -n "$SELF_DEPLOY" --binary "$staged" --sha256 "$sha" --revision "$revision"
 rm -f "$staged"
+
+# 部署成功后再把 main 快进：失败时 main 保持旧提交，下一次从旧 main 重试。
+if ! git -C "$run" push --quiet origin "HEAD:refs/heads/main"; then
+  echo "[workshop] 部署成功但 main 快进失败；保留分支 workshop/$id" >&2
+  exit 1
+fi
+echo "[workshop] main 已快进到 $revision"

@@ -47,3 +47,6 @@ bot_memory.json.corrupt.*
 
 # 临时：NapCat 登录二维码（登录完成后删除）
 .qq-login/
+
+# workshop run log（正常写到 workshop/logs/，旧 run 可能残留）
+agent.log
