@@ -800,6 +800,23 @@ impl Host {
         with_slang_context(&with_snap, &slang_entries, enabled, now)
     }
 
+    /// Adopt a conversation loaded from Postgres. A persisted `agentBusy` or
+    /// `pendingWait` belongs to an agent loop from an earlier process; no
+    /// waiter survives a restart, so both are cleared and any wake deferred
+    /// behind the dead loop is re-armed. Returns whether stale state was reset.
+    pub fn restore_conversation(&mut self, key: &str, mut st: Val, now: f64) -> bool {
+        let stale = st.get("agentBusy").is_true() || st.get("pendingWait").is_object();
+        if stale {
+            st.set("agentBusy", Val::Bool(false));
+            st.set("pendingWait", Val::Null);
+        }
+        self.conversations.insert(key.to_string(), st);
+        if stale {
+            self.release_deferred_wakes(now);
+        }
+        stale
+    }
+
     /// After a busy turn, arm the strongest wake that arrived while the agent
     /// held the session. `pump` sends it once `agentBusy` is clear.
     pub fn release_deferred_wakes(&mut self, now: f64) {
@@ -1506,6 +1523,45 @@ mod tests {
     use super::*;
     use crate::rng::SeqRng;
     use crate::store::memory::InMemoryMemoryCardStore;
+
+    #[test]
+    fn restore_conversation_clears_stale_busy_and_rearms_deferred_wake() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set("agentBusy", Val::Bool(true));
+        st.set(
+            "pendingWait",
+            Val::obj()
+                .with("purpose", "messages")
+                .with("timeoutMs", 120000.0),
+        );
+        st.set(
+            "pendingWakeReasons",
+            Val::Arr(vec![Val::str("private"), Val::str("private")]),
+        );
+        st.set("unread", Val::Arr(vec![Val::obj().with("seq", 1.0)]));
+        assert!(h.restore_conversation("private:10001", st, 5000.0));
+        let got = h.conversations.get("private:10001").unwrap();
+        assert!(!got.get("agentBusy").is_true());
+        assert!(!got.get("pendingWait").is_object());
+        assert_eq!(got.get("pendingWakeReason").to_string_or_empty(), "private");
+        assert_eq!(got.get("pendingWakeDueAt").to_number(), 5000.0);
+        assert_eq!(got.get("unread").as_array().map(|a| a.len()), Some(1));
+        // A fresh session no longer defers new wakes behind the dead loop.
+        assert!(h.schedule("private:10001", "private", 6000.0).is_some());
+    }
+
+    #[test]
+    fn restore_conversation_leaves_idle_state_alone() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set("agentBusy", Val::Bool(false));
+        assert!(!h.restore_conversation("private:10001", st, 5000.0));
+        let got = h.conversations.get("private:10001").unwrap();
+        assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+    }
 
     fn host(rng: Vec<f64>) -> Host {
         let pack = RolePack::yunxi();

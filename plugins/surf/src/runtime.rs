@@ -238,7 +238,9 @@ pub fn describe(key: &str, d: &Decision) -> String {
         Decision::Ingest => format!("[surf] {key} ingest (no wake)"),
         Decision::Blocked { gate, detail } => format!("[surf] {key} blocked by {gate}: {detail}"),
         Decision::Wake { reason } => {
-            format!("[surf] {key} wake ({reason}) — dry run, nothing sent")
+            format!(
+                "[surf] {key} wake ({reason}) — decided; agent loop runs after the batch window"
+            )
         }
         Decision::Held { gate, detail } => format!("[surf] {key} held by {gate}: {detail}"),
     }
