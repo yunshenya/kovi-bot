@@ -8,7 +8,7 @@ mod gag_commands;
 mod group;
 mod group_context;
 pub(crate) mod group_reply_shape;
-mod interrupt;
+pub(crate) mod interrupt;
 pub(crate) mod judgment;
 pub(crate) mod later_followup;
 #[cfg(test)]

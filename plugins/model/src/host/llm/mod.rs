@@ -23,6 +23,7 @@ pub(crate) trait ProgressSink: Send + Sync {
     fn note_visible_output<'a>(&'a self, visible: &'a str) -> ProgressFuture<'a>;
 }
 
+pub(crate) mod gateway;
 pub(crate) mod output;
 pub(crate) mod payload;
 pub(crate) mod queue;
@@ -36,5 +37,5 @@ pub(crate) use wire::{
     tool_result_wire,
 };
 
-pub(crate) use crate::model::utils::params_model_with_native_tools_chat_vision;
+pub(crate) use gateway::params_model_with_native_tools_chat_vision;
 pub(crate) use trace::with_purpose;

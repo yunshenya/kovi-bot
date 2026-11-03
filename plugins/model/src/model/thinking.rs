@@ -1,11 +1,12 @@
 use crate::model::interrupt::{ReplyTicket, is_current};
 use crate::model::message_actions::{MessageDestination, send_tracked_reply_text};
 use kovi::RuntimeBot;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 
 pub(crate) use crate::host::llm::output::{
-    THINKING_NOTICE_END, THINKING_NOTICE_START, strip_prompt_echo, strip_thinking_notices,
+    THINKING_NOTICE_END, THINKING_NOTICE_START, THINKING_PROTOCOL, strip_prompt_echo,
+    strip_thinking_notices,
 };
 
 const MAX_NOTICE_CHARS: usize = 80;
@@ -28,14 +29,6 @@ pub(crate) struct ThinkingReporter {
     estimate: ThinkingEstimate,
     notice_sent: AtomicBool,
 }
-
-static THINKING_PROTOCOL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "如果这次任务确实需要较长时间，先输出一句像聊天里随口说的短状态，再输出最终回答。状态提示必须放在 {start} 和 {end} 之间；简单问题不要输出状态提示。不要承诺精确秒数，不要解释技术机制，不要像客服或系统进度提示，也不要把状态提示写进最终回答。",
-        start = THINKING_NOTICE_START,
-        end = THINKING_NOTICE_END,
-    )
-});
 
 impl ThinkingReporter {
     pub(crate) fn new(
