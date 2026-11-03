@@ -365,6 +365,7 @@ pub async fn absorb_completion<Q: QqPort>(
         &live.state.key,
         &live.state.session_id,
         &completion,
+        &live.state.messages,
         now,
         live.state.step_no,
     );
@@ -650,23 +651,50 @@ fn record_usage(
     key: &str,
     session_id: &str,
     completion: &Completion,
+    request_messages: &[ChatMessage],
     now: f64,
     step: f64,
 ) {
-    let Some(usage) = &completion.usage else {
-        return;
+    let (buckets, estimated) = match &completion.usage {
+        Some(usage) => (
+            UsageBuckets::from_provider(
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cached_tokens,
+            ),
+            false,
+        ),
+        None => {
+            // provider 不返回 usage（本地端点、未开 stream_options 的中转）时
+            // 不能直接 return：`daily_cost_cny` 不涨，`max_daily_cost_cny`
+            // 这道闸就永远不触发。用与 metrics 同口径的估算兜底，并在账本上
+            // 标 `estimated`，读的人知道这不是精确值。
+            let mut prompt = 0.0;
+            for message in request_messages {
+                prompt += pricing::estimate_tokens(&message.content);
+                for call in &message.tool_calls {
+                    prompt += pricing::estimate_tokens(&call.name);
+                    prompt += pricing::estimate_tokens(&call.arguments.to_string());
+                }
+            }
+            (
+                UsageBuckets {
+                    cache_miss: prompt.round(),
+                    cache_hit: 0.0,
+                    cache_write: 0.0,
+                    output: pricing::estimate_tokens(&completion.content).round(),
+                    reasoning: 0.0,
+                },
+                true,
+            )
+        }
     };
-    let buckets = UsageBuckets::from_provider(
-        usage.prompt_tokens,
-        usage.completion_tokens,
-        usage.cached_tokens,
-    );
     let model = if completion.model.is_empty() {
         "deepseek-flash"
     } else {
         completion.model.as_str()
     };
-    let (cny, _estimated) = pricing::price_usage(buckets, model, now);
+    let (cny, unknown_model) = pricing::price_usage(buckets, model, now);
     host.cfg.daily_cost_cny += cny;
     host.ledger_seq += 1.0;
     let packed = Val::obj()
@@ -688,6 +716,7 @@ fn record_usage(
         Some((1.0, step, 0.0)),
     );
     line.set("cny", Val::Num(cny));
+    line.set("estimated", Val::Bool(estimated || unknown_model));
     host.ledger.push(line);
 }
 
@@ -913,5 +942,76 @@ mod tests {
                 .get("private:10001")
                 .is_some_and(|st| !st.get("agentBusy").is_true())
         );
+    }
+
+    fn usage_messages() -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: "user".into(),
+            content: "你好，今天过得怎么样？".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            images: Vec::new(),
+        }]
+    }
+
+    /// provider 不报 usage 时也必须计入日花费，否则 `maxDailyCostCNY` 永不触发。
+    ///
+    /// 变异：把 `record_usage` 的 `None =>` 分支改回 `return`，本用例红。
+    #[test]
+    fn missing_provider_usage_still_charges_the_daily_budget() {
+        let mut host = host();
+        let completion = Completion {
+            content: "还行。".into(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".into()),
+            usage: None,
+            model: "deepseek-flash".into(),
+        };
+        record_usage(
+            &mut host,
+            "private:10001",
+            "surf:private:10001",
+            &completion,
+            &usage_messages(),
+            1_793_000_000_000.0,
+            1.0,
+        );
+        assert!(
+            host.cfg.daily_cost_cny > 0.0,
+            "没有 usage 也必须计入成本: {}",
+            host.cfg.daily_cost_cny
+        );
+        let line = host.ledger.last().expect("应记一笔");
+        assert!(line.get("estimated").is_true(), "{line:?}");
+        assert!(line.get("cny").to_number() > 0.0, "{line:?}");
+    }
+
+    /// provider 报了 usage 就照实记账，不能标成估算。
+    #[test]
+    fn provider_usage_is_not_marked_estimated() {
+        let mut host = host();
+        let completion = Completion {
+            content: "还行。".into(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".into()),
+            usage: Some(ProviderUsage {
+                prompt_tokens: 1_000.0,
+                completion_tokens: 100.0,
+                cached_tokens: 0.0,
+            }),
+            model: "deepseek-flash".into(),
+        };
+        record_usage(
+            &mut host,
+            "private:10001",
+            "surf:private:10001",
+            &completion,
+            &usage_messages(),
+            1_793_000_000_000.0,
+            1.0,
+        );
+        let line = host.ledger.last().expect("应记一笔");
+        assert!(!line.get("estimated").is_true(), "{line:?}");
+        assert!(host.cfg.daily_cost_cny > 0.0);
     }
 }

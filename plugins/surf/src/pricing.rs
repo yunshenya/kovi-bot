@@ -189,6 +189,24 @@ pub fn price_usage(buckets: UsageBuckets, model: &str, at_ms: f64) -> (f64, bool
     (js::round(cost * 1_000_000.0) / 1_000_000.0, !known)
 }
 
+/// 粗略 token 估算，只在 provider 不返回 `usage` 时兜底。
+///
+/// 口径与宿主 `metrics::approx_tokens` 一致：CJK 按 1 token/字，ASCII 按
+/// 4 字符/token。这里不复用宿主那份是因为 `surf` 不依赖 `model`；两处都是
+/// 粗糙的**兜底**，不是计费真值，偏差只影响预算闸的保守程度。
+pub fn estimate_tokens(text: &str) -> f64 {
+    let mut wide = 0_u64;
+    let mut narrow = 0_u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            narrow += 1;
+        } else {
+            wide += 1;
+        }
+    }
+    (wide + narrow.div_ceil(4)) as f64
+}
+
 /// Provider name recorded next to the model on a ledger line.
 pub fn provider_for(model: &str) -> &'static str {
     if model.to_ascii_lowercase().contains("deepseek") {
@@ -201,6 +219,14 @@ pub fn provider_for(model: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_estimate_is_cjk_aware() {
+        assert_eq!(estimate_tokens("你好世界"), 4.0);
+        assert_eq!(estimate_tokens("abcd"), 1.0);
+        assert_eq!(estimate_tokens("你好abcd"), 3.0);
+        assert_eq!(estimate_tokens(""), 0.0);
+    }
 
     #[test]
     fn sunday_flash_is_off_peak() {
