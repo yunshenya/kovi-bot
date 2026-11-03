@@ -345,6 +345,9 @@ pub async fn absorb_completion<Q: QqPort>(
     completion: Result<Completion, String>,
     now: f64,
 ) -> TurnPrep {
+    // Shared-port loops (tests / `run`) spent wake budget during begin_run;
+    // switch so qq_get_message_images can still fetch the current message.
+    qq.prefer_tool_image_budget();
     let completion = match completion {
         Ok(completion) => completion,
         Err(error) => {
@@ -446,6 +449,7 @@ pub async fn resume_prep<Q: QqPort>(
     qq: &mut Q,
     now: f64,
 ) -> TurnPrep {
+    qq.prefer_tool_image_budget();
     let key = parked.state.key.clone();
     match tools::settle_wait(host, &key, now) {
         tools::WaitSettle::Later(until) => {
@@ -562,16 +566,18 @@ fn account_tool(
 
 /// `qq_get_message_images` already fetched the bytes. Keep them on the wake
 /// user message so the next completion can send them as image parts.
+/// When the wake preload already filled [`tools::WAKE_IMAGE_LIMIT`], drop the
+/// oldest preload slots so the current on-demand fetch can still ride.
 fn absorb_tool_images(messages: &mut [ChatMessage], extra: &[ImageBytes]) {
     let Some(user) = messages.iter_mut().find(|message| message.role == "user") else {
         return;
     };
     for image in extra {
-        if user.images.len() >= tools::WAKE_IMAGE_LIMIT {
-            break;
-        }
         if user.images.iter().any(|have| have.base64 == image.base64) {
             continue;
+        }
+        if user.images.len() >= tools::WAKE_IMAGE_LIMIT {
+            user.images.remove(0);
         }
         user.images.push(image.clone());
     }
@@ -741,6 +747,20 @@ fn log_result(
         .with("ok", !outcome.is_error);
     if !error.is_empty() {
         entry.set("error", Val::str(error));
+    }
+    if tool == "qq_get_message_images" {
+        entry.set("imageBytes", outcome.value.get("imageBytes").clone());
+        if outcome.value.get("alreadyInContext").truthy() {
+            entry.set("alreadyInContext", Val::Bool(true));
+        }
+        let errors = outcome.value.get("imageErrors");
+        if errors
+            .as_array()
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+        {
+            entry.set("imageErrors", errors.clone());
+        }
     }
     host.audits
         .push(("tool-calls", journal::tool_call(&entry, now)));

@@ -250,6 +250,14 @@ fn schema_of(name: &str) -> Schema {
             &[],
             vec![("todos", "array", "待办列表")],
         ),
+        "qq_get_message_images" => {
+            props.push(("messageId", "string", "消息 id（messageId，不是 seq）"));
+            (
+                "拉取某条消息的图片/表情。唤醒已附带该消息的图时返回 alreadyInContext=true，按已看见处理，不要说看不到。",
+                &["key", "token", "messageId"],
+                props,
+            )
+        }
         _ => ("会话工具", required, props),
     }
 }
@@ -2383,26 +2391,44 @@ fn sticker_note(host: &mut Host, args: &Val) -> ToolOutcome {
 /// Pictures for the wake user message: images on the messages this wake
 /// already showed, plus images on the message those lines quote. Bytes come
 /// from the same `get_msg` + image read `qq_get_message_images` uses.
-pub async fn load_wake_images<Q: QqPort>(host: &Host, qq: &mut Q, key: &str) -> Vec<ImageBytes> {
+///
+/// Newest wake messages are tried first so the current turn's pictures are
+/// not starved by older history when both share [`WAKE_IMAGE_LIMIT`]. Message
+/// ids that contributed bytes are recorded on the conversation as
+/// `wakeAttachedImageMessageIds` so a later tool call can skip a mandatory
+/// re-fetch.
+pub async fn load_wake_images<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+) -> Vec<ImageBytes> {
     let messages = {
         let Some(st) = host.conversations.get(key) else {
             return Vec::new();
         };
-        wake_messages(st)
+        let mut messages = wake_messages(st);
+        // Oldest-first storage → reverse so the triggering / newest line wins.
+        messages.reverse();
+        messages
     };
-    let mut locators = Vec::new();
+    let mut locators: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut seen = HashSet::new();
     for msg in &messages {
-        push_image_locators(&mut locators, &mut seen, &array(msg.get("media")));
+        let mid = msg.get("messageId").to_string_or_empty();
+        let before = locators.len();
+        push_image_locators_for_message(&mut locators, &mut seen, &mid, &array(msg.get("media")));
         let reply = msg.get("replyMessageId").to_string_or_empty();
-        if reply.is_empty() {
-            continue;
+        if !reply.is_empty() {
+            let quoted = media_for_id(host, qq, key, &reply).await;
+            // Quoted media counts toward the quoted message id.
+            push_image_locators_for_message(&mut locators, &mut seen, &reply, &quoted);
         }
-        let quoted = media_for_id(host, qq, key, &reply).await;
-        push_image_locators(&mut locators, &mut seen, &quoted);
+        let _ = before;
     }
     let mut images = Vec::new();
-    for (file, url) in locators {
+    let mut attached_ids: Vec<String> = Vec::new();
+    let mut attached_seen = HashSet::new();
+    for (mid, file, url) in locators {
         if images.len() >= WAKE_IMAGE_LIMIT {
             break;
         }
@@ -2418,6 +2444,9 @@ pub async fn load_wake_images<Q: QqPort>(host: &Host, qq: &mut Q, key: &str) -> 
                     continue;
                 };
                 images.push(image);
+                if !mid.is_empty() && attached_seen.insert(mid.clone()) {
+                    attached_ids.push(mid);
+                }
             }
             QqAnswer::Error(error) if error == IMAGE_BUDGET_ERROR => break,
             QqAnswer::Error(_)
@@ -2426,6 +2455,12 @@ pub async fn load_wake_images<Q: QqPort>(host: &Host, qq: &mut Q, key: &str) -> 
             | QqAnswer::Count(_)
             | QqAnswer::MemberIds(_) => {}
         }
+    }
+    if let Some(st) = host.conversations.get_mut(key) {
+        st.set(
+            "wakeAttachedImageMessageIds",
+            Val::Arr(attached_ids.into_iter().map(Val::str).collect()),
+        );
     }
     images
 }
@@ -2491,9 +2526,10 @@ fn wake_messages(st: &Val) -> Vec<Val> {
     out
 }
 
-fn push_image_locators(
-    out: &mut Vec<(Option<String>, Option<String>)>,
+fn push_image_locators_for_message(
+    out: &mut Vec<(String, Option<String>, Option<String>)>,
     seen: &mut HashSet<String>,
+    message_id: &str,
     media: &[Val],
 ) {
     for item in media {
@@ -2507,17 +2543,42 @@ fn push_image_locators(
         }
         let key = file.clone().or(url.clone()).expect("file or url");
         if seen.insert(key) {
-            out.push((file, url));
+            out.push((message_id.to_string(), file, url));
         }
     }
 }
 
+fn wake_already_attached(host: &Host, key: &str, message_id: &str) -> bool {
+    let Some(st) = host.conversations.get(key) else {
+        return false;
+    };
+    array(st.get("wakeAttachedImageMessageIds"))
+        .iter()
+        .any(|value| value.to_string_or_empty() == message_id)
+}
+
 async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    // On-demand fetches use the tool image budget, not the wake preload pool.
+    qq.prefer_tool_image_budget();
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
     };
     let id = args.get("messageId").to_js_string();
+    if wake_already_attached(host, &key, &id) {
+        return ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("messageId", id)
+                .with("alreadyInContext", true)
+                .with("imageBytes", true)
+                .with("images", Val::Arr(vec![]))
+                .with(
+                    "note",
+                    "该消息的图片已在本轮唤醒的视觉上下文中，请直接根据已有图片描述；不要说看不到，也不必再强制重拉。",
+                ),
+        );
+    }
     let media = media_for_id(host, qq, &key, &id).await;
     if media.is_empty() {
         return ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"));
@@ -2558,16 +2619,23 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
             }
         }
     }
+    let wake_has_any = host
+        .conversations
+        .get(&key)
+        .map(|st| !array(st.get("wakeAttachedImageMessageIds")).is_empty())
+        .unwrap_or(false);
     let mut value = Val::obj()
         .with("ok", true)
         .with("messageId", id)
         .with("images", Val::Arr(images))
         .with("imageBytes", with_bytes);
     if !with_bytes {
-        value.set(
-            "note",
-            Val::str("适配器没有返回图片字节；images 里仍是这条消息的媒体元数据。"),
-        );
+        let note = if wake_has_any {
+            "适配器没有返回这张图的字节；images 里仍是媒体元数据。本轮唤醒已附带其它图片——请先根据已有视觉内容描述，不要直接说看不到。"
+        } else {
+            "适配器没有返回图片字节；images 里仍是这条消息的媒体元数据。若上下文也没有图，再如实说明这次没看到。"
+        };
+        value.set("note", Val::str(note));
     }
     if !notes.is_empty() {
         value.set(

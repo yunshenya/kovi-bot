@@ -176,7 +176,12 @@ fn wire_message(message: &ChatMessage) -> Value {
 
 pub(crate) struct KoviPort {
     pub(crate) bot: Arc<RuntimeBot>,
-    images_left: usize,
+    /// Wake preload (`load_wake_images`) spends this pool.
+    wake_images_left: usize,
+    /// `qq_get_message_images` and other on-demand fetches spend this pool.
+    /// Kept separate so a full wake preload cannot starve the current message.
+    tool_images_left: usize,
+    spend_tool_budget: bool,
 }
 
 impl KoviPort {
@@ -186,10 +191,19 @@ impl KoviPort {
             .intrinsic()
             .runtime_config()
             .media;
+        let n = media.max_images_per_turn.clamp(1, 5);
         Self {
             bot,
-            images_left: media.max_images_per_turn.clamp(1, 5),
+            wake_images_left: n,
+            tool_images_left: n,
+            spend_tool_budget: false,
         }
+    }
+
+    /// Switch subsequent image fetches onto the on-demand tool budget.
+    pub(crate) fn for_tools(mut self) -> Self {
+        self.spend_tool_budget = true;
+        self
     }
 }
 
@@ -272,7 +286,12 @@ impl QqPort for KoviPort {
     fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {
         let bot = Arc::clone(&self.bot);
         if let QqQuery::Image { file, url } = query {
-            if self.images_left == 0 {
+            let left = if self.spend_tool_budget {
+                &mut self.tool_images_left
+            } else {
+                &mut self.wake_images_left
+            };
+            if *left == 0 {
                 return Box::pin(async {
                     QqAnswer::Error(surf::qq_port::IMAGE_BUDGET_ERROR.into())
                 });
@@ -282,12 +301,16 @@ impl QqPort for KoviPort {
                 .intrinsic()
                 .runtime_config()
                 .media;
-            self.images_left = self.images_left.saturating_sub(1);
+            *left = left.saturating_sub(1);
             return Box::pin(async move {
                 fetch_image_bytes(&bot, file, url, limits.max_bytes, limits.max_pixels).await
             });
         }
         Box::pin(async move { query_onebot(&bot, query).await })
+    }
+
+    fn prefer_tool_image_budget(&mut self) {
+        self.spend_tool_budget = true;
     }
 
     fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
