@@ -25,6 +25,7 @@ pub(crate) trait ProgressSink: Send + Sync {
 
 pub(crate) mod output;
 pub(crate) mod payload;
+pub(crate) mod queue;
 pub(crate) mod request;
 pub(crate) mod trace;
 pub(crate) mod transport;
