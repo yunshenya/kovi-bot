@@ -1,3 +1,12 @@
+# 社交引擎：surf 已全量接手。legacy 代码留在仓库里只作回滚，后台链在
+# engine = "surf" 下不启动（plugins/model/src/lib.rs 的 legacy_engine）。
+engine = "surf"
+
+# 全量：所有入站交给 surf，再由访问名单决定回不回。名单优先读 surf_access_list，
+# 空时回落到 kovi_bot_authorized_groups / kovi_bot_authorized_friends。
+[surf]
+stage = "full"
+
 # 人设分工：`persona` 是私聊陪伴口径；群聊身份在代码里（GROUP_CHAT_IDENTITY），
 # `system_prompt` / `private_prompt` 只写各自的场景差异。Core 自己的回合契约、
 # 语气块与她"是谁"无关，仍在代码里。

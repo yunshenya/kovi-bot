@@ -120,10 +120,10 @@ static MODEL_CONFIG: LazyLock<Arc<RwLock<ModelConfig>>> = LazyLock::new(|| {
 #[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
-    /// 现有链路（默认）。
-    #[default]
+    /// 现有链路。代码保留作回滚，缺省已不再是它。
     Legacy,
-    /// surfcore 机制移植。`engine = "surf"` 时才会把排队消息发到 QQ。
+    /// surfcore 机制移植（缺省）。legacy 的后台链在它下面不启动。
+    #[default]
     Surf,
 }
 
@@ -133,9 +133,9 @@ pub enum Engine {
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[serde(default)]
 pub struct ModelConfig {
-    /// 社交引擎选择：`legacy`（现有链路，默认）或 `surf`（surfcore 机制移植，
-    /// 见 `plugins/surf`）。`legacy` 在拿 surf 会话锁之前返回。`surf` 还要
-    /// `[surf] stage` 不是 `off` 才会接手对应会话，见 `docs/surf-rollout.md`。
+    /// 社交引擎选择：`surf`（缺省，surfcore 机制移植，见 `plugins/surf`）或
+    /// `legacy`（回滚用）。`surf` 还要 `[surf] stage` 不是 `off` 才会接手对应
+    /// 会话，见 `docs/surf-rollout.md`。
     engine: Engine,
     /// P8 灰度。缺省 `stage = "off"`，即使 `engine = "surf"` 也不接手会话。
     surf: surf::rollout::RolloutConfig,
@@ -1116,12 +1116,12 @@ mod tests {
     use config::{Config, FileFormat};
     use std::path::Path;
 
-    /// `engine` 缺省为 legacy；`surf` 可解析；其他值拒绝（P0 只解析）。
+    /// `engine` 缺省为 surf；`legacy` 仍可解析（回滚）；其他值拒绝。
     #[test]
-    fn engine_key_parses_and_defaults_to_legacy() {
+    fn engine_key_parses_and_defaults_to_surf() {
         use super::Engine;
         let empty: ModelConfig = kovi::toml::from_str("").expect("空配置可解析");
-        assert_eq!(empty.engine(), Engine::Legacy);
+        assert_eq!(empty.engine(), Engine::Surf);
         let surf: ModelConfig = kovi::toml::from_str("engine = \"surf\"\n").expect("surf 可解析");
         assert_eq!(surf.engine(), Engine::Surf);
         let legacy: ModelConfig =
@@ -1135,7 +1135,7 @@ mod tests {
     fn surf_stage_defaults_off_and_does_not_open_the_tick() {
         use surf::rollout::RolloutStage;
         let empty: ModelConfig = kovi::toml::from_str("").expect("空配置可解析");
-        assert_eq!(empty.engine(), super::Engine::Legacy);
+        assert_eq!(empty.engine(), super::Engine::Surf);
         assert_eq!(empty.surf_rollout().stage(), RolloutStage::Off);
         assert!(!empty.surf_rollout().tick_open(false));
         assert!(!empty.surf_rollout().tick_open(true));
