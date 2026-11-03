@@ -2,7 +2,7 @@
 
 TurnGate 特征抽取的 Python 参考实现与离线训练管线（对齐
 `crates/yunxi-core/src/model/turn_gate.rs`，设计文档
-`docs/yunxi-turngate-design.md` v0.2）。供离线训练器直接 import，保证与
+设计要点 v0.2）。供离线训练器直接 import，保证与
 生产 Rust runtime 的特征完全一致。
 
 ## 文件

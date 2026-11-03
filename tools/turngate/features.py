@@ -7,7 +7,7 @@
 - 训练器必须在 CI 中运行 `python3 tools/turngate/check_parity.py` 确认与
   Rust 侧 golden 向量一致（Phase 0 验收：相同样本得到完全一致的非零特征索引）。
 
-协议（详见 docs/yunxi-turngate-design.md §5）：
+协议（§5）：
 - hash: FNV-1a 32-bit，作用于 UTF-8 字节；桶数 65536；
 - 文本特征：字符 2..=5-gram，字段边界标记 \x01 当前 / \x02 提问 /
   \x03 pending / \x04u \x04o \x04a 最近轮（user/other/assistant）；

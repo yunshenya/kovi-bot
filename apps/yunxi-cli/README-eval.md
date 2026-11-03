@@ -220,6 +220,6 @@ Error: No such file or directory
 
 ## 相关文档
 
-- [云汐长期计划](../../docs/yunxi-mindnet-v2-lifelong-plan.md)：P0/P1/P2 路线图
+- 云汐长期计划（已在 2026-11-03 的 docs 清理中移出仓库）：P0/P1/P2 路线图
 - [回放账本设计](../../plugins/model/src/yunxi/replay_store.rs)：评估数据来源
 - [对话语料设计](../../plugins/model/src/yunxi/dialogue_store.rs)：样本数据来源

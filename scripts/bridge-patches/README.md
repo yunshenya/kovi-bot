@@ -22,7 +22,7 @@ scp scripts/bridge-patches/*.py <host>:/tmp/ && \
 | `patch-ignore-20050.py` | **根因修复**：`20050`/`120043` 是普通通知，上游误判为掉线并每 100ms 重登，亲手把健康会话踢掉 |
 | `patch-plugin-login-refresh.py` | **登录自愈**：AV Host 是独立 QQ 进程，登录态由插件投递；上游只在启动时投一次，进程重启后就再也没人投。这里补一个 60 秒的空闲重投 |
 | `patch-plugin-caller-allowlist.py` | **接听授权**：接听前读 `runtime/allowed-callers.json`（`enabled != true` 时保持上游"谁打进来都接"），并把来电者写进状态 |
-| `patch-plugin-hangup.py` | **主动挂断**：AV Host 的 cmd 白名单加上 `10`（`Close`），插件新增 `POST /v1/calls/hangup`。见 `docs/qq-call.md` 的「挂断参数实验」 |
+| `patch-plugin-hangup.py` | **主动挂断**：AV Host 的 cmd 白名单加上 `10`（`Close`），插件新增 `POST /v1/calls/hangup`。见 git 历史里的 qq-call 文档「挂断参数实验」 |
 | `patch-capture-rare-cmds.py` | 记录少见的 AVSDK 命令（排查协议变化用） |
 | `patch-napcat-whitelist.py` | 把桥插件名加进 NapCat 的官方插件白名单 |
 

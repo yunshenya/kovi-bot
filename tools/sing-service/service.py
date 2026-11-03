@@ -916,7 +916,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     tts: TtsClient
     templates: Templates
-    # 默认不加混响：试听后选定的音色是"干声"（见 docs/qq-singing.md）。
+    # 默认不加混响：试听后选定的音色是"干声"。
     default_reverb: bool = False
     # 逐音渲染的进程池；None 表示串行（起不来也不影响功能）。
     pool: object | None = None

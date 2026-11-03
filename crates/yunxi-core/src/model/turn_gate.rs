@@ -1,6 +1,6 @@
 //! TurnGate: 共享字符特征、双 head(completion/response) 的有界线性门。
 //!
-//! 设计文档 `docs/yunxi-turngate-design.md` (v0.2)。本模块实现 Phase 0:
+//! 设计要点 (v0.2)。本模块实现 Phase 0:
 //! 协议、稳定特征抽取、输出/abstain 语义、指标与 manifest 契约,不改变
 //! 生产路由。权重加载(Phase 1)之前 `TurnGateEngine` 一律 `abstain`
 //! (不可用降级由调用方按 scope fallback 处理)。

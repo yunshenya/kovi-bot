@@ -6,7 +6,7 @@
 
 为什么不用 DiffSinger 那类 SVS：部署机的内存只剩 ~1.1 GB（`kovi-bot` 724 MB +
 `yunxi-speech` 556 MB + `yunxi-embed` 386 MB），塞不下第二个常驻模型。完整选型对比与
-分期计划见 [`docs/qq-singing.md`](../../docs/qq-singing.md)。
+分期计划见 git 历史里的 qq-singing 文档（已在 2026-11-03 清理中移出仓库）。
 
 ## 协议
 
@@ -108,6 +108,6 @@ sudo systemctl daemon-reload && sudo systemctl enable --now yunxi-sing.service
   拉平之后仍然偏轻偏薄。这是 `vits-zh-ll` 自身的短板，不是拼接链路引入的（实测这些字
   1.2–3kHz 占比 35~41%，我们链路反而把它压到 29~32%）。
 - **电子感**：这是"人力VOCALOID"路线，不是真正的歌声合成；要更自然的音质得换
-  DiffSinger（见 `docs/qq-singing.md`）。
+  DiffSinger（见 git 历史里的 qq-singing 文档）。
 - **旋律有限**：还没做"模型自己写简谱"，目前只从 `templates.json` 里选。
 - 只收公有领域或自创旋律：模板里不要放还在版权期内的流行曲。

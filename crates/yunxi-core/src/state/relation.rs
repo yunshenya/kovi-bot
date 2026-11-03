@@ -245,8 +245,7 @@ impl RelationNudge {
 
 /// How far a piece of evidence moves tension, per unit of normalized strength.
 ///
-/// Anchors (kept where they always were, see
-/// `docs/memory-driven-silence-2026-09-14.md`): one high-confidence hostility
+/// Anchors (kept where they always were): one high-confidence hostility
 /// is `0.15`, so it takes about 31 of them to cross the 0.6 silence threshold;
 /// one warm message cools by `0.05`.
 const HOSTILE_TENSION_TARGET: f32 = 1.0;

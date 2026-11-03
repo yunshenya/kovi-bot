@@ -34,55 +34,23 @@ OUTPUT = os.path.join(REPO_ROOT, "plugins", "model", "src", "admin", "config_doc
 # 结构体 -> TOML 分区路径。这份映射是配置树的形状本身（`ModelConfig` 的字段名 +
 # serde rename），只能人工维护；字段说明则全部由脚本提取。
 STRUCT_TO_SECTION = {
-    "CircadianConfig": "circadian",
+    "AdminConfig": "admin",
     "IdentityConfig": "identity",
-    "Prompt": "prompt",
     "ServerConfig": "server_config",
-    "ProactiveConfig": "proactive",
-    "MotiveScoringConfig": "proactive.motive_scoring",
-    "SpeakGateConfig": "proactive.speak_gate",
-    "SpeakGateWindow": "proactive.speak_gate.peak_windows[]",
-    "GroupInterjectionConfig": "group_interjection",
     "MemoryConfig": "memory",
-    "MindConfig": "mind",
-    "MessageBatchConfig": "message_batch",
-    "PokeConfig": "poke",
-    "MoodConfig": "mood",
-    "TopicConfig": "topic",
     "TrafficConfig": "traffic",
-    "ToolsConfig": "tools",
-    "McpServerConfig": "tools.mcp_servers[]",
-    "ReminderConfig": "reminders",
-    "AgentTaskConfig": "agent_tasks",
-    "AgentRunConfig": "agent_runs",
-    "WorldSensorsConfig": "world_sensors",
-    "WorldSensorConfig": "world_sensors.sensors[]",
-    "WorldModelConfig": "world_model",
-    "GagLedgerConfig": "gag_ledger",
     "VisionConfig": "vision",
-    "QqCallConfig": "qq_call",
-    "QqVoiceConfig": "qq_voice",
-    "QqSingConfig": "qq_sing",
     "QqStickerConfig": "qq_sticker",
-    "ExecutiveConfig": "executive",
-    "ExecutiveConflictConfig": "executive.conflict",
-    "ExecutiveConfidenceConfig": "executive.confidence",
-    "ExecutiveAttentionBudgetConfig": "executive.attention_budget",
-    "ExecutivePlanConfig": "executive.plan",
-    "ExecutiveExpectationConfig": "executive.expectation",
-    "ExecutiveDecisionRecordConfig": "executive.decision_record",
     "CognitiveModelConfig": "model",
     "IntrinsicConfig": "model.intrinsic",
     "ModelFallbackConfig": "model.fallback",
     "TurnGateConfig": "model.turn_gate",
-    "AdminConfig": "admin",
 }
 
 # 这些字段是密钥或等价物：界面上默认打码，留空写入表示"不改"。
 SECRET_FIELDS = {
     "server_config.api_key",
     "server_config.actor_authorization",
-    "qq_call.pulse_cookie",
     "admin.token",
 }
 
@@ -91,10 +59,8 @@ ENUM_FIELDS = {
     "server_config.wire_api": ["chat_completions", "responses"],
     "server_config.thinking_mode": ["auto", "disabled"],
     "vision.provider": ["disabled", "intrinsic", "auto", "builtin", "mcp"],
-    "world_model.mode": ["disabled", "shadow", "active"],
     "model.turn_gate.mode": ["disabled", "shadow", "active"],
     "model.turn_gate.response_mode": ["disabled", "shadow", "active"],
-    "poke.strategy": ["immediate", "coalesce", "quiet"],
 }
 
 STRUCT_RE = re.compile(r"^pub struct ([A-Za-z0-9_]+)\b.*\{\s*$")
@@ -274,8 +240,8 @@ def main():
     ))
     if missing:
         print("警告：源码里找不到这些结构体: %s" % ", ".join(missing), file=sys.stderr)
-    if len(fields) < 100:
-        print("提取失败：字段数 %d 明显少于预期，提取逻辑没跟上代码改动" % len(fields),
+    if len(fields) < 80:
+        print("提取失败：字段数 %d 明显少于预期（legacy 退役后基线 93），提取逻辑没跟上代码改动" % len(fields),
               file=sys.stderr)
         return 1
     return 0
