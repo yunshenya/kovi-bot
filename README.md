@@ -159,8 +159,9 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
 
 `surf` 的记忆卡分两类：**衰减卡**（会按清晰度遗忘、有容量与压缩）与**全量卡**（append-only），
 按群/私聊作用域隔离，唤醒时把摘要注入提示；`qq_memory_*` 工具可以查、增、删。管理后台的
-记忆页读的是 PostgreSQL 里的 `yunxi_*` 长期记忆与语料（身份、关系、任务、真值同源），
-`GET /api/corpus/export` 可以导出语料做蒸馏。
+记忆页读的是 legacy `yunxi_*` 历史归档（2026-11-03 退役后不再写入）。当前记忆卡、
+花费与投递失败在概览页的「surf 运行态」（`GET /api/surf/state`）；`GET /api/corpus/export`
+导出的是历史语料，新语料不再产生。
 
 ## 测试与 CI
 

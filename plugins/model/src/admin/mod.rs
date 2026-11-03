@@ -22,6 +22,7 @@ mod model_api;
 pub(crate) mod model_profiles;
 mod oauth_api;
 mod status_api;
+mod surf_api;
 mod task_api;
 mod truth_api;
 
@@ -409,6 +410,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/session", get(auth::session))
         .route("/api/logout", post(auth::logout))
         .route("/api/status", get(status_api::status))
+        .route("/api/surf/state", get(surf_api::state))
         .route("/api/corpus/export", get(corpus_api::export))
         .route("/api/system", get(status_api::system))
         .route("/api/config/files", get(config_api::list_files))

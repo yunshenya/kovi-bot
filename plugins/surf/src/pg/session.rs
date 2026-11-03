@@ -650,6 +650,19 @@ async fn daily_qq_cost(pool: &PgPool) -> Result<f64, sqlx_core::Error> {
     Ok(cost)
 }
 
+/// 一条账本行的输入 + 输出 token 数；负数/NaN 归零。
+///
+/// 之前 `surf_token_daily.payload.tokens` 固定写 0，后台能看到花费却没有 token
+/// 数——而这两列本来就来自同一行。
+fn ledger_tokens(line: &Val) -> f64 {
+    let total = line.get("b").get("input").to_number() + line.get("b").get("output").to_number();
+    if total.is_finite() {
+        total.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error> {
     let bucket = if line.get("key").to_string_or_empty().starts_with("group:")
         || line.get("key").to_string_or_empty().starts_with("private:")
@@ -675,7 +688,7 @@ async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error
     .execute(pool)
     .await?;
     let day = export::today_key(line.get("t").to_number());
-    let pair = Json(serde_json::json!({ "cost": cny, "tokens": 0 }));
+    let pair = Json(serde_json::json!({ "cost": cny, "tokens": ledger_tokens(line) }));
     query(
         "INSERT INTO surf_token_daily (day, bucket, payload) VALUES ($1::date, $2, $3)
          ON CONFLICT (day, bucket) DO UPDATE SET
@@ -935,4 +948,24 @@ async fn upsert_session(pool: &PgPool, key: &str) -> Result<(), sqlx_core::Error
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ledger_tokens;
+    use crate::js::Val;
+
+    /// `surf_token_daily.payload.tokens` 必须来自账本行的 input+output；
+    /// 之前固定写 0，后台只能看到花费、看不到 token。
+    ///
+    /// 变异：把 `insert_ledger` 里的 `ledger_tokens(line)` 改回 `0` ⇒ 本条仍绿
+    /// （它测的是纯函数），但汇总接口会退回 0；接线由 `daily_tokens` 的调用点保证。
+    #[test]
+    fn ledger_tokens_sum_input_and_output() {
+        let line = Val::obj().with("b", Val::obj().with("input", 120.0).with("output", 30.0));
+        assert_eq!(ledger_tokens(&line), 150.0);
+        assert_eq!(ledger_tokens(&Val::obj()), 0.0);
+        let negative = Val::obj().with("b", Val::obj().with("input", -5.0).with("output", 2.0));
+        assert_eq!(ledger_tokens(&negative), 0.0);
+    }
 }

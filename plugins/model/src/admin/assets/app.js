@@ -747,6 +747,7 @@
     // 记忆条目与状态并行取：这两件事互不依赖，串起来只是让首屏白等第二次往返。
     // 失败不抛给外层——下面显示一行"暂时读不到"就够了，不该把整页带走。
     const recentPromise = api('/api/memory/records?limit=10').catch(() => ({ items: [] }));
+    const surfPromise = api('/api/surf/state').catch((problem) => ({ error: problem.message }));
 
     let status;
     try {
@@ -768,6 +769,7 @@
     page.append(runtimeCard(status));
     page.append(waitingRoomCard(status.waiting_room || {}));
     page.append(memoryCard(status.counts || {}));
+    page.append(surfCard(await surfPromise));
 
     const recent = await recentPromise;
     const list = h('div', { class: 'record-list' });
@@ -954,6 +956,42 @@
         statLink('未完结线索', String(counts.open_loops ?? '—'), 'Open Loop', 'memory')),
       h('div', { class: 'card-foot' },
         h('span', { class: 'hint', text: memoryBreakdown(counts) })));
+  }
+
+  /** surf 运行态：当前记忆卡、花费与投递失败（legacy `yunxi_*` 表已不再写入）。 */
+  function surfCard(surf) {
+    if (!surf || surf.error) {
+      return h('div', { class: 'card' },
+        h('div', { class: 'card-head' }, h('h3', { text: 'surf 运行态' })),
+        h('div', { class: 'empty', text: (surf && surf.error) || '暂时读不到 surf 状态' }));
+    }
+    const conv = surf.conversations || {};
+    const mem = surf.memory || {};
+    const usage = surf.usage || {};
+    const failed = (surf.sends && surf.sends.failed) || [];
+    const body = h('div', {});
+    body.append(h('div', { class: 'stat-grid cols-5' },
+      stat('会话', String(conv.total ?? '—'), `暂停 ${conv.suspended ?? 0} · 连续失败 ${conv.failing ?? 0}`),
+      stat('暂存发送', String(conv.held ?? '—'), 'heldOutbound'),
+      stat('暂存唤醒', String(conv.deferred ?? '—'), 'pendingWakeReasons'),
+      stat('记忆卡', String(mem.total ?? '—'), `置顶 ${mem.pinned ?? 0}`),
+      stat('今日花费', `¥${Number(usage.today_cost || 0).toFixed(2)}`, `${compactNumber(usage.today_tokens)} tokens`)));
+    for (const item of (mem.recent || []).slice(0, 6)) {
+      body.append(h('div', { class: 'hint', style: 'display:flex;gap:8px;align-items:baseline;margin-top:6px' },
+        h('span', { class: 'pill', text: item.scope || '—' }),
+        h('span', { class: 'ellipsis', title: item.text || '', text: item.text || '' })));
+    }
+    for (const item of failed.slice(0, 5)) {
+      body.append(h('div', { class: 'hint warn-text', style: 'margin-top:6px' },
+        `发送失败 · ${item.key || '—'} · ${item.detail || ''}`));
+    }
+    if ((surf.errors || []).length) {
+      body.append(h('div', { class: 'hint warn-text', text: `部分数据读不到：${surf.errors.join('；')}` }));
+    }
+    return h('div', { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', { text: 'surf 运行态' }),
+        h('span', { class: 'hint', text: '当前记忆 / 花费 / 投递' })),
+      body);
   }
 
   /** 模型与能力：四行现状 + 一排能力开关。 */
@@ -1895,7 +1933,7 @@
     }
     wrap.append(h('div', { class: 'card-head' },
       h('h3', { text: '本周' }),
-      h('span', { class: 'hint', text: `${usage.period_start} → ${usage.period_end} · 「精确」卡取自 provider 返回的 usage，其余为估算` })),
+      h('span', { class: 'hint', text: `${usage.period_start} → ${usage.period_end} · legacy 计数器（退役后已无写入）；当前花费见概览「surf 运行态」` })),
       cards);
     return wrap;
   }
@@ -1932,6 +1970,9 @@
 
     page.append(h('div', { class: 'tabs' },
       tabButton('records', '记忆'), tabButton('people', '人物')));
+    page.append(h('div', { class: 'hint' },
+      '这里是 legacy yunxi_* 表的历史归档（2026-11-03 退役后不再写入）。',
+      h('button', { class: 'btn ghost small', text: '看当前 surf 运行态', onclick: () => goto('overview') })));
 
     if (memory.tab === 'records') await renderRecordsTab(page);
     else await renderPeopleTab(page);
