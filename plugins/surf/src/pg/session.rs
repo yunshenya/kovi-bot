@@ -138,7 +138,7 @@ impl Session {
         if !self.host.conversations.contains_key(&key)
             && let Some(st) = load_conversation(&self.pool, &key).await?
         {
-            self.host.conversations.insert(key.clone(), st);
+            self.host.restore_conversation(&key, st, now);
         }
         let report = self.host.handle_message(msg, &mut self.memory, now);
         self.flush_key(&key).await?;
