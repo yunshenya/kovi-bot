@@ -508,6 +508,8 @@ fn reason_tail(key: &str, reason: &str) -> String {
 pub struct PromptInput<'a> {
     pub key: &'a str,
     pub reason: &'a str,
+    /// 私聊当前对方的称呼（空 = 没配置）。
+    pub peer_alias: &'a str,
     pub now: f64,
     pub role_name: &'a str,
     pub self_name: &'a str,
@@ -537,6 +539,14 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         String::new()
     } else {
         format!("{admin}\n\n")
+    };
+    let alias = if input.peer_alias.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "【当前称呼】当前对话的这个人希望被叫「{}」；只用在这个会话，不要把这个称呼套到别人身上。\n\n",
+            input.peer_alias.trim()
+        )
     };
     let memory_card = if input.memory_card.trim().is_empty() {
         String::new()
@@ -620,7 +630,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{memory_card}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -970,4 +980,51 @@ pub fn fish_prompt_line(assessment: &Val, bypass: bool, now: f64) -> String {
         return String::new();
     }
     fish_guard_prompt_line(assessment, bypass, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PromptInput, build_wake_prompt};
+    use crate::js::Val;
+    use crate::persona::RolePack;
+    use crate::social;
+
+    fn input<'a>(key: &'a str, alias: &'a str, admin: &'a Val) -> PromptInput<'a> {
+        PromptInput {
+            key,
+            reason: "direct",
+            peer_alias: alias,
+            now: 0.0,
+            role_name: "芸汐",
+            self_name: "芸汐",
+            self_id: "90000",
+            admin,
+            memory_card: "",
+            initial_prompt: "",
+            stickers: &[],
+            fish_line: "",
+            direct_unread: 0,
+        }
+    }
+
+    #[test]
+    fn alias_block_is_injected_when_configured() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("private:10001", "甲甲", &admin));
+        assert!(
+            prompt.contains("【当前称呼】当前对话的这个人希望被叫「甲甲」"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn alias_block_is_absent_without_a_name() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("private:10001", "", &admin));
+        assert!(!prompt.contains("【当前称呼】"), "{prompt}");
+    }
 }

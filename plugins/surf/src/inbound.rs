@@ -110,6 +110,8 @@ pub struct HostCfg {
     pub slang_auto_apply: bool,
     /// 群友的 `#短指令` 不唤醒、不回复（surfcore `socialV2.ignoreSpamCommands`）。
     pub ignore_spam_commands: bool,
+    /// QQ 号 → 希望被怎么叫；只用于私聊当前对方。
+    pub aliases: std::collections::BTreeMap<String, String>,
     /// 10-minute memory-card merge. Inbox stays inbox until this runs.
     pub memory_maintain: bool,
     /// Online history catch-up. Default on, matching surfcore, but only when
@@ -161,6 +163,7 @@ impl HostCfg {
             greeting_name: String::new(),
             slang_auto_apply: false,
             ignore_spam_commands: true,
+            aliases: std::collections::BTreeMap::new(),
             memory_maintain: true,
             history_enabled: true,
             history_include_private: true,
@@ -181,6 +184,7 @@ impl HostCfg {
         self.history_enabled = rollout.history_enabled();
         self.slang_auto_apply = rollout.slang_auto_apply();
         self.ignore_spam_commands = rollout.ignore_spam_commands();
+        self.aliases = rollout.aliases().clone();
     }
 }
 
@@ -1045,9 +1049,15 @@ impl Host {
         let slang_entries = self.slang_entries.clone();
         let enabled = self.cfg.slang_enabled;
         let st = self.conversations.get(key).unwrap();
+        let peer_alias = key
+            .strip_prefix("private:")
+            .and_then(|id| self.cfg.aliases.get(id))
+            .map(String::as_str)
+            .unwrap_or("");
         let input = PromptInput {
             key,
             reason,
+            peer_alias,
             now,
             role_name: &self.cfg.role_name,
             self_name: &self.cfg.self_display_name,

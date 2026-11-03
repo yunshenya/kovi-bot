@@ -23,6 +23,10 @@ greetings_enabled = false  # 早安，默认关
 history_enabled = true     # 历史补读
 slang_auto_apply = false   # 只写黑话释义，不把候选标成已确认
 ignore_spam_commands = true # 群友的 #短指令 不唤醒/不回复（默认开）
+
+# 按 QQ 号的称呼：只对私聊当前对方注入，不把别人的称呼带进别的会话。
+# [surf.aliases]
+# "10001" = "小明"
 ```
 
 | stage | 谁走 surf | 其余会话 |

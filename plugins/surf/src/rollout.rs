@@ -12,6 +12,7 @@
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 fn enabled() -> bool {
     true
@@ -65,6 +66,10 @@ pub struct RolloutConfig {
     /// 不唤醒、不回复。主人、@、引用放行。
     #[serde(default = "enabled")]
     ignore_spam_commands: bool,
+    /// 按 QQ 号的称呼（surfcore `alignments.json` 的宿主侧等价物）。
+    /// 只对**私聊当前对方**注入，不把别人的称呼带进别的会话。
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
 }
 
 impl Default for RolloutConfig {
@@ -77,6 +82,7 @@ impl Default for RolloutConfig {
             history_enabled: true,
             slang_auto_apply: false,
             ignore_spam_commands: true,
+            aliases: BTreeMap::new(),
         }
     }
 }
@@ -111,9 +117,19 @@ impl RolloutConfig {
         self.ignore_spam_commands
     }
 
+    /// QQ 号 → 希望被怎么叫。空表表示没配置。
+    pub fn aliases(&self) -> &BTreeMap<String, String> {
+        &self.aliases
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.pilot_group < 0 {
             bail!("surf.pilot_group 不能为负数");
+        }
+        for (qq, name) in &self.aliases {
+            if qq.parse::<i64>().is_err() || name.trim().is_empty() || name.chars().count() > 32 {
+                bail!("surf.aliases 的键必须是 QQ 号，值必须是不超过 32 字的非空称呼");
+            }
         }
         Ok(())
     }
@@ -144,6 +160,26 @@ impl RolloutConfig {
                 !owner.is_empty() && user_id.to_string() == owner
             }
             RolloutStage::Full => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RolloutConfig;
+
+    #[test]
+    fn aliases_must_be_qq_numbers_with_a_short_name() {
+        let ok: RolloutConfig = toml::from_str("[aliases]\n\"10001\" = \"甲甲\"\n").expect("解析");
+        assert_eq!(ok.aliases().get("10001").map(String::as_str), Some("甲甲"));
+        ok.validate().expect("合法");
+        for bad in [
+            "[aliases]\n\"abc\" = \"甲甲\"\n",
+            "[aliases]\n\"10001\" = \"\"\n",
+            "[aliases]\n\"10001\" = \"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三\"\n",
+        ] {
+            let parsed: RolloutConfig = toml::from_str(bad).expect("能解析，校验在 validate");
+            assert!(parsed.validate().is_err(), "{bad}");
         }
     }
 }

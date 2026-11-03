@@ -13,6 +13,10 @@ stage = "full"
 # slang_auto_apply = false
 # ignore_spam_commands = true  # 群友的 #短指令 不唤醒（主人、@、引用放行）
 
+# 按 QQ 号的称呼：只对**私聊当前对方**注入，不把别人的称呼带进别的会话。
+# [surf.aliases]
+# "10001" = "小明"
+
 [identity]
 # 可选：canonical Yunxi PersonId。配置后优先用该 PersonId 的唯一 QQ ExternalIdentity
 # 作为 owner；未配置时兼容 Kovi 的主管理员 QQ。
