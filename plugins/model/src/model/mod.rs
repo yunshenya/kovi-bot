@@ -13,7 +13,8 @@ pub(crate) mod judgment;
 pub(crate) mod later_followup;
 #[cfg(test)]
 pub(crate) mod llm_mock;
-pub(crate) mod llm_trace;
+// 用量归属与 trace 已搬到 `host::llm::trace`；这里保留原名给 legacy 调用点。
+pub(crate) use crate::host::llm::trace as llm_trace;
 mod memory_query;
 mod message_actions;
 mod message_transport;

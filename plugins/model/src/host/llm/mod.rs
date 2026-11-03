@@ -9,6 +9,7 @@
 pub(crate) mod health;
 pub(crate) mod payload;
 pub(crate) mod request;
+pub(crate) mod trace;
 pub(crate) mod transport;
 pub(crate) mod wire;
 
@@ -17,5 +18,5 @@ pub(crate) use wire::{
     tool_result_wire,
 };
 
-pub(crate) use crate::model::llm_trace::with_purpose;
 pub(crate) use crate::model::utils::params_model_with_native_tools_chat_vision;
+pub(crate) use trace::with_purpose;

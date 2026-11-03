@@ -202,7 +202,7 @@ const SUPPRESSED_OUTCOME: &str = "suppressed";
 /// 记录一次成功的模型调用。
 pub(crate) fn record_success(
     request_body: &serde_json::Value,
-    payload: &super::utils::ModelPayload,
+    payload: &super::payload::ModelPayload,
     elapsed: Duration,
     attempt: u32,
     max_attempts: u32,
@@ -262,7 +262,7 @@ fn record_entry(
     count_usage: bool,
     // provider 自报的用量；只有成功响应才可能有。缺席时不记精确键——
     // "没报"与"报了 0"必须区分得开。
-    usage: Option<super::utils::ModelUsage>,
+    usage: Option<super::payload::ModelUsage>,
 ) {
     // 按日用量：模型调用次数（成功与失败都算——失败也在烧重试预算）。
     if count_usage {
@@ -574,13 +574,13 @@ mod tests {
         use crate::metrics::{Metric, recorded_today};
 
         let request = body("test-model", &[("user", "精确用量")]);
-        let payload = |usage| super::super::utils::ModelPayload {
+        let payload = |usage| super::super::payload::ModelPayload {
             content: "好".to_string(),
             tool_calls: Vec::new(),
             finish_reason: Some("stop".to_string()),
             usage,
         };
-        let usage = super::super::utils::ModelUsage {
+        let usage = super::super::payload::ModelUsage {
             prompt_tokens: 900,
             completion_tokens: 120,
             cached_tokens: Some(640),

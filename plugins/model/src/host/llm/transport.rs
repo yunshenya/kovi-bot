@@ -67,7 +67,7 @@ pub(crate) async fn round_trip_model_request(
         // **照样进轨迹**：它没出网，所以不计入用量与 token，但"调用被本地闸挡下了"
         // 必须看得见——否则事故期间 `#llm-trace` 会读成"这段时间她没调用过模型"，
         // 而真相是"调用被挡下了 N 次"，两者的下一步动作完全不同。
-        crate::model::llm_trace::record_suppressed(request_body, &error);
+        crate::host::llm::trace::record_suppressed(request_body, &error);
         // 已经报过：进入不可用那一刻喊过一次，之后每 `SUPPRESSED_LOG_WINDOW` 汇总一次。
         return Err(ModelCallFailure::already_reported(error));
     }
@@ -106,7 +106,7 @@ pub(crate) async fn round_trip_model_request(
                 .await
                 {
                     Ok(payload) => {
-                        crate::model::llm_trace::record_success(
+                        crate::host::llm::trace::record_success(
                             request_body,
                             &payload,
                             attempt_started.elapsed(),
@@ -116,7 +116,7 @@ pub(crate) async fn round_trip_model_request(
                         crate::host::llm::health::record_call_success();
                         kovi::log::info!(
                             "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=success response_chars={} tool_calls={} finish_reason={} memory_tool={} called={}",
-                            crate::model::llm_trace::current_purpose(),
+                            crate::host::llm::trace::current_purpose(),
                             attempt + 1,
                             max_attempts,
                             queue_wait_ms,
@@ -137,7 +137,7 @@ pub(crate) async fn round_trip_model_request(
                     Err(error) => {
                         kovi::log::warn!(
                             "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=parse_error",
-                            crate::model::llm_trace::current_purpose(),
+                            crate::host::llm::trace::current_purpose(),
                             attempt + 1,
                             max_attempts,
                             queue_wait_ms,
@@ -168,7 +168,7 @@ pub(crate) async fn round_trip_model_request(
                     || status == reqwest::StatusCode::REQUEST_TIMEOUT;
                 kovi::log::warn!(
                     "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=http_error retryable={}",
-                    crate::model::llm_trace::current_purpose(),
+                    crate::host::llm::trace::current_purpose(),
                     attempt + 1,
                     max_attempts,
                     queue_wait_ms,
@@ -200,7 +200,7 @@ pub(crate) async fn round_trip_model_request(
                 };
                 kovi::log::warn!(
                     "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status=none terminal=request_error category={} retryable={}",
-                    crate::model::llm_trace::current_purpose(),
+                    crate::host::llm::trace::current_purpose(),
                     attempt + 1,
                     max_attempts,
                     queue_wait_ms,
@@ -231,7 +231,7 @@ pub(crate) async fn round_trip_model_request(
         None => {
             // 整次调用彻底失败（重试耗尽）也进轨迹：否则 `#llm-trace` 里
             // 只看得到成功的调用，"她为什么不回话"就还是没有线索。
-            crate::model::llm_trace::record_failure(
+            crate::host::llm::trace::record_failure(
                 request_body,
                 attempt_started_total.elapsed(),
                 max_attempts as u32,
