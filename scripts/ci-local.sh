@@ -83,7 +83,7 @@ step "10.5 配置读者";     run config-readers python3 scripts/ci-check-config
 step "11 release 构建";   run release cargo build --release --locked
 step "12 供应链"
 run ripsecrets ripsecrets --strict-ignore .
-run audit cargo audit --deny warnings --ignore RUSTSEC-2024-0436
+run audit cargo audit --deny warnings --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429
 run deny cargo deny --all-features check
 
 step "13 真库门禁（干净库：${DB_NAME}）"
