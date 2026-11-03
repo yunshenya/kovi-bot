@@ -151,6 +151,30 @@ fn lock() -> MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 清空供应商可用性状态。**切换账号 / 端点 / 模型后必须调用。**
+///
+/// 这份状态没有 (provider, 账号, 模型) 维度，是进程级单份；换号后继续沿用
+/// 旧号的连续失败，会把新号一起挡在冷却里最长 5 分钟。切换是人为的低频动作，
+/// 直接清零比给状态加维度简单得多，也不会误伤。
+///
+/// 测试里要先拿 `STATE_TEST_LOCK`：否则一个配置/凭据用例在健康用例的
+/// `record_terminal_failure` 与 `breaker_error` 之间清状态，会让后者随机变绿。
+pub(crate) fn reset_state() {
+    #[cfg(test)]
+    {
+        let _guard = STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_state_unlocked();
+    }
+    #[cfg(not(test))]
+    reset_state_unlocked();
+}
+
+fn reset_state_unlocked() {
+    *lock() = State::default();
+}
+
 /// 记一次**成功**的调用：清掉连续段，闸回退到基值。
 ///
 /// 只在网关真的拿到并解析出一份可用响应时调用；HTTP 200 但解析失败不算——
@@ -364,6 +388,21 @@ mod tests {
             "成功一次就必须把不可用收回去——否则充了值她也一直说自己坏了"
         );
         assert!(breaker_error().is_none(), "恢复之后闸要开");
+    }
+
+    /// 换账号 / 换端点后必须能把旧号的连续失败清零。
+    ///
+    /// 变异：把 `reset_state_unlocked` 改成空函数 ⇒ 这条红。
+    #[test]
+    fn reset_state_clears_an_open_breaker() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        assert!(breaker_error().is_some(), "先要真的进入冷却");
+        super::reset_state_unlocked();
+        assert!(breaker_error().is_none(), "清零后闸必须开");
+        assert!(outage().is_none(), "清零后不能再报不可用");
     }
 
     /// **变异对照**：把 `record_call_success` 里新加的 `suppressed = 0` 去掉 ⇒ 这条红。

@@ -726,7 +726,12 @@ pub(crate) fn store_account_at(
 /// 返回切过去的那个账号；**这个 id 不在这家下面时返回 `None`，且一个字节都不写**
 /// （另一个标签页刚把它删掉、或者界面拿的是旧列表，都该得到"没有改动"而不是一次误写）。
 pub(crate) fn activate(provider_id: &str, account_id: &str) -> Result<Option<AccountSummary>> {
-    activate_at(&credential_path(), provider_id, account_id)
+    let switched = activate_at(&credential_path(), provider_id, account_id)?;
+    if switched.is_some() {
+        // 换号等于换钥匙：旧号的连续失败不能继续挡新号。
+        crate::host::llm::health::reset_state();
+    }
+    Ok(switched)
 }
 
 /// 指定路径下的切换（用例用）。
@@ -765,7 +770,12 @@ pub(crate) fn activate_at(
 /// 删的正好是当前使用的那个时，回退顺序与 [`resolve_active`] 完全一致（剩下的第一个）——
 /// 判定只有一份，别处不该另写一个"删完之后该用谁"。
 pub(crate) fn remove_account(provider_id: &str, account_id: &str) -> Result<Removal> {
-    remove_account_at(&credential_path(), provider_id, account_id)
+    let removal = remove_account_at(&credential_path(), provider_id, account_id)?;
+    if removal.removed {
+        // 删掉当前账号会当场换钥匙（resolve_active 回退到下一个）。
+        crate::host::llm::health::reset_state();
+    }
+    Ok(removal)
 }
 
 /// 指定路径下的删除（用例用）。
@@ -830,7 +840,11 @@ fn active_of(accounts: &ProviderAccounts) -> Option<AccountSummary> {
 /// 返回条数而不是 bool：接口要靠它说清"这一次到底删掉了什么"（一个都没有时删了 0 个，
 /// 而不是含糊的"成功"）。想只删一个用 [`remove_account`]。
 pub(crate) fn forget(provider_id: &str) -> Result<usize> {
-    forget_at(&credential_path(), provider_id)
+    let removed = forget_at(&credential_path(), provider_id)?;
+    if removed > 0 {
+        crate::host::llm::health::reset_state();
+    }
+    Ok(removed)
 }
 
 /// 指定路径下的删除（用例用）。
@@ -936,6 +950,8 @@ pub(crate) async fn complete(
         Ok(key) => {
             let label = label.or(login.label.as_deref());
             let account = store_account(login.provider_id, &key, label)?;
+            // 新账号成了当前使用的那一个：把旧号的冷却清掉。
+            crate::host::llm::health::reset_state();
             Ok(CompletedLogin {
                 provider_id: login.provider_id.to_owned(),
                 account,

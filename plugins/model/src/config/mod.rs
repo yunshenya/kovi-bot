@@ -439,6 +439,10 @@ pub fn install(config: ModelConfig) -> anyhow::Result<()> {
         .write()
         .map_err(|_| anyhow::anyhow!("Failed to acquire write lock for config"))?;
     *guard = config;
+    drop(guard);
+    // 供应商健康是进程级单份状态：换端点/换密钥/改配置后必须清零，否则新配置
+    // 继续背旧配置的连续失败（最长 5 分钟冷却）。配置安装本来就是低频人工动作。
+    crate::host::llm::health::reset_state();
     Ok(())
 }
 
