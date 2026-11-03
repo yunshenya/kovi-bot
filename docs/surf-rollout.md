@@ -44,16 +44,6 @@ ignore_spam_commands = true # 群友的 #短指令 不唤醒/不回复（默认�
 阶段只决定谁能进 surf，不代替这四个开关。`ignore_spam_commands` 只影响群友发的
 `#sl` 这类纯 `#` 短指令（主人、@、引用放行）。
 
-## 干跑迁移
-
-默认不写库。不要加 `--apply`，除非明确要在非生产库落 `surf_*` 表。
-
-```text
-cargo run -p surf --bin surf-migrate-legacy -- --source-url "$DATABASE_URL" --dry-run
-```
-
-报告是 JSON，只有计数和有损字段。`--apply` 会跑 surf 的 sqlx migration 并 upsert。
-
 ## 看发送失败
 
 surf 发送失败写在 `surf_audit_events`（`stream = 'sends'`，`payload.status = 'failed'`）。连续 3 次通道失败会把该会话 `send_failure_streak` 加上去，并暂停唤醒 30 分钟（`wake_suspended_until`）。

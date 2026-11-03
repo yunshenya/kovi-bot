@@ -26,7 +26,6 @@ pub mod history;
 pub mod inbound;
 pub mod journal;
 pub mod js;
-pub mod legacy;
 pub mod loops;
 pub mod md_to_plain;
 pub mod memory_card;
