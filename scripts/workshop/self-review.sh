@@ -30,6 +30,9 @@ task="$(cat <<'PROMPT'
 4. 如果最近 24 小时没有值得修的具体问题，或问题无法在 30 分钟内验证，直接 finish，
    说明"本轮不改"，不要为了有产出而改代码。
 
+预算：最多 12 次工具调用；用 `rg`/`journalctl | rg` 批量取证；到第 10 次必须
+决定"改"还是"不改"，然后 finish。
+
 禁止：改生产配置/密钥；破坏性数据库操作；改部署 supervisor；大规模重构。
 PROMPT
 )"
@@ -37,7 +40,7 @@ if [ "$diagnose" -eq 1 ]; then
   task="$task
 
 【本次为诊断模式】只读、不改文件、不部署；最后 finish 给出你看到的具体问题清单与证据。"
-  exec "$RUNNER" --task "$task" --minutes 15 --max-rounds 12 --no-deploy
+  exec "$RUNNER" --task "$task" --minutes 20 --max-rounds 20 --no-deploy
 else
-  exec "$RUNNER" --task "$task" --minutes 30 --max-rounds 24
+  exec "$RUNNER" --task "$task" --minutes 40 --max-rounds 32
 fi

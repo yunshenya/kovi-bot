@@ -227,6 +227,18 @@ AGENTS.md / docs/self-improvement-sandbox.md
 
 B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可以，但不能当安全控制。
 
+### 5.7 已落地：host 工坊（2026-11-04）
+
+- host 直接装 Rust 1.97.1（rsproxy 镜像）、共享 `workshop/target`；
+- `source.git` 源码镜像 + `workshop/runs/<id>` 每任务 clone；
+- `workshop/agent.py` 的 read/list/write/run/finish loop；
+- `scripts/workshop/run-host.sh`：agent → fmt/clippy/test/release → 通过即
+  `kovi-self-deploy`；
+- 实测：README 单行改动 → 927+3 tests 通过、release 9m09s、branch 推送，
+  再用该二进制自部署成功（revision `89b0ef7a`，服务 active，`yunxi_* = 0`）；
+- `kovi-workshop-review.timer` 每日 04:30 跑自我维护；`KOVI_SELF_REVIEW_DIAGNOSE=1`
+  可只诊断不改代码。
+
 ## 6. 评测：不要只看 `cargo test`
 
 `cargo test` 证明"代码自洽"，不证明"她还是她"。至少四类评测：

@@ -226,6 +226,8 @@ SYSTEM = """你是芸汐的工坊 agent，在一次性容器里修改她自己�
 
 规则：
 - 先读相关文件，做最小、正确的改动；不要大范围重写。
+- 工具调用要省：用 `rg`/`git log`/`sed` 一次拿一批证据，不要逐文件读。
+  单任务最多 24 轮；到第 20 轮必须决定"改"还是"不改"，然后 finish。
 - 改完运行验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`，
   以及受影响的 `cargo test -p <crate> <test>`。
 - 不要改 `.git/`；不要读取或输出任何密钥；没有生产数据库/QQ 凭据。
