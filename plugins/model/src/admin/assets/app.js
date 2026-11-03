@@ -746,7 +746,6 @@
 
     // 记忆条目与状态并行取：这两件事互不依赖，串起来只是让首屏白等第二次往返。
     // 失败不抛给外层——下面显示一行"暂时读不到"就够了，不该把整页带走。
-    const recentPromise = api('/api/memory/records?limit=10').catch(() => ({ items: [] }));
     const surfPromise = api('/api/surf/state').catch((problem) => ({ error: problem.message }));
 
     let status;
@@ -768,24 +767,8 @@
 
     page.append(runtimeCard(status));
     page.append(waitingRoomCard(status.waiting_room || {}));
-    page.append(memoryCard(status.counts || {}));
     page.append(surfCard(await surfPromise));
-
-    const recent = await recentPromise;
-    const list = h('div', { class: 'record-list' });
-    if (!(recent.items || []).length) {
-      list.append(h('div', { class: 'empty', text: '暂时读不到记忆记录' }));
-    }
-    for (const item of recent.items || []) {
-      list.append(recordNode(item, () => { goto('memory').then(() => openRecord(item)); }, false));
-    }
-
-    page.append(h('div', { class: 'overview-split' },
-      modelCard(status.model || {}, status.scheduler || {}),
-      h('div', { class: 'card' },
-        h('div', { class: 'card-head' }, h('h3', { text: '最近的记忆变化' }),
-          h('button', { class: 'btn ghost small', text: '去记忆页', onclick: () => goto('memory') })),
-        list)));
+    page.append(modelCard(status.model || {}, status.scheduler || {}));
 
     startOverviewRefresh();
   }

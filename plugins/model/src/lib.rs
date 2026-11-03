@@ -235,13 +235,17 @@ async fn main() {
         info!("后台任务已启动");
     }
 
-    // 用量记账：先建表，再起周期落库任务。失败只降级成"读不到历史"，
-    // 不影响聊天；每次读数前也会 flush 一次，所以界面上的数字是新鲜的。
-    match metrics::ensure_schema().await {
-        Ok(()) => {
-            kovi::tokio::spawn(metrics::run_flush_loop());
+    // 用量记账：legacy 数据面退役后不再建表/起 flush 循环（当前用量走
+    // surf_token_daily，由 /api/surf/state 读取）。需要旧表时设 KOVI_LEGACY_STORES=1。
+    if yunxi::legacy_stores_enabled() {
+        match metrics::ensure_schema().await {
+            Ok(()) => {
+                kovi::tokio::spawn(metrics::run_flush_loop());
+            }
+            Err(error) => warn!("用量指标表初始化失败，用量卡将只显示本周: {error}"),
         }
-        Err(error) => warn!("用量指标表初始化失败，用量卡将只显示本周: {error}"),
+    } else {
+        info!("legacy 用量表已退役，跳过建表与 flush 循环");
     }
 
     // 管理后台依赖数据库与 Redis 就绪（配置页要写文件、记忆页要读表）。

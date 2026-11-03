@@ -15,7 +15,6 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
     let metadata = std::fs::metadata(&config_path).ok();
 
     let (database, redis) = kovi::tokio::join!(database_health(), redis_health());
-    let counts = super::memory_api::counts().await;
 
     let snapshot = kovi::tokio::task::spawn_blocking(system_snapshot)
         .await
@@ -40,17 +39,11 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
         "process": snapshot.process_memory,
         "database": database,
         "redis": redis,
-        "counts": counts,
         "admin": {
             "uptime_secs": state.started_at.elapsed().as_secs(),
             "sessions": state.sessions.len(),
             // 已保存、但要重启才生效的分区。
             "pending_restart": state.pending_restart(),
-        },
-        "cognitive": {
-            "recent_state_transitions": recent_state_transitions(),
-            "capacity": STATE_TRANSITION_CAPACITY,
-            "note": "Core 每轮产出的状态迁移（含情绪/关系/工作状态/未结之事），由回合报告带出来；空数组=最近还没有变化",
         },
         "config": {
             "path": config_path.display().to_string(),
@@ -147,21 +140,6 @@ fn format_time(time: SystemTime) -> String {
 /// 为什么是进程内的静态环：写的人在聊天任务里、读的人在后台任务里，两者隔着一个
 /// HTTP 服务，没有一个共同的 owner 可以传；而这一份本来就是**诊断读数**（丢了不影响
 /// 任何行为），所以不值得为它引入共享句柄或落库。
-static STATE_TRANSITIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::VecDeque<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
-
-/// 诊断环的容量：够看清最近几轮，又不至于把内存吊在历史上。
-const STATE_TRANSITION_CAPACITY: usize = 200;
-
-/// 最近的状态迁移，**由新到旧**。
-pub(crate) fn recent_state_transitions() -> Vec<String> {
-    let Ok(ring) = STATE_TRANSITIONS.lock() else {
-        return Vec::new();
-    };
-    ring.iter().rev().cloned().collect()
-}
-
 pub(crate) struct SystemMonitor {
     system: std::sync::Mutex<sysinfo::System>,
 }

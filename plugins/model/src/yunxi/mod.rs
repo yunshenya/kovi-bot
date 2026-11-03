@@ -32,7 +32,7 @@ use kovi::tokio::sync::RwLock as AsyncRwLock;
 use memory_store::PostgresMemoryStore;
 use relation_store::PostgresRelationStore;
 use std::sync::{Arc, OnceLock, RwLock};
-use tracing::warn;
+use tracing::{info, warn};
 
 static IDENTITY_STORE: OnceLock<Arc<PostgresIdentityStore>> = OnceLock::new();
 static MEMORY_STORE: OnceLock<Arc<PostgresMemoryStore>> = OnceLock::new();
@@ -49,6 +49,14 @@ enum OwnerQqRoute {
 static OWNER_QQ_ROUTE: OnceLock<RwLock<OwnerQqRoute>> = OnceLock::new();
 static DELIVERY_ROUTE_LOCK: AsyncRwLock<()> = AsyncRwLock::const_new(());
 
+/// legacy Core 存储默认退役；只有显式 opt-in 时才建表/安装 store。
+///
+/// 2026-11-04 起 `yunxi_*` 数据面下线：生产只保留 `surf_*` 与连接池。
+/// 离线导出、管理后台的历史页等需要旧表时，显式设 `KOVI_LEGACY_STORES=1`。
+pub(crate) fn legacy_stores_enabled() -> bool {
+    std::env::var("KOVI_LEGACY_STORES").is_ok_and(|value| value.trim() == "1")
+}
+
 /// 建表与 store 安装。重复调用是幂等的。
 pub(crate) async fn initialize_database() -> Result<()> {
     if IDENTITY_STORE.get().is_some()
@@ -59,6 +67,12 @@ pub(crate) async fn initialize_database() -> Result<()> {
     }
 
     let pool = database::pool().context("PostgreSQL 连接池尚未初始化")?;
+    if !legacy_stores_enabled() {
+        info!(
+            "legacy yunxi_* 存储已退役；本进程只初始化连接池（需要旧表时设 KOVI_LEGACY_STORES=1）"
+        );
+        return Ok(());
+    }
     if IDENTITY_STORE.get().is_none() {
         let store = Arc::new(PostgresIdentityStore::new(pool.clone()));
         store.initialize_schema().await?;

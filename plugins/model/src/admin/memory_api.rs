@@ -229,12 +229,6 @@ fn clamp_limit(limit: Option<i64>) -> i64 {
 
 // ---------------------------------------------------------------- 概览
 
-async fn count_rows(pool: &PgPool, table: &str) -> Result<i64, ApiError> {
-    count_rows_detail(pool, table)
-        .await
-        .map_err(ApiError::internal)
-}
-
 /// 与 `count_rows` 相同，但把失败原因原样交回调用方。
 ///
 /// 统计卡片的场景里"这一项查不出来"和"这一项真的是 0"必须分得开：整条路径报错会让
@@ -1710,44 +1704,6 @@ async fn fetch_optional_json(pool: &PgPool, sql: &str, id: Uuid) -> Option<Value
 async fn fetch_singleton_json(pool: &PgPool, sql: &str) -> Option<Value> {
     let row = query(sql).fetch_optional(pool).await.ok()??;
     row.try_get::<Value, _>("row").ok()
-}
-
-/// 概览页顶部需要的少量统计（状态接口复用）。
-pub(crate) async fn counts() -> Value {
-    let Ok(pool) = database_pool() else {
-        return json!({ "available": false });
-    };
-    let Ok(existing) = existing_tables(pool).await else {
-        return json!({ "available": false });
-    };
-    let mut counts = Map::new();
-    let mut total = 0_i64;
-    let mut by_label: HashMap<&str, i64> = HashMap::new();
-    for kind in KINDS {
-        if !existing.contains(kind.table) {
-            continue;
-        }
-        if let Ok(count) = count_rows(pool, kind.table).await {
-            total += count;
-            by_label.insert(kind.key, count);
-            counts.insert(kind.key.to_string(), json!(count));
-        }
-    }
-    let people = if existing.contains("yunxi_persons") {
-        count_rows(pool, "yunxi_persons").await.unwrap_or_default()
-    } else {
-        0
-    };
-    json!({
-        "available": true,
-        "total": total,
-        "people": people,
-        "by_kind": counts,
-        "memories": by_label.get("memory").copied().unwrap_or_default(),
-        "episodes": by_label.get("episode").copied().unwrap_or_default(),
-        "goals": by_label.get("goal").copied().unwrap_or_default(),
-        "open_loops": by_label.get("open_loop").copied().unwrap_or_default(),
-    })
 }
 
 #[cfg(test)]
