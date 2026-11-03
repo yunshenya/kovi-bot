@@ -58,6 +58,11 @@ pub struct MemoryConfig {
     /// `retention_days` 短；填 0 表示不清理（只建议在离线分析期间这样设）。
     recall_log_retention_days: i64,
     retention_days: i64,
+    /// 群聊旁观身份行（`yunxi_dialogue_samples.purpose = speaker_attribution`）
+    /// 的保留天数。默认 14，比开口语料短：它只给 shadow 对齐发言人，不是训练
+    /// 样本。填 0 表示不清理这一类（开口语料仍走 [`Self::retention_days`] 无关
+    /// 的 30 天语料窗）。
+    speaker_attribution_retention_days: i64,
     /// Episode records have a longer, independent retention window than the
     /// short-lived V1 memory cache.
     episode_retention_days: i64,
@@ -161,6 +166,20 @@ pub struct MemoryConfig {
     recall_ledger_top_n: usize,
     /// 单次召回写入账本的硬上限（默认 48）。过线 ∪ top N 之后再截断。
     recall_ledger_max_rows: usize,
+    /// 词面证据门槛（千分比，默认 250 ≈ 0.25）。
+    ///
+    /// 只统计候选池里不够常见的命中词。铺满候选池的常见词贡献 0，新鲜度和重要度
+    /// 只负责给已经过门的结果排序，不能单独把弱匹配放进来。语义相似度仍走
+    /// [`Self::retrieval_min_score_millis`]，够高时可以单独过门。
+    retrieval_evidence_min_millis: u32,
+    /// 对话、事件、情绪的新鲜度半衰期（天，默认 30）。
+    ///
+    /// 新鲜度约为 `2^(-天数/半衰期)`。调大则旧闲聊掉得慢，调小则更快让位给新对话。
+    retrieval_freshness_half_life_days: f32,
+    /// 档案、事实、偏好的新鲜度半衰期（天，默认 3650）。
+    ///
+    /// 长期事实不跟闲聊用同一条衰减。填 0 表示这类完全不随时间变淡。
+    retrieval_fact_freshness_half_life_days: f32,
 }
 
 impl MemoryConfig {
@@ -210,6 +229,10 @@ impl MemoryConfig {
 
     pub fn retention_days(&self) -> i64 {
         self.retention_days
+    }
+
+    pub fn speaker_attribution_retention_days(&self) -> i64 {
+        self.speaker_attribution_retention_days
     }
 
     pub fn recall_log_enabled(&self) -> bool {
@@ -290,6 +313,9 @@ impl MemoryConfig {
         policy.exclude_own_outgoing_secs = self.exclude_own_outgoing_secs.clamp(0, 3_600);
         policy.recall_ledger_top_n = self.recall_ledger_top_n.clamp(1, 128);
         policy.recall_ledger_max_rows = self.recall_ledger_max_rows.clamp(1, 256);
+        policy.evidence_min = self.retrieval_evidence_min_millis.min(1_000) as f32 / 1_000.0;
+        policy.freshness_half_life_days = self.retrieval_freshness_half_life_days;
+        policy.fact_freshness_half_life_days = self.retrieval_fact_freshness_half_life_days;
         policy
     }
 
@@ -358,6 +384,11 @@ impl MemoryConfig {
         if self.recall_log_retention_days < 0 {
             return Err(anyhow::anyhow!(
                 "memory.recall_log_retention_days 不能为负（0 表示不清理）"
+            ));
+        }
+        if !(0..=3_650).contains(&self.speaker_attribution_retention_days) {
+            return Err(anyhow::anyhow!(
+                "memory.speaker_attribution_retention_days 必须在 0 到 3650 天之间（0 表示不清理）"
             ));
         }
         if !(1..=3_650).contains(&self.episode_retention_days) {
@@ -503,6 +534,25 @@ impl MemoryConfig {
                 "memory.recall_ledger_max_rows 必须在 1 到 256 之间"
             ));
         }
+        if !(1..=1_000).contains(&self.retrieval_evidence_min_millis) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_evidence_min_millis 必须在 1 到 1000 之间"
+            ));
+        }
+        if !self.retrieval_freshness_half_life_days.is_finite()
+            || !(1.0..=3_650.0).contains(&self.retrieval_freshness_half_life_days)
+        {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_freshness_half_life_days 必须在 1 到 3650 天之间"
+            ));
+        }
+        if !self.retrieval_fact_freshness_half_life_days.is_finite()
+            || !(0.0..=36_500.0).contains(&self.retrieval_fact_freshness_half_life_days)
+        {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_fact_freshness_half_life_days 必须在 0 到 36500 天之间（0 表示长期事实不衰减）"
+            ));
+        }
         Ok(())
     }
 }
@@ -524,6 +574,7 @@ impl Default for MemoryConfig {
             recall_log_enabled: true,
             recall_log_retention_days: 30,
             retention_days: 30,
+            speaker_attribution_retention_days: 14,
             episode_retention_days: 365,
             episode_max_per_scope: 128,
             episode_protected_salience: 0.7,
@@ -559,6 +610,9 @@ impl Default for MemoryConfig {
             exclude_own_outgoing_secs: 300,
             recall_ledger_top_n: 16,
             recall_ledger_max_rows: 48,
+            retrieval_evidence_min_millis: 250,
+            retrieval_freshness_half_life_days: 30.0,
+            retrieval_fact_freshness_half_life_days: 3_650.0,
         }
     }
 }
@@ -571,6 +625,7 @@ mod tests {
     fn episode_retention_defaults_are_longer_and_bounded() {
         let config = MemoryConfig::default();
         assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.speaker_attribution_retention_days(), 14);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
         assert!(config.validate().is_ok());
@@ -604,12 +659,17 @@ mod tests {
         )
         .expect("older memory configuration should remain compatible");
         assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.speaker_attribution_retention_days(), 14);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
         let policy = config.retrieval_policy();
         assert_eq!(policy.exclude_own_outgoing_secs, 300);
         assert_eq!(policy.recall_ledger_top_n, 16);
         assert_eq!(policy.recall_ledger_max_rows, 48);
+        assert!((policy.evidence_min - 0.25).abs() < f32::EPSILON);
+        assert!((policy.freshness_half_life_days - 30.0).abs() < f32::EPSILON);
+        assert!((policy.fact_freshness_half_life_days - 3_650.0).abs() < f32::EPSILON);
+        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -624,6 +684,9 @@ mod tests {
         assert_eq!(policy.exclude_own_outgoing_secs, 300);
         assert_eq!(policy.recall_ledger_top_n, 16);
         assert_eq!(policy.recall_ledger_max_rows, 48);
+        assert!((policy.evidence_min - 0.25).abs() < f32::EPSILON);
+        assert!((policy.freshness_half_life_days - 30.0).abs() < f32::EPSILON);
+        assert!((policy.fact_freshness_half_life_days - 3_650.0).abs() < f32::EPSILON);
         assert!((policy.near_duplicate_jaccard - 0.8).abs() < f32::EPSILON);
         assert!((policy.near_duplicate_cosine - 0.95).abs() < f32::EPSILON);
 
@@ -649,6 +712,40 @@ mod tests {
             kovi::toml::from_str("profile_ttl_days = 90\nsummary_ttl_days = 30\n")
                 .expect("残留的死键不该让配置加载失败");
         assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.speaker_attribution_retention_days(), 14);
         assert_eq!(config.sticker_ttl_days(), 90);
+    }
+
+    #[test]
+    fn speaker_attribution_retention_defaults_to_fourteen_and_rejects_invalid() {
+        assert_eq!(
+            MemoryConfig::default().speaker_attribution_retention_days(),
+            14
+        );
+        assert!(
+            MemoryConfig {
+                speaker_attribution_retention_days: 0,
+                ..MemoryConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "0 表示不清理旁观身份行"
+        );
+        assert!(
+            MemoryConfig {
+                speaker_attribution_retention_days: -1,
+                ..MemoryConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            MemoryConfig {
+                speaker_attribution_retention_days: 3_651,
+                ..MemoryConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

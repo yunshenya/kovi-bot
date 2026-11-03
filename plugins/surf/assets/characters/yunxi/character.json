@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "yunxi",
+  "name": "芸汐",
+  "createdAt": "2026-11-02T00:00:00.000Z",
+  "updatedAt": "2026-11-02T00:00:00.000Z",
+  "source": "kovi-bot bot.conf.example.toml [prompt]",
+  "persona": "persona.md",
+  "memory": "memory",
+  "bili": "bili",
+  "lastLoadedAt": "",
+  "personaMeta": {
+    "name": "芸汐"
+  },
+  "wake": {
+    "selfNames": ["芸汐", "云汐"],
+    "recommendedKeywords": ["芸汐", "云汐"],
+    "mustReplyKeywords": ["芸汐", "云汐", "在吗"],
+    "aiMentionPattern": "芸汐|云汐|claude|chatgpt|gpt|deepseek|ai|人工智障|机器人|模型"
+  },
+  "presetSubstitutions": [
+    { "from": "（DeepSeek 小鲸鱼）", "to": "（芸汐）" }
+  ]
+}

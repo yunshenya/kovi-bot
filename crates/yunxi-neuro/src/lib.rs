@@ -61,8 +61,10 @@ pub use baseline::{
 };
 pub use encoder::{EncoderConfig, EncoderMode, SharedEncoder};
 pub use features::{
-    FEATURE_SCHEMA_VERSION, FeatureSchema, TurnFeatures, TurnReplayRow,
-    extract_features_from_replay, trivial_baseline_features,
+    BURST_LEN_CAP, ExportedTurnColumns, FEATURE_DIM, FEATURE_SCHEMA_VERSION, FeatureSchema,
+    GROUP_ACTIVITY_CAP, MSG_CHARS_CAP, PRE_DECISION_COLUMN_COUNT, PRE_STATE_DELTA_CAP,
+    REPLAY_V3_DIM, SECS_SINCE_CAP, TurnFeatures, TurnReplayRow, extract_features_from_replay,
+    features_for_serving, trivial_baseline_features,
 };
 pub use heads::turn_decision::TurnSubtask;
 pub use heads::{
@@ -96,5 +98,13 @@ mod tests {
     fn encoder_schema_version_is_stable() {
         // 编码器版本是持久化契约：已训练权重按它校验，变更必须有意识。
         assert_eq!(ENCODER_SCHEMA_VERSION, "encoder-v1");
+    }
+
+    #[test]
+    fn feature_schema_version_is_replay_v4() {
+        assert_eq!(FEATURE_SCHEMA_VERSION, "replay-v4");
+        assert_eq!(FeatureSchema::current().version, FEATURE_SCHEMA_VERSION);
+        assert_eq!(FeatureSchema::current().feature_count(), FEATURE_DIM);
+        assert_eq!(FEATURE_DIM, REPLAY_V3_DIM + PRE_DECISION_COLUMN_COUNT * 2);
     }
 }

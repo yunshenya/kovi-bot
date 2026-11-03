@@ -242,7 +242,7 @@ impl ConversationCoordinator {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn interrupt(scope: ReplyScope) -> ReplyTicket {
         Self::begin_incoming(scope).await.ticket
     }
@@ -255,6 +255,45 @@ impl ConversationCoordinator {
         let scope_lock = scope_mutex(scope);
         let _scope_guard = scope_lock.lock().await;
         Self::begin_incoming_locked(scope).await
+    }
+
+    /// 接续合批和显式 batch 会把后续回合送进 **同一条 Core FIFO**。
+    ///
+    /// `begin_incoming` 看见活跃票据时会挂上 `active_incoming`。这条预留要等
+    /// 后续回合自己跑起来、做完语义判定才释放；而那个回合排在持有票据的回合
+    /// 后面。持有者发消息时 `begin_outgoing_commit` 又在等这条预留。两边互相等，
+    /// 回复已经生成也走不到 `[send]`（2026-10-21 群 784469488）。
+    ///
+    /// Host 串行路径不走这里：它在 Core 外面就能把预留释放或换代。进 Core 队列
+    /// 的后续回合必须先交还预留，票据仍留给它——前面的先发出去，它结束之后
+    /// 再认领同一代。代际若已经往前走，点名 / 必办在规划器里另有回收。
+    pub(crate) async fn detach_active_reservation_for_core_fifo(
+        admission: IncomingAdmission,
+    ) -> IncomingAdmission {
+        if !admission.active_reply_preserved || admission.reservation_id == 0 {
+            return admission;
+        }
+        let ticket = admission.ticket;
+        // 释放失败就原样交还：调用方仍握着那条预留，收尾时还能 abandon。
+        // 假装已经交还会让前面的提交继续死等，而后续回合又不再去释放它。
+        let released = Self::abandon_incoming(admission).await;
+        if !released {
+            return admission;
+        }
+        kovi::log::info!(
+            "Yunxi Core FIFO 后续回合不占用 active_incoming: scope={:?} generation={} action=detach_reservation",
+            ticket.scope(),
+            ticket.generation(),
+        );
+        IncomingAdmission {
+            decision: OutgoingExecutiveDecision::Keep,
+            ticket,
+            preserved_prepared: false,
+            frozen_prepared: false,
+            active_reply_preserved: false,
+            reservation_id: 0,
+            frozen_token: None,
+        }
     }
 
     pub(crate) async fn interrupt_locked(scope: ReplyScope) -> ReplyTicket {
@@ -318,7 +357,7 @@ impl ConversationCoordinator {
     /// Apply a caller-owned semantic classification at the inbound
     /// linearization point. This method never holds the scope lock across a
     /// model call or platform operation.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn admit_incoming(
         scope: ReplyScope,
         context: OutgoingExecutiveContext,
@@ -330,7 +369,7 @@ impl ConversationCoordinator {
 
     /// Locked form for group/private batching paths that already serialize on
     /// the conversation scope.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn admit_incoming_locked(
         scope: ReplyScope,
         context: OutgoingExecutiveContext,
@@ -889,10 +928,10 @@ mod tests {
         OutgoingExecutiveDecision, PendingTurn, attributed_transcript, fold_into_bounded_queue,
     };
     use crate::model::interrupt::{
-        OutgoingSource, OutgoingState, ReplyScope, commit_outgoing, finish, is_current,
-        mark_active, mark_outgoing_failed, outgoing_fingerprint, prepare_outgoing,
+        OutgoingSource, OutgoingState, ReplyScope, begin_outgoing_commit, commit_outgoing, finish,
+        is_current, mark_active, mark_outgoing_failed, outgoing_fingerprint, prepare_outgoing,
         prepare_outgoing_with_semantic_preview, prepare_proactive_outgoing_if_idle,
-        test_outgoing_state,
+        scope_reply_snapshot, test_outgoing_state,
     };
     use crate::model::semantic::MessageUnderstanding;
     use std::time::Instant;
@@ -2038,6 +2077,119 @@ mod tests {
                 );
                 assert!(commit_outgoing(newer_outgoing).await);
                 mark_outgoing_failed(newer_outgoing).await;
+            });
+    }
+
+    /// 2026-10-21 群 784469488：前一条回合还挂着 `pending_incoming`（点名间隔，
+    /// 尚未 `mark_active`）时，接续 `begin_incoming` 会再挂一条 `active_incoming`。
+    /// 不交还的话，回复生成完也提交不出去——预留的主人排在同一条 Core FIFO 后面。
+    #[test]
+    fn undetached_active_incoming_blocks_outgoing_commit() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_721);
+                let first = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(!first.active_reply_preserved);
+                let follow = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(
+                    follow.active_reply_preserved,
+                    "前一条还在时，后续回合必须挂上 active_incoming，否则测不到死锁"
+                );
+                assert_eq!(follow.ticket, first.ticket);
+                assert!(mark_active(first.ticket).await);
+                let outgoing = prepare_outgoing(
+                    first.ticket,
+                    outgoing_fingerprint("还没发出去"),
+                    OutgoingSource::Reply,
+                )
+                .await
+                .expect("活跃回合应能准备出站");
+
+                let commit =
+                    kovi::tokio::spawn(async move { begin_outgoing_commit(outgoing).await });
+                kovi::tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(
+                    !commit.is_finished(),
+                    "active_incoming 还在时，出站提交必须停在准入上"
+                );
+                assert!(
+                    ConversationCoordinator::abandon_incoming(follow).await,
+                    "测试收尾必须能放开那条预留"
+                );
+                let committed =
+                    kovi::tokio::time::timeout(std::time::Duration::from_secs(2), commit)
+                        .await
+                        .expect("放开预留后提交必须在租期之前返回")
+                        .expect("提交任务不应 panic");
+                assert!(committed.is_ok(), "放开预留后前面的回合必须能提交");
+                finish(first.ticket).await;
+            });
+    }
+
+    /// 进 Core FIFO 的后续回合交还 `active_incoming` 之后，前面的回复能提交，
+    /// 同一张票据在前一条结束后仍能被后续回合认领。
+    #[test]
+    fn core_fifo_follow_up_detaches_so_the_active_turn_can_send() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_722);
+                let first = ConversationCoordinator::begin_incoming(scope).await;
+                let follow = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(follow.active_reply_preserved);
+                let detached =
+                    ConversationCoordinator::detach_active_reservation_for_core_fifo(follow).await;
+                assert!(!detached.active_reply_preserved);
+                assert_eq!(detached.reservation_id, 0);
+                assert_eq!(detached.ticket, first.ticket);
+                assert_eq!(
+                    scope_reply_snapshot(scope).await.active_incoming,
+                    0,
+                    "交还之后不能再留下 active_incoming"
+                );
+                assert!(mark_active(first.ticket).await);
+                let outgoing = prepare_outgoing(
+                    first.ticket,
+                    outgoing_fingerprint("先发出去"),
+                    OutgoingSource::Reply,
+                )
+                .await
+                .expect("活跃回合应能准备出站");
+                let committed = kovi::tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    begin_outgoing_commit(outgoing),
+                )
+                .await
+                .expect("交还预留后提交不该死等");
+                assert!(committed.is_ok());
+                finish(first.ticket).await;
+                assert!(
+                    mark_active(detached.ticket).await,
+                    "同一张票据在前一条结束后还要能被后续回合认领"
+                );
+                finish(detached.ticket).await;
+            });
+    }
+
+    /// 没有占用活跃回复的准入不能被 detach 拆掉，否则正常的 pending 预留会丢。
+    #[test]
+    fn detach_is_a_noop_when_the_follow_up_does_not_preserve_an_active_reply() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_723);
+                let admission = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(!admission.active_reply_preserved);
+                assert_ne!(admission.reservation_id, 0);
+                let kept =
+                    ConversationCoordinator::detach_active_reservation_for_core_fifo(admission)
+                        .await;
+                assert_eq!(kept.reservation_id, admission.reservation_id);
+                assert_eq!(kept.ticket, admission.ticket);
+                assert_eq!(kept.decision, admission.decision);
+                assert_eq!(scope_reply_snapshot(scope).await.pending_incoming, 1);
+                assert!(ConversationCoordinator::abandon_incoming(kept).await);
             });
     }
 }

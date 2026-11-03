@@ -20,10 +20,11 @@ const RELIABLE_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const NORMAL_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const AGENT_GOAL_TIMEOUT: Duration = Duration::from_secs(1);
 const AGENT_TASK_SOURCE_KIND: &str = "kovi_agent_task";
-/// 规划器为工具闸门等待已在飞的那次 `semantic_understanding` 的上限。
+/// 规划器等待已在飞的那次 `semantic_understanding` 的上限。
 ///
 /// 分类本身仍走 `understanding.core_owned_timeout_secs`（默认 15s），那是后台预算。
-/// 回复路径不能等那么久：超时一律中性（不开工具），**不**回退词表。
+/// 回复路径不能等那么久：超时一律中性（不升格为工具轮），**不**回退词表。普通回复
+/// 回合带不带整套工具不看这份结果（`tools.reply_offer_enabled`）。
 pub(crate) const TOOL_GATING_WAIT: Duration = Duration::from_secs(4);
 const MAX_PENDING_UNDERSTANDING: usize = 256;
 
@@ -63,6 +64,41 @@ pub(crate) async fn await_core_owned_understanding(message_id: MessageId) -> Mes
         Ok(Ok(guard)) => (*guard).clone().unwrap_or_default(),
         Ok(Err(_)) => MessageUnderstanding::default(),
         Err(_) => MessageUnderstanding::default(),
+    }
+}
+
+/// 私聊入站时记下的本机 QQ 号：宿主回复要落到 `direct:{self_id}:{peer}` 这个会话。
+static HOST_SELF_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub(crate) fn note_host_self_id(self_id: i64) {
+    if self_id > 0 {
+        HOST_SELF_ID.store(self_id, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 宿主私聊路径发出的回复记进 Core 私聊会话（见 `bridge::record_host_private_reply`）。
+/// 任何一条路径发出去的话，Core 都必须知道"她已经说过"。
+pub(crate) async fn record_host_private_reply(user_id: i64, text: String) {
+    let self_id = HOST_SELF_ID.load(std::sync::atomic::Ordering::Relaxed);
+    if self_id <= 0 {
+        kovi::log::warn!("Yunxi host private reply record skipped: bot self_id not observed yet");
+        return;
+    }
+    let Some(bridge) = super::CORE_BRIDGE.get() else {
+        return;
+    };
+    match timeout(
+        projection_timeout(EventPriority::Normal),
+        bridge.record_host_private_reply(self_id, user_id, text),
+    )
+    .await
+    {
+        Ok(Ok(Admission::Accepted)) => {}
+        Ok(Ok(Admission::DroppedAtCapacity)) => {
+            kovi::log::warn!("Yunxi host private reply record dropped at runtime capacity");
+        }
+        Ok(Err(error)) => kovi::log::warn!("Yunxi host private reply record failed: {error}"),
+        Err(_) => kovi::log::warn!("Yunxi host private reply record timed out"),
     }
 }
 
@@ -155,6 +191,18 @@ pub(crate) async fn record_call_ended(
     }
 }
 
+/// 戳一戳的发起人或所在群是不是正处在数据删除屏障里。
+///
+/// 桥还没装上时当没挡住：通知处理不能因为认知层没就绪就 panic，后续提交自己会记日志。
+#[must_use]
+pub(crate) fn qq_poke_is_blocked(actor_id: i64, group_id: Option<i64>) -> bool {
+    let Some(bridge) = super::CORE_BRIDGE.get() else {
+        return false;
+    };
+    bridge.is_user_blocked(actor_id)
+        || group_id.is_some_and(|group_id| bridge.is_group_blocked(group_id))
+}
+
 /// Project semantic evidence already produced by a legacy handler. The
 /// conversion into [`InteractionCues`] happens at the semantic boundary; this
 /// function only resolves the canonical Person and admits a bounded event.
@@ -167,10 +215,11 @@ pub(crate) async fn record_call_ended(
 ///
 /// 三条边界：
 /// - **同一份结果，两个出口**：情绪/画像仍走 `project_interaction_cues` 与
-///   `learn_user_profile_from_message`；规划器可以等同一份 JSON 来开工具通道。
-///   回不回、回什么的正文仍不由这份快照决定。
+///   `learn_user_profile_from_message`；规划器可以等同一份 JSON 来把本轮升格为
+///   工具轮。回不回、回什么的正文仍不由这份快照决定；关掉它也不会收走普通回复
+///   回合的工具（那由 `tools.reply_offer_enabled` 管）。
 /// - **后台分类 + 规划器短等**：分类按配置预算跑；规划器最多等
-///   [`TOOL_GATING_WAIT`]，超时落中性（不开工具），不回退词表。
+///   [`TOOL_GATING_WAIT`]，超时落中性（不升格为工具轮），不回退词表。
 /// - **只对 Core 接管的回合跑**：Host 那两条路已经跑过一次，重复调用会让
 ///   `interaction_count` 涨两次。
 #[allow(clippy::too_many_arguments)]
@@ -213,12 +262,18 @@ pub(crate) fn observe_core_owned_message(
                 kovi::log::warn!(
                     "Yunxi core-owned understanding timed out (user: {user_id}, context: {context})"
                 );
-                (true, MessageUnderstanding::default())
+                crate::model::turn_failure::note_model_failure(
+                    None,
+                    crate::model::turn_failure::ModelFailureStage::Decision,
+                );
+                (true, MessageUnderstanding::unavailable())
             }
         };
         // 规划器可能在等这一格：分类失败也要解开等待，让闸门落中性，而不是挂到超时。
         let _ = tx.send(Some(understanding.clone()));
-        if timed_out {
+        // 超时与"跑了但失败"（429 / 报错 / 输出无法解析）同等对待：这次理解当作没发生，
+        // 情绪、关系、画像（含 interaction_count）与将来安排一律不写。
+        if !understanding_may_mutate_state(timed_out, &understanding) {
             return;
         }
         project_interaction_cues(user_id, understanding.interaction_cues());
@@ -261,6 +316,14 @@ pub(crate) fn observe_core_owned_message(
 /// 最后一条是"恰好一次"的关键：观察型消息（未点名的群聊背景流量）由 Host 处理，
 /// 而那两条入站处理器自己会跑一次同样的理解——在这里再跑一次，同一个人的
 /// `interaction_count` 就会涨两次、关系等级跟着多涨一级。
+/// 这次理解的结果能不能拿来推进会话状态（见 `turn_failure` 的零副作用约定）。
+pub(crate) fn understanding_may_mutate_state(
+    timed_out: bool,
+    understanding: &MessageUnderstanding,
+) -> bool {
+    !timed_out && !understanding.model_unavailable
+}
+
 pub(crate) fn should_observe_core_owned(
     visible_reply_allowed: bool,
     text: &str,
@@ -273,6 +336,12 @@ pub(crate) fn project_interaction_cues(user_id: i64, cues: InteractionCues) {
     if !has_interaction_evidence(cues) {
         return;
     }
+    // 维度可以比心情基线走得快。注入闸用的是这份把握，不从正文里猜。
+    crate::mood_system::note_affect_evidence(
+        cues.sentiment_valence,
+        cues.sentiment_arousal,
+        cues.sentiment_confidence,
+    );
     kovi::tokio::spawn(async move {
         match timeout(
             NORMAL_EVENT_TIMEOUT,
@@ -598,5 +667,14 @@ mod tests {
             sentiment_confidence: 0.9,
             ..InteractionCues::default()
         }));
+    }
+
+    #[test]
+    fn failed_or_timed_out_understanding_never_mutates_state() {
+        let ok = crate::model::semantic::MessageUnderstanding::default();
+        let failed = crate::model::semantic::MessageUnderstanding::unavailable();
+        assert!(super::understanding_may_mutate_state(false, &ok));
+        assert!(!super::understanding_may_mutate_state(true, &ok));
+        assert!(!super::understanding_may_mutate_state(false, &failed));
     }
 }

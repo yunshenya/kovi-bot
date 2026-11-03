@@ -65,8 +65,9 @@ pub(super) fn ddl() -> String {
 /// |---|---|
 /// | `would_speak` / `would_stay_silent` | **反事实读数**：旁路问过她，她说会不会开口 |
 /// | `spoke` / `silent` | **本轮真的问过模型**、它就写了这么一句（与上一行是两组拼写） |
-/// | `unreadable` | 问了、模型答了，但答的是聊天正文、认不出协议词 |
-/// | `unavailable` | 问了、模型压根没答（传输失败） |
+/// | `unreadable` | 问了、模型答了，但答的不是 yes/no；原文在 `shadow_answer` |
+/// | `unavailable` | 问了、传输没有给出正文（历史行；新的模型报错不再写这一格） |
+/// | `model_error` | 问了、模型服务报错。限额已退回，原文在 `shadow_answer` |
 /// | `NULL` | **这一轮没问过她**（两道门都没放行，或压根没走到那儿） |
 ///
 /// 最后两行是补上来的：在那之前"问了没读出来"与"没问过"同形，真机 24 小时
@@ -89,7 +90,7 @@ pub(super) fn ddl() -> String {
 /// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
 /// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
 /// （没进规划器），但语义不同，别把推断当读数。
-pub(super) const COLUMN_MIGRATIONS: [&str; 8] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 12] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
     // **这一格是把三本账串起来的那个键。**
@@ -145,6 +146,20 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 8] = [
     // 与 `decision_source` 配对记录，提供可解释的决策路径。`NULL` = 没记录。
     // Nullable TEXT, no DEFAULT: PostgreSQL adds the column in place without rewriting ~16k rows.
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS decision_reason TEXT NULL",
+    // 认不出或模型报错时留下的原文（截断后）。干净的 yes/no 不写。
+    // NULL = 没有原文（老行，或这一格本来就是 would_* / spoke / silent）。
+    // Nullable, no DEFAULT: existing rows stay in place.
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_answer TEXT NULL",
+    // **阳性对照**（`decision_shadow_ask::spawn_positive_control`）：在她真的开口 /
+    // 被点名的回合上，按抽样比例旁路问同一句 shadow 问题。
+    // `shadow_control` = 标签（目前只有 `positive`；NULL = 这一行没做对照）；
+    // `shadow_control_decision` 的取值与 `shadow_decision` 的提问收场相同
+    // （`would_speak` / `would_stay_silent` / `unreadable` / `model_error`）；
+    // `shadow_control_answer` = 认不出或报错时的原文。
+    // 单独成列：这些行的 `shadow_decision` 已经是本轮真读数 `spoke`/`silent`。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_control TEXT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_control_decision TEXT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_control_answer TEXT NULL",
 ];
 
 /// Pre-decision feature columns. Nullable `ADD COLUMN IF NOT EXISTS`, no
@@ -644,6 +659,40 @@ mod tests {
                     .await
                     .expect("cleanup");
             });
+    }
+
+    #[test]
+    fn the_shadow_answer_column_is_added_without_rewriting_existing_rows() {
+        let sql = COLUMN_MIGRATIONS
+            .iter()
+            .find(|sql| sql.contains("shadow_answer"))
+            .expect("shadow_answer migration");
+        let upper = sql.to_ascii_uppercase();
+        assert!(upper.contains("ADD COLUMN IF NOT EXISTS"));
+        assert!(upper.contains("TEXT"));
+        assert!(upper.contains(" NULL"));
+        assert!(!upper.contains("NOT NULL"));
+        assert!(!upper.contains("DEFAULT"));
+    }
+
+    #[test]
+    fn the_positive_control_columns_are_nullable_and_apart_from_the_shadow_reading() {
+        for column in [
+            "shadow_control ",
+            "shadow_control_decision ",
+            "shadow_control_answer ",
+        ] {
+            let sql = COLUMN_MIGRATIONS
+                .iter()
+                .find(|sql| sql.contains(column))
+                .unwrap_or_else(|| panic!("{column} migration"));
+            let upper = sql.to_ascii_uppercase();
+            assert!(upper.contains("ADD COLUMN IF NOT EXISTS"), "{sql}");
+            assert!(
+                !upper.contains("NOT NULL") && !upper.contains("DEFAULT"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

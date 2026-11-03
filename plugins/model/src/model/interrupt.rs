@@ -48,7 +48,7 @@ pub(crate) enum ReplyScope {
     Call(i64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ReplyTicket {
     scope: ReplyScope,
     scope_epoch: u64,
@@ -57,6 +57,17 @@ pub(crate) struct ReplyTicket {
 }
 
 impl ReplyTicket {
+    /// 测试专用：直接构造一张票据（不经过回合状态机）。
+    #[cfg(test)]
+    pub(crate) const fn for_test(scope: ReplyScope, generation: u64) -> Self {
+        Self {
+            scope,
+            scope_epoch: 0,
+            generation,
+            conversation_version: 0,
+        }
+    }
+
     pub(crate) fn scope(self) -> ReplyScope {
         self.scope
     }
@@ -228,6 +239,16 @@ struct PendingOutgoing {
     committed_at: Option<Instant>,
     terminal_at: Option<Instant>,
     collision_reported: bool,
+    /// 必办 / 本轮产出已经准入，正在等 `active_incoming` 放行。
+    ///
+    /// Host 语义改写会推进代数。普通 `Prepared` 会被标成 `Superseded`，
+    /// 提交方醒来只拿到 `outgoing_superseded_before_revalidation`，正文已经
+    /// 生成却没有 `[sent]`（2026-10-23 群 784469488）。这条标记让保留活跃
+    /// 预留的换代改挂票据，而不是把回复丢掉。硬打断（停止 / 取消）仍然作废。
+    protected_admission: bool,
+    /// 换代之后这条回复实际挂上的票据。身份（`token`）不变，提交方仍按原来的
+    /// token 找到它；准入比对用这份活票据。`None` 表示还挂在 `token.ticket` 上。
+    live_ticket: Option<ReplyTicket>,
 }
 
 #[derive(Debug)]
@@ -487,7 +508,7 @@ pub(crate) async fn release_active_incoming_by_id_locked(
     Some(ticket)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn release_active_incoming(ticket: ReplyTicket, reservation_id: u64) -> bool {
     let lock = scope_mutex(ticket.scope);
     let _scope_guard = lock.lock().await;
@@ -686,7 +707,7 @@ pub(crate) async fn supersede_active_incoming_locked(
 
 /// A stop request advances the conversation just like any other interrupt, but
 /// records a cancellation rather than a semantic supersession.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn cancel_locked(scope: ReplyScope) -> ReplyTicket {
     let mut states = REPLY_STATES.lock().await;
     prune_states(&mut states);
@@ -777,7 +798,7 @@ pub(crate) async fn cancel_if_current_locked(ticket: ReplyTicket) -> Option<Repl
 
 /// 仅当指定 ticket 仍是当前代数时推进代数。
 /// 用于撤回等延迟事件，避免它们误中断随后已经开始的新回复。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn interrupt_if_current(ticket: ReplyTicket) -> bool {
     let lock = scope_mutex(ticket.scope);
     let _scope_guard = lock.lock().await;
@@ -799,7 +820,7 @@ pub(crate) async fn interrupt_if_current_locked(ticket: ReplyTicket) -> bool {
 /// 在一轮回复正常完成后，原子领取同一会话的下一轮处理权。
 /// 只有完成的 ticket 仍是当前代数且没有活跃回复时才能领取，因此旧 drainer
 /// 不能覆盖已经在预处理的新消息，多个 drainer 也不能互相抢占。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn claim_follow_up(completed: ReplyTicket) -> Option<ReplyTicket> {
     let lock = scope_mutex(completed.scope);
     let _scope_guard = lock.lock().await;
@@ -862,12 +883,12 @@ pub(crate) async fn mark_active(ticket: ReplyTicket) -> bool {
     claim_active_locked(ticket).await
 }
 
-pub(crate) async fn claim_active_locked(ticket: ReplyTicket) -> bool {
-    let mut states = REPLY_STATES.lock().await;
-    let Some(state) = states.get_mut(&ticket.scope) else {
-        return false;
-    };
-    expire_coordination(ticket.scope, state, Instant::now());
+fn try_activate_ticket(
+    scope: ReplyScope,
+    state: &mut ReplyState,
+    ticket: ReplyTicket,
+    now: Instant,
+) -> bool {
     if !ticket_matches(state, ticket) {
         return false;
     }
@@ -889,14 +910,87 @@ pub(crate) async fn claim_active_locked(ticket: ReplyTicket) -> bool {
     }
     if owner_pending && let Some(pending) = state.pending_incoming.take() {
         pending.resolved.send_replace(true);
-        scope_notifier(ticket.scope).notify_waiters();
+        scope_notifier(scope).notify_waiters();
     }
     if state.active_generation != Some(ticket.generation) {
-        state.active_since = Some(Instant::now());
+        state.active_since = Some(now);
     }
     state.active_generation = Some(ticket.generation);
-    state.last_seen = Instant::now();
+    state.last_seen = now;
     true
+}
+
+pub(crate) async fn claim_active_locked(ticket: ReplyTicket) -> bool {
+    let mut states = REPLY_STATES.lock().await;
+    let Some(state) = states.get_mut(&ticket.scope) else {
+        return false;
+    };
+    let now = Instant::now();
+    expire_coordination(ticket.scope, state, now);
+    try_activate_ticket(ticket.scope, state, ticket, now)
+}
+
+/// 点名 / 必办回合在 `mark_active` 失败之后还能认领的结果。
+///
+/// 不推进代数：回收要的是"当前这一代"，再往前推一次会把还没发出去的回复顶掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MustHandleClaim {
+    pub(crate) ticket: ReplyTicket,
+    /// `stuck_active_incoming`：票据还是当前代，但 `active_incoming` 把认领挡住了。
+    /// `stale_generation`：代际已经往前走，改认领当前代。
+    pub(crate) reason: &'static str,
+    pub(crate) released_active_incoming: usize,
+}
+
+fn release_active_incoming_in_state(scope: ReplyScope, state: &mut ReplyState) -> usize {
+    let pending = std::mem::take(&mut state.active_incoming);
+    let count = pending.len();
+    if count == 0 {
+        return 0;
+    }
+    for incoming in pending {
+        incoming.resolved.send_replace(true);
+    }
+    state.last_seen = Instant::now();
+    scope_notifier(scope).notify_waiters();
+    count
+}
+
+/// 点名 / 必办在 `ticket_not_active` 时的回收。
+///
+/// 认领失败只有两类：票据代际已经不是当前代，或者同一张票据上还挂着
+/// `active_incoming`。后一种预留的主人排在同一条 Core FIFO 后面，释放不了，
+/// 认领也过不了——再 `DecisionPlan::silent()` 就把点名的话丢掉了
+/// （2026-10-21 群 784469488 的接续回合和第三条 @）。
+///
+/// 先放开卡住的 active 预留，再认领**当前**代。作用域纪元变了（数据删除）则
+/// 放弃，不把旧实例的回合复活。
+pub(crate) async fn reclaim_must_handle_ticket(requested: ReplyTicket) -> Option<MustHandleClaim> {
+    let scope = requested.scope();
+    let lock = scope_mutex(scope);
+    let _scope_guard = lock.lock().await;
+    let mut states = REPLY_STATES.lock().await;
+    let state = states.get_mut(&scope)?;
+    let now = Instant::now();
+    expire_coordination(scope, state, now);
+    if state.scope_epoch != requested.scope_epoch {
+        return None;
+    }
+    let stale = !ticket_matches(state, requested);
+    let released_active_incoming = release_active_incoming_in_state(scope, state);
+    let current = ticket_for_state(scope, state);
+    if !try_activate_ticket(scope, state, current, now) {
+        return None;
+    }
+    Some(MustHandleClaim {
+        ticket: current,
+        reason: if stale {
+            "stale_generation"
+        } else {
+            "stuck_active_incoming"
+        },
+        released_active_incoming,
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1171,7 +1265,7 @@ pub(crate) async fn prepare_outgoing_batch_with_semantic_preview(
 /// point with inbound admission. This keeps a scheduler from superseding an
 /// active reactive turn; if ingress wins the lock after this function, the
 /// normal executive policy can still defer the prepared proactive envelope.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn prepare_proactive_outgoing_if_idle(
     scope: ReplyScope,
     fingerprint: u64,
@@ -1367,6 +1461,8 @@ async fn prepare_outgoing_batch_locked(
             committed_at: None,
             terminal_at: None,
             collision_reported: false,
+            protected_admission: false,
+            live_ticket: None,
         });
         tokens.push(token);
     }
@@ -1390,14 +1486,14 @@ fn bounded_semantic_preview(content: &str) -> String {
 /// must resolve and authorize its destination before calling this function and
 /// must perform the network request only after this function releases the
 /// conversation lock.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn commit_outgoing(token: OutgoingToken) -> bool {
     commit_outgoing_with_context(token, token.fingerprint, None)
         .await
         .is_ok()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn commit_outgoing_with_context(
     token: OutgoingToken,
     effective_fingerprint: u64,
@@ -1410,11 +1506,71 @@ async fn commit_outgoing_with_context(
         .map(|_| ())
 }
 
+fn commit_ticket(pending: &PendingOutgoing) -> ReplyTicket {
+    pending.live_ticket.unwrap_or(pending.token.ticket)
+}
+
+fn prepared_commit_ticket(state: &ReplyState, token: OutgoingToken) -> Option<ReplyTicket> {
+    state
+        .pending_outgoing
+        .iter()
+        .find(|pending| pending.token == token && pending.state == OutgoingState::Prepared)
+        .map(commit_ticket)
+}
+
+/// 把正在提交的这条，以及同一张原始票据上还没发出去的回复气泡，标成必办准入。
+///
+/// 只在原 token 仍是 `Prepared` 时动手：已经作废的提交不能把同代的其它气泡
+/// 一起变成换代也取消不掉的状态。身份保持不变，所以等待中的提交方下一次
+/// 换代仍能按手里的 token 找到它。
+fn protect_admitted_replies(state: &mut ReplyState, original: OutgoingToken) {
+    let original_ready = state
+        .pending_outgoing
+        .iter()
+        .any(|pending| pending.token == original && pending.state == OutgoingState::Prepared);
+    if !original_ready {
+        return;
+    }
+    for pending in &mut state.pending_outgoing {
+        if pending.state != OutgoingState::Prepared {
+            continue;
+        }
+        if pending.token == original
+            || (pending.source == OutgoingSource::Reply && pending.token.ticket == original.ticket)
+        {
+            pending.protected_admission = true;
+        }
+    }
+}
+
 /// Wait for any earlier semantic admission before pinning the token for final
-/// route and authorization checks. Active-reply admissions are installed only
-/// on the Host-serialized path, so this wait cannot deadlock Core's FIFO.
+/// route and authorization checks.
+///
+/// Host 串行路径上的 `active_incoming` 可以在 Core 回合之外被语义判定释放，
+/// 所以这里等它不会和 Core 的 FIFO 互锁。接续合批 / 显式 batch 若把同一条
+/// 预留带进 Core 队列，预留的释放就排在正在等它的回合后面——2026-10-21
+/// 群 784469488 就是这样卡死的。那些路径必须先交还预留
+/// （`detach_active_reservation_for_core_fifo`）。
 pub(crate) async fn begin_outgoing_commit(
     token: OutgoingToken,
+) -> Result<PreparedOutgoingCommit, OutgoingCommitRejection> {
+    begin_outgoing_commit_inner(token, false).await
+}
+
+/// 必办 / 本轮产出的提交。语义换代时改挂当前票据，不把已经生成的回复静默丢掉。
+///
+/// 不能在这里拆掉 `active_incoming`：后续回合还靠那条预留做语义判定，拆掉之后
+/// `refine_current_incoming` 会当成准入过期，跟进本身被丢掉。#83 的 FIFO 交还
+/// 仍然只发生在进 Core 队列之前；这条路径覆盖 Host 改写 / 合并。
+pub(crate) async fn begin_protected_outgoing_commit(
+    token: OutgoingToken,
+) -> Result<PreparedOutgoingCommit, OutgoingCommitRejection> {
+    begin_outgoing_commit_inner(token, true).await
+}
+
+async fn begin_outgoing_commit_inner(
+    token: OutgoingToken,
+    protect: bool,
 ) -> Result<PreparedOutgoingCommit, OutgoingCommitRejection> {
     loop {
         let wait = {
@@ -1426,13 +1582,30 @@ pub(crate) async fn begin_outgoing_commit(
             };
             let now = Instant::now();
             expire_coordination(token.ticket.scope, state, now);
-            if !ticket_matches(state, token.ticket)
-                || !state.pending_outgoing.iter().any(|pending| {
-                    pending.token == token && pending.state == OutgoingState::Prepared
-                })
-            {
+            let Some(live) = prepared_commit_ticket(state, token) else {
                 supersede_prepared(state, token);
                 return Err(OutgoingCommitRejection::Stale);
+            };
+            if !ticket_matches(state, live) {
+                supersede_prepared(state, token);
+                return Err(OutgoingCommitRejection::Stale);
+            }
+            let waiting_on_incoming = state
+                .pending_incoming
+                .as_ref()
+                .is_some_and(|incoming| incoming.frozen_token == Some(token))
+                || state
+                    .active_incoming
+                    .iter()
+                    .any(|incoming| incoming.ticket == live);
+            if !waiting_on_incoming && state.pending_precommit.is_some() {
+                // 别人占着预提交时保持原行为：这次提交失败，但不把信封标成
+                // 必办。标了的话，这次已经失败的回复会在下一次语义换代里被改挂，
+                // 占着队列却再也发不出去。
+                return Err(OutgoingCommitRejection::Stale);
+            }
+            if protect {
+                protect_admitted_replies(state, token);
             }
             if let Some(incoming) = state
                 .pending_incoming
@@ -1440,22 +1613,25 @@ pub(crate) async fn begin_outgoing_commit(
                 .filter(|incoming| incoming.frozen_token == Some(token))
             {
                 Some((
+                    "pending_incoming",
+                    live.generation(),
+                    incoming.reservation_id,
                     incoming.resolved.subscribe(),
                     incoming.expires_at.saturating_duration_since(now),
                 ))
             } else if let Some(incoming) = state
                 .active_incoming
                 .iter()
-                .find(|incoming| incoming.ticket == token.ticket)
+                .find(|incoming| incoming.ticket == live)
             {
                 Some((
+                    "active_incoming",
+                    live.generation(),
+                    incoming.reservation_id,
                     incoming.resolved.subscribe(),
                     incoming.expires_at.saturating_duration_since(now),
                 ))
             } else {
-                if state.pending_precommit.is_some() {
-                    return Err(OutgoingCommitRejection::Stale);
-                }
                 state.pending_precommit = Some(PendingPrecommit {
                     token,
                     expires_at: now + PRECOMMIT_VALIDATION_LEASE,
@@ -1464,9 +1640,15 @@ pub(crate) async fn begin_outgoing_commit(
                 return Ok(PreparedOutgoingCommit { token: Some(token) });
             }
         };
-        if let Some((mut resolved, remaining)) = wait
+        if let Some((blocker, generation, reservation_id, mut resolved, remaining)) = wait
             && !*resolved.borrow()
         {
+            kovi::log::info!(
+                "Yunxi 出站提交在等准入: scope={:?} generation={} blocker={blocker} reservation_id={reservation_id} remaining_ms={}",
+                token.ticket.scope(),
+                generation,
+                remaining.as_millis(),
+            );
             let _ = kovi::tokio::time::timeout(remaining, resolved.changed()).await;
         }
     }
@@ -1485,18 +1667,40 @@ async fn renew_precommit(token: OutgoingToken) -> bool {
     };
     let now = Instant::now();
     expire_coordination(token.ticket.scope, state, now);
-    if !ticket_matches(state, token.ticket) {
-        return false;
-    }
-    let Some(precommit) = state.pending_precommit.as_mut() else {
+    let Some(pending_index) = state
+        .pending_outgoing
+        .iter()
+        .position(|pending| pending.token == token && pending.state == OutgoingState::Prepared)
+    else {
         return false;
     };
-    if precommit.token != token {
+    let live = commit_ticket(&state.pending_outgoing[pending_index]);
+    let protected = state.pending_outgoing[pending_index].protected_admission;
+    if !ticket_matches(state, live) {
         return false;
     }
-    precommit.expires_at = now + PRECOMMIT_VALIDATION_LEASE;
-    state.last_seen = now;
-    true
+    match state.pending_precommit {
+        Some(precommit) if precommit.token != token => false,
+        Some(_) => {
+            let Some(precommit) = state.pending_precommit.as_mut() else {
+                return false;
+            };
+            precommit.expires_at = now + PRECOMMIT_VALIDATION_LEASE;
+            state.last_seen = now;
+            true
+        }
+        // 保留活跃预留的换代会清掉租约。必办回复还在，就把租约重新挂上，
+        // 否则路由重校验会记 `outgoing_superseded_before_route_revalidation`。
+        None if protected => {
+            state.pending_precommit = Some(PendingPrecommit {
+                token,
+                expires_at: now + PRECOMMIT_VALIDATION_LEASE,
+            });
+            state.last_seen = now;
+            true
+        }
+        None => false,
+    }
 }
 
 async fn commit_prevalidated_outgoing(
@@ -1511,23 +1715,31 @@ async fn commit_prevalidated_outgoing(
         return Err(OutgoingCommitRejection::Stale);
     };
     expire_coordination(token.ticket.scope, state, Instant::now());
-    if !ticket_matches(state, token.ticket)
-        || state
-            .pending_precommit
-            .is_none_or(|pending| pending.token != token)
-    {
-        supersede_prepared(state, token);
-        return Err(OutgoingCommitRejection::Stale);
-    }
     let Some(pending_index) = state
         .pending_outgoing
         .iter()
-        .position(|pending| pending.token == token)
+        .position(|pending| pending.token == token && pending.state == OutgoingState::Prepared)
     else {
         return Err(OutgoingCommitRejection::Stale);
     };
-    if state.pending_outgoing[pending_index].state != OutgoingState::Prepared {
+    let live = commit_ticket(&state.pending_outgoing[pending_index]);
+    let protected = state.pending_outgoing[pending_index].protected_admission;
+    if !ticket_matches(state, live) {
+        supersede_prepared(state, token);
         return Err(OutgoingCommitRejection::Stale);
+    }
+    match state.pending_precommit {
+        Some(precommit) if precommit.token != token => {
+            supersede_prepared(state, token);
+            return Err(OutgoingCommitRejection::Stale);
+        }
+        Some(_) => {}
+        // 见 `renew_precommit`：换代清掉的租约对必办回复不是作废。
+        None if protected => {}
+        None => {
+            supersede_prepared(state, token);
+            return Err(OutgoingCommitRejection::Stale);
+        }
     }
     if let Some(idempotency_key) = idempotency_key
         && state
@@ -1560,14 +1772,14 @@ async fn commit_prevalidated_outgoing(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn commit_outgoing_guard(token: OutgoingToken) -> Option<CommittedOutgoing> {
     commit_outgoing(token)
         .await
         .then_some(CommittedOutgoing { token: Some(token) })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn commit_outgoing_guard_with_context(
     token: OutgoingToken,
     effective_fingerprint: u64,
@@ -1705,7 +1917,7 @@ pub(crate) async fn cancel_prepared_proactive_locked(scope: ReplyScope) -> bool 
     cancelled
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn mark_outgoing_sent(token: OutgoingToken) {
     finish_outgoing(token, OutgoingState::Sent).await;
 }
@@ -1856,6 +2068,11 @@ fn advance_generation_with_active(
         }
         match pending.state {
             OutgoingState::Prepared => {
+                // 必办回复已经在等准入。保留活跃预留的换代（改写 / 合并）把后面的
+                // 回合挂到下一代，这条回复改挂同一张票据继续发。硬打断不走这里。
+                if preserve_active && pending.protected_admission {
+                    continue;
+                }
                 pending.state = prepared_terminal;
                 pending.terminal_at = Some(now);
             }
@@ -1890,6 +2107,20 @@ fn advance_generation_with_active(
     prune_outgoing(state);
     let next = ticket_for_state(scope, state);
     if preserve_active {
+        let mut requeued = 0usize;
+        for pending in &mut state.pending_outgoing {
+            if pending.protected_admission && pending.state == OutgoingState::Prepared {
+                pending.live_ticket = Some(next);
+                requeued += 1;
+            }
+        }
+        if requeued > 0 {
+            kovi::log::info!(
+                "Yunxi 必办出站换代后改挂当前票据: scope={:?} generation={} count={requeued} action=requeue",
+                scope,
+                next.generation(),
+            );
+        }
         for incoming in &mut state.active_incoming {
             incoming.ticket = next;
         }
@@ -2150,9 +2381,10 @@ mod tests {
         outgoing_fingerprint, outgoing_is_evictable, pending_incoming_for_ticket_locked,
         prepare_outgoing, prepare_outgoing_batch_with_semantic_preview,
         prepare_proactive_outgoing_if_idle, prepared_outgoing_source_locked, reclaim_generation,
-        release_active_incoming, release_incoming_locked, reserve_active_incoming_locked,
-        reserve_incoming_locked, scope_mutex, scope_reply_snapshot, take_message_collisions,
-        try_freeze_prepared_for_incoming_locked, wait_for_pending_incoming,
+        reclaim_must_handle_ticket, release_active_incoming, release_incoming_locked,
+        reserve_active_incoming_locked, reserve_incoming_locked, scope_mutex, scope_reply_snapshot,
+        take_message_collisions, try_freeze_prepared_for_incoming_locked,
+        wait_for_pending_incoming,
     };
     use std::time::Duration;
 
@@ -2217,6 +2449,8 @@ mod tests {
             committed_at: None,
             terminal_at,
             collision_reported: false,
+            protected_admission: false,
+            live_ticket: None,
         }
     }
 
@@ -3162,6 +3396,65 @@ mod tests {
             });
     }
 
+    /// 点名回合不能因为自己（或排在后面的回合）留下的 `active_incoming` 认领失败
+    /// 就静默。预留放开之后，当前代必须还能被认领。
+    #[test]
+    fn must_handle_reclaims_when_active_incoming_blocks_the_claim() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_410_221);
+                let ticket = interrupt(scope).await;
+                assert!(mark_active(ticket).await);
+                let _reservation = {
+                    let lock = scope_mutex(scope);
+                    let _guard = lock.lock().await;
+                    reserve_active_incoming_locked(ticket)
+                        .await
+                        .expect("活跃回合上应能挂预留")
+                };
+                assert!(
+                    !mark_active(ticket).await,
+                    "active_incoming 还在时认领必须失败，否则回收测的不是这条路"
+                );
+
+                let reclaimed = reclaim_must_handle_ticket(ticket)
+                    .await
+                    .expect("卡住的 active_incoming 必须能回收");
+                assert_eq!(reclaimed.reason, "stuck_active_incoming");
+                assert_eq!(reclaimed.ticket, ticket);
+                assert!(reclaimed.released_active_incoming >= 1);
+                assert_eq!(scope_reply_snapshot(scope).await.active_incoming, 0);
+                assert!(is_active(scope).await);
+                assert!(is_current(reclaimed.ticket).await);
+                finish(reclaimed.ticket).await;
+            });
+    }
+
+    /// 代际已经往前走时，点名回合改认**当前**代，而不是再推进一次把回复顶掉。
+    #[test]
+    fn must_handle_reclaims_the_current_generation_when_the_ticket_is_stale() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_410_222);
+                let stale = interrupt(scope).await;
+                let current = interrupt(scope).await;
+                assert!(!is_current(stale).await);
+                assert!(!mark_active(stale).await, "过期票据不能直接认领");
+
+                let reclaimed = reclaim_must_handle_ticket(stale)
+                    .await
+                    .expect("过期票据应改认当前代");
+                assert_eq!(reclaimed.reason, "stale_generation");
+                assert_eq!(reclaimed.ticket, current);
+                assert!(is_current(reclaimed.ticket).await);
+                assert_ne!(reclaimed.ticket.generation(), stale.generation());
+                assert!(is_active(scope).await);
+                finish(reclaimed.ticket).await;
+            });
+    }
+
     #[test]
     fn active_incoming_is_bounded_per_scope() {
         kovi::tokio::runtime::Runtime::new()
@@ -3621,6 +3914,149 @@ mod tests {
                 drop(guard);
                 assert!(commit_outgoing(reply).await);
                 mark_outgoing_failed(reply).await;
+            });
+    }
+
+    fn rewrite_follow_up() -> crate::model::OutgoingExecutiveContext {
+        crate::model::OutgoingExecutiveContext {
+            incoming_impact: crate::model::IncomingTurnImpact::InvalidatesPendingContent,
+            direct_reply_expected: true,
+            carries_no_text: false,
+        }
+    }
+
+    async fn reply_waiting_on_active_incoming(
+        scope: ReplyScope,
+        content: &str,
+    ) -> (
+        crate::model::IncomingAdmission,
+        OutgoingToken,
+        crate::model::IncomingAdmission,
+    ) {
+        let first = crate::model::ConversationCoordinator::begin_incoming(scope).await;
+        assert!(mark_active(first.ticket).await, "原回合要能认领");
+        let outgoing = prepare_outgoing(
+            first.ticket,
+            outgoing_fingerprint(content),
+            OutgoingSource::Reply,
+        )
+        .await
+        .expect("活跃回合应能准备出站");
+        let follow = crate::model::ConversationCoordinator::begin_incoming(scope).await;
+        assert!(
+            follow.active_reply_preserved,
+            "后续回合必须挂上 active_incoming，否则测不到等准入"
+        );
+        (first, outgoing, follow)
+    }
+
+    /// 2026-10-23 群 784469488：必办回复已经生成，提交停在
+    /// `blocker=active_incoming`。Host 把后续回合判成改写时不能再记
+    /// `outgoing_superseded_before_revalidation` 把这条回复丢掉。
+    #[test]
+    fn protected_must_handle_outgoing_survives_active_incoming_supersede() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_740);
+                let (first, token, follow) =
+                    reply_waiting_on_active_incoming(scope, "必办已经写好").await;
+                let fingerprint = outgoing_fingerprint("必办已经写好");
+                let commit = kovi::tokio::spawn(async move {
+                    super::begin_protected_outgoing_commit(token).await
+                });
+                kovi::tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    !commit.is_finished(),
+                    "active_incoming 还在时，必办出站必须停在准入上"
+                );
+                let refined = crate::model::ConversationCoordinator::refine_current_incoming(
+                    follow,
+                    rewrite_follow_up(),
+                )
+                .await
+                .expect("改写不能把后续回合丢掉");
+                let precommit = kovi::tokio::time::timeout(Duration::from_secs(2), commit)
+                    .await
+                    .expect("换代之后必办出站必须回来，不能死等")
+                    .expect("提交任务不应 panic")
+                    .expect("必办出站不能被静默作废");
+                let committed = precommit
+                    .commit(fingerprint, Some("requeue"))
+                    .await
+                    .expect("换代清掉的预提交租约也要能提交");
+                assert_eq!(
+                    outgoing_state(token).await,
+                    Some(OutgoingState::Committed),
+                    "改挂之后必须提交成功，不能落在 Superseded"
+                );
+                committed.mark_failed().await;
+                assert!(
+                    crate::model::ConversationCoordinator::abandon_incoming(refined).await,
+                    "后续回合的预留要能放开"
+                );
+                finish(first.ticket).await;
+            });
+    }
+
+    /// 没标成必办准入的回复仍按原来的换代作废，避免主动消息借这条路赖着不走。
+    #[test]
+    fn unprotected_outgoing_is_still_superseded_by_active_incoming() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_741);
+                let (first, token, follow) =
+                    reply_waiting_on_active_incoming(scope, "普通回复").await;
+                let commit =
+                    kovi::tokio::spawn(async move { super::begin_outgoing_commit(token).await });
+                kovi::tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    !commit.is_finished(),
+                    "active_incoming 还在时必须停在准入上"
+                );
+                let refined = crate::model::ConversationCoordinator::refine_current_incoming(
+                    follow,
+                    rewrite_follow_up(),
+                )
+                .await
+                .expect("改写不能把后续回合丢掉");
+                let result = kovi::tokio::time::timeout(Duration::from_secs(2), commit)
+                    .await
+                    .expect("作废之后提交必须回来")
+                    .expect("提交任务不应 panic");
+                assert!(
+                    matches!(result, Err(OutgoingCommitRejection::Stale)),
+                    "未保护的回复被换代之后必须是 Stale，投递才会记 superseded"
+                );
+                assert_eq!(outgoing_state(token).await, Some(OutgoingState::Superseded));
+                assert!(crate::model::ConversationCoordinator::abandon_incoming(refined).await);
+                finish(first.ticket).await;
+            });
+    }
+
+    /// 停止 / 取消仍要作废必办回复。改挂只覆盖保留活跃预留的语义换代。
+    #[test]
+    fn protected_outgoing_still_cancels_on_hard_interrupt() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_742);
+                let (first, token, _follow) =
+                    reply_waiting_on_active_incoming(scope, "必办等着被取消").await;
+                let commit = kovi::tokio::spawn(async move {
+                    super::begin_protected_outgoing_commit(token).await
+                });
+                kovi::tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(!commit.is_finished());
+                cancel_locked(scope).await;
+                let result = kovi::tokio::time::timeout(Duration::from_secs(2), commit)
+                    .await
+                    .expect("硬打断之后提交必须回来")
+                    .expect("提交任务不应 panic");
+                assert!(matches!(result, Err(OutgoingCommitRejection::Stale)));
+                assert_eq!(outgoing_state(token).await, Some(OutgoingState::Cancelled));
+                finish(first.ticket).await;
             });
     }
 }

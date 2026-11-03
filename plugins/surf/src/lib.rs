@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! `surf`: a 1:1 port of surfcore's QQ social mechanisms (reserved2 engine,
+//! closed-agent mode). P4 wires the inbound path. P5 runs the agent loop.
+//! P6 drains held sends on the caller's OneBot port and parks
+//! `qq_wait_for_messages` instead of sleeping inside the session lock.
+//! P7 runs the background passes (purpose, reminders, slang candidates,
+//! memory maintenance, history catch-up) only when the caller sets
+//! `HostCfg::background` (`engine = "surf"`). P8 adds the gray-rollout stage
+//! and config stamps. `engine = "legacy"` still never enters those passes.
+//!
+//! Portions derived from surfcore (MIT); see `NOTICE`.
+
+pub mod admin_identity;
+pub mod agent;
+pub mod allowlist;
+pub mod closure;
+pub mod config_stamps;
+pub mod constants;
+pub mod context_snapshot;
+pub mod export;
+pub mod fish_guard;
+pub mod forward_view;
+pub mod greeting;
+pub mod group_policy;
+pub mod history;
+pub mod inbound;
+pub mod journal;
+pub mod js;
+pub mod legacy;
+pub mod loops;
+pub mod md_to_plain;
+pub mod memory_card;
+pub mod memory_fold;
+pub mod model_view;
+pub mod outbound;
+pub mod persona;
+pub mod persona_layers;
+pub mod pg;
+pub mod pricing;
+pub mod purpose_engine;
+pub mod qq_port;
+pub mod rng;
+pub mod role_card;
+pub mod rollout;
+pub mod runtime;
+pub mod send;
+pub mod sensitive;
+pub mod slang;
+pub mod social;
+pub mod sticker;
+pub mod store;
+pub mod token_budget;
+pub mod token_guard;
+pub mod tools;
+pub mod turn_guard;
+pub mod v2_wait;
+pub mod wake_policy;
+pub mod wake_prompt;
+pub mod wake_trigger;

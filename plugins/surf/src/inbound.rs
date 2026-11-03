@@ -1,0 +1,1715 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! reserved2 inbound turn (`handleIncoming` through `sendWakePromptV2`,
+//! surfcore `src/bridge.js:14502`–`13851`), stopping before the model call
+//! and before any QQ send.
+//!
+//! The batch window is real state (`pendingWakeDueAt`). [`Host::pump`] closes
+//! it when `now` has reached it and assembles the wake prompt. The live
+//! adapter waits out the window, then pumps; tests pass a virtual clock.
+
+use std::collections::HashMap;
+
+use crate::admin_identity::admin_marker;
+use crate::closure::{self, classify_message};
+use crate::constants::{MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE};
+use crate::fish_guard::{self, FishGuardConfig};
+use crate::group_policy::{self, group_tier};
+use crate::journal::owner_audit;
+use crate::js::{self, Val};
+use crate::memory_card::append_memory_inbox_event;
+use crate::memory_fold::flat_memory_paths;
+use crate::persona::RolePack;
+use crate::qq_port::reply_message_id;
+use crate::rng::Rng;
+use crate::rollout::{RolloutConfig, RolloutStage};
+use crate::runtime::{Decision, InboundMessage, Kind};
+use crate::slang::{self, with_slang_context};
+use crate::social::{self, append_message, limits, new_conversation};
+use crate::store::memory::MemoryCardStore;
+use crate::token_guard::{self, DEFAULT_TZ, TokenGuard};
+use crate::wake_policy::{has_strict_direct_unread, is_hard_direct_wake_reason};
+use crate::wake_prompt::{self, PromptInput};
+use crate::wake_trigger::{AddressMatcher, wake_priority_v2};
+
+const ROLE_RE: &str =
+    "进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演";
+
+#[derive(Clone, Debug)]
+pub struct HostCfg {
+    pub owner_qq: String,
+    pub allow_private: Vec<String>,
+    pub allow_groups: Vec<String>,
+    pub deny_private: Vec<String>,
+    pub deny_groups: Vec<String>,
+    pub deny_users: Vec<String>,
+    pub allow_all_when_empty: bool,
+    pub self_display_name: String,
+    pub self_user_id: String,
+    pub character_id: String,
+    pub admin: Val,
+    pub fish: FishGuardConfig,
+    pub token_guard: TokenGuard,
+    pub daily_cost_cny: f64,
+    pub member_count: f64,
+    pub slang_enabled: bool,
+    /// `reserved2` (default) or `closed-agent`.
+    pub current_mode: String,
+    pub role_mode: String,
+    pub role_name: String,
+    pub paused: bool,
+    /// Drain `heldOutbound` through the OneBot port. Live surf sets this
+    /// because `engine = "surf"` entered this path; legacy never does.
+    pub deliver_outbound: bool,
+    /// Skip inter-message gaps. Tests keep this true. The live adapter sets
+    /// it false so reserved2 gaps actually elapse.
+    pub instant_outbound: bool,
+    /// Background loops (purpose, reminders, slang, memory, history).
+    /// The live adapter sets this only while `engine = "surf"`. Legacy leaves
+    /// it false and the loops do not read or write state.
+    pub background: bool,
+    /// surfcore `purpose.enabled`. Default on; the loop still stays idle
+    /// until `background` is set.
+    pub purpose_enabled: bool,
+    /// Morning greeting. surfcore's default is off unless config turns it on.
+    pub greetings_enabled: bool,
+    /// `"HH:MM"` in Asia/Shanghai. Used only when greetings are enabled.
+    pub greeting_hhmm: String,
+    pub greeting_uin: String,
+    pub greeting_name: String,
+    /// Write researched meanings onto slang rows. Never promotes a candidate
+    /// to confirmed; that stays an owner action. Default off.
+    pub slang_auto_apply: bool,
+    /// 10-minute memory-card merge. Inbox stays inbox until this runs.
+    pub memory_maintain: bool,
+    /// Online history catch-up. Default on, matching surfcore, but only when
+    /// `background` is set.
+    pub history_enabled: bool,
+    pub history_include_private: bool,
+    /// Gray-rollout stage. `Off` admits nobody, which is the safe default when
+    /// the adapter has not applied `[surf]`. Tests that want the pre-P8
+    /// allow-list set [`RolloutStage::Full`].
+    pub rollout: RolloutStage,
+    /// Stage B group id. `None` admits no group on that stage.
+    pub pilot_group: Option<i64>,
+    /// When the chat model accepts images, the agent loop fetches inbound and
+    /// quoted pictures (under the OneBot port's media cap) and puts the bytes
+    /// on the wake user message. Legacy stays off this path.
+    pub attach_inbound_images: bool,
+}
+
+impl HostCfg {
+    pub fn from_pack(pack: &RolePack) -> Self {
+        Self {
+            owner_qq: String::new(),
+            allow_private: Vec::new(),
+            allow_groups: Vec::new(),
+            deny_private: Vec::new(),
+            deny_groups: Vec::new(),
+            deny_users: Vec::new(),
+            allow_all_when_empty: false,
+            self_display_name: pack.name.clone(),
+            self_user_id: String::new(),
+            character_id: pack.id.clone(),
+            admin: Val::obj(),
+            fish: fish_guard::normalize_qq_fish_guard(&Val::Undefined),
+            token_guard: TokenGuard::default(),
+            daily_cost_cny: 0.0,
+            member_count: 0.0,
+            slang_enabled: true,
+            current_mode: "reserved2".into(),
+            role_mode: "active".into(),
+            role_name: pack.name.clone(),
+            paused: false,
+            deliver_outbound: false,
+            instant_outbound: true,
+            background: false,
+            purpose_enabled: true,
+            greetings_enabled: false,
+            greeting_hhmm: "08:00".into(),
+            greeting_uin: String::new(),
+            greeting_name: String::new(),
+            slang_auto_apply: false,
+            memory_maintain: true,
+            history_enabled: true,
+            history_include_private: true,
+            rollout: RolloutStage::Off,
+            pilot_group: None,
+            attach_inbound_images: false,
+        }
+    }
+
+    /// Copy `[surf]` onto this host. Does not change `current_mode`, so a
+    /// stage flip is not written back as a mode promotion.
+    pub fn apply_rollout(&mut self, rollout: &RolloutConfig) {
+        self.rollout = rollout.stage();
+        let pilot = rollout.pilot_group();
+        self.pilot_group = (pilot > 0).then_some(pilot);
+        self.purpose_enabled = rollout.purpose_enabled();
+        self.greetings_enabled = rollout.greetings_enabled();
+        self.history_enabled = rollout.history_enabled();
+        self.slang_auto_apply = rollout.slang_auto_apply();
+    }
+}
+
+pub struct Host {
+    pub cfg: HostCfg,
+    pub pack: RolePack,
+    pub matcher: AddressMatcher,
+    pub conversations: HashMap<String, Val>,
+    pub audits: Vec<(&'static str, Val)>,
+    pub ledger: Vec<Val>,
+    pub slang_entries: Vec<Val>,
+    pub stickers: Vec<Val>,
+    pub memory_prompt: String,
+    pub initial_prompts: HashMap<String, String>,
+    pub prompts: HashMap<String, String>,
+    /// Slang rows changed by `qq_slang_submit` and not yet flushed.
+    pub slang_dirty: bool,
+    /// Sticker notes changed by `qq_sticker_note` and not yet flushed.
+    pub stickers_dirty: bool,
+    /// Reminder rows waiting for `surf_reminders`.
+    pub pending_reminders: Vec<Val>,
+    /// Working copy of `surf_reminders` (pending plus rows this process just
+    /// fired or cancelled). The session flushes `reminders_dirty`.
+    pub reminders: Vec<Val>,
+    pub reminders_dirty: bool,
+    /// Purpose-outreach state (`surf_purpose_state`).
+    pub purpose_state: Val,
+    pub purpose_dirty: bool,
+    /// In-flight purpose delivery `{ at, key, planned }`, or null.
+    pub purpose_run: Val,
+    /// Per-conversation slang extraction cooldown (`extractCooldownMs`).
+    pub slang_extract_at: HashMap<String, f64>,
+    pub last_memory_maintain_at: f64,
+    pub last_history_catchup_at: f64,
+    /// `greetings.json` `lastMorningDate` (`YYYY-MM-DD`, Asia/Shanghai).
+    pub greeting_sent_date: String,
+    pub greeting_retry_delay_ms: f64,
+    pub greeting_dirty: bool,
+    /// Next `seq` for a token-ledger line.
+    pub ledger_seq: f64,
+    rng: Box<dyn Rng + Send + Sync>,
+    audit_at: HashMap<String, f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnReport {
+    pub key: String,
+    pub decision: Decision,
+    /// Milliseconds until [`Host::pump`] should assemble the prompt. `None`
+    /// when this message did not (re)arm a batch.
+    pub batch_wait_ms: Option<f64>,
+    pub prompt: Option<String>,
+}
+
+impl Host {
+    pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send + Sync>) -> Self {
+        let matcher = pack.address_matcher();
+        Self {
+            cfg,
+            pack,
+            matcher,
+            conversations: HashMap::new(),
+            audits: Vec::new(),
+            ledger: Vec::new(),
+            slang_entries: Vec::new(),
+            stickers: Vec::new(),
+            memory_prompt: String::new(),
+            initial_prompts: HashMap::new(),
+            prompts: HashMap::new(),
+            slang_dirty: false,
+            stickers_dirty: false,
+            pending_reminders: Vec::new(),
+            reminders: Vec::new(),
+            reminders_dirty: false,
+            purpose_state: Val::obj(),
+            purpose_dirty: false,
+            purpose_run: Val::Null,
+            slang_extract_at: HashMap::new(),
+            last_memory_maintain_at: 0.0,
+            last_history_catchup_at: 0.0,
+            greeting_sent_date: String::new(),
+            greeting_retry_delay_ms: 0.0,
+            greeting_dirty: false,
+            ledger_seq: 0.0,
+            rng,
+            audit_at: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn rng_mut(&mut self) -> &mut dyn Rng {
+        self.rng.as_mut()
+    }
+
+    /// Arm a wake the way an inbound message does, without waiting out the
+    /// batch here. The caller sleeps `batchWindowMs` outside the session lock.
+    pub(crate) fn arm_wake(&mut self, key: &str, reason: &str, now: f64) -> Option<f64> {
+        if !self.conversations.contains_key(key) {
+            return None;
+        }
+        self.schedule(key, reason, now)
+    }
+
+    /// `reserved2` and `closed-agent` share the inbound path and the agent loop.
+    pub(crate) fn engine_live(&self) -> bool {
+        matches!(self.cfg.current_mode.as_str(), "reserved2" | "closed-agent")
+    }
+
+    /// Allow-list check for a `group:<id>` / `private:<id>` key, after the
+    /// rollout stage. Stage `full` keeps the pre-P8 rules, including
+    /// closed-agent.
+    pub(crate) fn key_allowed(&self, key: &str) -> bool {
+        matches!(self.admit(key), Admit::In)
+    }
+
+    fn conv_mut(&mut self, key: &str) -> &mut Val {
+        let pack = self.pack.clone();
+        self.conversations
+            .entry(key.to_string())
+            .or_insert_with(|| new_conversation(&pack))
+    }
+
+    /// Store one inbound turn, including image locators and the quoted
+    /// message id. Bytes are fetched later, when the wake is sent.
+    fn record_inbound(
+        &mut self,
+        key: &str,
+        msg: &InboundMessage,
+        plain: &str,
+        sender_is_fish: bool,
+        now: f64,
+    ) {
+        let owner_label = format!(
+            "{}管理员（ownerQQ {}）",
+            admin_marker(&self.cfg.admin),
+            self.cfg.owner_qq
+        );
+        let text = if plain.is_empty() && social::segments_have_image(&msg.segments) {
+            "[图片]"
+        } else {
+            plain
+        };
+        let message_id = if msg.message_id == 0 {
+            String::new()
+        } else {
+            msg.message_id.to_string()
+        };
+        let reply_id = reply_message_id(&msg.segments)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let media = social::media_from_segments(&msg.segments);
+        let st = self.conv_mut(key);
+        let (recent, unread) = limits();
+        append_message(
+            st,
+            &msg.display_name,
+            text,
+            plain,
+            msg.quote_target_is_self,
+            msg.is_owner,
+            &message_id,
+            &reply_id,
+            &media,
+            &msg.user_id.to_string(),
+            &[],
+            sender_is_fish,
+            &owner_label,
+            now,
+            recent,
+            unread,
+        );
+    }
+
+    pub fn handle_message(
+        &mut self,
+        msg: &InboundMessage,
+        store: &mut dyn MemoryCardStore,
+        now: f64,
+    ) -> TurnReport {
+        let key = msg.key();
+        let deny_hit = msg.sender_blocked
+            || self
+                .cfg
+                .deny_users
+                .iter()
+                .any(|u| u == &msg.user_id.to_string());
+        if deny_hit {
+            return report(
+                &key,
+                Decision::Drop {
+                    reason: "senderBlocked",
+                },
+                None,
+                None,
+            );
+        }
+        if msg.user_id == msg.self_id {
+            return report(&key, Decision::Drop { reason: "self" }, None, None);
+        }
+        match self.admit(&key) {
+            Admit::In => {}
+            Admit::Stage => {
+                return report(&key, Decision::Drop { reason: "rollout" }, None, None);
+            }
+            Admit::List => {
+                if self.cfg.rollout == RolloutStage::Full
+                    && self.cfg.current_mode == "closed-agent"
+                    && self.audit_once("closed-agent-deny", &key, now, 60_000.0)
+                {
+                    self.audits.push((
+                        "owner-audit",
+                        owner_audit(
+                            "closed-agent.access",
+                            &msg.user_id.to_string(),
+                            msg.is_owner,
+                            "closed-agent",
+                            "deny",
+                            false,
+                            "not-owner",
+                            &key,
+                            now,
+                        ),
+                    ));
+                }
+                return report(&key, Decision::Drop { reason: "unauth" }, None, None);
+            }
+        }
+        let plain = msg.plain.trim();
+        // A picture with no caption is still a message. Faces and mall
+        // stickers are not: those stay on the old empty-text drop.
+        if plain.is_empty()
+            && !msg.quote_target_is_self
+            && !social::segments_have_image(&msg.segments)
+        {
+            return report(&key, Decision::Drop { reason: "empty" }, None, None);
+        }
+        self.note_inbox(store, msg, &key, now);
+        if msg.kind == Kind::Group {
+            self.note_fish(&key, msg, now);
+        }
+        if self.cfg.role_mode == "silent" && !msg.is_owner {
+            return report(
+                &key,
+                Decision::Blocked {
+                    gate: "silent",
+                    detail: "群友消息在静默模式只记录".into(),
+                },
+                None,
+                None,
+            );
+        }
+        if !msg.is_owner && js::test(&js::regex(ROLE_RE, ""), plain) {
+            return report(
+                &key,
+                Decision::Held {
+                    gate: "roleControl",
+                    detail: "角色切换仅管理员可在管理端操作，群内不支持。".into(),
+                },
+                None,
+                None,
+            );
+        }
+        if plain.starts_with('/') {
+            return self.command(msg, plain, &key, now);
+        }
+        if !self.engine_live() {
+            return report(&key, Decision::Ingest, None, None);
+        }
+        let sender_is_fish = !msg.is_owner
+            && (fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish)
+                || self
+                    .cfg
+                    .fish
+                    .fish_ids
+                    .iter()
+                    .any(|id| id == &msg.user_id.to_string()));
+        {
+            let members = self.cfg.member_count;
+            self.record_inbound(&key, msg, plain, sender_is_fish, now);
+            self.conv_mut(&key).set("memberCount", Val::Num(members));
+        }
+        if msg.kind == Kind::Group && self.cfg.slang_enabled {
+            let mut win =
+                social::array_of(self.conversations.get(&key).unwrap().get("slangWindow"));
+            slang::feed_slang_window(&mut win, &msg.display_name, plain, now);
+            self.conversations
+                .get_mut(&key)
+                .unwrap()
+                .set("slangWindow", Val::Arr(win));
+        }
+        if self.cfg.paused {
+            return report(&key, Decision::Ingest, None, None);
+        }
+        let directed = !sender_is_fish
+            && (msg.quote_target_is_self
+                || self.matcher.is_direct_address(
+                    &Val::str(plain),
+                    &Val::str(msg.self_id.to_string()),
+                    msg.kind.as_str(),
+                    &self.pack.name.to_lowercase(),
+                ));
+        let fish = self.fish_eval(&key, directed, msg.is_owner, now);
+        if fish.get("blocked").is_true() {
+            let detail = fish_guard::fish_guard_reason_text(&fish, now);
+            return report(
+                &key,
+                Decision::Blocked {
+                    gate: "fishGuard",
+                    detail,
+                },
+                None,
+                None,
+            );
+        }
+        if fish.get("rawBlocked").is_true() && fish.get("bypass").is_true() {
+            let st = self.conv_mut(&key);
+            st.set(
+                "fishGuardBypass",
+                Val::obj()
+                    .with("at", now)
+                    .with("until", fish.get("until").to_number())
+                    .with("reason", fish.get("reason").to_string_or_empty())
+                    .with("direct", !msg.is_owner)
+                    .with("owner", msg.is_owner),
+            );
+            if msg.is_owner && self.audit_once("fish-bypass", &key, now, 60_000.0) {
+                self.audits.push((
+                    "owner-audit",
+                    owner_audit(
+                        "fish.bypass",
+                        &msg.user_id.to_string(),
+                        true,
+                        "ownerQQ",
+                        "allow",
+                        true,
+                        "",
+                        &key,
+                        now,
+                    ),
+                ));
+            }
+        }
+        self.reopen(&key, plain, msg.quote_target_is_self, directed, now);
+        let bootstrap = !self
+            .conversations
+            .get(&key)
+            .unwrap()
+            .get("bootstrapSent")
+            .is_true();
+        if bootstrap {
+            self.conversations
+                .get_mut(&key)
+                .unwrap()
+                .set("bootstrapSent", Val::Bool(true));
+            let wait = self.schedule(&key, "bootstrap", now);
+            return report(
+                &key,
+                Decision::Wake {
+                    reason: "bootstrap".into(),
+                },
+                wait,
+                None,
+            );
+        }
+        let reason = self.trigger(msg, plain, now);
+        if let Some(reason) = reason {
+            if closure::closure_suppresses_wake(
+                self.conversations.get(&key).unwrap().get("closure"),
+                Some(&reason),
+                now,
+            ) {
+                return report(
+                    &key,
+                    Decision::Blocked {
+                        gate: "closureCooldown",
+                        detail: reason,
+                    },
+                    None,
+                    None,
+                );
+            }
+            let wait = self.schedule(&key, &reason, now);
+            return report(&key, Decision::Wake { reason }, wait, None);
+        }
+        report(&key, Decision::Ingest, None, None)
+    }
+
+    /// Close batch windows and rate-limit retries whose due time has arrived.
+    pub fn pump(&mut self, now: f64) -> Vec<TurnReport> {
+        let keys: Vec<String> = self.conversations.keys().cloned().collect();
+        let mut out = Vec::new();
+        for key in keys {
+            let due = self
+                .conversations
+                .get(&key)
+                .map(|st| st.get("pendingWakeDueAt").to_number())
+                .unwrap_or(0.0);
+            let reason = self
+                .conversations
+                .get(&key)
+                .map(|st| st.get("pendingWakeReason").to_string_or_empty())
+                .unwrap_or_default();
+            if !reason.is_empty()
+                && due > 0.0
+                && now + 0.5 >= due
+                && let Some(rep) = self.fire(&key, &reason, now)
+            {
+                out.push(rep);
+            }
+            let rate_due = self
+                .conversations
+                .get(&key)
+                .map(|st| st.get("rateRetryDueAt").to_number())
+                .unwrap_or(0.0);
+            let rate_reason = self
+                .conversations
+                .get(&key)
+                .map(|st| st.get("rateRetryReason").to_string_or_empty())
+                .unwrap_or_default();
+            if !rate_reason.is_empty() && rate_due > 0.0 && now + 0.5 >= rate_due {
+                self.conversations
+                    .get_mut(&key)
+                    .unwrap()
+                    .set("rateRetryDueAt", Val::Num(0.0));
+                self.conversations
+                    .get_mut(&key)
+                    .unwrap()
+                    .set("rateRetryReason", Val::str(""));
+                if let Some(rep) = self.fire(&key, &rate_reason, now) {
+                    out.push(rep);
+                }
+            }
+        }
+        out
+    }
+
+    fn fire(&mut self, key: &str, reason: &str, now: f64) -> Option<TurnReport> {
+        {
+            let st = self.conversations.get_mut(key)?;
+            st.set("pendingWakeReason", Val::str(""));
+            st.set("pendingWakeDueAt", Val::Num(0.0));
+        }
+        if self.cfg.paused || !self.engine_live() {
+            return None;
+        }
+        let auto = matches!(
+            reason.split(':').next().unwrap_or(""),
+            "proactiveCheck" | "timeout" | "replyCheck" | "history" | "bootstrap"
+        );
+        if auto
+            && self
+                .conversations
+                .get(key)
+                .is_some_and(|st| st.get("wakeSuspendedUntil").to_number() > now)
+        {
+            return Some(report(
+                key,
+                Decision::Blocked {
+                    gate: "channel",
+                    detail: "发送失败后暂停中".into(),
+                },
+                None,
+                None,
+            ));
+        }
+        let large = self.large(key, now);
+        let bypass = self.bypass_live(key, now);
+        let fish = self.fish_eval(key, bypass, false, now);
+        if fish.get("blocked").is_true() {
+            return Some(report(
+                key,
+                Decision::Blocked {
+                    gate: "fishGuard",
+                    detail: fish_guard::fish_guard_reason_text(&fish, now),
+                },
+                None,
+                None,
+            ));
+        }
+        let direct = self.direct_wake(key, reason, large, bypass);
+        let times = self
+            .conversations
+            .get(key)
+            .unwrap()
+            .get("wakeTimes")
+            .clone();
+        let budget = token_guard::evaluate_wake_budget(
+            key,
+            &times,
+            now,
+            &self.cfg.token_guard,
+            &Val::Num(self.cfg.daily_cost_cny),
+            direct,
+            DEFAULT_TZ,
+        );
+        if budget.blocked {
+            let detail = budget.error.clone().unwrap_or_else(|| "token guard".into());
+            if budget.retry_after_ms.unwrap_or(0.0) > 0.0 {
+                let wait = budget.retry_after_ms.unwrap_or(1000.0).clamp(
+                    1000.0,
+                    if budget.reason == Some("day") {
+                        600_000.0
+                    } else {
+                        60_000.0
+                    },
+                );
+                let st = self.conversations.get_mut(key).unwrap();
+                st.set("rateRetryReason", Val::str(reason));
+                st.set("rateRetryDueAt", Val::Num(now + wait));
+            }
+            // surfcore only logs this block (`tokenGuardWakeBlock`); it does not
+            // append gate-events.jsonl here. The writer exists for the send-path
+            // reporter (`reportLimitEvent`), which is P6.
+            return Some(report(
+                key,
+                Decision::Blocked {
+                    gate: "tokenGuard",
+                    detail,
+                },
+                None,
+                None,
+            ));
+        }
+        let wake_times: Vec<f64> = self
+            .conversations
+            .get(key)
+            .unwrap()
+            .get("wakeTimes")
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .map(Val::to_number)
+            .collect();
+        let gate = crate::wake_trigger::rate_limit_gate_v2(
+            &wake_times,
+            now,
+            &Val::Num(MAX_WAKE_PER_MINUTE),
+            &Val::Num(MAX_WAKE_PER_HOUR),
+            direct,
+            &Val::obj()
+                .with("enabled", self.cfg.token_guard.enabled)
+                .with("directBypassGap", self.cfg.token_guard.direct_bypass_gap),
+        );
+        if let crate::wake_trigger::RateGate::Deferred { retry_in_ms } = gate {
+            let st = self.conversations.get_mut(key).unwrap();
+            st.set("rateRetryReason", Val::str(reason));
+            st.set("rateRetryDueAt", Val::Num(now + retry_in_ms));
+            return Some(report(
+                key,
+                Decision::Blocked {
+                    gate: "rateLimit",
+                    detail: format!("{retry_in_ms}"),
+                },
+                Some(retry_in_ms),
+                None,
+            ));
+        }
+        {
+            let st = self.conversations.get_mut(key).unwrap();
+            st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
+            st.set("preSleepWaitObservedAt", Val::Num(0.0));
+            st.set("preSleepWaitAccumMs", Val::Num(0.0));
+            let mut times = st
+                .get("wakeTimes")
+                .as_array()
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            times.push(Val::Num(now));
+            if times.len() > 200 {
+                times = times.split_off(times.len() - 200);
+            }
+            st.set("wakeTimes", Val::Arr(times));
+            st.set("tokenTurnSent", Val::Num(0.0));
+            if let Val::Obj(_) = st.get("wakeConfig") {
+                let mut wc = st.get("wakeConfig").clone();
+                wc.set("sleepUntil", Val::Null);
+                wc.set("lastWakeAt", Val::Num(now));
+                wc.set("wakeCount", Val::Num(wc.get("wakeCount").to_number() + 1.0));
+                st.set("wakeConfig", wc);
+            }
+            st.set("lastWakeReason", Val::str(reason));
+        }
+        let prompt = self.assemble(key, reason, now);
+        self.prompts.insert(key.to_string(), prompt.clone());
+        self.conversations
+            .get_mut(key)
+            .unwrap()
+            .set("lastWakePrompt", Val::str(prompt.as_str()));
+        self.conversations
+            .get_mut(key)
+            .unwrap()
+            .set("lastWakePromptReason", Val::str(reason));
+        Some(report(
+            key,
+            Decision::Wake {
+                reason: reason.into(),
+            },
+            None,
+            Some(prompt),
+        ))
+    }
+
+    fn assemble(&mut self, key: &str, reason: &str, now: f64) -> String {
+        let fish = self.fish_eval(key, self.bypass_live(key, now), false, now);
+        let fish_line = wake_prompt::fish_prompt_line(&fish, self.bypass_live(key, now), now);
+        let direct_unread = self
+            .conversations
+            .get(key)
+            .map(|st| {
+                st.get("unread")
+                    .as_array()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|m| {
+                        m.truthy()
+                            && self.matcher.is_directed_at_ai(&Val::str(
+                                m.get("plain").or(m.get("text")).to_string_or_empty(),
+                            ))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let initial = self.initial_prompts.get(key).cloned().unwrap_or_default();
+        let memory = self.memory_prompt.clone();
+        let stickers = self.stickers.clone();
+        let slang_entries = self.slang_entries.clone();
+        let enabled = self.cfg.slang_enabled;
+        let st = self.conversations.get(key).unwrap();
+        let input = PromptInput {
+            key,
+            reason,
+            now,
+            role_name: &self.cfg.role_name,
+            self_name: &self.cfg.self_display_name,
+            self_id: &self.cfg.self_user_id,
+            admin: &self.cfg.admin,
+            memory_card: &memory,
+            initial_prompt: &initial,
+            stickers: &stickers,
+            fish_line: &fish_line,
+            direct_unread,
+        };
+        // PromptInput holds refs into self. Build the base prompt first.
+        let base = {
+            let _ = &slang_entries;
+            wake_prompt::build_wake_prompt(st, &input)
+        };
+        let mut st = self.conversations.get(key).unwrap().clone();
+        let with_snap = wake_prompt::append_snapshot(&mut st, &base);
+        self.conversations.insert(key.to_string(), st);
+        with_slang_context(&with_snap, &slang_entries, enabled, now)
+    }
+
+    /// Adopt a conversation loaded from Postgres. A persisted `agentBusy` or
+    /// `pendingWait` belongs to an agent loop from an earlier process; no
+    /// waiter survives a restart, so both are cleared and any wake deferred
+    /// behind the dead loop is re-armed. Returns whether stale state was reset.
+    pub fn restore_conversation(&mut self, key: &str, mut st: Val, now: f64) -> bool {
+        let stale = st.get("agentBusy").is_true() || st.get("pendingWait").is_object();
+        if stale {
+            st.set("agentBusy", Val::Bool(false));
+            st.set("pendingWait", Val::Null);
+        }
+        self.conversations.insert(key.to_string(), st);
+        if stale {
+            self.release_deferred_wakes(now);
+        }
+        stale
+    }
+
+    /// After a busy turn, arm the strongest wake that arrived while the agent
+    /// held the session. `pump` sends it once `agentBusy` is clear.
+    pub fn release_deferred_wakes(&mut self, now: f64) {
+        let keys: Vec<String> = self.conversations.keys().cloned().collect();
+        for key in keys {
+            let Some(st) = self.conversations.get_mut(&key) else {
+                continue;
+            };
+            let mut reasons = st
+                .get("pendingWakeReasons")
+                .as_array()
+                .map(|items| items.to_vec())
+                .unwrap_or_default();
+            if reasons.is_empty() || st.get("agentBusy").is_true() {
+                continue;
+            }
+            reasons.sort_by(|left, right| {
+                wake_priority_v2(right)
+                    .partial_cmp(&wake_priority_v2(left))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let best = reasons[0].to_string_or_empty();
+            st.set("pendingWakeReasons", Val::Arr(vec![]));
+            st.set("pendingWakeReason", Val::str(best));
+            st.set("pendingWakeDueAt", Val::Num(now));
+        }
+    }
+
+    fn schedule(&mut self, key: &str, reason: &str, now: f64) -> Option<f64> {
+        let st = self.conversations.get_mut(key).unwrap();
+        if st.get("agentBusy").is_true() {
+            let mut reasons = st
+                .get("pendingWakeReasons")
+                .as_array()
+                .map(|items| items.to_vec())
+                .unwrap_or_default();
+            reasons.push(Val::str(reason));
+            if reasons.len() > 20 {
+                reasons = reasons.split_off(reasons.len() - 20);
+            }
+            st.set("pendingWakeReasons", Val::Arr(reasons));
+            return None;
+        }
+        let batch = {
+            let n = st.get("wakeConfig").get("batchWindowMs").to_number();
+            if n.is_finite() && n >= 1000.0 {
+                n
+            } else {
+                8000.0
+            }
+        };
+        let pending = st.get("pendingWakeReason").to_string_or_empty();
+        if !pending.is_empty() && st.get("pendingWakeDueAt").to_number() > now {
+            if wake_priority_v2(&Val::str(reason)) > wake_priority_v2(&Val::str(pending.as_str())) {
+                st.set("pendingWakeReason", Val::str(reason));
+            }
+            return Some((st.get("pendingWakeDueAt").to_number() - now).max(0.0));
+        }
+        st.set("pendingWakeReason", Val::str(reason));
+        st.set("pendingWakeDueAt", Val::Num(now + batch));
+        Some(batch)
+    }
+
+    fn trigger(&mut self, msg: &InboundMessage, plain: &str, now: f64) -> Option<String> {
+        let key = msg.key();
+        let large = self.large(&key, now);
+        let st = self.conversations.get(&key).unwrap();
+        let triggers = st.get("wakeConfig").get("triggers").clone();
+        let event = Val::obj()
+            .with("self_id", msg.self_id.to_string())
+            .with("user_id", msg.user_id.to_string())
+            .with("message", msg.segments.clone())
+            .with(
+                "sender",
+                Val::obj().with("nickname", msg.display_name.as_str()),
+            );
+        self.matcher.evaluate_wake_trigger_v2(
+            &triggers,
+            &event,
+            msg.kind.as_str(),
+            &Val::str(plain),
+            msg.quote_target_is_self,
+            large,
+            &self.pack.name.to_lowercase(),
+            self.rng.as_mut(),
+        )
+    }
+
+    fn large(&self, key: &str, now: f64) -> bool {
+        let Some(st) = self.conversations.get(key) else {
+            return false;
+        };
+        let window = group_policy::DEFAULT_ACTIVE_WINDOW_MS;
+        let activity = st
+            .get("recentMessages")
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|m| {
+                m.truthy() && !m.get("isSelf").truthy() && now - m.get("time").to_number() <= window
+            })
+            .count() as f64;
+        let members = st.get("memberCount").to_number();
+        group_tier(
+            key,
+            if members.is_finite() { members } else { 0.0 },
+            activity,
+            &Val::Undefined,
+        )
+        .large
+    }
+
+    fn direct_wake(&self, key: &str, reason: &str, large: bool, bypass: bool) -> bool {
+        let st = self.conversations.get(key);
+        let unread = st.map(|s| s.get("unread")).unwrap_or(&Val::Undefined);
+        if large {
+            is_hard_direct_wake_reason(Some(reason))
+                || has_strict_direct_unread(unread, &self.pack.name, false)
+        } else {
+            let base = reason.split(':').next().unwrap_or("");
+            matches!(
+                base,
+                "atMention" | "nameMention" | "question" | "poke" | "admin" | "bootstrap"
+            ) || fish_direct(st, &self.cfg.fish, &self.matcher)
+                || fish_owner(st)
+                || bypass
+        }
+    }
+
+    fn bypass_live(&self, key: &str, now: f64) -> bool {
+        let Some(st) = self.conversations.get(key) else {
+            return false;
+        };
+        let b = st.get("fishGuardBypass");
+        b.is_object()
+            && b.get("until").to_number() > now
+            && now - b.get("at").to_number() < 10.0 * 60.0 * 1000.0
+            && (b.get("direct").is_true() || b.get("owner").is_true())
+    }
+
+    pub(crate) fn fish_eval(&mut self, key: &str, directed: bool, is_owner: bool, now: f64) -> Val {
+        if !key.starts_with("group:") || !self.cfg.fish.enabled {
+            return Val::obj()
+                .with("enabled", false)
+                .with("blocked", false)
+                .with("rawBlocked", false)
+                .with("bypass", false);
+        }
+        let window = self
+            .conversations
+            .get(key)
+            .map(|st| st.get("fishWindow").clone())
+            .unwrap_or(Val::Arr(vec![]));
+        let recent = self
+            .conversations
+            .get(key)
+            .map(|st| st.get("recentMessages").clone())
+            .unwrap_or(Val::Arr(vec![]));
+        let ring = if window.as_array().is_some_and(|a| !a.is_empty()) {
+            window
+        } else {
+            recent
+        };
+        let group_id = key.trim_start_matches("group:");
+        let assessed =
+            fish_guard::assess_fish_density(&ring, now, &self.cfg.fish, "", &Val::str(group_id));
+        let cooldown_ms = self.cfg.fish.cooldown_ms;
+        let bypass_direct = self.cfg.fish.bypass_direct_address;
+        let st = self.conv_mut(key);
+        let cooling_until = st.get("fishGuard").get("until").to_number();
+        let cooling = cooling_until > now;
+        if assessed.blocked {
+            let until = cooling_until.max(now + cooldown_ms);
+            let previous = st.get("fishGuard").get("until").to_number();
+            let is_new = !st.get("fishGuard").is_object() || previous <= now;
+            if !st.get("fishGuard").is_object() || until - previous > 30_000.0 {
+                let prev_at = st.get("fishGuard").get("at").to_number();
+                st.set(
+                    "fishGuard",
+                    Val::obj()
+                        .with("until", until)
+                        .with("at", if is_new { now } else { prev_at })
+                        .with("reason", assessed.reason)
+                        .with("fishCount", assessed.fish_count)
+                        .with("fishMessages", assessed.fish_messages)
+                        .with("fishRatio", assessed.fish_ratio)
+                        .with("consecutiveFish", assessed.consecutive_fish),
+                );
+                if is_new {
+                    let aval = assessed.to_val();
+                    fish_guard::append_fish_guard_trigger(
+                        st,
+                        key,
+                        "",
+                        &Val::Num(until),
+                        now,
+                        &aval,
+                    );
+                }
+            }
+        } else if st.get("fishGuard").is_object() && !cooling {
+            let old = st.get("fishGuard").clone();
+            st.set("lastFishGuard", old);
+            st.remove("fishGuard");
+        }
+        let cooling_until = st
+            .get("fishGuard")
+            .get("until")
+            .to_number()
+            .max(cooling_until);
+        let raw = cooling || assessed.blocked;
+        let bypass = is_owner || (bypass_direct && directed);
+        if !raw {
+            st.remove("fishGuardBypass");
+        }
+        let mut v = assessed.to_val();
+        v.set("enabled", Val::Bool(true));
+        v.set("rawBlocked", Val::Bool(raw));
+        v.set("cooling", Val::Bool(cooling));
+        v.set("until", Val::Num(cooling_until));
+        v.set("bypass", Val::Bool(bypass));
+        v.set("blocked", Val::Bool(raw && !bypass));
+        if v.get("reason").to_string_or_empty().is_empty() && cooling {
+            v.set("reason", Val::str("cooldown"));
+        }
+        v
+    }
+
+    fn reopen(&mut self, key: &str, plain: &str, quote: bool, directed: bool, now: f64) {
+        let st = self.conversations.get(key).unwrap();
+        if !st.get("closure").truthy() {
+            return;
+        }
+        let cls = classify_message(
+            &Val::obj()
+                .with("plain", plain)
+                .with("quoteSelf", quote)
+                .with("atSelf", directed),
+        );
+        let reopen = key.starts_with("private:")
+            || directed
+            || quote
+            || matches!(cls.kind, "question" | "request" | "ending");
+        if !reopen {
+            return;
+        }
+        if let Some(next) = closure::reopen_closure(st.get("closure"), &Val::str(cls.kind), now) {
+            self.conversations
+                .get_mut(key)
+                .unwrap()
+                .set("closure", next);
+        }
+    }
+
+    fn note_inbox(
+        &self,
+        store: &mut dyn MemoryCardStore,
+        msg: &InboundMessage,
+        key: &str,
+        now: f64,
+    ) {
+        let plain = msg.plain.trim();
+        let has_image = social::segments_have_image(&msg.segments);
+        // The inbox used to require typed text, so a bare image never got
+        // here. Record it as a picture instead of dropping the turn.
+        let text = if plain.is_empty() && has_image {
+            "[图片]"
+        } else {
+            plain
+        };
+        if text.is_empty() || text.starts_with('/') {
+            return;
+        }
+        if !(plain.is_empty() && has_image)
+            && js::test(&js::regex(r"^\[(图片|表情|转发消息|拍一拍)\]", ""), text)
+        {
+            return;
+        }
+        let direct = msg.quote_target_is_self
+            || msg.is_owner
+            || self.matcher.is_direct_address(
+                &Val::str(text),
+                &Val::str(msg.self_id.to_string()),
+                msg.kind.as_str(),
+                &self.pack.name.to_lowercase(),
+            );
+        if !msg.is_owner {
+            if msg.kind == Kind::Group
+                && !direct
+                && !(plain.is_empty() && has_image)
+                && !crate::memory_card::looks_noteworthy_message(
+                    &Val::str(text),
+                    &Val::obj().with(
+                        "names",
+                        Val::Arr(vec![
+                            Val::str(self.pack.name.as_str()),
+                            Val::str(self.cfg.role_name.as_str()),
+                        ]),
+                    ),
+                )
+            {
+                return;
+            }
+            if msg.kind == Kind::Private && !has_image && text.chars().count() < 8 {
+                return;
+            }
+        }
+        let event = Val::obj()
+            .with("at", now)
+            .with("kind", msg.kind.as_str())
+            .with("sender", msg.display_name.as_str())
+            .with("senderId", msg.user_id.to_string())
+            .with(
+                "groupId",
+                if msg.kind == Kind::Group {
+                    msg.conversation_id.to_string()
+                } else {
+                    String::new()
+                },
+            )
+            .with("isOwner", msg.is_owner)
+            .with("private", msg.kind == Kind::Private)
+            .with("direct", direct || msg.is_owner)
+            .with("quoteSelf", msg.quote_target_is_self)
+            .with("conversationKey", key)
+            .with("text", text);
+        let _ = append_memory_inbox_event(store, &flat_memory_paths(), &event, 2_000_000.0, now);
+    }
+
+    fn note_fish(&mut self, key: &str, msg: &InboundMessage, now: f64) {
+        if !self.cfg.fish.enabled {
+            return;
+        }
+        let fish = !msg.is_owner && fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish);
+        let st = self.conv_mut(key);
+        let mut win = st
+            .get("fishWindow")
+            .as_array()
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        win.push(
+            Val::obj()
+                .with("sender", msg.display_name.as_str())
+                .with("userId", msg.user_id.to_string())
+                .with("time", now)
+                .with("isSelf", false)
+                .with("isOwner", msg.is_owner)
+                .with("fish", fish),
+        );
+        if win.len() > 500 {
+            let drop = win.len() - 500;
+            win.drain(..drop);
+        }
+        st.set("fishWindow", Val::Arr(win));
+    }
+
+    fn command(&mut self, msg: &InboundMessage, plain: &str, key: &str, now: f64) -> TurnReport {
+        if !msg.is_owner {
+            if plain.starts_with("/role") {
+                self.audits.push((
+                    "owner-audit",
+                    owner_audit(
+                        "role.switch",
+                        &msg.user_id.to_string(),
+                        false,
+                        "ownerQQ",
+                        "deny",
+                        false,
+                        "not-owner",
+                        key,
+                        now,
+                    ),
+                ));
+            }
+            return report(
+                key,
+                Decision::Held {
+                    gate: "command",
+                    detail: "管理命令仅管理员可用。".into(),
+                },
+                None,
+                None,
+            );
+        }
+        if plain == "/reset" || plain == "/new" {
+            self.conversations.remove(key);
+            return report(
+                key,
+                Decision::Held {
+                    gate: "command",
+                    detail: "已重置会话，下次消息将开新上下文".into(),
+                },
+                None,
+                None,
+            );
+        }
+        if plain == "/status" {
+            let detail = format!(
+                "模式 {}；角色 {}；静默 {}",
+                self.cfg.current_mode,
+                if self.cfg.role_name.is_empty() {
+                    "无"
+                } else {
+                    &self.cfg.role_name
+                },
+                self.cfg.role_mode
+            );
+            return report(
+                key,
+                Decision::Held {
+                    gate: "command",
+                    detail,
+                },
+                None,
+                None,
+            );
+        }
+        if plain == "/silent" || plain == "/quiet" {
+            self.cfg.role_mode = "silent".into();
+            return report(
+                key,
+                Decision::Held {
+                    gate: "command",
+                    detail: "已进入静默模式：群友消息不再回复，仅管理员可对话。".into(),
+                },
+                None,
+                None,
+            );
+        }
+        if plain == "/active" || plain == "/speak" {
+            self.cfg.role_mode = "active".into();
+            return report(
+                key,
+                Decision::Held {
+                    gate: "command",
+                    detail: "已退出静默模式，恢复正常回复。".into(),
+                },
+                None,
+                None,
+            );
+        }
+        if plain == "/role" || plain.starts_with("/role ") {
+            let name = plain.trim_start_matches("/role").trim();
+            let name: String = name
+                .chars()
+                .filter(|c| {
+                    c.is_ascii_alphanumeric()
+                        || *c == '_'
+                        || *c == '-'
+                        || ('\u{4e00}'..='\u{9fff}').contains(c)
+                })
+                .collect();
+            if name.is_empty() || name == "off" || name == "clear" {
+                self.cfg.role_name.clear();
+                self.audits.push((
+                    "owner-audit",
+                    owner_audit(
+                        "role.switch",
+                        &msg.user_id.to_string(),
+                        true,
+                        "ownerQQ",
+                        "allow",
+                        true,
+                        "",
+                        key,
+                        now,
+                    ),
+                ));
+                return report(
+                    key,
+                    Decision::Held {
+                        gate: "command",
+                        detail: "已清除角色，恢复正常人格。".into(),
+                    },
+                    None,
+                    None,
+                );
+            }
+            self.cfg.role_name = name.clone();
+            self.audits.push((
+                "owner-audit",
+                owner_audit(
+                    "role.switch",
+                    &msg.user_id.to_string(),
+                    true,
+                    "ownerQQ",
+                    "allow",
+                    true,
+                    "",
+                    key,
+                    now,
+                ),
+            ));
+            return report(
+                key,
+                Decision::Held {
+                    gate: "command",
+                    detail: format!("已切换角色：{name}。"),
+                },
+                None,
+                None,
+            );
+        }
+        // Other slash text falls through to reserved2 (surfcore sends it to DSH).
+        let mut cloned = msg.clone();
+        cloned.plain = plain.to_string();
+        // Avoid recursion: temporarily mark by handling as a normal body.
+        // The leading slash is not a known command, so re-enter past the command check.
+        self.after_commands(&cloned, plain, key, now)
+    }
+
+    fn after_commands(
+        &mut self,
+        msg: &InboundMessage,
+        plain: &str,
+        key: &str,
+        now: f64,
+    ) -> TurnReport {
+        if !self.engine_live() {
+            return report(key, Decision::Ingest, None, None);
+        }
+        let sender_is_fish =
+            !msg.is_owner && fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish);
+        self.record_inbound(key, msg, plain, sender_is_fish, now);
+        if !self
+            .conversations
+            .get(key)
+            .unwrap()
+            .get("bootstrapSent")
+            .is_true()
+        {
+            self.conversations
+                .get_mut(key)
+                .unwrap()
+                .set("bootstrapSent", Val::Bool(true));
+            let wait = self.schedule(key, "bootstrap", now);
+            return report(
+                key,
+                Decision::Wake {
+                    reason: "bootstrap".into(),
+                },
+                wait,
+                None,
+            );
+        }
+        report(key, Decision::Ingest, None, None)
+    }
+
+    fn admit(&self, key: &str) -> Admit {
+        match self.cfg.rollout {
+            RolloutStage::Off => Admit::Stage,
+            RolloutStage::Owner => {
+                if self.owner_private(key) {
+                    Admit::In
+                } else {
+                    Admit::Stage
+                }
+            }
+            RolloutStage::Group => {
+                if self.owner_private(key) {
+                    if self.explicitly_denied(key) {
+                        Admit::List
+                    } else {
+                        Admit::In
+                    }
+                } else if self.pilot_key(key) {
+                    if self.listed(key) {
+                        Admit::In
+                    } else {
+                        Admit::List
+                    }
+                } else {
+                    Admit::Stage
+                }
+            }
+            RolloutStage::Full => {
+                if self.mode_allow_list(key) {
+                    Admit::In
+                } else {
+                    Admit::List
+                }
+            }
+        }
+    }
+
+    fn owner_private(&self, key: &str) -> bool {
+        let owner = self.cfg.owner_qq.trim();
+        !owner.is_empty() && key == format!("private:{owner}")
+    }
+
+    fn pilot_key(&self, key: &str) -> bool {
+        match self.cfg.pilot_group {
+            Some(id) if id > 0 => key == format!("group:{id}"),
+            _ => false,
+        }
+    }
+
+    fn explicitly_denied(&self, key: &str) -> bool {
+        let Some((kind, id)) = key.split_once(':') else {
+            return true;
+        };
+        let deny = match kind {
+            "group" => &self.cfg.deny_groups,
+            "private" => &self.cfg.deny_private,
+            _ => return true,
+        };
+        deny.iter().any(|item| item == id)
+    }
+
+    /// Pre-P8 allow-list. Closed-agent still admits only the owner private chat.
+    fn mode_allow_list(&self, key: &str) -> bool {
+        if self.cfg.current_mode == "closed-agent" {
+            return self.owner_private(key);
+        }
+        self.listed(key)
+    }
+
+    fn listed(&self, key: &str) -> bool {
+        let Some((kind, id)) = key.split_once(':') else {
+            return false;
+        };
+        let (deny, allow) = match kind {
+            "group" => (&self.cfg.deny_groups, &self.cfg.allow_groups),
+            "private" => (&self.cfg.deny_private, &self.cfg.allow_private),
+            _ => return false,
+        };
+        if deny.iter().any(|item| item == id) {
+            return false;
+        }
+        if !allow.is_empty() {
+            return allow.iter().any(|item| item == id);
+        }
+        self.cfg.allow_all_when_empty
+    }
+
+    fn audit_once(&mut self, scope: &str, key: &str, now: f64, window: f64) -> bool {
+        let id = format!("{scope}|{key}");
+        let last = self.audit_at.get(&id).copied().unwrap_or(0.0);
+        if now - last < window {
+            return false;
+        }
+        self.audit_at.insert(id, now);
+        true
+    }
+}
+
+fn fish_direct(st: Option<&Val>, fish: &FishGuardConfig, matcher: &AddressMatcher) -> bool {
+    let Some(st) = st else { return false };
+    st.get("unread").as_array().unwrap_or(&[]).iter().any(|m| {
+        m.truthy()
+            && !m.get("isSelf").truthy()
+            && (m.get("isOwner").is_true()
+                || (m.get("fish").is_false()
+                    && !fish_guard::is_fish_name(&m.get("sender").to_string_or_empty(), fish)
+                    && (m.get("quoteTargetIsSelf").is_true()
+                        || matcher.is_directed_at_ai(&Val::str(
+                            m.get("plain").or(m.get("text")).to_string_or_empty(),
+                        )))))
+    })
+}
+
+fn fish_owner(st: Option<&Val>) -> bool {
+    st.is_some_and(|st| {
+        st.get("unread")
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .any(|m| m.truthy() && m.get("isOwner").is_true())
+    })
+}
+
+enum Admit {
+    In,
+    /// The rollout stage does not include this key.
+    Stage,
+    /// Stage would allow it, but the mode or access list does not.
+    List,
+}
+
+fn report(
+    key: &str,
+    decision: Decision,
+    batch_wait_ms: Option<f64>,
+    prompt: Option<String>,
+) -> TurnReport {
+    TurnReport {
+        key: key.to_string(),
+        decision,
+        batch_wait_ms,
+        prompt,
+    }
+}
+
+pub fn describe_report(rep: &TurnReport) -> String {
+    let base = crate::runtime::describe(&rep.key, &rep.decision);
+    match &rep.prompt {
+        Some(p) => format!("{base} prompt_chars={}", p.chars().count()),
+        None => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::SeqRng;
+    use crate::store::memory::InMemoryMemoryCardStore;
+
+    #[test]
+    fn restore_conversation_clears_stale_busy_and_rearms_deferred_wake() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set("agentBusy", Val::Bool(true));
+        st.set(
+            "pendingWait",
+            Val::obj()
+                .with("purpose", "messages")
+                .with("timeoutMs", 120000.0),
+        );
+        st.set(
+            "pendingWakeReasons",
+            Val::Arr(vec![Val::str("private"), Val::str("private")]),
+        );
+        st.set("unread", Val::Arr(vec![Val::obj().with("seq", 1.0)]));
+        assert!(h.restore_conversation("private:10001", st, 5000.0));
+        let got = h.conversations.get("private:10001").unwrap();
+        assert!(!got.get("agentBusy").is_true());
+        assert!(!got.get("pendingWait").is_object());
+        assert_eq!(got.get("pendingWakeReason").to_string_or_empty(), "private");
+        assert_eq!(got.get("pendingWakeDueAt").to_number(), 5000.0);
+        assert_eq!(got.get("unread").as_array().map(|a| a.len()), Some(1));
+        // A fresh session no longer defers new wakes behind the dead loop.
+        assert!(h.schedule("private:10001", "private", 6000.0).is_some());
+    }
+
+    #[test]
+    fn restore_conversation_leaves_idle_state_alone() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set("agentBusy", Val::Bool(false));
+        assert!(!h.restore_conversation("private:10001", st, 5000.0));
+        let got = h.conversations.get("private:10001").unwrap();
+        assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+    }
+
+    fn host(rng: Vec<f64>) -> Host {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.allow_groups = vec!["42".into()];
+        cfg.allow_private = vec!["10001".into()];
+        cfg.owner_qq = "10001".into();
+        cfg.rollout = RolloutStage::Full;
+        cfg.admin = Val::obj()
+            .with("qq", "10001")
+            .with("displayName", "甲")
+            .with("gentle", true);
+        cfg.self_user_id = "90000".into();
+        Host::new(pack, cfg, Box::new(SeqRng::new(rng)))
+    }
+
+    fn msg(kind: Kind, uid: i64, name: &str, text: &str) -> InboundMessage {
+        InboundMessage {
+            kind,
+            conversation_id: if kind == Kind::Private { uid } else { 42 },
+            user_id: uid,
+            self_id: 90000,
+            message_id: 0,
+            display_name: name.into(),
+            plain: text.into(),
+            segments: Val::Arr(vec![]),
+            is_owner: uid == 10001,
+            quote_target_is_self: false,
+            sender_blocked: false,
+        }
+    }
+
+    #[test]
+    fn bootstrap_then_batch_builds_prompt_and_persists_unread() {
+        let mut h = host(vec![0.9, 0.9, 0.9]);
+        h.memory_prompt = "【记忆卡 · 测试】甲喝过水".into();
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let first = h.handle_message(&msg(Kind::Group, 10002, "乙", "今天好热"), &mut store, now);
+        assert!(matches!(first.decision, Decision::Wake { ref reason } if reason == "bootstrap"));
+        assert!(first.prompt.is_none());
+        assert!(first.batch_wait_ms.unwrap() >= 1000.0);
+        assert!(h.pump(now).is_empty(), "window still open");
+        let fired = h.pump(now + 8000.0);
+        assert_eq!(fired.len(), 1);
+        let prompt = fired[0].prompt.clone().unwrap();
+        assert!(prompt.contains("【引导唤醒】"), "{prompt}");
+        assert!(prompt.contains("【记忆卡 · 测试】"));
+        assert!(prompt.contains("【本次消息快照】"));
+        assert!(prompt.contains("【会话令牌】"));
+        let saved = social::export_conversation(h.conversations.get("group:42").unwrap());
+        assert!(saved.get("bootstrapSent").is_true());
+        assert_eq!(saved.get("recentMessages").as_array().unwrap().len(), 1);
+        assert!(!saved.get("agentToken").to_string_or_empty().is_empty());
+        // Inbox recorded the group line (noteworthy? "今天好热" may not be). Direct? no.
+        // Owner line is always recorded.
+        let owner = h.handle_message(
+            &msg(Kind::Group, 10001, "甲", "记得喝水"),
+            &mut store,
+            now + 9000.0,
+        );
+        assert!(matches!(
+            owner.decision,
+            Decision::Wake { .. } | Decision::Ingest | Decision::Blocked { .. }
+        ));
+        assert!(
+            store
+                .read(crate::store::memory::FILE_INBOX)
+                .unwrap_or_default()
+                .contains("记得喝水")
+        );
+    }
+
+    #[test]
+    fn blocked_sender_writes_nothing() {
+        let mut h = host(vec![]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut m = msg(Kind::Group, 10002, "乙", "你好");
+        m.sender_blocked = true;
+        let d = h.handle_message(&m, &mut store, 10.0);
+        assert_eq!(
+            d.decision,
+            Decision::Drop {
+                reason: "senderBlocked"
+            }
+        );
+        assert!(h.conversations.is_empty());
+        assert!(store.read(crate::store::memory::FILE_INBOX).is_none());
+    }
+
+    #[test]
+    fn image_only_private_message_wakes_and_enters_the_inbox() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let blank = h.handle_message(&msg(Kind::Private, 10001, "甲", "   "), &mut store, now);
+        assert_eq!(
+            blank.decision,
+            Decision::Drop { reason: "empty" },
+            "whitespace is still empty"
+        );
+        assert!(store.read(crate::store::memory::FILE_INBOX).is_none());
+        assert!(h.conversations.is_empty());
+
+        let mut picture = msg(Kind::Private, 10001, "甲", "");
+        picture.message_id = 42;
+        picture.segments = Val::Arr(vec![
+            Val::obj()
+                .with("type", "image")
+                .with("data", Val::obj().with("file", "pic-1").with("url", "")),
+        ]);
+        let woke = h.handle_message(&picture, &mut store, now + 1_000.0);
+        match &woke.decision {
+            Decision::Wake { reason } => assert_eq!(reason, "bootstrap"),
+            other => panic!("image-only private should wake, got {other:?}"),
+        }
+        let inbox = store
+            .read(crate::store::memory::FILE_INBOX)
+            .unwrap_or_default();
+        assert!(
+            inbox.contains("[图片]"),
+            "image-only private should be ingested into the inbox: {inbox}"
+        );
+        let unread = h
+            .conversations
+            .get("private:10001")
+            .unwrap()
+            .get("unread")
+            .as_array()
+            .unwrap();
+        let last = unread.last().unwrap();
+        assert_eq!(last.get("text").as_str(), Some("[图片]"));
+        assert_eq!(last.get("messageId").as_str(), Some("42"));
+        assert_eq!(
+            last.get("media").as_array().unwrap()[0]
+                .get("file")
+                .as_str(),
+            Some("pic-1")
+        );
+
+        let _ = h.pump(now + 10_000.0);
+        let mut again = msg(Kind::Private, 10001, "甲", "");
+        again.message_id = 43;
+        again.segments = picture.segments.clone();
+        let later = h.handle_message(&again, &mut store, now + 20_000.0);
+        match &later.decision {
+            Decision::Wake { reason } => assert_eq!(reason, "private"),
+            other => panic!("a later image-only private should wake, got {other:?}"),
+        }
+    }
+}

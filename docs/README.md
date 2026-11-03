@@ -166,6 +166,7 @@ Cortex 目录 `crates/yunxi-core/src/cortex/` **尚不存在**（2026-09-20 核�
 | 管理后台（配置 + 记忆 + 标注） | [`admin-dashboard.md`](admin-dashboard.md)（用法）· [`admin-dashboard-ui-reference.md`](admin-dashboard-ui-reference.md)（外部产品调研，后台已上线） |
 | QQ 语音通话 / 唱歌 | [`qq-call.md`](qq-call.md) · [`qq-singing.md`](qq-singing.md) · [`upstream-issue-qq-call-avsdk-20050.md`](upstream-issue-qq-call-avsdk-20050.md) |
 | 提醒 / 持续 Agent Run | [`reminders.md`](reminders.md) · [`agent-runs.md`](agent-runs.md) |
+| surf 灰度与回退 | [`surf-rollout.md`](surf-rollout.md) |
 | 数据与隐私 | [`privacy.md`](privacy.md) |
 | 本机真库用例 | [`local-database-tests.md`](local-database-tests.md) |
 | 构建缓存 | [`build-cache.md`](build-cache.md) |

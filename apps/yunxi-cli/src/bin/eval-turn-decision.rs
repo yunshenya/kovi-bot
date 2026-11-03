@@ -483,19 +483,19 @@ fn load_jsonl(path: &std::path::Path) -> Result<Vec<ExportRow>, Box<dyn std::err
 }
 
 fn export_row_to_replay_row(row: &ExportRow) -> yunxi_neuro::TurnReplayRow {
-    yunxi_neuro::TurnReplayRow {
+    export_columns(row).to_replay_row()
+}
+
+fn export_columns(row: &ExportRow) -> yunxi_neuro::ExportedTurnColumns {
+    yunxi_neuro::ExportedTurnColumns {
         salience: row.salience,
         attention: row.attention.clone(),
         priority: row.priority.clone(),
         scope_kind: row.scope_kind.clone(),
         event_type: row.event_type.clone(),
         state_delta_lines: row.state_delta_lines,
-        chosen_action: if row.label_speak {
-            "speak".to_string()
-        } else {
-            "silent".to_string()
-        },
-        hour_of_day: Some(row.hour_of_day),
+        hour_of_day: row.hour_of_day,
+        label_speak: row.label_speak,
         mentioned_bot: row.mentioned_bot,
         reply_to_bot: row.reply_to_bot,
         is_private: row.is_private,
@@ -692,5 +692,99 @@ mod tests {
         assert_eq!(report.hidden_size, Some(12));
         assert_eq!(report.encoder_dim, Some(8));
         assert!(report.model_f1.is_some());
+    }
+
+    #[test]
+    fn eval_jsonl_features_match_serve() {
+        let json = r#"{
+            "occurred_at": "2026-10-08T07:00:00Z",
+            "salience": 70,
+            "attention": "attend",
+            "priority": "normal",
+            "scope_kind": "conversation",
+            "event_type": "message_received",
+            "state_delta_lines": 99,
+            "hour_of_day": 15,
+            "label_speak": true,
+            "mentioned_bot": true,
+            "reply_to_bot": false,
+            "is_private": true,
+            "secs_since_bot_spoke": 90,
+            "secs_since_last_inbound": null,
+            "burst_len": 3,
+            "group_activity_1m": 5,
+            "msg_chars": 40,
+            "has_question": true,
+            "pre_state_delta_lines": 2,
+            "turngate_score": 0.25
+        }"#;
+        let row: ExportRow = serde_json::from_str(json).expect("export row");
+        let trained = yunxi_neuro::extract_features_from_replay(&export_row_to_replay_row(&row));
+        let served = yunxi_neuro::features_for_serving(&serve_replay_for_parity(Some(
+            yunxi_core::PreDecisionFeatures {
+                mentioned_bot: true,
+                reply_to_bot: false,
+                is_private: true,
+                secs_since_bot_spoke: Some(90),
+                secs_since_last_inbound: None,
+                burst_len: 3,
+                group_activity_1m: 5,
+                msg_chars: 40,
+                has_question: true,
+                pre_state_delta_lines: 2,
+                turngate_score: Some(0.25),
+            },
+        )));
+        assert_eq!(trained.features.len(), yunxi_neuro::FEATURE_DIM);
+        assert_eq!(yunxi_neuro::FEATURE_SCHEMA_VERSION, "replay-v4");
+        assert_eq!(trained.features, served.features);
+        assert_eq!(trained.label, served.label);
+
+        let legacy = r#"{
+            "occurred_at": "2026-09-20T12:00:00Z",
+            "salience": 70,
+            "attention": "attend",
+            "priority": "normal",
+            "scope_kind": "conversation",
+            "event_type": "message_received",
+            "state_delta_lines": 6,
+            "hour_of_day": 15,
+            "label_speak": false
+        }"#;
+        let legacy_row: ExportRow = serde_json::from_str(legacy).expect("legacy export row");
+        let trained_legacy =
+            yunxi_neuro::extract_features_from_replay(&export_row_to_replay_row(&legacy_row));
+        let mut silent = serve_replay_for_parity(None);
+        silent.chosen_action = "silent".to_owned();
+        assert_eq!(
+            trained_legacy.features,
+            yunxi_neuro::features_for_serving(&silent).features
+        );
+        assert_ne!(trained.features, trained_legacy.features);
+    }
+
+    fn serve_replay_for_parity(
+        pre: Option<yunxi_core::PreDecisionFeatures>,
+    ) -> yunxi_core::TurnReplay {
+        yunxi_core::TurnReplay {
+            policy_version: yunxi_core::REPLAY_POLICY_VERSION.to_owned(),
+            propensity: yunxi_core::DETERMINISTIC_PROPENSITY,
+            action_set: vec!["speak".to_owned()],
+            chosen_action: "speak".to_owned(),
+            event_type: "message_received".to_owned(),
+            scope_kind: "conversation".to_owned(),
+            priority: "normal".to_owned(),
+            attention: "attend".to_owned(),
+            attention_reason: "direct_conversation".to_owned(),
+            salience: 70,
+            state_delta: "after；the；decision".to_owned(),
+            delivered: true,
+            action_results: 7,
+            expression_disposition: None,
+            decision_source: Some("rules".to_owned()),
+            decision_reason: Some("rules_only".to_owned()),
+            hour_of_day: Some(15),
+            pre_decision: pre,
+        }
     }
 }

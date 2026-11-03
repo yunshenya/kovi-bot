@@ -70,27 +70,6 @@ const DIRECT_RESPONSE_RETRY_DELAYS_MS: [u64; 3] = [200, 500, 1000];
 static PENDING_PRIVATE_MESSAGES: LazyLock<Mutex<HashMap<i64, VecDeque<PendingPrivateMessage>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[allow(dead_code)]
-pub async fn private_message_event(event: Arc<PrivateMsgEvent>, bot: Arc<RuntimeBot>) {
-    if event.user_id == event.self_id {
-        println!(
-            "[INFO] 忽略私聊自发消息回流 (用户: {}, 消息: {})",
-            event.user_id, event.message_id
-        );
-        return;
-    }
-    let admission =
-        ConversationCoordinator::begin_incoming(ReplyScope::Private(event.user_id)).await;
-    // 打上用途标签：之后这条链上所有模型调用都归到"私聊回复"，
-    // `#llm-trace` 才分得清是谁在调模型。
-    crate::model::llm_trace::with_purpose(
-        "private_reply",
-        private_message_event_after_ingress(event, bot, admission),
-    )
-    .await;
-    ConversationCoordinator::abandon_incoming(admission).await;
-}
-
 pub(crate) async fn private_message_event_after_ingress(
     event: Arc<PrivateMsgEvent>,
     bot: Arc<RuntimeBot>,
@@ -130,6 +109,36 @@ pub(crate) async fn private_message_event_after_ingress(
     }
     if is_help_command(message) {
         send_private_direct_response(&bot, user_id, initial_admission, command_help()).await;
+        return;
+    }
+    if crate::model::consent::is_confirmation_command(message) {
+        // 只签发同意，不执行动作。跨群发言 / 私聊 / 外呼仍要等模型再调一次工具。
+        let reply = if !is_main_admin(&bot, user_id) {
+            "只有主人能签发这次同意。副管理员确认不会放行。".to_string()
+        } else {
+            match crate::model::consent::resolve_owner(Some(&bot)) {
+                Err(error) => error.to_string(),
+                Ok(owner) if owner.qq != user_id => "只有主人能签发这次同意。".to_string(),
+                Ok(owner) => crate::model::consent::handle_owner_confirmation(&owner, message),
+            }
+        };
+        send_private_direct_response(&bot, user_id, initial_admission, reply).await;
+        return;
+    }
+    if crate::model::self_config::is_config_confirmation_command(message) {
+        // 确认本身才落盘。没确认、过期、非主人都不会写覆盖配置。
+        let reply = if !is_main_admin(&bot, user_id) {
+            "只有主人能确认配置提案。这次没有写入。".to_string()
+        } else {
+            match crate::model::consent::resolve_owner(Some(&bot)) {
+                Err(error) => error.to_string(),
+                Ok(owner) if owner.qq != user_id => {
+                    "只有主人能确认配置提案。这次没有写入。".to_string()
+                }
+                Ok(_owner) => crate::model::self_config::handle_owner_confirmation(message),
+            }
+        };
+        send_private_direct_response(&bot, user_id, initial_admission, reply).await;
         return;
     }
     if group_access::is_authorization_command(message) {
@@ -580,7 +589,7 @@ pub(crate) async fn private_message_event_after_ingress(
             default_vision_prompt().to_string()
         }
     } else if labels.is_empty() && !stickers.is_empty() {
-        with_unknown_sticker_context(&text_message, stickers.len(), sticker_used_before)
+        with_unknown_sticker_context(&text_message, stickers.len(), sticker_used_before, true)
     } else {
         with_sticker_context(&text_message, &labels)
     };
@@ -701,24 +710,29 @@ pub(crate) async fn private_message_event_after_ingress(
     } else {
         understand(batch_request.clone()).await
     };
-    crate::yunxi::events::project_interaction_cues(user_id, understanding.interaction_cues());
-    // 这一条是 **Host 自己的回复路径**（它不经过 Core 的回合），宿主手里只有 QQ 的
-    // `ReplyScope`，没有 Core 侧的 `MessageId` / `ConversationId`，所以两个因果字段
-    // 只能是 `None`：这条解释按人归属落进全局，只服务画像与关系，不进任何会话上下文。
-    // 走 Core 的那条路（`yunxi::events::observe_core_owned_message`）带得出这两个字段。
-    crate::yunxi::events::project_interpretation(
-        user_id,
-        None,
-        None,
-        understanding.interpretation(),
-    );
-    if understanding.future_event {
-        let label = understanding.future_event_label.as_str();
-        crate::yunxi::world_model::note_future_event(
-            crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id(),
-            crate::yunxi::world_model::ShadowScope::Person(user_id).person_id(),
-            (!label.is_empty()).then_some(label),
+    // 判定调用失败时这份快照只是中性兜底：私聊照旧回复（对方在直接跟她说话），
+    // 但不投影情绪/关系、不记将来安排、不学画像（见 `model::turn_failure`）。
+    let understanding_usable = !understanding.model_unavailable;
+    if understanding_usable {
+        crate::yunxi::events::project_interaction_cues(user_id, understanding.interaction_cues());
+        // 这一条是 **Host 自己的回复路径**（它不经过 Core 的回合），宿主手里只有 QQ 的
+        // `ReplyScope`，没有 Core 侧的 `MessageId` / `ConversationId`，所以两个因果字段
+        // 只能是 `None`：这条解释按人归属落进全局，只服务画像与关系，不进任何会话上下文。
+        // 走 Core 的那条路（`yunxi::events::observe_core_owned_message`）带得出这两个字段。
+        crate::yunxi::events::project_interpretation(
+            user_id,
+            None,
+            None,
+            understanding.interpretation(),
         );
+        if understanding.future_event {
+            let label = understanding.future_event_label.as_str();
+            crate::yunxi::world_model::note_future_event(
+                crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id(),
+                crate::yunxi::world_model::ShadowScope::Person(user_id).person_id(),
+                (!label.is_empty()).then_some(label),
+            );
+        }
     }
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
@@ -909,7 +923,12 @@ pub(crate) async fn private_message_event_after_ingress(
         understanding,
     )
     .await;
-    shadow_guard.mark_replied(true);
+    // 生成调用失败的回合不配对成"回了"，按未发生处理（只留日志与指标）。
+    if crate::model::turn_failure::take_model_failure(reply_ticket) {
+        shadow_guard.mark_model_failed();
+    } else {
+        shadow_guard.mark_replied(true);
+    }
     drain_pending_private_messages(
         user_id,
         Arc::clone(&bot),
@@ -1673,6 +1692,7 @@ async fn drain_pending_private_messages(
                     pending.understanding,
                 )
                 .await;
+                let _ = crate::model::turn_failure::take_model_failure(ticket);
                 waiting_room::TurnWatch::step(waiting_room::TurnStep::Finish);
             })
             .await;

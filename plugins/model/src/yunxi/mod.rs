@@ -7,6 +7,11 @@ pub(crate) mod bot_state;
 pub(crate) mod bridge;
 mod calibration_store;
 mod core_model;
+/// `[[LATER]]` 补刀标记：供 `model::later_followup` 与 leak_scan 引用同一份拼写。
+pub(crate) use core_model::CORE_LATER_MARKER;
+/// 已登记的内部协议标记清单：供 `model::later_followup` 的不泄漏判据对齐同一份词表。
+#[cfg(test)]
+pub(crate) use leak_scan::INTERNAL_MARKERS;
 pub(crate) mod corpus_export;
 pub(crate) mod database;
 mod decision_shadow_ask;
@@ -27,21 +32,23 @@ pub(crate) mod hygiene_verifiers;
 mod identity_store;
 pub(crate) mod intrinsic_runtime;
 mod leak_scan;
-mod legacy_payload;
 pub(crate) mod memory_lookup;
-pub(crate) mod memory_migration;
 mod memory_recall_log;
 mod memory_store;
 mod memory_trace_store;
 pub(crate) mod memory_writeback;
 mod mind_runtime;
 mod mind_store;
+mod must_handle;
 pub(crate) mod oauth;
 mod open_loop_scheduler;
 mod open_loop_store;
 mod owner_lock;
+mod paused_metrics;
 pub(crate) mod peer_context;
+mod persona_handoff;
 pub(crate) mod planted_truth;
+mod portrait_prefix;
 pub(crate) mod proactive;
 pub(crate) mod proactive_state_store;
 mod prompt_gates;
@@ -318,9 +325,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
         // 空表时落一行默认值：人格状态缺失会让每一条主动判据都拿到默认值而不是
         // "读不到"，但让它显式存在更好排查（`#状态` 与后台都能看到这一行）。
         //
-        // **真实值来自一次性迁移**：离线二进制 `yunxi-memory-migrate bot-state`
-        // 把 legacy 那行（含准确的 `updated_at`）原值搬进来。这里**不再**从
-        // `MemoryManager` 读初值——它已经删了，而且它的读数本身也是从旧表来的。
+        // 一次性迁移已经做完，离线迁移器也已删除。空表只落默认值，不再读旧表。
         match store.load().await {
             Ok(None) => {
                 if let Err(error) = store
@@ -1630,12 +1635,14 @@ pub(crate) fn refresh_executive_capability() {
 
 pub(crate) async fn begin_qq_user_data_erasure(user_id: i64) -> Result<bridge::UserDataErasure> {
     crate::quiet_commitment::erase_qq_user(user_id);
+    crate::poke::forget_user(user_id);
     let bridge = CORE_BRIDGE.get().context("Yunxi CoreBridge 尚未安装")?;
     bridge.begin_user_data_erasure(user_id).await
 }
 
 pub(crate) async fn begin_qq_group_data_erasure(group_id: i64) -> Result<bridge::GroupDataErasure> {
     crate::quiet_commitment::erase_qq_group(group_id);
+    crate::poke::forget_group(group_id);
     let bridge = CORE_BRIDGE.get().context("Yunxi CoreBridge 尚未安装")?;
     bridge.begin_group_data_erasure(group_id).await
 }
@@ -1727,12 +1734,18 @@ pub(crate) async fn record_wire_audit(
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
-    // 配置是个临时值，先落成绑定再借用（`prompt().persona()` 的寿命只到语句末）。
+    // 配置是个临时值，先落成绑定再借用（`prompt().persona()` / `group_prompt()`
+    // 的寿命只到语句末）。群聊身份不是私聊人格：审计要认真正发出去的那一份，
+    // 否则群友身份那几百字节会被算成未登记正文。
     let config = crate::config::get();
-    let persona = config.prompt().persona();
+    let identity = if shape.direct == Some(false) {
+        config.prompt().group_prompt()
+    } else {
+        config.prompt().persona().to_owned()
+    };
     let audit = wire_audit::inspect(
         messages,
-        persona,
+        &identity,
         core_model::host_instruction_catalogue(),
         shape,
     );
@@ -1762,7 +1775,8 @@ pub(crate) async fn record_wire_audit(
     .map_err(|error| error.to_string())
 }
 
-/// 对话语料的保留天数（第 2 步）。与另外三张日志同级：训练数据不是事实来源。
+/// 开口语料（`purpose = core_turn`）的保留天数。旁观身份行走
+/// `memory.speaker_attribution_retention_days`（默认 14），不共用这个窗。
 const DIALOGUE_SAMPLE_RETENTION_DAYS: i64 = 30;
 
 /// 单条样本里上下文部分的字节上限。与表上的 `CHECK` 是同一个数——
@@ -1802,6 +1816,44 @@ pub(crate) async fn record_dialogue_samples(
         .map_err(|error| error.to_string())
 }
 
+/// 入站群消息记下是谁在说——她沉默时也写。
+///
+/// **不改变回复率、概率、人格或长度**：旁路采集，给 shadow 的 `y_self` 用。
+/// `observe_only` 进不了规划器，开口语料不会涨；这一行是回放账本按
+/// `event_id` 对齐发言人的键。
+pub(crate) async fn record_speaker_attribution(
+    conversation_id: yunxi_core::ConversationId,
+    turn_id: String,
+    speaker_id: yunxi_core::PersonId,
+    speaker_qq: i64,
+    speaker_names: &memory_writeback::SenderNames,
+    content: &str,
+) -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Ok(0);
+    };
+    let context = dialogue_store::speaker_attribution_context(
+        &speaker_id.to_string(),
+        speaker_qq,
+        &speaker_names.card,
+        &speaker_names.nickname,
+        content,
+    )
+    .map_err(|error| error.to_string())?;
+    let sample = dialogue_store::DialogueSample {
+        occurred_at: chrono::Utc::now(),
+        conversation_id,
+        turn_id,
+        purpose: dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE,
+        policy_version: yunxi_core::REPLAY_POLICY_VERSION.to_owned(),
+        context,
+        reply: dialogue_store::SPEAKER_ATTRIBUTION_REPLY.to_owned(),
+    };
+    dialogue_store::append(pool, std::slice::from_ref(&sample))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// 近况快照：**只报能机械数出来的东西**。
 ///
 /// 计划 §2 的指标里有一半要人工标注（该不该沉默、接得对不对），今天算不出来。
@@ -1815,7 +1867,7 @@ pub(crate) struct ActivitySnapshot {
     pub(crate) spoke: i64,
     /// 其中选择沉默的。
     pub(crate) silent: i64,
-    /// 窗口内的语料条数。
+    /// 窗口内的**开口语料**条数（`purpose = core_turn`）。旁观身份行不算。
     pub(crate) samples: i64,
     /// 窗口内"问不出去"的门禁判定条数（安静期不算）。
     pub(crate) gates_unavailable: i64,
@@ -1946,13 +1998,13 @@ pub(crate) fn shadow_promotion_status() -> String {
 /// 与 `decision_coverage` 分工：那个报"**有没有问到她**"（分母），这个报
 /// "**问到的那些她怎么答**"（分子）。两个都缺的话，`would_*` 那一列就只是
 /// 一本没有读者的账。
-pub(crate) async fn shadow_agreement(window_days: i64) -> Result<String, String> {
+pub(crate) async fn shadow_agreement(window_days: i64) -> Result<[String; 2], String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
     eval_metrics::shadow_agreement(pool, chrono::Utc::now(), window_days)
         .await
-        .map(|agreement| agreement.describe())
+        .map(|agreement| [agreement.describe(), agreement.describe_positive_control()])
         .map_err(|error| error.to_string())
 }
 
@@ -1983,7 +2035,8 @@ async fn activity_snapshot_of(
               WHERE occurred_at >= $1 AND chosen_action = 'speak') AS spoke,
             (SELECT COUNT(*) FROM {replays}
               WHERE occurred_at >= $1 AND chosen_action = 'silent') AS silent,
-            (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples,
+            (SELECT COUNT(*) FROM {samples}
+              WHERE occurred_at >= $1 AND purpose = '{core_turn}') AS samples,
             (SELECT COUNT(*) FROM {verdicts}
               WHERE occurred_at >= $1 AND verdict = 'inconclusive'
                 AND cause = 'unavailable') AS gates_unavailable,
@@ -2006,6 +2059,7 @@ async fn activity_snapshot_of(
         replays = replay_store::TABLE,
         samples = dialogue_store::TABLE,
         verdicts = verifier_store::TABLE,
+        core_turn = dialogue_store::CORE_TURN_PURPOSE,
     ))
     .bind(now - chrono::Duration::days(window_days))
     .fetch_one(pool)
@@ -2024,14 +2078,22 @@ async fn activity_snapshot_of(
     })
 }
 
-/// 按保留期清理对话语料（维护轮调用）。/// 按保留期清理对话语料（维护轮调用）。
+/// 按保留期清理对话语料（维护轮调用）。开口语料与旁观身份行分窗。
 pub(crate) async fn prune_dialogue_samples() -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
-    dialogue_store::prune(pool, chrono::Utc::now(), DIALOGUE_SAMPLE_RETENTION_DAYS)
-        .await
-        .map_err(|error| error.to_string())
+    let speaker_days = crate::config::get()
+        .memory()
+        .speaker_attribution_retention_days();
+    dialogue_store::prune(
+        pool,
+        chrono::Utc::now(),
+        DIALOGUE_SAMPLE_RETENTION_DAYS,
+        speaker_days,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// 按保留期清理请求审计（维护轮调用）。
@@ -2070,6 +2132,16 @@ pub(crate) async fn record_turn_replay(
             _ => format!("retrieval={trace}"),
         });
     }
+    let group_paused = paused_metrics::take(event_id);
+    if !paused_metrics::include_replay_in_metrics(group_paused, replay.delivered) {
+        kovi::log::info!(
+            "暂停群未投递回合不写入回放指标：event_id={} attention={} chosen={}",
+            event_id,
+            replay.attention,
+            replay.chosen_action,
+        );
+        return Ok(0);
+    }
     replay_store::append(
         pool,
         chrono::Utc::now(),
@@ -2079,6 +2151,15 @@ pub(crate) async fn record_turn_replay(
     )
     .await
     .map_err(|error| error.to_string())
+}
+
+/// 让出去等重投的点名那一轮：不写回放行（它不是"她选择了沉默"，同一个事件号还会
+/// 再走一轮、由那一轮落那一行），但这一轮留下的旁路读数要取走，不能漏给别的回合。
+pub(crate) fn discard_turn_replay(event_id: yunxi_core::EventId) {
+    let _ = decision_shadow_log::take(event_id);
+    let _ = crate::media_context::take_gate_reason(event_id);
+    let _ = retrieval_audit::take();
+    let _ = paused_metrics::take(event_id);
 }
 
 /// 按保留期清理回放账本（维护轮调用）。失败返回错误字符串，由调用方决定怎么报。

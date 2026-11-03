@@ -169,6 +169,10 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
         "image_caption",
         "后台配图（DeepSeek / 内置视觉，不经主回复网关）",
     ),
+    (
+        "surf_wake",
+        "surf reserved2 唤醒（同一套工具调用客户端，deepseek-flash 档）",
+    ),
 ];
 
 /// 记录一次**被本地熔断挡下**的调用（`provider_health::breaker_error`）。

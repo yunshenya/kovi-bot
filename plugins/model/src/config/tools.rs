@@ -6,6 +6,14 @@ use std::collections::{BTreeMap, HashSet};
 pub struct ToolsConfig {
     /// 是否启用模型自主工具调用。
     enabled: bool,
+    /// Core 普通回复回合（私聊、群里点名/引用她）是否把整套受控工具交给模型，
+    /// 由模型按 `tool_choice: auto` 自己决定调不调。
+    ///
+    /// 与 `understanding.core_owned_enabled` 是两个独立开关：后台会话理解只管
+    /// 情绪/关系/画像，关掉它不会再收走 `web.search` 这类工具。不额外发起模型
+    /// 调用，代价是这些回合的请求多带一份工具 schema。关掉后只有会话理解判出
+    /// 工具意图的回合、工具结果跟进轮才带整套工具。
+    reply_offer_enabled: bool,
     /// 单次回复最多执行多少轮工具调用。
     max_rounds: u8,
     /// 单次工具调用超时秒数。
@@ -71,6 +79,10 @@ pub struct McpServerConfig {
 impl ToolsConfig {
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn reply_offer_enabled(&self) -> bool {
+        self.reply_offer_enabled
     }
 
     pub fn max_rounds(&self) -> u8 {
@@ -268,6 +280,7 @@ impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            reply_offer_enabled: true,
             max_rounds: 10,
             timeout_secs: 15,
             max_result_chars: 12_000,
@@ -311,6 +324,7 @@ mod tests {
     fn defaults_enable_bounded_read_tools_without_mcp_servers() {
         let config = ToolsConfig::default();
         assert!(config.enabled());
+        assert!(config.reply_offer_enabled());
         assert!(config.web_search_enabled());
         assert!(config.web_fetch_enabled());
         assert!(config.news_search_enabled());

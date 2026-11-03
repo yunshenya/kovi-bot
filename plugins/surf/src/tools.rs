@@ -1,0 +1,2936 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! In-process `qq_*` tools. Argument names and error strings follow surfcore's
+//! MCP definitions and the bridge handlers they call (59ec306). Sends are
+//! validated and then queued on the conversation (`heldOutbound`); nothing is
+//! written to OneBot. State mutations go through the conversation object, the
+//! slang/sticker vectors, or `pending_reminders`, and the session flushes them.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::allowlist::{self, REMINDER_TOOL};
+use crate::closure::{assess_conversation_closure, close_gate, make_closure_record};
+use crate::constants::{
+    BURST_MAX_MESSAGES, MAX_MESSAGE_CHARS, MAX_SEND_PER_HOUR, MAX_SEND_PER_MINUTE,
+    PRE_SLEEP_WAIT_MS, RECOMMENDED_SLEEP_MAX_MS, RECOMMENDED_SLEEP_MIN_MS, SLEEP_MIN_MS,
+    WAIT_DEFAULT_MS, WAIT_DEFAULT_QUIET_MS, WAIT_MAX_MS, WAIT_MIN_MS, WAIT_MIN_QUIET_AFTER_NEW_MS,
+};
+use crate::inbound::Host;
+use crate::js::{self, Val};
+use crate::memory_card::iso;
+use crate::model_view::compact_model_message;
+use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
+use crate::send::compute_gaps_v2;
+use crate::sensitive::is_sensitive;
+use crate::slang::{self, normalize_slang_entry};
+use crate::token_guard;
+use crate::v2_wait::looks_like_unfinished;
+
+/// Same cap the legacy chat path uses (`MAX_VISION_IMAGES`). The OneBot port
+/// can stop earlier when the configured per-turn media limit is smaller.
+pub const WAKE_IMAGE_LIMIT: usize = 4;
+
+const WAIT_STREAK_LIMIT: f64 = 2.0;
+const WAIT_STREAK_RESET_MS: f64 = 10.0 * 60.0 * 1000.0;
+const COLLECT_PER_MINUTE: f64 = 2.0;
+const COLLECT_PER_HOUR: f64 = 10.0;
+
+pub struct ToolOutcome {
+    pub value: Val,
+    pub is_error: bool,
+    pub sent_held: bool,
+    pub closed_turn: bool,
+    /// When set, the agent loop parks and does not show `value` to the model
+    /// until [`settle_wait`] runs at this clock time (or a new inbound wakes it).
+    pub defer_until: Option<f64>,
+}
+
+impl ToolOutcome {
+    fn ok(value: Val) -> Self {
+        Self::from_parts(value, false, false, false)
+    }
+
+    fn err(message: impl Into<String>) -> Self {
+        Self::from_parts(
+            Val::obj().with("ok", false).with("error", message.into()),
+            true,
+            false,
+            false,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        value: Val,
+        is_error: bool,
+        sent_held: bool,
+        closed_turn: bool,
+    ) -> Self {
+        Self {
+            value,
+            is_error,
+            sent_held,
+            closed_turn,
+            defer_until: None,
+        }
+    }
+}
+
+pub fn tool_specs() -> Vec<Value> {
+    let mut specs = Vec::new();
+    for name in allowlist::SURFCORE_QQ_TOOLS {
+        if allowlist::offered_in_schema(name) {
+            specs.push(spec(name));
+        }
+    }
+    for name in ["ask_user_question", "todo_write", REMINDER_TOOL] {
+        specs.push(spec(name));
+    }
+    specs
+}
+
+fn spec(name: &str) -> Value {
+    let (description, required, props) = schema_of(name);
+    let mut properties = serde_json::Map::new();
+    for (key, typ, desc) in props {
+        properties.insert(
+            (*key).into(),
+            serde_json::json!({"type": typ, "description": desc}),
+        );
+    }
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            }
+        }
+    })
+}
+
+type Prop = (&'static str, &'static str, &'static str);
+type Schema = (&'static str, &'static [&'static str], Vec<Prop>);
+
+fn schema_of(name: &str) -> Schema {
+    let common = vec![
+        ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
+        ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+    ];
+    let mut props = common;
+    let required: &[&str] = &["key", "token"];
+    match name {
+        "qq_send_message" | "qq_send_burst" => {
+            props.push((
+                "messages",
+                "string",
+                "要发送的内容：字符串=一条；JSON 数组字符串=分多条",
+            ));
+            props.push((
+                "replyToMessageId",
+                "string",
+                "要引用的消息 id（可选，非零整数）",
+            ));
+            props.push(("atUserId", "string", "要 @ 的群成员 QQ 号（群聊可选）"));
+            (
+                "统一发送。字符串=一条，数组=多条。本阶段只排队，不发到 QQ。",
+                &["key", "token", "messages"],
+                props,
+            )
+        }
+        "qq_reply" => {
+            props.push(("message", "string", "要发送的文本"));
+            props.push(("replyToMessageId", "string", "被引用消息 id"));
+            (
+                "引用一条消息回复。本阶段只排队。",
+                &["key", "token", "message", "replyToMessageId"],
+                props,
+            )
+        }
+        "qq_send_group_message" => {
+            props.push(("groupId", "string", "群号"));
+            props.push(("message", "string", "文本"));
+            (
+                "向指定群发一条文本。本阶段只排队。",
+                &["key", "token", "message"],
+                props,
+            )
+        }
+        "qq_send_private_message" => {
+            props.push(("userId", "string", "QQ 号"));
+            props.push(("message", "string", "文本"));
+            (
+                "向指定好友发一条私聊。本阶段只排队。",
+                &["key", "token", "message"],
+                props,
+            )
+        }
+        "qq_send_poke" => {
+            props.push(("targetUserId", "string", "群聊必填：要拍的 QQ 号"));
+            ("拍一拍。本阶段只排队。", required, props)
+        }
+        "qq_send_sticker" => {
+            props.push(("stickerId", "string", "表情编号 #NN 或 id"));
+            (
+                "发表情。一条只能一张，不能附文字。本阶段只排队。",
+                &["key", "token", "stickerId"],
+                props,
+            )
+        }
+        "qq_memory_append" => {
+            props.push((
+                "category",
+                "string",
+                "activeTopic / pendingThought / memberImpression",
+            ));
+            props.push(("content", "string", "记忆内容"));
+            props.push(("extra", "object", "memberImpression 需要 target"));
+            (
+                "记一条轻量记忆。",
+                &["key", "token", "category", "content"],
+                props,
+            )
+        }
+        "qq_set_reminder" => {
+            props.push(("message", "string", "到点要提醒的话"));
+            props.push(("delayMs", "number", "从现在起的延迟"));
+            props.push(("dueAtMs", "number", "绝对到期时间（毫秒）"));
+            (
+                "记下一条提醒。到点由后台循环经同一条发送路径发出，成功后标为 fired。",
+                &["key", "token", "message"],
+                props,
+            )
+        }
+        "qq_mark_read" => {
+            props.push(("throughSeq", "number", "已读水位"));
+            ("把看过的未读标成已读。", required, props)
+        }
+        "qq_set_wake_config" => {
+            props.push(("config", "object", "唤醒配置"));
+            props.push(("throughSeq", "number", "可同时确认已读"));
+            ("设置下一次唤醒。", &["key", "token", "config"], props)
+        }
+        "qq_close_conversation" => {
+            props.push(("summary", "string", "这次收在哪"));
+            props.push(("nextOpening", "string", "下次可以怎么接"));
+            ("自然收尾。不是潜水。", required, props)
+        }
+        "qq_wait_for_messages" => {
+            props.push(("purpose", "string", "messages 或 reply"));
+            props.push(("timeoutMs", "number", "等待预算"));
+            props.push(("quietMs", "number", "静默窗口"));
+            (
+                "静默不够时挂起本回合，到点或来新消息再继续；不占着会话锁睡完 timeoutMs。",
+                required,
+                props,
+            )
+        }
+        "qq_slang_submit" => {
+            props.push(("content", "string", "陌生词"));
+            props.push(("context", "string", "看到它的语境"));
+            (
+                "提交黑话候选，等管理员确认。",
+                &["key", "token", "content"],
+                props,
+            )
+        }
+        "ask_user_question" => (
+            "向管理员挂起一个问题。本阶段只记录，不发到 QQ。",
+            &["question"],
+            vec![
+                ("question", "string", "要问的话"),
+                ("header", "string", "可选分类"),
+            ],
+        ),
+        "todo_write" => (
+            "记下本回合的待办。只存在会话状态里。",
+            &[],
+            vec![("todos", "array", "待办列表")],
+        ),
+        _ => ("会话工具", required, props),
+    }
+}
+
+pub async fn invoke<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    raw_name: &str,
+    args: &Value,
+    now: f64,
+) -> ToolOutcome {
+    let name = allowlist::canonical_name(raw_name);
+    if !allowlist::is_allowed(name) {
+        return ToolOutcome::err(allowlist::reject_tool(name));
+    }
+    if allowlist::DEFAULT_DISABLED.contains(&name) {
+        return ToolOutcome::err(format!("工具未启用：{name}"));
+    }
+    let args = Val::from_json(args);
+    match name {
+        "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
+        "qq_reply" => send_reply(host, qq, &args, now).await,
+        "qq_send_group_message" | "qq_send_private_message" => {
+            send_addressed(host, qq, name, &args, now).await
+        }
+        "qq_send_poke" => send_poke(host, qq, &args, now).await,
+        "qq_send_sticker" => send_sticker(host, qq, &args, now).await,
+        "qq_collect_sticker" => collect_sticker(host, &args, now),
+        "qq_send_voice" => ToolOutcome::err("工具未启用"),
+        "qq_list_voices" => ToolOutcome::err("语音功能已关闭"),
+        "qq_set_sticker_remark" => ToolOutcome::err("工具未启用：qq_set_sticker_remark"),
+        "qq_mark_read" => mark_read(host, &args, now),
+        "qq_set_wake_config" => set_wake(host, &args, now),
+        "qq_close_conversation" => close_conversation(host, &args, now),
+        "qq_wait_for_messages" => wait_messages(host, &args, now),
+        "qq_memory_append" => memory_append(host, &args, now),
+        "qq_memory_query" => memory_query(host, &args, now),
+        "qq_memory_remove" => memory_remove(host, &args, now),
+        "qq_memory_clear" => memory_clear(host, &args, now),
+        "qq_slang_query" => slang_query(host, &args),
+        "qq_slang_submit" => slang_submit(host, &args, now),
+        "qq_get_prompt" => get_prompt(host, &args),
+        "qq_get_unread_messages" => get_unread(host, &args),
+        "qq_get_recent_messages" => get_recent(host, &args),
+        "qq_get_my_recent_messages" => get_mine(host, &args),
+        "qq_get_message_detail" => get_detail(host, &args),
+        "qq_get_active_members" => get_active(host, &args),
+        "qq_get_context_snapshot" => get_snapshot(host, &args),
+        "qq_social_state" => social_state(host, &args),
+        "qq_list_stickers" => list_stickers(host, &args),
+        "qq_sticker_note" => sticker_note(host, &args),
+        "qq_get_sticker_image" => ToolOutcome::err("表情没有可返回的图片：未同步图片数据"),
+        "qq_get_self_image" => ToolOutcome::err("没有可返回的形象图片：未配置默认形象"),
+        "qq_get_message_images" => message_images(host, qq, &args).await,
+        "qq_get_forward_msg" => forward_msg(host, qq, &args).await,
+        "qq_status" | "qq_list_groups" | "qq_get_group_members" | "qq_get_group_history" => {
+            legacy_read(host, qq, name, &args).await
+        }
+        "qq_report_feedback" => feedback(host, &args, now),
+        "qq_set_reminder" => set_reminder(host, &args, now),
+        "ask_user_question" => ask_user(host, &args, now),
+        "todo_write" => todo_write(host, &args),
+        "compress" | "decompress" | "search_context" | "acp_status" | "acp_cache" => {
+            ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("noop", true)
+                    .with("note", "上下文工具在进程内无独立后端"),
+            )
+        }
+        other => ToolOutcome::err(format!("工具未启用：{other}")),
+    }
+}
+
+fn auth(host: &Host, args: &Val, send: bool) -> Result<String, ToolOutcome> {
+    let key = args.get("key").to_string_or_empty();
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return Err(ToolOutcome::err("key 不能为空"));
+    }
+    if parse_key(&key).is_none() {
+        return Err(ToolOutcome::err("key 格式应为 group:群号 或 private:QQ号"));
+    }
+    if !host.key_allowed(&key) {
+        return Err(ToolOutcome::err("目标不在当前模式允许范围内"));
+    }
+    let token = args.get("token").to_string_or_empty();
+    if token.is_empty() {
+        return Err(ToolOutcome::err(if send {
+            "reserved2 模式发送必须携带 agent token"
+        } else {
+            "agent token 无效"
+        }));
+    }
+    let Some(st) = host.conversations.get(&key) else {
+        return Err(ToolOutcome::err("agent token 无效"));
+    };
+    if st.get("agentToken").to_string_or_empty() != token {
+        return Err(ToolOutcome::err("agent token 无效"));
+    }
+    if !host.engine_live() {
+        return Err(ToolOutcome::err(
+            "发送工具仅限 closed-agent / reserved2 模式使用",
+        ));
+    }
+    Ok(key)
+}
+
+fn parse_key(key: &str) -> Option<(&str, i64)> {
+    let (kind, id) = key.split_once(':')?;
+    if kind != "group" && kind != "private" {
+        return None;
+    }
+    let n: i64 = id.parse().ok()?;
+    (n > 0).then_some((kind, n))
+}
+
+fn parse_messages(raw: &Val) -> Vec<String> {
+    let mut raw = raw.clone();
+    if let Some(text) = raw.as_str() {
+        let trimmed = text.trim();
+        if (trimmed.starts_with('[') || trimmed.starts_with('"'))
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            raw = Val::from_json(&parsed);
+        }
+    }
+    match &raw {
+        Val::Arr(items) => items
+            .iter()
+            .map(|m| m.to_string_or_empty().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Val::Str(s) => {
+            let s = s.trim().to_string();
+            if s.is_empty() { Vec::new() } else { vec![s] }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn hold(
+    host: &mut Host,
+    key: &str,
+    kind: &str,
+    messages: &[String],
+    extra: Val,
+    now: f64,
+    book_action: bool,
+) -> ToolOutcome {
+    let count = messages.len().max(1) as f64;
+    if let Some(block) = fish_block(host, key, now) {
+        return ToolOutcome::err(block);
+    }
+    let guard = host.cfg.token_guard.clone();
+    let used = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("tokenTurnSent").to_number())
+        .unwrap_or(0.0);
+    let check = token_guard::evaluate_outbound(used, count, &guard);
+    if check.blocked {
+        return ToolOutcome::err(check.error.unwrap_or_else(|| "发送被额度拦住".into()));
+    }
+    if let Some(st) = host.conversations.get_mut(key) {
+        st.set("tokenTurnSent", Val::Num(check.next));
+    }
+    if let Some(block) = rate_block(host, key, count, now) {
+        return ToolOutcome::err(block);
+    }
+    let st = host.conversations.get_mut(key).unwrap();
+    let mut times = array(st.get("heldSendTimes"));
+    for _ in 0..count as usize {
+        times.push(Val::Num(now));
+    }
+    if times.len() > 500 {
+        times = times.split_off(times.len() - 500);
+    }
+    st.set("heldSendTimes", Val::Arr(times));
+    if book_action {
+        st.set("lastActionAt", Val::Num(now));
+        if let Val::Obj(_) = st.get("wakeConfig") {
+            let mut wc = st.get("wakeConfig").clone();
+            wc.set("noActionCount", Val::Num(0.0));
+            st.set("wakeConfig", wc);
+        }
+    }
+    let mut item = Val::obj()
+        .with("kind", kind)
+        .with("status", "held")
+        .with("key", key)
+        .with("at", now)
+        .with(
+            "messages",
+            Val::Arr(messages.iter().cloned().map(Val::str).collect()),
+        );
+    if let Val::Obj(entries) = extra {
+        for (k, v) in entries {
+            item.set(&k, v);
+        }
+    }
+    let mut queued = array(st.get("heldOutbound"));
+    queued.push(item);
+    st.set("heldOutbound", Val::Arr(queued));
+    let mut value = Val::obj()
+        .with("ok", true)
+        .with("held", true)
+        .with("key", key)
+        .with("sent", 0.0)
+        .with("queued", count);
+    if messages.len() >= 3 {
+        value.set(
+            "hint",
+            Val::str("你已经连发了多条，确认是必要的吗？真人很少一口气补完。"),
+        );
+    }
+    if let Some(warn) = cjk_space_warning(messages) {
+        value.set("warn", Val::str(warn));
+    }
+    ToolOutcome::from_parts(value, false, true, false)
+}
+
+/// Queue one plain text and, when `deliver_outbound` is set, drain it on the
+/// P6 path. Reminders use this so they share rate limits, the sensitive-text
+/// check, and the receipt rules with `qq_send_message`.
+pub async fn deliver_plain<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    text: &str,
+    now: f64,
+) -> ToolOutcome {
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    let text = text.trim().to_string();
+    let messages = vec![text];
+    if let Err(err) = check_texts(&messages) {
+        return err;
+    }
+    if !host.conversations.contains_key(key) {
+        let pack = host.pack.clone();
+        host.conversations
+            .insert(key.to_string(), crate::social::new_conversation(&pack));
+    }
+    let queued = messages.len() as f64;
+    let outcome = hold(
+        host,
+        key,
+        "send",
+        &messages,
+        Val::obj(),
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    finish_held(host, qq, key, queued, outcome, now).await
+}
+
+async fn finish_held<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    queued: f64,
+    outcome: ToolOutcome,
+    now: f64,
+) -> ToolOutcome {
+    if !outcome.sent_held || !host.cfg.deliver_outbound {
+        return outcome;
+    }
+    let effect = crate::outbound::drain_latest(host, qq, key, now).await;
+    crate::outbound::into_tool(effect, key, queued, outcome)
+}
+
+fn fish_block(host: &Host, key: &str, now: f64) -> Option<String> {
+    if !key.starts_with("group:") || !host.cfg.fish.enabled {
+        return None;
+    }
+    let st = host.conversations.get(key)?;
+    let until = st.get("fishGuard").get("until").to_number();
+    let bypass = st.get("fishGuardBypass");
+    let bypass_ok = bypass.is_object()
+        && bypass.get("until").to_number() > now
+        && now - bypass.get("at").to_number() < 600_000.0;
+    if until > now && !bypass_ok {
+        let mins = ((until - now) / 60_000.0).ceil().max(1.0);
+        Some(format!(
+            "鱼群保护：冷却中。这 {mins} 分钟内先不主动发言；被直接 @ / 引用 / 管理员点名时才可以回一句。"
+        ))
+    } else {
+        None
+    }
+}
+
+fn rate_block(host: &Host, key: &str, add: f64, now: f64) -> Option<String> {
+    let st = host.conversations.get(key)?;
+    let count_window = |ms: f64| {
+        let mut n = 0.0;
+        for list in [st.get("sendTimes"), st.get("heldSendTimes")] {
+            if let Some(items) = list.as_array() {
+                n += items.iter().filter(|t| now - t.to_number() < ms).count() as f64;
+            }
+        }
+        n
+    };
+    let minute = count_window(60_000.0);
+    let hour = count_window(3_600_000.0);
+    if minute + add > MAX_SEND_PER_MINUTE {
+        return Some(format!(
+            "发送频率超限：这个会话每分钟已经发了 {minute} 条，上限 {MAX_SEND_PER_MINUTE} 条；本条（{add} 条）没有发出去。"
+        ));
+    }
+    if hour + add > MAX_SEND_PER_HOUR {
+        return Some(format!(
+            "发送频率超限：这个会话每小时已经发了 {hour} 条，上限 {MAX_SEND_PER_HOUR} 条；本条（{add} 条）没有发出去。"
+        ));
+    }
+    None
+}
+
+fn cjk_space_warning(messages: &[String]) -> Option<String> {
+    let mut bad = Vec::new();
+    for (i, text) in messages.iter().enumerate() {
+        let chars: Vec<char> = text.chars().collect();
+        for (j, ch) in chars.iter().enumerate() {
+            if *ch != ' ' && *ch != '\t' {
+                continue;
+            }
+            let prev = j.checked_sub(1).and_then(|k| chars.get(k)).copied();
+            let next = chars.get(j + 1).copied();
+            if prev.is_some_and(is_cjk) && next.is_some_and(is_cjk) {
+                bad.push(i + 1);
+                break;
+            }
+        }
+    }
+    if bad.is_empty() {
+        None
+    } else if bad.len() == 1 {
+        Some(format!(
+            "第 {} 条消息内部有中文空格，真人一般不这么打；可删掉空格用标点，或拆成数组多条。",
+            bad[0]
+        ))
+    } else {
+        let list = bad
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        Some(format!(
+            "第 {list} 条消息内部有中文空格，真人一般不这么打；可删掉空格用标点，或拆成数组多条。"
+        ))
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+        || ('\u{3000}'..='\u{303f}').contains(&ch)
+        || ('\u{ff00}'..='\u{ffef}').contains(&ch)
+}
+
+fn check_texts(messages: &[String]) -> Result<(), ToolOutcome> {
+    if messages.is_empty() {
+        return Err(ToolOutcome::err("key 和 messages 不能为空"));
+    }
+    if messages.len() as f64 > BURST_MAX_MESSAGES {
+        return Err(ToolOutcome::err(format!(
+            "最多发送 {} 条",
+            js::num_to_string(BURST_MAX_MESSAGES)
+        )));
+    }
+    for msg in messages {
+        if js::len16(msg) > MAX_MESSAGE_CHARS as usize {
+            return Err(ToolOutcome::err(format!(
+                "单条消息不能超过 {} 字；内容太长先总结/挑重点，不要拆成 10 条刷屏",
+                js::num_to_string(MAX_MESSAGE_CHARS)
+            )));
+        }
+        if is_sensitive(msg) {
+            return Err(ToolOutcome::err("消息含敏感信息，已阻止发送"));
+        }
+    }
+    Ok(())
+}
+
+fn silent_block(host: &Host) -> Option<ToolOutcome> {
+    if host.cfg.role_mode == "silent" {
+        Some(ToolOutcome::err("静默模式已开启，当前不允许发送"))
+    } else if host.cfg.paused {
+        Some(ToolOutcome::err("二代 AI 已暂停，不能发送"))
+    } else {
+        None
+    }
+}
+
+async fn resolve_reply<Q: QqPort>(
+    host: &Host,
+    qq: &mut Q,
+    key: &str,
+    refer: &str,
+) -> Result<Val, ToolOutcome> {
+    let refer = refer.trim();
+    if refer.is_empty() {
+        return Err(ToolOutcome::err(
+            "replyToMessageId 必须是非零整数（消息 id 可能为负数）",
+        ));
+    }
+    if !js::test(&js::regex(r"^-?[1-9]\d*$", ""), refer) {
+        return Err(ToolOutcome::err(
+            "replyToMessageId 必须是非零整数（消息 id 可能为负数）",
+        ));
+    }
+    let st = host
+        .conversations
+        .get(key)
+        .cloned()
+        .unwrap_or_else(Val::obj);
+    let found = find_message(&st, refer);
+    if let Some(found) = found {
+        let mid = found.get("messageId").to_string_or_empty();
+        if !mid.is_empty() {
+            return Ok(Val::obj()
+                .with("messageId", mid)
+                .with("sender", found.get("sender").to_string_or_empty())
+                .with("text", text_of(found)));
+        }
+    }
+    let Ok(id) = refer.parse::<i64>() else {
+        return Err(ToolOutcome::err(
+            "无法解析被引用消息，请确认 message id 正确且属于当前会话（可用 qq_get_message_detail 查看）",
+        ));
+    };
+    let answer = qq.query(QqQuery::GetMsg { message_id: id }).await;
+    if let QqAnswer::Json(data) = answer {
+        let data = Val::from_json(&data);
+        if message_in_conversation(&data, key) {
+            return Ok(Val::obj()
+                .with("messageId", refer)
+                .with(
+                    "sender",
+                    data.get("sender").get("nickname").to_string_or_empty(),
+                )
+                .with("text", plain_of_onebot(&data)));
+        }
+    }
+    Err(ToolOutcome::err(
+        "无法解析被引用消息，请确认 message id 正确且属于当前会话（可用 qq_get_message_detail 查看）",
+    ))
+}
+
+fn find_message<'a>(st: &'a Val, refer: &str) -> Option<&'a Val> {
+    for key in ["recentMessages", "unread"] {
+        if let Some(items) = st.get(key).as_array() {
+            for msg in items {
+                if msg.get("seq").to_js_string() == refer
+                    || msg.get("messageId").to_string_or_empty() == refer
+                {
+                    return Some(msg);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn message_in_conversation(data: &Val, key: &str) -> bool {
+    let Some((kind, id)) = parse_key(key) else {
+        return false;
+    };
+    let group = data.get("group_id").to_js_string();
+    let user = data.get("user_id").to_js_string();
+    let sender = data.get("sender").get("user_id").to_js_string();
+    if kind == "group" {
+        group == id.to_string() || group.is_empty()
+    } else {
+        user == id.to_string() || sender == id.to_string() || (group.is_empty() && user.is_empty())
+    }
+}
+
+fn plain_of_onebot(data: &Val) -> String {
+    if let Some(text) = data.get("raw_message").as_str() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    if let Some(segs) = data.get("message").as_array() {
+        for seg in segs {
+            if seg.get("type").as_str() == Some("text") {
+                out.push_str(&seg.get("data").get("text").to_string_or_empty());
+            }
+        }
+    }
+    out
+}
+
+async fn send_messages<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    name: &str,
+    args: &Val,
+    now: f64,
+) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    let reply = args.get("replyToMessageId").to_string_or_empty();
+    if name == "qq_send_burst" && !reply.trim().is_empty() {
+        return ToolOutcome::err("qq_send_burst 暂不支持引用，请使用 qq_reply");
+    }
+    let messages = parse_messages(args.get("messages"));
+    if let Err(err) = check_texts(&messages) {
+        return err;
+    }
+    if key.starts_with("private:") && !args.get("atUserId").to_string_or_empty().trim().is_empty() {
+        return ToolOutcome::err("私聊不需要 @");
+    }
+    let mut extra = Val::obj();
+    if !reply.trim().is_empty() {
+        match resolve_reply(host, qq, &key, &reply).await {
+            Ok(info) => {
+                extra.set(
+                    "replyToMessageId",
+                    Val::str(info.get("messageId").to_string_or_empty()),
+                );
+                extra.set("quoted", info);
+            }
+            Err(err) => return err,
+        }
+    }
+    let at = args.get("atUserId").to_string_or_empty();
+    if !at.trim().is_empty() {
+        extra.set("atUserId", Val::str(at.trim()));
+    }
+    let gap_mode = args.get("gapMode").to_string_or_empty();
+    let delays = compute_gaps_v2(
+        &Val::Arr(messages.iter().cloned().map(Val::str).collect()),
+        &Val::str(if gap_mode.is_empty() {
+            "auto"
+        } else {
+            &gap_mode
+        }),
+        args.get("gapMs"),
+        args.get("gaps"),
+        &Val::Undefined,
+        host.rng_mut(),
+    );
+    extra.set(
+        "delays",
+        Val::Arr(delays.into_iter().map(Val::Num).collect()),
+    );
+    let queued = messages.len() as f64;
+    let outcome = hold(
+        host,
+        &key,
+        "send",
+        &messages,
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    finish_held(host, qq, &key, queued, outcome, now).await
+}
+
+async fn send_reply<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+    let mut owned = args.clone();
+    if owned.get("messages").is_nullish() {
+        owned.set(
+            "messages",
+            Val::str(args.get("message").to_string_or_empty()),
+        );
+    }
+    send_messages(host, qq, "qq_reply", &owned, now).await
+}
+
+async fn send_addressed<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    name: &str,
+    args: &Val,
+    now: f64,
+) -> ToolOutcome {
+    let mut owned = args.clone();
+    if owned.get("messages").is_nullish() {
+        owned.set(
+            "messages",
+            Val::str(args.get("message").to_string_or_empty()),
+        );
+    }
+    let key = match auth(host, &owned, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if name == "qq_send_group_message" && !key.starts_with("group:") {
+        return ToolOutcome::err("qq_send_group_message 只能用于群会话");
+    }
+    if name == "qq_send_private_message" && !key.starts_with("private:") {
+        return ToolOutcome::err("qq_send_private_message 只能用于私聊会话");
+    }
+    send_messages(host, qq, name, &owned, now).await
+}
+
+async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if host.cfg.role_mode == "silent" {
+        return ToolOutcome::err("静默模式已开启，当前不允许拍一拍");
+    }
+    let target = args.get("targetUserId").to_string_or_empty();
+    let target = target.trim().to_string();
+    let (kind, id) = parse_key(&key).unwrap();
+    if kind == "group" && target.is_empty() {
+        return ToolOutcome::err("群聊拍一拍必须指定 targetUserId（要拍的群友 QQ 号）");
+    }
+    if !target.is_empty() && !js::test(&js::regex(r"^[1-9]\d*$", ""), &target) {
+        return ToolOutcome::err("targetUserId 必须是正整数 QQ 号");
+    }
+    if kind == "group" {
+        let uid: i64 = target.parse().unwrap_or(0);
+        match qq.query(QqQuery::GroupMembers { group_id: id }).await {
+            QqAnswer::MemberIds(ids) if ids.contains(&uid) => {}
+            QqAnswer::MemberIds(_) => {
+                return ToolOutcome::err(format!("QQ {target} 不是群 {id} 的成员，已拒绝拍一拍"));
+            }
+            QqAnswer::Error(error) => {
+                return ToolOutcome::err(format!("无法获取群 {id} 的成员列表：{error}"));
+            }
+            QqAnswer::Missing | QqAnswer::Json(_) | QqAnswer::Count(_) | QqAnswer::Image { .. } => {
+                return ToolOutcome::err(format!("无法获取群 {id} 的成员列表：OneBot 未返回"));
+            }
+        }
+    }
+    let text = if kind == "group" {
+        format!("[拍一拍] 我拍了拍 {target}")
+    } else {
+        "[拍一拍] 我拍了拍你".into()
+    };
+    let extra = Val::obj().with("targetUserId", target);
+    let outcome = hold(
+        host,
+        &key,
+        "poke",
+        &[text],
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    finish_held(host, qq, &key, 1.0, outcome, now).await
+}
+
+async fn send_sticker<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    let sticker_id = args.get("stickerId").to_string_or_empty();
+    if sticker_id.trim().is_empty() {
+        return ToolOutcome::err("key 和 stickerId 不能为空");
+    }
+    let extra = Val::obj().with("stickerId", sticker_id.trim());
+    let outcome = hold(
+        host,
+        &key,
+        "sticker",
+        &[format!("[表情 {}]", sticker_id.trim())],
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    // Sticker delivery only needs the port; `qq` is unused when delivery is off.
+    finish_held(host, qq, &key, 1.0, outcome, now).await
+}
+
+fn collect_sticker(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let message_ref = args.get("messageId").to_string_or_empty();
+    if message_ref.trim().is_empty() {
+        return ToolOutcome::err("key 和 messageId/seq 不能为空");
+    }
+    let st = host.conversations.get(&key).unwrap();
+    let minute = count_recent(st.get("stickerCollectTimes"), now, 60_000.0);
+    let hour = count_recent(st.get("stickerCollectTimes"), now, 3_600_000.0);
+    if minute + 1.0 > COLLECT_PER_MINUTE || hour + 1.0 > COLLECT_PER_HOUR {
+        return ToolOutcome::err(format!(
+            "表情收藏频率超限：这个会话每分钟 {minute} 条 / 每小时 {hour} 条，已到上限。"
+        ));
+    }
+    let st = host.conversations.get_mut(&key).unwrap();
+    let mut times = array(st.get("stickerCollectTimes"));
+    times.push(Val::Num(now));
+    st.set("stickerCollectTimes", Val::Arr(times));
+    let mut queued = array(st.get("heldOutbound"));
+    queued.push(
+        Val::obj()
+            .with("kind", "collect-sticker")
+            .with("status", "held")
+            .with("messageId", message_ref.trim())
+            .with("remark", args.get("remark").to_string_or_empty())
+            .with("at", now),
+    );
+    st.set("heldOutbound", Val::Arr(queued));
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("held", true)
+            .with("key", key),
+    )
+}
+
+fn count_recent(list: &Val, now: f64, window: f64) -> f64 {
+    list.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|t| now - t.to_number() < window)
+                .count() as f64
+        })
+        .unwrap_or(0.0)
+}
+
+fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if pre_sleep_blocked(host, &key, now) {
+        let remain = pre_sleep_remaining(host, &key, now);
+        let mins = (remain / 60_000.0).ceil().max(0.0);
+        return ToolOutcome::err(format!(
+            "还不能通过 qq_mark_read 直接回到潜水：还需等待约 {mins} 分钟无新消息，或调用 qq_wait_for_messages(timeoutMs={}) 完成一次沉睡前观察。如果等待期间有人发新消息，请先查看返回的 newMessages；判断不需要你参与就可以直接收尾沉睡，若你参与了则需下次再等观察窗口。",
+            js::num_to_string(PRE_SLEEP_WAIT_MS)
+        ));
+    }
+    let through = match requested_through(host, &key, args) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let st = host.conversations.get_mut(&key).unwrap();
+    let marked = acknowledge(st, through);
+    st.set("lastActionAt", Val::Num(now));
+    let mut wc = st.get("wakeConfig").clone();
+    wc.set("noActionCount", Val::Num(0.0));
+    if !wc.get("infinite").is_true() && wc.get("sleepUntil").is_nullish() {
+        wc.set("infinite", Val::Bool(true));
+    }
+    wc.set("confirmedAt", Val::Num(now));
+    wc.set("confirmedBy", Val::str("mark_read"));
+    st.set("wakeConfig", wc);
+    st.set("wakeConfigMissCount", Val::Num(0.0));
+    let unread = st.get("unread").as_array().map(|a| a.len()).unwrap_or(0) as f64;
+    let through_now = read_through(st) as f64;
+    ToolOutcome {
+        value: Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("markedCount", marked)
+            .with("unreadCount", unread)
+            .with("readThroughSeq", through_now),
+        is_error: false,
+        sent_held: false,
+        closed_turn: true,
+        defer_until: None,
+    }
+}
+
+fn pre_sleep_blocked(host: &Host, key: &str, now: f64) -> bool {
+    let Some(st) = host.conversations.get(key) else {
+        return false;
+    };
+    let wc = st.get("wakeConfig");
+    if wc.get("mode").as_str() == Some("active") || wc.get("triggers").get("anyMessage").is_true() {
+        return false;
+    }
+    if explicit_end(st) {
+        return false;
+    }
+    let wait = PRE_SLEEP_WAIT_MS;
+    let incoming = st.get("lastIncomingAt").to_number();
+    if incoming > 0.0 && now - incoming >= wait {
+        return false;
+    }
+    let satisfied = st.get("preSleepWaitSatisfiedAt").to_number();
+    if satisfied > 0.0 && (incoming <= 0.0 || incoming <= satisfied) {
+        return false;
+    }
+    let observed = st.get("preSleepWaitObservedAt").to_number();
+    if observed > 0.0 && (incoming <= 0.0 || incoming <= observed) {
+        return false;
+    }
+    true
+}
+
+fn explicit_end(st: &Val) -> bool {
+    let Some(items) = st.get("recentMessages").as_array() else {
+        return false;
+    };
+    let Some(last) = items
+        .iter()
+        .rev()
+        .find(|m| m.truthy() && !m.get("isSelf").truthy())
+    else {
+        return false;
+    };
+    let text = text_of(last);
+    js::test(
+        &js::regex(
+            "(?:不聊了|不说了|晚安|睡了|先睡了|下了|先下了|拜拜|再见|走了|先走|撤了|去忙|忙了|下次再聊|下次聊|散了吧|结束|就到这|先这样|就这样吧|886|88|睡觉了|下班了|去洗澡|去吃饭了)",
+            "i",
+        ),
+        &text,
+    )
+}
+
+fn pre_sleep_remaining(host: &Host, key: &str, now: f64) -> f64 {
+    let incoming = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("lastIncomingAt").to_number())
+        .unwrap_or(0.0);
+    if incoming > 0.0 {
+        (PRE_SLEEP_WAIT_MS - (now - incoming)).max(0.0)
+    } else {
+        PRE_SLEEP_WAIT_MS
+    }
+}
+
+fn requested_through(host: &Host, key: &str, args: &Val) -> Result<Option<i64>, ToolOutcome> {
+    if !args.has("throughSeq") {
+        return Ok(None);
+    }
+    let seq = args.get("throughSeq").to_number();
+    let Some(n) = safe_nonneg(seq) else {
+        return Err(ToolOutcome::err(
+            "throughSeq 必须是不超过已展示连续消息水位的非负安全整数；请先读取未读消息并使用返回的 readThroughSeq",
+        ));
+    };
+    let st = host.conversations.get(key).unwrap();
+    let max_seen = read_through(st);
+    let last = safe_nonneg(st.get("lastUnreadSeq").to_number()).unwrap_or(0);
+    if n > max_seen || n > last {
+        return Err(ToolOutcome::err(
+            "throughSeq 必须是不超过已展示连续消息水位的非负安全整数；请先读取未读消息并使用返回的 readThroughSeq",
+        ));
+    }
+    Ok(Some(n))
+}
+
+fn acknowledge(st: &mut Val, through: Option<i64>) -> f64 {
+    let before = st.get("unread").as_array().map(|a| a.len()).unwrap_or(0);
+    if let Some(through) = through {
+        let kept: Vec<Val> = array(st.get("unread"))
+            .into_iter()
+            .filter(|m| safe_nonneg(m.get("seq").to_number()).is_none_or(|seq| seq > through))
+            .collect();
+        st.set("unread", Val::Arr(kept));
+        let prev = safe_nonneg(st.get("lastReadThroughSeq").to_number()).unwrap_or(0);
+        st.set("lastReadThroughSeq", Val::Num(prev.max(through) as f64));
+    } else {
+        st.set("unread", Val::Arr(vec![]));
+        st.set(
+            "lastReadThroughSeq",
+            Val::Num(st.get("lastUnreadSeq").to_number()),
+        );
+    }
+    note_seen(st, &[]);
+    (before - st.get("unread").as_array().map(|a| a.len()).unwrap_or(0)) as f64
+}
+
+fn note_seen(st: &mut Val, messages: &[Val]) -> i64 {
+    let unread: HashSet<i64> = st
+        .get("unread")
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|m| safe_pos(m.get("seq").to_number()))
+        .collect();
+    let mut seen: HashSet<i64> = st
+        .get("modelSeenSeqs")
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|v| safe_pos(v.to_number()))
+        .filter(|seq| unread.contains(seq))
+        .collect();
+    for msg in messages {
+        if let Some(seq) = safe_pos(msg.get("seq").to_number())
+            && unread.contains(&seq)
+        {
+            seen.insert(seq);
+        }
+    }
+    let mut list: Vec<i64> = seen.into_iter().collect();
+    list.sort_unstable();
+    st.set(
+        "modelSeenSeqs",
+        Val::Arr(list.into_iter().map(|n| Val::Num(n as f64)).collect()),
+    );
+    read_through(st)
+}
+
+fn read_through(st: &Val) -> i64 {
+    let seen: HashSet<i64> = st
+        .get("modelSeenSeqs")
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|v| safe_pos(v.to_number()))
+        .collect();
+    let seqs: Vec<i64> = st
+        .get("unread")
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|m| safe_pos(m.get("seq").to_number()))
+        .collect();
+    let lowest = seqs.into_iter().min().unwrap_or(i64::MAX);
+    let last = safe_nonneg(st.get("lastUnreadSeq").to_number()).unwrap_or(0);
+    let mut through = safe_nonneg(st.get("lastReadThroughSeq").to_number()).unwrap_or(0);
+    while through < last {
+        let next = through + 1;
+        let reachable = seen.contains(&next) || (next < lowest && next <= last);
+        if !reachable {
+            break;
+        }
+        through = next;
+    }
+    through
+}
+
+fn safe_nonneg(n: f64) -> Option<i64> {
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_991.0 {
+        Some(n as i64)
+    } else {
+        None
+    }
+}
+
+fn safe_pos(n: f64) -> Option<i64> {
+    safe_nonneg(n).filter(|n| *n > 0)
+}
+
+fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let input = args.get("config").clone();
+    let input = if input.is_object() { input } else { Val::obj() };
+    let through = match requested_through(host, &key, args) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let current = host
+        .conversations
+        .get(&key)
+        .unwrap()
+        .get("wakeConfig")
+        .clone();
+    let triggers_in = input.get("triggers");
+    let mut next = current.clone();
+    if input.get("mode").as_str() == Some("active") {
+        next.set("mode", Val::str("active"));
+    } else if input.get("mode").as_str() == Some("diving") {
+        next.set("mode", Val::str("diving"));
+    }
+    if input.has("infinite") {
+        next.set("infinite", Val::Bool(input.get("infinite").is_true()));
+    }
+    let mut tr = next.get("triggers").clone();
+    if !tr.is_object() {
+        tr = Val::obj();
+    }
+    for (name, default_key) in [
+        ("atMention", "atMention"),
+        ("nameMention", "nameMention"),
+        ("question", "question"),
+        ("anyMessage", "anyMessage"),
+        ("poke", "poke"),
+    ] {
+        if triggers_in.has(name) {
+            tr.set(name, Val::Bool(triggers_in.get(name).is_true()));
+        } else if !tr.has(default_key) {
+            tr.set(name, Val::Bool(false));
+        }
+    }
+    if triggers_in.has("keywords") {
+        let words: Vec<Val> = triggers_in
+            .get("keywords")
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|k| {
+                        let s: String = k.to_string_or_empty().trim().chars().take(100).collect();
+                        s
+                    })
+                    .filter(|s| !s.is_empty())
+                    .take(50)
+                    .map(Val::str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        tr.set("keywords", Val::Arr(words));
+    }
+    if triggers_in.has("probability") {
+        let p = triggers_in.get("probability").to_number().clamp(0.0, 1.0);
+        tr.set("probability", Val::Num(if p.is_finite() { p } else { 0.0 }));
+    }
+    if triggers_in.has("speakerIds") {
+        tr.set(
+            "speakerIds",
+            Val::Arr(normalize_speakers(triggers_in.get("speakerIds"))),
+        );
+    }
+    if key.starts_with("private:") {
+        tr.set("speakerIds", Val::Arr(vec![]));
+    }
+    if next.get("mode").as_str() == Some("diving") && !triggers_in.has("anyMessage") {
+        tr.set("anyMessage", Val::Bool(false));
+    }
+    if next.get("mode").as_str() == Some("active") {
+        next.set("infinite", Val::Bool(true));
+        next.set("sleepUntil", Val::Null);
+        tr.set("anyMessage", Val::Bool(true));
+    }
+    next.set("triggers", tr);
+    if next.get("infinite").is_true() {
+        next.set("sleepUntil", Val::Null);
+        if !has_trigger(next.get("triggers")) {
+            return ToolOutcome::err(
+                "无限期潜水必须至少保留一个唤醒条件（@/名字/拍一拍/关键词/提问/anyMessage/概率>0），否则 AI 可能永眠",
+            );
+        }
+    } else if let Some(ms) = finite_number(input.get("sleepMs")) {
+        let mut ms = ms.max(0.0).round();
+        if ms < SLEEP_MIN_MS {
+            ms = SLEEP_MIN_MS;
+        }
+        let max_ms = RECOMMENDED_SLEEP_MAX_MS;
+        if ms > max_ms {
+            ms = max_ms;
+        }
+        next.set("sleepUntil", Val::str(iso(now + ms)));
+    } else if next.get("sleepUntil").is_nullish() {
+        let ms = RECOMMENDED_SLEEP_MIN_MS;
+        next.set("sleepUntil", Val::str(iso(now + ms)));
+    }
+    let sleeping = next.get("mode").as_str() != Some("active")
+        && !next.get("triggers").get("anyMessage").is_true();
+    if sleeping && pre_sleep_blocked(host, &key, now) {
+        let mins = (pre_sleep_remaining(host, &key, now) / 60_000.0).ceil();
+        return ToolOutcome::err(format!(
+            "还不能立刻设置潜水/下一次唤醒：还需等待约 {mins} 分钟无新消息，或调用 qq_wait_for_messages(timeoutMs={}) 完成一次沉睡前观察。",
+            js::num_to_string(PRE_SLEEP_WAIT_MS)
+        ));
+    }
+    let st = host.conversations.get_mut(&key).unwrap();
+    if let Some(through) = through {
+        acknowledge(st, Some(through));
+    }
+    next.set("confirmedAt", Val::Num(now));
+    next.set("confirmedBy", Val::str("set_wake_config"));
+    next.set("noActionCount", Val::Num(0.0));
+    st.set("wakeConfig", next.clone());
+    st.set("lastActionAt", Val::Num(now));
+    st.set("wakeConfigMissCount", Val::Num(0.0));
+    ToolOutcome {
+        value: Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("wakeConfig", next),
+        is_error: false,
+        sent_held: false,
+        closed_turn: true,
+        defer_until: None,
+    }
+}
+
+fn finite_number(v: &Val) -> Option<f64> {
+    let n = v.to_number();
+    n.is_finite().then_some(n)
+}
+
+fn has_trigger(tr: &Val) -> bool {
+    tr.get("atMention").is_true()
+        || tr.get("nameMention").is_true()
+        || tr.get("poke").is_true()
+        || tr.get("question").is_true()
+        || tr.get("anyMessage").is_true()
+        || tr.get("probability").to_number() > 0.0
+        || tr.get("keywords").as_array().is_some_and(|k| !k.is_empty())
+        || tr
+            .get("speakerIds")
+            .as_array()
+            .is_some_and(|k| !k.is_empty())
+}
+
+fn normalize_speakers(raw: &Val) -> Vec<Val> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(items) = raw.as_array() {
+        for item in items {
+            let text = item.to_js_string();
+            if js::test(&js::regex(r"^[1-9]\d*$", ""), &text) && seen.insert(text.clone()) {
+                out.push(Val::str(text));
+            }
+            if out.len() == 20 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let st = host.conversations.get(&key).unwrap().clone();
+    if st.get("lastSendFailed").is_true() {
+        return ToolOutcome::err(
+            "最近一次 QQ 发送失败，不能假装发送成功后收尾；先重试发送，或明确放弃本轮。",
+        );
+    }
+    let closure = st.get("closure");
+    if closure.is_object()
+        && closure.get("reopenedAt").to_number() <= 0.0
+        && closure.get("at").to_number() > 0.0
+        && st.get("lastActionAt").to_number() <= closure.get("at").to_number()
+    {
+        return ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("alreadyClosed", true)
+                .with("key", key)
+                .with("summary", closure.get("summary").to_string_or_empty()),
+        );
+    }
+    let kind = if key.starts_with("private:") {
+        "private"
+    } else {
+        "group"
+    };
+    let input = Val::obj()
+        .with("key", key.as_str())
+        .with("kind", kind)
+        .with("messages", st.get("recentMessages").clone())
+        .with("unread", st.get("unread").clone())
+        .with("now", now)
+        .with("lastAiReplyAt", st.get("lastAiReplyAt").to_number())
+        .with("lastIncomingAt", st.get("lastIncomingAt").to_number())
+        .with("activeTopics", st.get("activeTopics").clone())
+        .with("pendingThoughts", st.get("pendingThoughts").clone());
+    let assessment = assess_conversation_closure(&input, now);
+    let gate = close_gate(Some(&assessment), &Val::Undefined);
+    if gate.blocked {
+        return ToolOutcome::err(gate.error.unwrap_or("不能收尾"));
+    }
+    let through = match requested_through(host, &key, args) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let summary_text = redact(host, &args.get("summary").to_string_or_empty());
+    let opening = redact(host, &args.get("nextOpening").to_string_or_empty());
+    let reason = args.get("reason").to_string_or_empty();
+    let through = through.or_else(|| Some(read_through(host.conversations.get(&key).unwrap())));
+    let st = host.conversations.get_mut(&key).unwrap();
+    let marked = acknowledge(st, through);
+    let body = Val::obj()
+        .with("summary", summary_text)
+        .with("nextOpening", opening)
+        .with("reason", reason);
+    let record = make_closure_record(
+        &Val::str(key.as_str()),
+        &Val::str(kind),
+        Some(&assessment),
+        &body,
+        now,
+        &Val::Undefined,
+    );
+    st.set("closure", record.to_val());
+    st.set("lastActionAt", Val::Num(now));
+    let mut wc = st.get("wakeConfig").clone();
+    wc.set("noActionCount", Val::Num(0.0));
+    st.set("wakeConfig", wc);
+    st.set("wakeConfigMissCount", Val::Num(0.0));
+    let summary = record.summary.clone();
+    ToolOutcome {
+        value: Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("markedCount", marked)
+            .with("wakeKept", true)
+            .with("summary", summary)
+            .with(
+                "note",
+                "已自然收尾：没有发消息，唤醒配置保持不变；对方再找你/开新话题仍会醒。",
+            ),
+        is_error: false,
+        sent_held: false,
+        closed_turn: true,
+        defer_until: None,
+    }
+}
+
+const ACTIVE_WAIT_LEASE_MS: f64 = 15.0 * 60.0 * 1000.0;
+
+struct WaitSpec {
+    reply: bool,
+    timeout: f64,
+    quiet_ms: f64,
+    started: f64,
+    baseline: i64,
+}
+
+enum WaitPlan {
+    Ready,
+    Park { until: f64 },
+}
+
+pub enum WaitSettle {
+    Ready(ToolOutcome),
+    Later(f64),
+}
+
+fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let purpose = args.get("purpose").to_string_or_empty();
+    if !purpose.is_empty() && purpose != "messages" && purpose != "reply" {
+        return ToolOutcome::err("purpose 必须是 messages（等后续消息）或 reply（回复前短静默）");
+    }
+    let reply = purpose == "reply";
+    let timeout = args
+        .get("timeoutMs")
+        .to_number()
+        .clamp(WAIT_MIN_MS, WAIT_MAX_MS);
+    let timeout = if args.get("timeoutMs").to_number().is_finite() && args.has("timeoutMs") {
+        timeout
+    } else {
+        WAIT_DEFAULT_MS.clamp(WAIT_MIN_MS, WAIT_MAX_MS)
+    };
+    let st = host.conversations.get(&key).unwrap();
+    let streak_at = st.get("waitStreakAt").to_number();
+    let mut streak = if now - streak_at < WAIT_STREAK_RESET_MS {
+        st.get("waitStreakCount").to_number()
+    } else {
+        0.0
+    };
+    if timeout >= 5_000.0 && streak >= WAIT_STREAK_LIMIT {
+        return ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("key", key)
+                .with("stopped", true)
+                .with("reason", "consecutive-wait-limit")
+                .with(
+                    "message",
+                    format!("本回合已经连续等待 {WAIT_STREAK_LIMIT} 次，不要再调用 qq_wait_for_messages；请设置下一次唤醒（或结束本回合）。"),
+                )
+                .with("shouldSleep", true)
+                .with("newMessages", Val::Arr(vec![]))
+                .with("readThroughSeq", read_through(st) as f64),
+        );
+    }
+    if timeout >= 5_000.0 {
+        streak += 1.0;
+    }
+    let baseline = read_through(st);
+    let quiet_ms = {
+        let raw = if args.has("quietMs") {
+            args.get("quietMs").to_number()
+        } else {
+            WAIT_DEFAULT_QUIET_MS
+        };
+        let raw = if raw.is_finite() {
+            raw
+        } else {
+            WAIT_DEFAULT_QUIET_MS
+        };
+        raw.clamp(WAIT_MIN_QUIET_AFTER_NEW_MS, 120_000.0)
+    };
+    let spec = WaitSpec {
+        reply,
+        timeout,
+        quiet_ms,
+        started: now,
+        baseline,
+    };
+    let open = host.conversations.get(&key).and_then(pending_spec);
+    if let Some(open) = open
+        && now - open.started < ACTIVE_WAIT_LEASE_MS
+    {
+        return ToolOutcome::err("该会话已有一个等待中的 qq_wait_for_messages，请等待它结束");
+    }
+    let plan = host
+        .conversations
+        .get(&key)
+        .map(|st| decide(st, &spec, now))
+        .unwrap_or(WaitPlan::Ready);
+    let st = host.conversations.get_mut(&key).unwrap();
+    st.set("waitStreakCount", Val::Num(streak));
+    st.set("waitStreakAt", Val::Num(now));
+    match plan {
+        WaitPlan::Park { until } => {
+            st.set("pendingWait", spec_value(&spec));
+            let mut outcome = ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("parked", true)
+                    .with("key", key.as_str()),
+            );
+            outcome.defer_until = Some(until);
+            outcome
+        }
+        WaitPlan::Ready => finish_wait(host, &key, &spec, now),
+    }
+}
+
+/// `None` when the parked wait is ready to return a tool result.
+pub fn peek_wait(host: &Host, key: &str, now: f64) -> Option<f64> {
+    let st = host.conversations.get(key)?;
+    let spec = pending_spec(st)?;
+    match decide(st, &spec, now) {
+        WaitPlan::Park { until } => Some(until),
+        WaitPlan::Ready => None,
+    }
+}
+
+pub fn settle_wait(host: &mut Host, key: &str, now: f64) -> WaitSettle {
+    let Some(spec) = host.conversations.get(key).and_then(pending_spec) else {
+        return WaitSettle::Ready(ToolOutcome::err(
+            "等待期间会话已重置或权限已变化，请重新读取会话",
+        ));
+    };
+    match host
+        .conversations
+        .get(key)
+        .map(|st| decide(st, &spec, now))
+        .unwrap_or(WaitPlan::Ready)
+    {
+        WaitPlan::Park { until } => WaitSettle::Later(until),
+        WaitPlan::Ready => WaitSettle::Ready(finish_wait(host, key, &spec, now)),
+    }
+}
+
+fn pending_spec(st: &Val) -> Option<WaitSpec> {
+    let pending = st.get("pendingWait");
+    if !pending.is_object() {
+        return None;
+    }
+    Some(WaitSpec {
+        reply: pending.get("reply").is_true() || pending.get("purpose").as_str() == Some("reply"),
+        timeout: pending.get("timeoutMs").to_number(),
+        quiet_ms: pending.get("quietMs").to_number(),
+        started: pending.get("startedAt").to_number(),
+        baseline: pending.get("baseline").to_number() as i64,
+    })
+}
+
+fn spec_value(spec: &WaitSpec) -> Val {
+    Val::obj()
+        .with("purpose", if spec.reply { "reply" } else { "messages" })
+        .with("reply", spec.reply)
+        .with("timeoutMs", spec.timeout)
+        .with("quietMs", spec.quiet_ms)
+        .with("startedAt", spec.started)
+        .with("baseline", spec.baseline as f64)
+}
+
+fn decide(st: &Val, spec: &WaitSpec, now: f64) -> WaitPlan {
+    let arrived = !messages_after(st, spec.baseline).is_empty();
+    let incoming = st.get("lastIncomingAt").to_number();
+    let deadline = spec.started + spec.timeout;
+    let cap = deadline + spec.quiet_ms + 5_000.0;
+    let quiet_for = if incoming > 0.0 {
+        (now - incoming).max(0.0)
+    } else if spec.reply {
+        spec.quiet_ms
+    } else {
+        0.0
+    };
+    if spec.reply {
+        if quiet_for >= spec.quiet_ms || now >= deadline {
+            return WaitPlan::Ready;
+        }
+        let until = if incoming > 0.0 {
+            incoming + spec.quiet_ms
+        } else {
+            spec.started + spec.quiet_ms
+        };
+        return WaitPlan::Park {
+            until: until.min(deadline).max(now),
+        };
+    }
+    if !arrived {
+        if now >= deadline {
+            return WaitPlan::Ready;
+        }
+        return WaitPlan::Park { until: deadline };
+    }
+    if quiet_for >= spec.quiet_ms || now >= cap {
+        return WaitPlan::Ready;
+    }
+    WaitPlan::Park {
+        until: (incoming + spec.quiet_ms).min(cap).max(now),
+    }
+}
+
+fn finish_wait(host: &mut Host, key: &str, spec: &WaitSpec, now: f64) -> ToolOutcome {
+    let pending = host
+        .conversations
+        .get(key)
+        .map(|st| messages_after(st, spec.baseline))
+        .unwrap_or_default();
+    let arrived = !pending.is_empty();
+    let incoming = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("lastIncomingAt").to_number())
+        .unwrap_or(0.0);
+    let quiet_for = if incoming > 0.0 {
+        (now - incoming).max(0.0)
+    } else if spec.reply {
+        spec.quiet_ms
+    } else {
+        0.0
+    };
+    let quiet = if spec.reply {
+        quiet_for >= spec.quiet_ms
+    } else {
+        arrived && quiet_for >= spec.quiet_ms
+    };
+    let waited = (now - spec.started).max(0.0);
+    let new_messages: Vec<Val> = if spec.reply || arrived {
+        pending.iter().map(compact_model_message).collect()
+    } else {
+        Vec::new()
+    };
+    let last_unfinished = pending
+        .last()
+        .is_some_and(|message| looks_like_unfinished(&text_of(message)));
+    let pre_satisfied = !spec.reply
+        && if !arrived {
+            waited >= PRE_SLEEP_WAIT_MS
+        } else {
+            quiet && incoming > 0.0 && now - incoming >= PRE_SLEEP_WAIT_MS
+        };
+    let pre_attempt = !spec.reply && spec.timeout >= PRE_SLEEP_WAIT_MS;
+    let st = host.conversations.get_mut(key).unwrap();
+    if arrived {
+        st.set("waitStreakCount", Val::Num(0.0));
+    }
+    if pre_satisfied {
+        st.set("preSleepWaitSatisfiedAt", Val::Num(now));
+        st.set("preSleepWaitObservedAt", Val::Num(0.0));
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    } else if !spec.reply && arrived && pre_attempt {
+        st.set("preSleepWaitObservedAt", Val::Num(now));
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    } else if !spec.reply {
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    }
+    let through = note_seen(st, &pending);
+    st.set("pendingWait", Val::Null);
+    let unread_count = st
+        .get("unread")
+        .as_array()
+        .map(|items| items.len())
+        .unwrap_or(0) as f64;
+    let mut value = Val::obj()
+        .with("ok", true)
+        .with("key", key)
+        .with("purpose", if spec.reply { "reply" } else { "messages" })
+        .with("arrived", arrived)
+        .with("quiet", quiet)
+        .with("quietMs", spec.quiet_ms)
+        .with(
+            "timeout",
+            if spec.reply {
+                !quiet
+            } else {
+                !arrived || (!quiet && waited >= spec.timeout)
+            },
+        )
+        .with("waitedMs", waited)
+        .with("newMessages", Val::Arr(new_messages))
+        .with("readThroughSeq", through as f64)
+        .with("unreadCount", unread_count)
+        .with("lastMessageUnfinished", last_unfinished)
+        .with(
+            "note",
+            if waited > 0.0 {
+                "等待已结束。这段时间没有占着会话锁。"
+            } else {
+                "静默已满足，未挂起等待。"
+            },
+        );
+    if !spec.reply {
+        let remaining = if pre_sleep_blocked(host, key, now) {
+            pre_sleep_remaining(host, key, now)
+        } else {
+            0.0
+        };
+        value.set("preSleepWaitMs", Val::Num(PRE_SLEEP_WAIT_MS));
+        value.set("preSleepWaitRemainingMs", Val::Num(remaining));
+        value.set("preSleepWaitSatisfied", Val::Bool(pre_satisfied));
+        if pre_satisfied {
+            value.set("shouldSleep", Val::Bool(true));
+        }
+    }
+    let hint = crate::sticker::sticker_match_for(&pending, &host.stickers, now);
+    if !hint.is_empty() {
+        value.set("stickerMatch", Val::obj().with("hint", hint));
+    }
+    ToolOutcome::ok(value)
+}
+
+fn messages_after(st: &Val, baseline: i64) -> Vec<Val> {
+    let mut out = Vec::new();
+    if let Some(items) = st.get("unread").as_array() {
+        for msg in items {
+            if safe_pos(msg.get("seq").to_number()).is_some_and(|seq| seq > baseline)
+                && !msg.get("isSelf").truthy()
+            {
+                out.push(msg.clone());
+            }
+        }
+    }
+    out
+}
+
+fn memory_append(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let category = args.get("category").to_string_or_empty();
+    let content = redact(host, &args.get("content").to_string_or_empty());
+    let content = content.trim().to_string();
+    if category.is_empty() || content.is_empty() {
+        return ToolOutcome::err("key/category/content 不能为空");
+    }
+    if !matches!(
+        category.as_str(),
+        "activeTopic" | "pendingThought" | "memberImpression"
+    ) {
+        return ToolOutcome::err("category 必须是 activeTopic / pendingThought / memberImpression");
+    }
+    let extra = args.get("extra").clone();
+    if category == "memberImpression" && extra.get("target").to_string_or_empty().trim().is_empty()
+    {
+        return ToolOutcome::err("memberImpression 需要 extra.target 指定群友名字");
+    }
+    let st = host.conversations.get_mut(&key).unwrap();
+    append_memory(st, &category, &content, &extra, now);
+    let formatted = format_memory(st, now);
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("category", category)
+            .with("memory", formatted),
+    )
+}
+
+fn append_memory(st: &mut Val, category: &str, content: &str, extra: &Val, now: f64) {
+    if let Some(items) = st.get("pendingThoughts").as_array() {
+        let kept: Vec<Val> = items
+            .iter()
+            .filter(|t| {
+                let exp = t.get("expiresAt").to_number();
+                !(exp > 0.0 && now >= exp)
+            })
+            .cloned()
+            .collect();
+        st.set("pendingThoughts", Val::Arr(kept));
+    }
+    if category == "activeTopic" {
+        let mut topics = array(st.get("activeTopics"));
+        if let Some(existing) = topics
+            .iter_mut()
+            .find(|t| t.get("text").to_string_or_empty() == content)
+        {
+            existing.set("lastMentionAt", Val::Num(now));
+        } else {
+            let text: String = content.chars().take(200).collect();
+            topics.push(
+                Val::obj()
+                    .with("text", text)
+                    .with("lastMentionAt", now)
+                    .with(
+                        "pendingQuestion",
+                        extra.get("pendingQuestion").to_string_or_empty(),
+                    ),
+            );
+        }
+        if topics.len() > 20 {
+            topics = topics.split_off(topics.len() - 20);
+        }
+        st.set("activeTopics", Val::Arr(topics));
+    } else if category == "pendingThought" {
+        let mut thoughts = array(st.get("pendingThoughts"));
+        let expires = extra.get("expiresAtMs").to_number();
+        let expires = if expires.is_finite() && expires > 0.0 {
+            expires
+        } else {
+            2.0 * 60.0 * 60.0 * 1000.0
+        };
+        let text: String = content.chars().take(200).collect();
+        if let Some(existing) = thoughts
+            .iter_mut()
+            .find(|t| t.get("text").to_string_or_empty() == text)
+        {
+            existing.set("createdAt", Val::Num(now));
+            existing.set("expiresAt", Val::Num(now + expires));
+        } else {
+            thoughts.push(
+                Val::obj()
+                    .with("text", text)
+                    .with("createdAt", now)
+                    .with("expiresAt", now + expires)
+                    .with("motivation", {
+                        let m = extra.get("motivation").to_string_or_empty();
+                        if m.is_empty() { "curiosity".into() } else { m }
+                    }),
+            );
+        }
+        if thoughts.len() > 20 {
+            thoughts = thoughts.split_off(thoughts.len() - 20);
+        }
+        st.set("pendingThoughts", Val::Arr(thoughts));
+    } else if category == "memberImpression" {
+        let target = extra.get("target").to_string_or_empty();
+        let target = target.trim().to_string();
+        if matches!(target.as_str(), "__proto__" | "constructor" | "prototype") {
+            return;
+        }
+        let mut impressions = if st.get("memberImpressions").is_object() {
+            st.get("memberImpressions").clone()
+        } else {
+            Val::obj()
+        };
+        let old = impressions.get(&target).clone();
+        let mut traits = array(old.get("traits"));
+        let piece: String = content.chars().take(50).collect();
+        if !piece.is_empty() && !traits.iter().any(|t| t.to_string_or_empty() == piece) {
+            traits.push(Val::str(piece));
+        }
+        impressions.set(
+            &target,
+            Val::obj()
+                .with("traits", Val::Arr(traits))
+                .with(
+                    "interactionCount",
+                    old.get("interactionCount").to_number() + 1.0,
+                )
+                .with("lastSeenAt", now),
+        );
+        st.set("memberImpressions", impressions);
+    }
+}
+
+fn format_memory(st: &Val, now: f64) -> String {
+    let mut lines = Vec::new();
+    if let Some(topics) = st.get("activeTopics").as_array() {
+        let topics: Vec<_> = topics
+            .iter()
+            .filter(|t| !t.get("text").to_string_or_empty().is_empty())
+            .collect();
+        if !topics.is_empty() {
+            lines.push("【进行中的话题】".into());
+            for topic in topics.iter().rev().take(10).rev() {
+                let ago = ((now - topic.get("lastMentionAt").to_number()) / 60_000.0).round();
+                lines.push(format!(
+                    "- {}（{ago:.0}分钟前）",
+                    topic.get("text").to_string_or_empty()
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn memory_query(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let st = host.conversations.get(&key).unwrap();
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("formatted", format_memory(st, now))
+            .with(
+                "raw",
+                Val::obj()
+                    .with("activeTopics", st.get("activeTopics").clone())
+                    .with("pendingThoughts", st.get("pendingThoughts").clone())
+                    .with("memberImpressions", st.get("memberImpressions").clone()),
+            ),
+    )
+}
+
+fn memory_remove(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let category = args.get("category").to_string_or_empty();
+    let content = args.get("content").to_string_or_empty();
+    let target = args.get("target").to_string_or_empty();
+    if category.is_empty() {
+        return ToolOutcome::err("key/category 不能为空");
+    }
+    let st = host.conversations.get_mut(&key).unwrap();
+    match category.as_str() {
+        "activeTopic" => {
+            let kept = array(st.get("activeTopics"))
+                .into_iter()
+                .filter(|t| t.get("text").to_string_or_empty() != content)
+                .collect();
+            st.set("activeTopics", Val::Arr(kept));
+        }
+        "pendingThought" => {
+            let kept = array(st.get("pendingThoughts"))
+                .into_iter()
+                .filter(|t| t.get("text").to_string_or_empty() != content)
+                .collect();
+            st.set("pendingThoughts", Val::Arr(kept));
+        }
+        "memberImpression" => {
+            if target.is_empty() {
+                return ToolOutcome::err("memberImpression 需要 target 指定群友名字");
+            }
+            if matches!(target.as_str(), "__proto__" | "constructor" | "prototype") {
+                return ToolOutcome::err("非法的群友名字");
+            }
+            let mut impressions = st.get("memberImpressions").clone();
+            impressions.remove(&target);
+            st.set("memberImpressions", impressions);
+        }
+        _ => {
+            return ToolOutcome::err(
+                "category 必须是 activeTopic / pendingThought / memberImpression",
+            );
+        }
+    }
+    let memory = format_memory(st, now);
+    ToolOutcome::ok(Val::obj().with("ok", true).with("memory", memory))
+}
+
+fn memory_clear(host: &mut Host, args: &Val, _now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let category = args.get("category").to_string_or_empty();
+    let st = host.conversations.get_mut(&key).unwrap();
+    if category.is_empty() || category == "activeTopic" {
+        st.set("activeTopics", Val::Arr(vec![]));
+    }
+    if category.is_empty() || category == "pendingThought" {
+        st.set("pendingThoughts", Val::Arr(vec![]));
+    }
+    if category.is_empty() || category == "memberImpression" {
+        st.set("memberImpressions", Val::obj());
+    }
+    ToolOutcome::ok(Val::obj().with("ok", true).with("key", key))
+}
+
+fn slang_query(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let q = args.get("q").to_string_or_empty().to_lowercase();
+    let entries: Vec<Val> = host
+        .slang_entries
+        .iter()
+        .filter(|e| e.get("status").as_str() == Some(slang::STATUS_CONFIRMED))
+        .filter(|e| {
+            if q.is_empty() {
+                return true;
+            }
+            ["content", "meaning", "usage", "example"]
+                .iter()
+                .any(|k| e.get(k).to_string_or_empty().to_lowercase().contains(&q))
+        })
+        .map(|e| {
+            Val::obj()
+                .with("id", e.get("id").to_string_or_empty())
+                .with("content", e.get("content").to_string_or_empty())
+                .with("meaning", e.get("meaning").to_string_or_empty())
+                .with("usage", e.get("usage").to_string_or_empty())
+        })
+        .collect();
+    let total = entries.len() as f64;
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("total", total)
+            .with("entries", Val::Arr(entries)),
+    )
+}
+
+fn slang_submit(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if !host.cfg.slang_enabled {
+        return ToolOutcome::err("黑话学习已关闭（slang.enabled=false）");
+    }
+    let content = redact(host, &args.get("content").to_string_or_empty());
+    let content = content.trim().to_string();
+    if content.is_empty() {
+        return ToolOutcome::err("content 不能为空");
+    }
+    if content.chars().count() > 50 {
+        return ToolOutcome::err("黑话词条过长（最多 50 字）");
+    }
+    let st = host.conversations.get(&key).unwrap();
+    let minute = count_recent(st.get("slangSubmitTimes"), now, 60_000.0);
+    let hour = count_recent(st.get("slangSubmitTimes"), now, 3_600_000.0);
+    if minute >= 2.0 || hour >= 10.0 {
+        return ToolOutcome::err("黑话提交过于频繁，请稍后再试");
+    }
+    let st = host.conversations.get_mut(&key).unwrap();
+    let mut times = array(st.get("slangSubmitTimes"));
+    times.push(Val::Num(now));
+    st.set("slangSubmitTimes", Val::Arr(times));
+    if let Some(existing) = host
+        .slang_entries
+        .iter_mut()
+        .find(|e| e.get("content").to_string_or_empty() == content)
+    {
+        if existing.get("status").as_str() == Some(slang::STATUS_CONFIRMED) {
+            return ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("duplicate", true)
+                    .with("status", "confirmed"),
+            );
+        }
+        if existing.get("status").as_str() == Some(slang::STATUS_REJECTED) {
+            return ToolOutcome::err("该词已被管理员拒绝，如需重新收录请联系管理员");
+        }
+        existing.set("count", Val::Num(existing.get("count").to_number() + 1.0));
+        existing.set("updatedAt", Val::str(iso(now)));
+        host.slang_dirty = true;
+        return ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("duplicate", true)
+                .with("status", "candidate"),
+        );
+    }
+    let entry = normalize_slang_entry(
+        &Val::obj()
+            .with("id", format!("s{}", now as u64))
+            .with("content", content)
+            .with("status", slang::STATUS_CANDIDATE)
+            .with("source", "ai")
+            .with("createdAt", iso(now))
+            .with("updatedAt", iso(now)),
+    );
+    host.slang_entries.push(entry);
+    host.slang_dirty = true;
+    ToolOutcome::ok(Val::obj().with("ok", true).with("status", "candidate"))
+}
+
+fn get_prompt(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let prompt = host
+        .prompts
+        .get(&key)
+        .cloned()
+        .or_else(|| {
+            host.conversations
+                .get(&key)
+                .map(|st| st.get("lastWakePrompt").to_string_or_empty())
+        })
+        .unwrap_or_default();
+    ToolOutcome::ok(Val::obj().with("ok", true).with("prompt", prompt))
+}
+
+fn get_unread(host: &mut Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let limit = limit_of(args, 20.0, 100.0);
+    let st = host.conversations.get(&key).unwrap();
+    let unread = array(st.get("unread"));
+    let start = unread.len().saturating_sub(limit as usize);
+    let slice: Vec<Val> = unread[start..].to_vec();
+    let st = host.conversations.get_mut(&key).unwrap();
+    let through = note_seen(st, &slice);
+    let view: Vec<Val> = slice.iter().map(compact_model_message).collect();
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("messages", Val::Arr(view))
+            .with("readThroughSeq", through as f64),
+    )
+}
+
+fn get_recent(host: &mut Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let limit = limit_of(args, 20.0, 100.0) as usize;
+    let st = host.conversations.get(&key).unwrap();
+    let recent = array(st.get("recentMessages"));
+    let start = recent.len().saturating_sub(limit);
+    let slice: Vec<Val> = recent[start..].iter().map(compact_model_message).collect();
+    let through = read_through(st) as f64;
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("messages", Val::Arr(slice))
+            .with("readThroughSeq", through),
+    )
+}
+
+fn get_mine(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let limit = limit_of(args, 10.0, 50.0) as usize;
+    let st = host.conversations.get(&key).unwrap();
+    let mine: Vec<Val> = array(st.get("recentMessages"))
+        .into_iter()
+        .filter(|m| m.get("isSelf").is_true())
+        .collect();
+    let start = mine.len().saturating_sub(limit);
+    let view: Vec<Val> = mine[start..].iter().map(compact_model_message).collect();
+    ToolOutcome::ok(Val::obj().with("ok", true).with("messages", Val::Arr(view)))
+}
+
+fn get_detail(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let id = args.get("messageId").to_js_string();
+    let st = host.conversations.get(&key).unwrap();
+    let Some(msg) = find_message(st, &id) else {
+        return ToolOutcome::err(format!("获取消息详情失败：找不到 {id}"));
+    };
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("message", compact_model_message(msg)),
+    )
+}
+
+fn get_active(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let limit = limit_of(args, 10.0, 20.0) as usize;
+    let st = host.conversations.get(&key).unwrap();
+    let mut counts: HashMap<String, (String, f64, f64)> = HashMap::new();
+    for msg in array(st.get("recentMessages")) {
+        if msg.get("isSelf").is_true() {
+            continue;
+        }
+        let name = msg.get("sender").to_string_or_empty();
+        if name.is_empty() {
+            continue;
+        }
+        let entry = counts.entry(name.clone()).or_insert((name, 0.0, 0.0));
+        entry.1 += 1.0;
+        entry.2 = entry.2.max(msg.get("time").to_number());
+    }
+    let mut members: Vec<_> = counts.into_values().collect();
+    members.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    members.truncate(limit);
+    let view: Vec<Val> = members
+        .into_iter()
+        .map(|(name, count, time)| {
+            Val::obj()
+                .with("sender", name)
+                .with("count", count)
+                .with("lastTime", time)
+        })
+        .collect();
+    ToolOutcome::ok(Val::obj().with("ok", true).with("members", Val::Arr(view)))
+}
+
+fn get_snapshot(host: &mut Host, args: &Val) -> ToolOutcome {
+    let unread = get_unread(host, args);
+    if unread.is_error {
+        return unread;
+    }
+    let recent = get_recent(host, args);
+    let active = get_active(host, args);
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("unread", unread.value.get("messages").clone())
+            .with("recent", recent.value.get("messages").clone())
+            .with("members", active.value.get("members").clone())
+            .with(
+                "readThroughSeq",
+                unread.value.get("readThroughSeq").to_number(),
+            ),
+    )
+}
+
+fn social_state(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let st = host.conversations.get(&key).unwrap();
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("wakeConfig", st.get("wakeConfig").clone())
+            .with(
+                "lastWakeReason",
+                st.get("lastWakeReason").to_string_or_empty(),
+            )
+            .with(
+                "unreadCount",
+                st.get("unread").as_array().map(|a| a.len()).unwrap_or(0) as f64,
+            )
+            .with("readThroughSeq", read_through(st) as f64),
+    )
+}
+
+fn list_stickers(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let q = args.get("query").to_string_or_empty().to_lowercase();
+    let stickers: Vec<Val> = host
+        .stickers
+        .iter()
+        .filter(|s| {
+            if q.is_empty() {
+                return true;
+            }
+            s.get("desc")
+                .to_string_or_empty()
+                .to_lowercase()
+                .contains(&q)
+                || s.get("content")
+                    .to_string_or_empty()
+                    .to_lowercase()
+                    .contains(&q)
+                || s.get("id").to_string_or_empty().to_lowercase().contains(&q)
+        })
+        .take(48)
+        .map(|s| {
+            Val::obj()
+                .with("id", s.get("id").to_string_or_empty())
+                .with("no", s.get("no").to_number())
+                .with("desc", s.get("desc").to_string_or_empty())
+                .with("emotion", s.get("emotion").to_string_or_empty())
+                .with("content", s.get("content").to_string_or_empty())
+        })
+        .collect();
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("stickers", Val::Arr(stickers)),
+    )
+}
+
+fn sticker_note(host: &mut Host, args: &Val) -> ToolOutcome {
+    let _key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let sticker_id = args.get("stickerId").to_string_or_empty();
+    if sticker_id.trim().is_empty() {
+        return ToolOutcome::err("key 和 stickerId 不能为空");
+    }
+    let needle = sticker_id.trim().trim_start_matches('#').to_string();
+    let Some(entry) = host.stickers.iter_mut().find(|s| {
+        s.get("id").to_string_or_empty() == sticker_id.trim()
+            || s.get("no").to_js_string() == needle
+            || format!("#{:02}", s.get("no").to_number() as i64) == sticker_id.trim()
+    }) else {
+        return ToolOutcome::err("找不到这个表情");
+    };
+    if args.has("note") {
+        entry.set("localNote", Val::str(args.get("note").to_string_or_empty()));
+    }
+    if args.has("emotion") {
+        entry.set(
+            "emotion",
+            Val::str(args.get("emotion").to_string_or_empty()),
+        );
+    }
+    if args.has("content") {
+        entry.set(
+            "content",
+            Val::str(args.get("content").to_string_or_empty()),
+        );
+    }
+    host.stickers_dirty = true;
+    ToolOutcome::ok(Val::obj().with("ok", true))
+}
+
+/// Pictures for the wake user message: images on the messages this wake
+/// already showed, plus images on the message those lines quote. Bytes come
+/// from the same `get_msg` + image read `qq_get_message_images` uses.
+pub async fn load_wake_images<Q: QqPort>(host: &Host, qq: &mut Q, key: &str) -> Vec<ImageBytes> {
+    let messages = {
+        let Some(st) = host.conversations.get(key) else {
+            return Vec::new();
+        };
+        wake_messages(st)
+    };
+    let mut locators = Vec::new();
+    let mut seen = HashSet::new();
+    for msg in &messages {
+        push_image_locators(&mut locators, &mut seen, &array(msg.get("media")));
+        let reply = msg.get("replyMessageId").to_string_or_empty();
+        if reply.is_empty() {
+            continue;
+        }
+        let quoted = media_for_id(host, qq, key, &reply).await;
+        push_image_locators(&mut locators, &mut seen, &quoted);
+    }
+    let mut images = Vec::new();
+    for (file, url) in locators {
+        if images.len() >= WAKE_IMAGE_LIMIT {
+            break;
+        }
+        match qq
+            .query(QqQuery::Image {
+                file: file.clone(),
+                url: url.clone(),
+            })
+            .await
+        {
+            QqAnswer::Image { mime, base64 } => {
+                let Some(image) = image_bytes(&mime, &base64) else {
+                    continue;
+                };
+                images.push(image);
+            }
+            QqAnswer::Error(error) if error == IMAGE_BUDGET_ERROR => break,
+            QqAnswer::Error(_)
+            | QqAnswer::Missing
+            | QqAnswer::Json(_)
+            | QqAnswer::Count(_)
+            | QqAnswer::MemberIds(_) => {}
+        }
+    }
+    images
+}
+
+/// Image bytes already returned by `qq_get_message_images`, so a later model
+/// turn can attach them without fetching again.
+pub fn image_bytes_from_value(value: &Val) -> Vec<ImageBytes> {
+    let Some(items) = value.get("images").as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if item.get("kind").as_str().unwrap_or("image") != "image" {
+                return None;
+            }
+            image_bytes(
+                &item.get("mime").to_string_or_empty(),
+                &item.get("base64").to_string_or_empty(),
+            )
+        })
+        .collect()
+}
+
+fn image_bytes(mime: &str, raw: &str) -> Option<ImageBytes> {
+    let base64 = raw.trim().trim_start_matches("base64://").to_string();
+    if base64.is_empty() {
+        return None;
+    }
+    let mime = match mime {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => mime.to_string(),
+        _ => "image/jpeg".to_string(),
+    };
+    Some(ImageBytes { mime, base64 })
+}
+
+fn wake_messages(st: &Val) -> Vec<Val> {
+    let seen: HashSet<i64> = array(st.get("modelSeenSeqs"))
+        .iter()
+        .filter_map(|value| {
+            let n = value.to_number();
+            (n.is_finite() && n > 0.0).then_some(n as i64)
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut used = HashSet::new();
+    for bucket in ["unread", "recentMessages"] {
+        for msg in array(st.get(bucket)) {
+            let seq = msg.get("seq").to_number();
+            let seq_key = (seq.is_finite() && seq > 0.0).then_some(seq as i64);
+            let dedup = seq_key
+                .map(|n| format!("s{n}"))
+                .unwrap_or_else(|| format!("id:{}", msg.get("messageId").to_string_or_empty()));
+            if dedup == "id:" || !used.insert(dedup) {
+                continue;
+            }
+            let shown = seen.is_empty() || seq_key.is_some_and(|n| seen.contains(&n));
+            if shown {
+                out.push(msg);
+            }
+        }
+    }
+    out
+}
+
+fn push_image_locators(
+    out: &mut Vec<(Option<String>, Option<String>)>,
+    seen: &mut HashSet<String>,
+    media: &[Val],
+) {
+    for item in media {
+        if item.get("kind").as_str().unwrap_or("image") != "image" {
+            continue;
+        }
+        let file = nonempty_owned(item.get("file"));
+        let url = nonempty_owned(item.get("url"));
+        if file.is_none() && url.is_none() {
+            continue;
+        }
+        let key = file.clone().or(url.clone()).expect("file or url");
+        if seen.insert(key) {
+            out.push((file, url));
+        }
+    }
+}
+
+async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let id = args.get("messageId").to_js_string();
+    let media = media_for_id(host, qq, &key, &id).await;
+    if media.is_empty() {
+        return ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"));
+    }
+    let mut images = Vec::new();
+    let mut notes = Vec::new();
+    let mut with_bytes = false;
+    for item in media.iter().take(5) {
+        let file = nonempty_owned(item.get("file"));
+        let url = nonempty_owned(item.get("url"));
+        if file.is_none() && url.is_none() {
+            images.push(item.clone());
+            continue;
+        }
+        match qq
+            .query(QqQuery::Image {
+                file: file.clone(),
+                url: url.clone(),
+            })
+            .await
+        {
+            QqAnswer::Image { mime, base64 } => {
+                with_bytes = true;
+                let bytes = (base64.len() * 3) / 4;
+                images.push(
+                    item.clone()
+                        .with("mime", mime)
+                        .with("base64", base64)
+                        .with("bytes", bytes as f64),
+                );
+            }
+            QqAnswer::Error(error) => {
+                notes.push(error);
+                images.push(item.clone());
+            }
+            QqAnswer::Missing | QqAnswer::Json(_) | QqAnswer::Count(_) | QqAnswer::MemberIds(_) => {
+                images.push(item.clone());
+            }
+        }
+    }
+    let mut value = Val::obj()
+        .with("ok", true)
+        .with("messageId", id)
+        .with("images", Val::Arr(images))
+        .with("imageBytes", with_bytes);
+    if !with_bytes {
+        value.set(
+            "note",
+            Val::str("适配器没有返回图片字节；images 里仍是这条消息的媒体元数据。"),
+        );
+    }
+    if !notes.is_empty() {
+        value.set(
+            "imageErrors",
+            Val::Arr(notes.into_iter().map(Val::str).collect()),
+        );
+    }
+    ToolOutcome::ok(value)
+}
+
+async fn media_for_id<Q: QqPort>(host: &Host, qq: &mut Q, key: &str, id: &str) -> Vec<Val> {
+    let st = host
+        .conversations
+        .get(key)
+        .cloned()
+        .unwrap_or_else(Val::obj);
+    let mut media = find_message(&st, id)
+        .map(|msg| array(msg.get("media")))
+        .unwrap_or_default();
+    if media.is_empty()
+        && let Ok(mid) = id.parse::<i64>()
+        && let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await
+    {
+        media = image_media_from_message(&Val::from_json(&data));
+    }
+    media
+}
+
+fn nonempty_owned(value: &Val) -> Option<String> {
+    let text = value.to_string_or_empty();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn image_media_from_message(data: &Val) -> Vec<Val> {
+    let Some(segs) = data.get("message").as_array() else {
+        return Vec::new();
+    };
+    segs.iter()
+        .filter(|seg| matches!(seg.get("type").as_str(), Some("image" | "mface" | "face")))
+        .map(|seg| {
+            let data = seg.get("data");
+            Val::obj()
+                .with(
+                    "kind",
+                    match seg.get("type").as_str() {
+                        Some("face") => "face",
+                        Some("mface") => "sticker",
+                        _ => "image",
+                    },
+                )
+                .with("file", data.get("file").to_string_or_empty())
+                .with("url", data.get("url").to_string_or_empty())
+        })
+        .collect()
+}
+
+async fn forward_msg<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let id = args.get("id").to_string_or_empty();
+    let id = if id.is_empty() {
+        args.get("forwardId").to_string_or_empty()
+    } else {
+        id
+    };
+    let st = host.conversations.get(&key).unwrap();
+    let seen = array(st.get("seenForwardIds"))
+        .iter()
+        .any(|v| v.to_string_or_empty() == id);
+    if id.is_empty() || !seen {
+        return ToolOutcome::err("拒绝：只能查看本会话收到过的合并转发");
+    }
+    match qq.query(QqQuery::Forward { id: id.clone() }).await {
+        QqAnswer::Json(data) => {
+            let view = crate::forward_view::format_forward(&Val::from_json(&data));
+            remember_forward_ids(host, &key, &view);
+            ToolOutcome::ok(view.with("ok", true).with("id", id))
+        }
+        QqAnswer::Error(error) => ToolOutcome::err(format!("获取转发消息失败：{error}")),
+        QqAnswer::Missing => {
+            ToolOutcome::err("获取转发消息失败：当前 OneBot 适配器未接 get_forward_msg（P5 延后）")
+        }
+        QqAnswer::Count(_) | QqAnswer::MemberIds(_) | QqAnswer::Image { .. } => {
+            ToolOutcome::err("获取转发消息失败：OneBot 未返回")
+        }
+    }
+}
+
+fn remember_forward_ids(host: &mut Host, key: &str, view: &Val) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    let mut seen = array(st.get("seenForwardIds"));
+    let mut known: HashSet<String> = seen.iter().map(Val::to_js_string).collect();
+    if let Some(ids) = view.get("nestedForwardIds").as_array() {
+        for id in ids {
+            let id = id.to_string_or_empty();
+            if !id.is_empty() && known.insert(id.clone()) {
+                seen.push(Val::str(id));
+            }
+        }
+    }
+    if seen.len() > 1000 {
+        seen = seen.split_off(seen.len() - 1000);
+    }
+    st.set("seenForwardIds", Val::Arr(seen));
+}
+
+async fn legacy_read<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    name: &str,
+    args: &Val,
+) -> ToolOutcome {
+    if host.cfg.current_mode != "closed-agent" {
+        return ToolOutcome::err(
+            "旧只读工具仅在封闭 agent（管理员私聊）模式可用；其它模式请使用带会话令牌的 v2 读工具",
+        );
+    }
+    match name {
+        "qq_status" => match qq.query(QqQuery::LoginInfo).await {
+            QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
+            QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
+            _ => ToolOutcome::err("查询失败：OneBot 未返回"),
+        },
+        "qq_list_groups" => match qq.query(QqQuery::GroupList).await {
+            QqAnswer::Json(data) => {
+                let groups = Val::from_json(&data);
+                let kept: Vec<Val> = groups
+                    .as_array()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|g| {
+                        let id = g.get("group_id").to_js_string();
+                        host.key_allowed(&format!("group:{id}"))
+                    })
+                    .cloned()
+                    .collect();
+                ToolOutcome::ok(Val::obj().with("ok", true).with("groups", Val::Arr(kept)))
+            }
+            _ => ToolOutcome::err("查询失败：OneBot 未返回"),
+        },
+        "qq_get_group_members" => {
+            let gid = args.get("groupId").to_js_string();
+            let Ok(group_id) = gid.parse::<i64>() else {
+                return ToolOutcome::err("群号格式不对");
+            };
+            if !host.key_allowed(&format!("group:{group_id}")) {
+                return ToolOutcome::err(format!("拒绝：群 {gid} 不在只读白名单中"));
+            }
+            match qq.query(QqQuery::GroupMembers { group_id }).await {
+                QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
+                QqAnswer::MemberIds(ids) => ToolOutcome::ok(
+                    Val::obj().with(
+                        "members",
+                        Val::Arr(
+                            ids.into_iter()
+                                .map(|id| Val::obj().with("user_id", id as f64))
+                                .collect(),
+                        ),
+                    ),
+                ),
+                QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
+                _ => ToolOutcome::err("查询失败：OneBot 未返回"),
+            }
+        }
+        "qq_get_group_history" => {
+            let gid = args.get("groupId").to_js_string();
+            let Ok(group_id) = gid.parse::<i64>() else {
+                return ToolOutcome::err("群号格式不对");
+            };
+            // closed-agent 的会话闸只放行主人私聊，但这条只读工具的错误文案是
+            // 「只读白名单」。按 allow/deny groups 判断，主人才能在封闭模式下补读已授权的群。
+            let allowed = host.cfg.allow_groups.iter().any(|group| group == &gid)
+                || (host.cfg.allow_groups.is_empty() && host.cfg.allow_all_when_empty);
+            if host.cfg.deny_groups.iter().any(|group| group == &gid) || !allowed {
+                return ToolOutcome::err(format!("拒绝：群 {gid} 不在只读白名单中"));
+            }
+            let count = limit_of(args, 20.0, 100.0) as u32;
+            match qq.query(QqQuery::GroupHistory { group_id, count }).await {
+                QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
+                QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
+                QqAnswer::Missing => ToolOutcome::err(
+                    "查询失败：当前 OneBot 适配器未接 get_group_msg_history（P5 延后）",
+                ),
+                QqAnswer::Count(_) | QqAnswer::MemberIds(_) | QqAnswer::Image { .. } => {
+                    ToolOutcome::err("查询失败：OneBot 未返回")
+                }
+            }
+        }
+        _ => ToolOutcome::err(allowlist::reject_tool(name)),
+    }
+}
+
+fn feedback(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let message = args.get("message").to_string_or_empty();
+    if message.trim().is_empty() {
+        return ToolOutcome::err("消息不能为空");
+    }
+    let st = host.conversations.get_mut(&key).unwrap();
+    let mut log = array(st.get("feedbackLog"));
+    log.push(
+        Val::obj()
+            .with("at", iso(now))
+            .with("level", {
+                let level = args.get("level").to_string_or_empty();
+                if level.is_empty() {
+                    "info".into()
+                } else {
+                    level
+                }
+            })
+            .with("message", message.trim()),
+    );
+    st.set("feedbackLog", Val::Arr(log));
+    ToolOutcome::ok(Val::obj().with("ok", true))
+}
+
+fn set_reminder(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let message = args.get("message").to_string_or_empty();
+    let message = message.trim().to_string();
+    if message.is_empty() {
+        return ToolOutcome::err("提醒内容不能为空");
+    }
+    let due = if args.has("dueAtMs") && args.get("dueAtMs").to_number().is_finite() {
+        args.get("dueAtMs").to_number()
+    } else if args.has("delayMs") && args.get("delayMs").to_number().is_finite() {
+        now + args.get("delayMs").to_number()
+    } else {
+        return ToolOutcome::err("dueAtMs 或 delayMs 不能为空");
+    };
+    if due <= now {
+        return ToolOutcome::err("提醒时间已过");
+    }
+    let creator = host.cfg.owner_qq.parse::<i64>().unwrap_or(0);
+    let id = format!("rem-{}", now as u64);
+    let row = Val::obj()
+        .with("id", id.as_str())
+        .with("key", key.as_str())
+        .with("creatorUserId", creator as f64)
+        .with("kind", "once")
+        .with("message", message.as_str())
+        .with("dueAt", due)
+        .with("timezone", "Asia/Shanghai")
+        .with("repeatKind", "none")
+        .with("status", "pending")
+        .with("createdAt", now);
+    host.pending_reminders.push(row.clone());
+    if let Some(st) = host.conversations.get_mut(&key) {
+        let mut queued = array(st.get("remindersQueued"));
+        queued.push(row);
+        st.set("remindersQueued", Val::Arr(queued));
+    }
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("id", id)
+            .with("held", true),
+    )
+}
+
+fn ask_user(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let question = args.get("question").to_string_or_empty();
+    if question.trim().is_empty() {
+        return ToolOutcome::err("问题不能为空");
+    }
+    let key = args.get("key").to_string_or_empty();
+    let key = if key.is_empty() {
+        host.conversations
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        key
+    };
+    if let Some(st) = host.conversations.get_mut(&key) {
+        let mut queued = array(st.get("heldQuestions"));
+        queued.push(
+            Val::obj()
+                .with("at", now)
+                .with("question", question.trim())
+                .with("header", args.get("header").to_string_or_empty())
+                .with("status", "held"),
+        );
+        st.set("heldQuestions", Val::Arr(queued));
+    }
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("held", true)
+            .with("note", "问题已挂起，P5 不把它发到 QQ。"),
+    )
+}
+
+fn todo_write(host: &mut Host, args: &Val) -> ToolOutcome {
+    let key = args.get("key").to_string_or_empty();
+    let key = if host.conversations.contains_key(&key) {
+        key
+    } else {
+        host.conversations
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_default()
+    };
+    if let Some(st) = host.conversations.get_mut(&key) {
+        st.set("todos", args.get("todos").clone());
+    }
+    ToolOutcome::ok(Val::obj().with("ok", true))
+}
+
+fn limit_of(args: &Val, default: f64, max: f64) -> f64 {
+    let n = args.get("limit").to_number();
+    if n.is_finite() && n >= 1.0 {
+        n.min(max).round()
+    } else {
+        default
+    }
+}
+
+fn text_of(msg: &Val) -> String {
+    for key in ["text", "plain", "tail"] {
+        let s = msg.get(key).to_string_or_empty();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn array(v: &Val) -> Vec<Val> {
+    v.as_array().map(|a| a.to_vec()).unwrap_or_default()
+}
+
+pub(crate) fn redact(host: &Host, text: &str) -> String {
+    let mut out = text.to_string();
+    for st in host.conversations.values() {
+        let token = st.get("agentToken").to_string_or_empty();
+        if token.len() >= 8 {
+            out = out.replace(&token, "********");
+        }
+    }
+    out
+}
+
+pub fn redact_args(host: &Host, args: &Value) -> String {
+    let mut copy = args.clone();
+    if let Some(obj) = copy.as_object_mut()
+        && obj.contains_key("token")
+    {
+        obj.insert("token".into(), Value::String("********".into()));
+    }
+    redact(host, &copy.to_string())
+}

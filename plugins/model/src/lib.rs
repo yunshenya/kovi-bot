@@ -63,6 +63,7 @@ mod group_access;
 // 群级降温信号（只降未点名插话频率，默认影子）
 mod group_cooling;
 // 张力 / 群降温对未点名与接续插话的平滑降权（不到 0.6 硬静默）
+pub(crate) mod circadian;
 mod episode;
 mod feeling;
 mod image_caption;
@@ -73,7 +74,12 @@ mod model;
 mod open_thread;
 mod own_promise;
 mod private_image_memory;
+mod public_ip;
+// QQ 戳一戳：立刻醒、并进下一条，或只记录。
+mod poke;
+
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
+mod proactive_reception;
 pub(crate) mod qq_call;
 mod quiet_commitment;
 mod quiet_judge;
@@ -82,6 +88,9 @@ mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
 pub(crate) mod reminders;
 mod speech;
+// engine = "surf" 的入站适配。P6 在唤醒后跑 agent loop，并经现有 OneBot 发送。
+mod surf_agent;
+mod surf_entry;
 mod vision;
 mod vision_router;
 // 芸汐主动发语音消息（复用本机 TTS）
@@ -100,12 +109,6 @@ pub fn run_persona_distill_cli(
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<String> {
     yunxi::corpus_export::run_persona_distill_cli(&args, out)
-}
-
-/// Entry point for the explicit offline Memory v2 migration binary.
-#[doc(hidden)]
-pub async fn run_memory_v2_migration_cli(args: Vec<String>) -> anyhow::Result<String> {
-    yunxi::memory_migration::run_cli(args).await
 }
 
 /// Export canonical Yunxi person data without exposing the PostgreSQL host.
@@ -226,7 +229,7 @@ enum MessageOwner {
 /// observation-only chatter never enters this function and cannot disturb an
 /// active reply. Once Core is selected, the Host handler must not run as well
 /// because both paths can send a visible reply.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn select_message_owner<Interrupt, InterruptFuture, Admission>(
     core_supports_event: bool,
     interrupt_core: Interrupt,
@@ -258,7 +261,7 @@ where
 /// An already-generating reply cannot safely share its ticket with a Core
 /// planner turn; Host's existing semantic queue is the single-owner path for
 /// that case. Core still receives an observation from the Host branch.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn select_message_owner_with_admission_policy<
     Interrupt,
     InterruptFuture,
@@ -289,6 +292,19 @@ where
     (owner, admission)
 }
 
+/// 私聊里 Core 能接的消息**永远**归 Core，哪怕上一轮回复还在进行。
+///
+/// 这里曾经是 `admission.active_reply_preserved`：上一轮（比如一张图）还没发完时
+/// 到的第二条，被整条送去宿主的旧私聊路径（`private_chat_claimed`）另起一次模型
+/// 调用；那条回复不在 Core 的会话里，Core 下一轮便把它再答一遍、漏掉第三条
+/// （2026-10-23 21:45 私聊 `oi` / `怎么说？`）。私聊每一条都是对她说的，语义上
+/// 等同群聊的显式合批（#75/#78）：进 Core FIFO，由选择器交还活跃预留，前一轮
+/// 先发完，这一条在 Core 里作为下一回合（并在上一轮的 `arrived_while_deciding`
+/// 里可见）。
+fn private_routes_to_host(_admission: &crate::model::IncomingAdmission) -> bool {
+    false
+}
+
 /// Select an owner for a visible event whose Core ingress may wait for
 /// capacity. Observation-only traffic deliberately keeps the synchronous
 /// selector above; a message that is expected to receive a reply must not be
@@ -315,6 +331,16 @@ where
     let mut admission_guard = IncomingAdmissionGuard::new(interrupt_core().await);
     if !core_supports_event || host_policy(&admission_guard.admission()) {
         return (MessageOwner::Host, admission_guard.take());
+    }
+    // 显式 batch 会在活跃回复还在生成时仍把事件送进 Core。那条 active_incoming
+    // 只能由后面的 Core 回合释放，而那个回合排在正在等它的发送后面。交还预留，
+    // 所有权仍是 Core，前面的回复先发出去。
+    if admission_guard.admission().active_reply_preserved {
+        let detached = ConversationCoordinator::detach_active_reservation_for_core_fifo(
+            admission_guard.take(),
+        )
+        .await;
+        admission_guard = IncomingAdmissionGuard::new(detached);
     }
 
     let owner = match enqueue_core(&admission_guard.admission()).await {
@@ -451,6 +477,12 @@ async fn queue_group_continuation(
     };
     let admission =
         ConversationCoordinator::begin_incoming(crate::model::ReplyScope::Group(group_id)).await;
+    // 活跃回合还占着票据时，begin_incoming 会挂上 active_incoming。这条预留要等
+    // 本回合在 Core FIFO 里跑起来才释放，而本回合排在持有者后面；持有者的
+    // begin_outgoing_commit 又在等它。先交还，前面的回复才能发出去。票据仍留给
+    // 这一轮，持有者结束后再认领。
+    let admission =
+        ConversationCoordinator::detach_active_reservation_for_core_fifo(admission).await;
     let mut guard = IncomingAdmissionGuard::new(admission);
     // 合并成一轮的可观测点：几个片段、多少字、引用哪条。验收"@一次+连发几条
     // 能不能当一个请求"就靠这行——没有它，只能从 [send] 反推。
@@ -613,6 +645,15 @@ async fn main() {
         panic!("表情包记忆库初始化失败，拒绝写入 readiness: {error}");
     }
 
+    // 社交引擎。legacy 不进入 surf。surf 还要 stage 不是 off 才接手对应会话。
+    match crate::config::get().engine() {
+        crate::config::Engine::Legacy => info!("社交引擎: legacy（surf 不拿锁、不发送）"),
+        crate::config::Engine::Surf => {
+            let stage = crate::config::get().surf_rollout().stage().as_str();
+            info!("社交引擎: surf，灰度 stage={stage}（off 不接手；改回 legacy 即停）");
+        }
+    }
+
     // 表情包素材库目录：缺了就补建（幂等），部署完可以直接把素材丢进去，不必先
     // 手工 mkdir。建不出来**不 panic**——发表情包是可选能力，目录不可用只让她少一个
     // 出口，不该把整个机器人拦在 readiness 之外；但要在启动时把原因喊清楚。
@@ -628,6 +669,9 @@ async fn main() {
 
     // 群禁言状态已接入 Redis 持久层：重启后恢复，避免 #禁言 静默失效。
     model::utils::restore_group_pause_state().await;
+
+    // 作息状态（睡眠压力、是否睡着、当天抖动、学到的相位）跨重启保留。
+    circadian::restore().await;
 
     if let Err(error) = model::tool_access::initialize().await {
         error!("模型工具初始化失败，工具调用功能暂不可用: {}", error);
@@ -741,17 +785,56 @@ async fn main() {
             // 或正文叫了名字，就按点名对待，关系只作她判断的依据。
             let sender_is_admin = crate::model::utils::is_bot_admin(&bot, event.user_id);
             let directly_addressed = crate::yunxi::bridge::group_message_directly_addressed(&event);
-            crate::quiet_judge::judge_inbound_text(
-                Some(group_id),
-                event.user_id,
-                event.borrow_text().unwrap_or_default(),
-                directly_addressed,
-                crate::model::conversation_continuation_active_now(group_id),
-            )
-            .await;
+            let inbound_text = event.borrow_text().unwrap_or_default().to_owned();
+            let has_image = event.message.iter().any(|segment| segment.type_ == "image");
+            let explicit_count = crate::yunxi::bridge::group_message_requests_explicit_batch(
+                &event.message,
+                &inbound_text,
+            );
+            let defer_side_work =
+                if directly_addressed && !sender_is_admin && !has_image && !explicit_count {
+                    let gap_secs = crate::config::get()
+                        .group_interjection()
+                        .effective_addressed_reply_gap_secs();
+                    let snapshot = crate::model::group_reply_budget_snapshot(
+                        group_id,
+                        gap_secs,
+                        crate::model::reply_budget_class(true, false),
+                    )
+                    .await;
+                    crate::quiet_judge::addressed_group_side_work_waits_for_the_gap(
+                        false,
+                        true,
+                        false,
+                        false,
+                        false,
+                        snapshot.gap_remaining_ms,
+                        snapshot.replies_in_window >= snapshot.rate_limit,
+                    )
+                } else {
+                    false
+                };
+            if !defer_side_work {
+                crate::quiet_judge::judge_group_inbound_now(
+                    group_id,
+                    event.user_id,
+                    &inbound_text,
+                    directly_addressed,
+                )
+                .await;
+            }
             if core_supported
                 && should_suppress_core_group_message(&event, &bot, directly_addressed).await
             {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 println!(
                     "[INFO] Core 群聊入站流量已抑制 (群组: {}, 用户: {})",
                     group_id, event.user_id
@@ -765,6 +848,15 @@ async fn main() {
                 && !sender_is_admin
                 && suppress_repeat_direct_trigger(group_id, event.user_id).await
             {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 return;
             }
             let group_paused = crate::model::utils::is_group_paused(group_id).await;
@@ -779,11 +871,35 @@ async fn main() {
                 && crate::model::group_conversation_focus_user_now(group_id, event.user_id)
                 && crate::yunxi::bridge::group_message_is_plain_continuation(&event)
             {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 record_group_continuation_cooling(&event).await;
                 queue_group_continuation(&event, &bot, &bridge).await;
                 return;
             }
-            let group_decision = bridge.classify_group(&event, group_paused);
+            let group_decision = bridge.classify_group(&event, group_paused, sender_is_admin);
+            if group_decision.handling.ingress_route()
+                == yunxi::bridge::GroupIngressRoute::IntentionalSilence
+            {
+                // 暂停群里的非管理员、且不是 # 命令：故意不回。
+                // 记一份观察给 Core，不进旧聊天路径，也不当成投递失败。
+                if !bridge.is_user_blocked(event.user_id) {
+                    let _ = bridge
+                        .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
+                }
+                info!(
+                    "暂停群的非管理员消息保持静默 (群组: {}, 用户: {})",
+                    group_id, event.user_id
+                );
+                return;
+            }
             if group_decision.handling == yunxi::bridge::GroupCoreHandling::Observe {
                 // Un-addressed group text is observed AND may occasionally be
                 // answered by the host's group_interjection sampler. Routing it
@@ -803,7 +919,24 @@ async fn main() {
                     // 所以把结论一起带走：反事实读数要按 event_id 对到"哪条规则挡下的"。
                     let _ = bridge
                         .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
+                    if defer_side_work {
+                        crate::quiet_judge::judge_group_inbound_now(
+                            group_id,
+                            event.user_id,
+                            &inbound_text,
+                            directly_addressed,
+                        )
+                        .await;
+                    }
                     group_message_event_after_ingress(event, bot, admission).await;
+                } else if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
                 }
                 ConversationCoordinator::abandon_incoming(admission).await;
                 return;
@@ -830,11 +963,21 @@ async fn main() {
                         // 静默门控要给管理员留通道，而 Core 侧只有 PersonId、
                         // 无法自己判管理员；在这里把结论带进去。
                         sender_is_admin,
+                        defer_side_work,
                     )
                 },
             )
             .await;
             if owner == MessageOwner::Host {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 if !bridge.is_user_blocked(event.user_id) {
                     // Core observes unsupported events while the Host keeps the
                     // only visible reply permission for them.
@@ -851,6 +994,15 @@ async fn main() {
                 // still owns the admission in that race and must release it.
                 ConversationCoordinator::abandon_incoming(admission).await;
             } else if owner == MessageOwner::Dropped {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 kovi::log::error!(
                     "Yunxi Core visible group event was not admitted: group_id={} user_id={} message_id={} action=drop",
                     group_id,
@@ -914,6 +1066,7 @@ async fn main() {
                 info!("私聊数据删除屏障期间丢弃入站 (用户: {user_id})");
                 return;
             }
+            crate::yunxi::events::note_host_self_id(event.self_id);
             // 入站级副作用：与这一轮最后归 Host 还是归 Core 无关。普通私聊文本归
             // Core，而 Core 那条路既不跑语义理解也没有相处证据通道，所以在入站这里
             // 补一次判据——否则私聊（信号最强的那条路）对关系与情绪完全没有输入。
@@ -951,7 +1104,7 @@ async fn main() {
                     ))
                     .await
                 },
-                |admission| admission.active_reply_preserved,
+                private_routes_to_host,
                 |admission| bridge.enqueue_private_reliably(&event, *admission),
             )
             .await;
@@ -979,10 +1132,115 @@ async fn main() {
         }
     };
 
+    // 作息门（`circadian`）包在原处理器外面：睡着时消息先收着不回，醒来再挑着回。
+    // 原处理器一个字没改；醒后重放就是把原事件再交给它。
+    let group_message = Arc::new(group_message);
+    let private_message = Arc::new(private_message);
+    let gated_group_message = {
+        let bridge = Arc::clone(&yunxi_bridge);
+        let bot = Arc::clone(&proactive_bot);
+        move |event: Arc<kovi::event::GroupMsgEvent>| {
+            let inner = Arc::clone(&group_message);
+            let bridge = Arc::clone(&bridge);
+            let bot = Arc::clone(&bot);
+            async move {
+                if surf_entry::claims_group(event.group_id) {
+                    surf_entry::on_group_message(&bot, &bridge, &event).await;
+                    return;
+                }
+                if event.user_id == event.self_id {
+                    return (*inner)(event).await;
+                }
+                let text = event.borrow_text().unwrap_or_default();
+                let inbound = circadian::Inbound {
+                    scope: circadian::Scope::Group(event.group_id),
+                    sender: event.user_id,
+                    sender_is_owner: crate::model::utils::is_bot_admin(&bot, event.user_id),
+                    must_reply: crate::yunxi::bridge::group_message_directly_addressed(&event),
+                    command: text.trim_start().starts_with('#'),
+                };
+                let observe: circadian::Observe = {
+                    let event = Arc::clone(&event);
+                    Box::new(move || {
+                        let raw = event.borrow_text().unwrap_or_default();
+                        if !crate::model::qq_reply_notice(&event.message, raw) {
+                            crate::model::note_group_message(
+                                event.group_id,
+                                Some(event.message_id),
+                                &crate::yunxi::memory_writeback::sender_label(
+                                    event.sender.card.as_deref(),
+                                    event.sender.nickname.as_deref(),
+                                ),
+                                &crate::media_context::compose_inbound_text(raw, &event.message),
+                            );
+                        }
+                        if !bridge.is_user_blocked(event.user_id) {
+                            let _ = bridge.enqueue_group_observation(&event, None);
+                        }
+                    })
+                };
+                let replay: circadian::Replay = {
+                    let inner = Arc::clone(&inner);
+                    let event = Arc::clone(&event);
+                    Box::new(move || Box::pin(async move { (*inner)(event).await }))
+                };
+                if circadian::admit(inbound, observe, replay) == circadian::Admission::Pass {
+                    (*inner)(event).await;
+                }
+            }
+        }
+    };
+    let gated_private_message = {
+        let bridge = Arc::clone(&yunxi_bridge);
+        let bot = Arc::clone(&proactive_bot);
+        move |event: Arc<kovi::event::PrivateMsgEvent>| {
+            let inner = Arc::clone(&private_message);
+            let bridge = Arc::clone(&bridge);
+            let bot = Arc::clone(&bot);
+            async move {
+                if surf_entry::claims_private(event.user_id, || {
+                    bot.get_main_admin()
+                        .ok()
+                        .map(|id| id.to_string())
+                        .unwrap_or_default()
+                }) {
+                    surf_entry::on_private_message(&bot, &bridge, &event).await;
+                    return;
+                }
+                if event.user_id == event.self_id {
+                    return (*inner)(event).await;
+                }
+                let text = event.borrow_text().unwrap_or_default();
+                let inbound = circadian::Inbound {
+                    scope: circadian::Scope::Private(event.user_id),
+                    sender: event.user_id,
+                    sender_is_owner: crate::model::utils::is_bot_admin(&bot, event.user_id),
+                    must_reply: true,
+                    command: text.trim_start().starts_with('#'),
+                };
+                let observe: circadian::Observe = {
+                    let event = Arc::clone(&event);
+                    Box::new(move || {
+                        if !bridge.is_user_blocked(event.user_id) {
+                            let _ = bridge.enqueue_private_observation(&event);
+                        }
+                    })
+                };
+                let replay: circadian::Replay = {
+                    let inner = Arc::clone(&inner);
+                    let event = Arc::clone(&event);
+                    Box::new(move || Box::pin(async move { (*inner)(event).await }))
+                };
+                if circadian::admit(inbound, observe, replay) == circadian::Admission::Pass {
+                    (*inner)(event).await;
+                }
+            }
+        }
+    };
     // 注册群聊消息处理器
-    PluginBuilder::on_group_msg(group_message);
+    PluginBuilder::on_group_msg(gated_group_message);
     // 注册私聊消息处理器
-    PluginBuilder::on_private_msg(private_message);
+    PluginBuilder::on_private_msg(gated_private_message);
 
     // 插件启动即启动主动消息循环，不需要等待第一条群聊或私聊事件。
     let recall_bot = Arc::clone(&proactive_bot);
@@ -990,7 +1248,8 @@ async fn main() {
         move |event| {
             let bot = Arc::clone(&recall_bot);
             async move {
-                recall_notice_event(event, bot).await;
+                recall_notice_event(Arc::clone(&event), bot).await;
+                poke::handle_notice(event).await;
             }
         }
     });
@@ -1012,6 +1271,10 @@ async fn main() {
         kovi::tokio::spawn(async move {
             reminders::start_scheduler(reminder_bot).await;
         });
+        // surf 的 60 秒循环自己判断 engine 和 stage。legacy（以及 stage=off）
+        // 每次 tick 在拿会话锁之前返回，也不经 OneBot 发消息。
+        surf_entry::spawn_background(Arc::clone(&proactive_bot));
+        kovi::tokio::spawn(circadian::run_loop());
 
         let world_sensor_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
@@ -1026,12 +1289,11 @@ async fn main() {
 
         // World Model runtime status (observability only; the runtime itself
         // is fed from inbound events and world facts).
+        println!("[INFO] World Model v4 已启用");
+        if let Some((burst, per_hour)) = config::shadow_ask_limits()
+            && let Some(warning) = config::shadow_probe_off_warning(burst, per_hour)
         {
-            let world_model = config::get().world_model().clone();
-            println!(
-                "[INFO] World Model v4 已启用（shadow_mode={}）",
-                world_model.shadow_mode()
-            );
+            eprintln!("[WARN] {warning}");
         }
 
         let agent_task_bot = Arc::clone(&proactive_bot);
@@ -1345,7 +1607,11 @@ async fn main() {
                 // 没有读者的账（本仓库最主导的一类缺口）。
                 for window in [7_i64, 30] {
                     match yunxi::shadow_agreement(window).await {
-                        Ok(line) => info!("{line}"),
+                        Ok(lines) => {
+                            for line in lines {
+                                info!("{line}");
+                            }
+                        }
                         Err(error) => {
                             warn!("影子对拍（近 {window} 天）失败: {error}")
                         }
@@ -1466,7 +1732,8 @@ fn write_ready_marker_at(path: &Path, revision: &str) -> std::io::Result<()> {
 mod tests {
     use super::{
         MessageOwner, remove_ready_marker_at, select_message_owner,
-        select_message_owner_with_admission_policy, write_ready_marker_at,
+        select_message_owner_with_admission_policy,
+        select_message_owner_with_async_admission_policy, write_ready_marker_at,
     };
     use crate::yunxi::bridge::EnqueueOutcome;
     use std::cell::Cell;
@@ -1655,6 +1922,147 @@ mod tests {
 
             assert_eq!(owner, MessageOwner::Core);
             assert_eq!(enqueue_calls.get(), 1);
+            assert!(admission.active_reply_preserved);
+            assert!(crate::model::ConversationCoordinator::abandon_incoming(admission).await);
+            crate::model::finish(active).await;
+        });
+    }
+
+    /// 显式 batch 在活跃回复期间仍进 Core。生产用的异步选择器必须先交还
+    /// `active_incoming`，否则前面的 `begin_outgoing_commit` 会等一个排在自己
+    /// 后面的回合（2026-10-21 群 784469488）。
+    #[test]
+    fn explicit_batch_on_the_core_fifo_detaches_the_active_reservation() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Group(9_841_724);
+            let active = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(active).await);
+            let enqueue_calls = Cell::new(0);
+            let (owner, admission) = select_message_owner_with_async_admission_policy(
+                true,
+                || async { crate::model::ConversationCoordinator::begin_incoming(scope).await },
+                |_| false,
+                |_| async {
+                    enqueue_calls.set(enqueue_calls.get() + 1);
+                    EnqueueOutcome::Accepted
+                },
+            )
+            .await;
+
+            assert_eq!(owner, MessageOwner::Core);
+            assert_eq!(enqueue_calls.get(), 1);
+            assert!(!admission.active_reply_preserved);
+            assert_eq!(admission.ticket, active);
+            let outgoing = crate::model::prepare_outgoing(
+                active,
+                crate::model::outgoing_fingerprint("显式合批不挡发送"),
+                crate::model::OutgoingSource::Reply,
+            )
+            .await
+            .expect("活跃回合应能准备出站");
+            let committed = kovi::tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::model::begin_outgoing_commit(outgoing),
+            )
+            .await
+            .expect("交还预留后提交不该超过 2 秒");
+            assert!(
+                committed.is_ok(),
+                "显式 batch 进 Core FIFO 之后，前面的回合必须还能提交"
+            );
+            crate::model::finish(active).await;
+            assert!(
+                crate::model::mark_active(admission.ticket).await,
+                "后续回合仍要能认领同一张票据"
+            );
+            crate::model::finish(admission.ticket).await;
+        });
+    }
+
+    /// 2026-10-23 21:45 私聊：图片回合还在进行（活跃回复），`oi` 与 `怎么说？` 先后到。
+    /// 两条都必须归 Core、各入队一次、从不落到宿主旧私聊路径；前一轮仍能提交出站。
+    #[test]
+    fn private_messages_during_an_active_core_turn_stay_on_the_core_fifo() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Private(9_841_726);
+            let image_turn = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(image_turn).await);
+            let enqueued = std::cell::RefCell::new(Vec::new());
+            let mut admissions = Vec::new();
+            for text in ["oi", "怎么说？"] {
+                let (owner, admission) = select_message_owner_with_async_admission_policy(
+                    true,
+                    || async { crate::model::ConversationCoordinator::begin_incoming(scope).await },
+                    super::private_routes_to_host,
+                    |_| async {
+                        enqueued.borrow_mut().push(text);
+                        EnqueueOutcome::Accepted
+                    },
+                )
+                .await;
+                assert_eq!(owner, MessageOwner::Core, "{text} 不能落到宿主旧私聊路径");
+                assert!(!admission.active_reply_preserved, "{text} 必须交还活跃预留");
+                admissions.push(admission);
+            }
+            assert_eq!(*enqueued.borrow(), vec!["oi", "怎么说？"], "每条只入队一次");
+
+            let outgoing = crate::model::prepare_outgoing(
+                image_turn,
+                crate::model::outgoing_fingerprint("图片那一轮的回复"),
+                crate::model::OutgoingSource::Reply,
+            )
+            .await
+            .expect("图片回合应能准备出站");
+            let committed = kovi::tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::model::begin_outgoing_commit(outgoing),
+            )
+            .await
+            .expect("后到消息进 Core FIFO 后，图片回合的提交不该被挡");
+            assert!(committed.is_ok());
+            crate::model::finish(image_turn).await;
+            for admission in admissions {
+                if crate::model::mark_active(admission.ticket).await {
+                    crate::model::finish(admission.ticket).await;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn private_policy_never_routes_core_capable_messages_to_the_host() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Private(9_841_727);
+            let active = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(active).await);
+            let admission = crate::model::ConversationCoordinator::begin_incoming(scope).await;
+            assert!(admission.active_reply_preserved);
+            assert!(!super::private_routes_to_host(&admission));
+            assert!(crate::model::ConversationCoordinator::abandon_incoming(admission).await);
+            crate::model::finish(active).await;
+        });
+    }
+
+    /// Host 串行路径在 Core 外面就能释放预留，不能在入队前把预留拆掉。
+    #[test]
+    fn async_host_path_keeps_the_active_reservation() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Group(9_841_725);
+            let active = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(active).await);
+            let (owner, admission) = select_message_owner_with_async_admission_policy(
+                true,
+                || async { crate::model::ConversationCoordinator::begin_incoming(scope).await },
+                |admission| admission.active_reply_preserved,
+                |_| async { EnqueueOutcome::Accepted },
+            )
+            .await;
+
+            assert_eq!(owner, MessageOwner::Host);
             assert!(admission.active_reply_preserved);
             assert!(crate::model::ConversationCoordinator::abandon_incoming(admission).await);
             crate::model::finish(active).await;

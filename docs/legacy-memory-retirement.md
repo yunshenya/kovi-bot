@@ -4,7 +4,8 @@
 
 > **已全部完成（§4 的 A–F）。** 生产上那八张 `kovi_bot_*` 记忆表已于
 > 2026-09-16 **归档并 `DROP`**，`MemoryManager` 与 `memory/` 整目录已删除，
-> 生产代码不再引用任何 legacy 记忆表。
+> 生产代码不再引用任何 legacy 记忆表。离线迁移器（`legacy_payload`、
+> `memory_migration`、`yunxi-memory-migrate`）在 DROP 之后也已从仓库删除。
 >
 > 执行记录见 **[`docs/legacy-memory-retirement-runbook.md`](legacy-memory-retirement-runbook.md)**
 > 的"执行结果"一节：部署版本、备份路径与 sha256、留档路径与 hash、每步实测数字。

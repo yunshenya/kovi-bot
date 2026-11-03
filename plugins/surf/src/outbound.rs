@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Drain one held outbound item through [`crate::qq_port::QqPort::deliver`].
+//!
+//! surfcore records `sendTimes`, `recentMessages`, and `lastAiReplyAt` only
+//! after OneBot accepts the send (`sendMessagesV2` / `recordSentMessagesV2`,
+//! `src/bridge.js` 9723 / 13102). A failed part stays unsent: the reservation
+//! in `heldSendTimes` is rolled back, `lastSendFailed` is set, and a channel
+//! failure bumps `sendFailureStreak` (3 → `wakeSuspendedUntil` + 30 min,
+//! `noteSendFailure` at `src/bridge.js:4002`). Nothing here retries an
+//! indeterminate receipt — surfcore does not retry a timed-out `onebotSend`,
+//! and a second try could duplicate a message that already landed.
+
+use std::time::Duration;
+
+use crate::constants::{CONTEXT_RECENT_LIMIT, SEND_CHANNEL_SUSPEND_MS};
+use crate::inbound::Host;
+use crate::js::Val;
+use crate::md_to_plain::truncate_text;
+use crate::memory_card::iso;
+use crate::qq_port::{DeliverResult, Outbound, QqPort};
+use crate::tools;
+
+#[derive(Clone, Debug)]
+pub enum DrainEffect {
+    /// The port does not send. The held item is unchanged.
+    Unchanged,
+    Sent {
+        count: f64,
+        ids: Vec<Option<i64>>,
+    },
+    Failed {
+        error: String,
+        sent: f64,
+    },
+}
+
+/// Drain the newest `held` send/poke/sticker on `key`. Older held rows and
+/// non-send kinds (collect-sticker, questions) stay where they are.
+pub async fn drain_latest<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    now: f64,
+) -> DrainEffect {
+    let Some(item) = latest_held(host, key) else {
+        return DrainEffect::Unchanged;
+    };
+    match item.get("kind").as_str() {
+        Some("send") => drain_texts(host, qq, key, &item, now).await,
+        Some("poke") => drain_poke(host, qq, key, &item, now).await,
+        Some("sticker") => drain_sticker(host, qq, key, &item, now).await,
+        _ => DrainEffect::Unchanged,
+    }
+}
+
+pub fn into_tool(
+    effect: DrainEffect,
+    key: &str,
+    queued: f64,
+    held: tools::ToolOutcome,
+) -> tools::ToolOutcome {
+    match effect {
+        DrainEffect::Unchanged => held,
+        DrainEffect::Sent { count, ids } => {
+            let mut value = Val::obj()
+                .with("ok", true)
+                .with("held", false)
+                .with("key", key)
+                .with("sent", count)
+                .with("failed", (queued - count).max(0.0))
+                .with(
+                    "messageIds",
+                    Val::Arr(
+                        ids.into_iter()
+                            .map(|id| match id {
+                                Some(id) => Val::str(id.to_string()),
+                                None => Val::Null,
+                            })
+                            .collect(),
+                    ),
+                );
+            if queued >= 3.0 {
+                value.set(
+                    "hint",
+                    Val::str("你已经连发了多条，确认是必要的吗？真人很少一口气补完。"),
+                );
+            }
+            tools::ToolOutcome::from_parts(value, false, false, false)
+        }
+        DrainEffect::Failed { error, sent } => {
+            let value = Val::obj()
+                .with("ok", false)
+                .with("error", error)
+                .with("held", true)
+                .with("key", key)
+                .with("sent", sent)
+                .with("failed", (queued - sent).max(0.0));
+            tools::ToolOutcome::from_parts(value, true, true, false)
+        }
+    }
+}
+
+fn latest_held(host: &Host, key: &str) -> Option<Val> {
+    let st = host.conversations.get(key)?;
+    let queued = st.get("heldOutbound").as_array()?;
+    let item = queued.last()?.clone();
+    (item.get("status").as_str() == Some("held")).then_some(item)
+}
+
+async fn drain_texts<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    item: &Val,
+    now: f64,
+) -> DrainEffect {
+    let messages: Vec<String> = item
+        .get("messages")
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|m| m.to_string_or_empty())
+                .filter(|m| !m.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if messages.is_empty() {
+        return DrainEffect::Unchanged;
+    }
+    let reply = nonempty(item.get("replyToMessageId"));
+    let at = nonempty(item.get("atUserId"));
+    let delays: Vec<f64> = item
+        .get("delays")
+        .as_array()
+        .map(|items| items.iter().map(Val::to_number).collect())
+        .unwrap_or_default();
+    let mut sent_ids = Vec::new();
+    let mut failed = Vec::new();
+    let mut first_error = None;
+    for (index, text) in messages.iter().enumerate() {
+        if index > 0 {
+            sleep_gap(host, delays.get(index - 1).copied().unwrap_or(0.0)).await;
+        }
+        let clean = tools::redact(host, text);
+        let receipt = qq
+            .deliver(&Outbound::Text {
+                key: key.to_string(),
+                text: clean.clone(),
+                reply_to: if index == 0 { reply.clone() } else { None },
+                at_user: if index == 0 { at.clone() } else { None },
+            })
+            .await;
+        match receipt {
+            DeliverResult::Unsupported if sent_ids.is_empty() && first_error.is_none() => {
+                return DrainEffect::Unchanged;
+            }
+            DeliverResult::Unsupported => {
+                let error = "出站端口不再接收".to_string();
+                fail_one(host, key, "send", &error, now);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                failed.push(text.clone());
+            }
+            DeliverResult::Sent { message_id } => {
+                commit_text(
+                    host,
+                    key,
+                    &clean,
+                    message_id,
+                    now,
+                    now + index as f64 * 1000.0,
+                    None,
+                );
+                note_success(host, key);
+                audit(host, key, "send", "sent", "", message_id, now);
+                sent_ids.push(message_id);
+            }
+            DeliverResult::Failed { error } => {
+                fail_one(host, key, "send", &error, now);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                failed.push(text.clone());
+            }
+        }
+    }
+    rewrite_send_item(host, key, item, &failed, first_error.as_deref(), &sent_ids);
+    match first_error {
+        Some(error) => DrainEffect::Failed {
+            error,
+            sent: sent_ids.len() as f64,
+        },
+        None => DrainEffect::Sent {
+            count: sent_ids.len() as f64,
+            ids: sent_ids,
+        },
+    }
+}
+
+async fn drain_poke<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    item: &Val,
+    now: f64,
+) -> DrainEffect {
+    let target = item.get("targetUserId").to_string_or_empty();
+    let text = item
+        .get("messages")
+        .as_array()
+        .and_then(|items| items.first())
+        .map(Val::to_string_or_empty)
+        .unwrap_or_else(|| {
+            if key.starts_with("group:") {
+                format!("[拍一拍] 我拍了拍 {target}")
+            } else {
+                "[拍一拍] 我拍了拍你".into()
+            }
+        });
+    let receipt = qq
+        .deliver(&Outbound::Poke {
+            key: key.to_string(),
+            target_user_id: target.clone(),
+        })
+        .await;
+    match receipt {
+        DeliverResult::Unsupported => DrainEffect::Unchanged,
+        DeliverResult::Sent { message_id } => {
+            let (kind, id) = split_key(key);
+            let extra = Val::obj().with("kind", "poke").with(
+                "poke",
+                Val::obj()
+                    .with(
+                        "targetId",
+                        if target.is_empty() {
+                            id.clone()
+                        } else {
+                            target
+                        },
+                    )
+                    .with("targetIsSelf", false)
+                    .with(
+                        "groupId",
+                        if kind == "group" {
+                            Val::str(id)
+                        } else {
+                            Val::Null
+                        },
+                    ),
+            );
+            commit_text(host, key, &text, message_id, now, now, Some(extra));
+            note_success(host, key);
+            audit(host, key, "poke", "sent", "", message_id, now);
+            rewrite_status(host, key, "sent", None, &[message_id]);
+            DrainEffect::Sent {
+                count: 1.0,
+                ids: vec![message_id],
+            }
+        }
+        DeliverResult::Failed { error } => {
+            fail_one(host, key, "poke", &error, now);
+            rewrite_status(host, key, "held", Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+    }
+}
+
+async fn drain_sticker<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    item: &Val,
+    now: f64,
+) -> DrainEffect {
+    let sticker_id = item.get("stickerId").to_string_or_empty();
+    let (image_base64, image_url, label) = sticker_payload(host, &sticker_id);
+    if image_base64.is_none() && image_url.is_none() {
+        let error = format!("表情 {sticker_id} 没有可发送的图片");
+        fail_one(host, key, "sticker", &error, now);
+        rewrite_status(host, key, "held", Some(&error), &[]);
+        return DrainEffect::Failed { error, sent: 0.0 };
+    }
+    if !host.cfg.instant_outbound {
+        let pause = 800.0 + host.rng_mut().random() * 1200.0;
+        sleep_gap(host, pause).await;
+    }
+    let receipt = qq
+        .deliver(&Outbound::Sticker {
+            key: key.to_string(),
+            sticker_id: sticker_id.clone(),
+            image_base64,
+            image_url,
+        })
+        .await;
+    match receipt {
+        DeliverResult::Unsupported => DrainEffect::Unchanged,
+        DeliverResult::Sent { message_id } => {
+            let text = format!("[表情包:{label}]");
+            let extra = Val::obj().with(
+                "sticker",
+                Val::obj()
+                    .with("id", sticker_id.as_str())
+                    .with("desc", label.as_str()),
+            );
+            commit_text(host, key, &text, message_id, now, now, Some(extra));
+            note_success(host, key);
+            audit(host, key, "sticker", "sent", &sticker_id, message_id, now);
+            rewrite_status(host, key, "sent", None, &[message_id]);
+            DrainEffect::Sent {
+                count: 1.0,
+                ids: vec![message_id],
+            }
+        }
+        DeliverResult::Failed { error } => {
+            fail_one(host, key, "sticker", &error, now);
+            rewrite_status(host, key, "held", Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+    }
+}
+
+fn sticker_payload(host: &Host, sticker_id: &str) -> (Option<String>, Option<String>, String) {
+    let needle = sticker_id.trim().trim_start_matches('#').to_string();
+    let Some(entry) = host.stickers.iter().find(|sticker| {
+        sticker.get("id").to_string_or_empty() == sticker_id.trim()
+            || sticker.get("no").to_js_string() == needle
+            || format!("#{:02}", sticker.get("no").to_number() as i64) == sticker_id.trim()
+    }) else {
+        return (None, None, sticker_id.to_string());
+    };
+    let label = {
+        let desc = entry.get("desc").to_string_or_empty();
+        if desc.is_empty() {
+            entry.get("content").to_string_or_empty()
+        } else {
+            desc
+        }
+    };
+    let label = if label.is_empty() {
+        "表情包".into()
+    } else {
+        label
+    };
+    let file = entry.get("file").to_string_or_empty();
+    let url = entry.get("url").to_string_or_empty();
+    let base64 = entry.get("base64").to_string_or_empty();
+    let image_base64 = if !base64.is_empty() {
+        Some(strip_base64(&base64))
+    } else {
+        file.strip_prefix("base64://").map(str::to_string)
+    };
+    let image_url = if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else if file.starts_with("http://") || file.starts_with("https://") {
+        Some(file)
+    } else {
+        None
+    };
+    (image_base64, image_url, label)
+}
+
+fn strip_base64(raw: &str) -> String {
+    raw.trim()
+        .strip_prefix("base64://")
+        .unwrap_or(raw.trim())
+        .to_string()
+}
+
+fn commit_text(
+    host: &mut Host,
+    key: &str,
+    text: &str,
+    message_id: Option<i64>,
+    reply_at: f64,
+    stamp: f64,
+    extra: Option<Val>,
+) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    move_reservation(st, reply_at);
+    let shown = truncate_text(&Val::str(text), &Val::Num(200.0));
+    let mut msg = Val::obj()
+        .with("sender", "我")
+        .with("text", shown.as_str())
+        .with("plain", shown.as_str())
+        .with("tail", shown.as_str())
+        .with("quoteTargetIsSelf", false)
+        .with("isOwner", true)
+        .with("ownerLabel", "我")
+        .with("isSelf", true)
+        .with("time", stamp)
+        .with("media", Val::Arr(vec![]))
+        .with("hasMedia", false)
+        .with("forwardIds", Val::Arr(vec![]))
+        .with("hasForward", false);
+    if let Some(id) = message_id {
+        msg.set("messageId", Val::str(id.to_string()));
+    }
+    if let Some(Val::Obj(entries)) = extra {
+        for (name, value) in entries {
+            msg.set(&name, value);
+        }
+    }
+    let mut recent = array(st.get("recentMessages"));
+    recent.push(msg);
+    let cap = CONTEXT_RECENT_LIMIT as usize;
+    if recent.len() > cap {
+        recent = recent.split_off(recent.len() - cap);
+    }
+    st.set("recentMessages", Val::Arr(recent));
+    st.set("lastAiReplyAt", Val::Num(reply_at));
+    st.set("lastActionAt", Val::Num(reply_at));
+    st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
+    st.set("preSleepWaitObservedAt", Val::Num(0.0));
+    st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    if let Val::Obj(_) = st.get("wakeConfig") {
+        let mut wake = st.get("wakeConfig").clone();
+        wake.set("noActionCount", Val::Num(0.0));
+        st.set("wakeConfig", wake);
+    }
+}
+
+fn fail_one(host: &mut Host, key: &str, kind: &str, error: &str, now: f64) {
+    if let Some(st) = host.conversations.get_mut(key) {
+        rollback_reservation(st, now);
+        st.set("lastSendFailed", Val::Bool(true));
+        st.set("lastSendFailureAt", Val::Num(now));
+        if counts_as_channel_failure(error) {
+            let streak = st.get("sendFailureStreak").to_number() + 1.0;
+            st.set("sendFailureStreak", Val::Num(streak));
+            let suspended = st.get("wakeSuspendedUntil").to_number();
+            if streak >= 3.0 && suspended.partial_cmp(&now) != Some(std::cmp::Ordering::Greater) {
+                st.set(
+                    "wakeSuspendedUntil",
+                    Val::Num(now + SEND_CHANNEL_SUSPEND_MS),
+                );
+            }
+        }
+    }
+    audit(host, key, kind, "failed", error, None, now);
+}
+
+fn note_success(host: &mut Host, key: &str) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    st.set("lastSendFailed", Val::Bool(false));
+    if st.get("sendFailureStreak").to_number() > 0.0
+        || st.get("wakeSuspendedUntil").to_number() > 0.0
+    {
+        st.set("sendFailureStreak", Val::Num(0.0));
+        st.set("wakeSuspendedUntil", Val::Num(0.0));
+    }
+}
+
+fn counts_as_channel_failure(error: &str) -> bool {
+    const SKIP: [&str; 8] = [
+        "白名单",
+        "不在允许",
+        "审计",
+        "会话令牌",
+        "replyToMessageId",
+        "atUserId",
+        "没有可发送的图片",
+        "找不到表情",
+    ];
+    !SKIP.iter().any(|needle| error.contains(needle))
+}
+
+fn move_reservation(st: &mut Val, now: f64) {
+    rollback_reservation(st, now);
+    let mut times = array(st.get("sendTimes"));
+    times.push(Val::Num(now));
+    if times.len() > 500 {
+        times = times.split_off(times.len() - 500);
+    }
+    st.set("sendTimes", Val::Arr(times));
+}
+
+fn rollback_reservation(st: &mut Val, now: f64) {
+    let mut times = array(st.get("heldSendTimes"));
+    if let Some(index) = times.iter().rposition(|stamp| stamp.to_number() == now) {
+        times.remove(index);
+    } else if !times.is_empty() {
+        times.pop();
+    }
+    st.set("heldSendTimes", Val::Arr(times));
+}
+
+fn rewrite_send_item(
+    host: &mut Host,
+    key: &str,
+    original: &Val,
+    failed: &[String],
+    error: Option<&str>,
+    sent_ids: &[Option<i64>],
+) {
+    let mut item = original.clone();
+    if failed.is_empty() {
+        item.set("status", Val::str("sent"));
+        item.set("error", Val::Null);
+    } else {
+        item.set("status", Val::str("held"));
+        item.set(
+            "messages",
+            Val::Arr(failed.iter().cloned().map(Val::str).collect()),
+        );
+        item.set("error", Val::str(error.unwrap_or("发送失败")));
+    }
+    item.set(
+        "messageIds",
+        Val::Arr(
+            sent_ids
+                .iter()
+                .map(|id| match id {
+                    Some(id) => Val::str(id.to_string()),
+                    None => Val::Null,
+                })
+                .collect(),
+        ),
+    );
+    replace_last(host, key, item);
+}
+
+fn rewrite_status(
+    host: &mut Host,
+    key: &str,
+    status: &str,
+    error: Option<&str>,
+    ids: &[Option<i64>],
+) {
+    let Some(mut item) = latest_any(host, key) else {
+        return;
+    };
+    item.set("status", Val::str(status));
+    if let Some(error) = error {
+        item.set("error", Val::str(error));
+    } else {
+        item.set("error", Val::Null);
+    }
+    if !ids.is_empty() {
+        item.set(
+            "messageIds",
+            Val::Arr(
+                ids.iter()
+                    .map(|id| match id {
+                        Some(id) => Val::str(id.to_string()),
+                        None => Val::Null,
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    replace_last(host, key, item);
+}
+
+fn latest_any(host: &Host, key: &str) -> Option<Val> {
+    host.conversations
+        .get(key)?
+        .get("heldOutbound")
+        .as_array()?
+        .last()
+        .cloned()
+}
+
+fn replace_last(host: &mut Host, key: &str, item: Val) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    let mut queued = array(st.get("heldOutbound"));
+    if queued.is_empty() {
+        queued.push(item);
+    } else {
+        let last = queued.len() - 1;
+        queued[last] = item;
+    }
+    st.set("heldOutbound", Val::Arr(queued));
+}
+
+fn audit(
+    host: &mut Host,
+    key: &str,
+    kind: &str,
+    status: &str,
+    detail: &str,
+    message_id: Option<i64>,
+    now: f64,
+) {
+    let mut row = Val::obj()
+        .with("at", iso(now))
+        .with("key", key)
+        .with("kind", kind)
+        .with("status", status)
+        .with("detail", detail);
+    if let Some(id) = message_id {
+        row.set("messageId", Val::Num(id as f64));
+    }
+    host.audits.push(("sends", row));
+}
+
+async fn sleep_gap(host: &Host, ms: f64) {
+    if host.cfg.instant_outbound || !ms.is_finite() || ms <= 0.0 {
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(ms.min(60_000.0) as u64)).await;
+}
+
+fn nonempty(value: &Val) -> Option<String> {
+    let text = value.to_string_or_empty();
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn split_key(key: &str) -> (&str, String) {
+    match key.split_once(':') {
+        Some((kind, id)) => (kind, id.to_string()),
+        None => ("", String::new()),
+    }
+}
+
+fn array(value: &Val) -> Vec<Val> {
+    value
+        .as_array()
+        .map(|items| items.to_vec())
+        .unwrap_or_default()
+}

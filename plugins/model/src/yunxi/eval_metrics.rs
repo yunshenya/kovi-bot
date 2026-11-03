@@ -345,6 +345,7 @@ async fn citation_rounds(
              FROM yunxi_wire_audits a
              JOIN yunxi_dialogue_samples d ON d.turn_id = a.event_id::text
             WHERE a.occurred_at > $1 AND a.memory_ids <> '{}' AND length(d.reply) > 0
+              AND d.purpose = 'core_turn'
          )
          SELECT reply, own, lag(own) OVER (ORDER BY at) AS control FROM turns ORDER BY at",
     )
@@ -421,6 +422,35 @@ fn spontaneous_rate(initiatives: i64, window_days: i64) -> f64 {
         return 0.0;
     }
     initiatives as f64 / window_days as f64
+}
+
+/// 主动开口的分子：对人的 `reach_out` 投递，加上对会话的自主回合里真正发出去的话。
+///
+/// 两类不重叠。对人的主动接触在投递账本里是 `reach_out`，回放里是 `initiative`。
+/// 对会话的自主发言在回放里是 `autonomous_conversation_tick` + `speak` + 已投递，
+/// 投递账本只记成普通 `send_message`。普通入站回复（`message_received` + `speak`）不算。
+#[must_use]
+pub(crate) fn spontaneous_utterance_count(
+    sent_reach_outs: i64,
+    delivered_autonomous_speaks: i64,
+) -> i64 {
+    sent_reach_outs.saturating_add(delivered_autonomous_speaks)
+}
+
+const SPONTANEOUS_CONVERSATION_EVENT: &str = "autonomous_conversation_tick";
+const SPONTANEOUS_CONVERSATION_ACTION: &str = "speak";
+
+/// 回放行算不算「对会话的自主发言」。与 [`delivered_autonomous_conversation_speaks`] 那条 SQL 是同一条判据。
+#[cfg(test)]
+#[must_use]
+fn counts_as_spontaneous_conversation_speech(
+    event_type: &str,
+    chosen_action: &str,
+    delivered: bool,
+) -> bool {
+    delivered
+        && event_type == SPONTANEOUS_CONVERSATION_EVENT
+        && chosen_action == SPONTANEOUS_CONVERSATION_ACTION
 }
 
 /// **内部标记漏出率**：她真正发出去的正文里，有多少条带着内部标记 / 元叙述 /
@@ -615,6 +645,8 @@ pub(super) async fn read(
 ) -> Result<Baseline, sqlx_core::error::Error> {
     let since = now - Duration::days(window_days);
     let initiatives = sent_reach_outs(pool, since).await?;
+    let conversation_speaks = delivered_autonomous_conversation_speaks(pool, since).await?;
+    let spontaneous = spontaneous_utterance_count(initiatives, conversation_speaks);
     let replay_initiatives = replay_initiatives(pool, since).await?;
     let (leaks, samples) = dialogue_reply_leaks(pool, since).await?;
 
@@ -622,13 +654,15 @@ pub(super) async fn read(
     for id in MetricId::ALL {
         let reading = match id {
             MetricId::SpontaneousSpeechRate => Reading::Measured {
-                value: spontaneous_rate(initiatives, window_days),
+                value: spontaneous_rate(spontaneous, window_days),
                 unit: "次/天",
-                // **两个来源都给出来**：投递账本说"真的发出去了几次"，
-                // 回放账本说"决策层选了几次主动"。它们不一致本身就是信号
-                // （选了却没投递 = 闸门拦住了；投递了却没选 = 账目对不上）。
+                // 分子是两类主动开口之和。回放里的 initiative 只作对照：
+                // 它和对人的 reach_out 是同一件事的两个账本，不能再加一次。
                 note: format!(
-                    "投递账本 reach_out {initiatives} 次、回放账本 initiative {replay_initiatives} 次"
+                    "主动开口 {spontaneous} 次 = 投递账本对人 reach_out {initiatives} 次 + \
+                     回放账本对会话的自主发言 {conversation_speaks} 次\
+                     （{SPONTANEOUS_CONVERSATION_EVENT} 且 {SPONTANEOUS_CONVERSATION_ACTION} 且已投递）；\
+                     回放 initiative {replay_initiatives} 次只作对照，普通入站回复不算"
                 ),
             },
             MetricId::InternalMarkerLeakRate => match leak_rate(leaks, samples) {
@@ -707,6 +741,28 @@ async fn sent_reach_outs(
     .await
 }
 
+/// 对会话的自主回合里，已经投递出去的发言。
+///
+/// 判据与测试里的 `counts_as_spontaneous_conversation_speech` 同一句：
+/// 自主回合、选了 `speak`、而且 `delivered`。`initiative` 不在这里，
+/// 那些已经由 [`sent_reach_outs`] 计过。
+async fn delivered_autonomous_conversation_speaks(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<i64, sqlx_core::error::Error> {
+    sqlx_core::query_scalar::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {}
+          WHERE occurred_at >= $1
+            AND event_type = '{SPONTANEOUS_CONVERSATION_EVENT}'
+            AND chosen_action = '{SPONTANEOUS_CONVERSATION_ACTION}'
+            AND delivered",
+        replay_store::TABLE
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await
+}
+
 /// 同一件事的**第二个来源**：决策账本选了 `initiative` 的次数。
 async fn replay_initiatives(
     pool: &PgPool,
@@ -724,20 +780,33 @@ async fn replay_initiatives(
 /// 语料表里她真正发出去的正文，以及其中带内部标记的条数。
 ///
 /// **只数条数，不把正文带出来**：正文含用户内容，日志里不该出现它。
+/// 旁观身份行的 `reply` 是占位符 `"-"`，不是她说的话——算进去会把漏出率
+/// 的分母冲大，占位符本身还会被判成"没有语义"。
 async fn dialogue_reply_leaks(
     pool: &PgPool,
     since: DateTime<Utc>,
 ) -> Result<(usize, usize), sqlx_core::error::Error> {
     let rows = sqlx_core::query::query(&format!(
-        "SELECT reply FROM {} WHERE occurred_at >= $1",
+        "SELECT purpose, reply FROM {} WHERE occurred_at >= $1 AND purpose <> $2",
         dialogue_store::TABLE
     ))
     .bind(since)
+    .bind(dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE)
     .fetch_all(pool)
     .await?;
-    let replies: Vec<String> = rows.iter().map(|row| row.get("reply")).collect();
+    let replies: Vec<String> = rows
+        .iter()
+        .filter(|row| counts_as_reply_leak_sample(row.get("purpose")))
+        .map(|row| row.get("reply"))
+        .collect();
     let total = replies.len();
     Ok((count_leaks(&replies), total))
+}
+
+/// 漏出率的分母是她发出去的正文。旁观身份行不算。
+#[must_use]
+fn counts_as_reply_leak_sample(purpose: &str) -> bool {
+    purpose != dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE
 }
 
 /// 读一次决策覆盖。**只读账本**。
@@ -829,6 +898,45 @@ pub(crate) struct ShadowAgreement {
     /// "分歧率 1/12" 读起来像"她的判断有 8% 与代码相反"，
     /// 而真相是**分母只含能读出来的那些**——另外 10 次提问没有产出任何判断。
     pub(crate) unreadable: usize,
+    /// **问了、模型服务报错**的次数（`model_error`）。
+    ///
+    /// 与 `unavailable` 分开：报错既不是「她会开口」也不是「她不会」，
+    /// 而且提问限额会退回。停机期间不该再把它算进成品率的分母缺口里冒充「没答」。
+    pub(crate) model_error: usize,
+    /// **阳性对照**（`shadow_control = 'positive'`）：她真的开口 / 被点名的回合上
+    /// 问同一句得到的读数。与上面被挡下那批的 yes 率并排读。
+    pub(crate) positive_control: ControlReadings,
+}
+
+/// 一组对照的读数（`shadow_control_decision` 按值数出来）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ControlReadings {
+    pub(crate) would_speak: usize,
+    pub(crate) would_stay_silent: usize,
+    pub(crate) unreadable: usize,
+    pub(crate) model_error: usize,
+}
+
+impl ControlReadings {
+    #[must_use]
+    pub(crate) fn readings(&self) -> usize {
+        self.would_speak + self.would_stay_silent
+    }
+
+    /// yes 率 = `would_speak ÷ (would_speak + would_stay_silent)`；没有读数时 `None`。
+    #[must_use]
+    pub(crate) fn yes_rate(&self) -> Option<f64> {
+        yes_rate(self.would_speak, self.readings())
+    }
+}
+
+#[must_use]
+fn yes_rate(would_speak: usize, readings: usize) -> Option<f64> {
+    (readings > 0).then(|| would_speak as f64 / readings as f64)
+}
+
+fn percent_or_dash(rate: Option<f64>) -> String {
+    rate.map_or_else(|| "-".to_owned(), |rate| format!("{:.1}%", rate * 100.0))
 }
 
 /// **一次提问没产出读数**的三种收场（外加"根本没问过"，那一类不在这个结构里）。
@@ -843,6 +951,8 @@ pub(crate) struct ShadowMisses {
     pub(crate) unavailable: usize,
     /// 问了、答了但认不出。
     pub(crate) unreadable: usize,
+    /// 问了、模型服务报错。限额已退回，不进分歧率的两端。
+    pub(crate) model_error: usize,
 }
 
 impl ShadowAgreement {
@@ -871,12 +981,41 @@ impl ShadowAgreement {
         Some((lower, upper))
     }
 
+    /// 被挡下那批（两道门合计）的 yes 率；没有读数时 `None`。
+    #[must_use]
+    pub(crate) fn blocked_yes_rate(&self) -> Option<f64> {
+        yes_rate(self.would_speak, self.would_speak + self.would_stay_silent)
+    }
+
+    /// **阳性对照那一句**：被挡下 vs 阳性对照的 yes 率并排。
+    ///
+    /// 怎么读：阳性对照的 yes 率也很低 ⇒ 提问本身偏向 no，被挡下那批的
+    /// "全是不会回"不能当成门挡对了的证据；阳性对照的 yes 率高、被挡下的低 ⇒
+    /// 提问分得开两者，被挡下那批的读数可信。
+    #[must_use]
+    pub(crate) fn describe_positive_control(&self) -> String {
+        let control = self.positive_control;
+        format!(
+            "影子阳性对照（近 {} 天，control=positive）：读数 {} 条——会回 {}、不会回 {}\
+             （另有认不出 {}、模型报错 {}）；yes 率 阳性对照 {} vs 被挡下 {}（{} 条）",
+            self.window_days,
+            control.readings(),
+            control.would_speak,
+            control.would_stay_silent,
+            control.unreadable,
+            control.model_error,
+            percent_or_dash(control.yes_rate()),
+            percent_or_dash(self.blocked_yes_rate()),
+            self.would_speak + self.would_stay_silent,
+        )
+    }
+
     /// 一行人读摘要。
     #[must_use]
     pub(crate) fn describe(&self) -> String {
         // **一次提问都没有**才是"攒得慢是设计如此"；有提问却没读数完全是另一回事，
         // 那种情况必须由下面那半句（没产出读数的次数）说出来，不能混进这一句。
-        let misses = self.unreadable + self.unavailable;
+        let misses = self.unreadable + self.unavailable + self.model_error;
         if self.readings == 0 && self.invalid == 0 && misses == 0 {
             return format!(
                 "影子对拍（近 {} 天）：还没有一条反事实读数——两道门合计 ≤4 条/小时，\
@@ -910,9 +1049,9 @@ impl ShadowAgreement {
         }
         if misses > 0 {
             text.push_str(&format!(
-                "；另有 {} 次提问**没产出读数**（模型没答 {}、答了认不出协议词 {}）——\
+                "；另有 {} 次提问**没产出读数**（模型报错 {}、模型没答 {}、答了认不出协议词 {}）——\
                  它们既不算会开口也不算不会开口",
-                misses, self.unavailable, self.unreadable
+                misses, self.model_error, self.unavailable, self.unreadable
             ));
         }
         // **区间要摆在点估计旁边**，不能只在注释里。读了"分歧 1 条"的人不会自己去想
@@ -1028,6 +1167,8 @@ pub(crate) fn shadow_agreement_of(
         invalid: misses.invalid,
         unavailable: misses.unavailable,
         unreadable: misses.unreadable,
+        model_error: misses.model_error,
+        positive_control: ControlReadings::default(),
     };
     for row in rows {
         agreement.readings += 1;
@@ -1089,28 +1230,63 @@ pub(crate) async fn shadow_agreement(
            COUNT(*) FILTER (WHERE shadow_decision IN ('spoke','silent') AND NOT model_consulted)
              AS invalid,
            COUNT(*) FILTER (WHERE shadow_decision = $2) AS missing_answer,
-           COUNT(*) FILTER (WHERE shadow_decision = $3) AS unreadable
+           COUNT(*) FILTER (WHERE shadow_decision = $3) AS unreadable,
+           COUNT(*) FILTER (WHERE shadow_decision = $4) AS model_error
          FROM {} WHERE occurred_at >= $1",
         replay_store::TABLE
     ))
     .bind(since)
     .bind(super::decision_shadow_ask::UNAVAILABLE_READING)
     .bind(super::decision_shadow_ask::UNREADABLE_READING)
+    .bind(super::decision_shadow_ask::MODEL_ERROR_READING)
     .fetch_one(pool)
     .await?;
     let count = |name: &str| -> usize {
         use sqlx_core::row::Row;
         usize::try_from(miss_row.get::<i64, _>(name)).unwrap_or(usize::MAX)
     };
-    Ok(shadow_agreement_of(
+    let mut agreement = shadow_agreement_of(
         window_days,
         &rows,
         ShadowMisses {
             invalid: count("invalid"),
             unavailable: count("missing_answer"),
             unreadable: count("unreadable"),
+            model_error: count("model_error"),
         },
+    );
+    agreement.positive_control = positive_control_readings(pool, since).await?;
+    Ok(agreement)
+}
+
+/// 阳性对照那几格，一条 SQL 数完。
+async fn positive_control_readings(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<ControlReadings, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let row = sqlx_core::query::query(&format!(
+        "SELECT
+           COUNT(*) FILTER (WHERE shadow_control_decision = 'would_speak') AS would_speak,
+           COUNT(*) FILTER (WHERE shadow_control_decision = 'would_stay_silent') AS would_stay_silent,
+           COUNT(*) FILTER (WHERE shadow_control_decision = $3) AS unreadable,
+           COUNT(*) FILTER (WHERE shadow_control_decision = $4) AS model_error
+         FROM {} WHERE occurred_at >= $1 AND shadow_control = $2",
+        replay_store::TABLE
     ))
+    .bind(since)
+    .bind(super::decision_shadow_ask::POSITIVE_CONTROL_LABEL)
+    .bind(super::decision_shadow_ask::UNREADABLE_READING)
+    .bind(super::decision_shadow_ask::MODEL_ERROR_READING)
+    .fetch_one(pool)
+    .await?;
+    let count = |name: &str| usize::try_from(row.get::<i64, _>(name)).unwrap_or(usize::MAX);
+    Ok(ControlReadings {
+        would_speak: count("would_speak"),
+        would_stay_silent: count("would_stay_silent"),
+        unreadable: count("unreadable"),
+        model_error: count("model_error"),
+    })
 }
 
 /// 三条要人判的指标的**抽样框**：事件类型 × 注意处置 × 选中动作。
@@ -1204,10 +1380,10 @@ pub(super) fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
 mod tests {
     use super::{
         Availability, Baseline, CoverageRow, LabelFrame, MetricId, MetricReading, Reading,
-        ShadowMisses, ShadowRow, availability, count_leaks, coverage_of,
-        is_counterfactual_divergence, leak_rate,
-        may_produce_a_visible_reply as may_produce_a_visible_reply_for, shadow_agreement_of,
-        spontaneous_rate,
+        ShadowMisses, ShadowRow, availability, count_leaks,
+        counts_as_spontaneous_conversation_speech, coverage_of, is_counterfactual_divergence,
+        leak_rate, may_produce_a_visible_reply as may_produce_a_visible_reply_for,
+        shadow_agreement_of, spontaneous_rate, spontaneous_utterance_count,
     };
 
     /// **真库那一段也要走一遍**：查询里的列名、`would_*` 的白名单、
@@ -1582,6 +1758,7 @@ mod tests {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(agreement.readings, 12);
@@ -1603,12 +1780,33 @@ mod tests {
                 invalid: 0,
                 unavailable: 40,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(
             shifted.divergence_bounds(),
             agreement.divergence_bounds(),
             "模型没答既不能证明会开口也不能证明不会，两端都不该动"
+        );
+        let outage = shadow_agreement_of(
+            7,
+            &rows(1, 11),
+            ShadowMisses {
+                invalid: 0,
+                unavailable: 4,
+                unreadable: 6,
+                model_error: 50,
+            },
+        );
+        assert_eq!(
+            outage.divergence_bounds(),
+            agreement.divergence_bounds(),
+            "模型报错退回限额，不进分歧率的两端"
+        );
+        assert!(
+            outage.describe().contains("模型报错 50"),
+            "{}",
+            outage.describe()
         );
 
         // **两端相等时摘要里不印**（印出来只是"100%~100%"这种占字数的话），
@@ -1620,6 +1818,52 @@ mod tests {
             !degenerate.describe().contains("分歧率的区间"),
             "零宽区间不该印进摘要：{}",
             degenerate.describe()
+        );
+    }
+
+    /// **阳性对照与被挡下那批的 yes 率并排，分母只含能读出来的。**
+    ///
+    /// 变异：`yes_rate` 的分母加上 `unreadable` ⇒ 这条红。
+    #[test]
+    fn the_positive_control_yes_rate_sits_beside_the_blocked_one() {
+        use super::ControlReadings;
+        let blocked: Vec<ShadowRow> = (0..49)
+            .map(|_| ShadowRow {
+                decision: "would_stay_silent".to_owned(),
+                delivered: false,
+                attention: "observe_only".to_owned(),
+            })
+            .collect();
+        let mut agreement = shadow_agreement_of(2, &blocked, ShadowMisses::default());
+        assert!(
+            agreement
+                .describe_positive_control()
+                .contains("yes 率 阳性对照 - vs 被挡下 0.0%（49 条）"),
+            "{}",
+            agreement.describe_positive_control()
+        );
+        assert_eq!(agreement.positive_control.yes_rate(), None);
+
+        agreement.positive_control = ControlReadings {
+            would_speak: 6,
+            would_stay_silent: 2,
+            unreadable: 3,
+            model_error: 1,
+        };
+        assert_eq!(agreement.positive_control.readings(), 8);
+        assert_eq!(agreement.positive_control.yes_rate(), Some(0.75));
+        assert_eq!(agreement.blocked_yes_rate(), Some(0.0));
+        let line = agreement.describe_positive_control();
+        assert!(line.contains("control=positive"), "{line}");
+        assert!(line.contains("读数 8 条——会回 6、不会回 2"), "{line}");
+        assert!(line.contains("认不出 3、模型报错 1"), "{line}");
+        assert!(
+            line.contains("yes 率 阳性对照 75.0% vs 被挡下 0.0%"),
+            "{line}"
+        );
+        assert_eq!(
+            agreement.readings, 49,
+            "对照读数不进被挡下那批的读数与分歧率"
         );
     }
 
@@ -1732,6 +1976,7 @@ mod tests {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(agreement.readings, 0);
@@ -1771,6 +2016,7 @@ mod tests {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(mixed.readings, 12);
@@ -1913,6 +2159,48 @@ mod tests {
         assert_eq!(spontaneous_rate(3, 0), 0.0);
     }
 
+    /// 主动开口 = 对人的 reach_out + 对会话的自主发言。普通回复不算，initiative 不重复加。
+    #[test]
+    fn spontaneous_speech_counts_reach_outs_and_autonomous_conversation_sends() {
+        assert_eq!(spontaneous_utterance_count(2, 3), 5);
+        assert_eq!(spontaneous_utterance_count(0, 0), 0);
+        assert_eq!(
+            spontaneous_rate(spontaneous_utterance_count(0, 4), 2),
+            2.0,
+            "只有对会话的自主发言时，率也不该再是 0"
+        );
+        assert!(counts_as_spontaneous_conversation_speech(
+            "autonomous_conversation_tick",
+            "speak",
+            true
+        ));
+        assert!(
+            !counts_as_spontaneous_conversation_speech(
+                "autonomous_conversation_tick",
+                "speak",
+                false
+            ),
+            "没投递出去的自主回合不是开口"
+        );
+        assert!(
+            !counts_as_spontaneous_conversation_speech(
+                "autonomous_conversation_tick",
+                "initiative",
+                true
+            ),
+            "对人的 initiative 已经在 reach_out 里，这里再加就重复"
+        );
+        assert!(!counts_as_spontaneous_conversation_speech(
+            "autonomous_conversation_tick",
+            "silent",
+            true
+        ));
+        assert!(
+            !counts_as_spontaneous_conversation_speech("message_received", "speak", true),
+            "别人先说话、她接话，不是主动开口"
+        );
+    }
+
     /// 漏出判据用的是**运行时那一套**：正常聊天不算漏，元叙述与协议残留才算。
     #[test]
     fn the_leak_count_uses_the_runtime_predicate() {
@@ -1924,6 +2212,24 @@ mod tests {
         ];
         assert_eq!(count_leaks(&replies), 2, "两条内部残留，两条正常正文");
         assert_eq!(count_leaks(&[]), 0);
+    }
+
+    /// 旁观身份行的 `reply` 是 `"-"`，会被语义判据当成没有内容。
+    /// 漏出率必须先按 purpose 把它们排除，否则群沉默一行就算一次漏出。
+    #[test]
+    fn speaker_attribution_placeholders_are_not_leak_samples() {
+        use super::counts_as_reply_leak_sample;
+        use crate::yunxi::dialogue_store::{
+            CORE_TURN_PURPOSE, SPEAKER_ATTRIBUTION_PURPOSE, SPEAKER_ATTRIBUTION_REPLY,
+        };
+
+        assert!(counts_as_reply_leak_sample(CORE_TURN_PURPOSE));
+        assert!(!counts_as_reply_leak_sample(SPEAKER_ATTRIBUTION_PURPOSE));
+        assert_eq!(
+            count_leaks(&[SPEAKER_ATTRIBUTION_REPLY.to_owned()]),
+            1,
+            "占位符 '-' 本身会被判成漏出，所以查询必须按 purpose 排除"
+        );
     }
 
     /// 摘要里**算出来的在前、理由在后**，而且两类理由分开报。
@@ -2124,5 +2430,89 @@ mod tests {
                 "{event_type} 可能产出可见回复，不该被筛掉"
             );
         }
+    }
+
+    /// 真库：漏出率查询必须按 purpose 排除旁观身份行。
+    ///
+    /// 夹具放在很远的将来，避免和生产窗口里已有的行搅在一起。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn dialogue_reply_leaks_skips_speaker_attribution_rows() {
+        use super::dialogue_reply_leaks;
+        use crate::yunxi::dialogue_store::{
+            self, CORE_TURN_PURPOSE, DialogueSample, SPEAKER_ATTRIBUTION_PURPOSE,
+            SPEAKER_ATTRIBUTION_REPLY,
+        };
+        use chrono::{Duration, Utc};
+        use sqlx_core::query::query;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::ConversationId;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                dialogue_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+
+                let at = Utc::now() + Duration::days(3_000);
+                let conversation_id = ConversationId::new();
+                let turn_id = format!("leak-{}", uuid::Uuid::new_v4().simple());
+                dialogue_store::append(
+                    &pool,
+                    &[
+                        DialogueSample {
+                            occurred_at: at,
+                            conversation_id,
+                            turn_id: turn_id.clone(),
+                            purpose: CORE_TURN_PURPOSE,
+                            policy_version: "leak-test".to_owned(),
+                            context: "user: 在吗".to_owned(),
+                            reply: "在的".to_owned(),
+                        },
+                        DialogueSample {
+                            occurred_at: at,
+                            conversation_id,
+                            turn_id: turn_id.clone(),
+                            purpose: SPEAKER_ATTRIBUTION_PURPOSE,
+                            policy_version: "leak-test".to_owned(),
+                            context: "user: 旁观".to_owned(),
+                            reply: SPEAKER_ATTRIBUTION_REPLY.to_owned(),
+                        },
+                        DialogueSample {
+                            occurred_at: at,
+                            conversation_id,
+                            turn_id: turn_id.clone(),
+                            purpose: SPEAKER_ATTRIBUTION_PURPOSE,
+                            policy_version: "leak-test".to_owned(),
+                            context: "user: 旁观".to_owned(),
+                            reply: "[[silent]]".to_owned(),
+                        },
+                    ],
+                )
+                .await
+                .expect("append leak fixtures");
+
+                let (leaks, samples) = dialogue_reply_leaks(&pool, at - Duration::seconds(1))
+                    .await
+                    .expect("scan");
+                assert_eq!(samples, 1, "身份行不能进漏出率分母，实际 {samples}");
+                assert_eq!(leaks, 0, "开口那条没有内部标记；身份行的占位符不能算漏出");
+
+                query(&format!(
+                    "DELETE FROM {} WHERE turn_id = $1",
+                    dialogue_store::TABLE
+                ))
+                .bind(&turn_id)
+                .execute(&pool)
+                .await
+                .expect("cleanup");
+            });
     }
 }

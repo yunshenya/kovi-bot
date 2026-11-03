@@ -4,12 +4,16 @@
 //! (`STRPOS` + `lexical_terms`). A 3-character group message like「差一点」
 //! therefore matched dozens of memories that merely contained「一点」.
 //!
-//! This module replaces that overlap score with:
+//! This module ranks with:
 //! - embedding cosine when the host supplies it
-//! - IDF-weighted character n-grams otherwise (no stopword / keyword lists)
-//! - recency, salience, and participant match
-//! - a relevance floor, per-source and total budgets, and MMR diversity
+//! - a rare-hit evidence score (no stopword / keyword lists): terms that show
+//!   up across the candidate pool do not count, so common overlap alone cannot
+//!   open the gate
+//! - half-life freshness and salience, which reorder rows that already passed
+//!   and cannot carry a weak match through the gate
+//! - per-source and total budgets, and MMR diversity
 //!
+//! Profile / preference / fact rows that share a fact key keep only the latest.
 //! Short or low-information queries retrieve little or nothing. The host kill
 //! switch (`RetrievalPolicy::enabled = false`) restores the lexicographic
 //! overlap ranker.
@@ -17,11 +21,13 @@
 use crate::identity::PersonId;
 use crate::memory::{
     MAX_MEMORY_QUERY_BYTES, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryId, MemoryKind, MemoryScope,
+    SPEAKER_TAG_PREFIX, attributed_turn_text, speaker_from_tags,
 };
 use crate::perception::event::EventType;
 use crate::state::working::CompactEvent;
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use uuid::Uuid;
@@ -30,7 +36,10 @@ use uuid::Uuid;
 ///
 /// `2026-10.4` → `2026-10.5`: drop her own just-sent conversation replies from
 /// recall, and cap ledger rows at (above cutoff ∪ top N).
-pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.5";
+///
+/// `2026-10.5` → `2026-10.6`: rare-hit evidence gate (freshness and importance
+/// only rank), half-life freshness, and fact-key supersede.
+pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.6";
 /// Writeback tag on her own outgoing conversation line.
 pub const OWN_OUTGOING_TAG: &str = "own_reply";
 /// Drop own outgoing conversation memories newer than this many seconds.
@@ -41,6 +50,23 @@ pub const DEFAULT_RECALL_LEDGER_TOP_N: usize = 16;
 pub const DEFAULT_RECALL_LEDGER_MAX_ROWS: usize = 48;
 /// Policy version of the lexicographic overlap ranker (kill-switch path).
 pub const LEGACY_RETRIEVAL_POLICY: &str = "fusion-lexicographic@2026-09.2";
+/// Lexical evidence floor (`0.0..=1.0`). Common-pool overlap scores 0 and
+/// cannot clear this on freshness or importance alone.
+pub const DEFAULT_EVIDENCE_MIN: f32 = 0.25;
+/// Conversation / event / emotion freshness half-life, in days.
+/// Score is `2^(-age_days / half_life)`.
+pub const DEFAULT_FRESHNESS_HALF_LIFE_DAYS: f32 = 30.0;
+/// Profile / fact / preference half-life, in days. `0` means these rows do
+/// not fade. The default is long enough that a month barely moves them.
+pub const DEFAULT_FACT_FRESHNESS_HALF_LIFE_DAYS: f32 = 3_650.0;
+/// Tag prefix for an agreement-style fact key (`fact_key:coffee`).
+/// Profile `subject` is the same kind of key and wins when both are set.
+pub const FACT_KEY_TAG_PREFIX: &str = "fact_key:";
+/// Saturates the sum of rare-hit IDF into `0.0..=1.0`.
+const EVIDENCE_SATURATE: f32 = 0.5;
+/// A pool smaller than this has no stable "common" background, except terms
+/// that appear in every row.
+const COMMON_POOL_FLOOR: usize = 6;
 
 /// Default recent-turn window used to form the retrieval query.
 pub const DEFAULT_RETRIEVAL_WINDOW_TURNS: usize = 6;
@@ -92,6 +118,12 @@ pub struct RetrievalPolicy {
     pub recall_ledger_top_n: usize,
     /// Recall ledger hard cap (above-cutoff ∪ top N, then truncated).
     pub recall_ledger_max_rows: usize,
+    /// Rare-hit evidence floor. Freshness and importance do not count toward it.
+    pub evidence_min: f32,
+    /// Half-life in days for chat-like memories (`2^(-days/half_life)`).
+    pub freshness_half_life_days: f32,
+    /// Half-life in days for profile / fact / preference. `0` disables fade.
+    pub fact_freshness_half_life_days: f32,
 }
 
 impl RetrievalPolicy {
@@ -118,6 +150,9 @@ impl RetrievalPolicy {
             exclude_own_outgoing_secs: DEFAULT_EXCLUDE_OWN_OUTGOING_SECS,
             recall_ledger_top_n: DEFAULT_RECALL_LEDGER_TOP_N,
             recall_ledger_max_rows: DEFAULT_RECALL_LEDGER_MAX_ROWS,
+            evidence_min: DEFAULT_EVIDENCE_MIN,
+            freshness_half_life_days: DEFAULT_FRESHNESS_HALF_LIFE_DAYS,
+            fact_freshness_half_life_days: DEFAULT_FACT_FRESHNESS_HALF_LIFE_DAYS,
         }
     }
 
@@ -204,6 +239,8 @@ pub struct ScoredMemory {
     pub combined: f32,
     pub semantic: f32,
     pub idf: f32,
+    /// Rare-hit evidence in `0.0..=1.0`. This is the lexical gate, not a rank bonus.
+    pub evidence: f32,
     pub recency: f32,
     pub salience: f32,
     pub participant: f32,
@@ -217,6 +254,8 @@ pub struct RetrievalDecision {
     pub query_information: f32,
     pub cutoff: f32,
     pub uninformative: bool,
+    /// Lexical evidence floor used for this decision.
+    pub evidence_min: f32,
     pub candidates: Vec<ScoredMemory>,
     pub selected: Vec<ScoredMemory>,
 }
@@ -237,19 +276,20 @@ impl RetrievalDecision {
             let mark = if kept { "+" } else { "-" };
             let _ = write!(
                 scores,
-                "{mark}{:.2}/s{:.2}/i{:.2}/{}",
+                "{mark}{:.2}/s{:.2}/e{:.2}/{}",
                 item.combined,
                 item.semantic,
-                item.idf,
+                item.evidence,
                 item.source.as_str()
             );
         }
         format!(
-            "policy={} q_chars={} q_info={:.3} cutoff={:.2} uninf={} cand={} inj={} scores=[{}]",
+            "policy={} q_chars={} q_info={:.3} cutoff={:.2} emin={:.2} uninf={} cand={} inj={} scores=[{}]",
             self.policy_version,
             self.query.chars().filter(|c| !c.is_whitespace()).count(),
             self.query_information,
             self.cutoff,
+            self.evidence_min,
             self.uninformative as u8,
             self.candidates.len(),
             self.selected.len(),
@@ -322,15 +362,77 @@ pub struct RetrievalQueryParts<'a> {
     pub max_turns: usize,
 }
 
-/// Build the retrieval query from recent turns and the current speaker, not
-/// just the last message. Truncates to [`MAX_MEMORY_QUERY_BYTES`], keeping the
-/// current line.
+/// Lexical / embedding query plus the speakers who said those lines.
+///
+/// Ranking, discovery, and the embedder see [`Self::text`] only. Speaker ids
+/// stay structured so a later join can use tag equality (`speaker:<uuid>`)
+/// without putting a UUID into uninformative / IDF / STRPOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormedRetrievalQuery {
+    text: String,
+    speakers: Vec<PersonId>,
+}
+
+impl FormedRetrievalQuery {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn speakers(&self) -> &[PersonId] {
+        &self.speakers
+    }
+}
+
+impl std::ops::Deref for FormedRetrievalQuery {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl AsRef<str> for FormedRetrievalQuery {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl From<FormedRetrievalQuery> for String {
+    fn from(value: FormedRetrievalQuery) -> Self {
+        value.text
+    }
+}
+
+impl fmt::Display for FormedRetrievalQuery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+/// Build the retrieval query from recent inbound turns and the current line.
+///
+/// Truncates to [`MAX_MEMORY_QUERY_BYTES`], keeping the current utterance.
+/// `MessageSent` lines stay out of the lexical query — they are her own
+/// outgoing text and must not drive recall. Speaker ids are collected
+/// separately; they are not interpolated into the string.
 ///
 /// Host media markers in history (`[图片：一只猫]`, `[图片，未查看]`, `[语音]`)
 /// are protocol tokens, not user keywords: a payload after `：`/`:` is kept,
 /// a marker with no payload is dropped so placeholders cannot drive recall.
 #[must_use]
-pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
+pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> FormedRetrievalQuery {
+    let mut speakers = Vec::new();
+    let push_speaker = |speakers: &mut Vec<PersonId>, speaker: Option<PersonId>| {
+        if let Some(person_id) = speaker
+            && !speakers.contains(&person_id)
+        {
+            speakers.push(person_id);
+        }
+    };
+    push_speaker(&mut speakers, parts.speaker);
+
     let mut lines = Vec::new();
     if let Some(topic) = parts
         .topic
@@ -344,15 +446,16 @@ pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
     let turns: Vec<String> = parts
         .window
         .iter()
-        .filter(|event| {
-            matches!(
-                event.event_type,
-                EventType::MessageReceived | EventType::MessageSent
-            )
+        .filter(|event| event.event_type == EventType::MessageReceived)
+        .filter_map(|event| {
+            let cleaned = history_for_retrieval(event.text.as_deref()?);
+            if cleaned.is_empty() {
+                return None;
+            }
+            push_speaker(&mut speakers, event.person_id);
+            let utterance = attributed_turn_text(event.person_id, &cleaned);
+            (!utterance.is_empty()).then_some(utterance)
         })
-        .filter_map(|event| event.text.as_deref())
-        .map(history_for_retrieval)
-        .filter(|text| !text.is_empty())
         .collect();
     let keep = parts.max_turns.max(1);
     let start = turns.len().saturating_sub(keep);
@@ -361,25 +464,30 @@ pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
     }
     let current = history_for_retrieval(parts.current);
     if !current.is_empty() {
-        push_unique_line(&mut lines, &current);
+        let current = attributed_turn_text(parts.speaker, &current);
+        if !current.is_empty() {
+            push_unique_line(&mut lines, &current);
+        }
     }
     let mut joined = lines.join("\n");
-    if joined.len() <= MAX_MEMORY_QUERY_BYTES {
-        return joined;
-    }
-    // Drop oldest context first; the current utterance must survive.
-    while joined.len() > MAX_MEMORY_QUERY_BYTES && lines.len() > 1 {
-        lines.remove(0);
-        joined = lines.join("\n");
-    }
     if joined.len() > MAX_MEMORY_QUERY_BYTES {
-        let mut end = MAX_MEMORY_QUERY_BYTES;
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
+        // Drop oldest context first; the current utterance must survive.
+        while joined.len() > MAX_MEMORY_QUERY_BYTES && lines.len() > 1 {
+            lines.remove(0);
+            joined = lines.join("\n");
         }
-        joined.truncate(end);
+        if joined.len() > MAX_MEMORY_QUERY_BYTES {
+            let mut end = MAX_MEMORY_QUERY_BYTES;
+            while end > 0 && !joined.is_char_boundary(end) {
+                end -= 1;
+            }
+            joined.truncate(end);
+        }
     }
-    joined
+    FormedRetrievalQuery {
+        text: joined,
+        speakers,
+    }
 }
 
 fn push_unique_line(lines: &mut Vec<String>, text: &str) {
@@ -596,6 +704,7 @@ fn select_memories_with_embeddings(
             query_information: 0.0,
             cutoff,
             uninformative: true,
+            evidence_min: policy.evidence_min,
             candidates: Vec::new(),
             selected: Vec::new(),
         };
@@ -607,6 +716,7 @@ fn select_memories_with_embeddings(
             query_information: info,
             cutoff,
             uninformative: true,
+            evidence_min: policy.evidence_min,
             candidates: Vec::new(),
             selected: Vec::new(),
         };
@@ -616,8 +726,15 @@ fn select_memories_with_embeddings(
         .iter()
         .filter(|memory| !is_recent_own_outgoing(memory, now, policy.exclude_own_outgoing_secs))
         .collect();
+    let memories = retain_latest_fact_keys(memories);
     let corpus: Vec<&str> = memories.iter().map(|memory| memory.content()).collect();
     let idf = IdfTable::from_documents(&corpus);
+    let searchables: Vec<String> = memories
+        .iter()
+        .map(|memory| retrieval_searchable(memory))
+        .collect();
+    let searchable_refs: Vec<&str> = searchables.iter().map(String::as_str).collect();
+    let evidence_corpus = EvidenceCorpus::from_documents(&searchable_refs);
     let mut scored: Vec<ScoredMemory> = memories
         .iter()
         .map(|memory| {
@@ -630,7 +747,10 @@ fn select_memories_with_embeddings(
                     .get(&memory.id().into_uuid())
                     .copied()
                     .unwrap_or(0.0),
-                &idf,
+                &RankTables {
+                    idf: &idf,
+                    evidence: &evidence_corpus,
+                },
                 policy,
             )
         })
@@ -644,15 +764,13 @@ fn select_memories_with_embeddings(
             .then_with(|| right.memory.id().cmp(&left.memory.id()))
     });
 
-    let mut passing: Vec<ScoredMemory> = scored
+    // The gate is evidence or a strong embedding. Combined score still orders
+    // the survivors, but recency / importance must not open it.
+    let passing: Vec<ScoredMemory> = scored
         .iter()
-        .filter(|item| item.combined + f32::EPSILON >= cutoff)
+        .filter(|item| passes_evidence_gate(item, policy, cutoff))
         .cloned()
         .collect();
-
-    if uninformative {
-        passing.retain(|item| item.semantic + f32::EPSILON >= cutoff || item.idf >= cutoff);
-    }
 
     let selected = mmr_select(passing, query, &idf, embedding_vectors, policy);
     RetrievalDecision {
@@ -661,6 +779,7 @@ fn select_memories_with_embeddings(
         query_information: info,
         cutoff,
         uninformative,
+        evidence_min: policy.evidence_min,
         candidates: scored,
         selected,
     }
@@ -674,7 +793,7 @@ pub fn legacy_select_memories(
     now: DateTime<Utc>,
     limit: usize,
 ) -> Vec<Memory> {
-    let mut ranked = memories.to_vec();
+    let mut ranked = latest_by_fact_key(memories);
     ranked.sort_by(|left, right| {
         legacy_rank(right, query, now)
             .cmp(&legacy_rank(left, query, now))
@@ -727,18 +846,24 @@ pub fn apply_injection_budget(
     kept
 }
 
+struct RankTables<'a> {
+    idf: &'a IdfTable,
+    evidence: &'a EvidenceCorpus,
+}
+
 fn score_memory(
     memory: &Memory,
     query: &str,
     now: DateTime<Utc>,
     speaker: Option<PersonId>,
     semantic: f32,
-    idf: &IdfTable,
+    tables: &RankTables<'_>,
     policy: &RetrievalPolicy,
 ) -> ScoredMemory {
-    let searchable = format!("{} {}", memory.content(), memory.tags().join(" "));
-    let idf_score = idf.cosine(query, &searchable);
-    let recency = freshness_unit(memory.occurred_at(), now);
+    let searchable = retrieval_searchable(memory);
+    let idf_score = tables.idf.cosine(query, &searchable);
+    let evidence = tables.evidence.evidence(query, &searchable);
+    let recency = freshness_unit(memory, now, policy);
     let salience = (f32::from(memory.importance()) / 100.0).max(
         if memory.importance() >= MEMORY_PROTECTED_IMPORTANCE {
             0.7
@@ -748,20 +873,19 @@ fn score_memory(
     );
     let participant = participant_unit(memory, speaker);
     let semantic = semantic.clamp(0.0, 1.0);
-    let (w_sem, w_idf) = if semantic > 0.0 {
+    let (w_sem, w_lex) = if semantic > 0.0 {
         (policy.semantic_weight, policy.idf_weight)
     } else {
         (0.0, policy.semantic_weight + policy.idf_weight)
     };
-    let relevance = w_sem * semantic + w_idf * idf_score;
+    let relevance = w_sem * semantic + w_lex * evidence;
     let secondary = policy.recency_weight * recency
         + policy.salience_weight * salience
         + policy.participant_weight * participant;
-    // Recency / salience / participant may rerank among matching rows, but
-    // they must not outweigh query overlap. Person-scope recall sets
-    // participant=1.0 for every row; without this cap, shared-marker chatter
-    // cleared a 0.35 combined floor and MMR then preferred it over a second
-    // same-topic paraphrase.
+    // Recency / salience / participant may rerank among rows that already
+    // cleared the evidence gate, but they must not outweigh that evidence.
+    // Person-scope recall sets participant=1.0 for every row; without this
+    // cap, shared-marker chatter cleared a 0.35 combined floor.
     let combined = (relevance + secondary.min(relevance)).clamp(0.0, 1.0);
     ScoredMemory {
         memory: memory.clone(),
@@ -769,13 +893,42 @@ fn score_memory(
         combined,
         semantic,
         idf: idf_score,
+        evidence,
         recency,
         salience,
         participant,
     }
 }
 
+/// Lexical gate or a strong embedding. Either channel has to clear its own
+/// floor; adding freshness on top of a weak channel does not.
+fn retrieval_searchable(memory: &Memory) -> String {
+    let tags: Vec<&str> = memory
+        .tags()
+        .iter()
+        .filter(|tag| !tag.starts_with(SPEAKER_TAG_PREFIX))
+        .filter(|tag| !tag.starts_with(FACT_KEY_TAG_PREFIX))
+        .map(String::as_str)
+        .collect();
+    format!("{} {}", memory.content(), tags.join(" "))
+}
+
+fn passes_evidence_gate(
+    item: &ScoredMemory,
+    policy: &RetrievalPolicy,
+    semantic_floor: f32,
+) -> bool {
+    let lexical = item.evidence > 0.0 && item.evidence + f32::EPSILON >= policy.evidence_min;
+    let semantic = item.semantic > 0.0 && item.semantic + f32::EPSILON >= semantic_floor;
+    lexical || semantic
+}
+
 fn participant_unit(memory: &Memory, speaker: Option<PersonId>) -> f32 {
+    if let Some(speaker) = speaker
+        && speaker_from_tags(memory.tags()) == Some(speaker)
+    {
+        return 1.0;
+    }
     match (memory.scope(), speaker) {
         (MemoryScope::Person(person), Some(speaker)) if person == speaker => 1.0,
         (MemoryScope::Person(_), Some(_)) => 0.0,
@@ -784,12 +937,192 @@ fn participant_unit(memory: &Memory, speaker: Option<PersonId>) -> f32 {
     }
 }
 
-fn freshness_unit(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> f32 {
-    let age_days = now
-        .signed_duration_since(occurred_at)
-        .num_days()
-        .clamp(0, FRESHNESS_HORIZON_DAYS);
-    ((FRESHNESS_HORIZON_DAYS - age_days) as f32) / FRESHNESS_HORIZON_DAYS as f32
+fn freshness_unit(memory: &Memory, now: DateTime<Utc>, policy: &RetrievalPolicy) -> f32 {
+    let half_life_days = if uses_long_freshness(memory) {
+        policy.fact_freshness_half_life_days
+    } else {
+        policy.freshness_half_life_days
+    };
+    if !half_life_days.is_finite() || half_life_days <= 0.0 {
+        return 1.0;
+    }
+    let elapsed = now.signed_duration_since(memory.occurred_at());
+    let Ok(elapsed) = elapsed.to_std() else {
+        return 1.0;
+    };
+    let retained = crate::executive::plan::exponential_retention(
+        elapsed,
+        f64::from(half_life_days) * 86_400.0,
+    );
+    (retained as f32).clamp(0.0, 1.0)
+}
+
+/// Profile, fact, and preference are standing knowledge. Chat, events, and
+/// emotion use the short half-life.
+fn uses_long_freshness(memory: &Memory) -> bool {
+    matches!(
+        memory.kind(),
+        MemoryKind::Profile | MemoryKind::Fact | MemoryKind::Preference
+    )
+}
+
+/// Document frequency of lexical terms over this recall's candidate pool.
+///
+/// Commonness is measured here, not from a word list: a term in every row, or
+/// in at least half of a pool of [`COMMON_POOL_FLOOR`] or more, contributes
+/// nothing. A hapax still counts.
+struct EvidenceCorpus {
+    df: HashMap<Term, usize>,
+    n: usize,
+}
+
+impl EvidenceCorpus {
+    fn from_documents(documents: &[&str]) -> Self {
+        let mut df: HashMap<Term, usize> = HashMap::new();
+        for document in documents {
+            let mut seen = HashSet::new();
+            for term in information_terms(document) {
+                if seen.insert(term.clone()) {
+                    *df.entry(term).or_insert(0) += 1;
+                }
+            }
+        }
+        Self {
+            df,
+            n: documents.len(),
+        }
+    }
+
+    fn evidence(&self, query: &str, document: &str) -> f32 {
+        if self.n == 0 {
+            return 0.0;
+        }
+        let doc_terms: HashSet<Term> = information_terms(document).into_iter().collect();
+        let mut seen = HashSet::new();
+        let mut raw = 0.0_f32;
+        for term in information_terms(query) {
+            if !seen.insert(term.clone()) || !doc_terms.contains(&term) {
+                continue;
+            }
+            let df = self.df.get(&term).copied().unwrap_or(0);
+            raw += term_rarity(df, self.n);
+        }
+        saturate_evidence(raw)
+    }
+}
+
+fn term_is_common(df: usize, n: usize) -> bool {
+    if df == 0 || n == 0 {
+        return false;
+    }
+    if n >= 2 && df >= n {
+        return true;
+    }
+    n >= COMMON_POOL_FLOOR && df >= 2 && (df as f32) / (n as f32) >= 0.5
+}
+
+fn term_rarity(df: usize, n: usize) -> f32 {
+    if term_is_common(df, n) {
+        return 0.0;
+    }
+    let idf = ((n.max(1) as f32 + 1.0) / (df.max(1) as f32 + 1.0)).ln();
+    if idf > 0.05 { idf } else { 1.0 }
+}
+
+fn saturate_evidence(raw: f32) -> f32 {
+    if raw <= 0.0 {
+        0.0
+    } else {
+        (raw / (raw + EVIDENCE_SATURATE)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FactKey {
+    scope: MemoryScope,
+    key: String,
+}
+
+fn fact_keyed_kind(kind: MemoryKind) -> bool {
+    matches!(
+        kind,
+        MemoryKind::Profile | MemoryKind::Fact | MemoryKind::Preference
+    )
+}
+
+/// Stable key for profile / agreement rows. Conversation chatter never has one,
+/// even if a tag happens to use the prefix.
+fn fact_key(memory: &Memory) -> Option<FactKey> {
+    if !fact_keyed_kind(memory.kind()) {
+        return None;
+    }
+    let key = memory
+        .subject()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            memory.tags().iter().find_map(|tag| {
+                let rest = tag.strip_prefix(FACT_KEY_TAG_PREFIX)?.trim();
+                (!rest.is_empty()).then(|| rest.to_owned())
+            })
+        })?;
+    Some(FactKey {
+        scope: memory.scope(),
+        key,
+    })
+}
+
+fn fact_key_winners<'a>(
+    memories: impl IntoIterator<Item = &'a Memory>,
+) -> HashMap<FactKey, MemoryId> {
+    let mut best: HashMap<FactKey, (DateTime<Utc>, DateTime<Utc>, MemoryId)> = HashMap::new();
+    for memory in memories {
+        let Some(key) = fact_key(memory) else {
+            continue;
+        };
+        let rank = (memory.occurred_at(), memory.created_at(), memory.id());
+        match best.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if rank > *slot.get() {
+                    slot.insert(rank);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(rank);
+            }
+        }
+    }
+    best.into_iter()
+        .map(|(key, (_, _, id))| (key, id))
+        .collect()
+}
+
+fn retain_latest_fact_keys(memories: Vec<&Memory>) -> Vec<&Memory> {
+    let winners = fact_key_winners(memories.iter().copied());
+    memories
+        .into_iter()
+        .filter(|memory| match fact_key(memory) {
+            None => true,
+            Some(key) => winners.get(&key) == Some(&memory.id()),
+        })
+        .collect()
+}
+
+/// Drop older profile / preference / fact rows that share a fact key.
+///
+/// Order of the survivors matches `memories`. Rows without a fact key stay.
+#[must_use]
+pub fn latest_by_fact_key(memories: &[Memory]) -> Vec<Memory> {
+    let winners = fact_key_winners(memories.iter());
+    memories
+        .iter()
+        .filter(|memory| match fact_key(memory) {
+            None => true,
+            Some(key) => winners.get(&key) == Some(&memory.id()),
+        })
+        .cloned()
+        .collect()
 }
 
 fn mmr_select(
@@ -1350,6 +1683,9 @@ mod tests {
         });
         assert!(query.contains("末班地铁"));
         assert!(query.contains("差一点"));
+        assert!(!query.contains("speaker_id="), "{query}");
+        assert!(!query.contains(&speaker.to_string()), "{query}");
+        assert_eq!(query.speakers(), &[speaker]);
         let policy = RetrievalPolicy::semantic_default();
         assert!(
             !query_is_uninformative(&query, &policy),
@@ -1454,7 +1790,114 @@ mod tests {
             current: "[语音] 嗯",
             max_turns: 6,
         });
-        assert_eq!(mixed, "差一点\n嗯");
+        assert_eq!(mixed.text(), "差一点\n嗯");
+        assert!(!mixed.contains("speaker_id="), "{mixed}");
+        assert!(!mixed.contains(&speaker.to_string()), "{mixed}");
+        assert_eq!(mixed.speakers(), &[speaker]);
+        let policy = RetrievalPolicy::semantic_default();
+        assert!(
+            query_is_uninformative("差一点", &policy),
+            "utterance-only 差一点 stays uninformative"
+        );
+        assert!(
+            query_is_uninformative("嗯", &policy),
+            "utterance-only 嗯 stays uninformative"
+        );
+        assert!(
+            query_is_uninformative(mixed.text().lines().next().unwrap_or_default(), &policy),
+            "known speaker must not lift 差一点 over the floor"
+        );
+    }
+
+    #[test]
+    fn known_speaker_does_not_make_short_chinese_informative() {
+        let speaker = PersonId::from_uuid(Uuid::from_u128(1));
+        let policy = RetrievalPolicy::semantic_default();
+        for current in ["差一点", "嗯"] {
+            let formed = form_retrieval_query(RetrievalQueryParts {
+                speaker: Some(speaker),
+                topic: None,
+                window: &[],
+                current,
+                max_turns: 6,
+            });
+            assert_eq!(formed.text(), current, "{current}");
+            assert_eq!(formed.speakers(), &[speaker]);
+            assert!(
+                !formed.contains("speaker"),
+                "speaker token must stay out of the query: {formed}"
+            );
+            assert!(
+                !formed.contains(&speaker.to_string()),
+                "uuid must stay out of the query: {formed}"
+            );
+            assert!(
+                query_is_uninformative(&formed, &policy),
+                "known speaker must not lift {current:?}: {formed}"
+            );
+            assert_eq!(
+                discovery_terms(&formed),
+                discovery_terms(current),
+                "discovery must not see speaker tokens for {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_sent_is_dropped_from_the_lexical_query() {
+        let speaker = PersonId::from_uuid(Uuid::from_u128(1));
+        let inbound = message_event("差一点");
+        let sent = CompactEvent {
+            event_type: EventType::MessageSent,
+            person_id: None,
+            text: Some("芸汐: 我刚回过爵士那句".to_owned()),
+            ..inbound.clone()
+        };
+        let formed = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(speaker),
+            topic: None,
+            window: &[inbound, sent],
+            current: "嗯",
+            max_turns: 6,
+        });
+        assert_eq!(formed.text(), "差一点\n嗯");
+        assert!(!formed.contains("芸汐"));
+        assert!(!formed.contains("爵士"));
+        assert_eq!(formed.speakers(), &[speaker]);
+        let policy = RetrievalPolicy::semantic_default();
+        assert!(query_is_uninformative("嗯", &policy));
+    }
+
+    #[test]
+    fn retrieval_query_keeps_two_group_speakers_on_their_own_lines() {
+        let alice = PersonId::from_uuid(Uuid::from_u128(11));
+        let bob = PersonId::from_uuid(Uuid::from_u128(12));
+        let event = |person: PersonId, text: &str| CompactEvent {
+            id: EventId::from_uuid(Uuid::from_u128(person.into_uuid().as_u128() + 100)),
+            occurred_at: Utc::now(),
+            event_type: EventType::MessageReceived,
+            priority: EventPriority::Normal,
+            disposition: AttentionDisposition::ObserveOnly,
+            person_id: Some(person),
+            text: Some(text.to_owned()),
+        };
+        let query = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(bob),
+            topic: None,
+            window: &[event(alice, "我喜欢爵士"), event(bob, "我明天考试")],
+            current: "她刚才说喜欢什么来着",
+            max_turns: 6,
+        });
+        assert!(query.contains("我喜欢爵士"), "{query}");
+        assert!(query.contains("我明天考试"), "{query}");
+        assert!(query.contains("她刚才说喜欢什么来着"), "{query}");
+        assert!(
+            !query.contains("speaker_id="),
+            "speaker ids stay structured: {query}"
+        );
+        assert!(!query.contains(&alice.to_string()), "{query}");
+        assert!(!query.contains(&bob.to_string()), "{query}");
+        assert_eq!(query.speakers(), &[bob, alice]);
     }
 
     #[test]
@@ -1929,6 +2372,7 @@ mod tests {
                 combined: if index < 3 { 0.8 } else { 0.1 },
                 semantic: 0.0,
                 idf: 0.0,
+                evidence: 0.0,
                 recency: 0.0,
                 salience: 0.0,
                 participant: 0.0,
@@ -1941,5 +2385,339 @@ mod tests {
         let capped = ledger_records_for_eval(&candidates, 0.35, 40, 6);
         assert_eq!(capped.len(), 6, "hard cap must bind");
         assert_eq!(ledger_records_for_eval(&candidates, 0.35, 16, 48).len(), 16);
+    }
+
+    fn person_scope() -> MemoryScope {
+        MemoryScope::Person(PersonId::from_uuid(Uuid::from_u128(7)))
+    }
+
+    fn memory_at(
+        kind: MemoryKind,
+        content: &str,
+        importance: u8,
+        occurred_at: DateTime<Utc>,
+    ) -> Memory {
+        let draft = MemoryDraft::new(person_scope(), kind, content, occurred_at)
+            .expect("draft")
+            .with_importance(importance)
+            .expect("importance");
+        Memory::from_draft(MemoryId::new(), &draft, occurred_at).expect("memory")
+    }
+
+    fn with_subject(
+        memory_draft_content: &str,
+        subject: &str,
+        occurred_at: DateTime<Utc>,
+    ) -> Memory {
+        let draft = MemoryDraft::new(
+            person_scope(),
+            MemoryKind::Profile,
+            memory_draft_content,
+            occurred_at,
+        )
+        .expect("draft")
+        .with_subject(subject)
+        .expect("subject")
+        .with_importance(80)
+        .expect("importance");
+        Memory::from_draft(MemoryId::new(), &draft, occurred_at).expect("memory")
+    }
+
+    fn agreement(key: &str, content: &str, importance: u8, occurred_at: DateTime<Utc>) -> Memory {
+        let draft = MemoryDraft::new(person_scope(), MemoryKind::Preference, content, occurred_at)
+            .expect("draft")
+            .with_tags([format!("{FACT_KEY_TAG_PREFIX}{key}")])
+            .expect("tag")
+            .with_importance(importance)
+            .expect("importance");
+        Memory::from_draft(MemoryId::new(), &draft, occurred_at).expect("memory")
+    }
+
+    fn common_chatter_pool(now: DateTime<Utc>) -> (Vec<Memory>, Memory) {
+        let hot = memory_at(MemoryKind::Conversation, "今天中午吃了什么呀", 100, now);
+        let mut pool = vec![hot.clone()];
+        for index in 0..6 {
+            pool.push(memory_at(
+                MemoryKind::Conversation,
+                &format!("今天中午吃了什么记录{index}"),
+                80,
+                now - Duration::days(1),
+            ));
+        }
+        (pool, hot)
+    }
+
+    /// Common overlap is not evidence. Freshness and importance stay high and
+    /// still do not open the gate.
+    #[test]
+    fn weak_common_word_match_is_rejected_even_when_fresh_and_important() {
+        let policy = RetrievalPolicy::semantic_default();
+        let now = Utc::now();
+        let speaker = PersonId::from_uuid(Uuid::from_u128(7));
+        let (pool, hot) = common_chatter_pool(now);
+        let decision = select_memories(
+            &pool,
+            "今天中午吃了什么",
+            now,
+            Some(speaker),
+            &HashMap::new(),
+            &policy,
+        );
+        let hot_score = decision
+            .candidates
+            .iter()
+            .find(|item| item.memory.id() == hot.id())
+            .expect("the fresh row is still scored");
+        assert!(
+            hot_score.evidence < policy.evidence_min,
+            "ubiquitous overlap must not count as evidence: {}",
+            decision.format_trace()
+        );
+        assert!(
+            hot_score.recency > 0.9,
+            "freshness is present but not a gate"
+        );
+        assert!(
+            hot_score.salience > 0.9,
+            "importance is present but not a gate"
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.id() != hot.id()),
+            "time and importance must not pass a weak match: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision.selected.is_empty(),
+            "a pool of the same common phrase injects nothing: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn rare_evidence_match_is_accepted_even_when_old_and_unimportant() {
+        let policy = RetrievalPolicy::semantic_default();
+        let now = Utc::now();
+        let speaker = PersonId::from_uuid(Uuid::from_u128(7));
+        let (mut pool, hot) = common_chatter_pool(now);
+        let rare = memory_at(
+            MemoryKind::Conversation,
+            "他收藏着风铃草标本",
+            12,
+            now - Duration::days(200),
+        );
+        pool.push(rare.clone());
+        let decision = select_memories(
+            &pool,
+            "风铃草标本",
+            now,
+            Some(speaker),
+            &HashMap::new(),
+            &policy,
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .any(|item| item.memory.id() == rare.id()),
+            "a rare hit must pass even if it is old and unimportant: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.id() != hot.id()),
+            "the fresh important common-word row stays out: {}",
+            decision.format_trace()
+        );
+        let rare_score = decision
+            .candidates
+            .iter()
+            .find(|item| item.memory.id() == rare.id())
+            .expect("rare row scored");
+        assert!(rare_score.evidence + f32::EPSILON >= policy.evidence_min);
+    }
+
+    #[test]
+    fn half_life_ranks_newer_chat_ahead_of_older_chat_and_spares_facts() {
+        let policy = RetrievalPolicy::semantic_default();
+        let now = Utc::now();
+        let chat_new = memory_at(MemoryKind::Conversation, "风铃草琴备忘甲组记录", 40, now);
+        let chat_old = memory_at(
+            MemoryKind::Conversation,
+            "风铃草琴备忘乙组记录",
+            40,
+            now - Duration::days(30),
+        );
+        let fact_old = memory_at(
+            MemoryKind::Fact,
+            "风铃草琴备忘丙组记录",
+            40,
+            now - Duration::days(180),
+        );
+        assert!((freshness_unit(&chat_old, now, &policy) - 0.5).abs() < 0.02);
+        assert!(freshness_unit(&fact_old, now, &policy) > 0.9);
+        let chat_older = memory_at(
+            MemoryKind::Conversation,
+            "另一段闲聊",
+            40,
+            now - Duration::days(60),
+        );
+        assert!((freshness_unit(&chat_older, now, &policy) - 0.25).abs() < 0.02);
+
+        let (mut pool, hot) = common_chatter_pool(now);
+        pool.extend([chat_new.clone(), chat_old.clone(), fact_old.clone()]);
+        let decision = select_memories(
+            &pool,
+            "今天中午吃了什么 风铃草琴备忘",
+            now,
+            Some(PersonId::from_uuid(Uuid::from_u128(7))),
+            &HashMap::new(),
+            &policy,
+        );
+        let position = |id: MemoryId| {
+            decision
+                .selected
+                .iter()
+                .position(|item| item.memory.id() == id)
+                .unwrap_or(usize::MAX)
+        };
+        assert!(
+            position(chat_new.id()) < position(chat_old.id()),
+            "30-day half-life must rank the newer chat first: {}",
+            decision.format_trace()
+        );
+        assert!(
+            position(fact_old.id()) < position(chat_old.id()),
+            "a long-term fact must not fade like a 30-day chat line: {}",
+            decision.format_trace()
+        );
+        let old_score = decision
+            .candidates
+            .iter()
+            .find(|item| item.memory.id() == chat_old.id())
+            .expect("old chat scored");
+        let fact_score = decision
+            .candidates
+            .iter()
+            .find(|item| item.memory.id() == fact_old.id())
+            .expect("fact scored");
+        assert!(
+            (old_score.recency - 0.5).abs() < 0.02,
+            "{}",
+            old_score.recency
+        );
+        assert!(fact_score.recency > 0.9, "{}", fact_score.recency);
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.id() != hot.id()),
+            "the fresh important common-word row is not ranked in: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn fact_key_supersede_keeps_only_the_latest_profile_and_agreement() {
+        let policy = RetrievalPolicy::semantic_default();
+        let now = Utc::now();
+        let older_name = with_subject("以后叫我小明", "称呼", now - Duration::days(10));
+        let newer_name = with_subject("以后叫我阿明", "称呼", now - Duration::days(1));
+        let taboo = with_subject("别提考试", "禁忌", now - Duration::days(2));
+        let older_coffee = agreement("coffee", "约定喝美式", 90, now - Duration::days(20));
+        let newer_coffee = agreement("coffee", "约定改喝拿铁", 30, now - Duration::days(2));
+        let chatter_old = {
+            let draft = MemoryDraft::new(
+                person_scope(),
+                MemoryKind::Conversation,
+                "闲聊美式",
+                now - Duration::days(3),
+            )
+            .expect("draft")
+            .with_tags([format!("{FACT_KEY_TAG_PREFIX}coffee")])
+            .expect("tag");
+            Memory::from_draft(MemoryId::new(), &draft, now - Duration::days(3)).expect("memory")
+        };
+        let chatter_new = {
+            let draft = MemoryDraft::new(person_scope(), MemoryKind::Conversation, "闲聊拿铁", now)
+                .expect("draft")
+                .with_tags([format!("{FACT_KEY_TAG_PREFIX}coffee")])
+                .expect("tag");
+            Memory::from_draft(MemoryId::new(), &draft, now).expect("memory")
+        };
+        let pool = vec![
+            older_name.clone(),
+            newer_name.clone(),
+            taboo.clone(),
+            older_coffee.clone(),
+            newer_coffee.clone(),
+            chatter_old.clone(),
+            chatter_new.clone(),
+        ];
+        let mut semantic = HashMap::new();
+        for item in &pool {
+            semantic.insert(item.id().into_uuid(), 0.9);
+        }
+        let decision = select_memories(&pool, "称呼和咖啡约定改口", now, None, &semantic, &policy);
+        let candidate_ids: HashSet<MemoryId> = decision
+            .candidates
+            .iter()
+            .map(|item| item.memory.id())
+            .collect();
+        assert!(
+            !candidate_ids.contains(&older_name.id()),
+            "older profile subject must leave the pool"
+        );
+        assert!(candidate_ids.contains(&newer_name.id()));
+        assert!(
+            candidate_ids.contains(&taboo.id()),
+            "a different fact key stays"
+        );
+        assert!(!candidate_ids.contains(&older_coffee.id()));
+        assert!(candidate_ids.contains(&newer_coffee.id()));
+        assert!(
+            candidate_ids.contains(&chatter_old.id()) && candidate_ids.contains(&chatter_new.id()),
+            "conversation rows are not fact-keyed, even with the tag"
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .any(|item| item.memory.id() == newer_name.id())
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.id() != older_name.id())
+        );
+
+        let lines = crate::profile_lines(&[older_name, newer_name.clone(), taboo.clone()]);
+        assert!(lines.iter().any(|line| line.contains("阿明")));
+        assert!(lines.iter().all(|line| !line.contains("小明")));
+        assert!(lines.iter().any(|line| line.contains("别提考试")));
+
+        let collapsed = latest_by_fact_key(&pool);
+        assert!(
+            collapsed
+                .iter()
+                .any(|memory| memory.id() == newer_coffee.id())
+        );
+        assert!(
+            collapsed
+                .iter()
+                .all(|memory| memory.id() != older_coffee.id())
+        );
+        assert_eq!(
+            collapsed
+                .iter()
+                .filter(|memory| memory.kind() == MemoryKind::Conversation)
+                .count(),
+            2
+        );
     }
 }

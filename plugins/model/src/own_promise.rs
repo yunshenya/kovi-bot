@@ -39,8 +39,6 @@ const MAX_DUE_OFFSET_MINUTES: i64 = 30 * 24 * 60;
 const DEFAULT_TTL: Duration = Duration::days(7);
 const DUE_GRACE: Duration = Duration::days(1);
 const FOLLOWUP_RETRY: std::time::Duration = std::time::Duration::from_secs(3_600);
-const NIGHT_START_MINUTE: u32 = 23 * 60;
-const NIGHT_END_MINUTE: u32 = 8 * 60;
 
 #[derive(Debug, Clone)]
 struct PendingTurn {
@@ -702,17 +700,28 @@ fn apply_judgement(turn: &PendingTurn, judgement: TurnJudgement) {
     }
 }
 
-/// Night hours for unsolicited own-promise follow-ups (23:00–08:00 local),
-/// unioned with configured outgoing call quiet hours when set.
+/// 不主动开口的时段：她睡着或犯困（`crate::circadian`，连续状态，取代原先写死的
+/// 23:00–08:00），并上 `qq_call.outgoing_quiet_hours` 这一显式覆盖。
+///
+/// `now` 只用于判显式静默时段；作息永远读她此刻的真实状态。
 #[must_use]
 pub(crate) fn in_night_hours(now: DateTime<Local>) -> bool {
+    night_from(
+        crate::circadian::outreach_suppressed(),
+        configured_quiet(now),
+    )
+}
+
+fn configured_quiet(now: DateTime<Local>) -> bool {
     let minute = now.hour() * 60 + now.minute();
-    let in_default_night = !(NIGHT_END_MINUTE..NIGHT_START_MINUTE).contains(&minute);
-    let in_configured = crate::config::get()
+    crate::config::get()
         .qq_call()
         .outgoing_quiet_hours()
-        .is_some_and(|hours| hours.contains_minute(minute));
-    in_default_night || in_configured
+        .is_some_and(|hours| hours.contains_minute(minute))
+}
+
+const fn night_from(circadian_suppressed: bool, configured_quiet: bool) -> bool {
+    circadian_suppressed || configured_quiet
 }
 
 #[must_use]
@@ -826,41 +835,11 @@ mod tests {
     }
 
     #[test]
-    fn night_hours_cover_late_evening_and_early_morning() {
-        let evening = Local::now()
-            .date_naive()
-            .and_hms_opt(23, 30, 0)
-            .unwrap()
-            .and_local_timezone(Local)
-            .single()
-            .or_else(|| {
-                Local::now()
-                    .date_naive()
-                    .and_hms_opt(23, 30, 0)
-                    .unwrap()
-                    .and_local_timezone(Local)
-                    .earliest()
-            });
-        if let Some(evening) = evening {
-            assert!(in_night_hours(evening));
-        }
-        let afternoon = Local::now()
-            .date_naive()
-            .and_hms_opt(15, 0, 0)
-            .unwrap()
-            .and_local_timezone(Local)
-            .single()
-            .or_else(|| {
-                Local::now()
-                    .date_naive()
-                    .and_hms_opt(15, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(Local)
-                    .earliest()
-            });
-        if let Some(afternoon) = afternoon {
-            assert!(!in_night_hours(afternoon));
-        }
+    fn night_is_circadian_state_unioned_with_explicit_quiet_hours() {
+        assert!(!super::night_from(false, false));
+        assert!(super::night_from(true, false), "睡着/犯困就不主动");
+        assert!(super::night_from(false, true), "显式静默时段照样生效");
+        assert!(super::night_from(true, true));
     }
 
     #[test]

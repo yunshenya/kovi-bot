@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! M13 + M16-M18 wake triggering for the reserved2 engine: which incoming message wakes
+//! the agent and why, wake priority, batch window and the per-minute/per-hour
+//! wake rate gate. Ported from surfcore `src/bridge.js` (59ec306).
+//!
+//! The persona-specific "is this about the AI" vocabulary is the only part
+//! that is not hard-coded: surfcore bakes 小鲸鱼/DeepSeek words into
+//! `isDirectedAtAi`; here that pattern is an [`AddressMatcher`] field. The
+//! default reproduces surfcore exactly (used by the parity tests); the 芸汐
+//! role pack supplies its own (`assets/characters/yunxi/character.json`).
+
+use std::sync::LazyLock;
+
+use fancy_regex::Regex;
+
+use crate::js::{self, Val};
+use crate::rng::Rng;
+
+/// `WAKE_PRIORITY` — surfcore `src/bridge.js:13924`.
+pub const WAKE_PRIORITY: [(&str, f64); 12] = [
+    ("private", 100.0),
+    ("atMention", 90.0),
+    ("question", 80.0),
+    ("speaker", 75.0),
+    ("nameMention", 70.0),
+    ("keyword", 60.0),
+    ("anyMessage", 50.0),
+    ("replyCheck", 40.0),
+    ("timeout", 30.0),
+    ("history", 25.0),
+    ("backlog", 22.0),
+    ("proactiveCheck", 20.0),
+];
+
+/// `wakePriorityV2` — surfcore `src/bridge.js:13942`. Sub-typed reasons such
+/// as `keyword:芸汐` use their base name.
+pub fn wake_priority_v2(reason: &Val) -> f64 {
+    let s = reason.to_string_or_empty();
+    let base = s.split(':').next().unwrap_or("");
+    WAKE_PRIORITY
+        .iter()
+        .find(|(k, _)| *k == base)
+        .map_or(0.0, |(_, p)| *p)
+}
+
+/// Default batch window. surfcore `src/bridge.js:13989`.
+pub const BATCH_WINDOW_DEFAULT_MS: f64 = 8000.0;
+/// Minimum batch window. surfcore `src/bridge.js:13989`.
+pub const BATCH_WINDOW_MIN_MS: f64 = 1000.0;
+
+/// `Math.max(1000, Number(st.wakeConfig?.batchWindowMs) || 8000)` —
+/// surfcore `src/bridge.js:13989`.
+pub fn batch_window_ms(configured: &Val) -> f64 {
+    js::max(
+        BATCH_WINDOW_MIN_MS,
+        js::or_num(configured.to_number(), BATCH_WINDOW_DEFAULT_MS),
+    )
+}
+
+/// surfcore's AI-mention pattern in `isDirectedAtAi` — `src/bridge.js:11190`.
+/// Contains the 小鲸鱼 persona's names; kovi uses the 芸汐 pattern from the
+/// role pack instead.
+pub const SURFCORE_AI_MENTION_SOURCE: &str = r"deepseek|claude|chatgpt|gpt|肥鱼|小鲸鱼|鲸鱼|d指导|d老师|d师傅|深度求索|\bds\b|ai|人工智障|机器人|模型";
+
+macro_rules! re {
+    ($name:ident, $src:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| js::regex($src, ""));
+    };
+}
+
+// surfcore `src/bridge.js:11191-11200`
+re!(
+    CHALLENGE_RE,
+    "强|弱|行不行|能不能|会不会|是不是|一半|水平|垃圾|废物|白嫖|菜|不如|厉害|赢|输|比.*强|比.*弱"
+);
+re!(QUESTION_RE, r"[?？吗呢吧]|怎么|为什么|哪|谁");
+re!(
+    YOU_RE,
+    r"(你|您).{0,10}(吗|呢|？|\?|怎么|是不是|能不能|行不行|有没有|有|没有|比|不如|强|弱|一半|厉害|垃圾|菜|赢|输)"
+);
+re!(
+    YOU_START_RE,
+    "^(你|您)(是不是|行不行|能不能|会不会|觉得|有|没有)"
+);
+re!(
+    YOU_ARE_RE,
+    r"(你|您)是[^？?。！!]{0,14}(还是|或者|吗|么|？|\?)"
+);
+re!(
+    NUDGE_RE,
+    "怎么不说话|人呢|回我|说话啊|理我|别装死|在不在|装死|说话"
+);
+re!(SHORT_KW_RE, "^[a-z0-9]+$");
+
+/// Persona-dependent address detection (`isDirectedAtAi`,
+/// `isDirectAddress`, the keyword part of `evaluateWakeTriggerV2`).
+#[derive(Debug)]
+pub struct AddressMatcher {
+    ai_mention: Regex,
+    /// `cfg.social.mustReplyKeywords` — surfcore `src/bridge.js:11180`.
+    pub must_reply_keywords: Vec<String>,
+}
+
+impl AddressMatcher {
+    /// `ai_mention_source` is a JS regex source (no flags), tested against the
+    /// lower-cased text.
+    pub fn new(ai_mention_source: &str, must_reply_keywords: Vec<String>) -> AddressMatcher {
+        AddressMatcher {
+            ai_mention: js::regex(ai_mention_source, ""),
+            must_reply_keywords,
+        }
+    }
+
+    /// The matcher surfcore ships (parity reference).
+    pub fn surfcore_default(must_reply_keywords: Vec<String>) -> AddressMatcher {
+        AddressMatcher::new(SURFCORE_AI_MENTION_SOURCE, must_reply_keywords)
+    }
+
+    /// `isDirectedAtAi` — surfcore `src/bridge.js:11188`.
+    pub fn is_directed_at_ai(&self, text: &Val) -> bool {
+        let lower = text.to_string_or_empty().to_lowercase();
+        let ai_mention = js::test(&self.ai_mention, &lower);
+        let challenge = js::test(&CHALLENGE_RE, &lower);
+        let question = js::test(&QUESTION_RE, &lower);
+        if ai_mention && (question || challenge) {
+            return true;
+        }
+        js::test(&YOU_RE, &lower)
+            || js::test(&YOU_START_RE, &lower)
+            || js::test(&YOU_ARE_RE, &lower)
+            || js::test(&NUDGE_RE, &lower)
+    }
+
+    /// `isDirectAddress` — surfcore `src/bridge.js:11174`. `self_nickname` is
+    /// compared as given (surfcore keeps it lower-cased at startup).
+    pub fn is_direct_address(
+        &self,
+        text: &Val,
+        self_id: &Val,
+        kind: &str,
+        self_nickname: &str,
+    ) -> bool {
+        if kind != "group" {
+            return true;
+        }
+        let lower = text.to_string_or_empty().to_lowercase();
+        let self_id = self_id.to_string_or_empty();
+        if !self_id.is_empty() && lower.contains(&format!("@{self_id}")) {
+            return true;
+        }
+        if !self_nickname.is_empty() && lower.contains(self_nickname) {
+            return true;
+        }
+        if self
+            .must_reply_keywords
+            .iter()
+            .any(|kw| lower.contains(&kw.to_lowercase()))
+        {
+            return true;
+        }
+        self.is_directed_at_ai(text)
+    }
+
+    /// `evaluateWakeTriggerV2` — surfcore `src/bridge.js:13280`. Returns the
+    /// wake reason, or `None` when the message should not wake the agent.
+    /// `triggers` is `st.wakeConfig.triggers`; `event` the OneBot event;
+    /// `large` the group-tier verdict.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_wake_trigger_v2(
+        &self,
+        triggers: &Val,
+        event: &Val,
+        kind: &str,
+        plain: &Val,
+        quote_target_is_self: bool,
+        large: bool,
+        self_nickname: &str,
+        rng: &mut dyn Rng,
+    ) -> Option<String> {
+        if kind == "private" {
+            return Some("private".into());
+        }
+        let tr = triggers;
+        if tr.get("anyMessage").truthy() && !large {
+            return Some("anyMessage".into());
+        }
+        if tr.get("atMention").truthy() {
+            let self_id = event.get("self_id").or(&Val::str("")).to_js_string();
+            let at_self = event.get("message").as_array().is_some_and(|segs| {
+                segs.iter().any(|s| {
+                    s.get("type").as_str() == Some("at")
+                        && s.get("data").get("qq").to_js_string() == self_id
+                })
+            });
+            if at_self || quote_target_is_self {
+                return Some("atMention".into());
+            }
+        }
+        if tr.get("nameMention").truthy() && !self_nickname.is_empty() {
+            let lower = plain.to_string_or_empty().to_lowercase();
+            if lower.contains(&self_nickname.to_lowercase()) {
+                return Some("nameMention".into());
+            }
+        }
+        if !large && let Some(keywords) = tr.get("keywords").as_array().filter(|k| !k.is_empty()) {
+            {
+                let lower = plain.to_string_or_empty().to_lowercase();
+                for kw in keywords {
+                    let kw_str = kw.to_string_or_empty().to_lowercase();
+                    if kw_str.is_empty() {
+                        continue;
+                    }
+                    let hit = if js::test(&SHORT_KW_RE, &kw_str) && kw_str.len() <= 4 {
+                        js::test(&js::regex(&format!(r"\b{kw_str}\b"), "i"), &lower)
+                    } else {
+                        lower.contains(&kw_str)
+                    };
+                    if hit {
+                        return Some(format!("keyword:{}", kw.to_js_string()));
+                    }
+                }
+            }
+        }
+        if !large && tr.get("question").truthy() && self.is_directed_at_ai(plain) {
+            return Some("question".into());
+        }
+        if let Some(ids) = tr.get("speakerIds").as_array().filter(|i| !i.is_empty()) {
+            let speaker = event
+                .get("user_id")
+                .or(event.get("sender").get("user_id"))
+                .or(&Val::str(""))
+                .to_js_string();
+            if !speaker.is_empty() && ids.iter().any(|id| id.to_js_string() == speaker) {
+                let sender = event.get("sender");
+                let label = if sender.get("card").truthy() {
+                    sender.get("card").to_js_string()
+                } else if sender.get("nickname").truthy() {
+                    sender.get("nickname").to_js_string()
+                } else {
+                    speaker
+                };
+                return Some(format!("speaker:{label}"));
+            }
+        }
+        let p = tr.get("probability").to_number();
+        if !large && p > 0.0 && rng.random() < p {
+            return Some("probability".into());
+        }
+        None
+    }
+}
+
+/// Outcome of the wake rate gate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RateGate {
+    Pass,
+    /// Over the limit: retry after this many ms (never dropped).
+    Deferred {
+        retry_in_ms: f64,
+    },
+}
+
+/// One-minute window. surfcore `src/bridge.js:13756`.
+pub const RATE_MINUTE_MS: f64 = 60_000.0;
+/// One-hour window. surfcore `src/bridge.js:13757`.
+pub const RATE_HOUR_MS: f64 = 3_600_000.0;
+/// Retry slop after the oldest wake leaves the window. surfcore `src/bridge.js:13765`.
+pub const RATE_RETRY_SLOP_MS: f64 = 500.0;
+/// Retry wait clamp. surfcore `src/bridge.js:13772`.
+pub const RATE_RETRY_MIN_MS: f64 = 1000.0;
+pub const RATE_RETRY_MAX_MS: f64 = 60_000.0;
+pub const RATE_RETRY_FALLBACK_MS: f64 = 5000.0;
+
+/// Rate-limit gate of `sendWakePromptV2` — surfcore `src/bridge.js:13753-13792`.
+/// `token_guard` is the merged raw token-guard config (`enabled`,
+/// `directBypassGap` checked with `!== false`).
+pub fn rate_limit_gate_v2(
+    wake_times: &[f64],
+    now: f64,
+    max_per_minute: &Val,
+    max_per_hour: &Val,
+    direct_wake: bool,
+    token_guard: &Val,
+) -> RateGate {
+    let max_min = js::or_num(max_per_minute.to_number(), 0.0);
+    let max_hour = js::or_num(max_per_hour.to_number(), 0.0);
+    let within = |w: f64| -> Vec<f64> {
+        let mut v: Vec<f64> = wake_times.iter().copied().filter(|t| now - t < w).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    };
+    let recent_min = within(RATE_MINUTE_MS);
+    let recent_hour = within(RATE_HOUR_MS);
+    let direct_bypass = direct_wake
+        && !token_guard.get("enabled").is_false()
+        && !token_guard.get("directBypassGap").is_false();
+    let min_hit = max_min > 0.0 && recent_min.len() as f64 >= max_min;
+    let hour_hit = max_hour > 0.0 && recent_hour.len() as f64 >= max_hour;
+    if direct_bypass || !(min_hit || hour_hit) {
+        return RateGate::Pass;
+    }
+    let mut retry = 0.0_f64;
+    if min_hit && let Some(first) = recent_min.first() {
+        retry = js::max(retry, RATE_MINUTE_MS - (now - first) + RATE_RETRY_SLOP_MS);
+    }
+    if hour_hit && let Some(first) = recent_hour.first() {
+        retry = js::max(retry, RATE_HOUR_MS - (now - first) + RATE_RETRY_SLOP_MS);
+    }
+    let wait = js::min(
+        RATE_RETRY_MAX_MS,
+        js::max(
+            RATE_RETRY_MIN_MS,
+            js::or_num(js::round(retry), RATE_RETRY_FALLBACK_MS),
+        ),
+    );
+    RateGate::Deferred { retry_in_ms: wait }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::SeqRng;
+
+    #[test]
+    fn priorities() {
+        assert_eq!(wake_priority_v2(&Val::str("keyword:芸汐")), 60.0);
+        assert_eq!(wake_priority_v2(&Val::Null), 0.0);
+        assert_eq!(batch_window_ms(&Val::Num(10.0)), 1000.0);
+        assert_eq!(batch_window_ms(&Val::Undefined), 8000.0);
+    }
+
+    #[test]
+    fn yunxi_matcher() {
+        let m = AddressMatcher::new("芸汐|云汐|ai", vec!["在吗".into()]);
+        assert!(m.is_directed_at_ai(&Val::str("芸汐你怎么看")));
+        assert!(m.is_direct_address(&Val::str("在吗"), &Val::Undefined, "group", ""));
+        assert!(!m.is_direct_address(&Val::str("今天天气不错"), &Val::Undefined, "group", ""));
+    }
+
+    #[test]
+    fn rate_gate_defers() {
+        let now = 1_000_000.0;
+        let g = rate_limit_gate_v2(
+            &[now - 10_000.0],
+            now,
+            &Val::Num(1.0),
+            &Val::Undefined,
+            false,
+            &Val::obj(),
+        );
+        assert_eq!(
+            g,
+            RateGate::Deferred {
+                retry_in_ms: 50_500.0
+            }
+        );
+        let mut rng = SeqRng::default();
+        let m = AddressMatcher::surfcore_default(vec![]);
+        let r = m.evaluate_wake_trigger_v2(
+            &Val::obj(),
+            &Val::obj(),
+            "group",
+            &Val::str("x"),
+            false,
+            false,
+            "",
+            &mut rng,
+        );
+        assert_eq!(r, None);
+    }
+}

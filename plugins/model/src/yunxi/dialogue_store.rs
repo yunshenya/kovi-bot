@@ -38,10 +38,24 @@
 use chrono::{DateTime, Duration, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
-use yunxi_core::{ConversationId, MemoryScope};
+use yunxi_core::{ConversationId, ConversationKind, MemoryScope};
 
 /// 表名。手工排查与擦除都要用它，集中一处。
 pub(super) const TABLE: &str = "yunxi_dialogue_samples";
+
+/// 训练语料：那一轮她看到什么、回了什么。卫生门禁、健康检查、LoRA 导出
+/// 都以这个 purpose 为分母——旁路身份行不许混进来。
+pub(crate) const CORE_TURN_PURPOSE: &str = "core_turn";
+
+/// 每条入站群消息都写一行，包括 `observe_only` / 沉默。
+///
+/// 训练导出与卫生门禁会跳过。Shadow 从 `context` 里读 `speaker_id` /
+/// `speaker_qq` / 名字，这样她没开口时也能给 `y_self` 对齐发言人。
+pub(crate) const SPEAKER_ATTRIBUTION_PURPOSE: &str = "speaker_attribution";
+
+/// `reply` 有 `CHECK (octet_length BETWEEN 1 AND …)`，沉默行也得有一个字节。
+/// 这不是她说的话。
+pub(crate) const SPEAKER_ATTRIBUTION_REPLY: &str = "-";
 
 /// 单条正文的字节上限。
 ///
@@ -139,6 +153,46 @@ pub(crate) struct DialogueSample {
     pub(crate) reply: String,
 }
 
+/// 群聊入站才记发言人。私聊对端本就已知；`y_self` 缺的是群里旁观那一批。
+#[must_use]
+pub(crate) const fn records_speaker_on_inbound(kind: ConversationKind) -> bool {
+    matches!(kind, ConversationKind::Group)
+}
+
+/// 旁观群消息的 ChatTurn JSON。
+///
+/// 字段与群消息 data 块相同（`speaker_id` / `speaker_qq` / `speaker_card` /
+/// `speaker_nickname`），Shadow 按开口样本同一套键来解析。`content` 是入站
+/// 正文，超长时截到 [`MAX_SAMPLE_TEXT_BYTES`]。
+pub(crate) fn speaker_attribution_context(
+    speaker_id: &str,
+    speaker_qq: i64,
+    speaker_card: &str,
+    speaker_nickname: &str,
+    content: &str,
+) -> Result<String, serde_json::Error> {
+    let mut content = content.to_owned();
+    loop {
+        let payload = serde_json::json!({
+            "speaker_id": speaker_id,
+            "speaker_qq": speaker_qq,
+            "speaker_card": speaker_card,
+            "speaker_nickname": speaker_nickname,
+            "content": content,
+        });
+        let encoded = serde_json::to_string(&serde_json::json!([{
+            "role": "data",
+            "content": payload.to_string(),
+        }]))?;
+        if encoded.len() <= MAX_SAMPLE_TEXT_BYTES || content.is_empty() {
+            return Ok(encoded);
+        }
+        let chars = content.chars().count();
+        let keep = chars.saturating_sub((chars / 8).max(1));
+        content = content.chars().take(keep).collect();
+    }
+}
+
 /// 落一轮的样本（一条气泡一行）。调用方负责 best-effort。
 ///
 /// 一个事务写完：半轮样本会让"这一轮她说了几条"变成一个说不清的数。
@@ -189,10 +243,12 @@ pub(crate) async fn recent_for_export(
     let rows = query(&format!(
         "SELECT occurred_at, scope_id, turn_id, purpose, policy_version, context, reply
          FROM {TABLE}
+         WHERE purpose = $2
          ORDER BY occurred_at DESC
          LIMIT $1"
     ))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .bind(CORE_TURN_PURPOSE)
     .fetch_all(pool)
     .await?;
     let mut samples = Vec::with_capacity(rows.len());
@@ -207,7 +263,7 @@ pub(crate) async fn recent_for_export(
             occurred_at: row.get("occurred_at"),
             conversation_id: ConversationId::from_uuid(scope_id),
             turn_id: row.get("turn_id"),
-            purpose: "core_turn",
+            purpose: CORE_TURN_PURPOSE,
             policy_version: row.get("policy_version"),
             context: row.get("context"),
             reply: row.get("reply"),
@@ -216,21 +272,46 @@ pub(crate) async fn recent_for_export(
     Ok(samples)
 }
 
-/// 按保留期清理。`retention_days <= 0` 表示"不清理"。
+/// 开口语料的保留期清理：旁观身份行不走这条。
+fn prune_visible_samples_sql() -> String {
+    format!("DELETE FROM {TABLE} WHERE occurred_at < $1 AND purpose <> $2")
+}
+
+/// 旁观身份行自己的保留期清理。
+fn prune_speaker_attribution_sql() -> String {
+    format!("DELETE FROM {TABLE} WHERE occurred_at < $1 AND purpose = $2")
+}
+
+/// 按保留期清理。任一窗 `<= 0` 表示**那一类**不清理。
+///
+/// 开口语料与旁观身份行分窗：身份行只给 shadow 对齐发言人，默认更短，
+/// 不能跟 30 天训练语料绑死。维护轮一次调用两边都扫。
 pub(super) async fn prune(
     pool: &PgPool,
     now: DateTime<Utc>,
     retention_days: i64,
+    speaker_attribution_retention_days: i64,
 ) -> Result<u64, sqlx_core::error::Error> {
-    if retention_days <= 0 {
-        return Ok(0);
+    let mut deleted = 0u64;
+    if retention_days > 0 {
+        let cutoff = now - Duration::days(retention_days);
+        let outcome = query(&prune_visible_samples_sql())
+            .bind(cutoff)
+            .bind(SPEAKER_ATTRIBUTION_PURPOSE)
+            .execute(pool)
+            .await?;
+        deleted += outcome.rows_affected();
     }
-    let cutoff = now - Duration::days(retention_days);
-    let outcome = query(&format!("DELETE FROM {TABLE} WHERE occurred_at < $1"))
-        .bind(cutoff)
-        .execute(pool)
-        .await?;
-    Ok(outcome.rows_affected())
+    if speaker_attribution_retention_days > 0 {
+        let cutoff = now - Duration::days(speaker_attribution_retention_days);
+        let outcome = query(&prune_speaker_attribution_sql())
+            .bind(cutoff)
+            .bind(SPEAKER_ATTRIBUTION_PURPOSE)
+            .execute(pool)
+            .await?;
+        deleted += outcome.rows_affected();
+    }
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -337,7 +418,7 @@ mod tests {
                 .expect("stale");
 
                 // 保留期 0 = 不清理：返回 0，**而且超期那行必须还在**。
-                assert_eq!(prune(&pool, now, 0).await.expect("noop"), 0);
+                assert_eq!(prune(&pool, now, 0, 0).await.expect("noop"), 0);
                 let after_noop: i64 =
                     query_scalar(&format!("SELECT COUNT(*) FROM {TABLE} WHERE turn_id = $1"))
                         .bind(&turn_id)
@@ -347,7 +428,7 @@ mod tests {
                 assert_eq!(after_noop, 3, "保留期 0 表示不清理：超期那行也必须留着");
 
                 // 换成 30 天，超期的走掉、期内的留下。
-                assert!(prune(&pool, now, 30).await.expect("prune") >= 1);
+                assert!(prune(&pool, now, 30, 14).await.expect("prune") >= 1);
                 let remaining: i64 =
                     query_scalar(&format!("SELECT COUNT(*) FROM {TABLE} WHERE turn_id = $1"))
                         .bind(&turn_id)
@@ -451,6 +532,190 @@ mod export_reader_tests {
                     .execute(&pool)
                     .await
                     .expect("should clean up");
+            });
+    }
+}
+
+#[cfg(test)]
+mod speaker_attribution_tests {
+    use super::*;
+
+    #[test]
+    fn silent_group_context_carries_speaker_identity_and_stays_decodable() {
+        let context = speaker_attribution_context(
+            "person-uuid",
+            2_515_950_976,
+            "张三",
+            "不忻",
+            "今天天气不错",
+        )
+        .expect("encode");
+        let turns = crate::yunxi::corpus_export::decode_turns(&context).expect("ChatTurn JSON");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].role, "data");
+        let payload: serde_json::Value =
+            serde_json::from_str(&turns[0].content).expect("inner speaker JSON");
+        assert_eq!(payload["speaker_id"], "person-uuid");
+        assert_eq!(payload["speaker_qq"], 2_515_950_976_i64);
+        assert_eq!(payload["speaker_card"], "张三");
+        assert_eq!(payload["speaker_nickname"], "不忻");
+        assert_eq!(payload["content"], "今天天气不错");
+        assert!(
+            context.len() <= MAX_SAMPLE_TEXT_BYTES,
+            "must fit the table CHECK"
+        );
+    }
+
+    #[test]
+    fn only_group_inbound_is_attributed() {
+        assert!(records_speaker_on_inbound(ConversationKind::Group));
+        assert!(!records_speaker_on_inbound(ConversationKind::Direct));
+        assert!(!records_speaker_on_inbound(ConversationKind::System));
+    }
+
+    #[test]
+    fn oversized_inbound_text_is_truncated_to_the_column_budget() {
+        let huge = "字".repeat(80_000);
+        let context = speaker_attribution_context("id", 1, "", "", &huge).expect("encode");
+        assert!(
+            context.len() <= MAX_SAMPLE_TEXT_BYTES,
+            "got {} bytes",
+            context.len()
+        );
+        crate::yunxi::corpus_export::decode_turns(&context).expect("still ChatTurn JSON");
+    }
+
+    #[test]
+    fn prune_sql_puts_speaker_attribution_on_its_own_window() {
+        let samples = prune_visible_samples_sql();
+        let attribution = prune_speaker_attribution_sql();
+        assert!(
+            samples.contains("purpose <> $2"),
+            "开口语料清理不能误删身份行：{samples}"
+        );
+        assert!(
+            attribution.contains("purpose = $2"),
+            "身份行必须走自己的 DELETE：{attribution}"
+        );
+        assert_ne!(samples, attribution);
+    }
+
+    /// 20 天前的身份行该走、同期开口语料该留；40 天前的开口语料才走。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn speaker_attribution_rows_age_out_on_their_own_window() {
+        use sqlx_postgres::PgPoolOptions;
+
+        fn sample(
+            at: DateTime<Utc>,
+            conversation_id: ConversationId,
+            turn_id: &str,
+            purpose: &'static str,
+            reply: &str,
+        ) -> DialogueSample {
+            DialogueSample {
+                occurred_at: at,
+                conversation_id,
+                turn_id: turn_id.to_owned(),
+                purpose,
+                policy_version: yunxi_core::REPLAY_POLICY_VERSION.to_owned(),
+                context: "user: 在吗".to_owned(),
+                reply: reply.to_owned(),
+            }
+        }
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                initialize_schema(&pool).await.expect("should initialize");
+
+                let now = Utc::now();
+                let conversation_id = ConversationId::new();
+                let turn_id = format!("attr-{}", uuid::Uuid::new_v4().simple());
+                append(
+                    &pool,
+                    &[
+                        sample(
+                            now - Duration::days(20),
+                            conversation_id,
+                            &turn_id,
+                            CORE_TURN_PURPOSE,
+                            "二十天前开口",
+                        ),
+                        sample(
+                            now - Duration::days(20),
+                            conversation_id,
+                            &turn_id,
+                            SPEAKER_ATTRIBUTION_PURPOSE,
+                            SPEAKER_ATTRIBUTION_REPLY,
+                        ),
+                        sample(
+                            now - Duration::days(7),
+                            conversation_id,
+                            &turn_id,
+                            SPEAKER_ATTRIBUTION_PURPOSE,
+                            SPEAKER_ATTRIBUTION_REPLY,
+                        ),
+                        sample(
+                            now - Duration::days(40),
+                            conversation_id,
+                            &turn_id,
+                            CORE_TURN_PURPOSE,
+                            "四十天前开口",
+                        ),
+                    ],
+                )
+                .await
+                .expect("append mixed fixtures");
+
+                assert_eq!(
+                    prune(&pool, now, 0, 0).await.expect("both windows off"),
+                    0,
+                    "两个窗都是 0 时一类都不删"
+                );
+
+                let removed = prune(&pool, now, 30, 14).await.expect("split prune");
+                assert!(
+                    removed >= 2,
+                    "至少删掉超期身份行 + 超期开口行，实际 {removed}"
+                );
+
+                let remaining: Vec<(String, String)> = {
+                    use sqlx_core::row::Row;
+                    query(&format!(
+                        "SELECT purpose, reply FROM {TABLE} WHERE turn_id = $1 ORDER BY reply"
+                    ))
+                    .bind(&turn_id)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("remaining")
+                    .into_iter()
+                    .map(|row| (row.get("purpose"), row.get("reply")))
+                    .collect()
+                };
+                assert_eq!(
+                    remaining,
+                    vec![
+                        (
+                            SPEAKER_ATTRIBUTION_PURPOSE.to_owned(),
+                            SPEAKER_ATTRIBUTION_REPLY.to_owned()
+                        ),
+                        (CORE_TURN_PURPOSE.to_owned(), "二十天前开口".to_owned()),
+                    ],
+                    "20 天开口留下、7 天身份留下；20 天身份与 40 天开口走掉"
+                );
+
+                query(&format!("DELETE FROM {TABLE} WHERE turn_id = $1"))
+                    .bind(&turn_id)
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
             });
     }
 }

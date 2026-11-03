@@ -180,6 +180,100 @@ pub(crate) async fn pace_first_bubble(
     wait_ms
 }
 
+/// **纯函数**：两条气泡之间该等多久（毫秒）。
+///
+/// 与 [`reply_pacing_target_ms`] 同一形状，但**只算打字**——第二条不再"读"一遍对方
+/// 那条消息，只按这一条要打多少字来停，再加调用方摇出来的抖动，夹到
+/// `[bubble_min_ms, bubble_max_ms]`。
+///
+/// 只对私聊生效（调用方负责按场景决定调不调它）；群聊气泡之间的间隔仍走
+/// `message_actions::follow_up_delay`，群聊行为不变。关掉这一节时返回 0：
+/// 与第一条停顿同一语义，`enabled = false` = 完全不配速。
+#[must_use]
+pub(crate) fn inter_bubble_delay_ms(
+    config: &ReplyPacingConfig,
+    reply_chars: usize,
+    jitter_ms: i64,
+) -> u64 {
+    if !config.enabled() {
+        return 0;
+    }
+    let typed = config
+        .bubble_type_ms_per_char()
+        .saturating_mul(u64::try_from(reply_chars).unwrap_or(u64::MAX));
+    let raw = typed as i64 + jitter_ms;
+    raw.clamp(config.bubble_min_ms() as i64, config.bubble_max_ms() as i64) as u64
+}
+
+/// 气泡间延迟的抖动范围（毫秒）。抽成常量是为了让用例能钉住"真的在抖"而不靠魔法数。
+const INTER_BUBBLE_JITTER_RANGE_MS: std::ops::RangeInclusive<i64> = -120..=240;
+
+/// 第二条及之后的气泡之前等一等（按字数 + 抖动），并留一行读数。
+///
+/// 与 [`pace_first_bubble`] 同样是真的 `sleep`，调用点同样要在"这条确实要发"之后。
+/// `source` 进日志区分两条链路（`core` / `host`）。
+pub(crate) async fn pace_subsequent_bubble(
+    config: &ReplyPacingConfig,
+    scope: ReplyScope,
+    reply_chars: usize,
+    source: &'static str,
+) -> u64 {
+    let jitter_ms = {
+        use rand::RngExt;
+        rand::rng().random_range(INTER_BUBBLE_JITTER_RANGE_MS)
+    };
+    let wait_ms = inter_bubble_delay_ms(config, reply_chars, jitter_ms);
+    if wait_ms == 0 {
+        return 0;
+    }
+    kovi::log::info!(
+        "回复配速（气泡间）：本条 {reply_chars} 字 → 等 {wait_ms} ms（来源 {source}，作用域 {scope:?}）",
+    );
+    kovi::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    wait_ms
+}
+
+/// "这个会话刚刚发过一条气泡"的登记表：Core 那条链路一次回合里逐条发气泡，
+/// 每条都进 `execute_expression`，手里没有"这是第几条"的下标——靠这张表认出
+/// "第一条已经发过、这一条是后续"，于是改走气泡间延迟而不是再读一遍。
+///
+/// 与 `INBOUND` 同一纪律：有保留期与容量上限，过期即失效。
+const BUBBLE_SENT_TTL: Duration = Duration::from_secs(120);
+
+static LAST_BUBBLE_SENT: LazyLock<Mutex<HashMap<ReplyScope, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 一条气泡发出之后记一笔（调用点在发送成功之后）。
+pub(crate) async fn note_bubble_sent(scope: ReplyScope) {
+    let now = Instant::now();
+    let mut sent = LAST_BUBBLE_SENT.lock().await;
+    if sent.len() >= INBOUND_MAX_SCOPES {
+        sent.retain(|_, at| now.saturating_duration_since(*at) < BUBBLE_SENT_TTL);
+    }
+    sent.insert(scope, now);
+}
+
+/// 这个会话在 [`BUBBLE_SENT_TTL`] 内刚发过一条气泡吗？Core 那条链路用它区分第一条
+/// 与后续条。入站一条新消息时也要清掉它（见 [`clear_bubble_sent`]），免得下一轮的
+/// 第一条被当成上一轮的后续。
+pub(crate) async fn recent_bubble_sent(scope: ReplyScope) -> bool {
+    let now = Instant::now();
+    let mut sent = LAST_BUBBLE_SENT.lock().await;
+    let Some(at) = sent.get(&scope).copied() else {
+        return false;
+    };
+    if now.saturating_duration_since(at) >= BUBBLE_SENT_TTL {
+        sent.remove(&scope);
+        return false;
+    }
+    true
+}
+
+/// 清掉这个会话"刚发过气泡"的登记。入站一条新消息时调用：新的一轮从第一条起算。
+pub(crate) async fn clear_bubble_sent(scope: ReplyScope) {
+    LAST_BUBBLE_SENT.lock().await.remove(&scope);
+}
+
 /// 私聊里"她正在输入…"：**一个会自己停的刷新器**。
 ///
 /// # 真机实测（2026-09-26，用探针直连 NapCat 验的）
@@ -438,6 +532,46 @@ mod tests {
             reply_pacing_target_ms(&off, &personality("neutral"), Some(500), 60, 0),
             0
         );
+        assert_eq!(
+            super::inter_bubble_delay_ms(&off, 60, 0),
+            0,
+            "关掉配速时气泡间延迟也要是 0"
+        );
+    }
+
+    /// 气泡间延迟按"这一条要打多少字"算，且夹在上下限之间。
+    #[test]
+    fn inter_bubble_delay_grows_with_this_bubble_and_clamps() {
+        let config = ReplyPacingConfig::default();
+        // 20 字 → 20 × 35 = 700ms，落在 [500, 4000] 中间。
+        assert_eq!(super::inter_bubble_delay_ms(&config, 20, 0), 700);
+        // 10 字 → 350ms，被下限 500 托住。
+        assert_eq!(super::inter_bubble_delay_ms(&config, 10, 0), 500);
+        // 200 字 → 7000ms，被上限 4000 截住。
+        assert_eq!(super::inter_bubble_delay_ms(&config, 200, 0), 4_000);
+        // 抖动真的参与：同样 20 字，+200ms 抖动落到 900。
+        assert_eq!(super::inter_bubble_delay_ms(&config, 20, 200), 900);
+        // 抖动也不会把结果推出上下限。
+        assert_eq!(super::inter_bubble_delay_ms(&config, 10, -10_000), 500);
+        assert_eq!(super::inter_bubble_delay_ms(&config, 200, 10_000), 4_000);
+    }
+
+    /// "刚发过一条气泡"的登记按作用域隔离、过期即失效，新一轮入站要清掉。
+    #[test]
+    fn bubble_sent_registry_is_scoped_expires_and_clears() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                use super::{clear_bubble_sent, note_bubble_sent, recent_bubble_sent};
+                assert!(!recent_bubble_sent(ReplyScope::Private(9_101)).await);
+                note_bubble_sent(ReplyScope::Private(9_101)).await;
+                assert!(recent_bubble_sent(ReplyScope::Private(9_101)).await);
+                // 别的会话不许借到这条登记。
+                assert!(!recent_bubble_sent(ReplyScope::Private(9_102)).await);
+                // 新一轮入站清掉它：下一条该被当成第一条。
+                clear_bubble_sent(ReplyScope::Private(9_101)).await;
+                assert!(!recent_bubble_sent(ReplyScope::Private(9_101)).await);
+            });
     }
 
     /// **协议契约**：点亮的那个值、以及 `user_id` 是字符串。

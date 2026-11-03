@@ -9,8 +9,12 @@
 pub(crate) use crate::config::group_interjection::GroupInterjectionConfig;
 use crate::config::memory::MemoryConfig;
 use crate::config::message_batch::MessageBatchConfig;
-use crate::config::mood::MoodConfig;
-pub use crate::config::proactive::{MotiveScoringConfig, ProactiveConfig};
+pub(crate) use crate::config::mood::MoodConfig;
+use crate::config::poke::PokeConfig;
+pub(crate) use crate::config::proactive::ParsedSpeakWindow;
+pub use crate::config::proactive::{
+    MotiveScoringConfig, ProactiveConfig, SpeakGateConfig, SpeakGateWindow,
+};
 use crate::config::prompt::Prompt;
 pub(crate) use crate::config::server::ServerConfig;
 use crate::config::topic::TopicConfig;
@@ -28,8 +32,10 @@ use tracing::info;
 mod admin;
 mod agent_runs;
 mod agent_tasks;
+mod circadian;
 mod cognition;
 mod cognitive_model;
+mod consent;
 mod episode;
 mod executive;
 mod expression;
@@ -38,19 +44,23 @@ mod gag_ledger;
 mod group_interjection;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
 pub use group_interjection::ShadowPromotionScope;
+mod bubble_shape;
 mod identity;
+mod later_followup;
 mod memory;
 mod message_batch;
 mod mind;
 mod mood;
+mod poke;
 mod proactive;
-mod prompt;
+pub(crate) mod prompt;
 mod qq_call;
 mod qq_sing;
 mod qq_sticker;
 mod qq_voice;
 mod reminders;
 mod reply_pacing;
+pub(crate) mod self_tune;
 mod server;
 mod shadow;
 mod silence;
@@ -65,15 +75,20 @@ mod world_sensors;
 pub use admin::AdminConfig;
 pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
+pub use bubble_shape::BubbleShapeConfig;
+pub use circadian::CircadianConfig;
 pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
+pub use consent::ConsentConfig;
 pub use episode::EpisodeConfig;
 pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
 pub use expression::ExpressionConfig;
 pub use feeling::FeelingConfig;
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
+pub use later_followup::LaterFollowupConfig;
 pub use mind::MindConfig;
+pub use poke::PokeStrategy;
 pub use qq_call::QqCallConfig;
 pub use qq_sing::QqSingConfig;
 pub use qq_sticker::QqStickerConfig;
@@ -81,7 +96,7 @@ pub use qq_voice::QqVoiceConfig;
 pub use reminders::ReminderConfig;
 pub use reply_pacing::ReplyPacingConfig;
 pub use server::ApiKeySource;
-pub use shadow::ShadowConfig;
+pub use shadow::{ShadowConfig, shadow_probe_off_warning};
 pub use silence::SilenceConfig;
 pub use tools::{McpServerConfig, ToolsConfig};
 pub use understanding::UnderstandingConfig;
@@ -99,12 +114,31 @@ static MODEL_CONFIG: LazyLock<Arc<RwLock<ModelConfig>>> = LazyLock::new(|| {
     ))
 });
 
+/// 社交引擎。`surf` 是 surfcore 机制的 1:1 移植（`plugins/surf`）。选 `surf`
+/// 时群聊/私聊交给 `surf_entry`（P6：落库、跑 agent，经现有 OneBot 发送）。
+/// 默认 `legacy` 不进入这条路径，也不会因此发出消息。
+#[derive(Debug, Deserialize, Serialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// 现有链路（默认）。
+    #[default]
+    Legacy,
+    /// surfcore 机制移植。`engine = "surf"` 时才会把排队消息发到 QQ。
+    Surf,
+}
+
 /// 模型配置结构体
 ///
 /// 包含机器人的所有配置信息，包括提示词和服务器配置
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 #[serde(default)]
 pub struct ModelConfig {
+    /// 社交引擎选择：`legacy`（现有链路，默认）或 `surf`（surfcore 机制移植，
+    /// 见 `plugins/surf`）。`legacy` 在拿 surf 会话锁之前返回。`surf` 还要
+    /// `[surf] stage` 不是 `off` 才会接手对应会话，见 `docs/surf-rollout.md`。
+    engine: Engine,
+    /// P8 灰度。缺省 `stage = "off"`，即使 `engine = "surf"` 也不接手会话。
+    surf: surf::rollout::RolloutConfig,
     /// Canonical Yunxi identity and owner mapping.
     identity: IdentityConfig,
     /// 提示词配置
@@ -119,6 +153,8 @@ pub struct ModelConfig {
     silence: SilenceConfig,
     /// Lasting feelings toward people / group atmosphere (speak + proactive).
     feeling: FeelingConfig,
+    /// 双过程睡眠模型（作息）。没有开关，一直运行。
+    circadian: CircadianConfig,
     /// Dated shared experiences (behavioral episodes). Kill switch included.
     episode: EpisodeConfig,
     /// 长期记忆与短期上下文配置
@@ -127,6 +163,8 @@ pub struct ModelConfig {
     mind: MindConfig,
     /// 连续消息气泡的本地合并配置
     message_batch: MessageBatchConfig,
+    /// QQ 戳一戳的醒来策略（立刻 / 并进下一条 / 只记录）。
+    poke: PokeConfig,
     /// 情绪缓存与自然漂移配置
     mood: MoodConfig,
     /// Core 接管回合的会话理解（情绪 / 兴趣 / 画像）配置
@@ -141,6 +179,10 @@ pub struct ModelConfig {
     reminders: ReminderConfig,
     /// 回复配速（第一条气泡之前的"读 + 打字"停顿）。
     reply_pacing: ReplyPacingConfig,
+    /// 私聊 / 群聊每轮气泡上限的默认值（未明确要求条数时）。
+    bubble_shape: BubbleShapeConfig,
+    /// "补一刀"：私聊发完一轮后低概率延时补一句。
+    later_followup: LaterFollowupConfig,
     /// 决策 shadow（反事实通道）的提问限额。
     shadow: ShadowConfig,
     /// 跨群问答任务配置。
@@ -174,6 +216,8 @@ pub struct ModelConfig {
     model: CognitiveModelConfig,
     /// 自带 Web 管理后台（配置 + 记忆）。
     admin: AdminConfig,
+    /// 高风险 QQ 动作的单次同意窗口。缺省即文档里的 10 分钟 / 5 分钟。
+    consent: ConsentConfig,
 }
 
 impl ModelConfig {
@@ -195,11 +239,17 @@ impl ModelConfig {
         };
         let config = Self::try_deserialize_config()?;
         config.validate()?;
+        surf::config_stamps::adopt_named(surf::config_stamps::MAIN_CONFIG, &Self::config_path());
+        surf::config_stamps::adopt_named(
+            surf::config_stamps::OVERRIDE_CONFIG,
+            &override_file_path(),
+        );
         Ok(config)
     }
 
     /// 验证配置的有效性
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.surf.validate()?;
         // 验证服务器配置
         self.server_config.validate()?;
 
@@ -211,10 +261,12 @@ impl ModelConfig {
         self.shadow.validate()?;
         self.silence.validate()?;
         self.feeling.validate()?;
+        self.circadian.validate()?;
         self.episode.validate()?;
         self.memory.validate()?;
         self.mind.validate()?;
         self.message_batch.validate()?;
+        self.poke.validate()?;
         self.mood.validate()?;
         self.understanding.validate()?;
         self.topic.validate()?;
@@ -222,6 +274,8 @@ impl ModelConfig {
         self.tools.validate()?;
         self.reminders.validate()?;
         self.reply_pacing.validate()?;
+        self.bubble_shape.validate()?;
+        self.later_followup.validate()?;
         self.agent_tasks.validate()?;
         self.agent_runs.validate()?;
         self.world_sensors.validate()?;
@@ -242,6 +296,7 @@ impl ModelConfig {
         self.cognition.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
+        self.consent.validate()?;
         if !self.vision.mcp_server().is_empty() && !self.tools.enabled() {
             return Err(anyhow::anyhow!(
                 "配置 vision.mcp_server 时必须启用 tools.enabled"
@@ -287,6 +342,10 @@ impl ModelConfig {
         &self.silence
     }
 
+    pub fn circadian(&self) -> &CircadianConfig {
+        &self.circadian
+    }
+
     pub fn feeling(&self) -> &FeelingConfig {
         &self.feeling
     }
@@ -305,6 +364,10 @@ impl ModelConfig {
 
     pub fn message_batch(&self) -> &MessageBatchConfig {
         &self.message_batch
+    }
+
+    pub fn poke(&self) -> &PokeConfig {
+        &self.poke
     }
 
     pub fn mood(&self) -> &MoodConfig {
@@ -329,6 +392,14 @@ impl ModelConfig {
 
     pub fn reply_pacing(&self) -> &ReplyPacingConfig {
         &self.reply_pacing
+    }
+
+    pub fn bubble_shape(&self) -> &BubbleShapeConfig {
+        &self.bubble_shape
+    }
+
+    pub fn later_followup(&self) -> &LaterFollowupConfig {
+        &self.later_followup
     }
 
     pub fn reminders(&self) -> &ReminderConfig {
@@ -446,8 +517,23 @@ impl ModelConfig {
         &self.model
     }
 
+    /// 配置的社交引擎（`engine = "legacy" | "surf"`）。legacy 时入站链路完全不变。
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    /// P8 灰度阶段和四个独立的后台开关。
+    pub fn surf_rollout(&self) -> &surf::rollout::RolloutConfig {
+        &self.surf
+    }
+
     pub fn admin(&self) -> &AdminConfig {
         &self.admin
+    }
+
+    #[must_use]
+    pub const fn consent(&self) -> &ConsentConfig {
+        &self.consent
     }
 
     fn create_default_config_file(config_path: &Path) -> anyhow::Result<()> {
@@ -611,7 +697,7 @@ mod unknown_key_tests {
         let main_path = dir.join("main.toml");
         std::fs::write(
             &main_path,
-            // 前两条是"写错段落"与"拼错名字"，第三条是已废弃但仍在结构里的键。
+            // 前两条是"写错段落"与"拼错名字"；群聊续聊上限是合法键。
             "[model]
 push_probability_percent = 35
 typo_field = 1
@@ -631,11 +717,7 @@ autonomous_conversation_group_max_turns = 1
             "写错段落的键必须被报出来：{keys:?}"
         );
         assert!(keys.contains(&"model.typo_field"), "拼错的键必须被报出来");
-        assert_eq!(
-            keys.len(),
-            2,
-            "已废弃但结构里保留的键不该被当成未知：{keys:?}"
-        );
+        assert_eq!(keys.len(), 2, "合法键不该被当成未知：{keys:?}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -850,6 +932,11 @@ pub fn sticker_library_path() -> PathBuf {
     }
 }
 
+/// 主配置文件路径。测试里优先用仓库根的 `bot.conf.toml`。
+pub fn main_config_path() -> PathBuf {
+    ModelConfig::config_path()
+}
+
 /// 把内存中的配置替换为给定实例。
 ///
 /// 只应由管理后台在「候选配置已经通过 `validate_candidate` 校验并原子落盘」
@@ -980,6 +1067,12 @@ pub fn shadow_ask_limits() -> Option<(u32, u32)> {
     Some((shadow.ask_burst(), shadow.ask_per_hour()))
 }
 
+/// 阳性对照的抽样百分比；配置没装好时返回 `None`（调用方按"不抽"处理）。
+pub fn shadow_positive_control_percent() -> Option<u8> {
+    let config = MODEL_CONFIG.read().ok()?;
+    Some(config.shadow().positive_control_percent())
+}
+
 pub fn promote_shadow_candidates_scope() -> ShadowPromotionScope {
     MODEL_CONFIG
         .read()
@@ -1012,11 +1105,79 @@ pub fn qq_sticker_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// 配置还没装好时返回 `None`，调用方用代码里的默认闸门。
+pub(crate) fn loaded_mood_config() -> Option<MoodConfig> {
+    MODEL_CONFIG.read().ok().map(|config| config.mood().clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ModelConfig, Prompt, ShadowPromotionScope};
     use config::{Config, FileFormat};
     use std::path::Path;
+
+    /// `engine` 缺省为 legacy；`surf` 可解析；其他值拒绝（P0 只解析）。
+    #[test]
+    fn engine_key_parses_and_defaults_to_legacy() {
+        use super::Engine;
+        let empty: ModelConfig = kovi::toml::from_str("").expect("空配置可解析");
+        assert_eq!(empty.engine(), Engine::Legacy);
+        let surf: ModelConfig = kovi::toml::from_str("engine = \"surf\"\n").expect("surf 可解析");
+        assert_eq!(surf.engine(), Engine::Surf);
+        let legacy: ModelConfig =
+            kovi::toml::from_str("engine = \"legacy\"\n").expect("legacy 可解析");
+        assert_eq!(legacy.engine(), Engine::Legacy);
+        assert!(kovi::toml::from_str::<ModelConfig>("engine = \"other\"\n").is_err());
+    }
+
+    /// 灰度缺省是 off，且 `engine = "surf"` 单独并不打开 tick。阶段值写错则拒绝解析。
+    #[test]
+    fn surf_stage_defaults_off_and_does_not_open_the_tick() {
+        use surf::rollout::RolloutStage;
+        let empty: ModelConfig = kovi::toml::from_str("").expect("空配置可解析");
+        assert_eq!(empty.engine(), super::Engine::Legacy);
+        assert_eq!(empty.surf_rollout().stage(), RolloutStage::Off);
+        assert!(!empty.surf_rollout().tick_open(false));
+        assert!(!empty.surf_rollout().tick_open(true));
+        assert!(empty.surf_rollout().purpose_enabled());
+        assert!(!empty.surf_rollout().greetings_enabled());
+        assert!(empty.surf_rollout().history_enabled());
+        assert!(!empty.surf_rollout().slang_auto_apply());
+
+        let owner: ModelConfig = kovi::toml::from_str(
+            "engine = \"surf\"\n[surf]\nstage = \"owner\"\npurpose_enabled = false\n",
+        )
+        .expect("owner 阶段可解析");
+        assert!(owner.surf_rollout().tick_open(true));
+        assert!(!owner.surf_rollout().tick_open(false));
+        assert!(owner.surf_rollout().claims_private(7, "7"));
+        assert!(!owner.surf_rollout().claims_group(1));
+        assert!(!owner.surf_rollout().purpose_enabled());
+        assert!(owner.surf_rollout().history_enabled());
+
+        let group: ModelConfig =
+            kovi::toml::from_str("[surf]\nstage = \"group\"\npilot_group = 99\n")
+                .expect("group 阶段可解析");
+        assert!(group.surf_rollout().claims_group(99));
+        assert!(!group.surf_rollout().claims_group(100));
+        assert!(group.surf_rollout().claims_private(5, "5"));
+        assert!(!group.surf_rollout().claims_private(6, "5"));
+
+        let full: ModelConfig =
+            kovi::toml::from_str("[surf]\nstage = \"full\"\n").expect("full 阶段可解析");
+        assert!(full.surf_rollout().claims_group(1));
+        assert!(full.surf_rollout().claims_private(1, ""));
+        assert!(
+            super::unknown_keys_in_source(
+                "engine = \"legacy\"\n[surf]\nstage = \"off\"\npilot_group = 0\npurpose_enabled = true\ngreetings_enabled = false\nhistory_enabled = true\nslang_auto_apply = false\n"
+            )
+            .is_empty()
+        );
+        assert!(kovi::toml::from_str::<ModelConfig>("[surf]\nstage = \"everyone\"\n").is_err());
+        let negative: ModelConfig =
+            kovi::toml::from_str("[surf]\npilot_group = -1\n").expect("负数仍能反序列化");
+        assert!(negative.surf_rollout().validate().is_err());
+    }
 
     /// 主配置写入必须叠加磁盘上的运行时覆盖——那才是写完重新加载会得到的配置。
     ///
@@ -1198,9 +1359,14 @@ mod tests {
         );
     }
 
-    /// 接续对话有短间隔且能活过这段等待；普通未点名插话仍然低频。
-    /// 2026-10-14 用户确认恢复自然接话，不能再把接续与随机插话一起限到两分钟。
-    /// 变异：接续间隔改回 120，或焦点 TTL 改成不超过接续间隔，均应失败。
+    /// **发布出去的群聊节奏必须仍然是"收着"的，而且三只表不能套反。**
+    ///
+    /// 未点名插话仍至少两分钟一条、概率不超过 15%、延后晋升不是 `all`。
+    /// 接续间隔是正数（0 会逐条接），并且短于焦点寿命和接续窗口，否则
+    /// 「正在跟这个人说话」的整段时间都坐在「还不许开口」里面。
+    /// 点名是短停顿，不是一分钟冷却。
+    ///
+    /// 变异：把 `continuation_reply_gap_secs` 改回 0，或改得 ≥ 焦点寿命 ⇒ 这条红。
     #[test]
     fn shipped_group_pacing_keeps_unsolicited_replies_rationed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1219,14 +1385,20 @@ mod tests {
             group
                 .validate()
                 .unwrap_or_else(|error| panic!("{name} 的群聊节奏配置自身不合法：{error}"));
+            let continuation_gap = group.effective_continuation_reply_gap_secs();
             assert!(
-                (1..=20).contains(&group.effective_continuation_reply_gap_secs()),
-                "{name}: 接续回复间隔应在 1–20 秒，当前 {0} 秒",
-                group.effective_continuation_reply_gap_secs(),
+                continuation_gap > 0,
+                "{name}: 接续间隔被放回 0——那是「每句都接」的主通道",
             );
             assert!(
-                group.continuation_focus_ttl_secs() > group.effective_continuation_reply_gap_secs(),
-                "{name}: 对话焦点必须活过接续回复间隔",
+                continuation_gap < group.continuation_focus_ttl_secs(),
+                "{name}: 接续间隔 {continuation_gap}s 不短于焦点 {}s，窗口在她能开口前就关了",
+                group.continuation_focus_ttl_secs(),
+            );
+            assert!(
+                continuation_gap < group.continuation_window_secs(),
+                "{name}: 接续间隔 {continuation_gap}s 不短于接续窗口 {}s",
+                group.continuation_window_secs(),
             );
             assert!(
                 group.reply_gap_secs() >= 120,
@@ -1235,13 +1407,68 @@ mod tests {
             );
             assert!(
                 group.continuation_window_secs() <= group.reply_gap_secs(),
-                "{name}: 接续窗口({}) 超过回复间隔({})——窗口会变成常开，低频抽样作废",
+                "{name}: 接续窗口({}) 超过未点名回复间隔({})——窗口会变成常开，低频抽样作废",
                 group.continuation_window_secs(),
                 group.reply_gap_secs(),
             );
             assert!(
                 group.promote_shadow_candidates() != ShadowPromotionScope::All,
                 "{name}: 延后晋升又开成 all 了——它会把「已经决定不接」的消息补回 Core",
+            );
+            let addressed_gap = group.effective_addressed_reply_gap_secs();
+            assert!(
+                (1..=30).contains(&addressed_gap),
+                "{name}: 点名停顿应是 1..=30 秒的短拍，现在是 {addressed_gap} 秒",
+            );
+            assert!(
+                group.response_probability_percent() <= 15,
+                "{name}: 未点名接话概率又抬到 {}%",
+                group.response_probability_percent(),
+            );
+            assert!(
+                group.group_max_output_tokens() <= 60,
+                "{name}: 群聊输出长度又放到 {} tokens",
+                group.group_max_output_tokens(),
+            );
+        }
+    }
+
+    /// 群里刚说完可以再补一句，而且这一拍是短的。0 句等于没有第二拍；
+    /// 把空闲或冷却抬回未点名的两分钟，补句又会和插话用同一只表。
+    #[test]
+    fn shipped_group_second_beat_is_one_short_turn() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["bot.conf.toml", "bot.conf.example.toml"] {
+            let path = root.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("读配置");
+            let config = Config::builder()
+                .add_source(config::File::from_str(&source, FileFormat::Toml))
+                .build()
+                .and_then(|config| config.try_deserialize::<ModelConfig>())
+                .unwrap_or_else(|error| panic!("{name} 应可反序列化：{error}"));
+            let proactive = config.proactive();
+            assert_eq!(
+                proactive.autonomous_conversation_group_max_turns(),
+                1,
+                "{name}: 群第二拍应恰好 1 句，现在是 {}",
+                proactive.autonomous_conversation_group_max_turns(),
+            );
+            assert!(
+                proactive.autonomous_conversation_group_idle_secs() <= 20,
+                "{name}: 群第二拍的安静窗口又长回 {} 秒",
+                proactive.autonomous_conversation_group_idle_secs(),
+            );
+            assert!(
+                proactive.autonomous_conversation_group_cooldown_secs()
+                    <= config
+                        .group_interjection()
+                        .effective_continuation_reply_gap_secs()
+                        .max(20),
+                "{name}: 群第二拍冷却 {} 秒长过接续间隔",
+                proactive.autonomous_conversation_group_cooldown_secs(),
             );
         }
     }

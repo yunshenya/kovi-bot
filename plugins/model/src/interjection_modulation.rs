@@ -164,6 +164,7 @@ pub(crate) fn cached_chance_scale(user_id: i64, group_id: i64) -> f32 {
         crate::config::get().silence(),
     );
     crate::feeling::combine_with_tension_cooling(tension_cooling, user_id, group_id)
+        * crate::circadian::interjection_scale()
 }
 
 #[cfg(test)]

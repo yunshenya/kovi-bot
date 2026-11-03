@@ -29,6 +29,14 @@ pub struct ReminderConfig {
     max_task_instruction_chars: usize,
     /// 通用定时任务输出最大字符数。
     max_task_output_chars: usize,
+    /// 芸汐给自己设的闹钟（self_alarm）到点后，停机错过多久内仍然补发。
+    /// 超过这个宽限期的过期闹钟不再补发，而是直接置为已取消——她自己的
+    /// 闹钟不该在重启后倒出一周前的"该起床了"。
+    self_alarm_grace_secs: u64,
+    /// 单个会话最多保留多少条未完成的自设闹钟。
+    max_pending_self_alarms: usize,
+    /// 自设闹钟的备注（到点后她想做的事/想说的话）最大字符数。
+    max_self_alarm_note_chars: usize,
 }
 
 impl ReminderConfig {
@@ -78,6 +86,18 @@ impl ReminderConfig {
 
     pub fn max_task_output_chars(&self) -> usize {
         self.max_task_output_chars
+    }
+
+    pub fn self_alarm_grace_secs(&self) -> u64 {
+        self.self_alarm_grace_secs
+    }
+
+    pub fn max_pending_self_alarms(&self) -> usize {
+        self.max_pending_self_alarms
+    }
+
+    pub fn max_self_alarm_note_chars(&self) -> usize {
+        self.max_self_alarm_note_chars
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -134,6 +154,21 @@ impl ReminderConfig {
                 "reminders.max_task_output_chars 必须在 500 到 8000 之间"
             ));
         }
+        if self.self_alarm_grace_secs < 60 || self.self_alarm_grace_secs > 86_400 {
+            return Err(anyhow::anyhow!(
+                "reminders.self_alarm_grace_secs 必须在 60 到 86400 秒之间"
+            ));
+        }
+        if self.max_pending_self_alarms == 0 || self.max_pending_self_alarms > 100 {
+            return Err(anyhow::anyhow!(
+                "reminders.max_pending_self_alarms 必须在 1 到 100 之间"
+            ));
+        }
+        if self.max_self_alarm_note_chars == 0 || self.max_self_alarm_note_chars > 2_000 {
+            return Err(anyhow::anyhow!(
+                "reminders.max_self_alarm_note_chars 必须在 1 到 2000 之间"
+            ));
+        }
         Ok(())
     }
 }
@@ -155,6 +190,11 @@ impl Default for ReminderConfig {
             lease_secs: 180,
             max_task_instruction_chars: 2_000,
             max_task_output_chars: 4_000,
+            // 自设闹钟的停机补发宽限：1 小时。超过 1 小时前就该响的闹钟不再补发，
+            // 直接置为已取消——她不需要被一周前的"该起床了"叫醒。
+            self_alarm_grace_secs: 3_600,
+            max_pending_self_alarms: 8,
+            max_self_alarm_note_chars: 200,
         }
     }
 }

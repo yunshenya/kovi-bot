@@ -2,6 +2,7 @@
 //!
 //! 保存 OneBot 表情/图片的稳定标识、人工教会的含义和轻量使用记录；不下载或保存图片文件。
 
+use crate::media_context::{UNVIEWED_IMAGE, caption_memo, captioned_image};
 use crate::model::utils::{BotMemory, Roles, params_model_without_reply_guidance};
 use crate::vision::{ImageAttachment, extract_image_attachments};
 use anyhow::{Result, anyhow};
@@ -88,11 +89,11 @@ pub(crate) struct QuotedMessageContext {
 }
 
 #[derive(Debug)]
-struct FetchedMessage {
-    message: Message,
-    message_id: i32,
-    sender_id: Option<i64>,
-    sender_label: Option<String>,
+pub(crate) struct FetchedMessage {
+    pub(crate) message: Message,
+    pub(crate) message_id: i32,
+    pub(crate) sender_id: Option<i64>,
+    pub(crate) sender_label: Option<String>,
 }
 
 /// 创建独立表情包表。该表不属于 JSON 记忆快照，因此可单独查询和更新。
@@ -380,26 +381,41 @@ async fn fetch_replied_message(
         .get_msg(message_id)
         .await
         .map_err(|response| anyhow!("读取被引用消息失败: {}", response.retcode))?;
-    validate_fetched_message_scope(&response.data, message_id, scope)?;
-    let original_message = response
-        .data
+    Ok(Some(fetched_message_from_get_msg(
+        &response.data,
+        message_id,
+        scope,
+    )?))
+}
+
+/// Parse a OneBot `get_msg` payload after the scope check. Core ingress uses
+/// the same parser when the quoted id is not already in the local cache.
+pub(crate) fn fetched_message_from_get_msg(
+    data: &Value,
+    requested_message_id: i32,
+    scope: StickerScope,
+) -> Result<FetchedMessage> {
+    validate_fetched_message_scope(data, requested_message_id, scope)?;
+    let original_message = data
         .get("message")
         .cloned()
         .ok_or_else(|| anyhow!("被引用消息缺少消息内容"))?;
     let original_message = message_from_onebot_value(original_message)?;
-    let sender_id = response
-        .data
+    let sender_id = data
         .pointer("/sender/user_id")
         .and_then(value_as_i64)
-        .or_else(|| response.data.get("user_id").and_then(value_as_i64));
-    let sender_label = quoted_sender_label(&response.data);
-
-    Ok(Some(FetchedMessage {
+        .or_else(|| data.get("user_id").and_then(value_as_i64));
+    let sender_label = quoted_sender_label(data);
+    Ok(FetchedMessage {
         message: original_message,
-        message_id,
+        message_id: requested_message_id,
         sender_id,
         sender_label,
-    }))
+    })
+}
+
+pub(crate) fn quoted_message_plain_text(message: &Message) -> String {
+    extract_text(message)
 }
 
 fn validate_fetched_message_scope(
@@ -591,16 +607,19 @@ pub(crate) async fn quoted_message_context(
     let images = extract_image_attachments(&quoted.message);
     let labels = known_labels(&stickers, scope).await?;
     let voice = message_has_voice(&quoted.message);
+    let image_desc = describe_quoted_images_awaiting(&images).await;
     let content = if !labels.is_empty() {
-        with_sticker_context(&text, &labels)
+        append_quoted_image_desc(&with_sticker_context(&text, &labels), &image_desc)
     } else if !text.is_empty() && voice {
-        format!("[语音消息] {text}")
+        append_quoted_image_desc(&format!("[语音消息] {text}"), &image_desc)
     } else if !text.is_empty() {
-        text
+        append_quoted_image_desc(&text, &image_desc)
     } else if voice {
-        "[语音消息]".to_string()
+        append_quoted_image_desc("[语音消息]", &image_desc)
     } else if !stickers.is_empty() {
-        "对方发送了一张尚未学习含义的表情包。".to_string()
+        append_quoted_image_desc("对方发送了一张尚未学习含义的表情包。", &image_desc)
+    } else if !image_desc.is_empty() {
+        image_desc
     } else {
         quoted.message.to_human_string()
     };
@@ -614,6 +633,59 @@ pub(crate) async fn quoted_message_context(
     }))
 }
 
+/// Bind quoted images to their own captions (or unviewed markers), never to
+/// some other recent picture in the conversation window.
+fn describe_quoted_images(images: &[ImageAttachment]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    images
+        .iter()
+        .map(|image| {
+            caption_memo()
+                .peek(&image.key)
+                .map(|caption| captioned_image(&caption))
+                .unwrap_or_else(|| UNVIEWED_IMAGE.to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same binding as [`describe_quoted_images`], but wait briefly when the
+/// quoted picture is still `[图片，未查看]` so an addressed reply does not
+/// guess from other same-sender captions in history.
+async fn describe_quoted_images_awaiting(images: &[ImageAttachment]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let keys: Vec<String> = images.iter().map(|image| image.key.clone()).collect();
+    if keys.iter().any(|key| caption_memo().peek(key).is_none()) {
+        // A reply that only carries the quoted message id never observed those
+        // images itself. Start captioning, then wait only while a job is in flight.
+        crate::media_context::kickoff_caption_jobs(yunxi_core::ConversationId::new(), images);
+        let waiting = crate::media_context::in_flight_caption_keys(&keys);
+        if !waiting.is_empty() {
+            let _ = crate::media_context::await_caption_memo_keys(
+                &waiting,
+                crate::media_context::reply_image_caption_wait_ms(),
+            )
+            .await;
+        }
+    }
+    describe_quoted_images(images)
+}
+
+fn append_quoted_image_desc(base: &str, image_desc: &str) -> String {
+    let base = base.trim();
+    if image_desc.is_empty() {
+        return base.to_owned();
+    }
+    if base.is_empty() {
+        return image_desc.to_owned();
+    }
+    format!("{base} {image_desc}")
+}
+
 pub(crate) fn with_quoted_context(current: &str, quoted: &QuotedMessageContext) -> String {
     let current = current.trim();
     let quoted_label = quoted
@@ -625,15 +697,21 @@ pub(crate) fn with_quoted_context(current: &str, quoted: &QuotedMessageContext) 
         .as_deref()
         .map(|label| format!("发送者身份：{}\n", label))
         .unwrap_or_default();
+    let image_bind = if quoted.images.is_empty() {
+        String::new()
+    } else {
+        "引用绑定：当前消息是在回复上面这位发送者的内容；若引用块里带了图，回答时只依据该引用图，不要拿群里其它人最近发的图来凑。\n"
+            .to_owned()
+    };
     if current.is_empty() {
         format!(
-            "当前消息正在回复以下内容：\n{}{}{}",
-            sender_label, quoted_label, quoted.content
+            "当前消息正在回复以下内容：\n{}{}{}{}",
+            sender_label, quoted_label, image_bind, quoted.content
         )
     } else {
         format!(
-            "当前消息正在回复以下内容：\n{}{}{}\n当前消息：{}",
-            sender_label, quoted_label, quoted.content, current
+            "当前消息正在回复以下内容：\n{}{}{}{}\n当前消息：{}",
+            sender_label, quoted_label, image_bind, quoted.content, current
         )
     }
 }
@@ -1675,27 +1753,93 @@ pub(crate) fn with_sticker_context(text: &str, labels: &[String]) -> String {
     }
 }
 
+/// Accompanying text short enough that an unknown sticker is the whole turn.
+///
+/// Host continue/interjection refuses these when unaddressed and not a
+/// question. Longer text can still be answered on its own; the prompt
+/// tells the model not to specially admit confusion when unaddressed.
+const UNKNOWN_STICKER_SHORT_TEXT_CHARS: usize = 24;
+
 /// 告知模型当前带有尚未学习的表情，但不臆造它的具体含义。
+///
+/// Unaddressed turns stay silent and must not specially say 没看懂.
+/// Only an addressed turn may softly admit she has not learned it yet.
 pub(crate) fn with_unknown_sticker_context(
     text: &str,
     count: usize,
     previously_used: bool,
+    addressed: bool,
 ) -> String {
     let message = text.trim();
-    let description = if count == 1 && previously_used {
-        "附带了一个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它的具体含义，可以结合上下文自然回应。"
-    } else if count > 1 && previously_used {
-        "附带了几个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它们的具体含义，可以结合上下文自然回应。"
-    } else if count == 1 {
-        "附带了一个芸汐还没学会理解的表情包；不要擅自猜它的具体含义，可以自然地承认还没看懂。"
-    } else {
-        "附带了几个芸汐还没学会理解的表情包；不要擅自猜它们的具体含义，可以自然地承认还没看懂。"
+    let several = count > 1;
+    let description = match (addressed, previously_used, several) {
+        (false, true, false) => {
+            "附带了一个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (false, true, true) => {
+            "附带了几个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它们的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (false, false, false) => {
+            "附带了一个芸汐还没学会理解的表情包；不要擅自猜它的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (false, false, true) => {
+            "附带了几个芸汐还没学会理解的表情包；不要擅自猜它们的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (true, true, false) => {
+            "附带了一个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它的具体含义。可以结合上下文自然回应；若对方在问这个表情，可以轻声承认还没看懂。"
+        }
+        (true, true, true) => {
+            "附带了几个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它们的具体含义。可以结合上下文自然回应；若对方在问这个表情，可以轻声承认还没看懂。"
+        }
+        (true, false, false) => {
+            "附带了一个芸汐还没学会理解的表情包；不要擅自猜它的具体含义。若对方在问这个表情，可以轻声承认还没看懂。"
+        }
+        (true, false, true) => {
+            "附带了几个芸汐还没学会理解的表情包；不要擅自猜它们的具体含义。若对方在问这个表情，可以轻声承认还没看懂。"
+        }
     };
     if message.is_empty() {
         description.to_string()
     } else {
         format!("{message}\n{description}")
     }
+}
+
+/// Unaddressed unknown-sticker + short non-question text must not speak.
+///
+/// No wording list is inspected. A turn is a question only via the existing
+/// semantic `has_question` field, or a structural `?` / `？` in the text.
+pub(crate) fn unknown_sticker_unaddressed_should_stay_silent(
+    addressed: bool,
+    unknown_sticker: bool,
+    text: &str,
+    has_question: bool,
+) -> bool {
+    if addressed || !unknown_sticker {
+        return false;
+    }
+    let text = text.trim();
+    let short = text.chars().count() <= UNKNOWN_STICKER_SHORT_TEXT_CHARS;
+    let question = has_question || text.contains('?') || text.contains('？');
+    short && !question
+}
+
+/// Host `continue_reply` is topic continuation, not a license to speak over
+/// an unaddressed unknown sticker. Same gate as the interjection path.
+pub(crate) fn host_continue_allowed(
+    continue_reply: bool,
+    addressed: bool,
+    unknown_sticker: bool,
+    text: &str,
+    has_question: bool,
+) -> bool {
+    continue_reply
+        && !unknown_sticker_unaddressed_should_stay_silent(
+            addressed,
+            unknown_sticker,
+            text,
+            has_question,
+        )
 }
 
 /// 把紧跟芸汐消息出现的表情明确标成情绪回应，避免模型只看到一个空的用户消息。
@@ -1718,6 +1862,7 @@ pub(crate) fn with_sticker_reaction_context(text: &str, previous_bot_message: &s
 
 #[cfg(test)]
 mod tests {
+    use crate::vision::ImageAttachment;
     /// 迁移必须幂等且整段在一个事务里：这里有 `DROP CONSTRAINT` + `ADD CONSTRAINT`
     /// 一对操作，并发/重叠初始化时后到者会撞上"约束不存在"，而 `lib.rs` 对它就是
     /// `panic!`——整个插件起不来。跑两遍就是在钉"第二遍能看到新主键、直接跳过"。
@@ -1848,6 +1993,28 @@ mod tests {
     }
 
     #[test]
+    fn quoted_context_marks_image_binding_when_quote_carries_images() {
+        let quoted = QuotedMessageContext {
+            content: "[图片：一张截图]".to_owned(),
+            message_id: Some(9),
+            sender_id: Some(42),
+            sender_label: Some("群友甲".to_owned()),
+            images: vec![ImageAttachment {
+                key: "img-quoted".to_owned(),
+                file: None,
+                url: None,
+            }],
+        };
+        let rendered = with_quoted_context("我这张也一样", &quoted);
+        assert!(
+            rendered.contains("只依据该引用图"),
+            "quoted image turns must bind to the quote, not other recent pictures: {rendered}"
+        );
+        assert!(rendered.contains("[图片：一张截图]"));
+        assert!(rendered.contains("我这张也一样"));
+    }
+
+    #[test]
     fn accepts_only_quoted_messages_from_the_current_group() {
         let valid = json!({
             "message_id": 42,
@@ -1956,18 +2123,111 @@ mod tests {
 
     #[test]
     fn unknown_sticker_context_does_not_invent_a_meaning() {
-        let context = with_unknown_sticker_context("这个怎么样", 1, false);
+        let context = with_unknown_sticker_context("这个怎么样", 1, false, false);
         assert!(context.contains("还没学会理解"));
         assert!(context.contains("不要擅自猜"));
-        assert!(with_unknown_sticker_context("", 2, false).contains("几个"));
+        assert!(with_unknown_sticker_context("", 2, false, false).contains("几个"));
     }
 
     #[test]
     fn previously_used_unknown_sticker_context_stays_uncertain() {
-        let context = with_unknown_sticker_context("", 1, true);
+        let context = with_unknown_sticker_context("", 1, true, true);
         assert!(context.contains("以前用过"));
         assert!(context.contains("还没学会具体含义"));
         assert!(context.contains("不要擅自猜"));
+    }
+
+    #[test]
+    fn unknown_sticker_unaddressed_stays_silent_and_does_not_invite_没看懂() {
+        let context = with_unknown_sticker_context("哈哈", 1, false, false);
+        assert!(context.contains("未点名时保持沉默"));
+        assert!(context.contains("不要专门说没看懂"));
+        assert!(
+            !context.contains("承认还没看懂"),
+            "unaddressed must not specially invite admitting 没看懂: {context}"
+        );
+        let several = with_unknown_sticker_context("", 2, true, false);
+        assert!(several.contains("未点名时保持沉默"));
+        assert!(!several.contains("承认还没看懂"));
+        assert!(!several.contains("可以结合上下文自然回应"));
+    }
+
+    #[test]
+    fn unknown_sticker_addressed_may_softly_admit() {
+        let context = with_unknown_sticker_context("这表情什么意思", 1, false, true);
+        assert!(context.contains("轻声承认还没看懂"));
+        assert!(!context.contains("未点名时保持沉默"));
+        let reused = with_unknown_sticker_context("", 1, true, true);
+        assert!(reused.contains("轻声承认还没看懂"));
+        assert!(reused.contains("可以结合上下文自然回应"));
+    }
+
+    #[test]
+    fn unknown_sticker_unaddressed_short_non_question_is_silent() {
+        assert!(super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, "哈哈", false
+        ));
+        assert!(super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, "嗯", false
+        ));
+        assert!(super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, "", false
+        ));
+        assert!(
+            !super::unknown_sticker_unaddressed_should_stay_silent(true, true, "哈哈", false),
+            "addressed turns may speak"
+        );
+        assert!(
+            !super::unknown_sticker_unaddressed_should_stay_silent(false, false, "哈哈", false),
+            "known / missing sticker is not this gate"
+        );
+        assert!(
+            !super::unknown_sticker_unaddressed_should_stay_silent(
+                false,
+                true,
+                "这什么意思？",
+                false
+            ),
+            "structural question mark is not a short non-question"
+        );
+        assert!(!super::unknown_sticker_unaddressed_should_stay_silent(
+            false,
+            true,
+            "这什么意思",
+            true
+        ));
+        let long = "今天面试官问的那道题我回来又想了一下，感觉还可以再改改";
+        assert!(long.chars().count() > 24);
+        assert!(!super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, long, false
+        ));
+    }
+
+    #[test]
+    fn host_continue_hits_the_unknown_sticker_unaddressed_gate() {
+        // `continue_reply` from conversation_state is still true; the Host
+        // wrapper is what refuses the unknown-sticker short turn.
+        assert!(
+            !super::host_continue_allowed(true, false, true, "哈哈", false),
+            "Host continue must not speak on an unaddressed unknown sticker + short non-question"
+        );
+        assert!(
+            super::host_continue_allowed(true, true, true, "哈哈", false),
+            "addressed continue may still speak"
+        );
+        assert!(super::host_continue_allowed(
+            true,
+            false,
+            true,
+            "这什么意思？",
+            false
+        ));
+        assert!(super::host_continue_allowed(
+            true, false, false, "哈哈", false
+        ));
+        assert!(!super::host_continue_allowed(
+            false, false, true, "哈哈", false
+        ));
     }
 
     #[test]
@@ -2036,5 +2296,46 @@ mod tests {
         assert!(list.contains("#驳回表情 104"));
         assert!(list.contains("无语"));
         assert!(!list.contains("private-key"));
+    }
+
+    #[kovi::tokio::test]
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide caption memo for the whole wait
+    async fn quote_id_images_start_captioning_before_the_host_describes_them() {
+        let _lock = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut installed = previous.clone();
+        installed.set_vision_for_test(|section| {
+            section.set_captioning_for_test("always", "host", false, 2_000, 50, 0, 8);
+        });
+        crate::config::install(installed).expect("install captioning");
+        crate::image_caption::reset_for_test();
+        crate::media_context::clear_message_image_bindings_for_test();
+        crate::media_context::caption_memo().forget_for_test("image:host-quote");
+
+        let images = vec![crate::vision::ImageAttachment {
+            key: "image:host-quote".to_owned(),
+            file: None,
+            url: Some("https://example.test/host-quote.png".to_owned()),
+        }];
+        let waiter =
+            kovi::tokio::spawn(
+                async move { super::describe_quoted_images_awaiting(&images).await },
+            );
+        kovi::tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            crate::media_context::caption_in_flight("image:host-quote"),
+            "host quote path must kick off captioning for a message-id image"
+        );
+        crate::media_context::caption_memo().insert("image:host-quote", "引用图说明".to_owned());
+        let text = waiter.await.expect("join");
+        assert!(
+            text.contains("引用图说明"),
+            "host quote must wait for the caption instead of leaving the image unseen: {text}"
+        );
+
+        crate::media_context::caption_memo().forget_for_test("image:host-quote");
+        crate::image_caption::reset_for_test();
+        crate::media_context::clear_message_image_bindings_for_test();
+        crate::config::install(previous).expect("restore config");
     }
 }

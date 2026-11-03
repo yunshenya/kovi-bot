@@ -123,7 +123,31 @@ impl SpeechClient {
     }
 
     /// 开始合成一句话，返回可以逐块读取的流。
+    ///
+    /// 回环侧车偶发占满（ASR 与 TTS 各一把锁、ONNX 线程有限）时，首包会拖过
+    /// 客户端超时，表现为"error sending request"。重试两三次通常就能等到空闲；
+    /// 2026-10-17 线上通话开场白整句超时后对端全程听不见，就是这一类。
     pub async fn synthesize(&self, text: &str) -> anyhow::Result<SpeechStream> {
+        const ATTEMPTS: u32 = 3;
+        let mut last_error = None;
+        for attempt in 1..=ATTEMPTS {
+            match self.synthesize_once(text).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    let retryable = error.to_string().contains("语音合成请求失败");
+                    last_error = Some(error);
+                    if !retryable || attempt == ATTEMPTS {
+                        break;
+                    }
+                    let backoff_ms = 150 * u64::from(attempt);
+                    kovi::tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+            }
+        }
+        Err(last_error.expect("至少试过一次"))
+    }
+
+    async fn synthesize_once(&self, text: &str) -> anyhow::Result<SpeechStream> {
         let response = self
             .http
             .post(&self.tts_url)

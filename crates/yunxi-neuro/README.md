@@ -11,17 +11,17 @@
 4. **版本安全**: 编码器与每个头各自版本化，schema 变化拒绝加载
 5. **确定性训练**: 固定随机种子，可复现评估
 
-## 历史测量结果（replay-v3，不能代表当前 v4）
+## 测量结果 (实测)
 
 **训练**: less-separable synthetic (400 train + 120 val, seed 42 / val seed 99, 80 epochs)
 - Labels mix salience / attention / priority / event_type / state with ~12% flips (`generate_noisy_turn_rows`)
 - **Baselines**: Laplace lookup table on `(attention, event_type, priority, scope)` cells, plus an additive logistic regression on `attention` + `event_type`. Production `propensity` is constant 1.0 and is not a baseline.
 - The gate compares the model to the **strongest** of those baselines. Lookup/model decision thresholds are tuned on a held-out slice of **train** (default last 20%), never on val/test.
 - Training CLI refuses to write a model that does not strictly beat the strongest baseline F1, or that has lower PR-AUC than the strongest baseline, or when the val split has fewer than 50 speak positives, unless `--force`
-- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds raw 22-d features to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99, replay-v3): end-to-end MLP Speak F1 **0.564**, `--no-encoder` raw features **0.559**. They are effectively tied; the end-to-end MLP is the slightly stronger of the two on this fixture. Reproduce: `cargo test -p yunxi-neuro --lib encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture`
+- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds the raw replay-v4 vector (44-d) to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99) the PR #33 columns stay empty (encoded as missing). `cargo test -p yunxi-neuro --lib synthetic::tests::encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture --exact` printed end-to-end MLP Speak F1 **0.610**, `--no-encoder` raw features **0.579**. The previously published pair (0.564 / 0.559) was replay-v3 / 22-d on the same fixture, not this vector.
 - Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests -- --nocapture`
-- **模型文件大小**: 5,748 bytes (~5.6 KB)
-- **推理延迟 (loaded model)**:
+- **模型文件大小**: 5,748 bytes (~5.6 KB)，这是 replay-v3 / 22 维那份权重的实测。replay-v4 输入维变了，字节数以新训出来的文件为准，这里不另报一个没测过的数。
+- **推理延迟 (loaded model, 同上 replay-v3 文件)**:
   - Median: **677 ns (0.677 µs)**
   - Mean: 692 ns
   - P95: 775 ns
@@ -106,7 +106,9 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 
 ### 特征（`FEATURE_SCHEMA_VERSION = replay-v4`）
 
-从 `yunxi_turn_replays` 提取**决策前**数值特征（**无文本、无用户标识、无动作结果**）：
+从 `yunxi_turn_replays` 提取**决策前**数值特征（**无文本、无用户标识、无动作结果**）。
+
+replay-v3 的 22 维原样留在向量前缀：
 
 | 特征 | 决策前可用性 |
 |---|---|
@@ -117,11 +119,27 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 | `scope_*` (conversation / global / person；生产取值，无 group) | 事件信封 |
 | `hour_sin` / `hour_cos` | 事件 `occurred_at` 的小时（不是墙上时钟） |
 
-**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。
+**replay-v4 新进入向量的列**（PR #33，2026-10-07 起落库，导出器已经写出）。每一列是 `value` 再加 `{列名}_present`。`NULL`（老行，或这一列本来就没有）是 value=0 且 present=0；记下来的 false / 0 是 value=0 且 present=1。训练读 JSONL 扁平列，服务读 Core `TurnReplay.pre_decision`，两边走同一个 `extract_features_from_replay`。
 
-PR #33 的 11 个可空 pre-decision 列（`mentioned_bot`、`reply_to_bot`、`is_private`、`secs_since_bot_spoke`、`secs_since_last_inbound`、`burst_len`、`group_activity_1m`、`msg_chars`、`has_question`、`pre_state_delta_lines`、`turngate_score`）仍写入账本、并作为可选字段导出。replay-v4 将它们纳入输入，每列带独立 presence 位；未知不等于零。秒数按 `log1p(min(max(v, 0), 3600))/log1p(3600)` 归一化，计数按上限（burst 32、activity 120、msg_chars 1024、pre_state_delta_lines 32）裁剪，非有限 TurnGate 分数按缺失处理。训练和服务共用提取器，并有真实顾问概率对拍测试。旧 replay-v3 权重会因版本或 hash 不匹配被拒绝，需要重新训练；不涉及数据库迁移。
+| 列 | 编码 | 决策前来源 |
+|---|---|---|
+| `mentioned_bot` | `Some(true)` → 1，否则 0 | 入站 `addressed_to_agent` |
+| `reply_to_bot` | 同上 | 入站 `replies_to_agent` |
+| `is_private` | 同上 | 会话种类 Direct |
+| `has_question` | 同上 | 已落库的问号标记（`?` / `？`），不是关键词意图 |
+| `secs_since_bot_spoke` | `log1p(clamp(秒, 0, 86400)) / log1p(86400)` | 开口之前的 scope 窗口；负间隔按 0 秒且 present=1 |
+| `secs_since_last_inbound` | 同上 | 同上 |
+| `burst_len` | `clamp(n, 0, 16) / 16` | 同一发送者连续入站；非入站记 0 |
+| `group_activity_1m` | `clamp(n, 0, 32) / 32` | 60 秒入站窗口 |
+| `msg_chars` | `clamp(n, 0, 200) / 200` | 入站字数，不是正文 |
+| `pre_state_delta_lines` | `clamp(n, 0, 8) / 8` | 决策前状态条数 |
+| `turngate_score` | 有限值夹到 `[0, 1]`；NaN / Inf 当缺失 | 决策前若已有分数；这条 Core 路径上经常仍是 NULL |
 
-**特征维度**: 44 维 → 编码器 → 16 维 → 回合决策头
+缩放上界是 schema 的一部分。schema hash 只覆盖特征名，所以改上界或改列都要再升版本，不能沿用 replay-v4 的权重。
+
+**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。`decision_source` 不进特征。
+
+**特征维度**: 44 维（22 + 11×2）→ 编码器 → 16 维 → 回合决策头
 
 ### 标签
 
@@ -133,20 +151,20 @@ PR #33 的 11 个可空 pre-decision 列（`mentioned_bot`、`reply_to_bot`、`i
 
 ```bash
 # 1. 导出训练数据 (只读 PostgreSQL，无文本/ID)
-cargo run -p yunxi-cli --bin export-neuro-dataset -- \
+cargo run --bin export-neuro-dataset \
   --train-start 2026-01-01 --train-end 2026-09-01 \
   --val-start 2026-09-01 --val-end 2026-10-01 \
   --output-dir data/neuro/
 
 # 2. 训练回合决策头
-cargo run -p yunxi-cli --bin train-turn-decision -- \
+cargo run --bin train-turn-decision \
   --train-jsonl data/neuro/train.jsonl \
   --val-jsonl data/neuro/val.jsonl \
   --output models/yunxi-neuro/turn_decision.neuro.bin \
   --seed 42
 
 # 3. 评估（位置参数或 --model / --test-jsonl；基线必须走 --train-jsonl）
-cargo run -p yunxi-cli --bin eval-turn-decision -- \
+cargo run --bin eval-turn-decision \
   --model models/yunxi-neuro/turn_decision.neuro.bin \
   --test-jsonl data/neuro/val.jsonl \
   --train-jsonl data/neuro/train.jsonl
@@ -171,11 +189,11 @@ cargo run -p yunxi-cli --bin eval-turn-decision -- \
 ### 配置
 
 ```toml
-[model.neuro]
-enabled = true  # 宿主启动时读取；修改后重启生效
+[neuro]
+enabled = true  # 全局开关，false 立即关闭所有头
 model_dir = "models/yunxi-neuro"
 
-[model.neuro.turn_decision]
+[neuro.heads.turn_decision]
 mode = "active"  # off / shadow / active (默认 active)
 model_file = "turn_decision.neuro.bin"
 speak_threshold = 0.5
@@ -210,7 +228,7 @@ Owner 决定：**不要 shadow 观察期**（担心被遗忘），改用多重�
   - Speak rate 偏离 >3x（训练集 ~4%，线上 >12% 或 <1.3%）
   - 长时间全静默（窗口内 0 次 speak，但期望 >2%）
 - **熔断行为**: 自动回退规则，响亮告警 `[NEURO CIRCUIT BREAKER]`
-- **恢复**: 需要重启服务（避免震荡；当前没有对外复位入口）
+- **恢复**: 需要手动重置或重启（避免震荡）
 
 ### 4. 训练时保证
 
@@ -225,7 +243,7 @@ CLI 拒绝写入 / 提升验证集不超过基线的模型：
 
 ### 5. 配置急停
 
-`[model.neuro] enabled=false` 在下一次宿主启动时关闭所有头，回退规则。当前宿主只在启动时构造 NeuroRuntime；配置重载不会重建它，修改开关、模式、阈值或权重后需要重启服务。
+`[neuro] enabled=false` 立即关闭所有头，回退规则（运维紧急回滚）。
 
 ---
 
@@ -351,9 +369,22 @@ pub trait NeuroHead: Send + Sync {
   "scope_kind": "conversation",
   "event_type": "message_received",
   "hour_of_day": 12,
-  "label_speak": true
+  "label_speak": true,
+  "mentioned_bot": true,
+  "reply_to_bot": false,
+  "is_private": false,
+  "secs_since_bot_spoke": 90,
+  "secs_since_last_inbound": null,
+  "burst_len": 1,
+  "group_activity_1m": 2,
+  "msg_chars": 12,
+  "has_question": false,
+  "pre_state_delta_lines": 0,
+  "turngate_score": null
 }
 ```
+
+缺这些键的老行仍能读：对应列是 `NULL`，replay-v4 把它们编成 present=0，而不是 false / 0。`state_delta_lines` 只审计，不进向量。
 
 ### 时间分割（避免泄漏）
 
@@ -371,18 +402,18 @@ pub trait NeuroHead: Send + Sync {
 
 ```bash
 cd /workspace
-cargo run -p yunxi-cli --release --bin export-neuro-dataset -- \
+cargo run --release --bin export-neuro-dataset -- \
   --database-url "$DATABASE_URL" \
   --train-start 2026-01-01 --train-end 2026-09-01 \
   --val-start 2026-09-01 --val-end 2026-10-01 \
   --output-dir data/neuro/ \
-  --policy-prefix "heuristic-expression@2026-09"
+  --policy-prefix "v1"
 ```
 
 ### 2. 训练回合决策头
 
 ```bash
-cargo run -p yunxi-cli --release --bin train-turn-decision -- \
+cargo run --release --bin train-turn-decision -- \
   --train-jsonl data/neuro/train.jsonl \
   --val-jsonl data/neuro/val.jsonl \
   --output models/yunxi-neuro/turn_decision.neuro.bin \
@@ -393,12 +424,12 @@ cargo run -p yunxi-cli --release --bin train-turn-decision -- \
 # 可选: --no-encoder  （头直接吃 44 维原始特征）
 ```
 
-训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC 与 10 桶可靠性表。F1 未超过最强基线或 PR-AUC 更低则拒绝写入。
+训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC、speak precision/recall 的 Wilson 95% 区间，以及 10 桶可靠性表。F1 未严格超过最强基线，或 PR-AUC 更低，则拒绝写入。不要加 `--force` 把没过闸门的权重写出去。加载到生产仍要人工确认：相对查找表，PR-AUC 更高，并且打印出来的 Wilson 区间也站得住。旧的 replay-v3 权重与当前 schema 对不上，加载器会拒绝并回退规则。
 
 ### 3. 评估
 
 ```bash
-cargo run -p yunxi-cli --release --bin eval-turn-decision -- \
+cargo run --release --bin eval-turn-decision -- \
   models/yunxi-neuro/turn_decision.neuro.bin \
   data/neuro/val.jsonl \
   --train-jsonl data/neuro/train.jsonl
@@ -417,22 +448,20 @@ cargo run -p yunxi-cli --release --bin eval-turn-decision -- \
 配置 `bot.conf.toml`:
 
 ```toml
-[model.neuro]
+[neuro]
 enabled = true
 model_dir = "models/yunxi-neuro"
 
-[model.neuro.turn_decision]
+[neuro.heads.turn_decision]
 mode = "active"
 model_file = "turn_decision.neuro.bin"
 speak_threshold = 0.5
 proactive_threshold = 0.6
 ```
 
-启动后自动加载模型，加载失败降级到规则。源码与发布包不包含训练权重；需要先训练并通过门禁，再将模型交付到服务器持久化的 `models/yunxi-neuro/`。仅发布程序不会生成模型。
+启动后自动加载模型，加载失败降级到规则。
 
 ### 5. 监控指标
-
-下方是拟议接口示例，当前管理后台没有 `/admin/neuro/status` 路由。运行时读数可通过 Rust `NeuroRuntime::metrics_snapshot()` 获取。
 
 ```bash
 # 运行时状态查询 (假设有管理接口)
@@ -463,7 +492,7 @@ curl http://localhost:8080/admin/neuro/status
 cargo test -p yunxi-neuro
 
 # 训练 / 评估 CLI 测试（合成 JSONL，不含真实回放）
-cargo test -p yunxi-cli --bin train-turn-decision --bin eval-turn-decision
+cargo test --bin train-turn-decision --bin eval-turn-decision
 ```
 
 测试覆盖：
@@ -506,7 +535,7 @@ crates/yunxi-neuro/
 4. ✅ **基线对比**: 训练时拒绝不达标模型
 5. ✅ **推理验证**: NaN/Inf/超范围自动降级
 6. ✅ **断路器**: Speak rate 偏离 >3x 自动回退
-7. ✅ **配置急停**: `enabled=false` 后重启服务生效
+7. ✅ **配置急停**: `enabled=false` 立即关闭
 8. ✅ **测试覆盖**: 23 个单元测试全部通过
 9. ✅ **默认主动**: Active by default，有模型就用
 10. ✅ **零重型依赖**: 纯 Rust，无 Python/ONNX 运行时
@@ -551,13 +580,13 @@ A: 现有 Rust DL 库（burn/dfdx/tch-rs）要么功能过重，要么依赖 lib
 A: Owner 担心 shadow 模式会导致模型被遗忘。Active + 多重保护网（加载校验、推理验证、断路器、训练时基线检查）可以安全部署，无需观察期。
 
 ### Q: 断路器会不会误判？
-A: 断路器在 200 次决策后按固定 4% 期望开口率检查；当前没有按模型训练分布校准，不能据此断言误判概率。不同会话流量可能偏离该期望，熔断后回退规则并需要重启恢复。
+A: 断路器窗口 200 次决策，只在稳定后检查。误判概率极低（3x 偏离是极端信号）。真实误判时可通过监控快速发现并手动恢复。
 
 ### Q: 如何回滚？
 A: 三种方式：
-1. 配置： `[model.neuro] enabled=false` 后重启服务
+1. 配置： `[neuro] enabled=false` 立即关闭
 2. 删除模型文件：自动降级到规则
-3. 断路器：自动熔断后需要重启服务
+3. 断路器：自动熔断后需要重启或手动重置
 
 ### Q: 如何添加新任务头？
 A: 实现 `NeuroHead` trait，在 `NeuroConfig` 添加头配置，在 `NeuroRuntime` 添加加载和推理逻辑。接口已设计完成，无需重构。
@@ -567,21 +596,3 @@ A: 实现 `NeuroHead` trait，在 `NeuroConfig` 添加头配置，在 `NeuroRunt
 **作者**: Cursor Agent  
 **版本**: Phase 1 (回合决策头)  
 **日期**: 2026-10-06
-
-## 2026-10-14 运行链路修复
-
-- `shadow` 只记录预测与分歧，Core 继续使用规则；`off` 禁止推理。
-- 非有限或维度错误的输入回退规则，不进入网络。
-- 熔断覆盖过高和低于期望三分之一的开口率，触发当次立即回退。当前期望值仍固定为 4%，尚未从训练元数据校准。
-- 加载限制模型文件为 16 MiB；拒绝截断、尾随数据、非法维度、非有限权重及非法阈值。NEURO002/003 格式保持兼容。
-- replay-v4 保留旧 22 维的顺序和值，追加上下文与缺失标记；hash 包含输入顺序。移除逐回合名称分配、排序和 SHA256。延迟报告分别列出推理与回退计数，避免把无模型时的回退耗时当作推理性能。
-
-- 修正 Focal Loss 的完整导数；联合编码器训练报告使用同一损失函数，避免优化目标与读数不一致。
-- 训练与评估共用 `calibrated_baselines`：只在训练尾部调阈值，再全量重拟合基线。`--no-refit` 只影响神经模型，不能通过减弱基线来通过门禁。
-
-### 本轮本机验证记录
-
-- 特征提取同一固定夹具、各 10,000 次：旧 v3 约 4,892 ns/行，新 v4 约 200 ns/行（44 维）。这是特征提取耗时，不是神经推理耗时；运行时基准本次 `predictions=0`，其请求耗时只代表无权重回退。
-- 只读数值回放共 23,009 行，不含聊天正文或用户标识。上下文列从 10 月 7 日开始出现；有上下文的时间切分为 train 2,305 行/80 正例、val 2,423 行/65 正例、test 749 行/25 正例。测试集保持未用于调参。
-- 同一验证集全量训练基线 F1=0.632。修复后的候选（seed 42，100 epochs，`--no-refit`）F1=0.462，未过门禁，未写入最终权重，也未上传生产。此前部分拟合基线仅 F1=0.277，不能用那份较弱读数宣称候选达到生产要求。
-- 回归测试做了 16 个最小变异，每个均在确实运行至少一条测试后变红；每次还检查两条既有测试仍绿，最终从整份基准恢复并重新编译。

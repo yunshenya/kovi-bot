@@ -56,7 +56,7 @@ pub(super) const WINDOW_DAYS: i64 = 7;
 ///
 /// 这就是"提示词还在不在"的清单本身：它从 33 条开始，目标是 0 条
 /// （人格那条不算承载点：它是 §6 的 ⑤ 身份锚点，走自己两个字段）。
-const CARRIER_ALLOWLIST: [&str; 52] = [
+const CARRIER_ALLOWLIST: [&str; 54] = [
     "intrinsic_semantic_content",
     "core_direct_history",
     "core_direct_tone",
@@ -94,6 +94,7 @@ const CARRIER_ALLOWLIST: [&str; 52] = [
     "plain_batch_message",
     "sticker",
     "human_chat_style",
+    "group_chat_style",
     "tool_registry_unavailable",
     // 2026-09-20：`instruction_for_native` 那 13 段正文。**这不是"新增了 13 条常驻指令"，
     // 是"发现了 13 条一直没有被数进去的"**——它们本来就在每一条真实请求里，
@@ -117,6 +118,9 @@ const CARRIER_ALLOWLIST: [&str; 52] = [
     // 2026-09-20：她"此刻想到的几件事"那一段。同样是**一直没被数进去的**，
     // 不是新加的常驻指令（见 §9.15）。
     "core_thoughts",
+    // 上下文交接。这是一次明确加上的承载点：历史顶到窗口时宿主要写一段 system，
+    // 不登记就会变成未登记正文。退役目标仍是 0；关掉 `prompt.handoff_enabled` 它就不出现。
+    "core_persona_handoff",
 ];
 
 /// **这一版路径词表的标记**（写在每一行里）。
@@ -205,9 +209,9 @@ const fn outside(label: &'static str, why: &'static str) -> CarrierPath {
     }
 }
 
-/// 52 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
+/// 54 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
 /// 由 `every_carrier_has_exactly_one_declaration` 钉住（多一条、少一条、重一条都红）。
-pub(super) const CARRIER_PATHS: [CarrierPath; 52] = [
+pub(super) const CARRIER_PATHS: [CarrierPath; 54] = [
     outside(
         "intrinsic_semantic_content",
         "`intrinsic_prompt` 在**取证点之后**才把它拼进提示词，账本里永远看不到它",
@@ -248,8 +252,8 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 52] = [
     ),
     needs(
         "core_person_profile",
-        &[&["profile_present"]],
-        "`!input.person_profile.is_empty()`：这个人有长期要求才下发",
+        &[&["portrait_present"], &["profile_present"]],
+        "`person_portrait_messages`：短画像开着且关系/称呼/长期要求至少有一段才下发；关掉后只在 `profile_present`（有长期要求）时走旧档案块",
     ),
     data_conditional(
         "core_memory_identity",
@@ -384,13 +388,18 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 52] = [
     ),
     needs(
         "human_chat_style",
+        &[&["plain_round", "direct"], &["autonomous", "direct"]],
+        "私聊可见回合 / 私聊自主回合走 HUMAN_CHAT_STYLE（`with_chat_style(.., false)`）",
+    ),
+    needs(
+        "group_chat_style",
         &[
-            &["plain_round"],
+            &["plain_round", "group"],
             &["ambient"],
-            &["autonomous"],
+            &["autonomous", "group"],
             &["continuation"],
         ],
-        "`with_chat_style` 的四处调用点：普通回合、旁听候选、自主回合、接续",
+        "群聊可见回合 / 旁听 / 群自主 / 接续走 GROUP_CHAT_STYLE（`with_chat_style(.., true)`）",
     ),
     needs(
         "tool_registry_unavailable",
@@ -418,6 +427,11 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 52] = [
         "core_thoughts",
         &[&["plain_round"], &["tool_follow_up"]],
         "`core_thoughts_instruction` 的两个调用点：普通回合那一段、工具回执那一段",
+    ),
+    needs(
+        "core_persona_handoff",
+        &[&["handoff_present"]],
+        "`recent_direct_conversation_messages` / `recent_group_conversation_messages`：历史条数顶到软窗口或发生机械裁切，且 `prompt.handoff_enabled` 时才下发",
     ),
 ];
 
@@ -1152,7 +1166,17 @@ mod tests {
         assert_eq!(
             state_of(&progress, "core_person_profile"),
             CarrierState::Retired,
-            "数据在、指令不在 ⇒ 这才是退役"
+            "长期要求在、指令不在 ⇒ 这才是退役"
+        );
+        let with_portrait = vec![row(
+            &["group", "plain_round", "portrait_present"],
+            &["core_plain_turn"],
+        )];
+        let progress = classify_carriers(&CARRIER_PATHS, &with_portrait);
+        assert_eq!(
+            state_of(&progress, "core_person_profile"),
+            CarrierState::Retired,
+            "短画像标记在、指令不在 ⇒ 同样是退役"
         );
         // 同一行里没有 flags 的那几条仍然判不了。
         assert!(matches!(
@@ -1354,7 +1378,7 @@ mod tests {
         let continuation = format!(
             "{}（这段对话里你已经回了 3 句——这只是事实，不是限制：想继续就继续，觉得没什么可说就停。）\n\n{}",
             crate::yunxi::core_model::CORE_CONTINUATION_TURN_INSTRUCTION,
-            crate::model::chat_style::HUMAN_CHAT_STYLE
+            crate::model::chat_style::GROUP_CHAT_STYLE
         );
         let (labels, uncovered, unclaimed) =
             crate::yunxi::wire_audit::classify(&continuation, catalogue, &[]);

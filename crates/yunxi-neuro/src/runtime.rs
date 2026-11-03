@@ -454,28 +454,9 @@ pub struct NeuroMetricsSnapshot {
 /// and fallback logic internally.
 impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
     fn advise(&self, replay: &yunxi_core::TurnReplay) -> Option<yunxi_core::TurnAdvice> {
-        // Decision-time features only. action_results / delivered are outcomes
-        // and must not enter the vector (they leak the label).
-        let state_delta_lines = replay
-            .state_delta
-            .split('；')
-            .filter(|s| !s.is_empty())
-            .count();
-
-        let mut features_row = crate::TurnReplayRow {
-            salience: replay.salience.into(),
-            attention: replay.attention.clone(),
-            priority: replay.priority.clone(),
-            scope_kind: replay.scope_kind.clone(),
-            event_type: replay.event_type.clone(),
-            state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
-            chosen_action: replay.chosen_action.clone(),
-            hour_of_day: replay.hour_of_day,
-            ..crate::TurnReplayRow::default()
-        };
-        features_row.apply_pre_decision(replay);
-
-        let turn_features = crate::extract_features_from_replay(&features_row);
+        // Same vector the trainer builds from exported columns. Post-decision
+        // fields (action_results / delivered / whole-turn state_delta) stay out.
+        let turn_features = crate::features_for_serving(replay);
         let output = self.predict_turn_decision(&turn_features.features)?;
 
         let should_speak = output.decision != TurnDecision::Silent;

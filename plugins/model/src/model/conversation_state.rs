@@ -256,6 +256,16 @@ mod tests {
 
         let decision = state.observe(99, &understanding(true, false), false);
         assert!(decision.continue_reply);
+        assert!(
+            !crate::sticker_memory::host_continue_allowed(
+                decision.continue_reply,
+                false,
+                true,
+                "哈哈",
+                false
+            ),
+            "Host continue must hit the same unaddressed unknown-sticker silence gate"
+        );
         assert!(state.is_active());
         assert!(state.context().contains("面试"));
         let next = state.begin_turn(99, decision.turn, &["当前问题".to_owned()]);
@@ -343,5 +353,37 @@ mod tests {
         state.prune();
         assert!(state.participant_count() <= 64);
         assert!(state.topic_count() <= 8);
+    }
+
+    /// 零副作用：判定调用失败得到的兜底快照不能关掉/改写正在进行的会话，
+    /// 失败的回合（finish_turn replied=false）也不能推进话题与参与者。
+    #[test]
+    fn model_failure_snapshot_and_failed_turn_leave_conversation_untouched() {
+        let mut state = GroupConversationState::default();
+        let marker = state.begin_turn(
+            42,
+            ConversationTurnOptions {
+                reset_context: true,
+                close_after_reply: false,
+            },
+            &["原话题".to_owned()],
+        );
+        state.finish_turn(42, marker, true);
+        let before_context = state.context();
+
+        let failed = MessageUnderstanding::unavailable();
+        let decision = state.observe(99, &failed, false);
+        assert!(!decision.continue_reply);
+        assert!(state.is_active(), "失败快照不能关掉会话");
+        assert_eq!(state.context(), before_context);
+
+        let turn = state.begin_turn(
+            42,
+            ConversationTurnOptions::default(),
+            &["新话题".to_owned()],
+        );
+        state.finish_turn(42, turn, false);
+        assert!(!state.has_pending_turn());
+        assert_eq!(state.context(), before_context, "失败回合不能写入新话题");
     }
 }

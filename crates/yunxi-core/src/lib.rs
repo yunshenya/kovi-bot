@@ -282,19 +282,25 @@ pub use identity::{
     MessageId, OpenLoopId, Owner, PersonId, PlatformId,
 };
 pub use memory::{
-    DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
-    DEFAULT_RETRIEVAL_WINDOW_TURNS, EncodingEvidence, EncodingStrength, EncodingTuning,
-    EncodingTuningError, LEGACY_RETRIEVAL_POLICY, MAX_MEMORY_CONTENT_BYTES,
+    CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, DEFAULT_EVIDENCE_MIN, DEFAULT_EXCLUDE_OWN_OUTGOING_SECS,
+    DEFAULT_FACT_FRESHNESS_HALF_LIFE_DAYS, DEFAULT_FRESHNESS_HALF_LIFE_DAYS,
+    DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N, DEFAULT_RETRIEVAL_WINDOW_TURNS,
+    EncodingEvidence, EncodingStrength, EncodingTuning, EncodingTuningError, FACT_KEY_TAG_PREFIX,
+    FormedRetrievalQuery, LEGACY_RETRIEVAL_POLICY, MAX_MEMORY_CONTENT_BYTES,
     MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_QUERY_BYTES,
     MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES, MAX_MEMORY_TAG_BYTES,
     MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
     MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
-    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, OWN_OUTGOING_TAG,
-    RetrievalDecision, RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts,
-    SEMANTIC_RETRIEVAL_POLICY, ScoredMemory, apply_injection_budget, discovery_terms,
-    eval_selection, form_retrieval_query, is_recent_own_outgoing, ledger_records_for_eval,
-    legacy_select_memories, profile_lines, query_information, query_is_uninformative,
-    remember_standing_requirement, select_memories, world_fact_draft,
+    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError,
+    NOTED_DURING_TAG_PREFIX, OWN_OUTGOING_TAG, RetrievalDecision, RetrievalEvalScores,
+    RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY, SPEAKER_TAG_PREFIX,
+    ScoredMemory, UNKNOWN_CONTEXT_LABEL, UNLABELED_SPEAKER, apply_injection_budget,
+    attributed_turn_text, context_tag_for_memory_scope, conversation_context_from_tags,
+    conversation_context_tag, discovery_terms, eval_selection, form_retrieval_query,
+    format_memory_for_recall, is_recent_own_outgoing, latest_by_fact_key, ledger_records_for_eval,
+    legacy_select_memories, noted_during_tag, profile_lines, query_information,
+    query_is_uninformative, remember_standing_requirement, retain_memories_for_turn,
+    select_memories, speaker_from_tags, speaker_tag, world_fact_draft,
 };
 pub use memory_trace::{
     ConsolidationEvidence, ConsolidationGroup, ConsolidationRejection, ConsolidationSource,
@@ -321,12 +327,13 @@ pub use proactive::{
 };
 pub use quiet_speak::{QUIET_COMMITMENT_REASON, QuietConsult, QuietSpeakGate};
 pub use runtime::{
-    Admission, CognitiveRuntime, DataErasureError, MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS,
-    MAX_BLOCKED_DATA_ERASURE_PEOPLE, MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS,
-    MAX_TASK_TOOL_ACTIONS, MAX_TOOL_ACTIONS_PER_TRACE, MIN_UNFINISHED_TASKS_FOR_LIMITATION,
-    PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeIngress,
-    RuntimeObservation, RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence, SubmitError,
-    TaskBudget, WakeReason, WakeRequest, planned_action_idempotency_key,
+    ACTION_DISPATCH_TIMEOUT, Admission, CognitiveRuntime, DataErasureError,
+    MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS, MAX_BLOCKED_DATA_ERASURE_PEOPLE,
+    MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS, MAX_TASK_TOOL_ACTIONS,
+    MAX_TOOL_ACTIONS_PER_TRACE, MIN_UNFINISHED_TASKS_FOR_LIMITATION, PlannedProcessingOutcome,
+    ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeIngress, RuntimeObservation,
+    RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence, SubmitError, TaskBudget, WakeReason,
+    WakeRequest, planned_action_idempotency_key,
 };
 pub use thought::{
     MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,

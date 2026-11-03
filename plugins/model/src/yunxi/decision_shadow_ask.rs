@@ -23,14 +23,17 @@
 //! 所以它的协议正文**不会进 `yunxi_wire_audits`**，也就不需要允许清单里那一行
 //! （见 `host_instruction_catalogue` 里那段注释）。
 //!
-//! # 一个已知的口径偏移（如实写）
+//! # 问的是这一条，不是「稍后有没有想法」
 //!
-//! 复用的协议原文问的是"是否存在一个**值得稍后发出**的想法"，而这里要问的是
-//! "面对**这一条**消息你会不会开口"。两者不完全相同，但方向是**偏保守**的：
-//! 它不预设"总得说点什么"。偏移写在这里，不假装两者是一回事。
+//! 提问正文是 [`SHADOW_REPLY_QUESTION`]：按上面整段对话，现在回不回最新这一条。
+//! 只认 `yes` / `no`。这和自主回合那份 `continue` / `wait` / `end` 协议不是同一件事，
+//! 不再复用那份提示词。范围是已经放进上下文的整段对话，不是孤立的一句。
+//! 对话后面另有一条事实：最新这一条之前谁最后开口、她有没有接过那之前的话。
+//! 那一条只陈述，不改开口门。
 
 use super::decision_shadow_log::ShadowAskPolicy;
 use super::replay_store;
+use crate::model::{BotMemory, Roles};
 use sqlx_postgres::PgPool;
 use std::time::{Duration, Instant};
 use yunxi_core::EventId;
@@ -48,12 +51,17 @@ pub(crate) enum ShadowAskChannel {
     AttentionGate,
     /// 进了规划器，但采样 / 预算 / 冷却没让它调模型。
     PlannerBoundary,
+    /// **阳性对照**：这一轮她真的决定开口，或被 @ / 必办。不是门，是对照组——
+    /// 被挡下那批的"会回"比例只有和它并排才读得出提示词是不是偏向 no。
+    PositiveControl,
 }
 
 /// 第一道门（注意力判据）的令牌桶。
 static ATTENTION_GATE_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
 /// 第二道门（规划器内部）的令牌桶。
 static PLANNER_BOUNDARY_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
+/// 阳性对照的令牌桶。和两道门分开：对照不能吃掉被挡下那批的读数。
+static POSITIVE_CONTROL_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
 
 /// 这个频道的桶。抽成函数是为了让"两个频道**不共用**一个桶"能被断言——
 /// 共用只会表现为小的那个总体一条读数都攒不出来，而那要等很久才看得出来。
@@ -61,6 +69,7 @@ fn bucket_for(channel: ShadowAskChannel) -> &'static std::sync::Mutex<Option<Buc
     match channel {
         ShadowAskChannel::AttentionGate => &ATTENTION_GATE_BUCKET,
         ShadowAskChannel::PlannerBoundary => &PLANNER_BOUNDARY_BUCKET,
+        ShadowAskChannel::PositiveControl => &POSITIVE_CONTROL_BUCKET,
     }
 }
 
@@ -93,7 +102,61 @@ fn decide(mut bucket: Bucket, now: Instant, policy: ShadowAskPolicy) -> (bool, B
     (true, bucket)
 }
 
-/// 这一条问不问（进程内限额，按频道各算各的）。
+/// 模型报错之后多久之内不再提问。停机期间每条消息都问，会把限额烧在错误信封上。
+const MODEL_OUTAGE_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
+/// shadow 提问允许的输出长度。8 个 token 经常在一个词之前被截断，读数变成 unreadable。
+pub(crate) const SHADOW_MAX_OUTPUT_TOKENS: u32 = 16;
+
+/// 认不出或模型报错时留下的原文上限（字符，不是字节）。
+const RAW_ANSWER_CHARS: usize = 240;
+
+static MODEL_BACKOFF_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// 退避还在不在。纯函数，给「报错期间不扣限额」用。
+#[must_use]
+fn backoff_still_active(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|until| now < until)
+}
+
+fn current_backoff() -> Option<Instant> {
+    MODEL_BACKOFF_UNTIL.lock().ok().and_then(|slot| *slot)
+}
+
+fn begin_model_backoff(now: Instant) {
+    let Ok(mut slot) = MODEL_BACKOFF_UNTIL.lock() else {
+        return;
+    };
+    let until = now + MODEL_OUTAGE_BACKOFF;
+    *slot = Some(match *slot {
+        Some(existing) if existing > until => existing,
+        _ => until,
+    });
+}
+
+/// 退避中不扣令牌。否则先走原来的桶。
+fn spend_allowance(
+    backing_off: bool,
+    bucket: Bucket,
+    now: Instant,
+    policy: ShadowAskPolicy,
+) -> (bool, Bucket) {
+    if backing_off {
+        return (false, bucket);
+    }
+    decide(bucket, now, policy)
+}
+
+/// 模型报错时把刚才扣掉的那一枚还回去，不超过桶的容量。
+fn restore_token(mut bucket: Bucket, policy: ShadowAskPolicy) -> Bucket {
+    if policy.burst == 0 {
+        return bucket;
+    }
+    bucket.tokens = bucket.tokens.saturating_add(1).min(policy.burst);
+    bucket
+}
+
+/// 这一条问不问（进程内限额，按频道各算各的）。模型报错退避期间直接不扣。
 fn take_allowance(channel: ShadowAskChannel, policy: ShadowAskPolicy) -> bool {
     let now = Instant::now();
     let Ok(mut slot) = bucket_for(channel).lock() else {
@@ -103,9 +166,24 @@ fn take_allowance(channel: ShadowAskChannel, policy: ShadowAskPolicy) -> bool {
         tokens: policy.burst,
         last_refill: now,
     });
-    let (allowed, next) = decide(current, now, policy);
+    let (allowed, next) = spend_allowance(
+        backoff_still_active(current_backoff(), now),
+        current,
+        now,
+        policy,
+    );
     *slot = Some(next);
     allowed
+}
+
+fn refund_allowance(channel: ShadowAskChannel, policy: ShadowAskPolicy) {
+    let Ok(mut slot) = bucket_for(channel).lock() else {
+        return;
+    };
+    let Some(current) = *slot else {
+        return;
+    };
+    *slot = Some(restore_token(current, policy));
 }
 
 /// **被门挡下的回合**：按限额问一次"你会不会开口"，把答案写回那一行回放账。
@@ -122,6 +200,10 @@ pub(crate) fn spawn_ask(
     // **限额来自配置**（默认与老常量逐字相同）：测量精度与晋升吞吐都挂在它上面，
     // 而"问多勤"是花钱的——所以它该是一个可重载的配置，而不是写死的数（§9.82）。
     let policy = ShadowAskPolicy::from_config();
+    if backoff_still_active(current_backoff(), Instant::now()) {
+        kovi::log::info!("决策 shadow 提问跳过（模型报错退避中，不消耗限额）：event_id={event_id}");
+        return;
+    }
     if !take_allowance(channel, policy) {
         return;
     }
@@ -148,19 +230,196 @@ pub(crate) fn spawn_ask(
         // `#llm-trace` 里一直是 `unlabeled`（真机三天 613 次）。
         let response = crate::model::llm_trace::with_purpose(
             "decision_shadow",
-            crate::model::ModelGateway::complete_detached(&mut messages, 8),
+            crate::model::ModelGateway::complete_detached_outcome(
+                &mut messages,
+                SHADOW_MAX_OUTPUT_TOKENS,
+            ),
         )
         .await;
         match response {
-            Some(response) => record(event_id, &response.content, rule).await,
-            None => {
-                kovi::log::info!("决策 shadow 提问没有拿到答案（模型不可用）：event_id={event_id}");
-                // **这一格也要留下痕迹**（见 `UNAVAILABLE_READING`）：否则"问了、模型没答"
-                // 与"压根没问"在库里同形，成品率只能靠翻 journalctl 才数得出来。
-                write_reading(event_id, UNAVAILABLE_READING, rule).await;
+            crate::model::DetachedOutcome::Answer(response) => {
+                record(event_id, &response.content, rule).await;
+            }
+            crate::model::DetachedOutcome::ModelError(response) => {
+                refund_allowance(channel, policy);
+                begin_model_backoff(Instant::now());
+                kovi::log::info!(
+                    "决策 shadow 提问遇到模型报错，已退回限额并开始退避：event_id={event_id}"
+                );
+                write_reading(
+                    event_id,
+                    MODEL_ERROR_READING,
+                    rule,
+                    Some(bounded_raw_answer(&response.content)),
+                )
+                .await;
             }
         }
     });
+}
+
+/// 阳性对照写进 `shadow_control` 那一列的标签。
+pub(crate) const POSITIVE_CONTROL_LABEL: &str = "positive";
+
+/// 阳性对照发车前等空闲并发名额：最多查几次、每次隔多久。等不到就不问。
+const CONTROL_CAPACITY_CHECKS: u32 = 6;
+const CONTROL_CAPACITY_WAIT: Duration = Duration::from_secs(5);
+/// 占掉一个名额之后至少还空着几个，留给真回复与它后面的工具回合。
+const CONTROL_CAPACITY_RESERVE: usize = 1;
+
+/// 开口的回合收尾更晚（投递、工具回合），回放行可能在读数之后十几秒才插入。
+const CONTROL_UPDATE_ATTEMPTS: u32 = 30;
+const CONTROL_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// **这一轮算不算阳性对照**：可能开口的事件、这一轮真的问过模型，而且
+/// 代码裁决是开口，或者这是点名 / 必办。
+///
+/// 要求 `consulted`：没问过模型的回合由第二道门那一处提问，同一行不该被问两次。
+#[must_use]
+pub(crate) fn is_positive_control_turn(
+    event_may_reply: bool,
+    consulted: bool,
+    code_spoke: bool,
+    addressed_or_must_handle: bool,
+) -> bool {
+    event_may_reply && consulted && (code_spoke || addressed_or_must_handle)
+}
+
+/// 抽样判据：`roll` 取自 `0..100`，小于百分比就抽中。0 = 关。
+#[must_use]
+fn sampled_for_positive_control(percent: u8, roll: u8) -> bool {
+    roll < percent.min(100)
+}
+
+/// **阳性对照**：按配置的比例，在她真的要开口 / 被点名的回合上问同一句 shadow 问题。
+///
+/// 与 [`spawn_ask`] 共用提问正文、令牌桶算法、模型报错退还与退避；不同的是：
+///
+/// - 先按 `[shadow].positive_control_percent` 抽样，没抽中连上下文都不组；
+/// - 发车前等到模型并发还有空余名额，等不到就退回令牌、不问——它绝不能挤到真回复；
+/// - 读数写进 `shadow_control` / `shadow_control_decision`，**不碰** `shadow_decision`
+///   （那一格这一轮已经是真读数 `spoke`/`silent`），也**不走延后晋升**。
+pub(crate) fn spawn_positive_control<F>(event_id: EventId, context: F)
+where
+    F: FnOnce() -> Vec<crate::model::BotMemory>,
+{
+    let percent = crate::config::shadow_positive_control_percent().unwrap_or(0);
+    if !sampled_for_positive_control(percent, rand::random_range(0..100u8)) {
+        return;
+    }
+    if backoff_still_active(current_backoff(), Instant::now()) {
+        kovi::log::info!(
+            "决策 shadow 阳性对照跳过（模型报错退避中，不消耗限额）：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+        );
+        return;
+    }
+    let channel = ShadowAskChannel::PositiveControl;
+    let policy = ShadowAskPolicy::from_config();
+    if !take_allowance(channel, policy) {
+        return;
+    }
+    let mut messages = context();
+    kovi::tokio::spawn(async move {
+        if !wait_for_spare_model_capacity().await {
+            refund_allowance(channel, policy);
+            kovi::log::info!(
+                "决策 shadow 阳性对照跳过（模型并发没有空余，已退回限额）：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+            );
+            return;
+        }
+        kovi::log::info!(
+            "决策 shadow 阳性对照已发出（只记录不发）：event_id={event_id} control={POSITIVE_CONTROL_LABEL} 抽样={percent}%"
+        );
+        let response = crate::model::llm_trace::with_purpose(
+            "decision_shadow_control",
+            crate::model::ModelGateway::complete_detached_outcome(
+                &mut messages,
+                SHADOW_MAX_OUTPUT_TOKENS,
+            ),
+        )
+        .await;
+        let (cell, raw) = match response {
+            crate::model::DetachedOutcome::Answer(response) => {
+                let cell = ledger_cell(&response.content);
+                let raw =
+                    (cell == UNREADABLE_READING).then(|| bounded_raw_answer(&response.content));
+                (cell, raw)
+            }
+            crate::model::DetachedOutcome::ModelError(response) => {
+                refund_allowance(channel, policy);
+                begin_model_backoff(Instant::now());
+                kovi::log::info!(
+                    "决策 shadow 阳性对照遇到模型报错，已退回限额并开始退避：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+                );
+                (
+                    MODEL_ERROR_READING,
+                    Some(bounded_raw_answer(&response.content)),
+                )
+            }
+        };
+        write_control_reading(event_id, cell, raw).await;
+    });
+}
+
+async fn wait_for_spare_model_capacity() -> bool {
+    for _ in 0..CONTROL_CAPACITY_CHECKS {
+        kovi::tokio::time::sleep(CONTROL_CAPACITY_WAIT).await;
+        if crate::model::utils::model_has_spare_capacity(CONTROL_CAPACITY_RESERVE) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn write_control_reading(event_id: EventId, decision: &'static str, raw: Option<String>) {
+    let Some(pool) = super::database::pool_ref().cloned() else {
+        kovi::log::warn!(
+            "决策 shadow 阳性对照读数没地方写（数据库连接池未初始化）：event_id={event_id} control={POSITIVE_CONTROL_LABEL} 答案={decision}"
+        );
+        return;
+    };
+    let mut outcome = Ok(0);
+    for attempt in 0..CONTROL_UPDATE_ATTEMPTS {
+        outcome = update_control_reading(&pool, event_id, decision, raw.as_deref()).await;
+        if !matches!(outcome, Ok(0)) {
+            break;
+        }
+        if attempt + 1 < CONTROL_UPDATE_ATTEMPTS {
+            kovi::tokio::time::sleep(CONTROL_UPDATE_RETRY_DELAY).await;
+        }
+    }
+    match outcome {
+        Ok(0) => kovi::log::warn!(
+            "决策 shadow 阳性对照读数没写进去（按 event_id 没找到那一行）：event_id={event_id} control={POSITIVE_CONTROL_LABEL}"
+        ),
+        Ok(_) => kovi::log::info!(
+            "决策 shadow 阳性对照读数已写入：event_id={event_id} control={POSITIVE_CONTROL_LABEL} 答案={decision}"
+        ),
+        Err(error) => kovi::log::warn!(
+            "决策 shadow 阳性对照读数落库失败: event_id={event_id} control={POSITIVE_CONTROL_LABEL} error={error}"
+        ),
+    }
+}
+
+/// 只写对照那三列：`shadow_decision` 这一轮已是真读数，`model_consulted` 也不动。
+async fn update_control_reading(
+    pool: &PgPool,
+    event_id: EventId,
+    decision: &str,
+    raw_answer: Option<&str>,
+) -> Result<u64, sqlx_core::error::Error> {
+    let outcome = sqlx_core::query::query(&format!(
+        "UPDATE {} SET shadow_control = $2, shadow_control_decision = $3, \
+         shadow_control_answer = $4 WHERE event_id = $1",
+        replay_store::TABLE
+    ))
+    .bind(event_id.into_uuid())
+    .bind(POSITIVE_CONTROL_LABEL)
+    .bind(decision.to_owned())
+    .bind(raw_answer.map(str::to_owned))
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
 }
 
 /// **问了、但答案不是那三个词**时写进账本的那一格。
@@ -184,17 +443,30 @@ pub(crate) const UNREADABLE_READING: &str = "unreadable";
 /// "没问过 / 问了没答 / 答了认不出 / 有读数"四种收场在库里分得开。
 pub(crate) const UNAVAILABLE_READING: &str = "unavailable";
 
+/// **问了、模型服务报错**时写进账本的那一格。
+///
+/// 和 `unavailable` 不是一回事：报错信封以前被收成 `None`，于是和「传输没给出正文」
+/// 写进同一格，停机期间每条都扣限额。这一格单独记，限额退回，并进入退避。
+pub(crate) const MODEL_ERROR_READING: &str = "model_error";
+
 /// 把模型给的那句话翻成一格账，然后写回那一行（按 `event_id`）。
 async fn record(event_id: EventId, answer: &str, rule: Option<&'static str>) {
     let cell = ledger_cell(answer);
-    if cell == UNREADABLE_READING {
-        let sample: String = answer.trim().chars().take(40).collect();
+    let raw = (cell == UNREADABLE_READING).then(|| {
+        let sample = bounded_raw_answer(answer);
         kovi::log::info!(
             "决策 shadow 答案认不出来，账本记 {UNREADABLE_READING}：\
              event_id={event_id} answer={sample:?}"
         );
-    }
-    write_reading(event_id, cell, rule).await;
+        sample
+    });
+    write_reading(event_id, cell, rule, raw).await;
+}
+
+/// 落库的原文：去掉两端空白，按字符截断。空串不存。
+#[must_use]
+fn bounded_raw_answer(answer: &str) -> String {
+    answer.trim().chars().take(RAW_ANSWER_CHARS).collect()
 }
 
 /// **模型的回答 → 账本里那一格**（含"认不出"那个标记）。
@@ -220,7 +492,12 @@ fn ledger_cell(answer: &str) -> &'static str {
 /// 两个入口共用它：`record`（模型答了，不管认不认得出）与 `spawn_ask` 的
 /// `None` 分支（模型压根没答）。抽出来是为了这两条路上**该做的事一模一样**——
 /// 少做一件（例如只有一条路走晋升那条链子）就会让"链路体检"的覆盖面静默缩水。
-async fn write_reading(event_id: EventId, decision: &'static str, rule: Option<&'static str>) {
+async fn write_reading(
+    event_id: EventId,
+    decision: &'static str,
+    rule: Option<&'static str>,
+    raw_answer: Option<String>,
+) {
     let Some(pool) = super::database::pool_ref().cloned() else {
         // **静默返回是这里最不该有的东西**：连接池没起来时，这一格会看起来
         // "这一轮没有分歧"，而真相是"读数根本没地方写"。与 §9.68 那三处日志同一类
@@ -254,7 +531,7 @@ async fn write_reading(event_id: EventId, decision: &'static str, rule: Option<&
     if super::bridge::note_shadow_reading(event_id, decision).await {
         kovi::log::info!("决策 shadow 延后晋升：已把这条补交给 Core 当候选：event_id={event_id}");
     }
-    match update_reading_with_retry(&pool, event_id, decision, rule).await {
+    match update_reading_with_retry(&pool, event_id, decision, rule, raw_answer).await {
         Ok(0) => kovi::log::warn!(
             "决策 shadow 读数没写进去（按 event_id 没找到那一行）：event_id={event_id}"
         ),
@@ -276,14 +553,21 @@ async fn write_reading(event_id: EventId, decision: &'static str, rule: Option<&
 /// 也是同一个教训：**把规则放进生产函数，不要放进测试夹具**（§9.67 第三条）。
 #[must_use]
 fn reading_for_answer(answer: &str) -> Option<&'static str> {
-    match super::core_model::parse_autonomous_intent_response(answer) {
-        // `continue` = 她那边有一个值得开口的想法。
-        Some(yunxi_core::ConversationTurnDirective::Continue) => Some("would_speak"),
-        // `wait` / `end` 都落在"不开口"这一档：协议问的是**这一轮**要不要说话，
-        // 而 `end` 与 `wait` 在这一档上的差别（"结束"对"再等等"）不影响这条读数。
-        Some(_) => Some("would_stay_silent"),
-        None => None,
+    // 只认提问要求的那两个词。不扫描用户消息，也不把 continue/wait/end 翻译过来：
+    // 那是另一份协议，拿来当「现在回不回」会把读数标定偏。
+    match leading_word(answer).as_deref() {
+        Some(word) if word.eq_ignore_ascii_case("yes") => Some("would_speak"),
+        Some(word) if word.eq_ignore_ascii_case("no") => Some("would_stay_silent"),
+        _ => None,
     }
+}
+
+fn leading_word(answer: &str) -> Option<String> {
+    let token = answer.split_whitespace().next()?;
+    let word: String = token
+        .trim_matches(|character: char| !character.is_ascii_alphanumeric())
+        .to_owned();
+    (!word.is_empty()).then_some(word)
 }
 
 /// 写回那一行；**那一行还没插进去时按小步退避重试几次**。
@@ -305,10 +589,11 @@ async fn update_reading_with_retry(
     event_id: EventId,
     decision: &str,
     rule: Option<&'static str>,
+    raw_answer: Option<String>,
 ) -> Result<u64, sqlx_core::error::Error> {
     let mut affected = 0;
     for attempt in 0..UPDATE_ATTEMPTS {
-        affected = update_reading(pool, event_id, decision, rule).await?;
+        affected = update_reading(pool, event_id, decision, rule, raw_answer.as_deref()).await?;
         if affected > 0 {
             return Ok(affected);
         }
@@ -326,13 +611,15 @@ async fn update_reading(
     event_id: EventId,
     decision: &str,
     rule: Option<&'static str>,
+    raw_answer: Option<&str>,
 ) -> Result<u64, sqlx_core::error::Error> {
-    // **只写 `shadow_decision`，不动 `model_consulted`**：那一列回答的是
+    // **只写 shadow 那几列，不动 `model_consulted`**：那一列回答的是
     // "**这一轮**问过模型没有"，而这一轮的答案是没有（影子是另一次调用，
     // 见 `host_instruction_catalogue` 里"旁路调用"那段）。改它会把决策覆盖的
     // 分母弄脏——那正是这条读数要量的东西。
     let outcome = sqlx_core::query::query(&format!(
-        "UPDATE {} SET shadow_decision = $2, shadow_rule = $3 WHERE event_id = $1",
+        "UPDATE {} SET shadow_decision = $2, shadow_rule = $3, shadow_answer = $4 \
+         WHERE event_id = $1",
         replay_store::TABLE
     ))
     .bind(event_id.into_uuid())
@@ -340,10 +627,18 @@ async fn update_reading(
     // **原因与读数同一条 UPDATE**：分成两条写的话，中间那一刻库里会有
     // "有读数、没原因"的行，而那一刻恰好可能是进程被重启/被打断的时刻。
     .bind(rule.map(str::to_owned))
+    .bind(raw_answer.map(str::to_owned))
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
 }
+
+/// 按上面整段对话，问现在回不回最新这一条。
+///
+/// 不是「有没有值得稍后发出的想法」，也不是「只看孤立的一句、如果是你会不会回」。
+/// 后一种问法叠在害羞、慢热的人设上：阳性对照（她这一轮已经开口）也会几乎全答 no，
+/// 被挡下那批的「不会回」就没法读。yes/no → `would_speak` / `would_stay_silent` 不变。
+pub(crate) const SHADOW_REPLY_QUESTION: &str = "根据上面整段对话（包括你自己说过的话）判断你现在会不会回复最新这一条。会回复输出 yes，不会回复输出 no。以整段对话为准，害羞或慢热不是默认不回复的理由。只输出一个英文单词 yes 或 no，不要输出解释、标点或其他词。";
 
 /// **这一条 shadow 提问值不值得发**（事件是类型化的那一种写法）。
 ///
@@ -379,17 +674,86 @@ pub(crate) fn should_ask(event_type: &str, model_consulted: bool) -> bool {
 /// 这一条是"给一个词的答案看的最小充分上下文"，故意更短。
 pub(super) const MAX_RECENT: usize = 12;
 
+/// 一条给 shadow 看的近期发言。
+///
+/// `from_agent` 仍决定角色（她的话是 assistant）。`speaker_label` 只标别人：
+/// 群里不同的人不能都变成同一个 user，否则别人互相说话看起来像在对她说。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowTurn {
+    pub(crate) text: String,
+    pub(crate) from_agent: bool,
+    /// 群成员是 `群成员 <id>`，私聊是 `对方`。她自己的发言留空。
+    pub(crate) speaker_label: Option<String>,
+}
+
+/// 最新这一条之前的窗口里，谁最后开口、她有没有接过。
+///
+/// 口径与 `group_turn_state` 的 `seen_without_reply` 相同：从她上次发言之后数别人的话。
+/// 最后一条是她自己 ⇒ 已经接过；否则那几条还没接。只陈述，不写该不该开口。
+fn shadow_dialogue_facts(turns: &[ShadowTurn]) -> String {
+    if turns.is_empty() {
+        return "对话事实：最新这一条之前没有近期发言。最后开口的人未知。你还没有在上面这段里回复过。"
+            .to_owned();
+    }
+    let last = &turns[turns.len() - 1];
+    let last_speaker = if last.from_agent {
+        "你自己（芸汐）".to_owned()
+    } else {
+        last.speaker_label
+            .clone()
+            .unwrap_or_else(|| "对方".to_owned())
+    };
+    let her_lines = turns.iter().filter(|turn| turn.from_agent).count();
+    let unanswered = turns
+        .iter()
+        .rev()
+        .take_while(|turn| !turn.from_agent)
+        .count();
+    let reply = if last.from_agent {
+        "你已经回复过这之前的话。".to_owned()
+    } else if her_lines == 0 {
+        "上面这段里还没有你的回复。".to_owned()
+    } else {
+        format!("自你上次发言之后还有 {unanswered} 条别人的话没有接。")
+    };
+    let mut peers = Vec::new();
+    for turn in turns.iter().filter(|turn| !turn.from_agent) {
+        let label = turn.speaker_label.as_deref().unwrap_or("对方");
+        if !peers.iter().any(|seen| seen == &label) {
+            peers.push(label);
+        }
+    }
+    let speakers = if peers.len() > 1 {
+        format!("这些话来自 {} 个不同的发言者。", peers.len())
+    } else {
+        String::new()
+    };
+    format!("对话事实：在最新这一条之前，最后开口的是{last_speaker}。{reply}{speakers}")
+}
+
+fn shadow_turn_body(turn: &ShadowTurn) -> String {
+    if turn.from_agent {
+        return turn.text.clone();
+    }
+    match turn.speaker_label.as_deref() {
+        Some(label) if !label.is_empty() => format!("{label}：{}", turn.text),
+        _ => turn.text.clone(),
+    }
+}
+
 /// 把"最近对话 + 这一条"折成给 shadow 提问看的那几段。
 ///
 /// 只带**有界的最近几条**：这是"她会怎么回应这个场合"的最小充分上下文，
 /// 而不是把生产请求那一整份搬过来（那既贵又不必要——按定义这一轮压根没组装过它）。
+/// 当前消息之后另放一条 system 事实（谁最后开口、她接过没有），再把问题放在最后一条 user 上。
+/// 事实不能做成 user：问题写的是「回复最新这一条」，多一条 user 会把事实当成那一条。
 #[must_use]
 pub(crate) fn shadow_context(
     persona: &str,
-    recent: &[(String, bool)],
+    recent: &[ShadowTurn],
     current: Option<&str>,
-) -> Vec<crate::model::BotMemory> {
-    use crate::model::{BotMemory, Roles};
+) -> Vec<BotMemory> {
+    let kept = &recent[recent.len().saturating_sub(MAX_RECENT)..];
     let mut messages = vec![
         BotMemory {
             role: Roles::System,
@@ -397,17 +761,17 @@ pub(crate) fn shadow_context(
         },
         BotMemory {
             role: Roles::System,
-            content: super::core_model::CORE_AUTONOMOUS_INTENT_PROTOCOL.to_owned(),
+            content: SHADOW_REPLY_QUESTION.to_owned(),
         },
     ];
-    for (text, from_agent) in recent.iter().rev().take(MAX_RECENT).rev() {
+    for turn in kept {
         messages.push(BotMemory {
-            role: if *from_agent {
+            role: if turn.from_agent {
                 Roles::Assistant
             } else {
                 Roles::User
             },
-            content: text.clone(),
+            content: shadow_turn_body(turn),
         });
     }
     if let Some(current) = current.filter(|text| !text.trim().is_empty()) {
@@ -416,28 +780,15 @@ pub(crate) fn shadow_context(
             content: current.to_owned(),
         });
     }
-    // **协议再发一次，这次放在最后一条 user 上。**
-    //
-    // 这不是"多加一段提示词"——**是同一份协议正文换个位置**（常量只有一份，
-    // 允许清单与提示词台账都不受影响）。真机上量出来的必要性：
-    //
-    // 第一版只把协议放在**开头**那一条 system 上，于是历史里一旦出现**她自己说过的话**
-    // （assistant 消息），模型就转成"继续这场对话"的模式，答出来的是聊天正文
-    // （2026-09-21 14:20 真机样本：`answer="怎么突然吓到了呀？是不是看到了"`），
-    // 解析不了 ⇒ 这一格留空。离线对拍（同样的报文形状打同一个端点，8 段历史 × 2 遍）：
-    //
-    // | 形状 | 可解析 |
-    // |---|---|
-    // | 只在开头（第一版） | 1/3（有她的发言时全废） |
-    // | **末尾再作一条 user（现在这个）** | **14/16** |
-    // | 末尾再作一条 system | 12/16 |
-    // | 人格与协议并成一条 system | 1/3 |
-    //
-    // 剩下那 2/16 是"当前消息直接问她"（如"好看吗"）——那些会走
-    // `决策 shadow 答案认不出来` 那条日志，**留空而不是猜一个**。
+    messages.push(BotMemory {
+        role: Roles::System,
+        content: shadow_dialogue_facts(kept),
+    });
+    // 问题再放一次在最后一条 user 上。开头那条 system 在历史里有她自己的发言时，
+    // 模型会转去续写聊天；末尾这条才是它要回答的问题。正文只有这一份常量。
     messages.push(BotMemory {
         role: Roles::User,
-        content: super::core_model::CORE_AUTONOMOUS_INTENT_PROTOCOL.to_owned(),
+        content: SHADOW_REPLY_QUESTION.to_owned(),
     });
     messages
 }
@@ -445,8 +796,11 @@ pub(crate) fn shadow_context(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bucket, MAX_RECENT, UNAVAILABLE_READING, UNREADABLE_READING, decide, ledger_cell,
-        reading_for_answer, shadow_context, should_ask, update_reading, update_reading_with_retry,
+        Bucket, MAX_RECENT, MODEL_ERROR_READING, MODEL_OUTAGE_BACKOFF, RAW_ANSWER_CHARS,
+        SHADOW_MAX_OUTPUT_TOKENS, SHADOW_REPLY_QUESTION, ShadowTurn, UNAVAILABLE_READING,
+        UNREADABLE_READING, backoff_still_active, bounded_raw_answer, decide, ledger_cell,
+        reading_for_answer, restore_token, shadow_context, should_ask, spend_allowance,
+        update_reading, update_reading_with_retry,
     };
     use crate::model::Roles;
     use crate::yunxi::decision_shadow_log::ShadowAskPolicy;
@@ -606,33 +960,135 @@ mod tests {
         assert!(!should_ask("message_received", true));
     }
 
-    /// 上下文：人设 + 协议打头，最近对话有界，当前消息在最后。
+    fn turn(text: &str, from_agent: bool, speaker_label: Option<&str>) -> ShadowTurn {
+        ShadowTurn {
+            text: text.to_owned(),
+            from_agent,
+            speaker_label: speaker_label.map(str::to_owned),
+        }
+    }
+
+    /// 上下文：人设 + 协议打头，最近对话有界，当前消息仍在问题之前。
+    ///
+    /// 问题与当前消息之间多了一条 system 事实。它不能是 user：问题要模型回的是
+    /// 「最新这一条」，再塞一条 user 会把事实当成那一条。
     #[test]
     fn the_shadow_context_is_bounded_and_keeps_the_current_message_last() {
-        let recent: Vec<(String, bool)> = (0..MAX_RECENT + 5)
-            .map(|index| (format!("第 {index} 句"), index % 2 == 1))
+        let recent: Vec<ShadowTurn> = (0..MAX_RECENT + 5)
+            .map(|index| turn(&format!("第 {index} 句"), index % 2 == 1, None))
             .collect();
         let messages = shadow_context("你叫芸汐。", &recent, Some("现在这一句"));
-        // 两段系统（人设 + 协议）+ 有界的最近 + 当前 + **末尾那条协议**
-        assert_eq!(messages.len(), 2 + MAX_RECENT + 1 + 1);
+        // 两段系统（人设 + 协议）+ 有界的最近 + 当前 + 对话事实 + **末尾那条协议**
+        assert_eq!(messages.len(), 2 + MAX_RECENT + 1 + 1 + 1);
         assert_eq!(messages[0].role, Roles::System);
         assert!(messages[0].content.contains("芸汐"));
-        assert!(messages[1].content.contains("continue"));
-        // **最后一条是协议，不是当前消息**——真机上"协议在开头"这一形状会被
-        // "历史里有她自己的发言"带成聊天正文（见 `shadow_context` 里那张表）。
-        // 变异：删掉末尾那次 push ⇒ 这条红。
+        assert!(
+            messages[1].content.contains("yes") && messages[1].content.contains("no"),
+            "提问必须是这一条回不回，不是 continue/wait/end：{}",
+            messages[1].content
+        );
+        assert!(
+            !messages[1].content.contains("continue"),
+            "不再复用自主回合那份协议"
+        );
+        // **最后一条是问题，不是当前消息**。变异：删掉末尾那次 push ⇒ 这条红。
         let last = messages.last().expect("有最后一条");
         assert_eq!(last.role, Roles::User);
-        assert!(
-            last.content.contains("只输出一个小写英文单词"),
-            "末尾那条必须是**协议正文**，模型真正回答的是它：{:?}",
-            last.content
+        assert_eq!(
+            last.content,
+            super::SHADOW_REPLY_QUESTION,
+            "末尾那条必须是提问正文，模型真正回答的是它"
         );
-        let conversation_tail = messages.get(messages.len() - 2).expect("倒数第二条");
+        let facts = messages.get(messages.len() - 2).expect("倒数第二条是事实");
+        assert_eq!(facts.role, Roles::System);
+        assert!(
+            facts.content.contains("对话事实") && facts.content.contains("最后开口的是"),
+            "事实要写明谁最后开口：{}",
+            facts.content
+        );
+        let conversation_tail = messages.get(messages.len() - 3).expect("倒数第三条");
         assert_eq!(conversation_tail.role, Roles::User);
         assert_eq!(conversation_tail.content, "现在这一句");
         // 最近那几条取的是**最新的**那些（旧的被丢掉）。
         assert!(messages[2].content.contains(&format!("第 {} 句", 5)));
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("第 0 句")),
+            "窗口之外的旧话不该留下"
+        );
+    }
+
+    /// 最后开口的人、以及她接过没有，必须写进事实里，发言者也不能并成同一个人。
+    ///
+    /// 变异：事实改回只看角色、不写「已经回复 / 没有接」⇒ 下面两条断言红。
+    /// 变异：别人的正文不再加发言者前缀 ⇒ 「群成员 a / b」那条红。
+    #[test]
+    fn shadow_facts_name_who_spoke_last_and_whether_she_already_replied() {
+        let already = vec![
+            turn("在吗", false, Some("群成员 a")),
+            turn("在的", true, None),
+        ];
+        let messages = shadow_context("你叫芸汐。", &already, Some("群成员 b：又来了"));
+        let facts = messages.get(messages.len() - 2).expect("事实在问题前面");
+        assert!(
+            facts.content.contains("最后开口的是你自己（芸汐）"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("你已经回复过这之前的话"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            !facts.content.contains("没有接"),
+            "她自己说完不该再写成没接：{}",
+            facts.content
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| { message.role == Roles::Assistant && message.content == "在的" })
+        );
+        assert!(messages.iter().any(|message| {
+            message.role == Roles::User && message.content == "群成员 a：在吗"
+        }));
+
+        let waiting = vec![
+            turn("在的", true, None),
+            turn("哈哈", false, Some("群成员 a")),
+            turn("确实", false, Some("群成员 b")),
+        ];
+        let messages = shadow_context("", &waiting, Some("群成员 c：最新"));
+        let facts = messages.get(messages.len() - 2).expect("事实在问题前面");
+        assert!(
+            facts.content.contains("最后开口的是群成员 b"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("还有 2 条别人的话没有接"),
+            "{}",
+            facts.content
+        );
+        assert!(
+            facts.content.contains("2 个不同的发言者"),
+            "{}",
+            facts.content
+        );
+        assert!(messages.iter().any(|message| {
+            message.role == Roles::User && message.content == "群成员 b：确实"
+        }));
+        let current = messages
+            .iter()
+            .position(|message| message.content == "群成员 c：最新")
+            .expect("当前这条还在");
+        assert_eq!(messages[current + 1].role, Roles::System);
+        assert_eq!(
+            messages.last().expect("问题").content,
+            super::SHADOW_REPLY_QUESTION
+        );
     }
 
     /// **反事实读数真的写得进去，而且不动"这一轮问过没有"那一列。**
@@ -751,9 +1207,15 @@ mod tests {
 
                 // **影子答案写回目标那一行。**
                 assert_eq!(
-                    update_reading(&pool, target_event, "would_speak", Some("not_sampled"))
-                        .await
-                        .expect("update"),
+                    update_reading(
+                        &pool,
+                        target_event,
+                        "would_speak",
+                        Some("not_sampled"),
+                        None,
+                    )
+                    .await
+                    .expect("update"),
                     1
                 );
                 assert_eq!(
@@ -773,9 +1235,15 @@ mod tests {
 
                 // **写 0 行要能被调用方看出来**（不然静默丢失会伪装成"没有分歧"）。
                 assert_eq!(
-                    update_reading(&pool, uuid::Uuid::new_v4().into(), "would_speak", None)
-                        .await
-                        .expect("update missing"),
+                    update_reading(
+                        &pool,
+                        uuid::Uuid::new_v4().into(),
+                        "would_speak",
+                        None,
+                        None
+                    )
+                    .await
+                    .expect("update missing"),
                     0
                 );
                 assert_eq!(
@@ -889,7 +1357,7 @@ mod tests {
                 });
 
                 assert_eq!(
-                    update_reading_with_retry(&pool, event_id, "would_speak", None)
+                    update_reading_with_retry(&pool, event_id, "would_speak", None, None)
                         .await
                         .expect("write with retry"),
                     1,
@@ -912,20 +1380,98 @@ mod tests {
             });
     }
 
-    /// **三个词翻成两档，方向不能反。**
+    /// **提问用整段对话问「现在回不回」，不能收成孤立的一句。**
     ///
-    /// 变异：把 `Continue` 那一支并进 `Some(_)`（两个分支等价） ⇒ 这条红。
-    /// 这一格此前没有网：映射写在 `record` 里，而 `record` 要库才跑得到。
+    /// 阳性对照和被挡下的回合走同一条 `shadow_context`（人设 + 最近对话 +
+    /// 当前正文 + 同一句提问）。#70 那句「只看上面这一条 / 如果是你」把已经
+    /// 在上下文里的对话丢掉，再叠上害羞人设，开口回合也会答 no。
+    /// 变异：把常量改回那句 ⇒ 这条红。映射仍是 yes/no，不是 continue/wait/end。
+    #[test]
+    fn the_shadow_question_asks_this_turn_from_the_whole_dialogue() {
+        let question = SHADOW_REPLY_QUESTION;
+        assert_eq!(
+            question,
+            "根据上面整段对话（包括你自己说过的话）判断你现在会不会回复最新这一条。会回复输出 yes，不会回复输出 no。以整段对话为准，害羞或慢热不是默认不回复的理由。只输出一个英文单词 yes 或 no，不要输出解释、标点或其他词。"
+        );
+        assert!(question.contains("整段对话"), "{question}");
+        assert!(question.contains("现在会不会回复"), "{question}");
+        assert!(question.contains("最新这一条"), "{question}");
+        assert!(question.contains("yes") && question.contains(" no"));
+        assert!(!question.contains("continue"));
+        assert!(!question.contains("只看上面这一条"), "{question}");
+        assert!(!question.contains("如果是你"), "{question}");
+        assert!(
+            !question.contains("稍后"),
+            "不是「稍后有没有想法」：{question}"
+        );
+    }
+
+    /// **yes / no 翻成两档，方向不能反。**
+    ///
+    /// 变异：把 `yes` 那一支并进 `no` ⇒ 这条红。
+    /// 旧的 continue/wait/end 不再算读数：那是另一份协议，复用它会把「现在回不回」问偏。
     #[test]
     fn the_answer_maps_to_the_right_side_of_the_ledger() {
-        assert_eq!(reading_for_answer("continue"), Some("would_speak"));
-        assert_eq!(reading_for_answer("wait"), Some("would_stay_silent"));
-        assert_eq!(reading_for_answer("end"), Some("would_stay_silent"));
-        // 大小写与包裹的引号/句号都归一到同一个结论（协议要求小写，但不靠它自觉）。
-        assert_eq!(reading_for_answer(" Wait. "), Some("would_stay_silent"));
-        // **认不出来 = 没有读数**，不是猜一个。
+        assert_eq!(reading_for_answer("yes"), Some("would_speak"));
+        assert_eq!(reading_for_answer("no"), Some("would_stay_silent"));
+        assert_eq!(reading_for_answer(" Yes. "), Some("would_speak"));
+        assert_eq!(
+            reading_for_answer("no, I would not"),
+            Some("would_stay_silent")
+        );
+        assert_eq!(reading_for_answer("continue"), None);
+        assert_eq!(reading_for_answer("wait"), None);
         assert_eq!(reading_for_answer("好的，我想想"), None);
         assert_eq!(reading_for_answer(""), None);
+    }
+
+    /// 模型报错单独成格，原文留下，而且报错期间不扣已经没了的限额。
+    #[test]
+    fn a_model_error_is_tagged_apart_from_an_unreadable_answer_and_refunds_the_token() {
+        assert_ne!(MODEL_ERROR_READING, UNAVAILABLE_READING);
+        assert_ne!(MODEL_ERROR_READING, UNREADABLE_READING);
+        assert_eq!(SHADOW_MAX_OUTPUT_TOKENS, 16);
+        assert!(
+            SHADOW_REPLY_QUESTION.contains("yes") && !SHADOW_REPLY_QUESTION.contains("continue"),
+            "提问是 yes/no，不再复用自主回合协议"
+        );
+        assert!(
+            !SHADOW_REPLY_QUESTION.contains("只看上面这一条")
+                && !SHADOW_REPLY_QUESTION.contains("如果是你"),
+            "孤立一句加「如果是你」会把已经开口的回合问成 no"
+        );
+        let long = "x".repeat(RAW_ANSWER_CHARS + 40);
+        assert_eq!(bounded_raw_answer(&long).chars().count(), RAW_ANSWER_CHARS);
+        assert_eq!(bounded_raw_answer("  yes but more  "), "yes but more");
+
+        let start = Instant::now();
+        let policy = ShadowAskPolicy {
+            burst: 1,
+            per_hour: 2,
+        };
+        let full = Bucket {
+            tokens: 1,
+            last_refill: start,
+        };
+        let (spent, bucket) = spend_allowance(false, full, start, policy);
+        assert!(spent);
+        assert_eq!(bucket.tokens, 0);
+        let restored = restore_token(bucket, policy);
+        assert_eq!(restored.tokens, 1, "报错要把刚扣的那一枚还回去");
+        let capped = restore_token(restored, policy);
+        assert_eq!(capped.tokens, 1, "退回不能超过桶容量");
+
+        let (during_outage, untouched) = spend_allowance(true, full, start, policy);
+        assert!(!during_outage, "退避中不再提问");
+        assert_eq!(untouched.tokens, full.tokens, "退避中不扣令牌");
+        assert!(backoff_still_active(
+            Some(start + MODEL_OUTAGE_BACKOFF),
+            start
+        ));
+        assert!(!backoff_still_active(
+            Some(start + MODEL_OUTAGE_BACKOFF),
+            start + MODEL_OUTAGE_BACKOFF
+        ));
     }
 
     /// **认不出的答案要在账本上留一格，而不是留空。**
@@ -936,14 +1482,17 @@ mod tests {
     ///
     /// 变异（两条都要跑）：
     /// ① `unwrap_or(UNREADABLE_READING)` 换成 `unwrap_or(UNAVAILABLE_READING)`
-    ///    ⇒ 第 2 条断言红；
+    ///    ⇒ 聊天正文那条断言红；
     /// ② 把 `UNREADABLE_READING` 与 `UNAVAILABLE_READING` 两个字面量改成同一个
-    ///    字符串 ⇒ 第 3 条断言红（"模型没答"与"答了认不出"必须是两种收场）。
+    ///    字符串 ⇒ 最后那条 `assert_ne` 红（"模型没答"与"答了认不出"必须是两种收场）。
     #[test]
     fn an_unreadable_answer_still_leaves_a_visible_cell() {
-        // 有读数的照旧（标记不许把读数顶掉）。
-        assert_eq!(ledger_cell("continue"), "would_speak");
-        assert_eq!(ledger_cell("wait"), "would_stay_silent");
+        // 有读数的照旧（标记不许把读数顶掉）。协议词是 yes/no。
+        assert_eq!(ledger_cell("yes"), "would_speak");
+        assert_eq!(ledger_cell("no"), "would_stay_silent");
+        // 旧的自主回合词不再是这一格的读数。
+        assert_eq!(ledger_cell("continue"), UNREADABLE_READING);
+        assert_eq!(ledger_cell("wait"), UNREADABLE_READING);
         // 真机上真实出现过的那一条（模型转成聊天模式，开始回那条消息）。
         assert_eq!(ledger_cell("啊，你是说我的名字和《"), UNREADABLE_READING);
         assert_eq!(ledger_cell(""), UNREADABLE_READING);
@@ -953,12 +1502,197 @@ mod tests {
         );
     }
 
+    /// **阳性对照只挑"她真的开口 / 被点名"且真问过模型的回合。**
+    ///
+    /// 变异：去掉 `consulted` ⇒ 第三条红（同一行会被第二道门和对照各问一次）；
+    /// `||` 改 `&&` ⇒ 第一、二条红。
+    #[test]
+    fn the_positive_control_picks_speaking_or_addressed_consulted_turns() {
+        use super::is_positive_control_turn;
+        assert!(
+            is_positive_control_turn(true, true, true, false),
+            "决定开口"
+        );
+        assert!(
+            is_positive_control_turn(true, true, false, true),
+            "被 @ / 必办"
+        );
+        assert!(
+            !is_positive_control_turn(true, false, true, true),
+            "没问过模型的回合归第二道门"
+        );
+        assert!(
+            !is_positive_control_turn(true, true, false, false),
+            "既没开口也没被点名的不是阳性"
+        );
+        assert!(
+            !is_positive_control_turn(false, true, true, true),
+            "记录性事件不问"
+        );
+    }
+
+    /// 抽样比例：0 关掉、100 全抽、15 恰好抽中 0..15 那 15 个点。
+    #[test]
+    fn the_positive_control_sampling_rate_is_exact_and_can_be_off() {
+        use super::sampled_for_positive_control;
+        let hits = |percent| {
+            (0..100u8)
+                .filter(|roll| sampled_for_positive_control(percent, *roll))
+                .count()
+        };
+        assert_eq!(hits(0), 0, "0 = 关");
+        assert_eq!(hits(15), 15);
+        assert_eq!(hits(100), 100);
+        assert_eq!(hits(255), 100, "超过 100 按 100 算");
+    }
+
+    /// 阳性对照有自己的桶：它不能吃掉被挡下那批的读数。
+    #[test]
+    fn the_positive_control_has_its_own_allowance_bucket() {
+        use super::{ShadowAskChannel, bucket_for};
+        let control = bucket_for(ShadowAskChannel::PositiveControl);
+        for gate in [
+            ShadowAskChannel::AttentionGate,
+            ShadowAskChannel::PlannerBoundary,
+        ] {
+            assert!(!std::ptr::eq(control, bucket_for(gate)), "{gate:?}");
+        }
+        assert!(std::ptr::eq(
+            control,
+            bucket_for(ShadowAskChannel::PositiveControl)
+        ));
+    }
+
+    /// **对照读数写进对照那三列，不动本轮真读数与 `model_consulted`。**
+    ///
+    /// 变异：`update_control_reading` 写成 `SET shadow_decision = $3` ⇒ 这条红。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_positive_control_reading_lands_beside_the_real_reading() {
+        use super::super::decision_shadow_log::ShadowRecord;
+        use super::replay_store::{self, TABLE};
+        use super::{POSITIVE_CONTROL_LABEL, update_control_reading};
+        use sqlx_core::query::query;
+        use sqlx_core::row::Row;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let policy_version = format!("{REPLAY_POLICY_VERSION}+control-{tag}");
+                let replay = TurnReplay {
+                    policy_version: policy_version.clone(),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["speak".to_owned()],
+                    chosen_action: "speak".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "must_handle".to_owned(),
+                    attention_reason: "fixture".to_owned(),
+                    salience: 80,
+                    state_delta: String::new(),
+                    delivered: true,
+                    action_results: 1,
+                    expression_disposition: None,
+                    decision_source: None,
+                    decision_reason: None,
+                    hour_of_day: None,
+                    pre_decision: None,
+                };
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                replay_store::append(
+                    &pool,
+                    chrono::Utc::now(),
+                    &replay,
+                    Some(ShadowRecord {
+                        consulted: true,
+                        decision: Some("spoke"),
+                    }),
+                    Some(event_id.into_uuid()),
+                )
+                .await
+                .expect("append");
+
+                assert_eq!(
+                    update_control_reading(&pool, event_id, "would_stay_silent", None)
+                        .await
+                        .expect("update"),
+                    1
+                );
+                let row = query(&format!(
+                    "SELECT shadow_decision, model_consulted, shadow_control,
+                            shadow_control_decision, shadow_control_answer
+                       FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(&policy_version)
+                .fetch_one(&pool)
+                .await
+                .expect("read back");
+                assert_eq!(
+                    row.get::<Option<String>, _>("shadow_decision").as_deref(),
+                    Some("spoke"),
+                    "本轮真读数不能被对照覆盖"
+                );
+                assert!(row.get::<bool, _>("model_consulted"));
+                assert_eq!(
+                    row.get::<Option<String>, _>("shadow_control").as_deref(),
+                    Some(POSITIVE_CONTROL_LABEL)
+                );
+                assert_eq!(
+                    row.get::<Option<String>, _>("shadow_control_decision")
+                        .as_deref(),
+                    Some("would_stay_silent")
+                );
+                assert_eq!(row.get::<Option<String>, _>("shadow_control_answer"), None);
+
+                let agreement =
+                    crate::yunxi::eval_metrics::shadow_agreement(&pool, chrono::Utc::now(), 1)
+                        .await
+                        .expect("agreement");
+                assert!(agreement.positive_control.would_stay_silent >= 1);
+
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version = $1"))
+                    .bind(&policy_version)
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
+    }
+
     /// 当前消息为空时**不硬塞一条空的**（空 user 消息会让模型去猜要回什么）。
+    /// 没有近期发言时，事实要写明最后开口的人未知，而不是假装有人说过。
     #[test]
     fn an_empty_current_message_is_not_appended() {
         let messages = shadow_context("", &[], None);
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
+        assert!(
+            messages.iter().any(|message| {
+                message.role == Roles::System && message.content.contains("没有近期发言")
+            }),
+            "空窗口也要说明没有近期发言"
+        );
+        assert_eq!(
+            messages.last().expect("问题").content,
+            super::SHADOW_REPLY_QUESTION
+        );
         let messages = shadow_context("", &[], Some("   "));
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.role == Roles::User && message.content.trim().is_empty())
+        );
     }
 }

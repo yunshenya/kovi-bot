@@ -805,12 +805,42 @@ fn grounding_of(
 ///
 /// 这正是新旧刻度能对齐的原因：候选里的每一个信号都进了六个因子里的某一个，
 /// 于是冲动落在与 `ProactiveContext::minimum_salience` 相同的量级上。
+fn is_motive_label(text: &str) -> bool {
+    matches!(
+        text,
+        "follow_up" | "check_in" | "share" | "react" | "curiosity" | "reply"
+    )
+}
+
+/// 主动这一轮要记住的事：宿主带来的承诺/线索/唤醒正文，其次是未闭合事项，
+/// 最后才是动机名。动机名不是她正在做的事。
+fn current_activity_summary(
+    host_activity: Option<&str>,
+    open_loop_summary: Option<&str>,
+    motive_label: &str,
+) -> String {
+    fn usable(text: &str) -> Option<&str> {
+        let text = text.trim();
+        if text.is_empty() || is_motive_label(text) {
+            None
+        } else {
+            Some(text)
+        }
+    }
+    usable(host_activity.unwrap_or(""))
+        .or_else(|| usable(open_loop_summary.unwrap_or("")))
+        .unwrap_or(motive_label)
+        .to_owned()
+}
+
 fn initiative_signals(
     candidate: ProactiveCandidate,
     grounding: f32,
     motive: ProactiveMotive,
     target: crate::SpeakTarget,
     minimum_salience: u8,
+    host_activity: Option<&str>,
+    open_loop_summary: Option<&str>,
 ) -> Result<InitiativeSignals, ProactiveValidationError> {
     // 落点是**公开场合**（一段会话）时，公开性由落点本身决定，不需要宿主声明；
     // 她在那儿自不自在则只有宿主知道（世界模型里"打扰这个场合要付多少代价"）。
@@ -846,9 +876,8 @@ fn initiative_signals(
         // 宿主那把尺子由调用方给（见 `project_initiative`）：判定拿它跟冲动比，
         // 宿主自己不再拿它做第二次判定。
         minimum_salience,
-        // 主动开口那条路上"想说的那句话"由拿到机会之后那一步组织；这里给一句
-        // 能落进未结之事的最小描述，而不是替它编内容。
-        initiative_motive.as_str(),
+        // 当前活动用线索正文。动机名只在没有任何线索时才留下，账本序号不动。
+        current_activity_summary(host_activity, open_loop_summary, initiative_motive.as_str()),
     )
     .map_err(|_| ProactiveValidationError::ScoreOutOfRange {
         field: "grounding",
@@ -885,12 +914,23 @@ pub fn project_initiative(
     tuning: ProactiveTuning,
     target: crate::SpeakTarget,
     minimum_salience: u8,
+    host_activity: Option<&str>,
+    open_loop_summary: Option<&str>,
 ) -> Result<Option<InitiativeSignals>, ProactiveValidationError> {
     tuning.validate()?;
     let Some((motive, grounding)) = grounding_of(candidate, tuning) else {
         return Ok(None);
     };
-    initiative_signals(candidate, grounding, motive, target, minimum_salience).map(Some)
+    initiative_signals(
+        candidate,
+        grounding,
+        motive,
+        target,
+        minimum_salience,
+        host_activity,
+        open_loop_summary,
+    )
+    .map(Some)
 }
 
 impl ProactiveValidationError {
@@ -1072,7 +1112,7 @@ mod tests {
         let initiative_impulse = |weights| -> f32 {
             let expression =
                 crate::ExpressionSystem::new(parameters(weights)).expect("valid parameters");
-            let signals = project_initiative(candidate, tuning, target, 0)
+            let signals = project_initiative(candidate, tuning, target, 0, None, None)
                 .expect("valid tuning")
                 .expect("这个候选有理由");
             expression
@@ -1217,6 +1257,38 @@ mod tests {
         let due = candidate(person).with_due_promise(true);
         assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
         assert!(due.due_promise());
+    }
+
+    /// 当前活动记的是线索正文。动机名只在没有线索时留下，账本序号不变。
+    #[test]
+    fn initiative_summary_is_the_clue_not_the_motive_name() {
+        let person = PersonId::new();
+        let due = candidate(person).with_due_promise(true);
+        let target = crate::SpeakTarget::Person(person);
+        let tuning = ProactiveTuning::default();
+        let project = |host, open_loop| {
+            project_initiative(due, tuning, target, 0, host, open_loop)
+                .expect("valid tuning")
+                .expect("到期承诺有理由")
+        };
+        let clue = project(Some("回头把那张图找给你"), None);
+        assert_eq!(clue.summary, "回头把那张图找给你");
+        assert_eq!(clue.motive.as_str(), "follow_up");
+        assert_eq!(ProactiveMotive::FollowUp.as_str(), "follow_up");
+        assert_eq!(
+            project(None, Some("他还没说周末去不去")).summary,
+            "他还没说周末去不去"
+        );
+        assert_eq!(
+            project(Some("follow_up"), Some("follow_up")).summary,
+            "follow_up",
+            "动机名不是线索，没有别的正文时才留这个名字"
+        );
+        assert_eq!(project(None, None).summary, "follow_up");
+        assert_eq!(
+            project(Some("  "), Some("回头把那张图找给你")).summary,
+            "回头把那张图找给你"
+        );
     }
 
     #[test]

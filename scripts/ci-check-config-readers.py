@@ -10,8 +10,8 @@
 
 判据（三层，看的是"有没有代码真的读它"，不是字符串出现次数）：
 
-1. `ok`：读它的访问器（`pub fn X(&self)` 的函数体里出现 `self.<字段>`）在
-   `config/` 之外被调用；
+1. `ok`：读它的访问器（`pub` / `pub(crate)` 的 `fn X(&self)`，函数体里出现
+   `self.<字段>`）在 `config/` 之外被调用；
 2. `internal`：没有外部调用者，但 `config/` 内部读过它（投影/合并/启动检查/校验）。
    这些是**活的**——启动检查读一个字段就是真消费，只是不外露；
 3. `dead`：一次都没被读过，必须登记在 `scripts/config-reader-baseline.txt` 里，
@@ -51,11 +51,13 @@ STRUCT_RE = re.compile(
 )
 # 结构体字段声明：四空格缩进 + `名字:`。
 FIELD_RE = re.compile(r"^    (?P<name>[a-z][a-z0-9_]*):", re.M)
-# 访问器声明：`pub fn name(&self)` / `pub const fn name(&self)`
+# 访问器声明：`pub fn name(&self)` / `pub(crate) fn` / `pub const fn`。
 # 也接受 `&self` 之后还有参数的形式（`pub fn may_call_for(&self, motive: …) -> bool`）
 # ——漏掉这类签名会把**活键**判成死键，那是会误删的假阳性。
+# `pub(crate)` 同样算：`reception_params` 就是 crate 内访问器，产品代码在
+# `proactive_reception.rs` 调用它。只认 `pub fn` 会把这个活键报成没人读。
 ACCESSOR_RE = re.compile(
-    r"pub (?:const )?fn (?P<name>[a-z][a-z0-9_]*)\s*\(\s*&self\s*(?:,[^)]*)?\)[^{]*\{"
+    r"pub(?:\([^)]+\))? (?:const )?fn (?P<name>[a-z][a-z0-9_]*)\s*\(\s*&self\s*(?:,[^)]*)?\)[^{]*\{"
 )
 
 
@@ -77,7 +79,7 @@ def declared_fields() -> dict[str, str]:
 def accessor_body_reads() -> dict[str, set[str]]:
     """访问器名 → 它读过的字段集合（扫函数体里的 `self.<字段>`）。
 
-    只做轻量切分：从 `pub (const) fn NAME(&self)` 到下一个四空格缩进的 `}`。配置里
+    只做轻量切分：从 `pub` / `pub(crate)` 的 `fn NAME(&self)` 到下一个四空格缩进的 `}`。配置里
     的访问器都是一行到几行的取值函数，这个近似足够稳；真正的类型检查由编译器负责，
     这个脚本只回答"有没有人读它"。
     """

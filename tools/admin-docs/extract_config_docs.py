@@ -34,15 +34,19 @@ OUTPUT = os.path.join(REPO_ROOT, "plugins", "model", "src", "admin", "config_doc
 # 结构体 -> TOML 分区路径。这份映射是配置树的形状本身（`ModelConfig` 的字段名 +
 # serde rename），只能人工维护；字段说明则全部由脚本提取。
 STRUCT_TO_SECTION = {
+    "CircadianConfig": "circadian",
     "IdentityConfig": "identity",
     "Prompt": "prompt",
     "ServerConfig": "server_config",
     "ProactiveConfig": "proactive",
     "MotiveScoringConfig": "proactive.motive_scoring",
+    "SpeakGateConfig": "proactive.speak_gate",
+    "SpeakGateWindow": "proactive.speak_gate.peak_windows[]",
     "GroupInterjectionConfig": "group_interjection",
     "MemoryConfig": "memory",
     "MindConfig": "mind",
     "MessageBatchConfig": "message_batch",
+    "PokeConfig": "poke",
     "MoodConfig": "mood",
     "TopicConfig": "topic",
     "TrafficConfig": "traffic",
@@ -90,6 +94,7 @@ ENUM_FIELDS = {
     "world_model.mode": ["disabled", "shadow", "active"],
     "model.turn_gate.mode": ["disabled", "shadow", "active"],
     "model.turn_gate.response_mode": ["disabled", "shadow", "active"],
+    "poke.strategy": ["immediate", "coalesce", "quiet"],
 }
 
 STRUCT_RE = re.compile(r"^pub struct ([A-Za-z0-9_]+)\b.*\{\s*$")

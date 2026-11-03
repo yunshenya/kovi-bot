@@ -368,6 +368,7 @@ fn grounded_readings(person_id: PersonId) -> AutonomousTickReadings {
                 )),
         ),
         tuning: Some(ProactiveTuning::default()),
+        activity: None,
     }
 }
 

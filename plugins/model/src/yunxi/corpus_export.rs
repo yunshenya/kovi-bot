@@ -471,6 +471,9 @@ pub(crate) fn export_jsonl(samples: &[DialogueSample]) -> (String, ExportStats) 
     };
     let mut lines: Vec<String> = Vec::new();
     for sample in samples {
+        if sample.purpose != super::dialogue_store::CORE_TURN_PURPOSE {
+            continue;
+        }
         if sample.reply.trim().is_empty() {
             stats.empty_reply += 1;
             continue;
@@ -1018,5 +1021,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn speaker_attribution_rows_are_not_exported_as_training_samples() {
+        let context = crate::yunxi::dialogue_store::speaker_attribution_context(
+            "person-a",
+            111,
+            "名片",
+            "昵称",
+            "旁观这条",
+        )
+        .expect("encode");
+        let attribution = DialogueSample {
+            occurred_at: Utc::now(),
+            conversation_id: ConversationId::new(),
+            turn_id: "event-silent".to_owned(),
+            purpose: crate::yunxi::dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE,
+            policy_version: "test".to_owned(),
+            context,
+            reply: crate::yunxi::dialogue_store::SPEAKER_ATTRIBUTION_REPLY.to_owned(),
+        };
+        let spoken = sample(&context_of(&[("user", "在吗")]), "在的");
+        let (jsonl, stats) = export_jsonl(&[attribution, spoken]);
+        assert_eq!(stats.exported, 1);
+        assert!(jsonl.contains("在的"));
+        assert!(
+            !jsonl.contains("旁观这条"),
+            "silence attribution must not become a LoRA target: {jsonl}"
+        );
     }
 }

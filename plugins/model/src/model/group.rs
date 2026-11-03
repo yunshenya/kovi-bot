@@ -21,6 +21,7 @@ use crate::model::recall::{
 use crate::model::reply::{clear_reply_targets, record_reply_target};
 use crate::model::semantic::{MessageUnderstanding, UnderstandingRequest, understand};
 use crate::model::traffic::{InboundScope, bounded_input, should_suppress};
+use crate::model::turn_failure::TurnOutcome;
 use crate::model::utils::{
     clear_group_runtime_data, command_help, is_agent_task_command, is_bot_admin, is_group_paused,
     is_help_command, is_private_only_command, is_restricted_command,
@@ -33,9 +34,10 @@ use crate::reminders;
 use crate::sticker_memory;
 use crate::sticker_memory::{
     StickerCandidateCommand, StickerScope, confirm_candidate, dismiss_candidate, extract_stickers,
-    format_candidate_list, has_reply, has_usage, known_labels, parse_candidate_command,
-    pending_candidates, quoted_message_context, stickers_for_teaching, teach, teaching_label,
-    with_quoted_context, with_sticker_context, with_unknown_sticker_context,
+    format_candidate_list, has_reply, has_usage, host_continue_allowed, known_labels,
+    parse_candidate_command, pending_candidates, quoted_message_context, stickers_for_teaching,
+    teach, teaching_label, unknown_sticker_unaddressed_should_stay_silent, with_quoted_context,
+    with_sticker_context, with_unknown_sticker_context,
 };
 use crate::vision::{
     ImageRequestScope, VisionImage, clear_group_pending_image_requests,
@@ -247,26 +249,6 @@ struct DirectTriggerState {
 /// 防刷状态按“群 + 成员”隔离，不影响群内其他人正常聊天。
 static DIRECT_TRIGGER_STATES: LazyLock<Mutex<HashMap<(i64, i64), DirectTriggerState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[allow(dead_code)]
-pub async fn group_message_event(event: Arc<GroupMsgEvent>, bot: Arc<RuntimeBot>) {
-    if event.user_id == event.self_id {
-        println!(
-            "[INFO] 忽略群聊自发消息回流 (群组: {}, 消息: {})",
-            event.group_id, event.message_id
-        );
-        return;
-    }
-    let admission =
-        ConversationCoordinator::begin_incoming(ReplyScope::Group(event.group_id)).await;
-    crate::model::llm_trace::with_purpose(
-        "group_reply",
-        // 这条是 `#[allow(dead_code)]` 的历史直连入口，入站闸门现场判定点名。
-        group_message_event_after_ingress(event, bot, admission),
-    )
-    .await;
-    ConversationCoordinator::abandon_incoming(admission).await;
-}
 
 /// Core owns ordinary group replies, but agent tasks still need a cheap raw
 /// observation of every member message to complete their cross-group loop.
@@ -933,7 +915,12 @@ pub(crate) async fn group_message_event_after_ingress(
         }
     };
     let current_message = if labels.is_empty() && !stickers.is_empty() {
-        with_unknown_sticker_context(&text_message, stickers.len(), sticker_used_before)
+        with_unknown_sticker_context(
+            &text_message,
+            stickers.len(),
+            sticker_used_before,
+            addressed_to_bot,
+        )
     } else {
         with_sticker_context(&text_message, &labels)
     };
@@ -1067,15 +1054,35 @@ pub(crate) async fn group_message_event_after_ingress(
     } else {
         MessageUnderstanding::default()
     };
-    crate::yunxi::events::project_interaction_cues(event.user_id, understanding.interaction_cues());
-    // Host 自己的回复路径：手里只有 QQ 的 `group_id`，没有 Core 侧的 `MessageId` /
-    // `ConversationId`，两个因果字段只能是 `None`（见 `private.rs` 同一处的说明）。
-    crate::yunxi::events::project_interpretation(
-        event.user_id,
-        None,
-        None,
-        understanding.interpretation(),
-    );
+    // 判定调用失败（超时 / 429 / 报错 / 无法解析）：这次判定当作没发生。
+    // 抽样额度原样还回去；未点名的抽样回合直接结束（不回、不记"看见没回"）；
+    // 被点名 / 接续语境的回合照旧回复，但失败快照不写画像、不投影情绪关系。
+    if understanding.model_unavailable {
+        if let Some(attempt) = sampled_for_interjection.take() {
+            attempt.rollback_model_failure().await;
+        }
+        if !semantic_required {
+            shadow_guard.mark_model_failed();
+            info!(
+                "群聊判定调用失败，本回合按未发生处理 (群组: {}, 消息: {:?})",
+                group_id, source_message_ids
+            );
+            return;
+        }
+    } else {
+        crate::yunxi::events::project_interaction_cues(
+            event.user_id,
+            understanding.interaction_cues(),
+        );
+        // Host 自己的回复路径：手里只有 QQ 的 `group_id`，没有 Core 侧的 `MessageId` /
+        // `ConversationId`，两个因果字段只能是 `None`（见 `private.rs` 同一处的说明）。
+        crate::yunxi::events::project_interpretation(
+            event.user_id,
+            None,
+            None,
+            understanding.interpretation(),
+        );
+    }
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         if let Some(attempt) = sampled_for_interjection.take() {
@@ -1166,7 +1173,7 @@ pub(crate) async fn group_message_event_after_ingress(
     } else {
         Vec::new()
     };
-    if !message.trim().is_empty() {
+    if !message.trim().is_empty() && !understanding.model_unavailable {
         update_group_profile(group_id, event.user_id, &understanding).await;
         learn_user_profile_from_message(event.user_id, message, &nickname, false, &understanding)
             .await;
@@ -1181,6 +1188,22 @@ pub(crate) async fn group_message_event_after_ingress(
         || explicit_sticker_teaching
         || matches!(message.trim(), "#禁言" | "#结束禁言")
         || (group_paused && sender_is_admin);
+    let unknown_sticker = labels.is_empty() && !stickers.is_empty();
+    let sticker_unaddressed_silence = unknown_sticker_unaddressed_should_stay_silent(
+        addressed_to_bot,
+        unknown_sticker,
+        &intent_text,
+        understanding.has_question,
+    );
+    if sticker_unaddressed_silence {
+        if let Some(attempt) = sampled_for_interjection.take() {
+            attempt.complete(false).await;
+        }
+        info!(
+            "群聊未点名未知表情保持静默 (群组: {}, 用户: {})",
+            group_id, event.user_id
+        );
+    }
     let conversation_decision = observe_group_conversation(
         group_id,
         event.user_id,
@@ -1189,7 +1212,13 @@ pub(crate) async fn group_message_event_after_ingress(
             || (sampled_for_interjection.is_some() && understanding.interjection_worthy),
     )
     .await;
-    let continue_conversation = !primary_reply_expected && conversation_decision.continue_reply;
+    let continue_conversation = host_continue_allowed(
+        !primary_reply_expected && conversation_decision.continue_reply,
+        addressed_to_bot,
+        unknown_sticker,
+        &intent_text,
+        understanding.has_question,
+    );
     // 群聊可见回复节奏硬限制（同群所有普通聊天回复共享额度）。显式识图
     // 请求、表情教学与禁言命令不受限；额度被拒时本条仅作观察，不生成可见
     // 回复——这是"每句话都回/扑上来接话"的确定性兜底。
@@ -1197,7 +1226,9 @@ pub(crate) async fn group_message_event_after_ingress(
     // 不该因为"21 秒前刚回过别人"就被静默丢掉。
     // 管理员只豁免**等待间隔**（间隔是为了不刷屏，管理员的话是明确指令），
     // `reply_rate_limit` 频率上限对所有人一致——避免"管理员句句都回"。
-    let addressed_gap_secs = paced_group_reply_gap_secs(primary_reply_expected, sender_is_admin);
+    let continuation_turn = continue_conversation && !primary_reply_expected;
+    let addressed_gap_secs =
+        visible_reply_gap_secs(primary_reply_expected, continuation_turn, sender_is_admin);
     // 预留是乐观的（生成之前先占位），所以拿到的 token 要留到回合结束：
     // 这一轮最终没发出可见消息时必须归还，否则名额会继续按间隔挡住别人。
     let paced_reply_pending = primary_reply_expected
@@ -1301,7 +1332,7 @@ pub(crate) async fn group_message_event_after_ingress(
             sender,
             &[],
             ticket,
-            None,
+            Some(config::get().group_interjection().group_max_output_tokens()),
             vision_images.clone(),
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
@@ -1309,7 +1340,8 @@ pub(crate) async fn group_message_event_after_ingress(
             true,
         )
         .await;
-        shadow_guard.mark_replied(replied);
+        let outcome = TurnOutcome::settle(ticket, replied);
+        shadow_guard.mark_outcome(outcome);
         release_unconfirmed_reply_slot(group_id, group_reply_slot, replied).await;
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
@@ -1354,7 +1386,7 @@ pub(crate) async fn group_message_event_after_ingress(
             sender,
             &[],
             ticket,
-            None,
+            Some(config::get().group_interjection().group_max_output_tokens()),
             vision_images.clone(),
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
@@ -1362,13 +1394,15 @@ pub(crate) async fn group_message_event_after_ingress(
             true,
         )
         .await;
-        shadow_guard.mark_replied(replied);
+        let outcome = TurnOutcome::settle(ticket, replied);
+        shadow_guard.mark_outcome(outcome);
         release_unconfirmed_reply_slot(group_id, group_reply_slot, replied).await;
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
     } else if sampled_for_interjection.is_some()
         && understanding.interjection_worthy
         && reply_budget_ok
+        && !sticker_unaddressed_silence
     {
         info!("群聊未点名接话 (群组: {})", group_id);
         if !stickers.is_empty()
@@ -1421,10 +1455,15 @@ pub(crate) async fn group_message_event_after_ingress(
             false,
         )
         .await;
+        let outcome = TurnOutcome::settle(ticket, replied);
         if let Some(attempt) = sampled_for_interjection.take() {
-            attempt.complete(replied).await;
+            if outcome.model_failed() {
+                attempt.rollback_model_failure().await;
+            } else {
+                attempt.complete(replied).await;
+            }
         }
-        shadow_guard.mark_replied(replied);
+        shadow_guard.mark_outcome(outcome);
         release_unconfirmed_reply_slot(group_id, group_reply_slot, replied).await;
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
@@ -1930,27 +1969,66 @@ fn conversation_active_for_observation(state: &GroupInterjectionState, now: Inst
 /// 入队前快速判断）。这只是咨询,不消耗名额;正在处理中的并发写由
 /// `reserve_group_chat_reply` 原子预留。与写锁竞争时按"还有名额"处理,
 /// 避免把已入队的有效对话误杀。
+///
+/// 未点名、也没有接续窗口的插话走 `reply_gap_secs`。焦点里的下一句要传
+/// 接续档，否则整段对话都坐在防刷屏间隔里面。
 pub(crate) fn group_reply_budget_available_now(group_id: i64) -> bool {
+    let gap_secs = config::get().group_interjection().reply_gap_secs();
+    group_reply_budget_available_for(group_id, gap_secs)
+}
+
+/// 用这一轮真正会等的那一档间隔问预算。频率上限仍是未点名的
+/// `reply_rate_limit`：接续只缩短等待，不另开一份额度。
+pub(crate) fn group_reply_budget_available_for(group_id: i64, gap_secs: u64) -> bool {
     let config = config::get().group_interjection().clone();
     match GROUP_INTERJECTION_STATE.try_lock() {
         Ok(states) => states.get(&group_id).is_none_or(|state| {
-            let now = Instant::now();
-            let rate_window = Duration::from_secs(config.reply_rate_window_secs());
-            let within_window = state
-                .visible_replies
-                .iter()
-                .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
-                .count();
-            if within_window >= config.reply_rate_limit() {
-                return false;
-            }
-            state.visible_replies.back().is_none_or(|last| {
-                now.saturating_duration_since(last.at)
-                    >= Duration::from_secs(config.reply_gap_secs())
-            })
+            visible_reply_budget_open(
+                state,
+                Instant::now(),
+                Duration::from_secs(gap_secs),
+                Duration::from_secs(config.reply_rate_window_secs()),
+                config.reply_rate_limit(),
+            )
         }),
         Err(_) => true,
     }
+}
+
+fn visible_reply_budget_open(
+    state: &GroupInterjectionState,
+    now: Instant,
+    gap: Duration,
+    rate_window: Duration,
+    rate_limit: usize,
+) -> bool {
+    let within_window = state
+        .visible_replies
+        .iter()
+        .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
+        .count();
+    if within_window >= rate_limit {
+        return false;
+    }
+    state
+        .visible_replies
+        .back()
+        .is_none_or(|last| now.saturating_duration_since(last.at) >= gap)
+}
+
+/// 测试夹具：把「她在 `age` 之前发过一条可见回复」写进这个群的账本。
+#[cfg(test)]
+pub(crate) async fn note_confirmed_reply_age_for_test(group_id: i64, age: Duration) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    let state = states.entry(group_id).or_default();
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    state.last_bot_reply = Some(at);
+    state.visible_replies.clear();
+    state.visible_replies.push_back(VisibleReplySlot {
+        at,
+        confirmed: true,
+        addressed: false,
+    });
 }
 
 /// 标记芸汐在本群发出了一条可见消息。Host 回复与 Core 回复都经过
@@ -2161,6 +2239,8 @@ pub(crate) struct GroupReplyBudgetSnapshot {
     pub(crate) gap_remaining_ms: Option<u64>,
     pub(crate) replies_in_window: usize,
     pub(crate) rate_limit: usize,
+    /// 额度窗口已满时，最早要等多久才腾出一格；没满是 `None`。
+    pub(crate) rate_window_frees_in_ms: Option<u64>,
 }
 
 pub(crate) async fn group_reply_budget_snapshot(
@@ -2186,14 +2266,25 @@ pub(crate) async fn group_reply_budget_snapshot(
             gap_remaining_ms: None,
             replies_in_window: 0,
             rate_limit,
+            rate_window_frees_in_ms: None,
         };
     };
-    let replies_in_window = state
+    let counted: Vec<Instant> = state
         .visible_replies
         .iter()
         .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
         .filter(|slot| !class.is_addressed() || slot.addressed)
-        .count();
+        .map(|slot| slot.at)
+        .collect();
+    let replies_in_window = counted.len();
+    let rate_window_frees_in_ms = replies_in_window
+        .checked_sub(rate_limit)
+        .and_then(|surplus| counted.get(surplus))
+        .map(|at| {
+            (*at + rate_window)
+                .saturating_duration_since(now)
+                .as_millis() as u64
+        });
     let gap_remaining_ms = state.visible_replies.back().and_then(|last| {
         let seen = now.saturating_duration_since(last.at);
         (seen < gap).then(|| (gap - seen).as_millis() as u64)
@@ -2202,6 +2293,7 @@ pub(crate) async fn group_reply_budget_snapshot(
         gap_remaining_ms,
         replies_in_window,
         rate_limit,
+        rate_window_frees_in_ms,
     }
 }
 
@@ -2252,7 +2344,7 @@ pub(crate) const fn reply_budget_class(addressed: bool, sender_is_admin: bool) -
 ///
 /// 抽成纯函数是因为**排空路径整体要一个 `RuntimeBot` 才跑得起来**（测试里造不出），
 /// 而这中间唯一有判断的就是这里——取哪一档、豁免与否。判据与正常路径同源：
-/// 同一个 [`paced_group_reply_gap_secs`] 与 [`reply_budget_class`]，
+/// 同一个 [`visible_reply_gap_secs`] 与 [`reply_budget_class`]，
 /// 不允许两处各写一套（那正是这条闸当初只在一条路上生效的原因）。
 ///
 /// 返回 `None` = **豁免**（不受闸门约束，也不占名额）。
@@ -2260,13 +2352,14 @@ fn drain_pacing(
     reply_expected: bool,
     sender_is_admin: bool,
     pacing_exempt: bool,
+    continuation: bool,
 ) -> Option<(ReplyBudgetClass, u64)> {
     if pacing_exempt {
         return None;
     }
     Some((
         reply_budget_class(reply_expected, sender_is_admin),
-        paced_group_reply_gap_secs(reply_expected, sender_is_admin),
+        visible_reply_gap_secs(reply_expected, continuation, sender_is_admin),
     ))
 }
 
@@ -2364,20 +2457,27 @@ fn reserve_visible_reply_slot(
     }
 }
 
-/// 群聊可见回复要等的间隔：管理员按 0 秒处理（他的话是明确指令，"刚回过
-/// 别人"不该把它挡在门外），被点名/被引用的消息用更短的点名档，其余用未点名
-/// 的防刷屏档。频率上限 `reply_rate_limit` 对所有人一致——豁免的只是等待。
-fn paced_group_reply_gap_secs(addressed: bool, sender_is_admin: bool) -> u64 {
+/// 群聊可见回复要等的间隔。Core 规划器和 Host 旧路径共用这一档，避免
+/// 「接着说」在一条路上等接续间隔、在另一条路上等满未点名防刷屏间隔。
+///
+/// 管理员按 0 秒。点名优先于接续。都不是时用未点名的 `reply_gap_secs`。
+pub(crate) fn visible_reply_gap_secs(
+    addressed: bool,
+    continuation: bool,
+    sender_is_admin: bool,
+) -> u64 {
     if sender_is_admin {
         return 0;
     }
     let config = config::get();
     let group = config.group_interjection();
     if addressed {
-        group.effective_addressed_reply_gap_secs()
-    } else {
-        group.reply_gap_secs()
+        return group.effective_addressed_reply_gap_secs();
     }
+    if continuation {
+        return group.effective_continuation_reply_gap_secs();
+    }
+    group.reply_gap_secs()
 }
 
 async fn observe_group_conversation(
@@ -2669,7 +2769,7 @@ async fn drain_pending_window_messages_with(
                 // 于是积压释放时可以连着刷屏，而台账 §9.89 正是拿这道闸论证
                 // 「补交不可能导致同一分钟答两遍」——它在这条路上根本不生效。
                 //
-                // 判据与正常路径同源（同一个 `paced_group_reply_gap_secs` /
+                // 判据与正常路径同源（同一个 `visible_reply_gap_secs` /
                 // `reply_budget_class`），只是输入来自队列项。
                 let sender_is_admin = crate::model::utils::is_main_admin(&bot, pending.user_id);
                 let advert_vision = !pending.vision_images.is_empty();
@@ -2679,20 +2779,24 @@ async fn drain_pending_window_messages_with(
                 let pacing_exempt = advert_vision
                     || sticker_teaching
                     || matches!(pending.message.trim(), "#禁言" | "#结束禁言");
-                let (budget_ok, reply_slot) =
-                    match drain_pacing(pending.reply_expected, sender_is_admin, pacing_exempt) {
-                        // 豁免：不受闸门约束，也不占名额。
-                        None => (true, None),
-                        Some((class, gap_secs)) => {
-                            match reserve_group_chat_reply_slot(group_id, gap_secs, class).await {
-                                Some(at) => (true, Some(at)),
-                                // **被拒就降级成观察**（用户 2026-09-25 定）：这一条不再生成
-                                // 可见回复，但仍然走完回合记账与 waiting_room 打点——
-                                // 不是静默丢弃，下面那行日志说得清是哪一条、被什么挡下。
-                                None => (false, None),
-                            }
+                let (budget_ok, reply_slot) = match drain_pacing(
+                    pending.reply_expected,
+                    sender_is_admin,
+                    pacing_exempt,
+                    false,
+                ) {
+                    // 豁免：不受闸门约束，也不占名额。
+                    None => (true, None),
+                    Some((class, gap_secs)) => {
+                        match reserve_group_chat_reply_slot(group_id, gap_secs, class).await {
+                            Some(at) => (true, Some(at)),
+                            // **被拒就降级成观察**（用户 2026-09-25 定）：这一条不再生成
+                            // 可见回复，但仍然走完回合记账与 waiting_room 打点——
+                            // 不是静默丢弃，下面那行日志说得清是哪一条、被什么挡下。
+                            None => (false, None),
                         }
-                    };
+                    }
+                };
                 let replied = if !budget_ok {
                     println!(
                         "[INFO] 群聊排队消息被群节奏闸挡下，本轮只作观察 (群组: {}, 发送者: {})",
@@ -2708,7 +2812,11 @@ async fn drain_pending_window_messages_with(
                         pending.sender,
                         &pending.folded,
                         ticket,
-                        None,
+                        Some(
+                            crate::config::get()
+                                .group_interjection()
+                                .group_max_output_tokens(),
+                        ),
                         pending.vision_images,
                         pending.message_ids,
                         pending.sticker_teaching_message,
@@ -2844,6 +2952,7 @@ async fn reserve_interjection_decision(
     if !config.enabled() || !has_interjection_candidate(message, config.min_message_chars()) {
         return None;
     }
+    let prior_eligible: u32;
 
     {
         let mut states = GROUP_INTERJECTION_STATE.lock().await;
@@ -2880,6 +2989,7 @@ async fn reserve_interjection_decision(
             return None;
         }
         // 每积累一批候选消息才抽样一次；未抽中也重新累计，避免逐条消耗 token。
+        prior_eligible = state.eligible_messages_since_sample;
         state.eligible_messages_since_sample = 0;
         // 先占住这一轮尝试：下面要放开锁去读群级压力。
         state.interjection_in_flight = true;
@@ -2887,9 +2997,11 @@ async fn reserve_interjection_decision(
     // 从这一刻起"有插话在途"就挂在这个凭据上：调用方要么显式 complete，要么在
     // 任何一条早退路径上由 Drop 兜底解掉。原先靠调用方记得手写 finish，漏一条
     // 这个群就永久停在"有插话在途"，再也采样不到（prune 又刻意保留在途项）。
-    let attempt = InterjectionAttempt {
+    let mut attempt = InterjectionAttempt {
         group_id,
         completed: false,
+        sampled_at: None,
+        prior_eligible,
     };
 
     let _ = group_cooling_gate(group_id).await;
@@ -2904,7 +3016,9 @@ async fn reserve_interjection_decision(
 
     let mut states = GROUP_INTERJECTION_STATE.lock().await;
     let state = states.entry(group_id).or_default();
-    state.decision_attempts.push_back(Instant::now());
+    let sampled_at = Instant::now();
+    state.decision_attempts.push_back(sampled_at);
+    attempt.sampled_at = Some(sampled_at);
     Some(attempt)
 }
 
@@ -3093,6 +3207,10 @@ fn decision_budget_available(
 struct InterjectionAttempt {
     group_id: i64,
     completed: bool,
+    /// 这一轮抽样记进 `decision_attempts` 的那一格；模型失败时要原样撤掉。
+    sampled_at: Option<Instant>,
+    /// 抽样前累计的候选条数；模型失败时还回去，下一条有效消息即可再抽。
+    prior_eligible: u32,
 }
 
 impl InterjectionAttempt {
@@ -3100,6 +3218,35 @@ impl InterjectionAttempt {
         self.completed = true;
         finish_interjection_attempt(self.group_id, replied).await;
     }
+
+    /// 决策 / 生成调用因模型失败而落空：这一轮抽样当作没发生。
+    ///
+    /// 与 `complete(false)` 的区别：沉默是一次真实的判断，照常吃掉决策额度；
+    /// 失败不是判断，额度、候选累计、冷却都恢复到抽样之前。
+    async fn rollback_model_failure(mut self) {
+        self.completed = true;
+        let mut states = GROUP_INTERJECTION_STATE.lock().await;
+        if let Some(state) = states.get_mut(&self.group_id) {
+            rollback_interjection_attempt(state, self.sampled_at, self.prior_eligible);
+        }
+    }
+}
+
+/// [`InterjectionAttempt::rollback_model_failure`] 的纯状态部分（便于测试）。
+fn rollback_interjection_attempt(
+    state: &mut GroupInterjectionState,
+    sampled_at: Option<Instant>,
+    prior_eligible: u32,
+) {
+    state.interjection_in_flight = false;
+    if let Some(at) = sampled_at
+        && let Some(index) = state.decision_attempts.iter().rposition(|a| *a == at)
+    {
+        state.decision_attempts.remove(index);
+    }
+    state.eligible_messages_since_sample = state
+        .eligible_messages_since_sample
+        .saturating_add(prior_eligible);
 }
 
 impl Drop for InterjectionAttempt {
@@ -3291,6 +3438,7 @@ async fn update_group_profile(group_id: i64, user_id: i64, understanding: &Messa
 
 #[cfg(test)]
 mod tests {
+    use super::rollback_interjection_attempt;
     use super::{
         Addressing, DirectTriggerState, GROUP_INTERJECTION_STATE, GroupConversationFocus,
         GroupInterjectionState, GroupSenderIdentity, InterjectionAttempt, PENDING_WINDOW_MESSAGES,
@@ -3302,11 +3450,11 @@ mod tests {
         group_conversation_focus_state_now, group_conversation_focus_user_now, group_cooling_gate,
         group_erasure_receipt_destination, group_pause_acknowledgement, group_pause_command,
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
-        note_group_conversation_focus, paced_group_reply_gap_secs, pending_window_group_ids,
-        prune_decision_attempts, queue_pending_window_message, record_group_quoted_experience,
-        release_unconfirmed_slot, reply_budget_class, reserve_interjection_decision,
-        reserve_visible_reply_slot, suppress_direct_trigger, take_pending_window_turn,
-        text_mentions_bot, with_structured_bot_mention_context,
+        note_group_conversation_focus, pending_window_group_ids, prune_decision_attempts,
+        queue_pending_window_message, record_group_quoted_experience, release_unconfirmed_slot,
+        reply_budget_class, reserve_interjection_decision, reserve_visible_reply_slot,
+        suppress_direct_trigger, take_pending_window_turn, text_mentions_bot,
+        visible_reply_gap_secs, with_structured_bot_mention_context,
     };
     use crate::group_cooling::{
         GROUP_COOLING_SKIP_THRESHOLD, GroupCoolingVerdict, group_cooling_verdict,
@@ -3328,6 +3476,7 @@ mod tests {
     use kovi::Message;
     use kovi::bot::message::Segment;
     use kovi::serde_json::json;
+    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -4041,6 +4190,80 @@ mod tests {
             });
     }
 
+    /// 零副作用：判定 / 生成调用因模型失败落空时，抽样额度、候选累计、冷却与
+    /// "被晾着"观察都恢复到抽样之前；而模型**选择沉默**仍照常吃掉额度。
+    #[test]
+    fn model_failure_rolls_back_interjection_sampling_but_silence_does_not() {
+        let now = Instant::now();
+        let earlier = now - Duration::from_secs(900);
+        let fresh = || GroupInterjectionState {
+            interjection_in_flight: true,
+            eligible_messages_since_sample: 0,
+            decision_attempts: VecDeque::from([earlier, now]),
+            ..GroupInterjectionState::default()
+        };
+
+        let mut failed = fresh();
+        rollback_interjection_attempt(&mut failed, Some(now), 3);
+        assert!(!failed.interjection_in_flight);
+        assert_eq!(failed.decision_attempts, VecDeque::from([earlier]));
+        assert_eq!(failed.eligible_messages_since_sample, 3);
+        assert!(failed.last_interjection.is_none(), "失败不能开始插话冷却");
+        assert!(failed.ambient_watch.is_none(), "失败不能开始被晾着观察");
+        assert!(
+            decision_budget_available(&failed, now, Duration::from_secs(600), 2),
+            "失败的那次不占决策额度"
+        );
+
+        let mut silent = fresh();
+        complete_interjection_attempt(&mut silent, false, now);
+        assert_eq!(
+            silent.decision_attempts.len(),
+            2,
+            "沉默是真实判断，照常记账"
+        );
+        assert!(!decision_budget_available(
+            &silent,
+            now,
+            Duration::from_secs(600),
+            2
+        ));
+    }
+
+    #[test]
+    fn model_failure_rollback_through_the_attempt_handle_restores_global_state() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 987_650_001_i64;
+                let sampled_at = Instant::now();
+                {
+                    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+                    states.insert(
+                        group_id,
+                        GroupInterjectionState {
+                            interjection_in_flight: true,
+                            decision_attempts: VecDeque::from([sampled_at]),
+                            ..GroupInterjectionState::default()
+                        },
+                    );
+                }
+                let attempt = InterjectionAttempt {
+                    group_id,
+                    completed: false,
+                    sampled_at: Some(sampled_at),
+                    prior_eligible: 2,
+                };
+                attempt.rollback_model_failure().await;
+                let mut states = GROUP_INTERJECTION_STATE.lock().await;
+                let state = states.remove(&group_id).expect("状态还在");
+                assert!(!state.interjection_in_flight);
+                assert!(state.decision_attempts.is_empty());
+                assert_eq!(state.eligible_messages_since_sample, 2);
+                assert!(state.last_interjection.is_none());
+            });
+    }
+
     #[test]
     fn interjection_cooldown_starts_only_after_a_visible_reply() {
         let mut state = GroupInterjectionState {
@@ -4090,6 +4313,8 @@ mod tests {
                     let _attempt = InterjectionAttempt {
                         group_id,
                         completed: false,
+                        sampled_at: None,
+                        prior_eligible: 0,
                     };
                 }
                 // Drop 里是 spawn，让运行时有机会跑它。
@@ -4524,15 +4749,25 @@ mod tests {
     #[test]
     fn admins_skip_the_reply_gap_but_keep_everyone_elses_waiting() {
         let group = crate::config::get().group_interjection().clone();
-        assert_eq!(paced_group_reply_gap_secs(true, true), 0);
-        assert_eq!(paced_group_reply_gap_secs(false, true), 0);
+        assert_eq!(visible_reply_gap_secs(true, false, true), 0);
+        assert_eq!(visible_reply_gap_secs(false, false, true), 0);
         assert_eq!(
-            paced_group_reply_gap_secs(true, false),
+            visible_reply_gap_secs(true, false, false),
             group.effective_addressed_reply_gap_secs()
         );
         assert_eq!(
-            paced_group_reply_gap_secs(false, false),
+            visible_reply_gap_secs(false, false, false),
             group.reply_gap_secs()
+        );
+        assert_eq!(
+            visible_reply_gap_secs(false, true, false),
+            group.effective_continuation_reply_gap_secs(),
+            "焦点里接着说走接续档，不吃未点名的防刷屏间隔"
+        );
+        assert_eq!(
+            visible_reply_gap_secs(true, true, false),
+            group.effective_addressed_reply_gap_secs(),
+            "又点名又在焦点里时，点名档优先"
         );
         // 豁免只影响间隔：频率上限仍是同一份配置，没有被"管理员"这条通道绕过。
         assert!(group.reply_rate_limit() > 0);
@@ -4976,20 +5211,20 @@ mod tests {
     /// ① `pacing_exempt` 那一支删掉（豁免也进闸）⇒ 第一段红；
     /// ② 把 `reply_budget_class` 的 `reply_expected` 写死成 `false`（点名也按普通档）
     ///    ⇒ 第二段红；
-    /// ③ 把 `paced_group_reply_gap_secs` 的 `sender_is_admin` 写死成 `false`
-    ///    ⇒ 第三段红。
+    /// ③ 把 `visible_reply_gap_secs` 的 `sender_is_admin` 写死成 `false`
+    ///    ⇒ 第三段红；接续档被写成未点名间隔 ⇒ 接续那一段红。
     #[test]
     fn drain_pacing_picks_the_same_class_and_gap_as_the_normal_path() {
         // 一段：豁免（显式识图 / 表情教学 / 禁言命令）⇒ 不受闸门约束。
         assert_eq!(
-            drain_pacing(true, true, true),
+            drain_pacing(true, true, true, false),
             None,
             "豁免的回合不进闸门：它既不预留、也不占名额"
         );
 
         // 二段：被点名 vs 普通接话 ⇒ 两档额度、两个间隔。
-        let addressed = drain_pacing(true, false, false).expect("被点名的要过闸");
-        let ambient = drain_pacing(false, false, false).expect("普通接话也要过闸");
+        let addressed = drain_pacing(true, false, false, false).expect("被点名的要过闸");
+        let ambient = drain_pacing(false, false, false, false).expect("普通接话也要过闸");
         assert_eq!(addressed.0, ReplyBudgetClass::Addressed);
         assert_eq!(ambient.0, ReplyBudgetClass::Ambient);
         assert!(
@@ -5002,7 +5237,14 @@ mod tests {
 
         // 三段：管理员只豁免**等待间隔**，额度档位照旧走点名档
         // （`reply_rate_limit` 频率上限对所有人一致——避免"管理员句句都回"）。
-        let admin = drain_pacing(true, true, false).expect("管理员也要过闸");
+        let admin = drain_pacing(true, true, false, false).expect("管理员也要过闸");
+        let continuation = drain_pacing(false, false, false, true).expect("接续也要过闸");
+        assert_eq!(
+            continuation.1,
+            crate::config::get()
+                .group_interjection()
+                .effective_continuation_reply_gap_secs()
+        );
         assert_eq!(admin.1, 0, "管理员的等待间隔为 0");
         assert_eq!(
             admin.0,

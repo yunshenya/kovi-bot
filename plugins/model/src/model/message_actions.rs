@@ -224,6 +224,33 @@ impl ReplyPlan {
         })
     }
 
+    /// Split group bubbles on newlines and drop whole trailing bubbles past the
+    /// count or per-bubble character budget. Never cuts inside a line.
+    ///
+    /// `finish_reason` of `"length"` also drops the last bubble when another
+    /// one remains. `"stop"` and a missing reason do not.
+    pub(crate) fn reshape_group_bubbles(
+        &mut self,
+        max_chars: usize,
+        max_bubbles: usize,
+        finish_reason: Option<&str>,
+    ) {
+        if self.voice || self.sing.is_some() || self.bubbles.is_empty() {
+            return;
+        }
+        let packed = crate::model::group_reply_shape::shape_group_reply_bubbles(
+            std::mem::take(&mut self.bubbles),
+            max_chars,
+            max_bubbles,
+            finish_reason,
+        );
+        if packed.is_empty() {
+            return;
+        }
+        self.content = packed.join("\n");
+        self.bubbles = packed;
+    }
+
     pub(crate) async fn from_model_output(scope: ReplyScope, content: &str) -> Self {
         Self::from_reply_turn(scope, &ReplyTurn::plain(content), None).await
     }
@@ -397,7 +424,23 @@ pub(crate) async fn execute_reply_plan(
             break;
         }
         if index > 0 {
-            kovi::tokio::time::sleep(follow_up_delay(personality, index)).await;
+            // 气泡之间的间隔：私聊按"这一条要打多少字 + 抖动"配速（像打字），
+            // 群聊仍走原来的心情表，群聊行为不变。
+            match destination {
+                MessageDestination::Private(_) => {
+                    let pacing = crate::config::get().reply_pacing().clone();
+                    crate::model::reply_pacing::pace_subsequent_bubble(
+                        &pacing,
+                        scope,
+                        bubble.chars().count(),
+                        "host",
+                    )
+                    .await;
+                }
+                MessageDestination::Group(_) => {
+                    kovi::tokio::time::sleep(follow_up_delay(personality, index)).await;
+                }
+            }
             if !is_current(reply_ticket).await {
                 break;
             }
@@ -751,6 +794,7 @@ mod tests {
         ReplyTurn {
             content: content.to_string(),
             action: Some(call),
+            finish_reason: None,
         }
     }
 
@@ -784,6 +828,28 @@ mod tests {
         );
         assert_eq!(split_reply("第一句\n第二句"), vec!["第一句\n第二句"]);
         assert!(follow_up_delay_millis(&personality, 1, 0) > 0);
+        let mut stopped = ReplyPlan::from_plain_bubbles(
+            ReplyScope::Group(1),
+            vec!["刷屏的话，就会被禁言\n别连着发".to_owned()],
+        )
+        .expect("plan");
+        stopped.reshape_group_bubbles(60, 3, Some("stop"));
+        assert_eq!(
+            stopped.bubbles,
+            vec!["刷屏的话，就会被禁言".to_owned(), "别连着发".to_owned()]
+        );
+        assert!(
+            !stopped.bubbles.iter().any(|bubble| bubble.ends_with('，')),
+            "reshape must not leave a shaper-cut comma: {:?}",
+            stopped.bubbles
+        );
+        let mut cut = ReplyPlan::from_plain_bubbles(
+            ReplyScope::Group(1),
+            vec!["刷屏的话，就会被禁言\n别连着".to_owned()],
+        )
+        .expect("plan");
+        cut.reshape_group_bubbles(60, 3, Some("length"));
+        assert_eq!(cut.bubbles, vec!["刷屏的话，就会被禁言".to_owned()]);
         let _ = ReplyPlan {
             content: "你好".to_string(),
             disposition: ReplyDisposition::Reply,

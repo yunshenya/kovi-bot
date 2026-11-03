@@ -286,15 +286,21 @@ pub(crate) fn image_segments_are_resolvable(message: &Message) -> bool {
         })
 }
 
-fn image_attachment_from_segment(segment: &Segment) -> Option<ImageAttachment> {
-    let file = value_as_bounded_string(&segment.data, "file", 512);
-    let url = value_as_image_url(&segment.data, "url").or_else(|| {
+pub(crate) fn image_attachment_from_segment(segment: &Segment) -> Option<ImageAttachment> {
+    image_attachment_from_data(&segment.data)
+}
+
+/// Image locator from a OneBot `data` object (or a flat segment). Field names
+/// are the segment schema, not a reading of the user's words.
+pub(crate) fn image_attachment_from_data(data: &Value) -> Option<ImageAttachment> {
+    let file = value_as_bounded_string(data, "file", 512);
+    let url = value_as_image_url(data, "url").or_else(|| {
         file.as_deref()
             .filter(|file| is_supported_url(file))
             .map(ToString::to_string)
     });
-    let identifier = value_as_bounded_string(&segment.data, "file_unique", 512)
-        .or_else(|| value_as_bounded_string(&segment.data, "md5", 512))
+    let identifier = value_as_bounded_string(data, "file_unique", 512)
+        .or_else(|| value_as_bounded_string(data, "md5", 512))
         .or_else(|| file.clone())
         .or_else(|| url.as_deref().map(hashed_image_url_key))?;
     Some(ImageAttachment {

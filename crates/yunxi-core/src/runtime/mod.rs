@@ -33,8 +33,8 @@ use crate::expression::{
 use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
 use crate::memory::{
-    DEFAULT_RETRIEVAL_WINDOW_TURNS, MemoryQuery, MemoryScope, RetrievalQueryParts,
-    form_retrieval_query,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, FormedRetrievalQuery, MemoryQuery, MemoryScope,
+    RetrievalQueryParts, form_retrieval_query, retain_memories_for_turn,
 };
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
@@ -154,7 +154,13 @@ const DEFAULT_MIND_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::
 /// freezing the runtime worker and every later conversation turn. This budget
 /// must still leave room for the adapter's bounded queue/response waits and
 /// durable delivery bookkeeping to report their own terminal outcome.
-const DEFAULT_ACTION_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+///
+/// Send-stage budgets inside the adapter, including one retry of a pre-send
+/// stage, must finish before this deadline. A longer stage wait is reported as
+/// `DeliveryIndeterminate` ("action execution timed out") and hides which
+/// stage hung.
+pub const ACTION_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_ACTION_DISPATCH_TIMEOUT: std::time::Duration = ACTION_DISPATCH_TIMEOUT;
 /// Bound the complete action phase of one planner turn. Two fully bounded
 /// deliveries still fit, while a pathological many-intent plan cannot occupy
 /// the single runtime worker for minutes.
@@ -2317,19 +2323,20 @@ impl CognitiveRuntime {
         // 判据表不合法只可能来自编程错误：它进门时已经在事件校验里过了一遍
         // （`AutonomousConversationTickEvent::validate`）。真出现时按"没有理由"处理
         // ——主动开口可以被放弃，不该因为它把回合带崩；留痕在决策账本的理由里。
-        let mut review_current_topic = false;
+        let open_loop_summary = input
+            .activated_open_loops
+            .iter()
+            .max_by(|left, right| left.activation().total_cmp(&right.activation()))
+            .map(|activation| activation.summary());
         let signals = crate::proactive::project_initiative(
             candidate,
             tuning,
             target,
             context.minimum_salience(),
+            tick.activity.as_deref(),
+            open_loop_summary,
         )
-        .unwrap_or_default()
-        .or_else(|| {
-            let signals = conversation_continuation_signals(input, candidate, target, now);
-            review_current_topic = signals.is_some();
-            signals
-        });
+        .unwrap_or_default();
         let Some(signals) = signals else {
             return Some(ExpressionGate::Prejudged {
                 reason: crate::ExpressionSilenceReason::NoGroundedSignal,
@@ -2394,9 +2401,9 @@ impl CognitiveRuntime {
             },
             verdict,
         );
-        let mut pass = self.finish_expression_pass(event, attention, input, assessment, now);
-        pass.review_current_topic = review_current_topic;
-        Some(ExpressionGate::Assessed(pass))
+        Some(ExpressionGate::Assessed(self.finish_expression_pass(
+            event, attention, input, assessment, now,
+        )))
     }
 
     /// 判定之后那两件事：这一轮的记忆编码，以及"模型会看到的"那一份。
@@ -2434,7 +2441,6 @@ impl CognitiveRuntime {
             disposition,
             encoding,
             encoding_evidence: evidence,
-            review_current_topic: false,
         }
     }
 
@@ -2686,11 +2692,10 @@ impl CognitiveRuntime {
         pass: &ExpressionPass,
     ) -> Option<crate::ExpressionAuthority> {
         use crate::ExpressionAuthority::{Ordinary, Prohibited, Protected};
-        // 随机主动接触的 minimum_salience 是宿主的启动门槛。带租约且有新鲜
-        // 会话话题的续聊则允许一次普通复核，与入站的 NoImpulse 相同；冷却、
-        // 配额、负载与禁言仍是下一层的硬否决。
+        // 自主 tick 的 minimum_salience 是宿主决定"值不值得启动这一轮"的硬门，
+        // 不是模型可以反向改判的表达偏好。入站消息的普通 NoImpulse 不走这里：
+        // 它仍会形成提案，让完整上下文获得一次复核机会。
         if matches!(event.kind(), WorldEventKind::AutonomousConversationTick(_))
-            && !pass.review_current_topic
             && matches!(
                 pass.assessment.decision(),
                 ExpressionDecision::Silence(silence)
@@ -4528,7 +4533,9 @@ impl CognitiveRuntime {
         // used to be the whole query and then matched dozens of「一点」memories.
         let recall_query = retrieval_query_from_input(&input);
 
-        let mind = self.retrieve_mind_snapshot(&input, &recall_query).await;
+        let mind = self
+            .retrieve_mind_snapshot(&input, recall_query.text())
+            .await;
         // 校准回路的出口：她在哪些工具/领域上最近不准、总体上还准不准、以及
         // 世界那一边怎么说。规划看得见它们，才谈得上"影响未来的预测"。
         //
@@ -4559,7 +4566,7 @@ impl CognitiveRuntime {
 
         if let Some(conversation_id) = conversation_id {
             let scope = MemoryScope::Conversation(conversation_id);
-            let query = MemoryQuery::new_truncating(scope, recall_query.clone(), 32);
+            let query = memory_query_from_retrieval(scope, &recall_query, 32);
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
@@ -4596,7 +4603,7 @@ impl CognitiveRuntime {
         // 与静默门控正是靠它工作的。
         if let Some(person_id) = person_id {
             let scope = MemoryScope::Person(person_id);
-            let query = MemoryQuery::new_truncating(scope, recall_query.clone(), 32);
+            let query = memory_query_from_retrieval(scope, &recall_query, 32);
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
@@ -4642,7 +4649,7 @@ impl CognitiveRuntime {
         let now = Utc::now();
         let activations = crate::activate_open_loops(
             &open_loops,
-            &recall_query,
+            recall_query.text(),
             now,
             self.expression.parameters().open_loop,
         );
@@ -4666,6 +4673,12 @@ impl CognitiveRuntime {
                 extend_unique_memories(&mut memories, recalled);
             }
         }
+        // Speaker + conversation-kind stay on the recalled set. Group turns
+        // keep every member's conversation row; a DM must not present another
+        // person's (or a group's) utterance as if this peer said it. Filter
+        // before thought generation so a leaked row cannot seed a thought.
+        let memories =
+            retain_memories_for_turn(memories, person_id, planner_conversation_kind(&input));
         // 还没消化的预测误差：她原本以为会怎样、现实差了多少。
         // 它是"情绪为什么不对"的唯一解释来源，所以和记忆、目标一样进上下文。
         let prediction_errors = self.predictions.salient_for(
@@ -5122,9 +5135,6 @@ impl CognitiveRuntime {
 
 /// 一次表达闸门的产物：判定本身 + 同一批状态上算出来的记忆编码判据。
 struct ExpressionPass {
-    /// A fresh scoped topic may receive ordinary model review even when its
-    /// memory importance is too low for an unsolicited durable-memory share.
-    review_current_topic: bool,
     assessment: ExpressionAssessment,
     /// **这一轮的冲动处置**，当场从 `assessment` 取出（判据只有一处：
     /// [`ExpressionAssessment::disposition`]）。它随观察结果走到回合报告，
@@ -5184,65 +5194,6 @@ fn prejudged_initiative_silence(
 /// **它原本写在宿主里**（`decide_with_state` 的第一段闸门），并进回合之后搬到这里：
 /// 判定点只能有一个，硬闸门跟着它一起走，否则"她今天不该开口"会在两个地方各判一次。
 const MIN_INITIATIVE_SOCIAL_ENERGY: u8 = 30;
-
-/// A leased conversation turn may consider the current discussion without
-/// requiring it to qualify as a durable memory worth sharing later. Random
-/// reach-outs have no lease and retain their original grounding thresholds.
-/// This grants a review opportunity, not permission to deliver: the same
-/// Executive vetoes, reply budget and host claim fencing still apply.
-fn conversation_continuation_signals(
-    input: &PlannerInput,
-    candidate: crate::ProactiveCandidate,
-    target: crate::SpeakTarget,
-    now: DateTime<Utc>,
-) -> Option<crate::InitiativeSignals> {
-    let WorldEventKind::AutonomousConversationTick(tick) = input.event.kind() else {
-        return None;
-    };
-    tick.claim_token?;
-    let crate::SpeakTarget::Conversation(conversation_id) = target else {
-        return None;
-    };
-    let conversation = input.state.conversation.as_ref()?;
-    if conversation.conversation_id() != conversation_id || candidate.recent_event_salience() == 0 {
-        return None;
-    }
-    // Inspect the latest human turn, never an older topic underneath a new
-    // message or her own outbound text. The five-minute horizon matches the
-    // live discussion window; an old memory alone cannot seed this path.
-    let latest = conversation
-        .recent_events
-        .iter()
-        .rev()
-        .find(|event| event.event_type == EventType::MessageReceived)?;
-    let age = now.signed_duration_since(latest.occurred_at);
-    if age < chrono::Duration::zero() || age > chrono::Duration::minutes(5) {
-        return None;
-    }
-    let text = latest.text.as_deref()?.trim();
-    if latest.person_id.is_none()
-        || text.chars().count() < 8
-        || (text.starts_with('[') && text.ends_with(']'))
-    {
-        return None;
-    }
-    crate::InitiativeSignals::new(
-        f32::from(candidate.recent_event_salience()) / 100.0,
-        0.0,
-        f32::from(candidate.curiosity()) / 100.0,
-        f32::from(candidate.familiarity()) / 100.0,
-        0.0,
-        tick.conversation_kind == Some(ConversationKind::Group),
-        f32::from(candidate.venue_comfort().unwrap_or(0)) / 100.0,
-        target,
-        crate::ExpressionMotive::React,
-        0,
-        text.chars()
-            .take(crate::MAX_THOUGHT_SUBJECT_CHARS)
-            .collect::<String>(),
-    )
-    .ok()
-}
 
 /// 一次判定落进决策账本时用的理由标签。
 fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::ExecutiveReasonTag> {
@@ -5502,8 +5453,28 @@ fn event_is_private_to(event: &WorldEvent, person_id: PersonId) -> bool {
     }
 }
 
+fn planner_conversation_kind(input: &PlannerInput) -> Option<ConversationKind> {
+    match input.event.kind() {
+        crate::WorldEventKind::MessageReceived(message) => Some(message.conversation_kind),
+        crate::WorldEventKind::AutonomousConversationTick(tick) => {
+            tick.conversation_kind.or_else(|| {
+                input
+                    .state
+                    .conversation
+                    .as_ref()
+                    .and_then(|conversation| conversation.conversation_kind)
+            })
+        }
+        _ => input
+            .state
+            .conversation
+            .as_ref()
+            .and_then(|conversation| conversation.conversation_kind),
+    }
+}
+
 /// Build the retrieval query from recent turns, topic, and the current line.
-fn retrieval_query_from_input(input: &PlannerInput) -> String {
+fn retrieval_query_from_input(input: &PlannerInput) -> FormedRetrievalQuery {
     let current = input
         .event
         .kind()
@@ -5522,6 +5493,15 @@ fn retrieval_query_from_input(input: &PlannerInput) -> String {
         current,
         max_turns: DEFAULT_RETRIEVAL_WINDOW_TURNS,
     })
+}
+
+fn memory_query_from_retrieval(
+    scope: MemoryScope,
+    formed: &FormedRetrievalQuery,
+    limit: usize,
+) -> MemoryQuery {
+    MemoryQuery::new_truncating(scope, formed.text(), limit)
+        .with_speakers(formed.speakers().iter().copied())
 }
 
 fn planner_person_id(input: &PlannerInput) -> Option<PersonId> {
@@ -8049,9 +8029,13 @@ mod tests {
         PlannerInput, RelationState, StateUpdateProposal,
     };
     use crate::identity::{
-        ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, Owner, PersonId,
+        ConversationId, ConversationKind, EventId, GoalId, MemoryId, MessageId, OpenLoopId, Owner,
+        PersonId,
     };
-    use crate::memory::{Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryScope};
+    use crate::memory::{
+        CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, Memory, MemoryDraft, MemoryKind, MemoryQuery,
+        MemoryScope, format_memory_for_recall, speaker_tag,
+    };
     use crate::mind::{
         MindInfluenceMode, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
@@ -12796,6 +12780,283 @@ mod tests {
         );
     }
 
+    struct AttributionMemoryStore {
+        rows: Vec<Memory>,
+    }
+
+    impl AttributionMemoryStore {
+        fn memory(scope: MemoryScope, content: &str, tags: &[&str]) -> Memory {
+            let draft = MemoryDraft::new(scope, MemoryKind::Conversation, content, Utc::now())
+                .expect("draft")
+                .with_tags(tags.iter().copied())
+                .expect("tags");
+            Memory::from_draft(MemoryId::new(), &draft, Utc::now()).expect("memory")
+        }
+    }
+
+    impl MemoryStore for AttributionMemoryStore {
+        fn remember<'a>(&'a self, draft: &'a MemoryDraft) -> MemoryStoreFuture<'a, Memory> {
+            Box::pin(async move {
+                Memory::from_draft(MemoryId::new(), draft, Utc::now()).map_err(|error| {
+                    crate::MemoryStoreError::InvalidRequest {
+                        reason: error.to_string(),
+                    }
+                })
+            })
+        }
+
+        fn recall<'a>(&'a self, query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
+            Box::pin(async move {
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|memory| memory.scope() == query.scope())
+                    .filter(|memory| {
+                        query.kinds().is_empty() || query.kinds().contains(&memory.kind())
+                    })
+                    .cloned()
+                    .collect())
+            })
+        }
+
+        fn forget(&self, _scope: MemoryScope, _id: MemoryId) -> MemoryStoreFuture<'_, bool> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn group_hydrate_keeps_each_members_line_on_its_own_speaker() {
+        let conversation_id = ConversationId::new();
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(31));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(32));
+        let group = MemoryScope::Conversation(conversation_id);
+        let store = Arc::new(AttributionMemoryStore {
+            rows: vec![
+                AttributionMemoryStore::memory(
+                    group,
+                    "我喜欢爵士",
+                    &[&speaker_tag(alice), CONTEXT_GROUP_TAG],
+                ),
+                AttributionMemoryStore::memory(
+                    group,
+                    "我明天考试",
+                    &[&speaker_tag(bob), CONTEXT_GROUP_TAG],
+                ),
+            ],
+        });
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(store),
+        )
+        .expect("valid runtime");
+
+        let input = runtime
+            .planner_input_with_context(group_message(conversation_id, bob))
+            .await;
+        assert_eq!(input.memories.len(), 2);
+        let rendered: Vec<_> = input
+            .memories
+            .iter()
+            .map(|memory| format_memory_for_recall(memory, memory.content()))
+            .collect();
+        assert!(
+            rendered.iter().any(|line| {
+                line.contains(&format!("speaker_id={alice}")) && line.contains("我喜欢爵士")
+            }),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| {
+                line.contains(&format!("speaker_id={bob}")) && line.contains("我明天考试")
+            }),
+            "{rendered:?}"
+        );
+        assert!(
+            !rendered.iter().any(|line| {
+                line.contains("我喜欢爵士") && line.contains(&format!("speaker_id={bob}"))
+            }),
+            "Alice's jazz must not be attributed to Bob: {rendered:?}"
+        );
+        let thought_subjects: Vec<_> = input
+            .thoughts
+            .iter()
+            .filter(|thought| thought.source() == crate::ThoughtSource::MemoryRecall)
+            .map(crate::Thought::subject)
+            .collect();
+        assert!(
+            thought_subjects.iter().any(|subject| {
+                subject.contains(&format!("speaker_id={alice}")) && subject.contains("我喜欢爵士")
+            }),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            thought_subjects.iter().any(|subject| {
+                subject.contains(&format!("speaker_id={bob}")) && subject.contains("我明天考试")
+            }),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            !thought_subjects.iter().any(|subject| {
+                subject.contains("我喜欢爵士") && subject.contains(&format!("speaker_id={bob}"))
+            }),
+            "thoughts must keep Alice's jazz off Bob: {thought_subjects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_hydrate_does_not_bleed_another_person_or_group_as_this_peer() {
+        let conversation_id = ConversationId::new();
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(21));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(22));
+        let alice_dm = AttributionMemoryStore::memory(
+            MemoryScope::Person(alice),
+            "私聊里只有我说过这句话",
+            &[&speaker_tag(alice), CONTEXT_DIRECT_TAG],
+        );
+        let store = Arc::new(AttributionMemoryStore {
+            rows: vec![
+                alice_dm.clone(),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Person(alice),
+                    "这是乙在自己私聊里说的",
+                    &[&speaker_tag(bob), CONTEXT_DIRECT_TAG],
+                ),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Person(alice),
+                    "这是群里别人说的",
+                    &[&speaker_tag(bob), CONTEXT_GROUP_TAG],
+                ),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Conversation(conversation_id),
+                    "群会话里别人的话被写进了这个私聊会话",
+                    &[&speaker_tag(bob), CONTEXT_GROUP_TAG],
+                ),
+            ],
+        });
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(store),
+        )
+        .expect("valid runtime");
+
+        let input = runtime
+            .planner_input_with_context(direct_message(conversation_id, alice))
+            .await;
+        assert_eq!(
+            input.memories.len(),
+            1,
+            "only Alice's DM row should survive: {:?}",
+            input
+                .memories
+                .iter()
+                .map(|memory| memory.content())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(input.memories[0].id(), alice_dm.id());
+        let rendered = format_memory_for_recall(&input.memories[0], input.memories[0].content());
+        assert!(rendered.contains("私聊"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("speaker_id={alice}")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("乙在自己私聊"));
+        assert!(!rendered.contains("群里别人"));
+        assert!(!rendered.contains("群会话里别人"));
+        let thought_subjects: Vec<_> = input
+            .thoughts
+            .iter()
+            .filter(|thought| thought.source() == crate::ThoughtSource::MemoryRecall)
+            .map(crate::Thought::subject)
+            .collect();
+        assert_eq!(thought_subjects.len(), 1, "{thought_subjects:?}");
+        assert!(
+            thought_subjects[0].contains(&format!("speaker_id={alice}")),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            thought_subjects[0].contains("私聊里只有我说过这句话"),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            thought_subjects
+                .iter()
+                .all(|subject| !subject.contains("乙在自己私聊") && !subject.contains("群里别人")),
+            "{thought_subjects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_keeps_untagged_legacy_dms_and_drops_foreign_person_bodies() {
+        let conversation_id = ConversationId::new();
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(41));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(42));
+        let legacy_dm = AttributionMemoryStore::memory(
+            MemoryScope::Conversation(conversation_id),
+            "QQ=1 旧私聊还在",
+            &[],
+        );
+        let store = Arc::new(AttributionMemoryStore {
+            rows: vec![
+                legacy_dm.clone(),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Person(alice),
+                    "这是别人写进 Alice 名下的旧正文",
+                    &[],
+                ),
+                AttributionMemoryStore::memory(MemoryScope::Person(bob), "乙名下的旧正文", &[]),
+            ],
+        });
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(store),
+        )
+        .expect("valid runtime");
+
+        let input = runtime
+            .planner_input_with_context(direct_message(conversation_id, alice))
+            .await;
+        assert!(
+            input
+                .memories
+                .iter()
+                .any(|memory| memory.id() == legacy_dm.id()),
+            "untagged DM conversation rows stay: {:?}",
+            input
+                .memories
+                .iter()
+                .map(|memory| memory.content())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            input
+                .memories
+                .iter()
+                .any(|memory| memory.content() == "这是别人写进 Alice 名下的旧正文"),
+            "untagged Person(alice) stays for Alice"
+        );
+        assert!(
+            input
+                .memories
+                .iter()
+                .all(|memory| memory.content() != "乙名下的旧正文"),
+            "untagged foreign Person(bob) must not enter Alice's DM"
+        );
+        assert!(
+            input.thoughts.iter().any(|thought| {
+                thought.source() == crate::ThoughtSource::MemoryRecall
+                    && thought.subject().contains("QQ=1 旧私聊还在")
+                    && thought.subject().contains(crate::UNKNOWN_CONTEXT_LABEL)
+                    && thought.subject().contains(crate::UNLABELED_SPEAKER)
+            }),
+            "thoughts must keep the unknown envelope: {:?}",
+            input
+                .thoughts
+                .iter()
+                .map(crate::Thought::subject)
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn group_turns_load_the_speakers_own_memories_but_not_his_loops_or_goals() {
         // 2026-09-16 用户定的口径：群里提问的那个人，允许她记起**他自己**跟她说过的话
@@ -16464,149 +16725,9 @@ mod tests {
                 context: Some(context),
                 candidate: Some(candidate),
                 tuning: Some(crate::ProactiveTuning::default()),
+                activity: None,
             }),
         )
-    }
-
-    #[tokio::test]
-    async fn leased_continuation_reviews_a_fresh_topic_without_relaxing_reach_out_gates() {
-        let conversation_id = ConversationId::new();
-        let sender = PersonId::new();
-        let now = Utc::now();
-        let (_, mut runtime) = CognitiveRuntime::new_with_services(
-            RuntimeConfig::default(),
-            CoreServices::new(Arc::new(FakeModel)),
-        )
-        .expect("runtime builds");
-        let (model, calls, seen) = RecordingModel::new();
-        runtime = runtime.with_planner(Planner::from_model(model));
-        let inbound = message(conversation_id, sender, ConversationKind::Group);
-        let WorldEventKind::MessageReceived(mut human) = inbound.kind().clone() else {
-            unreachable!()
-        };
-        human.content = MessageContent::text("新视频我打算用这个做背景音乐");
-        human.timestamp = now - chrono::Duration::seconds(45);
-        runtime.process_event(WorldEvent::message_received(EventPriority::Normal, human));
-        let tick = |leased: bool, cooldown, limit, age: i64| {
-            WorldEvent::new(
-                now + chrono::Duration::seconds(age),
-                EventScope::Conversation { conversation_id },
-                EventPriority::Low,
-                WorldEventKind::AutonomousConversationTick(
-                    crate::AutonomousConversationTickEvent {
-                        conversation_kind: Some(ConversationKind::Group),
-                        claim_token: leased.then_some(1),
-                        context: Some(
-                            crate::ProactiveContext::new(100, 0, 38)
-                                .expect("valid context")
-                                .with_global_suppression(cooldown, limit),
-                        ),
-                        candidate: Some(
-                            crate::ProactiveCandidate::new(None, 80, 20, 40, 40, 0)
-                                .expect("ordinary chat anchor")
-                                .with_venue_comfort(80)
-                                .expect("comfort"),
-                        ),
-                        tuning: Some(crate::ProactiveTuning::default()),
-                        ..Default::default()
-                    },
-                ),
-            )
-        };
-        let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
-        for event in [
-            tick(false, false, false, 0),
-            tick(true, true, false, 0),
-            tick(true, false, true, 0),
-        ] {
-            runtime
-                .process_event_with_planner_and_actions(event, &arbiter, &FakeActionPort)
-                .await
-                .expect("valid silent turn");
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                0,
-                "random reach-out and vetoed turns stay closed"
-            );
-        }
-        runtime
-            .process_event_with_planner_and_actions(
-                tick(true, false, false, 0),
-                &arbiter,
-                &FakeActionPort,
-            )
-            .await
-            .expect("current topic reaches review");
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "a fresh topic must reach the model once"
-        );
-        let inputs = seen.lock().expect("recorded inputs");
-        let input = inputs.last().expect("one review");
-        let proposal = input
-            .expression_proposal
-            .as_ref()
-            .expect("grounded proposal");
-        assert_eq!(proposal.authority(), crate::ExpressionAuthority::Ordinary);
-        let candidate = match input.event.kind() {
-            WorldEventKind::AutonomousConversationTick(tick) => tick.candidate.unwrap(),
-            _ => unreachable!(),
-        };
-        let target = crate::SpeakTarget::Conversation(conversation_id);
-        let signal = super::conversation_continuation_signals(input, candidate, target, now)
-            .expect("fresh scoped evidence");
-        assert!(
-            signal.summary.contains("背景音乐")
-                && input
-                    .state
-                    .conversation
-                    .as_ref()
-                    .unwrap()
-                    .recent_events
-                    .iter()
-                    .any(|event| event
-                        .text
-                        .as_deref()
-                        .is_some_and(|text| text.contains("背景音乐"))),
-            "the concrete topic must travel to generation"
-        );
-        assert!(
-            super::conversation_continuation_signals(
-                input,
-                candidate,
-                target,
-                now + chrono::Duration::minutes(6)
-            )
-            .is_none(),
-            "old topics cannot seed a review"
-        );
-        assert!(
-            super::conversation_continuation_signals(
-                input,
-                candidate,
-                crate::SpeakTarget::Conversation(ConversationId::new()),
-                now
-            )
-            .is_none(),
-            "another conversation cannot borrow this topic"
-        );
-        let mut short = input.clone();
-        let latest = short
-            .state
-            .conversation
-            .as_mut()
-            .unwrap()
-            .recent_events
-            .iter_mut()
-            .rev()
-            .find(|event| event.event_type == crate::EventType::MessageReceived)
-            .unwrap();
-        latest.text = Some("嗯嗯".to_owned());
-        assert!(
-            super::conversation_continuation_signals(&short, candidate, target, now).is_none(),
-            "a short new message cannot borrow an older topic"
-        );
     }
 
     /// **判定在回合里做一次，而且只在有读数时做。**
@@ -16928,6 +17049,7 @@ mod tests {
                 context: Some(context),
                 candidate: Some(candidate),
                 tuning: Some(crate::ProactiveTuning::default()),
+                activity: None,
             }),
         )
     }
@@ -17083,6 +17205,8 @@ mod tests {
             crate::ProactiveTuning::default(),
             crate::SpeakTarget::Conversation(conversation_id),
             0,
+            None,
+            None,
         )
         .expect("valid tuning")
         .expect("这条记忆锚点该给出一条理由");

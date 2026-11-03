@@ -35,6 +35,11 @@ pub struct GroupInterjectionConfig {
     decision_rate_limit: usize,
     /// 未点名接话单次允许生成的最大 token 数。
     interjection_max_output_tokens: u32,
+    /// 群聊可见回复（点名/接续/Core 群回合）单次允许生成的最大 token 数。
+    ///
+    /// 私聊仍用 `[server_config] max_output_tokens`。群聊真人中位大约几个字，
+    /// 1200 会让她写成客服长句并在句中被掐断。
+    group_max_output_tokens: u32,
     /// 连续点名后暂停处理该成员直接点名的时间（秒）。
     ///
     /// 计数只认 at / 正文叫名字的点名（纯引用她那一支由 Host 链路另判），
@@ -102,21 +107,20 @@ pub struct GroupInterjectionConfig {
     /// 时按 `reply_gap_secs` 收口并在启动时告警（与
     /// `effective_addressed_reply_gap_secs` 同一约定，但不拒绝启动）。
     continuation_window_secs: u64,
-    /// 未点名的群聊回合要有可见输出，必须由 Mind 提出一个带由头的开口
-    /// （open question / agenda / interest）；Mind 判定 silent 时直接保持
-    /// 观察，不再把判定交给模型"自己看着办"。
+    /// 未点名群消息的硬否决开关。值为 true 时，没有表达提案的未点名回合
+    /// 仍要求 Mind 提出带由头的开口，否则保持观察。
     ///
-    /// 关闭后回到旧行为（silent 只作为提示）。线上实测（2026-09-10~13）：
-    /// 未点名回合里 Mind 判定 silent 却仍发出可见回复的有 271 条，占全部
-    /// 群回复的 75%，是"没问她也要答"的主通道。
+    /// **热路径上这道硬否决不生效。** 运行时对 `MessageReceived` 会先做出
+    /// 表达提案，再交给规划；`ambient_group_interjection_veto`、
+    /// `silence_gate_plan`、`active_mind_no_output_plan` 只要看见提案就直接
+    /// 返回，不再把 Mind 的 silent 或关系张力翻译成硬静默。未点名插话实际
+    /// 由采样器压着，张力通过 `interjection_chance_scale` 缩放采样概率。
     ///
-    /// **它管的是"被动"那一条：群里有人发了条没点名的消息，要不要借这一条回一句。**
-    /// 另有一条**主动**通路不受它控制——一波群聊动静可以为她换来一次自主开口
-    /// （`crates/yunxi-core` 的 `ambient_opening_spent` + burst 窗口），那一轮的判据
-    /// 是宿主读数与 Core 的表达闸门（`initiative_expression_gate`：有没有由头、
-    /// 社交电量、冷却、当日上限），不是 Mind 的这一支。所以置 `false` 只放开前者，
-    /// 不会变成"每句都接"；要收主动那一条，调 `[proactive]` 的
-    /// `autonomous_conversation_*` 与 `[group_interjection] reply_gap_secs`。
+    /// 这个开关保持 true，不把那道已经绕过的门重新接上，也不删掉
+    /// “有提案就放行”的用例。关掉它只影响没有提案的旧路径。
+    ///
+    /// **它不管主动开口。** 一波动静换来的自主回合走宿主读数和
+    /// `initiative_expression_gate`，不读这个开关。
     ambient_requires_mind_intent: bool,
     /// 对话焦点：她在群里可见回复某人之后，记下"正在跟这个人对话"。
     ///
@@ -179,6 +183,19 @@ pub struct GroupInterjectionConfig {
     /// 防重复刷，这里给她更宽的一份额度，未点名接话仍按 `reply_rate_limit` 收着。
     /// 取值必须 ≥ `reply_rate_limit`。
     addressed_reply_rate_limit: usize,
+    /// 群聊回合上下文里的"回合状态"数据段（默认开）。
+    ///
+    /// 开启后，Core 群聊回合在历史段之后多一条 `Core group turn state` 数据：
+    /// - `seen_without_reply`：她上一次发言之后、本条之前，她看到过但没有接的消息；
+    /// - `arrived_while_deciding`：本条消息之后、她还在决定时才到的消息，单独成段，
+    ///   并标明发送者可能不是当前对话对象（不再混进历史段）；
+    /// - `your_sent_messages`：她在 `self_density_window_secs` 内在本群发言了几次。
+    ///
+    /// 都是事实投影，不是硬门禁：要不要说、对谁说仍由模型判断。
+    turn_state_context_enabled: bool,
+    /// `your_sent_messages` 的统计窗口（秒）。只数 Core 工作记忆里可见的那些事件，
+    /// 所以是下限而不是全量。
+    self_density_window_secs: u64,
 }
 
 impl GroupInterjectionConfig {
@@ -218,6 +235,10 @@ impl GroupInterjectionConfig {
         self.interjection_max_output_tokens
     }
 
+    pub fn group_max_output_tokens(&self) -> u32 {
+        self.group_max_output_tokens
+    }
+
     pub fn direct_spam_cooldown_secs(&self) -> u64 {
         self.direct_spam_cooldown_secs
     }
@@ -244,6 +265,14 @@ impl GroupInterjectionConfig {
 
     pub fn sticker_reaction_rate_limit(&self) -> usize {
         self.sticker_reaction_rate_limit
+    }
+
+    pub fn turn_state_context_enabled(&self) -> bool {
+        self.turn_state_context_enabled
+    }
+
+    pub fn self_density_window_secs(&self) -> u64 {
+        self.self_density_window_secs.max(1)
     }
 
     pub fn familiar_admit_enabled(&self) -> bool {
@@ -291,6 +320,21 @@ impl GroupInterjectionConfig {
     #[cfg(test)]
     pub(crate) fn set_promotion_scope_for_test(&mut self, scope: &str) {
         self.promote_shadow_candidates = scope.to_owned();
+    }
+
+    /// **仅供测试**：改三档间隔和未点名频率上限，不重写整份配置。
+    #[cfg(test)]
+    pub(crate) fn set_reply_pacing_for_test(
+        &mut self,
+        reply_gap_secs: u64,
+        addressed_reply_gap_secs: u64,
+        continuation_reply_gap_secs: u64,
+        reply_rate_limit: usize,
+    ) {
+        self.reply_gap_secs = reply_gap_secs;
+        self.addressed_reply_gap_secs = addressed_reply_gap_secs;
+        self.continuation_reply_gap_secs = continuation_reply_gap_secs;
+        self.reply_rate_limit = reply_rate_limit;
     }
 
     pub fn promote_shadow_candidates(&self) -> ShadowPromotionScope {
@@ -391,6 +435,7 @@ impl GroupInterjectionConfig {
             || self.decision_rate_window_secs == 0
             || self.decision_rate_limit == 0
             || self.interjection_max_output_tokens == 0
+            || self.group_max_output_tokens == 0
         {
             return Err(anyhow::anyhow!("群聊未点名判断额度必须大于0"));
         }
@@ -463,12 +508,13 @@ impl Default for GroupInterjectionConfig {
             enabled: true,
             min_eligible_messages: 4,
             cooldown_secs: 180,
-            response_probability_percent: 60,
+            response_probability_percent: 15,
             min_message_chars: 4,
             decision_cooldown_secs: 60,
             decision_rate_window_secs: 600,
             decision_rate_limit: 3,
-            interjection_max_output_tokens: 240,
+            interjection_max_output_tokens: 60,
+            group_max_output_tokens: 60,
             direct_spam_cooldown_secs: 120,
             direct_rate_window_secs: 60,
             direct_rate_limit: 6,
@@ -491,10 +537,12 @@ impl Default for GroupInterjectionConfig {
             continuation_merge_wait_ms: 6_000,
             continuation_reply_gap_secs: 0,
             reply_gap_secs: 90,
-            addressed_reply_gap_secs: 20,
+            addressed_reply_gap_secs: 60,
             reply_rate_window_secs: 600,
             reply_rate_limit: 4,
             addressed_reply_rate_limit: 12,
+            turn_state_context_enabled: true,
+            self_density_window_secs: 600,
         }
     }
 }
@@ -579,6 +627,21 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(GroupInterjectionConfig::default().validate().is_ok());
+    }
+
+    /// 群聊默认要比私聊短、少开口。改这些默认值等于改线上行为。
+    #[test]
+    fn group_chat_defaults_are_short_and_infrequent() {
+        let config = GroupInterjectionConfig::default();
+        assert_eq!(config.addressed_reply_gap_secs, 60);
+        assert_eq!(config.response_probability_percent(), 15);
+        assert_eq!(config.group_max_output_tokens(), 60);
+        assert_eq!(config.interjection_max_output_tokens(), 60);
+        assert_eq!(
+            config.promote_shadow_candidates(),
+            super::ShadowPromotionScope::Off
+        );
+        assert_eq!(config.effective_addressed_reply_gap_secs(), 60);
     }
 
     /// 线上配置是从上一版 release 继承的，**没有**接续那三个键——线上行为完全

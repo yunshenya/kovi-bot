@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! M24 role pack loading in surfcore's character-pack layout
+//! (`character.json`, `persona.md`, `persona.tone.md`, `persona.daily.md`,
+//! `persona.scenes/<scene>.md`; surfcore `src/character-persona.js:137-145`).
+//!
+//! The pack replaces surfcore's hard-coded 小鲸鱼 vocabulary: the `wake`
+//! block of `character.json` carries self names, keyword lists and the
+//! AI-mention pattern consumed by [`AddressMatcher`]. The bundled pack is 芸汐
+//! (`assets/characters/yunxi`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::js::Val;
+use crate::persona_layers::{ComposedPersona, PERSONA_SCENES, compose_persona_layers};
+use crate::wake_trigger::AddressMatcher;
+
+/// `ROLE_INJECT_MAX_CHARS_DEFAULT` — surfcore `src/bridge.js:377`.
+pub const ROLE_INJECT_MAX_CHARS_DEFAULT: f64 = 6000.0;
+/// `role.maxInjectChars` clamp. surfcore `src/bridge.js:376`.
+pub const ROLE_INJECT_MAX_CHARS_MIN: f64 = 1000.0;
+pub const ROLE_INJECT_MAX_CHARS_MAX: f64 = 20000.0;
+
+/// Persona-specific wake vocabulary (`character.json` → `wake`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WakeVocabulary {
+    pub self_names: Vec<String>,
+    pub recommended_keywords: Vec<String>,
+    pub must_reply_keywords: Vec<String>,
+    pub ai_mention_pattern: String,
+}
+
+/// One literal persona substitution applied to a verbatim preset
+/// (`character.json` → `presetSubstitutions`). The preset asset itself stays
+/// byte-identical to surfcore; only the rendered system prompt differs.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PresetSubstitution {
+    pub from: String,
+    pub to: String,
+}
+
+/// Persona words of surfcore's default 小鲸鱼 character that must not survive
+/// into a rendered preset for another persona.
+pub const SURFCORE_PERSONA_WORDS: &[&str] = &["小鲸鱼"];
+
+/// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`, verbatim.
+pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct CharacterJson {
+    id: String,
+    name: String,
+    wake: WakeVocabulary,
+    preset_substitutions: Vec<PresetSubstitution>,
+}
+
+/// A loaded role pack.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RolePack {
+    pub id: String,
+    pub name: String,
+    pub wake: WakeVocabulary,
+    pub preset_substitutions: Vec<PresetSubstitution>,
+    pub core: String,
+    pub tone: String,
+    pub daily: String,
+    pub scenes: BTreeMap<String, String>,
+}
+
+const YUNXI_CHARACTER: &str = include_str!("../assets/characters/yunxi/character.json");
+const YUNXI_PERSONA: &str = include_str!("../assets/characters/yunxi/persona.md");
+const YUNXI_QQ_GROUP: &str = include_str!("../assets/characters/yunxi/persona.scenes/qq-group.md");
+const YUNXI_QQ_PRIVATE: &str =
+    include_str!("../assets/characters/yunxi/persona.scenes/qq-private.md");
+
+impl RolePack {
+    fn from_parts(
+        character_json: &str,
+        core: String,
+        tone: String,
+        daily: String,
+        scenes: BTreeMap<String, String>,
+    ) -> Result<RolePack, String> {
+        let c: CharacterJson =
+            serde_json::from_str(character_json).map_err(|e| format!("character.json: {e}"))?;
+        Ok(RolePack {
+            id: c.id,
+            name: c.name,
+            wake: c.wake,
+            preset_substitutions: c.preset_substitutions,
+            core,
+            tone,
+            daily,
+            scenes,
+        })
+    }
+
+    /// The bundled 芸汐 pack.
+    pub fn yunxi() -> RolePack {
+        let scenes = BTreeMap::from([
+            ("qq-group".to_string(), YUNXI_QQ_GROUP.to_string()),
+            ("qq-private".to_string(), YUNXI_QQ_PRIVATE.to_string()),
+        ]);
+        RolePack::from_parts(
+            YUNXI_CHARACTER,
+            YUNXI_PERSONA.to_string(),
+            String::new(),
+            String::new(),
+            scenes,
+        )
+        .expect("bundled yunxi character.json is valid")
+    }
+
+    /// Load a pack directory. Missing optional layers are empty.
+    pub fn load_dir(dir: &Path) -> Result<RolePack, String> {
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap_or_default();
+        let character = std::fs::read_to_string(dir.join("character.json"))
+            .map_err(|e| format!("{}: {e}", dir.join("character.json").display()))?;
+        let mut scenes = BTreeMap::new();
+        for scene in PERSONA_SCENES {
+            let text = read(&format!("persona.scenes/{scene}.md"));
+            if !text.is_empty() {
+                scenes.insert(scene.to_string(), text);
+            }
+        }
+        RolePack::from_parts(
+            &character,
+            read("persona.md"),
+            read("persona.tone.md"),
+            read("persona.daily.md"),
+            scenes,
+        )
+    }
+
+    /// Address matcher with this persona's vocabulary.
+    pub fn address_matcher(&self) -> AddressMatcher {
+        AddressMatcher::new(
+            &self.wake.ai_mention_pattern,
+            self.wake.must_reply_keywords.clone(),
+        )
+    }
+
+    /// Render a verbatim surfcore preset for this persona: apply every
+    /// `presetSubstitutions` entry (each `from` must occur at least once, so a
+    /// drifted baseline fails loudly) and reject any leftover
+    /// [`SURFCORE_PERSONA_WORDS`]. Mechanism text is never touched.
+    pub fn render_preset(&self, preset: &str) -> Result<String, String> {
+        let mut out = preset.to_string();
+        for sub in &self.preset_substitutions {
+            if sub.from.is_empty() || !out.contains(&sub.from) {
+                return Err(format!("preset substitution not found: {:?}", sub.from));
+            }
+            out = out.replace(&sub.from, &sub.to);
+        }
+        if let Some(w) = SURFCORE_PERSONA_WORDS.iter().find(|w| out.contains(**w)) {
+            return Err(format!("preset still contains surfcore persona word {w:?}"));
+        }
+        Ok(out)
+    }
+
+    /// Compose the injected persona for a scene (`compose_persona_layers`).
+    pub fn compose(&self, scene_id: &str, identity: &str, max_chars: f64) -> ComposedPersona {
+        let opts = Val::obj()
+            .with("core", self.core.as_str())
+            .with("tone", self.tone.as_str())
+            .with("daily", self.daily.as_str())
+            .with(
+                "scene",
+                self.scenes.get(scene_id).map_or("", String::as_str),
+            )
+            .with("identity", identity)
+            .with("mode", "v2")
+            .with("maxChars", max_chars)
+            .with("sceneId", scene_id);
+        compose_persona_layers(&opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::Val;
+
+    #[test]
+    fn yunxi_pack_loads() {
+        let pack = RolePack::yunxi();
+        assert_eq!(pack.name, "芸汐");
+        assert!(pack.wake.must_reply_keywords.contains(&"芸汐".to_string()));
+        let m = pack.address_matcher();
+        assert!(m.is_direct_address(&Val::str("云汐在吗"), &Val::Undefined, "group", ""));
+        assert!(!m.is_directed_at_ai(&Val::str("小鲸鱼怎么样")));
+        let p = pack.compose("qq-group", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
+        assert!(!p.text.is_empty());
+    }
+
+    #[test]
+    fn qq_chat_v2_preset_renders_for_yunxi() {
+        assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "asset stays verbatim");
+        let pack = RolePack::yunxi();
+        let out = pack.render_preset(QQ_CHAT_V2_PRESET).unwrap();
+        assert!(!out.contains("小鲸鱼"));
+        assert!(out.contains("qq_get_self_image 可看自己的默认 Q 版形象（芸汐）。"));
+        // Only the persona phrase changed: same text once it is reverted.
+        assert_eq!(
+            out.replace("（芸汐）", "（DeepSeek 小鲸鱼）"),
+            QQ_CHAT_V2_PRESET
+        );
+        let bare = RolePack {
+            preset_substitutions: vec![],
+            ..pack
+        };
+        assert!(bare.render_preset(QQ_CHAT_V2_PRESET).is_err());
+    }
+}
