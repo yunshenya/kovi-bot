@@ -2097,7 +2097,6 @@ dependencies = [
  "url",
  "uuid",
  "yunxi-core",
- "yunxi-neuro",
 ]
 
 [[package]]
@@ -4717,7 +4716,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yunxi-core",
- "yunxi-neuro",
 ]
 
 [[package]]
@@ -4736,18 +4734,6 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "yunxi-neuro"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tracing",
- "yunxi-core",
 ]
 
 [[package]]

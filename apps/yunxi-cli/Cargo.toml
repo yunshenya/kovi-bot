@@ -23,7 +23,6 @@ tracing-subscriber.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 yunxi-core.workspace = true
-yunxi-neuro = { version = "0.1.0", path = "../../crates/yunxi-neuro" }
 
 [dev-dependencies]
 # `#[tokio::test(start_paused = true)]` lets the action-budget test observe

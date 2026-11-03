@@ -120,7 +120,7 @@ static BACKGROUND_TASK_STARTED: AtomicBool = AtomicBool::new(false);
 const DATABASE_INIT_MAX_ATTEMPTS: u32 = 8;
 
 /// The workspace `tracing` crate enables the `log` feature, so `tracing::info!` /
-/// `warn!` / `error!` from this crate, yunxi-core, and yunxi-neuro become ordinary
+/// `warn!` / `error!` from this crate and yunxi-core become ordinary
 /// `log` records and follow Kovi's `RUST_LOG` / env_logger filter. A subscriber is
 /// not installed: that would either panic (via `.init()`) or, with
 /// `set_global_default`, swallow events away from the host logger.

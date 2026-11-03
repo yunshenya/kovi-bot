@@ -134,6 +134,7 @@ fn quiet_promise @ crates/yunxi-core/src/behavioral.rs
 fn recent_speaking_order @ crates/yunxi-core/src/world_model/social_scene.rs
 fn recent_transitions @ crates/yunxi-core/src/runtime/mod.rs
 fn record_completion @ crates/yunxi-core/src/model/turn_gate.rs
+fn record_decision @ crates/yunxi-core/src/executive/mod.rs
 fn record_prediction @ crates/yunxi-core/src/world_model/mod.rs
 fn record_prediction_error @ crates/yunxi-core/src/world_model/mod.rs
 fn record_request @ crates/yunxi-core/src/model/turn_gate.rs
