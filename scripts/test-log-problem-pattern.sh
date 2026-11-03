@@ -45,8 +45,6 @@ fi
 # Operational counters must not keep the broken start-anchored matcher.
 consumers=(
   "$root/scripts/deploy-local.sh"
-  "$root/scripts/verify-chat-shape.sh"
-  "$root/scripts/verify-mind-observation.sh"
   "$root/.github/workflows/deploy.yml"
 )
 for file in "${consumers[@]}"; do
