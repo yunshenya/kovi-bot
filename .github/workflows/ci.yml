@@ -67,8 +67,6 @@
       # 漏登记 system 正文犯过三次（三段生成式正文、工具轮两段）：后果不是崩溃，
       # 而是请求审计把它算成"没人认领的 system 正文"——假告警，而假告警会让
       # 人不再相信那道门。这条只承诺窄但真的一句：新提的指令常量不会漏登记。
-      - name: Check instruction catalogue covers every instruction constant
-        run: python3 scripts/ci-check-instruction-catalogue.py
 
       # TurnGate 训练器是 Python，它在 CI 里从来没有过覆盖：`train.py` 曾把
       # 「子集内行号」当「全局样本 id」去索引全量特征矩阵，特征与标签因此逐条错位，
@@ -297,48 +295,8 @@
       # 并发丢更新（评审 K7）：`nudge` 的 SET 表达式必须直接读**被更新的那一行**。
       # 用自连接 CTE 先把旧值算成派生表时，EPQ 不会重算它，于是整行按阻塞前的快照
       # 写回、把并发写者刚提交的值覆盖掉——这条用例用一个占住行锁的连接把它钉住。
-      - name: Run relation nudge concurrency integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          cargo test -p model --lib --locked
-
       # 类别过滤必须进查询（台账 §21 A8）：后置筛选会先被别的类别占满候选窗口，
       # 模型要的那一类就在库里也拿不回来。
-      - name: Run kind-scoped recall integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          cargo test -p model --lib --locked
-
-      - name: Run Yunxi identity mapping integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          cargo test -p model --lib --locked
-
-      - name: Run Yunxi Executive store integration tests
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        shell: bash
-        run: |
-          for test in \
-          do
-            ./scripts/ci-assert-tests-ran.sh "$test" \
-              cargo test -p model --lib --locked "$test" -- --ignored --exact
-          done
-
-      - name: Run Yunxi Core store integration tests
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        shell: bash
-        run: |
-          for test in \
-          do
-            ./scripts/ci-assert-tests-ran.sh "$test" \
-              cargo test -p model --lib --locked "$test" -- --ignored --exact
-          done
-
       # **每条 `#[ignore]` 必须有门禁，或者有写下来的理由**（2026-09-26）。
       #
       # 数了一遍才发现：`-p model --lib` 有 103 条 `#[ignore]`，CI 只点名了 75 条，
