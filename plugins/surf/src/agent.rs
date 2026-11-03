@@ -14,7 +14,7 @@ use crate::journal::{self, ledger_line};
 use crate::js::Val;
 use crate::memory_card::iso;
 use crate::pricing::{self, UsageBuckets};
-use crate::qq_port::{BoxFuture, QqPort};
+use crate::qq_port::{BoxFuture, ImageBytes, QqPort};
 use crate::social::default_wake_config;
 use crate::tools::{self, ToolOutcome};
 use crate::turn_guard::{self, TurnGuard, TurnGuardConfig};
@@ -87,6 +87,10 @@ pub struct ChatMessage {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: String,
+    /// Image bytes for this message. The tool-calling client turns these into
+    /// the multimodal parts it already sends when the model supports vision.
+    /// Only the wake user message carries them.
+    pub images: Vec<ImageBytes>,
 }
 
 pub struct CompletionRequest {
@@ -213,6 +217,11 @@ pub async fn run<C: Completer, Q: QqPort>(
             .with("maxRepeatedErrors", options.max_repeated_errors),
     ));
     guard.begin(&session_id, key, now);
+    let images = if host.cfg.attach_inbound_images {
+        tools::load_wake_images(host, qq, key).await
+    } else {
+        Vec::new()
+    };
     let state = Drive {
         key: key.to_string(),
         session_id,
@@ -222,12 +231,14 @@ pub async fn run<C: Completer, Q: QqPort>(
                 content: reserved2_system_prompt().to_string(),
                 tool_calls: Vec::new(),
                 tool_call_id: String::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: "user".into(),
                 content: prompt.to_string(),
                 tool_calls: Vec::new(),
                 tool_call_id: String::new(),
+                images,
             },
         ],
         guard,
@@ -357,6 +368,7 @@ async fn drive<C: Completer, Q: QqPort>(
                     content: completion.content,
                     tool_calls: Vec::new(),
                     tool_call_id: String::new(),
+                    images: Vec::new(),
                 });
                 let prompt = reminder_prompt(host, &state.key);
                 state.messages.push(ChatMessage {
@@ -364,6 +376,7 @@ async fn drive<C: Completer, Q: QqPort>(
                     content: prompt,
                     tool_calls: Vec::new(),
                     tool_call_id: String::new(),
+                    images: Vec::new(),
                 });
                 continue;
             }
@@ -378,6 +391,7 @@ async fn drive<C: Completer, Q: QqPort>(
             content: completion.content.clone(),
             tool_calls: completion.tool_calls.clone(),
             tool_call_id: String::new(),
+            images: Vec::new(),
         });
         state.pending_tools = completion.tool_calls;
     }
@@ -436,12 +450,36 @@ fn account_tool(
             state.halt = true;
         }
     }
+    if host.cfg.attach_inbound_images && call.name == "qq_get_message_images" && !outcome.is_error {
+        absorb_tool_images(
+            &mut state.messages,
+            &tools::image_bytes_from_value(&outcome.value),
+        );
+    }
     state.messages.push(ChatMessage {
         role: "tool".into(),
         content: outcome.value.to_json_string(),
         tool_calls: Vec::new(),
         tool_call_id: call.id.clone(),
+        images: Vec::new(),
     });
+}
+
+/// `qq_get_message_images` already fetched the bytes. Keep them on the wake
+/// user message so the next completion can send them as image parts.
+fn absorb_tool_images(messages: &mut [ChatMessage], extra: &[ImageBytes]) {
+    let Some(user) = messages.iter_mut().find(|message| message.role == "user") else {
+        return;
+    };
+    for image in extra {
+        if user.images.len() >= tools::WAKE_IMAGE_LIMIT {
+            break;
+        }
+        if user.images.iter().any(|have| have.base64 == image.base64) {
+            continue;
+        }
+        user.images.push(image.clone());
+    }
 }
 
 fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {

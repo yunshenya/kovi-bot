@@ -20,7 +20,7 @@ use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuer
 use crate::model::llm_trace::with_purpose;
 use crate::model::utils::{
     BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, is_model_error_response,
-    params_model_with_native_tools, tool_result_wire,
+    params_model_with_native_tools_chat_vision, tool_result_wire,
 };
 use crate::model::{MessageDestination, MessageTransport, MessageTransportError};
 use crate::vision::VisionImage;
@@ -45,15 +45,25 @@ impl Completer for GatewayCompleter {
                 .to_string();
             let (mut messages, extra) = split_wire(request);
             let specs = request.tools.clone();
-            let images: &[VisionImage] = &[];
+            // Same chat-completion attachment the legacy path uses once
+            // `supports_vision` is on. Bytes were already fetched under the
+            // OneBot media cap; this only wraps them as data URLs. A text-only
+            // model gets no image parts and no separate caption call.
+            let images = chat_vision_images(request);
+            if !images.is_empty() {
+                kovi::log::info!(
+                    "[surf] wake chat completion includes {} image(s) model={model}",
+                    images.len()
+                );
+            }
             let payload = with_purpose(
                 "surf_wake",
-                params_model_with_native_tools(
+                params_model_with_native_tools_chat_vision(
                     &mut messages,
                     &extra,
                     &specs,
                     None,
-                    images,
+                    &images,
                     None,
                     None,
                 ),
@@ -84,6 +94,34 @@ impl Completer for GatewayCompleter {
             })
         })
     }
+}
+
+fn chat_vision_images(request: &CompletionRequest) -> Vec<VisionImage> {
+    if !crate::config::get().server_config().supports_vision() {
+        return Vec::new();
+    }
+    let Some(user) = request
+        .messages
+        .iter()
+        .find(|message| message.role == "user")
+    else {
+        return Vec::new();
+    };
+    user.images.iter().filter_map(vision_image).collect()
+}
+
+fn vision_image(image: &surf::qq_port::ImageBytes) -> Option<VisionImage> {
+    let payload = image.base64.trim().trim_start_matches("base64://");
+    if payload.is_empty() {
+        return None;
+    }
+    let mime = match image.mime.as_str() {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => image.mime.as_str(),
+        _ => "image/jpeg",
+    };
+    Some(VisionImage {
+        url: format!("data:{mime};base64,{payload}"),
+    })
 }
 
 fn split_wire(request: &CompletionRequest) -> (Vec<BotMemory>, Vec<Value>) {
@@ -236,7 +274,7 @@ impl QqPort for KoviPort {
         if let QqQuery::Image { file, url } = query {
             if self.images_left == 0 {
                 return Box::pin(async {
-                    QqAnswer::Error("超过当前模型的单轮图片张数上限，其余图片只保留元数据".into())
+                    QqAnswer::Error(surf::qq_port::IMAGE_BUDGET_ERROR.into())
                 });
             }
             let limits = crate::config::get()
@@ -516,5 +554,130 @@ fn bounded_base64(mime: &str, payload: &str, max_bytes: usize) -> QqAnswer {
     QqAnswer::Image {
         mime: mime.to_string(),
         base64: payload.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use surf::agent::{ChatMessage, Completer, CompletionRequest};
+    use surf::qq_port::ImageBytes;
+
+    use super::GatewayCompleter;
+    use crate::model::llm_mock::{MockPayload, with_mock_payload_model};
+
+    /// Same 1x1 PNG the surf wake test feeds the OneBot port.
+    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    struct Restore(crate::config::ModelConfig);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = crate::config::install(self.0.clone());
+        }
+    }
+
+    fn request() -> CompletionRequest {
+        CompletionRequest {
+            messages: vec![
+                ChatMessage {
+                    role: "system".into(),
+                    content: "system".into(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
+                    images: Vec::new(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "看这张".into(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
+                    images: vec![ImageBytes {
+                        mime: "image/png".into(),
+                        base64: TINY_PNG.into(),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+        }
+    }
+
+    async fn captured_body(supports_vision: bool) -> serde_json::Value {
+        let source = format!(
+            "[server_config]\nmodel_name = \"deepseek-flash\"\nsupports_vision = {supports_vision}\nrequires_auth = false\nenabled = true\nwire_api = \"chat_completions\"\n\n[vision]\nprovider = \"intrinsic\"\n"
+        );
+        let config = crate::config::validate_candidate(&source).expect("候选配置应合法");
+        crate::config::install(config).expect("应安装测试配置");
+        let seen = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&seen);
+        with_mock_payload_model(
+            "surf vision",
+            move |body| {
+                *sink.lock().expect("capture") = Some(body.clone());
+                MockPayload {
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                }
+            },
+            async {
+                let mut completer = GatewayCompleter::new();
+                let request = request();
+                completer
+                    .complete(&request)
+                    .await
+                    .expect("mocked completion");
+            },
+        )
+        .await;
+        seen.lock()
+            .expect("capture")
+            .clone()
+            .expect("the mock should see the chat completion body")
+    }
+
+    #[test]
+    fn surf_wake_sends_image_url_parts_on_the_deepseek_flash_request() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let body = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(captured_body(true));
+        assert_eq!(body["model"], "deepseek-flash");
+        let user = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("user message");
+        assert_eq!(user["content"][0]["type"], "text");
+        assert_eq!(user["content"][0]["text"], "看这张");
+        assert_eq!(user["content"][1]["type"], "image_url");
+        assert_eq!(user["content"][1]["image_url"]["detail"], "high");
+        let url = user["content"][1]["image_url"]["url"]
+            .as_str()
+            .expect("data url");
+        assert_eq!(url, format!("data:image/png;base64,{TINY_PNG}"));
+        assert_eq!(body["tools"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn surf_wake_stays_text_only_when_the_chat_model_has_no_vision() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let body = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(captured_body(false));
+        assert_eq!(body["model"], "deepseek-flash");
+        let user = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("user message");
+        assert!(user["content"].is_string(), "{user}");
+        assert!(body.to_string().contains("看这张"));
+        assert!(!body.to_string().contains("image_url"));
+        assert!(!body.to_string().contains(TINY_PNG));
     }
 }

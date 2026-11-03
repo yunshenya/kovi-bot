@@ -42,6 +42,8 @@ pub struct InboundMessage {
     pub conversation_id: i64,
     pub user_id: i64,
     pub self_id: i64,
+    /// OneBot message id. `0` means the adapter did not supply one.
+    pub message_id: i64,
     pub display_name: String,
     /// Text without quoted content (`plainContent`).
     pub plain: String,
@@ -253,6 +255,7 @@ mod tests {
             conversation_id: 42,
             user_id: uid,
             self_id: 1,
+            message_id: 0,
             display_name: name.into(),
             plain: text.into(),
             segments: Val::Arr(vec![]),

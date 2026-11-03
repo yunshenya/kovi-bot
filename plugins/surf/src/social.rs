@@ -134,6 +134,69 @@ fn push_cap(list: &mut Vec<Val>, item: Val, cap: usize) {
     }
 }
 
+/// True when the OneBot segment array contains a normal image (not a face
+/// or mall sticker). Those are the pictures the chat model can be shown.
+pub fn segments_have_image(segments: &Val) -> bool {
+    segments.as_array().is_some_and(|segs| {
+        segs.iter()
+            .any(|seg| seg.get("type").as_str() == Some("image"))
+    })
+}
+
+/// Media records stored on a conversation message. `image` keeps `file`/`url`.
+/// Mall stickers and QQ faces stay out of the vision attachment path.
+pub fn media_from_segments(segments: &Val) -> Val {
+    let Some(segs) = segments.as_array() else {
+        return Val::Arr(vec![]);
+    };
+    let items = segs
+        .iter()
+        .filter_map(|seg| {
+            let kind = match seg.get("type").as_str()? {
+                "image" => "image",
+                "mface" => "sticker",
+                "face" => "face",
+                _ => return None,
+            };
+            let data = seg.get("data");
+            let mut item = Val::obj().with("kind", kind);
+            if kind == "face" {
+                let id = first_nonempty(&[
+                    data.get("id").to_string_or_empty(),
+                    data.get("faceId").to_string_or_empty(),
+                ])?;
+                item.set("faceId", Val::str(id));
+                return Some(item);
+            }
+            let file = data.get("file").to_string_or_empty();
+            let url = data.get("url").to_string_or_empty();
+            if file.is_empty() && url.is_empty() {
+                let emoji = first_nonempty(&[
+                    data.get("emoji_id").to_string_or_empty(),
+                    data.get("emojiId").to_string_or_empty(),
+                ])?;
+                item.set("emojiId", Val::str(emoji));
+                return Some(item);
+            }
+            if !file.is_empty() {
+                item.set("file", Val::str(file));
+            }
+            if !url.is_empty() {
+                item.set("url", Val::str(url));
+            }
+            Some(item)
+        })
+        .collect();
+    Val::Arr(items)
+}
+
+fn first_nonempty(values: &[String]) -> Option<String> {
+    values
+        .iter()
+        .find(|value| !value.trim().is_empty())
+        .cloned()
+}
+
 fn media_of(media: &Val) -> Vec<Val> {
     let Some(items) = media.as_array() else {
         return Vec::new();
@@ -179,6 +242,7 @@ pub fn append_message(
     quote_self: bool,
     is_owner: bool,
     message_id: &str,
+    reply_message_id: &str,
     media: &Val,
     user_id: &str,
     forward_ids: &[String],
@@ -209,7 +273,7 @@ pub fn append_message(
     st.set("seenForwardIds", Val::Arr(forwards));
     let seq = num(st.get("lastUnreadSeq")) + 1.0;
     let plain_src = if plain.is_empty() { text } else { plain };
-    let msg = Val::obj()
+    let mut msg = Val::obj()
         .with("seq", seq)
         .with(
             "messageId",
@@ -247,6 +311,9 @@ pub fn append_message(
         .with("forwardIds", Val::Arr(safe_forward.clone()))
         .with("hasForward", !safe_forward.is_empty())
         .with("time", now);
+    if !reply_message_id.is_empty() {
+        msg.set("replyMessageId", Val::str(reply_message_id));
+    }
     st.set("lastUnreadSeq", Val::Num(seq));
     st.set("lastIncomingAt", Val::Num(now));
     st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));

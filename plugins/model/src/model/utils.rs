@@ -2145,8 +2145,46 @@ pub(crate) async fn params_model_with_native_tools(
         progress,
         reply_ticket,
         NativeToolStyle::None,
+        VisionDelivery::FollowProvider,
     )
     .await
+}
+
+/// Surf wake turns. When `[server_config] supports_vision` is on, pictures
+/// ride this chat completion as `image_url` parts. They are not diverted to
+/// the separate vision provider, and a text-only model does not start a
+/// caption job. `engine = "legacy"` keeps [`params_model_with_native_tools`].
+pub(crate) async fn params_model_with_native_tools_chat_vision(
+    messages: &mut [BotMemory],
+    extra_wire: &[Value],
+    tool_specs: &[Value],
+    max_tokens: Option<u32>,
+    vision_images: &[VisionImage],
+    progress: Option<Arc<ThinkingReporter>>,
+    reply_ticket: Option<ReplyTicket>,
+) -> ModelPayload {
+    params_model_with_native_tools_mode(
+        messages,
+        extra_wire,
+        tool_specs,
+        max_tokens,
+        vision_images,
+        progress,
+        reply_ticket,
+        NativeToolStyle::None,
+        VisionDelivery::ChatCompletionOnly,
+    )
+    .await
+}
+
+/// Where inbound pictures go on a native-tool chat completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisionDelivery {
+    /// Host reply path: a dedicated vision provider can take the pictures.
+    FollowProvider,
+    /// Surf wake: `supports_vision` puts the pictures on this request.
+    /// Otherwise the turn stays text-only and does not start a caption job.
+    ChatCompletionOnly,
 }
 
 /// 原生工具调用要附带的语气参考。
@@ -2187,6 +2225,7 @@ pub(crate) async fn params_model_with_native_tools_and_reply_guidance(
         progress,
         reply_ticket,
         NativeToolStyle::ReplyGuidance,
+        VisionDelivery::FollowProvider,
     )
     .await
 }
@@ -2215,6 +2254,7 @@ pub(crate) async fn params_model_with_native_tools_and_plain_style(
         progress,
         reply_ticket,
         NativeToolStyle::PlainStyle,
+        VisionDelivery::FollowProvider,
     )
     .await
 }
@@ -2229,6 +2269,7 @@ async fn params_model_with_native_tools_mode(
     progress: Option<Arc<ThinkingReporter>>,
     reply_ticket: Option<ReplyTicket>,
     style: NativeToolStyle,
+    vision_delivery: VisionDelivery,
 ) -> ModelPayload {
     let payload = params_model_with_native_tools_mode_inner(
         messages,
@@ -2239,6 +2280,7 @@ async fn params_model_with_native_tools_mode(
         progress,
         reply_ticket,
         style,
+        vision_delivery,
     )
     .await;
     if is_model_error_response(&payload.content)
@@ -2262,6 +2304,7 @@ async fn params_model_with_native_tools_mode_inner(
     progress: Option<Arc<ThinkingReporter>>,
     reply_ticket: Option<ReplyTicket>,
     style: NativeToolStyle,
+    vision_delivery: VisionDelivery,
 ) -> ModelPayload {
     let config = config::get();
     let server_config = config.server_config();
@@ -2292,22 +2335,35 @@ async fn params_model_with_native_tools_mode_inner(
     }
 
     let vision_disabled = config.vision().disabled();
-    let force_external_vision = !vision_disabled
-        && !vision_images.is_empty()
-        && !matches!(config.vision().provider(), "auto")
-        && server_config.supports_vision();
-    let model_vision_images = if server_config.supports_vision() && !force_external_vision {
-        vision_images
-    } else {
-        &[]
+    let (model_vision_images, run_external_vision) = match vision_delivery {
+        VisionDelivery::ChatCompletionOnly => {
+            let attached = if server_config.supports_vision() {
+                vision_images
+            } else {
+                &[]
+            };
+            (attached, false)
+        }
+        VisionDelivery::FollowProvider => {
+            let force_external_vision = !vision_disabled
+                && !vision_images.is_empty()
+                && !matches!(config.vision().provider(), "auto")
+                && server_config.supports_vision();
+            let attached = if server_config.supports_vision() && !force_external_vision {
+                vision_images
+            } else {
+                &[]
+            };
+            // 视觉 Provider 显式禁用时跳过图片分析：正文留空，主模型看不到图片，
+            // 而"看不到图"本来就有一条不吭声的出路（照对方文字接，不提图），
+            // 不需要任何错误路径。
+            let external = !vision_disabled
+                && (!server_config.supports_vision() || force_external_vision)
+                && !vision_images.is_empty();
+            (attached, external)
+        }
     };
-    // 视觉 Provider 显式禁用时跳过图片分析：正文留空，主模型看不到图片，
-    // 而"看不到图"本来就有一条不吭声的出路（照对方文字接，不提图），
-    // 不需要任何错误路径。
-    if !vision_disabled
-        && (!server_config.supports_vision() || force_external_vision)
-        && !vision_images.is_empty()
-    {
+    if run_external_vision {
         // 先克隆成 owned：降级路径要可变借用 `request_messages` 往最后一条用户消息
         // 上追加说明，借用与追问的问题不能同时活着。
         let question = request_messages

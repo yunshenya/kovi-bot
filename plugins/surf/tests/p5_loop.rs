@@ -35,6 +35,7 @@ fn message(kind: Kind, id: i64, user: i64, text: &str, owner: bool) -> InboundMe
         conversation_id: id,
         user_id: user,
         self_id: 90000,
+        message_id: 0,
         display_name: "甲".into(),
         plain: text.into(),
         segments: Val::Arr(vec![]),

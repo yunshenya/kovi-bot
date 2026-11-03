@@ -11,6 +11,18 @@ use crate::js::Val;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Image bytes that already fit the caller's media cap. `base64` is raw
+/// (no `data:` prefix, no `base64://` prefix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageBytes {
+    pub mime: String,
+    pub base64: String,
+}
+
+/// The live OneBot port returns this once the configured per-turn image cap
+/// is spent. Wake attachment stops; it does not keep asking.
+pub const IMAGE_BUDGET_ERROR: &str = "超过当前模型的单轮图片张数上限，其余图片只保留元数据";
+
 #[derive(Clone, Debug)]
 pub enum QqQuery {
     GetMsg {

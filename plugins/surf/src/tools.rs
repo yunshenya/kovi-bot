@@ -20,12 +20,16 @@ use crate::inbound::Host;
 use crate::js::{self, Val};
 use crate::memory_card::iso;
 use crate::model_view::compact_model_message;
-use crate::qq_port::{QqAnswer, QqPort, QqQuery};
+use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
 use crate::send::compute_gaps_v2;
 use crate::sensitive::is_sensitive;
 use crate::slang::{self, normalize_slang_entry};
 use crate::token_guard;
 use crate::v2_wait::looks_like_unfinished;
+
+/// Same cap the legacy chat path uses (`MAX_VISION_IMAGES`). The OneBot port
+/// can stop earlier when the configured per-turn media limit is smaller.
+pub const WAKE_IMAGE_LIMIT: usize = 4;
 
 const WAIT_STREAK_LIMIT: f64 = 2.0;
 const WAIT_STREAK_RESET_MS: f64 = 10.0 * 60.0 * 1000.0;
@@ -2376,26 +2380,145 @@ fn sticker_note(host: &mut Host, args: &Val) -> ToolOutcome {
     ToolOutcome::ok(Val::obj().with("ok", true))
 }
 
+/// Pictures for the wake user message: images on the messages this wake
+/// already showed, plus images on the message those lines quote. Bytes come
+/// from the same `get_msg` + image read `qq_get_message_images` uses.
+pub async fn load_wake_images<Q: QqPort>(host: &Host, qq: &mut Q, key: &str) -> Vec<ImageBytes> {
+    let messages = {
+        let Some(st) = host.conversations.get(key) else {
+            return Vec::new();
+        };
+        wake_messages(st)
+    };
+    let mut locators = Vec::new();
+    let mut seen = HashSet::new();
+    for msg in &messages {
+        push_image_locators(&mut locators, &mut seen, &array(msg.get("media")));
+        let reply = msg.get("replyMessageId").to_string_or_empty();
+        if reply.is_empty() {
+            continue;
+        }
+        let quoted = media_for_id(host, qq, key, &reply).await;
+        push_image_locators(&mut locators, &mut seen, &quoted);
+    }
+    let mut images = Vec::new();
+    for (file, url) in locators {
+        if images.len() >= WAKE_IMAGE_LIMIT {
+            break;
+        }
+        match qq
+            .query(QqQuery::Image {
+                file: file.clone(),
+                url: url.clone(),
+            })
+            .await
+        {
+            QqAnswer::Image { mime, base64 } => {
+                let Some(image) = image_bytes(&mime, &base64) else {
+                    continue;
+                };
+                images.push(image);
+            }
+            QqAnswer::Error(error) if error == IMAGE_BUDGET_ERROR => break,
+            QqAnswer::Error(_)
+            | QqAnswer::Missing
+            | QqAnswer::Json(_)
+            | QqAnswer::Count(_)
+            | QqAnswer::MemberIds(_) => {}
+        }
+    }
+    images
+}
+
+/// Image bytes already returned by `qq_get_message_images`, so a later model
+/// turn can attach them without fetching again.
+pub fn image_bytes_from_value(value: &Val) -> Vec<ImageBytes> {
+    let Some(items) = value.get("images").as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if item.get("kind").as_str().unwrap_or("image") != "image" {
+                return None;
+            }
+            image_bytes(
+                &item.get("mime").to_string_or_empty(),
+                &item.get("base64").to_string_or_empty(),
+            )
+        })
+        .collect()
+}
+
+fn image_bytes(mime: &str, raw: &str) -> Option<ImageBytes> {
+    let base64 = raw.trim().trim_start_matches("base64://").to_string();
+    if base64.is_empty() {
+        return None;
+    }
+    let mime = match mime {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => mime.to_string(),
+        _ => "image/jpeg".to_string(),
+    };
+    Some(ImageBytes { mime, base64 })
+}
+
+fn wake_messages(st: &Val) -> Vec<Val> {
+    let seen: HashSet<i64> = array(st.get("modelSeenSeqs"))
+        .iter()
+        .filter_map(|value| {
+            let n = value.to_number();
+            (n.is_finite() && n > 0.0).then_some(n as i64)
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut used = HashSet::new();
+    for bucket in ["unread", "recentMessages"] {
+        for msg in array(st.get(bucket)) {
+            let seq = msg.get("seq").to_number();
+            let seq_key = (seq.is_finite() && seq > 0.0).then_some(seq as i64);
+            let dedup = seq_key
+                .map(|n| format!("s{n}"))
+                .unwrap_or_else(|| format!("id:{}", msg.get("messageId").to_string_or_empty()));
+            if dedup == "id:" || !used.insert(dedup) {
+                continue;
+            }
+            let shown = seen.is_empty() || seq_key.is_some_and(|n| seen.contains(&n));
+            if shown {
+                out.push(msg);
+            }
+        }
+    }
+    out
+}
+
+fn push_image_locators(
+    out: &mut Vec<(Option<String>, Option<String>)>,
+    seen: &mut HashSet<String>,
+    media: &[Val],
+) {
+    for item in media {
+        if item.get("kind").as_str().unwrap_or("image") != "image" {
+            continue;
+        }
+        let file = nonempty_owned(item.get("file"));
+        let url = nonempty_owned(item.get("url"));
+        if file.is_none() && url.is_none() {
+            continue;
+        }
+        let key = file.clone().or(url.clone()).expect("file or url");
+        if seen.insert(key) {
+            out.push((file, url));
+        }
+    }
+}
+
 async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
     };
     let id = args.get("messageId").to_js_string();
-    let st = host
-        .conversations
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(Val::obj);
-    let mut media = find_message(&st, &id)
-        .map(|msg| array(msg.get("media")))
-        .unwrap_or_default();
-    if media.is_empty()
-        && let Ok(mid) = id.parse::<i64>()
-        && let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await
-    {
-        media = image_media_from_message(&Val::from_json(&data));
-    }
+    let media = media_for_id(host, qq, &key, &id).await;
     if media.is_empty() {
         return ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"));
     }
@@ -2455,6 +2578,24 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
     ToolOutcome::ok(value)
 }
 
+async fn media_for_id<Q: QqPort>(host: &Host, qq: &mut Q, key: &str, id: &str) -> Vec<Val> {
+    let st = host
+        .conversations
+        .get(key)
+        .cloned()
+        .unwrap_or_else(Val::obj);
+    let mut media = find_message(&st, id)
+        .map(|msg| array(msg.get("media")))
+        .unwrap_or_default();
+    if media.is_empty()
+        && let Ok(mid) = id.parse::<i64>()
+        && let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await
+    {
+        media = image_media_from_message(&Val::from_json(&data));
+    }
+    media
+}
+
 fn nonempty_owned(value: &Val) -> Option<String> {
     let text = value.to_string_or_empty();
     let text = text.trim();
@@ -2472,10 +2613,10 @@ fn image_media_from_message(data: &Val) -> Vec<Val> {
             Val::obj()
                 .with(
                     "kind",
-                    if seg.get("type").as_str() == Some("face") {
-                        "face"
-                    } else {
-                        "image"
+                    match seg.get("type").as_str() {
+                        Some("face") => "face",
+                        Some("mface") => "sticker",
+                        _ => "image",
                     },
                 )
                 .with("file", data.get("file").to_string_or_empty())

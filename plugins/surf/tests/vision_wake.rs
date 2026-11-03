@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Image-only and quoted QQ pictures reach the surf wake as bytes on the
+//! user message. The tool-calling client turns those bytes into `image_url`
+//! parts when `supports_vision` is on. No separate caption call lives here.
+
+use surf::agent::{Completer, Completion, CompletionRequest, ProviderUsage, ToolCall, run};
+use surf::inbound::{Host, HostCfg};
+use surf::js::Val;
+use surf::persona::RolePack;
+use surf::qq_port::{BoxFuture, IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
+use surf::rng::SeqRng;
+use surf::rollout::RolloutStage;
+use surf::runtime::{Decision, InboundMessage, Kind};
+use surf::store::memory::InMemoryMemoryCardStore;
+
+/// 1x1 PNG. The port returns these bytes; the model client wraps them as a
+/// data URL. Nothing here downloads a picture.
+const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+struct Recording {
+    seen: Vec<Vec<ImageBytes>>,
+    turns: Vec<Completion>,
+}
+
+impl Completer for Recording {
+    fn complete<'a>(
+        &'a mut self,
+        request: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<Completion, String>> {
+        let images = request
+            .messages
+            .iter()
+            .find(|message| message.role == "user")
+            .map(|message| message.images.clone())
+            .unwrap_or_default();
+        self.seen.push(images);
+        let next = if self.turns.is_empty() {
+            Completion {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            }
+        } else {
+            self.turns.remove(0)
+        };
+        Box::pin(async move { Ok(next) })
+    }
+}
+
+fn host() -> Host {
+    let pack = RolePack::yunxi();
+    let mut cfg = HostCfg::from_pack(&pack);
+    cfg.owner_qq = "10001".into();
+    cfg.allow_groups = vec!["42".into()];
+    cfg.allow_private = vec!["10001".into()];
+    cfg.self_user_id = "90000".into();
+    cfg.rollout = RolloutStage::Full;
+    cfg.current_mode = "reserved2".into();
+    cfg.attach_inbound_images = true;
+    Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.2; 8])))
+}
+
+fn message(kind: Kind, id: i64, user: i64, text: &str, owner: bool) -> InboundMessage {
+    InboundMessage {
+        kind,
+        conversation_id: id,
+        user_id: user,
+        self_id: 90000,
+        message_id: 0,
+        display_name: "甲".into(),
+        plain: text.into(),
+        segments: Val::Arr(vec![]),
+        is_owner: owner,
+        quote_target_is_self: false,
+        sender_blocked: false,
+    }
+}
+
+fn image_segment(file: &str) -> Val {
+    Val::obj()
+        .with("type", "image")
+        .with("data", Val::obj().with("file", file).with("url", ""))
+}
+
+fn wake(host: &mut Host, msg: &InboundMessage) -> (String, String, f64) {
+    let mut store = InMemoryMemoryCardStore::new();
+    let now = 1_793_000_000_000.0;
+    let report = host.handle_message(msg, &mut store, now);
+    assert!(
+        matches!(report.decision, Decision::Wake { .. }),
+        "expected a wake, got {:?}",
+        report.decision
+    );
+    let fired = host.pump(now + 8_000.0);
+    assert_eq!(fired.len(), 1);
+    let prompt = fired[0].prompt.clone().unwrap();
+    (fired[0].key.clone(), prompt, now + 8_000.0)
+}
+
+fn token(host: &Host, key: &str) -> String {
+    host.conversations
+        .get(key)
+        .unwrap()
+        .get("agentToken")
+        .to_string_or_empty()
+}
+
+struct BudgetPort {
+    left: usize,
+}
+
+impl QqPort for BudgetPort {
+    fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {
+        let answer = match query {
+            QqQuery::Image { .. } => {
+                if self.left == 0 {
+                    QqAnswer::Error(IMAGE_BUDGET_ERROR.into())
+                } else {
+                    self.left -= 1;
+                    QqAnswer::Image {
+                        mime: "image/png".into(),
+                        base64: TINY_PNG.into(),
+                    }
+                }
+            }
+            _ => QqAnswer::Missing,
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() {
+    let mut host = host();
+    let mut picture = message(Kind::Private, 10001, 10001, "", true);
+    picture.message_id = 42;
+    picture.segments = Val::Arr(vec![image_segment("pic-1")]);
+    let (key, prompt, now) = wake(&mut host, &picture);
+    assert!(prompt.contains("[图片]"), "{prompt}");
+    assert_eq!(key, "private:10001");
+
+    let mut port = surf::qq_port::MapPort::default();
+    port.images
+        .insert("pic-1".into(), ("image/png".into(), TINY_PNG.into()));
+    let mut completer = Recording {
+        seen: Vec::new(),
+        turns: Vec::new(),
+    };
+    let done = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(done.stopped.is_none(), "{:?}", done.stopped);
+    let images = &completer.seen[0];
+    assert_eq!(images.len(), 1, "{images:?}");
+    assert_eq!(images[0].mime, "image/png");
+    assert_eq!(images[0].base64, TINY_PNG);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_image_is_loaded_with_get_msg_and_a_face_is_not() {
+    let mut host = host();
+    let mut msg = message(Kind::Group, 42, 10002, "看这张", false);
+    msg.message_id = 8;
+    msg.segments = Val::Arr(vec![
+        Val::obj()
+            .with("type", "reply")
+            .with("data", Val::obj().with("id", 77_i64)),
+        Val::obj()
+            .with("type", "face")
+            .with("data", Val::obj().with("id", "123")),
+    ]);
+    let (key, prompt, now) = wake(&mut host, &msg);
+    let mut port = surf::qq_port::MapPort::default();
+    port.messages.insert(
+        77,
+        serde_json::json!({
+            "message_id": 77,
+            "message": [
+                {"type": "image", "data": {"file": "quoted-img", "url": ""}},
+                {"type": "mface", "data": {"file": "mall-sticker", "url": ""}}
+            ]
+        }),
+    );
+    port.images
+        .insert("quoted-img".into(), ("image/png".into(), TINY_PNG.into()));
+    port.images.insert(
+        "mall-sticker".into(),
+        ("image/png".into(), "bWFsbA==".into()),
+    );
+    let mut completer = Recording {
+        seen: Vec::new(),
+        turns: Vec::new(),
+    };
+    run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert_eq!(completer.seen[0].len(), 1);
+    assert_eq!(completer.seen[0][0].base64, TINY_PNG);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
+    let mut host = host();
+    let msg = message(Kind::Group, 42, 10002, "芸汐在吗", false);
+    let (key, prompt, now) = wake(&mut host, &msg);
+    let tok = token(&host, &key);
+    let mut port = surf::qq_port::MapPort::default();
+    port.messages.insert(
+        9,
+        serde_json::json!({
+            "message": [{"type": "image", "data": {"file": "later-img", "url": ""}}]
+        }),
+    );
+    port.images
+        .insert("later-img".into(), ("image/png".into(), TINY_PNG.into()));
+    let mut completer = Recording {
+        seen: Vec::new(),
+        turns: vec![Completion {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "img".into(),
+                name: "qq_get_message_images".into(),
+                arguments: serde_json::json!({
+                    "key": key,
+                    "token": tok,
+                    "messageId": "9"
+                }),
+            }],
+            finish_reason: Some("tool_calls".into()),
+            usage: Some(ProviderUsage {
+                prompt_tokens: 10.0,
+                completion_tokens: 5.0,
+                cached_tokens: 0.0,
+            }),
+            model: "deepseek-flash".into(),
+        }],
+    };
+    run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(
+        completer.seen[0].is_empty(),
+        "the wake itself had no picture"
+    );
+    assert_eq!(completer.seen[1][0].base64, TINY_PNG);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_port_image_budget_stops_further_fetches() {
+    let mut host = host();
+    let mut msg = message(Kind::Group, 42, 10002, "两张图", false);
+    msg.segments = Val::Arr(vec![image_segment("a"), image_segment("b")]);
+    let (key, prompt, now) = wake(&mut host, &msg);
+    let mut completer = Recording {
+        seen: Vec::new(),
+        turns: Vec::new(),
+    };
+    run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut BudgetPort { left: 1 },
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert_eq!(completer.seen[0].len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vision_attachment_stays_off_unless_the_host_asks_for_it() {
+    let mut host = host();
+    host.cfg.attach_inbound_images = false;
+    let mut picture = message(Kind::Private, 10001, 10001, "", true);
+    picture.segments = Val::Arr(vec![image_segment("pic-1")]);
+    let (key, prompt, now) = wake(&mut host, &picture);
+    let mut port = surf::qq_port::MapPort::default();
+    port.images
+        .insert("pic-1".into(), ("image/png".into(), TINY_PNG.into()));
+    let mut completer = Recording {
+        seen: Vec::new(),
+        turns: Vec::new(),
+    };
+    run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(completer.seen[0].is_empty());
+}
