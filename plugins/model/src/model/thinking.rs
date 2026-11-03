@@ -4,8 +4,9 @@ use kovi::RuntimeBot;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
-pub(crate) const THINKING_NOTICE_START: &str = "[[THINKING_NOTICE]]";
-pub(crate) const THINKING_NOTICE_END: &str = "[[/THINKING_NOTICE]]";
+pub(crate) use crate::host::llm::output::{
+    THINKING_NOTICE_END, THINKING_NOTICE_START, strip_prompt_echo, strip_thinking_notices,
+};
 
 const MAX_NOTICE_CHARS: usize = 80;
 
@@ -124,52 +125,6 @@ pub(crate) fn extract_first_thinking_notice(content: &str) -> Option<String> {
     Some(content[start..end].trim().to_string())
 }
 
-/// 上游可能把思考混进 content，甚至只给结束标记；只保留最后一个结束标记后的正文。
-/// 未闭合的思考、没有答案的思考或残留的提示词边界不可发送。
-pub(crate) fn strip_prompt_echo(content: &str) -> Option<&str> {
-    let normalized = content.to_ascii_lowercase();
-    let start = ["</think>", "</analysis>"]
-        .iter()
-        .filter_map(|end| normalized.rfind(end).map(|index| index + end.len()))
-        .max()
-        .unwrap_or(0);
-    let tail = &normalized[start..];
-    if (start > 0 && tail.trim().is_empty())
-        || [
-            "<think",
-            "</think",
-            "<analysis",
-            "</analysis",
-            "<参考上下文",
-            "</参考上下文",
-            "<消息正文",
-            "</消息正文",
-        ]
-        .iter()
-        .any(|marker| tail.contains(marker))
-    {
-        return None;
-    }
-    Some(content[start..].trim())
-}
-
-pub(crate) fn strip_thinking_notices(content: &str) -> String {
-    let mut clean = content.to_string();
-    let mut cursor = 0;
-    while let Some(relative_start) = clean[cursor..].find(THINKING_NOTICE_START) {
-        let start = cursor + relative_start;
-        let body_start = start + THINKING_NOTICE_START.len();
-        let Some(relative_end) = clean[body_start..].find(THINKING_NOTICE_END) else {
-            clean.replace_range(start.., "");
-            break;
-        };
-        let end = body_start + relative_end;
-        clean.replace_range(start..end + THINKING_NOTICE_END.len(), "");
-        cursor = start;
-    }
-    clean.trim().to_string()
-}
-
 fn sanitize_notice(notice: &str) -> String {
     let notice = notice
         .replace(THINKING_NOTICE_START, "")
@@ -192,6 +147,12 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
         .collect::<String>();
     truncated.push('…');
     truncated
+}
+
+impl crate::host::llm::ProgressSink for ThinkingReporter {
+    fn note_visible_output<'a>(&'a self, visible: &'a str) -> crate::host::llm::ProgressFuture<'a> {
+        Box::pin(ThinkingReporter::observe_model_output(self, visible))
+    }
 }
 
 #[cfg(test)]

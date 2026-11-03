@@ -7,6 +7,23 @@
 //! 一起搬过来，这里就没有转发了。
 
 pub(crate) mod health;
+
+use std::future::Future;
+use std::pin::Pin;
+
+/// 流式生成期间向调用方回报可见输出的口子。
+///
+/// transport 只关心"这段正文可以报出去了"，不关心调用方拿它做什么（legacy 是
+/// 边说边投递的思考播报，surf 目前不播报）。用 trait 而不是具体类型，是为了让
+/// `host::llm` 不再依赖 `model::thinking`。
+pub(crate) type ProgressFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+pub(crate) trait ProgressSink: Send + Sync {
+    /// 报告一段已经可以发送的可见正文。
+    fn note_visible_output<'a>(&'a self, visible: &'a str) -> ProgressFuture<'a>;
+}
+
+pub(crate) mod output;
 pub(crate) mod payload;
 pub(crate) mod request;
 pub(crate) mod trace;

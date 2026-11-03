@@ -2160,7 +2160,9 @@ async fn params_model_with_native_tools_mode_inner(
         server_config.request_timeout_secs(),
         server_config.max_retries(),
         config.traffic().max_model_response_bytes(),
-        progress.as_deref(),
+        progress
+            .as_deref()
+            .map(|sink| sink as &dyn crate::host::llm::ProgressSink),
         queue_wait_ms,
     )
     .await
@@ -2373,7 +2375,9 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
         server_config.request_timeout_secs(),
         server_config.max_retries(),
         config.traffic().max_model_response_bytes(),
-        progress.as_deref(),
+        progress
+            .as_deref()
+            .map(|sink| sink as &dyn crate::host::llm::ProgressSink),
         queue_wait_ms,
     )
     .await;

@@ -14,9 +14,10 @@ use kovi::serde_json::{Map, Value};
 use reqwest::Client;
 use tracing::warn;
 
+use super::ProgressSink;
+use super::output::{strip_prompt_echo, strip_thinking_notices};
 use crate::host::llm::payload::{ModelCallFailure, ModelPayload, ModelUsage, extract_usage};
 use crate::host::llm::wire::NativeToolCall;
-use crate::model::thinking::{ThinkingReporter, strip_prompt_echo, strip_thinking_notices};
 use crate::model::utils::{
     called_tool_names, complete_truncated_json_object, offered_memory_search,
 };
@@ -34,7 +35,7 @@ pub(crate) async fn round_trip_model_request(
     request_timeout_secs: u64,
     configured_retries: u8,
     max_response_bytes: usize,
-    progress: Option<&ThinkingReporter>,
+    progress: Option<&dyn ProgressSink>,
     queue_wait_ms: u128,
 ) -> Result<ModelPayload, ModelCallFailure> {
     // 测试替身：装了就用它，不走网络。放在最前面，连重试逻辑一起跳过——
@@ -363,7 +364,7 @@ pub(crate) fn finalize_native_tool_calls(deltas: &[NativeToolCallDelta]) -> Vec<
 
 pub(crate) async fn read_model_payload(
     mut response: reqwest::Response,
-    reporter: Option<&ThinkingReporter>,
+    reporter: Option<&dyn ProgressSink>,
     max_response_bytes: usize,
     stream_idle_timeout: Duration,
 ) -> Result<ModelPayload, String> {
@@ -502,7 +503,7 @@ pub(crate) async fn read_model_payload(
 
 pub(crate) async fn finalize_model_payload(
     mut payload: ModelPayload,
-    reporter: Option<&ThinkingReporter>,
+    reporter: Option<&dyn ProgressSink>,
 ) -> Result<ModelPayload, String> {
     let visible = strip_prompt_echo(&payload.content).unwrap_or_default();
     if visible != payload.content.trim() {
@@ -518,7 +519,7 @@ pub(crate) async fn finalize_model_payload(
     }
     // 结束标记可能在后续 SSE 事件中才到达，完整响应到齐前不能把思考里的状态提示发出去。
     if let Some(reporter) = reporter {
-        reporter.observe_model_output(visible).await;
+        reporter.note_visible_output(visible).await;
     }
     payload.content = content;
     Ok(payload)
