@@ -37,6 +37,8 @@ fail=""
 step() { echo; echo "########## $1 ##########"; }
 run() { local name="$1"; shift; if "$@" >/tmp/ci-local-step.out 2>&1; then echo "[OK] $name"; else echo "[FAIL] $name"; tail -25 /tmp/ci-local-step.out; fail="$fail $name"; fi; }
 
+step "0 workflow 结构";    run workflow ruby scripts/check-workflow.rb
+step "0.1 workflow 自检"; run workflow-selftest ./scripts/test-check-workflow.sh
 step "1 fmt";            run fmt cargo fmt --all -- --check
 step "2 clippy";         run clippy cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step "3 平台依赖边界"
