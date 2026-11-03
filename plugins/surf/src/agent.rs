@@ -179,6 +179,24 @@ pub struct ParkedLoop {
     state: Box<Drive>,
 }
 
+/// In-flight agent state between LLM round-trips. Does not borrow the host, so
+/// the session lock can be dropped while [`Completer::complete`] runs.
+pub struct LiveLoop {
+    state: Drive,
+}
+
+/// Next action after preparing tools / applying a completion. [`NeedCompletion`]
+/// carries no host borrow — callers drop the session lock before calling the
+/// completer, then feed the result to [`absorb_completion`].
+pub enum TurnPrep {
+    NeedCompletion {
+        request: CompletionRequest,
+        live: Box<LiveLoop>,
+    },
+    Parked(ParkedLoop),
+    Done(AgentReport),
+}
+
 struct Drive {
     key: String,
     session_id: String,
@@ -204,6 +222,40 @@ pub async fn run<C: Completer, Q: QqPort>(
     now: f64,
     options: AgentOptions,
 ) -> LoopOutcome {
+    let live = begin_run(host, key, prompt, qq, now, options).await;
+    drive(host, completer, qq, live.state, now).await
+}
+
+pub async fn resume<C: Completer, Q: QqPort>(
+    host: &mut Host,
+    parked: ParkedLoop,
+    completer: &mut C,
+    qq: &mut Q,
+    now: f64,
+) -> LoopOutcome {
+    let mut prep = resume_prep(host, parked, qq, now).await;
+    loop {
+        match prep {
+            TurnPrep::Done(report) => return LoopOutcome::Done(report),
+            TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
+            TurnPrep::NeedCompletion { request, live } => {
+                let completion = completer.complete(&request).await;
+                prep = absorb_completion(host, qq, *live, completion, now).await;
+            }
+        }
+    }
+}
+
+/// Mark the conversation busy and build the initial live loop (system + wake
+/// user message). Does not call the completer — use [`prep_turn`] next.
+pub async fn begin_run<Q: QqPort>(
+    host: &mut Host,
+    key: &str,
+    prompt: &str,
+    qq: &mut Q,
+    now: f64,
+    options: AgentOptions,
+) -> LiveLoop {
     let session_id = format!("surf:{key}");
     if let Some(st) = host.conversations.get_mut(key) {
         if st.get("agentSessionId").to_string_or_empty().is_empty() {
@@ -222,61 +274,201 @@ pub async fn run<C: Completer, Q: QqPort>(
     } else {
         Vec::new()
     };
-    let state = Drive {
-        key: key.to_string(),
-        session_id,
-        messages: vec![
-            ChatMessage {
-                role: "system".into(),
-                content: reserved2_system_prompt().to_string(),
+    LiveLoop {
+        state: Drive {
+            key: key.to_string(),
+            session_id,
+            messages: vec![
+                ChatMessage {
+                    role: "system".into(),
+                    content: reserved2_system_prompt().to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
+                    images: Vec::new(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: prompt.to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
+                    images,
+                },
+            ],
+            guard,
+            steps: 0,
+            held: 0,
+            text: String::new(),
+            closed: false,
+            step_no: 0.0,
+            pending_tools: Vec::new(),
+            parked_call: None,
+            stopped: None,
+            halt: false,
+        },
+    }
+}
+
+/// Drain pending tools (may park) and either finish or hand back the next
+/// completion request. Safe to drop the session lock before calling the
+/// completer with a [`TurnPrep::NeedCompletion`].
+pub async fn prep_turn<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    mut live: LiveLoop,
+    now: f64,
+) -> TurnPrep {
+    if let Some(until) = drain_pending(host, qq, &mut live.state, now).await {
+        return TurnPrep::Parked(ParkedLoop {
+            key: live.state.key.clone(),
+            resume_at: until,
+            state: Box::new(live.state),
+        });
+    }
+    if live.state.halt {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    let request = CompletionRequest {
+        messages: live.state.messages.clone(),
+        tools: tools::tool_specs(),
+    };
+    TurnPrep::NeedCompletion {
+        request,
+        live: Box::new(live),
+    }
+}
+
+/// Apply one model completion under the session lock, then [`prep_turn`] again.
+pub async fn absorb_completion<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    mut live: LiveLoop,
+    completion: Result<Completion, String>,
+    now: f64,
+) -> TurnPrep {
+    let completion = match completion {
+        Ok(completion) => completion,
+        Err(error) => {
+            record_turn(host, &live.state.key, now, &error, &[], None);
+            live.state.stopped = Some(error);
+            return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+        }
+    };
+    live.state.steps += 1;
+    live.state.step_no += 1.0;
+    live.state.text = completion.content.clone();
+    record_usage(
+        host,
+        &live.state.key,
+        &live.state.session_id,
+        &completion,
+        now,
+        live.state.step_no,
+    );
+    let max_cost = host.cfg.token_guard.max_daily_cost_cny;
+    if host.cfg.token_guard.enabled
+        && max_cost > 0.0
+        && host.cfg.daily_cost_cny >= max_cost
+        && let Some(reason) = live
+            .state
+            .guard
+            .note_budget_exhausted(&live.state.session_id.clone(), Val::obj())
+    {
+        live.state.stopped = Some(reason.reason);
+        record_gate(host, &live.state.key, now, "TURN_BUDGET_EXHAUSTED");
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    record_turn(
+        host,
+        &live.state.key,
+        now,
+        &completion.content,
+        &completion.tool_calls,
+        completion.finish_reason.as_deref(),
+    );
+    let session_id = live.state.session_id.clone();
+    if let Some(reason) = live.state.guard.note_step(&session_id) {
+        live.state.stopped = Some(reason.reason);
+        record_gate(host, &live.state.key, now, reason.code);
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    if completion.tool_calls.is_empty() {
+        if live.state.closed {
+            return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+        }
+        let miss = host
+            .conversations
+            .get(&live.state.key)
+            .map(|st| st.get("wakeConfigMissCount").to_number())
+            .unwrap_or(0.0)
+            + 1.0;
+        if miss < MAX_WAKE_CONFIG_REMINDERS {
+            if let Some(st) = host.conversations.get_mut(&live.state.key) {
+                st.set("wakeConfigMissCount", Val::Num(miss));
+            }
+            live.state.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: completion.content,
                 tool_calls: Vec::new(),
                 tool_call_id: String::new(),
                 images: Vec::new(),
-            },
-            ChatMessage {
+            });
+            let prompt = reminder_prompt(host, &live.state.key);
+            live.state.messages.push(ChatMessage {
                 role: "user".into(),
-                content: prompt.to_string(),
+                content: prompt,
                 tool_calls: Vec::new(),
                 tool_call_id: String::new(),
-                images,
-            },
-        ],
-        guard,
-        steps: 0,
-        held: 0,
-        text: String::new(),
-        closed: false,
-        step_no: 0.0,
-        pending_tools: Vec::new(),
-        parked_call: None,
-        stopped: None,
-        halt: false,
-    };
-    drive(host, completer, qq, state, now).await
+                images: Vec::new(),
+            });
+            return prep_turn(host, qq, live, now).await;
+        }
+        if let Some(st) = host.conversations.get_mut(&live.state.key) {
+            st.set("wakeConfig", default_wake_config(&host.pack));
+            st.set("wakeConfigMissCount", Val::Num(0.0));
+        }
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    live.state.messages.push(ChatMessage {
+        role: "assistant".into(),
+        content: completion.content.clone(),
+        tool_calls: completion.tool_calls.clone(),
+        tool_call_id: String::new(),
+        images: Vec::new(),
+    });
+    live.state.pending_tools = completion.tool_calls;
+    prep_turn(host, qq, live, now).await
 }
 
-pub async fn resume<C: Completer, Q: QqPort>(
+/// Settle a parked wait under the session lock and return the next prep.
+pub async fn resume_prep<Q: QqPort>(
     host: &mut Host,
     mut parked: ParkedLoop,
-    completer: &mut C,
     qq: &mut Q,
     now: f64,
-) -> LoopOutcome {
+) -> TurnPrep {
     let key = parked.state.key.clone();
     match tools::settle_wait(host, &key, now) {
         tools::WaitSettle::Later(until) => {
             parked.resume_at = until;
-            LoopOutcome::Parked(parked)
+            TurnPrep::Parked(parked)
         }
         tools::WaitSettle::Ready(outcome) => {
             let Some(call) = parked.state.parked_call.take() else {
-                return finish_drive(host, *parked.state, now);
+                return TurnPrep::Done(finish_drive(host, *parked.state, now).expect_done());
             };
             account_tool(host, &mut parked.state, &call, &outcome, now);
             if parked.state.halt {
-                return finish_drive(host, *parked.state, now);
+                return TurnPrep::Done(finish_drive(host, *parked.state, now).expect_done());
             }
-            drive(host, completer, qq, *parked.state, now).await
+            prep_turn(
+                host,
+                qq,
+                LiveLoop {
+                    state: *parked.state,
+                },
+                now,
+            )
+            .await
         }
     }
 }
@@ -285,117 +477,20 @@ async fn drive<C: Completer, Q: QqPort>(
     host: &mut Host,
     completer: &mut C,
     qq: &mut Q,
-    mut state: Drive,
+    state: Drive,
     now: f64,
 ) -> LoopOutcome {
-    let specs = tools::tool_specs();
+    let mut prep = prep_turn(host, qq, LiveLoop { state }, now).await;
     loop {
-        if let Some(until) = drain_pending(host, qq, &mut state, now).await {
-            return LoopOutcome::Parked(ParkedLoop {
-                key: state.key.clone(),
-                resume_at: until,
-                state: Box::new(state),
-            });
-        }
-        if state.halt {
-            break;
-        }
-        let request = CompletionRequest {
-            messages: state.messages.clone(),
-            tools: specs.clone(),
-        };
-        let completion = match completer.complete(&request).await {
-            Ok(completion) => completion,
-            Err(error) => {
-                record_turn(host, &state.key, now, &error, &[], None);
-                state.stopped = Some(error);
-                break;
+        match prep {
+            TurnPrep::Done(report) => return LoopOutcome::Done(report),
+            TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
+            TurnPrep::NeedCompletion { request, live } => {
+                let completion = completer.complete(&request).await;
+                prep = absorb_completion(host, qq, *live, completion, now).await;
             }
-        };
-        state.steps += 1;
-        state.step_no += 1.0;
-        state.text = completion.content.clone();
-        record_usage(
-            host,
-            &state.key,
-            &state.session_id,
-            &completion,
-            now,
-            state.step_no,
-        );
-        let max_cost = host.cfg.token_guard.max_daily_cost_cny;
-        if host.cfg.token_guard.enabled
-            && max_cost > 0.0
-            && host.cfg.daily_cost_cny >= max_cost
-            && let Some(reason) = state
-                .guard
-                .note_budget_exhausted(&state.session_id.clone(), Val::obj())
-        {
-            state.stopped = Some(reason.reason);
-            record_gate(host, &state.key, now, "TURN_BUDGET_EXHAUSTED");
-            break;
         }
-        record_turn(
-            host,
-            &state.key,
-            now,
-            &completion.content,
-            &completion.tool_calls,
-            completion.finish_reason.as_deref(),
-        );
-        let session_id = state.session_id.clone();
-        if let Some(reason) = state.guard.note_step(&session_id) {
-            state.stopped = Some(reason.reason);
-            record_gate(host, &state.key, now, reason.code);
-            break;
-        }
-        if completion.tool_calls.is_empty() {
-            if state.closed {
-                break;
-            }
-            let miss = host
-                .conversations
-                .get(&state.key)
-                .map(|st| st.get("wakeConfigMissCount").to_number())
-                .unwrap_or(0.0)
-                + 1.0;
-            if miss < MAX_WAKE_CONFIG_REMINDERS {
-                if let Some(st) = host.conversations.get_mut(&state.key) {
-                    st.set("wakeConfigMissCount", Val::Num(miss));
-                }
-                state.messages.push(ChatMessage {
-                    role: "assistant".into(),
-                    content: completion.content,
-                    tool_calls: Vec::new(),
-                    tool_call_id: String::new(),
-                    images: Vec::new(),
-                });
-                let prompt = reminder_prompt(host, &state.key);
-                state.messages.push(ChatMessage {
-                    role: "user".into(),
-                    content: prompt,
-                    tool_calls: Vec::new(),
-                    tool_call_id: String::new(),
-                    images: Vec::new(),
-                });
-                continue;
-            }
-            if let Some(st) = host.conversations.get_mut(&state.key) {
-                st.set("wakeConfig", default_wake_config(&host.pack));
-                st.set("wakeConfigMissCount", Val::Num(0.0));
-            }
-            break;
-        }
-        state.messages.push(ChatMessage {
-            role: "assistant".into(),
-            content: completion.content.clone(),
-            tool_calls: completion.tool_calls.clone(),
-            tool_call_id: String::new(),
-            images: Vec::new(),
-        });
-        state.pending_tools = completion.tool_calls;
     }
-    finish_drive(host, state, now)
 }
 
 async fn drain_pending<Q: QqPort>(
@@ -667,6 +762,60 @@ fn record_gate(host: &mut Host, key: &str, now: f64, code: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbound::{Host, HostCfg};
+    use crate::persona::RolePack;
+    use crate::qq_port::NoQq;
+    use crate::rng::SeqRng;
+    use crate::rollout::RolloutStage;
+    use crate::runtime::{Decision, InboundMessage, Kind};
+    use crate::store::memory::InMemoryMemoryCardStore;
+
+    fn host() -> Host {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.allow_groups = vec!["20002".into()];
+        cfg.allow_private = vec!["10001".into()];
+        cfg.owner_qq = "10001".into();
+        cfg.rollout = RolloutStage::Full;
+        cfg.self_user_id = "1".into();
+        cfg.admin = Val::obj()
+            .with("qq", "10001")
+            .with("displayName", "甲")
+            .with("gentle", true);
+        Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.9, 0.9, 0.9])))
+    }
+
+    fn private_msg(text: &str) -> InboundMessage {
+        InboundMessage {
+            kind: Kind::Private,
+            conversation_id: 10001,
+            user_id: 10001,
+            self_id: 1,
+            message_id: 1,
+            display_name: "甲".into(),
+            plain: text.into(),
+            segments: Val::Arr(vec![]),
+            is_owner: true,
+            quote_target_is_self: false,
+            sender_blocked: false,
+        }
+    }
+
+    fn group_msg(text: &str) -> InboundMessage {
+        InboundMessage {
+            kind: Kind::Group,
+            conversation_id: 20002,
+            user_id: 30003,
+            self_id: 1,
+            message_id: 2,
+            display_name: "乙".into(),
+            plain: text.into(),
+            segments: Val::Arr(vec![]),
+            is_owner: false,
+            quote_target_is_self: false,
+            sender_blocked: false,
+        }
+    }
 
     #[test]
     fn system_prompt_carries_the_tool_protocol() {
@@ -674,5 +823,67 @@ mod tests {
         assert!(prompt.contains("不会自动发送到 QQ"));
         assert!(prompt.contains("qq_send_message"));
         assert!(!prompt.contains("prefix:"));
+    }
+
+    #[tokio::test]
+    async fn private_agent_mid_completion_still_allows_group_ingest() {
+        let mut host = host();
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut port = NoQq;
+        let _ = host.handle_message(&private_msg("hi"), &mut store, 1_000.0);
+        let live = begin_run(
+            &mut host,
+            "private:10001",
+            "wake",
+            &mut port,
+            2_000.0,
+            AgentOptions::default(),
+        )
+        .await;
+        let prep = prep_turn(&mut host, &mut port, live, 2_000.0).await;
+        let TurnPrep::NeedCompletion { live, .. } = prep else {
+            panic!("expected NeedCompletion before any model call");
+        };
+        assert!(
+            host.conversations
+                .get("private:10001")
+                .is_some_and(|st| st.get("agentBusy").is_true())
+        );
+        // While the private agent is mid-flight (busy, awaiting completer), a
+        // group message must still ingest on the same Host — surf_entry drops
+        // the session lock across Completer::complete.
+        let group = host.handle_message(&group_msg("群里说话"), &mut store, 2_100.0);
+        assert!(
+            host.conversations.contains_key("group:20002"),
+            "group conversation should be created during private agent busy"
+        );
+        assert!(
+            matches!(
+                group.decision,
+                Decision::Wake { .. } | Decision::Ingest | Decision::Blocked { .. }
+            ),
+            "group decision should complete, got {:?}",
+            group.decision
+        );
+        let done = absorb_completion(
+            &mut host,
+            &mut port,
+            *live,
+            Ok(Completion {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            }),
+            2_200.0,
+        )
+        .await;
+        assert!(matches!(done, TurnPrep::Done(_)));
+        assert!(
+            host.conversations
+                .get("private:10001")
+                .is_some_and(|st| !st.get("agentBusy").is_true())
+        );
     }
 }

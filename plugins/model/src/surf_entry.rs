@@ -6,7 +6,9 @@
 //! turned into the assembled wake prompt. P6 runs that prompt through the
 //! existing tool-calling client and drains held sends on this `RuntimeBot`.
 //! A `qq_wait_for_messages` park drops the session lock, the same way the
-//! inbound batch window does. P7's background passes live in this module too.
+//! inbound batch window does. LLM completions also run outside the session
+//! lock so another conversation can still ingest. P7's background passes live
+//! in this module too.
 //! `engine = "legacy"` returns before the session lock and never drains a
 //! surf send. `[surf] stage = "off"` does the same. Other stages are explicit
 //! config; nothing here promotes a session. See `docs/surf-rollout.md`.
@@ -32,8 +34,10 @@ use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
 use crate::surf_agent::{GatewayCompleter, KoviPort};
+use surf::agent::Completer;
 
 use crate::yunxi::bridge::CoreBridge;
+use sqlx_core::Error as SqlxError;
 
 fn fallback_runtime() -> &'static StdMutex<SurfRuntime> {
     static RT: OnceLock<StdMutex<SurfRuntime>> = OnceLock::new();
@@ -128,6 +132,18 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         fallback_decide(msg);
         return;
     };
+    // OneBot group-info is network I/O — fetch before taking the session lock
+    // so a slow NapCat call cannot stall every other conversation's ingest.
+    let member_count = if msg.kind == Kind::Group {
+        match bot.get_group_info(msg.conversation_id, false).await {
+            Ok(info) if info.status == "ok" => member_count_of(&Val::from_json(&info.data)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let owner_qq = bot.get_main_admin().ok().map(|id| id.to_string());
+
     let mut slot = session_slot().lock().await;
     if slot.is_none() {
         let seed = std::time::SystemTime::now()
@@ -151,15 +167,10 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     session.host.cfg.instant_outbound = false;
     session.host.cfg.self_user_id = msg.self_id.to_string();
     session.host.cfg.self_display_name = RolePack::yunxi().name;
-    if msg.kind == Kind::Group
-        && let Ok(info) = bot.get_group_info(msg.conversation_id, false).await
-        && info.status == "ok"
-        && let Some(count) = member_count_of(&Val::from_json(&info.data))
-    {
+    if let Some(count) = member_count {
         session.host.cfg.member_count = count;
     }
-    if let Ok(owner) = bot.get_main_admin() {
-        let owner = owner.to_string();
+    if let Some(owner) = owner_qq {
         if session.host.cfg.owner_qq.is_empty() {
             session.host.cfg.owner_qq = owner.clone();
         }
@@ -245,6 +256,9 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: String) {
 /// One wake, including a parked `qq_wait_for_messages`. `chain` follows wakes
 /// that arrived while the agent held the session. Purpose outreach passes
 /// `false` so its receipt is settled before the next wake starts.
+///
+/// The session mutex is held only around host mutations and tool I/O. LLM
+/// completions run with the lock released so another conversation can ingest.
 async fn drive_chain(
     bot: Arc<RuntimeBot>,
     mut key: String,
@@ -259,7 +273,7 @@ async fn drive_chain(
         if !surf_tick_open() {
             return first;
         }
-        let mut outcome = {
+        let mut prep = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
                 return first;
@@ -268,22 +282,27 @@ async fn drive_chain(
             session.host.cfg.instant_outbound = false;
             session.host.cfg.attach_inbound_images =
                 crate::config::get().server_config().supports_vision();
-            let mut completer = GatewayCompleter::new();
             let mut port = KoviPort::new(Arc::clone(&bot));
-            match session
-                .run_agent(&key, &prompt, &mut completer, &mut port, now_ms())
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    warn!("surf: agent 循环落库失败: {error}");
-                    return first;
-                }
+            let now = now_ms();
+            let live = surf::agent::begin_run(
+                &mut session.host,
+                &key,
+                &prompt,
+                &mut port,
+                now,
+                surf::agent::AgentOptions::default(),
+            )
+            .await;
+            let prep = surf::agent::prep_turn(&mut session.host, &mut port, live, now).await;
+            if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                warn!("surf: agent 循环落库失败: {error}");
+                return first;
             }
+            prep
         };
         let finished = loop {
-            let park = match outcome {
-                surf::agent::LoopOutcome::Done(report) => {
+            match prep {
+                surf::agent::TurnPrep::Done(report) => {
                     info!(
                         "[surf] {} loop steps={} held={} stopped={}",
                         report.key,
@@ -293,47 +312,77 @@ async fn drive_chain(
                     );
                     break report;
                 }
-                surf::agent::LoopOutcome::Parked(park) => park,
-            };
-            let waiter = arm_waiter(&park.key);
-            let notified = waiter.notified();
-            kovi::tokio::pin!(notified);
-            let until = {
-                let slot = session_slot().lock().await;
-                slot.as_ref()
-                    .and_then(|session| surf::tools::peek_wait(&session.host, &park.key, now_ms()))
-            };
-            if let Some(until) = until {
-                let wait_ms = ((until - now_ms()).max(0.0) as u64).min(600_000);
-                kovi::tokio::select! {
-                    _ = kovi::tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                    _ = &mut notified => {}
-                }
-            }
-            clear_waiter(&park.key);
-            if !surf_tick_open() {
-                return first;
-            }
-            outcome = {
-                let mut slot = session_slot().lock().await;
-                let Some(session) = slot.as_mut() else {
-                    return first;
-                };
-                session.host.cfg.attach_inbound_images =
-                    crate::config::get().server_config().supports_vision();
-                let mut completer = GatewayCompleter::new();
-                let mut port = KoviPort::new(Arc::clone(&bot));
-                match session
-                    .resume_agent(park, &mut completer, &mut port, now_ms())
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        warn!("surf: 等待后续落库失败: {error}");
+                surf::agent::TurnPrep::Parked(park) => {
+                    let waiter = arm_waiter(&park.key);
+                    let notified = waiter.notified();
+                    kovi::tokio::pin!(notified);
+                    let until = {
+                        let slot = session_slot().lock().await;
+                        slot.as_ref().and_then(|session| {
+                            surf::tools::peek_wait(&session.host, &park.key, now_ms())
+                        })
+                    };
+                    if let Some(until) = until {
+                        let wait_ms = ((until - now_ms()).max(0.0) as u64).min(600_000);
+                        kovi::tokio::select! {
+                            _ = kovi::tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = &mut notified => {}
+                        }
+                    }
+                    clear_waiter(&park.key);
+                    if !surf_tick_open() {
                         return first;
                     }
+                    prep = {
+                        let mut slot = session_slot().lock().await;
+                        let Some(session) = slot.as_mut() else {
+                            return first;
+                        };
+                        session.host.cfg.attach_inbound_images =
+                            crate::config::get().server_config().supports_vision();
+                        let mut port = KoviPort::new(Arc::clone(&bot));
+                        let now = now_ms();
+                        let prep =
+                            surf::agent::resume_prep(&mut session.host, park, &mut port, now).await;
+                        if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                            warn!("surf: 等待后续落库失败: {error}");
+                            return first;
+                        }
+                        prep
+                    };
                 }
-            };
+                surf::agent::TurnPrep::NeedCompletion { request, live } => {
+                    // Session lock is not held across the model round-trip.
+                    let mut completer = GatewayCompleter::new();
+                    let completion = completer.complete(&request).await;
+                    if !surf_tick_open() {
+                        return first;
+                    }
+                    prep = {
+                        let mut slot = session_slot().lock().await;
+                        let Some(session) = slot.as_mut() else {
+                            return first;
+                        };
+                        session.host.cfg.attach_inbound_images =
+                            crate::config::get().server_config().supports_vision();
+                        let mut port = KoviPort::new(Arc::clone(&bot));
+                        let now = now_ms();
+                        let prep = surf::agent::absorb_completion(
+                            &mut session.host,
+                            &mut port,
+                            *live,
+                            completion,
+                            now,
+                        )
+                        .await;
+                        if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                            warn!("surf: agent 循环落库失败: {error}");
+                            return first;
+                        }
+                        prep
+                    };
+                }
+            }
         };
         if first.is_none() {
             first = Some(finished);
@@ -366,6 +415,21 @@ async fn drive_chain(
         }
     }
     first
+}
+
+async fn flush_prep_terminal(
+    session: &mut Session,
+    key: &str,
+    prep: &surf::agent::TurnPrep,
+) -> Result<(), SqlxError> {
+    match prep {
+        surf::agent::TurnPrep::Done(report) => session.flush_agent(&report.key).await,
+        surf::agent::TurnPrep::Parked(park) => session.flush_agent(&park.key).await,
+        surf::agent::TurnPrep::NeedCompletion { .. } => {
+            // Persist agentBusy so a crash mid-completion still restores cleanly (#118).
+            session.flush_agent(key).await
+        }
+    }
 }
 
 fn waiters() -> &'static StdMutex<HashMap<String, Arc<Notify>>> {
@@ -759,6 +823,16 @@ fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
             }
         };
         for (key, prompt) in prompts {
+            info!(
+                "[surf] {} wake (history) — decided; agent loop runs after the batch window prompt_chars={}",
+                key,
+                prompt.chars().count()
+            );
+            info!(
+                "[surf] {} wake prompt ready ({} chars), entering agent loop",
+                key,
+                prompt.chars().count()
+            );
             drive_chain(Arc::clone(&bot), key, prompt, true).await;
         }
     });

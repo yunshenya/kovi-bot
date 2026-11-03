@@ -20,4 +20,4 @@ uuid.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["process", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread"] }

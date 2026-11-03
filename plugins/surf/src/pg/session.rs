@@ -274,7 +274,7 @@ impl Session {
         Ok(outcome)
     }
 
-    async fn flush_agent(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
+    pub async fn flush_agent(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
         self.flush_key(key).await?;
         self.flush_side().await?;
         if self.host.slang_dirty {
