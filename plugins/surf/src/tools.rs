@@ -303,7 +303,7 @@ pub async fn invoke<Q: QqPort>(
         "qq_get_unread_messages" => get_unread(host, &args),
         "qq_get_recent_messages" => get_recent(host, &args),
         "qq_get_my_recent_messages" => get_mine(host, &args),
-        "qq_get_message_detail" => get_detail(host, &args),
+        "qq_get_message_detail" => get_detail(host, qq, &args).await,
         "qq_get_active_members" => get_active(host, &args),
         "qq_get_context_snapshot" => get_snapshot(host, &args),
         "qq_social_state" => social_state(host, &args),
@@ -2217,21 +2217,68 @@ fn get_mine(host: &Host, args: &Val) -> ToolOutcome {
     ToolOutcome::ok(Val::obj().with("ok", true).with("messages", Val::Arr(view)))
 }
 
-fn get_detail(host: &Host, args: &Val) -> ToolOutcome {
+async fn get_detail<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
     };
     let id = args.get("messageId").to_js_string();
     let st = host.conversations.get(&key).unwrap();
-    let Some(msg) = find_message(st, &id) else {
+    if let Some(msg) = find_message(st, &id) {
+        return ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("message", compact_model_message(msg)),
+        );
+    }
+    let Ok(mid) = id.parse::<i64>() else {
         return ToolOutcome::err(format!("获取消息详情失败：找不到 {id}"));
     };
-    ToolOutcome::ok(
-        Val::obj()
-            .with("ok", true)
-            .with("message", compact_model_message(msg)),
-    )
+    match qq.query(QqQuery::GetMsg { message_id: mid }).await {
+        QqAnswer::Json(data) => {
+            let data = Val::from_json(&data);
+            if !message_in_conversation(&data, &key) {
+                return ToolOutcome::err(format!("获取消息详情失败：找不到 {id}"));
+            }
+            let sender = {
+                let card = data.get("sender").get("card").to_string_or_empty();
+                let nick = data.get("sender").get("nickname").to_string_or_empty();
+                if !card.trim().is_empty() {
+                    card.trim().to_string()
+                } else if !nick.trim().is_empty() {
+                    nick.trim().to_string()
+                } else {
+                    data.get("sender")
+                        .get("user_id")
+                        .or(data.get("user_id"))
+                        .to_string_or_empty()
+                }
+            };
+            let text = quoted_body_of_onebot(&data);
+            let media = image_media_from_message(&data);
+            let msg = Val::obj()
+                .with("messageId", id)
+                .with("sender", sender)
+                .with(
+                    "userId",
+                    data.get("sender")
+                        .get("user_id")
+                        .or(data.get("user_id"))
+                        .to_string_or_empty(),
+                )
+                .with("text", text.clone())
+                .with("plain", text)
+                .with("media", Val::Arr(media.clone()))
+                .with("hasMedia", !media.is_empty())
+                .with("source", "get_msg");
+            ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("message", compact_model_message(&msg)),
+            )
+        }
+        _ => ToolOutcome::err(format!("获取消息详情失败：找不到 {id}")),
+    }
 }
 
 fn get_active(host: &Host, args: &Val) -> ToolOutcome {
@@ -2386,6 +2433,178 @@ fn sticker_note(host: &mut Host, args: &Val) -> ToolOutcome {
     }
     host.stickers_dirty = true;
     ToolOutcome::ok(Val::obj().with("ok", true))
+}
+
+/// Cap for inline `quotedText` on wake/tool views. Long quotes stay available
+/// through `qq_get_message_detail` / `get_msg`.
+const QUOTED_TEXT_CHARS: usize = 120;
+
+/// When a wake line carries `replyMessageId`, resolve a short
+/// `quotedText` / `quotedSender` (local recent first, else `get_msg`) and
+/// rewrite the 【本次消息快照】 JSON so the model sees the quote without an
+/// extra tool call. Keeps `replyMessageId`. Missing ids stay as reply-only.
+pub async fn enrich_quoted_context<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    prompt: &str,
+) -> String {
+    let changed = enrich_quoted_summaries(host, qq, key).await;
+    if !changed {
+        return prompt.to_string();
+    }
+    let Some(st) = host.conversations.get_mut(key) else {
+        return prompt.to_string();
+    };
+    let refreshed = crate::wake_prompt::patch_snapshot_quotes(st, prompt);
+    st.set("lastWakePrompt", Val::str(refreshed.as_str()));
+    refreshed
+}
+
+async fn enrich_quoted_summaries<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str) -> bool {
+    let Some(st) = host.conversations.get(key).cloned() else {
+        return false;
+    };
+    let mut pending: Vec<(String, Option<i64>)> = Vec::new();
+    let mut seen_reply = HashSet::new();
+    for bucket in ["unread", "recentMessages"] {
+        for msg in array(st.get(bucket)) {
+            let reply = msg.get("replyMessageId").to_string_or_empty();
+            if reply.is_empty() {
+                continue;
+            }
+            if !msg.get("quotedText").to_string_or_empty().is_empty()
+                || !msg.get("quotedSender").to_string_or_empty().is_empty()
+            {
+                continue;
+            }
+            if !seen_reply.insert(reply.clone()) {
+                continue;
+            }
+            let seq = msg.get("seq");
+            let seq = if js::is_safe_integer(seq) && seq.to_number() > 0.0 {
+                Some(seq.to_number() as i64)
+            } else {
+                None
+            };
+            pending.push((reply, seq));
+        }
+    }
+    if pending.is_empty() {
+        return false;
+    }
+
+    let mut resolved: HashMap<String, (String, String)> = HashMap::new();
+    for (reply, _) in &pending {
+        if let Some(local) = find_message(&st, reply) {
+            let text = truncate_chars(&text_of(local), QUOTED_TEXT_CHARS);
+            let sender = local.get("sender").to_string_or_empty();
+            if !text.is_empty() || !sender.is_empty() {
+                resolved.insert(reply.clone(), (text, sender));
+                continue;
+            }
+        }
+        let Ok(mid) = reply.parse::<i64>() else {
+            continue;
+        };
+        if let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await {
+            let data = Val::from_json(&data);
+            if !message_in_conversation(&data, key) {
+                continue;
+            }
+            let text = truncate_chars(&quoted_body_of_onebot(&data), QUOTED_TEXT_CHARS);
+            let sender = {
+                let card = data.get("sender").get("card").to_string_or_empty();
+                let nick = data.get("sender").get("nickname").to_string_or_empty();
+                if !card.trim().is_empty() {
+                    card.trim().to_string()
+                } else if !nick.trim().is_empty() {
+                    nick.trim().to_string()
+                } else {
+                    data.get("sender")
+                        .get("user_id")
+                        .or(data.get("user_id"))
+                        .to_string_or_empty()
+                }
+            };
+            if !text.is_empty() || !sender.is_empty() {
+                resolved.insert(reply.clone(), (text, sender));
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return false;
+    }
+
+    let Some(st) = host.conversations.get_mut(key) else {
+        return false;
+    };
+    let mut changed = false;
+    for bucket in ["unread", "recentMessages"] {
+        let mut list = array(st.get(bucket));
+        let mut bucket_changed = false;
+        for msg in &mut list {
+            let reply = msg.get("replyMessageId").to_string_or_empty();
+            if reply.is_empty() {
+                continue;
+            }
+            if !msg.get("quotedText").to_string_or_empty().is_empty()
+                || !msg.get("quotedSender").to_string_or_empty().is_empty()
+            {
+                continue;
+            }
+            let Some((text, sender)) = resolved.get(&reply) else {
+                continue;
+            };
+            if !text.is_empty() {
+                msg.set("quotedText", Val::str(text.as_str()));
+            }
+            if !sender.is_empty() {
+                msg.set("quotedSender", Val::str(sender.as_str()));
+            }
+            bucket_changed = true;
+            changed = true;
+        }
+        if bucket_changed {
+            st.set(bucket, Val::Arr(list));
+        }
+    }
+    let _ = pending;
+    changed
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max).collect()
+}
+
+fn quoted_body_of_onebot(data: &Val) -> String {
+    let plain = plain_of_onebot(data);
+    let plain = plain.trim();
+    if !plain.is_empty() {
+        return plain.to_string();
+    }
+    let Some(segs) = data.get("message").as_array() else {
+        return String::new();
+    };
+    let mut labels = Vec::new();
+    for seg in segs {
+        match seg.get("type").as_str() {
+            Some("image") => labels.push("[图片]"),
+            Some("mface") => labels.push("[表情]"),
+            Some("face") => labels.push("[表情]"),
+            Some("record") | Some("voice") => labels.push("[语音]"),
+            Some("video") => labels.push("[视频]"),
+            Some("forward") => labels.push("[转发消息]"),
+            Some("reply") | Some("at") | Some("text") => {}
+            Some(_) => {}
+            None => {}
+        }
+    }
+    labels.join(" ")
 }
 
 /// Pictures for the wake user message: images on the messages this wake
