@@ -7,6 +7,7 @@
 //! 一起搬过来，这里就没有转发了。
 
 pub(crate) mod health;
+pub(crate) mod payload;
 pub(crate) mod request;
 pub(crate) mod wire;
 
