@@ -12,7 +12,7 @@
 //!
 //! 计数是加法、键是 `(day, metric)`，因此它天然可重放、不会和领域表打架。
 
-use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
+use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use serde_json::{Value, json};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
@@ -132,6 +132,22 @@ impl Metric {
 static BUFFER: LazyLock<Mutex<HashMap<(NaiveDate, &'static str), i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// 串行化 `flush`：快照 → 写库 → 扣减 必须是一个原子段。
+///
+/// 两个 flush 并发时会各自拍到同一份缓冲（都还没扣减），于是同一笔被 upsert
+/// 两次、只扣一次，后台数字直接翻倍。30 秒循环与读前 flush 正好会撞上。
+static FLUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 记账用的"今天"：固定 Asia/Shanghai，而不是宿主本地时区。
+///
+/// 生产机可能是 UTC；用 `Local` 会让跨零点前后的记账落到不同日期，也会让
+/// 周环比与 `token_guard` 的日界不一致。
+fn business_day() -> NaiveDate {
+    chrono::Utc::now()
+        .with_timezone(&chrono_tz::Asia::Shanghai)
+        .date_naive()
+}
+
 /// 记一笔。只动内存，失败也不影响调用方——记账不该拖累聊天。
 pub(crate) fn record(metric: Metric, amount: u64) {
     record_key(metric.key(), amount);
@@ -141,7 +157,7 @@ fn record_key(key: &'static str, amount: u64) {
     if amount == 0 {
         return;
     }
-    let today = Local::now().date_naive();
+    let today = business_day();
     let Ok(mut buffer) = BUFFER.lock() else {
         return;
     };
@@ -189,6 +205,7 @@ pub(crate) async fn ensure_schema() -> anyhow::Result<()> {
 
 /// 把内存里的累计量写进数据库。由后台任务周期调用，也可在读数前调用。
 pub(crate) async fn flush() {
+    let _guard = FLUSH_LOCK.lock().await;
     // 取快照，不是 drain：drain 之后、写库之前是一段 await，future 一旦被取消
     // （管理后台的请求中断、进程关机）这一窗计数就永久丢了，而它可能攒了好几天。
     // 快照语义下"写入成功才扣减"，失败与取消都原样留着，也就不需要再把数据放回去。
@@ -231,7 +248,7 @@ pub(crate) async fn flush() {
     }
 
     // 顺手清理过期历史；一天最多删一次，代价可以忽略。
-    let cutoff = Local::now().date_naive() - ChronoDuration::days(RETENTION_DAYS);
+    let cutoff = business_day() - ChronoDuration::days(RETENTION_DAYS);
     let _ = query(&format!("DELETE FROM {TABLE} WHERE day < $1"))
         .bind(cutoff)
         .execute(pool)
@@ -268,7 +285,7 @@ fn week_start(today: NaiveDate) -> NaiveDate {
 pub(crate) async fn weekly_cards() -> Value {
     flush().await;
 
-    let today = Local::now().date_naive();
+    let today = business_day();
     let this_start = week_start(today);
     let prev_start = this_start - ChronoDuration::days(7);
 
@@ -411,7 +428,7 @@ mod tests {
     #[test]
     fn buffered_records_accumulate_per_day_and_metric() {
         // 直接操作缓冲，避免测试之间互相干扰：先记下当前值再比对增量。
-        let today = Local::now().date_naive();
+        let today = business_day();
         let before = BUFFER
             .lock()
             .map(|buffer| {
@@ -453,5 +470,21 @@ mod tests {
             "memory_saved_tokens"
         );
         assert_eq!(leak_metric_key("some_future_metric"), "unknown");
+    }
+
+    /// flush 必须在锁上等前一次 flush 完成；否则两次快照会各自把同一笔写进库。
+    ///
+    /// 变异：删掉 `flush()` 开头的 `FLUSH_LOCK.lock().await` ⇒ 派生任务会在几轮
+    /// yield 内跑完，`is_finished` 断言红。
+    #[tokio::test]
+    async fn flush_waits_for_an_in_flight_flush() {
+        let guard = FLUSH_LOCK.lock().await;
+        let task = tokio::spawn(super::flush());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "flush 必须在锁上等待，而不是并发快照");
+        drop(guard);
+        task.await.expect("flush task");
     }
 }
