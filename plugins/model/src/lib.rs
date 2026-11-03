@@ -32,6 +32,8 @@ use tracing::{error, info, warn};
 
 // 配置管理模块
 pub mod config;
+// surf 与宿主之间唯一的接缝（删除 legacy 时只改这里）
+pub(crate) mod host;
 // 自带 Web 管理后台（配置 + 记忆，Token 登录）
 mod admin;
 // 按日累计的用量记账（管理后台的用量卡要"对比上周"，必须有历史）

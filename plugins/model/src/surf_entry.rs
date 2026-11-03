@@ -36,7 +36,7 @@ use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
 
-use crate::yunxi::bridge::CoreBridge;
+use crate::host::blocklist::{self, CoreBridge};
 use sqlx_core::Error as SqlxError;
 
 fn fallback_runtime() -> &'static StdMutex<SurfRuntime> {
@@ -515,7 +515,7 @@ pub(crate) async fn on_group_message(
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
         quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
-        sender_blocked: bridge.is_user_blocked(event.user_id),
+        sender_blocked: blocklist::is_blocked(bridge, event.user_id),
     };
     dispatch(bot, &msg).await;
 }
@@ -542,7 +542,7 @@ pub(crate) async fn on_private_message(
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
         quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
-        sender_blocked: bridge.is_user_blocked(event.user_id),
+        sender_blocked: blocklist::is_blocked(bridge, event.user_id),
     };
     dispatch(bot, &msg).await;
 }

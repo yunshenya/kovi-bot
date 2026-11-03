@@ -17,13 +17,12 @@ use serde_json::{Map, Value, json};
 use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, ProviderUsage, ToolCall};
 use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
 
-use crate::model::llm_trace::with_purpose;
-use crate::model::utils::{
+use crate::host::llm::{
     BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, is_model_error_response,
-    params_model_with_native_tools_chat_vision, tool_result_wire,
+    params_model_with_native_tools_chat_vision, tool_result_wire, with_purpose,
 };
-use crate::model::{MessageDestination, MessageTransport, MessageTransportError};
-use crate::vision::VisionImage;
+use crate::host::transport::{MessageDestination, MessageTransport, MessageTransportError};
+use crate::host::vision::VisionImage;
 
 pub(crate) struct GatewayCompleter;
 
