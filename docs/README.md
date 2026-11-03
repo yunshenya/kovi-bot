@@ -45,6 +45,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 |---|---|---|
 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 现状 | Core 拥有什么、每条边界的理由 |
 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 现状 | 记忆召回的质量口径与实测 |
+| [`self-improvement-sandbox.md`](self-improvement-sandbox.md) | 设计稿 | 给她一个能改代码、但不能接管生产的沙箱（三平面、VM 规格、分阶段） |
 
 ## 3. 运维
 
@@ -52,6 +53,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 |---|---|---|
 | [`surf-rollout.md`](surf-rollout.md) | 运维 | surf 灰度阶段、`[surf]` 开关、发送失败排查 |
 | [`admin-dashboard.md`](admin-dashboard.md) | 运维 | 管理后台使用说明 |
+| [`legacy-yunxi-retirement.md`](legacy-yunxi-retirement.md) | 运维 | `yunxi_*` 数据面下线证据、部署状态与恢复方式 |
 | [`admin-dashboard-ui-reference.md`](admin-dashboard-ui-reference.md) | 设计快照 | 后台 UI 的外部调研取证 |
 | [`build-cache.md`](build-cache.md) | 运维 | 构建缓存与 `target/` 清理 |
 | [`local-brain-runbook.md`](local-brain-runbook.md) | 运维 | 把宿主接到本地模型 |
