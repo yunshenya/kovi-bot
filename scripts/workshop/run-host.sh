@@ -13,6 +13,25 @@ RUNS="$ROOT/workshop/runs"
 AGENT="$ROOT/workshop/agent.py"
 SELF_DEPLOY="/usr/local/sbin/kovi-self-deploy"
 INCOMING="$ROOT/incoming"
+AUDIT="$ROOT/workshop/audit.jsonl"
+
+audit() {
+  local event="$1"
+  local revision="${2:-}"
+  python3 - "$AUDIT" "$id" "$event" "$revision" <<'PY'
+import datetime, json, sys
+path, run_id, event, revision = sys.argv[1:5]
+record = {
+    "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "run": run_id,
+    "event": event,
+}
+if revision:
+    record["revision"] = revision
+with open(path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+PY
+}
 
 task=""
 deploy=1
@@ -44,6 +63,7 @@ git clone --quiet "$SOURCE" "$run"
 git -C "$run" checkout -q -b "workshop/$id" main
 git -C "$run" config user.name "yunxi-workshop"
 git -C "$run" config user.email "workshop@kovi.local"
+audit start
 
 key="$(grep -h -m1 '^BOT_API_TOKEN=' "$ROOT/current/.env" | cut -d= -f2- | tr -d '"')"
 [ -n "$key" ] || { echo "current/.env 缺少 BOT_API_TOKEN" >&2; exit 1; }
@@ -77,12 +97,14 @@ set -e
 
 if git -C "$run" diff --quiet && git -C "$run" diff --cached --quiet; then
   echo "[workshop] agent 没有改任何文件，结束（不部署）。"
+  audit no_changes
   exit 0
 fi
 git -C "$run" add -A
 git -C "$run" commit -q -m "workshop: $task"
 revision="$(git -C "$run" rev-parse HEAD)"
 echo "[workshop] commit=$revision"
+audit committed "$revision"
 
 gate() {
   echo "[workshop] gate: $*" | tee -a "$gate_log"
@@ -100,9 +122,11 @@ gate cargo build --release --locked
 
 git -C "$run" push --quiet origin "HEAD:refs/heads/workshop/$id"
 echo "[workshop] branch pushed: workshop/$id"
+audit gates_passed "$revision"
 
 if [ "$deploy" -eq 0 ]; then
   echo "[workshop] 门禁通过；未部署（--no-deploy）。"
+  audit gates_passed_no_deploy "$revision"
   exit 0
 fi
 
@@ -122,3 +146,4 @@ if ! git -C "$run" push --quiet origin "HEAD:refs/heads/main"; then
   exit 1
 fi
 echo "[workshop] main 已快进到 $revision"
+audit deployed "$revision"

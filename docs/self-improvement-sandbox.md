@@ -183,7 +183,10 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 ### 5.4 脚本与工作区
 
 - `scripts/workshop/run-host.sh`：在 host 上 clone 源码镜像、跑 coding loop、
-  fmt/clippy/test/release、通过后调用 supervisor；
+  fmt/clippy/test/release、通过后调用 supervisor；每次运行写
+  `workshop/audit.jsonl`（start/committed/gates_passed/deployed/no_changes）；
+- supervisor 部署后跑 `kovi-self-smoke`：等 15 秒，检查 readiness 与本次启动后的
+  ERROR 日志；失败自动回滚（canary-lite）；
 - `workshop/agent.py`：read/list/write/run/finish 的小型 coding loop；
 - `/home/ubuntu/kovi-bot/source.git`：源码镜像；每次任务 clone 到 `workshop/runs/<id>`；
 - 无容器、无 VM；与机器人共用 host，靠 `nice` + 2 个 cargo job 降影响。

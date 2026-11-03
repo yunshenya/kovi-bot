@@ -33,8 +33,11 @@ for arg in "$@"; do
 done
 
 supervisor="$root/scripts/kovi-self-deploy.sh"
+smoke="$root/scripts/kovi-self-smoke.sh"
 [ -f "$supervisor" ] || { echo "缺少 $supervisor" >&2; exit 1; }
+[ -f "$smoke" ] || { echo "缺少 $smoke" >&2; exit 1; }
 bash -n "$supervisor"
+bash -n "$smoke"
 
 if [ "$dry_run" -eq 1 ]; then
   echo "将安装 $supervisor -> /usr/local/sbin/kovi-self-deploy"
@@ -44,15 +47,19 @@ if [ "$dry_run" -eq 1 ]; then
 fi
 
 remote_tmp="/tmp/kovi-self-deploy.$$"
+remote_smoke="/tmp/kovi-self-smoke.$$"
 scp -q -P "$port" "$supervisor" "$host:$remote_tmp"
+scp -q -P "$port" "$smoke" "$host:$remote_smoke"
 
 ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
-  bash -s -- "$remote_tmp" <<'REMOTE'
+  bash -s -- "$remote_tmp" "$remote_smoke" <<'REMOTE'
 set -euo pipefail
 tmp="$1"
-trap 'rm -f "$tmp"' EXIT
+smoke_tmp="$2"
+trap 'rm -f "$tmp" "$smoke_tmp"' EXIT
 
 sudo install -o root -g root -m 0755 "$tmp" /usr/local/sbin/kovi-self-deploy
+sudo install -o root -g root -m 0755 "$smoke_tmp" /usr/local/sbin/kovi-self-smoke
 
 sudo install -d -o ubuntu -g ubuntu -m 0700 /home/ubuntu/kovi-bot/incoming
 if [ ! -e /var/log/kovi-self-deploy.log ]; then

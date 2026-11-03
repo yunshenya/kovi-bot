@@ -22,6 +22,7 @@ RELEASES="$ROOT/releases"
 CURRENT="$ROOT/current"
 READY="$ROOT/runtime/ready"
 SERVICE="kovi-bot.service"
+SMOKE="/usr/local/sbin/kovi-self-smoke"
 LOG="/var/log/kovi-self-deploy.log"
 BACKUP_DIR="/var/backups"
 KEEP_RELEASES=5
@@ -199,11 +200,21 @@ mv -Tf "$link_tmp" "$CURRENT"
 rm -f "$READY"
 log "已切换 current -> $release，重启 $SERVICE"
 
-if ! systemctl restart "$SERVICE"; then
-  log "systemctl restart 失败，回滚到 $current"
+rollback() {
+  log "回滚到 $current"
   ln -s "$current" "$ROOT/.current.rollback.$$"
   mv -Tf "$ROOT/.current.rollback.$$" "$CURRENT"
   systemctl restart "$SERVICE" || true
+  for _ in $(seq 1 60); do
+    [ -f "$READY" ] && systemctl is-active --quiet "$SERVICE" && break
+    sleep 1
+  done
+}
+
+deploy_start="$(date +%s)"
+if ! systemctl restart "$SERVICE"; then
+  log "systemctl restart 失败"
+  rollback
   exit 4
 fi
 
@@ -216,15 +227,16 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 if [ "$ready" -ne 1 ]; then
-  log "readiness 超时，回滚到 $current"
-  ln -s "$current" "$ROOT/.current.rollback.$$"
-  mv -Tf "$ROOT/.current.rollback.$$" "$CURRENT"
-  systemctl restart "$SERVICE" || true
-  for _ in $(seq 1 60); do
-    [ -f "$READY" ] && systemctl is-active --quiet "$SERVICE" && break
-    sleep 1
-  done
+  log "readiness 超时"
+  rollback
   exit 4
+fi
+if [ -x "$SMOKE" ]; then
+  if ! "$SMOKE" "$deploy_start"; then
+    log "部署后 smoke 失败"
+    rollback
+    exit 4
+  fi
 fi
 
 trap - EXIT
