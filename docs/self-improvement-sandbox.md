@@ -211,8 +211,8 @@ AGENTS.md / docs/self-improvement-sandbox.md
 
 - legacy `yunxi_*` 下线：**生产已备份 + DROP**（2026-11-04，58 张表；
   见 [`legacy-yunxi-retirement.md`](legacy-yunxi-retirement.md)）；
-- 代码门禁 `35d660c9` 已提交：默认不再建 legacy 表；**尚待部署**（见该记录
-  "重启会回来"一节）；
+- 代码门禁 `35d660c9` 已随 `8a697d1e` 部署：默认不再建 legacy 表；发布后
+  `yunxi_* = 0`，重启不重建（见该记录的"部署状态"一节）；
 - 本文档；
 - 基线：当前 release、指标、评测集。
 

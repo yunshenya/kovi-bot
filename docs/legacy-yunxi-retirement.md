@@ -36,10 +36,16 @@
   `GET /api/surf/state`。
 - 管理后台的「记忆」页保留为**历史归档视图**；表已删，列表为空、不会 500。
 
-## 重要：部署状态与"重启会回来"
+## 部署状态与"重启会回来"（已解决）
 
-执行删除时，生产运行的是 `5de41dc7`（未包含 `35d660c9` 的门禁）。**运行中的进程不会重建
-表**；但如果这个旧版本被重启，启动时会在 `public` 重建以下 **14 张空表**：
+执行删除时生产运行的是 `5de41dc7`（未包含 `35d660c9` 的门禁）；删除后几分钟内已发布
+`8a697d1e`（含门禁）。发布后再次验证：
+
+- `revision = 8a697d1e`，`public.yunxi_* = 0`，`public.surf_* = 16`，服务 active；
+- 启动日志有 `legacy yunxi_* 存储已退役` 与 `legacy 用量表已退役`，重启不会重建。
+
+如果将来**回滚到 `5de41dc7` 或更早**，那个版本启动时会在 `public` 重建以下 **14 张空表**
+（只有结构、没有数据）；重跑 `scripts/retire-legacy-db.sh --yes` 即可再次清掉：
 
 ```text
 yunxi_persons / yunxi_external_identities / yunxi_conversations /
@@ -49,8 +55,7 @@ yunxi_dialogue_samples / yunxi_asset_versions / yunxi_asset_switches /
 yunxi_task_entries / yunxi_verifier_verdicts / yunxi_metrics_daily
 ```
 
-它们只有表结构、没有数据。部署 `35d660c9`（或更新的 HEAD）之后，启动不再建表；
-若在部署前重启过，重跑一次 `scripts/retire-legacy-db.sh --yes` 即可（会再备份一次）。
+它们只有表结构、没有数据。当前 `8a697d1e` 已包含门禁，正常重启不会建表。
 
 ## 恢复
 
