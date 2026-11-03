@@ -14,7 +14,7 @@ pub const DEFAULT_FALSE_FIELDS: [&str; 5] = [
     "hasForward",
 ];
 /// Fields dropped when empty. surfcore `src/qq-model-view.js:6`.
-pub const OPTIONAL_FIELDS: [&str; 12] = [
+pub const OPTIONAL_FIELDS: [&str; 15] = [
     "seq",
     "messageId",
     "sender",
@@ -27,6 +27,9 @@ pub const OPTIONAL_FIELDS: [&str; 12] = [
     "media",
     "forwardIds",
     "nestedForwardIds",
+    "replyMessageId",
+    "quotedText",
+    "quotedSender",
 ];
 
 fn is_empty(v: &Val) -> bool {
@@ -144,5 +147,29 @@ mod tests {
             serialize_model_data(&Val::obj().with("messages", Val::Arr(vec![msg]))),
             r#"{"messages":[{"seq":3,"text":"hi","media":[{"index":1}]}]}"#
         );
+    }
+
+    #[test]
+    fn keeps_reply_and_quoted_summary() {
+        let msg = Val::obj()
+            .with("seq", 4.0)
+            .with("text", "老实交代")
+            .with("replyMessageId", "77")
+            .with("quotedText", "这句话你说的")
+            .with("quotedSender", "甲");
+        let out = serialize_model_data(&Val::obj().with("messages", Val::Arr(vec![msg])));
+        assert!(out.contains(r#""replyMessageId":"77""#), "{out}");
+        assert!(out.contains(r#""quotedText":"这句话你说的""#), "{out}");
+        assert!(out.contains(r#""quotedSender":"甲""#), "{out}");
+        let empty = Val::obj()
+            .with("seq", 5.0)
+            .with("text", "x")
+            .with("replyMessageId", "")
+            .with("quotedText", "")
+            .with("quotedSender", "");
+        let out2 = serialize_model_data(&Val::obj().with("messages", Val::Arr(vec![empty])));
+        assert!(!out2.contains("replyMessageId"), "{out2}");
+        assert!(!out2.contains("quotedText"), "{out2}");
+        assert!(!out2.contains("quotedSender"), "{out2}");
     }
 }

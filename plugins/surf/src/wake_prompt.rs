@@ -500,7 +500,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【唤醒】{key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
         ),
         other => format!(
-            "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，可以插一句有趣的/相关的，插不上再看情况潜水；不要一上来就划走。\n【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
+            "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，可以插一句有趣的/相关的，插不上再看情况潜水；不要一上来就划走。\n【读引用】快照里若出现 replyMessageId / quotedText / quotedSender，先按被引用内容理解对方在回什么，再答当前这句话；quoteTargetIsSelf 或 flags 含 quoteSelf 时优先当面回应。\n【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
         ),
     }
 }
@@ -695,6 +695,104 @@ fn folded_notice(folded: &Val) -> String {
         show(from),
         show(to)
     )
+}
+
+/// After quote enrichment mutates stored unread/recent, rewrite the JSON
+/// inside an already-built wake prompt so `quotedText` / `quotedSender` /
+/// `replyMessageId` reach the model without rebuilding the whole prompt.
+pub fn patch_snapshot_quotes(st: &Val, prompt: &str) -> String {
+    const MARKER: &str = "\n\n【本次消息快照】\n";
+    const TAIL: &str = "\n以上消息已提供";
+    let Some((base, rest)) = prompt.split_once(MARKER) else {
+        return prompt.to_string();
+    };
+    let Some((json_str, suffix)) = rest.split_once(TAIL) else {
+        return prompt.to_string();
+    };
+    let Ok(mut packet) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return prompt.to_string();
+    };
+    let lookup = quote_lookup(st);
+    for field in ["messages", "recent"] {
+        let Some(list) = packet.get_mut(field).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for item in list {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let key = message_lookup_key(obj);
+            let Some((reply, quoted_text, quoted_sender)) =
+                key.as_ref().and_then(|k| lookup.get(k))
+            else {
+                continue;
+            };
+            if !reply.is_empty() {
+                obj.insert(
+                    "replyMessageId".into(),
+                    serde_json::Value::String(reply.clone()),
+                );
+            }
+            if !quoted_text.is_empty() {
+                obj.insert(
+                    "quotedText".into(),
+                    serde_json::Value::String(quoted_text.clone()),
+                );
+            }
+            if !quoted_sender.is_empty() {
+                obj.insert(
+                    "quotedSender".into(),
+                    serde_json::Value::String(quoted_sender.clone()),
+                );
+            }
+        }
+    }
+    format!("{base}{MARKER}{packet}{TAIL}{suffix}")
+}
+
+fn message_lookup_key(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if let Some(seq) = obj.get("seq").and_then(|v| v.as_i64()).filter(|n| *n > 0) {
+        return Some(format!("s{seq}"));
+    }
+    if let Some(seq) = obj
+        .get("seq")
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && *n > 0.0)
+    {
+        return Some(format!("s{}", seq as i64));
+    }
+    let mid = obj
+        .get("messageId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    (!mid.is_empty()).then(|| format!("id:{mid}"))
+}
+
+fn quote_lookup(st: &Val) -> std::collections::HashMap<String, (String, String, String)> {
+    let mut out = std::collections::HashMap::new();
+    for bucket in ["unread", "recentMessages"] {
+        for msg in arr(st.get(bucket)) {
+            let reply = msg.get("replyMessageId").to_string_or_empty();
+            let quoted_text = msg.get("quotedText").to_string_or_empty();
+            let quoted_sender = msg.get("quotedSender").to_string_or_empty();
+            if reply.is_empty() && quoted_text.is_empty() && quoted_sender.is_empty() {
+                continue;
+            }
+            let seq = msg.get("seq");
+            let key = if js::is_safe_integer(seq) && seq.to_number() > 0.0 {
+                format!("s{}", seq.to_number() as i64)
+            } else {
+                let mid = msg.get("messageId").to_string_or_empty();
+                if mid.is_empty() {
+                    continue;
+                }
+                format!("id:{mid}")
+            };
+            out.insert(key, (reply, quoted_text, quoted_sender));
+        }
+    }
+    out
 }
 
 /// Fold old unread and append 【本次消息快照】. Mutates `st.unread` the way

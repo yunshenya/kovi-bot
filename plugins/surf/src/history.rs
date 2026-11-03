@@ -10,6 +10,7 @@ use crate::constants::{
 use crate::js::{self, Val};
 use crate::md_to_plain::{truncate_text, truncate_text_tail};
 use crate::memory_card::iso;
+use crate::qq_port::reply_message_id;
 
 const TOLERANCE_MS: f64 = 5_000.0;
 const FUTURE_TOLERANCE_MS: f64 = 120_000.0;
@@ -247,16 +248,18 @@ pub fn candidate_from_onebot(raw: &Val, self_id: &str, owner_qq: &str) -> Option
     } else {
         text
     };
-    Some(
-        Val::obj()
-            .with("messageId", message_id)
-            .with("time", time)
-            .with("userId", user_id)
-            .with("sender", name)
-            .with("text", text)
-            .with("isSelf", is_self)
-            .with("isOwner", is_owner),
-    )
+    let mut candidate = Val::obj()
+        .with("messageId", message_id)
+        .with("time", time)
+        .with("userId", user_id)
+        .with("sender", name)
+        .with("text", text)
+        .with("isSelf", is_self)
+        .with("isOwner", is_owner);
+    if let Some(reply) = reply_message_id(raw.get("message")) {
+        candidate.set("replyMessageId", Val::str(reply.to_string()));
+    }
+    Some(candidate)
 }
 
 fn segment_text(message: &Val) -> String {
@@ -314,6 +317,10 @@ pub fn append_picked(
             .with("forwardIds", Val::Arr(vec![]))
             .with("hasForward", false)
             .with("time", candidate.get("time").to_number());
+        let reply = candidate.get("replyMessageId").to_string_or_empty();
+        if !reply.is_empty() {
+            msg.set("replyMessageId", Val::str(reply));
+        }
         let mut recent = array(st.get("recentMessages"));
         if is_self {
             msg.set("seq", Val::Null);
@@ -391,6 +398,22 @@ mod tests {
             .with("recentMessages", Val::Arr(vec![]));
         let mark = history_watermark(&state, 20_000.0, 60_000.0);
         assert_eq!(mark, 5_000.0);
+    }
+
+    #[test]
+    fn candidate_keeps_reply_message_id_from_segments() {
+        let raw = Val::from_json(&serde_json::json!({
+            "message_id": 55,
+            "time": 1_700_000_000,
+            "sender": {"user_id": 2, "nickname": "乙"},
+            "message": [
+                {"type": "reply", "data": {"id": "88"}},
+                {"type": "text", "data": {"text": "老实交代"}}
+            ]
+        }));
+        let cand = candidate_from_onebot(&raw, "1", "9").unwrap();
+        assert_eq!(cand.get("replyMessageId").as_str(), Some("88"));
+        assert_eq!(cand.get("text").as_str(), Some("老实交代"));
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn message_item(m: &Val, text_chars: f64) -> Val {
         flags.push(Val::str("media"));
     }
     let seq = m.get("seq");
-    Val::obj()
+    let mut item = Val::obj()
         .with(
             "seq",
             if js::is_safe_integer(seq) {
@@ -85,7 +85,20 @@ fn message_item(m: &Val, text_chars: f64) -> Val {
         .with("textTruncated", js::len16(&text) as f64 > text_chars)
         .with("isSelf", m.get("isSelf").is_true())
         .with("isOwner", m.get("isOwner").is_true())
-        .with("flags", Val::Arr(flags))
+        .with("flags", Val::Arr(flags));
+    let reply = m.get("replyMessageId").to_string_or_empty();
+    if !reply.is_empty() {
+        item.set("replyMessageId", Val::str(reply));
+    }
+    let quoted_text = m.get("quotedText").to_string_or_empty();
+    if !quoted_text.is_empty() {
+        item.set("quotedText", Val::str(js::slice16(&quoted_text, 0, limit)));
+    }
+    let quoted_sender = m.get("quotedSender").to_string_or_empty();
+    if !quoted_sender.is_empty() {
+        item.set("quotedSender", Val::str(quoted_sender));
+    }
+    item
 }
 
 fn tail<T>(v: &[T], n: usize) -> &[T] {

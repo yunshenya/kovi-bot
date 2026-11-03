@@ -269,6 +269,7 @@ pub async fn begin_run<Q: QqPort>(
             .with("maxRepeatedErrors", options.max_repeated_errors),
     ));
     guard.begin(&session_id, key, now);
+    let prompt = tools::enrich_quoted_context(host, qq, key, prompt).await;
     let images = if host.cfg.attach_inbound_images {
         tools::load_wake_images(host, qq, key).await
     } else {
@@ -288,7 +289,7 @@ pub async fn begin_run<Q: QqPort>(
                 },
                 ChatMessage {
                     role: "user".into(),
-                    content: prompt.to_string(),
+                    content: prompt,
                     tool_calls: Vec::new(),
                     tool_call_id: String::new(),
                     images,
