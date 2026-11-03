@@ -469,7 +469,9 @@ fn hold(
     if let Some(block) = rate_block(host, key, count, now) {
         return ToolOutcome::err(block);
     }
-    let st = host.conversations.get_mut(key).unwrap();
+    let Some(st) = host.conversations.get_mut(key) else {
+        return ToolOutcome::err("会话状态不存在，发送未排队");
+    };
     let mut times = array(st.get("heldSendTimes"));
     for _ in 0..count as usize {
         times.push(Val::Num(now));
@@ -1430,7 +1432,9 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
 }
 
 fn wake_touch(host: &mut Host, key: &str) -> bool {
-    let st = host.conversations.get_mut(key).unwrap();
+    let Some(st) = host.conversations.get_mut(key) else {
+        return false;
+    };
     let touches = st.get("wakeConfigTouches").to_number() + 1.0;
     st.set("wakeConfigTouches", Val::Num(touches));
     touches >= pacing::WAKE_CONFIG_TOUCHES
@@ -1871,7 +1875,9 @@ fn finish_wait(host: &mut Host, key: &str, spec: &WaitSpec, now: f64) -> ToolOut
         .get(key)
         .map(|st| st.get("lastWakeReason").to_string_or_empty())
         .unwrap_or_default();
-    let st = host.conversations.get_mut(key).unwrap();
+    let Some(st) = host.conversations.get_mut(key) else {
+        return ToolOutcome::err("会话状态不存在，等待已取消");
+    };
     if moved_on && pacing::soft_chime(&wake_reason) {
         st.set("pacingSpeakHold", Val::Bool(true));
     }

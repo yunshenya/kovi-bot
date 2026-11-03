@@ -327,6 +327,13 @@ impl Session {
                     .bind(key)
                     .execute(&self.pool)
                     .await?;
+                // `/reset` 只从内存里删会话；初始提示词也必须一起清，否则下一次
+                // 开场会把旧身份/旧上下文重新注入回来。
+                query("DELETE FROM surf_initial_prompts WHERE key = $1")
+                    .bind(key)
+                    .execute(&self.pool)
+                    .await?;
+                self.host.initial_prompts.remove(key);
             }
         }
         if let Some(text) = self.host.initial_prompts.get(key) {
