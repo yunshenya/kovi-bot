@@ -58,14 +58,12 @@ fn decision(host: &mut Host, msg: &InboundMessage) -> Decision {
 }
 
 #[test]
-fn legacy_engine_is_closed_before_any_stage_can_send() {
+fn stage_off_is_closed_and_full_opens() {
     let cfg = RolloutConfig::default();
     assert_eq!(cfg.stage(), RolloutStage::Off);
-    assert!(!cfg.tick_open(false));
-    assert!(!cfg.tick_open(true));
+    assert!(!cfg.tick_open());
     let full: RolloutConfig = toml::from_str("stage = \"full\"\n").unwrap();
-    assert!(!full.tick_open(false), "legacy ignores a full stage");
-    assert!(full.tick_open(true));
+    assert!(full.tick_open());
     assert!(toml::from_str::<RolloutConfig>("stage = \"nope\"\n").is_err());
 }
 

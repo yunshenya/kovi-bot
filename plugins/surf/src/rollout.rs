@@ -2,9 +2,9 @@
 //! Gray rollout for the surf engine (P8).
 //!
 //! Stages are explicit config. Nothing here promotes a session on its own.
-//! `engine = "legacy"` is the kill switch: [`RolloutConfig::tick_open`] is
-//! false, and the adapter returns before it takes the session lock or sends.
-//! Stage `off` does the same even when the engine key is `surf`.
+//! Stage `off` is the kill switch: [`RolloutConfig::tick_open`] is false, and
+//! the adapter returns before it takes the session lock or sends. The legacy
+//! engine was retired on 2026-11-03, so `engine` is `surf` only.
 //!
 //! Hosts constructed in process default to [`RolloutStage::Off`], so a missed
 //! `apply` admits nobody. Tests that exercise the pre-P8 allow-list set
@@ -61,6 +61,10 @@ pub struct RolloutConfig {
     history_enabled: bool,
     /// Write researched slang meanings. Never confirms a row by itself.
     slang_auto_apply: bool,
+    /// surfcore `socialV2.ignoreSpamCommands`: 群友的 `#sl` 这类纯 `#` 短指令
+    /// 不唤醒、不回复。主人、@、引用放行。
+    #[serde(default = "enabled")]
+    ignore_spam_commands: bool,
 }
 
 impl Default for RolloutConfig {
@@ -72,6 +76,7 @@ impl Default for RolloutConfig {
             greetings_enabled: false,
             history_enabled: true,
             slang_auto_apply: false,
+            ignore_spam_commands: true,
         }
     }
 }
@@ -101,6 +106,11 @@ impl RolloutConfig {
         self.slang_auto_apply
     }
 
+    /// `socialV2.ignoreSpamCommands`；缺省开，与 surfcore 一致。
+    pub fn ignore_spam_commands(&self) -> bool {
+        self.ignore_spam_commands
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.pilot_group < 0 {
             bail!("surf.pilot_group 不能为负数");
@@ -109,9 +119,9 @@ impl RolloutConfig {
     }
 
     /// `false` means the adapter must return before the session lock and
-    /// before any QQ send. `engine = "legacy"` is always false.
-    pub fn tick_open(&self, engine_is_surf: bool) -> bool {
-        engine_is_surf && self.stage != RolloutStage::Off
+    /// before any QQ send.
+    pub fn tick_open(&self) -> bool {
+        self.stage != RolloutStage::Off
     }
 
     /// Stage A does not take groups. Stage B takes only the pilot group.

@@ -595,6 +595,9 @@ fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {
         if st.get("pendingWait").is_object() {
             st.set("pendingWait", Val::Null);
         }
+        if st.get("pendingAsk").is_object() {
+            st.set("pendingAsk", Val::Null);
+        }
     }
     state.guard.end(&state.session_id);
     LoopOutcome::Done(AgentReport {

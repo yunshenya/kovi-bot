@@ -9,7 +9,7 @@
 //! inbound batch window does. LLM completions also run outside the session
 //! lock so another conversation can still ingest. P7's background passes live
 //! in this module too.
-//! `engine = "legacy"` returns before the session lock and never drains a
+//! `[surf] stage = "off"` returns before the session lock and never drains a
 //! surf send. `[surf] stage = "off"` does the same. Other stages are explicit
 //! config; nothing here promotes a session. See `docs/surf-rollout.md`.
 //!
@@ -62,17 +62,14 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-fn current_rollout() -> (bool, surf::rollout::RolloutConfig) {
-    let cfg = crate::config::get();
-    let engine_surf = cfg.engine() == crate::config::Engine::Surf;
-    (engine_surf, cfg.surf_rollout().clone())
+fn current_rollout() -> surf::rollout::RolloutConfig {
+    crate::config::get().surf_rollout().clone()
 }
 
-/// `engine = "legacy"` and stage `off` are closed. Callers must check this
-/// before `session_slot().lock()` and before any OneBot send.
+/// The engine selector and stage `off` are both closed. Callers must check
+/// this before `session_slot().lock()` and before any OneBot send.
 fn surf_tick_open() -> bool {
-    let (engine_surf, rollout) = current_rollout();
-    rollout.tick_open(engine_surf)
+    crate::config::get().engine() == crate::config::Engine::Surf && current_rollout().tick_open()
 }
 
 fn apply_rollout(host: &mut surf::inbound::Host) {
@@ -179,7 +176,7 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         .host
         .conversations
         .get(&report.key)
-        .is_some_and(|st| st.get("pendingWait").is_object())
+        .is_some_and(|st| st.get("pendingWait").is_object() || st.get("pendingAsk").is_object())
     {
         notify_waiter(&report.key);
     }
@@ -526,8 +523,7 @@ pub(crate) async fn on_private_message(
 }
 
 /// 60s background passes. The task is started with the other plugin loops.
-/// `engine = "legacy"` and stage `off` return before the session lock and
-/// never send.
+/// Stage `off` returns before the session lock and never sends.
 pub(crate) fn spawn_background(bot: Arc<RuntimeBot>) {
     kovi::tokio::spawn(async move {
         kovi::tokio::time::sleep(Duration::from_secs(8)).await;

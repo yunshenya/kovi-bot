@@ -88,7 +88,13 @@ pub fn tool_specs() -> Vec<Value> {
             specs.push(spec(name));
         }
     }
-    for name in ["ask_user_question", "todo_write", REMINDER_TOOL] {
+    for name in [
+        "ask_user_question",
+        "todo_write",
+        REMINDER_TOOL,
+        crate::search::WEB_SEARCH_TOOL,
+        crate::search::WEB_FETCH_TOOL,
+    ] {
         specs.push(spec(name));
     }
     specs
@@ -247,11 +253,23 @@ fn schema_of(name: &str) -> Schema {
             )
         }
         "ask_user_question" => (
-            "向管理员挂起一个问题。本阶段只记录，不发到 QQ。",
-            &["question"],
+            "向对话对象提一个问题并把回答带回来。问题会以一条普通消息发到当前 QQ 会话，最多等 5 分钟；对方在这期间说的话就是回答。",
+            &["question", "key"],
             vec![
-                ("question", "string", "要问的话"),
-                ("header", "string", "可选分类"),
+                ("question", "string", "要问的问题"),
+                ("header", "string", "可选标题，会加在问题前面"),
+                ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                (
+                    "ownerOnly",
+                    "boolean",
+                    "只接受管理员的回答；群友的话不消费、继续正常处理",
+                ),
+                (
+                    "timeoutMs",
+                    "integer",
+                    "等待回答的毫秒数，30 秒到 10 分钟，默认 5 分钟",
+                ),
             ],
         ),
         "todo_write" => (
@@ -327,7 +345,9 @@ pub async fn invoke<Q: QqPort>(
         }
         "qq_report_feedback" => feedback(host, &args, now),
         "qq_set_reminder" => set_reminder(host, &args, now),
-        "ask_user_question" => ask_user(host, &args, now),
+        crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
+        crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
+        "ask_user_question" => ask_user(host, qq, &args, now).await,
         "todo_write" => todo_write(host, &args),
         "compress" | "decompress" | "search_context" | "acp_status" | "acp_cache" => {
             ToolOutcome::ok(
@@ -1650,6 +1670,10 @@ fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
 /// `None` when the parked wait is ready to return a tool result.
 pub fn peek_wait(host: &Host, key: &str, now: f64) -> Option<f64> {
     let st = host.conversations.get(key)?;
+    if st.get("pendingAsk").is_object() {
+        let ask = st.get("pendingAsk");
+        return Some(ask.get("at").to_number() + ask.get("timeoutMs").to_number());
+    }
     let spec = pending_spec(st)?;
     match decide(st, &spec, now) {
         WaitPlan::Park { until } => Some(until),
@@ -1658,6 +1682,9 @@ pub fn peek_wait(host: &Host, key: &str, now: f64) -> Option<f64> {
 }
 
 pub fn settle_wait(host: &mut Host, key: &str, now: f64) -> WaitSettle {
+    if let Some(settled) = settle_ask(host, key, now) {
+        return settled;
+    }
     let Some(spec) = host.conversations.get(key).and_then(pending_spec) else {
         return WaitSettle::Ready(ToolOutcome::err(
             "等待期间会话已重置或权限已变化，请重新读取会话",
@@ -1672,6 +1699,37 @@ pub fn settle_wait(host: &mut Host, key: &str, now: f64) -> WaitSettle {
         WaitPlan::Park { until } => WaitSettle::Later(until),
         WaitPlan::Ready => WaitSettle::Ready(finish_wait(host, key, &spec, now)),
     }
+}
+
+/// 挂起中的 `ask_user_question`：回答到了或超时后返回一次工具结果。
+///
+/// `None` 表示这个会话没有待回答的提问，让调用方继续按 `pendingWait` 处理。
+fn settle_ask(host: &mut Host, key: &str, now: f64) -> Option<WaitSettle> {
+    let st = host.conversations.get(key)?;
+    let ask = st.get("pendingAsk");
+    if !ask.is_object() {
+        return None;
+    }
+    let answered_at = ask.get("answeredAt").to_number();
+    let deadline = ask.get("at").to_number() + ask.get("timeoutMs").to_number();
+    if answered_at <= 0.0 && now < deadline {
+        return Some(WaitSettle::Later(deadline));
+    }
+    let answered = answered_at > 0.0;
+    let question = ask.get("question").to_string_or_empty();
+    let answer = ask.get("answer").to_string_or_empty();
+    let answered_by = ask.get("answeredBy").to_string_or_empty();
+    let st = host.conversations.get_mut(key)?;
+    st.set("pendingAsk", Val::Null);
+    Some(WaitSettle::Ready(ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("question", question)
+            .with("answered", answered)
+            .with("answer", answer)
+            .with("answeredBy", answered_by)
+            .with("timedOut", !answered),
+    )))
 }
 
 fn pending_spec(st: &Val) -> Option<WaitSpec> {
@@ -3206,38 +3264,118 @@ fn set_reminder(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     )
 }
 
-fn ask_user(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
-    let question = args.get("question").to_string_or_empty();
-    if question.trim().is_empty() {
+async fn web_fetch_tool(args: &Val) -> ToolOutcome {
+    let url = args.get("url").to_string_or_empty().trim().to_string();
+    if url.is_empty() {
+        return ToolOutcome::err("网址不能为空");
+    }
+    if url.chars().count() > 2_000 {
+        return ToolOutcome::err("网址过长");
+    }
+    let max_chars = match args.get("maxChars").to_number() {
+        value if value.is_finite() && args.has("maxChars") => value.clamp(500.0, 20_000.0) as usize,
+        _ => crate::search::MAX_RESULT_CHARS,
+    };
+    let Some(provider) = crate::search::provider() else {
+        return ToolOutcome::err("联网抓取未配置：宿主没有安装搜索后端");
+    };
+    match provider.fetch(&url, max_chars).await {
+        Ok(text) => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("url", url.as_str())
+                .with("content", text),
+        ),
+        Err(error) => ToolOutcome::err(format!("抓取失败：{error}")),
+    }
+}
+
+async fn web_search_tool(args: &Val) -> ToolOutcome {
+    let query = args.get("query").to_string_or_empty().trim().to_string();
+    if query.is_empty() {
+        return ToolOutcome::err("搜索词不能为空");
+    }
+    if query.chars().count() > crate::search::MAX_QUERY_CHARS {
+        return ToolOutcome::err(format!("搜索词最多 {} 字", crate::search::MAX_QUERY_CHARS));
+    }
+    let limit = match args.get("limit").to_number() {
+        value if value.is_finite() && args.has("limit") => value.clamp(1.0, 10.0) as usize,
+        _ => 5,
+    };
+    let Some(provider) = crate::search::provider() else {
+        return ToolOutcome::err("联网搜索未配置：宿主没有安装搜索后端");
+    };
+    match provider
+        .search(&query, limit, crate::search::MAX_RESULT_CHARS)
+        .await
+    {
+        Ok(results) => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("query", query.as_str())
+                .with("results", results),
+        ),
+        Err(error) => ToolOutcome::err(format!("搜索失败：{error}")),
+    }
+}
+
+async fn ask_user<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let question = args.get("question").to_string_or_empty().trim().to_string();
+    if question.is_empty() {
         return ToolOutcome::err("问题不能为空");
     }
-    let key = args.get("key").to_string_or_empty();
-    let key = if key.is_empty() {
-        host.conversations
-            .keys()
-            .next()
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        key
-    };
-    if let Some(st) = host.conversations.get_mut(&key) {
-        let mut queued = array(st.get("heldQuestions"));
-        queued.push(
-            Val::obj()
-                .with("at", now)
-                .with("question", question.trim())
-                .with("header", args.get("header").to_string_or_empty())
-                .with("status", "held"),
-        );
-        st.set("heldQuestions", Val::Arr(queued));
+    if question.chars().count() > 1_000 {
+        return ToolOutcome::err("问题最多 1000 字");
     }
-    ToolOutcome::ok(
+    let header = args.get("header").to_string_or_empty().trim().to_string();
+    let text = if header.is_empty() {
+        question.clone()
+    } else {
+        format!("【{header}】{question}")
+    };
+    let timeout_ms = {
+        let raw = args.get("timeoutMs").to_number();
+        if args.has("timeoutMs") && raw.is_finite() {
+            raw.clamp(30_000.0, 600_000.0)
+        } else {
+            300_000.0
+        }
+    };
+    let owner_only = args.get("ownerOnly").is_true();
+    if !host.conversations.contains_key(&key) {
+        return ToolOutcome::err("会话还没有建立，先等一条入站消息再提问");
+    }
+    let delivered = deliver_plain(host, qq, &key, &text, now).await;
+    if delivered.is_error {
+        return delivered;
+    }
+    if let Some(st) = host.conversations.get_mut(&key) {
+        st.set(
+            "pendingAsk",
+            Val::obj()
+                .with("question", text.as_str())
+                .with("header", header.as_str())
+                .with("ownerOnly", owner_only)
+                .with("at", now)
+                .with("timeoutMs", timeout_ms)
+                .with("answer", Val::Null)
+                .with("answeredBy", Val::Null)
+                .with("answeredAt", 0.0),
+        );
+    }
+    let mut outcome = ToolOutcome::ok(
         Val::obj()
             .with("ok", true)
-            .with("held", true)
-            .with("note", "问题已挂起，P5 不把它发到 QQ。"),
-    )
+            .with("parked", true)
+            .with("question", text.as_str())
+            .with("timeoutMs", timeout_ms),
+    );
+    outcome.defer_until = Some(now + timeout_ms);
+    outcome
 }
 
 fn todo_write(host: &mut Host, args: &Val) -> ToolOutcome {
@@ -3299,4 +3437,182 @@ pub fn redact_args(host: &Host, args: &Value) -> String {
         obj.insert("token".into(), Value::String("********".into()));
     }
     redact(host, &copy.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WaitSettle, ask_user, settle_wait};
+    use crate::inbound::{Host, HostCfg};
+    use crate::js::Val;
+    use crate::persona::RolePack;
+    use crate::qq_port::MapPort;
+    use crate::rng::SeqRng;
+    use crate::rollout::RolloutStage;
+
+    fn host() -> Host {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.allow_groups = vec!["42".into()];
+        cfg.rollout = RolloutStage::Full;
+        cfg.deliver_outbound = true;
+        cfg.instant_outbound = true;
+        let mut host = Host::new(pack.clone(), cfg, Box::new(SeqRng::new(vec![0.5])));
+        let mut conv = crate::social::new_conversation(&pack);
+        conv.set("agentToken", Val::str("t"));
+        host.conversations.insert("group:42".into(), conv);
+        host
+    }
+
+    fn args(question: &str) -> Val {
+        Val::obj()
+            .with("key", "group:42")
+            .with("token", "t")
+            .with("question", question)
+    }
+
+    struct FakeWeb;
+
+    impl crate::search::WebProvider for FakeWeb {
+        fn search<'a>(
+            &'a self,
+            query: &'a str,
+            _limit: usize,
+            _max_chars: usize,
+        ) -> crate::search::SearchFuture<'a> {
+            Box::pin(async move {
+                Ok(format!(
+                    "公开网页搜索结果：\n1. {query}\n链接：https://example.com"
+                ))
+            })
+        }
+
+        fn fetch<'a>(&'a self, url: &'a str, _max_chars: usize) -> crate::search::SearchFuture<'a> {
+            Box::pin(async move { Ok(format!("页面正文：{url}")) })
+        }
+    }
+
+    fn install_fake() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            assert!(crate::search::install(std::sync::Arc::new(FakeWeb)));
+        });
+    }
+
+    #[tokio::test]
+    async fn web_search_tool_returns_provider_results() {
+        install_fake();
+        let mut host = host();
+        let mut port = MapPort::default();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "web_search",
+            &serde_json::json!({"query": "猫眼星云", "limit": 3}),
+            0.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert!(
+            outcome
+                .value
+                .get("results")
+                .to_string_or_empty()
+                .contains("猫眼星云")
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_tool_returns_provider_text() {
+        install_fake();
+        let mut host = host();
+        let mut port = MapPort::default();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "web_fetch",
+            &serde_json::json!({"url": "https://example.com/a"}),
+            0.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert!(
+            outcome
+                .value
+                .get("content")
+                .to_string_or_empty()
+                .contains("https://example.com/a")
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_user_sends_the_question_and_returns_the_answer_as_tool_result() {
+        let mut host = host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let now = 1_793_000_000_000.0;
+        let outcome = ask_user(&mut host, &mut port, &args("今晚吃什么？"), now).await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(outcome.defer_until, Some(now + 300_000.0));
+        assert_eq!(port.sent.len(), 1, "问题应当作为一条普通消息发出");
+        let ask = host.conversations["group:42"].get("pendingAsk");
+        assert!(ask.is_object());
+        assert_eq!(ask.get("question").to_string_or_empty(), "今晚吃什么？");
+
+        // 入站回答由 inbound 消费；这里直接模拟它写回的字段。
+        let mut ask = host.conversations["group:42"].get("pendingAsk").clone();
+        ask.set("answer", Val::str("火锅"));
+        ask.set("answeredBy", Val::str("乙"));
+        ask.set("answeredAt", Val::Num(now + 1_000.0));
+        host.conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("pendingAsk", ask);
+
+        match settle_wait(&mut host, "group:42", now + 2_000.0) {
+            WaitSettle::Ready(outcome) => {
+                assert!(outcome.value.get("answered").is_true());
+                assert_eq!(outcome.value.get("answer").to_string_or_empty(), "火锅");
+                assert_eq!(outcome.value.get("answeredBy").to_string_or_empty(), "乙");
+                assert!(!outcome.value.get("timedOut").is_true());
+            }
+            WaitSettle::Later(until) => panic!("回答已到，不应继续等待: {until}"),
+        }
+        assert!(!host.conversations["group:42"].get("pendingAsk").is_object());
+    }
+
+    #[tokio::test]
+    async fn ask_user_times_out_without_answering() {
+        let mut host = host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let now = 1_793_000_000_000.0;
+        let outcome = ask_user(&mut host, &mut port, &args("在吗"), now).await;
+        assert!(!outcome.is_error);
+        match settle_wait(&mut host, "group:42", now + 300_001.0) {
+            WaitSettle::Ready(outcome) => {
+                assert!(!outcome.value.get("answered").is_true());
+                assert!(outcome.value.get("timedOut").is_true());
+            }
+            WaitSettle::Later(until) => panic!("已超时，不应继续等待: {until}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_stays_parked_until_the_deadline() {
+        let mut host = host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let now = 1_793_000_000_000.0;
+        let _ = ask_user(&mut host, &mut port, &args("在吗"), now).await;
+        match settle_wait(&mut host, "group:42", now + 1_000.0) {
+            WaitSettle::Later(until) => assert_eq!(until, now + 300_000.0),
+            WaitSettle::Ready(_) => panic!("还没人回答，不该返回结果"),
+        }
+    }
 }

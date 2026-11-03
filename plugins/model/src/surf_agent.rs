@@ -305,7 +305,7 @@ impl QqPort for KoviPort {
     }
 
     fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
-        if crate::config::get().engine() != crate::config::Engine::Surf {
+        if !crate::config::get().surf_rollout().tick_open() {
             return Box::pin(async { DeliverResult::Unsupported });
         }
         let bot = Arc::clone(&self.bot);

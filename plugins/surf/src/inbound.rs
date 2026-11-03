@@ -35,6 +35,34 @@ use crate::wake_trigger::{AddressMatcher, wake_priority_v2};
 const ROLE_RE: &str =
     "进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演";
 
+/// surfcore `command-spam.js`：`#` + ASCII 命令词，可带一段尾随文本。
+///
+/// `#B站#` 这类普通话题标签不会命中：`#` 后的第一个字符必须是 ASCII 字母/数字/下划线，
+/// 而 `#B站#` 的第二个字符不是分隔符。
+fn is_spam_command(text: &str) -> bool {
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix('#').or_else(|| text.strip_prefix('＃')) else {
+        return false;
+    };
+    let head_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .count();
+    if head_len == 0 || head_len > 24 {
+        return false;
+    }
+    let tail: Vec<char> = rest.chars().skip(head_len).collect();
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(separator) = tail.first() else {
+        return false;
+    };
+    let is_separator = separator.is_whitespace()
+        || matches!(separator, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?');
+    is_separator && tail.len() - 1 <= 80
+}
+
 #[derive(Clone, Debug)]
 pub struct HostCfg {
     pub owner_qq: String,
@@ -80,6 +108,8 @@ pub struct HostCfg {
     /// Write researched meanings onto slang rows. Never promotes a candidate
     /// to confirmed; that stays an owner action. Default off.
     pub slang_auto_apply: bool,
+    /// 群友的 `#短指令` 不唤醒、不回复（surfcore `socialV2.ignoreSpamCommands`）。
+    pub ignore_spam_commands: bool,
     /// 10-minute memory-card merge. Inbox stays inbox until this runs.
     pub memory_maintain: bool,
     /// Online history catch-up. Default on, matching surfcore, but only when
@@ -130,6 +160,7 @@ impl HostCfg {
             greeting_uin: String::new(),
             greeting_name: String::new(),
             slang_auto_apply: false,
+            ignore_spam_commands: true,
             memory_maintain: true,
             history_enabled: true,
             history_include_private: true,
@@ -149,6 +180,7 @@ impl HostCfg {
         self.greetings_enabled = rollout.greetings_enabled();
         self.history_enabled = rollout.history_enabled();
         self.slang_auto_apply = rollout.slang_auto_apply();
+        self.ignore_spam_commands = rollout.ignore_spam_commands();
     }
 }
 
@@ -594,6 +626,67 @@ impl Host {
         {
             return report(&key, Decision::Drop { reason: "empty" }, None, None);
         }
+        // 挂起中的提问：这条消息先当作回答消费掉（surfcore `handlePendingAnswer`）。
+        // `ownerOnly` 的提问只吃管理员消息；群友的话不吞，继续走正常处理。
+        {
+            let pending = self
+                .conversations
+                .get(&key)
+                .map(|st| st.get("pendingAsk"))
+                .filter(|ask| ask.is_object());
+            if let Some(ask) = pending {
+                let owner_only = ask.get("ownerOnly").is_true();
+                if (!owner_only || msg.is_owner) && !plain.is_empty() {
+                    let mut ask = ask.clone();
+                    ask.set("answer", Val::str(plain));
+                    ask.set("answeredBy", Val::str(msg.display_name.as_str()));
+                    ask.set("answeredAt", Val::Num(now));
+                    if let Some(st) = self.conversations.get_mut(&key) {
+                        st.set("pendingAsk", ask);
+                    }
+                    return report(&key, Decision::Ingest, None, None);
+                }
+            }
+        }
+        // 群里被刷屏的 `#sl` 这类短指令：非主人、非 @/引用，直接不唤醒/不回复。
+        // 普通话题标签（`#B站#`）不匹配这个形状，主人与明确指代一律放行。
+        if msg.kind == Kind::Group
+            && !msg.is_owner
+            && self.cfg.ignore_spam_commands
+            && !msg.quote_target_is_self
+            && !(self.matcher.is_direct_address(
+                &Val::str(plain),
+                &Val::str(msg.self_id.to_string()),
+                msg.kind.as_str(),
+                &self.pack.name.to_lowercase(),
+            ) || pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string()))
+            && is_spam_command(plain)
+        {
+            if self.audit_once("command-spam", &key, now, 600_000.0) {
+                self.audits.push((
+                    "owner-audit",
+                    owner_audit(
+                        "command.spam",
+                        &msg.user_id.to_string(),
+                        false,
+                        "spamCommand",
+                        "deny",
+                        false,
+                        "command-spam",
+                        &key,
+                        now,
+                    ),
+                ));
+            }
+            return report(
+                &key,
+                Decision::Drop {
+                    reason: "commandSpam",
+                },
+                None,
+                None,
+            );
+        }
         self.note_inbox(store, msg, &key, now);
         if msg.kind == Kind::Group {
             self.note_fish(&key, msg, now);
@@ -987,6 +1080,7 @@ impl Host {
         if stale {
             st.set("agentBusy", Val::Bool(false));
             st.set("pendingWait", Val::Null);
+            st.set("pendingAsk", Val::Null);
         }
         self.conversations.insert(key.to_string(), st);
         if stale {
@@ -1793,6 +1887,153 @@ mod tests {
             quote_target_is_self: false,
             sender_blocked: false,
         }
+    }
+
+    fn pending_ask(owner_only: bool, now: f64) -> Val {
+        Val::obj()
+            .with("question", "今晚吃什么？")
+            .with("ownerOnly", owner_only)
+            .with("at", now)
+            .with("timeoutMs", 300_000.0)
+            .with("answer", Val::Null)
+            .with("answeredBy", Val::Null)
+            .with("answeredAt", 0.0)
+    }
+
+    #[test]
+    fn pending_question_consumes_the_next_message_as_answer() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("pendingAsk", pending_ask(false, now));
+        h.conversations.insert("group:42".into(), conv);
+
+        let report = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "火锅"),
+            &mut store,
+            now + 1_000.0,
+        );
+        assert_eq!(report.decision, Decision::Ingest);
+        let ask = h.conversations["group:42"].get("pendingAsk");
+        assert_eq!(ask.get("answer").to_string_or_empty(), "火锅");
+        assert_eq!(ask.get("answeredBy").to_string_or_empty(), "乙");
+        assert!(ask.get("answeredAt").to_number() > 0.0);
+    }
+
+    #[test]
+    fn owner_only_question_does_not_consume_a_group_member_message() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("pendingAsk", pending_ask(true, now));
+        h.conversations.insert("group:42".into(), conv);
+
+        // 群友不消费：消息继续走正常处理。
+        let _ = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "火锅"),
+            &mut store,
+            now + 1_000.0,
+        );
+        assert!(
+            h.conversations["group:42"]
+                .get("pendingAsk")
+                .get("answeredAt")
+                .to_number()
+                == 0.0
+        );
+        // 主人可以回答。
+        let report = h.handle_message(
+            &msg(Kind::Group, 10001, "甲", "烧烤"),
+            &mut store,
+            now + 2_000.0,
+        );
+        assert_eq!(report.decision, Decision::Ingest);
+        assert_eq!(
+            h.conversations["group:42"]
+                .get("pendingAsk")
+                .get("answer")
+                .to_string_or_empty(),
+            "烧烤"
+        );
+    }
+
+    #[test]
+    fn spam_command_shape_matches_surfcore() {
+        for text in ["#sl", "＃sl", "#sl 你好", "#SL，再来一次", "#a_b 123"] {
+            assert!(is_spam_command(text), "{text}");
+        }
+        for text in [
+            "#B站#",
+            "#",
+            "#a".repeat(0).as_str(),
+            "sl",
+            "#这是一个中文标签",
+        ] {
+            assert!(!is_spam_command(text), "{text}");
+        }
+        assert!(
+            !is_spam_command("#abcdefghijklmnopqrstuvwxyz"),
+            "命令词超过 24"
+        );
+    }
+
+    #[test]
+    fn spam_commands_do_not_wake_non_owner() {
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut h = host(vec![0.9, 0.9, 0.9, 0.9]);
+
+        let spam = h.handle_message(&msg(Kind::Group, 10002, "乙", "#sl"), &mut store, now);
+        assert_eq!(
+            spam.decision,
+            Decision::Drop {
+                reason: "commandSpam"
+            }
+        );
+        let longer = h.handle_message(&msg(Kind::Group, 10002, "乙", "#sl 来点"), &mut store, now);
+        assert_eq!(
+            longer.decision,
+            Decision::Drop {
+                reason: "commandSpam"
+            }
+        );
+        // 普通话题标签不是指令。
+        let topic = h.handle_message(&msg(Kind::Group, 10002, "乙", "#B站#"), &mut store, now);
+        assert_ne!(
+            topic.decision,
+            Decision::Drop {
+                reason: "commandSpam"
+            }
+        );
+        // 主人发的照常处理。
+        let owner = h.handle_message(&msg(Kind::Group, 10001, "甲", "#sl"), &mut store, now);
+        assert_ne!(
+            owner.decision,
+            Decision::Drop {
+                reason: "commandSpam"
+            }
+        );
+        // 引用她时照常处理。
+        let mut quoted = msg(Kind::Group, 10002, "乙", "#sl");
+        quoted.quote_target_is_self = true;
+        let quoted = h.handle_message(&quoted, &mut store, now);
+        assert_ne!(
+            quoted.decision,
+            Decision::Drop {
+                reason: "commandSpam"
+            }
+        );
+        // 配置关掉后不拦。
+        h.cfg.ignore_spam_commands = false;
+        let off = h.handle_message(&msg(Kind::Group, 10002, "乙", "#sl"), &mut store, now);
+        assert_ne!(
+            off.decision,
+            Decision::Drop {
+                reason: "commandSpam"
+            }
+        );
     }
 
     #[test]

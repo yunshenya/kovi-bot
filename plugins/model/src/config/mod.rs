@@ -163,7 +163,7 @@ impl ModelConfig {
         &self.model
     }
 
-    /// 配置的社交引擎（`engine = "legacy" | "surf"`）。legacy 时入站链路完全不变。
+    /// 配置的社交引擎。legacy 已退役，现在只接受 `"surf"`。
     pub fn engine(&self) -> Engine {
         self.engine
     }

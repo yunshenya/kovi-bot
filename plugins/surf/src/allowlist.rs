@@ -77,6 +77,8 @@ pub const DEFAULT_DISABLED: &[&str] = &["qq_set_sticker_remark"];
 
 /// Harmless model-side tools the restrict guard allows by exact name.
 pub const SAFE_EXACT: &[&str] = &[
+    crate::search::WEB_SEARCH_TOOL,
+    crate::search::WEB_FETCH_TOOL,
     "ask_user_question",
     "todo_write",
     "compress",
@@ -91,10 +93,11 @@ pub const SAFE_EXACT: &[&str] = &[
 pub const REMINDER_TOOL: &str = "qq_set_reminder";
 
 pub fn canonical_name(name: &str) -> &str {
-    name.trim()
-        .strip_prefix("mcp__snowluma__")
-        .or_else(|| name.trim().strip_prefix("mcp__snowluma-host__"))
-        .unwrap_or(name.trim())
+    let name = name.trim();
+    name.strip_prefix("mcp__web-search-safe__")
+        .or_else(|| name.strip_prefix("mcp__snowluma__"))
+        .or_else(|| name.strip_prefix("mcp__snowluma-host__"))
+        .unwrap_or(name)
 }
 
 pub fn is_qq_tool(name: &str) -> bool {
@@ -111,7 +114,12 @@ pub fn offered_in_schema(name: &str) -> bool {
     if BALANCED_HIDDEN.contains(&name) || DEFAULT_DISABLED.contains(&name) {
         return false;
     }
-    if name == "ask_user_question" || name == "todo_write" || name == REMINDER_TOOL {
+    if name == "ask_user_question"
+        || name == "todo_write"
+        || name == REMINDER_TOOL
+        || name == crate::search::WEB_SEARCH_TOOL
+        || name == crate::search::WEB_FETCH_TOOL
+    {
         return true;
     }
     is_qq_tool(name)
@@ -133,5 +141,23 @@ mod tests {
         assert!(!offered_in_schema("qq_set_sticker_remark"));
         assert!(offered_in_schema("qq_send_message"));
         assert!(offered_in_schema(REMINDER_TOOL));
+    }
+
+    #[test]
+    fn web_search_is_allowed_under_both_names() {
+        assert_eq!(
+            canonical_name("mcp__web-search-safe__web_search"),
+            crate::search::WEB_SEARCH_TOOL
+        );
+        assert!(is_allowed("web_search"));
+        assert!(is_allowed("mcp__web-search-safe__web_search"));
+        assert!(offered_in_schema("web_search"));
+        assert!(offered_in_schema("mcp__web-search-safe__web_search"));
+        assert_eq!(
+            canonical_name("mcp__web-search-safe__web_fetch"),
+            crate::search::WEB_FETCH_TOOL
+        );
+        assert!(is_allowed("mcp__web-search-safe__web_fetch"));
+        assert!(offered_in_schema("web_fetch"));
     }
 }

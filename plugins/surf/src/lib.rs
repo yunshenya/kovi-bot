@@ -5,8 +5,8 @@
 //! `qq_wait_for_messages` instead of sleeping inside the session lock.
 //! P7 runs the background passes (purpose, reminders, slang candidates,
 //! memory maintenance, history catch-up) only when the caller sets
-//! `HostCfg::background` (`engine = "surf"`). P8 adds the gray-rollout stage
-//! and config stamps. `engine = "legacy"` still never enters those passes.
+//! `HostCfg::background`. P8 adds the gray-rollout stage and config stamps.
+//! The legacy engine was retired on 2026-11-03; surf is the only engine.
 //!
 //! Portions derived from surfcore (MIT); see `NOTICE`.
 
@@ -44,6 +44,7 @@ pub mod rng;
 pub mod role_card;
 pub mod rollout;
 pub mod runtime;
+pub mod search;
 pub mod send;
 pub mod sensitive;
 pub mod slang;

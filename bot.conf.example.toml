@@ -11,6 +11,7 @@ stage = "full"
 # greetings_enabled = false
 # history_enabled = true   # 安静试运行设 false
 # slang_auto_apply = false
+# ignore_spam_commands = true  # 群友的 #短指令 不唤醒（主人、@、引用放行）
 
 [identity]
 # 可选：canonical Yunxi PersonId。配置后优先用该 PersonId 的唯一 QQ ExternalIdentity
