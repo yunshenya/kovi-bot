@@ -44,7 +44,6 @@ use chrono::{Local, TimeZone};
 use kovi::serde_json::Value;
 use kovi::tokio::sync::{Mutex, Semaphore};
 use kovi::{Message, RuntimeBot};
-use reqwest::Client;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -64,12 +63,16 @@ pub(crate) use crate::host::llm::payload::{ModelPayload, ModelUsage, model_error
 pub(crate) use crate::host::llm::request::{
     ModelConf, apply_stream_usage_option, apply_thinking_mode, build_model_messages,
 };
-pub(crate) use crate::host::llm::transport::round_trip_model_request;
+#[cfg(test)]
+pub(crate) use crate::host::llm::transport::MODEL_CLIENT;
 #[cfg(test)]
 pub(crate) use crate::host::llm::transport::{
     MAX_NATIVE_TOOL_ARGUMENTS_BYTES, NativeToolCallDelta, append_stream_delta,
     extract_message_tool_calls, extract_stream_delta, finalize_native_tool_calls,
     model_attempt_count, parse_stream_line, read_model_payload, stream_idle_timeout,
+};
+pub(crate) use crate::host::llm::transport::{
+    compact_incident_text, round_trip_model_request, truncate_chars,
 };
 pub(crate) use crate::host::llm::wire::{
     BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, is_model_error_response,
@@ -104,9 +107,6 @@ static PRIVATE_HISTORY_ACCESS: LazyLock<Mutex<HashMap<i64, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const MAX_RUNTIME_CONVERSATIONS: usize = 512;
-pub(crate) const MAX_STREAM_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_MODEL_ERROR_BODY_BYTES: usize = 16 * 1024;
-pub(crate) const MODEL_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const EMPTY_REPLY_ALERT_WINDOW: Duration = Duration::from_secs(10 * 60);
 const VISION_FAILURE_RESPONSE_PREFIX: &str = "[[VISION_FAILURE]]";
 /// 发给主人的**系统通知**统一前缀。
@@ -168,13 +168,6 @@ pub(crate) async fn clear_group_runtime_data(group_id: i64) {
 }
 
 /// 复用连接池，并限制并发模型请求，避免高峰时把上游 API 和本机连接耗尽。
-pub(crate) static MODEL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .expect("模型 HTTP 客户端应可创建")
-});
 /// 流式响应"卡住"的判据：多少秒没有读到任何新数据就断掉重试。
 ///
 /// 为什么需要：线上 2026-09-15 19:27 与 19:28 两次 `status=200 terminal=parse_error`
@@ -185,7 +178,6 @@ pub(crate) static MODEL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 /// 为什么是 20 秒：当天**成功**的调用里最长 11.9 秒（还是重试那一趟），只有两次超过 5 秒；
 /// SSE 生成期间每个 delta 都是一次读取，正常不会出现 20 秒的静默。它同时管住首字节
 /// （第一次 `chunk()` 就是同一个等待），所以不必再单设 TTFB 预算。
-pub(crate) const MODEL_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const MODEL_CONCURRENCY_LIMIT: usize = 4;
 static MODEL_REQUEST_LIMIT: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MODEL_CONCURRENCY_LIMIT));
@@ -1326,15 +1318,6 @@ async fn register_incident(
     (should_notify, incident.count)
 }
 
-pub(crate) fn compact_incident_text(value: &str, max_chars: usize, empty: &str) -> String {
-    let compact = value.replace(['\r', '\n'], " ");
-    if compact.trim().is_empty() {
-        empty.to_string()
-    } else {
-        truncate_chars(compact.trim(), max_chars)
-    }
-}
-
 fn append_recall_history_notice(
     messages: &mut Vec<BotMemory>,
     recalled_messages: &[RecentBotMessage],
@@ -1634,18 +1617,6 @@ fn fallback_summary(previous_summary: Option<&str>, transcript: &str, max_chars:
     )
     .trim()
     .to_string()
-}
-
-pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    let mut truncated = value
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    truncated.push('…');
-    truncated
 }
 
 pub(crate) fn sanitize_scheduled_output(

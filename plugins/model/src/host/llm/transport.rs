@@ -7,18 +7,18 @@
 //! `model::utils` 里尚未搬走的几个小件（截断、事故文本、HTTP 客户端与四个常量）。
 //! 后两组是下一轮要拆掉的最后一层。
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use kovi::serde_json::{Map, Value};
+use reqwest::Client;
 use tracing::warn;
 
 use crate::host::llm::payload::{ModelCallFailure, ModelPayload, ModelUsage, extract_usage};
 use crate::host::llm::wire::NativeToolCall;
 use crate::model::thinking::{ThinkingReporter, strip_prompt_echo, strip_thinking_notices};
 use crate::model::utils::{
-    MAX_MODEL_ERROR_BODY_BYTES, MAX_STREAM_ENVELOPE_BYTES, MODEL_CLIENT, MODEL_ERROR_BODY_TIMEOUT,
-    MODEL_STREAM_IDLE_TIMEOUT, called_tool_names, compact_incident_text,
-    complete_truncated_json_object, offered_memory_search, truncate_chars,
+    called_tool_names, complete_truncated_json_object, offered_memory_search,
 };
 use crate::vision::extract_response_content;
 
@@ -769,4 +769,41 @@ pub(crate) fn extract_stream_delta(value: &Value) -> Option<&str> {
         .and_then(|choice| choice.get("delta"))
         .and_then(|delta| delta.get("content"))
         .and_then(Value::as_str)
+}
+
+pub(crate) const MAX_STREAM_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) const MAX_MODEL_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+pub(crate) const MODEL_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) const MODEL_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) static MODEL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("模型 HTTP 客户端应可创建")
+});
+
+pub(crate) fn compact_incident_text(value: &str, max_chars: usize, empty: &str) -> String {
+    let compact = value.replace(['\r', '\n'], " ");
+    if compact.trim().is_empty() {
+        empty.to_string()
+    } else {
+        truncate_chars(compact.trim(), max_chars)
+    }
+}
+
+pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut truncated = value
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    truncated.push('…');
+    truncated
 }
