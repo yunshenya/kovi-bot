@@ -94,6 +94,14 @@ fn write_token_file(path: &Path, token: &str) -> anyhow::Result<()> {
     let mut file = options
         .open(path)
         .map_err(|error| anyhow::anyhow!("无法写入 {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mode()` 只在**创建**时生效：已存在的 0644 空文件不会因为 open 自动收紧，
+        // 而这个文件装的是后台登录 Token，必须无条件 0600。
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| anyhow::anyhow!("无法收紧 {} 的权限: {error}", path.display()))?;
+    }
     file.write_all(token.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
         .map_err(|error| anyhow::anyhow!("无法写入 {}: {error}", path.display()))?;
@@ -102,7 +110,7 @@ fn write_token_file(path: &Path, token: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_token;
+    use super::{generate_token, write_token_file};
 
     #[test]
     fn generated_tokens_are_long_and_unique() {
@@ -111,5 +119,33 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(first, second);
+    }
+
+    /// Token 文件即使已经以 0644 存在，写入后也必须是 0600。
+    ///
+    /// 变异：删掉 `file.set_permissions(...)` ⇒ 本用例红（`mode()` 只在创建时生效）。
+    #[cfg(unix)]
+    #[test]
+    fn token_file_is_owner_only_even_when_it_already_existed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("kovi-token-perms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(".yunxi-admin-token");
+        std::fs::write(&path, "").expect("seed");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("seed mode");
+
+        write_token_file(&path, "secret-token").expect("write token");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "token 文件必须是 0600，实际 {mode:o}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "secret-token\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
