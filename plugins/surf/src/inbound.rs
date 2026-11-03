@@ -1868,6 +1868,48 @@ mod tests {
         assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
     }
 
+    /// 忙碌期间到达的消息被压进 `pendingWakeReasons`；回合结束后必须释放。
+    ///
+    /// 变异：把 `release_deferred_wakes` 里 `agentBusy` 的早退去掉（忙碌时也释放）
+    /// 或清空队列后不写 `pendingWakeReason`，都会让这条红。
+    #[test]
+    fn deferred_wakes_are_released_only_after_the_agent_stops() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set("agentBusy", Val::Bool(true));
+        st.set(
+            "pendingWakeReasons",
+            Val::Arr(vec![Val::str("atMention"), Val::str("private")]),
+        );
+        h.conversations.insert("private:10001".into(), st);
+
+        // 回合还在跑：不释放，继续留在队列里。
+        h.release_deferred_wakes(5_000.0);
+        let got = h.conversations.get("private:10001").unwrap();
+        assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+        assert_eq!(
+            got.get("pendingWakeReasons").as_array().map(|a| a.len()),
+            Some(2)
+        );
+
+        // 回合结束：只保留优先级最高的一条（private = 100 > atMention = 90），
+        // 并把它变成到期的 pendingWakeReason，供 pump 使用。
+        h.conversations
+            .get_mut("private:10001")
+            .expect("会话应存在")
+            .set("agentBusy", Val::Bool(false));
+        h.release_deferred_wakes(6_000.0);
+        let got = h.conversations.get("private:10001").unwrap();
+        assert_eq!(got.get("pendingWakeReason").to_string_or_empty(), "private");
+        assert_eq!(got.get("pendingWakeDueAt").to_number(), 6_000.0);
+        assert!(
+            got.get("pendingWakeReasons")
+                .as_array()
+                .is_some_and(|reasons| reasons.is_empty())
+        );
+    }
+
     fn host(rng: Vec<f64>) -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);

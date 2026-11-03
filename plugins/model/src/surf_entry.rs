@@ -366,25 +366,35 @@ async fn drive_chain(
         if first.is_none() {
             first = Some(finished);
         }
-        if !chain {
-            break;
-        }
+        // 忙碌期间到达的消息被 `schedule` 压进 `pendingWakeReasons`；回合结束时
+        // **无论是不是链式唤醒**都必须把它翻译成 `pendingWakeReason`。后台的
+        // 主动开口/问候回合走 `chain=false`，以前在这里直接 break，于是那段时间
+        // 收到的消息要等下一条消息才会被处理。
         let next = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
                 return first;
             };
             session.host.release_deferred_wakes(now_ms());
-            match session.pump(now_ms()).await {
-                Ok(reports) => reports
-                    .into_iter()
-                    .find_map(|report| report.prompt.map(|prompt| (report.key, prompt))),
-                Err(error) => {
-                    warn!("surf: 忙碌期间暂存唤醒失败: {error}");
-                    None
+            if chain {
+                match session.pump(now_ms()).await {
+                    Ok(reports) => reports
+                        .into_iter()
+                        .find_map(|report| report.prompt.map(|prompt| (report.key, prompt))),
+                    Err(error) => {
+                        warn!("surf: 忙碌期间暂存唤醒失败: {error}");
+                        None
+                    }
                 }
+            } else {
+                // 非链式回合不在这里继续起下一轮；`background_once` 会在本 tick
+                // 末尾统一 `drive_idle_wakes`，把已释放的唤醒交给同一条链路。
+                None
             }
         };
+        if !chain {
+            break;
+        }
         match next {
             Some((next_key, next_prompt)) => {
                 key = next_key;
@@ -761,7 +771,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
     };
     drive_idle_wakes(Arc::clone(&bot)).await;
     if let Some(greeting) = greeting {
-        let report = drive_chain(bot, greeting.key, greeting.prompt, false).await;
+        let report = drive_chain(Arc::clone(&bot), greeting.key, greeting.prompt, false).await;
         let mut slot = session_slot().lock().await;
         if let Some(session) = slot.as_mut() {
             if report.is_some() {
@@ -774,6 +784,10 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             }
         }
     }
+    // 问候回合也是 `chain=false`：它结束时只把忙碌期间的消息翻译成
+    // `pendingWakeReason`，不会自己继续跑。这里再 pump 一次，把这些唤醒交给
+    // 同一条 agent 链路，而不是等下一次 60 秒 tick。
+    drive_idle_wakes(Arc::clone(&bot)).await;
 }
 
 async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
