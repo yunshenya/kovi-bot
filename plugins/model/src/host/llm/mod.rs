@@ -6,6 +6,7 @@
 //! `model::utils` 里，因为它们还牵着请求构造、流式解析与用量记账；等那部分
 //! 一起搬过来，这里就没有转发了。
 
+pub(crate) mod health;
 pub(crate) mod request;
 pub(crate) mod wire;
 

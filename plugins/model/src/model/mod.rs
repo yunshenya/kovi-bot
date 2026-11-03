@@ -20,7 +20,8 @@ mod message_transport;
 mod model_gateway;
 mod private;
 pub(crate) mod prompt_prefix;
-pub(crate) mod provider_health;
+// 供应商健康计数已搬到 `host::llm::health`；这里保留原名给 legacy 调用点。
+pub(crate) use crate::host::llm::health as provider_health;
 mod recall;
 pub(crate) mod relevance;
 pub(crate) mod reply;
