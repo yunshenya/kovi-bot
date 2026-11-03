@@ -377,50 +377,53 @@ fn commit_text(
     stamp: f64,
     extra: Option<Val>,
 ) {
-    let Some(st) = host.conversations.get_mut(key) else {
-        return;
-    };
-    move_reservation(st, reply_at);
-    let shown = truncate_text(&Val::str(text), &Val::Num(200.0));
-    let mut msg = Val::obj()
-        .with("sender", "我")
-        .with("text", shown.as_str())
-        .with("plain", shown.as_str())
-        .with("tail", shown.as_str())
-        .with("quoteTargetIsSelf", false)
-        .with("isOwner", true)
-        .with("ownerLabel", "我")
-        .with("isSelf", true)
-        .with("time", stamp)
-        .with("media", Val::Arr(vec![]))
-        .with("hasMedia", false)
-        .with("forwardIds", Val::Arr(vec![]))
-        .with("hasForward", false);
-    if let Some(id) = message_id {
-        msg.set("messageId", Val::str(id.to_string()));
-    }
-    if let Some(Val::Obj(entries)) = extra {
-        for (name, value) in entries {
-            msg.set(&name, value);
+    {
+        let Some(st) = host.conversations.get_mut(key) else {
+            return;
+        };
+        move_reservation(st, reply_at);
+        let shown = truncate_text(&Val::str(text), &Val::Num(200.0));
+        let mut msg = Val::obj()
+            .with("sender", "我")
+            .with("text", shown.as_str())
+            .with("plain", shown.as_str())
+            .with("tail", shown.as_str())
+            .with("quoteTargetIsSelf", false)
+            .with("isOwner", true)
+            .with("ownerLabel", "我")
+            .with("isSelf", true)
+            .with("time", stamp)
+            .with("media", Val::Arr(vec![]))
+            .with("hasMedia", false)
+            .with("forwardIds", Val::Arr(vec![]))
+            .with("hasForward", false);
+        if let Some(id) = message_id {
+            msg.set("messageId", Val::str(id.to_string()));
+        }
+        if let Some(Val::Obj(entries)) = extra {
+            for (name, value) in entries {
+                msg.set(&name, value);
+            }
+        }
+        let mut recent = array(st.get("recentMessages"));
+        recent.push(msg);
+        let cap = CONTEXT_RECENT_LIMIT as usize;
+        if recent.len() > cap {
+            recent = recent.split_off(recent.len() - cap);
+        }
+        st.set("recentMessages", Val::Arr(recent));
+        st.set("lastAiReplyAt", Val::Num(reply_at));
+        st.set("lastActionAt", Val::Num(reply_at));
+        st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
+        st.set("preSleepWaitObservedAt", Val::Num(0.0));
+        st.set("preSleepWaitAccumMs", Val::Num(0.0));
+        if let Val::Obj(_) = st.get("wakeConfig") {
+            let mut wake = st.get("wakeConfig").clone();
+            wake.set("noActionCount", Val::Num(0.0));
+            st.set("wakeConfig", wake);
         }
     }
-    let mut recent = array(st.get("recentMessages"));
-    recent.push(msg);
-    let cap = CONTEXT_RECENT_LIMIT as usize;
-    if recent.len() > cap {
-        recent = recent.split_off(recent.len() - cap);
-    }
-    st.set("recentMessages", Val::Arr(recent));
-    st.set("lastAiReplyAt", Val::Num(reply_at));
-    st.set("lastActionAt", Val::Num(reply_at));
-    st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
-    st.set("preSleepWaitObservedAt", Val::Num(0.0));
-    st.set("preSleepWaitAccumMs", Val::Num(0.0));
-    if let Val::Obj(_) = st.get("wakeConfig") {
-        let mut wake = st.get("wakeConfig").clone();
-        wake.set("noActionCount", Val::Num(0.0));
-        st.set("wakeConfig", wake);
-    }
+    host.arm_reply_check(key, reply_at);
 }
 
 fn fail_one(host: &mut Host, key: &str, kind: &str, error: &str, now: f64) {

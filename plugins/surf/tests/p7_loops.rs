@@ -451,7 +451,7 @@ fn greetings_stay_off_unless_the_flag_is_set() {
 }
 
 #[test]
-fn history_catchup_appends_missed_rows_and_arms_a_wake() {
+fn history_catchup_stores_ambient_lines_without_waking() {
     let now = 1_800_000_000_000.0;
     let mut host = host();
     let mut st = new_conversation(&host.pack);
@@ -521,7 +521,7 @@ fn history_catchup_appends_missed_rows_and_arms_a_wake() {
             total: 2.0,
         }
     );
-    assert!(applied.batch_wait_ms.unwrap() >= 1_000.0);
+    assert!(applied.batch_wait_ms.is_none());
     let st = host.conversations.get("group:42").unwrap();
     let unread = st.get("unread").as_array().unwrap();
     assert_eq!(unread.len(), 1);
@@ -535,6 +535,44 @@ fn history_catchup_appends_missed_rows_and_arms_a_wake() {
             .any(|message| message.get("messageId").as_str() == Some("self")
                 && message.get("isSelf").is_true())
     );
+}
+
+#[test]
+fn history_catchup_arms_a_wake_when_the_missed_line_calls_her() {
+    let now = 1_800_000_000_000.0;
+    let mut host = host();
+    let mut st = new_conversation(&host.pack);
+    st.set("bootstrapSent", Val::Bool(true));
+    host.conversations.insert("group:42".into(), st);
+    let raw = Val::obj().with(
+        "messages",
+        Val::Arr(vec![
+            Val::obj()
+                .with("message_id", "named")
+                .with("time", (now - 20_000.0) / 1000.0)
+                .with("user_id", "10002")
+                .with("sender", Val::obj().with("nickname", "甲"))
+                .with(
+                    "message",
+                    Val::Arr(vec![
+                        Val::obj()
+                            .with("type", "text")
+                            .with("data", Val::obj().with("text", "芸汐在吗")),
+                    ]),
+                ),
+        ]),
+    );
+    let applied = loops::apply_history(&mut host, "group:42", &raw, now - 3_600_000.0, now);
+    assert!(applied.batch_wait_ms.unwrap() >= 1_000.0);
+    let unread = host
+        .conversations
+        .get("group:42")
+        .unwrap()
+        .get("unread")
+        .as_array()
+        .unwrap();
+    assert_eq!(unread[0].get("messageId").as_str(), Some("named"));
+    assert_eq!(unread[0].get("plain").as_str(), Some("芸汐在吗"));
 }
 
 #[test]

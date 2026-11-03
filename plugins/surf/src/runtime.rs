@@ -14,6 +14,7 @@ use crate::closure;
 use crate::constants;
 use crate::fish_guard::{self, FishGuardConfig};
 use crate::js::Val;
+use crate::pacing;
 use crate::persona::RolePack;
 use crate::rng::Rng;
 use crate::wake_trigger::AddressMatcher;
@@ -193,8 +194,10 @@ impl SurfRuntime {
         if let Some(r) = closure::reopen_closure(&st.closure, &Val::Undefined, now) {
             st.closure = r;
         }
-        // M16: first message bootstraps.
-        if !st.bootstrap_sent {
+        // First addressed line bootstraps. Cold group traffic does not.
+        let at_self = pacing::segment_mentions_self(&m.segments, &m.self_id.to_string());
+        let addressed = m.kind != Kind::Group || directed || at_self;
+        if !st.bootstrap_sent && addressed {
             st.bootstrap_sent = true;
             return Decision::Wake {
                 reason: "bootstrap".into(),
@@ -220,10 +223,19 @@ impl SurfRuntime {
         );
         match reason {
             None => Decision::Ingest,
+            Some(reason) if !st.bootstrap_sent && pacing::cold_bootstrap_skips(&reason) => {
+                Decision::Ingest
+            }
             Some(reason) if closure::closure_suppresses_wake(&st.closure, Some(&reason), now) => {
                 Decision::Blocked {
                     gate: "closureCooldown",
                     detail: reason,
+                }
+            }
+            Some(_reason) if !st.bootstrap_sent => {
+                st.bootstrap_sent = true;
+                Decision::Wake {
+                    reason: "bootstrap".into(),
                 }
             }
             Some(reason) => Decision::Wake { reason },
@@ -269,7 +281,10 @@ mod tests {
 
     #[test]
     fn decision_sequence() {
-        let mut rt = SurfRuntime::new(&RolePack::yunxi(), Box::new(SeqRng::new(vec![0.9, 0.01])));
+        let mut rt = SurfRuntime::new(
+            &RolePack::yunxi(),
+            Box::new(SeqRng::new(vec![0.9, 0.9, 0.01])),
+        );
         let now = 1_793_000_000_000.0;
         let mut blocked = msg(Kind::Group, 10001, "甲", "hi");
         blocked.sender_blocked = true;
@@ -288,13 +303,9 @@ mod tests {
             Decision::Drop { reason: "empty" }
         );
         let first = rt.on_message(&msg(Kind::Group, 10001, "甲", "今天好热"), now);
-        assert_eq!(
-            first,
-            Decision::Wake {
-                reason: "bootstrap".into()
-            }
-        );
-        // probability draw 0.9 ≥ 0.05 → no wake
+        assert_eq!(first, Decision::Ingest);
+        assert!(!rt.conversations.get("group:42").unwrap().bootstrap_sent);
+        // probability draw 0.9 ≥ 0.05 → no wake, and it must not introduce her
         assert_eq!(
             rt.on_message(&msg(Kind::Group, 10002, "乙", "嗯嗯"), now),
             Decision::Ingest
@@ -302,7 +313,7 @@ mod tests {
         assert_eq!(
             rt.on_message(&msg(Kind::Group, 10002, "乙", "芸汐在吗"), now),
             Decision::Wake {
-                reason: "nameMention".into()
+                reason: "bootstrap".into()
             }
         );
         // probability draw 0.01 < 0.05 → probability wake
@@ -333,7 +344,7 @@ mod tests {
         let mut rt = SurfRuntime::new(&RolePack::yunxi(), Box::new(SeqRng::new(vec![0.0])));
         let now = 1_793_000_000_000.0;
         assert!(matches!(
-            rt.on_message(&msg(Kind::Group, 10001, "甲", "a"), now),
+            rt.on_message(&msg(Kind::Group, 10001, "甲", "芸汐在吗"), now),
             Decision::Wake { .. }
         ));
         rt.conversations.get_mut("group:42").unwrap().closure = Val::obj()

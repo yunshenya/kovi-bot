@@ -215,7 +215,7 @@ async fn quote_self_keeps_reply_id_and_uses_local_text_when_present() {
 #[tokio::test(flavor = "multi_thread")]
 async fn image_quote_summary_and_bytes_still_attach() {
     let mut host = host();
-    let mut msg = message(Kind::Group, 42, 10002, "看这张", false);
+    let mut msg = message(Kind::Group, 42, 10002, "芸汐看这张", false);
     msg.message_id = 8;
     msg.segments = Val::Arr(vec![
         Val::obj()
@@ -223,7 +223,7 @@ async fn image_quote_summary_and_bytes_still_attach() {
             .with("data", Val::obj().with("id", 77_i64)),
         Val::obj()
             .with("type", "text")
-            .with("data", Val::obj().with("text", "看这张")),
+            .with("data", Val::obj().with("text", "芸汐看这张")),
     ]);
     let (key, prompt, now) = wake(&mut host, &msg);
     let mut port = surf::qq_port::MapPort::default();

@@ -33,6 +33,7 @@ pub mod memory_card;
 pub mod memory_fold;
 pub mod model_view;
 pub mod outbound;
+pub mod pacing;
 pub mod persona;
 pub mod persona_layers;
 pub mod pg;

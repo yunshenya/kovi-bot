@@ -533,6 +533,10 @@ fn account_tool(
     if outcome.closed_turn {
         state.closed = true;
     }
+    if outcome.settle_turn {
+        state.closed = true;
+        state.halt = true;
+    }
     log_result(
         host,
         &state.key,

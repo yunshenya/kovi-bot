@@ -785,6 +785,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             loops::plan_greeting(&mut session.host, now_ms())
         })
     };
+    drive_idle_wakes(Arc::clone(&bot)).await;
     if let Some(greeting) = greeting {
         let report = drive_chain(bot, greeting.key, greeting.prompt, false).await;
         let mut slot = session_slot().lock().await;
@@ -798,6 +799,40 @@ async fn background_once(bot: Arc<RuntimeBot>) {
                 warn!("surf: 问候状态落库失败: {error}");
             }
         }
+    }
+}
+
+async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
+    if !surf_tick_open() {
+        return;
+    }
+    let prompts = {
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        session.host.cfg.background = true;
+        match session.pump(now_ms()).await {
+            Ok(reports) => reports
+                .into_iter()
+                .filter_map(|report| {
+                    info!("{}", describe_report(&report));
+                    report.prompt.map(|prompt| (report.key, prompt))
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                warn!("surf: 定时唤醒失败: {error}");
+                Vec::new()
+            }
+        }
+    };
+    for (key, prompt) in prompts {
+        info!(
+            "[surf] {} wake prompt ready ({} chars), entering agent loop",
+            key,
+            prompt.chars().count()
+        );
+        drive_chain(Arc::clone(&bot), key, prompt, true).await;
     }
 }
 

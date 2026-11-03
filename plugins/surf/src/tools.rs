@@ -20,6 +20,7 @@ use crate::inbound::Host;
 use crate::js::{self, Val};
 use crate::memory_card::iso;
 use crate::model_view::compact_model_message;
+use crate::pacing;
 use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
 use crate::send::compute_gaps_v2;
 use crate::sensitive::is_sensitive;
@@ -41,6 +42,9 @@ pub struct ToolOutcome {
     pub is_error: bool,
     pub sent_held: bool,
     pub closed_turn: bool,
+    /// Stop the agent loop after this tool. Used when wake config has been
+    /// adjusted enough times that another call would only spin.
+    pub settle_turn: bool,
     /// When set, the agent loop parks and does not show `value` to the model
     /// until [`settle_wait`] runs at this clock time (or a new inbound wakes it).
     pub defer_until: Option<f64>,
@@ -71,6 +75,7 @@ impl ToolOutcome {
             is_error,
             sent_held,
             closed_turn,
+            settle_turn: false,
             defer_until: None,
         }
     }
@@ -211,7 +216,11 @@ fn schema_of(name: &str) -> Schema {
         "qq_set_wake_config" => {
             props.push(("config", "object", "唤醒配置"));
             props.push(("throughSeq", "number", "可同时确认已读"));
-            ("设置下一次唤醒。", &["key", "token", "config"], props)
+            (
+                "设置下一次唤醒。同一回合最多调用两次；返回 ok 后不要再调用。被沉睡前观察拒绝时改 qq_wait_for_messages 或 qq_close_conversation，不要连续改配置。",
+                &["key", "token", "config"],
+                props,
+            )
         }
         "qq_close_conversation" => {
             props.push(("summary", "string", "这次收在哪"));
@@ -409,6 +418,18 @@ fn hold(
     book_action: bool,
 ) -> ToolOutcome {
     let count = messages.len().max(1) as f64;
+    if key.starts_with("group:")
+        && let Some(st) = host.conversations.get(key)
+        && let Some(block) = pacing::unsolicited_send_block(
+            st,
+            &host.matcher,
+            &host.cfg.self_user_id,
+            &host.pack.name,
+            now,
+        )
+    {
+        return ToolOutcome::err(block);
+    }
     if let Some(block) = fish_block(host, key, now) {
         return ToolOutcome::err(block);
     }
@@ -1028,6 +1049,7 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         is_error: false,
         sent_held: false,
         closed_turn: true,
+        settle_turn: false,
         defer_until: None,
     }
 }
@@ -1295,7 +1317,9 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     if next.get("infinite").is_true() {
         next.set("sleepUntil", Val::Null);
         if !has_trigger(next.get("triggers")) {
-            return ToolOutcome::err(
+            return settle_err(
+                host,
+                &key,
                 "无限期潜水必须至少保留一个唤醒条件（@/名字/拍一拍/关键词/提问/anyMessage/概率>0），否则 AI 可能永眠",
             );
         }
@@ -1317,11 +1341,16 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         && !next.get("triggers").get("anyMessage").is_true();
     if sleeping && pre_sleep_blocked(host, &key, now) {
         let mins = (pre_sleep_remaining(host, &key, now) / 60_000.0).ceil();
-        return ToolOutcome::err(format!(
-            "还不能立刻设置潜水/下一次唤醒：还需等待约 {mins} 分钟无新消息，或调用 qq_wait_for_messages(timeoutMs={}) 完成一次沉睡前观察。",
-            js::num_to_string(PRE_SLEEP_WAIT_MS)
-        ));
+        return settle_err(
+            host,
+            &key,
+            format!(
+                "还不能立刻设置潜水/下一次唤醒：还需等待约 {mins} 分钟无新消息，或调用 qq_wait_for_messages(timeoutMs={}) 完成一次沉睡前观察。不要反复调用 qq_set_wake_config。",
+                js::num_to_string(PRE_SLEEP_WAIT_MS)
+            ),
+        );
     }
+    let settle = wake_touch(host, &key);
     let st = host.conversations.get_mut(&key).unwrap();
     if let Some(through) = through {
         acknowledge(st, Some(through));
@@ -1332,16 +1361,43 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     st.set("wakeConfig", next.clone());
     st.set("lastActionAt", Val::Num(now));
     st.set("wakeConfigMissCount", Val::Num(0.0));
+    pacing::clear_reply_check(st);
+    st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
+    st.set("preSleepWaitObservedAt", Val::Num(0.0));
+    st.set("preSleepWaitAccumMs", Val::Num(0.0));
+    let note = if settle {
+        "唤醒配置已保存，本回合结束。不要再调用 qq_set_wake_config。"
+    } else {
+        "唤醒配置已保存。不要再调用 qq_set_wake_config；想说的话说完就结束本回合。"
+    };
     ToolOutcome {
         value: Val::obj()
             .with("ok", true)
             .with("key", key)
+            .with("settled", settle)
+            .with("note", note)
             .with("wakeConfig", next),
         is_error: false,
         sent_held: false,
         closed_turn: true,
+        settle_turn: settle,
         defer_until: None,
     }
+}
+
+fn wake_touch(host: &mut Host, key: &str) -> bool {
+    let st = host.conversations.get_mut(key).unwrap();
+    let touches = st.get("wakeConfigTouches").to_number() + 1.0;
+    st.set("wakeConfigTouches", Val::Num(touches));
+    touches >= pacing::WAKE_CONFIG_TOUCHES
+}
+
+fn settle_err(host: &mut Host, key: &str, message: impl Into<String>) -> ToolOutcome {
+    let settle = wake_touch(host, key);
+    let mut outcome = ToolOutcome::err(message);
+    outcome.settle_turn = settle;
+    outcome.closed_turn = settle;
+    outcome
 }
 
 fn finite_number(v: &Val) -> Option<f64> {
@@ -1453,6 +1509,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     wc.set("noActionCount", Val::Num(0.0));
     st.set("wakeConfig", wc);
     st.set("wakeConfigMissCount", Val::Num(0.0));
+    pacing::clear_reply_check(st);
     let summary = record.summary.clone();
     ToolOutcome {
         value: Val::obj()
@@ -1468,6 +1525,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         is_error: false,
         sent_held: false,
         closed_turn: true,
+        settle_turn: false,
         defer_until: None,
     }
 }
@@ -1572,6 +1630,7 @@ fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let st = host.conversations.get_mut(&key).unwrap();
     st.set("waitStreakCount", Val::Num(streak));
     st.set("waitStreakAt", Val::Num(now));
+    pacing::clear_reply_check(st);
     match plan {
         WaitPlan::Park { until } => {
             st.set("pendingWait", spec_value(&spec));
@@ -1718,7 +1777,22 @@ fn finish_wait(host: &mut Host, key: &str, spec: &WaitSpec, now: f64) -> ToolOut
             quiet && incoming > 0.0 && now - incoming >= PRE_SLEEP_WAIT_MS
         };
     let pre_attempt = !spec.reply && spec.timeout >= PRE_SLEEP_WAIT_MS;
+    let moved_on = key.starts_with("group:")
+        && pacing::wait_batch_moved_on(
+            &pending,
+            &host.matcher,
+            &host.cfg.self_user_id,
+            &host.pack.name,
+        );
+    let wake_reason = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("lastWakeReason").to_string_or_empty())
+        .unwrap_or_default();
     let st = host.conversations.get_mut(key).unwrap();
+    if moved_on && pacing::soft_chime(&wake_reason) {
+        st.set("pacingSpeakHold", Val::Bool(true));
+    }
     if arrived {
         st.set("waitStreakCount", Val::Num(0.0));
     }
@@ -1761,12 +1835,17 @@ fn finish_wait(host: &mut Host, key: &str, spec: &WaitSpec, now: f64) -> ToolOut
         .with("lastMessageUnfinished", last_unfinished)
         .with(
             "note",
-            if waited > 0.0 {
+            if moved_on {
+                "等待期间群里又聊了好几条，而且这些新消息没有在叫你。不要逐条补评已经翻篇的内容；只回当初叫你的那一件，或者直接收尾。"
+            } else if waited > 0.0 {
                 "等待已结束。这段时间没有占着会话锁。"
             } else {
                 "静默已满足，未挂起等待。"
             },
         );
+    if moved_on {
+        value.set("staleTopic", Val::Bool(true));
+    }
     if !spec.reply {
         let remaining = if pre_sleep_blocked(host, key, now) {
             pre_sleep_remaining(host, key, now)

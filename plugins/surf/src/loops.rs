@@ -985,6 +985,7 @@ pub fn apply_history(
         &existing,
         &host.cfg.deny_users,
     );
+    let addressed = history_calls_for_her(host, key, &picked);
     let Some(st) = host.conversations.get_mut(key) else {
         return HistoryApply {
             summary: HistorySummary {
@@ -1009,7 +1010,7 @@ pub fn apply_history(
         candidates.len() as f64,
         &owner_label,
     );
-    let wake = summary.incoming > 0.0 && config.wake;
+    let wake = summary.incoming > 0.0 && config.wake && addressed;
     let batch_wait_ms = if wake {
         host.arm_wake(key, "history", now)
     } else {
@@ -1019,6 +1020,25 @@ pub fn apply_history(
         summary,
         batch_wait_ms,
     }
+}
+
+fn history_calls_for_her(host: &Host, key: &str, picked: &[Val]) -> bool {
+    let incoming = |message: &Val| !message.get("isSelf").is_true();
+    if key.starts_with("private:") {
+        return picked.iter().any(incoming);
+    }
+    let nickname = host.pack.name.to_lowercase();
+    let self_id = host.cfg.self_user_id.as_str();
+    picked.iter().any(|message| {
+        incoming(message)
+            && (message.get("atSelf").is_true()
+                || host.matcher.is_direct_address(
+                    message.get("text"),
+                    &Val::str(self_id),
+                    "group",
+                    &nickname,
+                ))
+    })
 }
 
 fn existing_ids(host: &Host, key: &str) -> Vec<String> {

@@ -482,13 +482,13 @@ fn initial_line(key: &str, reason: &str, text: &str) -> String {
 fn reason_tail(key: &str, reason: &str) -> String {
     match reason {
         "bootstrap" => format!(
-            "【引导唤醒】你已接入 QQ 会话 {key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态；有待回应的消息先按首回复节奏处理，最后才用 qq_set_wake_config 设置你希望如何被唤醒。"
+            "【引导唤醒】你已接入 QQ 会话 {key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态。\n群聊里只有有人 @ 你、叫你的名字、引用你、或这句话明显是在对你说时才回复；没人叫你就不要接话，也不要评价没头没尾的闲聊。用 qq_mark_read 或一次 qq_set_wake_config 结束。私聊可以正常回。\nqq_set_wake_config 返回后不要再调用。"
         ),
         "timeout" => format!(
             "【唤醒】{key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。"
         ),
         "replyCheck" => format!(
-            "【回复检查】{key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n先看有没有人回。如果没人回，这段对话可能已经自然结束：不用硬补一句，也不用为了收尾去等 5 分钟沉睡前观察——直接判断，还有想说的就回，没有就 qq_close_conversation 自然收尾（不是潜水，唤醒配置不变）。如果有人回你，先看【对话收尾判断】再决定接不接；需要确认对方是否说完，用 qq_wait_for_messages(purpose=\"reply\")。"
+            "【回复检查】{key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n先看有没有人回你。如果没人回，或者群里已经自己往下聊了，不要把旧话题再评一遍，也不用为了收尾去等 5 分钟——直接 qq_close_conversation 自然收尾（不是潜水，唤醒配置不变）。如果有人在回你，先看【对话收尾判断】再决定接不接；需要确认对方是否说完，用 qq_wait_for_messages(purpose=\"reply\")。"
         ),
         "proactiveCheck" => format!(
             "【主动机会】{key}\n原因：群里已经安静了一段时间，这是一次你可以主动冒泡的机会。\n优先主动开个话题、追问上次没聊完的事、分享一个刚想到的想法；如果一时想不到，可以用 mcp__web-search-safe__web_search 搜一下当前热点/时事/网络热梗，再结合记忆里的群友兴趣挑一个自然角度。只要内容自然，就大胆开口；如果实在没话想说，再安静收尾（qq_mark_read 或 qq_set_wake_config）。"
@@ -616,7 +616,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     );
     let pre = PRE_SLEEP_WAIT_MS;
     let pre_line = format!(
-        "【沉睡前强制等待】这是决定**潜水**时的步骤，不是首回复的前置条件，也不是自然收尾（qq_close_conversation）的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs={pre}) 完成一次沉睡前观察；回复前 purpose=\"reply\" 的短静默不能代替这次完整观察。若 {} 分钟内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。如果返回里带 preSleepWaitRemainingMs，就按剩余时间继续等待。\n\n",
+        "【沉睡前强制等待】这是决定**潜水**时的步骤，不是首回复的前置条件，也不是自然收尾（qq_close_conversation）的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs={pre}) 完成一次沉睡前观察；回复前 purpose=\"reply\" 的短静默不能代替这次完整观察。若 {} 分钟内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。如果返回里带 preSleepWaitRemainingMs，就按剩余时间继续等待。qq_set_wake_config 同一回合最多两次，返回 ok 或被拒绝后都不要连续再调；要结束就 qq_close_conversation。\n\n",
         js::round(pre / 60_000.0)
     );
     let base = format!(
