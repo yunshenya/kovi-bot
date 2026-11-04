@@ -70,17 +70,13 @@ async fn repeated_wake_config_stops_the_turn() {
     let prompt = fired[0].prompt.clone().unwrap();
     let key = fired[0].key.clone();
     let tok = token(&host);
-    let config = json!({
-        "mode": "active",
-        "triggers": { "atMention": true, "nameMention": true }
-    });
     let mut completer = Scripted {
         turns: vec![
             Completion {
                 content: String::new(),
                 tool_calls: vec![call(
                     "1",
-                    json!({"key": key, "token": tok, "config": config}),
+                    json!({"key": key, "token": tok, "active": true, "atMention": true, "nameMention": true}),
                 )],
                 finish_reason: Some("tool_calls".into()),
                 usage: None,
@@ -90,7 +86,7 @@ async fn repeated_wake_config_stops_the_turn() {
                 content: String::new(),
                 tool_calls: vec![call(
                     "2",
-                    json!({"key": key, "token": tok, "config": config}),
+                    json!({"key": key, "token": tok, "active": true, "atMention": true, "nameMention": true}),
                 )],
                 finish_reason: Some("tool_calls".into()),
                 usage: None,
@@ -100,7 +96,7 @@ async fn repeated_wake_config_stops_the_turn() {
                 content: String::new(),
                 tool_calls: vec![call(
                     "3",
-                    json!({"key": key, "token": tok, "config": config}),
+                    json!({"key": key, "token": tok, "active": true, "atMention": true, "nameMention": true}),
                 )],
                 finish_reason: Some("tool_calls".into()),
                 usage: None,

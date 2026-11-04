@@ -111,11 +111,10 @@ fn spec(name: &str) -> Value {
     let (description, required, props) = schema_of(name);
     let mut properties = serde_json::Map::new();
     for (key, typ, desc) in props {
-        let value = match (name, key) {
-            ("qq_set_wake_config", "config") => wake_config_schema(),
-            _ => serde_json::json!({"type": typ, "description": desc}),
-        };
-        properties.insert((*key).into(), value);
+        properties.insert(
+            (*key).into(),
+            serde_json::json!({"type": typ, "description": desc}),
+        );
     }
     serde_json::json!({
         "type": "function",
@@ -128,59 +127,6 @@ fn spec(name: &str) -> Value {
                 "required": required,
             }
         }
-    })
-}
-
-/// `qq_set_wake_config.config` 的字段声明。
-///
-/// 这里原先是没有任何字段的裸 object，模型只能凭印象填。线上因此出现过两种非法
-/// 参数：`{}`（一个字段都没有）和 `"mode": diving`（枚举值漏了引号，JSON 解析
-/// 直接失败）。两者都会让工具拿到空对象并报 "key 不能为空"。字段与 `set_wake`
-/// 实际读取的键一一对应；不填的字段保持原值。
-fn wake_config_schema() -> Value {
-    serde_json::json!({
-        "type": "object",
-        "description": "唤醒配置。只写要改的字段，没写的保持原值。",
-        "properties": {
-            "mode": {
-                "type": "string",
-                "enum": ["diving", "active"],
-                "description": "diving=潜水等唤醒；active=活跃，任何消息都醒",
-            },
-            "infinite": {
-                "type": "boolean",
-                "description": "true=无限期潜水（必须至少保留一个唤醒条件）",
-            },
-            "sleepMs": {
-                "type": "number",
-                "description": "有限潜水睡多久（毫秒，最小 60000）",
-            },
-            "triggers": {
-                "type": "object",
-                "description": "唤醒条件",
-                "properties": {
-                    "atMention": {"type": "boolean", "description": "被 @ 时唤醒"},
-                    "nameMention": {"type": "boolean", "description": "被叫名字时唤醒"},
-                    "question": {"type": "boolean", "description": "有人提问时唤醒"},
-                    "poke": {"type": "boolean", "description": "被拍一拍时唤醒"},
-                    "anyMessage": {"type": "boolean", "description": "任何消息都唤醒"},
-                    "keywords": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "关键词（最多 50 个）",
-                    },
-                    "speakerIds": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "只等这些 QQ 号（群聊）",
-                    },
-                    "probability": {
-                        "type": "number",
-                        "description": "普通消息的唤醒概率 0~1",
-                    },
-                },
-            },
-        },
     })
 }
 
@@ -281,11 +227,32 @@ fn schema_of(name: &str) -> Schema {
             ("把看过的未读标成已读。", required, props)
         }
         "qq_set_wake_config" => {
-            props.push(("config", "object", "唤醒配置"));
+            // 扁平参数：布尔与数字不需要引号。这里曾经是嵌套 `config` 对象 +
+            // 字符串 `mode`，模型会写成 `"mode": dive"`（漏引号）导致整次调用
+            // 解析失败，线上两天里 100% 失败。
+            props.push(("sleepMs", "number", "睡多久（毫秒，最小 60000）"));
+            props.push((
+                "infinite",
+                "boolean",
+                "true=无限期潜水（必须至少保留一个唤醒条件）",
+            ));
+            props.push(("active", "boolean", "true=活跃模式，任何消息都醒"));
+            props.push(("atMention", "boolean", "被 @ 时唤醒"));
+            props.push(("nameMention", "boolean", "被叫名字时唤醒"));
+            props.push(("question", "boolean", "有人提问时唤醒"));
+            props.push(("poke", "boolean", "被拍一拍时唤醒"));
+            props.push(("anyMessage", "boolean", "任何消息都唤醒"));
+            props.push(("probability", "number", "普通消息的唤醒概率 0~1"));
+            props.push(("keywords", "array", "关键词数组（最多 50 个）"));
+            props.push(("speakerIds", "array", "只等这些 QQ 号（群聊）"));
             props.push(("throughSeq", "number", "可同时确认已读"));
             (
-                "设置下一次唤醒。同一回合最多调用两次；返回 ok 后不要再调用。被沉睡前观察拒绝时改 qq_wait_for_messages 或 qq_close_conversation，不要连续改配置。",
-                &["key", "token", "config"],
+                "设置下一次唤醒。参数都是可选扁平字段：sleepMs 睡多久；infinite=true 无限期潜水；\
+                 active=true 活跃模式；atMention/nameMention/question/poke/anyMessage 唤醒条件；\
+                 keywords 关键词；probability 概率。只写要改的字段。同一回合最多调用两次；\
+                 返回 ok 后不要再调用。被沉睡前观察拒绝时改 qq_wait_for_messages 或 qq_close_conversation，\
+                 不要连续改配置。",
+                required,
                 props,
             )
         }
@@ -1450,13 +1417,77 @@ fn safe_pos(n: f64) -> Option<i64> {
     safe_nonneg(n).filter(|n| *n > 0)
 }
 
+/// Collect the flat wake-config fields into the object shape the rest of
+/// `set_wake` merges against.
+///
+/// The tool used to take a nested `config` object and the model kept writing
+/// `"mode": dive"` (a bareword with no opening quote), which failed JSON
+/// parsing before the tool ever ran. Every field here is a boolean or a number
+/// (plus two string arrays), so there is no string enum left to misquote.
+fn wake_config_input(args: &Val) -> Option<Val> {
+    let mut input = Val::obj();
+    if args.has("active") {
+        input.set(
+            "mode",
+            Val::str(if args.get("active").is_true() {
+                "active"
+            } else {
+                "diving"
+            }),
+        );
+    }
+    if args.has("infinite") {
+        input.set("infinite", Val::Bool(args.get("infinite").is_true()));
+    }
+    if args.has("sleepMs") {
+        input.set("sleepMs", args.get("sleepMs").clone());
+        // "睡半小时" is a finite sleep; without this the default `infinite`
+        // would keep the old value and silently ignore sleepMs.
+        if !args.has("infinite") {
+            input.set("infinite", Val::Bool(false));
+        }
+    }
+    let mut triggers = Val::obj();
+    let mut has_triggers = false;
+    for name in ["atMention", "nameMention", "question", "poke", "anyMessage"] {
+        if args.has(name) {
+            triggers.set(name, Val::Bool(args.get(name).is_true()));
+            has_triggers = true;
+        }
+    }
+    for name in ["keywords", "probability", "speakerIds"] {
+        if args.has(name) {
+            triggers.set(name, args.get(name).clone());
+            has_triggers = true;
+        }
+    }
+    if has_triggers {
+        input.set("triggers", triggers);
+    }
+    let touched = ["active", "infinite", "sleepMs"]
+        .iter()
+        .any(|field| args.has(field))
+        || has_triggers;
+    touched.then_some(input)
+}
+
 fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
     };
-    let input = args.get("config").clone();
-    let input = if input.is_object() { input } else { Val::obj() };
+    let input = match wake_config_input(args) {
+        Some(input) => input,
+        None if args.has("config") => {
+            // The nested shape is gone; a silent no-op would look like success.
+            return ToolOutcome::err(
+                "唤醒配置不再收 config 对象。请直接用扁平字段重新调用：sleepMs / infinite / \
+                 active / atMention / nameMention / question / poke / anyMessage / probability / \
+                 keywords / speakerIds，只写要改的。",
+            );
+        }
+        None => Val::obj(),
+    };
     let through = match requested_through(host, &key, args) {
         Ok(v) => v,
         Err(err) => return err,
@@ -3896,7 +3927,7 @@ mod tests {
     }
 
     #[test]
-    fn wake_config_schema_declares_the_fields_set_wake_reads() {
+    fn wake_config_takes_flat_fields_without_string_enums() {
         use serde_json::Value;
         let spec = super::tool_specs()
             .into_iter()
@@ -3904,40 +3935,110 @@ mod tests {
                 spec.pointer("/function/name").and_then(Value::as_str) == Some("qq_set_wake_config")
             })
             .expect("qq_set_wake_config spec");
-        let config = spec
-            .pointer("/function/parameters/properties/config")
-            .expect("config schema");
-        assert_eq!(config.get("type").and_then(Value::as_str), Some("object"));
-        for field in ["mode", "infinite", "sleepMs", "triggers"] {
-            assert!(
-                config.pointer(&format!("/properties/{field}")).is_some(),
-                "{field} missing from {config}"
-            );
-        }
-        // The model wrote `"mode": diving` (a bareword) when this was untyped;
-        // the enum is what forces quotes around the value.
-        let modes = config
-            .pointer("/properties/mode/enum")
-            .and_then(Value::as_array)
-            .expect("mode enum");
-        assert_eq!(modes.len(), 2, "{modes:?}");
+        let properties = spec
+            .pointer("/function/parameters/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        // Booleans and numbers cannot lose a quote; that is the whole point.
         for field in [
+            "sleepMs",
+            "infinite",
+            "active",
             "atMention",
             "nameMention",
             "question",
             "poke",
             "anyMessage",
+            "probability",
             "keywords",
             "speakerIds",
-            "probability",
+            "throughSeq",
         ] {
+            let typ = properties
+                .get(field)
+                .and_then(|prop| prop.get("type"))
+                .and_then(Value::as_str);
             assert!(
-                config
-                    .pointer(&format!("/properties/triggers/properties/{field}"))
-                    .is_some(),
-                "triggers.{field} missing from {config}"
+                matches!(typ, Some("boolean" | "number" | "array")),
+                "{field} should be boolean/number/array, got {typ:?}"
             );
         }
+        // The nested object and the string enum are gone for good.
+        assert!(!properties.contains_key("config"), "{properties:?}");
+        let text = spec.to_string();
+        assert!(!text.contains("\"enum\""), "no string enum left: {text}");
+        let required: Vec<&str> = spec
+            .pointer("/function/parameters/required")
+            .and_then(Value::as_array)
+            .expect("required")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["key", "token"], "{required:?}");
+    }
+
+    #[tokio::test]
+    async fn flat_wake_fields_fill_the_config_and_the_old_shape_is_refused() {
+        use serde_json::Value;
+        let mut host = host();
+        let mut port = MapPort::default();
+        // The pre-sleep guard needs a quiet window; the flat fields are what
+        // this test is about.
+        let now = 1_700_000_000_000.0;
+        host.conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("lastIncomingAt", Val::Num(now - 600_000.0));
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_set_wake_config",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "sleepMs": 1_800_000,
+                // Opposite of the defaults, so a dropped field is visible.
+                "atMention": false,
+                "anyMessage": true,
+            }),
+            now,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        let wake = host.conversations["group:42"].get("wakeConfig").clone();
+        assert_eq!(wake.get("mode").as_str(), Some("diving"));
+        assert!(!wake.get("infinite").is_true(), "{wake:?}");
+        assert!(wake.get("sleepUntil").as_str().is_some(), "{wake:?}");
+        let triggers = wake.get("triggers");
+        assert!(
+            !triggers.get("atMention").is_true(),
+            "flat atMention=false must override the default: {triggers:?}"
+        );
+        assert!(
+            triggers.get("anyMessage").is_true(),
+            "flat anyMessage=true must reach the config: {triggers:?}"
+        );
+
+        // The retired nested shape must fail loudly, not silently do nothing.
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_set_wake_config",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "config": {"mode": "diving"},
+            }),
+            1_700_000_001_000.0,
+        )
+        .await;
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        let message = outcome.value.get("error").to_string_or_empty();
+        assert!(message.contains("不再收 config"), "{message}");
+        let text = Value::String(message).to_string();
+        assert!(!crate::turn_guard::is_expected_tool_error(
+            text.trim_matches('"')
+        ));
     }
 
     #[tokio::test]
