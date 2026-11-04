@@ -1245,7 +1245,20 @@ impl Host {
         let key = msg.key();
         let large = self.large(&key, now);
         let st = self.conversations.get(&key).unwrap();
-        let triggers = st.get("wakeConfig").get("triggers").clone();
+        let mut triggers = st.get("wakeConfig").get("triggers").clone();
+        // 群里默认更主动：配置里的 probability 正值不得低于地板（0 仍表示关掉）。
+        // 旧会话里模型按 0.05 的推荐值写过配置，这个地板让它们立刻生效。
+        // 放在宿主层而不是 `evaluate_wake_trigger_v2`，是为了让 surfcore 的
+        // parity 向量保持原样。
+        if msg.kind == Kind::Group {
+            let p = triggers.get("probability").to_number();
+            if p.is_finite() && p > 0.0 && p < crate::constants::GROUP_PROBABILITY_FLOOR {
+                triggers.set(
+                    "probability",
+                    Val::Num(crate::constants::GROUP_PROBABILITY_FLOOR),
+                );
+            }
+        }
         let event = Val::obj()
             .with("self_id", msg.self_id.to_string())
             .with("user_id", msg.user_id.to_string())
@@ -1944,6 +1957,44 @@ mod tests {
         assert!(!h.restore_conversation("private:10001", st, 5000.0));
         let got = h.conversations.get("private:10001").unwrap();
         assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+    }
+
+    /// 群里配置成 0.05 的旧概率要按 0.15 的地板生效；0 仍然表示关掉。
+    /// 变异：去掉 `trigger` 里的地板分支，第一条即变 Ingest。
+    #[test]
+    fn group_probability_floor_lifts_old_configs_but_zero_stays_off() {
+        let mut h = host(vec![0.1; 64]);
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        let mut wc = conv.get("wakeConfig").clone();
+        let mut tr = wc.get("triggers").clone();
+        tr.set("probability", Val::Num(0.05));
+        wc.set("triggers", tr);
+        conv.set("wakeConfig", wc);
+        h.conversations.insert("group:42".into(), conv);
+        let mut store = InMemoryMemoryCardStore::new();
+        // 抽到 0.1：旧阈值 0.05 不醒，地板 0.15 醒。
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert_eq!(
+            report.decision,
+            Decision::Wake {
+                reason: "probability".into()
+            }
+        );
+
+        let mut h = host(vec![0.01; 64]);
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        let mut wc = conv.get("wakeConfig").clone();
+        let mut tr = wc.get("triggers").clone();
+        tr.set("probability", Val::Num(0.0));
+        wc.set("triggers", tr);
+        conv.set("wakeConfig", wc);
+        h.conversations.insert("group:42".into(), conv);
+        let mut store = InMemoryMemoryCardStore::new();
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert_eq!(report.decision, Decision::Ingest);
     }
 
     /// 冷群消息不一定叫醒她，但说话的人必须进索引：代发靠它找人。

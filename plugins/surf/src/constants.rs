@@ -20,7 +20,12 @@ pub const RECOMMENDED_SLEEP_MIN_MS: f64 = 300000.0;
 /// `socialV2.wake.recommendedSleepMaxMs` — surfcore `src/bridge.js:935`.
 pub const RECOMMENDED_SLEEP_MAX_MS: f64 = 7200000.0;
 /// `socialV2.wake.recommendedProbability` — surfcore `src/bridge.js:936`.
-pub const RECOMMENDED_PROBABILITY: f64 = 0.05;
+/// 2026-11-04：0.05 → 0.15。主人要求她在群里更主动地接话；这个值同时是
+/// 新会话的默认概率与提示里的推荐值。
+pub const RECOMMENDED_PROBABILITY: f64 = 0.15;
+/// 群聊里 `probability` 触发器的地板（0 仍然表示关掉）。旧会话里已经写成
+/// 0.05 的配置不会自动改，靠这个地板立刻生效；同时 0.05 的用量太保守。
+pub const GROUP_PROBABILITY_FLOOR: f64 = 0.15;
 /// `socialV2.wake.maxWakePerMinute` — surfcore `src/bridge.js:944`.
 pub const MAX_WAKE_PER_MINUTE: f64 = 1.0;
 /// `socialV2.wake.maxWakePerHour` — surfcore `src/bridge.js:945`.
