@@ -1243,6 +1243,19 @@ async fn resolve_group_target<Q: QqPort>(
             hits.push(key.clone());
         }
     }
+    // Cold conversations are not in `host.conversations` (they load lazily),
+    // so the session also keeps a read-only speaker index loaded from the DB.
+    for (key, names) in &host.group_speakers {
+        if !host.key_allowed(key) {
+            continue;
+        }
+        if names
+            .iter()
+            .any(|name| name.to_lowercase().contains(&needle))
+        {
+            hits.push(key.clone());
+        }
+    }
     if hits.is_empty()
         && let QqAnswer::Json(data) = qq.query(QqQuery::GroupList).await
     {
@@ -4931,6 +4944,36 @@ mod tests {
             &mut port,
             RELAY_TOOL,
             &relay_args("南竹小屋", "hi"),
+            0.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+    }
+
+    /// 冷启动：会话是懒加载的，只有 speaker 索引能救这一格。
+    /// 变异：去掉 `group_speakers` 的遍历，这条红。
+    #[tokio::test]
+    async fn relay_resolves_a_cold_group_from_the_speaker_index() {
+        let mut host = owner_host();
+        assert!(
+            !host
+                .conversations
+                .keys()
+                .any(|key| key.starts_with("group:")),
+            "前提：一个群会话都没加载"
+        );
+        host.group_speakers
+            .insert("group:42".into(), vec!["南竹".into()]);
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("南竹", "hi"),
             0.0,
         )
         .await;

@@ -7,7 +7,7 @@
 //! [`Session::pump`] (the adapter waits out `batchWindowMs`, then calls it)
 //! assembles the prompt and stores it on the conversation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeZone, Utc};
 use sqlx_core::query::query;
@@ -67,6 +67,7 @@ impl Session {
         if let Some(state) = load_purpose(&pool, &character).await? {
             host.purpose_state = state;
         }
+        host.group_speakers = load_group_speakers(&pool).await?;
         host.reminders = load_pending_reminders(&pool).await?;
         host.greeting_sent_date = load_greeting_date(&pool).await?;
         Ok(Self { host, pool, memory })
@@ -460,6 +461,39 @@ async fn load_records(pool: &PgPool, character: &str) -> Result<Vec<Val>, sqlx_c
         .into_iter()
         .map(|(Json(v),)| Val::from_json(&v))
         .collect())
+}
+
+/// 群号 → 最近说过话的显示名。代发按人名找群要在**冷启动**也能用，
+/// 而会话是懒加载的（`ensure_conversation`），所以这里单独装一份只读索引。
+async fn load_group_speakers(
+    pool: &PgPool,
+) -> Result<HashMap<String, Vec<String>>, sqlx_core::Error> {
+    let rows: Vec<(String, Option<String>)> = query_as(
+        "SELECT c.key, m->>'sender'
+         FROM surf_conversations c
+         CROSS JOIN LATERAL jsonb_array_elements(
+             CASE WHEN jsonb_typeof(c.runtime->'recentMessages') = 'array'
+                  THEN c.runtime->'recentMessages'
+                  ELSE '[]'::jsonb END
+         ) m
+         WHERE c.key LIKE 'group:%'
+           AND COALESCE(m->>'isSelf', 'false') <> 'true'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, sender) in rows {
+        let Some(sender) = sender else { continue };
+        let sender = sender.trim();
+        if sender.is_empty() {
+            continue;
+        }
+        let names = out.entry(key).or_default();
+        if names.len() < 80 && !names.iter().any(|known| known == sender) {
+            names.push(sender.to_string());
+        }
+    }
+    Ok(out)
 }
 
 async fn load_conversation(pool: &PgPool, key: &str) -> Result<Option<Val>, sqlx_core::Error> {

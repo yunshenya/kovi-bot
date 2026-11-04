@@ -193,6 +193,9 @@ pub struct Host {
     pub pack: RolePack,
     pub matcher: AddressMatcher,
     pub conversations: HashMap<String, Val>,
+    /// 群号 → 在这个群说过话的显示名。冷启动时从 `surf_conversations` 里装一遍，
+    /// 之后每条入站消息都会补进来。只给代发的「按人名找群」用，不参与唤醒判定。
+    pub group_speakers: HashMap<String, Vec<String>>,
     pub audits: Vec<(&'static str, Val)>,
     pub ledger: Vec<Val>,
     pub slang_entries: Vec<Val>,
@@ -267,6 +270,28 @@ fn prune_stale_held_outbound(st: &mut Val, now: f64) -> usize {
     dropped
 }
 
+/// Remember that `name` speaks in `key` (groups only). Backs the relay's
+/// "find the group by a member's name" lookup.
+fn note_group_speaker(host: &mut Host, key: &str, name: &str) {
+    if !key.starts_with("group:") {
+        return;
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let names = host.group_speakers.entry(key.to_string()).or_default();
+    if names.iter().any(|known| known == name) {
+        return;
+    }
+    if names.len() >= GROUP_SPEAKER_CAP {
+        names.remove(0);
+    }
+    names.push(name.to_string());
+}
+
+const GROUP_SPEAKER_CAP: usize = 80;
+
 impl Host {
     pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send + Sync>) -> Self {
         let matcher = pack.address_matcher();
@@ -275,6 +300,7 @@ impl Host {
             pack,
             matcher,
             conversations: HashMap::new(),
+            group_speakers: HashMap::new(),
             audits: Vec::new(),
             ledger: Vec::new(),
             slang_entries: Vec::new(),
@@ -386,6 +412,7 @@ impl Host {
         if pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string()) {
             stamp_last_at_self(st);
         }
+        note_group_speaker(self, key, &msg.display_name);
     }
 
     /// Cold group lines do not spend a bootstrap wake. The first message that
@@ -1126,7 +1153,22 @@ impl Host {
             st.set("pendingWait", Val::Null);
             st.set("pendingAsk", Val::Null);
         }
+        let speakers: Vec<String> = st
+            .get("recentMessages")
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|msg| !msg.get("isSelf").is_true())
+                    .map(|msg| msg.get("sender").to_string_or_empty())
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.conversations.insert(key.to_string(), st);
+        for name in speakers {
+            note_group_speaker(self, key, &name);
+        }
         if stale {
             self.release_deferred_wakes(now);
         }
@@ -1902,6 +1944,51 @@ mod tests {
         assert!(!h.restore_conversation("private:10001", st, 5000.0));
         let got = h.conversations.get("private:10001").unwrap();
         assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+    }
+
+    /// 冷群消息不一定叫醒她，但说话的人必须进索引：代发靠它找人。
+    /// 变异：去掉 `record_inbound` 末尾的 `note_group_speaker`，这条红。
+    #[test]
+    fn inbound_group_messages_join_the_speaker_index() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("wakeConfig", Val::obj());
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let _ = h.handle_message(&msg(Kind::Group, 10002, "南竹", "在吗"), &mut store, now);
+        assert!(
+            h.group_speakers
+                .get("group:42")
+                .is_some_and(|names| names.iter().any(|name| name == "南竹")),
+            "{:?}",
+            h.group_speakers
+        );
+    }
+
+    /// 懒加载恢复的群会话也要把发言人补进索引，否则代发按人名找群会漏。
+    #[test]
+    fn restoring_a_group_indexes_its_recent_speakers() {
+        let mut h = host(vec![0.0; 64]);
+        let mut st = Val::obj();
+        st.set("wakeConfig", Val::obj());
+        st.set(
+            "recentMessages",
+            Val::Arr(vec![
+                Val::obj().with("sender", "南竹").with("isSelf", false),
+                Val::obj().with("sender", "我").with("isSelf", true),
+                Val::obj().with("sender", "南竹").with("isSelf", false),
+            ]),
+        );
+        h.restore_conversation("group:42", st, 1_000.0);
+        assert_eq!(
+            h.group_speakers
+                .get("group:42")
+                .cloned()
+                .unwrap_or_default(),
+            vec!["南竹".to_string()]
+        );
     }
 
     /// 重启时超过 10 分钟的暂存发送必须丢弃：补发等于把过时内容突然发出去。
