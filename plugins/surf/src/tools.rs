@@ -111,10 +111,11 @@ fn spec(name: &str) -> Value {
     let (description, required, props) = schema_of(name);
     let mut properties = serde_json::Map::new();
     for (key, typ, desc) in props {
-        properties.insert(
-            (*key).into(),
-            serde_json::json!({"type": typ, "description": desc}),
-        );
+        let value = match (name, key) {
+            ("qq_set_wake_config", "config") => wake_config_schema(),
+            _ => serde_json::json!({"type": typ, "description": desc}),
+        };
+        properties.insert((*key).into(), value);
     }
     serde_json::json!({
         "type": "function",
@@ -127,6 +128,59 @@ fn spec(name: &str) -> Value {
                 "required": required,
             }
         }
+    })
+}
+
+/// `qq_set_wake_config.config` 的字段声明。
+///
+/// 这里原先是没有任何字段的裸 object，模型只能凭印象填。线上因此出现过两种非法
+/// 参数：`{}`（一个字段都没有）和 `"mode": diving`（枚举值漏了引号，JSON 解析
+/// 直接失败）。两者都会让工具拿到空对象并报 "key 不能为空"。字段与 `set_wake`
+/// 实际读取的键一一对应；不填的字段保持原值。
+fn wake_config_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "唤醒配置。只写要改的字段，没写的保持原值。",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["diving", "active"],
+                "description": "diving=潜水等唤醒；active=活跃，任何消息都醒",
+            },
+            "infinite": {
+                "type": "boolean",
+                "description": "true=无限期潜水（必须至少保留一个唤醒条件）",
+            },
+            "sleepMs": {
+                "type": "number",
+                "description": "有限潜水睡多久（毫秒，最小 60000）",
+            },
+            "triggers": {
+                "type": "object",
+                "description": "唤醒条件",
+                "properties": {
+                    "atMention": {"type": "boolean", "description": "被 @ 时唤醒"},
+                    "nameMention": {"type": "boolean", "description": "被叫名字时唤醒"},
+                    "question": {"type": "boolean", "description": "有人提问时唤醒"},
+                    "poke": {"type": "boolean", "description": "被拍一拍时唤醒"},
+                    "anyMessage": {"type": "boolean", "description": "任何消息都唤醒"},
+                    "keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "关键词（最多 50 个）",
+                    },
+                    "speakerIds": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "只等这些 QQ 号（群聊）",
+                    },
+                    "probability": {
+                        "type": "number",
+                        "description": "普通消息的唤醒概率 0~1",
+                    },
+                },
+            },
+        },
     })
 }
 
@@ -390,6 +444,13 @@ fn schema_of(name: &str) -> Schema {
     }
 }
 
+/// 参数解析失败时网关写入的标记键（模型可见的参数里没有这个键）。
+///
+/// 网关能拿到模型原文、工具只能拿到解析后的对象；少了这个标记，非法参数会被当成
+/// “空对象”执行，报出 "key 不能为空"——那正好落进 turn_guard 的“预期业务拒绝”
+/// 分类，不计入重复错误，同一个回合会重试十几次。
+pub const BAD_ARGUMENTS_KEY: &str = "__argument_parse_error";
+
 pub async fn invoke<Q: QqPort>(
     host: &mut Host,
     qq: &mut Q,
@@ -400,6 +461,11 @@ pub async fn invoke<Q: QqPort>(
     let name = allowlist::canonical_name(raw_name);
     if !allowlist::is_allowed(name) {
         return ToolOutcome::err(allowlist::reject_tool(name));
+    }
+    if let Some(detail) = args.get(BAD_ARGUMENTS_KEY).and_then(Value::as_str) {
+        return ToolOutcome::err(format!(
+            "这次调用没有提供合法的 JSON 对象（{detail}）。请重新调用 {name}，带上 key、token 和它需要的字段。"
+        ));
     }
     if allowlist::DEFAULT_DISABLED.contains(&name) {
         return ToolOutcome::err(format!("工具未启用：{name}"));
@@ -3827,6 +3893,79 @@ mod tests {
         ONCE.call_once(|| {
             assert!(crate::search::install(std::sync::Arc::new(FakeWeb)));
         });
+    }
+
+    #[test]
+    fn wake_config_schema_declares_the_fields_set_wake_reads() {
+        use serde_json::Value;
+        let spec = super::tool_specs()
+            .into_iter()
+            .find(|spec| {
+                spec.pointer("/function/name").and_then(Value::as_str) == Some("qq_set_wake_config")
+            })
+            .expect("qq_set_wake_config spec");
+        let config = spec
+            .pointer("/function/parameters/properties/config")
+            .expect("config schema");
+        assert_eq!(config.get("type").and_then(Value::as_str), Some("object"));
+        for field in ["mode", "infinite", "sleepMs", "triggers"] {
+            assert!(
+                config.pointer(&format!("/properties/{field}")).is_some(),
+                "{field} missing from {config}"
+            );
+        }
+        // The model wrote `"mode": diving` (a bareword) when this was untyped;
+        // the enum is what forces quotes around the value.
+        let modes = config
+            .pointer("/properties/mode/enum")
+            .and_then(Value::as_array)
+            .expect("mode enum");
+        assert_eq!(modes.len(), 2, "{modes:?}");
+        for field in [
+            "atMention",
+            "nameMention",
+            "question",
+            "poke",
+            "anyMessage",
+            "keywords",
+            "speakerIds",
+            "probability",
+        ] {
+            assert!(
+                config
+                    .pointer(&format!("/properties/triggers/properties/{field}"))
+                    .is_some(),
+                "triggers.{field} missing from {config}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unparsed_arguments_are_one_protocol_error_the_breaker_can_see() {
+        use serde_json::Value;
+        let mut host = host();
+        let mut port = MapPort::default();
+        let mut raw = serde_json::Map::new();
+        raw.insert(
+            super::BAD_ARGUMENTS_KEY.to_string(),
+            Value::String("某个字段的字符串值漏了引号".into()),
+        );
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_set_wake_config",
+            &Value::Object(raw),
+            0.0,
+        )
+        .await;
+        assert!(outcome.is_error);
+        let message = outcome.value.get("error").to_string_or_empty();
+        assert!(message.contains("重新调用"), "{message}");
+        assert!(message.contains("qq_set_wake_config"), "{message}");
+        assert!(
+            !crate::turn_guard::is_expected_tool_error(&message),
+            "the repeated-error breaker would ignore it: {message}"
+        );
     }
 
     #[tokio::test]

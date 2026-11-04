@@ -65,10 +65,13 @@ impl Completer for GatewayCompleter {
                 tool_calls: payload
                     .tool_calls
                     .into_iter()
-                    .map(|call| ToolCall {
-                        id: call.id,
-                        name: call.name,
-                        arguments: Value::Object(call.arguments),
+                    .map(|call| {
+                        let arguments = wire_arguments(&call);
+                        ToolCall {
+                            id: call.id,
+                            name: call.name,
+                            arguments,
+                        }
                     })
                     .collect(),
                 finish_reason: payload.finish_reason,
@@ -76,6 +79,51 @@ impl Completer for GatewayCompleter {
                 model,
             })
         })
+    }
+}
+
+/// Arguments handed to the tool loop, with an explicit marker when the
+/// provider sent nothing we could parse.
+///
+/// The model answers `qq_set_wake_config` with `{}` or with a bareword value
+/// (`"mode": diving`) often enough to matter. Without the marker the tool ran
+/// on an empty object and failed with "key 不能为空", which `turn_guard`
+/// classifies as an expected business rejection — so one turn retried it more
+/// than ten times. The marker turns that into one distinct protocol error the
+/// repeated-error breaker can see, and the text tells the model what was wrong.
+fn wire_arguments(call: &NativeToolCall) -> Value {
+    if !call.arguments.is_empty() {
+        return Value::Object(call.arguments.clone());
+    }
+    let raw = call.raw_arguments.trim();
+    let detail = if raw.is_empty() {
+        "没有发出任何字段".to_string()
+    } else {
+        match serde_json::from_str::<Map<String, Value>>(raw) {
+            Err(error) => parse_failure_detail(&error.to_string()).to_string(),
+            Ok(_) => "只发了一个空对象".to_string(),
+        }
+    };
+    let mut object = Map::new();
+    object.insert(
+        surf::tools::BAD_ARGUMENTS_KEY.to_string(),
+        Value::String(detail),
+    );
+    Value::Object(object)
+}
+
+/// Chinese label for a serde failure, deliberately free of the words
+/// `turn_guard` treats as expected business rejections (参数 / 格式 / invalid /
+/// 不能为空 / 令牌 …): this one has to count toward the repeated-error breaker.
+fn parse_failure_detail(error: &str) -> &'static str {
+    if error.contains("EOF while parsing") {
+        "JSON 被截断"
+    } else if error.contains("control character") {
+        "字符串里有未转义的控制字符"
+    } else if error.contains("expected value") {
+        "某个字段的字符串值漏了引号"
+    } else {
+        "JSON 无法解析"
     }
 }
 
@@ -742,6 +790,67 @@ mod tests {
             .expect("capture")
             .clone()
             .expect("the mock should see the chat completion body")
+    }
+
+    #[test]
+    fn unparseable_arguments_become_one_explicit_protocol_error() {
+        use serde_json::{Map, Value};
+
+        use super::{NativeToolCall, parse_failure_detail, wire_arguments};
+        let call = |arguments: Map<String, Value>, raw: &str| NativeToolCall {
+            id: "call_1".into(),
+            name: "qq_set_wake_config".into(),
+            arguments,
+            raw_arguments: raw.into(),
+        };
+        // A bareword value: the model's `"mode": diving` failure.
+        let marked = wire_arguments(&call(
+            Map::new(),
+            r#"{"key":"private:1","config":{"mode": diving}}"#,
+        ));
+        assert_eq!(
+            marked
+                .get(surf::tools::BAD_ARGUMENTS_KEY)
+                .and_then(Value::as_str),
+            Some("某个字段的字符串值漏了引号")
+        );
+        // A literal empty object.
+        let marked = wire_arguments(&call(Map::new(), "{}"));
+        assert_eq!(
+            marked
+                .get(surf::tools::BAD_ARGUMENTS_KEY)
+                .and_then(Value::as_str),
+            Some("只发了一个空对象")
+        );
+        // No arguments at all.
+        let marked = wire_arguments(&call(Map::new(), ""));
+        assert_eq!(
+            marked
+                .get(surf::tools::BAD_ARGUMENTS_KEY)
+                .and_then(Value::as_str),
+            Some("没有发出任何字段")
+        );
+        // Parsed arguments pass through untouched.
+        let mut good = Map::new();
+        good.insert("key".into(), Value::String("private:1".into()));
+        let mut expected = Map::new();
+        expected.insert("key".into(), Value::String("private:1".into()));
+        assert_eq!(
+            wire_arguments(&call(good, r#"{"key":"private:1"}"#)),
+            Value::Object(expected)
+        );
+        // The label must not look like a business rejection to turn_guard.
+        for detail in [
+            parse_failure_detail("EOF while parsing a string at line 1 column 3"),
+            parse_failure_detail("expected value at line 1 column 86"),
+            parse_failure_detail("control character found while parsing a string"),
+            parse_failure_detail("invalid type: string"),
+        ] {
+            assert!(
+                !surf::turn_guard::is_expected_tool_error(detail),
+                "{detail}"
+            );
+        }
     }
 
     #[test]
