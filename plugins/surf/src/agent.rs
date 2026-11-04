@@ -7,8 +7,6 @@
 //! sent. The completer is the caller's tool-calling client (production: the
 //! same gateway the legacy path uses). Tests pass a scripted completer.
 
-use std::sync::OnceLock;
-
 use serde_json::Value;
 
 use crate::chat_turns;
@@ -17,6 +15,7 @@ use crate::inbound::Host;
 use crate::journal::{self, ledger_line};
 use crate::js::Val;
 use crate::memory_card::iso;
+use crate::persona::RolePack;
 use crate::pricing::{self, UsageBuckets};
 use crate::qq_port::{BoxFuture, ImageBytes, QqPort};
 use crate::social::default_wake_config;
@@ -25,13 +24,26 @@ use crate::turn_guard::{self, TurnGuard, TurnGuardConfig};
 
 const PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
 
-pub fn reserved2_system_prompt() -> &'static str {
-    static CACHED: OnceLock<String> = OnceLock::new();
-    CACHED.get_or_init(fold_prefix).as_str()
+/// Fixed system message: the bundled preset rendered for this role pack.
+///
+/// The asset is surfcore's verbatim template written for 小鲸鱼, and the
+/// template's own persona words are not the live one. Rendering applies the
+/// pack's `presetSubstitutions` first, so what the model reads matches the
+/// wake prompt ("芸汐") instead of the baseline the asset was copied from.
+pub fn reserved2_system_prompt(pack: &RolePack) -> String {
+    match pack.render_preset(PRESET) {
+        Ok(rendered) => fold_prefix(&rendered),
+        Err(error) => {
+            // A pack without a usable substitution table must not lose the
+            // whole protocol; keep the template but say so loudly.
+            tracing::warn!("[surf] 角色包无法渲染 preset，固定 system 使用原文: {error}");
+            fold_prefix(PRESET)
+        }
+    }
 }
 
-fn fold_prefix() -> String {
-    let mut lines = PRESET.lines();
+fn fold_prefix(preset: &str) -> String {
+    let mut lines = preset.lines();
     let start = lines.position(|line| line.trim() == "prefix: >-");
     if start.is_none() {
         return String::new();
@@ -321,7 +333,8 @@ pub async fn begin_run<Q: QqPort>(
         }
         runtime.push_str(&chat.notes.join("\n\n"));
     }
-    let mut messages = vec![system_message(reserved2_system_prompt())];
+    let system_prompt = reserved2_system_prompt(&host.pack);
+    let mut messages = vec![system_message(&system_prompt)];
     for turn in &chat.history {
         messages.push(ChatMessage {
             role: turn.role_str().into(),
@@ -950,9 +963,24 @@ mod tests {
         }
     }
 
+    /// The fixed system must speak as the live persona. The asset is
+    /// surfcore's verbatim 小鲸鱼 template, so rendering (not the raw asset) is
+    /// what keeps the identity consistent with the wake prompt.
+    ///
+    /// Mutation: return `fold_prefix(PRESET)` (skip `render_preset`) → red.
+    #[test]
+    fn system_prompt_renders_the_role_pack_persona() {
+        let prompt = reserved2_system_prompt(&RolePack::yunxi());
+        assert!(prompt.contains("（芸汐）"), "{prompt}");
+        assert!(
+            !prompt.contains("小鲸鱼"),
+            "the fixed system keeps the template persona: {prompt}"
+        );
+    }
+
     #[test]
     fn system_prompt_carries_the_tool_protocol() {
-        let prompt = reserved2_system_prompt();
+        let prompt = reserved2_system_prompt(&RolePack::yunxi());
         assert!(prompt.contains("不会自动发送到 QQ"));
         assert!(prompt.contains("qq_send_message"));
         assert!(prompt.contains("workshop_open"));
