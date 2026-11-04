@@ -121,6 +121,26 @@ impl Session {
         self.flush_key(key).await
     }
 
+    /// Ensure one conversation is in memory, loading it from Postgres if this
+    /// process has not seen it yet. Used by the workshop watcher after a restart
+    /// so a completed background job can still wake the owner with a valid token.
+    pub async fn ensure_conversation(&mut self, key: &str, now: f64) -> bool {
+        if self.host.conversations.contains_key(key) {
+            return true;
+        }
+        match load_conversation(&self.pool, key).await {
+            Ok(Some(st)) => {
+                self.host.restore_conversation(key, st, now);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!("surf: 加载会话 {key} 失败: {error}");
+                false
+            }
+        }
+    }
+
     pub async fn maintain_memory(&mut self, now: f64) -> Result<bool, sqlx_core::Error> {
         let ran = crate::loops::maintain_memory_if_due(&mut self.host, &mut self.memory, now);
         if ran {

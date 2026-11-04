@@ -231,6 +231,7 @@ async fn main() {
     {
         // surf 的 60 秒循环自己判断 stage；off 时在拿会话锁之前返回。
         surf_entry::spawn_background(Arc::clone(&bot));
+        surf_entry::spawn_workshop_watch(Arc::clone(&bot));
 
         info!("后台任务已启动");
     }

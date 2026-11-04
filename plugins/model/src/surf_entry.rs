@@ -17,6 +17,8 @@
 //! same `RuntimeBot` the legacy path already holds.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -549,6 +551,131 @@ pub(crate) fn spawn_background(bot: Arc<RuntimeBot>) {
             kovi::tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
+}
+
+const WORKSHOP_JOB_SOCKET: &str = "/home/ubuntu/kovi-bot/runtime/workshop.sock";
+const WORKSHOP_WATCH_DIR: &str = "/home/ubuntu/kovi-bot/runtime/workshop-watch";
+
+/// 回合结束后仍盯着 workshop 后台任务；完成/失败时用她自己的对话回合
+/// 主动给主人发消息。文件由 surf 的 workshop 工具登记，进程重启后还在。
+pub(crate) fn spawn_workshop_watch(bot: Arc<RuntimeBot>) {
+    kovi::tokio::spawn(async move {
+        kovi::tokio::time::sleep(Duration::from_secs(8)).await;
+        loop {
+            if surf_tick_open() && ensure_session(&bot).await {
+                workshop_watch_once(Arc::clone(&bot)).await;
+            }
+            kovi::tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+}
+
+fn workshop_job_status(job_id: &str) -> Option<serde_json::Value> {
+    let mut stream = UnixStream::connect(WORKSHOP_JOB_SOCKET).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let payload = serde_json::json!({"op": "job", "jobId": job_id});
+    let mut line = serde_json::to_string(&payload).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&response).ok()?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(value)
+}
+
+async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
+    let Ok(entries) = std::fs::read_dir(WORKSHOP_WATCH_DIR) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    for path in paths.into_iter().take(8) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else {
+            let _ = std::fs::rename(&path, path.with_extension("bad"));
+            continue;
+        };
+        let key = record
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let job_id = record
+            .get("jobId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let kind = record
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("job");
+        if !key.starts_with("private:") || job_id.is_empty() {
+            let _ = std::fs::rename(&path, path.with_extension("bad"));
+            continue;
+        }
+        let busy = {
+            let slot = session_slot().lock().await;
+            slot.as_ref()
+                .and_then(|session| session.host.conversations.get(&key))
+                .is_some_and(|st| {
+                    st.get("agentBusy").is_true() || st.get("pendingWait").is_object()
+                })
+        };
+        if busy {
+            continue;
+        }
+        let loaded = {
+            let mut slot = session_slot().lock().await;
+            match slot.as_mut() {
+                Some(session) => session.ensure_conversation(&key, now_ms()).await,
+                None => false,
+            }
+        };
+        if !loaded {
+            warn!("[workshop-watch] {key} 会话尚未落库，跳过");
+            continue;
+        }
+        let Some(status) = workshop_job_status(&job_id) else {
+            continue;
+        };
+        let state = status
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        if state == "running" || state == "started" {
+            continue;
+        }
+        let token = {
+            let slot = session_slot().lock().await;
+            slot.as_ref()
+                .and_then(|session| session.host.conversations.get(&key))
+                .map(|st| st.get("agentToken").to_string_or_empty())
+                .unwrap_or_default()
+        };
+        if token.is_empty() {
+            warn!("[workshop-watch] {key} 没有会话令牌，跳过");
+            continue;
+        }
+        let prompt = format!(
+            "【会话令牌】{token}（调用二代状态工具时请在参数中带上此令牌）\n\n【工坊自动通知】你派出的 {kind} 任务 {job_id} 已 {state}。\n先用 workshop_job 查看结果；如果是代码改动，用 workshop_diff 审阅。\n然后主动向主人简要汇报：完成/失败原因、测试结果、是否建议部署。\n不要发空消息，不要重复启动这个任务。"
+        );
+        info!("[workshop-watch] job {job_id} {state}; waking {key}");
+        let report = drive_chain(Arc::clone(&bot), key, prompt, false).await;
+        if report.is_some() {
+            let _ = std::fs::rename(&path, path.with_extension("notified"));
+        } else {
+            warn!("[workshop-watch] job {job_id} 唤醒失败，稍后重试");
+        }
+    }
 }
 
 async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {

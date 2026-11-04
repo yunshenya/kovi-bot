@@ -2450,6 +2450,44 @@ fn workshop_reply(payload: serde_json::Value) -> ToolOutcome {
     }
 }
 
+const WORKSHOP_WATCH_DIR: &str = "/home/ubuntu/kovi-bot/runtime/workshop-watch";
+
+/// 把后台 job 登记给 bot 的常驻 watcher：回合结束后它仍会盯着，
+/// 完成/失败时唤醒主人私聊，让她查看结果并主动发 QQ。
+fn register_workshop_watch(key: &str, value: &Value, kind: &str) {
+    if !key.starts_with("private:") {
+        return;
+    }
+    let Some(job_id) = value.get("jobId").and_then(Value::as_str) else {
+        return;
+    };
+    if job_id.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(WORKSHOP_WATCH_DIR);
+    let path = std::path::Path::new(WORKSHOP_WATCH_DIR).join(format!("{job_id}.json"));
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let record = serde_json::json!({
+        "key": key,
+        "jobId": job_id,
+        "kind": kind,
+        "createdAt": created_at,
+    });
+    let _ = std::fs::write(path, record.to_string());
+}
+
+fn workshop_reply_watch(payload: serde_json::Value, key: &str, kind: &str) -> ToolOutcome {
+    match crate::workshop_chat::call(payload) {
+        Ok(value) => {
+            register_workshop_watch(key, &value, kind);
+            ToolOutcome::ok(Val::from_json(&value))
+        }
+        Err(error) => ToolOutcome::err(error),
+    }
+}
+
 fn workshop_open(host: &mut Host, args: &Val) -> ToolOutcome {
     let key = match owner_workshop_key(host, args) {
         Ok(key) => key,
@@ -2534,18 +2572,23 @@ fn workshop_agent(host: &Host, args: &Val) -> ToolOutcome {
     if !matches!(mode, "plan" | "apply") {
         return ToolOutcome::err("mode 必须是 plan/apply");
     }
-    workshop_reply(serde_json::json!({
-        "op": "agent",
-        "sessionId": sid,
-        "task": task,
-        "mode": mode,
-    }))
+    workshop_reply_watch(
+        serde_json::json!({
+            "op": "agent",
+            "sessionId": sid,
+            "task": task,
+            "mode": mode,
+        }),
+        &key,
+        "agent",
+    )
 }
 
 fn computer_run(host: &Host, args: &Val) -> ToolOutcome {
-    if let Err(error) = owner_workshop_key(host, args) {
-        return error;
-    }
+    let key = match owner_workshop_key(host, args) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
     let command = args.get("command").to_string_or_empty();
     if command.trim().is_empty() {
         return ToolOutcome::err("command 不能为空");
@@ -2562,7 +2605,7 @@ fn computer_run(host: &Host, args: &Val) -> ToolOutcome {
             payload["timeoutSec"] = serde_json::json!(seconds as u64);
         }
     }
-    workshop_reply(payload)
+    workshop_reply_watch(payload, &key, "computer")
 }
 
 fn workshop_job(host: &Host, args: &Val) -> ToolOutcome {
@@ -2598,11 +2641,15 @@ fn workshop_deploy(host: &Host, args: &Val) -> ToolOutcome {
         Err(error) => return ToolOutcome::err(error),
     };
     let message = args.get("message").to_string_or_empty();
-    workshop_reply(serde_json::json!({
-        "op": "deploy",
-        "sessionId": sid,
-        "message": if message.trim().is_empty() { "chat: deploy" } else { message.trim() },
-    }))
+    workshop_reply_watch(
+        serde_json::json!({
+            "op": "deploy",
+            "sessionId": sid,
+            "message": if message.trim().is_empty() { "chat: deploy" } else { message.trim() },
+        }),
+        &key,
+        "deploy",
+    )
 }
 
 fn get_prompt(host: &Host, args: &Val) -> ToolOutcome {
