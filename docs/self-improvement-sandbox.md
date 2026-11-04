@@ -156,8 +156,11 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
   - `GET /tasks/{id}`：状态、阶段、日志摘要、报告、diff artifact
   - `POST /tasks/{id}/cancel`
   - `GET /health`
-- 第一版没有 `workshopd`：`workshop_code` 直接启动 `workshop/agent.py` 后台进程；
-- 状态存本地文件；后续要远程/排队时再加 HTTP 服务；
+- 已落地第一版 `workshopd`：Python Unix socket（`runtime/workshop.sock`），
+  在 bot 的 systemd 沙箱外运行，因为 bot 有 `ProtectHome=read-only` /
+  `NoNewPrivileges`，不能直接写仓库或 sudo；
+- `workshop_code` 发 `{op:"start",project,mode,instruction}`，`workshop_job` 发
+  `{op:"status",job_id}`；daemon 启动 `chat-code.sh`，状态存本地 job 目录；
 - 不引入签名/VM 驱动（B 下不构成边界）。
 
 ### 5.2 bot 侧：仅主人私聊的编码工具
@@ -185,6 +188,7 @@ workshop_job(jobId) -> status / exit_code / 最近输出
 
 - `scripts/workshop/chat-code.sh` / `chat-deploy.sh`：主人私聊启动后台编码，
   门禁通过后调用 supervisor；日志在 `workshop/chat-jobs/<job_id>/`；
+- `workshop/workshopd.py` + `scripts/install-workshopd.sh`：bot 沙箱外的 socket 后端；
 - supervisor 部署后跑 `kovi-self-smoke`：等 15 秒，检查 readiness 与本次启动后的
   ERROR 日志；失败自动回滚（canary-lite）；
 - `workshop/agent.py`：read/list/write/run/finish 的小型 coding loop；
@@ -244,12 +248,13 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 ### 5.8 已落地：聊天即编码（2026-11-04）
 
 - **唯一触发是主人私聊**：没有每日 timer、没有队列 worker、没有手动 `run-host.sh`；
-- `workshop_code(instruction, project, mode)`：后台启动 `workshop/agent.py`，返回 job_id；
+- `workshop_code(instruction, project, mode)`：通过 `runtime/workshop.sock` 调
+  sandbox 外的 `workshopd`，后台启动 `workshop/agent.py`，返回 job_id；
   - `project="self"` 用 `workshop/chat/self`（source.git 的 clone）；
   - 其他项目用 `KOVI_WORKSHOP_ROOTS`（默认 `/home/ubuntu/kovi-bot`、
     `/home/ubuntu/projects`、`/home/ubuntu/work`）下的路径；
   - `mode=plan` 只分析，`apply` 改+测试，`deploy` 改+测试+自部署（仅 self）；
-- `workshop_job(jobId)`：running/done/failed + 最近输出；
+- `workshop_job(jobId)`：经同一 socket 查 running/done/failed + 最近输出；
 - `deploy` 走 `chat-deploy.sh`：fmt/clippy/test/release → commit → main → supervisor → smoke；
 - 先和主人商量，再调用；群聊/非主人调用被拒绝。
 

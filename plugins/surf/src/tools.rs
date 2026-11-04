@@ -2384,7 +2384,7 @@ fn workshop_code(host: &mut Host, args: &Val) -> ToolOutcome {
     if let Some(st) = host.conversations.get(&key) {
         let active = st.get("workshopJob").to_string_or_empty();
         if !active.is_empty()
-            && let Ok(status) = crate::workshop_chat::job_status(&active)
+            && let Ok(status) = crate::workshop_chat::status(&active)
             && status.get("status").and_then(Value::as_str) == Some("running")
         {
             return ToolOutcome::err(format!(
@@ -2393,27 +2393,18 @@ fn workshop_code(host: &mut Host, args: &Val) -> ToolOutcome {
             ));
         }
     }
-    let project = args.get("project").to_string_or_empty();
-    let session = match crate::workshop_chat::resolve_project(
-        &project,
-        if previous.is_empty() {
-            None
-        } else {
-            Some(&previous)
-        },
-    ) {
-        Ok(session) => session,
-        Err(error) => return ToolOutcome::err(error),
-    };
-    let result = match crate::workshop_chat::start_job(&session, mode, instruction) {
+    let mut project = args.get("project").to_string_or_empty();
+    if project.trim().is_empty() {
+        project = previous;
+    }
+    let result = match crate::workshop_chat::start(&project, mode, instruction) {
         Ok(result) => result,
         Err(error) => return ToolOutcome::err(error),
     };
     if let Some(st) = host.conversations.get_mut(&key) {
-        st.set(
-            "workshopProject",
-            Val::str(session.root.to_string_lossy().as_ref()),
-        );
+        if let Some(root) = result.get("project").and_then(Value::as_str) {
+            st.set("workshopProject", Val::str(root));
+        }
         let job_id = result
             .get("job_id")
             .and_then(Value::as_str)
@@ -2429,7 +2420,7 @@ fn workshop_job(host: &Host, args: &Val) -> ToolOutcome {
         return error;
     }
     let job_id = args.get("jobId").to_string_or_empty();
-    match crate::workshop_chat::job_status(job_id.trim()) {
+    match crate::workshop_chat::status(job_id.trim()) {
         Ok(value) => ToolOutcome::ok(Val::from_json(&value)),
         Err(error) => ToolOutcome::err(error),
     }
