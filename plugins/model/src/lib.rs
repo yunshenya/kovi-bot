@@ -34,6 +34,143 @@ mod surf_agent;
 mod surf_entry;
 pub(crate) mod yunxi;
 
+/// kovi 的插件访问控制会在事件进入插件**之前**按 `kovi.plugin.toml` 的名单过滤；
+/// 群/好友白名单的真正来源是数据库（`kovi_bot_authorized_*` 与 surf 的
+/// `surf_access_list`）。legacy 引擎退役时，把「启动时把这些名单写回 kovi 运行时
+/// 访问控制」那一步一并删掉了，而配置文件里 `groups = []`——于是 2026-11-04 00:09
+/// 之后所有群消息在到达插件前就被 kovi 挡掉（11-03 还有 576 条 `[surf] group:`，
+/// 11-04 只剩 4 条）。这里在注册 handler 之前补回来。
+///
+/// `Changes` 是整份替换，所以静态名单、DB 名单、surf 名单与主/副管理员必须一起
+/// 写回；少写任何一类，那一类消息就会被挡在门外。
+async fn sync_plugin_access_lists(bot: &kovi::RuntimeBot) {
+    let plugin = PluginBuilder::get_plugin_name();
+    let mut groups = std::collections::BTreeSet::new();
+    let mut friends = std::collections::BTreeSet::new();
+    if let Ok(infos) = bot.get_plugin_info()
+        && let Some(info) = infos.into_iter().find(|info| info.name == plugin)
+    {
+        groups.extend(info.access_list.groups);
+        friends.extend(info.access_list.friends);
+    }
+    match bot.get_main_admin() {
+        Ok(owner) => {
+            friends.insert(owner);
+        }
+        Err(error) => warn!("[access] 读取 Kovi 主管理员失败: {error}"),
+    }
+    match bot.get_deputy_admins() {
+        Ok(admins) => friends.extend(admins),
+        Err(error) => warn!("[access] 读取 Kovi 副管理员失败: {error}"),
+    }
+
+    let mut db_groups = Vec::new();
+    let mut db_friends = Vec::new();
+    let mut surf_rows = Vec::new();
+    match crate::yunxi::database::pool_ref() {
+        Some(pool) => {
+            db_groups = sqlx_core::query_scalar::query_scalar(
+                "SELECT group_id FROM kovi_bot_authorized_groups",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|error| {
+                warn!("[access] 读取群授权表失败: {error}");
+                Vec::new()
+            });
+            db_friends = sqlx_core::query_scalar::query_scalar(
+                "SELECT user_id FROM kovi_bot_authorized_friends",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|error| {
+                warn!("[access] 读取私聊授权表失败: {error}");
+                Vec::new()
+            });
+            surf_rows = sqlx_core::query_as::query_as::<_, (String, i64)>(
+                "SELECT kind, target_id FROM surf_access_list",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|error| {
+                warn!("[access] 读取 surf 白名单失败: {error}");
+                Vec::new()
+            });
+        }
+        None => warn!("[access] 数据库连接池未就绪，kovi 访问名单只用静态配置"),
+    }
+    let (groups, friends) = merged_access_lists(groups, friends, db_groups, db_friends, surf_rows);
+    let group_count = groups.len();
+    let friend_count = friends.len();
+    if let Err(error) = bot.set_plugin_access_control_list(
+        plugin.clone(),
+        true,
+        kovi::bot::runtimebot::kovi_api::SetAccessControlList::Changes(groups),
+    ) {
+        warn!("[access] 应用 Kovi 群白名单失败: {error}");
+    }
+    if let Err(error) = bot.set_plugin_access_control_list(
+        plugin,
+        false,
+        kovi::bot::runtimebot::kovi_api::SetAccessControlList::Changes(friends),
+    ) {
+        warn!("[access] 应用 Kovi 好友白名单失败: {error}");
+    }
+    info!("[access] Kovi 访问名单已同步: 群 {group_count} 个、好友 {friend_count} 个");
+}
+
+/// 静态配置 ∪ 数据库 ∪ surf 白名单。`Changes` 会整份替换，所以这里必须并全；
+/// 主人的 QQ 由调用方先放进 `configured_friends`，否则私聊也会被挡。
+fn merged_access_lists(
+    configured_groups: std::collections::BTreeSet<i64>,
+    configured_friends: std::collections::BTreeSet<i64>,
+    db_groups: Vec<i64>,
+    db_friends: Vec<i64>,
+    surf_rows: Vec<(String, i64)>,
+) -> (Vec<i64>, Vec<i64>) {
+    let mut groups = configured_groups;
+    let mut friends = configured_friends;
+    groups.extend(db_groups);
+    friends.extend(db_friends);
+    for (kind, id) in surf_rows {
+        match kind.as_str() {
+            "group" => {
+                groups.insert(id);
+            }
+            "friend" => {
+                friends.insert(id);
+            }
+            _ => {}
+        }
+    }
+    (groups.into_iter().collect(), friends.into_iter().collect())
+}
+
+#[cfg(test)]
+mod access_list_tests {
+    use super::merged_access_lists;
+    use std::collections::BTreeSet;
+
+    /// `Changes` 是整份替换：静态、DB、surf 三类来源少并一类，那一类消息就会被
+    /// kovi 挡在插件外。变异：去掉 `friends.extend(db_friends)` 或 surf 循环即红。
+    #[test]
+    fn merged_access_lists_keeps_static_db_and_surf_entries() {
+        let (groups, friends) = merged_access_lists(
+            BTreeSet::from([1]),
+            BTreeSet::from([7]),
+            vec![2],
+            vec![8],
+            vec![
+                ("group".to_string(), 3),
+                ("friend".to_string(), 9),
+                ("group".to_string(), 1),
+            ],
+        );
+        assert_eq!(groups, vec![1, 2, 3]);
+        assert_eq!(friends, vec![7, 8, 9]);
+    }
+}
+
 /// Entry point for the offline persona-distillation candidate extractor.
 ///
 /// 从导出的语料里挖出"真实群聊上下文"候选，交给教师模型补回复（计划 §9.23/§9.24）。
@@ -209,6 +346,8 @@ async fn main() {
 
     // 注册聊天功能宏，定义消息处理函数映射。
     let bot = PluginBuilder::get_runtime_bot();
+    // 名单必须在 handler 注册前同步：kovi 在事件进入插件之前就按这份名单过滤。
+    sync_plugin_access_lists(&bot).await;
     let group_bot = Arc::clone(&bot);
     let private_bot = Arc::clone(&bot);
     PluginBuilder::on_group_msg(move |event| {
