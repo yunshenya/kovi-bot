@@ -99,6 +99,11 @@ pub const SAFE_EXACT: &[&str] = &[
 /// extension so pending reminders survive the port. It is offered and allowed.
 pub const REMINDER_TOOL: &str = "qq_set_reminder";
 
+/// Owner-only relay into another group. surfcore has no such tool because its
+/// tokens are issued per conversation; this is the one deliberate exception,
+/// gated on the owner's private conversation in `tools::relay_group_message`.
+pub const RELAY_TOOL: &str = "qq_relay_group_message";
+
 pub fn canonical_name(name: &str) -> &str {
     let name = name.trim();
     name.strip_prefix("mcp__web-search-safe__")
@@ -113,7 +118,7 @@ pub fn is_qq_tool(name: &str) -> bool {
 
 pub fn is_allowed(name: &str) -> bool {
     let name = canonical_name(name);
-    is_qq_tool(name) || SAFE_EXACT.contains(&name) || name == REMINDER_TOOL
+    is_qq_tool(name) || SAFE_EXACT.contains(&name) || name == REMINDER_TOOL || name == RELAY_TOOL
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -124,6 +129,7 @@ pub fn offered_in_schema(name: &str) -> bool {
     if name == "ask_user_question"
         || name == "todo_write"
         || name == REMINDER_TOOL
+        || name == RELAY_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
     {
@@ -148,6 +154,17 @@ mod tests {
         assert!(!offered_in_schema("qq_set_sticker_remark"));
         assert!(offered_in_schema("qq_send_message"));
         assert!(offered_in_schema(REMINDER_TOOL));
+    }
+
+    #[test]
+    fn relay_tool_is_an_extension_not_a_surfcore_tool() {
+        // The 40-tool parity claim is about surfcore's table; the relay is a
+        // kovi extension and must not change that count.
+        assert_eq!(SURFCORE_QQ_TOOLS.len(), 40);
+        assert!(!is_qq_tool(RELAY_TOOL));
+        assert!(is_allowed(RELAY_TOOL));
+        assert!(offered_in_schema(RELAY_TOOL));
+        assert!(is_allowed("mcp__snowluma__qq_relay_group_message"));
     }
 
     #[test]

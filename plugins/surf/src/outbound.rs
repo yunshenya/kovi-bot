@@ -460,6 +460,98 @@ fn note_success(host: &mut Host, key: &str) {
     }
 }
 
+/// Deliver one text the owner asked the bot to post in another conversation.
+///
+/// This is the only cross-conversation send path. Unlike [`drain_latest`] it
+/// does not arm a reply check in the target: the relay is a one-off owner
+/// instruction, not a turn the bot opened there. The message is still recorded
+/// in the target's recent history so a later wake in that group sees it.
+///
+/// The caller (the tool) has already checked that `source` is the owner's
+/// private conversation and that `target` passes the same allow-list as
+/// inbound.
+pub(crate) async fn deliver_relay<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    target: &str,
+    source: &str,
+    text: &str,
+    now: f64,
+) -> Result<Option<i64>, String> {
+    let clean = tools::redact(host, text);
+    let receipt = qq
+        .deliver(&Outbound::Text {
+            key: target.to_string(),
+            text: clean.clone(),
+            reply_to: None,
+            at_user: None,
+        })
+        .await;
+    match receipt {
+        DeliverResult::Unsupported => {
+            audit(host, target, "relay", "failed", source, None, now);
+            Err("出站端口没有接收这条代发".into())
+        }
+        DeliverResult::Failed { error } => {
+            if let Some(st) = host.conversations.get_mut(target) {
+                st.set("lastSendFailed", Val::Bool(true));
+                st.set("lastSendFailureAt", Val::Num(now));
+            }
+            audit(host, target, "relay", "failed", source, None, now);
+            Err(error)
+        }
+        DeliverResult::Sent { message_id } => {
+            record_relayed(host, target, &clean, message_id, now);
+            note_success(host, target);
+            audit(host, target, "relay", "sent", source, message_id, now);
+            Ok(message_id)
+        }
+    }
+}
+
+/// Record a relayed message as one the bot said in `key`, without the
+/// reply-check/pacing side effects of a normal turn there.
+fn record_relayed(host: &mut Host, key: &str, text: &str, message_id: Option<i64>, now: f64) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    let shown = truncate_text(&Val::str(text), &Val::Num(200.0));
+    let mut msg = Val::obj()
+        .with("sender", "我")
+        .with("text", shown.as_str())
+        .with("plain", shown.as_str())
+        .with("tail", shown.as_str())
+        .with("quoteTargetIsSelf", false)
+        .with("isOwner", true)
+        .with("ownerLabel", "我")
+        .with("isSelf", true)
+        .with("origin", "relay")
+        .with("time", now)
+        .with("media", Val::Arr(vec![]))
+        .with("hasMedia", false)
+        .with("forwardIds", Val::Arr(vec![]))
+        .with("hasForward", false);
+    if let Some(id) = message_id {
+        msg.set("messageId", Val::str(id.to_string()));
+    }
+    let mut recent = array(st.get("recentMessages"));
+    recent.push(msg);
+    if recent.len() > CONTEXT_RECENT_LIMIT as usize {
+        recent = recent.split_off(recent.len() - CONTEXT_RECENT_LIMIT as usize);
+    }
+    st.set("recentMessages", Val::Arr(recent));
+    // The target's own rate limit must account for this send even though the
+    // reservation/commit path was skipped.
+    let mut times = array(st.get("sendTimes"));
+    times.push(Val::Num(now));
+    if times.len() > 500 {
+        times = times.split_off(times.len() - 500);
+    }
+    st.set("sendTimes", Val::Arr(times));
+    st.set("lastAiReplyAt", Val::Num(now));
+    st.set("lastActionAt", Val::Num(now));
+}
+
 fn counts_as_channel_failure(error: &str) -> bool {
     const SKIP: [&str; 8] = [
         "白名单",

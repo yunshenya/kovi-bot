@@ -1022,6 +1022,7 @@ impl Host {
             }
             st.set("wakeTimes", Val::Arr(times));
             st.set("tokenTurnSent", Val::Num(0.0));
+            st.set("relayTurnSent", Val::Num(0.0));
             if let Val::Obj(_) = st.get("wakeConfig") {
                 let mut wc = st.get("wakeConfig").clone();
                 wc.set("sleepUntil", Val::Null);
@@ -1730,7 +1731,9 @@ impl Host {
         }
     }
 
-    fn owner_private(&self, key: &str) -> bool {
+    /// The owner's own private conversation. The only key allowed to use the
+    /// owner relay (`qq_relay_group_message`).
+    pub(crate) fn owner_private(&self, key: &str) -> bool {
         let owner = self.cfg.owner_qq.trim();
         !owner.is_empty() && key == format!("private:{owner}")
     }

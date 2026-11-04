@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::allowlist::{self, REMINDER_TOOL};
+use crate::allowlist::{self, RELAY_TOOL, REMINDER_TOOL};
 use crate::closure::{assess_conversation_closure, close_gate, make_closure_record};
 use crate::constants::{
     BURST_MAX_MESSAGES, MAX_MESSAGE_CHARS, MAX_SEND_PER_HOUR, MAX_SEND_PER_MINUTE,
@@ -36,6 +36,10 @@ const WAIT_STREAK_LIMIT: f64 = 2.0;
 const WAIT_STREAK_RESET_MS: f64 = 10.0 * 60.0 * 1000.0;
 const COLLECT_PER_MINUTE: f64 = 2.0;
 const COLLECT_PER_HOUR: f64 = 10.0;
+
+/// Owner relay cap per turn. One wake may post the same line in a couple of
+/// groups; past that it is broadcasting, not relaying.
+const RELAY_MAX_PER_TURN: f64 = 3.0;
 
 pub struct ToolOutcome {
     pub value: Val,
@@ -99,6 +103,7 @@ pub fn tool_specs() -> Vec<Value> {
         "workshop_diff",
         "workshop_deploy",
         REMINDER_TOOL,
+        RELAY_TOOL,
         crate::search::WEB_SEARCH_TOOL,
         crate::search::WEB_FETCH_TOOL,
     ] {
@@ -183,6 +188,21 @@ fn schema_of(name: &str) -> Schema {
             (
                 "向当前私聊会话发一条文本（只能发到本会话；跨会话发送会被拒绝）。",
                 &["key", "token", "message"],
+                props,
+            )
+        }
+        "qq_relay_group_message" => {
+            props.push((
+                "groupId",
+                "string",
+                "目标群号，例如 751966140（也接受 group:751966140）",
+            ));
+            props.push(("message", "string", "要代发的文本"));
+            (
+                "主管理员在私聊里让你去某个群说一句时用它代发。只能用在你与主人的私聊会话里；\
+                 目标群必须在允许名单内，每轮最多 3 条，每次都会记审计。\
+                 其它会话调用、或目标群不在名单内时会被拒绝。",
+                &["key", "token", "groupId", "message"],
                 props,
             )
         }
@@ -444,6 +464,7 @@ pub async fn invoke<Q: QqPort>(
         "qq_send_group_message" | "qq_send_private_message" => {
             send_addressed(host, qq, name, &args, now).await
         }
+        RELAY_TOOL => relay_group_message(host, qq, &args, now).await,
         "qq_send_poke" => send_poke(host, qq, &args, now).await,
         "qq_send_sticker" => send_sticker(host, qq, &args, now).await,
         "qq_collect_sticker" => collect_sticker(host, &args, now),
@@ -1067,6 +1088,117 @@ async fn send_addressed<Q: QqPort>(
         }
     }
     send_messages(host, qq, name, &owned, now).await
+}
+
+/// `qq_relay_group_message` — the owner asks the bot, from their private chat,
+/// to post one line in another group.
+///
+/// This is the only cross-conversation send path, so every gate is explicit:
+/// the calling conversation must be the owner's own private chat and carry its
+/// token; the target must pass the same allow-list as inbound; at most
+/// [`RELAY_MAX_PER_TURN`] relays per turn; each delivery is audited.
+async fn relay_group_message<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    args: &Val,
+    now: f64,
+) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if !host.owner_private(&key) {
+        return ToolOutcome::err("代发只能在主管理员的私聊会话里用");
+    }
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    if !host.cfg.deliver_outbound {
+        return ToolOutcome::err("当前没有出站投递，代发没有发出去");
+    }
+    let target = match group_target(&args.get("groupId").to_string_or_empty()) {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
+    if !host.key_allowed(&target) {
+        return ToolOutcome::err(format!(
+            "{target} 不在允许群里（不在允许）：先把它加进允许群，或让群里有人叫醒我再发"
+        ));
+    }
+    let text = args.get("message").to_string_or_empty().trim().to_string();
+    if text.is_empty() {
+        return ToolOutcome::err("message 不能为空");
+    }
+    let messages = vec![text];
+    if let Err(err) = check_texts(&messages) {
+        return err;
+    }
+    // `Val::to_number` follows JS `Number()`: a missing key is NaN, and every
+    // comparison with NaN is false. Read the counter through a finite check or
+    // the per-turn cap silently never fires on the first turn.
+    let used = host
+        .conversations
+        .get(&key)
+        .map(|st| st.get("relayTurnSent").to_number())
+        .filter(|used| used.is_finite())
+        .unwrap_or(0.0);
+    if used + 1.0 > RELAY_MAX_PER_TURN {
+        return ToolOutcome::err(format!(
+            "这一轮最多代发 {} 条，已经用完了；下一轮再说",
+            js::num_to_string(RELAY_MAX_PER_TURN)
+        ));
+    }
+    if !host.conversations.contains_key(&target) {
+        let pack = host.pack.clone();
+        host.conversations
+            .insert(target.clone(), crate::social::new_conversation(&pack));
+    }
+    if let Some(block) = rate_block(host, &target, 1.0, now) {
+        return ToolOutcome::err(block);
+    }
+    let guard = host.cfg.token_guard.clone();
+    let turn_used = host
+        .conversations
+        .get(&key)
+        .map(|st| st.get("tokenTurnSent").to_number())
+        .unwrap_or(0.0);
+    let check = token_guard::evaluate_outbound(turn_used, 1.0, &guard);
+    if check.blocked {
+        return ToolOutcome::err(check.error.unwrap_or_else(|| "发送被额度拦住".into()));
+    }
+    if let Some(st) = host.conversations.get_mut(&key) {
+        st.set("tokenTurnSent", Val::Num(check.next));
+        st.set("relayTurnSent", Val::Num(used + 1.0));
+    }
+    let text = messages.first().map(String::as_str).unwrap_or("");
+    match crate::outbound::deliver_relay(host, qq, &target, &key, text, now).await {
+        Ok(message_id) => {
+            let mut value = Val::obj()
+                .with("ok", true)
+                .with("sent", 1.0)
+                .with("key", target.as_str())
+                .with("group", target.as_str());
+            if let Some(id) = message_id {
+                value.set("messageId", Val::str(id.to_string()));
+            }
+            ToolOutcome::ok(value)
+        }
+        Err(error) => ToolOutcome::err(format!("代发失败：{error}")),
+    }
+}
+
+/// Accept `751966140` or `group:751966140`; anything else is a caller bug and
+/// must fail instead of being coerced into a different conversation.
+fn group_target(raw: &str) -> Result<String, ToolOutcome> {
+    let raw = raw.trim();
+    let digits = raw.strip_prefix("group:").unwrap_or(raw).trim();
+    let Ok(id) = digits.parse::<i64>() else {
+        return Err(ToolOutcome::err("groupId 必须是群号，例如 751966140"));
+    };
+    if id <= 0 {
+        return Err(ToolOutcome::err("groupId 必须是正整数群号"));
+    }
+    Ok(format!("group:{id}"))
 }
 
 async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
@@ -3888,6 +4020,7 @@ pub fn redact_args(host: &Host, args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::{WaitSettle, ask_user, settle_wait};
+    use crate::allowlist::RELAY_TOOL;
     use crate::inbound::{Host, HostCfg};
     use crate::js::Val;
     use crate::persona::RolePack;
@@ -4367,5 +4500,207 @@ mod tests {
         )
         .await;
         assert!(!outcome.is_error, "{:?}", outcome.value);
+    }
+
+    // ------------------------------------------------------------ owner relay
+
+    fn owner_host() -> Host {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.owner_qq = "7".into();
+        // The owner and one other friend are allowed to talk to the bot; only
+        // `private:7` may relay.
+        cfg.allow_private = vec!["7".into(), "8".into()];
+        cfg.allow_groups = vec!["42".into()];
+        cfg.rollout = RolloutStage::Full;
+        cfg.deliver_outbound = true;
+        cfg.instant_outbound = true;
+        let mut host = Host::new(pack.clone(), cfg, Box::new(SeqRng::new(vec![0.5])));
+        let mut owner = crate::social::new_conversation(&pack);
+        owner.set("agentToken", Val::str("owner-token"));
+        host.conversations.insert("private:7".into(), owner);
+        host
+    }
+
+    fn relay_args(group: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "key": "private:7",
+            "token": "owner-token",
+            "groupId": group,
+            "message": text,
+        })
+    }
+
+    #[test]
+    fn relay_tool_is_offered_with_its_real_parameters() {
+        let specs = super::tool_specs();
+        let spec = specs
+            .iter()
+            .find(|spec| {
+                spec.pointer("/function/name").and_then(|v| v.as_str()) == Some(RELAY_TOOL)
+            })
+            .expect("qq_relay_group_message 必须出现在 schema 里");
+        let required: Vec<&str> = spec
+            .pointer("/function/parameters/required")
+            .and_then(|v| v.as_array())
+            .expect("required")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, ["key", "token", "groupId", "message"]);
+        let description = spec
+            .pointer("/function/description")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(
+            description.contains("主管理员"),
+            "描述必须说明只给主人的私聊用：{description}"
+        );
+        assert!(
+            description.contains("允许"),
+            "描述必须说明目标群受允许名单约束：{description}"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_relay_posts_in_the_named_group_and_records_it() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let now = 1_700_000_000_000.0;
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("42", "帮我说一声"),
+            now,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+        match port.sent.last().expect("一次投递") {
+            crate::qq_port::Outbound::Text { key, text, .. } => {
+                assert_eq!(key, "group:42");
+                assert_eq!(text, "帮我说一声");
+            }
+            other => panic!("期望文本投递，得到 {other:?}"),
+        }
+        let target = host
+            .conversations
+            .get("group:42")
+            .expect("目标会话应被记录");
+        let relayed = target
+            .get("recentMessages")
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .any(|m| m.get("isSelf").is_true() && m.get("origin").as_str() == Some("relay"));
+        assert!(relayed, "目标群的历史里应能看到这句代发");
+        assert!(
+            host.audits.iter().any(|(stream, row)| *stream == "sends"
+                && row.get("kind").as_str() == Some("relay")
+                && row.get("status").as_str() == Some("sent")),
+            "代发必须写审计"
+        );
+    }
+
+    /// 变异：把 `owner_private` 的门槛去掉，这条会红。
+    #[tokio::test]
+    async fn relay_is_refused_outside_the_owner_private_chat() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let mut stranger = crate::social::new_conversation(&host.pack.clone());
+        stranger.set("agentToken", Val::str("stranger-token"));
+        host.conversations.insert("private:8".into(), stranger);
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &serde_json::json!({
+                "key": "private:8",
+                "token": "stranger-token",
+                "groupId": "42",
+                "message": "hi"
+            }),
+            0.0,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("主管理员的私聊")
+        );
+        assert!(port.sent.is_empty(), "非主人会话不应产生任何投递");
+    }
+
+    /// 变异：把 `key_allowed` 检查改成无条件放行，这条会红。
+    #[tokio::test]
+    async fn relay_refuses_a_group_outside_the_allow_list() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("99", "hi"),
+            0.0,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("不在允许")
+        );
+        assert!(port.sent.is_empty());
+    }
+
+    /// 变异：去掉每轮上限，第 4 条会被放出去。
+    #[tokio::test]
+    async fn relay_is_capped_per_turn() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let now = 1_700_000_000_000.0;
+        for index in 0..3 {
+            let out = super::invoke(
+                &mut host,
+                &mut port,
+                RELAY_TOOL,
+                &relay_args("42", &format!("第 {index} 条")),
+                now,
+            )
+            .await;
+            assert!(!out.is_error, "{:?}", out.value);
+        }
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("42", "第 4 条"),
+            now,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("这一轮最多代发")
+        );
+        assert_eq!(port.sent.len(), 3, "上限之外的那条不应被投递");
     }
 }

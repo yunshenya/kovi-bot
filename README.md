@@ -148,6 +148,8 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
 
 - surf 的 `qq_*` 群/私聊工具：收发、引用、拍一拍、表情、历史、成员、已读、唤醒配置、
   记忆卡、黑话、状态；
+- `qq_relay_group_message`（老板代发）：**只在你与主人的私聊会话里**可用，把一条文本发到指定群；
+  目标群必须在允许名单内，每轮最多 3 条，每次投递都写 `sends` 审计；其它会话调用一律拒绝；
 - `web_search` / `web_fetch`：宿主注入的联网搜索与抓取（公网 HTTP/HTTPS，抓取侧做 SSRF
   校验并把连接钉在校验过的地址上）；`mcp__web-search-safe__*` 的旧拼写会映射到这两个名字；
 - `ask_user_question`（发到当前会话并等待回答）、`todo_write`、`qq_set_reminder`。
