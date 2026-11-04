@@ -141,6 +141,8 @@ pub struct MapPort {
     pub friend_history: HashMap<i64, serde_json::Value>,
     /// Keyed by OneBot file id, else by URL.
     pub images: HashMap<String, (String, String)>,
+    /// `get_group_list` payload: `[{group_id, group_name}]`.
+    pub group_list: Option<serde_json::Value>,
     /// When false, [`QqPort::deliver`] is `Unsupported` and sends stay held.
     pub deliver: bool,
     pub receipts: VecDeque<DeliverResult>,
@@ -168,7 +170,12 @@ impl QqPort for MapPort {
                 .cloned()
                 .map(QqAnswer::MemberIds)
                 .unwrap_or(QqAnswer::Missing),
-            QqQuery::GroupList | QqQuery::LoginInfo => QqAnswer::Missing,
+            QqQuery::GroupList => self
+                .group_list
+                .clone()
+                .map(QqAnswer::Json)
+                .unwrap_or(QqAnswer::Missing),
+            QqQuery::LoginInfo => QqAnswer::Missing,
             QqQuery::Forward { id } => self
                 .forwards
                 .get(&id)

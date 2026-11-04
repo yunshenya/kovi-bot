@@ -193,16 +193,17 @@ fn schema_of(name: &str) -> Schema {
         }
         "qq_relay_group_message" => {
             props.push((
-                "groupId",
+                "group",
                 "string",
-                "目标群号，例如 751966140（也接受 group:751966140）",
+                "发到哪个群：群号 751966140，或群里的人/群名关键词（例如 南竹）",
             ));
             props.push(("message", "string", "要代发的文本"));
             (
                 "主管理员在私聊里让你去某个群说一句时用它代发。只能用在你与主人的私聊会话里；\
                  目标群必须在允许名单内，每轮最多 3 条，每次都会记审计。\
-                 其它会话调用、或目标群不在名单内时会被拒绝。",
-                &["key", "token", "groupId", "message"],
+                 写群号最直接；写人名或群名时只在你已知的群里找，唯一命中才发，\
+                 命中多个会列出候选让你问主人，不会猜。",
+                &["key", "token", "group", "message"],
                 props,
             )
         }
@@ -1116,7 +1117,18 @@ async fn relay_group_message<Q: QqPort>(
     if !host.cfg.deliver_outbound {
         return ToolOutcome::err("当前没有出站投递，代发没有发出去");
     }
-    let target = match group_target(&args.get("groupId").to_string_or_empty()) {
+    // `group` is the documented parameter; older prompts may still send
+    // `groupId`, so accept it as an alias instead of failing an otherwise
+    // valid relay.
+    let hint = {
+        let group = args.get("group").to_string_or_empty();
+        if group.trim().is_empty() {
+            args.get("groupId").to_string_or_empty()
+        } else {
+            group
+        }
+    };
+    let target = match resolve_group_target(host, qq, &hint).await {
         Ok(target) => target,
         Err(err) => return err,
     };
@@ -1187,18 +1199,96 @@ async fn relay_group_message<Q: QqPort>(
     }
 }
 
-/// Accept `751966140` or `group:751966140`; anything else is a caller bug and
-/// must fail instead of being coerced into a different conversation.
-fn group_target(raw: &str) -> Result<String, ToolOutcome> {
+/// Resolve the relay target from a group number or a human hint.
+///
+/// A number is taken literally. Anything else looks for exactly one allowed
+/// group among the conversations this bot already knows (recent speaker names
+/// first, then group names from OneBot); zero or several matches is an error
+/// with the candidates, never a guess — sending one line to the wrong group is
+/// worse than asking.
+async fn resolve_group_target<Q: QqPort>(
+    host: &Host,
+    qq: &mut Q,
+    raw: &str,
+) -> Result<String, ToolOutcome> {
     let raw = raw.trim();
-    let digits = raw.strip_prefix("group:").unwrap_or(raw).trim();
-    let Ok(id) = digits.parse::<i64>() else {
-        return Err(ToolOutcome::err("groupId 必须是群号，例如 751966140"));
-    };
-    if id <= 0 {
-        return Err(ToolOutcome::err("groupId 必须是正整数群号"));
+    let stripped = raw.strip_prefix("group:").unwrap_or(raw).trim();
+    let needle = normalize_group_hint(stripped);
+    if needle.is_empty() {
+        return Err(ToolOutcome::err("group 不能为空：给群号，或群里的人/群名"));
     }
-    Ok(format!("group:{id}"))
+    // Digits after normalization: `751966140`, `群751966140` and
+    // `group:751966140` all name a group directly.
+    if needle.chars().all(|ch| ch.is_ascii_digit()) {
+        let id: i64 = needle.parse().unwrap_or(0);
+        if id <= 0 {
+            return Err(ToolOutcome::err("群号必须是正整数"));
+        }
+        return Ok(format!("group:{id}"));
+    }
+    let mut hits: Vec<String> = Vec::new();
+    for (key, st) in &host.conversations {
+        if !key.starts_with("group:") || !host.key_allowed(key) {
+            continue;
+        }
+        let matched = array(st.get("recentMessages")).iter().any(|msg| {
+            !msg.get("isSelf").is_true()
+                && msg
+                    .get("sender")
+                    .to_string_or_empty()
+                    .to_lowercase()
+                    .contains(&needle)
+        });
+        if matched {
+            hits.push(key.clone());
+        }
+    }
+    if hits.is_empty()
+        && let QqAnswer::Json(data) = qq.query(QqQuery::GroupList).await
+    {
+        let groups = Val::from_json(&data);
+        for group in groups.as_array().unwrap_or(&[]) {
+            let id = group.get("group_id").to_js_string();
+            let name = group.get("group_name").to_string_or_empty();
+            let target = format!("group:{id}");
+            if name.to_lowercase().contains(&needle) && host.key_allowed(&target) {
+                hits.push(target);
+            }
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    match hits.len() {
+        0 => Err(ToolOutcome::err(format!(
+            "没找到「{raw}」对应的群：给我群号，或说得更具体一点"
+        ))),
+        1 => Ok(hits.remove(0)),
+        _ => Err(ToolOutcome::err(format!(
+            "「{raw}」对应多个群：{}；给我群号，我不猜",
+            hits.join("、")
+        ))),
+    }
+}
+
+/// `南竹那个群` / `南竹的群` / `南竹群` / `群南竹` all mean the same needle.
+fn normalize_group_hint(raw: &str) -> String {
+    let mut hint = raw.trim().to_lowercase();
+    for suffix in [
+        "在的那个群",
+        "在的群",
+        "那个群",
+        "这个群",
+        "的群",
+        "群聊",
+        "群里",
+    ] {
+        if let Some(stripped) = hint.strip_suffix(suffix) {
+            hint = stripped.trim().to_string();
+            break;
+        }
+    }
+    let hint = hint.trim_end_matches('群').trim();
+    hint.trim_start_matches('群').trim().to_string()
 }
 
 async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
@@ -4526,9 +4616,25 @@ mod tests {
         serde_json::json!({
             "key": "private:7",
             "token": "owner-token",
-            "groupId": group,
+            "group": group,
             "message": text,
         })
+    }
+
+    fn seed_group_speaker(host: &mut Host, key: &str, sender: &str) {
+        let pack = host.pack.clone();
+        let mut conv = crate::social::new_conversation(&pack);
+        conv.set("agentToken", Val::str("x"));
+        conv.set(
+            "recentMessages",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("sender", sender)
+                    .with("isSelf", false)
+                    .with("text", "在聊"),
+            ]),
+        );
+        host.conversations.insert(key.to_string(), conv);
     }
 
     #[test]
@@ -4547,7 +4653,7 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert_eq!(required, ["key", "token", "groupId", "message"]);
+        assert_eq!(required, ["key", "token", "group", "message"]);
         let description = spec
             .pointer("/function/description")
             .and_then(|v| v.as_str())
@@ -4702,5 +4808,158 @@ mod tests {
                 .contains("这一轮最多代发")
         );
         assert_eq!(port.sent.len(), 3, "上限之外的那条不应被投递");
+    }
+
+    /// 主人说「南竹那个群」时，按最近说过话的人名找到唯一一个群。
+    /// 变异：把唯一命中改成取第一个，歧义用例会红。
+    #[tokio::test]
+    async fn relay_resolves_a_group_from_a_member_name() {
+        let mut host = owner_host();
+        seed_group_speaker(&mut host, "group:42", "南竹");
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("南竹在的那个群", "帮我问一句"),
+            1_700_000_000_000.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+        assert!(
+            matches!(
+                port.sent.last(),
+                Some(crate::qq_port::Outbound::Text { key, .. }) if key == "group:42"
+            ),
+            "{:?}",
+            port.sent
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_refuses_an_ambiguous_member_name() {
+        let mut host = owner_host();
+        host.cfg.allow_groups = vec!["42".into(), "43".into()];
+        seed_group_speaker(&mut host, "group:42", "南竹");
+        seed_group_speaker(&mut host, "group:43", "南竹");
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("南竹", "hi"),
+            0.0,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        let error = out.value.get("error").to_string_or_empty();
+        assert!(error.contains("对应多个群"), "{error}");
+        assert!(
+            error.contains("group:42") && error.contains("group:43"),
+            "{error}"
+        );
+        assert!(port.sent.is_empty(), "有歧义时不能发");
+    }
+
+    /// 群号带前缀也认：`群42` / `group:42`。
+    #[tokio::test]
+    async fn relay_reads_a_group_number_with_a_prefix() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        for (index, hint) in ["群42", "group:42"].into_iter().enumerate() {
+            let out = super::invoke(
+                &mut host,
+                &mut port,
+                RELAY_TOOL,
+                &relay_args(hint, "hi"),
+                index as f64,
+            )
+            .await;
+            assert!(!out.is_error, "{hint}: {:?}", out.value);
+            assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_refuses_an_unknown_hint() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("查无此人", "hi"),
+            0.0,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("没找到")
+        );
+        assert!(port.sent.is_empty());
+    }
+
+    /// 已知会话里找不到时，再用 OneBot 的群名列表兜底。
+    #[tokio::test]
+    async fn relay_resolves_a_group_from_its_name() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            group_list: Some(serde_json::json!([
+                {"group_id": 42, "group_name": "南竹小屋"}
+            ])),
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &relay_args("南竹小屋", "hi"),
+            0.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+    }
+
+    /// 旧 prompt 里的 `groupId` 仍可用；不能因为换参而把有效代发拒掉。
+    #[tokio::test]
+    async fn relay_accepts_the_old_group_id_parameter() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            RELAY_TOOL,
+            &serde_json::json!({
+                "key": "private:7",
+                "token": "owner-token",
+                "groupId": "42",
+                "message": "hi"
+            }),
+            0.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
     }
 }
