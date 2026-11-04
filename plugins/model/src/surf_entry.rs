@@ -338,8 +338,15 @@ async fn drive_chain(
                 st.get("agentBusy").is_true() || st.get("pendingWait").is_object()
             });
             if busy {
-                info!("[surf] {key} drive skipped: agentBusy/pendingWait");
-                return first;
+                // 已经拿到 DriveSlot：同一个 key 不可能还有第二个回合在跑，
+                // 所以这里的 busy/pendingWait 只可能是上一回合异常退出
+                // （tick 关闭、落库失败）留下的残留。清掉继续，否则这个会话
+                // 之后每次唤醒都会被 "drive skipped: agentBusy" 挡到重启。
+                warn!("[surf] {key} 回合残留 agentBusy/pendingWait，已清理后继续");
+                if let Some(st) = session.host.conversations.get_mut(&key) {
+                    st.set("agentBusy", Val::Bool(false));
+                    st.set("pendingWait", Val::Null);
+                }
             }
             info!(
                 "[surf] {} wake prompt ready ({} chars), entering agent loop",
