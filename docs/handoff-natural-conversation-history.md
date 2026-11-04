@@ -1,6 +1,30 @@
-> **状态：** 设计快照 · 2026-11-04 · 交接：把「你上一句」改为自然 assistant 历史；不是现状
+> **状态：** 现状 · 2026-11-04 · 唤醒历史按角色还原（revision `f25fe065`，落地记录见下）
 
 # Handoff：把「你上一句」改成自然的 assistant 历史
+
+## 落地记录（2026-11-04）
+
+已实现并部署，revision `f25fe065`。设计部分（下文）保持原样，这里只记结果与差异：
+
+- 新增 `plugins/surf/src/chat_turns.rs`：历史映射 / 窗口 / 引用内联 / 已读水位。
+- `agent::begin_run` 组装 `[固定 system, 运行时 system(上下文+通知), 历史, 当前]`；
+  签名不变，`surf_entry` / `TurnReport` / `Session` 调用面没动。
+- 主动 tick（没有新消息）在末尾放一条 `system`，不发 user；`self_unverified`
+  只进 system 通知【账号历史（未验证）】。
+- JSON 快照（`append_snapshot` / `patch_snapshot_quotes`）删除；`wakeMessageLimit`
+  等常量随之退役。`readThroughSeq` 改成每轮写在 system 里（快照没了以后，
+  不显式给水位会让 `qq_mark_read` 把唤醒后才到的消息一起标已读）。
+- wire 层：多轮历史下「前缀 + 工具尾巴」的拆法会把 assistant 行排到 user 后面，
+  改成按原顺序装配；图片挂最后一条 user。
+- 固定 system（preset prefix）里关于快照 / `quotedText` / `origin` 的说明改成新结构。
+- 与本文档的差异：**历史行不显示 messageId**（按蓝图 §5）；要引用某条时先用
+  `qq_get_unread_messages` / `qq_get_recent_messages` / `qq_get_message_detail` 取 id。
+  system 提示里已写明这一点。
+- 验收：`scripts/ci-local.sh` 19 组 + 2 条真库门禁全绿；新增 11 条用例，6 组变异
+  （self→user、self_unverified→assistant、tick→user、去掉水位通知、窗口放宽、
+  展示未读不标记 seen）与 wire 顺序变异都确认「改回去就红」。线上重启后第一轮
+  模型请求 200（DeepSeek chat completions 未限制 system 只能出现在开头）；wake
+  prompt 从 8318 字符降到 6473（快照不再进 prompt）。
 
 ## 当前状态（2026-11-04）
 
