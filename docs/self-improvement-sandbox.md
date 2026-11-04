@@ -257,8 +257,8 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 - `workshop_deploy` 只用于 self：fmt/clippy/test/release → commit → main →
   supervisor → smoke；
 - **后台 watcher**：工具启动 job 时在 `runtime/workshop-watch/<jobId>.json` 登记；
-  bot 每 10 秒查一次，done/failed 后直接唤醒主人私聊，让她 `workshop_job` 看结果
-  并主动发 QQ；文件不随回合/进程重启消失；
+  bot 每 10 秒查一次，done/failed 后唤醒主人私聊，告诉她去 `workshop_job` 看结果；
+  要不要告诉主人、什么时候说，由她决定；文件不随回合/进程重启消失；
 - `workshop_fs` 只读；群聊/非主人调用被拒绝。
 
 ## 6. 评测：不要只看 `cargo test`
