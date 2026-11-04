@@ -1549,10 +1549,12 @@ fn wake_touch(host: &mut Host, key: &str) -> bool {
 }
 
 fn settle_err(host: &mut Host, key: &str, message: impl Into<String>) -> ToolOutcome {
-    let settle = wake_touch(host, key);
+    let _ = wake_touch(host, key);
+    // 被拒绝也结束本回合：否则模型会反复重试同一个非法配置，把整个回合
+    // 耗在 qq_set_wake_config 上，最后一条 QQ 都不发。
     let mut outcome = ToolOutcome::err(message);
-    outcome.settle_turn = settle;
-    outcome.closed_turn = settle;
+    outcome.settle_turn = true;
+    outcome.closed_turn = true;
     outcome
 }
 
