@@ -18,6 +18,7 @@ use crate::js::Val;
 use crate::md_to_plain::truncate_text;
 use crate::memory_card::iso;
 use crate::qq_port::{DeliverResult, Outbound, QqPort};
+use crate::send::single_line_for_qq;
 use crate::tools;
 
 #[derive(Clone, Debug)]
@@ -142,7 +143,9 @@ async fn drain_texts<Q: QqPort>(
         if index > 0 {
             sleep_gap(host, delays.get(index - 1).copied().unwrap_or(0.0)).await;
         }
-        let clean = tools::redact(host, text);
+        // 气泡里不能留换行：模型写空行时 QQ 会渲染成一大段空白，看起来像消息断了。
+        // surfcore 的 `singleLineForQQ` 就是干这个的，移植时函数搬过来了、发送路径却没接上。
+        let clean = tools::redact(host, &single_line_for_qq(&Val::str(text)));
         let receipt = qq
             .deliver(&Outbound::Text {
                 key: key.to_string(),
@@ -478,7 +481,8 @@ pub(crate) async fn deliver_relay<Q: QqPort>(
     text: &str,
     now: f64,
 ) -> Result<Option<i64>, String> {
-    let clean = tools::redact(host, text);
+    // 代发同样压成单行：群里的空行一样会渲染成缺口。
+    let clean = tools::redact(host, &single_line_for_qq(&Val::str(text)));
     let receipt = qq
         .deliver(&Outbound::Text {
             key: target.to_string(),

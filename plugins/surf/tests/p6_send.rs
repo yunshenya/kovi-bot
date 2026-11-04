@@ -14,7 +14,7 @@ use surf::inbound::{Host, HostCfg};
 use surf::js::Val;
 use surf::persona::RolePack;
 use surf::pg::session::Session;
-use surf::qq_port::{DeliverResult, MapPort};
+use surf::qq_port::{DeliverResult, MapPort, Outbound};
 use surf::rng::SeqRng;
 use surf::rollout::RolloutStage;
 use surf::runtime::{Decision, InboundMessage, Kind};
@@ -160,6 +160,50 @@ async fn drain_success_records_the_receipt_and_counters() {
             && row.get("status").as_str() == Some("sent")
             && row.get("messageId").to_number() == 42.0
     }));
+}
+
+/// 模型在消息里写空行时，发给 QQ 的文本要压成单行：否则气泡中间会出现
+/// 一大段空白，看起来像消息断了。
+/// 变异：`drain_texts` 里去掉 `single_line_for_qq`，这条红。
+#[tokio::test(flavor = "multi_thread")]
+async fn paragraph_breaks_are_flattened_before_delivery() {
+    let mut host = host("reserved2");
+    enable_send(&mut host);
+    let msg = message(Kind::Group, 42, 10002, "芸汐在吗", false);
+    let (key, prompt, now) = wake(&mut host, &msg);
+    let tok = token(&host, &key);
+    let mut port = delivering();
+    port.receipts.push_back(DeliverResult::Sent {
+        message_id: Some(7),
+    });
+    let report = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut Scripted {
+            turns: vec![completion(vec![call(
+                "s",
+                "qq_send_message",
+                json!({
+                    "key": key,
+                    "token": tok,
+                    "messages": "发过去了，南竹那个群。\n\n不过这话我替你说了。"
+                }),
+            )])],
+        },
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    let text = match port.sent.first() {
+        Some(Outbound::Text { text, .. }) => text.clone(),
+        other => panic!("期望一条文本投递，得到 {other:?}"),
+    };
+    assert_eq!(text, "发过去了，南竹那个群。 不过这话我替你说了。");
+    assert!(!text.contains('\n'), "气泡里不能带换行：{text:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
