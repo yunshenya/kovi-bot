@@ -28,6 +28,8 @@ mod image_security;
 mod metrics;
 mod model;
 mod public_ip;
+// 入站消息段 → 人眼看到的文本（@昵称、[图片]、[表情12]）。
+mod qq_render;
 mod redis_store;
 // surf 引擎的入站适配：唤醒后跑 agent loop，并经现有 OneBot 发送。
 mod surf_agent;

@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kovi::tokio::sync::Notify;
 
@@ -35,6 +35,7 @@ use surf::qq_port::{self, QqPort, member_count_of, quoted_sender_is_self, reply_
 use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
+use crate::qq_render::{at_targets, render_segments};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
 
@@ -589,6 +590,104 @@ async fn quote_is_self(bot: &RuntimeBot, segments: &Val, self_id: i64) -> bool {
     }
 }
 
+/// `@` 目标解析成群名片/昵称的缓存：`(群号, QQ) -> (名字, 解析时刻)`。
+/// 解析不到（不是好友/群成员查不到/超时）也缓存 60 秒，避免一条 @ 消息把入库卡住。
+const AT_NAME_TTL: Duration = Duration::from_secs(600);
+const AT_NAME_FALLBACK_TTL: Duration = Duration::from_secs(60);
+const AT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// 一条消息最多解析几个 @ 目标：群里 @ 一大串时不要逐个打 NapCat。
+const AT_LOOKUPS_PER_MESSAGE: usize = 4;
+
+type AtNameCache = StdMutex<HashMap<(i64, i64), (Option<String>, Instant)>>;
+
+fn at_name_cache() -> &'static AtNameCache {
+    static CACHE: OnceLock<AtNameCache> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn resolve_at_name(bot: &RuntimeBot, group_id: i64, qq: &str) -> Option<String> {
+    let Ok(user_id) = qq.parse::<i64>() else {
+        return None;
+    };
+    let now = Instant::now();
+    if let Some((name, at)) = at_name_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&(group_id, user_id)).cloned())
+    {
+        let ttl = if name.is_some() {
+            AT_NAME_TTL
+        } else {
+            AT_NAME_FALLBACK_TTL
+        };
+        if now.duration_since(at) < ttl {
+            return name;
+        }
+    }
+    let name = match kovi::tokio::time::timeout(
+        AT_LOOKUP_TIMEOUT,
+        bot.get_group_member_info(group_id, user_id, false),
+    )
+    .await
+    {
+        Ok(Ok(response)) if response.status == "ok" => member_display_name(&response.data),
+        Ok(Ok(response)) => {
+            info!(
+                "[surf] get_group_member_info status={} {group_id}/{user_id}",
+                response.status
+            );
+            None
+        }
+        Ok(Err(error)) => {
+            info!(
+                "[surf] get_group_member_info retcode={} {group_id}/{user_id}",
+                error.retcode
+            );
+            None
+        }
+        Err(_) => {
+            info!(
+                "[surf] get_group_member_info 超时 {}s {group_id}/{user_id}",
+                AT_LOOKUP_TIMEOUT.as_secs()
+            );
+            None
+        }
+    };
+    if let Ok(mut cache) = at_name_cache().lock() {
+        if cache.len() > 512 {
+            cache.retain(|_, (_, at)| now.duration_since(*at) < AT_NAME_TTL);
+        }
+        cache.insert((group_id, user_id), (name.clone(), now));
+    }
+    name
+}
+
+fn member_display_name(data: &serde_json::Value) -> Option<String> {
+    for key in ["card", "nickname"] {
+        if let Some(value) = data.get(key).and_then(|value| value.as_str()) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 把一条入站消息渲染成人看 QQ 的样子：`@芸汐 德国或者瑞士现在几点了？`。
+/// 私聊没有群成员概念，只渲染媒体标记。
+async fn rendered_incoming(bot: &RuntimeBot, segs: &Val, group_id: Option<i64>) -> String {
+    let mut names = HashMap::new();
+    if let Some(group_id) = group_id {
+        for qq in at_targets(segs).into_iter().take(AT_LOOKUPS_PER_MESSAGE) {
+            if let Some(name) = resolve_at_name(bot, group_id, &qq).await {
+                names.insert(qq, name);
+            }
+        }
+    }
+    render_segments(segs, &names)
+}
+
 /// 群聊事件。引用段里如果带了自己的 QQ 号就当成在叫自己；只有 message id 时
 /// 走现有 `RuntimeBot::get_msg`。
 pub(crate) async fn on_group_message(
@@ -596,6 +695,12 @@ pub(crate) async fn on_group_message(
     event: &kovi::event::GroupMsgEvent,
 ) {
     let segs = segments(&event.original_json);
+    let rendered = rendered_incoming(bot, &segs, Some(event.group_id)).await;
+    let rendered = if rendered.is_empty() {
+        event.borrow_text().unwrap_or_default().to_string()
+    } else {
+        rendered
+    };
     let display_name = event
         .sender
         .card
@@ -610,7 +715,7 @@ pub(crate) async fn on_group_message(
         self_id: event.self_id,
         message_id: i64::from(event.message_id),
         display_name,
-        plain: event.borrow_text().unwrap_or_default().to_string(),
+        plain: rendered,
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
         quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
@@ -625,6 +730,12 @@ pub(crate) async fn on_private_message(
     event: &kovi::event::PrivateMsgEvent,
 ) {
     let segs = segments(&event.original_json);
+    let rendered = rendered_incoming(bot, &segs, None).await;
+    let rendered = if rendered.is_empty() {
+        event.borrow_text().unwrap_or_default().to_string()
+    } else {
+        rendered
+    };
     let msg = InboundMessage {
         kind: Kind::Private,
         conversation_id: event.user_id,
@@ -636,7 +747,7 @@ pub(crate) async fn on_private_message(
             .nickname
             .clone()
             .unwrap_or_else(|| event.user_id.to_string()),
-        plain: event.borrow_text().unwrap_or_default().to_string(),
+        plain: rendered,
         segments: segs.clone(),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
         quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
