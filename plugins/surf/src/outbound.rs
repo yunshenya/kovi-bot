@@ -392,6 +392,7 @@ fn commit_text(
             .with("isOwner", true)
             .with("ownerLabel", "我")
             .with("isSelf", true)
+            .with("origin", "bot")
             .with("time", stamp)
             .with("media", Val::Arr(vec![]))
             .with("hasMedia", false)

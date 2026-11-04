@@ -7,6 +7,8 @@
 //! [`Session::pump`] (the adapter waits out `batchWindowMs`, then calls it)
 //! assembles the prompt and stores it on the conversation.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, TimeZone, Utc};
 use sqlx_core::query::query;
 use sqlx_core::query_as::query_as;
@@ -119,6 +121,36 @@ impl Session {
 
     pub async fn flush_conversation(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
         self.flush_key(key).await
+    }
+
+    /// Message ids that this bot successfully sent, according to the send
+    /// audit stream. History catch-up uses this to tell her own sends from
+    /// self messages produced by another client on the same QQ account.
+    pub async fn bot_sent_message_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashSet<String>, sqlx_core::Error> {
+        let numeric: Vec<i64> = ids
+            .iter()
+            .filter_map(|id| id.trim().parse::<i64>().ok())
+            .collect();
+        if numeric.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // `messageId` is stored as a JSON number, which Postgres renders as
+        // `1645893124.0`; compare numerically and return the canonical text.
+        let rows: Vec<(String,)> = query_as(
+            "SELECT DISTINCT (((payload->>'messageId')::numeric)::bigint)::text
+               FROM surf_audit_events
+              WHERE stream = 'sends'
+                AND payload->>'status' = 'sent'
+                AND payload->>'messageId' ~ '^-?[0-9]+(\\.0)?$'
+                AND ((payload->>'messageId')::numeric)::bigint = ANY($1)",
+        )
+        .bind(&numeric)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
     /// Ensure one conversation is in memory, loading it from Postgres if this

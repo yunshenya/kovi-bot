@@ -882,8 +882,26 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         let Some(session) = slot.as_mut() else {
             break;
         };
-        let applied =
-            loops::apply_history(&mut session.host, &job.key, &raw, job.watermark, now_ms());
+        let self_ids = surf::history::self_message_ids(
+            &raw,
+            &session.host.cfg.self_user_id,
+            &session.host.cfg.owner_qq,
+        );
+        let bot_sent = match session.bot_sent_message_ids(&self_ids).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                warn!("surf: 读取发件账本失败，self 历史按未验证处理: {error}");
+                std::collections::HashSet::new()
+            }
+        };
+        let applied = loops::apply_history(
+            &mut session.host,
+            &job.key,
+            &raw,
+            job.watermark,
+            now_ms(),
+            &bot_sent,
+        );
         if let Some(wait) = applied.batch_wait_ms {
             wake_wait = Some(wake_wait.map_or(wait, |current| current.max(wait)));
         }

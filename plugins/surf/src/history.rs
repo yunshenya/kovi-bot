@@ -188,6 +188,18 @@ pub fn summarize_history(messages: &[Val]) -> HistorySummary {
     }
 }
 
+/// Message ids of self-authored history lines. The caller joins these against
+/// the outbound ledger; a self id that the bot did not send is not her voice.
+pub fn self_message_ids(raw: &Val, self_id: &str, owner_qq: &str) -> Vec<String> {
+    onebot_messages(raw)
+        .iter()
+        .filter_map(|item| candidate_from_onebot(item, self_id, owner_qq))
+        .filter(|candidate| candidate.get("isSelf").is_true())
+        .map(|candidate| candidate.get("messageId").to_string_or_empty())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
 /// OneBot history item → the candidate shape `select_missed_history` expects.
 /// `time` from OneBot is unix seconds.
 pub fn candidate_from_onebot(raw: &Val, self_id: &str, owner_qq: &str) -> Option<Val> {
@@ -314,6 +326,11 @@ pub fn append_picked(
             .with("isOwner", is_owner)
             .with("ownerLabel", if is_owner { owner_label } else { "" })
             .with("isSelf", is_self)
+            .with("origin", candidate.get("origin").to_string_or_empty())
+            .with(
+                "identityUncertain",
+                candidate.get("identityUncertain").is_true(),
+            )
             .with("history", true)
             .with("fish", candidate.get("fish").is_true())
             .with("media", Val::Arr(vec![]))

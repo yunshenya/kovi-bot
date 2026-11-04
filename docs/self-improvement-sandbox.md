@@ -261,6 +261,17 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
   要不要告诉主人、什么时候说，由她决定；文件不随回合/进程重启消失；
 - `workshop_fs` 只读；群聊/非主人调用被拒绝。
 
+### 5.9 消息来源账本（Phase 1，2026-11-04）
+
+- 发件账本复用 `surf_audit_events` 的 `sends` 流：成功发送的 `messageId` 就是账本；
+- 历史回填时先查账本：self 消息在账本中 → `sender=我`、`origin=bot`；
+  不在账本中 → `sender=我（未验证）`、`origin=self_unverified`、`identityUncertain=true`；
+- 实时 self 消息仍直接丢弃，不唤醒；只在历史/引用时标注；
+- prompt 明确“账号不等于本人”：未验证 self 不是她说的，可以问主人
+  “这是你用我的号发的吗？”，而不是认成自己；
+- 直推/旁路发送不再写入她的 `recentMessages`；正常 bot 发言仍走原路径；
+- 高风险带外 step-up 属于 Phase 2，尚未实现。
+
 ## 6. 评测：不要只看 `cargo test`
 
 `cargo test` 证明"代码自洽"，不证明"她还是她"。至少四类评测：

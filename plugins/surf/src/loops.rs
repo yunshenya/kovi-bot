@@ -8,6 +8,8 @@
 //! OneBot, then comes back to record the receipt. `HostCfg::background` stays
 //! false on the legacy engine, and every entry point returns without writing.
 
+use std::collections::HashSet;
+
 use crate::admin_identity::admin_marker;
 use crate::fish_guard;
 use crate::greeting::{self, GreetingMode};
@@ -956,6 +958,7 @@ pub fn apply_history(
     raw: &Val,
     watermark: f64,
     now: f64,
+    bot_sent: &HashSet<String>,
 ) -> HistoryApply {
     let config = HistoryConfig::default();
     let mut candidates = Vec::new();
@@ -967,6 +970,16 @@ pub fn apply_history(
         }
     }
     for candidate in &mut candidates {
+        if candidate.get("isSelf").is_true() {
+            let message_id = candidate.get("messageId").to_string_or_empty();
+            if bot_sent.contains(&message_id) {
+                candidate.set("origin", Val::str("bot"));
+            } else {
+                candidate.set("origin", Val::str("self_unverified"));
+                candidate.set("sender", Val::str("我（未验证）"));
+                candidate.set("identityUncertain", Val::Bool(true));
+            }
+        }
         let fish = !candidate.get("isSelf").is_true()
             && !candidate.get("isOwner").is_true()
             && fish_guard::is_fish_name(

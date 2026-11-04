@@ -7,6 +7,7 @@ mod common;
 
 use chrono::TimeZone;
 use serde_json::json;
+use std::collections::HashSet;
 use surf::agent::{Completion, ProviderUsage, Scripted, ToolCall, run};
 use surf::history::HistorySummary;
 use surf::inbound::{Host, HostCfg};
@@ -512,7 +513,8 @@ fn history_catchup_stores_ambient_lines_without_waking() {
         ]),
     );
     let watermark = now - 3_600_000.0;
-    let applied = loops::apply_history(&mut host, "group:42", &raw, watermark, now);
+    let applied =
+        loops::apply_history(&mut host, "group:42", &raw, watermark, now, &HashSet::new());
     assert_eq!(
         applied.summary,
         HistorySummary {
@@ -535,6 +537,70 @@ fn history_catchup_stores_ambient_lines_without_waking() {
             .any(|message| message.get("messageId").as_str() == Some("self")
                 && message.get("isSelf").is_true())
     );
+}
+
+#[test]
+fn history_marks_self_messages_not_sent_by_this_bot_as_unverified() {
+    let now = 1_800_000_000_000.0;
+    let mut host = host();
+    let mut st = new_conversation(&host.pack);
+    st.set("bootstrapSent", Val::Bool(true));
+    host.conversations.insert("group:42".into(), st);
+    let raw = Val::obj().with(
+        "messages",
+        Val::Arr(vec![
+            Val::obj()
+                .with("message_id", "known")
+                .with("time", (now - 20_000.0) / 1000.0)
+                .with("user_id", "90000")
+                .with("sender", Val::obj().with("nickname", "芸汐"))
+                .with(
+                    "message",
+                    Val::Arr(vec![
+                        Val::obj()
+                            .with("type", "text")
+                            .with("data", Val::obj().with("text", "这个 bot 发的")),
+                    ]),
+                ),
+            Val::obj()
+                .with("message_id", "unknown")
+                .with("time", (now - 10_000.0) / 1000.0)
+                .with("user_id", "90000")
+                .with("sender", Val::obj().with("nickname", "芸汐"))
+                .with(
+                    "message",
+                    Val::Arr(vec![
+                        Val::obj()
+                            .with("type", "text")
+                            .with("data", Val::obj().with("text", "别处登录这个号发的")),
+                    ]),
+                ),
+        ]),
+    );
+    let sent = HashSet::from(["known".to_string()]);
+    loops::apply_history(&mut host, "group:42", &raw, now - 3_600_000.0, now, &sent);
+    let recent = host
+        .conversations
+        .get("group:42")
+        .unwrap()
+        .get("recentMessages")
+        .as_array()
+        .unwrap();
+    let known = recent
+        .iter()
+        .find(|m| m.get("messageId").as_str() == Some("known"))
+        .unwrap();
+    assert_eq!(known.get("sender").as_str(), Some("我"));
+    assert_eq!(known.get("origin").as_str(), Some("bot"));
+    assert!(!known.get("identityUncertain").is_true());
+    let unknown = recent
+        .iter()
+        .find(|m| m.get("messageId").as_str() == Some("unknown"))
+        .unwrap();
+    assert_eq!(unknown.get("sender").as_str(), Some("我（未验证）"));
+    assert_eq!(unknown.get("origin").as_str(), Some("self_unverified"));
+    assert!(unknown.get("identityUncertain").is_true());
+    assert!(unknown.get("isSelf").is_true());
 }
 
 #[test]
@@ -562,7 +628,14 @@ fn history_catchup_arms_a_wake_when_the_missed_line_calls_her() {
                 ),
         ]),
     );
-    let applied = loops::apply_history(&mut host, "group:42", &raw, now - 3_600_000.0, now);
+    let applied = loops::apply_history(
+        &mut host,
+        "group:42",
+        &raw,
+        now - 3_600_000.0,
+        now,
+        &HashSet::new(),
+    );
     assert!(applied.batch_wait_ms.unwrap() >= 1_000.0);
     let unread = host
         .conversations
