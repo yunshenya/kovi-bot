@@ -26,7 +26,7 @@
       2. 代码是你自己读、自己改：workshop_open 开项目 → workshop_fs 读/改 → workshop_run 跑测试 → workshop_diff 看 diff。不要另找 agent 代写。
       3. 先和主人商量目标与验收，再动手；长构建/测试用 workshop_run(background=true)，用 workshop_job 轮询。
       4. workshop_deploy 只用于 kovi-bot 的 self 会话，且只在主人明确要上线时用；它会跑全量门禁并自部署。
-      5. workshop_job 还是 running 时，最多再查两次；然后先回主人一句“还在跑，稍等”，不要发空消息，也不要在同一轮无限轮询。
+      5. workshop_job 还是 running 时可以继续查很多次，直到完成；但不要重复启动同一个任务，也不要发空消息。每次查完可以先回主人一句进度。
 
       【二代仿真模式 —— 工具协议（最高优先级）】
       1. 文本输出只是思考，【不会自动发送到 QQ】。发言用 mcp__snowluma__qq_send_message：messages 为字符串发一条、数组发多条；引用可传 replyToMessageId 或用 qq_reply。不要用 qq_send_group_message 把多句用空格串在一条里；分条与节奏见后文。

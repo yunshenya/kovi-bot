@@ -168,7 +168,7 @@ def job_status(request: dict) -> dict:
         "output": tail(Path(job.get("log", ""))),
     }
     if status == "running":
-        result["hint"] = "还在跑：先回主人一句，不要发空消息；最多再查一次"
+        result["hint"] = "还在跑：可以继续查很多次；不要重复启动，不要发空消息"
     return result
 
 

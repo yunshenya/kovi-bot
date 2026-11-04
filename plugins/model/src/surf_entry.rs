@@ -261,15 +261,20 @@ async fn drive_chain(
                 crate::config::get().server_config().supports_vision();
             let mut port = KoviPort::new(Arc::clone(&bot));
             let now = now_ms();
-            let live = surf::agent::begin_run(
-                &mut session.host,
-                &key,
-                &prompt,
-                &mut port,
-                now,
-                surf::agent::AgentOptions::default(),
-            )
-            .await;
+            // 主人私聊要能反复查构建/测试；群聊仍用默认 40 步，避免普通会话
+            // 被一次长循环拖住。默认常量保持 40 以维持 surfcore parity。
+            let owner = session.host.cfg.owner_qq.trim().to_string();
+            let options = if !owner.is_empty() && key == format!("private:{owner}") {
+                surf::agent::AgentOptions {
+                    max_steps: 200.0,
+                    ..surf::agent::AgentOptions::default()
+                }
+            } else {
+                surf::agent::AgentOptions::default()
+            };
+            let live =
+                surf::agent::begin_run(&mut session.host, &key, &prompt, &mut port, now, options)
+                    .await;
             let prep = surf::agent::prep_turn(&mut session.host, &mut port, live, now).await;
             if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
                 warn!("surf: agent 循环落库失败: {error}");
