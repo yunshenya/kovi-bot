@@ -353,3 +353,5 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 <!-- socket chat deployed: 2026-11-04 -->
 
 <!-- web search schema deployed: 2026-11-04 -->
+
+<!-- direct coding tools deployed: 2026-11-04 -->
