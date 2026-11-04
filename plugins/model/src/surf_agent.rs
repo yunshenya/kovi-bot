@@ -93,13 +93,15 @@ fn log_argumentless_tool_calls(calls: &[NativeToolCall]) {
         }
         let raw = call.raw_arguments.trim();
         let (shape, double_encoded) = argument_shape(raw);
+        let error = arguments_parse_error(raw);
         kovi::log::warn!(
-            "[surf] tool call {} parsed no arguments: raw_len={} shape={} double_encoded={} parse_error={:?}",
+            "[surf] tool call {} parsed no arguments: raw_len={} shape={} double_encoded={} parse_error={:?} window={:?}",
             call.name,
             raw.len(),
             shape,
             double_encoded,
-            arguments_parse_error(raw)
+            error,
+            parse_error_window(raw)
         );
     }
 }
@@ -111,6 +113,46 @@ fn arguments_parse_error(raw: &str) -> String {
     match serde_json::from_str::<Map<String, Value>>(raw) {
         Ok(_) => String::new(),
         Err(error) => error.to_string(),
+    }
+}
+
+/// Character classes around the parse error, so the log says *what kind* of
+/// token broke the JSON (`letter` = bareword, `'` = single-quoted string, …)
+/// without recording any argument text.
+///
+/// Only JSON punctuation is printed as itself; letters, digits and non-ASCII
+/// characters are reduced to a class name.
+fn parse_error_window(raw: &str) -> Vec<String> {
+    const RADIUS: usize = 4;
+    let error = match serde_json::from_str::<Map<String, Value>>(raw) {
+        Ok(_) => return Vec::new(),
+        Err(error) => error,
+    };
+    // serde columns are 1-based byte offsets; snap to a char boundary first.
+    let mut at = error.column().saturating_sub(1).min(raw.len());
+    while at > 0 && !raw.is_char_boundary(at) {
+        at -= 1;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let index = raw[..at].chars().count();
+    let start = index.saturating_sub(RADIUS);
+    let end = (index + RADIUS + 1).min(chars.len());
+    chars[start..end].iter().map(|c| char_class(*c)).collect()
+}
+
+/// One character's class: JSON punctuation stays visible (that is what names
+/// the malformation), everything else is reduced to a category.
+fn char_class(c: char) -> String {
+    match c {
+        '{' | '}' | '[' | ']' | ':' | ',' | '"' | '\'' | '-' | '+' | '.' | '/' | '\\' => {
+            c.to_string()
+        }
+        '\n' => "newline".into(),
+        ' ' | '\t' | '\r' => "space".into(),
+        c if c.is_ascii_alphabetic() => "letter".into(),
+        c if c.is_ascii_digit() => "digit".into(),
+        c if c.is_ascii() => "symbol".into(),
+        _ => "cjk".into(),
     }
 }
 
@@ -700,6 +742,25 @@ mod tests {
             .expect("capture")
             .clone()
             .expect("the mock should see the chat completion body")
+    }
+
+    #[test]
+    fn parse_error_window_names_the_token_without_text() {
+        use super::parse_error_window;
+        assert!(parse_error_window(r#"{"key":"x"}"#).is_empty());
+        // A bareword where a value belongs: the window shows letters, not text.
+        let window = parse_error_window(r#"{"key":"x","mode": diving}"#);
+        assert!(window.contains(&"letter".to_string()), "{window:?}");
+        assert!(
+            !window.iter().any(|item| item.contains("diving")),
+            "{window:?}"
+        );
+        // A single-quoted string names the quote itself.
+        let window = parse_error_window(r#"{"key":"x","mode": 'diving'}"#);
+        assert!(window.contains(&"'".to_string()), "{window:?}");
+        // A truncated object ends the window at the closing quote it wanted.
+        let window = parse_error_window("{\"key\":\"x");
+        assert!(window.contains(&"\"".to_string()), "{window:?}");
     }
 
     #[test]
