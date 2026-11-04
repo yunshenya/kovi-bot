@@ -31,7 +31,9 @@ use surf::js::Val;
 use surf::loops::{self, PurposeEnd, ReminderEffect};
 use surf::persona::RolePack;
 use surf::pg::session::Session;
-use surf::qq_port::{self, QqPort, member_count_of, quoted_sender_is_self, reply_message_id};
+use surf::qq_port::{
+    self, Outbound, QqPort, member_count_of, quoted_sender_is_self, reply_message_id,
+};
 use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
@@ -664,6 +666,20 @@ async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
         if token.is_empty() {
             warn!("[workshop-watch] {key} 没有会话令牌，跳过");
             continue;
+        }
+        // 先直接推一条，保证“任务结束”一定到达；随后再唤醒她读结果、
+        // 用自己的语气汇报。用户正在聊天时后者可能被合并，但前一条不会丢。
+        {
+            let mut port = KoviPort::new(Arc::clone(&bot));
+            let notice = format!("【工坊】{kind} 任务 {job_id} 已 {state}，我去看结果。");
+            let _ = port
+                .deliver(&Outbound::Text {
+                    key: key.clone(),
+                    text: notice,
+                    reply_to: None,
+                    at_user: None,
+                })
+                .await;
         }
         let prompt = format!(
             "【会话令牌】{token}（调用二代状态工具时请在参数中带上此令牌）\n\n【工坊自动通知】你派出的 {kind} 任务 {job_id} 已 {state}。\n先用 workshop_job 查看结果；如果是代码改动，用 workshop_diff 审阅。\n然后主动向主人简要汇报：完成/失败原因、测试结果、是否建议部署。\n不要发空消息，不要重复启动这个任务。"
