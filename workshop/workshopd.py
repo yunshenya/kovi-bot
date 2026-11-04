@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Sandbox-external workshop daemon.
+"""Sandbox-external hands for the bot's own coding turns.
 
-The bot runs under systemd ProtectHome/NoNewPrivileges and cannot write the
-repo or sudo. This daemon runs as ubuntu outside that sandbox, owns the
-project workspaces/jobs, and exposes one Unix socket in the bot's writable
-runtime directory. It is a backend, not a timer/queue: every job is started by
-a chat tool request.
+The bot service runs with ProtectHome=read-only / NoNewPrivileges, so it cannot
+write the repo or sudo. This daemon runs as ubuntu outside that sandbox and
+exposes file/exec/deploy primitives over one Unix socket. The *model in the QQ
+chat* reads and edits; this process never calls a model.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import socketserver
 import subprocess
-import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,13 +24,17 @@ SOCKET_PATH = "/home/ubuntu/kovi-bot/runtime/workshop.sock"
 JOBS_DIR = Path("/home/ubuntu/kovi-bot/workshop/chat-jobs")
 SELF_WORKSPACE = Path("/home/ubuntu/kovi-bot/workshop/chat/self")
 SOURCE_REPO = Path("/home/ubuntu/kovi-bot/source.git")
-CODE_SCRIPT = "/home/ubuntu/kovi-bot/scripts/workshop/chat-code.sh"
+DEPLOY_SCRIPT = "/home/ubuntu/kovi-bot/scripts/workshop/chat-deploy.sh"
 DEFAULT_ROOTS = [
     "/home/ubuntu/kovi-bot",
     "/home/ubuntu/projects",
     "/home/ubuntu/work",
 ]
-MAX_INSTRUCTION = 8000
+MAX_READ_LINES = 600
+MAX_WRITE_BYTES = 1_000_000
+MAX_OUTPUT = 24_000
+SESSIONS: dict[str, dict] = {}
+LOCK = threading.Lock()
 
 
 def now_ms() -> int:
@@ -54,19 +58,16 @@ def ensure_self_workspace() -> Path:
     if (SELF_WORKSPACE / ".git").is_dir():
         return SELF_WORKSPACE
     SELF_WORKSPACE.parent.mkdir(parents=True, exist_ok=True)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/ubuntu"}
     subprocess.run(
         ["git", "clone", "--quiet", str(SOURCE_REPO), str(SELF_WORKSPACE)],
         check=True,
-        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/ubuntu"},
+        env=env,
     )
-    subprocess.run(
-        ["git", "-C", str(SELF_WORKSPACE), "config", "user.name", "yunxi-chat"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(SELF_WORKSPACE), "config", "user.email", "chat@kovi.local"],
-        check=True,
-    )
+    for key, value in (("user.name", "yunxi-chat"), ("user.email", "chat@kovi.local")):
+        subprocess.run(
+            ["git", "-C", str(SELF_WORKSPACE), "config", key, value], check=True
+        )
     subprocess.run(
         ["git", "-C", str(SELF_WORKSPACE), "checkout", "-q", "-b", "chat"],
         check=True,
@@ -76,9 +77,7 @@ def ensure_self_workspace() -> Path:
 
 def resolve_project(raw: str) -> tuple[Path, bool]:
     value = (raw or "").strip()
-    if not value or value == "self":
-        return ensure_self_workspace(), True
-    if value == str(SELF_WORKSPACE):
+    if not value or value == "self" or value == str(SELF_WORKSPACE):
         return ensure_self_workspace(), True
     candidate = Path(value)
     if not candidate.is_absolute():
@@ -89,13 +88,34 @@ def resolve_project(raw: str) -> tuple[Path, bool]:
         raise ValueError(f"项目路径不存在或不可访问: {error}") from error
     if not resolved.is_dir():
         raise ValueError("项目路径不是目录")
-    allowed = roots()
-    if not any(resolved.is_relative_to(root) for root in allowed):
+    if not any(resolved.is_relative_to(root) for root in roots()):
         raise ValueError("项目必须在 KOVI_WORKSHOP_ROOTS 内")
     return resolved, False
 
 
-def tail(path: Path, limit: int = 24_000) -> str:
+def session_of(request: dict) -> dict:
+    sid = str(request.get("sessionId") or "").strip()
+    with LOCK:
+        session = SESSIONS.get(sid)
+    if not session:
+        raise ValueError("会话不存在或 workshopd 已重启；先 workshop_open")
+    return session
+
+
+def safe_path(session: dict, raw: str, writing: bool = False) -> Path:
+    root: Path = session["root"]
+    text = (raw or ".").strip()
+    if not text:
+        text = "."
+    path = (root / text).resolve()
+    if path != root and root not in path.parents:
+        raise ValueError("path 必须在项目内")
+    if writing and ".git" in path.parts:
+        raise ValueError("不允许改 .git")
+    return path
+
+
+def tail(path: Path, limit: int = MAX_OUTPUT) -> str:
     try:
         data = path.read_bytes()
     except OSError:
@@ -107,95 +127,29 @@ def pid_alive(pid: int) -> bool:
     return pid > 0 and Path(f"/proc/{pid}").exists()
 
 
-def active_job() -> str | None:
+def active_job(session_id: str) -> str | None:
     for job_file in sorted(JOBS_DIR.glob("*/job.json")):
-        directory = job_file.parent
-        if (directory / "exit").is_file():
+        if (job_file.parent / "exit").is_file():
             continue
         try:
             job = json.loads(job_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if pid_alive(int(job.get("pid", 0))):
-            return str(job.get("job_id") or directory.name)
+        if job.get("session_id") == session_id and pid_alive(int(job.get("pid", 0))):
+            return str(job.get("jobId") or job_file.parent.name)
     return None
 
 
-def start_job(request: dict) -> dict:
-    mode = str(request.get("mode") or "apply").strip()
-    if mode not in {"plan", "apply", "deploy"}:
-        raise ValueError("mode 必须是 plan/apply/deploy")
-    instruction = str(request.get("instruction") or "").strip()
-    if len(instruction) < 8:
-        raise ValueError("instruction 太短：写清现象、目标、验收")
-    if len(instruction) > MAX_INSTRUCTION:
-        raise ValueError(f"instruction 超过 {MAX_INSTRUCTION} 字")
-    workspace, is_self = resolve_project(str(request.get("project") or "self"))
-    if mode == "deploy" and not is_self:
-        raise ValueError("deploy 模式只用于 kovi-bot 自身")
-    running = active_job()
-    if running:
-        raise ValueError(f"已有编码任务在跑（{running}）")
-
-    JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    job_id = f"{now_ms()}-{uuid.uuid4().hex}"
-    job_dir = JOBS_DIR / job_id
-    job_dir.mkdir()
-    (job_dir / "instruction.txt").write_text(instruction, encoding="utf-8")
-    log = job_dir / "agent.log"
-
-    env = {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": "/home/ubuntu",
-        "LANG": "C.UTF-8",
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-    if is_self:
-        env["CARGO_TARGET_DIR"] = "/home/ubuntu/kovi-bot/workshop/target"
-    with log.open("wb") as output:
-        child = subprocess.Popen(
-            [CODE_SCRIPT, str(workspace), mode, str(job_dir / "instruction.txt"), str(job_dir)],
-            cwd=str(workspace),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=output,
-            start_new_session=True,
-        )
-    job = {
-        "job_id": job_id,
-        "workspace": str(workspace),
-        "mode": mode,
-        "pid": child.pid,
-        "started_at_ms": now_ms(),
-        "log": str(log),
-    }
-    (job_dir / "job.json").write_text(
-        json.dumps(job, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    return {
-        "ok": True,
-        "job_id": job_id,
-        "status": "started",
-        "project": str(workspace),
-        "self_project": is_self,
-        "mode": mode,
-        "message": "后台编码已开始；用 workshop_job 轮询。",
-    }
-
-
 def job_status(request: dict) -> dict:
-    job_id = str(request.get("job_id") or "").strip()
-    if not job_id or len(job_id) > 96 or not all(
-        ch.isalnum() or ch in "-_" for ch in job_id
-    ):
+    job_id = str(request.get("jobId") or "").strip()
+    if not job_id or len(job_id) > 96 or not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
         raise ValueError("jobId 格式无效")
-    job_dir = JOBS_DIR / job_id
+    directory = JOBS_DIR / job_id
     try:
-        job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+        job = json.loads((directory / "job.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError("任务不存在") from error
-    exit_file = job_dir / "exit"
+    exit_file = directory / "exit"
     if exit_file.is_file():
         try:
             code = int(exit_file.read_text(encoding="utf-8").strip())
@@ -205,16 +159,241 @@ def job_status(request: dict) -> dict:
     else:
         code = None
         status = "running" if pid_alive(int(job.get("pid", 0))) else "lost"
-    return {
+    result = {
         "ok": True,
-        "job_id": job_id,
+        "jobId": job_id,
         "status": status,
-        "exit_code": code,
-        "project": job.get("workspace"),
-        "mode": job.get("mode"),
-        "log": job.get("log"),
+        "exitCode": code,
+        "kind": job.get("kind"),
         "output": tail(Path(job.get("log", ""))),
     }
+    if status == "running":
+        result["hint"] = "还在跑：先回主人一句，不要发空消息；最多再查一次"
+    return result
+
+
+def spawn_job(
+    session: dict,
+    kind: str,
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    shell: bool = False,
+    env: dict | None = None,
+) -> dict:
+    if active_job(session["id"]):
+        raise ValueError("这个会话已有命令在跑；先用 workshop_job 轮询")
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    job_id = f"{now_ms()}-{uuid.uuid4().hex}"
+    directory = JOBS_DIR / job_id
+    directory.mkdir()
+    log = directory / "output.log"
+    env = env or {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/ubuntu", "LANG": "C.UTF-8"}
+    with log.open("wb") as output:
+        child = subprocess.Popen(
+            argv,
+            cwd=str(cwd or session["root"]),
+            env=env,
+            shell=shell,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=output,
+            start_new_session=True,
+        )
+    job = {
+        "jobId": job_id,
+        "session_id": session["id"],
+        "kind": kind,
+        "pid": child.pid,
+        "started_at_ms": now_ms(),
+        "log": str(log),
+    }
+    (directory / "job.json").write_text(
+        json.dumps(job, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    def record_exit() -> None:
+        code = child.wait()
+        (directory / "exit").write_text(f"{code}\n", encoding="utf-8")
+
+    threading.Thread(target=record_exit, daemon=True).start()
+    return {"ok": True, "jobId": job_id, "status": "started"}
+
+
+def tool_env(session: dict) -> dict:
+    env = {
+        "PATH": "/home/ubuntu/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/ubuntu",
+        "LANG": "C.UTF-8",
+        "CARGO_HOME": "/home/ubuntu/.cargo",
+        "RUSTUP_HOME": "/home/ubuntu/.rustup",
+        "RUSTUP_TOOLCHAIN": "1.97.1",
+        "CARGO_BUILD_JOBS": "2",
+    }
+    if session["self"]:
+        env["CARGO_TARGET_DIR"] = "/home/ubuntu/kovi-bot/workshop/target"
+    return env
+
+
+def run_foreground(session: dict, command: str, timeout: int) -> dict:
+    env = tool_env(session)
+    try:
+        done = subprocess.run(
+            command,
+            shell=True,
+            cwd=session["root"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": True, "exitCode": 124, "output": f"命令超时（>{timeout}s）"}
+    output = (done.stdout or "") + (done.stderr or "")
+    return {"ok": True, "exitCode": done.returncode, "output": output[-MAX_OUTPUT:]}
+
+
+def open_project(request: dict) -> dict:
+    root, is_self = resolve_project(str(request.get("project") or "self"))
+    sid = uuid.uuid4().hex
+    with LOCK:
+        SESSIONS[sid] = {"id": sid, "root": root, "self": is_self}
+    entries = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.name in {".git", "target"}:
+            continue
+        entries.append({"name": child.name, "type": "dir" if child.is_dir() else "file"})
+        if len(entries) >= 80:
+            break
+    git = None
+    if (root / ".git").is_dir():
+        result = subprocess.run(
+            ["git", "-C", str(root), "status", "--short", "--branch"],
+            text=True,
+            capture_output=True,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/ubuntu"},
+        )
+        git = result.stdout[-4000:]
+    return {
+        "ok": True,
+        "sessionId": sid,
+        "project": str(root),
+        "self": is_self,
+        "entries": entries,
+        "git": git,
+    }
+
+
+def fs(request: dict) -> dict:
+    session = session_of(request)
+    op = str(request.get("action") or "").strip()
+    path = safe_path(session, str(request.get("path") or "."), writing=op in {"write", "replace"})
+    if op == "list":
+        if not path.is_dir():
+            raise ValueError("目录不存在")
+        entries = []
+        for child in sorted(path.iterdir(), key=lambda p: p.name):
+            if child.name in {".git", "target"}:
+                continue
+            entries.append({"name": child.name, "type": "dir" if child.is_dir() else "file"})
+            if len(entries) >= 300:
+                break
+        return {"ok": True, "path": str(path.relative_to(session["root"])), "entries": entries}
+    if op == "read":
+        if not path.is_file():
+            raise ValueError("文件不存在")
+        offset = max(1, int(request.get("offset") or 1))
+        limit = min(MAX_READ_LINES, max(1, int(request.get("limit") or 200)))
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        chunk = lines[offset - 1 : offset - 1 + limit]
+        return {
+            "ok": True,
+            "path": str(path.relative_to(session["root"])),
+            "offset": offset,
+            "totalLines": len(lines),
+            "content": "\n".join(f"{offset + i:>5} {line}" for i, line in enumerate(chunk)),
+        }
+    if op == "write":
+        content = str(request.get("content") or "")
+        if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
+            raise ValueError("文件超过 1MB")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return {"ok": True, "path": str(path.relative_to(session["root"])), "bytes": len(content.encode("utf-8"))}
+    if op == "replace":
+        old = str(request.get("old") or "")
+        new = str(request.get("new") or "")
+        if not old:
+            raise ValueError("old 不能为空")
+        text = path.read_text(encoding="utf-8")
+        count = text.count(old)
+        if count == 0:
+            raise ValueError("没有找到 old")
+        path.write_text(text.replace(old, new), encoding="utf-8")
+        return {"ok": True, "path": str(path.relative_to(session["root"])), "replacements": count}
+    raise ValueError("action 必须是 list/read/write/replace")
+
+
+def run_command(request: dict) -> dict:
+    session = session_of(request)
+    command = str(request.get("command") or "").strip()
+    if not command:
+        raise ValueError("command 不能为空")
+    if request.get("background"):
+        job = spawn_job(
+            session,
+            "run",
+            ["/bin/bash", "-lc", command],
+            shell=False,
+            env=tool_env(session),
+        )
+        return {**job, "kind": "run", "message": "后台命令已开始；用 workshop_job 轮询。"}
+    timeout = max(1, min(300, int(request.get("timeoutSec") or 120)))
+    return run_foreground(session, command, timeout)
+
+
+def diff(request: dict) -> dict:
+    session = session_of(request)
+    if not (session["root"] / ".git").is_dir():
+        raise ValueError("项目不是 git 仓库")
+    stat = subprocess.run(
+        ["git", "-C", str(session["root"]), "diff", "--no-ext-diff", "--stat"],
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/ubuntu"},
+    )
+    patch = subprocess.run(
+        ["git", "-C", str(session["root"]), "diff", "--no-ext-diff", "--"],
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/ubuntu"},
+    )
+    return {"ok": True, "stat": stat.stdout[-6000:], "patch": patch.stdout[-16000:]}
+
+
+def deploy(request: dict) -> dict:
+    session = session_of(request)
+    if not session["self"]:
+        raise ValueError("deploy 只用于 kovi-bot 自身")
+    message = str(request.get("message") or "chat: deploy").strip()[:200]
+    job = spawn_job(
+        session,
+        "deploy",
+        [DEPLOY_SCRIPT, str(session["root"]), message],
+        shell=False,
+        env=tool_env(session),
+    )
+    return {**job, "kind": "deploy", "message": "门禁/自部署已开始；用 workshop_job 轮询。"}
+
+
+OPS = {
+    "open": open_project,
+    "fs": fs,
+    "run": run_command,
+    "job": job_status,
+    "diff": diff,
+    "deploy": deploy,
+}
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -224,13 +403,11 @@ class Handler(socketserver.StreamRequestHandler):
             request = json.loads(line.decode("utf-8"))
             if not isinstance(request, dict):
                 raise ValueError("请求必须是对象")
-            op = request.get("op")
-            if op == "start":
-                response = start_job(request)
-            elif op == "status":
-                response = job_status(request)
-            else:
+            op = str(request.get("op") or "")
+            handler = OPS.get(op)
+            if handler is None:
                 raise ValueError("未知 op")
+            response = handler(request)
         except Exception as error:  # noqa: BLE001 - return a clean socket error
             response = {"ok": False, "error": str(error)}
         self.wfile.write(json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n")

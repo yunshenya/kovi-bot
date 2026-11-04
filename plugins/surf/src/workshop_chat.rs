@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 主人私聊编码会话的客户端。bot 进程在 systemd `ProtectHome/NoNewPrivileges`
-//! 沙箱里，不能直接写仓库或 sudo；所有编码动作交给沙箱外的 `workshopd`
-//! （Unix socket，runtime 目录）。
+//! 主人私聊编码工具与沙箱外 `workshopd` 的 Unix socket 客户端。
+//!
+//! 模型在 QQ 对话里自己读/改/跑；daemon 只提供文件、命令、diff、部署这些
+//! “手”，不再启动第二个 agent / 第二次模型调用。
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const SOCKET: &str = "/home/ubuntu/kovi-bot/runtime/workshop.sock";
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(320);
 
-fn request(payload: Value) -> Result<Value, String> {
+pub(crate) fn call(payload: Value) -> Result<Value, String> {
     let mut stream = UnixStream::connect(SOCKET)
         .map_err(|error| format!("workshopd 未运行或 socket 不可用: {error}"))?;
     stream
@@ -41,17 +42,4 @@ fn request(payload: Value) -> Result<Value, String> {
             .to_string());
     }
     Ok(value)
-}
-
-pub(crate) fn start(project: &str, mode: &str, instruction: &str) -> Result<Value, String> {
-    request(json!({
-        "op": "start",
-        "project": project,
-        "mode": mode,
-        "instruction": instruction,
-    }))
-}
-
-pub(crate) fn status(job_id: &str) -> Result<Value, String> {
-    request(json!({"op": "status", "job_id": job_id}))
 }

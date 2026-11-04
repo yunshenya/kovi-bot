@@ -879,7 +879,7 @@ mod tests {
         let prompt = reserved2_system_prompt();
         assert!(prompt.contains("不会自动发送到 QQ"));
         assert!(prompt.contains("qq_send_message"));
-        assert!(prompt.contains("workshop_code"));
+        assert!(prompt.contains("workshop_open"));
         assert!(!prompt.contains("prefix:"));
     }
 

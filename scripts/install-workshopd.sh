@@ -45,7 +45,8 @@ WantedBy=multi-user.target
 UNIT
 sudo systemctl daemon-reload
 sudo systemd-analyze verify /etc/systemd/system/kovi-workshopd.service >/dev/null
-sudo systemctl enable --now kovi-workshopd.service
+sudo systemctl enable kovi-workshopd.service
+sudo systemctl restart kovi-workshopd.service
 sleep 1
 systemctl is-active kovi-workshopd.service
 ls -l /home/ubuntu/kovi-bot/runtime/workshop.sock

@@ -95,7 +95,7 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 每任务一个源码 clone（`workshop/runs/<id>`），任务结束保留/清理：
 
-- 工具链：host 上直接装 Rust 1.97.1 + cargo 镜像；agent 是 `workshop/agent.py`；
+- 工具链：host 上直接装 Rust 1.97.1 + cargo 镜像；模型本人在 QQ 工具循环里读写；
 - 仓库：从 `source.git` clone，`workshop/<id>` 分支；agent 只改这个 clone；
 - 工具：`read_file` / `list_dir` / `write_file` / `run`，cwd 固定在工作区；
 - 网络：与 host 相同（模型 API、crates 镜像）；**没有网络隔离**；
@@ -105,7 +105,7 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 ### 3.3 控制平面
 
-- **编码会话**：主人私聊里用 `workshop_code` 启动，`workshop_job` 轮询；
+- **编码会话**：主人私聊里用 `workshop_open` 开项目，`workshop_fs` 读写、`workshop_run` 跑测试；
 - **CI/评测**：在干净环境重跑 `fmt/clippy/test`（不连生产库）；跑评测集；
 - **自动门禁**：测试/评测/安全/变异全过才进入部署；没有人工审批；
 - **自部署**：工坊把单二进制交给 root-owned supervisor；校验、备份、原子切换、
@@ -148,34 +148,32 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 ## 5. 仓库内怎么落地
 
-### 5.1 新组件：`apps/workshopd`（独立进程，不在 bot 内）
+### 5.1 `workshopd`：bot 沙箱外的手
 
-- Rust + axum；只监听工坊网段/Unix socket；
-- 接口：
-  - `POST /tasks`：`{base_revision, goal, paths, acceptance, budget}` → `{task_id}`
-  - `GET /tasks/{id}`：状态、阶段、日志摘要、报告、diff artifact
-  - `POST /tasks/{id}/cancel`
-  - `GET /health`
-- 已落地第一版 `workshopd`：Python Unix socket（`runtime/workshop.sock`），
-  在 bot 的 systemd 沙箱外运行，因为 bot 有 `ProtectHome=read-only` /
-  `NoNewPrivileges`，不能直接写仓库或 sudo；
-- `workshop_code` 发 `{op:"start",project,mode,instruction}`，`workshop_job` 发
-  `{op:"status",job_id}`；daemon 启动 `chat-code.sh`，状态存本地 job 目录；
+- bot 的 systemd 单元有 `ProtectHome=read-only`、`NoNewPrivileges`，不能直接
+  写仓库或 sudo；`workshopd` 以 ubuntu 在沙箱外运行，只提供文件、命令、diff、
+  部署这些原语；
+- Unix socket `runtime/workshop.sock`（0600），协议是单行 JSON：
+  - `{op:"open", project}` → `sessionId`、目录、git 状态
+  - `{op:"fs", sessionId, action, path, ...}` → list/read/write/replace
+  - `{op:"run", sessionId, command, background, timeoutSec}` → 输出或 jobId
+  - `{op:"job", jobId}`、`{op:"diff", sessionId}`、`{op:"deploy", sessionId, message}`
+- **daemon 不调用模型**；读/改/测试/部署都由 QQ 对话里的她本人完成；
 - 不引入签名/VM 驱动（B 下不构成边界）。
 
 ### 5.2 bot 侧：仅主人私聊的编码工具
 
-在 `plugins/surf/src/tools.rs` 增加两个工具：
-
 ```text
-workshop_code(instruction, project, mode) -> job_id
-  project: "self" | KOVI_WORKSHOP_ROOTS 下的路径
-  mode: plan（只分析）| apply（改+测试）| deploy（改+测试+自部署，仅 self）
-workshop_job(jobId) -> status / exit_code / 最近输出
+workshop_open(project) -> sessionId / 目录 / git 状态
+workshop_fs(sessionId, op, path, content/old/new, offset/limit)
+workshop_run(sessionId, command, background, timeoutSec)
+workshop_job(jobId)
+workshop_diff(sessionId)
+workshop_deploy(sessionId, message)   # 仅 self
 ```
 
-工具经 sandbox 外的 `workshopd` 在后台启动 `workshop/agent.py`，不是队列/定时器；主人私聊是唯一入口，
-群聊/非主人调用被拒绝。`deploy` 走 `chat-deploy.sh`，门禁通过后调用 supervisor。
+这六个工具只走 socket；主人私聊是唯一入口，群聊/非主人调用被拒绝。
+没有第二个 agent、没有第二次模型调用。
 
 ### 5.3 后台：工坊页
 
@@ -186,12 +184,12 @@ workshop_job(jobId) -> status / exit_code / 最近输出
 
 ### 5.4 脚本与工作区
 
-- `scripts/workshop/chat-code.sh` / `chat-deploy.sh`：主人私聊启动后台编码，
-  门禁通过后调用 supervisor；日志在 `workshop/chat-jobs/<job_id>/`；
+- `scripts/workshop/chat-deploy.sh`：门禁/构建/自部署；daemon 的 job 日志在
+  `workshop/chat-jobs/<job_id>/`；
 - `workshop/workshopd.py` + `scripts/install-workshopd.sh`：bot 沙箱外的 socket 后端；
 - supervisor 部署后跑 `kovi-self-smoke`：等 15 秒，检查 readiness 与本次启动后的
   ERROR 日志；失败自动回滚（canary-lite）；
-- `workshop/agent.py`：read/list/write/run/finish 的小型 coding loop；
+- `workshopd`：沙箱外的 open/fs/run/job/diff/deploy 原语；不调模型；
 - `/home/ubuntu/kovi-bot/source.git`：源码镜像；self 会话用 `workshop/chat/self`；
 - 无容器、无 VM；与机器人共用 host，靠 `nice` + 2 个 cargo job 降影响。
 
@@ -238,8 +236,8 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 
 - host 直接装 Rust 1.97.1（rsproxy 镜像）、共享 `workshop/target`；
 - `source.git` 源码镜像 + `workshop/runs/<id>` 每任务 clone；
-- `workshop/agent.py` 的 read/list/write/run/finish loop；
-- `scripts/workshop/chat-code.sh`：agent.py 后台编码；`chat-deploy.sh`：门禁/构建/自部署；
+- 模型在 QQ 对话里直接用 workshop_fs/run/diff 改代码；
+- `scripts/workshop/chat-deploy.sh`：门禁/构建/自部署；
 - 实测：README/测试/文档改动 → 全量门禁 → supervisor → 自部署（revision `89b0`/`2a6e`）；
 - 旧的每日 timer、队列 worker、`run-host.sh` 已停用/删除；聊天是唯一入口。
 
@@ -248,15 +246,13 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 ### 5.8 已落地：聊天即编码（2026-11-04）
 
 - **唯一触发是主人私聊**：没有每日 timer、没有队列 worker、没有手动 `run-host.sh`；
-- `workshop_code(instruction, project, mode)`：通过 `runtime/workshop.sock` 调
-  sandbox 外的 `workshopd`，后台启动 `workshop/agent.py`，返回 job_id；
-  - `project="self"` 用 `workshop/chat/self`（source.git 的 clone）；
-  - 其他项目用 `KOVI_WORKSHOP_ROOTS`（默认 `/home/ubuntu/kovi-bot`、
-    `/home/ubuntu/projects`、`/home/ubuntu/work`）下的路径；
-  - `mode=plan` 只分析，`apply` 改+测试，`deploy` 改+测试+自部署（仅 self）；
-- `workshop_job(jobId)`：经同一 socket 查 running/done/failed + 最近输出；
-- `deploy` 走 `chat-deploy.sh`：fmt/clippy/test/release → commit → main → supervisor → smoke；
-- 先和主人商量，再调用；群聊/非主人调用被拒绝。
+- `workshop_open` 开 `self`（source.git clone）或 `KOVI_WORKSHOP_ROOTS` 下的项目；
+- 她自己用 `workshop_fs` 读/写/改，`workshop_run` 跑测试，`workshop_diff` 看 diff；
+  长命令用 `background=true` + `workshop_job` 轮询；
+- `workshop_deploy` 只用于 self：fmt/clippy/test/release → commit → main →
+  supervisor → smoke；
+- 不再启动 `workshop/agent.py`；`chat-code.sh` 已删除，只保留 `chat-deploy.sh`；
+- 群聊/非主人调用被拒绝。
 
 ## 6. 评测：不要只看 `cargo test`
 
