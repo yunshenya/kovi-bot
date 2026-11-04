@@ -16,7 +16,7 @@
 //! OneBot reads (`get_msg`, `get_group_info`, `get_group_member_list`) use the
 //! same `RuntimeBot` the legacy path already holds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -232,6 +232,58 @@ async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: String) {
     let _ = drive_chain(bot, key, prompt, true).await;
 }
 
+/// One in-flight drive per conversation key. `agentBusy` lives in the
+/// conversation and is only set once `begin_run` runs; this set closes the gap
+/// between two callers checking and both starting.
+static DRIVE_IN_FLIGHT: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+
+fn drive_in_flight() -> &'static StdMutex<HashSet<String>> {
+    DRIVE_IN_FLIGHT.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+struct DriveSlot {
+    key: String,
+}
+
+impl DriveSlot {
+    fn acquire(key: &str) -> Option<Self> {
+        let mut set = drive_in_flight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !set.insert(key.to_string()) {
+            return None;
+        }
+        Some(Self {
+            key: key.to_string(),
+        })
+    }
+
+    fn switch(&mut self, next: &str) -> bool {
+        if next == self.key {
+            return true;
+        }
+        let mut set = drive_in_flight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if set.contains(next) {
+            return false;
+        }
+        set.remove(&self.key);
+        set.insert(next.to_string());
+        self.key = next.to_string();
+        true
+    }
+}
+
+impl Drop for DriveSlot {
+    fn drop(&mut self) {
+        let mut set = drive_in_flight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.key);
+    }
+}
+
 /// One wake, including a parked `qq_wait_for_messages`. `chain` follows wakes
 /// that arrived while the agent held the session. Purpose outreach passes
 /// `false` so its receipt is settled before the next wake starts.
@@ -247,6 +299,10 @@ async fn drive_chain(
     if !surf_tick_open() {
         return None;
     }
+    let Some(mut slot) = DriveSlot::acquire(&key) else {
+        info!("[surf] {key} drive skipped: already in flight");
+        return None;
+    };
     let mut first = None;
     for _ in 0..4 {
         if !surf_tick_open() {
@@ -263,6 +319,18 @@ async fn drive_chain(
                 crate::config::get().server_config().supports_vision();
             let mut port = KoviPort::new(Arc::clone(&bot));
             let now = now_ms();
+            let busy = session.host.conversations.get(&key).is_some_and(|st| {
+                st.get("agentBusy").is_true() || st.get("pendingWait").is_object()
+            });
+            if busy {
+                info!("[surf] {key} drive skipped: agentBusy/pendingWait");
+                return first;
+            }
+            info!(
+                "[surf] {} wake prompt ready ({} chars), entering agent loop",
+                key,
+                prompt.chars().count()
+            );
             // 主人私聊要能反复查构建/测试；群聊仍用默认 40 步，避免普通会话
             // 被一次长循环拖住。默认常量保持 40 以维持 surfcore parity。
             let owner = session.host.cfg.owner_qq.trim().to_string();
@@ -404,6 +472,10 @@ async fn drive_chain(
         }
         match next {
             Some((next_key, next_prompt)) => {
+                if !slot.switch(&next_key) {
+                    info!("[surf] {next_key} drive skipped: already in flight");
+                    break;
+                }
                 key = next_key;
                 prompt = next_prompt;
             }
@@ -965,11 +1037,6 @@ async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
         }
     };
     for (key, prompt) in prompts {
-        info!(
-            "[surf] {} wake prompt ready ({} chars), entering agent loop",
-            key,
-            prompt.chars().count()
-        );
         drive_chain(Arc::clone(&bot), key, prompt, true).await;
     }
 }
@@ -998,16 +1065,6 @@ fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
             }
         };
         for (key, prompt) in prompts {
-            info!(
-                "[surf] {} wake (history) — decided; agent loop runs after the batch window prompt_chars={}",
-                key,
-                prompt.chars().count()
-            );
-            info!(
-                "[surf] {} wake prompt ready ({} chars), entering agent loop",
-                key,
-                prompt.chars().count()
-            );
             drive_chain(Arc::clone(&bot), key, prompt, true).await;
         }
     });
@@ -1027,4 +1084,26 @@ fn json_user_id(data: &serde_json::Value) -> Option<String> {
         .map(|id| id.to_string())
         .or_else(|| value.as_str().map(str::to_string))?;
     (!text.is_empty() && text != "0").then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DriveSlot;
+
+    #[test]
+    fn drive_slot_blocks_the_same_conversation_until_dropped() {
+        let first = DriveSlot::acquire("private:test-drive-slot").expect("first");
+        assert!(DriveSlot::acquire("private:test-drive-slot").is_none());
+        assert!(DriveSlot::acquire("private:test-drive-slot-other").is_some());
+        drop(first);
+        assert!(DriveSlot::acquire("private:test-drive-slot").is_some());
+    }
+
+    #[test]
+    fn drive_slot_switch_moves_the_claim() {
+        let mut slot = DriveSlot::acquire("private:test-switch-a").expect("first");
+        assert!(slot.switch("private:test-switch-b"));
+        assert!(DriveSlot::acquire("private:test-switch-b").is_none());
+        assert!(DriveSlot::acquire("private:test-switch-a").is_some());
+    }
 }

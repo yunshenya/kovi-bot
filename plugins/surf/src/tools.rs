@@ -1519,22 +1519,22 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
     st.set("preSleepWaitObservedAt", Val::Num(0.0));
     st.set("preSleepWaitAccumMs", Val::Num(0.0));
-    let note = if settle {
-        "唤醒配置已保存，本回合结束。不要再调用 qq_set_wake_config。"
-    } else {
-        "唤醒配置已保存。不要再调用 qq_set_wake_config；想说的话说完就结束本回合。"
-    };
+    // 成功保存后也必须结束本回合。此前只有第二次 touch 才 settle，
+    // 模型在同一个回合里连续调 qq_set_wake_config，最后什么都没发。
     ToolOutcome {
         value: Val::obj()
             .with("ok", true)
             .with("key", key)
             .with("settled", settle)
-            .with("note", note)
+            .with(
+                "note",
+                "唤醒配置已保存，本回合结束。不要再调用 qq_set_wake_config。",
+            )
             .with("wakeConfig", next),
         is_error: false,
         sent_held: false,
         closed_turn: true,
-        settle_turn: settle,
+        settle_turn: true,
         defer_until: None,
     }
 }
