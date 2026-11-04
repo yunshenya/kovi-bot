@@ -260,11 +260,15 @@ pub async fn resume<C: Completer, Q: QqPort>(
 ///
 /// ```text
 /// system     fixed persona + tool protocol
-/// system     wake context (status, wake config, reason) + system notices
 /// assistant  her own verified lines, oldest first
 /// user       the owner / group members
 /// user       the new messages that woke her          ← images ride here
+/// system     wake context (status, reason, watermark) + notices
 /// ```
+///
+/// The wake context is last on purpose: it has to be the most recent thing
+/// the model reads, or it treats the chat tail as an ordinary conversation and
+/// answers in text (which is never sent).
 ///
 /// A wake with no new messages ends with a `system` trigger instead of a
 /// fabricated user turn.
@@ -317,11 +321,8 @@ pub async fn begin_run<Q: QqPort>(
         }
         runtime.push_str(&chat.notes.join("\n\n"));
     }
-    let mut messages = vec![
-        system_message(reserved2_system_prompt()),
-        system_message(&runtime),
-    ];
-    for turn in &chat.turns {
+    let mut messages = vec![system_message(reserved2_system_prompt())];
+    for turn in &chat.history {
         messages.push(ChatMessage {
             role: turn.role_str().into(),
             content: turn.content.clone(),
@@ -330,15 +331,24 @@ pub async fn begin_run<Q: QqPort>(
             images: Vec::new(),
         });
     }
-    let wake_user = if chat.has_current {
-        // The current unread block is the last turn (and the last user turn).
-        messages.iter().rposition(|message| message.role == "user")
-    } else {
+    let wake_user = chat.current.as_ref().map(|current| {
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: current.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            images,
+        });
+        messages.len() - 1
+    });
+    // The wake context (instructions, reason, watermark) is the *last* thing
+    // the model reads — right after the message it answers. With it in front
+    // of the history instead, the chat tail read as an ordinary conversation
+    // and the model answered in prose without calling a send tool
+    // (production 2026-11-04 15:35: the owner got no reply at all).
+    messages.push(system_message(&runtime));
+    if chat.current.is_none() {
         messages.push(system_message(&chat.tick));
-        None
-    };
-    if let Some(message) = wake_user.and_then(|index| messages.get_mut(index)) {
-        message.images = images;
     }
     LiveLoop {
         state: Drive {
@@ -1105,21 +1115,23 @@ mod tests {
         assert_eq!(roles.len(), 5, "{roles:?}");
         assert_eq!(roles[0].0, "system");
         assert!(roles[0].1.contains("不会自动发送到 QQ"));
-        assert_eq!(roles[1].0, "system");
-        assert!(roles[1].1.contains("唤醒上下文"), "{}", roles[1].1);
+        assert_eq!(roles[1], ("user", "[甲] 你在吗"));
+        assert_eq!(roles[2], ("assistant", "我在\n刚忙完"));
+        assert_eq!(roles[3], ("user", "[甲] 问你个事"));
+        // The wake context is the last message: the model must read the
+        // "act through tools" instructions right after the new message.
+        assert_eq!(roles[4].0, "system");
+        assert!(roles[4].1.contains("唤醒上下文"), "{}", roles[4].1);
         assert!(
-            roles[1].1.contains("【账号历史（未验证）】") && roles[1].1.contains("我没说过这句"),
+            roles[4].1.contains("【账号历史（未验证）】") && roles[4].1.contains("我没说过这句"),
             "unverified account history is a system notice: {}",
-            roles[1].1
+            roles[4].1
         );
         assert!(
-            roles[1].1.contains("【已读水位】") && roles[1].1.contains("seq 4"),
+            roles[4].1.contains("【已读水位】") && roles[4].1.contains("seq 4"),
             "the read watermark must reach the model: {}",
-            roles[1].1
+            roles[4].1
         );
-        assert_eq!(roles[2], ("user", "[甲] 你在吗"));
-        assert_eq!(roles[3], ("assistant", "我在\n刚忙完"));
-        assert_eq!(roles[4], ("user", "[甲] 问你个事"));
         assert!(
             !request
                 .messages

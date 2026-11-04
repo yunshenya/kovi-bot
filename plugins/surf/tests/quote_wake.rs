@@ -281,11 +281,10 @@ async fn face_only_quote_gets_a_placeholder_summary() {
         "direct",
         "芸汐",
     );
-    let current = chat.turns.last().expect("current turn");
+    let current = chat.current.expect("current turn");
     assert!(
-        current.content.contains("[引用 甲：“[表情]”]"),
-        "face-only quote should summarize: {}",
-        current.content
+        current.contains("[引用 甲：“[表情]”]"),
+        "face-only quote should summarize: {current}"
     );
 }
 
@@ -312,18 +311,13 @@ async fn missing_quoted_id_keeps_reply_id_without_inventing_text() {
         "direct",
         "芸汐",
     );
-    let current = chat.turns.last().expect("current turn");
+    let current = chat.current.expect("current turn");
+    assert!(current.contains("[引用一条消息"), "{current}");
     assert!(
-        current.content.contains("[引用一条消息"),
-        "{}",
-        current.content
+        current.contains("内容未取到"),
+        "missing get_msg must not invent quote text: {current}"
     );
-    assert!(
-        current.content.contains("内容未取到"),
-        "missing get_msg must not invent quote text: {}",
-        current.content
-    );
-    assert!(!current.content.contains("原文"), "{}", current.content);
+    assert!(!current.contains("原文"), "{current}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

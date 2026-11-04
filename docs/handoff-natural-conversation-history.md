@@ -7,8 +7,10 @@
 已实现并部署，revision `f25fe065`。设计部分（下文）保持原样，这里只记结果与差异：
 
 - 新增 `plugins/surf/src/chat_turns.rs`：历史映射 / 窗口 / 引用内联 / 已读水位。
-- `agent::begin_run` 组装 `[固定 system, 运行时 system(上下文+通知), 历史, 当前]`；
-  签名不变，`surf_entry` / `TurnReport` / `Session` 调用面没动。
+- `agent::begin_run` 组装 `[固定 system, 历史, 当前 user, 运行时 system(上下文+通知)]`；
+  签名不变，`surf_entry` / `TurnReport` / `Session` 调用面没动。**运行时 system 必须
+  在最后**：上线后先放在历史之前，模型把自然对话尾巴当成普通聊天，4 次唤醒全部
+  只输出文本、不调发送工具（主人一条都没收到）；挪到本轮消息之后恢复。
 - 主动 tick（没有新消息）在末尾放一条 `system`，不发 user；`self_unverified`
   只进 system 通知【账号历史（未验证）】。
 - JSON 快照（`append_snapshot` / `patch_snapshot_quotes`）删除；`wakeMessageLimit`

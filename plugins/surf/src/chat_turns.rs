@@ -54,20 +54,26 @@ impl Turn {
 /// notes that explain what the turns do not.
 #[derive(Clone, Debug, Default)]
 pub struct WakeChat {
-    /// History turns followed by the current user turn (when there is one).
-    pub turns: Vec<Turn>,
+    /// Turns that already happened, oldest first.
+    pub history: Vec<Turn>,
+    /// The unread block that triggered this wake, rendered as one user turn.
+    /// `None` means the wake was proactive and the caller appends
+    /// [`WakeChat::tick`] as a system message instead of inventing a user turn.
+    pub current: Option<String>,
     /// Notices for the runtime system message, in reading order.
     pub notes: Vec<String>,
-    /// Whether `turns` ends with the current unread block. When false the wake
-    /// was proactive and the caller appends [`WakeChat::tick`] as a system
-    /// message instead of inventing a user turn.
-    pub has_current: bool,
     /// System message for a wake with no new messages.
     pub tick: String,
     /// Watermark of the unread actually shown (`qq_mark_read` / wake config).
     pub read_through: i64,
     pub unread_total: usize,
     pub unread_shown: usize,
+}
+
+impl WakeChat {
+    pub fn has_current(&self) -> bool {
+        self.current.is_some()
+    }
 }
 
 /// Build the wake conversation from one conversation's state.
@@ -107,13 +113,8 @@ pub fn build(st: &mut Val, now: f64, reason: &str, self_name: &str) -> WakeChat 
         }
     }
 
-    let has_current = !current_block.is_empty();
-    if has_current {
-        turns.push(Turn {
-            role: TurnRole::User,
-            content: current_block.clone(),
-        });
-    }
+    let current = (!current_block.is_empty()).then_some(current_block);
+    let has_current = current.is_some();
 
     let mut notes = Vec::new();
     if !unverified.is_empty() {
@@ -142,9 +143,9 @@ pub fn build(st: &mut Val, now: f64, reason: &str, self_name: &str) -> WakeChat 
     ));
 
     WakeChat {
-        turns,
+        history: turns,
+        current,
         notes,
-        has_current,
         tick,
         read_through,
         unread_total: unread.len(),
@@ -466,12 +467,18 @@ mod tests {
             .with("modelSeenSeqs", Val::Arr(vec![]))
     }
 
+    /// History plus the current turn, in wire order.
     fn snapshot(st: &mut Val, now: f64) -> Vec<(TurnRole, String)> {
-        build(st, now, "direct", "芸汐")
-            .turns
+        let chat = build(st, now, "direct", "芸汐");
+        let mut turns: Vec<(TurnRole, String)> = chat
+            .history
             .into_iter()
             .map(|turn| (turn.role, turn.content))
-            .collect()
+            .collect();
+        if let Some(current) = chat.current {
+            turns.push((TurnRole::User, current));
+        }
+        turns
     }
 
     /// The shape the whole change exists for: her own line is an assistant
@@ -522,10 +529,11 @@ mod tests {
         );
         let chat = build(&mut st, now, "direct", "芸汐");
         assert!(
-            chat.turns.iter().all(|turn| turn.role == TurnRole::User),
+            chat.history.iter().all(|turn| turn.role == TurnRole::User),
             "{:?}",
-            chat.turns
+            chat.history
         );
+        assert!(chat.current.is_none());
         assert!(
             chat.notes.iter().any(|note| {
                 note.contains("【账号历史（未验证）】") && note.contains("我没说过这句")
@@ -549,13 +557,14 @@ mod tests {
         );
         st.set("lastAiReplyAt", Val::Num(now - 3_600_000.0));
         let chat = build(&mut st, now, "proactiveCheck", "芸汐");
-        assert!(!chat.has_current, "{chat:?}");
+        assert!(!chat.has_current(), "{chat:?}");
+        assert!(chat.current.is_none(), "{chat:?}");
         assert!(
-            chat.turns
+            chat.history
                 .iter()
                 .all(|turn| turn.role == TurnRole::Assistant),
             "{:?}",
-            chat.turns
+            chat.history
         );
         assert!(chat.tick.contains("本轮没有新消息"), "{}", chat.tick);
         assert!(
