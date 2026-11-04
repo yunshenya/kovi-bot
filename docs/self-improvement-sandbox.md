@@ -273,10 +273,7 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 - 高风险带外 step-up 属于 Phase 2，尚未实现；
 - 同一会话同一时刻只允许一个 drive：`DriveSlot` 按 key 占用 + `agentBusy`/`pendingWait` 检查，
   避免主动开口/问候/历史回填/后台 tick 并发启动、拿旧快照重复回答；
-- `qq_set_wake_config` 成功保存后也结束本回合，不再等第二次 touch；
-- wake prompt 增加【你上一句】：只取最近 30 分钟内、`origin` 不是 `self_unverified`
-  且 `identityUncertain` 不为 true 的最后一条 self 消息，提醒她接着自己说，
-  不重复已经问过/答过的问题。
+- `qq_set_wake_config` 成功保存后也结束本回合，不再等第二次 touch。
 
 ## 6. 评测：不要只看 `cargo test`
 

@@ -416,36 +416,6 @@ fn wake_line(st: &Val) -> String {
     format!("【当前唤醒】{mode}，{time}{trig}\n\n")
 }
 
-/// The bot's own last line, for continuity. Only a genuine bot self message
-/// qualifies: an unverified self (another client on the same account) must not
-/// be presented as "your last sentence".
-fn last_self_line(st: &Val, now: f64) -> String {
-    let Some(last) = arr(st.get("recentMessages")).iter().rev().find(|m| {
-        m.truthy()
-            && m.get("isSelf").is_true()
-            && !m.get("identityUncertain").is_true()
-            && m.get("origin").to_string_or_empty() != "self_unverified"
-            && now - m.get("time").to_number() <= 30.0 * 60_000.0
-    }) else {
-        return String::new();
-    };
-    let text = {
-        let text = last.get("text").to_string_or_empty();
-        if text.trim().is_empty() {
-            last.get("plain").to_string_or_empty()
-        } else {
-            text
-        }
-    };
-    let text: String = text.trim().chars().take(160).collect();
-    if text.is_empty() {
-        return String::new();
-    }
-    format!(
-        "\n\n【你上一句】{text}（这是你自己刚说的。接着它说；已经问过/答过的不重复。话题已经结束可以自然收尾。）\n\n"
-    )
-}
-
 fn status_line(st: &Val, now: f64) -> String {
     let mut bits = vec![format!("未读 {} 条", arr(st.get("unread")).len())];
     if let Some(last) = arr(st.get("recentMessages"))
@@ -632,7 +602,6 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     };
     let reply = reply_line(st, input.now);
     let status = status_line(st, input.now);
-    let last_self = last_self_line(st, input.now);
     let wake = wake_line(st);
     let memory = format_memory(st, input.now);
     let memory_line = if memory.is_empty() {
@@ -661,7 +630,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{last_self}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -1015,7 +984,7 @@ pub fn fish_prompt_line(assessment: &Val, bypass: bool, now: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PromptInput, build_wake_prompt, last_self_line};
+    use super::{PromptInput, build_wake_prompt};
     use crate::js::Val;
     use crate::persona::RolePack;
     use crate::social;
@@ -1036,54 +1005,6 @@ mod tests {
             fish_line: "",
             direct_unread: 0,
         }
-    }
-
-    #[test]
-    fn last_self_line_only_uses_a_verified_bot_message() {
-        let pack = RolePack::yunxi();
-        let mut state = social::new_conversation(&pack);
-        state.set(
-            "recentMessages",
-            Val::Arr(vec![
-                Val::obj()
-                    .with("isSelf", true)
-                    .with("origin", "bot")
-                    .with("text", "我刚说的是这句")
-                    .with("time", 0.0),
-            ]),
-        );
-        let line = last_self_line(&state, 0.0);
-        assert!(line.contains("【你上一句】我刚说的是这句"), "{line}");
-        assert!(line.contains("接着它说"), "{line}");
-        let admin = Val::obj();
-        let prompt = build_wake_prompt(&state, &input("private:10001", "", &admin));
-        assert!(prompt.contains("【你上一句】我刚说的是这句"), "{prompt}");
-
-        let mut unverified = social::new_conversation(&pack);
-        unverified.set(
-            "recentMessages",
-            Val::Arr(vec![
-                Val::obj()
-                    .with("isSelf", true)
-                    .with("origin", "self_unverified")
-                    .with("text", "别人用我的号发的")
-                    .with("time", 0.0),
-            ]),
-        );
-        assert!(last_self_line(&unverified, 0.0).is_empty());
-
-        let mut uncertain = social::new_conversation(&pack);
-        uncertain.set(
-            "recentMessages",
-            Val::Arr(vec![
-                Val::obj()
-                    .with("isSelf", true)
-                    .with("identityUncertain", true)
-                    .with("text", "来源不确定的一句")
-                    .with("time", 0.0),
-            ]),
-        );
-        assert!(last_self_line(&uncertain, 0.0).is_empty());
     }
 
     #[test]
