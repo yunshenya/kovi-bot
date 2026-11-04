@@ -597,7 +597,7 @@ fn history_marks_self_messages_not_sent_by_this_bot_as_unverified() {
         .iter()
         .find(|m| m.get("messageId").as_str() == Some("unknown"))
         .unwrap();
-    assert_eq!(unknown.get("sender").as_str(), Some("我（未验证）"));
+    assert_eq!(unknown.get("sender").as_str(), Some("我"));
     assert_eq!(unknown.get("origin").as_str(), Some("self_unverified"));
     assert!(unknown.get("identityUncertain").is_true());
     assert!(unknown.get("isSelf").is_true());

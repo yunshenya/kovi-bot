@@ -265,7 +265,7 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 
 - 发件账本复用 `surf_audit_events` 的 `sends` 流：成功发送的 `messageId` 就是账本；
 - 历史回填时先查账本：self 消息在账本中 → `sender=我`、`origin=bot`；
-  不在账本中 → `sender=我（未验证）`、`origin=self_unverified`、`identityUncertain=true`；
+  不在账本中 → `sender=我`、`origin=self_unverified`、`identityUncertain=true`；
 - 实时 self 消息仍直接丢弃，不唤醒；只在历史/引用时标注；
 - prompt 明确“账号不等于本人”：未验证 self 不是她说的，可以问主人
   “这是你用我的号发的吗？”，而不是认成自己；

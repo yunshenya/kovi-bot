@@ -976,7 +976,6 @@ pub fn apply_history(
                 candidate.set("origin", Val::str("bot"));
             } else {
                 candidate.set("origin", Val::str("self_unverified"));
-                candidate.set("sender", Val::str("我（未验证）"));
                 candidate.set("identityUncertain", Val::Bool(true));
             }
         }
