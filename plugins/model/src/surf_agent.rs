@@ -54,6 +54,7 @@ impl Completer for GatewayCompleter {
             if is_model_error_response(&payload.content) {
                 return Err(payload.content);
             }
+            log_argumentless_tool_calls(&payload.tool_calls);
             let usage = payload.usage.map(|usage| ProviderUsage {
                 prompt_tokens: usage.prompt_tokens as f64,
                 completion_tokens: usage.completion_tokens as f64,
@@ -76,6 +77,51 @@ impl Completer for GatewayCompleter {
             })
         })
     }
+}
+
+/// Diagnose tool calls whose provider arguments did not parse into an object.
+///
+/// `qq_set_wake_config` fails in production with "key 不能为空" on every call
+/// while other tools work, and the audit only sees the parsed map. The shape
+/// (empty / object / double-encoded string / other) plus the raw length tells
+/// us whether the model sent nothing or our stream assembly dropped it —
+/// without logging any argument content.
+fn log_argumentless_tool_calls(calls: &[NativeToolCall]) {
+    for call in calls {
+        if !call.arguments.is_empty() {
+            continue;
+        }
+        let raw = call.raw_arguments.trim();
+        let (shape, double_encoded) = argument_shape(raw);
+        kovi::log::warn!(
+            "[surf] tool call {} parsed no arguments: raw_len={} shape={} double_encoded={}",
+            call.name,
+            raw.len(),
+            shape,
+            double_encoded
+        );
+    }
+}
+
+/// Shape of a tool call's raw arguments, for the diagnostic above.
+///
+/// `"string"` + `double_encoded = true` means the model handed us a JSON
+/// string that itself contains the arguments object: our parser stores it as
+/// `Map::new()`, which is exactly the "key 不能为空" failure mode. That is a
+/// candidate root cause — this function only reports, it does not repair.
+fn argument_shape(raw: &str) -> (&'static str, bool) {
+    let shape = match raw.chars().next() {
+        None => "empty",
+        Some('{') => "object",
+        Some('"') => "string",
+        Some('[') => "array",
+        Some(_) => "other",
+    };
+    let double_encoded = shape == "string"
+        && serde_json::from_str::<String>(raw)
+            .ok()
+            .is_some_and(|inner| serde_json::from_str::<Map<String, Value>>(inner.trim()).is_ok());
+    (shape, double_encoded)
 }
 
 /// The completion request as wire messages, plus how many images were attached.
@@ -643,6 +689,20 @@ mod tests {
             .expect("capture")
             .clone()
             .expect("the mock should see the chat completion body")
+    }
+
+    #[test]
+    fn argument_shape_separates_empty_from_double_encoded_arguments() {
+        use super::argument_shape;
+        assert_eq!(argument_shape(""), ("empty", false));
+        assert_eq!(argument_shape("{}"), ("object", false));
+        assert_eq!(argument_shape(r#"{"key":"private:1"}"#), ("object", false));
+        assert_eq!(argument_shape("[1]"), ("array", false));
+        assert_eq!(
+            argument_shape(r#""{\"key\":\"private:1\"}""#),
+            ("string", true)
+        );
+        assert_eq!(argument_shape(r#""just text""#), ("string", false));
     }
 
     fn message(role: &str, content: &str) -> ChatMessage {
