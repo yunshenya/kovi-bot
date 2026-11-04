@@ -94,12 +94,23 @@ fn log_argumentless_tool_calls(calls: &[NativeToolCall]) {
         let raw = call.raw_arguments.trim();
         let (shape, double_encoded) = argument_shape(raw);
         kovi::log::warn!(
-            "[surf] tool call {} parsed no arguments: raw_len={} shape={} double_encoded={}",
+            "[surf] tool call {} parsed no arguments: raw_len={} shape={} double_encoded={} parse_error={:?}",
             call.name,
             raw.len(),
             shape,
-            double_encoded
+            double_encoded,
+            arguments_parse_error(raw)
         );
+    }
+}
+
+/// serde's reason for rejecting object-shaped raw arguments (position and
+/// kind only — never the argument text). Empty when the object parses; the
+/// caller only asks when the parsed map came back empty.
+fn arguments_parse_error(raw: &str) -> String {
+    match serde_json::from_str::<Map<String, Value>>(raw) {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
     }
 }
 
@@ -689,6 +700,22 @@ mod tests {
             .expect("capture")
             .clone()
             .expect("the mock should see the chat completion body")
+    }
+
+    #[test]
+    fn arguments_parse_error_reports_position_without_content() {
+        use super::arguments_parse_error;
+        assert!(arguments_parse_error(r#"{"key":"x"}"#).is_empty());
+        let truncated = arguments_parse_error(r#"{"key":"x","#);
+        assert!(truncated.contains("EOF"), "{truncated}");
+        assert!(!truncated.contains('x'), "{truncated}");
+        // A literal newline inside a string is the shape we see in
+        // production tool calls; the diagnostic must name it, not print it.
+        let bad = arguments_parse_error("{\"key\": \"a\nb\"}");
+        assert!(bad.contains("control character"), "{bad}");
+        assert!(bad.contains("line 2"), "{bad}");
+        // serde's message is position + kind only: no argument text leaks.
+        assert!(!bad.contains("key"), "{bad}");
     }
 
     #[test]
