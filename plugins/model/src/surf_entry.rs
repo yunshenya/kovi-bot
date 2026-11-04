@@ -114,9 +114,24 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     // OneBot group-info is network I/O — fetch before taking the session lock
     // so a slow NapCat call cannot stall every other conversation's ingest.
     let member_count = if msg.kind == Kind::Group {
-        match bot.get_group_info(msg.conversation_id, false).await {
-            Ok(info) if info.status == "ok" => member_count_of(&Val::from_json(&info.data)),
-            _ => None,
+        // kovi 的 OneBot 调用没有超时：桥接端不回这个 action 时，整个群消息
+        // 分发会永久停在第一个 await 上（2026-11-04 00:09 起线上真实发生）。
+        // 成员数只是给鱼群保护用的，拿不到不该赔上整条群消息。
+        match kovi::tokio::time::timeout(
+            Duration::from_secs(ONEBOT_QUERY_TIMEOUT_SECS),
+            bot.get_group_info(msg.conversation_id, false),
+        )
+        .await
+        {
+            Ok(Ok(info)) if info.status == "ok" => member_count_of(&Val::from_json(&info.data)),
+            Ok(_) => None,
+            Err(_) => {
+                warn!(
+                    "[surf] get_group_info 超时 {}s，这条群消息照常处理（成员数未知）",
+                    ONEBOT_QUERY_TIMEOUT_SECS
+                );
+                None
+            }
         }
     } else {
         None
@@ -540,16 +555,28 @@ async fn quote_is_self(bot: &RuntimeBot, segments: &Val, self_id: i64) -> bool {
     let Ok(id) = i32::try_from(id) else {
         return false;
     };
-    match bot.get_msg(id).await {
-        Ok(response) if response.status == "ok" => {
+    match kovi::tokio::time::timeout(
+        Duration::from_secs(ONEBOT_QUERY_TIMEOUT_SECS),
+        bot.get_msg(id),
+    )
+    .await
+    {
+        Ok(Ok(response)) if response.status == "ok" => {
             quoted_sender_is_self(&Val::from_json(&response.data), self_id)
         }
-        Ok(response) => {
+        Ok(Ok(response)) => {
             info!("[surf] get_msg status={} message_id={id}", response.status);
             false
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             info!("[surf] get_msg retcode={} message_id={id}", error.retcode);
+            false
+        }
+        Err(_) => {
+            info!(
+                "[surf] get_msg 超时 {}s，按“不是引用我”处理",
+                ONEBOT_QUERY_TIMEOUT_SECS
+            );
             false
         }
     }
@@ -624,6 +651,9 @@ pub(crate) fn spawn_background(bot: Arc<RuntimeBot>) {
         }
     });
 }
+
+/// 入站路径上的 OneBot 查询超时。拿不到答案时降级，不要卡住整条消息。
+const ONEBOT_QUERY_TIMEOUT_SECS: u64 = 3;
 
 const WORKSHOP_JOB_SOCKET: &str = "/home/ubuntu/kovi-bot/runtime/workshop.sock";
 const WORKSHOP_WATCH_DIR: &str = "/home/ubuntu/kovi-bot/runtime/workshop-watch";
