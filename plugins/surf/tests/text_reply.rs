@@ -195,9 +195,5 @@ async fn an_empty_turn_sends_nothing_and_keeps_the_unread() {
     .expect_done();
     assert!(report.stopped.is_none(), "{:?}", report.stopped);
     assert!(sent_texts(&port).is_empty());
-    assert_eq!(
-        unread_len(&host, &key).await,
-        1,
-        "没说话就不该把未读标掉"
-    );
+    assert_eq!(unread_len(&host, &key).await, 1, "没说话就不该把未读标掉");
 }

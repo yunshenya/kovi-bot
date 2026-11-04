@@ -710,7 +710,6 @@ fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {
     })
 }
 
-
 fn finish_no_action(host: &mut Host, key: &str, now: f64, closed: bool) {
     let Some(st) = host.conversations.get_mut(key) else {
         return;
