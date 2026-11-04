@@ -49,12 +49,33 @@ impl Completer for GatewayCompleter {
                     "[surf] wake chat completion includes {images} image(s) model={model}"
                 );
             }
-            let payload =
-                with_purpose("surf_wake", complete_chat_vision(messages, &specs, None)).await;
+            let mut payload = with_purpose(
+                "surf_wake",
+                complete_chat_vision(messages.clone(), &specs, None),
+            )
+            .await;
             if is_model_error_response(&payload.content) {
                 return Err(payload.content);
             }
             log_argumentless_tool_calls(&payload.tool_calls);
+            if payload
+                .tool_calls
+                .iter()
+                .any(|call| call.arguments.is_empty())
+            {
+                // A tool call whose arguments did not parse can never run: the
+                // tool would see an empty object and fail on the missing session
+                // key. Ask once more rather than repairing the text — a repaired
+                // value (`"dive"` for `diving`) would silently apply a config the
+                // model never asked for.
+                kovi::log::warn!("[surf] 模型给出的工具参数不是合法 JSON，重新请求一次");
+                let retry =
+                    with_purpose("surf_wake", complete_chat_vision(messages, &specs, None)).await;
+                if !is_model_error_response(&retry.content) {
+                    log_argumentless_tool_calls(&retry.tool_calls);
+                    payload = retry;
+                }
+            }
             let usage = payload.usage.map(|usage| ProviderUsage {
                 prompt_tokens: usage.prompt_tokens as f64,
                 completion_tokens: usage.completion_tokens as f64,
@@ -790,6 +811,69 @@ mod tests {
             .expect("capture")
             .clone()
             .expect("the mock should see the chat completion body")
+    }
+
+    #[test]
+    fn unparseable_tool_arguments_are_re_asked_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use serde_json::{Map, Value};
+
+        use super::NativeToolCall;
+
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let source = "[server_config]\nmodel_name = \"deepseek-flash\"\nsupports_vision = false\nrequires_auth = false\nenabled = true\nwire_api = \"chat_completions\"\n";
+        let config = crate::config::validate_candidate(source).expect("候选配置应合法");
+        crate::config::install(config).expect("应安装测试配置");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let completion = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async move {
+                with_mock_payload_model(
+                    "surf argument retry",
+                    move |_body| {
+                        let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                        // First answer: the model's dropped-quote failure. Second:
+                        // a call it can actually make.
+                        let (id, arguments, raw) = if attempt == 0 {
+                            (
+                                "call_1",
+                                Map::new(),
+                                r#"{"key":"private:1","config":{"mode": dive"}}"#.to_string(),
+                            )
+                        } else {
+                            let mut map = Map::new();
+                            map.insert("key".into(), Value::String("private:1".into()));
+                            ("call_2", map, r#"{"key":"private:1"}"#.to_string())
+                        };
+                        MockPayload {
+                            content: String::new(),
+                            tool_calls: vec![NativeToolCall {
+                                id: id.into(),
+                                name: "qq_set_wake_config".into(),
+                                arguments,
+                                raw_arguments: raw,
+                            }],
+                        }
+                    },
+                    async {
+                        let mut completer = GatewayCompleter::new();
+                        completer
+                            .complete(&request())
+                            .await
+                            .expect("mocked completion")
+                    },
+                )
+                .await
+            });
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "must re-ask exactly once");
+        assert_eq!(completion.tool_calls[0].id, "call_2");
+        assert_eq!(
+            completion.tool_calls[0].arguments.get("key"),
+            Some(&Value::String("private:1".into()))
+        );
     }
 
     #[test]
