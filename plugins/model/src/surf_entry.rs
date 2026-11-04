@@ -737,9 +737,7 @@ async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
             warn!("[workshop-watch] {key} 没有会话令牌，跳过");
             continue;
         }
-        let prompt = format!(
-            "【会话令牌】{token}（调用二代状态工具时请在参数中带上此令牌）\n\n【工坊自动通知】你交接的 {kind} 任务 {job_id} 已 {state}。\n结果用 workshop_job 看；如果要审阅代码，用 workshop_diff。\n要不要告诉主人、什么时候告诉、说多少，由你决定。不要发空消息，不要重复启动这个任务。"
-        );
+        let prompt = workshop_watch_prompt(&key, &token, kind, &job_id, state);
         info!("[workshop-watch] job {job_id} {state}; waking {key}");
         let report = drive_chain(Arc::clone(&bot), key, prompt, false).await;
         if report.is_some() {
@@ -748,6 +746,17 @@ async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
             warn!("[workshop-watch] job {job_id} 唤醒失败，稍后重试");
         }
     }
+}
+
+/// 工坊通知的唤醒提示。`key` 与 `token` 必须都给：工具鉴权两样都要，
+/// 少一个模型就只能猜，而猜出来的 key 会被 `key_allowed` 拒掉。
+fn workshop_watch_prompt(key: &str, token: &str, kind: &str, job_id: &str, state: &str) -> String {
+    format!(
+        "【会话】{key}\n【会话令牌】{token}（调用二代状态工具时请在参数中带上此令牌）\n\n\
+         【工坊自动通知】你交接的 {kind} 任务 {job_id} 已 {state}。\n\
+         结果用 workshop_job 看；如果要审阅代码，用 workshop_diff。\n\
+         要不要告诉主人、什么时候告诉、说多少，由你决定。不要发空消息，不要重复启动这个任务。"
+    )
 }
 
 async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
@@ -1097,6 +1106,23 @@ mod tests {
         assert!(DriveSlot::acquire("private:test-drive-slot-other").is_some());
         drop(first);
         assert!(DriveSlot::acquire("private:test-drive-slot").is_some());
+    }
+
+    #[test]
+    fn workshop_prompt_carries_both_the_key_and_the_token() {
+        // 2026-11-04 线上：提示里只有 token、没有 key，模型猜的 key 被
+        // `key_allowed` 拒成「目标不在当前模式允许范围内」，于是回头问主人要 QQ 号。
+        let prompt = super::workshop_watch_prompt(
+            "private:3052405886",
+            "tok-123",
+            "agent",
+            "job-9",
+            "failed",
+        );
+        assert!(prompt.contains("private:3052405886"), "{prompt}");
+        assert!(prompt.contains("tok-123"), "{prompt}");
+        assert!(prompt.contains("job-9"), "{prompt}");
+        assert!(prompt.contains("failed"), "{prompt}");
     }
 
     #[test]
