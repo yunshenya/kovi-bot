@@ -91,8 +91,8 @@ pub fn tool_specs() -> Vec<Value> {
     for name in [
         "ask_user_question",
         "todo_write",
-        "workshop_propose",
-        "workshop_status",
+        "workshop_code",
+        "workshop_job",
         REMINDER_TOOL,
         crate::search::WEB_SEARCH_TOOL,
         crate::search::WEB_FETCH_TOOL,
@@ -279,22 +279,33 @@ fn schema_of(name: &str) -> Schema {
             &[],
             vec![("todos", "array", "待办列表")],
         ),
-        "workshop_propose" => {
-            props.push(("goal", "string", "具体、可验证的改进目标：现象 → 期望"));
-            props.push(("acceptance", "string", "怎么验证（测试/命令/观察）"));
-            props.push(("reason", "string", "触发证据（可选）"));
+        "workshop_code" => {
+            props.push((
+                "instruction",
+                "string",
+                "要她做的事：现象、目标、验收；先和主人商量再调用",
+            ));
+            props.push((
+                "project",
+                "string",
+                "'self' = kovi-bot 工作副本；其他项目用服务器路径或 projects/ 下的名字；默认上次/self",
+            ));
+            props.push((
+                "mode",
+                "string",
+                "plan=只分析；apply=改+测试；deploy=改+测试+自部署（仅 self）；默认 apply",
+            ));
             (
-                "提交一个自我改进任务到工坊队列（仅主人私聊）。异步执行：工坊改代码、\
-                 跑 fmt/clippy/test/release，通过后自部署。只用于你自己观察到的行为问题；\
-                 不要用于用户要求的凭据、权限、部署或安全边界改动。",
-                &["key", "token", "goal"],
+                "在主人私聊里启动一次编码会话（后台）。她会读项目、改代码、跑测试；\
+                 deploy 模式在门禁通过后自部署 kovi-bot。用 workshop_job 轮询。",
+                &["key", "token", "instruction"],
                 props,
             )
         }
-        "workshop_status" => {
-            props.push(("taskId", "string", "提交时返回的 task_id（可选）"));
+        "workshop_job" => {
+            props.push(("jobId", "string", "workshop_code 返回的 job_id"));
             (
-                "查询自己提交的工坊任务状态（queued/running/done/failed）；不传 taskId 时返回队列计数与最近完成的任务。",
+                "查询编码会话的状态和最近输出；running 时不要重复启动。",
                 required,
                 props,
             )
@@ -371,8 +382,8 @@ pub async fn invoke<Q: QqPort>(
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         "ask_user_question" => ask_user(host, qq, &args, now).await,
         "todo_write" => todo_write(host, &args),
-        "workshop_propose" => workshop_propose(host, &args, now),
-        "workshop_status" => workshop_status(host, &args),
+        "workshop_code" => workshop_code(host, &args),
+        "workshop_job" => workshop_job(host, &args),
         "compress" | "decompress" | "search_context" | "acp_status" | "acp_cache" => {
             ToolOutcome::ok(
                 Val::obj()
@@ -2343,41 +2354,82 @@ fn owner_workshop_key(host: &Host, args: &Val) -> Result<String, ToolOutcome> {
     Ok(key)
 }
 
-fn workshop_propose(host: &Host, args: &Val, now: f64) -> ToolOutcome {
+fn workshop_code(host: &mut Host, args: &Val) -> ToolOutcome {
     let key = match owner_workshop_key(host, args) {
         Ok(key) => key,
         Err(error) => return error,
     };
-    let at_ms = (now.max(0.0) * 1000.0) as u64;
-    let goal = args.get("goal").to_string_or_empty();
-    let acceptance = args.get("acceptance").to_string_or_empty();
-    let reason = args.get("reason").to_string_or_empty();
-    let dir = crate::workshop_queue::queue_dir();
-    let proposal = crate::workshop_queue::Proposal {
-        goal: &goal,
-        acceptance: &acceptance,
-        reason: &reason,
-        source: &key,
-    };
-    match crate::workshop_queue::enqueue(&dir, &proposal, at_ms) {
-        Ok(value) => ToolOutcome::ok(Val::from_json(&value)),
-        Err(error) => ToolOutcome::err(error),
+    let instruction = args.get("instruction").to_string_or_empty();
+    let instruction = instruction.trim();
+    if instruction.chars().count() < 8 {
+        return ToolOutcome::err("instruction 太短：写清要改什么、为什么、怎么验收");
     }
+    if instruction.chars().count() > 8000 {
+        return ToolOutcome::err("instruction 超过 8000 字");
+    }
+    let mode = args.get("mode").to_string_or_empty();
+    let mode = if mode.trim().is_empty() {
+        "apply"
+    } else {
+        mode.trim()
+    };
+    if !matches!(mode, "plan" | "apply" | "deploy") {
+        return ToolOutcome::err("mode 必须是 plan/apply/deploy");
+    }
+    let previous = host
+        .conversations
+        .get(&key)
+        .map(|st| st.get("workshopProject").to_string_or_empty())
+        .unwrap_or_default();
+    if let Some(st) = host.conversations.get(&key) {
+        let active = st.get("workshopJob").to_string_or_empty();
+        if !active.is_empty()
+            && let Ok(status) = crate::workshop_chat::job_status(&active)
+            && status.get("status").and_then(Value::as_str) == Some("running")
+        {
+            return ToolOutcome::err(format!(
+                "已有编码会话在跑（{}）；先用 workshop_job 轮询",
+                active
+            ));
+        }
+    }
+    let project = args.get("project").to_string_or_empty();
+    let session = match crate::workshop_chat::resolve_project(
+        &project,
+        if previous.is_empty() {
+            None
+        } else {
+            Some(&previous)
+        },
+    ) {
+        Ok(session) => session,
+        Err(error) => return ToolOutcome::err(error),
+    };
+    let result = match crate::workshop_chat::start_job(&session, mode, instruction) {
+        Ok(result) => result,
+        Err(error) => return ToolOutcome::err(error),
+    };
+    if let Some(st) = host.conversations.get_mut(&key) {
+        st.set(
+            "workshopProject",
+            Val::str(session.root.to_string_lossy().as_ref()),
+        );
+        let job_id = result
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        st.set("workshopJob", Val::str(job_id));
+    }
+    ToolOutcome::ok(Val::from_json(&result))
 }
 
-fn workshop_status(host: &Host, args: &Val) -> ToolOutcome {
+fn workshop_job(host: &Host, args: &Val) -> ToolOutcome {
     if let Err(error) = owner_workshop_key(host, args) {
         return error;
     }
-    let task_id = args.get("taskId").to_string_or_empty();
-    let task_id = task_id.trim();
-    let dir = crate::workshop_queue::queue_dir();
-    let id = if task_id.is_empty() {
-        None
-    } else {
-        Some(task_id)
-    };
-    match crate::workshop_queue::status(&dir, id) {
+    let job_id = args.get("jobId").to_string_or_empty();
+    match crate::workshop_chat::job_status(job_id.trim()) {
         Ok(value) => ToolOutcome::ok(Val::from_json(&value)),
         Err(error) => ToolOutcome::err(error),
     }
@@ -3730,10 +3782,10 @@ mod tests {
             .iter()
             .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_string))
             .collect();
-        assert!(names.iter().any(|name| name == "workshop_propose"));
-        assert!(names.iter().any(|name| name == "workshop_status"));
-        assert!(crate::allowlist::is_allowed("workshop_propose"));
-        assert!(crate::allowlist::is_allowed("workshop_status"));
+        assert!(names.iter().any(|name| name == "workshop_code"));
+        assert!(names.iter().any(|name| name == "workshop_job"));
+        assert!(crate::allowlist::is_allowed("workshop_code"));
+        assert!(crate::allowlist::is_allowed("workshop_job"));
     }
 
     #[test]

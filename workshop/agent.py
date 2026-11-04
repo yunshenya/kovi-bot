@@ -162,13 +162,12 @@ def run(args: dict) -> dict:
         "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", "1.97.1"),
         "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"),
         "CARGO_NET_RETRY": "3",
-        "CARGO_TARGET_DIR": os.environ.get(
-            "CARGO_TARGET_DIR", "/home/ubuntu/kovi-bot/workshop/target"
-        ),
         "RUST_BACKTRACE": "1",
         "TERM": "dumb",
         "LANG": "C.UTF-8",
     }
+    if os.environ.get("CARGO_TARGET_DIR"):
+        env["CARGO_TARGET_DIR"] = os.environ["CARGO_TARGET_DIR"]
     try:
         done = subprocess.run(
             command,
@@ -222,15 +221,15 @@ def call_model(messages: list[dict]) -> dict:
     fail(f"模型请求失败: {last}")
 
 
-SYSTEM = """你是芸汐的工坊 agent，在一个独立的工作副本里修改她自己的 Rust 仓库。
+SYSTEM = """你是芸汐的编码 agent，在一个独立工作区里工作。项目可能是 kovi-bot（Rust）或主人的其他项目。
 
 规则：
 - 先读相关文件，做最小、正确的改动；不要大范围重写。
 - 工具调用要省：用 `rg`/`git log`/`sed` 一次拿一批证据，不要逐文件读。
-  单任务最多 24 轮；到第 20 轮必须决定"改"还是"不改"，然后 finish。
+  轮次预算见任务消息；到预算前必须决定"改"还是"不改"，然后 finish。
 - `run` 已经以工作区根目录为 cwd，不要再 `cd /work`；工作区实际路径见用户消息。
-- 改完运行验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`，
-  以及受影响的 `cargo test -p <crate> <test>`。
+- 验证用项目自己的命令：Rust 项目跑 `cargo fmt --all`、`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`、
+  受影响的 `cargo test -p <crate> <test>`；其他项目用它的测试/构建命令。
 - 不要改 `.git/`；不要读取或输出任何密钥；没有生产数据库/QQ 凭据。
 - 不要求你部署；通过测试后调用 finish，写清改了哪些文件、跑了哪些命令、结果如何。
 - 如果无法完成，调用 finish 说明卡点，不要假装通过。

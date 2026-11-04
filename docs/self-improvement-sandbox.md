@@ -105,7 +105,7 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 ### 3.3 控制平面
 
-- **提案队列**：`proposal`（问题、假设、目标文件、验收命令、风险级别）；
+- **编码会话**：主人私聊里用 `workshop_code` 启动，`workshop_job` 轮询；
 - **CI/评测**：在干净环境重跑 `fmt/clippy/test`（不连生产库）；跑评测集；
 - **自动门禁**：测试/评测/安全/变异全过才进入部署；没有人工审批；
 - **自部署**：工坊把单二进制交给 root-owned supervisor；校验、备份、原子切换、
@@ -156,22 +156,23 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
   - `GET /tasks/{id}`：状态、阶段、日志摘要、报告、diff artifact
   - `POST /tasks/{id}/cancel`
   - `GET /health`
-- 第一版没有 `workshopd`：`scripts/workshop/run-host.sh` 直接在 host 跑 agent；
+- 第一版没有 `workshopd`：`workshop_code` 直接启动 `workshop/agent.py` 后台进程；
 - 状态存本地文件；后续要远程/排队时再加 HTTP 服务；
 - 不引入签名/VM 驱动（B 下不构成边界）。
 
-### 5.2 bot 侧：只加"提交提案"的工具
+### 5.2 bot 侧：仅主人私聊的编码工具
 
-在 `plugins/surf/src/tools.rs` 增加一个**无副作用**的工具（名字暂定 `workshop_propose`）：
+在 `plugins/surf/src/tools.rs` 增加两个工具：
 
 ```text
-参数：goal（自然语言）、paths（可选，限定文件）、acceptance（可选，验收命令）
-返回：task_id / 排队状态
-约束：不接收代码、不接收 shell、不返回生产路径；只写提案，不触发部署
+workshop_code(instruction, project, mode) -> job_id
+  project: "self" | KOVI_WORKSHOP_ROOTS 下的路径
+  mode: plan（只分析）| apply（改+测试）| deploy（改+测试+自部署，仅 self）
+workshop_job(jobId) -> status / exit_code / 最近输出
 ```
 
-工具内部通过 Unix socket / 内网 HTTP 调 `workshopd`，超时短、失败不影响聊天。
-**不要**把 `workshopd` 的地址或 token 写进系统提示词；走配置 + 工具描述。
+工具直接在后台启动 `workshop/agent.py`，不是队列/定时器；主人私聊是唯一入口，
+群聊/非主人调用被拒绝。`deploy` 走 `chat-deploy.sh`，门禁通过后调用 supervisor。
 
 ### 5.3 后台：工坊页
 
@@ -182,13 +183,12 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 ### 5.4 脚本与工作区
 
-- `scripts/workshop/run-host.sh`：在 host 上 clone 源码镜像、跑 coding loop、
-  fmt/clippy/test/release、通过后调用 supervisor；每次运行写
-  `workshop/audit.jsonl`（start/committed/gates_passed/deployed/no_changes）；
+- `scripts/workshop/chat-code.sh` / `chat-deploy.sh`：主人私聊启动后台编码，
+  门禁通过后调用 supervisor；日志在 `workshop/chat-jobs/<job_id>/`；
 - supervisor 部署后跑 `kovi-self-smoke`：等 15 秒，检查 readiness 与本次启动后的
   ERROR 日志；失败自动回滚（canary-lite）；
 - `workshop/agent.py`：read/list/write/run/finish 的小型 coding loop；
-- `/home/ubuntu/kovi-bot/source.git`：源码镜像；每次任务 clone 到 `workshop/runs/<id>`；
+- `/home/ubuntu/kovi-bot/source.git`：源码镜像；self 会话用 `workshop/chat/self`；
 - 无容器、无 VM；与机器人共用 host，靠 `nice` + 2 个 cargo job 降影响。
 
 ### 5.5 已落地：自部署 supervisor（2026-11-04）
@@ -235,25 +235,23 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 - host 直接装 Rust 1.97.1（rsproxy 镜像）、共享 `workshop/target`；
 - `source.git` 源码镜像 + `workshop/runs/<id>` 每任务 clone；
 - `workshop/agent.py` 的 read/list/write/run/finish loop；
-- `scripts/workshop/run-host.sh`：agent → fmt/clippy/test/release → 通过即
-  `kovi-self-deploy`；
-- 实测：README 单行改动 → 927+3 tests 通过、release 9m09s、branch 推送，
-  再用该二进制自部署成功（revision `89b0ef7a`，服务 active，`yunxi_* = 0`）；
-- `kovi-workshop-review.timer` 每日 04:30 跑自我维护；`KOVI_SELF_REVIEW_DIAGNOSE=1`
-  可只诊断不改代码。
+- `scripts/workshop/chat-code.sh`：agent.py 后台编码；`chat-deploy.sh`：门禁/构建/自部署；
+- 实测：README/测试/文档改动 → 全量门禁 → supervisor → 自部署（revision `89b0`/`2a6e`）；
+- 旧的每日 timer、队列 worker、`run-host.sh` 已停用/删除；聊天是唯一入口。
 
-2026-11-04：工坊 runner 的完整自部署路径已实测。
+2026-11-04：聊天编码接管；旧 timer/queue/run-host 已停用并删除。
 
-### 5.8 已落地：聊天里主动提交（2026-11-04）
+### 5.8 已落地：聊天即编码（2026-11-04）
 
-- `workshop_propose`（仅主人私聊）：把目标/验收/理由写成
-  `workshop/queue/<ts>-<uuid>.json`，返回 task_id；不直接执行代码；
-- `workshop_status`：查 queued/running/done/failed，不传 id 返回计数与最近完成；
-- `queue-worker.sh`：systemd 串行消费，调 `run-host.sh`；run-host 的全局锁
-  保证与每日自检、手动 run 不并发；失败/超时进 failed，不部署；
-- 队列上限 2、同一会话 10 分钟冷却；只有主人私聊能提交，群聊调用被拒绝。
-
-2026-11-04：聊天队列工具已上线。
+- **唯一触发是主人私聊**：没有每日 timer、没有队列 worker、没有手动 `run-host.sh`；
+- `workshop_code(instruction, project, mode)`：后台启动 `workshop/agent.py`，返回 job_id；
+  - `project="self"` 用 `workshop/chat/self`（source.git 的 clone）；
+  - 其他项目用 `KOVI_WORKSHOP_ROOTS`（默认 `/home/ubuntu/kovi-bot`、
+    `/home/ubuntu/projects`、`/home/ubuntu/work`）下的路径；
+  - `mode=plan` 只分析，`apply` 改+测试，`deploy` 改+测试+自部署（仅 self）；
+- `workshop_job(jobId)`：running/done/failed + 最近输出；
+- `deploy` 走 `chat-deploy.sh`：fmt/clippy/test/release → commit → main → supervisor → smoke；
+- 先和主人商量，再调用；群聊/非主人调用被拒绝。
 
 ## 6. 评测：不要只看 `cargo test`
 
