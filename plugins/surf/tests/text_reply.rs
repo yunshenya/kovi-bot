@@ -236,6 +236,53 @@ async fn a_relay_to_another_group_does_not_swallow_the_reply_to_the_owner() {
     );
 }
 
+/// 收尾工具已经结束了这一轮：不该再要一次模型，更不该把随后的文本静默丢掉。
+/// 变异：把 `prep_turn` 里的 `|| live.state.closed` 去掉，这条红（steps 变 2）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_tool_ends_the_turn_without_asking_the_model_again() {
+    let mut host = host();
+    let (key, prompt, now) = wake(&mut host, "晚安");
+    let tok = token(&host, &key);
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let mut completer = Scripted {
+        turns: vec![
+            Completion {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "1".into(),
+                    name: "qq_close_conversation".into(),
+                    arguments: json!({
+                        "key": key,
+                        "token": tok,
+                        "summary": "互道晚安"
+                    }),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            },
+            text_only("晚安"),
+        ],
+    };
+    let report = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(report.steps, 1, "收尾后不该再要一次模型");
+    assert!(sent_texts(&port).is_empty(), "收尾后不该再发消息");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_turn_sends_nothing_and_keeps_the_unread() {
     let mut host = host();

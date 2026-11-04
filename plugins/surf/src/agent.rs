@@ -414,7 +414,10 @@ pub async fn prep_turn<Q: QqPort>(
             state: Box::new(live.state),
         });
     }
-    if live.state.halt {
+    // `qq_close_conversation` / `qq_mark_read` 已经给这一轮收尾了：再要一次
+    // completion 只会得到一句被 `closed` 丢掉的话（线上 22:25:49、19:23:39
+    // 都是这样白花一次模型调用）。
+    if live.state.halt || live.state.closed {
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
     let request = CompletionRequest {
