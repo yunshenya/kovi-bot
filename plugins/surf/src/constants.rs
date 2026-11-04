@@ -29,8 +29,6 @@ pub const MAX_WAKE_PER_HOUR: f64 = 12.0;
 pub const NO_ACTION_LIMIT: f64 = 3.0;
 /// `socialV2.wake.backlogMaxSessions` — surfcore `src/bridge.js:949`.
 pub const BACKLOG_MAX_SESSIONS: f64 = 3.0;
-/// `socialV2.wake.maxWakeConfigReminders` — surfcore `src/bridge.js:950`.
-pub const MAX_WAKE_CONFIG_REMINDERS: f64 = 2.0;
 /// `socialV2.send.burstMaxMessages` — surfcore `src/bridge.js:954`.
 pub const BURST_MAX_MESSAGES: f64 = 8.0;
 /// `socialV2.send.burstIntervalMinMs` — surfcore `src/bridge.js:955`.

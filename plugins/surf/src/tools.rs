@@ -1223,7 +1223,6 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     wc.set("confirmedAt", Val::Num(now));
     wc.set("confirmedBy", Val::str("mark_read"));
     st.set("wakeConfig", wc);
-    st.set("wakeConfigMissCount", Val::Num(0.0));
     let unread = st.get("unread").as_array().map(|a| a.len()).unwrap_or(0) as f64;
     let through_now = read_through(st) as f64;
     ToolOutcome {
@@ -1374,6 +1373,27 @@ fn note_seen(st: &mut Val, messages: &[Val]) -> i64 {
         Val::Arr(list.into_iter().map(|n| Val::Num(n as f64)).collect()),
     );
     read_through(st)
+}
+
+/// A reply means those messages were read: ack the set already shown in this
+/// wake so the next turn does not answer them again.
+///
+/// This deliberately skips `qq_mark_read`'s pre-sleep gate — reading state and
+/// deciding to dive are different things, and the gate exists for the latter.
+pub(crate) fn ack_shown(host: &mut Host, key: &str, now: f64) -> bool {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return false;
+    };
+    let through = read_through(st);
+    let removed = acknowledge(st, Some(through));
+    st.set("lastActionAt", Val::Num(now));
+    let mut wc = st.get("wakeConfig").clone();
+    wc.set("noActionCount", Val::Num(0.0));
+    if !wc.get("infinite").is_true() && wc.get("sleepUntil").is_nullish() {
+        wc.set("infinite", Val::Bool(true));
+    }
+    st.set("wakeConfig", wc);
+    removed > 0.0 || read_through(st) >= through
 }
 
 fn read_through(st: &Val) -> i64 {
@@ -1611,7 +1631,6 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     next.set("noActionCount", Val::Num(0.0));
     st.set("wakeConfig", next.clone());
     st.set("lastActionAt", Val::Num(now));
-    st.set("wakeConfigMissCount", Val::Num(0.0));
     pacing::clear_reply_check(st);
     st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
     st.set("preSleepWaitObservedAt", Val::Num(0.0));
@@ -1763,7 +1782,6 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let mut wc = st.get("wakeConfig").clone();
     wc.set("noActionCount", Val::Num(0.0));
     st.set("wakeConfig", wc);
-    st.set("wakeConfigMissCount", Val::Num(0.0));
     pacing::clear_reply_check(st);
     let summary = record.summary.clone();
     ToolOutcome {

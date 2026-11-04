@@ -481,7 +481,7 @@ fn initial_line(key: &str, reason: &str, text: &str) -> String {
 fn reason_tail(key: &str, reason: &str) -> String {
     match reason {
         "bootstrap" => format!(
-            "【引导唤醒】你已接入 QQ 会话 {key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态。\n群聊里只有有人 @ 你、叫你的名字、引用你、或这句话明显是在对你说时才回复；没人叫你就不要接话，也不要评价没头没尾的闲聊。用 qq_mark_read 或一次 qq_set_wake_config 结束。私聊可以正常回。\nqq_set_wake_config 返回后不要再调用。"
+            "【引导唤醒】你已接入 QQ 会话 {key}。\n当前是二代仿真模式：你最后写的文本会作为你的话发到会话里（用发送工具发过就不重复）。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态。\n群聊里只有有人 @ 你、叫你的名字、引用你、或这句话明显是在对你说时才回复；没人叫你就不要接话，也不要评价没头没尾的闲聊。用 qq_mark_read 或一次 qq_set_wake_config 结束。私聊可以正常回。\nqq_set_wake_config 返回后不要再调用。"
         ),
         "timeout" => format!(
             "【唤醒】{key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。"

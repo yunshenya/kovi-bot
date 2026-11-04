@@ -10,7 +10,7 @@
 use serde_json::Value;
 
 use crate::chat_turns;
-use crate::constants::{MAX_WAKE_CONFIG_REMINDERS, NO_ACTION_LIMIT, PRE_SLEEP_WAIT_MS};
+use crate::constants::NO_ACTION_LIMIT;
 use crate::inbound::Host;
 use crate::journal::{self, ledger_line};
 use crate::js::Val;
@@ -227,6 +227,10 @@ struct Drive {
     parked_call: Option<ToolCall>,
     stopped: Option<String>,
     halt: bool,
+    /// Whether anything was actually delivered to QQ in this turn. Drives the
+    /// "text is the reply" contract: a text-only completion is sent unless the
+    /// turn already spoke through a tool.
+    sent: bool,
     /// Index of the wake's current user turn. Images fetched mid-turn belong
     /// on that message, not on a history turn or a reminder.
     wake_user: Option<usize>,
@@ -378,6 +382,7 @@ pub async fn begin_run<Q: QqPort>(
             parked_call: None,
             stopped: None,
             halt: false,
+            sent: false,
             wake_user,
         },
     }
@@ -484,36 +489,15 @@ pub async fn absorb_completion<Q: QqPort>(
         if live.state.closed {
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
-        let miss = host
-            .conversations
-            .get(&live.state.key)
-            .map(|st| st.get("wakeConfigMissCount").to_number())
-            .unwrap_or(0.0)
-            + 1.0;
-        if miss < MAX_WAKE_CONFIG_REMINDERS {
-            if let Some(st) = host.conversations.get_mut(&live.state.key) {
-                st.set("wakeConfigMissCount", Val::Num(miss));
-            }
-            live.state.messages.push(ChatMessage {
-                role: "assistant".into(),
-                content: completion.content,
-                tool_calls: Vec::new(),
-                tool_call_id: String::new(),
-                images: Vec::new(),
-            });
-            let prompt = reminder_prompt(host, &live.state.key);
-            live.state.messages.push(ChatMessage {
-                role: "user".into(),
-                content: prompt,
-                tool_calls: Vec::new(),
-                tool_call_id: String::new(),
-                images: Vec::new(),
-            });
-            return prep_turn(host, qq, live, now).await;
+        // 文本就是她说的话：本轮还没发过、文本非空，就按正常发送路径发出去。
+        let text = completion.content.trim().to_string();
+        if !live.state.sent && !text.is_empty() {
+            let sent = send_text_reply(host, qq, &live.state.key, &text, now).await;
+            live.state.sent = live.state.sent || sent;
         }
-        if let Some(st) = host.conversations.get_mut(&live.state.key) {
-            st.set("wakeConfig", default_wake_config(&host.pack));
-            st.set("wakeConfigMissCount", Val::Num(0.0));
+        if live.state.sent {
+            // 回了就等于看过：把本轮展示过的未读确认掉，下一轮不会重复回答。
+            tools::ack_shown(host, &live.state.key, now);
         }
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
@@ -605,6 +589,30 @@ async fn drain_pending<Q: QqPort>(
     None
 }
 
+/// Deliver the assistant's final text as the reply it is.
+///
+/// Goes through `qq_send_message` so the token guard, the sensitive-content
+/// audit and the outbound ledger apply exactly as a tool send would.
+async fn send_text_reply<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    text: &str,
+    now: f64,
+) -> bool {
+    let token = host
+        .conversations
+        .get(key)
+        .map(|st| st.get("agentToken").to_string_or_empty())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return false;
+    }
+    let args = serde_json::json!({"key": key, "token": token, "messages": text});
+    let outcome = tools::invoke(host, qq, "qq_send_message", &args, now).await;
+    !outcome.is_error && outcome.value.get("sent").to_number() > 0.0
+}
+
 fn account_tool(
     host: &mut Host,
     state: &mut Drive,
@@ -614,6 +622,9 @@ fn account_tool(
 ) {
     if outcome.sent_held {
         state.held += 1;
+    }
+    if outcome.value.get("sent").to_number() > 0.0 {
+        state.sent = true;
     }
     if outcome.closed_turn {
         state.closed = true;
@@ -699,17 +710,6 @@ fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {
     })
 }
 
-fn reminder_prompt(host: &Host, key: &str) -> String {
-    let token = host
-        .conversations
-        .get(key)
-        .map(|st| st.get("agentToken").to_string_or_empty())
-        .unwrap_or_default();
-    format!(
-        "【会话令牌】{token}（调用二代状态工具时请在参数中带上此令牌）\n\n【提醒】你还没有完成回合收尾。请调用 qq_set_wake_config 设置下一次唤醒条件（例如继续潜水多久、@/名字/关键词/提问/概率/指定成员等），或者调用 qq_mark_read 表示你看过且决定不接。这是为了防止你忘记收尾后进入“永眠”。注意：设置潜水前先用 qq_wait_for_messages(timeoutMs={}) 完成沉睡前观察；等待期间有人说话时查看 newMessages，判断不需要你参与即可收尾。",
-        PRE_SLEEP_WAIT_MS as u64
-    )
-}
 
 fn finish_no_action(host: &mut Host, key: &str, now: f64, closed: bool) {
     let Some(st) = host.conversations.get_mut(key) else {
@@ -981,7 +981,8 @@ mod tests {
     #[test]
     fn system_prompt_carries_the_tool_protocol() {
         let prompt = reserved2_system_prompt(&RolePack::yunxi());
-        assert!(prompt.contains("不会自动发送到 QQ"));
+        // 契约变了：文本就是她说的话，不再要求全部走工具。
+        assert!(prompt.contains("你说的就是你的文本"), "{prompt}");
         assert!(prompt.contains("qq_send_message"));
         assert!(prompt.contains("workshop_open"));
         assert!(!prompt.contains("prefix:"));
@@ -1142,7 +1143,7 @@ mod tests {
             .collect();
         assert_eq!(roles.len(), 5, "{roles:?}");
         assert_eq!(roles[0].0, "system");
-        assert!(roles[0].1.contains("不会自动发送到 QQ"));
+        assert!(roles[0].1.contains("你说的就是你的文本"), "{}", roles[0].1);
         assert_eq!(roles[1], ("user", "[甲] 你在吗"));
         assert_eq!(roles[2], ("assistant", "我在\n刚忙完"));
         assert_eq!(roles[3], ("user", "[甲] 问你个事"));
