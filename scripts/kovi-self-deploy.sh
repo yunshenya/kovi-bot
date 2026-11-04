@@ -165,7 +165,16 @@ chmod 600 "$backup"
 log "备份完成 $backup"
 
 cleanup_release() {
-  [ -d "$release" ] && rm -rf -- "$release"
+  [ -d "$release" ] || return 0
+  # 如果 current 已经指向这个 release，说明进程在“切换成功、trap 尚未解除”
+  # 的窗口里被信号打断（例如部署的 SSH 会话被 kill）。此时删掉它会留下一个
+  # 坏掉的 current；保留它，至少机器还能继续跑。
+  local live
+  live="$(readlink -f "$CURRENT" 2>/dev/null || true)"
+  if [ -n "$live" ] && [ "$live" = "$(readlink -f "$release" 2>/dev/null || true)" ]; then
+    return 0
+  fi
+  rm -rf -- "$release"
 }
 trap 'cleanup_release' EXIT
 

@@ -174,7 +174,7 @@ workshop_code(instruction, project, mode) -> job_id
 workshop_job(jobId) -> status / exit_code / 最近输出
 ```
 
-工具直接在后台启动 `workshop/agent.py`，不是队列/定时器；主人私聊是唯一入口，
+工具经 sandbox 外的 `workshopd` 在后台启动 `workshop/agent.py`，不是队列/定时器；主人私聊是唯一入口，
 群聊/非主人调用被拒绝。`deploy` 走 `chat-deploy.sh`，门禁通过后调用 supervisor。
 
 ### 5.3 后台：工坊页

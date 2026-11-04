@@ -14,7 +14,11 @@ case "$MODE" in
 plan | apply | deploy) ;;
 *) echo "未知 mode: $MODE" >&2; exit 2 ;;
 esac
-[ -d "$ROOT/.git" ] || { echo "工作区不是 git 仓库: $ROOT" >&2; exit 2; }
+[ -d "$ROOT" ] || { echo "工作区不存在: $ROOT" >&2; exit 2; }
+if [ "$MODE" = "deploy" ] && [ ! -d "$ROOT/.git" ]; then
+  echo "deploy 需要 git 仓库: $ROOT" >&2
+  exit 2
+fi
 [ -f "$INSTRUCTION_FILE" ] || { echo "缺少 instruction: $INSTRUCTION_FILE" >&2; exit 2; }
 
 ENV_FILE="/home/ubuntu/kovi-bot/current/.env"
