@@ -346,3 +346,5 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 把 supervisor/备份/owner SSH 放 root-only；工坊用独立用户 + 受限 sudo。代价是
 `deploy-local.sh` 的 `sudo bash -s` 通道要改走 supervisor/root SSH。这是 A 方案，
 不是当前选择；需要主人明确改口。
+
+<!-- chat mode deployed: 2026-11-04 -->
