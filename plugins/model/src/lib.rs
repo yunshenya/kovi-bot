@@ -34,6 +34,7 @@ mod redis_store;
 // surf 引擎的入站适配：唤醒后跑 agent loop，并经现有 OneBot 发送。
 mod surf_agent;
 mod surf_entry;
+mod surf_memory;
 pub(crate) mod yunxi;
 
 /// kovi 的插件访问控制会在事件进入插件**之前**按 `kovi.plugin.toml` 的名单过滤；

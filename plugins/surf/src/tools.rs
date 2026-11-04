@@ -104,6 +104,7 @@ pub fn tool_specs() -> Vec<Value> {
         "workshop_deploy",
         REMINDER_TOOL,
         RELAY_TOOL,
+        allowlist::MEMORY_SEARCH_TOOL,
         crate::search::WEB_SEARCH_TOOL,
         crate::search::WEB_FETCH_TOOL,
     ] {
@@ -216,6 +217,20 @@ fn schema_of(name: &str) -> Schema {
             (
                 "发表情。一条只能一张，不能附文字。发送会立即经 OneBot 投递。",
                 &["key", "token", "stickerId"],
+                props,
+            )
+        }
+        "qq_memory_search" => {
+            props.push((
+                "query",
+                "string",
+                "检索关键词；可空，空时按重要度与新近度取",
+            ));
+            props.push(("person", "string", "可选：只查某个 QQ 号的事实"));
+            props.push(("limit", "integer", "返回条数，默认 8，最多 20"));
+            (
+                "检索长期事实记忆（过去确认过的偏好、身份、计划、关系）。当回复依赖“之前/上次/还记得吗”这类长期信息时使用；寒暄和只看最近消息就能回答的内容不要查。",
+                required,
                 props,
             )
         }
@@ -476,6 +491,7 @@ pub async fn invoke<Q: QqPort>(
         "qq_set_wake_config" => set_wake(host, &args, now),
         "qq_close_conversation" => close_conversation(host, &args, now),
         "qq_wait_for_messages" => wait_messages(host, &args, now),
+        allowlist::MEMORY_SEARCH_TOOL => memory_search(host, &args, now),
         "qq_memory_append" => memory_append(host, &args, now),
         "qq_memory_query" => memory_query(host, &args, now),
         "qq_memory_remove" => memory_remove(host, &args, now),
@@ -2579,6 +2595,57 @@ fn format_memory(st: &Val, now: f64) -> String {
     lines.join("\n")
 }
 
+fn memory_search(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let query = args.get("query").to_string_or_empty();
+    let person = args.get("person").to_string_or_empty();
+    let limit = args.get("limit").to_number().clamp(1.0, 20.0);
+    let limit = if limit.is_finite() { limit as usize } else { 8 };
+    let hits = crate::deep_memory::search_facts(
+        host.facts.get(&key).map(Vec::as_slice).unwrap_or(&[]),
+        &key,
+        &query,
+        person.trim(),
+        now,
+        limit,
+    );
+    let rows: Vec<Val> = hits
+        .into_iter()
+        .map(|fact| {
+            Val::obj()
+                .with("text", fact.text.as_str())
+                .with("kind", fact.kind.as_str())
+                .with("subject", fact.subject_id.as_str())
+                .with("importance", f64::from(fact.importance))
+                .with("mentions", f64::from(fact.mentions))
+                .with("lastSeenAt", fact.last_seen_at)
+                .with(
+                    "evidence",
+                    Val::Arr(
+                        fact.evidence
+                            .iter()
+                            .map(|item| {
+                                Val::obj()
+                                    .with("seq", item.seq as f64)
+                                    .with("quote", item.quote.as_str())
+                            })
+                            .collect(),
+                    ),
+                )
+        })
+        .collect();
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("count", rows.len() as f64)
+            .with("hits", Val::Arr(rows)),
+    )
+}
+
 fn memory_query(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
@@ -4177,6 +4244,44 @@ mod tests {
         ONCE.call_once(|| {
             assert!(crate::search::install(std::sync::Arc::new(FakeWeb)));
         });
+    }
+
+    #[test]
+    fn memory_search_returns_only_this_scope() {
+        let mut host = host();
+        let fact = crate::deep_memory::MemoryFact::from_new(
+            &crate::deep_memory::NewFact {
+                text: "主人对花生过敏".into(),
+                subject: "person:10001".into(),
+                kind: "identity".into(),
+                importance: 4,
+                confidence: 4,
+                evidence: vec![crate::deep_memory::Evidence {
+                    seq: 1,
+                    message_id: "m1".into(),
+                    quote: "我对花生过敏".into(),
+                }],
+            },
+            "f1".into(),
+            "group:42",
+            1_000.0,
+        );
+        let mut other = fact.clone();
+        other.id = "f2".into();
+        other.scope_key = "group:99".into();
+        host.facts.insert("group:42".into(), vec![fact]);
+        host.facts.insert("group:99".into(), vec![other]);
+        let outcome = super::memory_search(
+            &mut host,
+            &Val::obj()
+                .with("key", "group:42")
+                .with("token", "t")
+                .with("query", "花生"),
+            2_000.0,
+        );
+        let hits = outcome.value.get("hits").as_array().expect("hits").to_vec();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].get("text").to_string_or_empty(), "主人对花生过敏");
     }
 
     #[test]

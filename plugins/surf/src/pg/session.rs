@@ -55,6 +55,10 @@ impl Session {
         load_access(&pool, &mut cfg).await?;
         cfg.daily_cost_cny = daily_qq_cost(&pool).await?;
         let mut host = Host::new(pack, cfg, rng);
+        let deep = crate::pg::memory_deep::load(&pool, &character).await?;
+        host.facts = deep.facts;
+        host.style_cards = deep.styles;
+        host.distill_through = deep.checkpoints;
         host.memory_prompt = prompt;
         host.slang_entries = load_slang(&pool).await?;
         host.stickers = load_stickers(&pool).await?;
@@ -122,6 +126,183 @@ impl Session {
 
     pub async fn flush_conversation(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
         self.flush_key(key).await
+    }
+
+    /// 选出本轮应当蒸馏的会话窗口。只读会话状态，不调模型、不写库。
+    ///
+    /// 条件：没有正在跑的回合、距上次发起至少 5 分钟、积压至少 20 条新消息。
+    /// 每次最多两个会话，避免一个 tick 里连续调多次模型。
+    pub fn distill_due(&mut self, now: f64) -> Vec<crate::deep_memory::DistillWindow> {
+        let mut out = Vec::new();
+        let budget = self.host.cfg.token_guard.max_daily_cost_cny;
+        if budget > 0.0 && self.host.cfg.daily_cost_cny >= budget {
+            return out;
+        }
+        let keys: Vec<String> = self.host.conversations.keys().cloned().collect();
+        for key in keys {
+            if out.len() >= 2 {
+                break;
+            }
+            let Some(st) = self.host.conversations.get(&key) else {
+                continue;
+            };
+            if st.get("agentBusy").is_true() || st.get("pendingWait").is_object() {
+                continue;
+            }
+            let through = self.host.distill_through.get(&key).copied().unwrap_or(0);
+            let last = self.host.distill_at.get(&key).copied().unwrap_or(0.0);
+            if !crate::pg::memory_deep::due(last, now) {
+                continue;
+            }
+            let mut messages = Vec::new();
+            for message in st.get("recentMessages").as_array().unwrap_or(&[]) {
+                let seq = message.get("seq").to_number();
+                if !seq.is_finite() || seq <= through as f64 {
+                    continue;
+                }
+                let text = message
+                    .get("plain")
+                    .or(message.get("text"))
+                    .to_string_or_empty();
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                messages.push(crate::deep_memory::WindowMessage {
+                    seq: seq as i64,
+                    message_id: message.get("messageId").to_string_or_empty(),
+                    sender: message.get("sender").to_string_or_empty(),
+                    user_id: message.get("userId").to_string_or_empty(),
+                    text,
+                    is_self: message.get("isSelf").is_true(),
+                    at: message.get("time").to_number(),
+                });
+            }
+            if messages.len() < 20 {
+                continue;
+            }
+            if messages.len() > 40 {
+                messages = messages.split_off(messages.len() - 40);
+            }
+            let existing = self.host.facts.get(&key).cloned().unwrap_or_default();
+            out.push(crate::deep_memory::DistillWindow {
+                scope_key: key.clone(),
+                messages,
+                existing,
+            });
+            self.host.distill_at.insert(key, now);
+        }
+        out
+    }
+
+    /// 把一次校验过的蒸馏结果写进库与进程内缓存。只有全部写成功才推进 checkpoint。
+    pub async fn apply_distill(
+        &mut self,
+        window: &crate::deep_memory::DistillWindow,
+        output: &crate::deep_memory::ValidatedDistill,
+        now: f64,
+    ) -> Result<(), sqlx_core::Error> {
+        let pool = self.pool.clone();
+        let character = self.host.cfg.character_id.clone();
+        let mut facts = self
+            .host
+            .facts
+            .get(&window.scope_key)
+            .cloned()
+            .unwrap_or_default();
+        for new in &output.facts {
+            match crate::deep_memory::plan_fact(new, &facts, || {
+                uuid::Uuid::new_v4().simple().to_string()
+            }) {
+                crate::deep_memory::FactAction::Insert(id) => {
+                    let mut fact =
+                        crate::deep_memory::MemoryFact::from_new(new, id, &window.scope_key, now);
+                    fact.id = crate::pg::memory_deep::insert_fact(&pool, &character, &fact).await?;
+                    facts.push(fact);
+                }
+                crate::deep_memory::FactAction::Reinforce { index, .. } => {
+                    if let Some(fact) = facts.get_mut(index) {
+                        crate::deep_memory::reinforce(fact, new, now);
+                        if !crate::pg::memory_deep::update_fact(&pool, &character, fact).await? {
+                            fact.id = crate::pg::memory_deep::insert_fact(&pool, &character, fact)
+                                .await?;
+                        }
+                    }
+                }
+            }
+        }
+        if facts.len() > 4000 {
+            facts.sort_by(|left, right| {
+                right
+                    .last_seen_at
+                    .partial_cmp(&left.last_seen_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            facts.truncate(4000);
+        }
+        self.host.facts.insert(window.scope_key.clone(), facts);
+
+        // 表达卡只从群里学、只在群里用；私聊的措辞不搬到群聊。
+        let mut cards = self.host.style_cards.clone();
+        for new in output
+            .styles
+            .iter()
+            .filter(|_| window.scope_key.starts_with("group:"))
+        {
+            let key = crate::deep_memory::dedupe_key(
+                &format!("{}|{}", new.situation, new.style),
+                "group",
+            );
+            if let Some(card) = cards.iter_mut().find(|card| {
+                card.scope_key == window.scope_key
+                    && crate::deep_memory::dedupe_key(
+                        &format!("{}|{}", card.situation, card.style),
+                        "group",
+                    ) == key
+            }) {
+                card.mentions = card.mentions.saturating_add(1);
+                card.last_seen_at = now;
+                for evidence in &new.evidence {
+                    if card.evidence.len() < 8
+                        && !card.evidence.iter().any(|item| item.seq == evidence.seq)
+                    {
+                        card.evidence.push(evidence.clone());
+                    }
+                }
+                card.id = crate::pg::memory_deep::upsert_style(&pool, &character, card).await?;
+            } else {
+                let card = crate::deep_memory::StyleCard {
+                    id: uuid::Uuid::new_v4().simple().to_string(),
+                    scope_key: window.scope_key.clone(),
+                    situation: new.situation.clone(),
+                    style: new.style.clone(),
+                    evidence: new.evidence.clone(),
+                    mentions: 1,
+                    last_seen_at: now,
+                };
+                let mut card = card;
+                card.id = crate::pg::memory_deep::upsert_style(&pool, &character, &card).await?;
+                cards.push(card);
+            }
+        }
+        if cards.len() > 500 {
+            cards.sort_by(|left, right| {
+                right
+                    .last_seen_at
+                    .partial_cmp(&left.last_seen_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            cards.truncate(500);
+        }
+        self.host.style_cards = cards;
+
+        let through = window.max_seq();
+        crate::pg::memory_deep::save_checkpoint(&pool, &character, &window.scope_key, through)
+            .await?;
+        self.host
+            .distill_through
+            .insert(window.scope_key.clone(), through);
+        Ok(())
     }
 
     /// Message ids that this bot successfully sent, according to the send

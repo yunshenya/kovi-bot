@@ -19,6 +19,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 | 消息怎么进出、怎么排障 | [`surf-rollout.md`](surf-rollout.md) | 唯一引擎是 surf；灰度阶段、运行开关、发送失败排查 |
 | 管理后台怎么用 | [`admin-dashboard.md`](admin-dashboard.md) | 配置、记忆、任务与真值维护 |
 | 记忆检索是什么口径 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 语义相关 + 地板 + 预算的现状 |
+| 她现在记得什么 | [`deep-memory.md`](deep-memory.md) | 事实/画像/表达卡、写入与注入路径 |
 
 ## 1. 状态词表（`> **状态：** <类别> · <日期> · <一句话>`）
 
@@ -45,6 +46,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 |---|---|---|
 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 现状 | Core 拥有什么、每条边界的理由 |
 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 现状 | 记忆召回的质量口径与实测 |
+| [`deep-memory.md`](deep-memory.md) | 现状 | 深记忆的事实、画像、表达卡与后台蒸馏 |
 | [`self-improvement-sandbox.md`](self-improvement-sandbox.md) | 设计稿 | 给她一个能改代码、但不能接管生产的沙箱（三平面、VM 规格、分阶段） |
 
 ## 3. 运维

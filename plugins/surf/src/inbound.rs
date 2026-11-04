@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use crate::admin_identity::admin_marker;
 use crate::closure::{self, classify_message};
 use crate::constants::{MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE};
+use crate::debounce::{self, Arrival, DebounceConfig, DebounceState, Shape};
 use crate::fish_guard::{self, FishGuardConfig};
 use crate::group_policy::{self, group_tier};
 use crate::journal::owner_audit;
@@ -201,6 +202,14 @@ pub struct Host {
     pub slang_entries: Vec<Val>,
     pub stickers: Vec<Val>,
     pub memory_prompt: String,
+    /// 稳定事实按作用域缓存（`group:<id>` / `private:<id>`）。
+    pub facts: HashMap<String, Vec<crate::deep_memory::MemoryFact>>,
+    /// 群内表达卡，确认（出现过两次）后才注入。
+    pub style_cards: Vec<crate::deep_memory::StyleCard>,
+    /// 每个作用域已经蒸馏到哪条 seq。
+    pub distill_through: HashMap<String, i64>,
+    /// 上一次发起蒸馏的时间，防止同一会话每分钟重复调模型。
+    pub distill_at: HashMap<String, f64>,
     pub initial_prompts: HashMap<String, String>,
     pub prompts: HashMap<String, String>,
     /// Slang rows changed by `qq_slang_submit` and not yet flushed.
@@ -306,6 +315,10 @@ impl Host {
             slang_entries: Vec::new(),
             stickers: Vec::new(),
             memory_prompt: String::new(),
+            facts: HashMap::new(),
+            style_cards: Vec::new(),
+            distill_through: HashMap::new(),
+            distill_at: HashMap::new(),
             initial_prompts: HashMap::new(),
             prompts: HashMap::new(),
             slang_dirty: false,
@@ -409,6 +422,54 @@ impl Host {
             recent,
             unread,
         );
+        let has_image = media.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("kind").as_str() == Some("image"))
+        });
+        let has_sticker = media.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| matches!(item.get("kind").as_str(), Some("sticker" | "face")))
+        });
+        let shape = if plain.is_empty() && has_image {
+            Shape::BareImage
+        } else if plain.is_empty() && has_sticker {
+            Shape::PureEmoji
+        } else {
+            Shape::Text
+        };
+        let at_bot = msg.kind == Kind::Private
+            || msg.quote_target_is_self
+            || pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string());
+        let mut debounce_state = DebounceState::from_val(st.get("debounce"));
+        // 已到期但没有排队的唤醒 = 这一批当时没人触发；它已经结束，下一条
+        // 消息应当开新批，而不是沿用旧的 8 秒上限。若有 pending wake，说明
+        // 批次只是还没被消费，仍按“不延长”处理。
+        let pending_wake = !st
+            .get("pendingWakeReason")
+            .to_string_or_empty()
+            .trim()
+            .is_empty();
+        if !pending_wake && debounce_state.deadline > 0.0 && debounce_state.deadline <= now {
+            debounce_state.consume();
+        }
+        let batch_max = st.get("wakeConfig").get("batchWindowMs").to_number();
+        let cfg = DebounceConfig::natural(batch_max);
+        let observation = debounce::observe(
+            &mut debounce_state,
+            &cfg,
+            Arrival {
+                author: &msg.user_id.to_string(),
+                shape,
+                at_bot,
+                received_at: now,
+                now,
+            },
+        );
+        st.set("debounce", debounce_state.to_val());
+        st.set("debounceDeadline", Val::Num(observation.deadline));
+        st.set("debounceReason", Val::str(observation.reason.as_str()));
         if pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string()) {
             stamp_last_at_self(st);
         }
@@ -915,6 +976,10 @@ impl Host {
             let st = self.conversations.get_mut(key)?;
             st.set("pendingWakeReason", Val::str(""));
             st.set("pendingWakeDueAt", Val::Num(0.0));
+            let mut debounce_state = DebounceState::from_val(st.get("debounce"));
+            debounce_state.consume();
+            st.set("debounce", debounce_state.to_val());
+            st.set("debounceDeadline", Val::Num(0.0));
         }
         if self.cfg.paused || !self.engine_live() {
             return None;
@@ -1105,6 +1170,91 @@ impl Host {
         let slang_entries = self.slang_entries.clone();
         let enabled = self.cfg.slang_enabled;
         let st = self.conversations.get(key).unwrap();
+        let scope_facts = self.facts.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        let mut query = String::new();
+        for message in st.get("unread").as_array().unwrap_or(&[]) {
+            if message.get("isSelf").is_true() {
+                continue;
+            }
+            query.push_str(
+                &message
+                    .get("plain")
+                    .or(message.get("text"))
+                    .to_string_or_empty(),
+            );
+            query.push(' ');
+        }
+        if query.trim().is_empty() {
+            for message in st
+                .get("recentMessages")
+                .as_array()
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+                .take(4)
+            {
+                if !message.get("isSelf").is_true() {
+                    query.push_str(
+                        &message
+                            .get("plain")
+                            .or(message.get("text"))
+                            .to_string_or_empty(),
+                    );
+                    query.push(' ');
+                }
+            }
+        }
+        let selected_facts =
+            crate::deep_memory::select_facts(scope_facts, key, &query, now, 6, 900);
+        let facts_block = crate::deep_memory::render_facts_block(&selected_facts);
+        let mut profiles = Vec::new();
+        let mut seen_people: Vec<String> = Vec::new();
+        let unread_messages = st.get("unread").as_array().unwrap_or(&[]);
+        let fallback_messages: Vec<Val> = st
+            .get("recentMessages")
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .take(6)
+            .cloned()
+            .collect();
+        let profile_messages: Vec<&Val> = if unread_messages.is_empty() {
+            fallback_messages.iter().collect()
+        } else {
+            unread_messages.iter().collect()
+        };
+        for message in profile_messages.into_iter().rev().take(6) {
+            if message.get("isSelf").is_true() {
+                continue;
+            }
+            let person_id = message.get("userId").to_string_or_empty();
+            if person_id.is_empty() || seen_people.iter().any(|id| id == &person_id) {
+                continue;
+            }
+            seen_people.push(person_id.clone());
+            let name = message.get("sender").to_string_or_empty();
+            let name = if name.is_empty() {
+                person_id.as_str()
+            } else {
+                name.as_str()
+            };
+            let profile =
+                crate::deep_memory::render_profile(name, &person_id, scope_facts, key, now, 700);
+            if !profile.is_empty() {
+                profiles.push(profile);
+            }
+            if profiles.len() >= 2 {
+                break;
+            }
+        }
+        let profiles_block = crate::deep_memory::render_profiles_block(&profiles);
+        let selected_styles = if key.starts_with("group:") {
+            crate::deep_memory::select_styles(&self.style_cards, key, &query, 3)
+        } else {
+            Vec::new()
+        };
+        let style_block = crate::deep_memory::render_style_block(&selected_styles);
         let peer_alias = key
             .strip_prefix("private:")
             .and_then(|id| self.cfg.aliases.get(id))
@@ -1120,6 +1270,9 @@ impl Host {
             self_id: &self.cfg.self_user_id,
             admin: &self.cfg.admin,
             memory_card: &memory,
+            facts: &facts_block,
+            profiles: &profiles_block,
+            style: &style_block,
             initial_prompt: &initial,
             stickers: &stickers,
             fish_line: &fish_line,
@@ -1199,7 +1352,8 @@ impl Host {
             let best = reasons[0].to_string_or_empty();
             st.set("pendingWakeReasons", Val::Arr(vec![]));
             st.set("pendingWakeReason", Val::str(best));
-            st.set("pendingWakeDueAt", Val::Num(now));
+            let debounce_due = st.get("debounce").get("deadline").to_number();
+            st.set("pendingWakeDueAt", Val::Num(debounce_due.max(now)));
         }
     }
 
@@ -1229,16 +1383,49 @@ impl Host {
                 8000.0
             }
         };
+        let message_reason = matches!(
+            reason.split(':').next().unwrap_or(""),
+            "atMention"
+                | "nameMention"
+                | "question"
+                | "keyword"
+                | "probability"
+                | "anyMessage"
+                | "speaker"
+                | "private"
+                | "bootstrap"
+        );
+        let debounce_due = st.get("debounce").get("deadline").to_number();
+        let due_at = if message_reason && debounce_due > now {
+            debounce_due
+        } else {
+            now + batch
+        };
         let pending = st.get("pendingWakeReason").to_string_or_empty();
-        if !pending.is_empty() && st.get("pendingWakeDueAt").to_number() > now {
+        let pending_due = st.get("pendingWakeDueAt").to_number();
+        // 已排队的唤醒即使已经到点，也不能被新消息推到 8 秒后；到点就让它
+        // 立刻被 pump 收走。
+        let due_at = if !pending.is_empty() && pending_due > 0.0 {
+            due_at.min(pending_due)
+        } else {
+            due_at
+        };
+        if !pending.is_empty() && pending_due > now {
             if wake_priority_v2(&Val::str(reason)) > wake_priority_v2(&Val::str(pending.as_str())) {
                 st.set("pendingWakeReason", Val::str(reason));
             }
-            return Some((st.get("pendingWakeDueAt").to_number() - now).max(0.0));
+            let existing = st.get("pendingWakeDueAt").to_number();
+            let merged = if message_reason && debounce_due > now {
+                existing.min(debounce_due)
+            } else {
+                existing
+            };
+            st.set("pendingWakeDueAt", Val::Num(merged));
+            return Some((merged - now).max(0.0));
         }
         st.set("pendingWakeReason", Val::str(reason));
-        st.set("pendingWakeDueAt", Val::Num(now + batch));
-        Some(batch)
+        st.set("pendingWakeDueAt", Val::Num(due_at));
+        Some((due_at - now).max(0.0))
     }
 
     fn trigger(&mut self, msg: &InboundMessage, plain: &str, now: f64) -> Option<String> {
@@ -1257,6 +1444,24 @@ impl Host {
                     "probability",
                     Val::Num(crate::constants::GROUP_PROBABILITY_FLOOR),
                 );
+            }
+            let send_times: Vec<f64> = st
+                .get("sendTimes")
+                .as_array()
+                .unwrap_or(&[])
+                .iter()
+                .map(Val::to_number)
+                .collect();
+            let factor = crate::reply_budget::factor(
+                &send_times,
+                now,
+                crate::reply_budget::TARGET_SENDS_PER_HOUR,
+            );
+            if factor < 1.0 {
+                let base = triggers.get("probability").to_number();
+                if base.is_finite() && base > 0.0 {
+                    triggers.set("probability", Val::Num(base * factor));
+                }
             }
         }
         let event = Val::obj()
@@ -1995,6 +2200,204 @@ mod tests {
         let mut store = InMemoryMemoryCardStore::new();
         let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
         assert_eq!(report.decision, Decision::Ingest);
+    }
+
+    /// 深记忆要真的进唤醒提示：相关事实与人物画像都在 memory_card 之后。
+    #[test]
+    fn deep_facts_and_profiles_reach_the_wake_prompt() {
+        let mut h = host(vec![0.9; 64]);
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("seq", 1.0)
+                    .with("plain", "我对花生过敏")
+                    .with("text", "我对花生过敏")
+                    .with("sender", "乙")
+                    .with("userId", "10002")
+                    .with("isSelf", false),
+            ]),
+        );
+        h.conversations.insert("group:42".into(), conv);
+        let fact = crate::deep_memory::MemoryFact::from_new(
+            &crate::deep_memory::NewFact {
+                text: "乙对花生过敏".into(),
+                subject: "person:10002".into(),
+                kind: "identity".into(),
+                importance: 4,
+                confidence: 4,
+                evidence: vec![crate::deep_memory::Evidence {
+                    seq: 1,
+                    message_id: "m1".into(),
+                    quote: "我对花生过敏".into(),
+                }],
+            },
+            "f1".into(),
+            "group:42",
+            now,
+        );
+        h.facts.insert("group:42".into(), vec![fact]);
+        let prompt = h.assemble("group:42", "atMention", now);
+        assert!(prompt.contains("【相关记忆-内部参考】"), "{prompt}");
+        assert!(prompt.contains("乙对花生过敏"), "{prompt}");
+        assert!(prompt.contains("【人物画像-内部参考】"), "{prompt}");
+        assert!(prompt.contains("不确定信息"), "{prompt}");
+    }
+
+    /// 一批消息没有触发唤醒就到期了，下一条应当重新按安静期开批，而不是
+    /// 继续吃上一批的 8 秒上限。
+    #[test]
+    fn an_expired_batch_starts_a_fresh_quiet_window() {
+        let mut h = host(vec![0.9; 64]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let first = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert!(matches!(first.decision, Decision::Ingest));
+        let second = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "还在吗"),
+            &mut store,
+            now + 35_000.0,
+        );
+        assert!(matches!(second.decision, Decision::Ingest));
+        let deadline = h.conversations["group:42"]
+            .get("debounce")
+            .get("deadline")
+            .to_number();
+        assert!(
+            (deadline - (now + 37_000.0)).abs() < 1.0,
+            "deadline={deadline}"
+        );
+    }
+
+    /// 私聊是硬触发，不能被群聊的 8 秒批次拖住。
+    #[test]
+    fn private_messages_use_the_one_second_cap() {
+        let mut h = host(vec![0.9; 64]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("private:10001".into(), conv);
+        let report = h.handle_message(&msg(Kind::Private, 10001, "甲", "在吗"), &mut store, now);
+        assert!(
+            matches!(report.decision, Decision::Wake { .. }),
+            "{:?}",
+            report.decision
+        );
+        let wait = report.batch_wait_ms.expect("batch wait");
+        assert!(wait <= 1_100.0, "wait={wait}");
+    }
+
+    /// 冷启动的第一条私聊也要按硬触发走，不能等满 8 秒。
+    #[test]
+    fn private_bootstrap_is_also_capped_at_one_second() {
+        let mut h = host(vec![0.9; 64]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        h.conversations
+            .insert("private:10001".into(), social::new_conversation(&h.pack));
+        let report = h.handle_message(&msg(Kind::Private, 10001, "甲", "在吗"), &mut store, now);
+        assert!(
+            matches!(report.decision, Decision::Wake { .. }),
+            "{:?}",
+            report.decision
+        );
+        let wait = report.batch_wait_ms.expect("batch wait");
+        assert!(wait <= 1_100.0, "wait={wait}");
+    }
+
+    /// 已经到点的 pending wake 不能被下一条消息推到 8 秒后。
+    #[test]
+    fn a_due_pending_wake_is_not_pushed_back_by_a_new_message() {
+        let mut h = host(vec![0.9; 64]);
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("pendingWakeReason", Val::str("atMention"));
+        conv.set("pendingWakeDueAt", Val::Num(now));
+        h.conversations.insert("group:42".into(), conv);
+        let wait = h
+            .arm_wake("group:42", "atMention", now + 1_000.0)
+            .expect("armed");
+        assert_eq!(wait, 0.0);
+    }
+
+    /// @ 到达时要把整批窗口从 8 秒压到 1 秒；否则她会看着一句“在吗”等满
+    /// 一个固定窗口。
+    #[test]
+    fn at_mention_pulls_the_batch_window_to_one_second() {
+        let mut h = host(vec![0.9; 64]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+
+        let first = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert!(matches!(first.decision, Decision::Ingest));
+
+        let mut at = msg(Kind::Group, 10002, "乙", "在吗");
+        at.quote_target_is_self = true;
+        let second = h.handle_message(&at, &mut store, now + 100.0);
+        assert!(
+            matches!(second.decision, Decision::Wake { .. }),
+            "{:?}",
+            second.decision
+        );
+        let wait = second.batch_wait_ms.expect("batch wait");
+        assert!(wait <= 1_100.0, "wait={wait}");
+    }
+
+    /// 最近一小时已经发了 12 条时，普通消息的概率要被压到 1/4；@ 不受影响。
+    #[test]
+    fn reply_budget_tightens_only_soft_wakes() {
+        let now = 1_793_000_000_000.0;
+        let mut h = host(vec![0.5; 64]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        let mut wc = conv.get("wakeConfig").clone();
+        let mut tr = wc.get("triggers").clone();
+        tr.set("probability", Val::Num(1.0));
+        wc.set("triggers", tr);
+        conv.set("wakeConfig", wc);
+        conv.set(
+            "sendTimes",
+            Val::Arr(
+                (0..12)
+                    .map(|index| Val::Num(now - index as f64 * 1000.0))
+                    .collect(),
+            ),
+        );
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert!(
+            matches!(report.decision, Decision::Ingest),
+            "{:?}",
+            report.decision
+        );
+
+        let mut h = host(vec![0.5; 64]);
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        let mut wc = conv.get("wakeConfig").clone();
+        let mut tr = wc.get("triggers").clone();
+        tr.set("probability", Val::Num(1.0));
+        wc.set("triggers", tr);
+        conv.set("wakeConfig", wc);
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert!(
+            matches!(report.decision, Decision::Wake { .. }),
+            "{:?}",
+            report.decision
+        );
     }
 
     /// 冷群消息不一定叫醒她，但说话的人必须进索引：代发靠它找人。

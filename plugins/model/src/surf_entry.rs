@@ -1073,6 +1073,62 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             }
         }
     }
+    // 深记忆蒸馏：先在锁内挑窗口，再放锁调模型，最后回锁写库。模型调用绝不
+    // 占着 session 锁，否则一个慢请求会把整个群的入站都堵住。
+    let windows = {
+        let mut slot = session_slot().lock().await;
+        slot.as_mut()
+            .map(|session| {
+                session.host.cfg.background = true;
+                session.distill_due(now_ms())
+            })
+            .unwrap_or_default()
+    };
+    for window in windows {
+        let Some(extracted) = crate::surf_memory::extract(&window).await else {
+            continue;
+        };
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            continue;
+        };
+        if let Some(usage) = extracted.usage {
+            let buckets = surf::pricing::UsageBuckets::from_provider(
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cached_tokens,
+            );
+            let (cny, _) = surf::pricing::price_usage(buckets, &extracted.model, now_ms());
+            session.host.cfg.daily_cost_cny += cny;
+            session.host.ledger_seq += 1.0;
+            let line = Val::obj()
+                .with("seq", session.host.ledger_seq)
+                .with("t", now_ms())
+                .with("key", window.scope_key.as_str())
+                .with("model", extracted.model.as_str())
+                .with(
+                    "b",
+                    Val::obj()
+                        .with("input", usage.prompt_tokens)
+                        .with("output", usage.completion_tokens),
+                )
+                .with("cny", cny)
+                .with("kind", "memory_distill");
+            if let Err(error) = session.note_ledger(line).await {
+                warn!("surf: 深记忆用量落账失败: {error}");
+            }
+        }
+        if let Err(error) = session
+            .apply_distill(&window, &extracted.validated, now_ms())
+            .await
+        {
+            warn!("surf: 深记忆写库失败（{}）: {error}", window.scope_key);
+            continue;
+        }
+        if let Err(error) = session.save_background().await {
+            warn!("surf: 深记忆后台状态落库失败: {error}");
+        }
+    }
     let jobs = {
         let mut slot = session_slot().lock().await;
         match slot.as_mut() {

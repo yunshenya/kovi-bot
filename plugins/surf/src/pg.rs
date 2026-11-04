@@ -8,6 +8,7 @@
 //! that every file in the directory is embedded.
 
 pub mod memory;
+pub mod memory_deep;
 pub mod purpose;
 pub mod session;
 pub mod stamps;
@@ -36,6 +37,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         20261103000003,
         "surf audit sends",
         include_str!("../migrations/20261103000003_surf_audit_sends.sql"),
+    ),
+    (
+        20261105000001,
+        "surf deep memory",
+        include_str!("../migrations/20261105000001_surf_deep_memory.sql"),
     ),
 ];
 

@@ -44,6 +44,14 @@ pub(crate) async fn state() -> Result<Json<Value>, ApiError> {
             Value::Null
         }
     };
+    let deep = match deep_memory(pool).await {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("surf 深记忆读取失败: {error}");
+            errors.push(format!("deep_memory: {error}"));
+            Value::Null
+        }
+    };
     let usage = match usage(pool).await {
         Ok(value) => value,
         Err(error) => {
@@ -64,6 +72,7 @@ pub(crate) async fn state() -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "conversations": conversations,
         "memory": memory,
+        "deep_memory": deep,
         "usage": usage,
         "sends": sends,
         "errors": errors,
@@ -126,6 +135,46 @@ async fn memory(pool: &PgPool) -> Result<Value, sqlx_core::Error> {
     Ok(json!({
         "total": counts.try_get::<i64, _>("total").unwrap_or(0),
         "pinned": counts.try_get::<i64, _>("pinned").unwrap_or(0),
+        "recent": recent,
+    }))
+}
+
+async fn deep_memory(pool: &PgPool) -> Result<Value, sqlx_core::Error> {
+    let counts: PgRow = query(
+        "SELECT (SELECT count(*) FROM surf_memory_facts)::bigint AS facts,
+                (SELECT count(*) FROM surf_memory_facts WHERE mentions >= 2)::bigint AS reinforced,
+                (SELECT count(*) FROM surf_style_cards)::bigint AS styles,
+                (SELECT count(*) FROM surf_distill_checkpoints)::bigint AS scopes",
+    )
+    .fetch_one(pool)
+    .await?;
+    let rows = query(
+        "SELECT text, kind, importance, mentions, last_seen_at::text AS last_seen_at
+           FROM surf_memory_facts
+          ORDER BY last_seen_at DESC
+          LIMIT $1",
+    )
+    .bind(MEMORY_LIMIT)
+    .fetch_all(pool)
+    .await?;
+    let recent: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let text = row.try_get::<String, _>("text").unwrap_or_default();
+            json!({
+                "text": truncate(&text, MEMORY_TEXT_CHARS),
+                "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
+                "importance": row.try_get::<i16, _>("importance").unwrap_or(0),
+                "mentions": row.try_get::<i32, _>("mentions").unwrap_or(0),
+                "last_seen_at": row.try_get::<String, _>("last_seen_at").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "facts": counts.try_get::<i64, _>("facts").unwrap_or(0),
+        "reinforced": counts.try_get::<i64, _>("reinforced").unwrap_or(0),
+        "styles": counts.try_get::<i64, _>("styles").unwrap_or(0),
+        "scopes": counts.try_get::<i64, _>("scopes").unwrap_or(0),
         "recent": recent,
     }))
 }

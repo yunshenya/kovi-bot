@@ -515,6 +515,9 @@ pub struct PromptInput<'a> {
     pub self_id: &'a str,
     pub admin: &'a Val,
     pub memory_card: &'a str,
+    pub facts: &'a str,
+    pub profiles: &'a str,
+    pub style: &'a str,
     pub initial_prompt: &'a str,
     pub stickers: &'a [Val],
     pub fish_line: &'a str,
@@ -551,6 +554,21 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         String::new()
     } else {
         format!("{}\n\n", input.memory_card.trim())
+    };
+    let deep = if input.facts.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", input.facts.trim())
+    };
+    let profiles = if input.profiles.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", input.profiles.trim())
+    };
+    let style = if input.style.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", input.style.trim())
     };
     let token = format!(
         "【会话令牌】{}（调用二代状态工具时请在参数中带上此令牌）\n\n",
@@ -629,7 +647,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -660,6 +678,9 @@ mod tests {
             self_id: "90000",
             admin,
             memory_card: "",
+            facts: "",
+            profiles: "",
+            style: "",
             initial_prompt: "",
             stickers: &[],
             fish_line: "",
@@ -677,6 +698,25 @@ mod tests {
             prompt.contains("【当前称呼】当前对话的这个人希望被叫「甲甲」"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn deep_blocks_render_after_the_memory_card_and_before_the_token() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let mut prompt_input = input("group:42", "", &admin);
+        prompt_input.memory_card = "【记忆卡】旧事";
+        prompt_input.facts = "【相关记忆-内部参考】主人对花生过敏";
+        prompt_input.profiles = "【人物画像-内部参考】甲：\n  ## 稳定了解\n  - 住在杭州";
+        prompt_input.style = "【群里常见说法-内部参考】- 当“惊叹”时，可以说“我嘞个豆”";
+        let prompt = build_wake_prompt(&state, &prompt_input);
+        let card = prompt.find("【记忆卡】").expect("card");
+        let facts = prompt.find("【相关记忆-内部参考】").expect("facts");
+        let profiles = prompt.find("【人物画像-内部参考】").expect("profiles");
+        let style = prompt.find("【群里常见说法-内部参考】").expect("style");
+        let token = prompt.find("【会话令牌】").expect("token");
+        assert!(card < facts && facts < profiles && profiles < style && style < token);
     }
 
     #[test]

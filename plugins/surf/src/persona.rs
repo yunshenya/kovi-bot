@@ -47,7 +47,8 @@ pub struct PresetSubstitution {
 /// into a rendered preset for another persona.
 pub const SURFCORE_PERSONA_WORDS: &[&str] = &["小鲸鱼"];
 
-/// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`, verbatim.
+/// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`；kovi 在【轻量记忆】里补了
+/// `qq_memory_search` 的触发说明，其余保持原样。
 pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

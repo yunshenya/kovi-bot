@@ -104,6 +104,10 @@ pub const REMINDER_TOOL: &str = "qq_set_reminder";
 /// gated on the owner's private conversation in `tools::relay_group_message`.
 pub const RELAY_TOOL: &str = "qq_relay_group_message";
 
+/// 深记忆检索。surfcore 没有这个工具；它是 kovi 的第二个扩展，走的仍是
+/// 同一套会话令牌与作用域隔离。
+pub const MEMORY_SEARCH_TOOL: &str = "qq_memory_search";
+
 pub fn canonical_name(name: &str) -> &str {
     let name = name.trim();
     name.strip_prefix("mcp__web-search-safe__")
@@ -118,7 +122,11 @@ pub fn is_qq_tool(name: &str) -> bool {
 
 pub fn is_allowed(name: &str) -> bool {
     let name = canonical_name(name);
-    is_qq_tool(name) || SAFE_EXACT.contains(&name) || name == REMINDER_TOOL || name == RELAY_TOOL
+    is_qq_tool(name)
+        || SAFE_EXACT.contains(&name)
+        || name == REMINDER_TOOL
+        || name == RELAY_TOOL
+        || name == MEMORY_SEARCH_TOOL
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -130,6 +138,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == "todo_write"
         || name == REMINDER_TOOL
         || name == RELAY_TOOL
+        || name == MEMORY_SEARCH_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
     {
@@ -165,6 +174,14 @@ mod tests {
         assert!(is_allowed(RELAY_TOOL));
         assert!(offered_in_schema(RELAY_TOOL));
         assert!(is_allowed("mcp__snowluma__qq_relay_group_message"));
+    }
+
+    #[test]
+    fn memory_search_is_an_extension_not_a_surfcore_tool() {
+        assert_eq!(SURFCORE_QQ_TOOLS.len(), 40);
+        assert!(!is_qq_tool(MEMORY_SEARCH_TOOL));
+        assert!(is_allowed(MEMORY_SEARCH_TOOL));
+        assert!(offered_in_schema(MEMORY_SEARCH_TOOL));
     }
 
     #[test]

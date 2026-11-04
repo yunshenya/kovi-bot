@@ -146,6 +146,10 @@ async fn drain_texts<Q: QqPort>(
         // 气泡里不能留换行：模型写空行时 QQ 会渲染成一大段空白，看起来像消息断了。
         // surfcore 的 `singleLineForQQ` 就是干这个的，移植时函数搬过来了、发送路径却没接上。
         let clean = tools::redact(host, &single_line_for_qq(&Val::str(text)));
+        if index == 0 && !host.cfg.instant_outbound {
+            let delay = crate::typing::delay_ms(&clean, host.rng_mut());
+            sleep_gap(host, delay).await;
+        }
         let receipt = qq
             .deliver(&Outbound::Text {
                 key: key.to_string(),
