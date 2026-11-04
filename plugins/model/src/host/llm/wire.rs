@@ -1,39 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 模型线路协议的最小类型集。
 //!
-//! 这些是 surf 与宿主真正共享的东西：对话消息、原生工具调用的 wire 形状、
-//! 失败信封的识别。它们不依赖任何回合状态机，所以能从 `model::utils` 搬出来
-//! 而不牵动 legacy。`model::utils` 现在把它们原样转出；等 legacy 删完，这条
-//! 转发自然消失。
+//! 这些是 surf 与宿主真正共享的东西：原生工具调用的 wire 形状、失败信封的识别。
+//! 它们不依赖任何回合状态机，所以能从 `model::utils` 搬出来而不牵动 legacy。
+//!
+//! 原先这里还有 `BotMemory` / `Roles`（宿主的"角色 + 正文"消息类型）。多轮
+//! 对话历史接进来之后，消息由调用方按顺序装好（见 `surf_agent::wire_messages`），
+//! 这两个类型只剩错误信封一条路在用，于是收敛成一个 `String`。
 
 use kovi::serde_json::{Map, Value, json};
-use serde::Serialize;
 
 /// 模型失败信封的前缀。构造侧在 `model::utils` 里拼同一条，两边共用。
 pub(crate) const MODEL_FAILURE_RESPONSE_PREFIX: &str = "[[MODEL_FAILURE]]";
-
-/// 消息角色枚举：定义对话中不同参与者的角色类型。
-#[derive(Debug, Serialize, Clone, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Roles {
-    /// 系统消息：包含系统提示和指令
-    System,
-    /// 用户消息：来自用户的消息
-    User,
-    /// 助手消息：机器人的回复
-    Assistant,
-}
-
-/// 机器人记忆结构体
-///
-/// 存储单条对话消息的完整信息
-#[derive(Debug, Serialize, Clone)]
-pub struct BotMemory {
-    /// 消息角色
-    pub(crate) role: Roles,
-    /// 消息内容
-    pub(crate) content: String,
-}
 
 /// 一次由 API 原生 function-calling 返回的工具调用。
 ///

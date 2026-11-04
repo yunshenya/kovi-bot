@@ -13,27 +13,19 @@ use kovi::serde_json::Value;
 use crate::config;
 use crate::host::llm::payload::ModelPayload;
 use crate::host::llm::queue::{MODEL_QUEUE_DEPTH, MODEL_REQUEST_LIMIT, ModelQueueGuard};
-use crate::host::llm::request::{
-    ModelConf, apply_stream_usage_option, apply_thinking_mode, build_model_messages,
-};
+use crate::host::llm::request::{ModelConf, apply_stream_usage_option, apply_thinking_mode};
 use crate::host::llm::transport::round_trip_model_request;
-use crate::host::llm::wire::BotMemory;
-use crate::host::vision::VisionImage;
 
 /// surf 的模型调用入口。
 ///
-/// `extra_wire` 是宿主工具循环累积的已序列化消息（带 `tool_calls` 的
-/// assistant 消息与 `role: "tool"` 的结果消息），它们必须按顺序接在
-/// `messages` 之后发送；工具名与参数校验不再经过任何文本协议。
-///
-/// 图片只在 `[server_config] supports_vision` 打开时作为 `image_url` 片段搭这次
-/// chat completion；纯文本模型不会因此起一个 caption 任务。
+/// `wire_messages` 是调用方已装好的完整消息数组：固定 system、运行时 system、
+/// 多轮对话历史（assistant / user），最后是当前轮或工具交换。顺序原样发出——
+/// 这里不再拆分「前缀 + 工具尾巴」，也不再自己挑图片挂在哪条消息上（图片片段
+/// 由调用方挂到最后一条 user 消息）。工具名与参数校验不经过任何文本协议。
 pub(crate) async fn complete_chat_vision(
-    messages: &mut [BotMemory],
-    extra_wire: &[Value],
+    wire_messages: Vec<Value>,
     tool_specs: &[Value],
     max_tokens: Option<u32>,
-    vision_images: &[VisionImage],
 ) -> ModelPayload {
     let config = config::get();
     let server_config = config.server_config();
@@ -44,18 +36,9 @@ pub(crate) async fn complete_chat_vision(
         return ModelPayload::failure("当前部署的 API 协议不支持原生工具调用");
     }
 
-    let request_messages = messages.to_owned();
-    let model_vision_images = if server_config.supports_vision() {
-        vision_images
-    } else {
-        &[]
-    };
-
     let max_output_tokens = max_tokens
         .unwrap_or_else(|| server_config.max_output_tokens())
         .min(server_config.max_output_tokens());
-    let mut wire_messages = build_model_messages(&request_messages, model_vision_images);
-    wire_messages.extend_from_slice(extra_wire);
     let bot_conf = ModelConf {
         model: server_config.model_name(),
         messages: &wire_messages,

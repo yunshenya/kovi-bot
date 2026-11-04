@@ -84,14 +84,9 @@ pub const CONTEXT_RECENT_LIMIT: f64 = 100.0;
 pub const CONTEXT_UNREAD_LIMIT: f64 = 30.0;
 /// `socialV2.context.contextWindow` — surfcore `src/bridge.js:1012`.
 pub const CONTEXT_WINDOW: f64 = 20.0;
-/// `socialV2.context.wakeMessageLimit` — surfcore `src/bridge.js:1014`.
-pub const WAKE_MESSAGE_LIMIT: f64 = 12.0;
-/// `socialV2.context.wakeRecentLimit` — surfcore `src/bridge.js:1015`.
-pub const WAKE_RECENT_LIMIT: f64 = 4.0;
-/// `socialV2.context.wakeMaxChars` — surfcore `src/bridge.js:1016`.
-pub const WAKE_MAX_CHARS: f64 = 6000.0;
-/// `socialV2.context.wakeFoldOld` — surfcore `src/bridge.js:1019`.
-pub const WAKE_FOLD_OLD: bool = true;
+// `wakeMessageLimit` / `wakeRecentLimit` / `wakeMaxChars` / `wakeFoldOld`
+// 随 JSON 快照一起退役：唤醒改成真正的多轮 messages 后，窗口与每条长度由
+// `chat_turns` 的 `HISTORY_TURNS` / `CURRENT_MESSAGES` / `_CHARS` 决定。
 /// `socialV2.history.limit` — surfcore `src/bridge.js:1025`.
 pub const HISTORY_LIMIT: f64 = 30.0;
 /// `socialV2.history.maxAgeMinutes` — surfcore `src/bridge.js:1026`.

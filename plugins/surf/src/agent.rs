@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! reserved2 agent loop. One wake prompt is the user message; the model answers
-//! only by calling tools. Text is kept on the conversation and is not sent.
-//! The completer is the caller's tool-calling client (production: the same
-//! gateway the legacy path uses). Tests pass a scripted completer.
+//! reserved2 agent loop. A wake becomes a real chat: one fixed system message,
+//! one runtime system message (the wake context plus system notices), the
+//! recent turns as `assistant` / `user`, and the new messages as the trailing
+//! user turn — or a system message when the wake was proactive. The model
+//! answers only by calling tools; text is kept on the conversation and is not
+//! sent. The completer is the caller's tool-calling client (production: the
+//! same gateway the legacy path uses). Tests pass a scripted completer.
 
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
+use crate::chat_turns;
 use crate::constants::{MAX_WAKE_CONFIG_REMINDERS, NO_ACTION_LIMIT, PRE_SLEEP_WAIT_MS};
 use crate::inbound::Host;
 use crate::journal::{self, ledger_line};
@@ -211,6 +215,9 @@ struct Drive {
     parked_call: Option<ToolCall>,
     stopped: Option<String>,
     halt: bool,
+    /// Index of the wake's current user turn. Images fetched mid-turn belong
+    /// on that message, not on a history turn or a reminder.
+    wake_user: Option<usize>,
 }
 
 pub async fn run<C: Completer, Q: QqPort>(
@@ -246,8 +253,21 @@ pub async fn resume<C: Completer, Q: QqPort>(
     }
 }
 
-/// Mark the conversation busy and build the initial live loop (system + wake
-/// user message). Does not call the completer — use [`prep_turn`] next.
+/// Mark the conversation busy and build the initial live loop. Does not call
+/// the completer — use [`prep_turn`] next.
+///
+/// Message shape:
+///
+/// ```text
+/// system     fixed persona + tool protocol
+/// system     wake context (status, wake config, reason) + system notices
+/// assistant  her own verified lines, oldest first
+/// user       the owner / group members
+/// user       the new messages that woke her          ← images ride here
+/// ```
+///
+/// A wake with no new messages ends with a `system` trigger instead of a
+/// fabricated user turn.
 pub async fn begin_run<Q: QqPort>(
     host: &mut Host,
     key: &str,
@@ -269,32 +289,62 @@ pub async fn begin_run<Q: QqPort>(
             .with("maxRepeatedErrors", options.max_repeated_errors),
     ));
     guard.begin(&session_id, key, now);
-    let prompt = tools::enrich_quoted_context(host, qq, key, prompt).await;
+    // Resolve quoted bodies into the stored messages first: the turns below
+    // render them inline, so the model never has to read a JSON side channel.
+    let _ = tools::enrich_quoted_summaries(host, qq, key).await;
     let images = if host.cfg.attach_inbound_images {
         tools::load_wake_images(host, qq, key).await
     } else {
         Vec::new()
     };
+    let self_name = host.cfg.self_display_name.clone();
+    // `build` records the shown unread as seen, which is the read watermark
+    // `qq_mark_read` later submits.
+    let chat = match host.conversations.get_mut(key) {
+        Some(st) => {
+            let reason = st.get("lastWakeReason").to_string_or_empty();
+            chat_turns::build(st, now, &reason, &self_name)
+        }
+        None => chat_turns::WakeChat {
+            tick: chat_turns::tick_notice(&Val::Undefined, now),
+            ..chat_turns::WakeChat::default()
+        },
+    };
+    let mut runtime = prompt.to_string();
+    if !chat.notes.is_empty() {
+        if !runtime.is_empty() {
+            runtime.push_str("\n\n");
+        }
+        runtime.push_str(&chat.notes.join("\n\n"));
+    }
+    let mut messages = vec![
+        system_message(reserved2_system_prompt()),
+        system_message(&runtime),
+    ];
+    for turn in &chat.turns {
+        messages.push(ChatMessage {
+            role: turn.role_str().into(),
+            content: turn.content.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            images: Vec::new(),
+        });
+    }
+    let wake_user = if chat.has_current {
+        // The current unread block is the last turn (and the last user turn).
+        messages.iter().rposition(|message| message.role == "user")
+    } else {
+        messages.push(system_message(&chat.tick));
+        None
+    };
+    if let Some(message) = wake_user.and_then(|index| messages.get_mut(index)) {
+        message.images = images;
+    }
     LiveLoop {
         state: Drive {
             key: key.to_string(),
             session_id,
-            messages: vec![
-                ChatMessage {
-                    role: "system".into(),
-                    content: reserved2_system_prompt().to_string(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: String::new(),
-                    images: Vec::new(),
-                },
-                ChatMessage {
-                    role: "user".into(),
-                    content: prompt,
-                    tool_calls: Vec::new(),
-                    tool_call_id: String::new(),
-                    images,
-                },
-            ],
+            messages,
             guard,
             steps: 0,
             held: 0,
@@ -305,7 +355,18 @@ pub async fn begin_run<Q: QqPort>(
             parked_call: None,
             stopped: None,
             halt: false,
+            wake_user,
         },
+    }
+}
+
+fn system_message(content: &str) -> ChatMessage {
+    ChatMessage {
+        role: "system".into(),
+        content: content.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: String::new(),
+        images: Vec::new(),
     }
 }
 
@@ -556,10 +617,8 @@ fn account_tool(
         }
     }
     if host.cfg.attach_inbound_images && call.name == "qq_get_message_images" && !outcome.is_error {
-        absorb_tool_images(
-            &mut state.messages,
-            &tools::image_bytes_from_value(&outcome.value),
-        );
+        let extra = tools::image_bytes_from_value(&outcome.value);
+        absorb_tool_images(&mut state.messages, state.wake_user, &extra);
     }
     state.messages.push(ChatMessage {
         role: "tool".into(),
@@ -570,12 +629,19 @@ fn account_tool(
     });
 }
 
-/// `qq_get_message_images` already fetched the bytes. Keep them on the wake
-/// user message so the next completion can send them as image parts.
+/// `qq_get_message_images` already fetched the bytes. Keep them on the wake's
+/// current user turn so the next completion can send them as image parts.
 /// When the wake preload already filled [`tools::WAKE_IMAGE_LIMIT`], drop the
 /// oldest preload slots so the current on-demand fetch can still ride.
-fn absorb_tool_images(messages: &mut [ChatMessage], extra: &[ImageBytes]) {
-    let Some(user) = messages.iter_mut().find(|message| message.role == "user") else {
+fn absorb_tool_images(
+    messages: &mut [ChatMessage],
+    wake_user: Option<usize>,
+    extra: &[ImageBytes],
+) {
+    let Some(user) = wake_user
+        .and_then(|index| messages.get_mut(index))
+        .filter(|message| message.role == "user")
+    else {
         return;
     };
     for image in extra {
@@ -942,6 +1008,164 @@ mod tests {
             host.conversations
                 .get("private:10001")
                 .is_some_and(|st| !st.get("agentBusy").is_true())
+        );
+    }
+
+    fn line(sender: &str, text: &str, is_self: bool, origin: &str, at: f64) -> Val {
+        Val::obj()
+            .with("sender", sender)
+            .with("plain", text)
+            .with("text", text)
+            .with("tail", text)
+            .with("isSelf", is_self)
+            .with("origin", origin)
+            .with("time", at)
+    }
+
+    fn conversation(
+        host: &Host,
+        recent: Vec<Val>,
+        unread: Vec<Val>,
+        reason: &str,
+        now: f64,
+    ) -> Val {
+        let last_seq = recent.len().max(unread.len()) as f64 + 1.0;
+        let mut st = crate::social::new_conversation(&host.pack);
+        st.set("recentMessages", Val::Arr(recent));
+        st.set("unread", Val::Arr(unread));
+        st.set("lastUnreadSeq", Val::Num(last_seq));
+        st.set("lastWakeReason", Val::str(reason));
+        st.set("wakeConfig", default_wake_config(&host.pack));
+        st.set("lastAiReplyAt", Val::Num(now - 3_600_000.0));
+        st
+    }
+
+    async fn first_request(host: &mut Host, key: &str, now: f64) -> CompletionRequest {
+        let live = begin_run(
+            host,
+            key,
+            "唤醒上下文",
+            &mut NoQq,
+            now,
+            AgentOptions::default(),
+        )
+        .await;
+        let prep = prep_turn(host, &mut NoQq, live, now).await;
+        let TurnPrep::NeedCompletion { request, .. } = prep else {
+            panic!("expected NeedCompletion before any model call");
+        };
+        request
+    }
+
+    /// The wake is a real chat: fixed system, runtime system, then her own
+    /// verified lines as `assistant`, others as `user`, current unread last.
+    /// Account history that cannot be verified goes into a system notice.
+    ///
+    /// Mutation: render verified self as `user` (or fold the unverified line
+    /// into assistant) → red.
+    #[tokio::test]
+    async fn begin_run_builds_a_multi_turn_chat_not_a_user_json_blob() {
+        let mut host = host();
+        let key = "private:10001";
+        let now = 1_793_000_000_000.0;
+        let mut st = conversation(
+            &host,
+            vec![
+                line("甲", "你在吗", false, "", now - 120_000.0),
+                line("我", "我在", true, "bot", now - 60_000.0),
+                line("我", "刚忙完", true, "bot", now - 55_000.0),
+                line(
+                    "我",
+                    "我没说过这句",
+                    true,
+                    "self_unverified",
+                    now - 40_000.0,
+                ),
+            ],
+            vec![
+                Val::obj()
+                    .with("seq", 4.0)
+                    .with("sender", "甲")
+                    .with("plain", "问你个事")
+                    .with("text", "问你个事")
+                    .with("time", now - 5_000.0),
+            ],
+            "atMention",
+            now,
+        );
+        st.set("lastAiReplyAt", Val::Num(now - 55_000.0));
+        host.conversations.insert(key.to_string(), st);
+
+        let request = first_request(&mut host, key, now).await;
+        let roles: Vec<(&str, &str)> = request
+            .messages
+            .iter()
+            .map(|message| (message.role.as_str(), message.content.as_str()))
+            .collect();
+        assert_eq!(roles.len(), 5, "{roles:?}");
+        assert_eq!(roles[0].0, "system");
+        assert!(roles[0].1.contains("不会自动发送到 QQ"));
+        assert_eq!(roles[1].0, "system");
+        assert!(roles[1].1.contains("唤醒上下文"), "{}", roles[1].1);
+        assert!(
+            roles[1].1.contains("【账号历史（未验证）】") && roles[1].1.contains("我没说过这句"),
+            "unverified account history is a system notice: {}",
+            roles[1].1
+        );
+        assert!(
+            roles[1].1.contains("【已读水位】") && roles[1].1.contains("seq 4"),
+            "the read watermark must reach the model: {}",
+            roles[1].1
+        );
+        assert_eq!(roles[2], ("user", "[甲] 你在吗"));
+        assert_eq!(roles[3], ("assistant", "我在\n刚忙完"));
+        assert_eq!(roles[4], ("user", "[甲] 问你个事"));
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|message| message.content.contains("我没说过这句")
+                    && message.role == "assistant"),
+            "unverified self must never become an assistant turn"
+        );
+    }
+
+    /// A proactive wake ends with a system trigger — it does not fabricate a
+    /// user message that nobody sent.
+    ///
+    /// Mutation: append a `user` tick turn → red.
+    #[tokio::test]
+    async fn a_proactive_wake_ends_with_a_system_trigger() {
+        let mut host = host();
+        let key = "private:10001";
+        let now = 1_793_000_000_000.0;
+        let st = conversation(
+            &host,
+            vec![
+                line("甲", "晚安", false, "", now - 3_700_000.0),
+                line("我", "晚安", true, "bot", now - 3_600_000.0),
+            ],
+            vec![],
+            "proactiveCheck",
+            now,
+        );
+        host.conversations.insert(key.to_string(), st);
+
+        let request = first_request(&mut host, key, now).await;
+        let last = request.messages.last().expect("messages");
+        assert_eq!(last.role, "system", "{}", last.content);
+        assert!(last.content.contains("本轮没有新消息"), "{}", last.content);
+        assert!(
+            request
+                .messages
+                .iter()
+                .all(|message| message.role != "user"),
+            "a wake with no new messages must not fake a user turn: {:?}",
+            request
+                .messages
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect::<Vec<_>>()
         );
     }
 

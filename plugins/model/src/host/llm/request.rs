@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 出网请求体的构造：消息数组、tools、视图片段与两个线路开关。
+//! 出网请求体的构造：`ModelConf`（模型/消息/tools）与两个线路开关。
 //!
-//! 这一块不碰任何回合状态机，所以能整块搬进 `host`；`model::utils` 仍在
-//! 转出它们，legacy 的调用点一行没改。
+//! 消息数组本身由调用方按顺序装好（surf 在 `surf_agent::wire_messages`），这里
+//! 只负责把它们原样序列化；视图片段也由调用方挂到具体消息上。这一块不碰任何
+//! 回合状态机，所以能整块搬进 `host`。
 
 use kovi::serde_json::{Value, json};
 use serde::Serialize;
-
-use crate::host::llm::wire::{BotMemory, Roles};
-use crate::host::vision::VisionImage;
 
 /// 模型配置结构体
 ///
@@ -41,43 +39,6 @@ pub(crate) struct ModelConf<'a> {
     pub(crate) tools: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_choice: Option<&'a str>,
-}
-
-pub(crate) fn build_model_messages(
-    messages: &[BotMemory],
-    vision_images: &[VisionImage],
-) -> Vec<Value> {
-    let latest_user = messages
-        .iter()
-        .rposition(|message| message.role == Roles::User);
-
-    messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            let role = match message.role {
-                Roles::System => "system",
-                Roles::User => "user",
-                Roles::Assistant => "assistant",
-            };
-            let content = if Some(index) == latest_user && !vision_images.is_empty() {
-                let mut parts = vec![json!({
-                    "type": "text",
-                    "text": message.content,
-                })];
-                parts.extend(vision_images.iter().map(|image| {
-                    json!({
-                        "type": "image_url",
-                        "image_url": {"url": image.url, "detail": "high"},
-                    })
-                }));
-                Value::Array(parts)
-            } else {
-                Value::String(message.content.clone())
-            };
-            json!({"role": role, "content": content})
-        })
-        .collect()
 }
 
 /// Apply the provider-native switch for hidden reasoning without involving

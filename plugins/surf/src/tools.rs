@@ -2950,29 +2950,12 @@ fn sticker_note(host: &mut Host, args: &Val) -> ToolOutcome {
 /// through `qq_get_message_detail` / `get_msg`.
 const QUOTED_TEXT_CHARS: usize = 120;
 
-/// When a wake line carries `replyMessageId`, resolve a short
-/// `quotedText` / `quotedSender` (local recent first, else `get_msg`) and
-/// rewrite the 【本次消息快照】 JSON so the model sees the quote without an
-/// extra tool call. Keeps `replyMessageId`. Missing ids stay as reply-only.
-pub async fn enrich_quoted_context<Q: QqPort>(
-    host: &mut Host,
-    qq: &mut Q,
-    key: &str,
-    prompt: &str,
-) -> String {
-    let changed = enrich_quoted_summaries(host, qq, key).await;
-    if !changed {
-        return prompt.to_string();
-    }
-    let Some(st) = host.conversations.get_mut(key) else {
-        return prompt.to_string();
-    };
-    let refreshed = crate::wake_prompt::patch_snapshot_quotes(st, prompt);
-    st.set("lastWakePrompt", Val::str(refreshed.as_str()));
-    refreshed
-}
-
-async fn enrich_quoted_summaries<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str) -> bool {
+/// When a wake message carries `replyMessageId`, resolve a short
+/// `quotedText` / `quotedSender` (local recent first, else `get_msg`) onto the
+/// stored message. The wake turns render it inline (`[引用 我：“原文”]`), so
+/// the model sees the quote without an extra tool call and without a JSON
+/// side channel. Missing ids stay as reply-only.
+pub async fn enrich_quoted_summaries<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str) -> bool {
     let Some(st) = host.conversations.get(key).cloned() else {
         return false;
     };
@@ -3118,13 +3101,14 @@ fn quoted_body_of_onebot(data: &Val) -> String {
     labels.join(" ")
 }
 
-/// Pictures for the wake user message: images on the messages this wake
-/// already showed, plus images on the message those lines quote. Bytes come
+/// Pictures for the wake's current user turn: images on the unread messages
+/// that woke her, plus images on the message those lines quote. Bytes come
 /// from the same `get_msg` + image read `qq_get_message_images` uses.
 ///
-/// Newest wake messages are tried first so the current turn's pictures are
-/// not starved by older history when both share [`WAKE_IMAGE_LIMIT`]. Message
-/// ids that contributed bytes are recorded on the conversation as
+/// Only unread is scanned: history turns are context, and re-attaching their
+/// pictures every wake would spend the vision budget on old turns. Newest
+/// messages are tried first so the trigger's pictures win. Message ids that
+/// contributed bytes are recorded on the conversation as
 /// `wakeAttachedImageMessageIds` so a later tool call can skip a mandatory
 /// re-fetch.
 pub async fn load_wake_images<Q: QqPort>(
@@ -3136,7 +3120,9 @@ pub async fn load_wake_images<Q: QqPort>(
         let Some(st) = host.conversations.get(key) else {
             return Vec::new();
         };
-        let mut messages = wake_messages(st);
+        // Only the unread that woke her: re-attaching pictures from history
+        // every wake would spend the vision budget on old turns.
+        let mut messages = array(st.get("unread"));
         // Oldest-first storage → reverse so the triggering / newest line wins.
         messages.reverse();
         messages
@@ -3225,35 +3211,6 @@ fn image_bytes(mime: &str, raw: &str) -> Option<ImageBytes> {
         _ => "image/jpeg".to_string(),
     };
     Some(ImageBytes { mime, base64 })
-}
-
-fn wake_messages(st: &Val) -> Vec<Val> {
-    let seen: HashSet<i64> = array(st.get("modelSeenSeqs"))
-        .iter()
-        .filter_map(|value| {
-            let n = value.to_number();
-            (n.is_finite() && n > 0.0).then_some(n as i64)
-        })
-        .collect();
-    let mut out = Vec::new();
-    let mut used = HashSet::new();
-    for bucket in ["unread", "recentMessages"] {
-        for msg in array(st.get(bucket)) {
-            let seq = msg.get("seq").to_number();
-            let seq_key = (seq.is_finite() && seq > 0.0).then_some(seq as i64);
-            let dedup = seq_key
-                .map(|n| format!("s{n}"))
-                .unwrap_or_else(|| format!("id:{}", msg.get("messageId").to_string_or_empty()));
-            if dedup == "id:" || !used.insert(dedup) {
-                continue;
-            }
-            let shown = seen.is_empty() || seq_key.is_some_and(|n| seen.contains(&n));
-            if shown {
-                out.push(msg);
-            }
-        }
-    }
-    out
 }
 
 fn push_image_locators_for_message(

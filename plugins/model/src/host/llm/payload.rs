@@ -8,7 +8,7 @@
 use kovi::serde_json::Value;
 use tracing::error;
 
-use crate::host::llm::wire::{BotMemory, MODEL_FAILURE_RESPONSE_PREFIX, NativeToolCall, Roles};
+use crate::host::llm::wire::{MODEL_FAILURE_RESPONSE_PREFIX, NativeToolCall};
 
 pub(crate) struct ModelPayload {
     /// 助手正文（工具轮次通常为空串）。
@@ -67,7 +67,7 @@ impl ModelPayload {
     /// 调用方按现有 `is_model_error_response` 规则识别为静默/可重试失败。
     pub(crate) fn failure(error: &str) -> Self {
         Self {
-            content: model_error(error).content,
+            content: model_error(error),
             tool_calls: Vec::new(),
             finish_reason: None,
             usage: None,
@@ -109,7 +109,7 @@ impl ModelCallFailure {
     }
 
     /// 变成回复链路认得的错误信封（`[[MODEL_FAILURE]]…`），并决定打不打那行 `[ERROR]`。
-    pub(crate) fn into_model_error(self) -> BotMemory {
+    pub(crate) fn into_model_error(self) -> String {
         if self.already_reported {
             model_error_content(&self.message)
         } else {
@@ -120,7 +120,7 @@ impl ModelCallFailure {
     /// 变成原生工具那条路认得的载荷。
     pub(crate) fn into_payload(self) -> ModelPayload {
         ModelPayload {
-            content: self.into_model_error().content,
+            content: self.into_model_error(),
             tool_calls: Vec::new(),
             finish_reason: None,
             usage: None,
@@ -128,7 +128,7 @@ impl ModelCallFailure {
     }
 }
 
-pub(crate) fn model_error(error: &str) -> BotMemory {
+pub(crate) fn model_error(error: &str) -> String {
     error!("{}", error);
     model_error_content(error)
 }
@@ -137,12 +137,9 @@ pub(crate) fn model_error(error: &str) -> BotMemory {
 ///
 /// 与 [`model_error`] 分开是因为"载荷"与"上报"是两件事：同一个失败可能已经被上游
 /// 那一层报过（见 [`ModelCallFailure`]），再报一遍就是把它自己淹掉。
-fn model_error_content(error: &str) -> BotMemory {
-    BotMemory {
-        role: Roles::Assistant,
-        // This value is an internal transport status. It is deliberately not
-        // phrased as user-facing assistant prose; callers must handle it as a
-        // silent/retryable failure before constructing a visible plan.
-        content: format!("{MODEL_FAILURE_RESPONSE_PREFIX}{}", error),
-    }
+fn model_error_content(error: &str) -> String {
+    // This value is an internal transport status. It is deliberately not
+    // phrased as user-facing assistant prose; callers must handle it as a
+    // silent/retryable failure before constructing a visible plan.
+    format!("{MODEL_FAILURE_RESPONSE_PREFIX}{}", error)
 }

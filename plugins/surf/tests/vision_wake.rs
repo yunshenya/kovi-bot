@@ -19,6 +19,8 @@ const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 
 struct Recording {
     seen: Vec<Vec<ImageBytes>>,
+    /// The current user turn of each completion (history ignored).
+    current: Vec<String>,
     turns: Vec<Completion>,
 }
 
@@ -27,13 +29,18 @@ impl Completer for Recording {
         &'a mut self,
         request: &'a CompletionRequest,
     ) -> BoxFuture<'a, Result<Completion, String>> {
-        let images = request
+        let user = request
             .messages
             .iter()
-            .find(|message| message.role == "user")
+            .rfind(|message| message.role == "user");
+        let images = user
             .map(|message| message.images.clone())
             .unwrap_or_default();
         self.seen.push(images);
+        self.current.push(
+            user.map(|message| message.content.clone())
+                .unwrap_or_default(),
+        );
         let next = if self.turns.is_empty() {
             Completion {
                 content: String::new(),
@@ -138,7 +145,6 @@ async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() 
     picture.message_id = 42;
     picture.segments = Val::Arr(vec![image_segment("pic-1")]);
     let (key, prompt, now) = wake(&mut host, &picture);
-    assert!(prompt.contains("[图片]"), "{prompt}");
     assert_eq!(key, "private:10001");
 
     let mut port = surf::qq_port::MapPort::default();
@@ -146,6 +152,7 @@ async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() 
         .insert("pic-1".into(), ("image/png".into(), TINY_PNG.into()));
     let mut completer = Recording {
         seen: Vec::new(),
+        current: Vec::new(),
         turns: Vec::new(),
     };
     let done = run(
@@ -160,6 +167,11 @@ async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() 
     .await
     .expect_done();
     assert!(done.stopped.is_none(), "{:?}", done.stopped);
+    assert!(
+        completer.current[0].contains("[图片]"),
+        "image-only line keeps its marker: {}",
+        completer.current[0]
+    );
     let images = &completer.seen[0];
     assert_eq!(images.len(), 1, "{images:?}");
     assert_eq!(images[0].mime, "image/png");
@@ -199,6 +211,7 @@ async fn quoted_image_is_loaded_with_get_msg_and_a_face_is_not() {
     );
     let mut completer = Recording {
         seen: Vec::new(),
+        current: Vec::new(),
         turns: Vec::new(),
     };
     run(
@@ -233,6 +246,7 @@ async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
         .insert("later-img".into(), ("image/png".into(), TINY_PNG.into()));
     let mut completer = Recording {
         seen: Vec::new(),
+        current: Vec::new(),
         turns: vec![Completion {
             content: String::new(),
             tool_calls: vec![ToolCall {
@@ -279,6 +293,7 @@ async fn the_port_image_budget_stops_further_fetches() {
     let (key, prompt, now) = wake(&mut host, &msg);
     let mut completer = Recording {
         seen: Vec::new(),
+        current: Vec::new(),
         turns: Vec::new(),
     };
     run(
@@ -307,6 +322,7 @@ async fn vision_attachment_stays_off_unless_the_host_asks_for_it() {
         .insert("pic-1".into(), ("image/png".into(), TINY_PNG.into()));
     let mut completer = Recording {
         seen: Vec::new(),
+        current: Vec::new(),
         turns: Vec::new(),
     };
     run(
@@ -391,6 +407,7 @@ async fn qq_get_message_images_reports_already_in_context_without_refetch() {
         .insert("pic-1".into(), ("image/png".into(), TINY_PNG.into()));
     let mut completer = Recording {
         seen: Vec::new(),
+        current: Vec::new(),
         turns: vec![Completion {
             content: String::new(),
             tool_calls: vec![ToolCall {

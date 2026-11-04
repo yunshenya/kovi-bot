@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Inbound QQ reply/quote lines must carry a short quoted summary into the
-//! wake user message. Vision already fetched quoted images; text quotes need
-//! the same `get_msg` path so the model is not guessing.
+//! wake's current user turn (`[引用 谁：“原文”]`). Vision already fetched
+//! quoted images; text quotes need the same `get_msg` path so the model is not
+//! guessing. The quote is part of the line — not a JSON field in a prompt.
 
 use surf::agent::{Completer, Completion, CompletionRequest, run};
 use surf::inbound::{Host, HostCfg};
@@ -16,8 +17,10 @@ use surf::tools;
 
 const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="; // pragma: allowlist secret (1x1 PNG test fixture)
 
+#[derive(Default)]
 struct Recording {
-    seen_prompts: Vec<String>,
+    /// The current user turn of each completion (history ignored).
+    seen_user_turns: Vec<String>,
 }
 
 impl Completer for Recording {
@@ -25,13 +28,13 @@ impl Completer for Recording {
         &'a mut self,
         request: &'a CompletionRequest,
     ) -> BoxFuture<'a, Result<Completion, String>> {
-        let prompt = request
+        let current = request
             .messages
             .iter()
-            .find(|message| message.role == "user")
+            .rfind(|message| message.role == "user")
             .map(|message| message.content.clone())
             .unwrap_or_default();
-        self.seen_prompts.push(prompt);
+        self.seen_user_turns.push(current);
         Box::pin(async move {
             Ok(Completion {
                 content: String::new(),
@@ -111,13 +114,8 @@ async fn text_quote_is_inlined_into_the_wake_prompt() {
     ]);
     let (key, prompt, now) = wake(&mut host, &msg);
     assert!(
-        prompt.contains("\"replyMessageId\":\"77\"")
-            || prompt.contains("\"replyMessageId\": \"77\""),
-        "{prompt}"
-    );
-    assert!(
-        !prompt.contains("quotedText"),
-        "pump snapshot should not yet have quoted text: {prompt}"
+        !prompt.contains("replyMessageId") && !prompt.contains("quotedText"),
+        "the wake context is not a message snapshot: {prompt}"
     );
 
     let mut port = surf::qq_port::MapPort::default();
@@ -130,9 +128,7 @@ async fn text_quote_is_inlined_into_the_wake_prompt() {
             "message": [{"type": "text", "data": {"text": "这句话你说的"}}]
         }),
     );
-    let mut completer = Recording {
-        seen_prompts: Vec::new(),
-    };
+    let mut completer = Recording::default();
     run(
         &mut host,
         &key,
@@ -144,14 +140,10 @@ async fn text_quote_is_inlined_into_the_wake_prompt() {
     )
     .await
     .expect_done();
-    let wake_prompt = &completer.seen_prompts[0];
+    let current = &completer.seen_user_turns[0];
     assert!(
-        wake_prompt.contains("这句话你说的"),
-        "expected quotedText in wake prompt: {wake_prompt}"
-    );
-    assert!(
-        wake_prompt.contains("quotedSender") && wake_prompt.contains("甲"),
-        "{wake_prompt}"
+        current.contains("[引用 甲：“这句话你说的”]"),
+        "the quote is inlined into the user turn: {current}"
     );
     let st = host.conversations.get(&key).unwrap();
     let unread = st.get("unread").as_array().unwrap();
@@ -190,9 +182,7 @@ async fn quote_self_keeps_reply_id_and_uses_local_text_when_present() {
 
     let mut port = surf::qq_port::MapPort::default();
     // No get_msg entry on purpose: local recent should supply the quote.
-    let mut completer = Recording {
-        seen_prompts: Vec::new(),
-    };
+    let mut completer = Recording::default();
     run(
         &mut host,
         &key,
@@ -204,12 +194,11 @@ async fn quote_self_keeps_reply_id_and_uses_local_text_when_present() {
     )
     .await
     .expect_done();
-    let wake_prompt = &completer.seen_prompts[0];
+    let current = &completer.seen_user_turns[0];
     assert!(
-        wake_prompt.contains("我说过这句话"),
-        "local quote body missing: {wake_prompt}"
+        current.contains("[引用 甲：“我说过这句话”]"),
+        "local quote body missing: {current}"
     );
-    assert!(wake_prompt.contains("replyMessageId"), "{wake_prompt}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -240,9 +229,7 @@ async fn image_quote_summary_and_bytes_still_attach() {
     );
     port.images
         .insert("quoted-img".into(), ("image/png".into(), TINY_PNG.into()));
-    let mut completer = Recording {
-        seen_prompts: Vec::new(),
-    };
+    let mut completer = Recording::default();
     let done = run(
         &mut host,
         &key,
@@ -256,9 +243,9 @@ async fn image_quote_summary_and_bytes_still_attach() {
     .expect_done();
     assert!(done.stopped.is_none(), "{:?}", done.stopped);
     assert!(
-        completer.seen_prompts[0].contains("[图片]"),
+        completer.seen_user_turns[0].contains("[引用 乙：“[图片]”]"),
         "{}",
-        completer.seen_prompts[0]
+        completer.seen_user_turns[0]
     );
 }
 
@@ -275,7 +262,7 @@ async fn face_only_quote_gets_a_placeholder_summary() {
             .with("type", "text")
             .with("data", Val::obj().with("text", "这啥意思")),
     ]);
-    let (key, prompt, _now) = wake(&mut host, &msg);
+    let (key, _prompt, now) = wake(&mut host, &msg);
     let mut port = surf::qq_port::MapPort::default();
     port.messages.insert(
         66,
@@ -286,10 +273,19 @@ async fn face_only_quote_gets_a_placeholder_summary() {
             "message": [{"type": "face", "data": {"id": "123"}}]
         }),
     );
-    let enriched = tools::enrich_quoted_context(&mut host, &mut port, &key, &prompt).await;
+    let changed = tools::enrich_quoted_summaries(&mut host, &mut port, &key).await;
+    assert!(changed, "the face-only quote should resolve");
+    let chat = surf::chat_turns::build(
+        host.conversations.get_mut(&key).expect("conversation"),
+        now,
+        "direct",
+        "芸汐",
+    );
+    let current = chat.turns.last().expect("current turn");
     assert!(
-        enriched.contains("[表情]"),
-        "face-only quote should summarize: {enriched}"
+        current.content.contains("[引用 甲：“[表情]”]"),
+        "face-only quote should summarize: {}",
+        current.content
     );
 }
 
@@ -306,15 +302,28 @@ async fn missing_quoted_id_keeps_reply_id_without_inventing_text() {
             .with("type", "text")
             .with("data", Val::obj().with("text", "？")),
     ]);
-    let (key, prompt, now) = wake(&mut host, &msg);
+    let (key, _prompt, now) = wake(&mut host, &msg);
     let mut port = surf::qq_port::MapPort::default();
-    let enriched = tools::enrich_quoted_context(&mut host, &mut port, &key, &prompt).await;
-    assert!(enriched.contains("replyMessageId"), "{enriched}");
-    assert!(
-        !enriched.contains("quotedText"),
-        "missing get_msg must not invent quotedText: {enriched}"
+    let changed = tools::enrich_quoted_summaries(&mut host, &mut port, &key).await;
+    assert!(!changed, "nothing resolved for 999");
+    let chat = surf::chat_turns::build(
+        host.conversations.get_mut(&key).expect("conversation"),
+        now,
+        "direct",
+        "芸汐",
     );
-    let _ = now;
+    let current = chat.turns.last().expect("current turn");
+    assert!(
+        current.content.contains("[引用一条消息"),
+        "{}",
+        current.content
+    );
+    assert!(
+        current.content.contains("内容未取到"),
+        "missing get_msg must not invent quote text: {}",
+        current.content
+    );
+    assert!(!current.content.contains("原文"), "{}", current.content);
 }
 
 #[tokio::test(flavor = "multi_thread")]

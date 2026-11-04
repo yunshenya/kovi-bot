@@ -50,7 +50,9 @@ fn exporter_matches_the_social_v2_save_shape() {
     let fired = host.pump(now + 8_000.0);
     assert_eq!(fired.len(), 1);
     let prompt = fired[0].prompt.as_deref().unwrap();
-    assert!(prompt.contains("芸汐在吗") || prompt.contains("【本次消息快照】"));
+    // The wake context is not the message history any more: the message itself
+    // becomes the trailing user turn in `agent::begin_run`, not prompt text.
+    assert!(prompt.contains("【会话令牌】"), "{prompt}");
     let convs = vec![(
         "group:42".into(),
         host.conversations.get("group:42").unwrap().clone(),
@@ -170,7 +172,7 @@ async fn postgres_turn_reloads_and_exports() {
         prompt.contains("主人甲说芸汐记得喝水"),
         "memory card block in the wake prompt"
     );
-    assert!(prompt.contains("【本次消息快照】"));
+    assert!(prompt.contains("【会话令牌】"), "{prompt}");
 
     let docs = session.documents();
     let social: serde_json::Value = serde_json::from_str(docs.social_v2.trim()).unwrap();

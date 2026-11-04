@@ -18,8 +18,8 @@ use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, Provide
 use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
 
 use crate::host::llm::{
-    BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, complete_chat_vision,
-    is_model_error_response, tool_result_wire, with_purpose,
+    NativeToolCall, assistant_tool_calls_wire, complete_chat_vision, is_model_error_response,
+    tool_result_wire, with_purpose,
 };
 use crate::host::transport::{MessageDestination, MessageTransport, MessageTransportError};
 use crate::host::vision::VisionImage;
@@ -42,24 +42,15 @@ impl Completer for GatewayCompleter {
                 .server_config()
                 .model_name()
                 .to_string();
-            let (mut messages, extra) = split_wire(request);
+            let (messages, images) = wire_messages(request);
             let specs = request.tools.clone();
-            // Same chat-completion attachment the legacy path uses once
-            // `supports_vision` is on. Bytes were already fetched under the
-            // OneBot media cap; this only wraps them as data URLs. A text-only
-            // model gets no image parts and no separate caption call.
-            let images = chat_vision_images(request);
-            if !images.is_empty() {
+            if images > 0 {
                 kovi::log::info!(
-                    "[surf] wake chat completion includes {} image(s) model={model}",
-                    images.len()
+                    "[surf] wake chat completion includes {images} image(s) model={model}"
                 );
             }
-            let payload = with_purpose(
-                "surf_wake",
-                complete_chat_vision(&mut messages, &extra, &specs, None, &images),
-            )
-            .await;
+            let payload =
+                with_purpose("surf_wake", complete_chat_vision(messages, &specs, None)).await;
             if is_model_error_response(&payload.content) {
                 return Err(payload.content);
             }
@@ -87,18 +78,47 @@ impl Completer for GatewayCompleter {
     }
 }
 
-fn chat_vision_images(request: &CompletionRequest) -> Vec<VisionImage> {
-    if !crate::config::get().server_config().supports_vision() {
-        return Vec::new();
+/// The completion request as wire messages, plus how many images were attached.
+///
+/// The loop sends a real multi-turn chat (fixed system, runtime system, history
+/// `assistant` / `user`, then the tool exchange), so the wire list keeps the
+/// exact order it was built in — it can no longer be split into a "leading
+/// system/user prefix" and a "tool tail". Images ride on the last user turn:
+/// that is the wake's current message, not a history line.
+fn wire_messages(request: &CompletionRequest) -> (Vec<Value>, usize) {
+    let supports_vision = crate::config::get().server_config().supports_vision();
+    let mut messages: Vec<Value> = request.messages.iter().map(wire_message).collect();
+    let mut attached = 0;
+    if supports_vision
+        && let Some(index) = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user" && !message.images.is_empty())
+    {
+        // Already fetched under the OneBot media cap; this only wraps them as
+        // data URLs. A text-only model gets no image parts and no caption call.
+        let images: Vec<VisionImage> = request.messages[index]
+            .images
+            .iter()
+            .filter_map(vision_image)
+            .collect();
+        attached = images.len();
+        if attached > 0 {
+            messages[index] = user_with_images(&request.messages[index].content, &images);
+        }
     }
-    let Some(user) = request
-        .messages
-        .iter()
-        .find(|message| message.role == "user")
-    else {
-        return Vec::new();
-    };
-    user.images.iter().filter_map(vision_image).collect()
+    (messages, attached)
+}
+
+fn user_with_images(text: &str, images: &[VisionImage]) -> Value {
+    let mut parts = vec![json!({"type": "text", "text": text})];
+    parts.extend(images.iter().map(|image| {
+        json!({
+            "type": "image_url",
+            "image_url": {"url": image.url, "detail": "high"},
+        })
+    }));
+    json!({"role": "user", "content": parts})
 }
 
 fn vision_image(image: &surf::qq_port::ImageBytes) -> Option<VisionImage> {
@@ -115,33 +135,8 @@ fn vision_image(image: &surf::qq_port::ImageBytes) -> Option<VisionImage> {
     })
 }
 
-fn split_wire(request: &CompletionRequest) -> (Vec<BotMemory>, Vec<Value>) {
-    let mut messages = Vec::new();
-    let mut extra = Vec::new();
-    let mut seen_user = false;
-    for message in &request.messages {
-        if !seen_user
-            && message.tool_calls.is_empty()
-            && matches!(message.role.as_str(), "system" | "user")
-        {
-            messages.push(BotMemory {
-                role: if message.role == "system" {
-                    Roles::System
-                } else {
-                    Roles::User
-                },
-                content: message.content.clone(),
-            });
-            if message.role == "user" {
-                seen_user = true;
-            }
-            continue;
-        }
-        extra.push(wire_message(message));
-    }
-    (messages, extra)
-}
-
+/// One `ChatMessage` as its wire shape. `assistant` + `tool_calls` and
+/// `role: "tool"` results keep the tool loop; everything else is plain text.
 fn wire_message(message: &ChatMessage) -> Value {
     if message.role == "tool" {
         return tool_result_wire(&message.tool_call_id, &message.content);
@@ -159,7 +154,7 @@ fn wire_message(message: &ChatMessage) -> Value {
             .collect();
         return assistant_tool_calls_wire(&message.content, &calls);
     }
-    serde_json::json!({
+    json!({
         "role": message.role,
         "content": message.content,
     })
@@ -648,6 +643,120 @@ mod tests {
             .expect("capture")
             .clone()
             .expect("the mock should see the chat completion body")
+    }
+
+    fn message(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn history_request() -> CompletionRequest {
+        let mut assistant_call = message("assistant", "");
+        assistant_call.tool_calls = vec![surf::agent::ToolCall {
+            id: "t1".into(),
+            name: "qq_mark_read".into(),
+            arguments: serde_json::json!({"throughSeq": 2}),
+        }];
+        let mut tool_result = message("tool", "{\"ok\":true}");
+        tool_result.tool_call_id = "t1".into();
+        let mut current = message("user", "[甲] 看这张");
+        current.images = vec![ImageBytes {
+            mime: "image/png".into(),
+            base64: TINY_PNG.into(),
+        }];
+        CompletionRequest {
+            // The history window can start with her own line (a proactive
+            // message earlier), so her turn may precede the first user turn.
+            messages: vec![
+                message("system", "fixed"),
+                message("system", "runtime context"),
+                message("assistant", "刚忙完"),
+                message("user", "[甲] 你在吗"),
+                message("assistant", "我在"),
+                current,
+                assistant_call,
+                tool_result,
+            ],
+            tools: Vec::new(),
+        }
+    }
+
+    /// The wire list keeps the order the loop built: fixed system, runtime
+    /// system, real history, then the current turn and the tool exchange.
+    /// Images ride the current (last) user turn, never a history line.
+    ///
+    /// Mutation: bring back the old "leading prefix + tool tail" split → the
+    /// assistant/user history order breaks and this goes red.
+    #[test]
+    fn multi_turn_history_keeps_wire_order_and_images_ride_the_current_turn() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let body = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let source = "[server_config]\nmodel_name = \"deepseek-flash\"\nsupports_vision = true\nrequires_auth = false\nenabled = true\nwire_api = \"chat_completions\"\n\n[vision]\nprovider = \"intrinsic\"\n";
+                let config = crate::config::validate_candidate(source).expect("候选配置应合法");
+                crate::config::install(config).expect("应安装测试配置");
+                let seen = Arc::new(Mutex::new(None));
+                let sink = Arc::clone(&seen);
+                with_mock_payload_model(
+                    "surf history",
+                    move |body| {
+                        *sink.lock().expect("capture") = Some(body.clone());
+                        MockPayload {
+                            content: String::new(),
+                            tool_calls: Vec::new(),
+                        }
+                    },
+                    async {
+                        let mut completer = GatewayCompleter::new();
+                        let request = history_request();
+                        completer
+                            .complete(&request)
+                            .await
+                            .expect("mocked completion");
+                    },
+                )
+                .await;
+                seen.lock()
+                    .expect("capture")
+                    .clone()
+                    .expect("the mock should see the chat completion body")
+            });
+        let messages = body["messages"].as_array().expect("messages");
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                "system",
+                "system",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "tool"
+            ]
+        );
+        assert_eq!(messages[2]["content"], "刚忙完");
+        assert_eq!(messages[3]["content"], "[甲] 你在吗");
+        assert_eq!(messages[4]["content"], "我在");
+        // The current turn carries the image parts; the history line stays text.
+        assert_eq!(messages[5]["content"][0]["text"], "[甲] 看这张");
+        assert_eq!(messages[5]["content"][1]["type"], "image_url");
+        assert_eq!(
+            messages[6]["tool_calls"][0]["function"]["name"],
+            "qq_mark_read"
+        );
+        assert_eq!(messages[7]["tool_call_id"], "t1");
     }
 
     #[test]

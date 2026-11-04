@@ -33,8 +33,7 @@ pub(crate) mod transport;
 pub(crate) mod wire;
 
 pub(crate) use wire::{
-    BotMemory, NativeToolCall, Roles, assistant_tool_calls_wire, is_model_error_response,
-    tool_result_wire,
+    NativeToolCall, assistant_tool_calls_wire, is_model_error_response, tool_result_wire,
 };
 
 pub(crate) use gateway::complete_chat_vision;

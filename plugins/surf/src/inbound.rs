@@ -1102,10 +1102,9 @@ impl Host {
             let _ = &slang_entries;
             wake_prompt::build_wake_prompt(st, &input)
         };
-        let mut st = self.conversations.get(key).unwrap().clone();
-        let with_snap = wake_prompt::append_snapshot(&mut st, &base);
-        self.conversations.insert(key.to_string(), st);
-        with_slang_context(&with_snap, &slang_entries, enabled, now)
+        // The message history is not part of this text any more: the agent
+        // loop renders it as real chat turns (`agent::begin_run`).
+        with_slang_context(&base, &slang_entries, enabled, now)
     }
 
     /// Adopt a conversation loaded from Postgres. A persisted `agentBusy` or
@@ -2180,7 +2179,6 @@ mod tests {
         let prompt = fired[0].prompt.clone().unwrap();
         assert!(prompt.contains("【引导唤醒】"), "{prompt}");
         assert!(prompt.contains("【记忆卡 · 测试】"));
-        assert!(prompt.contains("【本次消息快照】"));
         assert!(prompt.contains("【会话令牌】"));
         let saved = social::export_conversation(h.conversations.get("group:42").unwrap());
         assert!(saved.get("bootstrapSent").is_true());
