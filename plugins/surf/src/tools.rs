@@ -93,7 +93,8 @@ pub fn tool_specs() -> Vec<Value> {
         "todo_write",
         "workshop_open",
         "workshop_fs",
-        "workshop_run",
+        "workshop_agent",
+        "computer_run",
         "workshop_job",
         "workshop_diff",
         "workshop_deploy",
@@ -297,30 +298,37 @@ fn schema_of(name: &str) -> Schema {
         }
         "workshop_fs" => {
             props.push(("sessionId", "string", "workshop_open 返回的会话 id"));
-            props.push(("op", "string", "list | read | write | replace"));
+            props.push(("op", "string", "list | read（只读审阅）"));
             props.push(("path", "string", "相对项目根的路径"));
-            props.push(("content", "string", "write 时的完整文件内容"));
-            props.push(("old", "string", "replace 时被替换的原文"));
-            props.push(("new", "string", "replace 时的新文"));
             props.push(("offset", "integer", "read 起始行，1-based"));
             props.push(("limit", "integer", "read 最多行数，默认 200"));
             (
-                "在编码会话里读/列/写/替换文件。先 read 再改；write 是整文件覆盖，replace 是精确字符串替换。",
+                "只读审阅编码会话：列目录/读文件。不要用它写文件；改代码交给 workshop_agent。",
                 &["key", "token", "op"],
                 props,
             )
         }
-        "workshop_run" => {
+        "workshop_agent" => {
             props.push(("sessionId", "string", "workshop_open 返回的会话 id"));
-            props.push(("command", "string", "在项目根执行的 shell 命令"));
             props.push((
-                "background",
-                "boolean",
-                "true 时后台跑并返回 jobId；构建/测试建议 true",
+                "task",
+                "string",
+                "交给独立编码 agent 的具体任务：目标、文件、验收",
             ));
+            props.push(("mode", "string", "plan=只分析；apply=改+测试；默认 apply"));
+            (
+                "把编码任务交给独立的编码 agent（它不是芸汐本人，只是工具）。后台执行，返回 jobId；用 workshop_job 反复查，改完用 workshop_diff 审阅。",
+                &["key", "token", "task"],
+                props,
+            )
+        }
+        "computer_run" => {
+            props.push(("command", "string", "在她的 Ubuntu 上执行的 shell 命令"));
+            props.push(("cwd", "string", "工作目录，默认 /home/ubuntu"));
+            props.push(("background", "boolean", "true 时后台跑并返回 jobId"));
             props.push(("timeoutSec", "integer", "前台超时 1-300 秒，默认 120"));
             (
-                "在编码会话的项目根执行命令。前台最多 300 秒；长构建/测试用 background=true，再用 workshop_job 轮询。",
+                "操作她自己的 Ubuntu 电脑（非编码时用）：执行命令、看系统、装工具、启动其他程序。可 sudo；长命令用 background=true + workshop_job。",
                 &["key", "token", "command"],
                 props,
             )
@@ -329,7 +337,7 @@ fn schema_of(name: &str) -> Schema {
             props.push((
                 "jobId",
                 "string",
-                "workshop_run / workshop_deploy 返回的 jobId",
+                "workshop_agent / computer_run / workshop_deploy 返回的 jobId",
             ));
             (
                 "查询后台命令/部署的 running/done/failed 和最近输出；running 时不要重复启动。",
@@ -444,7 +452,8 @@ pub async fn invoke<Q: QqPort>(
         "todo_write" => todo_write(host, &args),
         "workshop_open" => workshop_open(host, &args),
         "workshop_fs" => workshop_fs(host, &args),
-        "workshop_run" => workshop_run(host, &args),
+        "workshop_agent" => workshop_agent(host, &args),
+        "computer_run" => computer_run(host, &args),
         "workshop_job" => workshop_job(host, &args),
         "workshop_diff" => workshop_diff(host, &args),
         "workshop_deploy" => workshop_deploy(host, &args),
@@ -2481,17 +2490,14 @@ fn workshop_fs(host: &Host, args: &Val) -> ToolOutcome {
     };
     let action = args.get("op").to_string_or_empty();
     let action = action.trim();
-    if !matches!(action, "list" | "read" | "write" | "replace") {
-        return ToolOutcome::err("op 必须是 list/read/write/replace");
+    if !matches!(action, "list" | "read") {
+        return ToolOutcome::err("op 只允许 list/read；写代码交给 workshop_agent");
     }
     let mut payload = serde_json::json!({
         "op": "fs",
         "sessionId": sid,
         "action": action,
         "path": args.get("path").to_string_or_empty(),
-        "content": args.get("content").to_string_or_empty(),
-        "old": args.get("old").to_string_or_empty(),
-        "new": args.get("new").to_string_or_empty(),
     });
     if let Some(object) = payload.as_object_mut() {
         for field in ["offset", "limit"] {
@@ -2506,7 +2512,7 @@ fn workshop_fs(host: &Host, args: &Val) -> ToolOutcome {
     workshop_reply(payload)
 }
 
-fn workshop_run(host: &Host, args: &Val) -> ToolOutcome {
+fn workshop_agent(host: &Host, args: &Val) -> ToolOutcome {
     let key = match owner_workshop_key(host, args) {
         Ok(key) => key,
         Err(error) => return error,
@@ -2515,14 +2521,39 @@ fn workshop_run(host: &Host, args: &Val) -> ToolOutcome {
         Ok(sid) => sid,
         Err(error) => return ToolOutcome::err(error),
     };
+    let task = args.get("task").to_string_or_empty();
+    if task.trim().chars().count() < 8 {
+        return ToolOutcome::err("task 太短：写清目标、文件和验收");
+    }
+    let mode = args.get("mode").to_string_or_empty();
+    let mode = if mode.trim().is_empty() {
+        "apply"
+    } else {
+        mode.trim()
+    };
+    if !matches!(mode, "plan" | "apply") {
+        return ToolOutcome::err("mode 必须是 plan/apply");
+    }
+    workshop_reply(serde_json::json!({
+        "op": "agent",
+        "sessionId": sid,
+        "task": task,
+        "mode": mode,
+    }))
+}
+
+fn computer_run(host: &Host, args: &Val) -> ToolOutcome {
+    if let Err(error) = owner_workshop_key(host, args) {
+        return error;
+    }
     let command = args.get("command").to_string_or_empty();
     if command.trim().is_empty() {
         return ToolOutcome::err("command 不能为空");
     }
     let mut payload = serde_json::json!({
-        "op": "run",
-        "sessionId": sid,
+        "op": "computer",
         "command": command,
+        "cwd": args.get("cwd").to_string_or_empty(),
         "background": args.get("background").is_true(),
     });
     if args.has("timeoutSec") {
@@ -3948,7 +3979,8 @@ mod tests {
         for name in [
             "workshop_open",
             "workshop_fs",
-            "workshop_run",
+            "workshop_agent",
+            "computer_run",
             "workshop_job",
             "workshop_diff",
             "workshop_deploy",

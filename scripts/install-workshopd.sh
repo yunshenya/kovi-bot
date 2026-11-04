@@ -14,7 +14,7 @@ if [ "${1:-}" = "--dry-run" ]; then
   echo "将安装 kovi-workshopd.service（ubuntu，Unix socket）"
   exit 0
 fi
-scp -q -P "$port" "$root/workshop/workshopd.py" "$host:/home/ubuntu/kovi-bot/workshop/workshopd.py"
+scp -q -P "$port" "$root/workshop/workshopd.py" "$root/workshop/agent.py" "$host:/home/ubuntu/kovi-bot/workshop/"
 ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" bash -s <<'REMOTE'
 set -euo pipefail
 chmod +x /home/ubuntu/kovi-bot/workshop/workshopd.py

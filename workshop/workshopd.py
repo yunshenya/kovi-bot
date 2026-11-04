@@ -25,6 +25,7 @@ JOBS_DIR = Path("/home/ubuntu/kovi-bot/workshop/chat-jobs")
 SELF_WORKSPACE = Path("/home/ubuntu/kovi-bot/workshop/chat/self")
 SOURCE_REPO = Path("/home/ubuntu/kovi-bot/source.git")
 DEPLOY_SCRIPT = "/home/ubuntu/kovi-bot/scripts/workshop/chat-deploy.sh"
+AGENT_SCRIPT = "/home/ubuntu/kovi-bot/workshop/agent.py"
 DEFAULT_ROOTS = [
     "/home/ubuntu/kovi-bot",
     "/home/ubuntu/projects",
@@ -386,6 +387,78 @@ def deploy(request: dict) -> dict:
     return {**job, "kind": "deploy", "message": "门禁/自部署已开始；用 workshop_job 轮询。"}
 
 
+def bot_api_key() -> str:
+    try:
+        for line in Path("/home/ubuntu/kovi-bot/current/.env").read_text(encoding="utf-8").splitlines():
+            if line.startswith("BOT_API_TOKEN="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    raise ValueError("current/.env 缺少 BOT_API_TOKEN")
+
+
+def agent_run(request: dict) -> dict:
+    session = session_of(request)
+    task = str(request.get("task") or "").strip()
+    if len(task) < 8:
+        raise ValueError("task 太短：写清目标、文件和验收")
+    mode = str(request.get("mode") or "apply").strip()
+    if mode not in {"plan", "apply"}:
+        raise ValueError("mode 必须是 plan/apply")
+    if active_job(session["id"]):
+        raise ValueError("这个会话已有任务在跑；先用 workshop_job 轮询")
+    env = tool_env(session)
+    env.update(
+        {
+            "WORKSHOP_WORKSPACE": str(session["root"]),
+            "WORKSHOP_API_KEY": bot_api_key(),
+            "WORKSHOP_MODEL": "deepseek-flash",
+            "WORKSHOP_TASK": (
+                ("只读分析，不要改文件；完成后 finish 汇总。" if mode == "plan" else
+                 "实施最小改动并跑测试；完成后 finish 汇总。")
+                + "\n\n" + task
+            ),
+            "WORKSHOP_MAX_ROUNDS": "10" if mode == "plan" else "28",
+            "WORKSHOP_MAX_SECONDS": "600" if mode == "plan" else "1800",
+        }
+    )
+    job = spawn_job(session, "agent", ["/usr/bin/python3", AGENT_SCRIPT], env=env)
+    return {
+        **job,
+        "kind": "agent",
+        "mode": mode,
+        "message": "独立编码 agent 已启动；用 workshop_job 反复查。",
+    }
+
+
+def computer_run(request: dict) -> dict:
+    command = str(request.get("command") or "").strip()
+    if not command:
+        raise ValueError("command 不能为空")
+    raw_cwd = str(request.get("cwd") or "/home/ubuntu").strip()
+    cwd = Path(raw_cwd)
+    if not cwd.is_absolute():
+        cwd = Path("/home/ubuntu") / cwd
+    try:
+        cwd = cwd.resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"cwd 不存在: {error}") from error
+    if not cwd.is_dir():
+        raise ValueError("cwd 不是目录")
+    fake = {"id": "computer-" + uuid.uuid4().hex, "root": cwd, "self": False}
+    if request.get("background"):
+        job = spawn_job(
+            fake,
+            "computer",
+            ["/bin/bash", "-lc", command],
+            shell=False,
+            env=tool_env(fake),
+        )
+        return {**job, "kind": "computer", "message": "后台命令已开始；用 workshop_job 查。"}
+    timeout = max(1, min(300, int(request.get("timeoutSec") or 120)))
+    return run_foreground(fake, command, timeout)
+
+
 OPS = {
     "open": open_project,
     "fs": fs,
@@ -393,6 +466,8 @@ OPS = {
     "job": job_status,
     "diff": diff,
     "deploy": deploy,
+    "agent": agent_run,
+    "computer": computer_run,
 }
 
 

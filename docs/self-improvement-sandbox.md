@@ -95,8 +95,8 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 每任务一个源码 clone（`workshop/runs/<id>`），任务结束保留/清理：
 
-- 工具链：host 上直接装 Rust 1.97.1 + cargo 镜像；模型本人在 QQ 工具循环里读写；
-- 仓库：从 `source.git` clone，`workshop/<id>` 分支；agent 只改这个 clone；
+- 工具链：host 上直接装 Rust 1.97.1 + cargo 镜像；她在 QQ 里调编码 agent/操作电脑；
+- 仓库：从 `source.git` clone，`workshop/<id>` 分支；编码 agent 只改这个 clone；
 - 工具：`read_file` / `list_dir` / `write_file` / `run`，cwd 固定在工作区；
 - 网络：与 host 相同（模型 API、crates 镜像）；**没有网络隔离**；
 - 凭据：agent 进程有模型 key；B 下它也能读 host 的其他文件（不强制隔离）；
@@ -105,7 +105,7 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 ### 3.3 控制平面
 
-- **编码会话**：主人私聊里用 `workshop_open` 开项目，`workshop_fs` 读写、`workshop_run` 跑测试；
+- **编码会话**：主人私聊里用 `workshop_open` 开项目，`workshop_agent` 派给独立编码 agent，`workshop_job` 反复查；
 - **CI/评测**：在干净环境重跑 `fmt/clippy/test`（不连生产库）；跑评测集；
 - **自动门禁**：测试/评测/安全/变异全过才进入部署；没有人工审批；
 - **自部署**：工坊把单二进制交给 root-owned supervisor；校验、备份、原子切换、
@@ -148,32 +148,34 @@ B 的代价必须说清楚：一次错误或一次提示注入可能让她删除
 
 ## 5. 仓库内怎么落地
 
-### 5.1 `workshopd`：bot 沙箱外的手
+### 5.1 `workshopd`：她的 Ubuntu 电脑
 
-- bot 的 systemd 单元有 `ProtectHome=read-only`、`NoNewPrivileges`，不能直接
-  写仓库或 sudo；`workshopd` 以 ubuntu 在沙箱外运行，只提供文件、命令、diff、
-  部署这些原语；
+- bot 的 systemd 单元有 `ProtectHome=read-only`、`NoNewPrivileges`；`workshopd`
+  以 ubuntu 在沙箱外运行，是她的“电脑”后端；
 - Unix socket `runtime/workshop.sock`（0600），协议是单行 JSON：
   - `{op:"open", project}` → `sessionId`、目录、git 状态
-  - `{op:"fs", sessionId, action, path, ...}` → list/read/write/replace
-  - `{op:"run", sessionId, command, background, timeoutSec}` → 输出或 jobId
+  - `{op:"fs", sessionId, action:"list"|"read", path}` → 只读审阅
+  - `{op:"agent", sessionId, task, mode}` → 启动独立编码 agent（后台）
+  - `{op:"computer", command, cwd, background}` → 在她的 Ubuntu 上执行命令
   - `{op:"job", jobId}`、`{op:"diff", sessionId}`、`{op:"deploy", sessionId, message}`
-- **daemon 不调用模型**；读/改/测试/部署都由 QQ 对话里的她本人完成；
+- `agent` 启动的是 `workshop/agent.py` 的独立模型调用；它不是芸汐本人，
+  只负责改代码/跑测试并写日志。她本人不直接写文件，负责商量、下任务、审阅、部署；
 - 不引入签名/VM 驱动（B 下不构成边界）。
 
-### 5.2 bot 侧：仅主人私聊的编码工具
+### 5.2 bot 侧：仅主人私聊的工具
 
 ```text
 workshop_open(project) -> sessionId / 目录 / git 状态
-workshop_fs(sessionId, op, path, content/old/new, offset/limit)
-workshop_run(sessionId, command, background, timeoutSec)
+workshop_fs(sessionId, op:"list"|"read", path, offset/limit)   # 只读
+workshop_agent(sessionId, task, mode:"plan"|"apply") -> jobId
+computer_run(command, cwd, background, timeoutSec)             # 整台 Ubuntu
 workshop_job(jobId)
 workshop_diff(sessionId)
-workshop_deploy(sessionId, message)   # 仅 self
+workshop_deploy(sessionId, message)                             # 仅 self
 ```
 
-这六个工具只走 socket；主人私聊是唯一入口，群聊/非主人调用被拒绝。
-没有第二个 agent、没有第二次模型调用。
+这七个工具只走 socket；主人私聊是唯一入口，群聊/非主人调用被拒绝。
+编码 agent 是工具，不是她的聊天身份；她可以在同轮反复 `workshop_job`（主人 200 步）。
 
 ### 5.3 后台：工坊页
 
@@ -236,7 +238,7 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 
 - host 直接装 Rust 1.97.1（rsproxy 镜像）、共享 `workshop/target`；
 - `source.git` 源码镜像 + `workshop/runs/<id>` 每任务 clone；
-- 模型在 QQ 对话里直接用 workshop_fs/run/diff 改代码；
+- QQ 里的她调 workshop_agent 写代码，用 computer_run 操作 Ubuntu；
 - `scripts/workshop/chat-deploy.sh`：门禁/构建/自部署；
 - 实测：README/测试/文档改动 → 全量门禁 → supervisor → 自部署（revision `89b0`/`2a6e`）；
 - 旧的每日 timer、队列 worker、`run-host.sh` 已停用/删除；聊天是唯一入口。
@@ -246,13 +248,15 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 ### 5.8 已落地：聊天即编码（2026-11-04）
 
 - **唯一触发是主人私聊**：没有每日 timer、没有队列 worker、没有手动 `run-host.sh`；
+- 她的 Ubuntu 就是 `workshopd`：`computer_run` 可执行整台机器的命令（可 sudo），
+  长命令 `background=true` + `workshop_job`；
+- 写代码不让她本人直接写：`workshop_agent` 启动独立编码 agent（另一个模型调用，
+  不是她的口吻），后台改+测试；她反复 `workshop_job` 查（主人 200 步），
+  `workshop_diff` 审阅，主人确认后 `workshop_deploy`；
 - `workshop_open` 开 `self`（source.git clone）或 `KOVI_WORKSHOP_ROOTS` 下的项目；
-- 她自己用 `workshop_fs` 读/写/改，`workshop_run` 跑测试，`workshop_diff` 看 diff；
-  长命令用 `background=true` + `workshop_job` 轮询；
 - `workshop_deploy` 只用于 self：fmt/clippy/test/release → commit → main →
   supervisor → smoke；
-- 不再启动 `workshop/agent.py`；`chat-code.sh` 已删除，只保留 `chat-deploy.sh`；
-- 群聊/非主人调用被拒绝。
+- `workshop_fs` 只读；群聊/非主人调用被拒绝。
 
 ## 6. 评测：不要只看 `cargo test`
 
