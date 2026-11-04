@@ -81,6 +81,8 @@ pub const SAFE_EXACT: &[&str] = &[
     crate::search::WEB_FETCH_TOOL,
     "ask_user_question",
     "todo_write",
+    "workshop_propose",
+    "workshop_status",
     "compress",
     "decompress",
     "search_context",

@@ -48,6 +48,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$task" ] || { echo "缺少 --task" >&2; exit 2; }
+mkdir -p "$ROOT/workshop"
+LOCK="$ROOT/workshop/run.lock"
+exec 8>"$LOCK"
+if ! flock -n 8; then
+  echo "[workshop] 已有工坊/自检任务在跑" >&2
+  exit 3
+fi
 [ -d "$SOURCE" ] || { echo "缺少源码镜像 $SOURCE" >&2; exit 1; }
 [ -f "$AGENT" ] || { echo "缺少 $AGENT" >&2; exit 1; }
 

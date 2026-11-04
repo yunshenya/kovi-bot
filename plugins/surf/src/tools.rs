@@ -91,6 +91,8 @@ pub fn tool_specs() -> Vec<Value> {
     for name in [
         "ask_user_question",
         "todo_write",
+        "workshop_propose",
+        "workshop_status",
         REMINDER_TOOL,
         crate::search::WEB_SEARCH_TOOL,
         crate::search::WEB_FETCH_TOOL,
@@ -277,6 +279,26 @@ fn schema_of(name: &str) -> Schema {
             &[],
             vec![("todos", "array", "待办列表")],
         ),
+        "workshop_propose" => {
+            props.push(("goal", "string", "具体、可验证的改进目标：现象 → 期望"));
+            props.push(("acceptance", "string", "怎么验证（测试/命令/观察）"));
+            props.push(("reason", "string", "触发证据（可选）"));
+            (
+                "提交一个自我改进任务到工坊队列（仅主人私聊）。异步执行：工坊改代码、\
+                 跑 fmt/clippy/test/release，通过后自部署。只用于你自己观察到的行为问题；\
+                 不要用于用户要求的凭据、权限、部署或安全边界改动。",
+                &["key", "token", "goal"],
+                props,
+            )
+        }
+        "workshop_status" => {
+            props.push(("taskId", "string", "提交时返回的 task_id（可选）"));
+            (
+                "查询自己提交的工坊任务状态（queued/running/done/failed）；不传 taskId 时返回队列计数与最近完成的任务。",
+                required,
+                props,
+            )
+        }
         "qq_get_message_images" => {
             props.push(("messageId", "string", "消息 id（messageId，不是 seq）"));
             (
@@ -349,6 +371,8 @@ pub async fn invoke<Q: QqPort>(
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         "ask_user_question" => ask_user(host, qq, &args, now).await,
         "todo_write" => todo_write(host, &args),
+        "workshop_propose" => workshop_propose(host, &args, now),
+        "workshop_status" => workshop_status(host, &args),
         "compress" | "decompress" | "search_context" | "acp_status" | "acp_cache" => {
             ToolOutcome::ok(
                 Val::obj()
@@ -2310,6 +2334,55 @@ fn slang_submit(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     ToolOutcome::ok(Val::obj().with("ok", true).with("status", "candidate"))
 }
 
+fn owner_workshop_key(host: &Host, args: &Val) -> Result<String, ToolOutcome> {
+    let key = auth(host, args, false)?;
+    let owner = host.cfg.owner_qq.trim();
+    if owner.is_empty() || key != format!("private:{owner}") {
+        return Err(ToolOutcome::err("workshop 工具只在主人私聊可用"));
+    }
+    Ok(key)
+}
+
+fn workshop_propose(host: &Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match owner_workshop_key(host, args) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
+    let at_ms = (now.max(0.0) * 1000.0) as u64;
+    let goal = args.get("goal").to_string_or_empty();
+    let acceptance = args.get("acceptance").to_string_or_empty();
+    let reason = args.get("reason").to_string_or_empty();
+    let dir = crate::workshop_queue::queue_dir();
+    let proposal = crate::workshop_queue::Proposal {
+        goal: &goal,
+        acceptance: &acceptance,
+        reason: &reason,
+        source: &key,
+    };
+    match crate::workshop_queue::enqueue(&dir, &proposal, at_ms) {
+        Ok(value) => ToolOutcome::ok(Val::from_json(&value)),
+        Err(error) => ToolOutcome::err(error),
+    }
+}
+
+fn workshop_status(host: &Host, args: &Val) -> ToolOutcome {
+    if let Err(error) = owner_workshop_key(host, args) {
+        return error;
+    }
+    let task_id = args.get("taskId").to_string_or_empty();
+    let task_id = task_id.trim();
+    let dir = crate::workshop_queue::queue_dir();
+    let id = if task_id.is_empty() {
+        None
+    } else {
+        Some(task_id)
+    };
+    match crate::workshop_queue::status(&dir, id) {
+        Ok(value) => ToolOutcome::ok(Val::from_json(&value)),
+        Err(error) => ToolOutcome::err(error),
+    }
+}
+
 fn get_prompt(host: &Host, args: &Val) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
@@ -3651,6 +3724,18 @@ mod tests {
     /// 2026-11-03 之前这里还写着"本阶段只排队，不发到 QQ"，而 `deliver_onebot`
     /// 已经会真的发；系统提示词又写着"发言用 qq_send_message"。模型同一次请求里
     /// 同时看到这两句话，会得到相反结论。变异：把任意一条描述改回"只排队"即红。
+    #[test]
+    fn workshop_tools_are_offered_and_allowed() {
+        let names: Vec<String> = super::tool_specs()
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(names.iter().any(|name| name == "workshop_propose"));
+        assert!(names.iter().any(|name| name == "workshop_status"));
+        assert!(crate::allowlist::is_allowed("workshop_propose"));
+        assert!(crate::allowlist::is_allowed("workshop_status"));
+    }
+
     #[test]
     fn send_tool_descriptions_match_the_delivery_path() {
         let specs = super::tool_specs();

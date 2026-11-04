@@ -244,6 +244,15 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 
 2026-11-04：工坊 runner 的完整自部署路径已实测。
 
+### 5.8 已落地：聊天里主动提交（2026-11-04）
+
+- `workshop_propose`（仅主人私聊）：把目标/验收/理由写成
+  `workshop/queue/<ts>-<uuid>.json`，返回 task_id；不直接执行代码；
+- `workshop_status`：查 queued/running/done/failed，不传 id 返回计数与最近完成；
+- `queue-worker.sh`：systemd 串行消费，调 `run-host.sh`；run-host 的全局锁
+  保证与每日自检、手动 run 不并发；失败/超时进 failed，不部署；
+- 队列上限 2、同一会话 10 分钟冷却；只有主人私聊能提交，群聊调用被拒绝。
+
 ## 6. 评测：不要只看 `cargo test`
 
 `cargo test` 证明"代码自洽"，不证明"她还是她"。至少四类评测：

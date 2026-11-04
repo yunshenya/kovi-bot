@@ -58,3 +58,4 @@ pub mod v2_wait;
 pub mod wake_policy;
 pub mod wake_prompt;
 pub mod wake_trigger;
+pub(crate) mod workshop_queue;
