@@ -387,3 +387,5 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 <!-- direct completion notice deployed: 2026-11-04 -->
 
 <!-- inform-her-only watcher deployed: 2026-11-04 -->
+
+<!-- identity provenance phase 1 deployed: 2026-11-04 -->
