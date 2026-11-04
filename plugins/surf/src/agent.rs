@@ -623,7 +623,11 @@ fn account_tool(
     if outcome.sent_held {
         state.held += 1;
     }
-    if outcome.value.get("sent").to_number() > 0.0 {
+    // 只有发到**本会话**才算这一轮已经开过口。代发（qq_relay_group_message）
+    // 的 key 是目标群，不能因此吞掉回执给主人的那句文本。
+    let sent = outcome.value.get("sent").to_number() > 0.0;
+    let sent_key = outcome.value.get("key").to_string_or_empty();
+    if sent && (sent_key.is_empty() || sent_key == state.key) {
         state.sent = true;
     }
     if outcome.closed_turn {

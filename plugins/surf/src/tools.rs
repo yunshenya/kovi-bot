@@ -1160,11 +1160,10 @@ async fn relay_group_message<Q: QqPort>(
             js::num_to_string(RELAY_MAX_PER_TURN)
         ));
     }
-    if !host.conversations.contains_key(&target) {
-        let pack = host.pack.clone();
-        host.conversations
-            .insert(target.clone(), crate::social::new_conversation(&pack));
-    }
+    // **不要**为冷会话凭空建一个：内存里没有它，说明这一进程还没加载过
+    // 那个群的 runtime；建一个空壳再写回库，会把真实的历史/唤醒配置覆盖掉
+    // （2026-11-04 22:25 真踩过）。冷目标只发、不记账；它的历史由 OneBot
+    // 的补历史循环拉回来。
     if let Some(block) = rate_block(host, &target, 1.0, now) {
         return ToolOutcome::err(block);
     }
@@ -4684,6 +4683,8 @@ mod tests {
     #[tokio::test]
     async fn owner_relay_posts_in_the_named_group_and_records_it() {
         let mut host = owner_host();
+        // 模拟这个群已经加载过：只有内存里有真实状态时才记账。
+        seed_group_speaker(&mut host, "group:42", "南竹");
         let mut port = MapPort {
             deliver: true,
             ..Default::default()
@@ -4979,6 +4980,10 @@ mod tests {
         .await;
         assert!(!out.is_error, "{:?}", out.value);
         assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+        assert!(
+            !host.conversations.contains_key("group:42"),
+            "冷目标不能被凭空建一个空会话：会把库里的真实状态覆盖掉"
+        );
     }
 
     /// 旧 prompt 里的 `groupId` 仍可用；不能因为换参而把有效代发拒掉。

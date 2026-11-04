@@ -171,6 +171,71 @@ async fn a_turn_that_already_sent_through_a_tool_does_not_send_its_text_again() 
     assert_eq!(unread_len(&host, &key).await, 0);
 }
 
+/// 代发到**别的群**不等于"这一轮已经在私聊开过口"：回执必须照发。
+/// 变异：`account_tool` 里不区分 `key`，这条红。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_to_another_group_does_not_swallow_the_reply_to_the_owner() {
+    let mut host = host();
+    host.cfg.allow_groups = vec!["42".into()];
+    host.group_speakers
+        .insert("group:42".into(), vec!["南竹".into()]);
+    let (key, prompt, now) = wake(&mut host, "去南竹那个群发一句：在吗");
+    let tok = token(&host, &key);
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let mut completer = Scripted {
+        turns: vec![
+            Completion {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "1".into(),
+                    name: "qq_relay_group_message".into(),
+                    arguments: json!({
+                        "key": key,
+                        "token": tok,
+                        "group": "南竹",
+                        "message": "在吗"
+                    }),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            },
+            text_only("发了"),
+        ],
+    };
+    let report = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    let sent: Vec<(String, String)> = port
+        .sent
+        .iter()
+        .filter_map(|item| match item {
+            Outbound::Text { key, text, .. } => Some((key.clone(), text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sent.contains(&("group:42".to_string(), "在吗".to_string())),
+        "代发没出去：{sent:?}"
+    );
+    assert!(
+        sent.contains(&(key.clone(), "发了".to_string())),
+        "代发之后还要回主人一句：{sent:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_turn_sends_nothing_and_keeps_the_unread() {
     let mut host = host();

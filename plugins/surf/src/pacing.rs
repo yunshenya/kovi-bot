@@ -138,18 +138,23 @@ pub fn note_undirected(st: &mut Val) {
 }
 
 pub fn reply_check_action(st: &Val, now: f64) -> ReplyCheck {
+    // `Val::to_number` follows JS `Number()`: a missing field is NaN, and every
+    // comparison with NaN is false. Without the finite guard a conversation
+    // that never armed a check would fall through to `Fire` — that is exactly
+    // how a freshly created group conversation got a stray replyCheck wake.
     let due = st.get("replyCheckDueAt").to_number();
-    if due <= 0.0 {
+    if !due.is_finite() || due <= 0.0 {
         return ReplyCheck::Keep;
     }
     if now + 0.5 < due {
         return ReplyCheck::Keep;
     }
     let anchor = st.get("replyCheckAnchorAt").to_number();
-    if now - anchor > REPLY_CHECK_EXPIRE_MS {
+    if anchor.is_finite() && now - anchor > REPLY_CHECK_EXPIRE_MS {
         return ReplyCheck::Drop;
     }
-    if st.get("replyCheckStray").to_number() >= REPLY_STRAY_CANCEL {
+    let stray = st.get("replyCheckStray").to_number();
+    if stray.is_finite() && stray >= REPLY_STRAY_CANCEL {
         return ReplyCheck::Drop;
     }
     ReplyCheck::Fire
@@ -232,7 +237,7 @@ pub fn poll_proactive(
     suppressed: bool,
 ) -> bool {
     let next = st.get("proactiveNextCheckAt").to_number();
-    if next <= 0.0 {
+    if !next.is_finite() || next <= 0.0 {
         st.set(
             "proactiveNextCheckAt",
             Val::Num(now + PROACTIVE_CHECK_MIN_MS),
@@ -406,6 +411,13 @@ mod tests {
             .with("isSelf", false)
             .with("atSelf", at_self)
             .with("quoteTargetIsSelf", false)
+    }
+
+    /// 新鲜会话没有 replyCheck 字段时必须是 Keep。变异：去掉 `!due.is_finite()` 即红。
+    #[test]
+    fn a_state_without_reply_check_fields_stays_quiet() {
+        let st = Val::obj().with("wakeConfig", Val::obj());
+        assert_eq!(reply_check_action(&st, 1_000_000.0), ReplyCheck::Keep);
     }
 
     #[test]
