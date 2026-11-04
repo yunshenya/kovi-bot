@@ -47,17 +47,24 @@ else
     exit 3
 fi
 
-# 她的工作区：脏或带本地提交时保持现场，只在能快进时动它。
+# 她的工作区：先 fetch 再判祖先关系（新 main 的对象要先到工作区仓库里），
+# 脏或带本地提交时保持现场，只在能快进（或已备份）时动它。
 if [ -d "$WORKSPACE/.git" ]; then
     if [ -n "$(git -C "$WORKSPACE" status --porcelain)" ]; then
         log "self 工作区有未提交改动，跳过快进"
         exit 0
     fi
-    if ! git -C "$WORKSPACE" merge-base --is-ancestor "$(git -C "$WORKSPACE" rev-parse HEAD)" "$target"; then
-        log "self 工作区有本地提交，跳过快进（现场保留）"
-        exit 0
-    fi
     git -C "$WORKSPACE" fetch --quiet origin
+    head="$(git -C "$WORKSPACE" rev-parse HEAD)"
+    if ! git -C "$WORKSPACE" merge-base --is-ancestor "$head" "$target"; then
+        if [ "$BOOTSTRAP" = 1 ] && git --git-dir="$SOURCE" for-each-ref --contains "$head" \
+            --format='%(refname:short)' refs/heads | grep -qv '^main$'; then
+            log "bootstrap：工作区 HEAD ${head:0:9} 已备份在 source.git 分支，允许移动"
+        else
+            log "self 工作区有本地提交，跳过快进（现场保留）"
+            exit 0
+        fi
+    fi
     git -C "$WORKSPACE" reset --hard --quiet "origin/main"
     log "self 工作区快进到 $(git -C "$WORKSPACE" rev-parse --short HEAD)"
 fi
