@@ -366,3 +366,5 @@ B 下这份清单不是强制边界；把它当"她自己的价值观/习惯"可
 <!-- owner polling 200 deployed: 2026-11-04 -->
 
 <!-- computer + coding agent deployed: 2026-11-04 -->
+
+<!-- background watcher deployed: 2026-11-04 -->
