@@ -192,7 +192,9 @@ fn arguments_parse_error(raw: &str) -> String {
 /// Only JSON punctuation is printed as itself; letters, digits and non-ASCII
 /// characters are reduced to a class name.
 fn parse_error_window(raw: &str) -> Vec<String> {
-    const RADIUS: usize = 4;
+    // Wide enough to show the whole local structure (keys, punctuation,
+    // positions of barewords); content is still reduced to classes.
+    const RADIUS: usize = 40;
     let error = match serde_json::from_str::<Map<String, Value>>(raw) {
         Ok(_) => return Vec::new(),
         Err(error) => error,
