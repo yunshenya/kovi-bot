@@ -310,6 +310,22 @@ fn schema_of(name: &str) -> Schema {
                 props,
             )
         }
+        "web_search" => (
+            "搜索互联网。query 是搜索词；limit 是结果数（1-10，默认 5）。返回标题、链接和摘要。",
+            &["query"],
+            vec![
+                ("query", "string", "搜索词"),
+                ("limit", "integer", "结果数 1-10，默认 5"),
+            ],
+        ),
+        "web_fetch" => (
+            "抓取一个公开网页的正文。url 必须是 http(s) 地址；maxChars 是正文上限（500-20000）。",
+            &["url"],
+            vec![
+                ("url", "string", "要抓取的公开网页 URL"),
+                ("maxChars", "integer", "正文上限 500-20000"),
+            ],
+        ),
         "qq_get_message_images" => {
             props.push(("messageId", "string", "消息 id（messageId，不是 seq）"));
             (
@@ -3767,6 +3783,30 @@ mod tests {
     /// 2026-11-03 之前这里还写着"本阶段只排队，不发到 QQ"，而 `deliver_onebot`
     /// 已经会真的发；系统提示词又写着"发言用 qq_send_message"。模型同一次请求里
     /// 同时看到这两句话，会得到相反结论。变异：把任意一条描述改回"只排队"即红。
+    #[test]
+    fn web_tools_declare_their_real_parameters() {
+        let specs = super::tool_specs();
+        for (name, param) in [("web_search", "query"), ("web_fetch", "url")] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec["function"]["name"] == name)
+                .unwrap_or_else(|| panic!("{name} 未注册"));
+            let required = &spec["function"]["parameters"]["required"];
+            assert!(
+                required
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|value| value == param)),
+                "{name} 的 required 必须包含 {param}: {required:?}"
+            );
+            assert!(
+                spec["function"]["parameters"]["properties"]
+                    .get(param)
+                    .is_some(),
+                "{name} 的 properties 必须声明 {param}"
+            );
+        }
+    }
+
     #[test]
     fn workshop_tools_are_offered_and_allowed() {
         let names: Vec<String> = super::tool_specs()
