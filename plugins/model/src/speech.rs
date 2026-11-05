@@ -28,6 +28,7 @@ pub(crate) struct SpeechClient {
     http: reqwest::Client,
     asr_url: String,
     asr_preview_url: String,
+    vad_url: String,
     tts_url: String,
     tts_sample_rate: u32,
     asr_timeout: Duration,
@@ -57,6 +58,7 @@ impl SpeechClient {
             http,
             asr_url: String::new(),
             asr_preview_url: String::new(),
+            vad_url: String::new(),
             tts_url: tts_url.to_owned(),
             tts_sample_rate,
             asr_timeout: Duration::from_secs(tts_timeout_secs.max(1)),
@@ -77,6 +79,7 @@ impl SpeechClient {
             http,
             asr_url: config.asr_url().to_owned(),
             asr_preview_url: config.asr_preview_url().to_owned(),
+            vad_url: config.vad_url().to_owned(),
             tts_url: config.tts_url().to_owned(),
             tts_sample_rate: config.tts_sample_rate(),
             asr_timeout: Duration::from_secs(config.asr_timeout_secs()),
@@ -164,6 +167,35 @@ impl SpeechClient {
             .await
             .map_err(|error| anyhow::anyhow!("预览识别返回了非法 JSON: {error}"))?;
         Ok(payload.text.trim().to_owned())
+    }
+
+    /// 整段语音活动检测：这段音频里到底有没有人声。
+    ///
+    /// 只做预筛，不参与实时判定——服务不可用时返回 `Ok(true)`（放行），
+    /// 不能因为过滤器挂了就听不见人。
+    pub(crate) async fn vad(&self, pcm: &[u8], sample_rate: u32) -> anyhow::Result<bool> {
+        if self.vad_url.is_empty() || pcm.is_empty() {
+            return Ok(true);
+        }
+        let body = pcm_to_wav(pcm, sample_rate);
+        let response = self
+            .http
+            .post(&self.vad_url)
+            .header(reqwest::header::CONTENT_TYPE, "audio/wav")
+            .timeout(Duration::from_millis(800))
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("VAD 请求失败: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("VAD 返回 HTTP {}", status.as_u16()));
+        }
+        let payload: VadResponse = response
+            .json()
+            .await
+            .map_err(|error| anyhow::anyhow!("VAD 返回了非法 JSON: {error}"))?;
+        Ok(payload.speech)
     }
 
     /// 开始合成一句话，返回可以逐块读取的流。
@@ -262,6 +294,12 @@ impl SpeechStream {
             Err(error) => Err(anyhow::anyhow!("读取合成音频失败: {error}")),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct VadResponse {
+    #[serde(default)]
+    speech: bool,
 }
 
 #[derive(Debug, Deserialize)]

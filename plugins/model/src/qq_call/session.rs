@@ -566,6 +566,20 @@ async fn respond_once(
     barge: &BargeSignal,
     ended: &AtomicBool,
 ) -> anyhow::Result<()> {
+    let sample_rate = runtime.config.capture_sample_rate();
+    // VAD 预筛：键盘声、咳嗽、电视声经常被 ASR 补全成一句像话的短句，
+    // 然后得到一次莫名其妙的回复。先问一句「这段有没有人声」。
+    match runtime.speech.vad(pcm, sample_rate).await {
+        Ok(false) => {
+            info!("[qq_call] VAD 判定这段不是人声，跳过");
+            return Ok(());
+        }
+        Ok(true) => {}
+        Err(error) => {
+            // 预筛失败就放行：过滤器挂了不能连人话也听不见。
+            debug!("[qq_call] VAD 不可用（放行）: {error}");
+        }
+    }
     let text = runtime
         .speech
         .transcribe(pcm, runtime.config.capture_sample_rate())

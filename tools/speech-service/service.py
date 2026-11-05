@@ -258,8 +258,15 @@ class SpeechEngine:
         self._seed_rate = 24_000
         self._volc_key = ""
         self._volc_appid = ""
+        self._vad_model = ""
 
     def load(self) -> None:
+        vad_model = self.args.vad_model.strip()
+        if vad_model and Path(vad_model).is_file():
+            self._vad_model = vad_model
+            LOGGER.info("加载 VAD 模型: %s", vad_model)
+        elif vad_model:
+            LOGGER.warning("VAD 模型不存在，/v1/vad 将不可用: %s", vad_model)
         if self.args.asr_dir.strip():
             import sherpa_onnx
 
@@ -442,6 +449,47 @@ class SpeechEngine:
             stream.accept_waveform(rate, samples)
             self._asr.decode_stream(stream)
             return str(stream.result.text).strip()
+
+    def vad_ready(self) -> bool:
+        return bool(self._vad_model)
+
+    def detect_speech(self, wav_bytes: bytes) -> bool:
+        """整段音频里有没有人声（Silero VAD）。
+
+        只回答「这段是不是语音」：调用方用它把噪声、咳嗽、键盘声挡在 ASR 之前。
+        每次请求新建 detector——它带状态，复用会把上一段的状态带进来。
+        """
+        if not self._vad_model:
+            raise ValueError("未配置 VAD 模型")
+        with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+            channels = handle.getnchannels()
+            width = handle.getsampwidth()
+            rate = handle.getframerate()
+            frames = handle.readframes(handle.getnframes())
+        if width != 2:
+            raise ValueError(f"只支持 16 位 PCM，收到 {width * 8} 位")
+        if channels != 1:
+            raise ValueError(f"只支持单声道，收到 {channels} 声道")
+        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return False
+        if rate != 16_000:
+            samples = resample(samples, rate, 16_000)
+        import sherpa_onnx
+
+        config = sherpa_onnx.VadModelConfig()
+        config.silero_vad.model = self._vad_model
+        config.silero_vad.threshold = 0.5
+        config.silero_vad.min_silence_duration = 0.25
+        config.silero_vad.min_speech_duration = 0.25
+        config.sample_rate = 16_000
+        seconds = max(1, int(len(samples) / 16_000) + 1)
+        detector = sherpa_onnx.VoiceActivityDetector(
+            config, buffer_size_in_seconds=seconds
+        )
+        detector.accept_waveform(samples)
+        detected = detector.is_speech_detected
+        return bool(detected() if callable(detected) else detected)
 
     def synthesize(
         self,
@@ -872,6 +920,7 @@ class Handler(BaseHTTPRequestHandler):
             "asr": engine.asr_ready,
             "tts": engine.ready,
             "tts_sample_rate": engine.sample_rate,
+            "vad": engine.vad_ready,
             "tts_kind": engine.args.tts_kind,
             "tts_speaker": engine.args.tts_speaker,
         }
@@ -888,6 +937,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_asr()
             elif path == "/v1/asr/preview":
                 self._handle_asr(preview=True)
+            elif path == "/v1/vad":
+                self._handle_vad()
             elif path == "/v1/tts":
                 self._handle_tts()
             else:
@@ -925,6 +976,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError(f"预览音频不能超过 {PREVIEW_MAX_SECONDS:.0f} 秒")
         text = self.engine.transcribe(body)
         self._send_json(HTTPStatus.OK, {"text": text})
+
+    def _handle_vad(self) -> None:
+        body = self._read_body()
+        self._send_json(HTTPStatus.OK, {"speech": self.engine.detect_speech(body)})
 
     def _handle_tts(self) -> None:
         body = self._read_body()
@@ -991,6 +1046,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=6120)
     parser.add_argument("--threads", type=int, default=2, help="ONNX Runtime 线程数")
     parser.add_argument("--asr-dir", default="", help="SenseVoice 模型目录；只测 TTS 时可省略")
+    parser.add_argument("--vad-model", default="", help="Silero VAD ONNX 模型；配了才提供 /v1/vad")
     parser.add_argument("--asr-language", default="zh", help="识别语言（auto/zh/en/ja/ko/yue）")
     parser.add_argument(
         "--tts-kind",

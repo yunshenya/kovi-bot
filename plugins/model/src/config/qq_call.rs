@@ -53,6 +53,8 @@ pub struct QqCallConfig {
     asr_url: String,
     /// 打断预览识别地址；空字符串表示不启用预览门控。
     asr_preview_url: String,
+    /// 语音活动检测地址；空字符串表示不启用 VAD 预筛。
+    vad_url: String,
     /// 单次识别超时。
     asr_timeout_secs: u64,
     /// 语音服务合成地址。
@@ -173,6 +175,10 @@ impl QqCallConfig {
         &self.asr_preview_url
     }
 
+    pub fn vad_url(&self) -> &str {
+        &self.vad_url
+    }
+
     pub fn asr_timeout_secs(&self) -> u64 {
         self.asr_timeout_secs
     }
@@ -245,6 +251,9 @@ impl QqCallConfig {
         require_loopback("qq_call.asr_url", &self.asr_url)?;
         if !self.asr_preview_url.trim().is_empty() {
             require_loopback("qq_call.asr_preview_url", &self.asr_preview_url)?;
+        }
+        if !self.vad_url.trim().is_empty() {
+            require_loopback("qq_call.vad_url", &self.vad_url)?;
         }
         require_loopback("qq_call.tts_url", &self.tts_url)?;
         let env_name = self.bridge_token_env.trim();
@@ -356,6 +365,7 @@ impl Default for QqCallConfig {
             // 默认关闭：短窗口上 SenseVoice 不稳定，提前停容易误伤；
             // 需要时显式填 http://127.0.0.1:6120/v1/asr/preview。
             asr_preview_url: String::new(),
+            vad_url: "http://127.0.0.1:6120/v1/vad".to_string(),
             asr_timeout_secs: 10,
             tts_url: "http://127.0.0.1:6120/v1/tts".to_string(),
             tts_sample_rate: 24_000,

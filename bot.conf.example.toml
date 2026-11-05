@@ -306,6 +306,9 @@ asr_timeout_secs = 10
 # （「你好」会识别成「没有」，纯静音会识别成「没。」），提前打断容易误伤。
 # 想试的话填 http://127.0.0.1:6120/v1/asr/preview，并接受误停风险。
 asr_preview_url = ""
+# VAD 预筛（Silero VAD）：整段语音先判断有没有人声，噪声直接丢弃。
+# 留空表示不启用；服务端要带 --vad-model 启动才提供 /v1/vad。
+vad_url = "http://127.0.0.1:6120/v1/vad"
 tts_url = "http://127.0.0.1:6120/v1/tts"
 tts_sample_rate = 24000
 tts_timeout_secs = 20
