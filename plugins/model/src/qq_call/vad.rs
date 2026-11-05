@@ -59,6 +59,8 @@ pub(crate) struct Segmenter {
     min_utterance_ms: u64,
     min_speech_ms: u64,
     noise_floor: f32,
+    /// 播放期间额外抬高的起录门槛（dB）；`0` 表示不抬高。
+    onset_gate_db: f32,
     pre_roll: VecDeque<Vec<u8>>,
     recent_voice: VecDeque<bool>,
     recording: Vec<Vec<u8>>,
@@ -91,6 +93,7 @@ impl Segmenter {
             min_utterance_ms,
             min_speech_ms,
             noise_floor: INITIAL_NOISE_FLOOR_DBFS,
+            onset_gate_db: 0.0,
             pre_roll: VecDeque::with_capacity(PRE_ROLL_FRAMES),
             recent_voice: VecDeque::with_capacity(ONSET_WINDOW_FRAMES),
             recording: Vec::new(),
@@ -122,6 +125,15 @@ impl Segmenter {
         self.soft_notified = false;
     }
 
+    /// 播放期间抬高起录门槛（dB）；`0` 表示不抬高。
+    ///
+    /// 只影响「开始录音」，不影响打断判定：对端外放绕回来的声音通常只比
+    /// 播放电平低十几 dB，不抬高会把回声当成一句话录下来；而真打断仍然
+    /// 按原阈值走，不会因此失效。
+    pub(crate) fn set_onset_gate(&mut self, db: f32) {
+        self.onset_gate_db = db.max(0.0);
+    }
+
     /// 送入一帧定长 PCM（单声道 S16LE）。
     pub(crate) fn push(&mut self, frame: &[u8]) -> FrameOutcome {
         let mut outcome = FrameOutcome::default();
@@ -129,13 +141,14 @@ impl Segmenter {
         let threshold =
             (self.noise_floor + VOICE_MARGIN_DB).clamp(MIN_THRESHOLD_DBFS, MAX_THRESHOLD_DBFS);
         let voiced = dbfs >= threshold;
+        let onset_voiced = dbfs >= threshold + self.onset_gate_db;
         if !voiced && dbfs < NOISE_FLOOR_CEILING_DBFS {
             self.noise_floor = self.noise_floor * NOISE_FLOOR_DECAY + dbfs * NOISE_FLOOR_GAIN;
         }
 
         if self.recording.is_empty() {
             push_bounded(&mut self.pre_roll, frame.to_vec(), PRE_ROLL_FRAMES);
-            push_bounded(&mut self.recent_voice, voiced, ONSET_WINDOW_FRAMES);
+            push_bounded(&mut self.recent_voice, onset_voiced, ONSET_WINDOW_FRAMES);
             if self.recent_voice.len() == ONSET_WINDOW_FRAMES
                 && self.recent_voice.iter().filter(|value| **value).count() >= ONSET_VOICED_FRAMES
             {
@@ -311,6 +324,30 @@ mod tests {
         assert_eq!(soft, 1, "600 ms 内软打断只该触发一次");
         assert!(preview_len > 0, "软打断要带一段预览音频");
         assert_eq!(hard, 0, "600 ms 还不到 1.2 秒硬打断");
+    }
+
+    #[test]
+    fn onset_gate_blocks_quiet_echo_until_cleared() {
+        let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 10, 15_000, 700, 450);
+        for _ in 0..16 {
+            segmenter.push(&silent_frame());
+        }
+        // 约 -38 dBFS：正常阈值（-48）下能起录，抬高 12 dB 后不够。
+        segmenter.set_onset_gate(12.0);
+        for _ in 0..40 {
+            segmenter.push(&loud_frame(400));
+        }
+        assert!(!segmenter.recording(), "抬门槛后 -38 dBFS 的回声不该起录");
+
+        segmenter.set_onset_gate(0.0);
+        let mut utterance = None;
+        for _ in 0..60 {
+            utterance = utterance.or(segmenter.push(&loud_frame(400)).utterance);
+        }
+        for _ in 0..24 {
+            utterance = utterance.or(segmenter.push(&silent_frame()).utterance);
+        }
+        assert!(utterance.is_some(), "门槛清掉后同样的音量应正常起录并切句");
     }
 
     #[test]

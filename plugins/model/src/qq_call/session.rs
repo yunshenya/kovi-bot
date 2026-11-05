@@ -45,10 +45,14 @@ pub(crate) struct CallOutcome {
 ///
 /// `epoch` 用来丢弃过期的预览结果：每次开始播放都会推进 epoch，在途的识别
 /// 回来时 epoch 已变，就不会误停下一轮。
+///
+/// `speaking` 只在真正往播放流写音频时为真（合成等待期间不算）。采集链据此
+/// 抬高起录门槛，挡住对端外放绕回来的回声。
 pub(crate) struct BargeSignal {
     hard: AtomicBool,
     word: AtomicBool,
     epoch: AtomicU64,
+    speaking: AtomicBool,
 }
 
 impl BargeSignal {
@@ -57,6 +61,7 @@ impl BargeSignal {
             hard: AtomicBool::new(false),
             word: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
+            speaking: AtomicBool::new(false),
         }
     }
 
@@ -85,6 +90,117 @@ impl BargeSignal {
     fn interrupted(&self) -> bool {
         self.hard.load(Ordering::Relaxed) || self.word.load(Ordering::Relaxed)
     }
+
+    fn set_speaking(&self, value: bool) {
+        self.speaking.store(value, Ordering::Relaxed);
+    }
+
+    /// 她此刻是否正在往播放流里写音频。
+    pub(crate) fn speaking(&self) -> bool {
+        self.speaking.load(Ordering::Relaxed)
+    }
+}
+
+/// 写播放流期间把 `speaking` 置位，离开作用域自动清掉。
+struct SpeakingGuard<'a>(&'a BargeSignal);
+
+impl Drop for SpeakingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_speaking(false);
+    }
+}
+
+/// 最近几轮对方说的话，用来识别「同一句被处理了两次」。
+///
+/// 电话链路没有回声消除：她播报时，对端外放的声音会从对方麦克风传回来，
+/// 被 ASR 识别成一句像样的问句（实测「能听懂呀」会被补全成「能不能听懂？」），
+/// 于是同一句话得到两次回复。逐字相同是最典型的形态，这里只抓这种。
+struct RecentUtterances {
+    entries: std::sync::Mutex<Vec<(Instant, String)>>,
+}
+
+/// 去重窗口：超过这个时间的相同句子视为对方真的又问了一遍。
+const REPEAT_WINDOW: Duration = Duration::from_secs(15);
+/// bigram Jaccard 相似度阈值。识别错一两个字仍然算重复。
+const REPEAT_SIMILARITY: f32 = 0.85;
+/// 她正在播报时，起录门槛额外抬高多少 dB。
+///
+/// 12 dB 是折中：对端外放绕回来的回声通常比播放电平低 10~20 dB，挡得住
+/// 大部分；抬得再高会把正常音量的插话也挡掉。真打断仍走 1.2 秒的硬阈值，
+/// 不受这个门槛影响。
+const ECHO_ONSET_GATE_DB: f32 = 12.0;
+
+impl RecentUtterances {
+    fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 这句话和最近 15 秒内的某句几乎一样吗？一样就返回 true，不登记。
+    ///
+    /// 短句（少于 4 个字）不参与：对方真的会连着问「喂？」「在吗？」，
+    /// 把追问吞掉比多回一次糟得多。
+    fn is_repeat(&self, text: &str) -> bool {
+        let normalized = normalize_utterance(text);
+        if normalized.chars().count() < 4 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|(at, _)| now.duration_since(*at) < REPEAT_WINDOW);
+        let repeated = guard
+            .iter()
+            .any(|(_, previous)| similar_text(&normalize_utterance(previous), &normalized));
+        if !repeated {
+            guard.push((now, text.to_owned()));
+        }
+        repeated
+    }
+}
+
+/// 去掉空白与标点，只留下字本身再比较。
+fn normalize_utterance(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_whitespace() && !is_preview_punctuation(*ch))
+        .collect()
+}
+
+/// 两句是不是「同一句」。判据只有一条：整句几乎一样，或短的那句被长的
+/// 完整包含且占比够高；再兜一层字符 bigram 相似度，容忍个别错字。
+fn similar_text(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let short_len = short.chars().count();
+    let long_len = long.chars().count();
+    if short_len < 4 {
+        return false;
+    }
+    if long.contains(short) && short_len * 4 >= long_len * 3 {
+        return true;
+    }
+    let a_grams = bigrams(a);
+    let b_grams = bigrams(b);
+    if a_grams.is_empty() || b_grams.is_empty() {
+        return false;
+    }
+    let shared = a_grams.iter().filter(|gram| b_grams.contains(gram)).count();
+    let union = a_grams.len() + b_grams.len() - shared;
+    union > 0 && (shared as f32 / union as f32) >= REPEAT_SIMILARITY
+}
+
+fn bigrams(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(2).map(|pair| pair.iter().collect()).collect()
 }
 
 /// 预览识别的判定结果。
@@ -268,6 +384,8 @@ pub(crate) async fn run_call(
     let (utterances, receiver) = mpsc::channel::<Vec<u8>>(JOB_QUEUE);
     // 两段语音之间补 200 ms 静音，合并后交给同一次识别。
     let merge_gap = vec![0u8; (config.capture_sample_rate() as usize * 2) / 5];
+    // 回声去重：这一通电话里对方已经说过的句子。
+    let recent_utterances = RecentUtterances::new();
     let responder = {
         let config = Arc::clone(&config);
         let speech = Arc::clone(&speech);
@@ -310,6 +428,7 @@ pub(crate) async fn run_call(
                             speech: &speech,
                             config: &config,
                             bridge: &bridge,
+                            recent: &recent_utterances,
                         };
                         if let Err(error) =
                             respond_once(&runtime, peer, &name, &merged, &barge, &ended).await
@@ -368,6 +487,13 @@ pub(crate) async fn run_call(
         let frame = kovi::tokio::time::timeout(Duration::from_millis(1_000), capture.next_frame());
         match frame.await {
             Ok(Ok(bytes)) => {
+                // 她正在播报时抬高起录门槛：对端外放绕回来的声音电平通常只比
+                // 播放低十几 dB，不挡就会被当成一句话录下来，得到两次回复。
+                segmenter.set_onset_gate(if barge.speaking() {
+                    ECHO_ONSET_GATE_DB
+                } else {
+                    0.0
+                });
                 let outcome = segmenter.push(bytes);
                 if outcome.soft_started
                     && let Some(preview) = outcome.preview
@@ -427,6 +553,8 @@ struct CallRuntime<'a> {
     speech: &'a Arc<SpeechClient>,
     config: &'a QqCallConfig,
     bridge: &'a Arc<BridgeClient>,
+    /// 去重用：这一通电话里对方已经说过的句子。
+    recent: &'a RecentUtterances,
 }
 
 /// 一轮：识别 → 回合 → 播放。
@@ -452,6 +580,16 @@ async fn respond_once(
         text.chars().count(),
         truncate(text, 120)
     );
+
+    // 她播报时对端外放的声音会绕回来，被识别成一句像样的问句；同一句在
+    // 15 秒内第二次出现，按回声处理，不再回一轮。
+    if runtime.recent.is_repeat(text) {
+        info!(
+            "[qq_call] 跳过重复语音（多半是对端回声）: {}",
+            truncate(text, 60)
+        );
+        return Ok(());
+    }
 
     let Some(reply) = crate::surf_entry::run_call_turn(peer, name, text, runtime.bridge).await
     else {
@@ -598,11 +736,15 @@ fn spawn_preview(
 }
 
 /// 把一条合成流写进播放流，直到读完或被打断。
+///
+/// 只在真正写音频时才把 `speaking` 置位：合成等待期间采集链不该被
+/// 回声门槛限制，否则对方在等首包时说的话会被吞掉。
 async fn pump(
     playback: &mut Playback,
     stream: &mut crate::speech::SpeechStream,
     barge: &BargeSignal,
 ) -> anyhow::Result<()> {
+    let mut speaking: Option<SpeakingGuard<'_>> = None;
     loop {
         if barge.interrupted() {
             info!("[qq_call] 对方插话，打断播放");
@@ -613,10 +755,16 @@ async fn pump(
             .await
             .map_err(|error| anyhow::anyhow!("读取合成音频失败: {error}"))?
         {
-            Some(chunk) => playback
-                .write(&chunk)
-                .await
-                .map_err(|error| anyhow::anyhow!("写入播放流失败: {error}"))?,
+            Some(chunk) => {
+                if speaking.is_none() {
+                    barge.set_speaking(true);
+                    speaking = Some(SpeakingGuard(barge));
+                }
+                playback
+                    .write(&chunk)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("写入播放流失败: {error}"))?;
+            }
             None => return Ok(()),
         }
     }
@@ -807,5 +955,40 @@ mod tests {
                 "换气停顿应在 80~220 ms，实际 {gap}"
             );
         }
+    }
+
+    #[test]
+    fn repeated_utterance_is_detected() {
+        let recent = super::RecentUtterances::new();
+        assert!(!recent.is_repeat("能不能听懂？"));
+        assert!(recent.is_repeat("能不能听懂？"), "逐字重复应被识别为回声");
+    }
+
+    #[test]
+    fn one_word_recognition_drift_still_counts_as_repeat() {
+        let recent = super::RecentUtterances::new();
+        assert!(!recent.is_repeat("今天天气不错"));
+        assert!(
+            recent.is_repeat("今天天气不错呀"),
+            "只多一个语气词仍算同一句"
+        );
+    }
+
+    #[test]
+    fn different_questions_are_not_deduped() {
+        let recent = super::RecentUtterances::new();
+        assert!(!recent.is_repeat("能不能听懂？"));
+        assert!(
+            !recent.is_repeat("不是怎么一直重复啊"),
+            "措辞不同就是新问题"
+        );
+        assert!(!recent.is_repeat("你怎么一直重复？"));
+    }
+
+    #[test]
+    fn short_utterances_never_deduped() {
+        let recent = super::RecentUtterances::new();
+        assert!(!recent.is_repeat("喂？"));
+        assert!(!recent.is_repeat("喂？"), "短追问不参与去重");
     }
 }
