@@ -117,7 +117,7 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
                 continue;
             }
             if let Some((at, digits)) = qq_digits(&text) {
-                if let Some(nick) = nicks.get(&digits) {
+                if let Some(nick) = nicks.get(&digits).map(|nick| clean_nick(nick)) {
                     let end = at + digits.len();
                     let replaced = format!("{}（{}）{}", &text[..end], nick, &text[end..]);
                     record.set("text", Val::str(replaced));
@@ -274,6 +274,13 @@ fn legacy_json_line(text: &str) -> Option<(String, String)> {
     Some((nick, body))
 }
 
+/// legacy 昵称里常带「：」「:」结尾（`# 阿猫 # 奇妙的人生之旅 ：`），再拼一个
+/// 冒号就成了「：：」。
+fn clean_nick(nick: &str) -> &str {
+    nick.trim_end_matches(['：', ':', ' ', '\u{3000}'])
+        .trim_start()
+}
+
 /// `QQ=123` → `123`（数字串），给昵称索引与占位符替换用。
 fn qq_digits(text: &str) -> Option<(usize, String)> {
     let start = text.find("QQ=")? + "QQ=".len();
@@ -359,9 +366,9 @@ fn record_line(record: &Val, platform: &str, full: bool) -> String {
             body
         );
     }
-    if !record.get("speaker").truthy() && !legacy_nick.is_empty() && !record.get("isSelf").is_true()
-    {
-        body = format!("{legacy_nick}：{body}");
+    let nick = clean_nick(&legacy_nick).to_string();
+    if !record.get("speaker").truthy() && !nick.is_empty() && !record.get("isSelf").is_true() {
+        body = format!("{nick}：{body}");
     }
     if record.get("botReply").truthy() {
         let reply = redact_for_memory(
@@ -991,6 +998,15 @@ mod tests {
         let line = record_line(&legacy_record("conversation", text, "clear"), "qq", false);
         assert!(line.contains("云深不知处：你好"), "{line}");
         assert!(!line.contains("发送者"), "原始 JSON 不该露出来：{line}");
+    }
+
+    #[test]
+    fn a_nickname_ending_in_a_colon_does_not_double_it() {
+        let text =
+            "[00:00:00] 群成员 QQ=935191 群名片=\"\" QQ昵称=\"阿猫 ：\": 看这个提示词没少挨骂吧";
+        let line = record_line(&legacy_record("conversation", text, "clear"), "qq", false);
+        assert!(line.contains("阿猫：看这个提示词"), "{line}");
+        assert!(!line.contains("：："), "{line}");
     }
 
     #[test]
