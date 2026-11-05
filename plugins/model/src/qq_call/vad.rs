@@ -150,7 +150,11 @@ impl Segmenter {
         // 但「对方插话」仍要能判定——否则就是两个声音同时说话的双讲。
         // 打断比普通 VAD 更严：要连续、且比阈值高 4 dB 的人声，这样
         // “嗯/哎/对”这类软回应的短音不会把她截停。
-        if dbfs >= threshold + BARGE_MARGIN_DB {
+        // 播放期打断门槛跟着起录门槛一起抬高：对端外放绕回来的声音常常
+        // 正好落在这两个门槛之间——起录被挡住、打断却照样触发，结果她
+        // 每说几秒就被自己打断一次，然后道歉、再说、再被打断。
+        let barge_threshold = threshold + BARGE_MARGIN_DB + self.onset_gate_db;
+        if dbfs >= barge_threshold {
             self.barge_frames += 1;
         } else {
             self.barge_frames = 0;
@@ -334,19 +338,28 @@ mod tests {
     }
 
     #[test]
-    fn barge_fires_even_when_onset_is_gated() {
+    fn playback_gate_suppresses_echo_barge_until_cleared() {
         let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 10, 15_000, 700, 450);
         for _ in 0..16 {
             segmenter.push(&silent_frame());
         }
-        // 门槛抬到 -18 dBFS：-20.8 dBFS 的人声起不了录，但打断判定不受影响。
-        segmenter.set_onset_gate(30.0);
+        // 她正在播报：门槛 12 dB。500 幅度约 -36.3 dBFS，低于 -32 的打断
+        // 门槛——这是「对端外放绕回来的回声」，既不该起录，也不该打断。
+        segmenter.set_onset_gate(12.0);
         let mut hard = false;
         for _ in 0..45 {
-            hard |= segmenter.push(&loud_frame(3_000)).speech_started;
+            hard |= segmenter.push(&loud_frame(500)).speech_started;
         }
-        assert!(hard, "起录被门槛挡住时，打断仍然必须能触发");
-        assert!(!segmenter.recording(), "门槛期间不该起录");
+        assert!(!hard, "播放期的低电平回声不该打断她自己");
+        assert!(!segmenter.recording(), "播放期不该起录");
+
+        // 播放结束、门槛清零：同样的音量必须能正常打断。
+        segmenter.set_onset_gate(0.0);
+        let mut hard = false;
+        for _ in 0..45 {
+            hard |= segmenter.push(&loud_frame(500)).speech_started;
+        }
+        assert!(hard, "门槛清掉后，同样的音量必须能打断");
     }
 
     #[test]
