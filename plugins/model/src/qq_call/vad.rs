@@ -223,6 +223,25 @@ mod tests {
     }
 
     #[test]
+    fn short_noise_does_not_barge_but_sustained_speech_does() {
+        let mut segmenter = Segmenter::new(FRAME_MS, 18, 18, 15_000, 700, 450);
+        for _ in 0..16 {
+            segmenter.push(&silent_frame());
+        }
+        let mut started = false;
+        // 300 ms 的响声：足够起录，但不够 18 帧，不应该打断。
+        for _ in 0..10 {
+            started |= segmenter.push(&loud_frame(8_000)).speech_started;
+        }
+        assert!(!started, "300 ms 的短噪声不应打断 TTS");
+        // 再持续 300 ms，累计跨过 540 ms，才允许打断。
+        for _ in 0..10 {
+            started |= segmenter.push(&loud_frame(8_000)).speech_started;
+        }
+        assert!(started, "持续人声应触发打断");
+    }
+
+    #[test]
     fn speech_then_silence_yields_one_utterance() {
         let mut segmenter = segmenter();
         let mut utterance = None;
