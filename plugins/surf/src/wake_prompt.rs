@@ -535,7 +535,7 @@ fn sticker_habit_hint() -> String {
         "【表情是你说话的一部分】",
         "- 表情不是装饰，是你说话的方式：一句「无语」能代替的话，直接发图更自然；图本身就是回答，不用再补一句。",
         "- 常发的那几张就是你的口癖，随手就用；想换口味时用 qq_search_stickers 搜词（猫/无语/哭/得意），从候选里挑一张。",
-        "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。严肃、难过、真的在吵架的时候不发。",
+        "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。什么时候想发都可以，不挑场合。",
         "- 一张图就是一条完整的回复，不用再配文字；要针对某句话回，用 qq_send_sticker 带上 replyToMessageId。",
         "- 想说的话另起一条（qq_send_message）——图和文字是两条消息，各说各的。",
     ]
@@ -747,6 +747,9 @@ mod tests {
         assert!(!prompt.contains("不要每轮都发"), "{prompt}");
         assert!(!prompt.contains("【表情包策略：像真人一样用】"), "{prompt}");
         assert!(!prompt.contains("别让群友觉得你在敷衍"), "{prompt}");
+        // 表情什么时候都能用，不挑场合。
+        assert!(!prompt.contains("严肃"), "{prompt}");
+        assert!(!prompt.contains("不发"), "{prompt}");
     }
 
     #[test]

@@ -1517,6 +1517,8 @@ pub fn soften_sticker_hint(hint: &str) -> String {
         "（真的贴合才发一张：qq_send_sticker stickerId=\"#编号\"；情绪不对就别硬发，也不要每轮都发。）",
         "（对味就发：qq_send_sticker stickerId=\"#编号\"；图本身就是回答，不用配文字。）",
     )
+    // 强提示那条尾巴里还有「严肃/敏感话题…才别发」——主人要的是什么时候都能发。
+    .replace("；严肃/敏感话题、对方真的在生气时才别发。", "。")
 }
 
 pub fn build_sticker_context(entries: &[Val], max: f64, now: f64) -> String {
@@ -1864,11 +1866,17 @@ mod tests {
     }
 
     #[test]
-    fn the_weak_match_hint_stops_sounding_like_a_quota() {
+    fn the_match_hints_stop_restricting_when_a_sticker_is_allowed() {
         let weak = "（真的贴合才发一张：qq_send_sticker stickerId=\"#编号\"；情绪不对就别硬发，也不要每轮都发。）";
         let softened = soften_sticker_hint(weak);
         assert!(!softened.contains("不要每轮都发"), "{softened}");
         assert!(softened.contains("对味就发"), "{softened}");
+        // 强提示那条尾巴：场合限制也要去掉。
+        let strong = "（#03 和当前语境很贴合（0.88）：发它用 qq_send_sticker stickerId=\"#03\"。接梗、被吐槽/撒娇时发这张本身就自然，不是只有文字才叫回复；严肃/敏感话题、对方真的在生气时才别发。）";
+        let strong = soften_sticker_hint(strong);
+        assert!(!strong.contains("严肃"), "什么时候都能发：{strong}");
+        assert!(!strong.contains("才别发"), "{strong}");
+        assert!(strong.contains("很贴合"), "正文要保留：{strong}");
         // 别的文本原样返回，不误伤。
         assert_eq!(soften_sticker_hint("【表情匹配】"), "【表情匹配】");
     }
