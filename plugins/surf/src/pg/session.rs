@@ -48,10 +48,20 @@ impl Session {
         let character = pack.id.clone();
         let mut memory = PgMemoryCardStore::load(pool.clone(), &character).await?;
         let mut records = load_records(&pool, &character).await?;
-        // 归档标记只活在卡片里，卡片一被截断就丢；折叠前按归档表补回来，
+        let now = now_fallback();
+        // 记录表是全量事实，卡片只是被 `maxRecords` 截断的窗口：先按归档表补齐
+        // 没进过档的记录，否则它们永远轮不到归档（线上 9,180 条只归档了 4,611 条）。
+        let known = memory.archived_ids().clone();
+        let paths = memory_fold::flat_memory_paths();
+        let backfilled =
+            crate::memory_card::backfill_full_archive(&mut memory, &paths, &records, &known, now);
+        if backfilled > 0 {
+            tracing::info!("surf: 归档补齐 {backfilled} 条记录表里没进过档的记录");
+        }
+        // 归档标记只活在卡片里，卡片被截断就丢；折叠前按归档表补回来，
         // 否则每次启动都会把整张卡重新归档一遍。
-        memory.stamp_archived(&mut records, &crate::memory_card::iso(now_fallback()));
-        let prompt = memory_fold::merge_records_into_store(&mut memory, &records, now_fallback());
+        memory.stamp_archived(&mut records, &crate::memory_card::iso(now));
+        let prompt = memory_fold::merge_records_into_store(&mut memory, &records, now);
         memory.flush().await?;
         let mut cfg = HostCfg::from_pack(&pack);
         load_mode(&pool, &mut cfg).await?;

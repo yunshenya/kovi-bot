@@ -398,6 +398,11 @@ impl PgMemoryCardStore {
         Ok(())
     }
 
+    /// 已进过档的记录 id（折叠与补齐都用它判断）。
+    pub fn archived_ids(&self) -> &HashSet<String> {
+        &self.archived_ids
+    }
+
     /// Files changed since the last flush.
     pub fn dirty_files(&self) -> impl Iterator<Item = &str> {
         self.dirty.iter().map(String::as_str)

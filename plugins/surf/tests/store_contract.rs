@@ -488,3 +488,93 @@ async fn opening_a_session_stamps_records_already_in_the_archive() {
     );
     db.drop_schema().await;
 }
+
+/// 端到端：记录表里从没进过档的记录，打开会话时要补进档案。
+///
+/// 全量档案原先只跟着卡片走，卡片按 `maxRecords` 截断，没进过卡片的记录永远
+/// 归档不到（线上 9,180 条只归档了 4,611 条）。这条盯的是那条补齐路径。
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_a_session_backfills_records_that_never_reached_the_card() {
+    use surf::persona::RolePack;
+    use surf::pg::session::Session;
+    use surf::rng::SeqRng;
+
+    let Some(db) = common::test_db("archive_backfill").await else {
+        return;
+    };
+    pg::migrate(&db.pool).await.expect("migrate");
+    let character = RolePack::yunxi().id.clone();
+
+    for (id, text) in [("kovi_done", "已归档的"), ("kovi_new", "没归档的")] {
+        let record = serde_json::json!({
+            "id": id,
+            "text": text,
+            "platform": "qq",
+            "scope": "qq",
+            "kind": "event",
+            "createdAt": "2026-11-01T00:00:00.000Z",
+        });
+        sqlx_core::query::query::<sqlx_postgres::Postgres>(
+            "INSERT INTO surf_memory_records
+                 (character_id, id, scope, text, importance, clarity, created_at, record, origin)
+             VALUES ($1, $2, 'qq', $3, 50, 'vivid', NOW(), $4, 'surf')",
+        )
+        .bind(&character)
+        .bind(id)
+        .bind(text)
+        .bind(sqlx_core::types::Json(&record))
+        .execute(&db.pool)
+        .await
+        .expect("seed record");
+    }
+
+    let line = "{\"id\":\"kovi_done\",\"text\":\"已归档的\",\"platform\":\"qq\"}";
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(
+        "INSERT INTO surf_memory_archive
+             (character_id, file, seq, end_offset, chars, section, line, record_id)
+         VALUES ($1, $2, 1, $3, 5, 'qq', $4, 'kovi_done')",
+    )
+    .bind(&character)
+    .bind(FILE_FULL_JSONL)
+    .bind(line.len() as i64 + 1)
+    .bind(line)
+    .execute(&db.pool)
+    .await
+    .expect("seed archive row");
+
+    let session = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![])),
+    )
+    .await
+    .expect("open");
+    drop(session);
+
+    let ids: Vec<String> = sqlx_core::query_as::query_as::<sqlx_postgres::Postgres, (String,)>(
+        "SELECT record_id FROM surf_memory_archive WHERE character_id = $1 ORDER BY record_id",
+    )
+    .bind(&character)
+    .fetch_all(&db.pool)
+    .await
+    .expect("archive ids")
+    .into_iter()
+    .map(|(id,)| id)
+    .collect();
+    assert_eq!(
+        ids,
+        vec!["kovi_done".to_string(), "kovi_new".to_string()],
+        "记录表里没进过档的那条必须补进来，已有的不能重复写"
+    );
+
+    let stats_left: i64 = sqlx_core::query_scalar::query_scalar::<sqlx_postgres::Postgres, i64>(
+        "SELECT COUNT(*)::bigint FROM surf_memory_files WHERE character_id = $1 AND file = $2",
+    )
+    .bind(&character)
+    .bind(FILE_FULL_STATS)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count stats");
+    assert_eq!(stats_left, 0, "补写后统计文件作废，交给累计量重建");
+    db.drop_schema().await;
+}

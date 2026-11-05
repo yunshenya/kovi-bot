@@ -281,6 +281,49 @@ fn archived_line(record: &Val, now: f64) -> Option<ArchivedLine> {
     })
 }
 
+/// 记录表里还没进过档的记录 → 归档行。
+///
+/// 全量档案原先只跟着卡片走：卡片按 `maxRecords` 截断，没进过卡片的记录永远
+/// 轮不到归档（线上 9,180 条记录只归档了 4,611 条）。这里改成按「归档表里没有
+/// 这个 id」补齐，和卡片窗口无关。
+pub fn missing_archive_lines(
+    records: &[Val],
+    known: &std::collections::HashSet<String>,
+    now: f64,
+) -> Vec<ArchivedLine> {
+    records
+        .iter()
+        .filter_map(|record| {
+            let id = record.get("id").to_string_or_empty();
+            if id.is_empty() || known.contains(&id) {
+                return None;
+            }
+            archived_line(record, now)
+        })
+        .collect()
+}
+
+/// 把记录表里缺失的记录补写进全量档案，返回补了几条。
+///
+/// 统计文件是增量攒的，补写之后就和档案对不上了，所以顺手作废它——下次
+/// `ensure_full_archive` 会按累计量重建。
+pub fn backfill_full_archive(
+    store: &mut dyn MemoryCardStore,
+    paths: &Val,
+    records: &[Val],
+    known: &std::collections::HashSet<String>,
+    now: f64,
+) -> usize {
+    let lines = missing_archive_lines(records, known, now);
+    if lines.is_empty() {
+        return 0;
+    }
+    let added = lines.len();
+    store.append_archive(&path(paths, "fullJsonl"), &lines);
+    store.remove(&path(paths, "fullStats"));
+    added
+}
+
 /// `ensureFullArchive(paths, config, now)` — surfcore `src/memory-card.js:745`.
 pub fn ensure_full_archive(store: &mut dyn MemoryCardStore, paths: &Val, now: f64) -> Val {
     if let Some(mut stats) = load_full_stats(store, paths, now) {
@@ -978,6 +1021,51 @@ mod tests {
     use crate::store::memory::InMemoryMemoryCardStore;
 
     const NOW: f64 = 1_793_000_000_000.0;
+
+    #[test]
+    fn missing_archive_lines_skips_records_the_archive_already_has() {
+        let records = vec![
+            Val::obj()
+                .with("id", "a")
+                .with("text", "甲")
+                .with("platform", "qq"),
+            Val::obj()
+                .with("id", "b")
+                .with("text", "乙")
+                .with("platform", "qq"),
+            Val::obj().with("id", "").with("text", "丙"),
+        ];
+        let known: std::collections::HashSet<String> = ["a".to_string()].into_iter().collect();
+        let lines = missing_archive_lines(&records, &known, NOW);
+        assert_eq!(lines.len(), 1, "只补归档表里没有的那条");
+        assert_eq!(lines[0].record_id, "b");
+    }
+
+    #[test]
+    fn backfill_writes_the_missing_lines_and_invalidates_stats() {
+        let mut store = InMemoryMemoryCardStore::new();
+        let p = paths();
+        store.write(&path(&p, "fullJsonl"), "");
+        store.write(&path(&p, "fullStats"), "{}");
+
+        let records = vec![
+            Val::obj()
+                .with("id", "a")
+                .with("text", "甲")
+                .with("platform", "qq"),
+            Val::obj()
+                .with("id", "b")
+                .with("text", "乙")
+                .with("platform", "qq"),
+        ];
+        let known: std::collections::HashSet<String> = ["a".to_string()].into_iter().collect();
+        let added = backfill_full_archive(&mut store, &p, &records, &known, NOW);
+        assert_eq!(added, 1);
+        let text = store.read(&path(&p, "fullJsonl")).expect("archive");
+        assert!(text.contains("\"id\":\"b\""), "补的是 b");
+        assert!(!text.contains("\"id\":\"a\""), "a 已归档，不该重写");
+        assert!(!store.exists(&path(&p, "fullStats")), "统计文件要作废");
+    }
 
     fn paths() -> Val {
         resolve_memory_card_paths(&Val::str("/mem"))
