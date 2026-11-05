@@ -5449,6 +5449,22 @@ mod tests {
     }
 
     #[test]
+    fn the_sticker_search_tool_reaches_the_model_with_a_query_argument() {
+        let specs = super::tool_specs();
+        let spec = specs
+            .iter()
+            .find(|spec| spec["function"]["name"] == "qq_search_stickers")
+            .expect("qq_search_stickers 必须在交给模型的工具清单里");
+        let params = &spec["function"]["parameters"];
+        assert!(params["properties"]["query"].is_object(), "{spec}");
+        assert!(params["properties"]["limit"].is_object(), "{spec}");
+        assert_eq!(
+            params["required"],
+            serde_json::json!(["key", "token", "query"])
+        );
+    }
+
+    #[test]
     fn relay_tool_is_offered_with_its_real_parameters() {
         let specs = super::tool_specs();
         let spec = specs
