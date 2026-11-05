@@ -123,6 +123,7 @@ async fn drain_success_records_the_receipt_and_counters() {
     });
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
@@ -178,6 +179,7 @@ async fn paragraph_breaks_are_flattened_before_delivery() {
     });
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
@@ -219,6 +221,7 @@ async fn drain_failure_leaves_the_item_held_and_does_not_count_it_sent() {
     });
     let _ = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
@@ -270,6 +273,7 @@ async fn counters_update_only_after_a_successful_receipt() {
     });
     let _ = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
@@ -321,6 +325,7 @@ async fn three_channel_failures_suspend_auto_wakes() {
     }
     let _ = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
@@ -357,6 +362,7 @@ async fn outbound_stays_held_when_delivery_is_off() {
     });
     let _ = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
@@ -420,6 +426,7 @@ async fn wait_parks_without_holding_the_session_for_the_timeout() {
         let tok = token(&host, &key);
         let outcome = run(
             &mut host,
+            &mut surf::store::memory::InMemoryMemoryCardStore::new(),
             &key,
             &prompt,
             &mut Scripted {
@@ -479,6 +486,7 @@ async fn wait_parks_without_holding_the_session_for_the_timeout() {
         );
         let early = surf::agent::resume(
             &mut host,
+            &mut surf::store::memory::InMemoryMemoryCardStore::new(),
             parked,
             &mut Scripted { turns: vec![] },
             &mut MapPort::default(),
@@ -493,6 +501,7 @@ async fn wait_parks_without_holding_the_session_for_the_timeout() {
     let mut host = lock.lock().await;
     let done = surf::agent::resume(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         parked,
         &mut Scripted { turns: vec![] },
         &mut MapPort::default(),

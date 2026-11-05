@@ -25,6 +25,7 @@ use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
 use crate::send::{compute_gaps_v2, strip_history_markers};
 use crate::sensitive::is_sensitive;
 use crate::slang::{self, normalize_slang_entry};
+use crate::store::memory::MemoryCardStore;
 use crate::token_guard;
 use crate::v2_wait::looks_like_unfinished;
 
@@ -245,7 +246,7 @@ fn schema_of(name: &str) -> Schema {
             props.push(("person", "string", "可选：只查某个 QQ 号的事实"));
             props.push(("limit", "integer", "返回条数，默认 8，最多 20"));
             (
-                "检索长期事实记忆（过去确认过的偏好、身份、计划、关系）。当回复依赖“之前/上次/还记得吗”这类长期信息时使用；寒暄和只看最近消息就能回答的内容不要查。",
+                "检索长期记忆（过去确认过的偏好、身份、计划、关系、说过的事）。事实记忆没命中时会退回全量档案里找。当回复依赖“之前/上次/还记得吗”这类长期信息时使用；寒暄和只看最近消息就能回答的内容不要查。",
                 required,
                 props,
             )
@@ -477,6 +478,32 @@ pub async fn invoke<Q: QqPort>(
     args: &Value,
     now: f64,
 ) -> ToolOutcome {
+    dispatch(host, None, qq, raw_name, args, now).await
+}
+
+/// 带记忆归档访问的分发入口。
+///
+/// `qq_memory_search` 在长期事实（`surf_memory_facts`）没命中时会退回全量档案
+/// 里找——事实表目前是空的，而档案里有真实的九千多条记录。
+pub async fn invoke_with_store<Q: QqPort>(
+    host: &mut Host,
+    store: &mut dyn MemoryCardStore,
+    qq: &mut Q,
+    raw_name: &str,
+    args: &Value,
+    now: f64,
+) -> ToolOutcome {
+    dispatch(host, Some(store), qq, raw_name, args, now).await
+}
+
+async fn dispatch<Q: QqPort>(
+    host: &mut Host,
+    store: Option<&mut dyn MemoryCardStore>,
+    qq: &mut Q,
+    raw_name: &str,
+    args: &Value,
+    now: f64,
+) -> ToolOutcome {
     let name = allowlist::canonical_name(raw_name);
     if !allowlist::is_allowed(name) {
         return ToolOutcome::err(allowlist::reject_tool(name));
@@ -507,7 +534,7 @@ pub async fn invoke<Q: QqPort>(
         "qq_set_wake_config" => set_wake(host, &args, now),
         "qq_close_conversation" => close_conversation(host, &args, now),
         "qq_wait_for_messages" => wait_messages(host, &args, now),
-        allowlist::MEMORY_SEARCH_TOOL => memory_search(host, &args, now),
+        allowlist::MEMORY_SEARCH_TOOL => memory_search(host, store, &args, now),
         "qq_memory_append" => memory_append(host, &args, now),
         "qq_memory_query" => memory_query(host, &args, now),
         "qq_memory_remove" => memory_remove(host, &args, now),
@@ -2800,7 +2827,15 @@ fn format_memory(st: &Val, now: f64) -> String {
     lines.join("\n")
 }
 
-fn memory_search(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+/// 档案兜底的扫描窗口。档案目前约 8 MB，留 8 MiB 覆盖大部分；再涨也只扫尾部。
+const ARCHIVE_SCAN_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
+
+fn memory_search(
+    host: &mut Host,
+    store: Option<&mut dyn MemoryCardStore>,
+    args: &Val,
+    now: f64,
+) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
@@ -2817,7 +2852,7 @@ fn memory_search(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         now,
         limit,
     );
-    let rows: Vec<Val> = hits
+    let mut rows: Vec<Val> = hits
         .into_iter()
         .map(|fact| {
             Val::obj()
@@ -2842,10 +2877,47 @@ fn memory_search(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
                 )
         })
         .collect();
+    let mut source = "facts";
+    if rows.is_empty() {
+        // 长期事实没有命中（线上事实表是空的）：退回全量档案按同一关键词找，
+        // 那里有记录表的历史，至少让"查了但真没有"和"没得查"区分开。
+        if let Some(store) = store {
+            let paths = crate::memory_fold::flat_memory_paths();
+            let found = crate::memory_card::recall_full_memory(
+                store,
+                &paths,
+                &Val::str(query.as_str()),
+                &Val::Num(limit as f64),
+                ARCHIVE_SCAN_BYTES,
+                now,
+            );
+            if let Some(list) = found.as_array() {
+                for record in list {
+                    // 记录带着会话归属时只在当前会话内召回：群里查记忆不该翻出
+                    // 私聊的内容。老记录没有归属（空串），跟卡片摘要一样全局可见。
+                    let owner = record.get("conversationKey").to_string_or_empty();
+                    if !owner.is_empty() && owner != key {
+                        continue;
+                    }
+                    rows.push(
+                        Val::obj()
+                            .with("text", record.get("text").to_js_string())
+                            .with("kind", record.get("kind").to_js_string())
+                            .with("subject", record.get("subject").to_js_string())
+                            .with("importance", record.get("importance").to_number())
+                            .with("source", "archive")
+                            .with("at", record.get("createdAt").to_js_string()),
+                    );
+                }
+            }
+            source = "archive";
+        }
+    }
     ToolOutcome::ok(
         Val::obj()
             .with("ok", true)
             .with("key", key)
+            .with("source", source)
             .with("count", rows.len() as f64)
             .with("hits", Val::Arr(rows)),
     )
@@ -4478,6 +4550,7 @@ mod tests {
         host.facts.insert("group:99".into(), vec![other]);
         let outcome = super::memory_search(
             &mut host,
+            None,
             &Val::obj()
                 .with("key", "group:42")
                 .with("token", "t")
@@ -4487,6 +4560,49 @@ mod tests {
         let hits = outcome.value.get("hits").as_array().expect("hits").to_vec();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].get("text").to_string_or_empty(), "主人对花生过敏");
+    }
+
+    #[tokio::test]
+    async fn memory_search_falls_back_to_the_archive_when_facts_are_empty() {
+        use crate::store::memory::{InMemoryMemoryCardStore, MemoryCardStore};
+        let mut host = host();
+        let mut store = InMemoryMemoryCardStore::new();
+        // 事实表为空（线上就是 0 行），档案里有真实记录。
+        store.write(
+            "memory-card-full.jsonl",
+            "{\"id\":\"m1\",\"text\":\"主人对花生过敏\",\"platform\":\"qq\"}\n\
+             {\"id\":\"m2\",\"text\":\"周末去看海\",\"platform\":\"qq\"}\n\
+             {\"id\":\"m3\",\"text\":\"别的群说花生涨价了\",\"platform\":\"qq\",\"conversationKey\":\"group:99\"}\n\
+             {\"id\":\"m4\",\"text\":\"本群说花生好吃\",\"platform\":\"qq\",\"conversationKey\":\"group:42\"}\n",
+        );
+        let outcome = super::memory_search(
+            &mut host,
+            Some(&mut store),
+            &Val::obj()
+                .with("key", "group:42")
+                .with("token", "t")
+                .with("query", "花生"),
+            2_000.0,
+        );
+        assert_eq!(outcome.value.get("source").to_string_or_empty(), "archive");
+        let hits = outcome.value.get("hits").as_array().expect("hits").to_vec();
+        let texts: Vec<String> = hits
+            .iter()
+            .map(|hit| hit.get("text").to_string_or_empty())
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("主人对花生过敏")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("本群说花生好吃")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("别的群")),
+            "别的会话的记忆不该被召回：{texts:?}"
+        );
     }
 
     #[test]

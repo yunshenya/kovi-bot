@@ -117,7 +117,9 @@ pub struct ArchiveTotals {
 /// `readFileSync(..., 'utf8')`, `append` is `appendFileSync`, `size` is
 /// `statSync(...).size`, `read_from` reads from a byte offset (used for tail
 /// scans). Missing files return `None`.
-pub trait MemoryCardStore {
+/// `Send` 是必需的：会话要在 `tokio::spawn` 的异步块里驱动工具循环，
+/// 而工具（`qq_memory_search`）需要拿到 `&mut dyn MemoryCardStore`。
+pub trait MemoryCardStore: Send {
     fn read(&self, file: &str) -> Option<String>;
     fn write(&mut self, file: &str, text: &str);
     fn append(&mut self, file: &str, text: &str);

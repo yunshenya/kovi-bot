@@ -19,6 +19,7 @@ use crate::persona::RolePack;
 use crate::pricing::{self, UsageBuckets};
 use crate::qq_port::{BoxFuture, ImageBytes, QqPort};
 use crate::social::default_wake_config;
+use crate::store::memory::MemoryCardStore;
 use crate::tools::{self, ToolOutcome};
 use crate::turn_guard::{self, TurnGuard, TurnGuardConfig};
 
@@ -236,8 +237,12 @@ struct Drive {
     wake_user: Option<usize>,
 }
 
+// 8 个参数：编排入口，多出来的是记忆归档（工具要查档案）。拆成结构体只会
+// 把同一批东西换个地方传，反而更难读。
+#[allow(clippy::too_many_arguments)]
 pub async fn run<C: Completer, Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     key: &str,
     prompt: &str,
     completer: &mut C,
@@ -246,24 +251,25 @@ pub async fn run<C: Completer, Q: QqPort>(
     options: AgentOptions,
 ) -> LoopOutcome {
     let live = begin_run(host, key, prompt, qq, now, options).await;
-    drive(host, completer, qq, live.state, now).await
+    drive(host, store, completer, qq, live.state, now).await
 }
 
 pub async fn resume<C: Completer, Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     parked: ParkedLoop,
     completer: &mut C,
     qq: &mut Q,
     now: f64,
 ) -> LoopOutcome {
-    let mut prep = resume_prep(host, parked, qq, now).await;
+    let mut prep = resume_prep(host, store, parked, qq, now).await;
     loop {
         match prep {
             TurnPrep::Done(report) => return LoopOutcome::Done(report),
             TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
             TurnPrep::NeedCompletion { request, live } => {
                 let completion = completer.complete(&request).await;
-                prep = absorb_completion(host, qq, *live, completion, now).await;
+                prep = absorb_completion(host, store, qq, *live, completion, now).await;
             }
         }
     }
@@ -403,11 +409,12 @@ fn system_message(content: &str) -> ChatMessage {
 /// completer with a [`TurnPrep::NeedCompletion`].
 pub async fn prep_turn<Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     qq: &mut Q,
     mut live: LiveLoop,
     now: f64,
 ) -> TurnPrep {
-    if let Some(until) = drain_pending(host, qq, &mut live.state, now).await {
+    if let Some(until) = drain_pending(host, store, qq, &mut live.state, now).await {
         return TurnPrep::Parked(ParkedLoop {
             key: live.state.key.clone(),
             resume_at: until,
@@ -433,6 +440,7 @@ pub async fn prep_turn<Q: QqPort>(
 /// Apply one model completion under the session lock, then [`prep_turn`] again.
 pub async fn absorb_completion<Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     qq: &mut Q,
     mut live: LiveLoop,
     completion: Result<Completion, String>,
@@ -497,7 +505,7 @@ pub async fn absorb_completion<Q: QqPort>(
         // 它不是台词，不能发给用户。
         let text = sanitize_reply_text(&completion.content);
         if !live.state.sent && !text.is_empty() {
-            let sent = send_text_reply(host, qq, &live.state.key, &text, now).await;
+            let sent = send_text_reply(host, store, qq, &live.state.key, &text, now).await;
             live.state.sent = live.state.sent || sent;
         }
         if live.state.sent {
@@ -514,12 +522,13 @@ pub async fn absorb_completion<Q: QqPort>(
         images: Vec::new(),
     });
     live.state.pending_tools = completion.tool_calls;
-    prep_turn(host, qq, live, now).await
+    prep_turn(host, store, qq, live, now).await
 }
 
 /// Settle a parked wait under the session lock and return the next prep.
 pub async fn resume_prep<Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     mut parked: ParkedLoop,
     qq: &mut Q,
     now: f64,
@@ -541,6 +550,7 @@ pub async fn resume_prep<Q: QqPort>(
             }
             prep_turn(
                 host,
+                store,
                 qq,
                 LiveLoop {
                     state: *parked.state,
@@ -554,19 +564,20 @@ pub async fn resume_prep<Q: QqPort>(
 
 async fn drive<C: Completer, Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     completer: &mut C,
     qq: &mut Q,
     state: Drive,
     now: f64,
 ) -> LoopOutcome {
-    let mut prep = prep_turn(host, qq, LiveLoop { state }, now).await;
+    let mut prep = prep_turn(host, store, qq, LiveLoop { state }, now).await;
     loop {
         match prep {
             TurnPrep::Done(report) => return LoopOutcome::Done(report),
             TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
             TurnPrep::NeedCompletion { request, live } => {
                 let completion = completer.complete(&request).await;
-                prep = absorb_completion(host, qq, *live, completion, now).await;
+                prep = absorb_completion(host, store, qq, *live, completion, now).await;
             }
         }
     }
@@ -574,6 +585,7 @@ async fn drive<C: Completer, Q: QqPort>(
 
 async fn drain_pending<Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     qq: &mut Q,
     state: &mut Drive,
     now: f64,
@@ -581,7 +593,8 @@ async fn drain_pending<Q: QqPort>(
     while !state.pending_tools.is_empty() {
         let call = state.pending_tools.remove(0);
         log_call(host, &state.key, &state.session_id, &call, now);
-        let outcome = tools::invoke(host, qq, &call.name, &call.arguments, now).await;
+        let outcome =
+            tools::invoke_with_store(host, store, qq, &call.name, &call.arguments, now).await;
         if let Some(until) = outcome.defer_until {
             state.parked_call = Some(call);
             return Some(until);
@@ -662,6 +675,7 @@ fn sanitize_reply_text(text: &str) -> String {
 /// audit and the outbound ledger apply exactly as a tool send would.
 async fn send_text_reply<Q: QqPort>(
     host: &mut Host,
+    store: &mut dyn MemoryCardStore,
     qq: &mut Q,
     key: &str,
     text: &str,
@@ -680,7 +694,7 @@ async fn send_text_reply<Q: QqPort>(
         return false;
     }
     let args = serde_json::json!({"key": key, "token": token, "messages": text});
-    let outcome = tools::invoke(host, qq, "qq_send_message", &args, now).await;
+    let outcome = tools::invoke_with_store(host, store, qq, "qq_send_message", &args, now).await;
     !outcome.is_error && outcome.value.get("sent").to_number() > 0.0
 }
 
@@ -1077,7 +1091,14 @@ mod tests {
             AgentOptions::default(),
         )
         .await;
-        let prep = prep_turn(&mut host, &mut port, live, 2_000.0).await;
+        let prep = prep_turn(
+            &mut host,
+            &mut InMemoryMemoryCardStore::new(),
+            &mut port,
+            live,
+            2_000.0,
+        )
+        .await;
         let TurnPrep::NeedCompletion { live, .. } = prep else {
             panic!("expected NeedCompletion before any model call");
         };
@@ -1104,6 +1125,7 @@ mod tests {
         );
         let done = absorb_completion(
             &mut host,
+            &mut InMemoryMemoryCardStore::new(),
             &mut port,
             *live,
             Ok(Completion {
@@ -1163,7 +1185,14 @@ mod tests {
             AgentOptions::default(),
         )
         .await;
-        let prep = prep_turn(host, &mut NoQq, live, now).await;
+        let prep = prep_turn(
+            host,
+            &mut InMemoryMemoryCardStore::new(),
+            &mut NoQq,
+            live,
+            now,
+        )
+        .await;
         let TurnPrep::NeedCompletion { request, .. } = prep else {
             panic!("expected NeedCompletion before any model call");
         };
@@ -1347,6 +1376,7 @@ mod tests {
         .await;
         let done = absorb_completion(
             &mut host,
+            &mut InMemoryMemoryCardStore::new(),
             &mut port,
             live,
             Ok(Completion {

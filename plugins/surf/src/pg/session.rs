@@ -39,6 +39,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// 同时借出 `host` 与记忆归档。
+    ///
+    /// 工具循环需要两者（`qq_memory_search` 会查全量档案），而它们同属一个
+    /// 结构体，分开借会冲突；借两个不相交字段是安全的。
+    pub fn host_and_memory(&mut self) -> (&mut Host, &mut PgMemoryCardStore) {
+        (&mut self.host, &mut self.memory)
+    }
+
     pub async fn open(
         pool: PgPool,
         pack: RolePack,
@@ -498,6 +506,7 @@ impl Session {
     ) -> Result<LoopOutcome, sqlx_core::Error> {
         let outcome = agent::run(
             &mut self.host,
+            &mut self.memory,
             key,
             prompt,
             completer,
@@ -518,7 +527,8 @@ impl Session {
         now: f64,
     ) -> Result<LoopOutcome, sqlx_core::Error> {
         let key = parked.key.clone();
-        let outcome = agent::resume(&mut self.host, parked, completer, qq, now).await;
+        let outcome =
+            agent::resume(&mut self.host, &mut self.memory, parked, completer, qq, now).await;
         self.flush_agent(&key).await?;
         Ok(outcome)
     }

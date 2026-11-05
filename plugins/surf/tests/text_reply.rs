@@ -111,6 +111,7 @@ async fn a_text_only_turn_is_the_reply() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -153,6 +154,7 @@ async fn a_turn_that_already_sent_through_a_tool_does_not_send_its_text_again() 
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -208,6 +210,7 @@ async fn a_relay_to_another_group_does_not_swallow_the_reply_to_the_owner() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -269,6 +272,7 @@ async fn a_closing_tool_ends_the_turn_without_asking_the_model_again() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -296,6 +300,7 @@ async fn an_empty_turn_sends_nothing_and_keeps_the_unread() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -328,6 +333,7 @@ async fn a_marker_the_model_wrote_itself_is_not_sent_as_text() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -355,6 +361,7 @@ async fn a_marker_only_reply_sends_nothing() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -405,6 +412,7 @@ async fn a_real_sticker_is_recorded_as_a_neutral_marker() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,

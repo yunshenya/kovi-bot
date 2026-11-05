@@ -368,7 +368,8 @@ async fn drive_chain(
             let live =
                 surf::agent::begin_run(&mut session.host, &key, &prompt, &mut port, now, options)
                     .await;
-            let prep = surf::agent::prep_turn(&mut session.host, &mut port, live, now).await;
+            let (host, memory) = session.host_and_memory();
+            let prep = surf::agent::prep_turn(host, memory, &mut port, live, now).await;
             if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
                 warn!("surf: agent 循环落库失败: {error}");
                 return first;
@@ -418,8 +419,9 @@ async fn drive_chain(
                         // On-demand tool fetches must not share the wake preload budget.
                         let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
                         let now = now_ms();
+                        let (host, memory) = session.host_and_memory();
                         let prep =
-                            surf::agent::resume_prep(&mut session.host, park, &mut port, now).await;
+                            surf::agent::resume_prep(host, memory, park, &mut port, now).await;
                         if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
                             warn!("surf: 等待后续落库失败: {error}");
                             return first;
@@ -444,12 +446,9 @@ async fn drive_chain(
                         // Tool image fetches get their own max_images_per_turn pool.
                         let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
                         let now = now_ms();
+                        let (host, memory) = session.host_and_memory();
                         let prep = surf::agent::absorb_completion(
-                            &mut session.host,
-                            &mut port,
-                            *live,
-                            completion,
-                            now,
+                            host, memory, &mut port, *live, completion, now,
                         )
                         .await;
                         if let Err(error) = flush_prep_terminal(session, &key, &prep).await {

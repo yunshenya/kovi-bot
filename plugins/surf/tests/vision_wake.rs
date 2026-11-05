@@ -157,6 +157,7 @@ async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() 
     };
     let done = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -216,6 +217,7 @@ async fn quoted_image_is_loaded_with_get_msg_and_a_face_is_not() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -269,6 +271,7 @@ async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -298,6 +301,7 @@ async fn the_port_image_budget_stops_further_fetches() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -327,6 +331,7 @@ async fn vision_attachment_stays_off_unless_the_host_asks_for_it() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -430,6 +435,7 @@ async fn qq_get_message_images_reports_already_in_context_without_refetch() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,

@@ -131,6 +131,7 @@ async fn text_quote_is_inlined_into_the_wake_prompt() {
     let mut completer = Recording::default();
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -185,6 +186,7 @@ async fn quote_self_keeps_reply_id_and_uses_local_text_when_present() {
     let mut completer = Recording::default();
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -232,6 +234,7 @@ async fn image_quote_summary_and_bytes_still_attach() {
     let mut completer = Recording::default();
     let done = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -345,6 +348,7 @@ async fn qq_get_message_detail_falls_back_to_get_msg() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,

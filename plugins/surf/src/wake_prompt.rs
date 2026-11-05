@@ -553,7 +553,12 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     let memory_card = if input.memory_card.trim().is_empty() {
         String::new()
     } else {
-        format!("{}\n\n", input.memory_card.trim())
+        // 卡片只是摘要（注入 2000 字符、卡片两千条），具体的人事不在上面。
+        // 不写这句，模型会拿摘要当全部记忆，凭印象编。
+        format!(
+            "{}\n（上面只是摘要。问起具体的人、事、时间、答应过什么，先 qq_memory_search 查一遍再回答，别凭印象编。）\n\n",
+            input.memory_card.trim()
+        )
     };
     let deep = if input.facts.trim().is_empty() {
         String::new()
@@ -717,6 +722,23 @@ mod tests {
         let style = prompt.find("【群里常见说法-内部参考】").expect("style");
         let token = prompt.find("【会话令牌】").expect("token");
         assert!(card < facts && facts < profiles && profiles < style && style < token);
+    }
+
+    #[test]
+    fn memory_card_block_tells_her_to_search_before_answering() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let mut prompt_input = input("group:42", "", &admin);
+        prompt_input.memory_card = "【记忆卡】旧事";
+        let prompt = build_wake_prompt(&state, &prompt_input);
+        assert!(
+            prompt.contains("qq_memory_search"),
+            "摘要之后必须给出检索入口，否则她拿摘要当全部记忆：{prompt}"
+        );
+        // 卡片为空时不该凭空出现这句（没有摘要就没什么可"往下查"的）。
+        let empty = build_wake_prompt(&state, &input("group:42", "", &admin));
+        assert!(!empty.contains("上面只是摘要"), "{empty}");
     }
 
     #[test]

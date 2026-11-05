@@ -106,6 +106,7 @@ async fn repeated_wake_config_stops_the_turn() {
     };
     let done = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,

@@ -117,6 +117,7 @@ async fn allow_list_rejects_shell_and_repeated_legacy_reads_stop_the_turn() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -191,6 +192,7 @@ async fn send_memory_and_reminder_are_held_then_the_turn_closes() {
     let mut port = MapPort::default();
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -245,6 +247,7 @@ async fn reply_target_uses_get_msg_when_the_id_is_not_local() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,
@@ -301,6 +304,7 @@ async fn closed_agent_runs_the_same_loop_for_the_owner_only() {
     };
     let report = run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut completer,

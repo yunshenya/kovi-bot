@@ -218,6 +218,7 @@ async fn purpose_fire_drains_then_the_gap_skips() {
     };
     run(
         &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
         &key,
         &prompt,
         &mut Scripted {
