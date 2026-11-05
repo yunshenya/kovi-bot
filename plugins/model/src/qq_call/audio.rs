@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex};
 const STDERR_TAIL_BYTES: usize = 512;
 
 /// 采集队列长度（帧）。实时音频宁可丢帧也不积压。
-const CAPTURE_QUEUE_FRAMES: usize = 32;
+///
+/// 96 帧 ≈ 2.9 秒：开场白生成（最多 1.5 秒）与播放期间，对方的第一个字
+/// 会先待在这里，不会因为会话循环还没开始读帧而丢掉。
+const CAPTURE_QUEUE_FRAMES: usize = 96;
 
 /// 采集流：从 `maibot_qq_speaker.monitor` 读取定长 PCM 帧。
 ///

@@ -35,6 +35,7 @@ use surf::qq_port::{self, QqPort, member_count_of, quoted_sender_is_self, reply_
 use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
+use crate::host::llm::{complete_chat_vision, with_purpose};
 use crate::qq_call::BridgeClient;
 use crate::qq_render::{at_targets, render_segments};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
@@ -588,6 +589,10 @@ fn call_system_prompt(max_reply_chars: usize) -> String {
     format!(
         "【电话模式】你正在和对方打 QQ 语音电话，对方刚说的话已经作为一条消息给了你。\n\
          这是打电话，不是聊天窗口：像平时说话一样直接开口，1~3 句短句，总共不超过 {max_reply_chars} 个字。\n\
+         口语感：\n\
+         - 可以偶尔用「嗯」「啊」「那个」这类语气词，但不要每句都加；\n\
+         - 句尾用「呀」「啦」「嘛」比书面语更像说话；\n\
+         - 一句话一个标点就够了，不要连用感叹号。\n\
          规则：\n\
          - 不要用括号写动作、神态或舞台说明；它们会被念出来。\n\
          - 不要发 QQ 消息、表情包或戳一戳；你的文字会被直接念给对方听。\n\
@@ -596,6 +601,79 @@ fn call_system_prompt(max_reply_chars: usize) -> String {
          - 对方的话来自语音识别，可能有错字或断句错误；按上下文理解，不要纠正对方的用词。\n\
          - 没听清就问一句「啊？你说什么」，不要假装听懂了。"
     )
+}
+
+/// 从会话状态里取「最近几条」聊天，供开场白提示词使用。
+///
+/// 只保留有文本的消息；空文本（表情包、撤回）跳过，避免让模型复述
+/// 「我: [图片]」这种无意义内容。
+fn greeting_context(conversation: &Val, name: &str, limit: usize) -> Vec<String> {
+    let messages = conversation.get("recentMessages").as_array().unwrap_or(&[]);
+    let mut lines = Vec::new();
+    for message in messages {
+        let text = message.get("plain").to_js_string();
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let speaker = if message.get("isSelf").as_bool().unwrap_or(false) {
+            "我"
+        } else {
+            name
+        };
+        lines.push(format!("{speaker}: {text}"));
+    }
+    if lines.len() > limit {
+        lines.drain(..lines.len() - limit);
+    }
+    lines
+}
+
+/// 接通后的上下文开场白。
+///
+/// 有近期聊天就生成一句自然的口语开场（「上次说的那家店去了吗」），没有就返回
+/// `None`，由调用方回退到固定问候。只读会话里的最近几条消息，模型调用不占锁；
+/// 超时很短——开场白不该让对方握着电话等。
+pub(crate) async fn call_greeting(peer: i64, name: &str) -> Option<String> {
+    const TIMEOUT: Duration = Duration::from_millis(1_500);
+    const MAX_TOKENS: u32 = 120;
+    const RECENT_LIMIT: usize = 10;
+
+    let key = format!("private:{peer}");
+    let recent = {
+        let guard = session_slot().lock().await;
+        let session = guard.as_ref()?;
+        let conversation = session.host.conversations.get(&key)?;
+        greeting_context(conversation, name, RECENT_LIMIT)
+    };
+    if recent.is_empty() {
+        return None;
+    }
+    let recent = recent.join("\n");
+    let messages = vec![
+        kovi::serde_json::json!({
+            "role": "system",
+            "content": "你正在接一个 QQ 语音电话。根据你和对方的近期聊天，用一句自然的口语开场（不超过 25 个字），像真的接起电话：可以提起上次聊到的事，但不要复述聊天记录、不要用括号写动作、不要念出标点。"
+        }),
+        kovi::serde_json::json!({
+            "role": "user",
+            "content": format!("对方：{name}\n最近的聊天：\n{recent}")
+        }),
+    ];
+    let payload = kovi::tokio::time::timeout(
+        TIMEOUT,
+        with_purpose(
+            "qq_call_greeting",
+            complete_chat_vision(messages, &[], Some(MAX_TOKENS)),
+        ),
+    )
+    .await
+    .ok()?;
+    let text = payload.content.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.to_owned())
 }
 
 /// 跑一轮电话对话：把识别文本当作一条私聊消息喂给 surf，收集她的回复文本。
@@ -1556,6 +1634,7 @@ fn json_user_id(data: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::DriveSlot;
+    use surf::js::Val;
 
     #[test]
     fn drive_slot_blocks_the_same_conversation_until_dropped() {
@@ -1589,5 +1668,51 @@ mod tests {
         assert!(slot.switch("private:test-switch-b"));
         assert!(DriveSlot::acquire("private:test-switch-b").is_none());
         assert!(DriveSlot::acquire("private:test-switch-a").is_some());
+    }
+
+    #[test]
+    fn greeting_context_labels_speakers_and_skips_empty_text() {
+        let message = |plain: &str, is_self: bool| {
+            Val::obj()
+                .with("plain", Val::str(plain))
+                .with("isSelf", Val::Bool(is_self))
+        };
+        let conversation = Val::obj().with(
+            "recentMessages",
+            Val::Arr(vec![
+                message("吃了吗", false),
+                message("", true),
+                message("还没", true),
+            ]),
+        );
+        assert_eq!(
+            super::greeting_context(&conversation, "小明", 10),
+            vec!["小明: 吃了吗", "我: 还没"]
+        );
+    }
+
+    #[test]
+    fn greeting_context_keeps_only_the_last_messages() {
+        let conversation = Val::obj().with(
+            "recentMessages",
+            Val::Arr(
+                (0..5)
+                    .map(|index| {
+                        Val::obj()
+                            .with("plain", Val::str(format!("第{index}条")))
+                            .with("isSelf", Val::Bool(false))
+                    })
+                    .collect(),
+            ),
+        );
+        let lines = super::greeting_context(&conversation, "小明", 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("第4条"), "应保留最新的两条");
+    }
+
+    #[test]
+    fn greeting_context_is_empty_without_recent_messages() {
+        let conversation = Val::obj();
+        assert!(super::greeting_context(&conversation, "小明", 10).is_empty());
     }
 }

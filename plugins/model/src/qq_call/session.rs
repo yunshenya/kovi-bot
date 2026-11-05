@@ -252,9 +252,13 @@ pub(crate) async fn run_call(
         }
     });
 
-    // 开场白：先出声，让对方知道通了。
-    let greet = config.greeting().trim().to_owned();
+    // 开场白：先出声，让对方知道通了。有近期聊天就生成一句上下文开场，
+    // 生成失败、超时或没有历史时回退固定问候。
+    let greet = crate::surf_entry::call_greeting(peer, &name)
+        .await
+        .unwrap_or_else(|| config.greeting().trim().to_owned());
     if !greet.is_empty() {
+        info!("[qq_call] 开场白: {}", truncate(&greet, 60));
         let barge = Arc::clone(&barge);
         if let Err(error) = speak(&speech, &config, &greet, &barge).await {
             warn!("[qq_call] 开场白失败: {error}");
@@ -511,7 +515,7 @@ async fn speak(
 
     // 句间换气。真人说完一句会停一百多毫秒，不是无缝连读。
     playback
-        .write(&silence_pcm(rate, SENTENCE_GAP_MS))
+        .write(&silence_pcm(rate, sentence_gap_ms()))
         .await
         .map_err(|error| anyhow::anyhow!("写入句间停顿失败: {error}"))?;
     let mut rest_stream = match rest_task.await {
@@ -618,8 +622,17 @@ async fn pump(
     }
 }
 
-/// 句间停顿长度。
-const SENTENCE_GAP_MS: u32 = 120;
+/// 句间停顿长度。真人的换气不是固定值，80~220 ms 抖一下反而更像说话。
+///
+/// 不引入随机数依赖：用时钟纳秒的低位做抖动，够用且不影响可测试性
+/// （测试不依赖具体值）。
+fn sentence_gap_ms() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    80 + nanos % 141
+}
 
 /// 生成一段静音 PCM（单声道 S16LE）。
 fn silence_pcm(sample_rate: u32, millis: u32) -> Vec<u8> {
@@ -783,5 +796,16 @@ mod tests {
             PreviewVerdict::Word,
             "两个字的实词不是附和"
         );
+    }
+
+    #[test]
+    fn sentence_gap_stays_in_a_human_range() {
+        for _ in 0..200 {
+            let gap = super::sentence_gap_ms();
+            assert!(
+                (80..=220).contains(&gap),
+                "换气停顿应在 80~220 ms，实际 {gap}"
+            );
+        }
     }
 }
