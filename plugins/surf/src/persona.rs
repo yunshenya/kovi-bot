@@ -208,6 +208,17 @@ mod tests {
     }
 
     #[test]
+    fn preset_advertises_voice_sending_instead_of_claiming_it_is_off() {
+        assert!(QQ_CHAT_V2_PRESET.contains("qq_send_voice"));
+        for stale in ["语音功能已关闭", "工具未启用", "默认没开"] {
+            assert!(
+                !QQ_CHAT_V2_PRESET.contains(stale),
+                "preset still says voice is unavailable: {stale}"
+            );
+        }
+    }
+
+    #[test]
     fn qq_chat_v2_preset_renders_for_yunxi() {
         assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "asset stays verbatim");
         let pack = RolePack::yunxi();
