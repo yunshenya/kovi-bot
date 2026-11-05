@@ -193,6 +193,21 @@ async fn drain_texts<Q: QqPort>(
             }
         }
     }
+    // 「一句话配一张图」：表情跟在文字后面发，同一次投递完成——不让模型为了
+    // 补一张图再调一次工具，那一步正是它偷懒不发的原因。
+    let sticker_id = item.get("stickerId").to_string_or_empty();
+    if !sticker_id.trim().is_empty() {
+        match send_sticker_once(host, qq, key, sticker_id.trim(), now).await {
+            StickerSend::Sent(id) => sent_ids.push(id),
+            StickerSend::Unsupported => {}
+            StickerSend::Failed(error) => {
+                fail_one(host, key, "sticker", &error, now);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
     rewrite_send_item(host, key, item, &failed, first_error.as_deref(), &sent_ids);
     match first_error {
         Some(error) => DrainEffect::Failed {
@@ -274,69 +289,7 @@ async fn drain_poke<Q: QqPort>(
     }
 }
 
-async fn drain_sticker<Q: QqPort>(
-    host: &mut Host,
-    qq: &mut Q,
-    key: &str,
-    item: &Val,
-    now: f64,
-) -> DrainEffect {
-    let sticker_id = item.get("stickerId").to_string_or_empty();
-    let (image_base64, image_url, label) = sticker_payload(host, &sticker_id);
-    if image_base64.is_none() && image_url.is_none() {
-        let error = format!("表情 {sticker_id} 没有可发送的图片");
-        fail_one(host, key, "sticker", &error, now);
-        rewrite_status(host, key, "held", Some(&error), &[]);
-        return DrainEffect::Failed { error, sent: 0.0 };
-    }
-    if !host.cfg.instant_outbound {
-        let pause = 800.0 + host.rng_mut().random() * 1200.0;
-        sleep_gap(host, pause).await;
-    }
-    let receipt = qq
-        .deliver(&Outbound::Sticker {
-            key: key.to_string(),
-            sticker_id: sticker_id.clone(),
-            image_base64,
-            image_url,
-        })
-        .await;
-    match receipt {
-        DeliverResult::Unsupported => DrainEffect::Unchanged,
-        DeliverResult::Sent { message_id } => {
-            // 历史里只留中性标记：`[表情包:{label}]` 这种带标签的写法会被模型当成
-            // “发表情”的语法照着写进正文（2026-11-05 09:44 的泄漏）。标签留在
-            // `sticker.desc` 里，审计和以后要读的人仍然拿得到。
-            let text = "[表情]".to_string();
-            let extra = Val::obj().with(
-                "sticker",
-                Val::obj()
-                    .with("id", sticker_id.as_str())
-                    .with("desc", label.as_str()),
-            );
-            commit_text(host, key, &text, message_id, now, now, Some(extra));
-            note_success(host, key);
-            // 记一次使用：排序里靠 useCount / lastUsedAt 给「刚发过的」降权，
-            // 这两个字段以前从来没人写，于是每次都挑中同样的那几张。
-            note_sticker_used(host, &sticker_id, now);
-            audit(host, key, "sticker", "sent", &sticker_id, message_id, now);
-            rewrite_status(host, key, "sent", None, &[message_id]);
-            DrainEffect::Sent {
-                count: 1.0,
-                ids: vec![message_id],
-            }
-        }
-        DeliverResult::Failed { error } => {
-            fail_one(host, key, "sticker", &error, now);
-            rewrite_status(host, key, "held", Some(&error), &[]);
-            DrainEffect::Failed { error, sent: 0.0 }
-        }
-    }
-}
-
 /// 发送成功后记一次使用，供排序去重（`useCount` 加分、`lastUsedAt` 降权）。
-///
-/// 只标记脏，落库交给会话保存那一侧（`stickers_dirty`）。
 fn note_sticker_used(host: &mut Host, sticker_id: &str, now: f64) {
     let needle = sticker_id.trim().trim_start_matches('#').to_string();
     let Some(index) = host.stickers.iter().position(|sticker| {
@@ -352,6 +305,85 @@ fn note_sticker_used(host: &mut Host, sticker_id: &str, now: f64) {
     entry.set("useCount", Val::Num(used + 1.0));
     entry.set("lastUsedAt", Val::Num(now));
     host.stickers_dirty = true;
+}
+
+/// 发一张表情的共用实现：解析图片、投递、成功时落历史并记一次使用。
+///
+/// 只做「发」这一件事，状态改写留给调用方——单独发表情与「文字 + 表情」一次
+/// 发完（`drain_texts` 尾部）走的都是它。
+async fn send_sticker_once<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    sticker_id: &str,
+    now: f64,
+) -> StickerSend {
+    let (image_base64, image_url, label) = sticker_payload(host, sticker_id);
+    if image_base64.is_none() && image_url.is_none() {
+        return StickerSend::Failed(format!("表情 {sticker_id} 没有可发送的图片"));
+    }
+    if !host.cfg.instant_outbound {
+        let pause = 800.0 + host.rng_mut().random() * 1200.0;
+        sleep_gap(host, pause).await;
+    }
+    let receipt = qq
+        .deliver(&Outbound::Sticker {
+            key: key.to_string(),
+            sticker_id: sticker_id.to_string(),
+            image_base64,
+            image_url,
+        })
+        .await;
+    match receipt {
+        DeliverResult::Unsupported => StickerSend::Unsupported,
+        DeliverResult::Sent { message_id } => {
+            // 历史里只留中性标记：`[表情包:{label}]` 这种带标签的写法会被模型当成
+            // “发表情”的语法照着写进正文（2026-11-05 09:44 的泄漏）。标签留在
+            // `sticker.desc` 里，审计和以后要读的人仍然拿得到。
+            let extra = Val::obj().with(
+                "sticker",
+                Val::obj()
+                    .with("id", sticker_id)
+                    .with("desc", label.as_str()),
+            );
+            commit_text(host, key, "[表情]", message_id, now, now, Some(extra));
+            note_success(host, key);
+            // 记一次使用：排序里靠 useCount / lastUsedAt 给「刚发过的」降权。
+            note_sticker_used(host, sticker_id, now);
+            audit(host, key, "sticker", "sent", sticker_id, message_id, now);
+            StickerSend::Sent(message_id)
+        }
+        DeliverResult::Failed { error } => StickerSend::Failed(error),
+    }
+}
+
+enum StickerSend {
+    Sent(Option<i64>),
+    Unsupported,
+    Failed(String),
+}
+
+async fn drain_sticker<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    item: &Val,
+    now: f64,
+) -> DrainEffect {
+    let sticker_id = item.get("stickerId").to_string_or_empty();
+    match send_sticker_once(host, qq, key, &sticker_id, now).await {
+        StickerSend::Unsupported => DrainEffect::Unchanged,
+        StickerSend::Sent(message_id) => {
+            let ids: Vec<Option<i64>> = vec![message_id];
+            rewrite_status(host, key, "sent", None, &ids);
+            DrainEffect::Sent { count: 1.0, ids }
+        }
+        StickerSend::Failed(error) => {
+            fail_one(host, key, "sticker", &error, now);
+            rewrite_status(host, key, "held", Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+    }
 }
 
 fn sticker_payload(host: &Host, sticker_id: &str) -> (Option<String>, Option<String>, String) {

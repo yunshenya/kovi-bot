@@ -151,6 +151,11 @@ fn schema_of(name: &str) -> Schema {
     match name {
         "qq_send_message" | "qq_send_burst" => {
             props.push((
+                "stickerId",
+                "string",
+                "可选：这条消息后面紧跟一张表情（#编号 或 id），一次调用发完",
+            ));
+            props.push((
                 "messages",
                 "string",
                 "要发送的内容：字符串=一条；JSON 数组字符串=分多条",
@@ -1100,7 +1105,14 @@ async fn send_messages<Q: QqPort>(
         "delays",
         Val::Arr(delays.into_iter().map(Val::Num).collect()),
     );
-    let queued = messages.len() as f64;
+    // 可选：这条文字后面紧跟一张表情。真人是「一句话配一张图」一次说完，
+    // 不是先发文字、再单独调一次发送——那多出来的一步会让模型干脆不发。
+    let sticker = args.get("stickerId").to_string_or_empty();
+    let sticker = sticker.trim();
+    if !sticker.is_empty() {
+        extra.set("stickerId", Val::str(sticker));
+    }
+    let queued = messages.len() as f64 + if sticker.is_empty() { 0.0 } else { 1.0 };
     let outcome = hold(
         host,
         &key,
@@ -4601,6 +4613,53 @@ mod tests {
         let hits = outcome.value.get("hits").as_array().expect("hits").to_vec();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].get("text").to_string_or_empty(), "主人对花生过敏");
+    }
+
+    #[tokio::test]
+    async fn one_call_can_send_the_text_and_a_sticker_together() {
+        let mut host = host();
+        host.stickers.push(
+            Val::obj()
+                .with("no", 1.0)
+                .with("id", "s-1")
+                .with("desc", "兽耳死鱼眼")
+                .with("url", "https://p.qpic.cn/x.jpg"),
+        );
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        port.receipts
+            .push_back(crate::qq_port::DeliverResult::Sent {
+                message_id: Some(1),
+            });
+        port.receipts
+            .push_back(crate::qq_port::DeliverResult::Sent {
+                message_id: Some(2),
+            });
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_send_message",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "messages": "在的",
+                "stickerId": "#01",
+            }),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(port.sent.len(), 2, "一次调用要发出「文字 + 表情」两条");
+        assert!(matches!(
+            port.sent[0],
+            crate::qq_port::Outbound::Text { .. }
+        ));
+        assert!(matches!(
+            port.sent[1],
+            crate::qq_port::Outbound::Sticker { .. }
+        ));
     }
 
     #[tokio::test]

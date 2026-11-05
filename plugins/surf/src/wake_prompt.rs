@@ -12,7 +12,7 @@ use crate::constants::PRE_SLEEP_WAIT_MS;
 use crate::fish_guard::fish_guard_prompt_line;
 use crate::js::{self, Val};
 use crate::md_to_plain::truncate_text;
-use crate::sticker::{build_sticker_context, build_sticker_strategy_hint, sticker_match_for};
+use crate::sticker::{build_sticker_context, sticker_match_for};
 use crate::token_guard::DEFAULT_MAX_OUTBOUND_PER_TURN;
 use crate::v2_wait::looks_like_unfinished;
 
@@ -525,6 +525,23 @@ pub struct PromptInput<'a> {
 }
 
 /// `buildWakePromptV2`.
+/// 表情的使用习惯。surfcore 的原版策略文本（`sticker::build_sticker_strategy_hint`）
+/// 是「使用手册 + 五条不要」，读起来像配额，模型于是能不發就不發。这里换成习惯叙述：
+/// 图是回答的一种，常发的那几张是口癖，节奏自然而不设上限。
+///
+/// 原版函数本身保留不动——它与 surfcore 夹具逐字对照，只是不再进提示词。
+fn sticker_habit_hint() -> String {
+    [
+        "【表情是你说话的一部分】",
+        "- 表情不是装饰，是你说话的方式：一句「无语」能代替的话，直接发图更自然；图本身就是回答，不用再补一句。",
+        "- 常发的那几张就是你的口癖，随手就用；想换口味时用 qq_search_stickers 搜词（猫/无语/哭/得意），从候选里挑一张。",
+        "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。严肃、难过、真的在吵架的时候不发。",
+        "- 想「说一句 + 配一张图」时用 qq_send_message 带 stickerId，一次调用就发完，不用拆成两次。",
+        "- 一次一张，不能塞进同一句话里；要引用别人的消息时带上 replyToMessageId。",
+    ]
+    .join("\n")
+}
+
 pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     let role_line = if input.role_name.is_empty() {
         String::new()
@@ -587,9 +604,8 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         String::new()
     } else {
         format!(
-            "{}\n{}\n{}\n\n",
-            build_sticker_strategy_hint(),
-            "【找图】不知道发哪张就 qq_search_stickers 搜关键词（猫/无语/哭），按返回的 #编号 发——跟人翻相册一样，比凭印象猜准。",
+            "{}\n{}\n\n",
+            sticker_habit_hint(),
             build_sticker_context(input.stickers, 8.0, input.now)
         )
     };
