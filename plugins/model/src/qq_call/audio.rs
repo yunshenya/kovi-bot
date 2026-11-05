@@ -132,6 +132,7 @@ pub(crate) struct Playback {
     child: Child,
     stdin: Option<ChildStdin>,
     stderr_tail: Arc<Mutex<String>>,
+    sample_rate: u32,
 }
 
 impl Playback {
@@ -169,11 +170,16 @@ impl Playback {
         Ok(Self {
             child,
             stdin: Some(stdin),
+            sample_rate,
             stderr_tail,
         })
     }
 
     /// 写入一段 PCM。调用方可以边合成边写，实现流式播放。
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     pub(crate) async fn write(&mut self, pcm: &[u8]) -> anyhow::Result<()> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(anyhow::anyhow!("播放流已关闭"));
