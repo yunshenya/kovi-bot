@@ -1296,8 +1296,11 @@ impl Host {
         pacing::clear_process_timers(&mut st);
         let dropped = prune_stale_held_outbound(&mut st, now);
         if dropped > 0 {
+            // 这里是从 Postgres 装回会话时（重启后第一次说话，或 /reset 之后的
+            // 第一条消息），不是进程启动那一刻——写「重启后」会让人以为这条日志
+            // 该出现在启动日志里。
             tracing::warn!(
-                "surf: 重启后丢弃 {dropped} 条超过 10 分钟的暂存发送，不把过时内容补发出去"
+                "surf: 恢复会话时丢弃 {dropped} 条超过 10 分钟的暂存发送，不把过时内容补发出去"
             );
         }
         let stale = st.get("agentBusy").is_true() || st.get("pendingWait").is_object();
