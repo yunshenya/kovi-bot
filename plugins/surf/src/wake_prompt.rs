@@ -632,7 +632,11 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     let mut window = recent;
     window.extend(unread);
     let match_line = {
-        let hint = sticker_match_for(&window, input.stickers, input.now);
+        let hint = crate::sticker::soften_sticker_hint(&sticker_match_for(
+            &window,
+            input.stickers,
+            input.now,
+        ));
         if hint.is_empty() {
             String::new()
         } else {
@@ -720,6 +724,29 @@ mod tests {
             prompt.contains("【当前称呼】当前对话的这个人希望被叫「甲甲」"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn the_sticker_block_reads_as_a_habit_not_a_quota() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let stickers = vec![
+            Val::obj()
+                .with("no", 1.0)
+                .with("id", "s1")
+                .with("desc", "兽耳死鱼眼"),
+        ];
+        let mut prompt_input = input("group:42", "", &admin);
+        prompt_input.stickers = &stickers;
+        let prompt = build_wake_prompt(&state, &prompt_input);
+        // 新口吻：图就是回答；不设配额。
+        assert!(prompt.contains("一张图就是一条完整的回复"), "{prompt}");
+        assert!(prompt.contains("【表情是你说话的一部分】"), "{prompt}");
+        // 旧的使用手册不再进提示词（它与 surfcore 对照，函数留着，只是不调用）。
+        assert!(!prompt.contains("不要每轮都发"), "{prompt}");
+        assert!(!prompt.contains("【表情包策略：像真人一样用】"), "{prompt}");
+        assert!(!prompt.contains("别让群友觉得你在敷衍"), "{prompt}");
     }
 
     #[test]

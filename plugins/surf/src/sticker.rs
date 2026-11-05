@@ -1508,6 +1508,17 @@ pub fn search_stickers(entries: &[Val], query: &str, limit: usize) -> Vec<Val> {
     hits.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
+/// 把匹配提示里的「配额」口吻换掉。
+///
+/// 原句是「真的贴合才发一张…情绪不对就别硬发，也不要每轮都发」——读起来像限额。
+/// 生成它的函数与 surfcore 逐字对照不能动，所以在组装提示词时换掉这一句。
+pub fn soften_sticker_hint(hint: &str) -> String {
+    hint.replace(
+        "（真的贴合才发一张：qq_send_sticker stickerId=\"#编号\"；情绪不对就别硬发，也不要每轮都发。）",
+        "（对味就发：qq_send_sticker stickerId=\"#编号\"；图本身就是回答，不用配文字。）",
+    )
+}
+
 pub fn build_sticker_context(entries: &[Val], max: f64, now: f64) -> String {
     let list: Vec<Val> = entries
         .iter()
@@ -1850,6 +1861,16 @@ mod tests {
             build_sticker_strategy_hint(),
             fx["strategy"].as_str().unwrap()
         );
+    }
+
+    #[test]
+    fn the_weak_match_hint_stops_sounding_like_a_quota() {
+        let weak = "（真的贴合才发一张：qq_send_sticker stickerId=\"#编号\"；情绪不对就别硬发，也不要每轮都发。）";
+        let softened = soften_sticker_hint(weak);
+        assert!(!softened.contains("不要每轮都发"), "{softened}");
+        assert!(softened.contains("对味就发"), "{softened}");
+        // 别的文本原样返回，不误伤。
+        assert_eq!(soften_sticker_hint("【表情匹配】"), "【表情匹配】");
     }
 
     #[test]
