@@ -112,6 +112,14 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
     let nicks = legacy_nicknames(&visible);
     if !nicks.is_empty() {
         for record in visible.iter_mut() {
+            // speaker 只存了 QQ 号的，换成昵称——「3052405886（私聊）」认不出人。
+            let speaker = record.get("speaker").to_js_string();
+            if !speaker.is_empty()
+                && speaker.chars().all(|c| c.is_ascii_digit())
+                && let Some(nick) = nicks.get(&speaker)
+            {
+                record.set("speaker", Val::str(clean_nick(nick)));
+            }
             let text = record.get("text").to_js_string();
             if !text.starts_with("[群印象]") {
                 continue;
@@ -283,7 +291,11 @@ fn clean_nick(nick: &str) -> &str {
 
 /// `QQ=123` → `123`（数字串），给昵称索引与占位符替换用。
 fn qq_digits(text: &str) -> Option<(usize, String)> {
-    let start = text.find("QQ=")? + "QQ=".len();
+    // `QQ=123`（群成员行）与 `"QQ号":123`（序列化行）都认。
+    let start = match text.find("QQ=") {
+        Some(at) => at + "QQ=".len(),
+        None => text.find("\"QQ号\":")? + "\"QQ号\":".len(),
+    };
     let digits: String = text[start..]
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -1007,6 +1019,22 @@ mod tests {
         let line = record_line(&legacy_record("conversation", text, "clear"), "qq", false);
         assert!(line.contains("阿猫：看这个提示词"), "{line}");
         assert!(!line.contains("：："), "{line}");
+    }
+
+    #[test]
+    fn a_bare_qq_speaker_is_shown_as_the_name() {
+        let mut owner_row = legacy_record(
+            "conversation",
+            r#"{"发送者":{"QQ号":3052405886,"QQ昵称":"云深不知处"},"正文":"晚安"}"#,
+            "clear",
+        );
+        owner_row.set("createdAt", Val::Num(NOW - 2.0 * DAY_MS));
+        let mut speaker_only = legacy_record("event", "主人说他明天要出差", "clear");
+        speaker_only.set("speaker", Val::str("3052405886"));
+        speaker_only.set("private", Val::Bool(true));
+        let out = render_qq(vec![owner_row, speaker_only]);
+        assert!(out.contains("云深不知处（私聊）"), "{out}");
+        assert!(!out.contains("3052405886（私聊）"), "{out}");
     }
 
     #[test]
