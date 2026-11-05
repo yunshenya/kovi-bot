@@ -30,13 +30,6 @@ const BRIDGE_FAILURE_LIMIT: u32 = 5;
 /// 结束通话时等回复链收尾的时间。
 const RESPONDER_DRAIN: Duration = Duration::from_secs(3);
 
-/// 回复链共享的两个开关：插话与挂断。
-#[derive(Clone)]
-struct CallFlags {
-    barge: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
-}
-
 /// 一次通话的结果，只用于日志与后续统计。
 pub(crate) struct CallOutcome {
     pub(crate) turns: u32,
@@ -65,7 +58,7 @@ pub(crate) async fn run_call(
     if !config.caller_allowed(peer, main_admin) {
         warn!("[qq_call] 拒绝未授权来电 peer={peer}");
         let barge = AtomicBool::new(false);
-        let _ = speak(&speech, &config, config.refuse_message(), &barge, None).await;
+        let _ = speak(&speech, &config, config.refuse_message(), &barge).await;
         let _ = bridge.hangup().await;
         return CallOutcome {
             turns: 0,
@@ -83,10 +76,6 @@ pub(crate) async fn run_call(
 
     let ended = Arc::new(AtomicBool::new(false));
     let barge = Arc::new(AtomicBool::new(false));
-    let flags = CallFlags {
-        barge: Arc::clone(&barge),
-        ended: Arc::clone(&ended),
-    };
     let mut capture = match Capture::spawn(&config) {
         Ok(capture) => capture,
         Err(error) => {
@@ -132,34 +121,28 @@ pub(crate) async fn run_call(
     let greet = config.greeting().trim().to_owned();
     if !greet.is_empty() {
         let barge = Arc::clone(&barge);
-        if let Err(error) = speak(&speech, &config, &greet, &barge, None).await {
+        if let Err(error) = speak(&speech, &config, &greet, &barge).await {
             warn!("[qq_call] 开场白失败: {error}");
         }
-    }
-
-    // 垫音：在 LLM 回合的空档里先“嗯……”一声。合成本身失败不影响通话。
-    let filler = prepare_filler(&speech).await;
-    if filler.is_some() {
-        info!("[qq_call] 垫音已就绪");
     }
 
     let (utterances, receiver) = mpsc::channel::<Vec<u8>>(JOB_QUEUE);
     let responder = {
         let config = Arc::clone(&config);
         let speech = Arc::clone(&speech);
-        let flags = flags.clone();
+        let barge = Arc::clone(&barge);
+        let ended = Arc::clone(&ended);
         let name = name.clone();
-        let filler = filler.clone();
         kovi::tokio::spawn(async move {
             let mut turns = 0_u32;
             let mut receiver = receiver;
             while let Some(pcm) = receiver.recv().await {
-                if flags.ended.load(Ordering::Relaxed) {
+                if ended.load(Ordering::Relaxed) {
                     break;
                 }
                 turns += 1;
                 if let Err(error) =
-                    respond_once(&speech, &config, peer, &name, &pcm, &flags, filler.clone()).await
+                    respond_once(&speech, &config, peer, &name, &pcm, &barge, &ended).await
                 {
                     warn!("[qq_call] 第 {turns} 轮失败: {error}");
                 }
@@ -241,8 +224,8 @@ async fn respond_once(
     peer: i64,
     name: &str,
     pcm: &[u8],
-    flags: &CallFlags,
-    filler: Option<(Vec<u8>, u32)>,
+    barge: &AtomicBool,
+    ended: &AtomicBool,
 ) -> anyhow::Result<()> {
     let text = speech
         .transcribe(pcm, config.capture_sample_rate())
@@ -258,38 +241,10 @@ async fn respond_once(
         truncate(text, 120)
     );
 
-    // 垫音先开口，把模型这几秒的空档填上；它和回复共用同一条 pacat 流，
-    // 所以不会出现两条音频叠在一起。
-    flags.barge.store(false, Ordering::Relaxed);
-    let mut playback = match filler {
-        Some((pcm, rate)) => match Playback::spawn(config, rate) {
-            Ok(mut playback) => {
-                if let Err(error) = playback.write(&pcm).await {
-                    warn!("[qq_call] 垫音写入失败: {error}");
-                    playback.interrupt().await;
-                    None
-                } else {
-                    Some(playback)
-                }
-            }
-            Err(error) => {
-                warn!("[qq_call] 垫音播放流启动失败: {error}");
-                None
-            }
-        },
-        None => None,
-    };
-
     let Some(reply) = crate::surf_entry::run_call_turn(peer, name, text).await else {
-        if let Some(playback) = playback.as_mut() {
-            let _ = playback.finish().await;
-        }
         return Ok(());
     };
-    if flags.ended.load(Ordering::Relaxed) {
-        if let Some(playback) = playback.as_mut() {
-            playback.interrupt().await;
-        }
+    if ended.load(Ordering::Relaxed) {
         return Ok(());
     }
     let reply = for_speech(&reply, config.max_reply_chars());
@@ -298,34 +253,7 @@ async fn respond_once(
         reply.chars().count(),
         truncate(&reply, 120)
     );
-    speak(speech, config, &reply, &flags.barge, playback).await
-}
-
-/// 预合成一句很短的垫音，用来填住模型回合的空档。
-async fn prepare_filler(speech: &SpeechClient) -> Option<(Vec<u8>, u32)> {
-    let mut stream = match speech.synthesize("嗯……").await {
-        Ok(stream) => stream,
-        Err(error) => {
-            warn!("[qq_call] 垫音合成失败，跳过: {error}");
-            return None;
-        }
-    };
-    let rate = stream.sample_rate();
-    let mut pcm = Vec::new();
-    loop {
-        match stream.next_chunk().await {
-            Ok(Some(chunk)) => pcm.extend_from_slice(&chunk),
-            Ok(None) => break,
-            Err(error) => {
-                warn!("[qq_call] 垫音读取失败，跳过: {error}");
-                return None;
-            }
-        }
-    }
-    if pcm.is_empty() {
-        return None;
-    }
-    Some((pcm, rate))
+    speak(speech, config, &reply, barge).await
 }
 
 /// 合成并播放一段话。对方开口时中断播放。
@@ -334,33 +262,19 @@ async fn speak(
     config: &QqCallConfig,
     text: &str,
     barge: &AtomicBool,
-    playback: Option<Playback>,
 ) -> anyhow::Result<()> {
     let text = text.trim();
     if text.is_empty() {
-        if let Some(mut playback) = playback {
-            playback.finish().await.ok();
-        }
         return Ok(());
     }
+    barge.store(false, Ordering::Relaxed);
     let mut stream = speech
         .synthesize(text)
         .await
         .map_err(|error| anyhow::anyhow!("合成失败: {error}"))?;
     let rate = stream.sample_rate();
-    let mut playback = match playback {
-        Some(playback) if playback.sample_rate() == rate => playback,
-        Some(mut old) => {
-            old.interrupt().await;
-            Playback::spawn(config, rate)
-                .map_err(|error| anyhow::anyhow!("无法播放合成音频: {error}"))?
-        }
-        None => {
-            barge.store(false, Ordering::Relaxed);
-            Playback::spawn(config, rate)
-                .map_err(|error| anyhow::anyhow!("无法播放合成音频: {error}"))?
-        }
-    };
+    let mut playback = Playback::spawn(config, rate)
+        .map_err(|error| anyhow::anyhow!("无法播放合成音频: {error}"))?;
     loop {
         if barge.load(Ordering::Relaxed) {
             info!("[qq_call] 对方插话，打断播放");
