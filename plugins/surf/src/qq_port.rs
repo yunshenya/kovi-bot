@@ -76,6 +76,8 @@ pub enum Outbound {
         /// Raw base64, no `base64://` prefix.
         image_base64: Option<String>,
         image_url: Option<String>,
+        /// 引用回复哪条消息。表情本身就是一种回复，能引用才叫「回复」。
+        reply_to: Option<String>,
     },
 }
 

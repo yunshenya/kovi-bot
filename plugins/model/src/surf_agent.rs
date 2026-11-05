@@ -577,6 +577,7 @@ async fn deliver_onebot(bot: &RuntimeBot, item: &Outbound) -> DeliverResult {
             sticker_id,
             image_base64,
             image_url,
+            reply_to,
         } => {
             let Some(destination) = destination(key) else {
                 return DeliverResult::Failed {
@@ -602,6 +603,9 @@ async fn deliver_onebot(bot: &RuntimeBot, item: &Outbound) -> DeliverResult {
                 };
             };
             let mut message = Message::new();
+            if let Some(reply) = reply_to {
+                message.push(Segment::new("reply", json!({"id": reply})));
+            }
             message.push(Segment::new(
                 "image",
                 json!({"file": format!("base64://{payload}")}),

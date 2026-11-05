@@ -151,11 +151,6 @@ fn schema_of(name: &str) -> Schema {
     match name {
         "qq_send_message" | "qq_send_burst" => {
             props.push((
-                "stickerId",
-                "string",
-                "可选：这条消息后面紧跟一张表情（#编号 或 id），一次调用发完",
-            ));
-            props.push((
                 "messages",
                 "string",
                 "要发送的内容：字符串=一条；JSON 数组字符串=分多条",
@@ -231,8 +226,14 @@ fn schema_of(name: &str) -> Schema {
         }
         "qq_send_sticker" => {
             props.push(("stickerId", "string", "表情编号 #NN 或 id"));
+            props.push((
+                "replyToMessageId",
+                "string",
+                "可选：引用哪条消息（这张图就是对它的回复）",
+            ));
             (
-                "发表情。一条只能一张，不能附文字。发送会立即经 OneBot 投递。",
+                "用一张表情回复。它自己就是一条完整的回复，不需要配文字；\
+                 要针对某句话回就带上 replyToMessageId。发送会立即经 OneBot 投递。",
                 &["key", "token", "stickerId"],
                 props,
             )
@@ -1107,12 +1108,7 @@ async fn send_messages<Q: QqPort>(
     );
     // 可选：这条文字后面紧跟一张表情。真人是「一句话配一张图」一次说完，
     // 不是先发文字、再单独调一次发送——那多出来的一步会让模型干脆不发。
-    let sticker = args.get("stickerId").to_string_or_empty();
-    let sticker = sticker.trim();
-    if !sticker.is_empty() {
-        extra.set("stickerId", Val::str(sticker));
-    }
-    let queued = messages.len() as f64 + if sticker.is_empty() { 0.0 } else { 1.0 };
+    let queued = messages.len() as f64;
     let outcome = hold(
         host,
         &key,
@@ -1461,7 +1457,21 @@ async fn send_sticker<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f
     if sticker_id.trim().is_empty() {
         return ToolOutcome::err("key 和 stickerId 不能为空");
     }
-    let extra = Val::obj().with("stickerId", sticker_id.trim());
+    let mut extra = Val::obj().with("stickerId", sticker_id.trim());
+    // 一张图本身就是一条回复；要针对某句话回，就带上引用——这才是 QQ 里的「回复」。
+    let reply = args.get("replyToMessageId").to_string_or_empty();
+    if !reply.trim().is_empty() {
+        match resolve_reply(host, qq, &key, &reply).await {
+            Ok(info) => {
+                extra.set(
+                    "replyToMessageId",
+                    Val::str(info.get("messageId").to_string_or_empty()),
+                );
+                extra.set("quoted", info);
+            }
+            Err(err) => return err,
+        }
+    }
     let outcome = hold(
         host,
         &key,
@@ -4616,7 +4626,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_call_can_send_the_text_and_a_sticker_together() {
+    async fn a_sticker_can_be_the_reply_to_a_message() {
         let mut host = host();
         host.stickers.push(
             Val::obj()
@@ -4625,41 +4635,45 @@ mod tests {
                 .with("desc", "兽耳死鱼眼")
                 .with("url", "https://p.qpic.cn/x.jpg"),
         );
+        host.conversations.get_mut("group:42").unwrap().set(
+            "recentMessages",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("messageId", 9001.0)
+                    .with("seq", 9001.0)
+                    .with("sender", "群友")
+                    .with("plain", "你看这个"),
+            ]),
+        );
         let mut port = MapPort {
             deliver: true,
             ..MapPort::default()
         };
         port.receipts
             .push_back(crate::qq_port::DeliverResult::Sent {
-                message_id: Some(1),
-            });
-        port.receipts
-            .push_back(crate::qq_port::DeliverResult::Sent {
-                message_id: Some(2),
+                message_id: Some(9),
             });
         let out = super::invoke(
             &mut host,
             &mut port,
-            "qq_send_message",
+            "qq_send_sticker",
             &serde_json::json!({
                 "key": "group:42",
                 "token": "t",
-                "messages": "在的",
                 "stickerId": "#01",
+                "replyToMessageId": "9001",
             }),
             1_793_000_000_000.0,
         )
         .await;
         assert!(!out.is_error, "{:?}", out.value);
-        assert_eq!(port.sent.len(), 2, "一次调用要发出「文字 + 表情」两条");
-        assert!(matches!(
-            port.sent[0],
-            crate::qq_port::Outbound::Text { .. }
-        ));
-        assert!(matches!(
-            port.sent[1],
-            crate::qq_port::Outbound::Sticker { .. }
-        ));
+        assert_eq!(port.sent.len(), 1, "一张图就是一次回复，只有一条");
+        match &port.sent[0] {
+            crate::qq_port::Outbound::Sticker { reply_to, .. } => {
+                assert_eq!(reply_to.as_deref(), Some("9001"), "要带上引用");
+            }
+            other => panic!("应该是表情出站：{other:?}"),
+        }
     }
 
     #[tokio::test]

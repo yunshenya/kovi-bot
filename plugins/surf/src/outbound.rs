@@ -193,21 +193,6 @@ async fn drain_texts<Q: QqPort>(
             }
         }
     }
-    // 「一句话配一张图」：表情跟在文字后面发，同一次投递完成——不让模型为了
-    // 补一张图再调一次工具，那一步正是它偷懒不发的原因。
-    let sticker_id = item.get("stickerId").to_string_or_empty();
-    if !sticker_id.trim().is_empty() {
-        match send_sticker_once(host, qq, key, sticker_id.trim(), now).await {
-            StickerSend::Sent(id) => sent_ids.push(id),
-            StickerSend::Unsupported => {}
-            StickerSend::Failed(error) => {
-                fail_one(host, key, "sticker", &error, now);
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-    }
     rewrite_send_item(host, key, item, &failed, first_error.as_deref(), &sent_ids);
     match first_error {
         Some(error) => DrainEffect::Failed {
@@ -316,6 +301,7 @@ async fn send_sticker_once<Q: QqPort>(
     qq: &mut Q,
     key: &str,
     sticker_id: &str,
+    reply_to: Option<String>,
     now: f64,
 ) -> StickerSend {
     let (image_base64, image_url, label) = sticker_payload(host, sticker_id);
@@ -332,6 +318,7 @@ async fn send_sticker_once<Q: QqPort>(
             sticker_id: sticker_id.to_string(),
             image_base64,
             image_url,
+            reply_to,
         })
         .await;
     match receipt {
@@ -371,7 +358,8 @@ async fn drain_sticker<Q: QqPort>(
     now: f64,
 ) -> DrainEffect {
     let sticker_id = item.get("stickerId").to_string_or_empty();
-    match send_sticker_once(host, qq, key, &sticker_id, now).await {
+    let reply_to = nonempty(item.get("replyToMessageId"));
+    match send_sticker_once(host, qq, key, &sticker_id, reply_to, now).await {
         StickerSend::Unsupported => DrainEffect::Unchanged,
         StickerSend::Sent(message_id) => {
             let ids: Vec<Option<i64>> = vec![message_id];
