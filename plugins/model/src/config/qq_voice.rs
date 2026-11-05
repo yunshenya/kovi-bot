@@ -21,6 +21,12 @@ pub struct QqVoiceConfig {
     sample_rate: u32,
     /// 单条语音的最大字数，超过会被截断，避免合成出几十秒的音频。
     max_chars: usize,
+    /// ZipVoice 的生成步数。语音消息不赶时间，默认 4 步（通话用 2 步）。
+    num_steps: u32,
+    /// 句末停顿（毫秒）。语音消息可以比通话更从容。
+    pause_ms: u32,
+    /// 逗号后的停顿（毫秒）。
+    clause_pause_ms: u32,
     /// 机器人写入音频文件的目录（宿主机路径）。
     staging_dir: String,
     /// 同一个目录在 NapCat 侧看到的路径。非容器部署时两个路径填成一样即可。
@@ -48,6 +54,18 @@ impl QqVoiceConfig {
 
     pub fn max_chars(&self) -> usize {
         self.max_chars
+    }
+
+    pub fn num_steps(&self) -> u32 {
+        self.num_steps
+    }
+
+    pub fn pause_ms(&self) -> u32 {
+        self.pause_ms
+    }
+
+    pub fn clause_pause_ms(&self) -> u32 {
+        self.clause_pause_ms
     }
 
     pub fn staging_dir(&self) -> &str {
@@ -95,6 +113,14 @@ impl QqVoiceConfig {
         if self.max_chars == 0 || self.max_chars > 300 {
             return Err(anyhow::anyhow!("qq_voice.max_chars 必须在 1 到 300 之间"));
         }
+        if !(1..=16).contains(&self.num_steps) {
+            return Err(anyhow::anyhow!("qq_voice.num_steps 必须在 1 到 16 之间"));
+        }
+        if self.pause_ms > 1_000 || self.clause_pause_ms > 1_000 {
+            return Err(anyhow::anyhow!(
+                "qq_voice.pause_ms / clause_pause_ms 必须在 0 到 1000 之间"
+            ));
+        }
         if self.keep_files == 0 || self.keep_files > 1_000 {
             return Err(anyhow::anyhow!("qq_voice.keep_files 必须在 1 到 1000 之间"));
         }
@@ -109,7 +135,10 @@ impl Default for QqVoiceConfig {
             tts_url: "http://127.0.0.1:6120/v1/tts".to_string(),
             tts_timeout_secs: 20,
             sample_rate: 24_000,
-            max_chars: 80,
+            max_chars: 150,
+            num_steps: 4,
+            pause_ms: 250,
+            clause_pause_ms: 120,
             staging_dir: String::new(),
             napcat_staging_dir: String::new(),
             keep_files: 32,

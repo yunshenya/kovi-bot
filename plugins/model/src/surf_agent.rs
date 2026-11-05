@@ -500,7 +500,10 @@ impl QqPort for KoviPort {
                 Ok(message) => {
                     transport_result(MessageTransport::new(&bot).send(destination, message).await)
                 }
-                Err(error) => DeliverResult::Failed { error },
+                Err(error) => {
+                    tracing::warn!("语音消息生成失败: {error}");
+                    DeliverResult::Failed { error }
+                }
             }
         })
     }

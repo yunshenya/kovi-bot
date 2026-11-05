@@ -318,8 +318,13 @@ tts_url = "http://127.0.0.1:6120/v1/tts"
 tts_timeout_secs = 20
 # 请求的合成采样率；实际以响应头 X-Sample-Rate 为准。
 sample_rate = 24000
-# 单条语音的最大字数（约 20 秒）。
-max_chars = 80
+# 单条语音的最大字数（语音消息不赶时间，可以比通话长）。
+max_chars = 150
+# 生成步数：4 步的音质比通话的 2 步更稳；语音消息可以慢慢合成。
+num_steps = 4
+# 句末 / 逗号后的停顿（毫秒）；比通话更从容。
+pause_ms = 250
+clause_pause_ms = 120
 # 机器人写音频的宿主机目录；以及同一个目录在 NapCat 侧的路径。
 # 容器部署时两个路径不同（我们的部署：宿主机 -> /app/qq-call）；非容器填成一样。
 staging_dir = "/home/ubuntu/napcat-qq-call/voice-stage"

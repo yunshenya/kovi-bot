@@ -12,8 +12,8 @@ use kovi::Message;
 use kovi::bot::message::Segment;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-use tracing::warn;
+use std::time::{Instant, SystemTime};
+use tracing::{info, warn};
 
 /// 单条语音的时长上限（秒）。超长文本截断，避免发出几十秒的语音。
 const MAX_VOICE_SECONDS: usize = 60;
@@ -30,11 +30,15 @@ pub(crate) async fn build_message(text: &str) -> Result<Message, String> {
     if spoken.is_empty() {
         return Err("没有可合成的内容".to_string());
     }
+    let started = Instant::now();
 
     let client = SpeechClient::for_tts_only(
         config.tts_url(),
         config.tts_timeout_secs(),
         config.sample_rate(),
+        config.num_steps(),
+        config.pause_ms(),
+        config.clause_pause_ms(),
     )
     .map_err(|error| format!("语音客户端创建失败: {error}"))?;
     let mut stream = client
@@ -63,6 +67,14 @@ pub(crate) async fn build_message(text: &str) -> Result<Message, String> {
 
     let path = write_staged_wav(&config, &pcm, sample_rate)?;
     let napcat_path = napcat_path(&config, &path)?;
+    info!(
+        "语音消息已生成: {} 字, {:.1} 秒, {} Hz, {} 步, 耗时 {} ms",
+        spoken.chars().count(),
+        pcm.len() as f32 / 2.0 / sample_rate as f32,
+        sample_rate,
+        config.num_steps(),
+        started.elapsed().as_millis()
+    );
     Ok(Message::from(vec![Segment::new(
         "record",
         json!({ "file": format!("file://{napcat_path}") }),

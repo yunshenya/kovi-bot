@@ -75,14 +75,20 @@ def split_clauses(sentence: str) -> list[str]:
     return clauses or [text]
 
 
-def split_for_tts(text: str) -> list[tuple[str, str]]:
+def split_for_tts(text: str, quality: bool = False) -> list[tuple[str, str]]:
     """把一段话切成 ``(片段, 停顿类型)``。
 
     停顿类型只有两种：``sentence``（句末，停得长一点）与 ``clause``（逗号，
     停得短一点）。最后一段也按句末处理，收尾不会显得急。
+
+    ``quality=True`` 时不按逗号切：整句一次生成，韵律模型能看到完整上下文，
+    比逐逗号拼起来自然；语音消息不赶时间，值得这一次整句的等待。
     """
     chunks: list[tuple[str, str]] = []
     for sentence in split_sentences(text):
+        if quality:
+            chunks.append((sentence, "sentence"))
+            continue
         clauses = split_clauses(sentence)
         for index, clause in enumerate(clauses):
             last = index == len(clauses) - 1
@@ -384,24 +390,46 @@ class SpeechEngine:
             self._asr.decode_stream(stream)
             return str(stream.result.text).strip()
 
-    def synthesize(self, text: str, speed: float, target_rate: int | None, emit) -> None:
+    def synthesize(
+        self,
+        text: str,
+        speed: float,
+        target_rate: int | None,
+        emit,
+        *,
+        num_steps: int | None = None,
+        quality: bool = False,
+        pause_ms: int | None = None,
+        clause_pause_ms: int | None = None,
+    ) -> None:
         """按句/逗号合成，边生成边通过 ``emit(int16 bytes)`` 下发。
 
         ``emit`` 返回 False 表示客户端已断开，生成立刻停止。
+        ``quality=True`` 时整句生成、步数更高、停顿更长，用于语音消息。
         """
         speed = max(0.5, min(2.0, speed))
+        steps = num_steps or self.args.tts_num_steps
+        sentence_pause = self.args.pause_ms if pause_ms is None else pause_ms
+        short_pause = self.args.clause_pause_ms if clause_pause_ms is None else clause_pause_ms
         # 静音也要按「实际下发」的采样率生成，否则重采样时会把停顿拉长或压短。
         pause_rate = int(target_rate or self._tts.sample_rate)
-        for clause, kind in split_for_tts(text):
+        for clause, kind in split_for_tts(text, quality):
             with self._tts_lock:
-                stop = self._generate_clause(clause, speed, target_rate, emit)
+                stop = self._generate_clause(clause, speed, target_rate, emit, steps)
             if stop:
                 return
-            pause_ms = self.args.pause_ms if kind == "sentence" else self.args.clause_pause_ms
-            if pause_ms > 0 and not self._emit_silence(pause_rate, pause_ms, emit):
+            pause = sentence_pause if kind == "sentence" else short_pause
+            if pause > 0 and not self._emit_silence(pause_rate, pause, emit):
                 return
 
-    def _generate_clause(self, clause: str, speed: float, target_rate: int | None, emit) -> bool:
+    def _generate_clause(
+        self,
+        clause: str,
+        speed: float,
+        target_rate: int | None,
+        emit,
+        num_steps: int,
+    ) -> bool:
         """合成一段；返回 True 表示客户端断开、应停止整个响应。"""
         state = {"gone": False}
 
@@ -425,7 +453,7 @@ class SpeechEngine:
                 prompt_samples,
                 prompt_rate,
                 speed,
-                self.args.tts_num_steps,
+                num_steps,
                 callback=on_chunk,
             )
         else:
@@ -553,6 +581,19 @@ class Handler(BaseHTTPRequestHandler):
         target_rate = int(target_rate) if target_rate else None
         if target_rate is not None and not (8_000 <= target_rate <= 48_000):
             raise ValueError("sample_rate 必须在 8000 到 48000 之间")
+        num_steps = payload.get("num_steps")
+        num_steps = int(num_steps) if num_steps else None
+        if num_steps is not None and not (1 <= num_steps <= 16):
+            raise ValueError("num_steps 必须在 1 到 16 之间")
+        quality = bool(payload.get("quality"))
+        pause_ms = payload.get("pause_ms")
+        pause_ms = int(pause_ms) if pause_ms is not None else None
+        if pause_ms is not None and not (0 <= pause_ms <= 1_000):
+            raise ValueError("pause_ms 必须在 0 到 1000 之间")
+        clause_pause_ms = payload.get("clause_pause_ms")
+        clause_pause_ms = int(clause_pause_ms) if clause_pause_ms is not None else None
+        if clause_pause_ms is not None and not (0 <= clause_pause_ms <= 1_000):
+            raise ValueError("clause_pause_ms 必须在 0 到 1000 之间")
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/octet-stream")
@@ -567,7 +608,16 @@ class Handler(BaseHTTPRequestHandler):
                 return False
 
         try:
-            self.engine.synthesize(text, speed, target_rate, emit)
+            self.engine.synthesize(
+                text,
+                speed,
+                target_rate,
+                emit,
+                num_steps=num_steps,
+                quality=quality,
+                pause_ms=pause_ms,
+                clause_pause_ms=clause_pause_ms,
+            )
         except (BrokenPipeError, ConnectionResetError):
             LOGGER.debug("客户端提前断开，合成停止")
         except Exception as error:  # noqa: BLE001 - 响应头已发出，只能记日志
@@ -602,6 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clause-pause-ms", type=int, default=80, help="逗号后停顿")
     parser.add_argument("--check", action="store_true", help="只加载模型并打印 health 后退出")
     parser.add_argument("--say", default="", help="合成一句话到 --out（用于试听/基准）")
+    parser.add_argument("--quality", action="store_true", help="--say 用语音消息的高质量模式")
     parser.add_argument("--out", default="", help="--say 的输出 WAV 路径")
     return parser
 
@@ -650,7 +701,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         chunks: list[bytes] = []
         started = time.monotonic()
-        engine.synthesize(args.say, args.tts_speed, None, lambda block: chunks.append(block) or True)
+        engine.synthesize(
+            args.say,
+            args.tts_speed,
+            None,
+            lambda block: chunks.append(block) or True,
+            num_steps=args.tts_num_steps,
+            quality=args.quality,
+        )
         pcm = b"".join(chunks)
         elapsed = time.monotonic() - started
         write_wav(args.out, pcm, engine.sample_rate)

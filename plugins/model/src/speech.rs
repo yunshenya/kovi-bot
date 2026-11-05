@@ -31,6 +31,11 @@ pub(crate) struct SpeechClient {
     tts_sample_rate: u32,
     asr_timeout: Duration,
     tts_timeout: Duration,
+    /// 语音消息的高质量参数；通话保持 None/false，用服务端默认（2 步）。
+    tts_num_steps: Option<u32>,
+    tts_quality: bool,
+    tts_pause_ms: Option<u32>,
+    tts_clause_pause_ms: Option<u32>,
 }
 
 impl SpeechClient {
@@ -39,6 +44,9 @@ impl SpeechClient {
         tts_url: &str,
         tts_timeout_secs: u64,
         tts_sample_rate: u32,
+        num_steps: u32,
+        pause_ms: u32,
+        clause_pause_ms: u32,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(tts_timeout_secs.max(1)))
@@ -51,6 +59,10 @@ impl SpeechClient {
             tts_sample_rate,
             asr_timeout: Duration::from_secs(tts_timeout_secs.max(1)),
             tts_timeout: Duration::from_secs(tts_timeout_secs.max(1)),
+            tts_num_steps: Some(num_steps),
+            tts_quality: true,
+            tts_pause_ms: Some(pause_ms),
+            tts_clause_pause_ms: Some(clause_pause_ms),
         })
     }
 
@@ -66,6 +78,10 @@ impl SpeechClient {
             tts_sample_rate: config.tts_sample_rate(),
             asr_timeout: Duration::from_secs(config.asr_timeout_secs()),
             tts_timeout: Duration::from_secs(config.tts_timeout_secs()),
+            tts_num_steps: None,
+            tts_quality: false,
+            tts_pause_ms: None,
+            tts_clause_pause_ms: None,
         })
     }
 
@@ -146,13 +162,28 @@ impl SpeechClient {
     }
 
     async fn synthesize_once(&self, text: &str) -> anyhow::Result<SpeechStream> {
+        let mut body = serde_json::json!({
+            "text": text,
+            "sample_rate": self.tts_sample_rate,
+        });
+        if let Some(object) = body.as_object_mut() {
+            if let Some(steps) = self.tts_num_steps {
+                object.insert("num_steps".into(), serde_json::json!(steps));
+            }
+            if self.tts_quality {
+                object.insert("quality".into(), serde_json::json!(true));
+            }
+            if let Some(pause) = self.tts_pause_ms {
+                object.insert("pause_ms".into(), serde_json::json!(pause));
+            }
+            if let Some(pause) = self.tts_clause_pause_ms {
+                object.insert("clause_pause_ms".into(), serde_json::json!(pause));
+            }
+        }
         let response = self
             .http
             .post(&self.tts_url)
-            .json(&serde_json::json!({
-                "text": text,
-                "sample_rate": self.tts_sample_rate,
-            }))
+            .json(&body)
             .timeout(self.tts_timeout)
             .send()
             .await
