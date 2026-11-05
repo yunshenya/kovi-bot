@@ -61,7 +61,7 @@ impl Completer for GatewayCompleter {
             if payload
                 .tool_calls
                 .iter()
-                .any(|call| call.arguments.is_empty())
+                .any(|call| call.arguments.is_empty() && !takes_no_arguments(&call.name))
             {
                 // A tool call whose arguments did not parse can never run: the
                 // tool would see an empty object and fail on the missing session
@@ -112,7 +112,15 @@ impl Completer for GatewayCompleter {
 /// classifies as an expected business rejection — so one turn retried it more
 /// than ten times. The marker turns that into one distinct protocol error the
 /// repeated-error breaker can see, and the text tells the model what was wrong.
+fn takes_no_arguments(name: &str) -> bool {
+    name == surf::tools::CALL_HANGUP_TOOL
+}
+
 fn wire_arguments(call: &NativeToolCall) -> Value {
+    // 挂断工具本来就不需要参数；`{}` 是合法调用，不能当成“参数没解析出来”。
+    if takes_no_arguments(&call.name) {
+        return Value::Object(Map::new());
+    }
     if !call.arguments.is_empty() {
         return Value::Object(call.arguments.clone());
     }
@@ -157,7 +165,7 @@ fn parse_failure_detail(error: &str) -> &'static str {
 /// without logging any argument content.
 fn log_argumentless_tool_calls(calls: &[NativeToolCall]) {
     for call in calls {
-        if !call.arguments.is_empty() {
+        if !call.arguments.is_empty() || takes_no_arguments(&call.name) {
             continue;
         }
         let raw = call.raw_arguments.trim();
@@ -1179,5 +1187,23 @@ mod tests {
         assert!(body.to_string().contains("看这张"));
         assert!(!body.to_string().contains("image_url"));
         assert!(!body.to_string().contains(TINY_PNG));
+    }
+
+    #[test]
+    fn hangup_with_empty_object_is_a_valid_call() {
+        use serde_json::{Map, Value};
+
+        use super::wire_arguments;
+        use crate::host::llm::wire::NativeToolCall;
+
+        let call = NativeToolCall {
+            id: "call-1".into(),
+            name: surf::tools::CALL_HANGUP_TOOL.into(),
+            arguments: Map::new(),
+            raw_arguments: "{}".into(),
+        };
+        let arguments = wire_arguments(&call);
+        assert_eq!(arguments, Value::Object(Map::new()));
+        assert!(arguments.get(surf::tools::BAD_ARGUMENTS_KEY).is_none());
     }
 }
