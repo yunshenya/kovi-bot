@@ -291,13 +291,19 @@ capture_sample_rate = 16000
 # 一帧 30 ms；句尾静音 360 ms 就切句，比旧版 1.2 s 跟手。
 frame_ms = 30
 end_of_speech_frames = 12
+# 硬打断：连续 40 帧（1.2 s）高能量人声才停。
 barge_in_speech_frames = 40
+# 软打断：连续 10 帧（300 ms）就先跑一次预览识别；识别出实词就提前停，
+# 只是“嗯/对”就继续让她说，靠上面的 1.2 s 兜底。
+soft_barge_speech_frames = 10
 min_utterance_ms = 300
 min_speech_ms = 180
 max_utterance_ms = 30000
 # 本机语音服务。
 asr_url = "http://127.0.0.1:6120/v1/asr"
 asr_timeout_secs = 10
+# 打断预览识别；留空表示不启用预览门控（只剩 1.2 s 硬打断）。
+asr_preview_url = "http://127.0.0.1:6120/v1/asr/preview"
 tts_url = "http://127.0.0.1:6120/v1/tts"
 tts_sample_rate = 24000
 tts_timeout_secs = 20

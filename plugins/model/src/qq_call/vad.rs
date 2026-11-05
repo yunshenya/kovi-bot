@@ -15,6 +15,8 @@ const PRE_ROLL_FRAMES: usize = 10;
 const ONSET_WINDOW_FRAMES: usize = 5;
 /// 起录所需的窗口内语音帧数。
 const ONSET_VOICED_FRAMES: usize = 3;
+/// 预览识别取的尾部音频帧数（2 秒 @ 30 ms）。
+const PREVIEW_FRAMES: usize = 66;
 /// 自适应噪声底的更新下限：只有明显低于这个电平时才认为是环境噪声。
 const NOISE_FLOOR_CEILING_DBFS: f32 = -32.0;
 /// 噪声底平滑系数（旧值权重）。
@@ -38,8 +40,13 @@ const INITIAL_NOISE_FLOOR_DBFS: f32 = -60.0;
 pub(crate) struct FrameOutcome {
     /// 对方刚开始说话（用于打断正在播放的 TTS）。
     pub(crate) speech_started: bool,
+    /// 对方可能开口（高能量持续了一小段）：拿去跑预览识别，判断是「嗯」还是实词。
+    /// 一段语音里只触发一次。
+    pub(crate) soft_started: bool,
     /// 一段完整语音；包含预滚音频。
     pub(crate) utterance: Option<Vec<u8>>,
+    /// 预览识别用的尾部音频；只在 [`Self::soft_started`] 为真时有值。
+    pub(crate) preview: Option<Vec<u8>>,
 }
 
 /// 通话语音切段器。
@@ -47,6 +54,7 @@ pub(crate) struct Segmenter {
     frame_ms: u32,
     end_of_speech_frames: u32,
     barge_in_speech_frames: u32,
+    soft_barge_speech_frames: u32,
     max_frames: usize,
     min_utterance_ms: u64,
     min_speech_ms: u64,
@@ -56,15 +64,19 @@ pub(crate) struct Segmenter {
     recording: Vec<Vec<u8>>,
     speech_frames: u32,
     barge_frames: u32,
+    soft_frames: u32,
     silent_frames: u32,
     barge_in_notified: bool,
+    soft_notified: bool,
 }
 
 impl Segmenter {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         frame_ms: u32,
         end_of_speech_frames: u32,
         barge_in_speech_frames: u32,
+        soft_barge_speech_frames: u32,
         max_utterance_ms: u64,
         min_utterance_ms: u64,
         min_speech_ms: u64,
@@ -74,6 +86,7 @@ impl Segmenter {
             frame_ms,
             end_of_speech_frames,
             barge_in_speech_frames,
+            soft_barge_speech_frames,
             max_frames,
             min_utterance_ms,
             min_speech_ms,
@@ -83,8 +96,10 @@ impl Segmenter {
             recording: Vec::new(),
             speech_frames: 0,
             barge_frames: 0,
+            soft_frames: 0,
             silent_frames: 0,
             barge_in_notified: false,
+            soft_notified: false,
         }
     }
 
@@ -101,8 +116,10 @@ impl Segmenter {
         self.recording.clear();
         self.speech_frames = 0;
         self.barge_frames = 0;
+        self.soft_frames = 0;
         self.silent_frames = 0;
         self.barge_in_notified = false;
+        self.soft_notified = false;
     }
 
     /// 送入一帧定长 PCM（单声道 S16LE）。
@@ -143,8 +160,17 @@ impl Segmenter {
         // 这样“嗯/哎/对”这类软回应的短音不会把她截停。
         if dbfs >= threshold + BARGE_MARGIN_DB {
             self.barge_frames += 1;
+            self.soft_frames += 1;
         } else {
             self.barge_frames = 0;
+            self.soft_frames = 0;
+        }
+        // 软打断先触发一次预览识别：如果转写出来的是实词，就不必等满
+        // `barge_in_speech_frames` 的硬打断；只是“嗯”就继续让她说。
+        if !self.soft_notified && self.soft_frames >= self.soft_barge_speech_frames {
+            self.soft_notified = true;
+            outcome.soft_started = true;
+            outcome.preview = Some(self.recent_recording(PREVIEW_FRAMES));
         }
         if !self.barge_in_notified && self.barge_frames >= self.barge_in_speech_frames {
             self.barge_in_notified = true;
@@ -173,6 +199,16 @@ impl Segmenter {
         }
         self.reset();
         outcome
+    }
+
+    /// 当前录音的尾部若干帧。软打断用它做预览识别，不必等整句切出来。
+    fn recent_recording(&self, frames: usize) -> Vec<u8> {
+        let start = self.recording.len().saturating_sub(frames);
+        let mut pcm = Vec::new();
+        for frame in &self.recording[start..] {
+            pcm.extend_from_slice(frame);
+        }
+        pcm
     }
 }
 
@@ -221,7 +257,7 @@ mod tests {
     }
 
     fn segmenter() -> Segmenter {
-        Segmenter::new(FRAME_MS, 18, 40, 15_000, 700, 450)
+        Segmenter::new(FRAME_MS, 18, 40, 10, 15_000, 700, 450)
     }
 
     #[test]
@@ -236,7 +272,7 @@ mod tests {
 
     #[test]
     fn short_noise_does_not_barge_but_sustained_speech_does() {
-        let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 15_000, 700, 450);
+        let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 10, 15_000, 700, 450);
         for _ in 0..16 {
             segmenter.push(&silent_frame());
         }
@@ -251,6 +287,30 @@ mod tests {
             started |= segmenter.push(&loud_frame(8_000)).speech_started;
         }
         assert!(started, "持续人声应触发打断");
+    }
+
+    #[test]
+    fn soft_barge_fires_once_before_hard_barge() {
+        let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 10, 15_000, 700, 450);
+        for _ in 0..16 {
+            segmenter.push(&silent_frame());
+        }
+        let mut soft = 0;
+        let mut preview_len = 0;
+        let mut hard = 0;
+        for _ in 0..20 {
+            let outcome = segmenter.push(&loud_frame(8_000));
+            if outcome.soft_started {
+                soft += 1;
+                preview_len = outcome.preview.map(|pcm| pcm.len()).unwrap_or(0);
+            }
+            if outcome.speech_started {
+                hard += 1;
+            }
+        }
+        assert_eq!(soft, 1, "600 ms 内软打断只该触发一次");
+        assert!(preview_len > 0, "软打断要带一段预览音频");
+        assert_eq!(hard, 0, "600 ms 还不到 1.2 秒硬打断");
     }
 
     #[test]
@@ -311,7 +371,7 @@ mod tests {
     #[test]
     fn max_utterance_forces_a_cut() {
         // 上限 300 毫秒、句尾需要 18 帧静音，因此只能靠时长上限切段。
-        let mut segmenter = Segmenter::new(FRAME_MS, 100, 100, 300, 100, 100);
+        let mut segmenter = Segmenter::new(FRAME_MS, 100, 100, 10, 300, 100, 100);
         let mut utterance = None;
         for _ in 0..60 {
             let outcome = segmenter.push(&loud_frame(8_000));

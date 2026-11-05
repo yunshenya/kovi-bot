@@ -41,6 +41,8 @@ pub struct QqCallConfig {
     end_of_speech_frames: u32,
     /// 连续多少帧有声音算「对方开口」。
     barge_in_speech_frames: u32,
+    /// 连续多少帧高能量人声算「可能开口」，触发一次预览识别。
+    soft_barge_speech_frames: u32,
     /// 短于这个长度的一段声音直接丢弃（咳嗽、碰麦）。
     min_utterance_ms: u64,
     /// 真正有声音的时长下限。
@@ -49,6 +51,8 @@ pub struct QqCallConfig {
     max_utterance_ms: u64,
     /// 语音服务识别地址。
     asr_url: String,
+    /// 打断预览识别地址；空字符串表示不启用预览门控。
+    asr_preview_url: String,
     /// 单次识别超时。
     asr_timeout_secs: u64,
     /// 语音服务合成地址。
@@ -145,6 +149,10 @@ impl QqCallConfig {
         self.barge_in_speech_frames
     }
 
+    pub fn soft_barge_speech_frames(&self) -> u32 {
+        self.soft_barge_speech_frames
+    }
+
     pub fn min_utterance_ms(&self) -> u64 {
         self.min_utterance_ms
     }
@@ -159,6 +167,10 @@ impl QqCallConfig {
 
     pub fn asr_url(&self) -> &str {
         &self.asr_url
+    }
+
+    pub fn asr_preview_url(&self) -> &str {
+        &self.asr_preview_url
     }
 
     pub fn asr_timeout_secs(&self) -> u64 {
@@ -231,6 +243,9 @@ impl QqCallConfig {
         }
         require_loopback("qq_call.bridge_url", &self.bridge_url)?;
         require_loopback("qq_call.asr_url", &self.asr_url)?;
+        if !self.asr_preview_url.trim().is_empty() {
+            require_loopback("qq_call.asr_preview_url", &self.asr_preview_url)?;
+        }
         require_loopback("qq_call.tts_url", &self.tts_url)?;
         let env_name = self.bridge_token_env.trim();
         let env_set = !env_name.is_empty()
@@ -257,6 +272,13 @@ impl QqCallConfig {
         if self.end_of_speech_frames == 0 || self.barge_in_speech_frames == 0 {
             return Err(anyhow::anyhow!(
                 "qq_call 的句尾静音帧数与打断帧数必须大于 0"
+            ));
+        }
+        if self.soft_barge_speech_frames == 0
+            || self.soft_barge_speech_frames > self.barge_in_speech_frames
+        {
+            return Err(anyhow::anyhow!(
+                "qq_call.soft_barge_speech_frames 必须在 1 到 barge_in_speech_frames 之间"
             ));
         }
         if self.max_utterance_ms < self.min_utterance_ms {
@@ -324,10 +346,14 @@ impl Default for QqCallConfig {
             // 540 ms 仍会被“嗯/哎/对”这类接话截停；再叠加 4 dB 余量，
             // 只有持续、清楚的人声才算插话。
             barge_in_speech_frames: 40,
+            // 10 帧 = 300 ms：先在这里做一次预览识别，是「嗯」还是「你说」，
+            // 不必等满 1.2 秒的硬打断。
+            soft_barge_speech_frames: 10,
             min_utterance_ms: 300,
             min_speech_ms: 180,
             max_utterance_ms: 30_000,
             asr_url: "http://127.0.0.1:6120/v1/asr".to_string(),
+            asr_preview_url: "http://127.0.0.1:6120/v1/asr/preview".to_string(),
             asr_timeout_secs: 10,
             tts_url: "http://127.0.0.1:6120/v1/tts".to_string(),
             tts_sample_rate: 24_000,

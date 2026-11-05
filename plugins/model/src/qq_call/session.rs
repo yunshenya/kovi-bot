@@ -17,9 +17,9 @@ use crate::config::QqCallConfig;
 use crate::speech::SpeechClient;
 use kovi::tokio::sync::mpsc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// 待回复队列上限。回复链明显落后时丢弃新片段，而不是无限堆积。
 const JOB_QUEUE: usize = 4;
@@ -35,6 +35,141 @@ pub(crate) struct CallOutcome {
     pub(crate) turns: u32,
     pub(crate) duration: Duration,
     pub(crate) reason: &'static str,
+}
+
+/// 打断信号，两级：
+///
+/// - `hard`：连续高能量人声达到 `barge_in_speech_frames`（默认 1.2 秒），必定打断；
+/// - `word`：软打断时跑过一次预览识别，转写出了实词，立刻打断——不必等满
+///   1.2 秒；如果只是「嗯/对」，保持为假，让她把话说完。
+///
+/// `epoch` 用来丢弃过期的预览结果：每次开始播放都会推进 epoch，在途的识别
+/// 回来时 epoch 已变，就不会误停下一轮。
+pub(crate) struct BargeSignal {
+    hard: AtomicBool,
+    word: AtomicBool,
+    epoch: AtomicU64,
+}
+
+impl BargeSignal {
+    fn new() -> Self {
+        Self {
+            hard: AtomicBool::new(false),
+            word: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// 开始一次播放：清掉上一轮的打断信号，并让在途的预览结果过期。
+    fn arm(&self) {
+        self.hard.store(false, Ordering::Relaxed);
+        self.word.store(false, Ordering::Relaxed);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_hard(&self) {
+        self.hard.store(true, Ordering::Relaxed);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// 预览识别确认是实词；只在 epoch 仍然匹配时生效。
+    fn confirm_word(&self, epoch: u64) {
+        if self.epoch.load(Ordering::Relaxed) == epoch {
+            self.word.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn interrupted(&self) -> bool {
+        self.hard.load(Ordering::Relaxed) || self.word.load(Ordering::Relaxed)
+    }
+}
+
+/// 预览识别的判定结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewVerdict {
+    /// 没识别出内容（太短、噪声）。
+    Empty,
+    /// 只有「嗯/对/好的」这类附和。
+    Filler,
+    /// 出现了实词——这是真的在说话，可以抢先打断。
+    Word,
+}
+
+/// 只用预览结果回答一个问题：这是实词，还是「嗯/对」这类附和？
+///
+/// 判错的代价不对称：把实词误判成附和，最多是继续按 1.2 秒硬打断兜底；
+/// 把附和误判成实词，就是「她突然闭嘴」。所以字数和白名单都取得偏宽。
+fn classify_preview(text: &str) -> PreviewVerdict {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !is_preview_punctuation(*ch))
+        .collect();
+    if cleaned.is_empty() {
+        return PreviewVerdict::Empty;
+    }
+    if cleaned.chars().count() <= 3 && cleaned.chars().all(is_filler_char) {
+        return PreviewVerdict::Filler;
+    }
+    PreviewVerdict::Word
+}
+
+fn is_preview_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | '…'
+            | '~'
+            | '～'
+    )
+}
+
+fn is_filler_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '嗯' | '恩'
+            | '啊'
+            | '哦'
+            | '噢'
+            | '喔'
+            | '呃'
+            | '饿'
+            | '额'
+            | '对'
+            | '是'
+            | '好'
+            | '行'
+            | '诶'
+            | '欸'
+            | '哎'
+            | '唉'
+            | '呀'
+            | '吖'
+            | '哈'
+            | '嘿'
+            | '唔'
+            | '哟'
+            | '嘛'
+            | '吧'
+            | '呗'
+            | '啦'
+            | '咯'
+            | '的'
+            | '了'
+    )
 }
 
 /// 跑完一通电话，直到对方挂断、桥掉线或到时长上限。
@@ -57,7 +192,7 @@ pub(crate) async fn run_call(
     let name = state.display_name();
     if !config.caller_allowed(peer, main_admin) {
         warn!("[qq_call] 拒绝未授权来电 peer={peer}");
-        let barge = AtomicBool::new(false);
+        let barge = BargeSignal::new();
         let _ = speak(&speech, &config, config.refuse_message(), &barge).await;
         let _ = bridge.hangup().await;
         return CallOutcome {
@@ -75,7 +210,7 @@ pub(crate) async fn run_call(
     );
 
     let ended = Arc::new(AtomicBool::new(false));
-    let barge = Arc::new(AtomicBool::new(false));
+    let barge = Arc::new(BargeSignal::new());
     let mut capture = match Capture::spawn(&config) {
         Ok(capture) => capture,
         Err(error) => {
@@ -213,6 +348,7 @@ pub(crate) async fn run_call(
         config.frame_ms(),
         config.end_of_speech_frames(),
         config.barge_in_speech_frames(),
+        config.soft_barge_speech_frames(),
         config.max_utterance_ms(),
         config.min_utterance_ms(),
         config.min_speech_ms(),
@@ -229,8 +365,13 @@ pub(crate) async fn run_call(
         match frame.await {
             Ok(Ok(bytes)) => {
                 let outcome = segmenter.push(bytes);
+                if outcome.soft_started
+                    && let Some(preview) = outcome.preview
+                {
+                    spawn_preview(&speech, &barge, &config, preview);
+                }
                 if outcome.speech_started {
-                    barge.store(true, Ordering::Relaxed);
+                    barge.set_hard();
                 }
                 if let Some(utterance) = outcome.utterance
                     && utterances.try_send(utterance).is_err()
@@ -290,7 +431,7 @@ async fn respond_once(
     peer: i64,
     name: &str,
     pcm: &[u8],
-    barge: &AtomicBool,
+    barge: &BargeSignal,
     ended: &AtomicBool,
 ) -> anyhow::Result<()> {
     let text = runtime
@@ -332,13 +473,13 @@ async fn speak(
     speech: &Arc<SpeechClient>,
     config: &QqCallConfig,
     text: &str,
-    barge: &AtomicBool,
+    barge: &BargeSignal,
 ) -> anyhow::Result<()> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(());
     }
-    barge.store(false, Ordering::Relaxed);
+    barge.arm();
     let (first, rest) = split_first_sentence(text);
     if rest.is_empty() {
         return speak_whole(speech, config, text, barge).await;
@@ -362,7 +503,7 @@ async fn speak(
         rest_task.abort();
         return Err(error);
     }
-    if barge.load(Ordering::Relaxed) {
+    if barge.interrupted() {
         rest_task.abort();
         playback.interrupt().await;
         return Ok(());
@@ -382,7 +523,7 @@ async fn speak(
         playback.interrupt().await;
         return Err(error);
     }
-    if barge.load(Ordering::Relaxed) {
+    if barge.interrupted() {
         playback.interrupt().await;
         return Ok(());
     }
@@ -397,7 +538,7 @@ async fn speak_whole(
     speech: &SpeechClient,
     config: &QqCallConfig,
     text: &str,
-    barge: &AtomicBool,
+    barge: &BargeSignal,
 ) -> anyhow::Result<()> {
     let mut stream = speech
         .synthesize(text)
@@ -407,7 +548,7 @@ async fn speak_whole(
     let mut playback = Playback::spawn(config, rate)
         .map_err(|error| anyhow::anyhow!("无法播放合成音频: {error}"))?;
     pump(&mut playback, &mut stream, barge).await?;
-    if barge.load(Ordering::Relaxed) {
+    if barge.interrupted() {
         playback.interrupt().await;
         return Ok(());
     }
@@ -417,14 +558,49 @@ async fn speak_whole(
         .map_err(|error| anyhow::anyhow!("播放收尾失败: {error}"))
 }
 
+/// 软打断时异步跑一次预览识别，确认对方是在说话还是只「嗯」了一声。
+///
+/// 结果只在 epoch 未变时生效：如果这一轮播放已经结束/换了，旧结果不会
+/// 误停下一段。失败一律忽略——预览只是打断提速，不是通话的前提。
+fn spawn_preview(
+    speech: &Arc<SpeechClient>,
+    barge: &Arc<BargeSignal>,
+    config: &QqCallConfig,
+    pcm: Vec<u8>,
+) {
+    if config.asr_preview_url().trim().is_empty() {
+        return;
+    }
+    let epoch = barge.epoch();
+    let speech = Arc::clone(speech);
+    let barge = Arc::clone(barge);
+    let sample_rate = config.capture_sample_rate();
+    kovi::tokio::spawn(async move {
+        match speech.preview(&pcm, sample_rate).await {
+            Ok(text) if classify_preview(&text) == PreviewVerdict::Word => {
+                info!(
+                    "[qq_call] 预览识别到实词，抢先打断: {}",
+                    truncate(&text, 40)
+                );
+                barge.confirm_word(epoch);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                // 服务忙、超时都只影响打断提速，不影响通话本身。
+                debug!("[qq_call] 预览识别未完成（忽略）: {error}");
+            }
+        }
+    });
+}
+
 /// 把一条合成流写进播放流，直到读完或被打断。
 async fn pump(
     playback: &mut Playback,
     stream: &mut crate::speech::SpeechStream,
-    barge: &AtomicBool,
+    barge: &BargeSignal,
 ) -> anyhow::Result<()> {
     loop {
-        if barge.load(Ordering::Relaxed) {
+        if barge.interrupted() {
             info!("[qq_call] 对方插话，打断播放");
             return Ok(());
         }
@@ -586,6 +762,26 @@ mod tests {
         assert_eq!(
             super::split_first_sentence("第一行\n第二行"),
             ("第一行", "第二行")
+        );
+    }
+
+    #[test]
+    fn preview_classification_separates_fillers_from_words() {
+        use super::PreviewVerdict;
+
+        assert_eq!(super::classify_preview("嗯。"), PreviewVerdict::Filler);
+        assert_eq!(super::classify_preview("对对对"), PreviewVerdict::Filler);
+        assert_eq!(super::classify_preview("好的呀"), PreviewVerdict::Filler);
+        assert_eq!(super::classify_preview("   "), PreviewVerdict::Empty);
+        assert_eq!(
+            super::classify_preview("嗯，你说什么"),
+            PreviewVerdict::Word
+        );
+        assert_eq!(super::classify_preview("我觉得可以"), PreviewVerdict::Word);
+        assert_eq!(
+            super::classify_preview("今天"),
+            PreviewVerdict::Word,
+            "两个字的实词不是附和"
         );
     }
 }

@@ -27,6 +27,7 @@ const MAX_TRANSCRIPT_CHARS: usize = 2_000;
 pub(crate) struct SpeechClient {
     http: reqwest::Client,
     asr_url: String,
+    asr_preview_url: String,
     tts_url: String,
     tts_sample_rate: u32,
     asr_timeout: Duration,
@@ -55,6 +56,7 @@ impl SpeechClient {
         Ok(Self {
             http,
             asr_url: String::new(),
+            asr_preview_url: String::new(),
             tts_url: tts_url.to_owned(),
             tts_sample_rate,
             asr_timeout: Duration::from_secs(tts_timeout_secs.max(1)),
@@ -74,6 +76,7 @@ impl SpeechClient {
         Ok(Self {
             http,
             asr_url: config.asr_url().to_owned(),
+            asr_preview_url: config.asr_preview_url().to_owned(),
             tts_url: config.tts_url().to_owned(),
             tts_sample_rate: config.tts_sample_rate(),
             asr_timeout: Duration::from_secs(config.asr_timeout_secs()),
@@ -134,6 +137,33 @@ impl SpeechClient {
             return Err(anyhow::anyhow!("语音识别结果异常长，已丢弃"));
         }
         Ok(text.to_owned())
+    }
+
+    /// 打断门控的预览识别：只发最近一段音频，要的是「有没有说出实词」，
+    /// 不是最终转写。超时比正式识别短得多——慢了就失去抢先打断的意义。
+    pub(crate) async fn preview(&self, pcm: &[u8], sample_rate: u32) -> anyhow::Result<String> {
+        if self.asr_preview_url.is_empty() || pcm.is_empty() {
+            return Ok(String::new());
+        }
+        let body = pcm_to_wav(pcm, sample_rate);
+        let response = self
+            .http
+            .post(&self.asr_preview_url)
+            .header(reqwest::header::CONTENT_TYPE, "audio/wav")
+            .timeout(self.asr_timeout.min(Duration::from_millis(1_200)))
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("预览识别请求失败: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("预览识别返回 HTTP {}", status.as_u16()));
+        }
+        let payload: AsrResponse = response
+            .json()
+            .await
+            .map_err(|error| anyhow::anyhow!("预览识别返回了非法 JSON: {error}"))?;
+        Ok(payload.text.trim().to_owned())
     }
 
     /// 开始合成一句话，返回可以逐块读取的流。

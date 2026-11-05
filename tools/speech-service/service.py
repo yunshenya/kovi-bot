@@ -6,6 +6,8 @@
     GET  /healthz      -> {"ok": true, "asr": ..., "tts": ..., "tts_sample_rate": ...}
     POST /v1/asr       <- audio/wav（单声道 16 位 PCM）
                        -> {"text": "..."}
+    POST /v1/asr/preview <- audio/wav（0.3~4 秒，用于打断门控的滑动预览）
+                       -> {"text": "..."}
     POST /v1/tts       <- {"text": "...", "sample_rate": 24000, "speed": 1.0}
                        -> 单声道 S16LE 裸 PCM，边合成边下发
                           响应头 X-Sample-Rate 给出实际采样率
@@ -56,6 +58,9 @@ LOGGER = logging.getLogger("speech-service")
 MAX_BODY_BYTES = 16 * 1024 * 1024
 # 合成请求的最大字数。
 MAX_TTS_CHARS = 800
+# 打断预览音频的长度窗口：太短识别不出字，太长会把整段重识别一遍。
+PREVIEW_MIN_SECONDS = 0.3
+PREVIEW_MAX_SECONDS = 4.0
 # 允许监听的主机：只接受回环。
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
@@ -813,6 +818,14 @@ class SpeechEngine:
         return emit(b"\x00\x00" * samples)
 
 
+def wav_seconds(wav_bytes: bytes) -> float:
+    """WAV 的时长（秒）。只解析头，不读采样。"""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+        rate = handle.getframerate()
+        frames = handle.getnframes()
+    return frames / rate if rate else 0.0
+
+
 def resample(samples: "np.ndarray", source_rate: int, target_rate: int) -> "np.ndarray":
     """线性插值重采样。只在调用方明确指定了和模型不同的采样率时才会走到。"""
     if source_rate == target_rate or samples.size == 0:
@@ -873,6 +886,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/v1/asr":
                 self._handle_asr()
+            elif path == "/v1/asr/preview":
+                self._handle_asr(preview=True)
             elif path == "/v1/tts":
                 self._handle_tts()
             else:
@@ -897,8 +912,17 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请求体不完整")
         return body
 
-    def _handle_asr(self) -> None:
+    def _handle_asr(self, preview: bool = False) -> None:
         body = self._read_body()
+        if preview:
+            seconds = wav_seconds(body)
+            if seconds < PREVIEW_MIN_SECONDS:
+                # 太短的一段音频（刚开口）没有识别价值，直接回空，
+                # 让调用方继续等硬打断条件。
+                self._send_json(HTTPStatus.OK, {"text": ""})
+                return
+            if seconds > PREVIEW_MAX_SECONDS:
+                raise ValueError(f"预览音频不能超过 {PREVIEW_MAX_SECONDS:.0f} 秒")
         text = self.engine.transcribe(body)
         self._send_json(HTTPStatus.OK, {"text": text})
 
