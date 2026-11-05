@@ -125,6 +125,32 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
             }
         }
     }
+    // 同一个人的印象只留最近一条：原样是 528 行、61 个人，读起来全在重复，
+    // 真正有用的「这个人什么样」反而被埋掉。
+    let mut by_member: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut merged: Vec<Val> = Vec::with_capacity(visible.len());
+    for record in visible {
+        let text = record.get("text").to_js_string();
+        if text.starts_with("[群印象]")
+            && let Some((_, qq)) = qq_digits(&text)
+        {
+            match by_member.get(&qq).copied() {
+                Some(index) => {
+                    if time_of(record.get("createdAt"), 0.0)
+                        > time_of(merged[index].get("createdAt"), 0.0)
+                    {
+                        merged[index] = record;
+                    }
+                    continue;
+                }
+                None => {
+                    by_member.insert(qq, merged.len());
+                }
+            }
+        }
+        merged.push(record);
+    }
+    let visible = merged;
     let mut used: Vec<String> = Vec::new();
     let mut out = Sections::default();
     for record in visible
@@ -886,6 +912,29 @@ mod tests {
             out.contains("2504679636（雨斤）"),
             "印象行要带上昵称，不然认不出是谁：{out}"
         );
+    }
+
+    #[test]
+    fn impressions_collapse_to_the_latest_line_per_member() {
+        let mut older = legacy_record(
+            "conversation",
+            "[群印象] 成员 QQ=2504679636 说话时的氛围：轻松调侃；提到的话题：日常调侃",
+            "clear",
+        );
+        older.set("createdAt", Val::Num(NOW - 3.0 * DAY_MS));
+        let newer = legacy_record(
+            "conversation",
+            "[群印象] 成员 QQ=2504679636 说话时的氛围：认真讨论；提到的话题：新到的番",
+            "clear",
+        );
+        let out = render_qq(vec![older, newer]);
+        assert_eq!(
+            out.matches("[群印象]").count(),
+            1,
+            "同一成员只留一行：{out}"
+        );
+        assert!(out.contains("新到的番"), "留最近那条：{out}");
+        assert!(!out.contains("日常调侃"), "旧印象被并掉：{out}");
     }
 
     #[test]
