@@ -47,7 +47,10 @@ impl Session {
         pg::migrate(&pool).await?;
         let character = pack.id.clone();
         let mut memory = PgMemoryCardStore::load(pool.clone(), &character).await?;
-        let records = load_records(&pool, &character).await?;
+        let mut records = load_records(&pool, &character).await?;
+        // 归档标记只活在卡片里，卡片一被截断就丢；折叠前按归档表补回来，
+        // 否则每次启动都会把整张卡重新归档一遍。
+        memory.stamp_archived(&mut records, &crate::memory_card::iso(now_fallback()));
         let prompt = memory_fold::merge_records_into_store(&mut memory, &records, now_fallback());
         memory.flush().await?;
         let mut cfg = HostCfg::from_pack(&pack);
@@ -406,7 +409,9 @@ impl Session {
 
     /// Fold `surf_memory_records` into the card again and refresh the prompt block.
     pub async fn reload_memory(&mut self, now: f64) -> Result<(), sqlx_core::Error> {
-        let records = load_records(&self.pool, &self.host.cfg.character_id).await?;
+        let mut records = load_records(&self.pool, &self.host.cfg.character_id).await?;
+        self.memory
+            .stamp_archived(&mut records, &crate::memory_card::iso(now));
         self.host.memory_prompt =
             memory_fold::merge_records_into_store(&mut self.memory, &records, now);
         self.memory.flush().await

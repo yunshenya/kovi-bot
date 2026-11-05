@@ -274,6 +274,7 @@ fn archived_line(record: &Val, now: f64) -> Option<ArchivedLine> {
     // 统计重建与增量记账因此对得上（原先一处用原文本、一处用截断文本）。
     let chars = js::len16(&archived.get("text").or(&Val::str("")).to_js_string()) as u64;
     Some(ArchivedLine {
+        record_id: archived.get("id").to_string_or_empty(),
         line: archived.to_json_string(),
         chars,
         section: full_section_of(&archived).parse().unwrap_or_default(),

@@ -92,6 +92,11 @@ pub struct ArchivedLine {
     pub line: String,
     pub chars: u64,
     pub section: ArchiveSection,
+    /// 记录的 `id`（`mem_*` / `kovi_*`）。
+    ///
+    /// 折叠时靠它判断「这条已经进过档了」：`fullArchivedAt` 只活在内存卡里，
+    /// 卡片一被截断、记录再从表里折回来就丢了标记，没有 id 就会重复归档。
+    pub record_id: String,
 }
 
 /// 归档文件的累计量。

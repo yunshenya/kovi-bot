@@ -6,8 +6,8 @@ use surf::js::Val;
 use surf::pg::{self, PgMemoryCardStore, PgPurposeStateStore};
 use surf::purpose_engine::create_purpose_state;
 use surf::store::memory::{
-    ArchiveSection, ArchivedLine, FILE_CARD, FILE_FULL_JSONL, FILE_INBOX, InMemoryMemoryCardStore,
-    MemoryCardStore,
+    ArchiveSection, ArchivedLine, FILE_CARD, FILE_FULL_JSONL, FILE_FULL_STATS, FILE_INBOX,
+    InMemoryMemoryCardStore, MemoryCardStore,
 };
 use surf::store::purpose::{InMemoryPurposeStateStore, PurposeStateStore};
 
@@ -66,11 +66,13 @@ fn memory_contract(store: &mut dyn MemoryCardStore) {
         line: "{\"id\":\"m1\",\"text\":\"小鲸鱼\",\"platform\":\"qq\"}".to_string(),
         chars: 3,
         section: ArchiveSection::Qq,
+        record_id: "m1".to_string(),
     };
     let second = ArchivedLine {
         line: "{\"id\":\"m2\",\"text\":\"主人的记号\",\"tags\":[\"owner\"]}".to_string(),
         chars: 5,
         section: ArchiveSection::Owner,
+        record_id: "m2".to_string(),
     };
     store.append_archive(FILE_FULL_JSONL, std::slice::from_ref(&first));
     store.append_archive(FILE_FULL_JSONL, std::slice::from_ref(&second));
@@ -214,11 +216,13 @@ async fn archive_appends_continue_after_a_reload() {
         line: "{\"id\":\"m1\",\"text\":\"小鲸鱼\"}".to_string(),
         chars: 3,
         section: ArchiveSection::Qq,
+        record_id: "m1".to_string(),
     };
     let second = ArchivedLine {
         line: "{\"id\":\"m2\",\"text\":\"主人的记号\"}".to_string(),
         chars: 5,
         section: ArchiveSection::Owner,
+        record_id: "m2".to_string(),
     };
     store.append_archive(FILE_FULL_JSONL, &[first.clone(), second]);
     let size_before = store.size(FILE_FULL_JSONL).expect("size");
@@ -240,6 +244,7 @@ async fn archive_appends_continue_after_a_reload() {
         line: "{\"id\":\"m3\",\"text\":\"接着写\"}".to_string(),
         chars: 3,
         section: ArchiveSection::Qq,
+        record_id: "m3".to_string(),
     };
     reloaded.append_archive(FILE_FULL_JSONL, std::slice::from_ref(&third));
     reloaded.flush().await.expect("flush again");
@@ -319,5 +324,167 @@ async fn legacy_blob_is_split_into_rows_exactly_once() {
     .expect("count");
     assert_eq!(left, 0, "旧的整列应已删除");
     drop((store, reloaded));
+    db.drop_schema().await;
+}
+
+/// 历史行补 `record_id` 时按 id 去重，并**重排 `end_offset`**。
+///
+/// 直接 DELETE 会留下空洞：`size` 仍按最大偏移算、`read_from` 也会按旧偏移
+/// 切片，两者都会和内容对不上。这条测试盯的就是「删完以后偏移还是连续的」。
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_dedupes_historical_rows_and_renumbers_offsets() {
+    let Some(db) = common::test_db("archive_repair").await else {
+        return;
+    };
+    pg::migrate(&db.pool).await.expect("migrate");
+    let first = "{\"id\":\"m1\",\"text\":\"a\"}";
+    let second = "{\"id\":\"m2\",\"text\":\"bb\"}";
+    let duplicate = "{\"id\":\"m1\",\"text\":\"a\"}";
+
+    // 模拟升级前的历史行：record_id 为 NULL，且同一个 id 出现两次。
+    let mut offset = 0i64;
+    for (index, line) in [first, second, duplicate].iter().enumerate() {
+        offset += line.len() as i64 + 1;
+        sqlx_core::query::query::<sqlx_postgres::Postgres>(
+            "INSERT INTO surf_memory_archive
+                 (character_id, file, seq, end_offset, chars, section, line)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind("xiaojingyu")
+        .bind(FILE_FULL_JSONL)
+        .bind(index as i64 + 1)
+        .bind(offset)
+        .bind(1i32)
+        .bind("qq")
+        .bind(*line)
+        .execute(&db.pool)
+        .await
+        .expect("seed historical row");
+    }
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(
+        "INSERT INTO surf_memory_files (character_id, file, content) VALUES ($1, $2, $3)",
+    )
+    .bind("xiaojingyu")
+    .bind(FILE_FULL_STATS)
+    .bind("{}")
+    .execute(&db.pool)
+    .await
+    .expect("seed stale stats");
+
+    let store = PgMemoryCardStore::load(db.pool.clone(), "xiaojingyu")
+        .await
+        .expect("load repairs");
+    let totals = store.archive_totals(FILE_FULL_JSONL).expect("totals");
+    assert_eq!(totals.records, 2, "重复 id 只留一行");
+    let kept = format!("{first}\n{second}\n");
+    assert_eq!(totals.bytes, kept.len() as u64, "偏移必须重排成连续字节");
+    assert_eq!(
+        store.read(FILE_FULL_JSONL).as_deref(),
+        Some(kept.as_str()),
+        "重排后内容必须还是那两行"
+    );
+
+    let stats_left: i64 = sqlx_core::query_scalar::query_scalar::<sqlx_postgres::Postgres, i64>(
+        "SELECT COUNT(*)::bigint FROM surf_memory_files WHERE character_id = $1 AND file = $2",
+    )
+    .bind("xiaojingyu")
+    .bind(FILE_FULL_STATS)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count stats");
+    assert_eq!(stats_left, 0, "旧的统计文件要作废，交给累计量重建");
+
+    // 修复过一次之后不再重搬（record_id 已补齐）。
+    let again = PgMemoryCardStore::load(db.pool.clone(), "xiaojingyu")
+        .await
+        .expect("second load");
+    assert_eq!(
+        again.archive_totals(FILE_FULL_JSONL).map(|t| t.records),
+        Some(2)
+    );
+    drop((store, again));
+    db.drop_schema().await;
+}
+
+/// 端到端：打开会话时，已经进过档的记录必须在折叠前被补上标记。
+///
+/// 这条盯的是接线——`stamp_archived` 写好了但 `Session::open` 忘了调，单元
+/// 测试全绿、线上照样每次重启把整张卡重新归档一遍。
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_a_session_stamps_records_already_in_the_archive() {
+    use surf::persona::RolePack;
+    use surf::pg::session::Session;
+    use surf::rng::SeqRng;
+
+    let Some(db) = common::test_db("archive_stamp").await else {
+        return;
+    };
+    pg::migrate(&db.pool).await.expect("migrate");
+    let character = RolePack::yunxi().id.clone();
+    let text = "已经进过档的一条";
+
+    let record = serde_json::json!({
+        "id": "kovi_a",
+        "text": text,
+        "platform": "qq",
+        "scope": "qq",
+        "kind": "event",
+        "createdAt": "2026-11-01T00:00:00.000Z",
+    });
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(
+        "INSERT INTO surf_memory_records
+             (character_id, id, scope, text, importance, clarity, created_at, record, origin)
+         VALUES ($1, $2, 'qq', $3, 50, 'vivid', NOW(), $4, 'surf')",
+    )
+    .bind(&character)
+    .bind("kovi_a")
+    .bind(text)
+    .bind(sqlx_core::types::Json(&record))
+    .execute(&db.pool)
+    .await
+    .expect("seed record");
+
+    let line = format!("{{\"id\":\"kovi_a\",\"text\":\"{text}\",\"platform\":\"qq\"}}");
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(
+        "INSERT INTO surf_memory_archive
+             (character_id, file, seq, end_offset, chars, section, line, record_id)
+         VALUES ($1, $2, 1, $3, $4, 'qq', $5, 'kovi_a')",
+    )
+    .bind(&character)
+    .bind(FILE_FULL_JSONL)
+    .bind(line.len() as i64 + 1)
+    .bind(text.chars().count() as i32)
+    .bind(&line)
+    .execute(&db.pool)
+    .await
+    .expect("seed archive row");
+
+    let session = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![])),
+    )
+    .await
+    .expect("open");
+    drop(session);
+
+    let card: String = sqlx_core::query_scalar::query_scalar::<sqlx_postgres::Postgres, String>(
+        "SELECT content FROM surf_memory_files WHERE character_id = $1 AND file = 'memory-card.json'",
+    )
+    .bind(&character)
+    .fetch_one(&db.pool)
+    .await
+    .expect("card written");
+    let parsed: serde_json::Value = serde_json::from_str(&card).expect("card json");
+    let entry = parsed["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .find(|r| r["id"] == "kovi_a")
+        .expect("record folded into the card");
+    assert!(
+        !entry["fullArchivedAt"].as_str().unwrap_or("").is_empty(),
+        "已归档记录折叠前必须带上标记，否则下次维护会重新归档"
+    );
     db.drop_schema().await;
 }

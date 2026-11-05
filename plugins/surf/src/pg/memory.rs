@@ -21,7 +21,7 @@
 //! `read_all_full_records` 会读全文，前者已改成走累计量，后者在体积超阈值时
 //! 提前返回。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use sqlx_core::query::query;
 use sqlx_core::query_as::query_as;
@@ -30,8 +30,8 @@ use sqlx_postgres::{PgPool, Postgres};
 
 use crate::js;
 use crate::store::memory::{
-    ArchiveSection, ArchiveTotals, ArchivedLine, FILE_FULL_JSONL, InMemoryMemoryCardStore,
-    MemoryCardStore,
+    ArchiveSection, ArchiveTotals, ArchivedLine, FILE_FULL_JSONL, FILE_FULL_STATS,
+    InMemoryMemoryCardStore, MemoryCardStore,
 };
 
 /// 归档在内存里保留的尾部字节数。
@@ -77,6 +77,9 @@ pub struct PgMemoryCardStore {
     cache: InMemoryMemoryCardStore,
     dirty: BTreeSet<String>,
     archive: ArchiveState,
+    /// 已进过档的记录 id（启动时读一次）。折叠前用它给记录打标，不然
+    /// `fullArchivedAt` 会随卡片截断丢失，每次重启都整批重新归档。
+    archived_ids: HashSet<String>,
 }
 
 impl PgMemoryCardStore {
@@ -85,6 +88,7 @@ impl PgMemoryCardStore {
     /// 先把旧的整列归档迁到行表（幂等：迁完就删掉那一列），再只读尾部窗口。
     pub async fn load(pool: PgPool, character_id: &str) -> Result<Self, sqlx_core::Error> {
         Self::migrate_legacy_archive(&pool, character_id).await?;
+        Self::repair_archive_ids(&pool, character_id).await?;
 
         let rows: Vec<(String, String)> = query_as::<Postgres, (String, String)>(
             "SELECT file, content FROM surf_memory_files WHERE character_id = $1",
@@ -109,12 +113,14 @@ impl PgMemoryCardStore {
             cache.write(FILE_FULL_JSONL, &tail);
         }
 
+        let archived_ids = Self::load_archived_ids(&pool, character_id).await?;
         Ok(Self {
             pool,
             character_id: character_id.to_string(),
             cache,
             dirty: BTreeSet::new(),
             archive,
+            archived_ids,
         })
     }
 
@@ -230,12 +236,13 @@ impl PgMemoryCardStore {
                     // 空行不建行，但字节仍计入 offset：size 要和原文件一致。
                     continue;
                 }
-                let (chars, section) = archived_metadata(line);
+                let (chars, section, record_id) = archived_metadata(line);
                 seq += 1;
                 batch.push(ArchivedLine {
                     line: line.to_string(),
                     chars,
                     section,
+                    record_id,
                 });
                 ends.push(offset);
                 if batch.len() >= MIGRATION_BATCH {
@@ -269,6 +276,122 @@ impl PgMemoryCardStore {
         query("DELETE FROM surf_memory_files WHERE character_id = $1 AND file = $2")
             .bind(character_id)
             .bind(FILE_FULL_JSONL)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 已进过档的记录 id（折叠前给记录打标用）。
+    async fn load_archived_ids(
+        pool: &PgPool,
+        character_id: &str,
+    ) -> Result<HashSet<String>, sqlx_core::Error> {
+        let rows: Vec<(String,)> = query_as::<Postgres, (String,)>(
+            "SELECT DISTINCT record_id FROM surf_memory_archive
+              WHERE character_id = $1 AND file = $2 AND record_id <> ''",
+        )
+        .bind(character_id)
+        .bind(FILE_FULL_JSONL)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// 给从记录表折回来的记录补上「已归档」标记。
+    ///
+    /// `fullArchivedAt` 原本只活在内存卡里：卡片被上限截断之后，下一次启动从
+    /// `surf_memory_records` 折回来时标记已经丢了，于是整张卡被重新归档
+    /// （线上 121,276 行里只有 4,610 个不同 id）。归档表才是「哪些 id 进过档」
+    /// 的权威记录，折叠前按它补标记。
+    ///
+    /// 标记值只用来判真假（`archiveDecayedToFull` 只看 truthiness），这里统一
+    /// 用本次加载的时间——真正的时间戳留在归档行自己的 `archivedAt` 里。
+    pub fn stamp_archived(&self, rows: &mut [js::Val], stamp: &str) {
+        if self.archived_ids.is_empty() {
+            return;
+        }
+        for row in rows.iter_mut() {
+            let id = row.get("id").to_string_or_empty();
+            if !id.is_empty() && self.archived_ids.contains(&id) {
+                row.set("fullArchivedAt", js::Val::str(stamp));
+            }
+        }
+    }
+
+    /// 给历史行补 `record_id`，并按 id 去重（保留最早一行）。
+    ///
+    /// 去重后必须重排 `end_offset`——它是累计字节偏移，直接 DELETE 会留下
+    /// 空洞，`size` 和 `read_from` 都会对不上。所以整表重建一次。统计文件也
+    /// 一并作废：它是按旧行数攒的，重建后由 `ensure_full_archive` 从累计量
+    /// 重新算。
+    async fn repair_archive_ids(pool: &PgPool, character_id: &str) -> Result<(), sqlx_core::Error> {
+        let pending: i64 = query_scalar::<Postgres, i64>(
+            "SELECT COUNT(*)::bigint FROM surf_memory_archive
+              WHERE character_id = $1 AND file = $2 AND record_id IS NULL",
+        )
+        .bind(character_id)
+        .bind(FILE_FULL_JSONL)
+        .fetch_one(pool)
+        .await?;
+        if pending == 0 {
+            return Ok(());
+        }
+
+        let rows: Vec<(String, String)> = query_as::<Postgres, (String, String)>(
+            "SELECT COALESCE(record_id, ''), line FROM surf_memory_archive
+              WHERE character_id = $1 AND file = $2 ORDER BY seq",
+        )
+        .bind(character_id)
+        .bind(FILE_FULL_JSONL)
+        .fetch_all(pool)
+        .await?;
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut kept: Vec<ArchivedLine> = Vec::with_capacity(rows.len());
+        let mut ends: Vec<i64> = Vec::with_capacity(rows.len());
+        let mut offset = 0i64;
+        for (stored_id, line) in rows {
+            let (chars, section, parsed_id) = archived_metadata(&line);
+            let record_id = if stored_id.is_empty() {
+                parsed_id
+            } else {
+                stored_id
+            };
+            if !record_id.is_empty() && !seen.insert(record_id.clone()) {
+                continue;
+            }
+            offset += line.len() as i64 + 1;
+            ends.push(offset);
+            kept.push(ArchivedLine {
+                line,
+                chars,
+                section,
+                record_id,
+            });
+        }
+
+        let mut tx = pool.begin().await?;
+        query("DELETE FROM surf_memory_archive WHERE character_id = $1 AND file = $2")
+            .bind(character_id)
+            .bind(FILE_FULL_JSONL)
+            .execute(&mut *tx)
+            .await?;
+        for (index, chunk) in kept.chunks(MIGRATION_BATCH).enumerate() {
+            let start = index * MIGRATION_BATCH;
+            insert_archive_rows(
+                &mut tx,
+                character_id,
+                FILE_FULL_JSONL,
+                start as i64,
+                chunk,
+                &ends[start..start + chunk.len()],
+            )
+            .await?;
+        }
+        query("DELETE FROM surf_memory_files WHERE character_id = $1 AND file = $2")
+            .bind(character_id)
+            .bind(FILE_FULL_STATS)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -424,12 +547,14 @@ async fn insert_archive_rows(
         .collect();
     let sections: Vec<&str> = lines.iter().map(|l| l.section.as_str()).collect();
     let texts: Vec<&str> = lines.iter().map(|l| l.line.as_str()).collect();
+    let record_ids: Vec<&str> = lines.iter().map(|l| l.record_id.as_str()).collect();
 
     query(
-        "INSERT INTO surf_memory_archive (character_id, file, seq, end_offset, chars, section, line)
-         SELECT $1, $2, t.seq, t.end_offset, t.chars, t.section, t.line
-           FROM UNNEST($3::bigint[], $4::bigint[], $5::int[], $6::text[], $7::text[])
-                AS t(seq, end_offset, chars, section, line)",
+        "INSERT INTO surf_memory_archive
+             (character_id, file, seq, end_offset, chars, section, line, record_id)
+         SELECT $1, $2, t.seq, t.end_offset, t.chars, t.section, t.line, t.record_id
+           FROM UNNEST($3::bigint[], $4::bigint[], $5::int[], $6::text[], $7::text[], $8::text[])
+                AS t(seq, end_offset, chars, section, line, record_id)",
     )
     .bind(character_id)
     .bind(file)
@@ -438,6 +563,7 @@ async fn insert_archive_rows(
     .bind(&chars)
     .bind(&sections)
     .bind(&texts)
+    .bind(&record_ids)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -446,15 +572,15 @@ async fn insert_archive_rows(
 /// 从一条归档行反解派生存量（`chars` = `text` 的 UTF-16 长度，`section` =
 /// `fullSectionOf`）。解析失败时按 `other` / 0 处理：迁移不能让一行坏数据
 /// 挡住整份档案。
-fn archived_metadata(line: &str) -> (u64, ArchiveSection) {
+fn archived_metadata(line: &str) -> (u64, ArchiveSection, String) {
     let Ok(record) = serde_json::from_str::<js::Val>(line) else {
-        return (0, ArchiveSection::Other);
+        return (0, ArchiveSection::Other, String::new());
     };
     let chars = js::len16(&record.get("text").or(&js::Val::str("")).to_js_string()) as u64;
     let section = crate::memory_card::full_section_of(&record)
         .parse()
         .unwrap_or_default();
-    (chars, section)
+    (chars, section, record.get("id").to_string_or_empty())
 }
 
 /// 把一段 JSONL 文本拆成归档行（`append` 的兼容路径用）。
@@ -462,11 +588,12 @@ fn parse_archived_text(text: &str) -> Vec<ArchivedLine> {
     text.split('\n')
         .filter(|line| !line.is_empty())
         .map(|line| {
-            let (chars, section) = archived_metadata(line);
+            let (chars, section, record_id) = archived_metadata(line);
             ArchivedLine {
                 line: line.to_string(),
                 chars,
                 section,
+                record_id,
             }
         })
         .collect()
@@ -526,6 +653,11 @@ impl MemoryCardStore for PgMemoryCardStore {
         }
         let mut text = String::new();
         for line in lines {
+            // 同一进程里也可能再折叠一次（`insert_memory_record` 会走 reload），
+            // 集合不跟着更新就会把刚归档的记录再写一遍。
+            if !line.record_id.is_empty() {
+                self.archived_ids.insert(line.record_id.clone());
+            }
             self.archive.totals.records += 1;
             self.archive.totals.bytes += line.line.len() as u64 + 1;
             self.archive.totals.chars += line.chars;
@@ -617,6 +749,7 @@ mod tests {
             cache: InMemoryMemoryCardStore::new(),
             dirty: BTreeSet::new(),
             archive: ArchiveState::default(),
+            archived_ids: HashSet::new(),
         }
     }
 
@@ -625,6 +758,7 @@ mod tests {
             line: format!("{{\"id\":\"{id}\",\"text\":\"{text}\"}}"),
             chars: js::len16(text) as u64,
             section,
+            record_id: id.to_string(),
         }
     }
 
@@ -714,17 +848,40 @@ mod tests {
     #[test]
     fn metadata_reads_utf16_length_and_section() {
         // 4 字节 emoji 在 JS 里是 2 个 UTF-16 单元，不是 1 个字符。
-        let (chars, section) = archived_metadata("{\"text\":\"🤣\",\"platform\":\"qq\"}");
+        let (chars, section, id) =
+            archived_metadata("{\"id\":\"m1\",\"text\":\"🤣\",\"platform\":\"qq\"}");
         assert_eq!(chars, 2);
         assert_eq!(section, ArchiveSection::Qq);
+        assert_eq!(id, "m1");
 
         // tags 里的 owner 优先于 platform。
-        let (_, section) =
+        let (_, section, _) =
             archived_metadata("{\"text\":\"x\",\"platform\":\"qq\",\"tags\":[\"owner\"]}");
         assert_eq!(section, ArchiveSection::Owner);
 
         // 坏行不能让整份档案卡住。
-        assert_eq!(archived_metadata("not json"), (0, ArchiveSection::Other));
+        assert_eq!(
+            archived_metadata("not json"),
+            (0, ArchiveSection::Other, String::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn stamp_archived_marks_only_records_the_archive_knows() {
+        let mut store = store();
+        store.archived_ids.insert("m1".to_string());
+        let mut rows = vec![
+            js::Val::obj().with("id", "m1"),
+            js::Val::obj().with("id", "m2"),
+            js::Val::obj().with("id", ""),
+        ];
+        store.stamp_archived(&mut rows, "2026-11-05T00:00:00.000Z");
+        assert_eq!(
+            rows[0].get("fullArchivedAt").to_js_string(),
+            "2026-11-05T00:00:00.000Z"
+        );
+        assert!(!rows[1].get("fullArchivedAt").truthy());
+        assert!(!rows[2].get("fullArchivedAt").truthy());
     }
 
     #[test]
