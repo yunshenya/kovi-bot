@@ -1960,6 +1960,14 @@ fn normalize_speakers(raw: &Val) -> Vec<Val> {
     out
 }
 
+/// 收尾后，已经在 agent 忙时排队的旧唤醒不能再起一轮：那些消息在 close 时
+/// 已经按水位确认过，再回一次只会让她对着已结束的对话补一句。
+fn clear_deferred_wakes(st: &mut Val) {
+    st.set("pendingWakeReasons", Val::Arr(vec![]));
+    st.set("pendingWakeReason", Val::str(""));
+    st.set("pendingWakeDueAt", Val::Num(0.0));
+}
+
 fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
@@ -1977,13 +1985,20 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         && closure.get("at").to_number() > 0.0
         && st.get("lastActionAt").to_number() <= closure.get("at").to_number()
     {
-        return ToolOutcome::ok(
-            Val::obj()
+        // 已经收尾过：本轮也应结束，但不要清掉新消息排下的 deferred wake
+        // （那可能是收尾之后才来的话，仍需要下一轮处理）。
+        return ToolOutcome {
+            value: Val::obj()
                 .with("ok", true)
                 .with("alreadyClosed", true)
                 .with("key", key)
                 .with("summary", closure.get("summary").to_string_or_empty()),
-        );
+            is_error: false,
+            sent_held: false,
+            closed_turn: true,
+            settle_turn: false,
+            defer_until: None,
+        };
     }
     let kind = if key.starts_with("private:") {
         "private"
@@ -2028,6 +2043,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         &Val::Undefined,
     );
     st.set("closure", record.to_val());
+    clear_deferred_wakes(st);
     st.set("lastActionAt", Val::Num(now));
     let mut wc = st.get("wakeConfig").clone();
     wc.set("noActionCount", Val::Num(0.0));
@@ -4707,6 +4723,52 @@ mod tests {
         )
         .await;
         assert!(!outcome.is_error, "{:?}", outcome.value);
+    }
+
+    #[test]
+    fn close_clears_deferred_wakes_after_the_ending_is_acknowledged() {
+        let mut host = host();
+        host.cfg.allow_private = vec!["10001".into()];
+        let now = 1_793_000_000_000.0;
+        let mut conv = crate::social::new_conversation(&host.pack);
+        conv.set("agentToken", Val::str("t"));
+        conv.set(
+            "recentMessages",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("sender", "我")
+                    .with("text", "晚安")
+                    .with("plain", "晚安")
+                    .with("isSelf", true)
+                    .with("time", now - 60_000.0),
+                Val::obj()
+                    .with("sender", "甲")
+                    .with("text", "晚安")
+                    .with("plain", "晚安")
+                    .with("isSelf", false)
+                    .with("time", now - 1_000.0),
+            ]),
+        );
+        conv.set("pendingWakeReasons", Val::Arr(vec![Val::str("private")]));
+        conv.set("pendingWakeReason", Val::str("private"));
+        conv.set("pendingWakeDueAt", Val::Num(now + 8_000.0));
+        host.conversations.insert("private:10001".into(), conv);
+        let outcome = super::close_conversation(
+            &mut host,
+            &Val::obj().with("key", "private:10001").with("token", "t"),
+            now,
+        );
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert!(outcome.closed_turn);
+        let st = &host.conversations["private:10001"];
+        assert!(
+            st.get("pendingWakeReasons")
+                .as_array()
+                .is_none_or(|items| items.is_empty()),
+            "{st:?}"
+        );
+        assert_eq!(st.get("pendingWakeReason").to_string_or_empty(), "");
+        assert_eq!(st.get("pendingWakeDueAt").to_number(), 0.0);
     }
 
     // ------------------------------------------------------------ owner relay

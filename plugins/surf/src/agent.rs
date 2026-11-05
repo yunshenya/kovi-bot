@@ -493,7 +493,9 @@ pub async fn absorb_completion<Q: QqPort>(
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
         // 文本就是她说的话：本轮还没发过、文本非空，就按正常发送路径发出去。
-        let text = completion.content.trim().to_string();
+        // 但模型有时会把“（这段已经收尾了，不硬续）”这种舞台说明写进正文；
+        // 它不是台词，不能发给用户。
+        let text = sanitize_reply_text(&completion.content);
         if !live.state.sent && !text.is_empty() {
             let sent = send_text_reply(host, qq, &live.state.key, &text, now).await;
             live.state.sent = live.state.sent || sent;
@@ -592,6 +594,68 @@ async fn drain_pending<Q: QqPort>(
     None
 }
 
+const META_NOTE_MARKERS: &[&str] = &[
+    "收尾",
+    "不硬续",
+    "不回复",
+    "沉默",
+    "潜水",
+    "结束",
+    "无需",
+    "不打扰",
+    "内部",
+    "状态",
+    "已读",
+    "不接",
+    "留白",
+    "不续",
+];
+
+/// 整条正文只有一对括号：这是舞台说明/心理活动，不是台词。
+fn is_pure_parenthetical(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let Some(last) = chars.next_back() else {
+        return false;
+    };
+    let paired = matches!((first, last), ('（', '）') | ('(', ')'));
+    if !paired {
+        return false;
+    }
+    let inner: String = chars.collect();
+    !inner.trim().is_empty()
+}
+
+/// 去掉“晚安（这段已经收尾了，不硬续）”这类附加在正文末尾的舞台说明；
+/// 纯括号说明返回空串。普通的“晚安（笑）”保持不动。
+fn sanitize_reply_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if is_pure_parenthetical(trimmed) {
+        return String::new();
+    }
+    let mut out = trimmed;
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        let Some(index) = out.rfind(open) else {
+            continue;
+        };
+        if !out.ends_with(close) {
+            continue;
+        }
+        let inner = &out[index + open.len_utf8()..out.len() - close.len_utf8()];
+        if inner.chars().count() <= 40
+            && META_NOTE_MARKERS
+                .iter()
+                .any(|marker| inner.contains(marker))
+        {
+            out = out[..index].trim_end();
+            break;
+        }
+    }
+    out.to_string()
+}
+
 /// Deliver the assistant's final text as the reply it is.
 ///
 /// Goes through `qq_send_message` so the token guard, the sensitive-content
@@ -603,6 +667,10 @@ async fn send_text_reply<Q: QqPort>(
     text: &str,
     now: f64,
 ) -> bool {
+    let text = sanitize_reply_text(text);
+    if text.is_empty() {
+        return false;
+    }
     let token = host
         .conversations
         .get(key)
@@ -1256,6 +1324,60 @@ mod tests {
         let line = host.ledger.last().expect("应记一笔");
         assert!(line.get("estimated").is_true(), "{line:?}");
         assert!(line.get("cny").to_number() > 0.0, "{line:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stage_direction_is_not_sent_as_a_text_reply() {
+        let mut host = host();
+        host.cfg.deliver_outbound = true;
+        let mut store = InMemoryMemoryCardStore::new();
+        let _ = host.handle_message(&private_msg("hi"), &mut store, 1_000.0);
+        let mut port = crate::qq_port::MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let live = begin_run(
+            &mut host,
+            "private:10001",
+            "wake",
+            &mut port,
+            2_000.0,
+            AgentOptions::default(),
+        )
+        .await;
+        let done = absorb_completion(
+            &mut host,
+            &mut port,
+            live,
+            Ok(Completion {
+                content: "（这段已经收尾了，不硬续）".into(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            }),
+            2_100.0,
+        )
+        .await;
+        assert!(matches!(done, TurnPrep::Done(_)));
+        assert!(
+            port.sent.is_empty(),
+            "舞台说明不应进入发送队列: {:?}",
+            port.sent
+        );
+    }
+
+    #[test]
+    fn stage_directions_are_not_spoken() {
+        assert_eq!(sanitize_reply_text("（这段已经收尾了，不硬续）"), "");
+        assert_eq!(sanitize_reply_text("(这段已经收尾了，不硬续)"), "");
+        assert_eq!(sanitize_reply_text("（笑）"), "");
+        assert_eq!(sanitize_reply_text("(^_^)"), "");
+        assert_eq!(
+            sanitize_reply_text("晚安（这段已经收尾了，不硬续）"),
+            "晚安"
+        );
+        assert_eq!(sanitize_reply_text("晚安（笑）"), "晚安（笑）");
     }
 
     /// provider 报了 usage 就照实记账，不能标成估算。
