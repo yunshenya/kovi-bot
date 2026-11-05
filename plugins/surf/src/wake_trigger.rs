@@ -95,6 +95,21 @@ re!(
     NUDGE_RE,
     "怎么不说话|人呢|回我|说话啊|理我|别装死|在不在|装死|说话"
 );
+// 大群直呼用的更窄版本：排除“你们…”（对一群人说的），也排除正文里
+// 随便出现“说话”两个字（“说话那一节”不是叫她）。`NUDGE_RE` 太宽，只
+// 在整句很短时才算直呼。
+re!(
+    DIRECT_YOU_RE,
+    r"(你|您)(?!们).{0,10}(吗|呢|？|\?|怎么|是不是|能不能|行不行|有没有|有|没有|比|不如|强|弱|一半|厉害|垃圾|菜|赢|输)"
+);
+re!(
+    DIRECT_YOU_START_RE,
+    "^(你|您)(?!们)(是不是|行不行|能不能|会不会|觉得|有|没有)"
+);
+re!(
+    DIRECT_YOU_ARE_RE,
+    r"(你|您)(?!们)是[^？?！!。]{0,14}(还是|或者|吗|么|？|\?)"
+);
 re!(SHORT_KW_RE, "^[a-z0-9]+$");
 
 /// Persona-dependent address detection (`isDirectedAtAi`,
@@ -164,6 +179,29 @@ impl AddressMatcher {
             return true;
         }
         self.is_directed_at_ai(text)
+    }
+
+    /// 大群档位专用的「直呼」判定：只认明确对**单个人**说的「你/您」，
+    /// 不把 `你们…`、正文里随便出现的「说话」当成叫她。
+    ///
+    /// 这是 [`AddressMatcher::is_direct_address`] 的窄子集，不参与 surfcore
+    /// 的 `isDirectAddress` parity；小群仍走原来的宽判定。
+    pub fn is_direct_you(&self, text: &Val) -> bool {
+        let lower = text.to_string_or_empty().to_lowercase();
+        if js::test(&DIRECT_YOU_RE, &lower)
+            || js::test(&DIRECT_YOU_START_RE, &lower)
+            || js::test(&DIRECT_YOU_ARE_RE, &lower)
+        {
+            return true;
+        }
+        // 纯 nudge（“人呢”“你说话啊”）只在整句很短时算；长句里的“说话”
+        // 是普通词（线上踩过“说话那一节”被当成直呼）。
+        if lower.chars().count() <= 12 && js::test(&NUDGE_RE, &lower) {
+            return true;
+        }
+        self.must_reply_keywords
+            .iter()
+            .any(|kw| lower.contains(&kw.to_lowercase()))
     }
 
     /// `evaluateWakeTriggerV2` — surfcore `src/bridge.js:13280`. Returns the
@@ -340,6 +378,24 @@ mod tests {
         assert!(m.is_directed_at_ai(&Val::str("芸汐你怎么看")));
         assert!(m.is_direct_address(&Val::str("在吗"), &Val::Undefined, "group", ""));
         assert!(!m.is_direct_address(&Val::str("今天天气不错"), &Val::Undefined, "group", ""));
+    }
+
+    /// 大群直呼必须比 `is_direct_address` 窄：排除“你们…”和长句里的
+    /// “说话”。变异：把 `is_direct_you` 换回 `is_direct_address`，最后两条
+    /// 反例立刻红。
+    #[test]
+    fn direct_you_excludes_plural_and_incidental_speech() {
+        let m = AddressMatcher::new("芸汐|云汐|ai", vec!["在吗".into()]);
+        for text in ["你能不能上这个控制台", "你觉得呢", "在吗", "你说话啊"] {
+            assert!(m.is_direct_you(&Val::str(text)), "{text}");
+        }
+        for text in [
+            "那就这么定 等这轮聊完 我把那几条落到卡里说话那一节 改之前先给你看现在不动手",
+            "你们有想过我这种普通网民的感受吗？",
+            "今天天气不错",
+        ] {
+            assert!(!m.is_direct_you(&Val::str(text)), "{text}");
+        }
     }
 
     #[test]

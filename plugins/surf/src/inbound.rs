@@ -511,7 +511,7 @@ impl Host {
                 None,
             );
         }
-        let reason = self.trigger(msg, plain, addressed, now);
+        let reason = self.trigger(msg, plain, now);
         if let Some(reason) = reason {
             if bootstrap_pending && pacing::cold_bootstrap_skips(&reason) {
                 return report(&key, Decision::Ingest, None, None);
@@ -1439,13 +1439,7 @@ impl Host {
         Some((due_at - now).max(0.0))
     }
 
-    fn trigger(
-        &mut self,
-        msg: &InboundMessage,
-        plain: &str,
-        addressed: bool,
-        now: f64,
-    ) -> Option<String> {
+    fn trigger(&mut self, msg: &InboundMessage, plain: &str, now: f64) -> Option<String> {
         let key = msg.key();
         let large = self.large(&key, now);
         let st = self.conversations.get(&key).unwrap();
@@ -1506,9 +1500,9 @@ impl Host {
             return None;
         }
         // 大群档位把 question 关了，但「你能…吗」「你觉得呢」这种不带 @ 的
-        // 直呼仍然是对她说的。用已经算好的 `addressed` 补一条软唤醒：它不是
+        // 直呼仍然是对她说的。用窄版 `is_direct_you` 补一条软唤醒：它不是
         // hard-direct，仍受每日 20 次/最小间隔约束，不会变成新的刷屏入口。
-        if large && addressed {
+        if large && self.matcher.is_direct_you(&Val::str(plain)) {
             return Some("directAddress".into());
         }
         // 大群也保留低频主动：每 30 分钟最多一次，概率远低于小群。
@@ -2862,6 +2856,31 @@ mod tests {
         h.conversations.insert("group:42".into(), conv);
         let report = h.handle_message(
             &msg(Kind::Group, 10002, "乙", "今天天气不错"),
+            &mut store,
+            now,
+        );
+        assert_eq!(report.decision, Decision::Ingest);
+    }
+
+    /// 线上 01:40:20 的假直呼：长句里出现“说话那一节”，旧 `NUDGE_RE` 把它
+    /// 当成了叫她。窄化后必须是 Ingest；变异回 `addressed` 即红。
+    #[test]
+    fn a_long_line_with_the_word_speaking_is_not_a_direct_address() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(
+            &msg(
+                Kind::Group,
+                3384143494,
+                "大肥鱼",
+                "那就这么定 等这轮聊完 我把那几条落到卡里说话那一节 改之前先给你看现在不动手",
+            ),
             &mut store,
             now,
         );
