@@ -106,6 +106,7 @@ pub fn tool_specs() -> Vec<Value> {
         REMINDER_TOOL,
         RELAY_TOOL,
         allowlist::MEMORY_SEARCH_TOOL,
+        allowlist::STICKER_SEARCH_TOOL,
         crate::search::WEB_SEARCH_TOOL,
         crate::search::WEB_FETCH_TOOL,
     ] {
@@ -212,6 +213,16 @@ fn schema_of(name: &str) -> Schema {
         "qq_send_poke" => {
             props.push(("targetUserId", "string", "群聊必填：要拍的 QQ 号"));
             ("拍一拍。发送会立即经 OneBot 投递。", required, props)
+        }
+        "qq_search_stickers" => {
+            props.push(("query", "string", "关键词，例如 猫 / 哭 / 无语"));
+            props.push(("limit", "integer", "返回几条，默认 6，最多 12"));
+            (
+                "按关键词搜表情库（描述、画面、关键词、情绪都参与匹配），返回最贴合的几张编号。\
+                 想发表情但不知道发哪张时先搜一句，再拿返回的 #编号 调 qq_send_sticker。",
+                &["key", "token", "query"],
+                props,
+            )
         }
         "qq_send_sticker" => {
             props.push(("stickerId", "string", "表情编号 #NN 或 id"));
@@ -550,6 +561,7 @@ async fn dispatch<Q: QqPort>(
         "qq_get_context_snapshot" => get_snapshot(host, &args),
         "qq_social_state" => social_state(host, &args),
         "qq_list_stickers" => list_stickers(host, &args),
+        allowlist::STICKER_SEARCH_TOOL => search_stickers(host, &args),
         "qq_sticker_note" => sticker_note(host, &args),
         "qq_get_sticker_image" => ToolOutcome::err("表情没有可返回的图片：未同步图片数据"),
         "qq_get_self_image" => ToolOutcome::err("没有可返回的形象图片：未配置默认形象"),
@@ -3562,6 +3574,35 @@ fn social_state(host: &Host, args: &Val) -> ToolOutcome {
     )
 }
 
+/// 按关键词搜表情。想发图但不知道发哪张时先搜一句，再拿编号发。
+fn search_stickers(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let query = args.get("query").to_string_or_empty();
+    if query.trim().is_empty() {
+        return ToolOutcome::err("key 和 query 不能为空");
+    }
+    let limit = {
+        let n = args.get("limit").to_number();
+        if n.is_finite() && n > 0.0 {
+            (n as usize).clamp(1, 12)
+        } else {
+            6
+        }
+    };
+    let hits = crate::sticker::search_stickers(&host.stickers, &query, limit);
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("query", query.trim())
+            .with("count", hits.len() as f64)
+            .with("stickers", Val::Arr(hits)),
+    )
+}
+
 fn list_stickers(host: &Host, args: &Val) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
@@ -4560,6 +4601,43 @@ mod tests {
         let hits = outcome.value.get("hits").as_array().expect("hits").to_vec();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].get("text").to_string_or_empty(), "主人对花生过敏");
+    }
+
+    #[tokio::test]
+    async fn the_search_tool_returns_the_matching_sticker_number() {
+        let mut host = host();
+        host.stickers.push(
+            Val::obj()
+                .with("no", 7.0)
+                .with("id", "s-7")
+                .with("desc", "猫耳害羞趴趴")
+                .with("emotion", "shy"),
+        );
+        host.stickers.push(
+            Val::obj()
+                .with("no", 8.0)
+                .with("id", "s-8")
+                .with("desc", "面无表情发呆")
+                .with("emotion", "neutral"),
+        );
+        let mut port = MapPort::default();
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_search_stickers",
+            &serde_json::json!({"key": "group:42", "token": "t", "query": "猫"}),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        let hits = out
+            .value
+            .get("stickers")
+            .as_array()
+            .expect("stickers")
+            .to_vec();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].get("no").to_number(), 7.0);
     }
 
     #[tokio::test]

@@ -104,6 +104,9 @@ pub const REMINDER_TOOL: &str = "qq_set_reminder";
 /// gated on the owner's private conversation in `tools::relay_group_message`.
 pub const RELAY_TOOL: &str = "qq_relay_group_message";
 
+/// 按关键词搜表情。surfcore 没有这个工具；它补的是「提示词里只列最常用的 8 张」这个缺口。
+pub const STICKER_SEARCH_TOOL: &str = "qq_search_stickers";
+
 /// 深记忆检索。surfcore 没有这个工具；它是 kovi 的第二个扩展，走的仍是
 /// 同一套会话令牌与作用域隔离。
 pub const MEMORY_SEARCH_TOOL: &str = "qq_memory_search";
@@ -127,6 +130,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == REMINDER_TOOL
         || name == RELAY_TOOL
         || name == MEMORY_SEARCH_TOOL
+        || name == STICKER_SEARCH_TOOL
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -139,6 +143,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == REMINDER_TOOL
         || name == RELAY_TOOL
         || name == MEMORY_SEARCH_TOOL
+        || name == STICKER_SEARCH_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
     {

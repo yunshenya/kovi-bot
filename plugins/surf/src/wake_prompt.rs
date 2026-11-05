@@ -587,8 +587,9 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         String::new()
     } else {
         format!(
-            "{}\n{}\n\n",
+            "{}\n{}\n{}\n\n",
             build_sticker_strategy_hint(),
+            "【找图】不知道发哪张就 qq_search_stickers 搜关键词（猫/无语/哭），按返回的 #编号 发——跟人翻相册一样，比凭印象猜准。",
             build_sticker_context(input.stickers, 8.0, input.now)
         )
     };

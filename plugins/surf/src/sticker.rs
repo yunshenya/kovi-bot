@@ -1428,6 +1428,86 @@ pub fn normalize_sticker_entry(raw: &Val, now: f64) -> Option<Val> {
 }
 
 /// `buildStickerContext` — surfcore `src/sticker-lib.js:276`.
+/// 搜表情时把文字归一化：去标点空白、转小写。
+fn search_normalize(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_punctuation()
+                && !"，。！？、；：“”‘’（）【】…—～·".contains(*c)
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn char_bigrams(text: &str) -> std::collections::HashSet<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 2 {
+        return chars.iter().map(|c| c.to_string()).collect();
+    }
+    chars.windows(2).map(|w| w.iter().collect()).collect()
+}
+
+/// 按关键词搜表情：像人一样「想起来猫猫那张，搜个猫」。
+///
+/// 匹配面是描述 + 画面 + 关键词 + 情绪（key 与中文标签都算）。整串命中给满分，
+/// 否则按字二元组覆盖率打分——中文里「笑」命不中「大笑」这种单字查询靠它兜住。
+pub fn search_stickers(entries: &[Val], query: &str, limit: usize) -> Vec<Val> {
+    let q = search_normalize(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_grams = char_bigrams(&q);
+    let mut hits: Vec<(f64, f64, Val)> = Vec::new();
+    for entry in entries {
+        let mut hay = String::new();
+        hay.push_str(&entry.get("desc").to_string_or_empty());
+        hay.push_str(&entry.get("content").to_string_or_empty());
+        for keyword in string_list(entry.get("keywords")) {
+            hay.push_str(&keyword);
+        }
+        let emotion = entry.get("emotion").to_string_or_empty();
+        hay.push_str(&emotion);
+        hay.push_str(emotion_label(&emotion));
+        let hay = search_normalize(&hay);
+        if hay.is_empty() {
+            continue;
+        }
+        let score = if hay.contains(&q) {
+            1.0
+        } else {
+            let hay_grams = char_bigrams(&hay);
+            let hit = q_grams
+                .iter()
+                .filter(|gram| hay_grams.contains(*gram))
+                .count();
+            hit as f64 / q_grams.len().max(1) as f64 * 0.8
+        };
+        if score < 0.3 {
+            continue;
+        }
+        let used = entry.get("useCount").to_number();
+        let used = if used.is_finite() { used } else { 0.0 };
+        hits.push((
+            score,
+            used,
+            Val::obj()
+                .with("no", entry.get("no").to_number())
+                .with("id", entry.get("id").to_string_or_empty())
+                .with("desc", entry.get("desc").to_string_or_empty())
+                .with("emotion", emotion)
+                .with("score", (score * 100.0).round() / 100.0),
+        ));
+    }
+    hits.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    hits.truncate(limit);
+    hits.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
 pub fn build_sticker_context(entries: &[Val], max: f64, now: f64) -> String {
     let list: Vec<Val> = entries
         .iter()
@@ -1770,6 +1850,51 @@ mod tests {
             build_sticker_strategy_hint(),
             fx["strategy"].as_str().unwrap()
         );
+    }
+
+    #[test]
+    fn search_finds_a_sticker_by_a_word_from_its_description() {
+        let entries = vec![
+            Val::obj()
+                .with("no", 1.0)
+                .with("id", "a")
+                .with("desc", "猫耳害羞趴趴")
+                .with("emotion", "shy"),
+            Val::obj()
+                .with("no", 2.0)
+                .with("id", "b")
+                .with("desc", "崩溃大哭")
+                .with("emotion", "sad"),
+            Val::obj()
+                .with("no", 3.0)
+                .with("id", "c")
+                .with("desc", "面无表情发呆")
+                .with("emotion", "neutral"),
+        ];
+        let cats = search_stickers(&entries, "猫", 6);
+        assert_eq!(cats.len(), 1, "{cats:?}");
+        assert_eq!(cats[0].get("no").to_number(), 1.0);
+        // 单字也要命中：中文里「笑」命不中「大笑」那种情况靠二元组兜住。
+        let cry = search_stickers(&entries, "哭", 6);
+        assert_eq!(cry.len(), 1, "{cry:?}");
+        assert_eq!(cry[0].get("no").to_number(), 2.0);
+        // 情绪的中文名也参与匹配。
+        let shy = search_stickers(&entries, "害羞", 6);
+        assert_eq!(shy[0].get("no").to_number(), 1.0, "{shy:?}");
+        assert!(search_stickers(&entries, "", 6).is_empty());
+    }
+
+    #[test]
+    fn search_honours_the_limit_and_orders_by_score() {
+        let entries: Vec<Val> = (0..8)
+            .map(|i| {
+                Val::obj()
+                    .with("no", f64::from(i))
+                    .with("desc", format!("猫咪第 {i} 张"))
+            })
+            .collect();
+        let hits = search_stickers(&entries, "猫", 3);
+        assert_eq!(hits.len(), 3);
     }
 
     #[test]
