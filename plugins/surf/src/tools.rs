@@ -220,6 +220,22 @@ fn schema_of(name: &str) -> Schema {
                 props,
             )
         }
+        "qq_collect_sticker" => {
+            props.push((
+                "messageId",
+                "string",
+                "当前会话里要收藏的图片/表情消息 id（也接受 seq）",
+            ));
+            props.push(("remark", "string", "短备注"));
+            props.push(("emotion", "string", "情绪 key，如 shy/tease/speechless"));
+            props.push(("content", "string", "画面内容描述"));
+            props.push(("keywords", "string", "关键词，逗号分隔（可选）"));
+            (
+                "收藏当前会话里的一条图片/表情，写入表情库并立即出现在 qq_list_stickers。\n                 只接受当前会话里的图片/表情消息；没有图片地址/数据时会明确失败，不会假装存好。",
+                &["key", "token", "messageId"],
+                props,
+            )
+        }
         "qq_memory_search" => {
             props.push((
                 "query",
@@ -483,7 +499,7 @@ pub async fn invoke<Q: QqPort>(
         RELAY_TOOL => relay_group_message(host, qq, &args, now).await,
         "qq_send_poke" => send_poke(host, qq, &args, now).await,
         "qq_send_sticker" => send_sticker(host, qq, &args, now).await,
-        "qq_collect_sticker" => collect_sticker(host, &args, now),
+        "qq_collect_sticker" => collect_sticker(host, qq, &args, now).await,
         "qq_send_voice" => ToolOutcome::err("工具未启用"),
         "qq_list_voices" => ToolOutcome::err("语音功能已关闭"),
         "qq_set_sticker_remark" => ToolOutcome::err("工具未启用：qq_set_sticker_remark"),
@@ -1408,13 +1424,24 @@ async fn send_sticker<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f
     finish_held(host, qq, &key, 1.0, outcome, now).await
 }
 
-fn collect_sticker(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+async fn collect_sticker<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    args: &Val,
+    now: f64,
+) -> ToolOutcome {
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
     };
-    let message_ref = args.get("messageId").to_string_or_empty();
-    if message_ref.trim().is_empty() {
+    let raw_ref = args.get("messageId").to_string_or_empty();
+    let message_ref = if raw_ref.trim().is_empty() {
+        args.get("seq").to_string_or_empty()
+    } else {
+        raw_ref
+    };
+    let message_ref = message_ref.trim().to_string();
+    if message_ref.is_empty() {
         return ToolOutcome::err("key 和 messageId/seq 不能为空");
     }
     let st = host.conversations.get(&key).unwrap();
@@ -1425,25 +1452,158 @@ fn collect_sticker(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             "表情收藏频率超限：这个会话每分钟 {minute} 条 / 每小时 {hour} 条，已到上限。"
         ));
     }
+    let media = media_for_id(host, qq, &key, &message_ref).await;
+    let mut file = String::new();
+    let mut url = String::new();
+    let mut base64 = String::new();
+    for item in media {
+        let kind = item.get("kind").to_string_or_empty();
+        if !kind.is_empty() && kind != "image" && kind != "sticker" {
+            continue;
+        }
+        let item_file = item.get("file").to_string_or_empty();
+        let item_url = item.get("url").to_string_or_empty();
+        if item_file.trim().is_empty() && item_url.trim().is_empty() {
+            continue;
+        }
+        file = item_file;
+        url = item_url;
+        break;
+    }
+    if file.trim().is_empty() && url.trim().is_empty() {
+        return ToolOutcome::err(
+            "这条消息里没有可收藏的图片/表情；请确认 messageId 是当前会话里的图片/表情消息",
+        );
+    }
+    if url.trim().is_empty() {
+        if let QqAnswer::Image { base64: bytes, .. } = qq
+            .query(QqQuery::Image {
+                file: Some(file.clone()),
+                url: None,
+            })
+            .await
+        {
+            base64 = bytes;
+        }
+        if base64.trim().is_empty() {
+            return ToolOutcome::err("这个表情没有可发送的图片地址或图片数据，不能收藏");
+        }
+    }
+    let sticker_id = format!(
+        "collected_{}_{}",
+        host.cfg.self_user_id,
+        message_ref.chars().take(64).collect::<String>()
+    );
+    if let Some(existing) = host
+        .stickers
+        .iter()
+        .find(|entry| entry.get("id").to_string_or_empty() == sticker_id)
+    {
+        return ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("key", key)
+                .with("stickerId", sticker_id)
+                .with("no", existing.get("no").to_number())
+                .with("alreadyCollected", true),
+        );
+    }
+    let clean = |value: &Val, max: usize| {
+        value
+            .to_string_or_empty()
+            .replace(['\n', '\r'], " ")
+            .trim()
+            .chars()
+            .take(max)
+            .collect::<String>()
+    };
+    let remark = clean(args.get("remark"), 60);
+    let content = clean(args.get("content"), 160);
+    let desc = if !remark.is_empty() {
+        remark.clone()
+    } else if !content.is_empty() {
+        content.clone()
+    } else {
+        "收藏的表情".to_string()
+    };
+    let emotion_raw = crate::sticker::normalize_emotion_key(&clean(args.get("emotion"), 24));
+    let emotion = if emotion_raw.is_empty() {
+        "neutral".to_string()
+    } else {
+        emotion_raw
+    };
+    let mut keywords = Vec::new();
+    let raw_keywords = args.get("keywords");
+    if let Some(items) = raw_keywords.as_array() {
+        for item in items {
+            let word = clean(item, 24);
+            if !word.is_empty() {
+                keywords.push(Val::str(word));
+            }
+        }
+    } else {
+        for part in raw_keywords
+            .to_string_or_empty()
+            .split(['，', ',', '、', ' '])
+        {
+            let word = part.trim();
+            if !word.is_empty() {
+                keywords.push(Val::str(word.chars().take(24).collect::<String>()));
+            }
+        }
+    }
+    let created = iso(now);
+    let entry = Val::obj()
+        .with("id", sticker_id.clone())
+        .with("no", 0.0)
+        .with("md5", "")
+        .with("url", url)
+        .with("file", file)
+        .with("base64", base64)
+        .with("desc", desc.clone())
+        .with("tags", Val::Arr(vec![]))
+        .with("resId", message_ref)
+        .with("usage", "")
+        .with("source", "qq")
+        .with(
+            "content",
+            if content.is_empty() {
+                desc.clone()
+            } else {
+                content
+            },
+        )
+        .with("emotion", emotion.clone())
+        .with("emotionAlt", Val::Arr(vec![]))
+        .with("keywords", Val::Arr(keywords))
+        .with("useCount", 0.0)
+        .with("createdAt", created.clone())
+        .with("localNote", remark)
+        .with("updatedAt", created)
+        .with("lastUsedAt", 0.0)
+        .with("lastContext", "");
+    host.stickers.push(entry);
+    let (indexed, _) = crate::sticker::ensure_sticker_index(&host.stickers);
+    host.stickers = indexed;
+    host.stickers_dirty = true;
+    let no = host
+        .stickers
+        .iter()
+        .find(|entry| entry.get("id").to_string_or_empty() == sticker_id)
+        .map(|entry| entry.get("no").to_number())
+        .unwrap_or(0.0);
     let st = host.conversations.get_mut(&key).unwrap();
     let mut times = array(st.get("stickerCollectTimes"));
     times.push(Val::Num(now));
     st.set("stickerCollectTimes", Val::Arr(times));
-    let mut queued = array(st.get("heldOutbound"));
-    queued.push(
-        Val::obj()
-            .with("kind", "collect-sticker")
-            .with("status", "held")
-            .with("messageId", message_ref.trim())
-            .with("remark", args.get("remark").to_string_or_empty())
-            .with("at", now),
-    );
-    st.set("heldOutbound", Val::Arr(queued));
     ToolOutcome::ok(
         Val::obj()
             .with("ok", true)
-            .with("held", true)
-            .with("key", key),
+            .with("key", key)
+            .with("stickerId", sticker_id)
+            .with("no", no)
+            .with("desc", desc)
+            .with("emotion", emotion),
     )
 }
 
@@ -4899,6 +5059,118 @@ mod tests {
             super::decide(&st, &wait_spec(false, true), now + 1_000.0),
             super::WaitPlan::Ready
         ));
+    }
+
+    #[test]
+    fn collect_tool_schema_exposes_message_and_metadata() {
+        let specs = super::tool_specs();
+        let spec = specs
+            .iter()
+            .find(|spec| {
+                spec.pointer("/function/name").and_then(|v| v.as_str())
+                    == Some("qq_collect_sticker")
+            })
+            .expect("qq_collect_sticker 不在 schema 里");
+        let properties = spec
+            .pointer("/function/parameters/properties")
+            .and_then(|value| value.as_object())
+            .expect("qq_collect_sticker 缺少 parameters.properties");
+        for field in ["messageId", "remark", "emotion", "content", "keywords"] {
+            assert!(properties.contains_key(field), "缺少字段 {field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_sticker_saves_and_lists_immediately() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        port.messages.insert(
+            1208296042,
+            serde_json::json!({
+                "message": [{
+                    "type": "image",
+                    "data": {"file": "abc", "url": "https://example.com/collected.png"}
+                }]
+            }),
+        );
+        let before = host.stickers.len();
+        let args = serde_json::json!({
+            "key": "group:42",
+            "token": "t",
+            "messageId": "1208296042",
+            "remark": "打勾",
+            "emotion": "agree",
+            "content": "一个打勾，表示可以",
+            "keywords": "打勾,可以"
+        });
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_collect_sticker",
+            &args,
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(host.stickers.len(), before + 1);
+        let id = outcome.value.get("stickerId").to_string_or_empty();
+        assert!(!id.is_empty());
+        assert_eq!(outcome.value.get("no").to_number(), before as f64 + 1.0);
+        assert!(host.stickers_dirty);
+        let listed = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_list_stickers",
+            &serde_json::json!({"key": "group:42", "token": "t"}),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!listed.is_error, "{:?}", listed.value);
+        assert_eq!(
+            listed
+                .value
+                .get("stickers")
+                .as_array()
+                .map(|items| items.len()),
+            Some(before + 1)
+        );
+        let duplicate = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_collect_sticker",
+            &args,
+            1_793_000_000_001.0,
+        )
+        .await;
+        assert!(!duplicate.is_error, "{:?}", duplicate.value);
+        assert!(duplicate.value.get("alreadyCollected").is_true());
+        assert_eq!(host.stickers.len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn collect_sticker_rejects_a_message_without_an_image() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        port.messages.insert(
+            1208296043,
+            serde_json::json!({"message": [{"type": "text", "data": {"text": "没有图"}}]}),
+        );
+        let before = host.stickers.len();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_collect_sticker",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "messageId": "1208296043"
+            }),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(host.stickers.len(), before);
+        assert!(!host.stickers_dirty);
     }
 
     // ------------------------------------------------------------ owner relay
