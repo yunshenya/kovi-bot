@@ -1,0 +1,33 @@
+[Unit]
+Description=Yunxi Seed-Audio cloud TTS (voice messages only)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/yunxi-speech-seed
+Environment=PYTHONUNBUFFERED=1
+
+# 只服务 qq_voice（语音消息）。通话仍走 6120 的本地 ZipVoice。
+# 不加载任何本地模型；API Key 从 0600 文件读取，不出现在命令行与日志里。
+ExecStart=/home/ubuntu/yunxi-speech/.venv/bin/python /home/ubuntu/yunxi-speech-seed/service.py \
+    --host 127.0.0.1 \
+    --port 6130 \
+    --tts-kind seed-audio \
+    --seed-api-key-file /home/ubuntu/.config/yunxi/seed_audio.key
+
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=60
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

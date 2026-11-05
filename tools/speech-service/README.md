@@ -111,6 +111,28 @@ SPEECH_MODELS_DIR=~/.local/share/yunxi-speech/models \
 --tts-speaker 3
 ```
 
+### Seed-Audio（云端，仅语音消息）
+
+Seed-Audio 1.0 是场景音频生成模型：一次请求给整条消息，音色比本地克隆更接近真人，
+但一条 5~15 秒的语音要 **10~60 秒**，只适合语音消息，不适合通话。
+
+```bash
+# key 文件只放一行，权限 0600
+install -m 600 /dev/null ~/.config/yunxi/seed_audio.key
+printf '%s' '你的 X-Api-Key' > ~/.config/yunxi/seed_audio.key
+
+python service.py --tts-kind seed-audio   --seed-api-key-file ~/.config/yunxi/seed_audio.key   --host 127.0.0.1 --port 6130
+```
+
+- 服务不加载任何本地 TTS 模型，常驻约 100 MB；
+- `--seed-voice-prompt` 是固定的音色描述，默认“安静室内、只保留人声、温柔亲和的年轻女声”；
+- 返回 MP3 由 `soundfile` 解码成 S16LE PCM，机器人只看到 `/v1/tts` 的裸 PCM；
+- 机器人侧把 `qq_voice.tts_url` 指到 `http://127.0.0.1:6130/v1/tts`，
+  `tts_timeout_secs` 至少 120；`qq_call.tts_url` 保持 6120 不受影响；
+- 失败时机器人会在日志里打 `语音消息生成失败: ...` 并提示改用文字，不会丢回复。
+
+systemd 单元示例见本目录的 `yunxi-speech-seed.service`。
+
 ## 性能与资源
 
 4 核 / 4 GB 的机器上：

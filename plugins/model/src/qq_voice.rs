@@ -68,11 +68,10 @@ pub(crate) async fn build_message(text: &str) -> Result<Message, String> {
     let path = write_staged_wav(&config, &pcm, sample_rate)?;
     let napcat_path = napcat_path(&config, &path)?;
     info!(
-        "语音消息已生成: {} 字, {:.1} 秒, {} Hz, {} 步, 耗时 {} ms",
+        "语音消息已生成: {} 字, {:.1} 秒, {} Hz, 耗时 {} ms",
         spoken.chars().count(),
         pcm.len() as f32 / 2.0 / sample_rate as f32,
         sample_rate,
-        config.num_steps(),
         started.elapsed().as_millis()
     );
     Ok(Message::from(vec![Segment::new(

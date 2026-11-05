@@ -312,7 +312,9 @@ max_reply_chars = 120
 reply_timeout_secs = 30
 
 [qq_voice]
-# 以 QQ 语音消息的形式说话（qq_send_voice）。默认关闭；依赖本机语音服务。
+# 以 QQ 语音消息的形式说话（qq_send_voice）。默认关闭。
+# 本地后端：http://127.0.0.1:6120/v1/tts（秒级）
+# Seed-Audio 云端后端：http://127.0.0.1:6130/v1/tts（10~60 秒，只在消息里用）
 enabled = false
 tts_url = "http://127.0.0.1:6120/v1/tts"
 tts_timeout_secs = 20

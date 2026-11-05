@@ -2,3 +2,6 @@ numpy>=1.26
 # 1.13.7 才带 ZipVoice / Kokoro / Matcha 的 Python 配置类与 generate(callback=...)；
 # 升级前先确认这三个类还在（service.py 会在启动时直接报错）。
 sherpa-onnx>=1.13.7
+
+# Seed-Audio 返回 MP3，用 libsndfile（wheel 自带）解码成 PCM。
+soundfile>=0.13

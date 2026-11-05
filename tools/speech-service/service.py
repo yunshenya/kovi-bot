@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import logging
@@ -32,6 +33,8 @@ import re
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -243,11 +246,13 @@ class SpeechEngine:
         self._asr_files: dict = {}
         self._tts_files: dict = {}
         self._reference: tuple[list[float], int] | None = None
+        self._seed_key = ""
+        self._seed_rate = 24_000
 
     def load(self) -> None:
-        import sherpa_onnx
-
         if self.args.asr_dir.strip():
+            import sherpa_onnx
+
             self._asr_files = ModelFiles.asr(self.args.asr_dir)
             LOGGER.info("加载识别模型: %s", self._asr_files["model"])
             self._asr = sherpa_onnx.OfflineRecognizer.from_sense_voice(
@@ -260,6 +265,16 @@ class SpeechEngine:
             )
         else:
             LOGGER.info("未配置识别模型，只加载合成")
+
+        if self.args.tts_kind == "seed-audio":
+            key_path = Path(self.args.seed_api_key_file).expanduser()
+            if not key_path.is_file():
+                raise FileNotFoundError(f"Seed-Audio 的 key 文件不存在: {key_path}")
+            self._seed_key = key_path.read_text(encoding="utf-8").strip()
+            if len(self._seed_key) < 16:
+                raise ValueError("Seed-Audio 的 key 文件内容不像一个有效 key")
+            LOGGER.info("Seed-Audio 已配置（远端生成，不加载本地 TTS）")
+            return
 
         self._tts_files = ModelFiles.tts(
             self.args.tts_dir, self.args.tts_kind, self.args.tts_vocoder
@@ -352,6 +367,8 @@ class SpeechEngine:
     @property
     def ready(self) -> bool:
         """合成可用就算就绪；识别是否可用单独用 ``asr_ready`` 看。"""
+        if self.args.tts_kind == "seed-audio":
+            return bool(self._seed_key)
         return self._tts is not None
 
     @property
@@ -360,7 +377,9 @@ class SpeechEngine:
 
     @property
     def sample_rate(self) -> int:
-        return int(self._tts.sample_rate) if self._tts is not None else 0
+        if self._tts is not None:
+            return int(self._tts.sample_rate)
+        return self._seed_rate if self.args.tts_kind == "seed-audio" else 0
 
     @property
     def load_error(self) -> str | None:
@@ -407,6 +426,15 @@ class SpeechEngine:
         ``emit`` 返回 False 表示客户端已断开，生成立刻停止。
         ``quality=True`` 时整句生成、步数更高、停顿更长，用于语音消息。
         """
+        if self.args.tts_kind == "seed-audio":
+            pcm, rate = self._seed_synthesize(text)
+            if target_rate and rate != target_rate:
+                audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                audio = resample(audio, rate, target_rate)
+                pcm = np.clip(audio * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+            emit(pcm)
+            return
+
         speed = max(0.5, min(2.0, speed))
         steps = num_steps or self.args.tts_num_steps
         sentence_pause = self.args.pause_ms if pause_ms is None else pause_ms
@@ -421,6 +449,68 @@ class SpeechEngine:
             pause = sentence_pause if kind == "sentence" else short_pause
             if pause > 0 and not self._emit_silence(pause_rate, pause, emit):
                 return
+
+    def _seed_synthesize(self, text: str) -> tuple[bytes, int]:
+        """调用 Seed-Audio 生成整段语音；返回 (S16LE PCM, 采样率)。
+
+        一次请求生成整条消息，而不是逐句拼：Seed-Audio 是场景生成模型，分段
+        调用会让音色和底噪在不同句之间漂移。
+        """
+        if not self._seed_key:
+            raise RuntimeError("Seed-Audio 未配置 key")
+        prompt = f"{self.args.seed_voice_prompt}“{text.strip()}”"
+        body = json.dumps(
+            {
+                "model": "seed-audio-1.0",
+                "text_prompt": prompt,
+                "audio_config": {
+                    "format": "mp3",
+                    "sample_rate": self._seed_rate,
+                    "pitch_rate": 0,
+                    "speech_rate": 0,
+                    "loudness_rate": 0,
+                },
+                "watermark": {},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            self.args.seed_endpoint,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Api-Key": self._seed_key,
+            },
+            method="POST",
+        )
+        started = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=self.args.seed_timeout_secs) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"Seed-Audio HTTP {error.code}: {detail}") from error
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"Seed-Audio 连接失败: {error.reason}") from error
+        encoded = payload.get("audio")
+        if not encoded:
+            raise RuntimeError(f"Seed-Audio 没有返回音频: {str(payload)[:300]}")
+        mp3 = base64.b64decode(encoded)
+        import soundfile  # 只在 Seed-Audio 模式需要
+
+        audio, rate = soundfile.read(io.BytesIO(mp3), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if audio.size == 0:
+            raise RuntimeError("Seed-Audio 返回了空音频")
+        pcm = np.clip(audio * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+        LOGGER.info(
+            "Seed-Audio 生成完成: %.1f 秒, %d Hz, 耗时 %.1f 秒",
+            audio.size / max(1, rate),
+            rate,
+            time.monotonic() - started,
+        )
+        return pcm, int(rate)
 
     def _generate_clause(
         self,
@@ -523,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
         payload = {
             "ok": ok,
             "asr": engine.asr_ready,
-            "tts": engine._tts is not None,
+            "tts": engine.ready,
             "tts_sample_rate": engine.sample_rate,
             "tts_kind": engine.args.tts_kind,
             "tts_speaker": engine.args.tts_speaker,
@@ -635,9 +725,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--asr-dir", default="", help="SenseVoice 模型目录；只测 TTS 时可省略")
     parser.add_argument("--asr-language", default="zh", help="识别语言（auto/zh/en/ja/ko/yue）")
     parser.add_argument(
-        "--tts-kind", default="vits", choices=["vits", "matcha", "kokoro", "zipvoice"]
+        "--tts-kind",
+        default="vits",
+        choices=["vits", "matcha", "kokoro", "zipvoice", "seed-audio"],
     )
-    parser.add_argument("--tts-dir", required=True, help="合成模型目录")
+    parser.add_argument("--tts-dir", default="", help="合成模型目录（seed-audio 不需要）")
+    # Seed-Audio 1.0：云端场景音频生成，只用于语音消息（生成一次要 10~30 秒）。
+    parser.add_argument(
+        "--seed-api-key-file",
+        default="",
+        help="Seed-Audio 的 X-Api-Key 文件（0600，内容是一行 key）",
+    )
+    parser.add_argument(
+        "--seed-endpoint",
+        default="https://openspeech.bytedance.com/api/v3/tts/create",
+    )
+    parser.add_argument(
+        "--seed-voice-prompt",
+        default="安静室内，只保留人声，不要背景音乐和音效。一位温柔亲和的年轻女声，用自然口语轻声说：",
+    )
+    parser.add_argument("--seed-timeout-secs", type=int, default=180)
     parser.add_argument("--tts-vocoder", default="", help="声码器文件（matcha/zipvoice）")
     parser.add_argument("--tts-speaker", type=int, default=0)
     parser.add_argument("--tts-speed", type=float, default=1.0)
