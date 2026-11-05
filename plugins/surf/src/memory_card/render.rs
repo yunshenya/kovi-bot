@@ -133,6 +133,7 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
             }
         }
     }
+    let visible = prune_visible(visible);
     // 同一个人的印象只留最近一条：原样是 528 行、61 个人，读起来全在重复，
     // 真正有用的「这个人什么样」反而被埋掉。
     let mut by_member: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -237,6 +238,127 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
 }
 
 /// `recordLine(record, { platform, full })` — surfcore `src/memory-card.js:1675`.
+/// 纯寒暄 / 应答：没有任何可回忆的信息量。
+const FILLER: &[&str] = &[
+    "嗯",
+    "嗯嗯",
+    "哦",
+    "噢",
+    "啊",
+    "哈",
+    "哈哈",
+    "哈哈哈",
+    "呵呵",
+    "嘿",
+    "好",
+    "好的",
+    "行",
+    "可以",
+    "对",
+    "对的",
+    "是啊",
+    "是的",
+    "确实",
+    "真的",
+    "在",
+    "在吗",
+    "在么",
+    "你好",
+    "您好",
+    "哈喽",
+    "早",
+    "晚安",
+    "草",
+    "笑死",
+    "牛的",
+    "牛",
+    "233",
+    "算了",
+    "没事",
+    "ok",
+    "hi",
+    "hello",
+];
+
+/// 去掉 `芸汐: ` 这种「谁说的：」前缀，留下内容本身。
+fn strip_speaker_prefix(content: &str) -> &str {
+    for sep in ["：", ": "] {
+        if let Some((head, tail)) = content.split_once(sep)
+            && head.chars().count() <= 16
+            && !tail.trim().is_empty()
+        {
+            return tail.trim();
+        }
+    }
+    content.trim()
+}
+
+fn normalize_content(content: &str) -> String {
+    content
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_punctuation()
+                && !"，。！？、；：“”‘’（）【】…—～·".contains(*c)
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// 去重用的归一化：去掉「谁说的」前缀、标点、空白与大小写，只留信息。
+fn dedupe_key(text: &str) -> String {
+    let (_, content) = legacy_speaker_line(text);
+    normalize_content(strip_speaker_prefix(&content))
+}
+
+/// 纯寒暄 / 复读的短句不值得占记忆位。
+fn is_filler(key: &str) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    let chars = key.chars().count();
+    if chars <= 2 {
+        return true;
+    }
+    chars <= 6 && FILLER.contains(&key)
+}
+
+/// 折叠前的过滤：纯寒暄不记、空评价的群印象不记、同一件事只留最新一条。
+///
+/// 钉住的和主人相关的记录不参与——它们本来就不该被内容筛选影响。
+fn prune_visible(visible: Vec<Val>) -> Vec<Val> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<Val> = Vec::with_capacity(visible.len());
+    for record in visible {
+        let text = record.get("text").to_js_string();
+        let protected = record.get("pinned").truthy()
+            || as_array(record.get("tags"))
+                .iter()
+                .any(|tag| tag.to_js_string() == "owner");
+        if !protected {
+            // 「[群印象] … 提到的话题：（无）」= 只有氛围没有事实，记了也认不出人。
+            if text.starts_with("[群印象]") && text.contains("话题：（无）") {
+                continue;
+            }
+            let key = dedupe_key(&text);
+            if is_filler(&key) {
+                continue;
+            }
+            if let Some(&index) = seen.get(&key) {
+                // 同一件事重复出现：留最新那条，位置沿用第一次出现的地方。
+                if time_of(record.get("createdAt"), 0.0) > time_of(out[index].get("createdAt"), 0.0)
+                {
+                    out[index] = record;
+                }
+                continue;
+            }
+            seen.insert(key, out.len());
+        }
+        out.push(record);
+    }
+    out
+}
+
 /// 拆 legacy 记录里的「谁说的 / 说了什么」。
 ///
 /// 形如 `[19:10:43] 群成员 QQ=2504 群名片="不忻" QQ昵称="雨斤": 逗啥子玩是吧`。
@@ -1035,6 +1157,48 @@ mod tests {
         let out = render_qq(vec![owner_row, speaker_only]);
         assert!(out.contains("云深不知处（私聊）"), "{out}");
         assert!(!out.contains("3052405886（私聊）"), "{out}");
+    }
+
+    #[test]
+    fn pleasantries_and_repeats_do_not_fill_the_memory_block() {
+        let mut filler = legacy_record("conversation", "芸汐: 嗯", "clear");
+        filler.set("createdAt", Val::Num(NOW - 5.0 * DAY_MS));
+        let mut first = legacy_record("conversation", "甲：今天在群里商量周末去看海", "clear");
+        first.set("createdAt", Val::Num(NOW - 4.0 * DAY_MS));
+        let mut repeat = legacy_record("conversation", "甲：今天在群里商量周末去看海！", "clear");
+        repeat.set("createdAt", Val::Num(NOW - 1.0 * DAY_MS));
+        let out = render_qq(vec![filler, first, repeat]);
+        assert!(!out.contains("嗯"), "纯寒暄不该进记忆：{out}");
+        assert_eq!(
+            out.matches("周末去看海").count(),
+            1,
+            "同一件事只留一条：{out}"
+        );
+    }
+
+    #[test]
+    fn impressions_without_a_topic_are_dropped() {
+        let empty = legacy_record(
+            "conversation",
+            "[群印象] 成员 QQ=1001 说话时的氛围：轻松调侃；提到的话题：（无）",
+            "clear",
+        );
+        let solid = legacy_record(
+            "conversation",
+            "[群印象] 成员 QQ=1002 说话时的氛围：认真讨论；提到的话题：周末看海",
+            "clear",
+        );
+        let out = render_qq(vec![empty, solid]);
+        assert!(!out.contains("QQ=1001"), "没有话题的印象是空评价：{out}");
+        assert!(out.contains("QQ=1002"), "{out}");
+    }
+
+    #[test]
+    fn pinned_or_owner_memories_skip_the_content_filters() {
+        let mut owner = legacy_record("event", "嗯", "clear");
+        owner.set("tags", Val::Arr(vec![Val::str("owner")]));
+        let out = render_qq(vec![owner]);
+        assert!(out.contains("嗯"), "主人的记录不该被内容过滤掉：{out}");
     }
 
     #[test]
