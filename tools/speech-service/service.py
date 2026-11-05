@@ -35,6 +35,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -248,6 +249,8 @@ class SpeechEngine:
         self._reference: tuple[list[float], int] | None = None
         self._seed_key = ""
         self._seed_rate = 24_000
+        self._volc_key = ""
+        self._volc_appid = ""
 
     def load(self) -> None:
         if self.args.asr_dir.strip():
@@ -265,6 +268,24 @@ class SpeechEngine:
             )
         else:
             LOGGER.info("未配置识别模型，只加载合成")
+
+        if self.args.tts_kind == "volc":
+            if not self.args.volc_appid.strip():
+                raise ValueError("火山 TTS 需要 --volc-appid")
+            key_path = Path(self.args.volc_key_file).expanduser()
+            if not key_path.is_file():
+                raise FileNotFoundError(f"火山 TTS 的 key 文件不存在: {key_path}")
+            self._volc_key = key_path.read_text(encoding="utf-8").strip()
+            self._volc_appid = self.args.volc_appid.strip()
+            if len(self._volc_key) < 16:
+                raise ValueError("火山 TTS 的 key 文件内容不像一个有效 key")
+            LOGGER.info(
+                "火山 TTS 已配置：appid=%s voice=%s cluster=%s",
+                self._volc_appid,
+                self.args.volc_voice,
+                self.args.volc_cluster,
+            )
+            return
 
         if self.args.tts_kind == "seed-audio":
             key_path = Path(self.args.seed_api_key_file).expanduser()
@@ -369,6 +390,8 @@ class SpeechEngine:
         """合成可用就算就绪；识别是否可用单独用 ``asr_ready`` 看。"""
         if self.args.tts_kind == "seed-audio":
             return bool(self._seed_key)
+        if self.args.tts_kind == "volc":
+            return bool(self._volc_key and self._volc_appid)
         return self._tts is not None
 
     @property
@@ -379,7 +402,9 @@ class SpeechEngine:
     def sample_rate(self) -> int:
         if self._tts is not None:
             return int(self._tts.sample_rate)
-        return self._seed_rate if self.args.tts_kind == "seed-audio" else 0
+        if self.args.tts_kind in ("seed-audio", "volc"):
+            return self._seed_rate
+        return 0
 
     @property
     def load_error(self) -> str | None:
@@ -426,6 +451,10 @@ class SpeechEngine:
         ``emit`` 返回 False 表示客户端已断开，生成立刻停止。
         ``quality=True`` 时整句生成、步数更高、停顿更长，用于语音消息。
         """
+        if self.args.tts_kind == "volc":
+            self._volc_stream(text, target_rate, emit, pause_ms, clause_pause_ms)
+            return
+
         if self.args.tts_kind == "seed-audio":
             pcm, rate = self._seed_synthesize(text)
             if target_rate and rate != target_rate:
@@ -449,6 +478,116 @@ class SpeechEngine:
             pause = sentence_pause if kind == "sentence" else short_pause
             if pause > 0 and not self._emit_silence(pause_rate, pause, emit):
                 return
+
+    def _volc_stream(
+        self,
+        text: str,
+        target_rate: int | None,
+        emit,
+        pause_ms: int | None,
+        clause_pause_ms: int | None,
+    ) -> None:
+        """逐逗号请求火山，失败的那一段回退本地 6120。
+
+        通话要首块快，所以按逗号切；每段火山失败只回退这一段，不重复已经播出的内容。
+        """
+        sentence_pause = self.args.pause_ms if pause_ms is None else pause_ms
+        short_pause = self.args.clause_pause_ms if clause_pause_ms is None else clause_pause_ms
+        pause_rate = int(target_rate or self._seed_rate)
+        for clause, kind in split_for_tts(text, quality=False):
+            try:
+                pcm, rate = self._volc_synthesize(clause)
+            except Exception as error:  # noqa: BLE001 - 回退是刻意设计
+                LOGGER.warning("火山合成失败，回退本地: %s", error)
+                pcm, rate = self._local_fetch(clause)
+            if target_rate and rate != target_rate:
+                audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                audio = resample(audio, rate, target_rate)
+                pcm = np.clip(audio * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+            if pcm and not emit(pcm):
+                return
+            pause = sentence_pause if kind == "sentence" else short_pause
+            if pause > 0 and not self._emit_silence(pause_rate, pause, emit):
+                return
+
+    def _volc_synthesize(self, text: str) -> tuple[bytes, int]:
+        import soundfile
+
+        body = json.dumps(
+            {
+                "app": {
+                    "appid": self._volc_appid,
+                    "token": self._volc_key,
+                    "cluster": self.args.volc_cluster,
+                },
+                "user": {"uid": "kovi-bot"},
+                "audio": {
+                    "voice_type": self.args.volc_voice,
+                    "encoding": "wav",
+                    "sample_rate": self._seed_rate,
+                    "speed_ratio": 1.0,
+                },
+                "request": {
+                    "reqid": str(uuid.uuid4()),
+                    "text": text,
+                    "operation": "query",
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            self.args.volc_endpoint,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Api-Key": self._volc_key,
+            },
+            method="POST",
+        )
+        started = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=self.args.volc_timeout_secs) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:200]
+            raise RuntimeError(f"火山 TTS HTTP {error.code}: {detail}") from error
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"火山 TTS 连接失败: {error.reason}") from error
+        if int(payload.get("code") or 0) != 3000:
+            raise RuntimeError(
+                f"火山 TTS 返回 {payload.get('code')}: {payload.get('message')}"
+            )
+        encoded = payload.get("data")
+        if not encoded:
+            raise RuntimeError("火山 TTS 没有返回音频")
+        audio, rate = soundfile.read(io.BytesIO(base64.b64decode(encoded)), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if audio.size == 0:
+            raise RuntimeError("火山 TTS 返回了空音频")
+        pcm = np.clip(audio * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+        LOGGER.info(
+            "火山合成完成: %.1f 秒, %d Hz, 耗时 %.2f 秒",
+            audio.size / max(1, rate),
+            rate,
+            time.monotonic() - started,
+        )
+        return pcm, int(rate)
+
+    def _local_fetch(self, text: str) -> tuple[bytes, int]:
+        body = json.dumps(
+            {"text": text, "sample_rate": self._seed_rate}, ensure_ascii=False
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            self.args.volc_fallback_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.args.volc_timeout_secs) as response:
+            rate = int(response.headers.get("X-Sample-Rate") or self._seed_rate)
+            pcm = response.read()
+        return pcm, rate
 
     def _seed_synthesize(self, text: str) -> tuple[bytes, int]:
         """调用 Seed-Audio 生成整段语音；返回 (S16LE PCM, 采样率)。
@@ -727,10 +866,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tts-kind",
         default="vits",
-        choices=["vits", "matcha", "kokoro", "zipvoice", "seed-audio"],
+        choices=["vits", "matcha", "kokoro", "zipvoice", "seed-audio", "volc"],
     )
     parser.add_argument("--tts-dir", default="", help="合成模型目录（seed-audio 不需要）")
     # Seed-Audio 1.0：云端场景音频生成，只用于语音消息（生成一次要 10~30 秒）。
+    # 火山引擎「豆包语音合成 2.0」：新版控制台用 X-Api-Key 鉴权。
+    parser.add_argument("--volc-appid", default="", help="语音应用 APP ID")
+    parser.add_argument(
+        "--volc-key-file", default="", help="X-Api-Key 文件（0600，内容是一行 key）"
+    )
+    parser.add_argument("--volc-cluster", default="volcano_tts")
+    parser.add_argument(
+        "--volc-voice", default="zh_female_wenrouxiaoya_uranus_bigtts"
+    )
+    parser.add_argument(
+        "--volc-endpoint", default="https://openspeech.bytedance.com/api/v1/tts"
+    )
+    parser.add_argument(
+        "--volc-fallback-url",
+        default="http://127.0.0.1:6120/v1/tts",
+        help="火山失败时回退的本地 TTS 地址",
+    )
+    parser.add_argument("--volc-timeout-secs", type=int, default=20)
     parser.add_argument(
         "--seed-api-key-file",
         default="",

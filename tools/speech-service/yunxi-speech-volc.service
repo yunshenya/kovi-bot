@@ -1,0 +1,36 @@
+[Unit]
+Description=Yunxi Volcengine TTS (calls; cloud-first with local fallback)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/yunxi-speech-volc
+Environment=PYTHONUNBUFFERED=1
+
+# 电话用：火山「豆包语音合成 2.0」温柔小雅。
+# 火山失败时按逗号分段回退到 6120 的本地 ZipVoice，通话不会整段没声。
+ExecStart=/home/ubuntu/yunxi-speech/.venv/bin/python /home/ubuntu/yunxi-speech-volc/service.py \
+    --host 127.0.0.1 \
+    --port 6140 \
+    --tts-kind volc \
+    --volc-appid 4381496948 \
+    --volc-key-file /home/ubuntu/.config/yunxi/volc_tts.key \
+    --volc-voice zh_female_wenrouxiaoya_uranus_bigtts \
+    --volc-fallback-url http://127.0.0.1:6120/v1/tts
+
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=60
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
