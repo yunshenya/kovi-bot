@@ -235,6 +235,9 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
 /// 前缀占掉四十多字，直接截断会把正文整个吃掉——那正是"模糊段只剩 QQ 号"的
 /// 原因：正文一直在，只是没被显示出来。
 fn legacy_speaker_line(text: &str) -> (String, String) {
+    if let Some(parsed) = legacy_json_line(text) {
+        return parsed;
+    }
     if !text.starts_with('[') || !text.contains("群成员") {
         return (String::new(), text.to_string());
     }
@@ -249,6 +252,26 @@ fn legacy_speaker_line(text: &str) -> (String, String) {
     let nick = after[..end].to_string();
     let tail = &after[end + 1..];
     (nick, tail.strip_prefix(": ").unwrap_or(tail).to_string())
+}
+
+/// legacy 里有些行把整条消息序列化成了 JSON：
+/// `{"发送者":{"QQ号":…,"QQ昵称":"…"},"正文":"…","消息类型":"私聊"}`。
+/// 直接渲染就是把一坨原始数据当回忆，拆成「谁说的 / 说了什么」。
+fn legacy_json_line(text: &str) -> Option<(String, String)> {
+    if !text.starts_with("{\"发送者\"") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let body = value.get("正文")?.as_str()?.to_string();
+    if body.is_empty() {
+        return None;
+    }
+    let nick = value
+        .pointer("/发送者/QQ昵称")
+        .and_then(|nick| nick.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some((nick, body))
 }
 
 /// `QQ=123` → `123`（数字串），给昵称索引与占位符替换用。
@@ -960,6 +983,14 @@ mod tests {
                 "QQ 号不该再出现在正文里（{clarity}）：{line}"
             );
         }
+    }
+
+    #[test]
+    fn json_shaped_legacy_rows_render_as_a_line_not_raw_data() {
+        let text = r#"{"发送者":{"QQ号":3052405886,"QQ昵称":"云深不知处"},"正文":"你好","消息类型":"私聊"}"#;
+        let line = record_line(&legacy_record("conversation", text, "clear"), "qq", false);
+        assert!(line.contains("云深不知处：你好"), "{line}");
+        assert!(!line.contains("发送者"), "原始 JSON 不该露出来：{line}");
     }
 
     #[test]
