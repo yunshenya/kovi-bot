@@ -71,6 +71,11 @@ fn visible_for(card: &Val, platform: &str, cfg: &MemoryCardConfig) -> Vec<Val> {
     records(card)
         .iter()
         .filter(|record| {
+            // 「情绪变为 neutral，强度 7/10」是机器流水账，不是回忆：占着位置
+            // 还挤掉真正的内容，直接不进渲染。
+            if record.get("kind").to_js_string() == "emotion" {
+                return false;
+            }
             if record.get("sensitive").truthy() {
                 return platform == "all";
             }
@@ -102,7 +107,24 @@ pub(crate) struct Sections {
 
 /// `sectionize(card, { platform, now, config })` — surfcore `src/memory-card.js:1712`.
 fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> Sections {
-    let visible = visible_for(card, platform, cfg);
+    let mut visible = visible_for(card, platform, cfg);
+    // 印象行只带 QQ 号，认不出是谁；从同卡里的对话行取昵称补上。
+    let nicks = legacy_nicknames(&visible);
+    if !nicks.is_empty() {
+        for record in visible.iter_mut() {
+            let text = record.get("text").to_js_string();
+            if !text.starts_with("[群印象]") {
+                continue;
+            }
+            if let Some((at, digits)) = qq_digits(&text) {
+                if let Some(nick) = nicks.get(&digits) {
+                    let end = at + digits.len();
+                    let replaced = format!("{}（{}）{}", &text[..end], nick, &text[end..]);
+                    record.set("text", Val::str(replaced));
+                }
+            }
+        }
+    }
     let mut used: Vec<String> = Vec::new();
     let mut out = Sections::default();
     for record in visible
@@ -181,6 +203,55 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
 }
 
 /// `recordLine(record, { platform, full })` — surfcore `src/memory-card.js:1675`.
+/// 拆 legacy 记录里的「谁说的 / 说了什么」。
+///
+/// 形如 `[19:10:43] 群成员 QQ=2504 群名片="不忻" QQ昵称="雨斤": 逗啥子玩是吧`。
+/// 前缀占掉四十多字，直接截断会把正文整个吃掉——那正是"模糊段只剩 QQ 号"的
+/// 原因：正文一直在，只是没被显示出来。
+fn legacy_speaker_line(text: &str) -> (String, String) {
+    let rest = text.split_once("] ").map(|(_, tail)| tail).unwrap_or(text);
+    let Some(start) = rest.find("QQ昵称=\"") else {
+        return (String::new(), rest.to_string());
+    };
+    let after = &rest[start + "QQ昵称=\"".len()..];
+    let Some(end) = after.find('"') else {
+        return (String::new(), rest.to_string());
+    };
+    let nick = after[..end].to_string();
+    let tail = &after[end + 1..];
+    (nick, tail.strip_prefix(": ").unwrap_or(tail).to_string())
+}
+
+/// `QQ=123` → `123`（数字串），给昵称索引与占位符替换用。
+fn qq_digits(text: &str) -> Option<(usize, String)> {
+    let start = text.find("QQ=")? + "QQ=".len();
+    let digits: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some((start, digits))
+    }
+}
+
+/// 从卡片里的 legacy 对话行收集 `QQ → 昵称`，给只有 QQ 号的印象行补名字。
+fn legacy_nicknames(records: &[Val]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for record in records {
+        let text = record.get("text").to_js_string();
+        let (nick, _) = legacy_speaker_line(&text);
+        if nick.is_empty() {
+            continue;
+        }
+        if let Some((_, digits)) = qq_digits(&text) {
+            out.entry(digits).or_insert(nick);
+        }
+    }
+    out
+}
+
 fn record_line(record: &Val, platform: &str, full: bool) -> String {
     let scope = if platform == "bili" && record.get("scope").to_js_string() == "qq" {
         "bili".to_string()
@@ -199,10 +270,18 @@ fn record_line(record: &Val, platform: &str, full: bool) -> String {
     );
     let clarity = record.get("clarity").to_js_string();
     let mut body = if clarity == "fuzzy" {
-        format!(
-            "{}…（细节记不清了）",
-            short(&Val::str(raw_text.clone()), 42)
-        )
+        if raw_text.starts_with("[群印象]") {
+            // 印象本来就是摘要，没有"细节"可忘，别套"记不清"的壳。
+            short(&Val::str(raw_text.clone()), 90)
+        } else {
+            let (nick, content) = legacy_speaker_line(&raw_text);
+            let snippet = short(&Val::str(content), 42);
+            if record.get("speaker").truthy() || nick.is_empty() {
+                format!("{snippet}…（细节记不清了）")
+            } else {
+                format!("{nick}：{snippet}…（细节记不清了）")
+            }
+        }
     } else if clarity == "trace" {
         let core = if record.get("title").truthy() {
             format!("好像有「{}」这件事", short(record.get("title"), 22))
@@ -741,6 +820,72 @@ mod tests {
         }
         refresh_initial_state(&mut card);
         card
+    }
+
+    fn legacy_record(kind: &str, text: &str, clarity: &str) -> Val {
+        Val::obj()
+            .with("id", text)
+            .with("kind", kind)
+            .with("text", text)
+            .with("clarity", clarity)
+            .with("platform", "qq")
+            .with("scope", "qq")
+            .with("createdAt", NOW - DAY_MS)
+            .with("lastSeenAt", NOW - DAY_MS)
+            .with("importance", 50.0)
+            .with("source", "kovi-legacy")
+    }
+
+    fn render_qq(records: Vec<Val>) -> String {
+        let mut card = create_empty_card(NOW);
+        card.set("records", Val::Arr(records));
+        render_memory_card(
+            &card,
+            &Val::obj().with("platform", "qq").with("now", NOW),
+            NOW,
+        )
+    }
+
+    #[test]
+    fn emotion_logs_never_reach_the_memory_block() {
+        let out = render_qq(vec![
+            legacy_record("emotion", "情绪变为 neutral，强度 7/10", "vivid"),
+            legacy_record("event", "主人说下周一起去海边", "clear"),
+        ]);
+        assert!(!out.contains("情绪变为"), "情绪流水账不该进记忆：{out}");
+        assert!(out.contains("一起去海边"), "真内容要留着：{out}");
+    }
+
+    #[test]
+    fn fuzzy_lines_keep_what_was_actually_said() {
+        let record = legacy_record(
+            "conversation",
+            "[19:10:43] 群成员 QQ=2504679636 群名片=\"\" QQ昵称=\"雨斤\": 逗啥子玩是吧",
+            "fuzzy",
+        );
+        let line = record_line(&record, "qq", false);
+        assert!(line.contains("逗啥子玩是吧"), "正文不能被前缀吃掉：{line}");
+        assert!(line.contains("雨斤"), "谁说的要留着：{line}");
+    }
+
+    #[test]
+    fn impressions_show_a_name_instead_of_a_bare_qq() {
+        let out = render_qq(vec![
+            legacy_record(
+                "conversation",
+                "[19:10:43] 群成员 QQ=2504679636 群名片=\"\" QQ昵称=\"雨斤\": 逗啥子玩是吧",
+                "fuzzy",
+            ),
+            legacy_record(
+                "conversation",
+                "[群印象] 成员 QQ=2504679636 说话时的氛围：轻松调侃；提到的话题：日常调侃",
+                "clear",
+            ),
+        ]);
+        assert!(
+            out.contains("2504679636（雨斤）"),
+            "印象行要带上昵称，不然认不出是谁：{out}"
+        );
     }
 
     #[test]
