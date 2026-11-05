@@ -26,6 +26,12 @@ pub const RECOMMENDED_PROBABILITY: f64 = 0.15;
 /// 群聊里 `probability` 触发器的地板（0 仍然表示关掉）。旧会话里已经写成
 /// 0.05 的配置不会自动改，靠这个地板立刻生效；同时 0.05 的用量太保守。
 pub const GROUP_PROBABILITY_FLOOR: f64 = 0.15;
+/// 大群（≥200 人或 10 分钟 ≥60 条）也保留一点主动机会。surfcore 的 large
+/// 档位把 probability 完全关掉，结果活跃群只剩 @ 能叫醒她；这里给 large
+/// 单独一条低频通道，每 30 分钟最多一次，避免把大群变成完全静音。
+pub const LARGE_GROUP_SOFT_PROBABILITY: f64 = 0.02;
+/// 大群低频主动的最小间隔。
+pub const LARGE_GROUP_SOFT_GAP_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// `socialV2.wake.maxWakePerMinute` — surfcore `src/bridge.js:944`.
 pub const MAX_WAKE_PER_MINUTE: f64 = 1.0;
 /// `socialV2.wake.maxWakePerHour` — surfcore `src/bridge.js:945`.

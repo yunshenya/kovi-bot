@@ -89,6 +89,7 @@ pub fn new_conversation(pack: &RolePack) -> Val {
         .with("recentMessages", Val::Arr(vec![]))
         .with("unread", Val::Arr(vec![]))
         .with("lastWakeReason", "")
+        .with("lastSoftWakeAt", 0.0)
         .with("lastAiReplyAt", 0.0)
         .with("lastActionAt", 0.0)
         .with("replyCheckDueAt", 0.0)
@@ -387,6 +388,7 @@ pub fn export_conversation(st: &Val) -> Val {
             "lastWakeReason",
             st.get("lastWakeReason").to_string_or_empty(),
         )
+        .with("lastSoftWakeAt", num(st.get("lastSoftWakeAt")))
         .with("lastAiReplyAt", num(st.get("lastAiReplyAt")))
         .with("lastActionAt", num(st.get("lastActionAt")))
         .with("agentToken", st.get("agentToken").to_string_or_empty())

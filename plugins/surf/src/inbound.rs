@@ -11,7 +11,9 @@ use std::collections::HashMap;
 
 use crate::admin_identity::admin_marker;
 use crate::closure::{self, classify_message};
-use crate::constants::{MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE};
+use crate::constants::{
+    LARGE_GROUP_SOFT_GAP_MS, LARGE_GROUP_SOFT_PROBABILITY, MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE,
+};
 use crate::debounce::{self, Arrival, DebounceConfig, DebounceState, Shape};
 use crate::fish_guard::{self, FishGuardConfig};
 use crate::group_policy::{self, group_tier};
@@ -186,6 +188,8 @@ impl HostCfg {
         self.slang_auto_apply = rollout.slang_auto_apply();
         self.ignore_spam_commands = rollout.ignore_spam_commands();
         self.aliases = rollout.aliases().clone();
+        self.fish.exempt_names = rollout.fish_exempt_names().to_vec();
+        self.fish.exempt_ids = rollout.fish_exempt_ids().to_vec();
     }
 }
 
@@ -507,7 +511,7 @@ impl Host {
                 None,
             );
         }
-        let reason = self.trigger(msg, plain, now);
+        let reason = self.trigger(msg, plain, addressed, now);
         if let Some(reason) = reason {
             if bootstrap_pending && pacing::cold_bootstrap_skips(&reason) {
                 return report(&key, Decision::Ingest, None, None);
@@ -839,14 +843,12 @@ impl Host {
         if !self.engine_live() {
             return report(&key, Decision::Ingest, None, None);
         }
-        let sender_is_fish = !msg.is_owner
-            && (fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish)
-                || self
-                    .cfg
-                    .fish
-                    .fish_ids
-                    .iter()
-                    .any(|id| id == &msg.user_id.to_string()));
+        let sender_is_fish = fish_guard::is_fish_sender(
+            &msg.display_name,
+            &msg.user_id.to_string(),
+            msg.is_owner,
+            &self.cfg.fish,
+        );
         {
             let members = self.cfg.member_count;
             self.record_inbound(&key, msg, plain, sender_is_fish, now);
@@ -1123,6 +1125,11 @@ impl Host {
                 st.set("wakeConfig", wc);
             }
             st.set("lastWakeReason", Val::str(reason));
+            // 大群低频主动的间隔按「上一次软唤醒」算；@/名字这类 hard-direct
+            // 不算，免得一次点名把 30 分钟的低频额度也吃掉。
+            if !is_hard_direct_wake_reason(Some(reason)) {
+                st.set("lastSoftWakeAt", Val::Num(now));
+            }
         }
         let prompt = self.assemble(key, reason, now);
         self.prompts.insert(key.to_string(), prompt.clone());
@@ -1397,6 +1404,7 @@ impl Host {
                 | "speaker"
                 | "private"
                 | "bootstrap"
+                | "directAddress"
         );
         let debounce_due = st.get("debounce").get("deadline").to_number();
         let due_at = if message_reason && debounce_due > now {
@@ -1431,7 +1439,13 @@ impl Host {
         Some((due_at - now).max(0.0))
     }
 
-    fn trigger(&mut self, msg: &InboundMessage, plain: &str, now: f64) -> Option<String> {
+    fn trigger(
+        &mut self,
+        msg: &InboundMessage,
+        plain: &str,
+        addressed: bool,
+        now: f64,
+    ) -> Option<String> {
         let key = msg.key();
         let large = self.large(&key, now);
         let st = self.conversations.get(&key).unwrap();
@@ -1475,7 +1489,7 @@ impl Host {
                 "sender",
                 Val::obj().with("nickname", msg.display_name.as_str()),
             );
-        self.matcher.evaluate_wake_trigger_v2(
+        let reason = self.matcher.evaluate_wake_trigger_v2(
             &triggers,
             &event,
             msg.kind.as_str(),
@@ -1484,7 +1498,42 @@ impl Host {
             large,
             &self.pack.name.to_lowercase(),
             self.rng.as_mut(),
-        )
+        );
+        if reason.is_some() {
+            return reason;
+        }
+        if msg.kind != Kind::Group {
+            return None;
+        }
+        // 大群档位把 question 关了，但「你能…吗」「你觉得呢」这种不带 @ 的
+        // 直呼仍然是对她说的。用已经算好的 `addressed` 补一条软唤醒：它不是
+        // hard-direct，仍受每日 20 次/最小间隔约束，不会变成新的刷屏入口。
+        if large && addressed {
+            return Some("directAddress".into());
+        }
+        // 大群也保留低频主动：每 30 分钟最多一次，概率远低于小群。
+        if large {
+            let p = triggers.get("probability").to_number();
+            let chance = if p.is_finite() && p > 0.0 {
+                p.min(LARGE_GROUP_SOFT_PROBABILITY)
+            } else {
+                0.0
+            };
+            if chance > 0.0 && self.large_soft_due(&key, now) && self.rng.as_mut().random() < chance
+            {
+                return Some("probability".into());
+            }
+        }
+        None
+    }
+
+    fn large_soft_due(&self, key: &str, now: f64) -> bool {
+        let last = self
+            .conversations
+            .get(key)
+            .map(|st| st.get("lastSoftWakeAt").to_number())
+            .unwrap_or(0.0);
+        !last.is_finite() || last <= 0.0 || now - last >= LARGE_GROUP_SOFT_GAP_MS
     }
 
     fn large(&self, key: &str, now: f64) -> bool {
@@ -1732,7 +1781,12 @@ impl Host {
         if !self.cfg.fish.enabled {
             return;
         }
-        let fish = !msg.is_owner && fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish);
+        let fish = fish_guard::is_fish_sender(
+            &msg.display_name,
+            &msg.user_id.to_string(),
+            msg.is_owner,
+            &self.cfg.fish,
+        );
         let st = self.conv_mut(key);
         let mut win = st
             .get("fishWindow")
@@ -1920,8 +1974,12 @@ impl Host {
         if !self.engine_live() {
             return report(key, Decision::Ingest, None, None);
         }
-        let sender_is_fish =
-            !msg.is_owner && fish_guard::is_fish_name(&msg.display_name, &self.cfg.fish);
+        let sender_is_fish = fish_guard::is_fish_sender(
+            &msg.display_name,
+            &msg.user_id.to_string(),
+            msg.is_owner,
+            &self.cfg.fish,
+        );
         self.record_inbound(key, msg, plain, sender_is_fish, now);
         let addressed = msg.kind != Kind::Group
             || msg.quote_target_is_self
@@ -2064,7 +2122,12 @@ fn fish_direct(st: Option<&Val>, fish: &FishGuardConfig, matcher: &AddressMatche
             && !m.get("isSelf").truthy()
             && (m.get("isOwner").is_true()
                 || (m.get("fish").is_false()
-                    && !fish_guard::is_fish_name(&m.get("sender").to_string_or_empty(), fish)
+                    && !fish_guard::is_fish_sender(
+                        &m.get("sender").to_string_or_empty(),
+                        &m.get("userId").to_string_or_empty(),
+                        m.get("isOwner").is_true(),
+                        fish,
+                    )
                     && (m.get("quoteTargetIsSelf").is_true()
                         || matcher.is_directed_at_ai(&Val::str(
                             m.get("plain").or(m.get("text")).to_string_or_empty(),
@@ -2519,6 +2582,21 @@ mod tests {
         );
     }
 
+    /// 鱼群豁免从 `[surf]` 落到 `HostCfg.fish`：只加字段不接这里，配置是
+    /// 死字段。变异：删掉 `apply_rollout` 里的两行赋值即红。
+    #[test]
+    fn rollout_applies_fish_exemptions_to_the_host() {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        let rollout: RolloutConfig = toml::from_str(
+            "stage = \"full\"\nfish_exempt_names = [\"韭菜胖头鱼\"]\nfish_exempt_ids = [\"2936381527\"]\n",
+        )
+        .expect("解析");
+        cfg.apply_rollout(&rollout);
+        assert_eq!(cfg.fish.exempt_names, vec!["韭菜胖头鱼".to_string()]);
+        assert_eq!(cfg.fish.exempt_ids, vec!["2936381527".to_string()]);
+    }
+
     fn host(rng: Vec<f64>) -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
@@ -2695,6 +2773,99 @@ mod tests {
                 reason: "commandSpam"
             }
         );
+    }
+
+    #[test]
+    fn large_group_direct_address_wakes_without_at_or_name() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "你能不能上这个控制台"),
+            &mut store,
+            now,
+        );
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "directAddress"),
+            "{:?}",
+            report.decision
+        );
+    }
+
+    #[test]
+    fn an_exempt_fish_named_sender_can_still_wake_by_direct_address() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        h.cfg.fish.exempt_ids = vec!["10002".into()];
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(
+            &msg(Kind::Group, 10002, "咸鱼", "你能不能上这个控制台"),
+            &mut store,
+            now,
+        );
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "directAddress"),
+            "{:?}",
+            report.decision
+        );
+    }
+
+    #[test]
+    fn large_group_keeps_a_low_frequency_soft_wake() {
+        let mut h = host(vec![0.0, 0.0]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "probability"),
+            "{:?}",
+            report.decision
+        );
+        // 30 分钟窗口内不再给第二次：变异掉 `large_soft_due` 的间隔检查，
+        // 下一句会再次 Wake probability，这条测试立刻红。
+        h.conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("lastSoftWakeAt", Val::Num(now));
+        let again = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "再聊一句"),
+            &mut store,
+            now + 60_000.0,
+        );
+        assert_eq!(again.decision, Decision::Ingest);
+    }
+
+    #[test]
+    fn a_cold_large_group_line_stays_ingest() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "今天天气不错"),
+            &mut store,
+            now,
+        );
+        assert_eq!(report.decision, Decision::Ingest);
     }
 
     #[test]

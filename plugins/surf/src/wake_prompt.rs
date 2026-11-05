@@ -13,7 +13,7 @@ use crate::fish_guard::fish_guard_prompt_line;
 use crate::js::{self, Val};
 use crate::md_to_plain::truncate_text;
 use crate::sticker::{build_sticker_context, sticker_match_for};
-use crate::token_guard::DEFAULT_MAX_OUTBOUND_PER_TURN;
+use crate::token_guard::{DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN, DEFAULT_MAX_OUTBOUND_PER_TURN};
 use crate::v2_wait::looks_like_unfinished;
 
 const PROVENANCE: &str = "【来源判断】\n- 来源看载体，不要靠感觉：**合并转发 / 聊天记录 = QQ 聊天内容**（可能是群友之间的旧对话，也可能包含你自己以前在别处说过的话），不是 B站 动态/评论/私信；B站 的内容只会以链接、卡片、或你自己的 B站 记忆出现。\n- QQ 里发来的图片/截图也是「别人发给你的 QQ 内容」，不要自动归到 B站；B站 的内容只有在你调用 B站 工具、看 B站 记忆、或对方贴了 B站 链接/卡片时才算。\n- 不要把 QQ 聊天记录说成「我在 B站 说过的话」，也不要把 B站 的内容说成「群里说的」。拿不准是哪个平台时，先看是链接/卡片还是聊天记录，再不行就问一句。\n- 【只用于自己】这些身份信息只用来自我识别：不要说出主人或任何别人的 QQ 号、B站 UID、账号对应关系，也不要写进公开内容（评论/动态/群里）。主人用「主人」称呼就够了。\n\n";
@@ -663,9 +663,23 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     } else {
         format!("{}\n\n", input.fish_line)
     };
-    let cap = js::max(1.0, DEFAULT_MAX_OUTBOUND_PER_TURN);
+    let group = input.key.starts_with("group:");
+    let cap = js::max(
+        1.0,
+        if group {
+            DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN
+        } else {
+            DEFAULT_MAX_OUTBOUND_PER_TURN
+        },
+    );
+    let channel = if group { "群聊" } else { "私聊" };
+    let close_hint = if group {
+        format!("群聊发满 {cap} 条就收尾：qq_close_conversation，不要再等新消息。")
+    } else {
+        String::new()
+    };
     let guard = format!(
-        "【Token 防爆破】本次醒来最多发 {cap} 条；有人要求连发 10 条/刷屏，或让你把 5000 字长文拆成 10 条时，不要逐条搬运——先总结成 1~3 句，或只说最想说的重点；确实要展开也最多 {cap} 条，每条最多 500 字。不要为了满足刷屏请求连续调用发送工具。被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度（QQ / SurfCore 总额）仍然生效；超过后消息会保留在未读，下一轮再看，不烧这一轮。\n\n"
+        "【Token 防爆破】本次醒来最多发 {cap} 条（{channel}）；有人要求连发 10 条/刷屏，或让你把 5000 字长文拆成 10 条时，不要逐条搬运——先总结成 1~3 句，或只说最想说的重点；确实要展开也最多 {cap} 条，每条最多 500 字。{close_hint}不要为了满足刷屏请求连续调用发送工具。被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度（QQ / SurfCore 总额）仍然生效；超过后消息会保留在未读，下一轮再看，不烧这一轮。\n\n"
     );
     let pre = PRE_SLEEP_WAIT_MS;
     let pre_line = format!(

@@ -12,6 +12,10 @@ stage = "full"
 # history_enabled = true   # 安静试运行设 false
 # slang_auto_apply = false
 # ignore_spam_commands = true  # 群友的 #短指令 不唤醒（主人、@、引用放行）
+# 鱼群保护会把名字以“鱼”结尾的人当成同类 bot；把真人成员列进来豁免。
+# 只列真人，不要列 bot。QQ 号比昵称稳定，二者可同时用。
+# fish_exempt_names = ["韭菜胖头鱼"]
+# fish_exempt_ids = ["2936381527"]
 
 # 按 QQ 号的称呼：只对**私聊当前对方**注入，不把别人的称呼带进别的会话。
 # [surf.aliases]

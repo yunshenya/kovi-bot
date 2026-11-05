@@ -37,6 +37,11 @@ pub const WAKE_PRIORITY: [(&str, f64); 12] = [
 pub fn wake_priority_v2(reason: &Val) -> f64 {
     let s = reason.to_string_or_empty();
     let base = s.split(':').next().unwrap_or("");
+    // 宿主层新加的「大群直呼」不在 surfcore 的优先级表里；它和提问同级，
+    // 否则排进 pending 队列时会被已有唤醒压掉。
+    if base == "directAddress" {
+        return 78.0;
+    }
     WAKE_PRIORITY
         .iter()
         .find(|(k, _)| *k == base)

@@ -27,8 +27,30 @@ pub const DEFAULT_DIRECT_BYPASS_GAP: bool = true;
 pub const DEFAULT_DIRECT_BYPASS_DAY: bool = true;
 /// `DEFAULT_TOKEN_GUARD.maxOutboundPerTurn` — surfcore `src/token-guard.js:17`.
 pub const DEFAULT_MAX_OUTBOUND_PER_TURN: f64 = 8.0;
+/// 群聊单轮发送上限。surfcore 的 8 条是给「一次回答拆成几条」留的空间，但在
+/// 群里被 @ 之后，模型会把这 8 条当成一场连续对话的预算，实际表现是刷屏。
+/// 群聊压到 3 条；私聊仍用 [`DEFAULT_MAX_OUTBOUND_PER_TURN`]。
+pub const DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN: f64 = 3.0;
 /// `DEFAULT_TOKEN_GUARD.maxDailyCostCNY` — surfcore `src/token-guard.js:18`.
 pub const DEFAULT_MAX_DAILY_COST_CNY: f64 = 8.0;
+
+/// 群聊单轮上限。独立于 [`TokenGuard::enabled`]：这是会话体验的硬上限，
+/// 不是成本预算，关掉 token guard 也不该让群里重新刷屏。
+#[must_use]
+pub fn group_outbound_cap() -> f64 {
+    DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN
+}
+
+/// 群聊发满上限时的错误文本。模型看到「已发 n/3」才会收尾，而不是反复
+/// 重试同一句。
+#[must_use]
+pub fn group_outbound_error(used: f64, cap: f64) -> String {
+    format!(
+        "群聊一次醒来最多发 {m} 条（已发 {b} 条）。发满就收尾：用 qq_close_conversation 结束本轮，不要再等新消息，也不要再调发送工具。",
+        m = js::num_to_string(cap),
+        b = js::num_to_string(used)
+    )
+}
 
 /// `{ ...DEFAULT_TOKEN_GUARD, ...guard }` with each field already passed
 /// through `Number()` (booleans keep JS `=== false` / `!== false` semantics).
@@ -300,5 +322,21 @@ mod tests {
         let g = TokenGuard::default();
         assert!(!evaluate_outbound(7.0, 1.0, &g).blocked);
         assert!(evaluate_outbound(8.0, 1.0, &g).blocked);
+    }
+
+    /// 群聊上限 3 是硬上限；把它改回 8 会让 `3 + 1` 变成「没超」，这条测试
+    /// 立刻红。私聊仍然保留 8 条，避免把长回答也压掉。
+    #[test]
+    fn group_turn_cap_is_three_and_private_keeps_eight() {
+        assert_eq!(DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN, 3.0);
+        assert_eq!(DEFAULT_MAX_OUTBOUND_PER_TURN, 8.0);
+        let g = TokenGuard::default();
+        assert!(!evaluate_outbound(2.0, 1.0, &g).blocked);
+        assert!(!evaluate_outbound(7.0, 1.0, &g).blocked);
+        assert!(!evaluate_outbound(3.0, 1.0, &g).blocked);
+        assert_eq!(group_outbound_cap(), 3.0);
+        let text = group_outbound_error(3.0, group_outbound_cap());
+        assert!(text.contains("3"), "{text}");
+        assert!(text.contains("qq_close_conversation"), "{text}");
     }
 }

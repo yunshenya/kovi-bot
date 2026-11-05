@@ -391,6 +391,7 @@ pub fn soft_chime(reason: &str) -> bool {
             | "replyCheck"
             | "proactiveCheck"
             | "timeout"
+            | "directAddress"
     )
 }
 

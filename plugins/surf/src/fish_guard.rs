@@ -300,6 +300,22 @@ pub fn is_fish_name(name: &str, cfg: &FishGuardConfig) -> bool {
         || hit(&cfg.name_suffixes, &|k| n.ends_with(k))
 }
 
+/// 一个发言人是否算 fish：主人不算，显式豁免的 QQ 号/昵称也不算。
+///
+/// 入站时只判定一次并写进消息记录，密度统计读这条记录；不要在别处再写一套
+/// 只看昵称的判定，否则会出现「昵称豁免了、但 `sender_is_fish` 还是 true」
+/// 的半套豁免。
+#[must_use]
+pub fn is_fish_sender(name: &str, user_id: &str, is_owner: bool, cfg: &FishGuardConfig) -> bool {
+    if is_owner {
+        return false;
+    }
+    if !user_id.is_empty() && cfg.exempt_ids.iter().any(|id| id == user_id) {
+        return false;
+    }
+    is_fish_name(name, cfg) || (!user_id.is_empty() && cfg.fish_ids.iter().any(|id| id == user_id))
+}
+
 /// `isFishGroupName` — surfcore `src/fish-guard.js:130`.
 pub fn is_fish_group_name(name: &str, cfg: &FishGuardConfig) -> bool {
     let n = normalize_name(name);
@@ -605,6 +621,27 @@ mod tests {
         assert!(is_fish_name("Robo Fish_", &cfg));
         assert!(!is_fish_name("芸汐", &cfg));
         assert!(is_fish_group_name("摸鱼肥鱼窝", &cfg));
+    }
+
+    /// 名字带“鱼”的真人成员必须在豁免表里才不被当成 fish；变异掉
+    /// `exempt_names` 检查，第一条断言立刻红。
+    #[test]
+    fn exempt_names_are_not_fish() {
+        let mut cfg = FishGuardConfig::default();
+        cfg.exempt_names.push("韭菜胖头鱼".into());
+        assert!(!is_fish_name("韭菜胖头鱼", &cfg));
+        assert!(is_fish_name("咸鱼", &cfg));
+    }
+
+    /// QQ 号豁免要作用在「这个发言人算不算 fish」上，而不只是密度统计里；
+    /// 变异掉 `exempt_ids` 的早退，第一条断言立刻红。
+    #[test]
+    fn exempt_ids_are_not_fish_senders() {
+        let mut cfg = FishGuardConfig::default();
+        cfg.exempt_ids.push("2936381527".into());
+        assert!(!is_fish_sender("咸鱼", "2936381527", false, &cfg));
+        assert!(is_fish_sender("咸鱼", "10002", false, &cfg));
+        assert!(!is_fish_sender("咸鱼", "2936381527", true, &cfg));
     }
 
     #[test]

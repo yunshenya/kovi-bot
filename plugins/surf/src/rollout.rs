@@ -70,6 +70,13 @@ pub struct RolloutConfig {
     /// 只对**私聊当前对方**注入，不把别人的称呼带进别的会话。
     #[serde(default)]
     aliases: BTreeMap<String, String>,
+    /// 鱼群保护误判的真人成员：名字里带“鱼”但确实是群友，不是同类 bot。
+    /// 空表 = 沿用 surfcore 默认（任何 `…鱼` 都算 fish）。
+    #[serde(default)]
+    fish_exempt_names: Vec<String>,
+    /// 同上，按 QQ 号豁免；号比昵称稳定，昵称改了也不会重新被当成 fish。
+    #[serde(default)]
+    fish_exempt_ids: Vec<String>,
 }
 
 impl Default for RolloutConfig {
@@ -83,6 +90,8 @@ impl Default for RolloutConfig {
             slang_auto_apply: false,
             ignore_spam_commands: true,
             aliases: BTreeMap::new(),
+            fish_exempt_names: Vec::new(),
+            fish_exempt_ids: Vec::new(),
         }
     }
 }
@@ -122,6 +131,16 @@ impl RolloutConfig {
         &self.aliases
     }
 
+    /// 名字豁免：这些昵称不按 fish 判定。
+    pub fn fish_exempt_names(&self) -> &[String] {
+        &self.fish_exempt_names
+    }
+
+    /// QQ 号豁免：比昵称稳定，防止改名后重新被当成 fish。
+    pub fn fish_exempt_ids(&self) -> &[String] {
+        &self.fish_exempt_ids
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.pilot_group < 0 {
             bail!("surf.pilot_group 不能为负数");
@@ -129,6 +148,16 @@ impl RolloutConfig {
         for (qq, name) in &self.aliases {
             if qq.parse::<i64>().is_err() || name.trim().is_empty() || name.chars().count() > 32 {
                 bail!("surf.aliases 的键必须是 QQ 号，值必须是不超过 32 字的非空称呼");
+            }
+        }
+        for name in &self.fish_exempt_names {
+            if name.trim().is_empty() || name.chars().count() > 32 {
+                bail!("surf.fish_exempt_names 必须是不超过 32 字的非空昵称");
+            }
+        }
+        for qq in &self.fish_exempt_ids {
+            if qq.parse::<i64>().is_err() {
+                bail!("surf.fish_exempt_ids 必须是 QQ 号");
             }
         }
         Ok(())
@@ -181,5 +210,25 @@ mod tests {
             let parsed: RolloutConfig = toml::from_str(bad).expect("能解析，校验在 validate");
             assert!(parsed.validate().is_err(), "{bad}");
         }
+    }
+
+    /// 鱼群豁免是「真人成员」的名单：昵称与 QQ 号都要能过；QQ 号写错必须
+    /// 在启动校验时就拒绝。变异：删掉 `fish_exempt_ids` 的 QQ 号校验即红。
+    #[test]
+    fn fish_exemptions_parse_and_validate() {
+        let ok: RolloutConfig = toml::from_str(
+            "fish_exempt_names = [\"韭菜胖头鱼\"]\nfish_exempt_ids = [\"2936381527\"]\n",
+        )
+        .expect("解析");
+        assert_eq!(
+            ok.fish_exempt_names(),
+            &["韭菜胖头鱼".to_string()],
+            "昵称豁免"
+        );
+        assert_eq!(ok.fish_exempt_ids(), &["2936381527".to_string()]);
+        ok.validate().expect("合法");
+        let bad: RolloutConfig =
+            toml::from_str("fish_exempt_ids = [\"not-a-qq\"]\n").expect("能解析，校验在 validate");
+        assert!(bad.validate().is_err());
     }
 }
