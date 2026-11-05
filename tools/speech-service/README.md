@@ -147,8 +147,11 @@ printf '%s' '你的语音 API Key' > ~/.config/yunxi/volc_tts.key
 python service.py --tts-kind volc   --volc-appid 4381496948   --volc-key-file ~/.config/yunxi/volc_tts.key   --volc-voice zh_female_wenrouxiaoya_uranus_bigtts   --volc-fallback-url http://127.0.0.1:6120/v1/tts   --host 127.0.0.1 --port 6140
 ```
 
-- 按逗号分段请求火山，首块音频约 1 秒；某一段失败只回退这一段到 6120 的本地
-  ZipVoice，通话不会整段没声；
+- `volc-stream` 走 `/api/v3/tts/unidirectional`：整段文本一次请求，NDJSON 逐行
+  返回 base64 PCM，首块实测 0.56~0.64 秒；没有句间接缝；
+- 请求失败且还没播出音频时，整段回退到 6120 的本地 ZipVoice；已经播出一部分
+  则保留已播内容并记日志；
+- `volc` 是旧的 v1 整段 HTTP（首块约 1 秒），保留作对比与回退；
 - 电话链路把 `qq_call.tts_url` 指到 `http://127.0.0.1:6140/v1/tts`，
   `qq_voice` 仍走 6130 的 Seed-Audio；
 - systemd 单元示例见 `yunxi-speech-volc.service`。

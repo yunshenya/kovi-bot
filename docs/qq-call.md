@@ -74,7 +74,7 @@ allowed_callers = []
 声音由 `tools/speech-service` 决定，机器人只读 `X-Sample-Rate`。换声线只改语音服务
 的启动参数，不用重新发布机器人：
 
-- **火山豆包语音合成 2.0**（当前电话用，6140）：云端低延迟，`zh_female_wenrouxiaoya_uranus_bigtts`（温柔小雅）；失败按段回退本地；
+- **火山豆包语音合成 2.0 流式**（当前电话用，6140）：v3 NDJSON 流式，首块 0.6 秒；`zh_female_wenrouxiaoya_uranus_bigtts`（温柔小雅）；失败回退本地；
 - **ZipVoice 克隆**（6120，回退/唱歌）：参考音 5~15 秒 + 逐字文本；
 - **Matcha**（最快，RTF ≈ 0.1）：`--tts-kind matcha`；
 - **VITS**（最稳，旧声线）：`--tts-kind vits`。
