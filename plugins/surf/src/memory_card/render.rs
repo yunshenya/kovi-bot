@@ -311,6 +311,26 @@ fn dedupe_key(text: &str) -> String {
     normalize_content(strip_speaker_prefix(&content))
 }
 
+/// 一句话里带这些字样，说明它说了点具体的事（时间 / 数量 / 指向）。
+const CONCRETE_HINTS: &[&str] = &[
+    "今天", "明天", "后天", "昨天", "下周", "上周", "周末", "星期", "上午", "下午", "晚上", "早上",
+    "中午", "点", "月", "年", "元", "块",
+];
+
+fn has_concrete_hint(key: &str) -> bool {
+    key.chars().any(|c| c.is_ascii_digit())
+        || key.contains('@')
+        || CONCRETE_HINTS.iter().any(|hint| key.contains(hint))
+}
+
+/// 群里的碎嘴：「你是个der」「我要三花」这种短、又没有任何时间/数量/指向的句子。
+///
+/// 重要度区分不出它们——卡片里 12 字以内的记录重要度都在 40 上下，跟真事混在
+/// 一起。能当记忆的短句通常带具体线索（「明天三点集合」），没有的就只是热闹。
+fn is_thin_banter(key: &str) -> bool {
+    key.chars().count() < 12 && !has_concrete_hint(key)
+}
+
 /// 纯寒暄 / 复读的短句不值得占记忆位。
 fn is_filler(key: &str) -> bool {
     if key.is_empty() {
@@ -342,7 +362,16 @@ fn prune_visible(visible: Vec<Val>) -> Vec<Val> {
             }
         }
         let key = dedupe_key(&text);
-        if !protected && is_filler(&key) {
+        // 碎嘴只在群聊里算噪音：B 站/桌宠/私聊的一句话往往就是那个事本身。
+        // 而且只清 legacy 导入的存量——渲染与 surfcore 逐字对照（parity），
+        // 新写入的记录怎么取舍该由 ingest 侧决定，不在这里悄悄改。
+        let group_chat = record.get("source").to_js_string() == "kovi-legacy"
+            && !record.get("private").is_true()
+            && !matches!(
+                record.get("platform").to_js_string().as_str(),
+                "bili" | "pet"
+            );
+        if !protected && (is_filler(&key) || (group_chat && is_thin_banter(&key))) {
             continue;
         }
         // 重复合并对所有人都生效：主人那边同一条说过两遍，也没必要记两遍。
@@ -1209,6 +1238,21 @@ mod tests {
         second.set("createdAt", Val::Num(NOW - 1.0 * DAY_MS));
         let out = render_qq(vec![first, second]);
         assert_eq!(out.matches("你好你好").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn short_group_banter_is_dropped_but_concrete_short_lines_survive() {
+        let out = render_qq(vec![
+            legacy_record("conversation", "你是个der", "clear"),
+            legacy_record("conversation", "我要三花", "clear"),
+            legacy_record("conversation", "明天下午三点集合", "clear"),
+        ]);
+        assert!(!out.contains("你是个der"), "群里的碎嘴不该进记忆：{out}");
+        assert!(!out.contains("我要三花"), "{out}");
+        assert!(
+            out.contains("明天下午三点集合"),
+            "带具体线索的短句要留：{out}"
+        );
     }
 
     #[test]
