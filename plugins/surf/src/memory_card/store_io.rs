@@ -6,7 +6,7 @@
 #![allow(clippy::collapsible_if)]
 
 use crate::js::{self, Val};
-use crate::store::memory::MemoryCardStore;
+use crate::store::memory::{ArchiveSection, ArchivedLine, MemoryCardStore};
 
 use super::card::{find_record_mut, records};
 use super::render::{full_section_of, render_full_memory_card};
@@ -196,9 +196,28 @@ fn write_full_stats(store: &mut dyn MemoryCardStore, paths: &Val, stats: &Val) {
 }
 
 /// `statsFromJsonl(paths, now)` — surfcore `src/memory-card.js:723`.
+///
+/// 行表实现直接给累计量（[`MemoryCardStore::archive_totals`]），不必把整份档案
+/// 读回来；内存实现退回逐行扫描，与 surfcore 逐字节一致。
 fn stats_from_jsonl(store: &dyn MemoryCardStore, paths: &Val, now: f64) -> Val {
     let mut stats = create_empty_full_stats(now);
-    if let Some(text) = store.read(&path(paths, "fullJsonl")) {
+    let file = path(paths, "fullJsonl");
+    if let Some(totals) = store.archive_totals(&file) {
+        stats.set("records", Val::Num(totals.records as f64));
+        stats.set("chars", Val::Num(totals.chars as f64));
+        stats.set("bytes", Val::Num(totals.bytes as f64));
+        let mut counts = stats.get("counts").clone();
+        for section in ArchiveSection::ALL {
+            let n = totals.counts[section.index()];
+            if n > 0 {
+                counts.set(section.as_str(), Val::Num(n as f64));
+            }
+        }
+        stats.set("counts", counts);
+        stats.set("updatedAt", Val::str(iso(now)));
+        return stats;
+    }
+    if let Some(text) = store.read(&file) {
         for line in text.split('\n') {
             if line.trim().is_empty() {
                 continue;
@@ -233,7 +252,7 @@ fn stats_from_jsonl(store: &dyn MemoryCardStore, paths: &Val, now: f64) -> Val {
     stats
 }
 
-fn archived_line(record: &Val, now: f64) -> Option<String> {
+fn archived_line(record: &Val, now: f64) -> Option<ArchivedLine> {
     let rec = normalize_record(record, now)?;
     let mut archived = rec;
     archived.set("clarity", Val::str("vivid"));
@@ -251,7 +270,14 @@ fn archived_line(record: &Val, now: f64) -> Option<String> {
             4000,
         )),
     );
-    Some(archived.to_json_string())
+    // 派生量按**归档后**的文本算：截断到 4000 字符之后的那一份才是档案里的内容，
+    // 统计重建与增量记账因此对得上（原先一处用原文本、一处用截断文本）。
+    let chars = js::len16(&archived.get("text").or(&Val::str("")).to_js_string()) as u64;
+    Some(ArchivedLine {
+        line: archived.to_json_string(),
+        chars,
+        section: full_section_of(&archived).parse().unwrap_or_default(),
+    })
 }
 
 /// `ensureFullArchive(paths, config, now)` — surfcore `src/memory-card.js:745`.
@@ -272,15 +298,12 @@ pub fn ensure_full_archive(store: &mut dyn MemoryCardStore, paths: &Val, now: f6
                 };
             }
         }
-        let lines: Vec<String> = records_vals
+        let lines: Vec<ArchivedLine> = records_vals
             .iter()
             .filter_map(|r| archived_line(r, now))
             .collect();
         if !lines.is_empty() {
-            store.append(
-                &path(paths, "fullJsonl"),
-                &format!("{}\n", lines.join("\n")),
-            );
+            store.append_archive(&path(paths, "fullJsonl"), &lines);
         } else if !store.exists(&path(paths, "fullJsonl")) {
             store.write(&path(paths, "fullJsonl"), "");
         }
@@ -321,7 +344,7 @@ pub fn archive_decayed_to_full(
     if pending.is_empty() {
         return 0.0;
     }
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<ArchivedLine> = Vec::new();
     let mut chars = 0.0;
     let mut counts = [("owner", 0.0), ("bili", 0.0), ("qq", 0.0), ("other", 0.0)];
     for id in &pending {
@@ -329,22 +352,19 @@ pub fn archive_decayed_to_full(
             continue;
         };
         let snapshot = record.clone();
-        if let Some(line) = archived_line(&snapshot, now) {
-            lines.push(line);
-            chars += js::len16(&snapshot.get("text").or(&Val::str("")).to_js_string()) as f64;
-            let section = full_section_of(&snapshot);
+        if let Some(archived) = archived_line(&snapshot, now) {
+            chars += archived.chars as f64;
+            let section = archived.section.as_str();
             for c in counts.iter_mut() {
                 if c.0 == section {
                     c.1 += 1.0;
                 }
             }
+            lines.push(archived);
         }
     }
     if !lines.is_empty() {
-        store.append(
-            &path(paths, "fullJsonl"),
-            &format!("{}\n", lines.join("\n")),
-        );
+        store.append_archive(&path(paths, "fullJsonl"), &lines);
         stats.set(
             "records",
             Val::Num(stats.get("records").to_number() + lines.len() as f64),

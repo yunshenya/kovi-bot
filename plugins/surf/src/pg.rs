@@ -43,6 +43,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "surf deep memory",
         include_str!("../migrations/20261105000001_surf_deep_memory.sql"),
     ),
+    (
+        20261105000002,
+        "surf memory archive",
+        include_str!("../migrations/20261105000002_surf_memory_archive.sql"),
+    ),
 ];
 
 /// The sqlx migrator for surf's own tables.

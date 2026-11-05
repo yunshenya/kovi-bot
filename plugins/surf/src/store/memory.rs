@@ -28,6 +28,84 @@ pub const FILE_FULL_MARKDOWN: &str = "memory-card-full.md";
 /// Legacy single-JSON full archive, migrated to JSONL on first maintenance.
 pub const FILE_FULL_JSON: &str = "memory-card-full.json";
 
+/// 归档记录的分段（`fullSectionOf`，surfcore `src/memory-card.js`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveSection {
+    Owner,
+    Bili,
+    Qq,
+    Pet,
+    #[default]
+    Other,
+}
+
+impl ArchiveSection {
+    /// 顺序即 [`ArchiveTotals::counts`] 的下标顺序。
+    pub const ALL: [Self; 5] = [Self::Owner, Self::Bili, Self::Qq, Self::Pet, Self::Other];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Bili => "bili",
+            Self::Qq => "qq",
+            Self::Pet => "pet",
+            Self::Other => "other",
+        }
+    }
+
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::Owner => 0,
+            Self::Bili => 1,
+            Self::Qq => 2,
+            Self::Pet => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
+/// 反解 `fullSectionOf` 的字符串（落库列只为审计/汇总，读回来要能对上）。
+/// 未知值落到 [`ArchiveSection::Other`]，所以不会失败。
+impl std::str::FromStr for ArchiveSection {
+    type Err = std::convert::Infallible;
+
+    fn from_str(section: &str) -> Result<Self, Self::Err> {
+        Ok(match section {
+            "owner" => Self::Owner,
+            "bili" => Self::Bili,
+            "qq" => Self::Qq,
+            "pet" => Self::Pet,
+            _ => Self::Other,
+        })
+    }
+}
+
+/// 一条归档记录，外加写入时算好的派生存量。
+///
+/// `chars` 是记录 `text` 的 UTF-16 长度（JS 的 `.length`），`section` 是
+/// `fullSectionOf` 的结果。两者都只在写入时算一次：统计重建（stats 文件丢失
+/// 时的兜底）按列汇总即可，不必再把 100 MB 全文读回来重扫。
+#[derive(Clone, Debug)]
+pub struct ArchivedLine {
+    pub line: String,
+    pub chars: u64,
+    pub section: ArchiveSection,
+}
+
+/// 归档文件的累计量。
+///
+/// 行表实现靠它代替「读全文再统计」；`counts` 的下标见
+/// [`ArchiveSection::ALL`]。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveTotals {
+    pub records: u64,
+    pub bytes: u64,
+    pub chars: u64,
+    pub counts: [u64; 5],
+}
+
 /// The persisted artifacts of the memory card engine, addressed by file path.
 ///
 /// Functions mirror the Node `fs` calls the surfcore module uses: `read` is
@@ -45,6 +123,26 @@ pub trait MemoryCardStore {
 
     /// Bytes `[start, end)` decoded as UTF-8 (Node decodes with replacement).
     fn read_from(&self, file: &str, start: u64) -> Option<String>;
+
+    /// 追加一批已经算好派生量的归档行。
+    ///
+    /// 默认实现退化成拼成文本再 [`Self::append`]——内存实现与测试替身走这条；
+    /// 按行存表的实现覆盖它，只 INSERT 新行，不再重写整份档案。
+    fn append_archive(&mut self, file: &str, lines: &[ArchivedLine]) {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&line.line);
+            text.push('\n');
+        }
+        self.append(file, &text);
+    }
+
+    /// 归档文件的累计量。
+    ///
+    /// `None` 表示这个实现不单独记账，调用方要退回「读全文再统计」。
+    fn archive_totals(&self, _file: &str) -> Option<ArchiveTotals> {
+        None
+    }
 }
 
 /// In-memory implementation. Files are stored as UTF-8 text keyed by path.
