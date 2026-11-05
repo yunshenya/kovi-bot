@@ -299,6 +299,14 @@ pub(crate) fn normalize_record(item: &Val, now: f64) -> Option<Val> {
 }
 
 /// `normalizeCard(raw)` — surfcore `src/memory-card.js:322`.
+/// 截断时不受 2000 条上限约束的记录：钉住的，以及和主人相关的。
+fn is_kept_outside_the_cap(record: &Val) -> bool {
+    record.get("pinned").truthy()
+        || as_array(record.get("tags"))
+            .iter()
+            .any(|tag| tag.to_js_string() == "owner")
+}
+
 pub fn normalize_card(raw: &Val, now: f64) -> Val {
     let base = create_empty_card(now);
     let input = as_object(raw);
@@ -387,21 +395,23 @@ pub fn normalize_card(raw: &Val, now: f64) -> Val {
         }
     }
     if out_records.len() > 2000 {
-        let pinned: Vec<Val> = out_records
+        // 「钉住的」和「和主人的」不参与截断：折叠是拿整张记录表重建卡片，
+        // 只按时间留最新的话，主人那些旧记录（往往也是最要紧的）会在这里就没了。
+        let protected: Vec<Val> = out_records
             .iter()
-            .filter(|r| r.get("pinned").truthy())
+            .filter(|r| is_kept_outside_the_cap(r))
             .cloned()
             .collect();
-        let keep_rest = 2000usize.saturating_sub(pinned.len());
+        let keep_rest = 2000usize.saturating_sub(protected.len());
         let mut rest: Vec<Val> = out_records
             .iter()
-            .filter(|r| !r.get("pinned").truthy())
+            .filter(|r| !is_kept_outside_the_cap(r))
             .cloned()
             .collect();
         if rest.len() > keep_rest {
             rest = rest.split_off(rest.len() - keep_rest);
         }
-        let mut all = pinned;
+        let mut all = protected;
         all.extend(rest);
         all.sort_by(|a, b| {
             cmp_num(
@@ -2105,6 +2115,35 @@ mod tests {
     fn ingest(card: &mut Val, items: &[Val], now: f64) -> Val {
         let lines = Val::Arr(items.iter().map(|i| Val::str(i.to_json_string())).collect());
         ingest_inbox_lines(card, &lines, &cfg(), now)
+    }
+
+    #[test]
+    fn folding_keeps_owner_records_beyond_the_card_cap() {
+        // 主人这条排在最前面：按插入顺序截尾时它第一个出局（这正是不保护时的
+        // 真实行为——折叠是拿整张表按行序重建的）。
+        let mut incoming: Vec<Val> = vec![
+            Val::obj()
+                .with("text", "主人说他明天要出差")
+                .with("tags", Val::Arr(vec![Val::str("owner")]))
+                .with("createdAt", NOW - 5_000.0 * 60_000.0),
+        ];
+        incoming.extend((0..2000).map(|i| {
+            Val::obj()
+                .with("text", format!("群聊第 {i} 条"))
+                .with("createdAt", NOW - f64::from(i) * 60_000.0)
+        }));
+        let mut card = create_empty_card(NOW);
+        card.set("records", Val::Arr(incoming));
+        let folded = normalize_card(&card, NOW);
+        let texts: Vec<String> = records(&folded)
+            .iter()
+            .map(|r| r.get("text").to_js_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("出差")),
+            "折叠截断不该把主人的旧记录丢掉"
+        );
+        assert_eq!(texts.len(), 2000, "上限本身还是要守");
     }
 
     #[test]
