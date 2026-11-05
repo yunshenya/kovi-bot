@@ -353,7 +353,9 @@ impl Default for QqCallConfig {
             min_speech_ms: 180,
             max_utterance_ms: 30_000,
             asr_url: "http://127.0.0.1:6120/v1/asr".to_string(),
-            asr_preview_url: "http://127.0.0.1:6120/v1/asr/preview".to_string(),
+            // 默认关闭：短窗口上 SenseVoice 不稳定，提前停容易误伤；
+            // 需要时显式填 http://127.0.0.1:6120/v1/asr/preview。
+            asr_preview_url: String::new(),
             asr_timeout_secs: 10,
             tts_url: "http://127.0.0.1:6120/v1/tts".to_string(),
             tts_sample_rate: 24_000,
@@ -433,6 +435,10 @@ mod tests {
     fn telephony_and_idle_prompt_defaults_are_on() {
         let config = QqCallConfig::default();
         assert!(config.telephony(), "电话音效默认开");
+        assert!(
+            config.asr_preview_url().is_empty(),
+            "预览门控默认关：短窗口识别不可靠"
+        );
         assert!(!config.idle_prompt().is_empty());
         assert!(config.idle_prompt_seconds() >= 3);
         assert!(config.idle_prompt_max() >= 1);

@@ -302,8 +302,10 @@ max_utterance_ms = 30000
 # 本机语音服务。
 asr_url = "http://127.0.0.1:6120/v1/asr"
 asr_timeout_secs = 10
-# 打断预览识别；留空表示不启用预览门控（只剩 1.2 s 硬打断）。
-asr_preview_url = "http://127.0.0.1:6120/v1/asr/preview"
+# 打断预览识别。默认关闭：实测 0.6~0.9 秒的短窗口上 SenseVoice 不稳定
+# （「你好」会识别成「没有」，纯静音会识别成「没。」），提前打断容易误伤。
+# 想试的话填 http://127.0.0.1:6120/v1/asr/preview，并接受误停风险。
+asr_preview_url = ""
 tts_url = "http://127.0.0.1:6120/v1/tts"
 tts_sample_rate = 24000
 tts_timeout_secs = 20
