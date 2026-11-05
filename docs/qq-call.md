@@ -1,0 +1,127 @@
+# QQ 实时语音通话
+
+> **状态：** 运维 · 2026-11-05 · 默认关闭 · 依赖仓库外的 NapCat AV 桥与本机语音服务
+
+对方给机器人 QQ 打语音电话时，芸汐自动接听，用她自己的私设、长期记忆和同一个模型
+说话；对方插话会打断她；挂断后这轮对话留在私聊记忆里。
+
+这一版是**精简重建**：旧实现（2026-11-03 随 legacy 引擎退役）依赖一整套已被删除的
+Core 回合运行时；现在通话回合直接走 surf 的 agent loop，语音链路复用桥、PulseAudio
+与 ONNX 语音服务。
+
+## 前置条件（都在仓库之外）
+
+1. **NapCat AV 桥**——来电信令、自动接听、隔离的 PulseAudio 虚拟设备；
+2. **本机语音服务**——中文识别与合成，见
+   [`tools/speech-service/README.md`](../tools/speech-service/README.md)。
+
+桥提供三个虚拟设备：
+
+| 设备 | 方向 | 用途 |
+|---|---|---|
+| `maibot_qq_speaker.monitor` | 采集 | QQ 把对端声音播到这里，我们读它的 monitor |
+| `maibot_qq_mic` | 播放 | 我们把芸汐的声音播到这里 |
+| `maibot_qq_mic_source` | 采集 | QQ 把它当作默认麦克风 |
+
+## 数据流
+
+```
+QQ 来电
+  └─ 桥自动接听 → GET /v1/calls/current 的 phase = "connected"
+       └─ kovi-bot 的 qq_call 模块开始一次通话会话
+
+  对端说话 ─► parec（16 kHz 单声道 S16LE）
+                └─ 能量 VAD 切句（30 ms 帧、自适应噪声底）
+                     └─ POST /v1/asr → 文本
+                          └─ surf 回合（私聊人设 + 记忆 + 模型）
+                               └─ POST /v1/tts → 流式 PCM
+                                    └─ pacat → maibot_qq_mic → 对端听到
+```
+
+## 开启
+
+```toml
+[qq_call]
+enabled = true
+bridge_token_file = "/home/ubuntu/.local/share/maibot-qq-voice-call/runtime/control.token"
+pulse_server = "unix:/home/ubuntu/napcat-qq-call/bridge/runtime/pulse/native"
+pulse_cookie = "/home/ubuntu/.config/pulse/cookie"
+capture_device = "maibot_qq_speaker.monitor"
+playback_device = "maibot_qq_mic"
+greeting = "喂，我在的，怎么啦？"
+allowed_callers = []
+```
+
+`allowed_callers` 为空时只有主管理员能打进来；主管理员由 Kovi 的 `get_main_admin()`
+给出，不受名单影响。两个 HTTP 地址（桥、语音服务）必须是回环地址——桥的请求头带着
+控制 token，语音服务读的是通话原声。
+
+## 对话行为
+
+- **接听即开口**：进房后先播 `greeting`，不用等对方先说话。
+- **回合**：识别文本被当成一条私聊消息写进 `private:<QQ>` 会话，再跑 surf 的 agent
+  loop；她的回复被电话端口截走，不会同时出现在 QQ 聊天窗口里。
+- **打断**：采集链连续 4 帧（120 ms）检测到人声就置位，播放链在写下一块之前停下
+  `pacat`。被打断的那句话已经写进 surf 历史（模型确实生成过），但对方没听完。
+- **句尾**：12 帧（360 ms）静音就切句；旧实现是 1.2 s，电话里会明显慢半拍。
+- **挂断**：桥的阶段离开 `connected` 即结束；通话超过 `max_call_seconds` 会主动请求
+  桥挂断。
+- **工具**：通话回合里她仍能查时间、记忆等；`qq_send_message` 这类发送工具的输出
+  会被电话端口收集成台词，不会真的发消息。
+
+## 声线与延迟
+
+声音由 `tools/speech-service` 决定，机器人只读 `X-Sample-Rate`。换声线只改语音服务
+的启动参数，不用重新发布机器人：
+
+- **ZipVoice 克隆**（最拟人）：`--tts-kind zipvoice` + 参考音 5~15 秒 + 逐字文本；
+- **Matcha**（最快，RTF ≈ 0.1）：`--tts-kind matcha`；
+- **VITS**（最稳，旧声线）：`--tts-kind vits`。
+
+实测（4 核 / 3.7 GB，`--threads 4`，2 步蒸馏）：
+
+| 后端 | 首块音频 | 持续 RTF |
+|---|---|---|
+| ZipVoice（3.5 s 参考音） | 0.7–0.9 s | 0.45 |
+| Matcha | < 0.3 s | 0.11 |
+| VITS | ~0.6 s | 0.30 |
+
+ZipVoice 的参考音越长，每次合成越慢（6.8 s 参考音 RTF 升到 ~1.0）；打电话用的参考音
+建议裁到 4~5 秒。`--tts-num-steps 2` 比 4 快一半，音质差异需要自己听一遍再定。
+
+## 排查
+
+```bash
+# 桥当前状态（需要 token）
+TOKEN=$(cat ~/.local/share/maibot-qq-voice-call/runtime/control.token)
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6110/v1/calls/current
+
+# 语音服务
+curl -s http://127.0.0.1:6120/healthz | python3 -m json.tool
+
+# 桥的虚拟设备
+sudo docker exec napcat sh -c 'PULSE_SERVER=unix:/app/qq-call/bridge/runtime/pulse/native pactl list short sinks'
+
+# 日志
+journalctl -u kovi-bot -f | grep qq_call
+```
+
+常见问题：
+
+- **打进来没人接**：桥的 `phase` 没到 `connected`，或 `qq_call.enabled` 为 false。
+- **接了但没声音**：`parec`/`pacat` 起不来（Pulse cookie 不对、设备名不对）；日志里
+  会有 `无法启动采集` 或 `无法播放合成音频`。
+- **她听到自己**：桥把 speaker 和 mic 接串了；正常时 `maibot_qq_speaker.monitor`
+  只有对端声音。
+- **回复很慢**：先看语音服务 `/healthz` 与 `--say` 的 RTF；ZipVoice 参考音过长是
+  最常见原因。
+- **电话里她开始发 QQ 消息**：检查电话端口是否被改成了 `KoviPort`；正常实现只收集
+  `Outbound::Text`，不碰 OneBot。
+
+## 已知边界
+
+- 只有「对方打进来」；主动外呼（`#打给我`）没有重建，需要时再加桥的 `dial` 端点。
+- 通话回合与私聊共用 `private:<QQ>` 会话锁：同一时间只跑一个回合。正在聊天时打进来，
+  电话回合会跳过当轮（日志 `电话回合跳过`）。
+- 通话内容会作为普通消息写进 surf 的私聊历史；这是刻意的（挂断后她记得这通电话），
+  但它不是「语音消息」，聊天窗口里不会出现语音条。

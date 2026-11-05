@@ -24,6 +24,7 @@ mod cognitive_model;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
 mod identity;
 mod memory;
+mod qq_call;
 mod qq_sticker;
 mod server;
 mod traffic;
@@ -31,6 +32,7 @@ mod traffic;
 pub use admin::AdminConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use identity::IdentityConfig;
+pub use qq_call::QqCallConfig;
 pub use qq_sticker::QqStickerConfig;
 pub use server::ApiKeySource;
 
@@ -80,6 +82,8 @@ pub struct ModelConfig {
     /// 图片理解 Provider 路由配置。
     /// 芸汐发表情包的自有素材库配置（默认关闭）。
     qq_sticker: QqStickerConfig,
+    /// QQ 实时语音通话（默认关闭；依赖仓库外的桥与本机语音服务）。
+    qq_call: QqCallConfig,
     /// Intrinsic model and bounded fallback configuration.
     #[serde(rename = "model")]
     model: CognitiveModelConfig,
@@ -125,6 +129,7 @@ impl ModelConfig {
         self.memory.validate()?;
         self.traffic.validate()?;
         self.qq_sticker.validate()?;
+        self.qq_call.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
         info!("配置验证通过");
@@ -149,6 +154,10 @@ impl ModelConfig {
 
     pub fn qq_sticker(&self) -> &QqStickerConfig {
         &self.qq_sticker
+    }
+
+    pub fn qq_call(&self) -> &QqCallConfig {
+        &self.qq_call
     }
 
     pub fn model(&self) -> &CognitiveModelConfig {

@@ -28,6 +28,8 @@ mod image_security;
 mod metrics;
 mod model;
 mod public_ip;
+// QQ 实时语音通话：轮询 NapCat AV 桥，音频走隔离的 PulseAudio 设备。
+mod qq_call;
 // 入站消息段 → 人眼看到的文本（@昵称、[图片]、[表情12]）。
 mod qq_render;
 mod redis_store;
@@ -374,6 +376,8 @@ async fn main() {
         // surf 的 60 秒循环自己判断 stage；off 时在拿会话锁之前返回。
         surf_entry::spawn_background(Arc::clone(&bot));
         surf_entry::spawn_workshop_watch(Arc::clone(&bot));
+        // 通话链路默认关闭；关闭时 spawn 只打一行日志。
+        qq_call::spawn(bot.get_main_admin().ok());
 
         info!("后台任务已启动");
     }

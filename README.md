@@ -142,6 +142,13 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
 `qq_send_sticker` 发表情、`qq_collect_sticker` 收藏、`qq_list_stickers` / `qq_get_sticker_image`
 查看。表情与聊天记录一样受访问名单和发送闸门约束。
 
+## 语音通话
+
+`qq_call` 让芸汐接 QQ 语音电话：桥负责来电信令与隔离的 PulseAudio 设备，本机
+`tools/speech-service` 负责识别与合成，通话回合走 surf 的 agent loop。默认关闭，
+依赖仓库外的 NapCat AV 桥；声线可换（ZipVoice 克隆 / Matcha / VITS），机器人只按
+响应头里的采样率播放。配置、数据流、延迟实测与排查见 [`docs/qq-call.md`](docs/qq-call.md)。
+
 ## 工具
 
 模型可调用的工具面是**白名单**，不在名单里的调用在执行期直接拒绝（fail-closed）：

@@ -522,6 +522,220 @@ async fn flush_prep_terminal(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 电话回合
+// ---------------------------------------------------------------------------
+
+/// 电话回合的输出端口：把她说的话收起来，不碰 OneBot。
+///
+/// 电话里没有「发出去的消息」，但 surf 的回复路径是 `qq_send_message` 工具 →
+/// `QqPort::deliver`。这里把这个出口换成内存收集，既复用了同一套回合逻辑，
+/// 又不会让电话里的句子同时出现在 QQ 聊天窗口里。
+#[derive(Default)]
+struct CallPort {
+    texts: Vec<String>,
+}
+
+impl QqPort for CallPort {
+    fn query<'a>(
+        &'a mut self,
+        _query: surf::qq_port::QqQuery,
+    ) -> surf::qq_port::BoxFuture<'a, surf::qq_port::QqAnswer> {
+        // 电话里没有可以查询的 QQ 消息；工具看到 Missing 会按「没有」处理。
+        Box::pin(async { surf::qq_port::QqAnswer::Missing })
+    }
+
+    fn deliver<'a>(
+        &'a mut self,
+        item: &'a surf::qq_port::Outbound,
+    ) -> surf::qq_port::BoxFuture<'a, surf::qq_port::DeliverResult> {
+        match item {
+            surf::qq_port::Outbound::Text { text, .. } => {
+                self.texts.push(text.clone());
+                Box::pin(async {
+                    surf::qq_port::DeliverResult::Sent {
+                        message_id: Some(1),
+                    }
+                })
+            }
+            // 电话里不该发表情包/戳一戳；当作这个端口不支持，让回合继续。
+            surf::qq_port::Outbound::Sticker { .. } | surf::qq_port::Outbound::Poke { .. } => {
+                Box::pin(async { surf::qq_port::DeliverResult::Unsupported })
+            }
+        }
+    }
+}
+
+/// 电话回合的系统提示。放在消息最后，是模型读到的最后一段。
+fn call_system_prompt(max_reply_chars: usize) -> String {
+    format!(
+        "【电话模式】你正在和对方打 QQ 语音电话，对方刚说的话已经作为一条消息给了你。\n\
+         这是打电话，不是聊天窗口：像平时说话一样直接开口，1~3 句短句，总共不超过 {max_reply_chars} 个字。\n\
+         规则：\n\
+         - 不要用括号写动作、神态或舞台说明；它们会被念出来。\n\
+         - 不要发 QQ 消息、表情包或戳一戳；你的文字会被直接念给对方听。\n\
+         - 不要用列表、标题、Markdown 或引用格式。\n\
+         - 对方的话来自语音识别，可能有错字或断句错误；按上下文理解，不要纠正对方的用词。\n\
+         - 没听清就问一句「啊？你说什么」，不要假装听懂了。"
+    )
+}
+
+/// 跑一轮电话对话：把识别文本当作一条私聊消息喂给 surf，收集她的回复文本。
+///
+/// 回合期间**不持有会话锁**去做模型请求（和 `drive_chain` 一样），否则一通电话
+/// 会把群聊/私聊的入站全部堵住。
+pub(crate) async fn run_call_turn(peer: i64, name: &str, utterance: &str) -> Option<String> {
+    let config = crate::config::get();
+    let call = config.qq_call();
+    let key = format!("private:{peer}");
+    let Some(slot) = DriveSlot::acquire(&key) else {
+        warn!("[qq_call] {key} 电话回合跳过：同会话已有回合在跑");
+        return None;
+    };
+    let mut port = CallPort::default();
+    let timeout = Duration::from_secs(call.reply_timeout_secs().max(1));
+    let started = Instant::now();
+    let outcome = kovi::tokio::time::timeout(timeout, async {
+        let mut prep = {
+            let mut guard = session_slot().lock().await;
+            let session = guard.as_mut()?;
+            session.host.cfg.deliver_outbound = true;
+            session.host.cfg.instant_outbound = true;
+            session.host.cfg.attach_inbound_images = false;
+            let now = now_ms();
+            if !session.host.conversations.contains_key(&key) {
+                let conversation = surf::social::new_conversation(&session.host.pack);
+                session.host.conversations.insert(key.clone(), conversation);
+            }
+            let is_owner = session.host.cfg.owner_qq.trim() == peer.to_string();
+            let (recent, unread) = surf::social::limits();
+            if let Some(state) = session.host.conversations.get_mut(&key) {
+                surf::social::append_message(
+                    state,
+                    name,
+                    utterance,
+                    utterance,
+                    false,
+                    is_owner,
+                    "",
+                    "",
+                    &Val::obj(),
+                    &peer.to_string(),
+                    &[],
+                    false,
+                    "主人",
+                    now,
+                    recent,
+                    unread,
+                );
+            }
+            let prompt = call_system_prompt(call.max_reply_chars());
+            let options = surf::agent::AgentOptions {
+                // 电话回合只该说一句话；步数留够工具往返，但别让她在电话里跑长任务。
+                max_steps: 12.0,
+                ..surf::agent::AgentOptions::default()
+            };
+            let live =
+                surf::agent::begin_run(&mut session.host, &key, &prompt, &mut port, now, options)
+                    .await;
+            let (host, memory) = session.host_and_memory();
+            let prep = surf::agent::prep_turn(host, memory, &mut port, live, now).await;
+            if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                warn!("[qq_call] 电话回合落库失败: {error}");
+                return None;
+            }
+            prep
+        };
+        loop {
+            match prep {
+                surf::agent::TurnPrep::Done(report) => {
+                    info!(
+                        "[qq_call] {key} 电话回合完成 steps={} stopped={}",
+                        report.steps,
+                        report.stopped.clone().unwrap_or_else(|| "none".into())
+                    );
+                    return Some(report.text);
+                }
+                surf::agent::TurnPrep::Parked(park) => {
+                    // 电话里没有「等消息」这回事：把挂起的回合结束掉，别让通话静默。
+                    info!(
+                        "[qq_call] {key} 电话回合进入等待（{}），按结束处理",
+                        park.key
+                    );
+                    let mut guard = session_slot().lock().await;
+                    if let Some(session) = guard.as_mut() {
+                        if let Some(state) = session.host.conversations.get_mut(&key) {
+                            state.set("agentBusy", Val::Bool(false));
+                            state.set("pendingWait", Val::Null);
+                        }
+                        let _ = session.flush_agent(&key).await;
+                    }
+                    return None;
+                }
+                surf::agent::TurnPrep::NeedCompletion { request, live } => {
+                    let mut completer = GatewayCompleter::new();
+                    let completion = completer.complete(&request).await;
+                    prep = {
+                        let mut guard = session_slot().lock().await;
+                        let session = guard.as_mut()?;
+                        let now = now_ms();
+                        let (host, memory) = session.host_and_memory();
+                        let prep = surf::agent::absorb_completion(
+                            host, memory, &mut port, *live, completion, now,
+                        )
+                        .await;
+                        if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                            warn!("[qq_call] 电话回合落库失败: {error}");
+                            return None;
+                        }
+                        prep
+                    };
+                }
+            }
+        }
+    })
+    .await;
+
+    let _ = &slot;
+    match outcome {
+        Ok(Some(text)) => {
+            let spoken = port.texts.concat();
+            let text = if spoken.trim().is_empty() {
+                text
+            } else {
+                spoken
+            };
+            let text = text.trim().to_owned();
+            if text.is_empty() {
+                None
+            } else {
+                info!(
+                    "[qq_call] 电话回复 {} 字，耗时 {} ms",
+                    text.chars().count(),
+                    started.elapsed().as_millis()
+                );
+                Some(text)
+            }
+        }
+        Ok(None) => None,
+        Err(_) => {
+            warn!(
+                "[qq_call] {key} 电话回合超时（{} s），清理会话忙标记",
+                timeout.as_secs()
+            );
+            let mut guard = session_slot().lock().await;
+            if let Some(session) = guard.as_mut() {
+                if let Some(state) = session.host.conversations.get_mut(&key) {
+                    state.set("agentBusy", Val::Bool(false));
+                    state.set("pendingWait", Val::Null);
+                }
+                let _ = session.flush_agent(&key).await;
+            }
+            None
+        }
+    }
+}
+
 fn waiters() -> &'static StdMutex<HashMap<String, Arc<Notify>>> {
     static WAITERS: OnceLock<StdMutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
     WAITERS.get_or_init(|| StdMutex::new(HashMap::new()))

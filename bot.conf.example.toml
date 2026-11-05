@@ -267,6 +267,50 @@ rescan_secs = 30
 #
 # 生产部署里 current/ 是只读发布目录，网页上的改动会写到运行时目录的
 # bot.conf.override.toml（可写、跨发布保留），由它覆盖这里的同名参数。
+[qq_call]
+# QQ 实时语音通话。默认关闭：它依赖仓库之外的两样东西——
+#   1. NapCat AV 桥（来电信令 + 隔离的 PulseAudio 设备）；
+#   2. 本机语音服务（tools/speech-service，ASR + TTS）。
+# 两样都没装时打开这个开关只会每 500 ms 刷一条「桥不可用」。
+enabled = false
+# 桥的控制接口，必须是回环地址。
+bridge_url = "http://127.0.0.1:6110"
+# 桥的 Token：优先读环境变量，其次读文件。
+bridge_token_env = "KOVI_QQ_CALL_TOKEN"
+bridge_token_file = ""
+poll_interval_ms = 500
+request_timeout_secs = 5
+# 单次通话硬上限；到点主动挂断。
+max_call_seconds = 1800
+# 桥隔离出来的 PulseAudio 服务与 cookie。
+pulse_server = "unix:/home/ubuntu/napcat-qq-call/bridge/runtime/pulse/native"
+pulse_cookie = ""
+capture_device = "maibot_qq_speaker.monitor"
+playback_device = "maibot_qq_mic"
+capture_sample_rate = 16000
+# 一帧 30 ms；句尾静音 360 ms 就切句，比旧版 1.2 s 跟手。
+frame_ms = 30
+end_of_speech_frames = 12
+barge_in_speech_frames = 4
+min_utterance_ms = 300
+min_speech_ms = 180
+max_utterance_ms = 30000
+# 本机语音服务。
+asr_url = "http://127.0.0.1:6120/v1/asr"
+asr_timeout_secs = 10
+tts_url = "http://127.0.0.1:6120/v1/tts"
+tts_sample_rate = 24000
+tts_timeout_secs = 20
+tts_playback_latency_ms = 60
+# 接起来的第一句，以及不在名单里的来电听到的那句。
+greeting = "喂，我在的，怎么啦？"
+refuse_message = "现在不方便接电话，回头我打给你。"
+# 允许打进来的人；主管理员永远允许。
+allowed_callers = []
+# 电话里一轮回复的字数上限（长段落没人听）。
+max_reply_chars = 120
+reply_timeout_secs = 30
+
 [admin]
 enabled = true
 # 默认只监听本机：后台能改全部配置、能读全部记忆，等同于机器人自身的控制面。
