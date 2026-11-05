@@ -235,6 +235,9 @@ fn sectionize(card: &Val, platform: &str, now: f64, cfg: &MemoryCardConfig) -> S
 /// 前缀占掉四十多字，直接截断会把正文整个吃掉——那正是"模糊段只剩 QQ 号"的
 /// 原因：正文一直在，只是没被显示出来。
 fn legacy_speaker_line(text: &str) -> (String, String) {
+    if !text.starts_with('[') || !text.contains("群成员") {
+        return (String::new(), text.to_string());
+    }
     let rest = text.split_once("] ").map(|(_, tail)| tail).unwrap_or(text);
     let Some(start) = rest.find("QQ昵称=\"") else {
         return (String::new(), rest.to_string());
@@ -294,19 +297,17 @@ fn record_line(record: &Val, platform: &str, full: bool) -> String {
             .with("scope", scope.clone())
             .with("maxChars", 260.0),
     );
+    // legacy 行带着 `[10:18:29] 群成员 speaker_id=… QQ=… QQ昵称="X": ` 这串机器
+    // 前缀，正文在最后。不清掉就是"一串编号夹一句人话"，哪种清晰度都一样难看。
+    let (legacy_nick, content) = legacy_speaker_line(&raw_text);
     let clarity = record.get("clarity").to_js_string();
     let mut body = if clarity == "fuzzy" {
+        let snippet = short(&Val::str(content.clone()), 42);
         if raw_text.starts_with("[群印象]") {
             // 印象本来就是摘要，没有"细节"可忘，别套"记不清"的壳。
-            short(&Val::str(raw_text.clone()), 90)
+            short(&Val::str(content.clone()), 90)
         } else {
-            let (nick, content) = legacy_speaker_line(&raw_text);
-            let snippet = short(&Val::str(content), 42);
-            if record.get("speaker").truthy() || nick.is_empty() {
-                format!("{snippet}…（细节记不清了）")
-            } else {
-                format!("{nick}：{snippet}…（细节记不清了）")
-            }
+            format!("{snippet}…（细节记不清了）")
         }
     } else if clarity == "trace" {
         let core = if record.get("title").truthy() {
@@ -317,7 +318,7 @@ fn record_line(record: &Val, platform: &str, full: bool) -> String {
         format!("{core}…（想不起来了）")
     } else {
         short(
-            &Val::str(raw_text.clone()),
+            &Val::str(content.clone()),
             if clarity == "vivid" { 200 } else { 130 },
         )
     };
@@ -334,6 +335,10 @@ fn record_line(record: &Val, platform: &str, full: bool) -> String {
             },
             body
         );
+    }
+    if !record.get("speaker").truthy() && !legacy_nick.is_empty() && !record.get("isSelf").is_true()
+    {
+        body = format!("{legacy_nick}：{body}");
     }
     if record.get("botReply").truthy() {
         let reply = redact_for_memory(
@@ -935,6 +940,26 @@ mod tests {
         );
         assert!(out.contains("新到的番"), "留最近那条：{out}");
         assert!(!out.contains("日常调侃"), "旧印象被并掉：{out}");
+    }
+
+    #[test]
+    fn legacy_lines_render_as_name_then_content_at_every_clarity() {
+        let text = "[10:18:29] 群成员 speaker_id=abc QQ=3103335063 群名片=\"\" QQ昵称=\"WADSQWE的吃饭bot\": 够用，就是得有人把饭端过来";
+        for clarity in ["clear", "vivid", "fuzzy"] {
+            let line = record_line(&legacy_record("conversation", text, clarity), "qq", false);
+            assert!(
+                line.contains("WADSQWE的吃饭bot：够用"),
+                "「谁说的：说了什么」要连在一起（{clarity}）：{line}"
+            );
+            assert!(
+                !line.contains("speaker_id"),
+                "机器前缀不该露出来（{clarity}）：{line}"
+            );
+            assert!(
+                !line.contains("QQ="),
+                "QQ 号不该再出现在正文里（{clarity}）：{line}"
+            );
+        }
     }
 
     #[test]
