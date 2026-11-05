@@ -115,6 +115,17 @@ pub trait QqPort: Send {
         Box::pin(async { DeliverResult::Unsupported })
     }
 
+    /// 以语音消息的形式说一句话。合成由宿主完成（端口只负责投递），所以这里
+    /// 传的是文本而不是音频字节；默认端口不支持语音。
+    fn deliver_voice<'a>(
+        &'a mut self,
+        _key: &'a str,
+        _text: &'a str,
+        _reply_to: Option<&'a str>,
+    ) -> BoxFuture<'a, DeliverResult> {
+        Box::pin(async { DeliverResult::Unsupported })
+    }
+
     /// Spend later [`QqQuery::Image`] fetches from the on-demand tool pool
     /// instead of the wake-preload pool. Default is a no-op (test ports and
     /// ports without a split budget ignore it).

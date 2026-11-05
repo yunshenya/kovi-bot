@@ -89,6 +89,30 @@ allowed_callers = []
 ZipVoice 的参考音越长，每次合成越慢（6.8 s 参考音 RTF 升到 ~1.0）；打电话用的参考音
 建议裁到 4~5 秒。`--tts-num-steps 2` 比 4 快一半，音质差异需要自己听一遍再定。
 
+## 语音消息（`qq_send_voice`）
+
+除了实时通话，她还能把一句话用 QQ 语音条发出来：模型调用 `qq_send_voice`，宿主
+把文本送本机 TTS 合成 WAV，写进双方共享的暂存目录，再以 OneBot 的 `record` 段交给
+NapCat（NapCat 自己转 silk）。配置在 `[qq_voice]`：
+
+```toml
+[qq_voice]
+enabled = true
+tts_url = "http://127.0.0.1:6120/v1/tts"
+sample_rate = 24000
+max_chars = 80
+staging_dir = "/home/ubuntu/napcat-qq-call/voice-stage"
+napcat_staging_dir = "/app/qq-call/voice-stage"
+keep_files = 32
+```
+
+- 和通话共用同一个 TTS 与声线；换声线只改语音服务，不用动机器人。
+- 暂存目录必须「机器人能写、NapCat 能读」。容器部署时它是同一个目录的两个视角：
+  宿主机 `/home/ubuntu/napcat-qq-call/voice-stage` ↔ 容器 `/app/qq-call/voice-stage`
+  （桥已经把这个目录挂在容器里的 `/app/qq-call` 下）。
+- 单条默认最多 80 字，超出截断；保留最近 32 个 WAV。
+- 合成或落盘失败时工具返回错误，模型应改用文字发送——语音是表达方式，不该把回复弄丢。
+
 ## 排查
 
 ```bash

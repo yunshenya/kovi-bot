@@ -238,6 +238,22 @@ fn schema_of(name: &str) -> Schema {
                 props,
             )
         }
+        "qq_send_voice" => {
+            props.push(("text", "string", "要说的话（会被念出来，不是发文字）"));
+            props.push(("replyToMessageId", "string", "可选：引用哪条消息"));
+            (
+                "把一句话用语音消息说出来（QQ 语音条）。文本经本机 TTS 合成后发送；\
+                 适合对方明确要语音、或一句话用声音比文字更自然时。不要每条都用，\
+                 也不要用它重复已经发过的文字。",
+                &["key", "token", "text"],
+                props,
+            )
+        }
+        "qq_list_voices" => (
+            "查看可用音色。当前只有一个默认声音，直接调用 qq_send_voice 即可。",
+            &["key", "token"],
+            props,
+        ),
         "qq_collect_sticker" => {
             props.push((
                 "messageId",
@@ -544,8 +560,8 @@ async fn dispatch<Q: QqPort>(
         "qq_send_poke" => send_poke(host, qq, &args, now).await,
         "qq_send_sticker" => send_sticker(host, qq, &args, now).await,
         "qq_collect_sticker" => collect_sticker(host, qq, &args, now).await,
-        "qq_send_voice" => ToolOutcome::err("工具未启用"),
-        "qq_list_voices" => ToolOutcome::err("语音功能已关闭"),
+        "qq_send_voice" => send_voice(host, qq, &args, now).await,
+        "qq_list_voices" => list_voices(host, &args),
         "qq_set_sticker_remark" => ToolOutcome::err("工具未启用：qq_set_sticker_remark"),
         "qq_mark_read" => mark_read(host, &args, now),
         "qq_set_wake_config" => set_wake(host, &args, now),
@@ -1443,6 +1459,85 @@ async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64)
         !host.cfg.deliver_outbound,
     );
     finish_held(host, qq, &key, 1.0, outcome, now).await
+}
+
+async fn send_voice<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    let mut text = args.get("text").to_string_or_empty();
+    if text.trim().is_empty() {
+        text = args.get("message").to_string_or_empty();
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return ToolOutcome::err("key 和 text 不能为空");
+    }
+    if js::len16(text) > MAX_MESSAGE_CHARS as usize {
+        return ToolOutcome::err(format!(
+            "单条语音不能超过 {} 字；内容太长先总结/挑重点",
+            js::num_to_string(MAX_MESSAGE_CHARS)
+        ));
+    }
+    if is_sensitive(text) {
+        return ToolOutcome::err("消息含敏感信息，已阻止发送");
+    }
+    let mut extra = Val::obj();
+    let reply = args.get("replyToMessageId").to_string_or_empty();
+    if !reply.trim().is_empty() {
+        match resolve_reply(host, qq, &key, &reply).await {
+            Ok(info) => {
+                extra.set(
+                    "replyToMessageId",
+                    Val::str(info.get("messageId").to_string_or_empty()),
+                );
+                extra.set("quoted", info);
+            }
+            Err(err) => return err,
+        }
+    }
+    let outcome = hold(
+        host,
+        &key,
+        "voice",
+        &[text.to_string()],
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
+    let mut outcome = finish_held(host, qq, &key, 1.0, outcome, now).await;
+    if outcome.is_error {
+        outcome.value.set(
+            "hint",
+            Val::str("语音没发出去；改用 qq_send_message 把这句话作为文字发送，不要重复重试语音。"),
+        );
+    }
+    outcome
+}
+
+fn list_voices(host: &Host, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    ToolOutcome::ok(
+        Val::obj()
+            .with("key", key)
+            .with(
+                "voices",
+                Val::Arr(vec![
+                    Val::obj().with("id", "default").with("label", "默认声音"),
+                ]),
+            )
+            .with(
+                "hint",
+                Val::str("当前只有一个声音；直接调用 qq_send_voice，不需要先切换。"),
+            ),
+    )
 }
 
 async fn send_sticker<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {

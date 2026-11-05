@@ -477,6 +477,33 @@ impl QqPort for KoviPort {
         let item = item.clone();
         Box::pin(async move { deliver_onebot(&bot, &item).await })
     }
+
+    fn deliver_voice<'a>(
+        &'a mut self,
+        key: &'a str,
+        text: &'a str,
+        _reply_to: Option<&'a str>,
+    ) -> BoxFuture<'a, DeliverResult> {
+        if !crate::config::get().qq_voice().enabled() {
+            return Box::pin(async { DeliverResult::Unsupported });
+        }
+        let bot = Arc::clone(&self.bot);
+        let key = key.to_string();
+        let text = text.to_string();
+        Box::pin(async move {
+            let Some(destination) = destination(&key) else {
+                return DeliverResult::Failed {
+                    error: "key 格式应为 group:群号 或 private:QQ号".into(),
+                };
+            };
+            match crate::qq_voice::build_message(&text).await {
+                Ok(message) => {
+                    transport_result(MessageTransport::new(&bot).send(destination, message).await)
+                }
+                Err(error) => DeliverResult::Failed { error },
+            }
+        })
+    }
 }
 
 fn member_ids(data: &Value) -> QqAnswer {

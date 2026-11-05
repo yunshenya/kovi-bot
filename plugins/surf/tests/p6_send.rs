@@ -619,12 +619,14 @@ async fn forward_history_and_image_bytes_use_the_port() {
         now,
     )
     .await;
+    // 语音工具现在是真的实现了：缺 key/token 时先被鉴权挡住，而不是固定返回
+    // 「工具未启用」。真正的投递由宿主端口负责（见 model::qq_voice）。
     assert!(
         voice
             .value
             .get("error")
             .to_string_or_empty()
-            .contains("未启用")
+            .contains("key")
     );
 }
 

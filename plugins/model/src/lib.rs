@@ -30,9 +30,13 @@ mod model;
 mod public_ip;
 // QQ 实时语音通话：轮询 NapCat AV 桥，音频走隔离的 PulseAudio 设备。
 mod qq_call;
+// 以 QQ 语音消息的形式说话（qq_send_voice 的宿主实现）。
+mod qq_voice;
 // 入站消息段 → 人眼看到的文本（@昵称、[图片]、[表情12]）。
 mod qq_render;
 mod redis_store;
+// 本机语音服务客户端（ASR + TTS），通话与语音消息共用。
+mod speech;
 // surf 引擎的入站适配：唤醒后跑 agent loop，并经现有 OneBot 发送。
 mod surf_agent;
 mod surf_entry;

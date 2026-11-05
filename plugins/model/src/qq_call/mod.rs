@@ -15,7 +15,6 @@
 mod audio;
 mod bridge;
 mod session;
-mod speech;
 mod vad;
 
 use crate::config::QqCallConfig;
@@ -50,7 +49,7 @@ pub(crate) fn spawn(main_admin: Option<i64>) {
 
 async fn supervise(config: QqCallConfig, main_admin: Option<i64>) -> anyhow::Result<()> {
     let bridge = Arc::new(BridgeClient::new(&config)?);
-    let speech = Arc::new(speech::SpeechClient::new(&config)?);
+    let speech = Arc::new(crate::speech::SpeechClient::new(&config)?);
     let config = Arc::new(config);
     if let Err(error) = speech.health().await {
         warn!("[qq_call] 语音服务当前不可用（通话时会重试）: {error}");

@@ -34,6 +34,26 @@ pub(crate) struct SpeechClient {
 }
 
 impl SpeechClient {
+    /// 只用于合成（发语音消息）的客户端：不配置 ASR。
+    pub(crate) fn for_tts_only(
+        tts_url: &str,
+        tts_timeout_secs: u64,
+        tts_sample_rate: u32,
+    ) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(tts_timeout_secs.max(1)))
+            .build()
+            .map_err(|error| anyhow::anyhow!("无法创建语音服务 HTTP 客户端: {error}"))?;
+        Ok(Self {
+            http,
+            asr_url: String::new(),
+            tts_url: tts_url.to_owned(),
+            tts_sample_rate,
+            asr_timeout: Duration::from_secs(tts_timeout_secs.max(1)),
+            tts_timeout: Duration::from_secs(tts_timeout_secs.max(1)),
+        })
+    }
+
     pub(crate) fn new(config: &QqCallConfig) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.tts_timeout_secs().max(1)))

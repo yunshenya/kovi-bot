@@ -311,6 +311,22 @@ allowed_callers = []
 max_reply_chars = 120
 reply_timeout_secs = 30
 
+[qq_voice]
+# 以 QQ 语音消息的形式说话（qq_send_voice）。默认关闭；依赖本机语音服务。
+enabled = false
+tts_url = "http://127.0.0.1:6120/v1/tts"
+tts_timeout_secs = 20
+# 请求的合成采样率；实际以响应头 X-Sample-Rate 为准。
+sample_rate = 24000
+# 单条语音的最大字数（约 20 秒）。
+max_chars = 80
+# 机器人写音频的宿主机目录；以及同一个目录在 NapCat 侧的路径。
+# 容器部署时两个路径不同（我们的部署：宿主机 -> /app/qq-call）；非容器填成一样。
+staging_dir = "/home/ubuntu/napcat-qq-call/voice-stage"
+napcat_staging_dir = "/app/qq-call/voice-stage"
+# 保留多少个音频文件，超出按时间清理最旧的。
+keep_files = 32
+
 [admin]
 enabled = true
 # 默认只监听本机：后台能改全部配置、能读全部记忆，等同于机器人自身的控制面。

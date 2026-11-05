@@ -26,6 +26,7 @@ mod identity;
 mod memory;
 mod qq_call;
 mod qq_sticker;
+mod qq_voice;
 mod server;
 mod traffic;
 
@@ -34,6 +35,7 @@ pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackCo
 pub use identity::IdentityConfig;
 pub use qq_call::QqCallConfig;
 pub use qq_sticker::QqStickerConfig;
+pub use qq_voice::QqVoiceConfig;
 pub use server::ApiKeySource;
 
 /// 全局配置实例
@@ -84,6 +86,8 @@ pub struct ModelConfig {
     qq_sticker: QqStickerConfig,
     /// QQ 实时语音通话（默认关闭；依赖仓库外的桥与本机语音服务）。
     qq_call: QqCallConfig,
+    /// 以 QQ 语音消息的形式说话（默认关闭）。
+    qq_voice: QqVoiceConfig,
     /// Intrinsic model and bounded fallback configuration.
     #[serde(rename = "model")]
     model: CognitiveModelConfig,
@@ -130,6 +134,7 @@ impl ModelConfig {
         self.traffic.validate()?;
         self.qq_sticker.validate()?;
         self.qq_call.validate()?;
+        self.qq_voice.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
         info!("配置验证通过");
@@ -158,6 +163,10 @@ impl ModelConfig {
 
     pub fn qq_call(&self) -> &QqCallConfig {
         &self.qq_call
+    }
+
+    pub fn qq_voice(&self) -> &QqVoiceConfig {
+        &self.qq_voice
     }
 
     pub fn model(&self) -> &CognitiveModelConfig {

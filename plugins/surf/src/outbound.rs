@@ -50,6 +50,7 @@ pub async fn drain_latest<Q: QqPort>(
         Some("send") => drain_texts(host, qq, key, &item, now).await,
         Some("poke") => drain_poke(host, qq, key, &item, now).await,
         Some("sticker") => drain_sticker(host, qq, key, &item, now).await,
+        Some("voice") => drain_voice(host, qq, key, &item, now).await,
         _ => DrainEffect::Unchanged,
     }
 }
@@ -419,6 +420,59 @@ fn strip_base64(raw: &str) -> String {
         .strip_prefix("base64://")
         .unwrap_or(raw.trim())
         .to_string()
+}
+
+async fn drain_voice<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    item: &Val,
+    now: f64,
+) -> DrainEffect {
+    let text = item
+        .get("messages")
+        .as_array()
+        .and_then(|items| items.first())
+        .map(|value| value.to_string_or_empty())
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        return DrainEffect::Unchanged;
+    }
+    let reply = nonempty(item.get("replyToMessageId"));
+    let clean = tools::redact(host, &single_line_for_qq(&Val::str(text.as_str())));
+    if clean.is_empty() {
+        return DrainEffect::Unchanged;
+    }
+    match qq.deliver_voice(key, &clean, reply.as_deref()).await {
+        DeliverResult::Unsupported => {
+            let error = "语音发送端口不可用（qq_voice.enabled 是否打开？）".to_string();
+            rewrite_status(host, key, "failed", Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+        DeliverResult::Sent { message_id } => {
+            commit_text(
+                host,
+                key,
+                &clean,
+                message_id,
+                now,
+                now,
+                Some(Val::obj().with("voice", true)),
+            );
+            note_success(host, key);
+            audit(host, key, "voice", "sent", "", message_id, now);
+            rewrite_send_item(host, key, item, &[], None, &[message_id]);
+            DrainEffect::Sent {
+                count: 1.0,
+                ids: vec![message_id],
+            }
+        }
+        DeliverResult::Failed { error } => {
+            fail_one(host, key, "voice", &error, now);
+            rewrite_send_item(host, key, item, &[text], Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+    }
 }
 
 fn commit_text(

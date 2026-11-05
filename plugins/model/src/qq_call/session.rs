@@ -12,9 +12,9 @@
 
 use super::audio::{Capture, Playback};
 use super::bridge::{BridgeClient, CallState};
-use super::speech::SpeechClient;
 use super::vad::Segmenter;
 use crate::config::QqCallConfig;
+use crate::speech::SpeechClient;
 use kovi::tokio::sync::mpsc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
