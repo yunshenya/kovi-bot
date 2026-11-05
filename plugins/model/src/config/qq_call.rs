@@ -286,9 +286,10 @@ impl Default for QqCallConfig {
             frame_ms: 30,
             // 12 帧 = 360 ms：比以前 1.2 s 的尾静音快得多，电话里不会「反应慢半拍」。
             end_of_speech_frames: 12,
-            // 18 帧 = 540 ms：和 maibot-qq-voice-call 的默认一致。4 帧时
-            // 咳嗽、碰麦、呼吸都会被当成插话，电话听起来一惊一乍。
-            barge_in_speech_frames: 18,
+            // 40 帧 = 1.2 秒：比 maibot-qq-voice-call 的 18 帧更保守。
+            // 540 ms 仍会被“嗯/哎/对”这类接话截停；再叠加 4 dB 余量，
+            // 只有持续、清楚的人声才算插话。
+            barge_in_speech_frames: 40,
             min_utterance_ms: 300,
             min_speech_ms: 180,
             max_utterance_ms: 30_000,

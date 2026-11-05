@@ -291,7 +291,7 @@ capture_sample_rate = 16000
 # 一帧 30 ms；句尾静音 360 ms 就切句，比旧版 1.2 s 跟手。
 frame_ms = 30
 end_of_speech_frames = 12
-barge_in_speech_frames = 18
+barge_in_speech_frames = 40
 min_utterance_ms = 300
 min_speech_ms = 180
 max_utterance_ms = 30000

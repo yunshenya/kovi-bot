@@ -23,6 +23,8 @@ const NOISE_FLOOR_DECAY: f32 = 0.98;
 const NOISE_FLOOR_GAIN: f32 = 0.02;
 /// 相对噪声底的判定余量（dB）。
 const VOICE_MARGIN_DB: f32 = 10.0;
+/// 打断比普通 VAD 再高一点的余量（dB）：软绵绵的“嗯/哎”不算插话。
+const BARGE_MARGIN_DB: f32 = 4.0;
 /// 阈值下限与上限，避免安静或嘈杂环境下阈值跑飞。
 const MIN_THRESHOLD_DBFS: f32 = -48.0;
 const MAX_THRESHOLD_DBFS: f32 = -34.0;
@@ -53,6 +55,7 @@ pub(crate) struct Segmenter {
     recent_voice: VecDeque<bool>,
     recording: Vec<Vec<u8>>,
     speech_frames: u32,
+    barge_frames: u32,
     silent_frames: u32,
     barge_in_notified: bool,
 }
@@ -79,6 +82,7 @@ impl Segmenter {
             recent_voice: VecDeque::with_capacity(ONSET_WINDOW_FRAMES),
             recording: Vec::new(),
             speech_frames: 0,
+            barge_frames: 0,
             silent_frames: 0,
             barge_in_notified: false,
         }
@@ -96,6 +100,7 @@ impl Segmenter {
         self.recent_voice.clear();
         self.recording.clear();
         self.speech_frames = 0;
+        self.barge_frames = 0;
         self.silent_frames = 0;
         self.barge_in_notified = false;
     }
@@ -134,7 +139,14 @@ impl Segmenter {
             self.silent_frames += 1;
         }
 
-        if !self.barge_in_notified && self.speech_frames >= self.barge_in_speech_frames {
+        // 打断比普通 VAD 更严：要连续、且比阈值高 4 dB 的人声。
+        // 这样“嗯/哎/对”这类软回应的短音不会把她截停。
+        if dbfs >= threshold + BARGE_MARGIN_DB {
+            self.barge_frames += 1;
+        } else {
+            self.barge_frames = 0;
+        }
+        if !self.barge_in_notified && self.barge_frames >= self.barge_in_speech_frames {
             self.barge_in_notified = true;
             outcome.speech_started = true;
         }
@@ -209,7 +221,7 @@ mod tests {
     }
 
     fn segmenter() -> Segmenter {
-        Segmenter::new(FRAME_MS, 18, 18, 15_000, 700, 450)
+        Segmenter::new(FRAME_MS, 18, 40, 15_000, 700, 450)
     }
 
     #[test]
@@ -224,18 +236,18 @@ mod tests {
 
     #[test]
     fn short_noise_does_not_barge_but_sustained_speech_does() {
-        let mut segmenter = Segmenter::new(FRAME_MS, 18, 18, 15_000, 700, 450);
+        let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 15_000, 700, 450);
         for _ in 0..16 {
             segmenter.push(&silent_frame());
         }
         let mut started = false;
-        // 300 ms 的响声：足够起录，但不够 18 帧，不应该打断。
-        for _ in 0..10 {
+        // 600 ms 的响声：足够起录，但不够 40 帧，不应该打断。
+        for _ in 0..20 {
             started |= segmenter.push(&loud_frame(8_000)).speech_started;
         }
-        assert!(!started, "300 ms 的短噪声不应打断 TTS");
-        // 再持续 300 ms，累计跨过 540 ms，才允许打断。
-        for _ in 0..10 {
+        assert!(!started, "600 ms 的短噪声不应打断 TTS");
+        // 再持续 750 ms，累计跨过 1.2 秒，才允许打断。
+        for _ in 0..25 {
             started |= segmenter.push(&loud_frame(8_000)).speech_started;
         }
         assert!(started, "持续人声应触发打断");
@@ -288,7 +300,7 @@ mod tests {
             segmenter.push(&silent_frame());
         }
         let mut starts = 0;
-        for _ in 0..40 {
+        for _ in 0..55 {
             if segmenter.push(&loud_frame(8_000)).speech_started {
                 starts += 1;
             }
