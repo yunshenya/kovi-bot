@@ -146,6 +146,20 @@ impl Segmenter {
             self.noise_floor = self.noise_floor * NOISE_FLOOR_DECAY + dbfs * NOISE_FLOOR_GAIN;
         }
 
+        // 打断计数必须始终进行。她播报时起录门槛被抬高、录音可能根本没开始，
+        // 但「对方插话」仍要能判定——否则就是两个声音同时说话的双讲。
+        // 打断比普通 VAD 更严：要连续、且比阈值高 4 dB 的人声，这样
+        // “嗯/哎/对”这类软回应的短音不会把她截停。
+        if dbfs >= threshold + BARGE_MARGIN_DB {
+            self.barge_frames += 1;
+        } else {
+            self.barge_frames = 0;
+        }
+        if !self.barge_in_notified && self.barge_frames >= self.barge_in_speech_frames {
+            self.barge_in_notified = true;
+            outcome.speech_started = true;
+        }
+
         if self.recording.is_empty() {
             push_bounded(&mut self.pre_roll, frame.to_vec(), PRE_ROLL_FRAMES);
             push_bounded(&mut self.recent_voice, onset_voiced, ONSET_WINDOW_FRAMES);
@@ -169,13 +183,10 @@ impl Segmenter {
             self.silent_frames += 1;
         }
 
-        // 打断比普通 VAD 更严：要连续、且比阈值高 4 dB 的人声。
-        // 这样“嗯/哎/对”这类软回应的短音不会把她截停。
+        // 软打断只在已经录到东西时才有意义：它要拿尾部音频去做预览识别。
         if dbfs >= threshold + BARGE_MARGIN_DB {
-            self.barge_frames += 1;
             self.soft_frames += 1;
         } else {
-            self.barge_frames = 0;
             self.soft_frames = 0;
         }
         // 软打断先触发一次预览识别：如果转写出来的是实词，就不必等满
@@ -184,10 +195,6 @@ impl Segmenter {
             self.soft_notified = true;
             outcome.soft_started = true;
             outcome.preview = Some(self.recent_recording(PREVIEW_FRAMES));
-        }
-        if !self.barge_in_notified && self.barge_frames >= self.barge_in_speech_frames {
-            self.barge_in_notified = true;
-            outcome.speech_started = true;
         }
 
         let reached_silence = self.silent_frames >= self.end_of_speech_frames;
@@ -324,6 +331,22 @@ mod tests {
         assert_eq!(soft, 1, "600 ms 内软打断只该触发一次");
         assert!(preview_len > 0, "软打断要带一段预览音频");
         assert_eq!(hard, 0, "600 ms 还不到 1.2 秒硬打断");
+    }
+
+    #[test]
+    fn barge_fires_even_when_onset_is_gated() {
+        let mut segmenter = Segmenter::new(FRAME_MS, 18, 40, 10, 15_000, 700, 450);
+        for _ in 0..16 {
+            segmenter.push(&silent_frame());
+        }
+        // 门槛抬到 -18 dBFS：-20.8 dBFS 的人声起不了录，但打断判定不受影响。
+        segmenter.set_onset_gate(30.0);
+        let mut hard = false;
+        for _ in 0..45 {
+            hard |= segmenter.push(&loud_frame(3_000)).speech_started;
+        }
+        assert!(hard, "起录被门槛挡住时，打断仍然必须能触发");
+        assert!(!segmenter.recording(), "门槛期间不该起录");
     }
 
     #[test]
