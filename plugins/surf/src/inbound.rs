@@ -866,8 +866,10 @@ impl Host {
         if self.cfg.paused {
             return report(&key, Decision::Ingest, None, None);
         }
+        let at_self = pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string());
         let directed = !sender_is_fish
-            && (msg.quote_target_is_self
+            && (at_self
+                || msg.quote_target_is_self
                 || self.matcher.is_direct_address(
                     &Val::str(plain),
                     &Val::str(msg.self_id.to_string()),
@@ -1442,6 +1444,13 @@ impl Host {
     fn trigger(&mut self, msg: &InboundMessage, plain: &str, now: f64) -> Option<String> {
         let key = msg.key();
         let large = self.large(&key, now);
+        // 这条消息在 @ 别人：里面的「你」大概率是对那个人的，不是叫她。
+        let at_other = msg.segments.as_array().is_some_and(|segments| {
+            segments.iter().any(|segment| {
+                segment.get("type").as_str() == Some("at")
+                    && segment.get("data").get("qq").to_js_string() != msg.self_id.to_string()
+            })
+        });
         let st = self.conversations.get(&key).unwrap();
         let mut triggers = st.get("wakeConfig").get("triggers").clone();
         // 群里默认更主动：配置里的 probability 正值不得低于地板（0 仍表示关掉）。
@@ -1502,7 +1511,7 @@ impl Host {
         // 大群档位把 question 关了，但「你能…吗」「你觉得呢」这种不带 @ 的
         // 直呼仍然是对她说的。用窄版 `is_direct_you` 补一条软唤醒：它不是
         // hard-direct，仍受每日 20 次/最小间隔约束，不会变成新的刷屏入口。
-        if large && self.matcher.is_direct_you(&Val::str(plain)) {
+        if large && !at_other && self.matcher.is_direct_you(&Val::str(plain)) {
             return Some("directAddress".into());
         }
         // 大群也保留低频主动：每 30 分钟最多一次，概率远低于小群。
@@ -2791,6 +2800,40 @@ mod tests {
         );
     }
 
+    /// @ 是 OneBot 的 at 段，常常不出现在 plain 文本里。只看 plain 的
+    /// `directed` 会让鱼群冷却把“@她”也拦掉；补上 at 段后必须放行。
+    /// 变异：删掉 `at_self ||`，这条立刻变成 Blocked fishGuard。
+    #[test]
+    fn an_at_segment_bypasses_the_fish_guard() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "fishGuard",
+            Val::obj()
+                .with("until", now + 600_000.0)
+                .with("at", now - 1_000.0)
+                .with("reason", "fish-ratio"),
+        );
+        h.conversations.insert("group:42".into(), conv);
+        let mut message = msg(Kind::Group, 10002, "乙", "看看这个");
+        message.segments = Val::Arr(vec![
+            Val::obj()
+                .with("type", "at")
+                .with("data", Val::obj().with("qq", "90000")),
+        ]);
+        let report = h.handle_message(&message, &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "atMention"),
+            "{:?}",
+            report.decision
+        );
+    }
+
     #[test]
     fn an_exempt_fish_named_sender_can_still_wake_by_direct_address() {
         let mut h = host(vec![0.99]);
@@ -2884,6 +2927,28 @@ mod tests {
             &mut store,
             now,
         );
+        assert_eq!(report.decision, Decision::Ingest);
+    }
+
+    /// 这条消息在 @ 别人：正文里的「你」是对那个人的，不能当直呼。
+    /// 变异：去掉 `!at_other`，这条会 Wake directAddress。
+    #[test]
+    fn a_message_atting_someone_else_is_not_a_direct_address() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let mut message = msg(Kind::Group, 10002, "乙", "这些话你同不同意？说真心话");
+        message.segments = Val::Arr(vec![
+            Val::obj()
+                .with("type", "at")
+                .with("data", Val::obj().with("qq", "12345")),
+        ]);
+        let report = h.handle_message(&message, &mut store, now);
         assert_eq!(report.decision, Decision::Ingest);
     }
 
