@@ -200,6 +200,14 @@ mod tests {
     }
 
     #[test]
+    fn preset_does_not_cap_sticker_frequency() {
+        assert!(
+            !QQ_CHAT_V2_PRESET.contains("3~5 轮"),
+            "preset still caps sticker frequency"
+        );
+    }
+
+    #[test]
     fn qq_chat_v2_preset_renders_for_yunxi() {
         assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "asset stays verbatim");
         let pack = RolePack::yunxi();
