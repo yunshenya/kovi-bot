@@ -152,6 +152,8 @@ python service.py --tts-kind volc   --volc-appid 4381496948   --volc-key-file ~/
 - 请求失败且还没播出音频时，整段回退到 6120 的本地 ZipVoice；已经播出一部分
   则保留已播内容并记日志；
 - `volc` 是旧的 v1 整段 HTTP（首块约 1 秒），保留作对比与回退；
+- 声线：电话用 Vivi 2.0（`zh_female_vv_uranus_bigtts`），`--volc-speech-rate 20`
+  让逗号后的停顿更短；温柔小雅在长句里停顿 0.5~0.7 秒，听起来一顿一顿；
 - 电话链路把 `qq_call.tts_url` 指到 `http://127.0.0.1:6140/v1/tts`，
   `qq_voice` 仍走 6130 的 Seed-Audio；
 - systemd 单元示例见 `yunxi-speech-volc.service`。

@@ -498,7 +498,10 @@ class SpeechEngine:
                 "req_params": {
                     "text": text,
                     "speaker": self.args.volc_voice,
-                    "audio_params": {"format": "pcm"},
+                    "audio_params": {
+                        "format": "pcm",
+                        "speech_rate": self.args.volc_speech_rate,
+                    },
                 }
             },
             ensure_ascii=False,
@@ -996,6 +999,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
     )
     parser.add_argument("--volc-resource-id", default="seed-tts-2.0")
+    parser.add_argument(
+        "--volc-speech-rate",
+        type=int,
+        default=0,
+        help="火山语速 -50~100；电话用 20 让节奏更连贯",
+    )
     parser.add_argument(
         "--seed-api-key-file",
         default="",

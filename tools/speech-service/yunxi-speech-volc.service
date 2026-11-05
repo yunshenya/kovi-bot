@@ -16,7 +16,8 @@ ExecStart=/home/ubuntu/yunxi-speech/.venv/bin/python /home/ubuntu/yunxi-speech-v
     --port 6140 \
     --tts-kind volc-stream \
     --volc-key-file /home/ubuntu/.config/yunxi/volc_tts.key \
-    --volc-voice zh_female_wenrouxiaoya_uranus_bigtts \
+    --volc-voice zh_female_vv_uranus_bigtts \
+    --volc-speech-rate 20 \
     --volc-fallback-url http://127.0.0.1:6120/v1/tts
 
 Restart=on-failure
