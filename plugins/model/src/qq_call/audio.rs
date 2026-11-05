@@ -11,6 +11,7 @@
 //! 一起分发，不需要把 libpulse 链接进机器人二进制，也不会让构建多出一套
 //! 系统依赖。
 
+use super::telephony::{TELEPHONY_RATE, TelephonyFilter};
 use crate::config::QqCallConfig;
 use kovi::tokio::io::{AsyncReadExt, AsyncWriteExt};
 use kovi::tokio::process::{Child, ChildStdin, Command};
@@ -132,20 +133,31 @@ pub(crate) struct Playback {
     child: Child,
     stdin: Option<ChildStdin>,
     stderr_tail: Arc<Mutex<String>>,
+    /// 电话音效滤镜；`None` 表示按原样播放（语音消息链路不经过这里）。
+    filter: Option<TelephonyFilter>,
 }
 
 impl Playback {
     /// 以 `sample_rate` 打开播放流。
     ///
     /// 采样率必须用语音服务实际返回的那个（响应头 `X-Sample-Rate`），否则
-    /// 语速和音高都会错。
+    /// 语速和音高都会错。开启电话音效时，滤镜会把音频压成 8 kHz 窄带，
+    /// `pacat` 也就按 8 kHz 打开，省一次重采样。
     pub(crate) fn spawn(config: &QqCallConfig, sample_rate: u32) -> anyhow::Result<Self> {
+        let filter = config
+            .telephony()
+            .then(|| TelephonyFilter::new(sample_rate));
+        let output_rate = if filter.is_some() {
+            TELEPHONY_RATE
+        } else {
+            sample_rate
+        };
         let mut command = Command::new("pacat");
         command
             .arg("--playback")
             .arg("--raw")
             .arg("--format=s16le")
-            .arg(format!("--rate={sample_rate}"))
+            .arg(format!("--rate={output_rate}"))
             .arg("--channels=1")
             .arg(format!("--device={}", config.playback_device()))
             .arg("--client-name=kovi-qq-call-tts")
@@ -170,18 +182,30 @@ impl Playback {
             child,
             stdin: Some(stdin),
             stderr_tail,
+            filter,
         })
     }
 
     /// 写入一段 PCM。调用方可以边合成边写，实现流式播放。
+    ///
+    /// 电话音效的滤波器状态跨块保持，所以分块写与整块写的听感一致。
     pub(crate) async fn write(&mut self, pcm: &[u8]) -> anyhow::Result<()> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(anyhow::anyhow!("播放流已关闭"));
         };
-        stdin
-            .write_all(pcm)
-            .await
-            .map_err(|error| anyhow::anyhow!("写入通话音频失败: {error}"))
+        match self.filter.as_mut() {
+            Some(filter) => {
+                let converted = filter.process(pcm);
+                stdin
+                    .write_all(&converted)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("写入通话音频失败: {error}"))
+            }
+            None => stdin
+                .write_all(pcm)
+                .await
+                .map_err(|error| anyhow::anyhow!("写入通话音频失败: {error}")),
+        }
     }
 
     /// 冲刷并等待播放完成。

@@ -49,6 +49,8 @@ pulse_cookie = "/home/ubuntu/.config/pulse/cookie"
 capture_device = "maibot_qq_speaker.monitor"
 playback_device = "maibot_qq_mic"
 greeting = "喂，我在的，怎么啦？"
+telephony = true
+idle_prompt = "喂？还在吗？"
 allowed_callers = []
 ```
 
@@ -66,6 +68,9 @@ allowed_callers = []
   （540 ms），但实测仍会被“嗯/哎/对”这类接话截停；1.2 秒 + 4 dB 余量只对
   真正持续、清楚的插话生效。被打断的那句话已经写进 surf 历史（模型确实生成过），但对方没听完。
 - **句尾**：12 帧（360 ms）静音就切句；旧实现是 1.2 s，电话里会明显慢半拍。
+- **冷场**：对方超过 `idle_prompt_seconds`（默认 8 s）没说话、她也没在说话时，
+  主动出声一句（默认「喂？还在吗？」），最多 `idle_prompt_max`（默认 2）次；
+  用完就安静等对方开口，不反复追问。`idle_prompt` 留空即关闭。
 - **挂断**：桥的阶段离开 `connected` 即结束；通话超过 `max_call_seconds` 会主动请求
   桥挂断。
 - **工具**：通话回合里她仍能查时间、记忆等；`qq_send_message` 这类发送工具的输出
@@ -91,6 +96,27 @@ allowed_callers = []
 
 ZipVoice 的参考音越长，每次合成越慢（6.8 s 参考音 RTF 升到 ~1.0）；打电话用的参考音
 建议裁到 4~5 秒。`--tts-num-steps 2` 比 4 快一半，音质差异需要自己听一遍再定。
+
+## 电话音效
+
+`telephony = true`（默认）时，播放前在机器人进程内过一条滤镜链：
+
+- 抗混叠低通后重采样到 8 kHz——真电话是窄带，高采样率的清晰合成音反而不像电话；
+- 300 Hz 高通去掉低频隆隆声；
+- -18 dBFS、3:1 的轻压缩，让轻声和大声更接近真人的电话音量；
+- 混入 -50 dBFS 白噪，模拟线路底噪。
+
+整条链是 Rust 实现，不引入 sox/ffmpeg，`pacat` 直接按 8 kHz 打开。语音消息
+（`qq_send_voice`）不经过这条链，仍然是全带宽。
+
+代价是清晰度下降——这是刻意的（更像电话），但如果你就想听清楚，把 `telephony`
+关掉即可。
+
+## 首包与分句
+
+回复按**第一个句末标点**切成两段：第一段先合成先播，剩下的在播第一段时用独立
+任务并行合成，中间补 120 ms 换气。首包只等一句话而不是等整段；韵律上只在句间
+断一次，不会把逗号念碎。被打断时两段一起停，剩下的合成任务直接取消。
 
 ## 语音消息（`qq_send_voice`）
 

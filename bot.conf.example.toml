@@ -310,6 +310,14 @@ allowed_callers = []
 # 电话里一轮回复的字数上限（长段落没人听）。
 max_reply_chars = 120
 reply_timeout_secs = 30
+# 播放前过电话音效：8 kHz 窄带 + 300–3400 Hz 带通 + 轻压缩 + -50 dBFS 线路底噪。
+# 关掉就按 TTS 原样播放——更清晰，但听起来不像电话。
+telephony = true
+# 对方沉默多久后主动出声；idle_prompt 留空表示不主动出声。
+idle_prompt = "喂？还在吗？"
+idle_prompt_seconds = 8
+# 一通电话里最多主动出声几次；用完就不再打扰。
+idle_prompt_max = 2
 
 [qq_voice]
 # 以 QQ 语音消息的形式说话（qq_send_voice）。默认关闭。

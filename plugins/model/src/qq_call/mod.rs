@@ -15,6 +15,7 @@
 mod audio;
 mod bridge;
 mod session;
+mod telephony;
 mod vad;
 
 use crate::config::QqCallConfig;

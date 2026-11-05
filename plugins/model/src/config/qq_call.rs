@@ -69,6 +69,14 @@ pub struct QqCallConfig {
     max_reply_chars: usize,
     /// 单轮（识别 → 模型 → 合成开始）的超时；超时就让这轮静默失败。
     reply_timeout_secs: u64,
+    /// 播放前是否过电话音效（8 kHz 窄带 + 底噪 + 轻压缩）。
+    telephony: bool,
+    /// 对方沉默多久后主动出声；空字符串表示不主动出声。
+    idle_prompt: String,
+    /// 沉默多少秒后触发 [`Self::idle_prompt`]。
+    idle_prompt_seconds: u64,
+    /// 一通电话里最多主动出声几次。
+    idle_prompt_max: u32,
 }
 
 impl QqCallConfig {
@@ -193,6 +201,22 @@ impl QqCallConfig {
         self.reply_timeout_secs
     }
 
+    pub fn telephony(&self) -> bool {
+        self.telephony
+    }
+
+    pub fn idle_prompt(&self) -> &str {
+        &self.idle_prompt
+    }
+
+    pub fn idle_prompt_seconds(&self) -> u64 {
+        self.idle_prompt_seconds
+    }
+
+    pub fn idle_prompt_max(&self) -> u32 {
+        self.idle_prompt_max
+    }
+
     /// 这个 QQ 号能不能打进来。主管理员永远可以。
     pub fn caller_allowed(&self, caller: i64, main_admin: Option<i64>) -> bool {
         if main_admin == Some(caller) {
@@ -244,6 +268,16 @@ impl QqCallConfig {
             return Err(anyhow::anyhow!(
                 "qq_call.max_reply_chars 必须在 1 到 600 之间"
             ));
+        }
+        if !self.idle_prompt.trim().is_empty() {
+            if !(3..=120).contains(&self.idle_prompt_seconds) {
+                return Err(anyhow::anyhow!(
+                    "qq_call.idle_prompt_seconds 必须在 3 到 120 之间"
+                ));
+            }
+            if self.idle_prompt_max > 10 {
+                return Err(anyhow::anyhow!("qq_call.idle_prompt_max 不能超过 10"));
+            }
         }
         Ok(())
     }
@@ -304,6 +338,11 @@ impl Default for QqCallConfig {
             allowed_callers: Vec::new(),
             max_reply_chars: 120,
             reply_timeout_secs: 30,
+            // 默认开：24 kHz 的清晰合成音直接进麦克风，听起来像在念稿。
+            telephony: true,
+            idle_prompt: "喂？还在吗？".to_string(),
+            idle_prompt_seconds: 8,
+            idle_prompt_max: 2,
         }
     }
 }
@@ -362,5 +401,42 @@ mod tests {
         assert!(config.caller_allowed(7, Some(7)));
         assert!(!config.caller_allowed(9, Some(7)));
         assert!(!config.caller_allowed(9, None));
+    }
+
+    #[test]
+    fn telephony_and_idle_prompt_defaults_are_on() {
+        let config = QqCallConfig::default();
+        assert!(config.telephony(), "电话音效默认开");
+        assert!(!config.idle_prompt().is_empty());
+        assert!(config.idle_prompt_seconds() >= 3);
+        assert!(config.idle_prompt_max() >= 1);
+    }
+
+    #[test]
+    fn idle_prompt_range_is_validated() {
+        let base = QqCallConfig {
+            enabled: true,
+            bridge_token_file: "/tmp/qq-call.token".to_string(),
+            ..QqCallConfig::default()
+        };
+
+        let too_soon = QqCallConfig {
+            idle_prompt_seconds: 1,
+            ..base.clone()
+        };
+        assert!(too_soon.validate().is_err(), "间隔过短应被拒绝");
+
+        let too_many = QqCallConfig {
+            idle_prompt_max: 11,
+            ..base.clone()
+        };
+        assert!(too_many.validate().is_err(), "次数上限过大应被拒绝");
+
+        let disabled = QqCallConfig {
+            idle_prompt: String::new(),
+            idle_prompt_seconds: 1,
+            ..base
+        };
+        assert!(disabled.validate().is_ok(), "关掉冷场后不该再校验间隔");
     }
 }

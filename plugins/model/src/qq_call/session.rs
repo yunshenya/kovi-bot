@@ -139,32 +139,70 @@ pub(crate) async fn run_call(
         kovi::tokio::spawn(async move {
             let mut turns = 0_u32;
             let mut receiver = receiver;
-            while let Some(pcm) = receiver.recv().await {
-                if ended.load(Ordering::Relaxed) {
-                    break;
-                }
-                // 她还在说话/思考时对方又说了几句：不要在下一轮把它们丢掉，
-                // 合成一段再识别，上下文才接得上。
-                let mut merged = pcm;
-                let mut merged_count = 1_usize;
-                while let Ok(next) = receiver.try_recv() {
-                    merged.extend_from_slice(&merge_gap);
-                    merged.extend_from_slice(&next);
-                    merged_count += 1;
-                }
-                if merged_count > 1 {
-                    info!("[qq_call] 合并 {merged_count} 段语音为一个回合");
-                }
-                turns += 1;
-                let runtime = CallRuntime {
-                    speech: &speech,
-                    config: &config,
-                    bridge: &bridge,
-                };
-                if let Err(error) =
-                    respond_once(&runtime, peer, &name, &merged, &barge, &ended).await
-                {
-                    warn!("[qq_call] 第 {turns} 轮失败: {error}");
+            // 冷场提示：对方一直不说话时主动出声，最多 `idle_prompt_max` 次。
+            // 放在回复链里而不是采集链里，是因为这里正好是「没在说话」的位置：
+            // 回复链在 `respond_once` 期间不会走到超时分支。
+            let idle_after = Duration::from_secs(config.idle_prompt_seconds().max(3));
+            let idle_text = config.idle_prompt().trim().to_owned();
+            let idle_max = config.idle_prompt_max();
+            let mut idle_count = 0_u32;
+            let mut idle_deadline = Instant::now() + idle_after;
+            loop {
+                let wait = idle_deadline.saturating_duration_since(Instant::now());
+                match kovi::tokio::time::timeout(wait, receiver.recv()).await {
+                    Ok(Some(pcm)) => {
+                        if ended.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // 她还在说话/思考时对方又说了几句：不要在下一轮把它们丢掉，
+                        // 合成一段再识别，上下文才接得上。
+                        let mut merged = pcm;
+                        let mut merged_count = 1_usize;
+                        while let Ok(next) = receiver.try_recv() {
+                            merged.extend_from_slice(&merge_gap);
+                            merged.extend_from_slice(&next);
+                            merged_count += 1;
+                        }
+                        if merged_count > 1 {
+                            info!("[qq_call] 合并 {merged_count} 段语音为一个回合");
+                        }
+                        turns += 1;
+                        let runtime = CallRuntime {
+                            speech: &speech,
+                            config: &config,
+                            bridge: &bridge,
+                        };
+                        if let Err(error) =
+                            respond_once(&runtime, peer, &name, &merged, &barge, &ended).await
+                        {
+                            warn!("[qq_call] 第 {turns} 轮失败: {error}");
+                        }
+                        // 这一轮可能跑了十几秒；从「她说完」重新起算冷场计时，
+                        // 否则刚挂完一句就立刻追问「还在吗」。
+                        idle_deadline = Instant::now() + idle_after;
+                        idle_count = 0;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        if ended.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if idle_text.is_empty() || idle_count >= idle_max {
+                            // 提示次数用完了：把 deadline 推远，等对方开口或通话结束。
+                            idle_deadline = Instant::now() + Duration::from_secs(3_600);
+                            continue;
+                        }
+                        idle_count += 1;
+                        info!(
+                            "[qq_call] 对方沉默 {}s，主动出声（第 {} 次）",
+                            idle_after.as_secs(),
+                            idle_count
+                        );
+                        if let Err(error) = speak(&speech, &config, &idle_text, &barge).await {
+                            warn!("[qq_call] 冷场提示失败: {error}");
+                        }
+                        idle_deadline = Instant::now() + idle_after;
+                    }
                 }
             }
             turns
@@ -239,7 +277,9 @@ pub(crate) async fn run_call(
 
 /// 回复链共享的服务句柄，避免把三个引用一股脑塞进每个函数参数。
 struct CallRuntime<'a> {
-    speech: &'a SpeechClient,
+    /// 用 `Arc` 而不是 `&SpeechClient`：分句流水线要把「合成下一句」交给
+    /// 独立任务，任务必须能拿到 `'static` 的所有权。
+    speech: &'a Arc<SpeechClient>,
     config: &'a QqCallConfig,
     bridge: &'a Arc<BridgeClient>,
 }
@@ -285,8 +325,11 @@ async fn respond_once(
 }
 
 /// 合成并播放一段话。对方开口时中断播放。
+///
+/// 长回复走「首句优先」：第一句先合成先播，剩下的在播第一句时并行合成。
+/// 这样首包只等一句话，而不是等整段；句间再补一点停顿，听感反而更像换气。
 async fn speak(
-    speech: &SpeechClient,
+    speech: &Arc<SpeechClient>,
     config: &QqCallConfig,
     text: &str,
     barge: &AtomicBool,
@@ -296,6 +339,66 @@ async fn speak(
         return Ok(());
     }
     barge.store(false, Ordering::Relaxed);
+    let (first, rest) = split_first_sentence(text);
+    if rest.is_empty() {
+        return speak_whole(speech, config, text, barge).await;
+    }
+
+    let mut first_stream = speech
+        .synthesize(first)
+        .await
+        .map_err(|error| anyhow::anyhow!("合成失败: {error}"))?;
+    let rate = first_stream.sample_rate();
+    let mut playback = Playback::spawn(config, rate)
+        .map_err(|error| anyhow::anyhow!("无法播放合成音频: {error}"))?;
+
+    // 先挂上「合成剩下的」，再去播第一句：并行的部分越大，首包优势越明显。
+    let rest_task = {
+        let speech = Arc::clone(speech);
+        let rest = rest.to_owned();
+        kovi::tokio::spawn(async move { speech.synthesize(&rest).await })
+    };
+    if let Err(error) = pump(&mut playback, &mut first_stream, barge).await {
+        rest_task.abort();
+        return Err(error);
+    }
+    if barge.load(Ordering::Relaxed) {
+        rest_task.abort();
+        playback.interrupt().await;
+        return Ok(());
+    }
+
+    // 句间换气。真人说完一句会停一百多毫秒，不是无缝连读。
+    playback
+        .write(&silence_pcm(rate, SENTENCE_GAP_MS))
+        .await
+        .map_err(|error| anyhow::anyhow!("写入句间停顿失败: {error}"))?;
+    let mut rest_stream = match rest_task.await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(error),
+        Err(error) => return Err(anyhow::anyhow!("合成剩余部分失败: {error}")),
+    };
+    if let Err(error) = pump(&mut playback, &mut rest_stream, barge).await {
+        playback.interrupt().await;
+        return Err(error);
+    }
+    if barge.load(Ordering::Relaxed) {
+        playback.interrupt().await;
+        return Ok(());
+    }
+    playback
+        .finish()
+        .await
+        .map_err(|error| anyhow::anyhow!("播放收尾失败: {error}"))
+}
+
+/// 单段合成：整句一次请求，边收边播。
+async fn speak_whole(
+    speech: &SpeechClient,
+    config: &QqCallConfig,
+    text: &str,
+    barge: &AtomicBool,
+) -> anyhow::Result<()> {
     let mut stream = speech
         .synthesize(text)
         .await
@@ -303,10 +406,26 @@ async fn speak(
     let rate = stream.sample_rate();
     let mut playback = Playback::spawn(config, rate)
         .map_err(|error| anyhow::anyhow!("无法播放合成音频: {error}"))?;
+    pump(&mut playback, &mut stream, barge).await?;
+    if barge.load(Ordering::Relaxed) {
+        playback.interrupt().await;
+        return Ok(());
+    }
+    playback
+        .finish()
+        .await
+        .map_err(|error| anyhow::anyhow!("播放收尾失败: {error}"))
+}
+
+/// 把一条合成流写进播放流，直到读完或被打断。
+async fn pump(
+    playback: &mut Playback,
+    stream: &mut crate::speech::SpeechStream,
+    barge: &AtomicBool,
+) -> anyhow::Result<()> {
     loop {
         if barge.load(Ordering::Relaxed) {
             info!("[qq_call] 对方插话，打断播放");
-            playback.interrupt().await;
             return Ok(());
         }
         match stream
@@ -318,13 +437,33 @@ async fn speak(
                 .write(&chunk)
                 .await
                 .map_err(|error| anyhow::anyhow!("写入播放流失败: {error}"))?,
-            None => break,
+            None => return Ok(()),
         }
     }
-    playback
-        .finish()
-        .await
-        .map_err(|error| anyhow::anyhow!("播放收尾失败: {error}"))
+}
+
+/// 句间停顿长度。
+const SENTENCE_GAP_MS: u32 = 120;
+
+/// 生成一段静音 PCM（单声道 S16LE）。
+fn silence_pcm(sample_rate: u32, millis: u32) -> Vec<u8> {
+    let samples = sample_rate as usize * millis as usize / 1_000;
+    vec![0_u8; samples * 2]
+}
+
+/// 在第一句结束处切开。只认句末标点，不切逗号——逗号切开会毁掉韵律。
+///
+/// 连续的句末标点（`……`、`！？`）一起归第一句，避免把半截标点念成一句。
+fn split_first_sentence(text: &str) -> (&str, &str) {
+    let mut cut = None;
+    for (index, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '…' | '；' | ';' | '\n') {
+            cut = Some(index + ch.len_utf8());
+        } else if let Some(position) = cut {
+            return (text[..position].trim(), text[position..].trim());
+        }
+    }
+    (text.trim(), "")
 }
 
 /// 按字符数截断，不切坏 UTF-8。
@@ -409,5 +548,44 @@ mod tests {
     fn speech_text_falls_back_to_comma_then_hard_cut() {
         assert_eq!(super::for_speech("前面很长很长，后面", 7), "前面很长很长，");
         assert_eq!(super::for_speech("没有标点的一句话", 4), "没有标点");
+    }
+
+    #[test]
+    fn first_sentence_splits_at_sentence_end() {
+        assert_eq!(
+            super::split_first_sentence("你好呀。今天怎么样？"),
+            ("你好呀。", "今天怎么样？")
+        );
+        assert_eq!(
+            super::split_first_sentence("好！？真的吗"),
+            ("好！？", "真的吗"),
+            "连续句末标点应一起归第一句"
+        );
+    }
+
+    #[test]
+    fn first_sentence_keeps_single_sentence_whole() {
+        assert_eq!(
+            super::split_first_sentence("没有句末标点的一句话"),
+            ("没有句末标点的一句话", "")
+        );
+        assert_eq!(super::split_first_sentence("……"), ("……", ""));
+        assert_eq!(super::split_first_sentence(""), ("", ""));
+    }
+
+    #[test]
+    fn first_sentence_does_not_split_at_commas() {
+        assert_eq!(
+            super::split_first_sentence("先说一句，再说一句。然后"),
+            ("先说一句，再说一句。", "然后")
+        );
+    }
+
+    #[test]
+    fn first_sentence_treats_newline_as_end() {
+        assert_eq!(
+            super::split_first_sentence("第一行\n第二行"),
+            ("第一行", "第二行")
+        );
     }
 }
