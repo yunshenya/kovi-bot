@@ -18,7 +18,7 @@ use crate::js::Val;
 use crate::md_to_plain::truncate_text;
 use crate::memory_card::iso;
 use crate::qq_port::{DeliverResult, Outbound, QqPort};
-use crate::send::single_line_for_qq;
+use crate::send::{single_line_for_qq, strip_history_markers};
 use crate::tools;
 
 #[derive(Clone, Debug)]
@@ -304,7 +304,10 @@ async fn drain_sticker<Q: QqPort>(
     match receipt {
         DeliverResult::Unsupported => DrainEffect::Unchanged,
         DeliverResult::Sent { message_id } => {
-            let text = format!("[表情包:{label}]");
+            // 历史里只留中性标记：`[表情包:{label}]` 这种带标签的写法会被模型当成
+            // “发表情”的语法照着写进正文（2026-11-05 09:44 的泄漏）。标签留在
+            // `sticker.desc` 里，审计和以后要读的人仍然拿得到。
+            let text = "[表情]".to_string();
             let extra = Val::obj().with(
                 "sticker",
                 Val::obj()
@@ -486,7 +489,13 @@ pub(crate) async fn deliver_relay<Q: QqPort>(
     now: f64,
 ) -> Result<Option<i64>, String> {
     // 代发同样压成单行：群里的空行一样会渲染成缺口。
-    let clean = tools::redact(host, &single_line_for_qq(&Val::str(text)));
+    // 历史标记（`[表情包:…]` / `[图片]` / `[引用 …]`）不是台词，先剥掉；
+    // 剥完为空说明这次代发只有标记、没有可发的内容。
+    let text = strip_history_markers(text);
+    if text.is_empty() {
+        return Err("代发正文里只有 [表情包:…] 这类历史标记，没有可发送的话".into());
+    }
+    let clean = tools::redact(host, &single_line_for_qq(&Val::str(text.as_str())));
     let receipt = qq
         .deliver(&Outbound::Text {
             key: target.to_string(),

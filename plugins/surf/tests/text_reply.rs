@@ -309,3 +309,142 @@ async fn an_empty_turn_sends_nothing_and_keeps_the_unread() {
     assert!(sent_texts(&port).is_empty());
     assert_eq!(unread_len(&host, &key).await, 1, "没说话就不该把未读标掉");
 }
+
+/// 模型把 `[表情包:…]` 当成“发表情”的语法写进正文时，标记不能当台词发出去。
+/// 真实事故：2026-11-05 09:44 group:641996763，那一轮 `tool_calls=0`，
+/// 整行 `[表情包:灰棕发兽耳少女死鱼眼面无表情] 乱说的…` 被当成文本发进了群。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_the_model_wrote_itself_is_not_sent_as_text() {
+    let mut host = host();
+    let (key, prompt, now) = wake(&mut host, "在吗");
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let mut completer = Scripted {
+        turns: vec![text_only(
+            "[表情包:灰棕发兽耳少女死鱼眼面无表情] 乱说的那就等小猫修好了再看呗",
+        )],
+    };
+    let report = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(sent_texts(&port), ["乱说的那就等小猫修好了再看呗"]);
+}
+
+/// 只有标记、没有台词：不发明空气泡，也不算“这一轮已经开过口”。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_only_reply_sends_nothing() {
+    let mut host = host();
+    let (key, prompt, now) = wake(&mut host, "在吗");
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let mut completer = Scripted {
+        turns: vec![text_only("[表情包:猫耳害羞趴趴]")],
+    };
+    let report = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert!(sent_texts(&port).is_empty(), "只有标记时不该发消息");
+}
+
+/// 真表情发送成功后，历史里只留中性标记 `[表情]`。带标签的
+/// `[表情包:{label}]` 会被模型当成可照抄的语法（上一条测试守的就是这个后果）。
+/// 标签仍然留在 `sticker.desc` 里。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_sticker_is_recorded_as_a_neutral_marker() {
+    let mut host = host();
+    host.stickers = vec![
+        Val::obj()
+            .with("id", "s1")
+            .with("no", 1.0)
+            .with("desc", "猫耳害羞趴趴")
+            .with("file", "base64://QUJD"),
+    ];
+    let (key, prompt, now) = wake(&mut host, "来张表情");
+    let tok = token(&host, &key);
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let mut completer = Scripted {
+        turns: vec![
+            Completion {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "1".into(),
+                    name: "qq_send_sticker".into(),
+                    arguments: json!({"key": key, "token": tok, "stickerId": "#01"}),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            },
+            text_only("怎么样"),
+        ],
+    };
+    let report = run(
+        &mut host,
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert!(
+        port.sent
+            .iter()
+            .any(|item| matches!(item, Outbound::Sticker { .. })),
+        "表情没走 sticker 投递：{:?}",
+        port.sent
+    );
+    let recent = host.conversations.get(&key).unwrap().get("recentMessages");
+    let texts: Vec<String> = recent
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.get("text").to_string_or_empty())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "[表情]"),
+        "表情历史应当记成中性标记：{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("表情包")),
+        "历史里不该再出现可照抄的 [表情包:标签]：{texts:?}"
+    );
+    let sticker = recent
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m.get("text").to_string_or_empty() == "[表情]")
+        .unwrap();
+    assert_eq!(
+        sticker.get("sticker").get("desc").to_string_or_empty(),
+        "猫耳害羞趴趴"
+    );
+}

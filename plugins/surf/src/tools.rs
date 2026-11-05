@@ -22,7 +22,7 @@ use crate::memory_card::iso;
 use crate::model_view::compact_model_message;
 use crate::pacing;
 use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
-use crate::send::compute_gaps_v2;
+use crate::send::{compute_gaps_v2, strip_history_markers};
 use crate::sensitive::is_sensitive;
 use crate::slang::{self, normalize_slang_entry};
 use crate::token_guard;
@@ -994,6 +994,19 @@ async fn send_messages<Q: QqPort>(
     let messages = parse_messages(args.get("messages"));
     if let Err(err) = check_texts(&messages) {
         return err;
+    }
+    // 正文里混进来的历史标记（`[表情包:…]` / `[图片]` / `[引用 …]`）不是台词：剥掉再发。
+    // 一条不剩说明模型只写了标记、没有真要说的内容（2026-11-05 09:44 那次泄漏就是
+    // 这样被当成正文发进群的），报错让它改用 qq_send_sticker，而不是发一条假标记。
+    let messages: Vec<String> = messages
+        .into_iter()
+        .map(|message| strip_history_markers(&message))
+        .filter(|message| !message.is_empty())
+        .collect();
+    if messages.is_empty() {
+        return ToolOutcome::err(
+            "正文里只有 [表情包:…] 这类历史标记，没有真正要说的话；发表情请单独调用 qq_send_sticker",
+        );
     }
     if key.starts_with("private:") && !args.get("atUserId").to_string_or_empty().trim().is_empty() {
         return ToolOutcome::err("私聊不需要 @");

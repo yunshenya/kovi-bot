@@ -27,6 +27,27 @@ pub fn single_line_for_qq(s: &Val) -> String {
     js::trim(&js::replace_all(&SPACES_RE, &s, " ")).to_string()
 }
 
+/// 历史渲染给媒体和引用用的标记：`[图片]`、`[表情]`、`[表情包:标签]`、`[表情12]`、
+/// `[转发消息 id=…]`、`[引用 甲：“…”]`。
+///
+/// 这些标记只该出现在**给模型的上下文**里。模型偶尔会把它们当成“发表情 / 引用”的
+/// 语法直接写进正文：2026-11-05 09:44 群里出现过一次
+/// `[表情包:灰棕发兽耳少女死鱼眼面无表情] 乱说的…`，那一轮 `tool_calls=0`，
+/// 整行都是模型自己写的文本，于是标记原样发到了群里。
+static HISTORY_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    js::regex(
+        r"(?:\[引用[^\[\]\n]{0,40}：“[^”\n]{0,300}”\]|\[\s*(?:表情包(?::[^\[\]\n]{0,40})?|表情(?::[^\[\]\n]{0,40}|\d{0,3})|图片|语音|视频|文件[^\[\]\n]{0,60}|转发消息[^\[\]\n]{0,60}|卡片消息)\s*\])",
+        "g",
+    )
+});
+
+/// 剥掉正文里混进来的历史标记，只删标记本身、保留它前后的台词。
+/// 剥完为空说明这条本来就只有标记，调用方不该再把它发出去。
+pub fn strip_history_markers(s: &str) -> String {
+    let stripped = js::replace_all(&HISTORY_MARKER_RE, s, "");
+    js::trim(&stripped).to_string()
+}
+
 fn u16s(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -225,6 +246,42 @@ mod tests {
     #[test]
     fn single_line() {
         assert_eq!(single_line_for_qq(&Val::str("  a \n  b\n\nc  ")), "a b c");
+    }
+
+    #[test]
+    fn strips_history_markers_but_keeps_the_line() {
+        // 2026-11-05 09:44 真实泄漏的那一行：标记是模型自己写的，后面才是台词。
+        assert_eq!(
+            strip_history_markers(
+                "[表情包:灰棕发兽耳少女死鱼眼面无表情] 乱说的那就等小猫修好了再看呗，反正也不急"
+            ),
+            "乱说的那就等小猫修好了再看呗，反正也不急"
+        );
+        assert_eq!(strip_history_markers("[图片]看这个"), "看这个");
+        assert_eq!(strip_history_markers("[表情][表情12] 在吗"), "在吗");
+        assert_eq!(strip_history_markers("[引用 甲：“原文”] 收到"), "收到");
+        assert_eq!(
+            strip_history_markers("[转发消息 id=88] [卡片消息] 你看"),
+            "你看"
+        );
+    }
+
+    #[test]
+    fn marker_only_text_becomes_empty() {
+        assert_eq!(strip_history_markers("[表情包:猫耳害羞趴趴]"), "");
+        assert_eq!(strip_history_markers(" [图片] "), "");
+    }
+
+    #[test]
+    fn ordinary_brackets_survive() {
+        assert_eq!(
+            strip_history_markers("第[1]条说得很清楚"),
+            "第[1]条说得很清楚"
+        );
+        assert_eq!(
+            strip_history_markers("关键词[重点]在这里"),
+            "关键词[重点]在这里"
+        );
     }
 
     #[test]
