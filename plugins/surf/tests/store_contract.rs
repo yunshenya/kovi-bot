@@ -578,3 +578,70 @@ async fn opening_a_session_backfills_records_that_never_reached_the_card() {
     assert_eq!(stats_left, 0, "补写后统计文件作废，交给累计量重建");
     db.drop_schema().await;
 }
+
+/// 主人的私聊记录只有 `owner_related` 这一列知道「这是主人」；记录 JSON 里没有
+/// owner 标签。不把它并进 tags，卡片的「和主人」分区永远是空的，淘汰时也不会
+/// 豁免——线上 27 条主人记录就是这样一条都没露面。
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_related_records_reach_the_owner_section() {
+    use surf::persona::RolePack;
+    use surf::pg::session::Session;
+    use surf::rng::SeqRng;
+
+    let Some(db) = common::test_db("owner_tag").await else {
+        return;
+    };
+    pg::migrate(&db.pool).await.expect("migrate");
+    let character = RolePack::yunxi().id.clone();
+    let text = "主人说他明天要出差";
+    let record = serde_json::json!({
+        "id": "kovi_owner",
+        "text": text,
+        "platform": "qq",
+        "scope": "qq",
+        "kind": "event",
+        "createdAt": "2026-11-01T00:00:00.000Z",
+    });
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(
+        "INSERT INTO surf_memory_records
+             (character_id, id, scope, text, importance, clarity, owner_related, created_at, record, origin)
+         VALUES ($1, 'kovi_owner', 'qq', $2, 50, 'vivid', true, NOW(), $3, 'surf')",
+    )
+    .bind(&character)
+    .bind(text)
+    .bind(sqlx_core::types::Json(&record))
+    .execute(&db.pool)
+    .await
+    .expect("seed owner record");
+
+    let session = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![])),
+    )
+    .await
+    .expect("open");
+    drop(session);
+
+    let card: String = sqlx_core::query_scalar::query_scalar::<sqlx_postgres::Postgres, String>(
+        "SELECT content FROM surf_memory_files WHERE character_id = $1 AND file = 'memory-card.json'",
+    )
+    .bind(&character)
+    .fetch_one(&db.pool)
+    .await
+    .expect("card written");
+    let parsed: serde_json::Value = serde_json::from_str(&card).expect("card json");
+    let entry = parsed["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .find(|r| r["text"] == text)
+        .expect("owner record folded into the card");
+    let tagged = entry["tags"]
+        .as_array()
+        .expect("tags")
+        .iter()
+        .any(|tag| tag == "owner");
+    assert!(tagged, "主人记录必须带上 owner 标签：{entry}");
+    db.drop_schema().await;
+}

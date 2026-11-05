@@ -657,15 +657,32 @@ fn parse_at(v: &Val) -> f64 {
 }
 
 async fn load_records(pool: &PgPool, character: &str) -> Result<Vec<Val>, sqlx_core::Error> {
-    let rows: Vec<(Json<serde_json::Value>,)> = query_as(
-        "SELECT record FROM surf_memory_records WHERE character_id = $1 ORDER BY created_at ASC, id ASC",
+    let rows: Vec<(Json<serde_json::Value>, bool)> = query_as(
+        "SELECT record, owner_related FROM surf_memory_records
+          WHERE character_id = $1 ORDER BY created_at ASC, id ASC",
     )
     .bind(character)
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(Json(v),)| Val::from_json(&v))
+        .map(|(Json(v), owner_related)| {
+            let mut record = Val::from_json(&v);
+            // 记录里的 JSON 不带 owner 标签，只有这一列知道；不打上去，「和主人」
+            // 分区就是空的（卡片分区和淘汰豁免都看标签）。
+            if owner_related {
+                let mut tags: Vec<Val> = record
+                    .get("tags")
+                    .as_array()
+                    .map(|tags| tags.to_vec())
+                    .unwrap_or_default();
+                if !tags.iter().any(|tag| tag.to_js_string() == "owner") {
+                    tags.push(Val::str("owner"));
+                    record.set("tags", Val::Arr(tags));
+                }
+            }
+            record
+        })
         .collect())
 }
 

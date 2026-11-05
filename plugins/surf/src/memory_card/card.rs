@@ -945,12 +945,13 @@ pub(crate) fn add_memory_record_inner(
         let mut removable: Vec<Val> = records(card)
             .iter()
             .filter(|item| {
+                // 和主人的记忆永远不参与淘汰：卡片自己的规则就写着「和主人的
+                // 记忆最重要」，不该因为它分低就被群聊挤出去。
                 !item.get("pinned").truthy()
                     && !item.get("isInitial").truthy()
-                    && !(as_array(item.get("tags"))
+                    && !as_array(item.get("tags"))
                         .iter()
                         .any(|t| t.to_js_string() == "owner")
-                        && item.get("importance").to_number() >= cfg.min_owner_importance)
             })
             .cloned()
             .collect();
@@ -2104,6 +2105,47 @@ mod tests {
     fn ingest(card: &mut Val, items: &[Val], now: f64) -> Val {
         let lines = Val::Arr(items.iter().map(|i| Val::str(i.to_json_string())).collect());
         ingest_inbox_lines(card, &lines, &cfg(), now)
+    }
+
+    #[test]
+    fn owner_records_survive_the_record_cap_even_when_they_score_low() {
+        let mut card = create_empty_card(NOW);
+        // maxRecords 的下限钳在 100，想试淘汰只能凑够这个量。
+        let cfg = Val::obj().with("maxRecords", 100.0);
+        let normal = |i: i64| {
+            Val::obj()
+                .with("text", format!("群里聊的第 {i} 条，内容够长够有信息量"))
+                .with("createdAt", NOW - (200 - i) as f64 * 60_000.0)
+        };
+        for i in 0..60 {
+            add_memory_record(&mut card, &normal(i), &cfg, NOW);
+        }
+        // 主人这条又短又旧：按重要度和时间排序它都该先被淘汰，而且它不是第一条
+        // （首条会被 isInitial 保护，那样测不出淘汰规则）。
+        add_memory_record(
+            &mut card,
+            &Val::obj()
+                .with("source", "qq-owner")
+                .with("text", "嗯")
+                .with("isOwner", true)
+                // 手动压到 1 分：保证它是全场最低分，旧规则下第一个被淘汰。
+                .with("manualImportance", 1.0)
+                .with("createdAt", NOW - 150.0 * 60_000.0),
+            &cfg,
+            NOW,
+        );
+        for i in 60..110 {
+            add_memory_record(&mut card, &normal(i), &cfg, NOW);
+        }
+        let texts: Vec<String> = records(&card)
+            .iter()
+            .map(|r| r.get("text").to_js_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "嗯"),
+            "和主人的记忆不该被上限挤掉：{texts:?}"
+        );
+        assert!(records(&card).len() <= 100, "{}", texts.len());
     }
 
     fn by_text(card: &Val, t: &str) -> Val {
