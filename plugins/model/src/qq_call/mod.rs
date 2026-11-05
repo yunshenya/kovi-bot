@@ -22,12 +22,20 @@ use crate::config::QqCallConfig;
 pub(crate) use bridge::BridgeClient;
 use bridge::CallPhase;
 use kovi::tokio::time::{Duration, sleep};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::{info, warn};
 
 /// 桥离线时重复日志的最短间隔，避免每 500 ms 刷一行。
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 桥客户端句柄：通话监管任务与「主动拨号」工具共用同一份。
+static BRIDGE: OnceLock<Arc<BridgeClient>> = OnceLock::new();
+
+/// 当前桥客户端。通话未启用、或初始化失败时为 `None`。
+pub(crate) fn bridge() -> Option<Arc<BridgeClient>> {
+    BRIDGE.get().cloned()
+}
 
 /// 启动通话监管任务。配置关闭时什么都不做。
 pub(crate) fn spawn(main_admin: Option<i64>) {
@@ -36,6 +44,16 @@ pub(crate) fn spawn(main_admin: Option<i64>) {
         info!("[qq_call] 未启用");
         return;
     }
+    let bridge = match BridgeClient::new(&config) {
+        Ok(bridge) => Arc::new(bridge),
+        Err(error) => {
+            // 桥客户端初始化失败（多半是 token 没配）时不要注册半成品：
+            // 主动拨号工具拿不到句柄会如实回「不在通话中」。
+            warn!("[qq_call] 无法初始化通话桥客户端: {error}");
+            return;
+        }
+    };
+    let _ = BRIDGE.set(Arc::clone(&bridge));
     info!(
         "[qq_call] 已启用：桥={} 采集={} 播放={}",
         config.bridge_url(),
@@ -43,14 +61,17 @@ pub(crate) fn spawn(main_admin: Option<i64>) {
         config.playback_device()
     );
     kovi::tokio::spawn(async move {
-        if let Err(error) = supervise(config, main_admin).await {
+        if let Err(error) = supervise(config, bridge, main_admin).await {
             warn!("[qq_call] 监管任务退出: {error}");
         }
     });
 }
 
-async fn supervise(config: QqCallConfig, main_admin: Option<i64>) -> anyhow::Result<()> {
-    let bridge = Arc::new(BridgeClient::new(&config)?);
+async fn supervise(
+    config: QqCallConfig,
+    bridge: Arc<BridgeClient>,
+    main_admin: Option<i64>,
+) -> anyhow::Result<()> {
     let speech = Arc::new(crate::speech::SpeechClient::new(&config)?);
     let config = Arc::new(config);
     if let Err(error) = speech.health().await {

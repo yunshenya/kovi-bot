@@ -447,6 +447,20 @@ async fn query_onebot(bot: &RuntimeBot, query: QqQuery) -> QqAnswer {
 }
 
 impl QqPort for KoviPort {
+    fn dial_call<'a>(&'a mut self, target: i64) -> BoxFuture<'a, DeliverResult> {
+        Box::pin(async move {
+            let Some(bridge) = crate::qq_call::bridge() else {
+                return DeliverResult::Unsupported;
+            };
+            match bridge.dial(target).await {
+                Ok(()) => DeliverResult::Sent { message_id: None },
+                Err(error) => DeliverResult::Failed {
+                    error: error.to_string(),
+                },
+            }
+        })
+    }
+
     fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {
         let bot = Arc::clone(&self.bot);
         if let QqQuery::Image { file, url } = query {

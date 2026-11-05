@@ -89,6 +89,9 @@ impl ToolOutcome {
 /// 电话模式唯一暴露的工具：挂断当前通话。
 pub const CALL_HANGUP_TOOL: &str = "qq_call_hangup";
 
+/// 主动拨号工具：只能打给主人，避免模型把它当骚扰工具。
+pub const CALL_DIAL_TOOL: &str = "qq_call_dial";
+
 /// 电话模式的工具集。除了挂断，聊天/查询/发送工具一律不给模型，
 /// 避免她拿 `qq_close_conversation` 当挂电话用。
 pub fn call_tool_specs() -> Vec<Value> {
@@ -103,6 +106,7 @@ pub fn tool_specs() -> Vec<Value> {
         }
     }
     for name in [
+        CALL_DIAL_TOOL,
         "ask_user_question",
         "todo_write",
         "workshop_open",
@@ -156,6 +160,16 @@ fn schema_of(name: &str) -> Schema {
             "挂断当前 QQ 语音电话。对方说“挂了吧/你挂/挂电话”时调用；调用后通话结束，不要再解释。",
             &[],
             Vec::new(),
+        );
+    }
+    if name == CALL_DIAL_TOOL {
+        return (
+            "主动给主人打一个 QQ 语音电话（只允许主人）。在他说「打给我」、或你想主动找他时调用；拨号后等对方接听，不要连续调用。",
+            &["key"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("uin", "integer", "要拨打的 QQ 号；省略时打给主人"),
+            ],
         );
     }
     let common = vec![
@@ -563,6 +577,39 @@ async fn hangup_call<Q: QqPort>(qq: &mut Q) -> ToolOutcome {
     }
 }
 
+async fn dial_call_tool<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    let owner = host.cfg.owner_qq.trim();
+    let owner_id = owner.parse::<i64>().unwrap_or(0);
+    if owner_id <= 0 {
+        return ToolOutcome::err("还没有配置主人 QQ，不能拨号。");
+    }
+    let raw = args.get("uin").to_number();
+    let target = if raw.is_finite() && raw > 0.0 {
+        raw as i64
+    } else {
+        owner_id
+    };
+    if target != owner_id {
+        return ToolOutcome::err("这个工具只能打给主人。");
+    }
+    match qq.dial_call(target).await {
+        crate::qq_port::DeliverResult::Sent { .. } => ToolOutcome::from_parts(
+            Val::obj()
+                .with("ok", true)
+                .with("message", "正在拨号，等对方接听。"),
+            false,
+            false,
+            false,
+        ),
+        crate::qq_port::DeliverResult::Unsupported => {
+            ToolOutcome::err("当前没有可用的通话桥，无法拨号。")
+        }
+        crate::qq_port::DeliverResult::Failed { error } => {
+            ToolOutcome::err(format!("拨号失败：{error}"))
+        }
+    }
+}
+
 async fn dispatch<Q: QqPort>(
     host: &mut Host,
     store: Option<&mut dyn MemoryCardStore>,
@@ -593,6 +640,7 @@ async fn dispatch<Q: QqPort>(
     let args = Val::from_json(args);
     match name {
         CALL_HANGUP_TOOL => hangup_call(qq).await,
+        CALL_DIAL_TOOL => dial_call_tool(host, qq, &args).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -4673,6 +4721,69 @@ mod tests {
     use crate::qq_port::MapPort;
     use crate::rng::SeqRng;
     use crate::rollout::RolloutStage;
+
+    /// 记录拨号目标的测试端口；只实现 query 与 dial。
+    #[derive(Default)]
+    struct DialPort {
+        dialed: Vec<i64>,
+    }
+
+    impl crate::qq_port::QqPort for DialPort {
+        fn query<'a>(
+            &'a mut self,
+            _query: crate::qq_port::QqQuery,
+        ) -> crate::qq_port::BoxFuture<'a, crate::qq_port::QqAnswer> {
+            Box::pin(async { crate::qq_port::QqAnswer::Missing })
+        }
+
+        fn dial_call<'a>(
+            &'a mut self,
+            target: i64,
+        ) -> crate::qq_port::BoxFuture<'a, crate::qq_port::DeliverResult> {
+            self.dialed.push(target);
+            Box::pin(async { crate::qq_port::DeliverResult::Sent { message_id: None } })
+        }
+    }
+
+    #[test]
+    fn dial_tool_is_offered_and_allowed() {
+        assert!(crate::allowlist::is_allowed(super::CALL_DIAL_TOOL));
+        let specs = super::tool_specs();
+        let dial = specs
+            .iter()
+            .find(|spec| spec["function"]["name"] == super::CALL_DIAL_TOOL)
+            .expect("应提供拨号工具");
+        assert!(
+            dial["function"]["parameters"]["properties"]
+                .get("uin")
+                .is_some(),
+            "拨号工具应带 uin 参数"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_tool_only_dials_the_owner() {
+        let host = owner_host();
+        let mut port = DialPort::default();
+        let ok =
+            super::dial_call_tool(&host, &mut port, &Val::obj().with("uin", Val::Num(7.0))).await;
+        assert!(!ok.is_error, "打给主人应被接受：{:?}", ok.value);
+        assert_eq!(port.dialed, vec![7]);
+
+        let denied =
+            super::dial_call_tool(&host, &mut port, &Val::obj().with("uin", Val::Num(8.0))).await;
+        assert!(denied.is_error);
+        assert!(
+            denied
+                .value
+                .get("error")
+                .to_string_or_empty()
+                .contains("主人"),
+            "非主人应被明确拒绝：{:?}",
+            denied.value
+        );
+        assert_eq!(port.dialed, vec![7], "被拒绝的号码不该产生拨号");
+    }
 
     fn host() -> Host {
         let pack = RolePack::yunxi();

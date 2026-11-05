@@ -120,6 +120,12 @@ pub trait QqPort: Send {
         Box::pin(async { DeliverResult::Unsupported })
     }
 
+    /// 主动拨出语音电话。默认端口没有通话能力，返回 `Unsupported`。
+    fn dial_call<'a>(&'a mut self, target: i64) -> BoxFuture<'a, DeliverResult> {
+        let _ = target;
+        Box::pin(async { DeliverResult::Unsupported })
+    }
+
     /// 以语音消息的形式说一句话。合成由宿主完成（端口只负责投递），所以这里
     /// 传的是文本而不是音频字节；默认端口不支持语音。
     fn deliver_voice<'a>(

@@ -130,6 +130,7 @@ pub(crate) struct BridgeClient {
     http: reqwest::Client,
     endpoint: String,
     hangup_endpoint: String,
+    dial_endpoint: String,
     token: String,
     timeout: Duration,
 }
@@ -149,6 +150,7 @@ impl BridgeClient {
             http,
             endpoint: format!("{base}/v1/calls/current"),
             hangup_endpoint: format!("{base}/v1/calls/hangup"),
+            dial_endpoint: format!("{base}/v1/calls/dial"),
             token,
             timeout: Duration::from_secs(config.request_timeout_secs()),
         })
@@ -201,6 +203,31 @@ impl BridgeClient {
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow::anyhow!("通话桥挂断返回 HTTP {}", status.as_u16()));
+        }
+        Ok(())
+    }
+
+    /// 主动拨号。
+    ///
+    /// 桥先解析 uid、再发 AVSDK 的 `StartCall`（cmd 4）；请求成功只代表桥收下了
+    /// 并已发起拨号，是否真的接通以随后轮询到的阶段为准（`ringing` → `connected`）。
+    pub(crate) async fn dial(&self, uin: i64) -> anyhow::Result<()> {
+        let response = self
+            .http
+            .post(&self.dial_endpoint)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", self.token),
+            )
+            .json(&serde_json::json!({ "uin": uin }))
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("通话桥拨号请求失败: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            // 桥的失败响应会带 dialError；只保留状态码，避免把内部信息带进日志。
+            return Err(anyhow::anyhow!("通话桥拨号返回 HTTP {}", status.as_u16()));
         }
         Ok(())
     }
