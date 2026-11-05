@@ -340,18 +340,21 @@ fn prune_visible(visible: Vec<Val>) -> Vec<Val> {
             if text.starts_with("[群印象]") && text.contains("话题：（无）") {
                 continue;
             }
-            let key = dedupe_key(&text);
-            if is_filler(&key) {
-                continue;
+        }
+        let key = dedupe_key(&text);
+        if !protected && is_filler(&key) {
+            continue;
+        }
+        // 重复合并对所有人都生效：主人那边同一条说过两遍，也没必要记两遍。
+        if !key.is_empty()
+            && let Some(&index) = seen.get(&key)
+        {
+            if time_of(record.get("createdAt"), 0.0) > time_of(out[index].get("createdAt"), 0.0) {
+                out[index] = record;
             }
-            if let Some(&index) = seen.get(&key) {
-                // 同一件事重复出现：留最新那条，位置沿用第一次出现的地方。
-                if time_of(record.get("createdAt"), 0.0) > time_of(out[index].get("createdAt"), 0.0)
-                {
-                    out[index] = record;
-                }
-                continue;
-            }
+            continue;
+        }
+        if !key.is_empty() {
             seen.insert(key, out.len());
         }
         out.push(record);
@@ -1191,6 +1194,21 @@ mod tests {
         let out = render_qq(vec![empty, solid]);
         assert!(!out.contains("QQ=1001"), "没有话题的印象是空评价：{out}");
         assert!(out.contains("QQ=1002"), "{out}");
+    }
+
+    #[test]
+    fn repeated_owner_lines_still_collapse_to_one() {
+        let mut first = legacy_record("event", "你好你好", "clear");
+        // 两条不同的记录，内容一样：靠 id 区分，靠去重合并。
+        first.set("id", Val::str("m-old"));
+        first.set("tags", Val::Arr(vec![Val::str("owner")]));
+        first.set("createdAt", Val::Num(NOW - 3.0 * DAY_MS));
+        let mut second = legacy_record("event", "你好你好", "clear");
+        second.set("id", Val::str("m-new"));
+        second.set("tags", Val::Arr(vec![Val::str("owner")]));
+        second.set("createdAt", Val::Num(NOW - 1.0 * DAY_MS));
+        let out = render_qq(vec![first, second]);
+        assert_eq!(out.matches("你好你好").count(), 1, "{out}");
     }
 
     #[test]
