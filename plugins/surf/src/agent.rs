@@ -151,6 +151,8 @@ impl Completer for Scripted {
 pub struct AgentOptions {
     pub max_steps: f64,
     pub max_repeated_errors: f64,
+    /// 电话模式：只暴露挂断工具，避免聊天工具混进通话。
+    pub call_mode: bool,
 }
 
 impl Default for AgentOptions {
@@ -158,6 +160,7 @@ impl Default for AgentOptions {
         Self {
             max_steps: turn_guard::DEFAULT_MAX_STEPS,
             max_repeated_errors: turn_guard::DEFAULT_MAX_REPEATED_ERRORS,
+            call_mode: false,
         }
     }
 }
@@ -235,6 +238,7 @@ struct Drive {
     /// Index of the wake's current user turn. Images fetched mid-turn belong
     /// on that message, not on a history turn or a reminder.
     wake_user: Option<usize>,
+    call_mode: bool,
 }
 
 // 8 个参数：编排入口，多出来的是记忆归档（工具要查档案）。拆成结构体只会
@@ -390,6 +394,7 @@ pub async fn begin_run<Q: QqPort>(
             halt: false,
             sent: false,
             wake_user,
+            call_mode: options.call_mode,
         },
     }
 }
@@ -429,7 +434,11 @@ pub async fn prep_turn<Q: QqPort>(
     }
     let request = CompletionRequest {
         messages: live.state.messages.clone(),
-        tools: tools::tool_specs(),
+        tools: if live.state.call_mode {
+            tools::call_tool_specs()
+        } else {
+            tools::tool_specs()
+        },
     };
     TurnPrep::NeedCompletion {
         request,
@@ -593,8 +602,16 @@ async fn drain_pending<Q: QqPort>(
     while !state.pending_tools.is_empty() {
         let call = state.pending_tools.remove(0);
         log_call(host, &state.key, &state.session_id, &call, now);
-        let outcome =
-            tools::invoke_with_store(host, store, qq, &call.name, &call.arguments, now).await;
+        let outcome = tools::invoke_with_store(
+            host,
+            store,
+            qq,
+            &call.name,
+            &call.arguments,
+            now,
+            state.call_mode,
+        )
+        .await;
         if let Some(until) = outcome.defer_until {
             state.parked_call = Some(call);
             return Some(until);
@@ -694,7 +711,8 @@ async fn send_text_reply<Q: QqPort>(
         return false;
     }
     let args = serde_json::json!({"key": key, "token": token, "messages": text});
-    let outcome = tools::invoke_with_store(host, store, qq, "qq_send_message", &args, now).await;
+    let outcome =
+        tools::invoke_with_store(host, store, qq, "qq_send_message", &args, now, false).await;
     !outcome.is_error && outcome.value.get("sent").to_number() > 0.0
 }
 

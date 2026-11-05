@@ -35,6 +35,7 @@ use surf::qq_port::{self, QqPort, member_count_of, quoted_sender_is_self, reply_
 use surf::rng::SplitMix64;
 use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
+use crate::qq_call::BridgeClient;
 use crate::qq_render::{at_targets, render_segments};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
@@ -534,9 +535,25 @@ async fn flush_prep_terminal(
 #[derive(Default)]
 struct CallPort {
     texts: Vec<String>,
+    bridge: Option<Arc<BridgeClient>>,
 }
 
 impl QqPort for CallPort {
+    fn hangup_call<'a>(&'a mut self) -> qq_port::BoxFuture<'a, qq_port::DeliverResult> {
+        let bridge = self.bridge.clone();
+        Box::pin(async move {
+            match bridge {
+                Some(bridge) => match bridge.hangup().await {
+                    Ok(()) => qq_port::DeliverResult::Sent { message_id: None },
+                    Err(error) => qq_port::DeliverResult::Failed {
+                        error: error.to_string(),
+                    },
+                },
+                None => qq_port::DeliverResult::Unsupported,
+            }
+        })
+    }
+
     fn query<'a>(
         &'a mut self,
         _query: surf::qq_port::QqQuery,
@@ -574,6 +591,7 @@ fn call_system_prompt(max_reply_chars: usize) -> String {
          规则：\n\
          - 不要用括号写动作、神态或舞台说明；它们会被念出来。\n\
          - 不要发 QQ 消息、表情包或戳一戳；你的文字会被直接念给对方听。\n\
+         - 要挂电话时调用 qq_call_hangup；不要回答“我挂不了”。\n\
          - 不要用列表、标题、Markdown 或引用格式。\n\
          - 对方的话来自语音识别，可能有错字或断句错误；按上下文理解，不要纠正对方的用词。\n\
          - 没听清就问一句「啊？你说什么」，不要假装听懂了。"
@@ -584,15 +602,37 @@ fn call_system_prompt(max_reply_chars: usize) -> String {
 ///
 /// 回合期间**不持有会话锁**去做模型请求（和 `drive_chain` 一样），否则一通电话
 /// 会把群聊/私聊的入站全部堵住。
-pub(crate) async fn run_call_turn(peer: i64, name: &str, utterance: &str) -> Option<String> {
+pub(crate) async fn run_call_turn(
+    peer: i64,
+    name: &str,
+    utterance: &str,
+    bridge: &Arc<BridgeClient>,
+) -> Option<String> {
     let config = crate::config::get();
     let call = config.qq_call();
     let key = format!("private:{peer}");
-    let Some(slot) = DriveSlot::acquire(&key) else {
-        warn!("[qq_call] {key} 电话回合跳过：同会话已有回合在跑");
+    let mut attempts = 0_u32;
+    let slot = loop {
+        if let Some(slot) = DriveSlot::acquire(&key) {
+            break Some(slot);
+        }
+        attempts += 1;
+        if attempts >= 15 {
+            break None;
+        }
+        kovi::tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let Some(slot) = slot else {
+        warn!(
+            "[qq_call] {key} 电话回合跳过：同会话已有回合在跑（等待 {} ms）",
+            attempts * 100
+        );
         return None;
     };
-    let mut port = CallPort::default();
+    let mut port = CallPort {
+        texts: Vec::new(),
+        bridge: Some(Arc::clone(bridge)),
+    };
     let timeout = Duration::from_secs(call.reply_timeout_secs().max(1));
     let started = Instant::now();
     let outcome = kovi::tokio::time::timeout(timeout, async {
@@ -633,6 +673,7 @@ pub(crate) async fn run_call_turn(peer: i64, name: &str, utterance: &str) -> Opt
             let options = surf::agent::AgentOptions {
                 // 电话回合只该说一句话；步数留够工具往返，但别让她在电话里跑长任务。
                 max_steps: 12.0,
+                call_mode: true,
                 ..surf::agent::AgentOptions::default()
             };
             let live =

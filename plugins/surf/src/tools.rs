@@ -86,6 +86,15 @@ impl ToolOutcome {
     }
 }
 
+/// 电话模式唯一暴露的工具：挂断当前通话。
+pub const CALL_HANGUP_TOOL: &str = "qq_call_hangup";
+
+/// 电话模式的工具集。除了挂断，聊天/查询/发送工具一律不给模型，
+/// 避免她拿 `qq_close_conversation` 当挂电话用。
+pub fn call_tool_specs() -> Vec<Value> {
+    vec![spec(CALL_HANGUP_TOOL)]
+}
+
 pub fn tool_specs() -> Vec<Value> {
     let mut specs = Vec::new();
     for name in allowlist::SURFCORE_QQ_TOOLS {
@@ -142,6 +151,13 @@ type Prop = (&'static str, &'static str, &'static str);
 type Schema = (&'static str, &'static [&'static str], Vec<Prop>);
 
 fn schema_of(name: &str) -> Schema {
+    if name == CALL_HANGUP_TOOL {
+        return (
+            "挂断当前 QQ 语音电话。对方说“挂了吧/你挂/挂电话”时调用；调用后通话结束，不要再解释。",
+            &[],
+            Vec::new(),
+        );
+    }
     let common = vec![
         ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
         ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
@@ -511,7 +527,7 @@ pub async fn invoke<Q: QqPort>(
     args: &Value,
     now: f64,
 ) -> ToolOutcome {
-    dispatch(host, None, qq, raw_name, args, now).await
+    dispatch(host, None, qq, raw_name, args, now, false).await
 }
 
 /// 带记忆归档访问的分发入口。
@@ -525,8 +541,26 @@ pub async fn invoke_with_store<Q: QqPort>(
     raw_name: &str,
     args: &Value,
     now: f64,
+    call_mode: bool,
 ) -> ToolOutcome {
-    dispatch(host, Some(store), qq, raw_name, args, now).await
+    dispatch(host, Some(store), qq, raw_name, args, now, call_mode).await
+}
+
+async fn hangup_call<Q: QqPort>(qq: &mut Q) -> ToolOutcome {
+    match qq.hangup_call().await {
+        crate::qq_port::DeliverResult::Sent { .. } => ToolOutcome::from_parts(
+            Val::obj().with("ok", true).with("message", "已挂断电话。"),
+            false,
+            false,
+            true,
+        ),
+        crate::qq_port::DeliverResult::Unsupported => {
+            ToolOutcome::err("当前不在通话中，无法挂断。")
+        }
+        crate::qq_port::DeliverResult::Failed { error } => {
+            ToolOutcome::err(format!("挂断失败：{error}"))
+        }
+    }
 }
 
 async fn dispatch<Q: QqPort>(
@@ -536,10 +570,17 @@ async fn dispatch<Q: QqPort>(
     raw_name: &str,
     args: &Value,
     now: f64,
+    call_mode: bool,
 ) -> ToolOutcome {
     let name = allowlist::canonical_name(raw_name);
     if !allowlist::is_allowed(name) {
         return ToolOutcome::err(allowlist::reject_tool(name));
+    }
+    if call_mode && name != CALL_HANGUP_TOOL {
+        return ToolOutcome::err(format!(
+            "电话模式不支持工具 {}；要挂电话请调用 {}。",
+            name, CALL_HANGUP_TOOL
+        ));
     }
     if let Some(detail) = args.get(BAD_ARGUMENTS_KEY).and_then(Value::as_str) {
         return ToolOutcome::err(format!(
@@ -551,6 +592,7 @@ async fn dispatch<Q: QqPort>(
     }
     let args = Val::from_json(args);
     match name {
+        CALL_HANGUP_TOOL => hangup_call(qq).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -5992,5 +6034,29 @@ mod tests {
         .await;
         assert!(!out.is_error, "{:?}", out.value);
         assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+    }
+}
+
+#[cfg(test)]
+mod call_mode_tests {
+    use super::*;
+
+    #[test]
+    fn call_mode_offers_only_the_hangup_tool() {
+        let specs = call_tool_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0]["function"]["name"], CALL_HANGUP_TOOL);
+        let normal = tool_specs();
+        assert!(
+            !normal
+                .iter()
+                .any(|spec| spec["function"]["name"] == CALL_HANGUP_TOOL),
+            "挂断工具不应出现在普通聊天工具集里"
+        );
+    }
+
+    #[test]
+    fn hangup_tool_is_allowed_without_session_key() {
+        assert!(crate::allowlist::is_allowed(CALL_HANGUP_TOOL));
     }
 }

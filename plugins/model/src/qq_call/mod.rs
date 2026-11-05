@@ -18,7 +18,8 @@ mod session;
 mod vad;
 
 use crate::config::QqCallConfig;
-use bridge::{BridgeClient, CallPhase};
+pub(crate) use bridge::BridgeClient;
+use bridge::CallPhase;
 use kovi::tokio::time::{Duration, sleep};
 use std::sync::Arc;
 use std::time::Instant;

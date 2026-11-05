@@ -126,6 +126,7 @@ async fn allow_list_rejects_shell_and_repeated_legacy_reads_stop_the_turn() {
         AgentOptions {
             max_steps: 40.0,
             max_repeated_errors: 3.0,
+            call_mode: false,
         },
     )
     .await

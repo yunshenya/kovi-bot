@@ -127,9 +127,12 @@ pub(crate) async fn run_call(
     }
 
     let (utterances, receiver) = mpsc::channel::<Vec<u8>>(JOB_QUEUE);
+    // 两段语音之间补 200 ms 静音，合并后交给同一次识别。
+    let merge_gap = vec![0u8; (config.capture_sample_rate() as usize * 2) / 5];
     let responder = {
         let config = Arc::clone(&config);
         let speech = Arc::clone(&speech);
+        let bridge = Arc::clone(&bridge);
         let barge = Arc::clone(&barge);
         let ended = Arc::clone(&ended);
         let name = name.clone();
@@ -140,9 +143,26 @@ pub(crate) async fn run_call(
                 if ended.load(Ordering::Relaxed) {
                     break;
                 }
+                // 她还在说话/思考时对方又说了几句：不要在下一轮把它们丢掉，
+                // 合成一段再识别，上下文才接得上。
+                let mut merged = pcm;
+                let mut merged_count = 1_usize;
+                while let Ok(next) = receiver.try_recv() {
+                    merged.extend_from_slice(&merge_gap);
+                    merged.extend_from_slice(&next);
+                    merged_count += 1;
+                }
+                if merged_count > 1 {
+                    info!("[qq_call] 合并 {merged_count} 段语音为一个回合");
+                }
                 turns += 1;
+                let runtime = CallRuntime {
+                    speech: &speech,
+                    config: &config,
+                    bridge: &bridge,
+                };
                 if let Err(error) =
-                    respond_once(&speech, &config, peer, &name, &pcm, &barge, &ended).await
+                    respond_once(&runtime, peer, &name, &merged, &barge, &ended).await
                 {
                     warn!("[qq_call] 第 {turns} 轮失败: {error}");
                 }
@@ -217,18 +237,25 @@ pub(crate) async fn run_call(
     }
 }
 
+/// 回复链共享的服务句柄，避免把三个引用一股脑塞进每个函数参数。
+struct CallRuntime<'a> {
+    speech: &'a SpeechClient,
+    config: &'a QqCallConfig,
+    bridge: &'a Arc<BridgeClient>,
+}
+
 /// 一轮：识别 → 回合 → 播放。
 async fn respond_once(
-    speech: &SpeechClient,
-    config: &QqCallConfig,
+    runtime: &CallRuntime<'_>,
     peer: i64,
     name: &str,
     pcm: &[u8],
     barge: &AtomicBool,
     ended: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let text = speech
-        .transcribe(pcm, config.capture_sample_rate())
+    let text = runtime
+        .speech
+        .transcribe(pcm, runtime.config.capture_sample_rate())
         .await
         .map_err(|error| anyhow::anyhow!("识别失败: {error}"))?;
     let text = text.trim();
@@ -241,19 +268,20 @@ async fn respond_once(
         truncate(text, 120)
     );
 
-    let Some(reply) = crate::surf_entry::run_call_turn(peer, name, text).await else {
+    let Some(reply) = crate::surf_entry::run_call_turn(peer, name, text, runtime.bridge).await
+    else {
         return Ok(());
     };
     if ended.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let reply = for_speech(&reply, config.max_reply_chars());
+    let reply = for_speech(&reply, runtime.config.max_reply_chars());
     info!(
         "[qq_call] 她回（{} 字）: {}",
         reply.chars().count(),
         truncate(&reply, 120)
     );
-    speak(speech, config, &reply, barge).await
+    speak(runtime.speech, runtime.config, &reply, barge).await
 }
 
 /// 合成并播放一段话。对方开口时中断播放。

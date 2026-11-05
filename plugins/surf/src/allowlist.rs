@@ -93,6 +93,7 @@ pub const SAFE_EXACT: &[&str] = &[
     "search_context",
     "acp_status",
     "acp_cache",
+    "qq_call_hangup",
 ];
 
 /// Kovi reminder table. surfcore has no reminder tool; this is the one
