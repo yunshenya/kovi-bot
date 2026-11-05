@@ -81,7 +81,7 @@ SPEECH_MODELS_DIR=~/.local/share/yunxi-speech/models \
   --tts-dir ~/.local/share/yunxi-speech/models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia \
   --tts-vocoder ~/.local/share/yunxi-speech/models/vocos_24khz.onnx \
   --tts-reference-audio ~/.local/share/yunxi-speech/reference.wav \
-  --tts-reference-text "参考音里说的每一个字" \
+  --tts-reference-text-file ~/.local/share/yunxi-speech/reference.txt \
   --port 6120 \
   --say "喂，我在的，怎么啦？" --out /tmp/tts.wav
 
@@ -92,7 +92,7 @@ SPEECH_MODELS_DIR=~/.local/share/yunxi-speech/models \
 ### ZipVoice 的参考音
 
 - 5~15 秒、单人、干净（无背景音乐/混响），16 位 PCM WAV；
-- `--tts-reference-text` 必须和音频里说的**逐字一致**，差一个字音色就会漂；
+- `--tts-reference-text-file`（或 `--tts-reference-text`）必须和音频里说的**逐字一致**，差一个字音色就会漂；
 - 换参考音只改这两个参数，不用动机器人。
 
 参考音本身决定音色上限：温柔、活泼、少女、成熟，选一段你听着舒服的就行。

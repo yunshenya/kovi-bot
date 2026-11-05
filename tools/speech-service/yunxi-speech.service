@@ -29,7 +29,7 @@ ExecStart=/home/ubuntu/yunxi-speech/.venv/bin/python /home/ubuntu/yunxi-speech/s
 #    --tts-dir /home/ubuntu/.local/share/yunxi-speech/models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia \
 #    --tts-vocoder /home/ubuntu/.local/share/yunxi-speech/models/vocos_24khz.onnx \
 #    --tts-reference-audio /home/ubuntu/.local/share/yunxi-speech/reference.wav \
-#    --tts-reference-text "参考音的逐字文本"
+#    --tts-reference-text-file /home/ubuntu/.local/share/yunxi-speech/reference.txt
 
 # 模型加载要几十秒；失败时不要在重启里空转，先把原因留在日志里。
 Restart=on-failure

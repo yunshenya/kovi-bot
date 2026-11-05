@@ -595,6 +595,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tts-num-steps", type=int, default=4, help="ZipVoice 生成步数")
     parser.add_argument("--tts-reference-audio", default="", help="ZipVoice 参考音 WAV")
     parser.add_argument("--tts-reference-text", default="", help="参考音的逐字文本")
+    parser.add_argument(
+        "--tts-reference-text-file", default="", help="从文件读参考音文本（优先于 --tts-reference-text）"
+    )
     parser.add_argument("--pause-ms", type=int, default=180, help="句末停顿")
     parser.add_argument("--clause-pause-ms", type=int, default=80, help="逗号后停顿")
     parser.add_argument("--check", action="store_true", help="只加载模型并打印 health 后退出")
@@ -625,8 +628,12 @@ def main(argv: list[str] | None = None) -> int:
         if not args.tts_reference_audio.strip():
             print("ZipVoice 需要 --tts-reference-audio", file=sys.stderr)
             return 2
+        if args.tts_reference_text_file.strip():
+            args.tts_reference_text = Path(args.tts_reference_text_file).read_text(
+                encoding="utf-8"
+            ).strip()
         if not args.tts_reference_text.strip():
-            print("ZipVoice 需要 --tts-reference-text", file=sys.stderr)
+            print("ZipVoice 需要 --tts-reference-text 或 --tts-reference-text-file", file=sys.stderr)
             return 2
 
     engine = SpeechEngine(args)
