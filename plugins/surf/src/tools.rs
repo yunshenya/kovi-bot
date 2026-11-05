@@ -2086,6 +2086,7 @@ const ACTIVE_WAIT_LEASE_MS: f64 = 15.0 * 60.0 * 1000.0;
 
 struct WaitSpec {
     reply: bool,
+    private: bool,
     timeout: f64,
     quiet_ms: f64,
     started: f64,
@@ -2163,6 +2164,7 @@ fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     };
     let spec = WaitSpec {
         reply,
+        private: key.starts_with("private:"),
         timeout,
         quiet_ms,
         started: now,
@@ -2271,6 +2273,7 @@ fn pending_spec(st: &Val) -> Option<WaitSpec> {
     }
     Some(WaitSpec {
         reply: pending.get("reply").is_true() || pending.get("purpose").as_str() == Some("reply"),
+        private: pending.get("private").is_true(),
         timeout: pending.get("timeoutMs").to_number(),
         quiet_ms: pending.get("quietMs").to_number(),
         started: pending.get("startedAt").to_number(),
@@ -2282,6 +2285,7 @@ fn spec_value(spec: &WaitSpec) -> Val {
     Val::obj()
         .with("purpose", if spec.reply { "reply" } else { "messages" })
         .with("reply", spec.reply)
+        .with("private", spec.private)
         .with("timeoutMs", spec.timeout)
         .with("quietMs", spec.quiet_ms)
         .with("startedAt", spec.started)
@@ -2289,7 +2293,19 @@ fn spec_value(spec: &WaitSpec) -> Val {
 }
 
 fn decide(st: &Val, spec: &WaitSpec, now: f64) -> WaitPlan {
-    let arrived = !messages_after(st, spec.baseline).is_empty();
+    let pending = messages_after(st, spec.baseline);
+    let arrived = !pending.is_empty();
+    // 被叫到名字（@/引用）或被私聊，是硬注意力，不该再等安静窗；
+    // 普通群聊仍然等下一条消息后的自然停顿，避免抢话。
+    if !spec.reply
+        && arrived
+        && (spec.private
+            || pending
+                .iter()
+                .any(|m| m.get("atSelf").is_true() || m.get("quoteTargetIsSelf").is_true()))
+    {
+        return WaitPlan::Ready;
+    }
     let incoming = st.get("lastIncomingAt").to_number();
     let deadline = spec.started + spec.timeout;
     let cap = deadline + spec.quiet_ms + 5_000.0;
@@ -4782,6 +4798,107 @@ mod tests {
         );
         assert_eq!(st.get("pendingWakeReason").to_string_or_empty(), "");
         assert_eq!(st.get("pendingWakeDueAt").to_number(), 0.0);
+    }
+
+    fn wait_spec(reply: bool, private: bool) -> super::WaitSpec {
+        super::WaitSpec {
+            reply,
+            private,
+            timeout: 300_000.0,
+            quiet_ms: 10_000.0,
+            started: 1_793_000_000_000.0,
+            baseline: 0,
+        }
+    }
+
+    #[test]
+    fn direct_address_bypasses_the_wait_quiet_window() {
+        let host = host();
+        let now = 1_793_000_000_000.0;
+        let mut st = crate::social::new_conversation(&host.pack);
+        st.set("lastIncomingAt", Val::Num(now));
+        st.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("seq", 1.0)
+                    .with("isSelf", false)
+                    .with("atSelf", true)
+                    .with("text", "@芸汐 你再加两个"),
+            ]),
+        );
+        assert!(matches!(
+            super::decide(&st, &wait_spec(false, false), now + 1_000.0),
+            super::WaitPlan::Ready
+        ));
+    }
+
+    #[test]
+    fn quote_of_self_bypasses_the_wait_quiet_window() {
+        let host = host();
+        let now = 1_793_000_000_000.0;
+        let mut st = crate::social::new_conversation(&host.pack);
+        st.set("lastIncomingAt", Val::Num(now));
+        st.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("seq", 1.0)
+                    .with("isSelf", false)
+                    .with("quoteTargetIsSelf", true)
+                    .with("text", "这个呢"),
+            ]),
+        );
+        assert!(matches!(
+            super::decide(&st, &wait_spec(false, false), now + 1_000.0),
+            super::WaitPlan::Ready
+        ));
+    }
+
+    #[test]
+    fn ordinary_wait_still_respects_the_quiet_window() {
+        let host = host();
+        let now = 1_793_000_000_000.0;
+        let mut st = crate::social::new_conversation(&host.pack);
+        st.set("lastIncomingAt", Val::Num(now));
+        st.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("seq", 1.0)
+                    .with("isSelf", false)
+                    .with("text", "才三个呀"),
+            ]),
+        );
+        assert!(matches!(
+            super::decide(&st, &wait_spec(false, false), now + 1_000.0),
+            super::WaitPlan::Park { .. }
+        ));
+        assert!(matches!(
+            super::decide(&st, &wait_spec(false, false), now + 10_000.0),
+            super::WaitPlan::Ready
+        ));
+    }
+
+    #[test]
+    fn private_wait_bypasses_the_quiet_window() {
+        let host = host();
+        let now = 1_793_000_000_000.0;
+        let mut st = crate::social::new_conversation(&host.pack);
+        st.set("lastIncomingAt", Val::Num(now));
+        st.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("seq", 1.0)
+                    .with("isSelf", false)
+                    .with("text", "在吗"),
+            ]),
+        );
+        assert!(matches!(
+            super::decide(&st, &wait_spec(false, true), now + 1_000.0),
+            super::WaitPlan::Ready
+        ));
     }
 
     // ------------------------------------------------------------ owner relay
