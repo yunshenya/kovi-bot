@@ -4563,6 +4563,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sent_sticker_records_its_use() {
+        let mut host = host();
+        host.stickers.push(
+            Val::obj()
+                .with("id", "s-1")
+                .with("no", 1.0)
+                .with("desc", "粉发流汗尴尬")
+                .with("url", "https://p.qpic.cn/x.jpg")
+                .with("useCount", 0.0)
+                .with("lastUsedAt", 0.0),
+        );
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        port.receipts
+            .push_back(crate::qq_port::DeliverResult::Sent {
+                message_id: Some(7),
+            });
+        let now = 1_793_000_000_000.0;
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_send_sticker",
+            &serde_json::json!({"key": "group:42", "token": "t", "stickerId": "#01"}),
+            now,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        let entry = &host.stickers[0];
+        assert_eq!(entry.get("useCount").to_number(), 1.0, "发过要计数");
+        assert_eq!(entry.get("lastUsedAt").to_number(), now, "记下最近发送时间");
+        assert!(host.stickers_dirty, "标记脏才会落库");
+    }
+
+    #[tokio::test]
     async fn memory_search_falls_back_to_the_archive_when_facts_are_empty() {
         use crate::store::memory::{InMemoryMemoryCardStore, MemoryCardStore};
         let mut host = host();

@@ -316,6 +316,9 @@ async fn drain_sticker<Q: QqPort>(
             );
             commit_text(host, key, &text, message_id, now, now, Some(extra));
             note_success(host, key);
+            // 记一次使用：排序里靠 useCount / lastUsedAt 给「刚发过的」降权，
+            // 这两个字段以前从来没人写，于是每次都挑中同样的那几张。
+            note_sticker_used(host, &sticker_id, now);
             audit(host, key, "sticker", "sent", &sticker_id, message_id, now);
             rewrite_status(host, key, "sent", None, &[message_id]);
             DrainEffect::Sent {
@@ -329,6 +332,26 @@ async fn drain_sticker<Q: QqPort>(
             DrainEffect::Failed { error, sent: 0.0 }
         }
     }
+}
+
+/// 发送成功后记一次使用，供排序去重（`useCount` 加分、`lastUsedAt` 降权）。
+///
+/// 只标记脏，落库交给会话保存那一侧（`stickers_dirty`）。
+fn note_sticker_used(host: &mut Host, sticker_id: &str, now: f64) {
+    let needle = sticker_id.trim().trim_start_matches('#').to_string();
+    let Some(index) = host.stickers.iter().position(|sticker| {
+        sticker.get("id").to_string_or_empty() == sticker_id.trim()
+            || sticker.get("no").to_js_string() == needle
+            || format!("#{:02}", sticker.get("no").to_number() as i64) == sticker_id.trim()
+    }) else {
+        return;
+    };
+    let entry = &mut host.stickers[index];
+    let used = entry.get("useCount").to_number();
+    let used = if used.is_finite() { used } else { 0.0 };
+    entry.set("useCount", Val::Num(used + 1.0));
+    entry.set("lastUsedAt", Val::Num(now));
+    host.stickers_dirty = true;
 }
 
 fn sticker_payload(host: &Host, sticker_id: &str) -> (Option<String>, Option<String>, String) {
