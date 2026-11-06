@@ -598,7 +598,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         st.get("agentToken").to_js_string()
     );
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
-    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用“一绝/真管用/保证/绝对”这类词。\n\n";
+    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、吐槽、说你自己的判断，或者直接做；别每轮都来一句。\n\n";
     let proactive = "【积极性】不要习惯性潜水：群里有你能接的话题就主动参与，偶尔插一句别人的话题也很正常；只有确实没话可说、对方已明确结束、或长时间没人说话时才潜水。但一段对话有自然终点：双方都收尾时不用硬续，可以安静收尾（qq_close_conversation）——结束不是终止，下次再自然接。\n\n";
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
@@ -819,6 +819,20 @@ mod tests {
         assert!(!prompt.contains("【当前称呼】"), "{prompt}");
         // 没有表情库时不要凭空出现「先想表情」。
         assert!(!prompt.contains("【这一轮先想表情】"), "{prompt}");
+    }
+
+    /// 少说「我记下了 / 收到 / 确实 / 我认 / 这话我信」这类只表态、不接话
+    /// 的口头禅。变异：删掉 `anti` 里的那一句 ⇒ 红。
+    #[test]
+    fn a_wake_tells_her_to_skip_confirmation_plattitudes() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("private:10001", "", &admin));
+        assert!(prompt.contains("少说确认式口头禅"), "{prompt}");
+        assert!(prompt.contains("我记下了"), "{prompt}");
+        assert!(prompt.contains("这话我信"), "{prompt}");
+        assert!(prompt.contains("要接就接具体内容"), "{prompt}");
     }
 
     /// 没人回时不能再补告别语。2026-11-06 08:33/08:35 线上各多发了一条
