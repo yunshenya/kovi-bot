@@ -12,7 +12,7 @@ use surf::pg::session::Session;
 use surf::rng::SeqRng;
 use surf::rollout::RolloutStage;
 use surf::runtime::{Decision, InboundMessage, Kind};
-use surf::social::{export_conversation, export_social_v2};
+use surf::social::{export_conversation, export_social_v2, new_conversation};
 
 fn msg() -> InboundMessage {
     InboundMessage {
@@ -244,5 +244,97 @@ async fn postgres_turn_reloads_and_exports() {
     );
     drop(again);
     drop(session);
+    db.drop_schema().await;
+}
+
+/// 2026-11-06 线上：重启后 08:00 的早安在 host 里新建了空白私聊，回合结束
+/// 一 flush，`surf_conversations.runtime` 里前一晚的记录就被覆盖了。
+/// 后台 tick 必须先载入再规划。
+///
+/// 变异：把 `ensure_conversation_loaded` 改成「直接 new 一个空白」⇒ 第三段红。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_overwrite_the_stored_private_conversation() {
+    let Some(db) = common::test_db("p4_restart").await else {
+        return;
+    };
+    let now = 1_793_000_000_000.0;
+    let key = "private:10001";
+    let slept_at = now - 8.0 * 60.0 * 60_000.0;
+
+    // 上一个进程留下了前一晚的私聊。
+    let mut before = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.9])),
+    )
+    .await
+    .expect("open");
+    before.host.cfg.owner_qq = "10001".into();
+    before.host.cfg.allow_private = vec!["10001".into()];
+    let mut stored = new_conversation(&before.host.pack);
+    stored.set("lastIncomingAt", Val::Num(slept_at));
+    stored.set(
+        "recentMessages",
+        Val::Arr(vec![
+            Val::obj()
+                .with("sender", "主人")
+                .with("plain", "今天怎么不让我早点睡了？")
+                .with("text", "今天怎么不让我早点睡了？")
+                .with("time", slept_at)
+                .with("isOwner", true)
+                .with("isSelf", false),
+        ]),
+    );
+    before.host.conversations.insert(key.into(), stored);
+    before.flush_conversation(key).await.expect("seed");
+    drop(before);
+
+    // 新进程（重启）：host 的会话表是空的，和线上 01:54 重启后一样。
+    let mut restarted = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.9])),
+    )
+    .await
+    .expect("open");
+    restarted.host.cfg.owner_qq = "10001".into();
+    restarted.host.cfg.allow_private = vec!["10001".into()];
+    assert!(!restarted.host.conversations.contains_key(key));
+
+    restarted.hydrate_background_conversations(now).await;
+    let loaded = restarted
+        .host
+        .conversations
+        .get(key)
+        .expect("后台 tick 必须把私聊先载入");
+    assert_eq!(loaded.get("lastIncomingAt").to_number(), slept_at);
+    assert_eq!(
+        loaded
+            .get("recentMessages")
+            .as_array()
+            .map(|messages| messages.len()),
+        Some(1),
+        "载入的必须是库里那条，不是空白状态"
+    );
+
+    // 早安回合结束会 flush；这一次不能把刚载入的会话写丢。
+    restarted.flush_conversation(key).await.expect("flush");
+
+    let mut after = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.9])),
+    )
+    .await
+    .expect("open");
+    assert!(after.ensure_conversation(key, now).await);
+    let reloaded = after.host.conversations.get(key).expect("reloaded");
+    assert_eq!(
+        reloaded.get("recentMessages").as_array().unwrap()[0]
+            .get("plain")
+            .to_string_or_empty(),
+        "今天怎么不让我早点睡了？"
+    );
+    assert_eq!(reloaded.get("lastIncomingAt").to_number(), slept_at);
     db.drop_schema().await;
 }

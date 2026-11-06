@@ -487,7 +487,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【唤醒】{key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。"
         ),
         "replyCheck" => format!(
-            "【回复检查】{key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n先看有没有人回你。如果没人回，或者群里已经自己往下聊了，不要把旧话题再评一遍，也不用为了收尾去等 5 分钟——直接 qq_close_conversation 自然收尾（不是潜水，唤醒配置不变）。如果有人在回你，先看【对话收尾判断】再决定接不接；需要确认对方是否说完，用 qq_wait_for_messages(purpose=\"reply\")。"
+            "【回复检查】{key}\n原因：你刚刚发送过消息，现在回来检查是否有人回复。\n先看有没有人回你。如果没人回，或者群里已经自己往下聊了，不要把旧话题再评一遍，也不用为了收尾去等 5 分钟——**没人回时不要再补「那我先不打扰你了」这类告别语，也不要再发任何消息**，直接 qq_close_conversation 收尾（不是潜水，唤醒配置不变）。如果有人在回你，先看【对话收尾判断】再决定接不接；需要确认对方是否说完，用 qq_wait_for_messages(purpose=\"reply\")。"
         ),
         "proactiveCheck" => format!(
             "【主动机会】{key}\n原因：群里已经安静了一段时间，这是一次你可以主动冒泡的机会。\n优先主动开个话题、追问上次没聊完的事、分享一个刚想到的想法；如果一时想不到，可以用 web_search 搜一下当前热点/时事/网络热梗，再结合记忆里的群友兴趣挑一个自然角度。只要内容自然，就大胆开口；如果实在没话想说，再安静收尾（qq_mark_read 或 qq_set_wake_config）。"
@@ -809,5 +809,22 @@ mod tests {
         let admin = Val::obj();
         let prompt = build_wake_prompt(&state, &input("private:10001", "", &admin));
         assert!(!prompt.contains("【当前称呼】"), "{prompt}");
+    }
+
+    /// 没人回时不能再补告别语。2026-11-06 08:33/08:35 线上各多发了一条
+    /// 「那我先不打扰你了 / 不吵你了」——同一轮没人回，收尾只需要 close。
+    ///
+    /// 变异：删掉这句 ⇒ 红。
+    #[test]
+    fn a_reply_check_without_a_reply_ends_silently() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let mut prompt_input = input("private:10001", "", &admin);
+        prompt_input.reason = "replyCheck";
+        let prompt = build_wake_prompt(&state, &prompt_input);
+        assert!(prompt.contains("没人回时不要再补"), "{prompt}");
+        assert!(prompt.contains("也不要再发任何消息"), "{prompt}");
+        assert!(prompt.contains("直接 qq_close_conversation"), "{prompt}");
     }
 }

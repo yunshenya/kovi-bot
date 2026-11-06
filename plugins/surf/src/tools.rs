@@ -896,11 +896,9 @@ pub async fn deliver_plain<Q: QqPort>(
     if let Err(err) = check_texts(&messages) {
         return err;
     }
-    if !host.conversations.contains_key(key) {
-        let pack = host.pack.clone();
-        host.conversations
-            .insert(key.to_string(), crate::social::new_conversation(&pack));
-    }
+    // `hold` refuses a missing conversation; never create one here. Reminders
+    // run from the background loop, where a fresh empty state would be flushed
+    // over the stored history (see `Session::hydrate_background_conversations`).
     let queued = messages.len() as f64;
     let outcome = hold(
         host,

@@ -259,6 +259,9 @@ async fn purpose_fire_drains_then_the_gap_skips() {
 async fn due_reminder_fires_and_a_disallowed_one_is_cancelled() {
     let now = at(24, 14, 0);
     let mut host = host();
+    // 后台循环先载入会话，提醒才会发；没载入时提醒会挂起而不是新建空白状态。
+    host.conversations
+        .insert("private:10001".into(), new_conversation(&host.pack));
     host.reminders = vec![
         Val::obj()
             .with("id", "later")
@@ -445,11 +448,81 @@ fn greetings_stay_off_unless_the_flag_is_set() {
     let now = at(24, 9, 0);
     let mut host = host();
     assert!(loops::plan_greeting(&mut host, now).is_none());
+    // 早安的回合会 flush 会话，所以它只在会话载入后才规划；空白状态绝不在这里造。
+    host.conversations
+        .insert("private:10001".into(), new_conversation(&host.pack));
     host.cfg.greetings_enabled = true;
     let greeting = loops::plan_greeting(&mut host, now).expect("flag turns greetings on");
     assert_eq!(greeting.key, "private:10001");
     assert!(greeting.prompt.contains("qq_send_private_message"));
     assert!(greeting.catch_up);
+}
+
+/// 重启后 host 的会话表是空的。早安回合结束会 flush，所以规划前必须已经
+/// 从 Postgres 载入；没载入就只能不规划，绝不能新建一个空白状态。
+///
+/// 变异：在 `plan_greeting` 里恢复 `ensure_conversation(host, &key)` 的创建 ⇒ 红。
+#[test]
+fn greeting_does_not_create_a_blank_conversation() {
+    let now = at(24, 9, 0);
+    let mut host = host();
+    host.cfg.greetings_enabled = true;
+    assert!(
+        loops::plan_greeting(&mut host, now).is_none(),
+        "没有被适配器载入的会话时，早安不能凭空造一个"
+    );
+    assert!(
+        !host.conversations.contains_key("private:10001"),
+        "更不能把空白会话留在内存里——下一轮 flush 会覆盖库里的历史"
+    );
+}
+
+/// 目的回合同样会 flush；没载入的会话只能跳过，不能新建。
+///
+/// 变异：在 `scan_purpose` 里恢复 `ensure_conversation(host, &key)` 的创建 ⇒ 红。
+#[test]
+fn purpose_does_not_create_a_blank_conversation() {
+    let now = at(24, 14, 0);
+    let mut host = host();
+    host.purpose_state = due_state(now);
+    match loops::scan_purpose(&mut host, &Val::Arr(vec![]), now, Some(true)) {
+        PurposeScan::Skip { reason, .. } => assert_eq!(reason, "conversation-not-loaded"),
+        other => panic!("expected conversation-not-loaded, got {other:?}"),
+    }
+    assert!(!host.conversations.contains_key("private:10001"));
+}
+
+/// 提醒的目标会话没载入时挂起（下一轮再试），不能新建空白状态。
+///
+/// 变异：恢复 `fire_next_reminder` 里的 `ensure_conversation` ⇒ 红。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_waits_for_its_conversation_instead_of_creating_one() {
+    let now = at(24, 14, 0);
+    let mut host = host();
+    host.reminders = vec![
+        Val::obj()
+            .with("id", "due")
+            .with("key", "private:10001")
+            .with("message", "记得面试")
+            .with("dueAt", now - 1_000.0)
+            .with("kind", "once")
+            .with("repeatKind", "none")
+            .with("status", "pending"),
+    ];
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let effect = loops::fire_next_reminder(&mut host, &mut port, now).await;
+    match effect {
+        Some(ReminderEffect::LeftPending { reason, .. }) => {
+            assert_eq!(reason, "conversation-not-loaded");
+        }
+        other => panic!("expected a parked reminder, got {other:?}"),
+    }
+    assert!(!host.conversations.contains_key("private:10001"));
+    assert_eq!(host.reminders[0].get("status").as_str(), Some("pending"));
+    assert!(port.sent.is_empty());
 }
 
 #[test]
@@ -735,6 +808,13 @@ async fn postgres_records_a_fired_reminder_and_a_purpose_skip() {
     session.host.reminders_dirty = true;
     session.save_background().await.expect("insert reminder");
     session.reload_reminders().await.expect("reload");
+    // 生产路径里 `hydrate_background_conversations` 已经载入目标会话；提醒本身
+    // 不再新建空白状态，所以这里显式补上这一步。
+    assert!(
+        session
+            .ensure_conversation_loaded("private:10001", now)
+            .await
+    );
     let mut port = MapPort {
         deliver: true,
         ..MapPort::default()

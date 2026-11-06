@@ -22,7 +22,6 @@ use crate::purpose_engine::{self, default_purpose_config};
 use crate::qq_port::QqPort;
 use crate::rollout::RolloutStage;
 use crate::slang::{self, ResearchSlang};
-use crate::social::new_conversation;
 use crate::store::memory::{FILE_INBOX, MemoryCardStore};
 use crate::token_guard::{self, DEFAULT_TZ};
 use crate::tools;
@@ -164,6 +163,9 @@ pub fn scan_purpose(
             next_fire_at: now + HOUR,
         };
     }
+    // 后台唤醒绝不能凭空造一个会话：`flush_conversation` 会把空白 runtime
+    // upsert 覆盖库里的历史（2026-11-06：08:00 的早安就这样清掉了前一晚的
+    // 私聊）。适配器在本轮扫描前已经把私聊载入内存；这里缺就是没载成功。
     let config = purpose_config(host);
     prepare_state(host, now, &config);
     let idle = owner_idle(host, &key, now);
@@ -213,6 +215,11 @@ pub fn scan_purpose(
     }
     if friend_ok == Some(false) {
         return mark_skip(host, now, "not-friend", now + 6.0 * HOUR);
+    }
+    // 只有真正要发起目的回合时才要求会话已载入；quiet/waiting/daily-max
+    // 这些既有原因保持原样，不因为后台还没载入而改口径。
+    if !host.conversations.contains_key(&key) {
+        return mark_skip(host, now, "conversation-not-loaded", now + 5.0 * MINUTE);
     }
     let prompt = prepare_delivery(host, &config, memory_records, &key, &owner, now);
     match prompt {
@@ -381,13 +388,13 @@ fn prepare_delivery(
         return Err(mark_skip(host, now, "no-purpose", next));
     }
     let planned = selection.get("purpose").clone();
-    ensure_conversation(host, key);
+    // `scan_purpose` already refused a missing conversation; keep this read-only.
     let token = host
         .conversations
         .get(key)
         .map(|st| st.get("agentToken").to_string_or_empty())
         .unwrap_or_default();
-    let prompt = purpose_engine::build_purpose_prompt(
+    let prompt = purpose_engine::build_purpose_prompt_with_guard(
         &Val::obj()
             .with("now", now)
             .with("config", config.clone())
@@ -491,12 +498,21 @@ fn context_blocks(host: &Host) -> Vec<Val> {
     blocks
 }
 
-fn ensure_conversation(host: &mut Host, key: &str) {
-    if !host.conversations.contains_key(key) {
-        let pack = host.pack.clone();
-        host.conversations
-            .insert(key.to_string(), new_conversation(&pack));
-    }
+/// 主人的私聊 key（未配置主人 QQ 时为 `None`）。适配器用它决定后台唤醒
+/// 前要先把哪个会话从 Postgres 载入内存。
+pub fn owner_key(host: &Host) -> Option<String> {
+    let owner = digits(&host.cfg.owner_qq);
+    (!owner.is_empty()).then(|| format!("private:{owner}"))
+}
+
+/// 定时早安的私聊 key（`greeting_uin` 为空时回落到主人 QQ）。
+pub fn greeting_key(host: &Host) -> Option<String> {
+    let uin = if host.cfg.greeting_uin.trim().is_empty() {
+        digits(&host.cfg.owner_qq)
+    } else {
+        digits(&host.cfg.greeting_uin)
+    };
+    (!uin.is_empty()).then(|| format!("private:{uin}"))
 }
 
 fn owner_idle(host: &Host, key: &str, now: f64) -> f64 {
@@ -646,7 +662,14 @@ pub async fn fire_next_reminder<Q: QqPort>(
     if kind == "self_alarm" && now - due > REMINDER_SELF_ALARM_GRACE_MS {
         return Some(cancel(host, index, &id, "stale"));
     }
-    ensure_conversation(host, &key);
+    // 提醒可以指向任意会话；这条会话没载入时先挂起，不能新建空白状态
+    // （新建后一旦 flush，就会把库里的历史覆盖掉）。
+    if !host.conversations.contains_key(&key) {
+        return Some(ReminderEffect::LeftPending {
+            id,
+            reason: "conversation-not-loaded".into(),
+        });
+    }
     let outcome = tools::deliver_plain(host, qq, &key, &message, now).await;
     if outcome.is_error {
         let error = outcome.value.get("error").to_string_or_empty();
@@ -1077,15 +1100,8 @@ pub fn plan_greeting(host: &mut Host, now: f64) -> Option<GreetingDelivery> {
     if !background(host) || !host.cfg.greetings_enabled {
         return None;
     }
-    let uin = if host.cfg.greeting_uin.trim().is_empty() {
-        digits(&host.cfg.owner_qq)
-    } else {
-        digits(&host.cfg.greeting_uin)
-    };
-    if uin.is_empty() {
-        return None;
-    }
-    let key = format!("private:{uin}");
+    let key = greeting_key(host)?;
+    let uin = key.strip_prefix("private:").unwrap_or("").to_string();
     if !host.key_allowed(&key) {
         return None;
     }
@@ -1100,7 +1116,11 @@ pub fn plan_greeting(host: &mut Host, now: f64) -> Option<GreetingDelivery> {
     if !due {
         return None;
     }
-    ensure_conversation(host, &key);
+    // 早安的回合结束会 flush 这个会话。没有先载入就新建空白状态，会把
+    // Postgres 里的历史覆盖掉（2026-11-06 线上真实发生）。适配器负责先载入。
+    if !host.conversations.contains_key(&key) {
+        return None;
+    }
     let token = host
         .conversations
         .get(&key)

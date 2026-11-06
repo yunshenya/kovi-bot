@@ -22,6 +22,7 @@ use crate::config_stamps::{Reconcile, StampBook};
 use crate::export;
 use crate::inbound::{Host, HostCfg, TurnReport};
 use crate::js::Val;
+use crate::loops;
 use crate::memory_fold::{self, flat_memory_paths};
 use crate::persona::RolePack;
 use crate::pg::{self, PgMemoryCardStore};
@@ -29,7 +30,7 @@ use crate::qq_port::QqPort;
 use crate::rng::Rng;
 use crate::runtime::InboundMessage;
 use crate::slang::normalize_slang_entry;
-use crate::social::export_conversation;
+use crate::social::{export_conversation, new_conversation};
 use crate::sticker::ensure_sticker_index;
 
 pub struct Session {
@@ -372,6 +373,81 @@ impl Session {
             Err(error) => {
                 tracing::warn!("surf: 加载会话 {key} 失败: {error}");
                 false
+            }
+        }
+    }
+
+    /// Like [`Self::ensure_conversation`], but creates an empty conversation
+    /// only when the row truly does not exist. Background wakes need this: a
+    /// fresh process has an empty host map, and creating a blank state for a
+    /// conversation that *does* exist in Postgres means the next flush writes
+    /// that blank `runtime` over the stored history (2026-11-06: the 08:00
+    /// greeting wiped the owner's private chat).
+    ///
+    /// A row that exists but cannot be decoded is left untouched and reported
+    /// as `false`: overwriting it would be worse than skipping one wake.
+    pub async fn ensure_conversation_loaded(&mut self, key: &str, now: f64) -> bool {
+        if self.host.conversations.contains_key(key) {
+            return true;
+        }
+        let row: Result<Option<(Json<serde_json::Value>,)>, sqlx_core::Error> =
+            query_as("SELECT runtime FROM surf_conversations WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await;
+        match row {
+            Ok(None) => {
+                let pack = self.host.pack.clone();
+                self.host
+                    .conversations
+                    .insert(key.to_string(), new_conversation(&pack));
+                true
+            }
+            Ok(Some((Json(value),))) => {
+                let st = Val::from_json(&value);
+                if !st.get("wakeConfig").is_object() {
+                    tracing::warn!(
+                        "surf: 会话 {key} 的 runtime 缺少 wakeConfig，保持原样、不写入空白状态"
+                    );
+                    return false;
+                }
+                self.host.restore_conversation(key, st, now);
+                true
+            }
+            Err(error) => {
+                tracing::warn!("surf: 加载会话 {key} 失败: {error}");
+                false
+            }
+        }
+    }
+
+    /// Load the conversations a background tick may wake before it plans
+    /// anything. Purpose outreach and morning greetings run before any inbound
+    /// message has hydrated the owner's private chat; creating a blank state
+    /// there would overwrite the stored history on the first flush. Due
+    /// reminders are hydrated too: they can point at any conversation.
+    pub async fn hydrate_background_conversations(&mut self, now: f64) {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(key) = loops::owner_key(&self.host) {
+            keys.push(key);
+        }
+        if let Some(key) = loops::greeting_key(&self.host) {
+            keys.push(key);
+        }
+        for row in &self.host.reminders {
+            if row.get("status").as_str() == Some("pending") && row.get("dueAt").to_number() <= now
+            {
+                let key = row.get("key").to_string_or_empty();
+                if !key.is_empty() && self.host.key_allowed(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            if !self.ensure_conversation_loaded(&key, now).await {
+                tracing::warn!("surf: 后台唤醒加载会话 {key} 失败，本轮跳过");
             }
         }
     }

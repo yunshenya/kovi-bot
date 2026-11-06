@@ -210,6 +210,9 @@ fn loop_toggles_stay_independent_of_the_stage() {
 
     host.cfg.greetings_enabled = false;
     assert!(loops::plan_greeting(&mut host, at(9, 0)).is_none());
+    // `plan_greeting` 只在会话已从 Postgres 载入后规划；后台 tick 负责先载入。
+    host.conversations
+        .insert("private:10001".into(), new_conversation(&host.pack));
     host.cfg.greetings_enabled = true;
     assert!(loops::plan_greeting(&mut host, at(9, 0)).is_some());
 

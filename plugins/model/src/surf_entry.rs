@@ -1334,6 +1334,14 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             session.host.cfg.self_user_id = id;
         }
     }
+    // 后台回合会写会话状态；重启后 host 里的会话表是空的，先按 key 从
+    // Postgres 载入（或确认真的不存在），否则空白状态会在 flush 时覆盖历史。
+    {
+        let mut slot = session_slot().lock().await;
+        if let Some(session) = slot.as_mut() {
+            session.hydrate_background_conversations(now_ms()).await;
+        }
+    }
     let purpose = {
         let mut slot = session_slot().lock().await;
         let Some(session) = slot.as_mut() else {

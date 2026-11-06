@@ -5157,6 +5157,34 @@ pub fn build_purpose_prompt(opts: &Val) -> String {
     text
 }
 
+/// 生产专用的一道约束：主动回合没有新消息，不能替主人假设「他已经醒了 /
+/// 看到了」。`build_purpose_prompt` 与 surfcore 夹具逐字对照
+/// （`tests/parity.rs`），所以这行不加进原函数，而是在包装函数里插到
+/// 「现在做」第 3 条之后。
+///
+/// 2026-11-06 08:31 的「你今天起这么早」就是缺了这道约束：那一轮她没有收到
+/// 任何用户消息，只凭自己 08:00 的早安在猜。
+pub const PURPOSE_NO_ASSUMPTION: &str = "你也不知道他现在醒没醒、在不在线：没有新消息、他也没回你时，不要假设他已经看到 / 在听 / 醒着；问候就写「醒了再看」「方便了回我」，不要问「你今天起这么早」这种需要他已经在场才成立的话。";
+
+/// [`build_purpose_prompt`] + [`PURPOSE_NO_ASSUMPTION`]，用于真实发送路径。
+pub fn build_purpose_prompt_with_guard(opts: &Val) -> String {
+    let base = build_purpose_prompt(opts);
+    let bullet = format!("   - {PURPOSE_NO_ASSUMPTION}\n");
+    const ANCHOR: &str = "（根本没有消息）。\n";
+    match base.find(ANCHOR) {
+        Some(index) => {
+            let at = index + ANCHOR.len();
+            let mut out = String::with_capacity(base.len() + bullet.len());
+            out.push_str(&base[..at]);
+            out.push_str(&bullet);
+            out.push_str(&base[at..]);
+            out
+        }
+        // 提示词被 `promptMaxChars` 截断到连这一句都不在时，仍然把约束补在末尾。
+        None => format!("{base}\n{bullet}"),
+    }
+}
+
 fn memo_grab(raw: &str, label: &str) -> String {
     let pattern = format!(
         "[【\\[]{}[】\\]]\\s*[:：]?\\s*([^\\n【\\[]{{0,160}})",
@@ -6065,5 +6093,31 @@ mod tests {
             Some("connect")
         );
         assert!(summary.get("history").as_array().is_some());
+    }
+
+    /// 主动回合没有新消息，不能替主人假设「他已经醒了 / 看到了」。
+    /// 2026-11-06 08:31 的「你今天起这么早」就是缺了这道约束。
+    ///
+    /// 变异：让 `build_purpose_prompt_with_guard` 直接返回原函数 ⇒ 红。
+    #[test]
+    fn purpose_prompt_does_not_assume_the_owner_is_awake() {
+        let now = local(8, 31);
+        let opts = Val::obj()
+            .with("now", now)
+            .with("ownerUin", "10001")
+            .with("ownerName", "主人");
+        // 原函数保持与 surfcore 夹具逐字一致，约束加在生产包装函数里。
+        assert!(!build_purpose_prompt(&opts).contains(PURPOSE_NO_ASSUMPTION));
+        let prompt = build_purpose_prompt_with_guard(&opts);
+        assert!(prompt.contains(PURPOSE_NO_ASSUMPTION), "{prompt}");
+        assert!(prompt.contains("不要假设他已经看到"), "{prompt}");
+        assert!(prompt.contains("不要问「你今天起这么早」"), "{prompt}");
+        // 插在「现在做」第 3 条之后，而不是飘在别的段落里。
+        let item3 = prompt
+            .find("3) 像突然想起来一样自然")
+            .expect("item 3 stays");
+        let guard = prompt.find(PURPOSE_NO_ASSUMPTION).expect("guard");
+        let item4 = prompt.find("4) ").expect("item 4");
+        assert!(item3 < guard && guard < item4, "{prompt}");
     }
 }
