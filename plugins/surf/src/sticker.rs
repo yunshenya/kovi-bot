@@ -1633,12 +1633,9 @@ pub fn build_sticker_strategy_hint() -> String {
     .join("\n")
 }
 
-/// Messages → the sticker-match block surfcore injects (`stickerMatchFor`,
-/// `src/bridge.js:2576`). Empty when nothing clears the score floor.
-pub fn sticker_match_for(messages: &[Val], entries: &[Val], now: f64) -> String {
-    if entries.is_empty() {
-        return String::new();
-    }
+/// 表情匹配的焦点文本：最新一条非自己的消息（够长时），否则最近四条非自己
+/// 消息拼起来的窗口。返回 `(焦点, 窗口)`，窗口留给无命中时的回退查询。
+fn sticker_focus(messages: &[Val]) -> Option<(String, String)> {
     let list: Vec<&Val> = messages
         .iter()
         .filter(|m| m.truthy() && !m.get("isSelf").truthy())
@@ -1666,7 +1663,7 @@ pub fn sticker_match_for(messages: &[Val], entries: &[Val], now: f64) -> String 
     let window_text = js::replace_all(&js::regex(r"\s+", "g"), &window_text, " ");
     let window_text = window_text.trim().to_string();
     if window_text.is_empty() {
-        return String::new();
+        return None;
     }
     let last = list.last().copied();
     let last_text = last
@@ -1685,6 +1682,18 @@ pub fn sticker_match_for(messages: &[Val], entries: &[Val], now: f64) -> String 
         last_text
     } else {
         window_text.clone()
+    };
+    Some((focus, window_text))
+}
+
+/// Messages → the sticker-match block surfcore injects (`stickerMatchFor`,
+/// `src/bridge.js:2576`). Empty when nothing clears the score floor.
+pub fn sticker_match_for(messages: &[Val], entries: &[Val], now: f64) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let Some((focus, window_text)) = sticker_focus(messages) else {
+        return String::new();
     };
     let opts = Val::obj().with("topK", 2.0).with("now", now);
     let mut ranked = rank_stickers(entries, &focus, &opts, now);
@@ -1707,6 +1716,24 @@ pub fn sticker_match_for(messages: &[Val], entries: &[Val], now: f64) -> String 
             .with("moods", Val::Arr(moods))
             .with("max", ranked.len() as f64),
     )
+}
+
+/// 当前入站窗口里最贴的那一张，分数与提示词里的 `sticker_match_for` 同一套
+/// 打分。生产路径用它做「文字之外自动补一张」的确定性挑选；分数不够就返回
+/// `None`，绝不为了凑图硬发。
+pub fn top_sticker_for(messages: &[Val], entries: &[Val], now: f64, min_score: f64) -> Option<Val> {
+    if entries.is_empty() {
+        return None;
+    }
+    let (focus, _) = sticker_focus(messages)?;
+    rank_stickers(
+        entries,
+        &focus,
+        &Val::obj().with("topK", 1.0).with("minScore", min_score),
+        now,
+    )
+    .into_iter()
+    .next()
 }
 
 #[cfg(test)]

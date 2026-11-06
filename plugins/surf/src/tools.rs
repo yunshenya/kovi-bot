@@ -38,6 +38,14 @@ const WAIT_STREAK_RESET_MS: f64 = 10.0 * 60.0 * 1000.0;
 const COLLECT_PER_MINUTE: f64 = 2.0;
 const COLLECT_PER_HOUR: f64 = 10.0;
 
+/// 文字之后自动补一张表情的最低匹配分。和提示词里的强匹配门槛同一档：
+/// 分数不够就不补，别为了凑图硬发。
+const AUTO_STICKER_MIN_SCORE: f64 = 0.72;
+/// 长段落再配图容易显得没读内容；自动补图只跟短回复走。
+const AUTO_STICKER_MAX_TEXT_CHARS: usize = 80;
+/// 同一张表情刚用过就别自动补，避免连着两轮同一张。
+const AUTO_STICKER_REUSE_MS: f64 = 10.0 * 60_000.0;
+
 /// Owner relay cap per turn. One wake may post the same line in a couple of
 /// groups; past that it is broadcasting, not relaying.
 const RELAY_MAX_PER_TURN: f64 = 3.0;
@@ -835,6 +843,8 @@ fn hold(
         times = times.split_off(times.len() - 500);
     }
     st.set("heldSendTimes", Val::Arr(times));
+    let turn_outbound = st.get("turnOutboundCount").to_number() + count;
+    st.set("turnOutboundCount", Val::Num(turn_outbound));
     if book_action {
         st.set("lastActionAt", Val::Num(now));
         if let Val::Obj(_) = st.get("wakeConfig") {
@@ -1147,6 +1157,143 @@ fn plain_of_onebot(data: &Val) -> String {
     out
 }
 
+/// 和 `sticker_payload` 同一套可发送条件：有 base64 / http(s) 地址才算能发。
+/// 表情库里混着只有本地文件名的旧条目，自动补图不该挑到这种。
+fn sticker_is_sendable(entry: &Val) -> bool {
+    let file = entry.get("file").to_string_or_empty();
+    let url = entry.get("url").to_string_or_empty();
+    let base64 = entry.get("base64").to_string_or_empty();
+    !base64.is_empty()
+        || file.starts_with("base64://")
+        || url.starts_with("http://")
+        || url.starts_with("https://")
+        || file.starts_with("http://")
+        || file.starts_with("https://")
+}
+
+/// 这一句是不是「别在此刻配图」的严肃语境。宁可漏几张，也不要在
+/// 丧事/病情/事故/关系破裂上补表情。
+fn serious_context(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    js::test(
+        &js::regex(
+            "去世|逝世|离世|过世|葬礼|病危|住院|手术|癌|抑郁|自杀|轻生|车祸|事故|抢救|分手|离婚|节哀",
+            "",
+        ),
+        text,
+    )
+}
+
+/// 高匹配时，在第一条文字之后自动补一张表情。只在「这一轮的第一条出站」
+/// 触发，且要求短文本、非严肃语境、这张图 10 分钟内没用过；失败了只记日志，
+/// 不把错误甩给模型。表情走和 `qq_send_sticker` 同一条 `hold`/drain 路径，
+/// 所以频率、额度、鱼群、审计都照旧。
+async fn maybe_auto_send_sticker<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    sent_text: &str,
+    now: f64,
+) {
+    if !host.cfg.deliver_outbound || host.cfg.paused {
+        return;
+    }
+    let Some(st) = host.conversations.get(key) else {
+        return;
+    };
+    if st.get("autoStickerTurnSent").is_true() {
+        return;
+    }
+    // 只在第一条出站之后补：模型自己先发了表情、或一次发了两条，都不再补。
+    if st.get("turnOutboundCount").to_number() != 1.0 {
+        return;
+    }
+    if sent_text.chars().count() > AUTO_STICKER_MAX_TEXT_CHARS || serious_context(sent_text) {
+        return;
+    }
+    // 只跟「这一轮真的收到了新消息」的回合走：目的/早安这类没有入站的回合
+    // 不自动配图，避免拿昨晚的旧消息硬配一张。
+    let window = array(st.get("unread"));
+    if window.is_empty() {
+        return;
+    }
+    let context_text = window
+        .iter()
+        .rev()
+        .take(4)
+        .map(text_of)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if serious_context(&context_text) {
+        return;
+    }
+    let sendable: Vec<Val> = host
+        .stickers
+        .iter()
+        .filter(|sticker| sticker_is_sendable(sticker))
+        .cloned()
+        .collect();
+    let Some(pick) =
+        crate::sticker::top_sticker_for(&window, &sendable, now, AUTO_STICKER_MIN_SCORE)
+    else {
+        return;
+    };
+    let id = pick.get("id").to_string_or_empty();
+    if id.is_empty() {
+        return;
+    }
+    if let Some(entry) = host
+        .stickers
+        .iter()
+        .find(|sticker| sticker.get("id").to_string_or_empty() == id)
+    {
+        let last_used = entry.get("lastUsedAt").to_number();
+        if last_used > 0.0 && now - last_used < AUTO_STICKER_REUSE_MS {
+            return;
+        }
+    }
+    let score = pick.get("score").to_number();
+    let sticker_arg = {
+        let no = pick.get("no").to_number();
+        if no > 0.0 {
+            format!("#{:02}", no as i64)
+        } else {
+            id
+        }
+    };
+    let reply_to = window
+        .iter()
+        .rev()
+        .find(|message| !message.get("isSelf").is_true())
+        .map(|message| message.get("messageId").to_string_or_empty())
+        .filter(|message_id| !message_id.is_empty());
+    let mut extra = Val::obj().with("stickerId", sticker_arg.as_str());
+    if let Some(reply_to) = reply_to {
+        extra.set("replyToMessageId", Val::str(reply_to));
+    }
+    if let Some(st) = host.conversations.get_mut(key) {
+        st.set("autoStickerTurnSent", Val::Bool(true));
+    }
+    let outcome = hold(
+        host,
+        key,
+        "sticker",
+        &[format!("[表情 {sticker_arg}]")],
+        extra,
+        now,
+        false,
+    );
+    let outcome = finish_held(host, qq, key, 1.0, outcome, now).await;
+    if outcome.is_error {
+        let error = outcome.value.get("error").to_string_or_empty();
+        tracing::debug!("surf: 自动补表情未发送（{key}）: {error}");
+    } else if outcome.value.get("sent").to_number() > 0.0 {
+        tracing::info!("surf: 自动补表情 {key} {sticker_arg}（匹配 {score:.2}）");
+    }
+}
+
 async fn send_messages<Q: QqPort>(
     host: &mut Host,
     qq: &mut Q,
@@ -1219,8 +1366,8 @@ async fn send_messages<Q: QqPort>(
         "delays",
         Val::Arr(delays.into_iter().map(Val::Num).collect()),
     );
-    // 可选：这条文字后面紧跟一张表情。真人是「一句话配一张图」一次说完，
-    // 不是先发文字、再单独调一次发送——那多出来的一步会让模型干脆不发。
+    // 高匹配时在这条文字之后自动补一张表情；模型不用额外调一次发送，
+    // 也避免它把「发图」当成第二步而干脆不发。
     let queued = messages.len() as f64;
     let outcome = hold(
         host,
@@ -1231,7 +1378,12 @@ async fn send_messages<Q: QqPort>(
         now,
         !host.cfg.deliver_outbound,
     );
-    finish_held(host, qq, &key, queued, outcome, now).await
+    let outcome = finish_held(host, qq, &key, queued, outcome, now).await;
+    if !outcome.is_error && outcome.value.get("sent").to_number() > 0.0 {
+        let sent_text = messages.join(" ");
+        maybe_auto_send_sticker(host, qq, &key, &sent_text, now).await;
+    }
+    outcome
 }
 
 async fn send_reply<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
@@ -5894,6 +6046,148 @@ mod tests {
         owner.set("agentToken", Val::str("owner-token"));
         host.conversations.insert("private:7".into(), owner);
         host
+    }
+
+    fn happy_sticker() -> Val {
+        Val::obj()
+            .with("no", 1.0)
+            .with("id", "st-happy")
+            .with("desc", "开心大笑")
+            .with("content", "开心大笑")
+            .with("emotion", "happy")
+            .with("url", "https://example.invalid/happy.png")
+            .with(
+                "keywords",
+                Val::Arr(vec![Val::str("开心"), Val::str("大笑")]),
+            )
+            .with("useCount", 0.0)
+    }
+
+    fn seed_happy_unread(host: &mut Host, key: &str, text: &str, outbound: f64) {
+        let st = host.conversations.get_mut(key).unwrap();
+        st.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("messageId", "9")
+                    .with("sender", "主人")
+                    .with("plain", text)
+                    .with("text", text)
+                    .with("isSelf", false),
+            ]),
+        );
+        st.set("turnOutboundCount", Val::Num(outbound));
+        st.set("autoStickerTurnSent", Val::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn high_score_sticker_is_attached_once_after_the_first_text() {
+        let mut host = owner_host();
+        let key = "private:7";
+        let now = 1_793_000_000_000.0;
+        host.stickers = vec![happy_sticker()];
+        seed_happy_unread(&mut host, key, "太开心了哈哈哈", 1.0);
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        super::maybe_auto_send_sticker(&mut host, &mut port, key, "哈哈哈", now).await;
+        let stickers: Vec<String> = port
+            .sent
+            .iter()
+            .filter_map(|item| match item {
+                crate::qq_port::Outbound::Sticker { sticker_id, .. } => Some(sticker_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stickers, vec!["#01".to_string()], "高匹配应补一张");
+        assert!(
+            host.conversations
+                .get(key)
+                .unwrap()
+                .get("autoStickerTurnSent")
+                .is_true(),
+            "补过之后同一轮不该再补"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_text_send_auto_attaches_a_high_score_sticker() {
+        let mut host = owner_host();
+        let key = "private:7";
+        let now = 1_793_000_000_000.0;
+        host.stickers = vec![happy_sticker()];
+        seed_happy_unread(&mut host, key, "太开心了哈哈哈", 0.0);
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let args = Val::obj()
+            .with("key", key)
+            .with("token", "owner-token")
+            .with("messages", Val::str("哈哈哈"));
+        let outcome =
+            super::send_messages(&mut host, &mut port, "qq_send_message", &args, now).await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        let kinds: Vec<&str> = port
+            .sent
+            .iter()
+            .map(|item| match item {
+                crate::qq_port::Outbound::Text { .. } => "text",
+                crate::qq_port::Outbound::Sticker { .. } => "sticker",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["text", "sticker"], "文字之后应自动补一张");
+    }
+
+    #[tokio::test]
+    async fn auto_sticker_skips_serious_or_non_first_messages() {
+        let mut host = owner_host();
+        let key = "private:7";
+        let now = 1_793_000_000_000.0;
+        host.stickers = vec![happy_sticker()];
+
+        // 严肃语境：即使入站文本高分匹配，也不补。
+        seed_happy_unread(&mut host, key, "太开心了哈哈哈", 1.0);
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        super::maybe_auto_send_sticker(&mut host, &mut port, key, "节哀", now).await;
+        assert!(port.sent.is_empty(), "严肃语境不该自动发表情");
+
+        // 不是这一轮的第一条出站：不补。
+        seed_happy_unread(&mut host, key, "太开心了哈哈哈", 2.0);
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        super::maybe_auto_send_sticker(&mut host, &mut port, key, "哈哈哈", now).await;
+        assert!(port.sent.is_empty(), "已经发过一条就不该再自动补");
+
+        // 没有新入站（目的/早安）：不补，避免拿旧消息硬配。
+        seed_happy_unread(&mut host, key, "太开心了哈哈哈", 1.0);
+        {
+            let st = host.conversations.get_mut(key).unwrap();
+            st.set("unread", Val::Arr(vec![]));
+            st.set(
+                "recentMessages",
+                Val::Arr(vec![
+                    Val::obj()
+                        .with("messageId", "8")
+                        .with("plain", "太开心了哈哈哈")
+                        .with("text", "太开心了哈哈哈")
+                        .with("isSelf", false),
+                ]),
+            );
+        }
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        super::maybe_auto_send_sticker(&mut host, &mut port, key, "哈哈哈", now).await;
+        assert!(port.sent.is_empty(), "没有新入站不该自动配图");
     }
 
     fn relay_args(group: &str, text: &str) -> serde_json::Value {

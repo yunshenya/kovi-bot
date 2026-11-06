@@ -312,6 +312,9 @@ pub async fn begin_run<Q: QqPort>(
             st.set("agentSessionId", Val::str(session_id.as_str()));
         }
         st.set("agentBusy", Val::Bool(true));
+        // 每一轮重新计出站条数，自动补表情只在第一条文字之后触发一次。
+        st.set("turnOutboundCount", Val::Num(0.0));
+        st.set("autoStickerTurnSent", Val::Bool(false));
     }
     let mut guard = TurnGuard::new(TurnGuardConfig::from_val(
         &Val::obj()
