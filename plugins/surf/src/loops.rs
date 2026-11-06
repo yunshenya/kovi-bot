@@ -394,7 +394,7 @@ fn prepare_delivery(
         .get(key)
         .map(|st| st.get("agentToken").to_string_or_empty())
         .unwrap_or_default();
-    let prompt = purpose_engine::build_purpose_prompt_with_guard(
+    let mut prompt = purpose_engine::build_purpose_prompt_with_guard(
         &Val::obj()
             .with("now", now)
             .with("config", config.clone())
@@ -411,6 +411,8 @@ fn prepare_delivery(
             .with("stats", packet.get("stats").clone())
             .with("drives", drives),
     );
+    // 主动回合也给她看得见表情库：找主人说话时同样可以只发一张图。
+    prompt.push_str(&purpose_sticker_block(&host.stickers, now));
     purpose_engine::mark_purpose_delivered(&mut host.purpose_state, now, &planned);
     host.purpose_state.set("nextFireAt", Val::Num(0.0));
     host.purpose_dirty = true;
@@ -420,6 +422,22 @@ fn prepare_delivery(
         .with("planned", planned);
     note_purpose_wake(host, key, now, &prompt);
     Ok(prompt)
+}
+
+/// 目的回合的表情块。`build_sticker_context` 与 surfcore 夹具逐字对照，
+/// 这里只在生产路径里把它和「先想表情」的提示拼起来。
+fn purpose_sticker_block(stickers: &[Val], now: f64) -> String {
+    if stickers.is_empty() {
+        return String::new();
+    }
+    let context = crate::sticker::build_sticker_context(stickers, 10.0, now);
+    if context.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n【这一轮的表情包】\n{context}\n{}",
+        crate::sticker::sticker_nudge()
+    )
 }
 
 fn note_purpose_wake(host: &mut Host, key: &str, now: f64, prompt: &str) {

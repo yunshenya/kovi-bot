@@ -91,6 +91,13 @@ fn image_segment(file: &str) -> Val {
         .with("data", Val::obj().with("file", file).with("url", ""))
 }
 
+fn image_media(file: &str) -> Val {
+    Val::obj()
+        .with("kind", "image")
+        .with("file", file)
+        .with("url", "")
+}
+
 fn wake(host: &mut Host, msg: &InboundMessage) -> (String, String, f64) {
     let mut store = InMemoryMemoryCardStore::new();
     let now = 1_793_000_000_000.0;
@@ -396,6 +403,50 @@ async fn wake_prefers_newest_message_images_when_budget_is_tight() {
             .collect::<Vec<_>>(),
         vec!["2".to_string()],
         "newest message should win the single wake slot, got {ids:?}"
+    );
+}
+
+/// 模型看到的图片顺序必须和消息顺序一致。2026-11-06 16:56：先发的柴犬、
+/// 后发的灵梦，回复却说「第一张是灵梦，第二张是柴犬」——`load_wake_images`
+/// 为了限额把消息倒序取图，返回的数组也跟着倒序了。
+///
+/// 变异：去掉最后的 `fetched.sort_by_key(...)` ⇒ 红。
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_attaches_images_in_message_order() {
+    let mut host = host();
+    let key = "group:42";
+    let mut st = Val::obj();
+    st.set(
+        "unread",
+        Val::Arr(vec![
+            Val::obj().with("seq", 1_i64).with("messageId", "1").with(
+                "media",
+                Val::Arr(vec![image_media("first-a"), image_media("first-b")]),
+            ),
+            Val::obj()
+                .with("seq", 2_i64)
+                .with("messageId", "2")
+                .with("media", Val::Arr(vec![image_media("second")])),
+        ]),
+    );
+    host.conversations.insert(key.into(), st);
+
+    let mut port = surf::qq_port::MapPort::default();
+    port.images
+        .insert("first-a".into(), ("image/png".into(), "FIRST-A".into()));
+    port.images
+        .insert("first-b".into(), ("image/png".into(), "FIRST-B".into()));
+    port.images
+        .insert("second".into(), ("image/png".into(), "SECOND".into()));
+
+    let images = surf::tools::load_wake_images(&mut host, &mut port, key).await;
+    assert_eq!(
+        images
+            .iter()
+            .map(|image| image.base64.as_str())
+            .collect::<Vec<_>>(),
+        vec!["FIRST-A", "FIRST-B", "SECOND"],
+        "图片顺序必须跟消息顺序一致，不能为了限额把消息倒序后直接交给模型"
     );
 }
 

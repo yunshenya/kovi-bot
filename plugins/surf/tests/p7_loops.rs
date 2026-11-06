@@ -191,6 +191,15 @@ async fn purpose_fire_drains_then_the_gap_skips() {
     let now = at(24, 14, 0);
     let mut host = host();
     host.purpose_state = due_state(now);
+    host.stickers = vec![
+        Val::obj()
+            .with("no", 1.0)
+            .with("id", "st-1")
+            .with("desc", "猫猫点头")
+            .with("content", "猫猫点头")
+            .with("emotion", "agree")
+            .with("useCount", 1.0),
+    ];
     seed_owner_chat(&mut host, now);
     let scan = loops::scan_purpose(&mut host, &Val::Arr(vec![]), now, Some(true));
     let (key, prompt) = match scan {
@@ -199,6 +208,10 @@ async fn purpose_fire_drains_then_the_gap_skips() {
     };
     assert_eq!(key, "private:10001");
     assert!(prompt.contains("主动找主人"));
+    // 主动回合也要带表情库和「先想表情」；删掉 `purpose_sticker_block` 的追加 ⇒ 红。
+    assert!(prompt.contains("【这一轮的表情包】"), "{prompt}");
+    assert!(prompt.contains("猫猫点头"), "{prompt}");
+    assert!(prompt.contains("【这一轮先想表情】"), "{prompt}");
     assert_eq!(host.purpose_state.get("countToday").to_number(), 1.0);
     assert_eq!(
         host.conversations

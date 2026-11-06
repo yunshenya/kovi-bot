@@ -533,6 +533,7 @@ pub struct PromptInput<'a> {
 fn sticker_habit_hint() -> String {
     [
         "【表情是你说话的一部分】",
+        "- 回话前先看【表情匹配】和【可用表情包】：情绪/梗对得上就先发表情，再决定要不要补文字；图也是回答，不要把每句话都写成文字。",
         "- 表情不是装饰，是你说话的方式：一句「无语」能代替的话，直接发图更自然；图本身就是回答，不用再补一句。",
         "- 常发的那几张就是你的口癖，随手就用；想换口味时用 qq_search_stickers 搜词（猫/无语/哭/得意），从候选里挑一张。",
         "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。什么时候想发都可以，不挑场合。",
@@ -643,6 +644,11 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
             format!("{hint}\n\n")
         }
     };
+    let nudge = if input.stickers.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", crate::sticker::sticker_nudge())
+    };
     let reply = reply_line(st, input.now);
     let status = status_line(st, input.now);
     let wake = wake_line(st);
@@ -687,7 +693,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -764,6 +770,8 @@ mod tests {
         // 表情什么时候都能用，不挑场合。
         assert!(!prompt.contains("严肃"), "{prompt}");
         assert!(!prompt.contains("不发"), "{prompt}");
+        // 候选旁边要有「先想表情」的落地动作；删掉 nudge ⇒ 红。
+        assert!(prompt.contains("【这一轮先想表情】"), "{prompt}");
     }
 
     #[test]
@@ -809,6 +817,8 @@ mod tests {
         let admin = Val::obj();
         let prompt = build_wake_prompt(&state, &input("private:10001", "", &admin));
         assert!(!prompt.contains("【当前称呼】"), "{prompt}");
+        // 没有表情库时不要凭空出现「先想表情」。
+        assert!(!prompt.contains("【这一轮先想表情】"), "{prompt}");
     }
 
     /// 没人回时不能再补告别语。2026-11-06 08:33/08:35 线上各多发了一条

@@ -4103,31 +4103,44 @@ pub async fn load_wake_images<Q: QqPort>(
         messages.reverse();
         messages
     };
-    let mut locators: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    // 图片要和消息同序：`messages` 是「最新在前」（限额时新图优先），但模型
+    // 读的是「第一张 / 第二张」。给每个 locator 记 (消息时间序, 媒体序)，取完
+    // 再按这个键排回时间顺序（2026-11-06：柴犬/灵梦被反着说了）。
+    let mut locators: Vec<WakeImageLocator> = Vec::new();
     let mut seen = HashSet::new();
-    for msg in &messages {
+    for (index, msg) in messages.iter().enumerate() {
+        // 最新在前 → 用 len - index 表示「越新越大」，排序时旧消息在前。
+        let rank = messages.len() - index;
         let mid = msg.get("messageId").to_string_or_empty();
-        let before = locators.len();
-        push_image_locators_for_message(&mut locators, &mut seen, &mid, &array(msg.get("media")));
+        let mut group = Vec::new();
+        push_image_locators_for_message(&mut group, &mut seen, &mid, &array(msg.get("media")));
         let reply = msg.get("replyMessageId").to_string_or_empty();
         if !reply.is_empty() {
             let quoted = media_for_id(host, qq, key, &reply).await;
             // Quoted media counts toward the quoted message id.
-            push_image_locators_for_message(&mut locators, &mut seen, &reply, &quoted);
+            push_image_locators_for_message(&mut group, &mut seen, &reply, &quoted);
         }
-        let _ = before;
+        for (media_index, (mid, file, url)) in group.into_iter().enumerate() {
+            locators.push(WakeImageLocator {
+                rank,
+                media_index,
+                message_id: mid,
+                file,
+                url,
+            });
+        }
     }
-    let mut images = Vec::new();
+    let mut fetched: Vec<(usize, usize, ImageBytes)> = Vec::new();
     let mut attached_ids: Vec<String> = Vec::new();
     let mut attached_seen = HashSet::new();
-    for (mid, file, url) in locators {
-        if images.len() >= WAKE_IMAGE_LIMIT {
+    for locator in locators {
+        if fetched.len() >= WAKE_IMAGE_LIMIT {
             break;
         }
         match qq
             .query(QqQuery::Image {
-                file: file.clone(),
-                url: url.clone(),
+                file: locator.file.clone(),
+                url: locator.url.clone(),
             })
             .await
         {
@@ -4135,9 +4148,11 @@ pub async fn load_wake_images<Q: QqPort>(
                 let Some(image) = image_bytes(&mime, &base64) else {
                     continue;
                 };
-                images.push(image);
-                if !mid.is_empty() && attached_seen.insert(mid.clone()) {
-                    attached_ids.push(mid);
+                fetched.push((locator.rank, locator.media_index, image));
+                if !locator.message_id.is_empty()
+                    && attached_seen.insert(locator.message_id.clone())
+                {
+                    attached_ids.push(locator.message_id);
                 }
             }
             QqAnswer::Error(error) if error == IMAGE_BUDGET_ERROR => break,
@@ -4148,6 +4163,8 @@ pub async fn load_wake_images<Q: QqPort>(
             | QqAnswer::MemberIds(_) => {}
         }
     }
+    fetched.sort_by_key(|(rank, media_index, _)| (*rank, *media_index));
+    let images = fetched.into_iter().map(|(_, _, image)| image).collect();
     if let Some(st) = host.conversations.get_mut(key) {
         st.set(
             "wakeAttachedImageMessageIds",
@@ -4187,6 +4204,16 @@ fn image_bytes(mime: &str, raw: &str) -> Option<ImageBytes> {
         _ => "image/jpeg".to_string(),
     };
     Some(ImageBytes { mime, base64 })
+}
+
+struct WakeImageLocator {
+    /// 时间顺序：越大越新；排序后旧的在前。
+    rank: usize,
+    /// 同一条消息里的媒体顺序。
+    media_index: usize,
+    message_id: String,
+    file: Option<String>,
+    url: Option<String>,
 }
 
 fn push_image_locators_for_message(

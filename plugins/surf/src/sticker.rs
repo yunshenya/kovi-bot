@@ -1508,6 +1508,16 @@ pub fn search_stickers(entries: &[Val], query: &str, limit: usize) -> Vec<Val> {
     hits.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
+/// 生产专用的「先想表情」提示。`build_sticker_match_hint` 与 surfcore 夹具
+/// 逐字对照（`tests/fixtures/p4-expected.json`），所以这句不塞进原函数，
+/// 由 `wake_prompt` / 目的回合拼在候选列表后面。
+///
+/// 2026-11-06 主人反馈「都没怎么用过」：候选给了，但提示词太长，模型默认
+/// 还是写文字。这里把「图也是回答」放到候选旁边。
+pub fn sticker_nudge() -> &'static str {
+    "【这一轮先想表情】回话前先扫一眼上面的表情：能用一个表情接住这句话的，就先发那张（图本身就是一条完整的回复，不用配字）；想补一句再单独发文字，不要把同一个意思重复两遍。没感觉就跳过，别硬凑。"
+}
+
 /// 把匹配提示里的「配额」口吻换掉。
 ///
 /// 原句是「真的贴合才发一张…情绪不对就别硬发，也不要每轮都发」——读起来像限额。
