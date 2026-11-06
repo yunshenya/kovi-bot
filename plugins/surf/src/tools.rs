@@ -33,6 +33,16 @@ use crate::v2_wait::looks_like_unfinished;
 /// can stop earlier when the configured per-turn media limit is smaller.
 pub const WAKE_IMAGE_LIMIT: usize = 4;
 
+/// One wake image plus the message it belongs to. `message_id` is the chat
+/// message whose turn should carry the image (the quoting message for quoted
+/// media); `source_message_id` is where the bytes came from, used for the
+/// already-in-context skip list.
+pub struct WakeImage {
+    pub message_id: String,
+    pub source_message_id: String,
+    pub image: ImageBytes,
+}
+
 const WAIT_STREAK_LIMIT: f64 = 2.0;
 const WAIT_STREAK_RESET_MS: f64 = 10.0 * 60.0 * 1000.0;
 const COLLECT_PER_MINUTE: f64 = 2.0;
@@ -4239,11 +4249,7 @@ fn quoted_body_of_onebot(data: &Val) -> String {
 /// contributed bytes are recorded on the conversation as
 /// `wakeAttachedImageMessageIds` so a later tool call can skip a mandatory
 /// re-fetch.
-pub async fn load_wake_images<Q: QqPort>(
-    host: &mut Host,
-    qq: &mut Q,
-    key: &str,
-) -> Vec<ImageBytes> {
+pub async fn load_wake_images<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str) -> Vec<WakeImage> {
     let messages = {
         let Some(st) = host.conversations.get(key) else {
             return Vec::new();
@@ -4263,26 +4269,28 @@ pub async fn load_wake_images<Q: QqPort>(
     for (index, msg) in messages.iter().enumerate() {
         // 最新在前 → 用 len - index 表示「越新越大」，排序时旧消息在前。
         let rank = messages.len() - index;
-        let mid = msg.get("messageId").to_string_or_empty();
+        let mid = crate::chat_turns::message_key(msg);
         let mut group = Vec::new();
         push_image_locators_for_message(&mut group, &mut seen, &mid, &array(msg.get("media")));
         let reply = msg.get("replyMessageId").to_string_or_empty();
         if !reply.is_empty() {
             let quoted = media_for_id(host, qq, key, &reply).await;
-            // Quoted media counts toward the quoted message id.
+            // Quoted media belongs to the message that quotes it; the quoted id
+            // is only the source for the already-in-context skip list.
             push_image_locators_for_message(&mut group, &mut seen, &reply, &quoted);
         }
-        for (media_index, (mid, file, url)) in group.into_iter().enumerate() {
+        for (media_index, (source_message_id, file, url)) in group.into_iter().enumerate() {
             locators.push(WakeImageLocator {
                 rank,
                 media_index,
-                message_id: mid,
+                message_id: mid.clone(),
+                source_message_id,
                 file,
                 url,
             });
         }
     }
-    let mut fetched: Vec<(usize, usize, ImageBytes)> = Vec::new();
+    let mut fetched: Vec<(usize, usize, WakeImage)> = Vec::new();
     let mut attached_ids: Vec<String> = Vec::new();
     let mut attached_seen = HashSet::new();
     for locator in locators {
@@ -4300,12 +4308,20 @@ pub async fn load_wake_images<Q: QqPort>(
                 let Some(image) = image_bytes(&mime, &base64) else {
                     continue;
                 };
-                fetched.push((locator.rank, locator.media_index, image));
-                if !locator.message_id.is_empty()
-                    && attached_seen.insert(locator.message_id.clone())
+                if !locator.source_message_id.is_empty()
+                    && attached_seen.insert(locator.source_message_id.clone())
                 {
-                    attached_ids.push(locator.message_id);
+                    attached_ids.push(locator.source_message_id.clone());
                 }
+                fetched.push((
+                    locator.rank,
+                    locator.media_index,
+                    WakeImage {
+                        message_id: locator.message_id,
+                        source_message_id: locator.source_message_id,
+                        image,
+                    },
+                ));
             }
             QqAnswer::Error(error) if error == IMAGE_BUDGET_ERROR => break,
             QqAnswer::Error(_)
@@ -4363,7 +4379,10 @@ struct WakeImageLocator {
     rank: usize,
     /// 同一条消息里的媒体顺序。
     media_index: usize,
+    /// 这张图应该挂到哪条聊天消息上（引用图挂到引用它的那条）。
     message_id: String,
+    /// 图片字节来自哪条消息（引用图是原消息 id）。
+    source_message_id: String,
     file: Option<String>,
     url: Option<String>,
 }

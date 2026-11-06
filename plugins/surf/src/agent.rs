@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! reserved2 agent loop. A wake becomes a real chat: one fixed system message,
 //! one runtime system message (the wake context plus system notices), the
-//! recent turns as `assistant` / `user`, and the new messages as the trailing
-//! user turn — or a system message when the wake was proactive. The model
+//! recent turns as `assistant` / `user`, and the new messages as trailing user
+//! turns (image messages keep their own turn) — or a system message when the
+//! wake was proactive. The model
 //! answers only by calling tools; text is kept on the conversation and is not
 //! sent. The completer is the caller's tool-calling client (production: the
 //! same gateway the legacy path uses). Tests pass a scripted completer.
+
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -325,18 +328,23 @@ pub async fn begin_run<Q: QqPort>(
     // Resolve quoted bodies into the stored messages first: the turns below
     // render them inline, so the model never has to read a JSON side channel.
     let _ = tools::enrich_quoted_summaries(host, qq, key).await;
-    let images = if host.cfg.attach_inbound_images {
+    let wake_images = if host.cfg.attach_inbound_images {
         tools::load_wake_images(host, qq, key).await
     } else {
         Vec::new()
     };
+    let image_message_ids: HashSet<String> = wake_images
+        .iter()
+        .map(|wake_image| wake_image.message_id.clone())
+        .filter(|message_id| !message_id.is_empty())
+        .collect();
     let self_name = host.cfg.self_display_name.clone();
     // `build` records the shown unread as seen, which is the read watermark
     // `qq_mark_read` later submits.
     let chat = match host.conversations.get_mut(key) {
         Some(st) => {
             let reason = st.get("lastWakeReason").to_string_or_empty();
-            chat_turns::build(st, now, &reason, &self_name)
+            chat_turns::build(st, now, &reason, &self_name, &image_message_ids)
         }
         None => chat_turns::WakeChat {
             tick: chat_turns::tick_notice(&Val::Undefined, now),
@@ -361,23 +369,57 @@ pub async fn begin_run<Q: QqPort>(
             images: Vec::new(),
         });
     }
-    let wake_user = chat.current.as_ref().map(|current| {
+    // Pictures follow the message that carried them: the image message keeps
+    // its own user turn (built above), so a picture sent by A is never attached
+    // to B's turn just because B spoke last.
+    let mut images_by_message: HashMap<String, Vec<tools::WakeImage>> = HashMap::new();
+    for wake_image in wake_images {
+        images_by_message
+            .entry(wake_image.message_id.clone())
+            .or_default()
+            .push(wake_image);
+    }
+    let mut wake_user = None;
+    let mut attached_sources: Vec<String> = Vec::new();
+    let mut attached_seen: HashSet<String> = HashSet::new();
+    for turn in &chat.current {
+        let mut images = Vec::new();
+        if !turn.message_id.is_empty()
+            && let Some(list) = images_by_message.remove(&turn.message_id)
+        {
+            for wake_image in list {
+                if !wake_image.source_message_id.is_empty()
+                    && attached_seen.insert(wake_image.source_message_id.clone())
+                {
+                    attached_sources.push(wake_image.source_message_id.clone());
+                }
+                images.push(wake_image.image);
+            }
+        }
         messages.push(ChatMessage {
             role: "user".into(),
-            content: current.clone(),
+            content: turn.content.clone(),
             tool_calls: Vec::new(),
             tool_call_id: String::new(),
             images,
         });
-        messages.len() - 1
-    });
+        wake_user = Some(messages.len() - 1);
+    }
+    if host.cfg.attach_inbound_images
+        && let Some(st) = host.conversations.get_mut(key)
+    {
+        st.set(
+            "wakeAttachedImageMessageIds",
+            Val::Arr(attached_sources.into_iter().map(Val::str).collect()),
+        );
+    }
     // The wake context (instructions, reason, watermark) is the *last* thing
     // the model reads — right after the message it answers. With it in front
     // of the history instead, the chat tail read as an ordinary conversation
     // and the model answered in prose without calling a send tool
     // (production 2026-11-04 15:35: the owner got no reply at all).
     messages.push(system_message(&runtime));
-    if chat.current.is_none() {
+    if chat.current.is_empty() {
         messages.push(system_message(&chat.tick));
     }
     LiveLoop {

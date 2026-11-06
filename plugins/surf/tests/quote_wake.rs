@@ -4,6 +4,8 @@
 //! quoted images; text quotes need the same `get_msg` path so the model is not
 //! guessing. The quote is part of the line — not a JSON field in a prompt.
 
+use std::collections::HashSet;
+
 use surf::agent::{Completer, Completion, CompletionRequest, run};
 use surf::inbound::{Host, HostCfg};
 use surf::js::Val;
@@ -283,8 +285,14 @@ async fn face_only_quote_gets_a_placeholder_summary() {
         now,
         "direct",
         "芸汐",
+        &HashSet::new(),
     );
-    let current = chat.current.expect("current turn");
+    let current = chat
+        .current
+        .iter()
+        .map(|turn| turn.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         current.contains("[引用 甲：“[表情]”]"),
         "face-only quote should summarize: {current}"
@@ -313,8 +321,14 @@ async fn missing_quoted_id_keeps_reply_id_without_inventing_text() {
         now,
         "direct",
         "芸汐",
+        &HashSet::new(),
     );
-    let current = chat.current.expect("current turn");
+    let current = chat
+        .current
+        .iter()
+        .map(|turn| turn.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(current.contains("[引用一条消息"), "{current}");
     assert!(
         current.contains("内容未取到"),

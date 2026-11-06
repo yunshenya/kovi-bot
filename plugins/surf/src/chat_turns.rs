@@ -10,7 +10,9 @@
 //! - `system` — account history that cannot be verified, and the trigger of a
 //!   wake that had no new messages (never a fabricated user turn).
 //!
-//! The current unread block is rendered once, as the trailing user turn. Past
+//! The current unread block becomes the trailing user turns. Messages that
+//! carry images stay in their own turn, so a picture keeps the sender who
+//! actually posted it instead of being attached to whoever spoke last. Past
 //! messages come from `recentMessages` minus anything still unread, so a line
 //! never appears both as history and as the new message.
 
@@ -39,6 +41,9 @@ pub enum TurnRole {
 pub struct Turn {
     pub role: TurnRole,
     pub content: String,
+    /// Non-empty only when this turn must stay separate because it carries
+    /// images; merged text turns leave it empty.
+    pub message_id: String,
 }
 
 impl Turn {
@@ -56,10 +61,12 @@ impl Turn {
 pub struct WakeChat {
     /// Turns that already happened, oldest first.
     pub history: Vec<Turn>,
-    /// The unread block that triggered this wake, rendered as one user turn.
-    /// `None` means the wake was proactive and the caller appends
-    /// [`WakeChat::tick`] as a system message instead of inventing a user turn.
-    pub current: Option<String>,
+    /// The unread block that triggered this wake, rendered as user turns.
+    /// Messages with images stay in their own turn so their pictures keep the
+    /// original sender; text-only neighbours merge as before. Empty means the
+    /// wake was proactive and the caller appends [`WakeChat::tick`] instead of
+    /// inventing a user turn.
+    pub current: Vec<Turn>,
     /// Notices for the runtime system message, in reading order.
     pub notes: Vec<String>,
     /// System message for a wake with no new messages.
@@ -72,7 +79,7 @@ pub struct WakeChat {
 
 impl WakeChat {
     pub fn has_current(&self) -> bool {
-        self.current.is_some()
+        !self.current.is_empty()
     }
 }
 
@@ -81,11 +88,17 @@ impl WakeChat {
 /// Marks the shown unread as seen (that is what `readThroughSeq` promises) and
 /// leaves `unread` itself alone: folding the list here would hide messages the
 /// model never got to read.
-pub fn build(st: &mut Val, now: f64, reason: &str, self_name: &str) -> WakeChat {
+pub fn build(
+    st: &mut Val,
+    now: f64,
+    reason: &str,
+    self_name: &str,
+    image_message_ids: &HashSet<String>,
+) -> WakeChat {
     let unread = arr(st.get("unread"));
     let unread_seqs: HashSet<i64> = unread.iter().filter_map(seq_of).collect();
 
-    let (shown, current_block) = current_block(&unread, self_name);
+    let (shown, current_turns) = current_block(&unread, self_name, image_message_ids);
     let unread_shown = shown.len();
     mark_seen(st, &shown);
     let read_through = read_through(st);
@@ -113,8 +126,8 @@ pub fn build(st: &mut Val, now: f64, reason: &str, self_name: &str) -> WakeChat 
         }
     }
 
-    let current = (!current_block.is_empty()).then_some(current_block);
-    let has_current = current.is_some();
+    let current = current_turns;
+    let has_current = !current.is_empty();
 
     let mut notes = Vec::new();
     if !unverified.is_empty() {
@@ -171,6 +184,22 @@ fn arr(v: &Val) -> Vec<Val> {
     v.as_array().map(|items| items.to_vec()).unwrap_or_default()
 }
 
+/// Stable key for one stored message when matching its images: the platform
+/// message id when present, else the local seq. Some adapters omit ids, and
+/// dropping their pictures silently would be worse than a seq fallback.
+pub fn message_key(message: &Val) -> String {
+    let mid = message.get("messageId").to_string_or_empty();
+    if !mid.trim().is_empty() {
+        return mid;
+    }
+    let seq = message.get("seq").to_number();
+    if seq.is_finite() && seq > 0.0 {
+        format!("seq:{}", seq as i64)
+    } else {
+        String::new()
+    }
+}
+
 fn seq_of(message: &Val) -> Option<i64> {
     let seq = message.get("seq");
     let n = seq.to_number();
@@ -182,11 +211,14 @@ fn time_of(message: &Val) -> f64 {
     if t.is_finite() { t } else { 0.0 }
 }
 
-/// The newest unread block (oldest-first), plus its rendered text. The block is
-/// one user turn: these are the messages that woke her.
-fn current_block(unread: &[Val], self_name: &str) -> (Vec<Val>, String) {
+/// The newest unread block (oldest-first) and its user turns. Text-only
+/// neighbours merge; a message carrying images keeps its own turn.
+fn current_block(
+    unread: &[Val],
+    self_name: &str,
+    image_message_ids: &HashSet<String>,
+) -> (Vec<Val>, Vec<Turn>) {
     let mut shown: Vec<Val> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
     let mut chars = 0usize;
     for message in unread.iter().rev() {
         if shown.len() >= CURRENT_MESSAGES {
@@ -199,11 +231,25 @@ fn current_block(unread: &[Val], self_name: &str) -> (Vec<Val>, String) {
         }
         chars += cost;
         shown.push(message.clone());
-        lines.push(line);
     }
     shown.reverse();
-    lines.reverse();
-    (shown, lines.join("\n"))
+    let mut turns = Vec::new();
+    for message in &shown {
+        let line = render_incoming(message, self_name);
+        let message_id = message_key(message);
+        if !message_id.is_empty() && image_message_ids.contains(&message_id) {
+            // Keep the image message separate from neighbouring text so the
+            // pictures stay attached to the sender who actually posted them.
+            turns.push(Turn {
+                role: TurnRole::User,
+                content: line,
+                message_id,
+            });
+        } else {
+            push_turn(&mut turns, TurnRole::User, line);
+        }
+    }
+    (shown, turns)
 }
 
 /// Past messages: not unread, inside the window, last [`HISTORY_TURNS`].
@@ -236,13 +282,18 @@ fn push_turn(turns: &mut Vec<Turn>, role: TurnRole, content: String) {
         return;
     }
     match turns.last_mut() {
-        // Consecutive lines from the same side read as one turn, and keep the
-        // wire shape alternating the way providers expect.
-        Some(last) if last.role == role => {
+        // Consecutive text lines from the same side read as one turn, and keep
+        // the wire shape alternating the way providers expect. A turn that
+        // carries images is never merged into: that would blur its sender.
+        Some(last) if last.role == role && last.message_id.is_empty() => {
             last.content.push('\n');
             last.content.push_str(&content);
         }
-        _ => turns.push(Turn { role, content }),
+        _ => turns.push(Turn {
+            role,
+            content,
+            message_id: String::new(),
+        }),
     }
 }
 
@@ -469,16 +520,58 @@ mod tests {
 
     /// History plus the current turn, in wire order.
     fn snapshot(st: &mut Val, now: f64) -> Vec<(TurnRole, String)> {
-        let chat = build(st, now, "direct", "芸汐");
+        let chat = build(st, now, "direct", "芸汐", &HashSet::new());
         let mut turns: Vec<(TurnRole, String)> = chat
             .history
             .into_iter()
             .map(|turn| (turn.role, turn.content))
             .collect();
-        if let Some(current) = chat.current {
-            turns.push((TurnRole::User, current));
-        }
+        turns.extend(
+            chat.current
+                .into_iter()
+                .map(|turn| (TurnRole::User, turn.content)),
+        );
         turns
+    }
+
+    /// 图片消息必须留在原发送者自己的 turn 里。2026-11-06 17:44：云深发的
+    /// 五张图被挂到了最后说话的录、身上，她说「你那五张」。
+    ///
+    /// 变异：把 `current_block` 的图片分支去掉（全部 `push_turn` 合并）⇒ 红。
+    #[test]
+    fn an_image_message_keeps_its_own_sender_turn() {
+        let now = 1_793_000_000_000.0;
+        let mut image = msg("云深", "[图片]", false, "", now - 10_000.0);
+        image.set("seq", Val::Num(1.0));
+        image.set("messageId", Val::str("m-image"));
+        image.set(
+            "media",
+            Val::Arr(vec![Val::obj().with("kind", "image").with("file", "a")]),
+        );
+        let mut text = msg("录、", "@芸汐 不要说我认啊口牙", false, "", now - 1_000.0);
+        text.set("seq", Val::Num(2.0));
+        text.set("messageId", Val::str("m-text"));
+        let mut st = state(&[], &[image, text], 2.0);
+        let image_ids: HashSet<String> = ["m-image".to_string()].into_iter().collect();
+        let chat = build(&mut st, now, "direct", "芸汐", &image_ids);
+        assert_eq!(chat.current.len(), 2, "{chat:?}");
+        assert_eq!(chat.current[0].message_id, "m-image");
+        assert!(
+            chat.current[0].content.contains("[云深]"),
+            "{:?}",
+            chat.current[0]
+        );
+        assert!(
+            chat.current[0].content.contains("[图片]"),
+            "{:?}",
+            chat.current[0]
+        );
+        assert_eq!(chat.current[1].message_id, "");
+        assert!(
+            chat.current[1].content.contains("[录、]"),
+            "{:?}",
+            chat.current[1]
+        );
     }
 
     /// The shape the whole change exists for: her own line is an assistant
@@ -527,13 +620,13 @@ mod tests {
             &[],
             2.0,
         );
-        let chat = build(&mut st, now, "direct", "芸汐");
+        let chat = build(&mut st, now, "direct", "芸汐", &HashSet::new());
         assert!(
             chat.history.iter().all(|turn| turn.role == TurnRole::User),
             "{:?}",
             chat.history
         );
-        assert!(chat.current.is_none());
+        assert!(chat.current.is_empty());
         assert!(
             chat.notes.iter().any(|note| {
                 note.contains("【账号历史（未验证）】") && note.contains("我没说过这句")
@@ -556,9 +649,9 @@ mod tests {
             1.0,
         );
         st.set("lastAiReplyAt", Val::Num(now - 3_600_000.0));
-        let chat = build(&mut st, now, "proactiveCheck", "芸汐");
+        let chat = build(&mut st, now, "proactiveCheck", "芸汐", &HashSet::new());
         assert!(!chat.has_current(), "{chat:?}");
-        assert!(chat.current.is_none(), "{chat:?}");
+        assert!(chat.current.is_empty(), "{chat:?}");
         assert!(
             chat.history
                 .iter()
@@ -658,7 +751,7 @@ mod tests {
             )
             .with("lastUnreadSeq", 2.0)
             .with("lastReadThroughSeq", 0.0);
-        let chat = build(&mut st, now, "direct", "芸汐");
+        let chat = build(&mut st, now, "direct", "芸汐", &HashSet::new());
         assert_eq!(chat.read_through, 2);
         assert_eq!(chat.unread_shown, 2);
         let seen = arr(st.get("modelSeenSeqs"));
@@ -679,7 +772,7 @@ mod tests {
             })
             .collect();
         let mut st = state(&[], &unread, 15.0);
-        let chat = build(&mut st, now, "direct", "芸汐");
+        let chat = build(&mut st, now, "direct", "芸汐", &HashSet::new());
         assert_eq!(chat.unread_total, 15);
         assert_eq!(chat.unread_shown, CURRENT_MESSAGES);
         assert_eq!(arr(st.get("unread")).len(), 15);

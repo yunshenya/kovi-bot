@@ -443,7 +443,7 @@ async fn wake_attaches_images_in_message_order() {
     assert_eq!(
         images
             .iter()
-            .map(|image| image.base64.as_str())
+            .map(|image| image.image.base64.as_str())
             .collect::<Vec<_>>(),
         vec!["FIRST-A", "FIRST-B", "SECOND"],
         "图片顺序必须跟消息顺序一致，不能为了限额把消息倒序后直接交给模型"
@@ -499,4 +499,95 @@ async fn qq_get_message_images_reports_already_in_context_without_refetch() {
     // Wake attached the picture; second completion still has it.
     assert_eq!(completer.seen[0].len(), 1);
     assert_eq!(completer.seen[1].len(), 1);
+}
+
+/// 图片跟着原消息走：甲发的图只挂在甲那条消息的 turn 上，不能因为乙最后
+/// 说话就挂到乙身上。2026-11-06 17:44 的「你那五张」就是这里错的。
+///
+/// 变异：把 `current_block` 的图片分支去掉（全部合并）⇒ 红。
+#[derive(Default)]
+struct UserTurns {
+    turns: Vec<(String, Vec<ImageBytes>)>,
+}
+
+impl Completer for UserTurns {
+    fn complete<'a>(
+        &'a mut self,
+        request: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<Completion, String>> {
+        self.turns = request
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| (message.content.clone(), message.images.clone()))
+            .collect();
+        Box::pin(async {
+            Ok(Completion {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_attaches_images_to_the_message_that_carried_them() {
+    let mut host = host();
+    let now = 1_793_000_000_000.0;
+    let mut image = message(Kind::Group, 42, 10002, "", false);
+    image.message_id = 1;
+    image.segments = Val::Arr(vec![image_segment("pic-a")]);
+    let mut text = message(Kind::Group, 42, 10003, "芸汐看这张", false);
+    text.display_name = "乙".into();
+    text.message_id = 2;
+    text.quote_target_is_self = true;
+
+    let mut store = InMemoryMemoryCardStore::new();
+    let first = host.handle_message(&image, &mut store, now);
+    assert!(
+        !matches!(first.decision, Decision::Wake { .. }),
+        "the image alone should not wake her"
+    );
+    let second = host.handle_message(&text, &mut store, now + 1_000.0);
+    assert!(
+        matches!(second.decision, Decision::Wake { .. }),
+        "the text mention should wake her"
+    );
+    let fired = host.pump(now + 9_000.0);
+    assert_eq!(fired.len(), 1);
+    let key = fired[0].key.clone();
+    let prompt = fired[0].prompt.clone().expect("wake prompt");
+
+    let mut port = surf::qq_port::MapPort::default();
+    port.images
+        .insert("pic-a".into(), ("image/png".into(), TINY_PNG.into()));
+    let mut completer = UserTurns::default();
+    run(
+        &mut host,
+        &mut InMemoryMemoryCardStore::new(),
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now + 9_000.0,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+
+    let image_turn = completer
+        .turns
+        .iter()
+        .find(|(content, _)| content.contains("[甲]"))
+        .expect("the image message keeps its own turn");
+    assert_eq!(image_turn.1.len(), 1, "甲's image belongs to 甲's turn");
+    let last = completer.turns.last().expect("a current turn");
+    assert!(last.0.contains("[乙]"), "last turn is 乙's text: {last:?}");
+    assert!(
+        last.1.is_empty(),
+        "乙's text turn must not inherit 甲's image: {last:?}"
+    );
 }
