@@ -163,6 +163,103 @@ async fn drain_success_records_the_receipt_and_counters() {
     }));
 }
 
+/// 她说「这图我收下了」之后，对方让她「发一下」：只有 `qq_send_sticker`
+/// 时她只能发表情库，发不出那张原图。这条盯住 `qq_send_image` 真的把原图
+/// 排进 outbound 并按回执写历史。
+/// 变异：把 dispatch 的 `SEND_IMAGE_TOOL` 分支换成 `qq_send_message` ⇒
+/// 端口收到 Text，本条红。
+#[tokio::test(flavor = "multi_thread")]
+async fn send_image_forwards_the_original_photo() {
+    let mut host = host("reserved2");
+    enable_send(&mut host);
+    let msg = message(Kind::Group, 42, 10002, "芸汐在吗", false);
+    let (key, prompt, now) = wake(&mut host, &msg);
+    let tok = token(&host, &key);
+    add_image_message(&mut host, &key, "778", now);
+    let mut port = delivering();
+    port.receipts.push_back(DeliverResult::Sent {
+        message_id: Some(99),
+    });
+    let report = run(
+        &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
+        &key,
+        &prompt,
+        &mut Scripted {
+            turns: vec![completion(vec![call(
+                "s",
+                "qq_send_image",
+                json!({"key": key, "token": tok, "messageId": "778"}),
+            )])],
+        },
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(port.sent.len(), 1, "{:?}", port.sent);
+    match &port.sent[0] {
+        Outbound::Image {
+            message_id,
+            image_url,
+            image_base64,
+            ..
+        } => {
+            assert_eq!(message_id, "778");
+            assert_eq!(image_url.as_deref(), Some("https://example.test/photo.jpg"));
+            assert!(image_base64.is_none(), "有链接时不该同时塞一份字节");
+        }
+        other => panic!("期望图片投递，实际是 {other:?}"),
+    }
+    let st = host.conversations.get(&key).unwrap();
+    let held = &st.get("heldOutbound").as_array().unwrap()[0];
+    assert_eq!(held.get("status").as_str(), Some("sent"));
+    assert!(!st.get("lastSendFailed").is_true());
+    let mine = st
+        .get("recentMessages")
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m.get("isSelf").is_true())
+        .unwrap();
+    assert_eq!(mine.get("text").as_str(), Some("[图片]"));
+    assert!(
+        host.audits.iter().any(|(stream, row)| {
+            *stream == "sends" && row.get("status").as_str() == Some("sent")
+        })
+    );
+}
+
+/// 会话里先有一条别人发的图片消息，`qq_send_image` 靠它找字节。
+fn add_image_message(host: &mut Host, key: &str, message_id: &str, now: f64) {
+    let st = host.conversations.get_mut(key).unwrap();
+    let mut recent = surf::social::array_of(st.get("recentMessages"));
+    recent.push(
+        Val::obj()
+            .with("seq", 1.0)
+            .with("messageId", message_id)
+            .with("sender", "乙")
+            .with("userId", "10002")
+            .with("text", "[图片]")
+            .with("plain", "[图片]")
+            .with("isSelf", false)
+            .with("time", now)
+            .with(
+                "media",
+                Val::Arr(vec![
+                    Val::obj()
+                        .with("url", "https://example.test/photo.jpg")
+                        .with("file", "photo.jpg")
+                        .with("kind", "image"),
+                ]),
+            ),
+    );
+    st.set("recentMessages", Val::Arr(recent));
+}
+
 /// 模型在消息里写空行时，发给 QQ 的文本要压成单行：否则气泡中间会出现
 /// 一大段空白，看起来像消息断了。
 /// 变异：`drain_texts` 里去掉 `single_line_for_qq`，这条红。

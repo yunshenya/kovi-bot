@@ -576,8 +576,10 @@ impl QqPort for CallPort {
                     }
                 })
             }
-            // 电话里不该发表情包/戳一戳；当作这个端口不支持，让回合继续。
-            surf::qq_port::Outbound::Sticker { .. } | surf::qq_port::Outbound::Poke { .. } => {
+            // 电话里不该发表情包/图片/戳一戳；当作这个端口不支持，让回合继续。
+            surf::qq_port::Outbound::Sticker { .. }
+            | surf::qq_port::Outbound::Image { .. }
+            | surf::qq_port::Outbound::Poke { .. } => {
                 Box::pin(async { surf::qq_port::DeliverResult::Unsupported })
             }
         }

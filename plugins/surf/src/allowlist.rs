@@ -109,6 +109,11 @@ pub const RELAY_TOOL: &str = "qq_relay_group_message";
 /// 按关键词搜表情。surfcore 没有这个工具；它补的是「提示词里只列最常用的 8 张」这个缺口。
 pub const STICKER_SEARCH_TOOL: &str = "qq_search_stickers";
 
+/// 把当前会话里的一条图片消息原样转发出来。surfcore 没有这个工具：上线前
+/// 「发图」只能先 qq_collect_sticker 收进表情库再发，原图转发不了。它只发
+/// 本会话已有的图片消息，不能凭空给一个 URL。
+pub const SEND_IMAGE_TOOL: &str = "qq_send_image";
+
 /// 深记忆检索。surfcore 没有这个工具；它是 kovi 的第二个扩展，走的仍是
 /// 同一套会话令牌与作用域隔离。
 pub const MEMORY_SEARCH_TOOL: &str = "qq_memory_search";
@@ -133,6 +138,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == RELAY_TOOL
         || name == MEMORY_SEARCH_TOOL
         || name == STICKER_SEARCH_TOOL
+        || name == SEND_IMAGE_TOOL
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -146,6 +152,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == RELAY_TOOL
         || name == MEMORY_SEARCH_TOOL
         || name == STICKER_SEARCH_TOOL
+        || name == SEND_IMAGE_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
     {

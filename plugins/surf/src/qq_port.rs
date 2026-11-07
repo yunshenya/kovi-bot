@@ -79,6 +79,16 @@ pub enum Outbound {
         /// 引用回复哪条消息。表情本身就是一种回复，能引用才叫「回复」。
         reply_to: Option<String>,
     },
+    /// 转发一条图片消息的原图（不是表情库里的图）。`message_id` 只用于审计：
+    /// 字节由端口按 base64/URL 投递，回执确定后调用方再写历史。
+    Image {
+        key: String,
+        message_id: String,
+        /// Raw base64, no `base64://` prefix.
+        image_base64: Option<String>,
+        image_url: Option<String>,
+        reply_to: Option<String>,
+    },
 }
 
 /// Result of one [`Outbound`]. `Unsupported` means this port does not send

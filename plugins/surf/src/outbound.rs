@@ -50,6 +50,7 @@ pub async fn drain_latest<Q: QqPort>(
         Some("send") => drain_texts(host, qq, key, &item, now).await,
         Some("poke") => drain_poke(host, qq, key, &item, now).await,
         Some("sticker") => drain_sticker(host, qq, key, &item, now).await,
+        Some("image") => drain_image(host, qq, key, &item, now).await,
         Some("voice") => drain_voice(host, qq, key, &item, now).await,
         _ => DrainEffect::Unchanged,
     }
@@ -420,6 +421,59 @@ fn strip_base64(raw: &str) -> String {
         .strip_prefix("base64://")
         .unwrap_or(raw.trim())
         .to_string()
+}
+
+/// 转发一条图片消息的原图。这里和表情走同一条回执规则：只有端口返回
+/// `Sent` 才写历史；失败保留 held，由上层报错而不是假装发过。
+async fn drain_image<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    item: &Val,
+    now: f64,
+) -> DrainEffect {
+    let message_id = item.get("imageMessageId").to_string_or_empty();
+    let image_base64 = nonempty(item.get("imageBase64"));
+    let image_url = nonempty(item.get("imageUrl"));
+    if image_base64.is_none() && image_url.is_none() {
+        let error = "图片没有可发送的数据".to_string();
+        fail_one(host, key, "image", &error, now);
+        rewrite_status(host, key, "held", Some(&error), &[]);
+        return DrainEffect::Failed { error, sent: 0.0 };
+    }
+    let reply_to = nonempty(item.get("replyToMessageId"));
+    let receipt = qq
+        .deliver(&Outbound::Image {
+            key: key.to_string(),
+            message_id: message_id.clone(),
+            image_base64,
+            image_url,
+            reply_to,
+        })
+        .await;
+    match receipt {
+        DeliverResult::Unsupported => {
+            let error = "图片发送端口不可用".to_string();
+            fail_one(host, key, "image", &error, now);
+            rewrite_status(host, key, "held", Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+        DeliverResult::Sent {
+            message_id: sent_id,
+        } => {
+            commit_text(host, key, "[图片]", sent_id, now, now, None);
+            note_success(host, key);
+            audit(host, key, "image", "sent", &message_id, sent_id, now);
+            let ids: Vec<Option<i64>> = vec![sent_id];
+            rewrite_status(host, key, "sent", None, &ids);
+            DrainEffect::Sent { count: 1.0, ids }
+        }
+        DeliverResult::Failed { error } => {
+            fail_one(host, key, "image", &error, now);
+            rewrite_status(host, key, "held", Some(&error), &[]);
+            DrainEffect::Failed { error, sent: 0.0 }
+        }
+    }
 }
 
 async fn drain_voice<Q: QqPort>(

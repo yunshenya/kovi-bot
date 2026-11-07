@@ -664,6 +664,46 @@ async fn deliver_onebot(bot: &RuntimeBot, item: &Outbound) -> DeliverResult {
             ));
             transport_result(MessageTransport::new(bot).send(destination, message).await)
         }
+        Outbound::Image {
+            key,
+            message_id,
+            image_base64,
+            image_url,
+            reply_to,
+        } => {
+            let Some(destination) = destination(key) else {
+                return DeliverResult::Failed {
+                    error: "key 格式应为 group:群号 或 private:QQ号".into(),
+                };
+            };
+            let limits = crate::config::get()
+                .model()
+                .intrinsic()
+                .runtime_config()
+                .media;
+            let Some(payload) = sticker_base64(
+                bot,
+                image_base64,
+                image_url,
+                limits.max_bytes,
+                limits.max_pixels,
+            )
+            .await
+            else {
+                return DeliverResult::Failed {
+                    error: format!("图片 {message_id} 没有可发送的图片数据"),
+                };
+            };
+            let mut message = Message::new();
+            if let Some(reply) = reply_to {
+                message.push(Segment::new("reply", json!({"id": reply})));
+            }
+            message.push(Segment::new(
+                "image",
+                json!({"file": format!("base64://{payload}")}),
+            ));
+            transport_result(MessageTransport::new(bot).send(destination, message).await)
+        }
     }
 }
 

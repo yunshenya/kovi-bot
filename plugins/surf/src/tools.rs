@@ -138,6 +138,7 @@ pub fn tool_specs() -> Vec<Value> {
         RELAY_TOOL,
         allowlist::MEMORY_SEARCH_TOOL,
         allowlist::STICKER_SEARCH_TOOL,
+        allowlist::SEND_IMAGE_TOOL,
         crate::search::WEB_SEARCH_TOOL,
         crate::search::WEB_FETCH_TOOL,
     ] {
@@ -283,6 +284,22 @@ fn schema_of(name: &str) -> Schema {
                 "用一张表情回复。它自己就是一条完整的回复，不需要配文字；\
                  要针对某句话回就带上 replyToMessageId。发送会立即经 OneBot 投递。",
                 &["key", "token", "stickerId"],
+                props,
+            )
+        }
+        "qq_send_image" => {
+            props.push((
+                "messageId",
+                "string",
+                "当前会话里要转发的图片/表情消息 id（也接受 seq）",
+            ));
+            props.push(("replyToMessageId", "string", "可选：引用哪条消息"));
+            (
+                "把当前会话里的一条图片/表情消息原样发出来（转发原图，不是表情库里的图）。\
+                 对方说「发一下 / 把刚才那张发出来 / 你存一下再发」时用它；\
+                 只接受当前会话里已有的图片消息，拿不到图片数据会明确失败。\
+                 想长期留着、以后还能发，再用 qq_collect_sticker 收进表情库。",
+                &["key", "token", "messageId"],
                 props,
             )
         }
@@ -667,6 +684,7 @@ async fn dispatch<Q: QqPort>(
         RELAY_TOOL => relay_group_message(host, qq, &args, now).await,
         "qq_send_poke" => send_poke(host, qq, &args, now).await,
         "qq_send_sticker" => send_sticker(host, qq, &args, now).await,
+        allowlist::SEND_IMAGE_TOOL => send_image(host, qq, &args, now).await,
         "qq_collect_sticker" => collect_sticker(host, qq, &args, now).await,
         "qq_send_voice" => send_voice(host, qq, &args, now).await,
         "qq_list_voices" => list_voices(host, &args),
@@ -1836,6 +1854,93 @@ async fn send_sticker<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f
         !host.cfg.deliver_outbound,
     );
     // Sticker delivery only needs the port; `qq` is unused when delivery is off.
+    finish_held(host, qq, &key, 1.0, outcome, now).await
+}
+
+/// 转发当前会话里一条图片消息的原图。取字节/链接在这里，投递在宿主侧
+/// （[`crate::qq_port::Outbound::Image`]）；回执确定后才写历史。
+async fn send_image<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if let Some(block) = silent_block(host) {
+        return block;
+    }
+    let raw_ref = args.get("messageId").to_string_or_empty();
+    let message_ref = if raw_ref.trim().is_empty() {
+        args.get("seq").to_string_or_empty()
+    } else {
+        raw_ref
+    };
+    let message_ref = message_ref.trim().to_string();
+    if message_ref.is_empty() {
+        return ToolOutcome::err("key 和 messageId/seq 不能为空");
+    }
+    let media = media_for_id(host, qq, &key, &message_ref).await;
+    let mut image_url = String::new();
+    let mut image_file = String::new();
+    for item in media {
+        let kind = item.get("kind").to_string_or_empty();
+        if !kind.is_empty() && kind != "image" && kind != "sticker" {
+            continue;
+        }
+        let item_url = item.get("url").to_string_or_empty();
+        let item_file = item.get("file").to_string_or_empty();
+        if item_url.trim().is_empty() && item_file.trim().is_empty() {
+            continue;
+        }
+        image_url = item_url;
+        image_file = item_file;
+        break;
+    }
+    if image_url.trim().is_empty() && image_file.trim().is_empty() {
+        return ToolOutcome::err(
+            "这条消息里没有可转发的图片；请确认 messageId 是当前会话里的图片消息",
+        );
+    }
+    // QQ 的图片链接带时效；先按链接投递，取不到链接时才回落到 file 拿字节。
+    let mut image_base64 = String::new();
+    if image_url.trim().is_empty() {
+        if let QqAnswer::Image { base64: bytes, .. } = qq
+            .query(QqQuery::Image {
+                file: Some(image_file.clone()),
+                url: None,
+            })
+            .await
+        {
+            image_base64 = bytes;
+        }
+        if image_base64.trim().is_empty() {
+            return ToolOutcome::err("这条图片取不到图片数据（链接已过期或接口不支持），不能转发");
+        }
+    }
+    let mut extra = Val::obj()
+        .with("imageMessageId", message_ref.as_str())
+        .with("imageUrl", image_url.trim())
+        .with("imageBase64", image_base64.trim());
+    let reply = args.get("replyToMessageId").to_string_or_empty();
+    if !reply.trim().is_empty() {
+        match resolve_reply(host, qq, &key, &reply).await {
+            Ok(info) => {
+                extra.set(
+                    "replyToMessageId",
+                    Val::str(info.get("messageId").to_string_or_empty()),
+                );
+                extra.set("quoted", info);
+            }
+            Err(err) => return err,
+        }
+    }
+    let outcome = hold(
+        host,
+        &key,
+        "image",
+        &["[图片]".to_string()],
+        extra,
+        now,
+        !host.cfg.deliver_outbound,
+    );
     finish_held(host, qq, &key, 1.0, outcome, now).await
 }
 
