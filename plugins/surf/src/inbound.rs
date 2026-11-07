@@ -305,6 +305,15 @@ fn note_group_speaker(host: &mut Host, key: &str, name: &str) {
 
 const GROUP_SPEAKER_CAP: usize = 80;
 
+/// 她主动收尾之后，还能被同一段对话的下一句叫醒的窗口。
+///
+/// 收尾意味着「这段聊完了」，冷却期（20 分钟）只压软唤醒。但现实里对方
+/// 常常紧跟着补一句（「那你发一下」），那句既没 @ 也没叫名字，会被静默
+/// 吞掉，观感就是「她说完就消失了」。所以给收尾本身留一个短窗口。
+const FOLLOW_UP_WINDOW_MS: f64 = 120_000.0;
+/// 判断「刚才在对话里」时回看多久：只有收尾前 5 分钟发过言的人算参与者。
+const FOLLOW_UP_PARTICIPANT_MS: f64 = 300_000.0;
+
 impl Host {
     pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send + Sync>) -> Self {
         let matcher = pack.address_matcher();
@@ -1508,6 +1517,11 @@ impl Host {
         if msg.kind != Kind::Group {
             return None;
         }
+        // 刚收尾，对方紧跟着补一句（「那你发一下」）：没 @、没叫名字，正常
+        // 触发器会把它当背景消息吞掉。收尾后的小窗口里认一次接话。
+        if let Some(reason) = self.follow_up_wake(&key, msg, plain, now) {
+            return Some(reason);
+        }
         // 大群档位把 question 关了，但「你能…吗」「你觉得呢」这种不带 @ 的
         // 直呼仍然是对她说的。用窄版 `is_direct_you` 补一条软唤醒：它不是
         // hard-direct，仍受每日 20 次/最小间隔约束，不会变成新的刷屏入口。
@@ -1528,6 +1542,55 @@ impl Host {
             }
         }
         None
+    }
+
+    /// 收尾后的接话唤醒：同一段收尾只给一次，且只认收尾前在对话里的人。
+    ///
+    /// 不把这算进 `closure::SOFT_WAKE_REASONS`：收尾冷却压的是「她主动插话」，
+    /// 而这里是对方在接着刚才的话题说她，压掉就等于把话吞了。频率由
+    /// `followUpAt`（每次收尾最多一次）和 token guard 兜底。
+    fn follow_up_wake(
+        &mut self,
+        key: &str,
+        msg: &InboundMessage,
+        plain: &str,
+        now: f64,
+    ) -> Option<String> {
+        if plain.trim().is_empty() {
+            return None;
+        }
+        let st = self.conversations.get(key)?;
+        let closed_at = st.get("closure").get("at").to_number();
+        if !closed_at.is_finite() || closed_at <= 0.0 {
+            return None;
+        }
+        let gap = now - closed_at;
+        if gap <= 0.0 || gap > FOLLOW_UP_WINDOW_MS {
+            return None;
+        }
+        let used = st.get("followUpAt").to_number();
+        if used.is_finite() && used >= closed_at {
+            return None;
+        }
+        // `record_inbound` 已经先把这条写进 recentMessages（time = now），
+        // 所以这里只找收尾之前的发言，把「她刚发完别人接一句」和「她自己
+        // 那条消息」都排除掉。
+        let uid = msg.user_id.to_string();
+        let participant = st.get("recentMessages").as_array().is_some_and(|items| {
+            items.iter().any(|m| {
+                !m.get("isSelf").is_true()
+                    && m.get("userId").to_js_string() == uid
+                    && m.get("time").to_number() <= closed_at
+                    && closed_at - m.get("time").to_number() <= FOLLOW_UP_PARTICIPANT_MS
+            })
+        });
+        if !participant {
+            return None;
+        }
+        self.conversations
+            .get_mut(key)?
+            .set("followUpAt", Val::Num(now));
+        Some("followUp".into())
     }
 
     fn large_soft_due(&self, key: &str, now: f64) -> bool {
@@ -2640,6 +2703,107 @@ mod tests {
             .with("answer", Val::Null)
             .with("answeredBy", Val::Null)
             .with("answeredAt", 0.0)
+    }
+
+    /// 收尾后两分钟内，刚才在对话里的人补一句（「那你发一下」）要能叫醒她；
+    /// 同一次收尾只叫一次。线上 784469488 那天就是这句被当成背景消息吞了。
+    /// 变异：删掉 `trigger` 里的 `follow_up_wake` 调用 ⇒ 本条红。
+    #[test]
+    fn a_follow_up_line_wakes_her_once_after_she_closes() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeConfig", Val::obj());
+        h.conversations.insert("group:42".into(), conv);
+        let _ = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "这图我收下了"),
+            &mut store,
+            now,
+        );
+        h.conversations.get_mut("group:42").unwrap().set(
+            "closure",
+            Val::obj()
+                .with("at", now)
+                .with("cooldownUntil", now + 1_200_000.0),
+        );
+        let report = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "那你发一下"),
+            &mut store,
+            now + 60_000.0,
+        );
+        assert!(
+            matches!(report.decision, Decision::Wake { ref reason } if reason == "followUp"),
+            "{:?}",
+            report.decision
+        );
+        let again = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "还在吗"),
+            &mut store,
+            now + 70_000.0,
+        );
+        assert!(
+            matches!(again.decision, Decision::Ingest),
+            "{:?}",
+            again.decision
+        );
+    }
+
+    /// 收尾后的接话只给窗口内、且刚才确实在对话里的人。
+    /// 变异：去掉 `follow_up_wake` 里的参与者判断 ⇒ 陌生人那条红。
+    #[test]
+    fn a_follow_up_only_covers_participants_and_two_minutes() {
+        let now = 1_793_000_000_000.0;
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeConfig", Val::obj());
+        h.conversations.insert("group:42".into(), conv);
+        let _ = h.handle_message(&msg(Kind::Group, 10002, "甲", "先这样"), &mut store, now);
+        h.conversations.get_mut("group:42").unwrap().set(
+            "closure",
+            Val::obj()
+                .with("at", now)
+                .with("cooldownUntil", now + 1_200_000.0),
+        );
+        // 窗口外（3 分钟）不接。
+        let late = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "还在吗"),
+            &mut store,
+            now + 180_000.0,
+        );
+        assert!(
+            matches!(late.decision, Decision::Ingest),
+            "{:?}",
+            late.decision
+        );
+
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeConfig", Val::obj());
+        h.conversations.insert("group:42".into(), conv);
+        let _ = h.handle_message(&msg(Kind::Group, 10002, "甲", "先这样"), &mut store, now);
+        h.conversations.get_mut("group:42").unwrap().set(
+            "closure",
+            Val::obj()
+                .with("at", now)
+                .with("cooldownUntil", now + 1_200_000.0),
+        );
+        // 没参与刚才那段的人补一句：不接。
+        let stranger = h.handle_message(
+            &msg(Kind::Group, 10003, "乙", "你们在聊什么"),
+            &mut store,
+            now + 60_000.0,
+        );
+        assert!(
+            matches!(stranger.decision, Decision::Ingest),
+            "{:?}",
+            stranger.decision
+        );
     }
 
     #[test]

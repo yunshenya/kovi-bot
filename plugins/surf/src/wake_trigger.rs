@@ -42,6 +42,11 @@ pub fn wake_priority_v2(reason: &Val) -> f64 {
     if base == "directAddress" {
         return 78.0;
     }
+    // 收尾后的接话是宿主层加的软唤醒：比 replyCheck 高一档，但低于提问，
+    // 免得压过已经排队的正常唤醒。
+    if base == "followUp" {
+        return 45.0;
+    }
     WAKE_PRIORITY
         .iter()
         .find(|(k, _)| *k == base)
