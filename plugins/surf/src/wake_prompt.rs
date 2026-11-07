@@ -541,6 +541,7 @@ fn sticker_habit_hint() -> String {
         "- 常发的那几张就是你的口癖，随手就用；想换口味时用 qq_search_stickers 搜词（猫/无语/哭/得意），从候选里挑一张。",
         "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。什么时候想发都可以，不挑场合。",
         "- 一张图就是一条完整的回复，不用再配文字；要针对某句话回，用 qq_send_sticker 带上 replyToMessageId。",
+        "- 别人发来一张图、你说「收下了」时要真的收：先 qq_collect_sticker 存进表情库（顺手带 emotion/content），再回那句话；只想把这张原图转发出来，用 qq_send_image 传那条消息的 messageId，不用先收藏。",
         "- 想说的话另起一条（qq_send_message）——图和文字是两条消息，各说各的。",
     ]
     .join("\n")
@@ -735,6 +736,16 @@ mod tests {
             fish_line: "",
             direct_unread: 0,
         }
+    }
+
+    /// 「收下了」不能只是嘴上说：提示词要教她真收藏（qq_collect_sticker），
+    /// 以及只想转发原图时用 qq_send_image。
+    /// 变异：删掉 sticker_habit_hint 里那一行 ⇒ 本条红。
+    #[test]
+    fn the_sticker_hint_teaches_keeping_and_forwarding_a_photo() {
+        let hint = super::sticker_habit_hint();
+        assert!(hint.contains("qq_collect_sticker"), "{hint}");
+        assert!(hint.contains("qq_send_image"), "{hint}");
     }
 
     #[test]
