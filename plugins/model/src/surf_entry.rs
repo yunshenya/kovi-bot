@@ -1002,11 +1002,12 @@ async fn resolve_at_name(bot: &RuntimeBot, group_id: i64, qq: &str) -> Option<St
 
 fn member_display_name(data: &serde_json::Value) -> Option<String> {
     for key in ["card", "nickname"] {
-        if let Some(value) = data.get(key).and_then(|value| value.as_str()) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
+        if let Some(name) = data
+            .get(key)
+            .and_then(|value| value.as_str())
+            .and_then(crate::qq_render::usable_member_name)
+        {
+            return Some(name);
         }
     }
     None
@@ -1039,12 +1040,20 @@ pub(crate) async fn on_group_message(
     } else {
         rendered
     };
+    // 群名片偶尔是 QQ 存坏的结构（`{"msg":"<U+2067> {"`）；拿它当昵称会让 sender、
+    // 记忆、@ 渲染全部变成乱码，所以先过一遍可用性判据，坏值退回昵称。
     let display_name = event
         .sender
         .card
-        .clone()
-        .filter(|c| !c.is_empty())
-        .or_else(|| event.sender.nickname.clone())
+        .as_deref()
+        .and_then(crate::qq_render::usable_member_name)
+        .or_else(|| {
+            event
+                .sender
+                .nickname
+                .as_deref()
+                .and_then(crate::qq_render::usable_member_name)
+        })
         .unwrap_or_else(|| event.user_id.to_string());
     let msg = InboundMessage {
         kind: Kind::Group,
@@ -1083,7 +1092,8 @@ pub(crate) async fn on_private_message(
         display_name: event
             .sender
             .nickname
-            .clone()
+            .as_deref()
+            .and_then(crate::qq_render::usable_member_name)
             .unwrap_or_else(|| event.user_id.to_string()),
         plain: rendered,
         segments: segs.clone(),

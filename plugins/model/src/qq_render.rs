@@ -33,6 +33,28 @@ pub fn at_targets(segs: &Val) -> Vec<String> {
     out
 }
 
+/// 群名片 / 昵称是否还能当名字用。
+///
+/// QQ 偶尔把群名片存成序列化结构（线上见过 `{"msg":"<U+2067> {"`）：它不是名字，
+/// 拿去当 sender 或拼进 `@` 会把历史和提示词变成乱码。真名不会以花括号或
+/// 方括号开头，也不会带 `":"` 这种键值片段；全空白或全是控制字符的同样丢掉。
+pub fn usable_member_name(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('{') || value.starts_with('[') {
+        return None;
+    }
+    if value.contains("\":\"") {
+        return None;
+    }
+    if !value.chars().any(|c| !c.is_control() && !c.is_whitespace()) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 /// 把消息段渲染成 QQ 里看到的那一行。`at_names` 是 `qq -> 群名片/昵称`；
 /// 解析不到时退回 `@QQ号`（提示词的身份段会说明那个号码就是她）。
 pub fn render_segments(segs: &Val, at_names: &HashMap<String, String>) -> String {
@@ -48,13 +70,19 @@ pub fn render_segments(segs: &Val, at_names: &HashMap<String, String>) -> String
                     out.push_str("@全体成员");
                     continue;
                 }
-                if qq.is_empty() {
+                // QQ 偶尔把 @ 的 qq 写成结构体；那不是号码，也渲染不出名字。
+                if qq.is_empty() || !qq.chars().all(|c| c.is_ascii_digit()) {
                     continue;
                 }
+                let name = at_names
+                    .get(qq)
+                    .and_then(|name| usable_member_name(name))
+                    // 段内自带的 `name` 是 OneBot 新协议给的显示名；查不到成员时用得上。
+                    .or_else(|| usable_member_name(&data.get("name").to_string_or_empty()));
                 out.push('@');
-                match at_names.get(qq) {
-                    Some(name) if !name.trim().is_empty() => out.push_str(name.trim()),
-                    _ => out.push_str(qq),
+                match name {
+                    Some(name) => out.push_str(&name),
+                    None => out.push_str(qq),
                 }
             }
             "face" => {
@@ -188,5 +216,36 @@ mod tests {
             at_targets(&s),
             vec!["3115024431".to_string(), "2503880869".to_string()]
         );
+    }
+
+    /// 线上见过：某个成员的群名片是 `{"msg":"<U+2067> {"`，于是 sender 和 @ 全渲染成
+    /// 这串乱码。坏值必须被丢掉，退回昵称或 QQ 号。
+    /// 变异：usable_member_name 去掉花括号判断 ⇒ 第一条红。
+    #[test]
+    fn broken_group_card_is_not_used_as_a_name() {
+        assert_eq!(usable_member_name("{\"msg\":\"\u{2067} {\"}"), None);
+        assert_eq!(usable_member_name("  "), None);
+        assert_eq!(usable_member_name("[\"\"]"), None);
+        assert_eq!(usable_member_name("云深不知处"), Some("云深不知处".into()));
+    }
+
+    /// 成员信息查不到时，用 at 段自带的 `name` 渲染，而不是把结构体拼进文本。
+    #[test]
+    fn at_uses_the_segment_name_when_member_lookup_misses() {
+        let s = segs(json!([
+            {"type": "at", "data": {"qq": "3052405886", "name": "云深不知处"}},
+            {"type": "text", "data": {"text": " 在吗"}}
+        ]));
+        assert_eq!(render_segments(&s, &HashMap::new()), "@云深不知处 在吗");
+    }
+
+    /// at 段的 qq 本身是结构体时渲染不出名字，也不该把乱码塞进历史。
+    #[test]
+    fn broken_at_qq_is_skipped() {
+        let s = segs(json!([
+            {"type": "at", "data": {"qq": "{\"msg\":\"\u{2067} {\"}"}},
+            {"type": "text", "data": {"text": " 好"}}
+        ]));
+        assert_eq!(render_segments(&s, &HashMap::new()), "好");
     }
 }
