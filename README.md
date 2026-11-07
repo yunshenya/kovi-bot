@@ -140,7 +140,8 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
 
 表情由 surf 的表情库维护：入库时编号、打情绪语义标签，唤醒提示里带清单；模型用
 `qq_send_sticker` 发表情、`qq_collect_sticker` 收藏、`qq_list_stickers` / `qq_get_sticker_image`
-查看。表情与聊天记录一样受访问名单和发送闸门约束。
+查看。别人发来的原图想转发出去用 `qq_send_image`（按 messageId 取那张消息的图片，不用先收藏）。
+表情与聊天记录一样受访问名单和发送闸门约束。
 
 ## 语音
 
