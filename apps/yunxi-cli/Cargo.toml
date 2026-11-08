@@ -7,11 +7,11 @@ publish = false
 
 [dependencies]
 chrono.workspace = true
-rand = "0.8"
+rand = "0.10"
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 sqlx-core.workspace = true
 sqlx-postgres.workspace = true
 thiserror.workspace = true
