@@ -11,9 +11,7 @@ use std::collections::HashMap;
 
 use crate::admin_identity::admin_marker;
 use crate::closure::{self, classify_message};
-use crate::constants::{
-    LARGE_GROUP_SOFT_GAP_MS, LARGE_GROUP_SOFT_PROBABILITY, MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE,
-};
+use crate::constants::{LARGE_GROUP_SOFT_PROBABILITY, MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE};
 use crate::debounce::{self, Arrival, DebounceConfig, DebounceState, Shape};
 use crate::fish_guard::{self, FishGuardConfig};
 use crate::group_policy::{self, group_tier};
@@ -522,7 +520,14 @@ impl Host {
         }
         let reason = self.trigger(msg, plain, now);
         if let Some(reason) = reason {
-            if bootstrap_pending && pacing::cold_bootstrap_skips(&reason) {
+            let warm = self
+                .conversations
+                .get(&key)
+                .is_some_and(|st| pacing::group_is_warm(st, now));
+            // 冷群第一句不走 probability。已经介绍过，或线程里已有别人的话，
+            // 才允许没被点名的插话；原因保持 probability，不改写成 bootstrap。
+            let chime = pacing::cold_bootstrap_skips(&reason);
+            if bootstrap_pending && chime && !warm {
                 return report(&key, Decision::Ingest, None, None);
             }
             if closure::closure_suppresses_wake(
@@ -540,7 +545,11 @@ impl Host {
                     None,
                 );
             }
-            let reason = if bootstrap_pending {
+            if reason.split(':').next().unwrap_or("") == "probability" {
+                let st = self.conversations.get_mut(&key).unwrap();
+                pacing::note_interject(st, now);
+            }
+            let reason = if bootstrap_pending && !chime {
                 self.conversations
                     .get_mut(&key)
                     .unwrap()
@@ -1492,6 +1501,9 @@ impl Host {
                     triggers.set("probability", Val::Num(base * factor));
                 }
             }
+            if pacing::interject_blocked(st, now, large) {
+                triggers.set("probability", Val::Num(0.0));
+            }
         }
         let event = Val::obj()
             .with("self_id", msg.self_id.to_string())
@@ -1528,7 +1540,8 @@ impl Host {
         if large && !at_other && self.matcher.is_direct_you(&Val::str(plain)) {
             return Some("directAddress".into());
         }
-        // 大群也保留低频主动：每 30 分钟最多一次，概率远低于小群。
+        // 大群档位把 probability 关掉了。热群仍走同一条概率，只是压到低频。
+        // 冷却和小时上限已经把概率写成 0，这里不会再抽一次。
         if large {
             let p = triggers.get("probability").to_number();
             let chance = if p.is_finite() && p > 0.0 {
@@ -1536,8 +1549,7 @@ impl Host {
             } else {
                 0.0
             };
-            if chance > 0.0 && self.large_soft_due(&key, now) && self.rng.as_mut().random() < chance
-            {
+            if chance > 0.0 && self.rng.as_mut().random() < chance {
                 return Some("probability".into());
             }
         }
@@ -1591,15 +1603,6 @@ impl Host {
             .get_mut(key)?
             .set("followUpAt", Val::Num(now));
         Some("followUp".into())
-    }
-
-    fn large_soft_due(&self, key: &str, now: f64) -> bool {
-        let last = self
-            .conversations
-            .get(key)
-            .map(|st| st.get("lastSoftWakeAt").to_number())
-            .unwrap_or(0.0);
-        !last.is_finite() || last <= 0.0 || now - last >= LARGE_GROUP_SOFT_GAP_MS
     }
 
     fn large(&self, key: &str, now: f64) -> bool {
@@ -3021,6 +3024,116 @@ mod tests {
         );
     }
 
+    /// 冷群第一句「有什么用」不醒。线程里已经有人说过话之后，没被点名的下一句
+    /// 可以走 probability；刚插过话的冷却窗口内必须继续 Ingest。
+    /// 变异：去掉 `group_is_warm` 的冷判断，第一句就会 Wake。
+    #[test]
+    fn a_cold_opener_stays_quiet_and_a_live_thread_may_chime() {
+        let mut h = host(vec![0.0, 0.0]);
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let cold = h.handle_message(&msg(Kind::Group, 10002, "乙", "有什么用"), &mut store, now);
+        assert_eq!(cold.decision, Decision::Ingest);
+        assert!(
+            !h.conversations
+                .get("group:42")
+                .unwrap()
+                .get("bootstrapSent")
+                .is_true()
+        );
+        let chimed = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "接着聊"),
+            &mut store,
+            now + 1_000.0,
+        );
+        assert!(
+            matches!(&chimed.decision, Decision::Wake { reason } if reason == "probability"),
+            "{:?}",
+            chimed.decision
+        );
+        assert!(
+            !h.conversations
+                .get("group:42")
+                .unwrap()
+                .get("bootstrapSent")
+                .is_true()
+        );
+        let spam = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "还在聊"),
+            &mut store,
+            now + 2_000.0,
+        );
+        assert_eq!(spam.decision, Decision::Ingest);
+    }
+
+    /// 小时上限用完之后，即便冷却已过、骰子也会中，也不能再插话。
+    /// 变异：去掉 `interject_blocked` 的计数，这条会 Wake probability。
+    #[test]
+    fn hourly_interject_cap_blocks_another_chime() {
+        let mut h = host(vec![0.0]);
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "interjectTimes",
+            Val::Arr(
+                (0..crate::constants::INTERJECT_PER_HOUR)
+                    .map(|index| Val::Num(now - 30.0 * 60.0 * 1000.0 + index as f64 * 1_000.0))
+                    .collect(),
+            ),
+        );
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert_eq!(report.decision, Decision::Ingest);
+
+        let mut h = host(vec![0.0]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "interjectTimes",
+            Val::Arr(vec![
+                Val::Num(now - 40.0 * 60.0 * 1000.0),
+                Val::Num(now - 35.0 * 60.0 * 1000.0),
+            ]),
+        );
+        h.conversations.insert("group:42".into(), conv);
+        let capped = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert_eq!(capped.decision, Decision::Ingest);
+    }
+
+    /// 大群热线程走同一条 probability。5% 高于 2% 的低频，不醒；0 才醒。
+    /// 变异：拿掉 `min(LARGE_GROUP_SOFT_PROBABILITY)`，0.05 那句就会醒。
+    #[test]
+    fn a_live_large_group_chimes_only_at_the_low_rate() {
+        let now = 1_793_000_000_000.0;
+        let run = |roll: f64| {
+            let mut h = host(vec![roll]);
+            h.cfg.member_count = 200.0;
+            h.cfg.token_guard.enabled = false;
+            let mut conv = social::new_conversation(&h.pack);
+            conv.set(
+                "recentMessages",
+                Val::Arr(vec![
+                    Val::obj()
+                        .with("time", now - 5_000.0)
+                        .with("plain", "刚才那句")
+                        .with("isSelf", false),
+                ]),
+            );
+            h.conversations.insert("group:42".into(), conv);
+            let mut store = InMemoryMemoryCardStore::new();
+            h.handle_message(&msg(Kind::Group, 10002, "乙", "接着聊"), &mut store, now)
+                .decision
+        };
+        assert_eq!(run(0.05), Decision::Ingest);
+        assert!(matches!(run(0.0), Decision::Wake { reason } if reason == "probability"));
+    }
+
     #[test]
     fn large_group_keeps_a_low_frequency_soft_wake() {
         let mut h = host(vec![0.0, 0.0]);
@@ -3037,7 +3150,7 @@ mod tests {
             "{:?}",
             report.decision
         );
-        // 30 分钟窗口内不再给第二次：变异掉 `large_soft_due` 的间隔检查，
+        // 大群 30 分钟冷却内不再给第二次：变异掉 `interject_blocked` 的间隔，
         // 下一句会再次 Wake probability，这条测试立刻红。
         h.conversations
             .get_mut("group:42")

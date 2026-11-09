@@ -6,10 +6,9 @@
 //! surfcore wakes `bootstrap` on the first stored message of a session and
 //! keeps a 30s `replyCheck` timer unless a newer wake replaces it. A restart
 //! here was spending that first wake on ordinary chatter ("有什么用") and then
-//! talking. Cold group traffic stays in the unread pool until someone
-//! addresses her, or a configured speaker/keyword trigger justifies the
-//! introduction. Probability and any-message wakes wait until that
-//! introduction has happened.
+//! talking. A cold opener stays in the unread pool. Probability wakes wait
+//! until the group is warm: she has already been introduced, or other people
+//! are already talking. A configured speaker or keyword may still introduce her.
 //!
 //! Reply checks follow the same idea as surfcore's `scheduleReplyCheckV2` /
 //! `cancelReplyCheckV2`: arm one after a real send, drop it when a real wake
@@ -19,7 +18,8 @@
 use chrono::Timelike;
 
 use crate::constants::{
-    AUTO_REPLY_CHECK_MS, PROACTIVE_CHECK_MAX_MS, PROACTIVE_CHECK_MIN_MS,
+    AUTO_REPLY_CHECK_MS, INTERJECT_COOLDOWN_MS, INTERJECT_PER_HOUR, LARGE_GROUP_SOFT_GAP_MS,
+    LARGE_INTERJECT_PER_HOUR, PROACTIVE_CHECK_MAX_MS, PROACTIVE_CHECK_MIN_MS,
     PROACTIVE_IDLE_THRESHOLD_MS, PROACTIVE_PROBABILITY,
 };
 use crate::js::Val;
@@ -68,6 +68,76 @@ pub fn cold_bootstrap_skips(reason: &str) -> bool {
         reason.split(':').next().unwrap_or(""),
         "probability" | "anyMessage"
     )
+}
+
+/// How long a prior line still counts as a live thread.
+const LIVE_THREAD_MS: f64 = 10.0 * 60.0 * 1000.0;
+const INTERJECT_HOUR_MS: f64 = 60.0 * 60.0 * 1000.0;
+
+/// Warm means she has been introduced, or someone already spoke in this thread.
+/// The line just stored at `now` does not count: a cold opener stays cold.
+pub fn group_is_warm(st: &Val, now: f64) -> bool {
+    if st.get("bootstrapSent").is_true() {
+        return true;
+    }
+    st.get("recentMessages").as_array().is_some_and(|items| {
+        items.iter().any(|message| {
+            let time = message.get("time").to_number();
+            time.is_finite() && time > 0.0 && time < now && now - time <= LIVE_THREAD_MS
+        })
+    })
+}
+
+/// One gap plus a per-group hourly cap for unaddressed probability chimes.
+/// Large rooms keep the longer gap and the lower cap.
+pub fn interject_blocked(st: &Val, now: f64, large: bool) -> bool {
+    let gap = if large {
+        LARGE_GROUP_SOFT_GAP_MS
+    } else {
+        INTERJECT_COOLDOWN_MS
+    };
+    let last = st.get("lastSoftWakeAt").to_number();
+    if last.is_finite() && last > 0.0 && now - last < gap {
+        return true;
+    }
+    let cap = if large {
+        LARGE_INTERJECT_PER_HOUR
+    } else {
+        INTERJECT_PER_HOUR
+    };
+    let used = st
+        .get("interjectTimes")
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|time| {
+                    let time = time.to_number();
+                    time.is_finite() && time > 0.0 && now - time < INTERJECT_HOUR_MS
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    used >= cap
+}
+
+/// Record one accepted probability chime so the next line can see the cap.
+pub fn note_interject(st: &mut Val, now: f64) {
+    st.set("lastSoftWakeAt", Val::Num(now));
+    let mut times = st
+        .get("interjectTimes")
+        .as_array()
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    times.push(Val::Num(now));
+    times.retain(|time| {
+        let time = time.to_number();
+        time.is_finite() && now - time < INTERJECT_HOUR_MS
+    });
+    if times.len() > 24 {
+        times = times.split_off(times.len() - 24);
+    }
+    st.set("interjectTimes", Val::Arr(times));
 }
 
 pub fn stored_addresses(
