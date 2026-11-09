@@ -221,6 +221,10 @@ mod tests {
             !QQ_CHAT_V2_PRESET.contains("确实有意思或以后想用时"),
             "preset still uses 'looks interesting' as the collect trigger"
         );
+        assert!(
+            !QQ_CHAT_V2_PRESET.contains("礼物"),
+            "preset reopened the 'bare photo = gift' loophole"
+        );
     }
 
     /// 私聊没有群聊那句「丢梗图……自然接一下」，所以单补一条：只发图、
