@@ -28,10 +28,16 @@ pub const RECOMMENDED_PROBABILITY: f64 = 0.15;
 pub const GROUP_PROBABILITY_FLOOR: f64 = 0.15;
 /// 大群（≥200 人或 10 分钟 ≥60 条）也保留一点主动机会。surfcore 的 large
 /// 档位把 probability 完全关掉，结果活跃群只剩 @ 能叫醒她；这里给 large
-/// 单独一条低频通道，每 30 分钟最多一次，避免把大群变成完全静音。
+/// 单独一条低频通道，避免把大群变成完全静音。
 pub const LARGE_GROUP_SOFT_PROBABILITY: f64 = 0.02;
-/// 大群低频主动的最小间隔。
+/// 大群未点名插话的最小间隔。普通群用更短的 [`INTERJECT_COOLDOWN_MS`]。
 pub const LARGE_GROUP_SOFT_GAP_MS: f64 = 30.0 * 60.0 * 1000.0;
+/// 普通群里，两次没被点名的 probability 插话至少隔这么久。
+pub const INTERJECT_COOLDOWN_MS: f64 = 10.0 * 60.0 * 1000.0;
+/// 同一群一小时内最多几次没被点名的 probability 插话。
+pub const INTERJECT_PER_HOUR: usize = 4;
+/// 大群的小时上限，比普通群更低。
+pub const LARGE_INTERJECT_PER_HOUR: usize = 2;
 /// `socialV2.wake.maxWakePerMinute` — surfcore `src/bridge.js:944`.
 pub const MAX_WAKE_PER_MINUTE: f64 = 1.0;
 /// `socialV2.wake.maxWakePerHour` — surfcore `src/bridge.js:945`.
