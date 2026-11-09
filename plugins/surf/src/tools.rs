@@ -319,6 +319,19 @@ fn schema_of(name: &str) -> Schema {
             &["key", "token"],
             props,
         ),
+        "qq_list_stickers" => {
+            props.push(("query", "string", "可选：按描述、画面或 id 关键词过滤"));
+            props.push((
+                "offset",
+                "integer",
+                "可选：从第几条开始，默认 0；hasMore=true 时用 nextOffset 继续",
+            ));
+            (
+                "列表情库。默认返回前 48 条；用 query 过滤、offset 翻页，返回 total（匹配总数）、returned、hasMore、nextOffset。",
+                &["key", "token"],
+                props,
+            )
+        }
         "qq_collect_sticker" => {
             props.push((
                 "messageId",
@@ -4115,12 +4128,21 @@ fn search_stickers(host: &Host, args: &Val) -> ToolOutcome {
 }
 
 fn list_stickers(host: &Host, args: &Val) -> ToolOutcome {
+    const PAGE: usize = 48;
     let key = match auth(host, args, false) {
         Ok(key) => key,
         Err(err) => return err,
     };
     let q = args.get("query").to_string_or_empty().to_lowercase();
-    let stickers: Vec<Val> = host
+    let offset = {
+        let n = args.get("offset").to_number();
+        if n.is_finite() && n > 0.0 {
+            n as usize
+        } else {
+            0
+        }
+    };
+    let matched: Vec<&Val> = host
         .stickers
         .iter()
         .filter(|s| {
@@ -4137,7 +4159,12 @@ fn list_stickers(host: &Host, args: &Val) -> ToolOutcome {
                     .contains(&q)
                 || s.get("id").to_string_or_empty().to_lowercase().contains(&q)
         })
-        .take(48)
+        .collect();
+    let total = matched.len();
+    let stickers: Vec<Val> = matched
+        .iter()
+        .skip(offset)
+        .take(PAGE)
         .map(|s| {
             Val::obj()
                 .with("id", s.get("id").to_string_or_empty())
@@ -4147,12 +4174,27 @@ fn list_stickers(host: &Host, args: &Val) -> ToolOutcome {
                 .with("content", s.get("content").to_string_or_empty())
         })
         .collect();
-    ToolOutcome::ok(
-        Val::obj()
-            .with("ok", true)
-            .with("key", key)
-            .with("stickers", Val::Arr(stickers)),
-    )
+    let next = offset.saturating_add(stickers.len());
+    let has_more = next < total;
+    let mut out = Val::obj()
+        .with("ok", true)
+        .with("key", key)
+        .with("total", total as f64)
+        .with("offset", offset as f64)
+        .with("returned", stickers.len() as f64)
+        .with("hasMore", has_more)
+        .with("stickers", Val::Arr(stickers));
+    if has_more {
+        out = out.with("nextOffset", next as f64).with(
+            "hint",
+            format!(
+                "还有 {} 个没列出；用 offset={} 继续翻，或用 query 缩小范围",
+                total - next,
+                next
+            ),
+        );
+    }
+    ToolOutcome::ok(out)
 }
 
 fn sticker_note(host: &mut Host, args: &Val) -> ToolOutcome {
@@ -6079,6 +6121,85 @@ mod tests {
             .expect("qq_collect_sticker 缺少 description");
         assert!(description.contains("只在对方明确说"), "{description}");
         assert!(description.contains("不要收藏"), "{description}");
+    }
+
+    /// 提示词里写了「翻页」，schema 就必须把 query/offset 暴露给模型，
+    /// 否则她永远只会看到默认的前 48 条。
+    /// 变异：删掉 qq_list_stickers 的 schema 分支 ⇒ 本条红。
+    #[test]
+    fn list_stickers_schema_exposes_query_and_offset() {
+        let specs = super::tool_specs();
+        let spec = specs
+            .iter()
+            .find(|spec| {
+                spec.pointer("/function/name").and_then(|v| v.as_str()) == Some("qq_list_stickers")
+            })
+            .expect("qq_list_stickers 不在 schema 里");
+        let properties = spec
+            .pointer("/function/parameters/properties")
+            .and_then(|value| value.as_object())
+            .expect("qq_list_stickers 缺少 parameters.properties");
+        assert!(properties.contains_key("query"), "缺少 query");
+        assert!(properties.contains_key("offset"), "缺少 offset");
+        let description = spec
+            .pointer("/function/description")
+            .and_then(|v| v.as_str())
+            .expect("qq_list_stickers 缺少 description");
+        assert!(description.contains("hasMore"), "{description}");
+    }
+
+    /// 表情库超过一页时不能静默截断：total/hasMore/nextOffset 要能把人带到
+    /// 编号靠后的收藏（线上就是 #336/#337 一直「找不到」）。
+    /// 变异：去掉 `skip(offset)` ⇒ 第二页仍从 #1 开始，本条红。
+    #[tokio::test]
+    async fn list_stickers_pages_past_the_48_entry_window() {
+        let mut host = host();
+        host.stickers = (1..=60)
+            .map(|n| {
+                Val::obj()
+                    .with("no", n as f64)
+                    .with("id", format!("st-{n}"))
+                    .with("desc", format!("表情{n}"))
+                    .with("content", format!("画面{n}"))
+                    .with("emotion", "happy")
+                    .with("useCount", 0.0)
+            })
+            .collect();
+        let mut port = MapPort::default();
+        let first = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_list_stickers",
+            &serde_json::json!({"key": "group:42", "token": "t"}),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!first.is_error, "{:?}", first.value);
+        assert_eq!(first.value.get("total").to_number(), 60.0);
+        assert_eq!(first.value.get("returned").to_number(), 48.0);
+        assert!(first.value.get("hasMore").is_true());
+        assert_eq!(first.value.get("nextOffset").to_number(), 48.0);
+        {
+            let items = first.value.get("stickers").as_array().expect("stickers");
+            assert_eq!(items.first().map(|s| s.get("no").to_number()), Some(1.0));
+            assert_eq!(items.last().map(|s| s.get("no").to_number()), Some(48.0));
+        }
+
+        let second = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_list_stickers",
+            &serde_json::json!({"key": "group:42", "token": "t", "offset": 48}),
+            1_793_000_000_001.0,
+        )
+        .await;
+        assert!(!second.is_error, "{:?}", second.value);
+        assert_eq!(second.value.get("total").to_number(), 60.0);
+        assert_eq!(second.value.get("returned").to_number(), 12.0);
+        assert!(!second.value.get("hasMore").is_true());
+        let items = second.value.get("stickers").as_array().expect("stickers");
+        assert_eq!(items.first().map(|s| s.get("no").to_number()), Some(49.0));
+        assert_eq!(items.last().map(|s| s.get("no").to_number()), Some(60.0));
     }
 
     #[tokio::test]
