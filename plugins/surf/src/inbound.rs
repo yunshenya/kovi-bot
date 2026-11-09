@@ -1032,32 +1032,34 @@ impl Host {
             ));
         }
         let direct = self.direct_wake(key, reason, large, bypass);
+        let direct_day = self.direct_day_wake(key, reason, large, bypass);
         let times = self
             .conversations
             .get(key)
             .unwrap()
             .get("wakeTimes")
             .clone();
-        let budget = token_guard::evaluate_wake_budget(
+        let budget = token_guard::evaluate_wake_budget_split(
             key,
             &times,
             now,
             &self.cfg.token_guard,
             &Val::Num(self.cfg.daily_cost_cny),
             direct,
+            direct_day,
             DEFAULT_TZ,
         );
         if budget.blocked {
             let detail = budget.error.clone().unwrap_or_else(|| "token guard".into());
-            if budget.retry_after_ms.unwrap_or(0.0) > 0.0 {
-                let wait = budget.retry_after_ms.unwrap_or(1000.0).clamp(
-                    1000.0,
-                    if budget.reason == Some("day") {
-                        600_000.0
-                    } else {
-                        60_000.0
-                    },
-                );
+            // 日额度不是「等一会儿就恢复」的限流：它到明天零点才重置。拿
+            // 600 秒去重试只会把一条过期的软唤醒留到几小时后（2026-11-09
+            // 线上：18:26 的概率唤醒被 27/20 拦下，之后每 10 分钟重试一次，
+            // 20:17 主人一说话就借直呼豁免醒在主人和别人的对话里）。
+            // gap / rateLimit 才是短时限流，照旧排重试。
+            if budget.reason != Some("day")
+                && let Some(retry_after) = budget.retry_after_ms.filter(|ms| *ms > 0.0)
+            {
+                let wait = retry_after.clamp(1000.0, 60_000.0);
                 let st = self.conversations.get_mut(key).unwrap();
                 st.set("rateRetryReason", Val::str(reason));
                 st.set("rateRetryDueAt", Val::Num(now + wait));
@@ -1111,6 +1113,10 @@ impl Host {
         }
         {
             let st = self.conversations.get_mut(key).unwrap();
+            // 这一轮已经真的醒过了，挂着的重试就失去了意义；不清掉的话，
+            // 18:33 那种真实唤醒也拦不住 18:26 留下的僵尸。
+            st.set("rateRetryReason", Val::str(""));
+            st.set("rateRetryDueAt", Val::Num(0.0));
             st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
             st.set("preSleepWaitObservedAt", Val::Num(0.0));
             st.set("preSleepWaitAccumMs", Val::Num(0.0));
@@ -1641,6 +1647,51 @@ impl Host {
                 || fish_owner(st)
                 || bypass
         }
+    }
+
+    /// 每日上限的豁免口径：只认「真的在叫她」。
+    ///
+    /// [`Self::direct_wake`] 把「主人只是说过话」（`fish_owner`）也算成
+    /// direct，用来放开 120 秒最小间隔是合理的；但同一条布尔不能拿来放开
+    /// 20 次/天的上限——2026-11-09 线上就是一条 1 小时 51 分钟前的概率
+    /// 唤醒，借主人刚发的几条消息穿过了 28/20，醒在主人和别人的对话里。
+    fn direct_day_wake(&self, key: &str, reason: &str, large: bool, bypass: bool) -> bool {
+        let st = self.conversations.get(key);
+        let unread = st.map(|s| s.get("unread")).unwrap_or(&Val::Undefined);
+        if large {
+            return is_hard_direct_wake_reason(Some(reason))
+                || has_strict_direct_unread(unread, &self.pack.name, false);
+        }
+        if bypass {
+            return true;
+        }
+        let base = reason.split(':').next().unwrap_or("");
+        // `private` 本身就是对她说的；以前靠 `fish_owner` 顺带绕过日额度，
+        // 把「主人在场」拆出去以后要显式保留，否则私聊会在 10 次后停摆。
+        if matches!(
+            base,
+            "atMention" | "nameMention" | "question" | "poke" | "admin" | "bootstrap" | "private"
+        ) {
+            return true;
+        }
+        // 有人引用她、或在正文里 @ 她的名字，也是在对她说。
+        if has_strict_direct_unread(unread, &self.pack.name, false) {
+            return true;
+        }
+        // 主人确实在叫她：正文里有她的名字，或明显是「你觉得呢」这种对她说的话。
+        let name = self.pack.name.to_lowercase();
+        unread.as_array().unwrap_or(&[]).iter().any(|m| {
+            if !m.truthy() || m.get("isSelf").truthy() || !m.get("isOwner").is_true() {
+                return false;
+            }
+            let text = m
+                .get("plain")
+                .or(m.get("text"))
+                .to_string_or_empty()
+                .to_lowercase();
+            (!name.is_empty() && text.contains(&name))
+                || self.matcher.is_directed_at_ai(&Val::str(text.as_str()))
+        })
     }
 
     fn bypass_live(&self, key: &str, now: f64) -> bool {
@@ -3114,6 +3165,190 @@ mod tests {
         ]);
         let report = h.handle_message(&message, &mut store, now);
         assert_eq!(report.decision, Decision::Ingest);
+    }
+
+    fn capped_group(h: &mut Host, now: f64) {
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "wakeTimes",
+            Val::Arr(
+                (0..20)
+                    .map(|i| Val::Num(now - i as f64 * 1_000.0))
+                    .collect(),
+            ),
+        );
+        h.conversations.insert("group:42".into(), conv);
+    }
+
+    /// 日额度拦下的软唤醒不能再排 10 分钟重试：2026-11-09 线上它把 18:26
+    /// 的概率唤醒留到 20:17，等主人一说话就借直呼豁免醒在别人的对话里。
+    /// 变异：去掉 `budget.reason != Some("day")`，`rateRetryDueAt` 又被写上，
+    /// 第三条断言立刻红。
+    #[test]
+    fn a_day_capped_soft_wake_is_dropped_instead_of_retried() {
+        let mut h = host(vec![0.0, 0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        capped_group(&mut h, now);
+
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "probability"),
+            "{:?}",
+            report.decision
+        );
+        let first = h.pump(now + 10_000.0);
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(
+                &first[0].decision,
+                Decision::Blocked {
+                    gate: "tokenGuard",
+                    ..
+                }
+            ),
+            "{:?}",
+            first[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        assert_eq!(
+            st.get("rateRetryDueAt").to_number().max(0.0),
+            0.0,
+            "日额度拦截后不应留下重试"
+        );
+        assert!(st.get("rateRetryReason").to_string_or_empty().is_empty());
+        assert!(h.pump(now + 3_600_000.0).is_empty());
+    }
+
+    /// 主人只是在群里说话，不等于在叫她：不能拿「主人在场」放开 20 次/天。
+    /// 变异：`direct_day_wake` 退回 `direct_wake`（把 `fish_owner` 算进来），
+    /// 这条会 Wake 而不是 Blocked。
+    #[test]
+    fn owner_presence_does_not_bypass_the_day_cap() {
+        let mut h = host(vec![0.0]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        capped_group(&mut h, now);
+
+        let report = h.handle_message(&msg(Kind::Group, 10001, "甲", "这个好喝"), &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "probability"),
+            "{:?}",
+            report.decision
+        );
+        let first = h.pump(now + 10_000.0);
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0].decision, Decision::Blocked { gate: "tokenGuard", detail } if detail.contains("20")),
+            "{:?}",
+            first[0].decision
+        );
+    }
+
+    /// 私聊本身就是对她说的：日额度不能把私聊挡掉（以前是靠 fish_owner
+    /// 顺带绕过的，拆开以后要显式保留）。变异：把 "private" 从列表里去掉，
+    /// 这条会 Blocked。
+    #[test]
+    fn a_private_message_still_bypasses_the_day_cap() {
+        let mut h = host(vec![]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "wakeTimes",
+            Val::Arr(
+                (0..10)
+                    .map(|i| Val::Num(now - i as f64 * 1_000.0))
+                    .collect(),
+            ),
+        );
+        h.conversations.insert("private:10001".into(), conv);
+
+        let report = h.handle_message(&msg(Kind::Private, 10001, "甲", "在吗"), &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "private"),
+            "{:?}",
+            report.decision
+        );
+        let first = h.pump(now + 10_000.0);
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0].decision, Decision::Wake { reason } if reason == "private"),
+            "{:?}",
+            first[0].decision
+        );
+    }
+
+    /// 主人确实在叫她（「你觉得呢」）时，日额度仍然放行。
+    /// 变异：去掉 `direct_day_wake` 里对主人未读的直呼判断，这条会 Blocked。
+    #[test]
+    fn an_owner_addressing_her_still_bypasses_the_day_cap() {
+        let mut h = host(vec![0.0]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        capped_group(&mut h, now);
+        h.conversations.get_mut("group:42").unwrap().set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("plain", "你觉得呢")
+                    .with("sender", "甲")
+                    .with("userId", "10001")
+                    .with("isOwner", true)
+                    .with("isSelf", false),
+            ]),
+        );
+
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "哈哈"), &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "probability"),
+            "{:?}",
+            report.decision
+        );
+        let first = h.pump(now + 10_000.0);
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0].decision, Decision::Wake { reason } if reason == "probability"),
+            "{:?}",
+            first[0].decision
+        );
+    }
+
+    /// 一次成功唤醒要把挂着的重试清掉：否则 18:33 的一次真实提问也拦不住
+    /// 18:26 留下的僵尸。变异：删掉成功块里的 `rateRetryDueAt` 清零，
+    /// 第一条断言红。
+    #[test]
+    fn a_successful_wake_cancels_a_pending_retry() {
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("rateRetryReason", Val::str("probability"));
+        conv.set("rateRetryDueAt", Val::Num(now + 600_000.0));
+        h.conversations.insert("group:42".into(), conv);
+
+        let mut at = msg(Kind::Group, 10002, "乙", "在吗");
+        at.quote_target_is_self = true;
+        let report = h.handle_message(&at, &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "atMention"),
+            "{:?}",
+            report.decision
+        );
+        let first = h.pump(now + 1_000.0);
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0].decision, Decision::Wake { reason } if reason == "atMention"),
+            "{:?}",
+            first[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        assert_eq!(st.get("rateRetryDueAt").to_number(), 0.0);
+        assert!(st.get("rateRetryReason").to_string_or_empty().is_empty());
+        assert!(h.pump(now + 700_000.0).is_empty());
     }
 
     #[test]

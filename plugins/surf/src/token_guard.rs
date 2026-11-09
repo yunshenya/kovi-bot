@@ -167,6 +167,10 @@ pub struct WakeBudget {
 /// `wake_times` is the raw stored list (coerced with `Number`), `cost` the
 /// rolling 24h spend (`null` → `Number(null) = 0`), `direct` must be a hard
 /// direct wake (see [`crate::wake_policy`]).
+///
+/// surfcore 只有一个 `direct`。宿主层把「主人只是在场」也算进 direct 之后，
+/// 同一条布尔就会让一条软唤醒借道绕过每日上限；这里保留 surfcore 形状给
+/// parity，调用方要区分两种豁免时用 [`evaluate_wake_budget_split`]。
 pub fn evaluate_wake_budget(
     key: &str,
     wake_times: &Val,
@@ -174,6 +178,22 @@ pub fn evaluate_wake_budget(
     guard: &TokenGuard,
     cost: &Val,
     direct: bool,
+    tz: Tz,
+) -> WakeBudget {
+    evaluate_wake_budget_split(key, wake_times, now, guard, cost, direct, direct, tz)
+}
+
+/// 与 [`evaluate_wake_budget`] 相同，但把两种豁免分开：
+/// `direct_gap` 只放开最小间隔，`direct_day` 才放开每日上限。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_wake_budget_split(
+    key: &str,
+    wake_times: &Val,
+    now: f64,
+    guard: &TokenGuard,
+    cost: &Val,
+    direct_gap: bool,
+    direct_day: bool,
     tz: Tz,
 ) -> WakeBudget {
     if !guard.enabled {
@@ -198,7 +218,7 @@ pub fn evaluate_wake_budget(
     .max(0.0);
     let day_start = local_day_start(now, tz);
     let day_count = times.iter().filter(|t| **t >= day_start).count() as f64;
-    let bypass_day = direct && guard.direct_bypass_day;
+    let bypass_day = direct_day && guard.direct_bypass_day;
     if max_day > 0.0 && day_count >= max_day && !bypass_day {
         return WakeBudget {
             blocked: true,
@@ -217,7 +237,7 @@ pub fn evaluate_wake_budget(
     let gap = js::round(num(guard.min_wake_gap_ms, 0.0)).max(0.0);
     let last = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let last = if times.is_empty() { 0.0 } else { last };
-    let bypass_gap = direct && guard.direct_bypass_gap;
+    let bypass_gap = direct_gap && guard.direct_bypass_gap;
     if !bypass_gap && gap > 0.0 && last != 0.0 && now - last < gap {
         return WakeBudget {
             blocked: true,
@@ -315,6 +335,66 @@ mod tests {
         assert_eq!(b.retry_after_ms, Some(90_000.0));
         let b = evaluate_wake_budget("group:1", &times, NOW, &g, &Val::Null, true, DEFAULT_TZ);
         assert!(!b.blocked);
+    }
+
+    /// 每日上限与最小间隔必须是两种豁免：只放开 gap 不能让一条软唤醒
+    /// 借道穿过 20 次/天。变异：把 `bypass_day` 改回 `direct_gap`，第二条
+    /// 断言立刻从 day 变 not blocked。
+    #[test]
+    fn day_bypass_is_separate_from_gap_bypass() {
+        let times: Val = Val::Arr(
+            (0..20)
+                .map(|i| Val::Num(NOW - i as f64 * 1_000.0))
+                .collect(),
+        );
+        let g = TokenGuard::default();
+        let blocked = evaluate_wake_budget_split(
+            "group:1",
+            &times,
+            NOW,
+            &g,
+            &Val::Null,
+            true,
+            false,
+            DEFAULT_TZ,
+        );
+        assert_eq!(blocked.reason, Some("day"));
+        let allowed = evaluate_wake_budget_split(
+            "group:1",
+            &times,
+            NOW,
+            &g,
+            &Val::Null,
+            true,
+            true,
+            DEFAULT_TZ,
+        );
+        assert!(!allowed.blocked);
+
+        // 单条最近的唤醒：gap 只看 direct_gap，与 direct_day 无关。
+        let recent = Val::Arr(vec![Val::Num(NOW - 30_000.0)]);
+        let gap_ok = evaluate_wake_budget_split(
+            "group:1",
+            &recent,
+            NOW,
+            &g,
+            &Val::Null,
+            true,
+            false,
+            DEFAULT_TZ,
+        );
+        assert!(!gap_ok.blocked);
+        let gap_blocked = evaluate_wake_budget_split(
+            "group:1",
+            &recent,
+            NOW,
+            &g,
+            &Val::Null,
+            false,
+            true,
+            DEFAULT_TZ,
+        );
+        assert_eq!(gap_blocked.reason, Some("gap"));
     }
 
     #[test]
