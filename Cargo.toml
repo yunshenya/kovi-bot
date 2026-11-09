@@ -28,7 +28,6 @@ image = { version = "0.25.8", default-features = false, features = ["gif", "jpeg
 redis = { version = "1.6", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json", "chrono"] }
 sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["json", "chrono", "uuid"] }
-rmcp = { version = "3.1.4", default-features = false, features = ["client", "transport-child-process"] }
 scraper = "0.27.0"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0"
