@@ -330,7 +330,9 @@ fn schema_of(name: &str) -> Schema {
             props.push(("content", "string", "画面内容描述"));
             props.push(("keywords", "string", "关键词，逗号分隔（可选）"));
             (
-                "收藏当前会话里的一条图片/表情，写入表情库并立即出现在 qq_list_stickers。\n                 只接受当前会话里的图片/表情消息；没有图片地址/数据时会明确失败，不会假装存好。",
+                "收藏当前会话里的一条图片/表情，写入表情库，之后可用 qq_list_stickers 查看。\
+                 只在对方明确说「存一下 / 收藏 / 送你 / 以后想用」，或这张图就是给你的礼物时用；\
+                 对方只是发表情包表达情绪时不要收藏，也不要说「收下了」。\n                 只接受当前会话里的图片/表情消息；没有图片地址/数据时会明确失败，不会假装存好。",
                 &["key", "token", "messageId"],
                 props,
             )
@@ -6057,6 +6059,26 @@ mod tests {
         for field in ["messageId", "remark", "emotion", "content", "keywords"] {
             assert!(properties.contains_key(field), "缺少字段 {field}");
         }
+    }
+
+    /// 工具说明也要挡住「收到图就收藏」：只有明确意图才收。
+    /// 变异：还原成「写入表情库并立即出现在 qq_list_stickers」⇒ 本条红。
+    #[test]
+    fn collect_tool_description_requires_explicit_intent() {
+        let specs = super::tool_specs();
+        let spec = specs
+            .iter()
+            .find(|spec| {
+                spec.pointer("/function/name").and_then(|v| v.as_str())
+                    == Some("qq_collect_sticker")
+            })
+            .expect("qq_collect_sticker 不在 schema 里");
+        let description = spec
+            .pointer("/function/description")
+            .and_then(|v| v.as_str())
+            .expect("qq_collect_sticker 缺少 description");
+        assert!(description.contains("只在对方明确说"), "{description}");
+        assert!(description.contains("不要收藏"), "{description}");
     }
 
     #[tokio::test]

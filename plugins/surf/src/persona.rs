@@ -208,6 +208,32 @@ mod tests {
     }
 
     #[test]
+    fn preset_treats_a_bare_photo_as_expression_not_a_gift() {
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("收藏是例外"),
+            "preset missing the gate"
+        );
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("别收，也不要说「收下了」"),
+            "preset still tells her to collect on every photo"
+        );
+        assert!(
+            !QQ_CHAT_V2_PRESET.contains("确实有意思或以后想用时"),
+            "preset still uses 'looks interesting' as the collect trigger"
+        );
+    }
+
+    /// 私聊没有群聊那句「丢梗图……自然接一下」，所以单补一条：只发图、
+    /// 没说要存时按表达接，不当礼物收。变异：删掉这句 ⇒ 本条红。
+    #[test]
+    fn private_scene_treats_a_bare_photo_as_expression() {
+        let pack = RolePack::yunxi();
+        let p = pack.compose("qq-private", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
+        assert!(p.text.contains("那是他在表达"), "{}", p.text);
+        assert!(p.text.contains("不要当成礼物收下"), "{}", p.text);
+    }
+
+    #[test]
     fn preset_advertises_voice_sending_instead_of_claiming_it_is_off() {
         assert!(QQ_CHAT_V2_PRESET.contains("qq_send_voice"));
         for stale in ["语音功能已关闭", "工具未启用", "默认没开"] {

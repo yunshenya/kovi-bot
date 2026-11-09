@@ -541,7 +541,7 @@ fn sticker_habit_hint() -> String {
         "- 常发的那几张就是你的口癖，随手就用；想换口味时用 qq_search_stickers 搜词（猫/无语/哭/得意），从候选里挑一张。",
         "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。什么时候想发都可以，不挑场合。",
         "- 一张图就是一条完整的回复，不用再配文字；要针对某句话回，用 qq_send_sticker 带上 replyToMessageId。",
-        "- 别人发来一张图、你说「收下了」时要真的收：先 qq_collect_sticker 存进表情库（顺手带 emotion/content），再回那句话；只想把这张原图转发出来，用 qq_send_image 传那条消息的 messageId，不用先收藏。",
+        "- 别人发来一张图时，先当他是用这张图在说话：按图里的情绪接住、接梗或回一张，不默认收藏，也不要说「收下了」。只有对方明确说「存一下 / 收藏 / 送你 / 以后想用」，或这张图就是给你的礼物时，才用 qq_collect_sticker 收进表情库（顺手带 emotion/content）；要把这张原图原样发出来，用 qq_send_image 传那条消息的 messageId，不用先收藏。",
         "- 想说的话另起一条（qq_send_message）——图和文字是两条消息，各说各的。",
     ]
     .join("\n")
@@ -746,6 +746,20 @@ mod tests {
         let hint = super::sticker_habit_hint();
         assert!(hint.contains("qq_collect_sticker"), "{hint}");
         assert!(hint.contains("qq_send_image"), "{hint}");
+    }
+
+    /// 别人只发一张图、没说要存时，那是他在表达，不是送礼：提示词必须把
+    /// 「收藏」从默认动作改成需要明确意图，否则她又会对每张表情包说「收下了」。
+    /// 变异：还原成「别人发来一张图、你说「收下了」时要真的收」⇒ 本条红。
+    #[test]
+    fn a_bare_photo_is_an_expression_not_a_gift_to_collect() {
+        let hint = super::sticker_habit_hint();
+        assert!(hint.contains("不默认收藏"), "{hint}");
+        assert!(hint.contains("对方明确说"), "{hint}");
+        assert!(
+            !hint.contains("别人发来一张图、你说「收下了」时要真的收"),
+            "{hint}"
+        );
     }
 
     #[test]
