@@ -602,7 +602,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         st.get("agentToken").to_js_string()
     );
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
-    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、吐槽、说你自己的判断，或者直接做；别每轮都来一句。\n\n";
+    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n\n";
     let proactive = "【积极性】不要习惯性潜水：群里有你能接的话题就主动参与，偶尔插一句别人的话题也很正常；只有确实没话可说、对方已明确结束、或长时间没人说话时才潜水。但一段对话有自然终点：双方都收尾时不用硬续，可以安静收尾（qq_close_conversation）——结束不是终止，下次再自然接。\n\n";
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
@@ -762,6 +762,19 @@ mod tests {
             !hint.contains("别人发来一张图、你说「收下了」时要真的收"),
             "{hint}"
         );
+    }
+
+    /// 反 AI 味那一段可以教她别当客服，但不能顺手给毒舌发许可证：人格卡写的是
+    /// 不讽刺、不挖苦、不阴阳怪气。线上 2026-11-10 就是这么变毒的。
+    /// 变异：把「已读乱回」放回 anti 段 ⇒ 本条红。
+    #[test]
+    fn the_anti_ai_flavour_block_does_not_license_snark() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("group:10001", "甲甲", &admin));
+        assert!(!prompt.contains("已读乱回"), "{prompt}");
+        assert!(prompt.contains("【不毒舌】"), "{prompt}");
     }
 
     #[test]

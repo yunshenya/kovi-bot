@@ -5168,7 +5168,7 @@ pub const PURPOSE_NO_ASSUMPTION: &str = "你也不知道他现在醒没醒、在
 
 /// 主动回合也常冒出「我记下了 / 收到 / 确实」这类只表态、不接话的口头禅。
 /// 与 surfcore 夹具隔离，同样只在生产包装里追加。
-pub const PURPOSE_NO_PLATITUDE: &str = "少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句；要接就接具体内容（追问、吐槽、你的判断），或者直接做。";
+pub const PURPOSE_NO_PLATITUDE: &str = "少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句；要接就接具体内容（追问、你的判断），或者直接做。";
 
 /// [`build_purpose_prompt`] + [`PURPOSE_NO_ASSUMPTION`]，用于真实发送路径。
 pub fn build_purpose_prompt_with_guard(opts: &Val) -> String {

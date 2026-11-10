@@ -207,6 +207,33 @@ mod tests {
         );
     }
 
+    /// 人格卡写的是「不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人」，预设的
+    /// 【反 AI 味：拒绝有求必应】段不能反着给毒舌发许可证——具体行为指令会
+    /// 压过抽象人设，线上就是这么变毒的（2026-11-10 群里有人直接问
+    /// 「为什么你家的 AI 这么毒舌」）。
+    /// 变异：把「可以先反问、阴阳、装傻」或「你俩是不是串通好了」放回去 ⇒ 红。
+    #[test]
+    fn preset_does_not_license_snark() {
+        for licensed in [
+            "先反问、阴阳",
+            "已读乱回",
+            "怼人",
+            "串通好了",
+            "那你自己跳",
+            "别问我",
+            "离谱/没用的答案",
+        ] {
+            assert!(
+                !QQ_CHAT_V2_PRESET.contains(licensed),
+                "preset still licenses snark: {licensed}"
+            );
+        }
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("“不有求必应”不等于毒舌"),
+            "preset lost the anti-snark guard"
+        );
+    }
+
     #[test]
     fn preset_treats_a_bare_photo_as_expression_not_a_gift() {
         assert!(
