@@ -9,6 +9,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use base64::Engine as _;
 use kovi::bot::SendApi;
 use kovi::bot::message::Segment;
 use kovi::tokio::sync::{Mutex, oneshot};
@@ -18,8 +19,8 @@ use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, Provide
 use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
 
 use crate::host::llm::{
-    NativeToolCall, assistant_tool_calls_wire, complete_chat_vision, is_model_error_response,
-    tool_result_wire, with_purpose,
+    ModelPayload, NativeToolCall, assistant_tool_calls_wire, complete_chat_vision,
+    is_model_error_response, tool_result_wire, with_purpose,
 };
 use crate::host::transport::{MessageDestination, MessageTransport, MessageTransportError};
 use crate::host::vision::VisionImage;
@@ -42,11 +43,12 @@ impl Completer for GatewayCompleter {
                 .server_config()
                 .model_name()
                 .to_string();
-            let (messages, images) = wire_messages(request);
+            let (messages, images) = fit_request(request);
+            let estimate = wire_token_estimate(&messages);
             let specs = request.tools.clone();
             if images > 0 {
                 kovi::log::info!(
-                    "[surf] wake chat completion includes {images} image(s) model={model}"
+                    "[surf] wake chat completion includes {images} image(s) model={model} est_tokens={estimate:.0}"
                 );
             }
             let mut payload = with_purpose(
@@ -55,6 +57,21 @@ impl Completer for GatewayCompleter {
             )
             .await;
             if is_model_error_response(&payload.content) {
+                // 预算闸只是估算：端点真报超限时，摘掉图片再试一次，别让整轮
+                // 因为一张图静默死掉（2026-11-10 的 5,514,572 token 事故）。
+                if images > 0 && is_context_overflow(&payload.content) {
+                    kovi::log::warn!(
+                        "[surf] 端点报上下文超限（估算 {estimate:.0} token），摘掉 {images} 张图重试一次"
+                    );
+                    let (bare, _) = wire_messages(request, false);
+                    let retry =
+                        with_purpose("surf_wake", complete_chat_vision(bare, &specs, None)).await;
+                    if !is_model_error_response(&retry.content) {
+                        payload = retry;
+                        log_argumentless_tool_calls(&payload.tool_calls);
+                        return Ok(completion_from(payload, model));
+                    }
+                }
                 return Err(payload.content);
             }
             log_argumentless_tool_calls(&payload.tool_calls);
@@ -76,30 +93,34 @@ impl Completer for GatewayCompleter {
                     payload = retry;
                 }
             }
-            let usage = payload.usage.map(|usage| ProviderUsage {
-                prompt_tokens: usage.prompt_tokens as f64,
-                completion_tokens: usage.completion_tokens as f64,
-                cached_tokens: usage.cached_tokens.unwrap_or(0) as f64,
-            });
-            Ok(Completion {
-                content: payload.content,
-                tool_calls: payload
-                    .tool_calls
-                    .into_iter()
-                    .map(|call| {
-                        let arguments = wire_arguments(&call);
-                        ToolCall {
-                            id: call.id,
-                            name: call.name,
-                            arguments,
-                        }
-                    })
-                    .collect(),
-                finish_reason: payload.finish_reason,
-                usage,
-                model,
-            })
+            Ok(completion_from(payload, model))
         })
+    }
+}
+
+fn completion_from(payload: ModelPayload, model: String) -> Completion {
+    let usage = payload.usage.map(|usage| ProviderUsage {
+        prompt_tokens: usage.prompt_tokens as f64,
+        completion_tokens: usage.completion_tokens as f64,
+        cached_tokens: usage.cached_tokens.unwrap_or(0) as f64,
+    });
+    Completion {
+        content: payload.content,
+        tool_calls: payload
+            .tool_calls
+            .into_iter()
+            .map(|call| {
+                let arguments = wire_arguments(&call);
+                ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    arguments,
+                }
+            })
+            .collect(),
+        finish_reason: payload.finish_reason,
+        usage,
+        model,
     }
 }
 
@@ -263,8 +284,7 @@ fn argument_shape(raw: &str) -> (&'static str, bool) {
 /// exact order it was built in — it can no longer be split into a "leading
 /// system/user prefix" and a "tool tail". Images ride on the last user turn:
 /// that is the wake's current message, not a history line.
-fn wire_messages(request: &CompletionRequest) -> (Vec<Value>, usize) {
-    let supports_vision = crate::config::get().server_config().supports_vision();
+fn wire_messages(request: &CompletionRequest, supports_vision: bool) -> (Vec<Value>, usize) {
     let mut messages: Vec<Value> = request.messages.iter().map(wire_message).collect();
     let mut attached = 0;
     if supports_vision
@@ -286,6 +306,165 @@ fn wire_messages(request: &CompletionRequest) -> (Vec<Value>, usize) {
         }
     }
     (messages, attached)
+}
+
+/// 单次请求的 token 预算。
+///
+/// 端点窗口 1,048,576、completion 上限 1,200，剩下的才是 prompt。取 70 万是
+/// 给估算误差留三成：`estimate_tokens` 按 ASCII 4 字符/token 估，base64 这类
+/// 高熵文本实际可能更费；真超了还有一次「摘图重试」兜底。
+const REQUEST_TOKEN_BUDGET: f64 = 700_000.0;
+
+/// 把请求压进 [`REQUEST_TOKEN_BUDGET`]：先摘图，再丢最早的历史，最后截断
+/// 单条超长正文。
+///
+/// 顺序不是随意的：图片是最贵的单项（一张 256 KiB 的图 ≈ 8.7 万 token），
+/// 摘掉它通常就够；历史可以按「轮」丢而不破坏 tool_calls 与 tool 结果的配对；
+/// 截断单条消息是最后手段，只在一条工具结果自己就撑爆预算时才用。
+fn fit_request(request: &CompletionRequest) -> (Vec<Value>, usize) {
+    let supports_vision = crate::config::get().server_config().supports_vision();
+    let (mut messages, mut attached) = wire_messages(request, supports_vision);
+    let mut estimate = wire_token_estimate(&messages);
+    if estimate <= REQUEST_TOKEN_BUDGET {
+        return (messages, attached);
+    }
+    let requested = estimate;
+    if attached > 0 {
+        messages = wire_messages(request, false).0;
+        attached = 0;
+        note_images_dropped(&mut messages);
+        estimate = wire_token_estimate(&messages);
+        kovi::log::warn!(
+            "[surf] 请求超预算：估算 {requested:.0} token（上限 {REQUEST_TOKEN_BUDGET:.0}），先摘掉图片，重估 {estimate:.0}"
+        );
+        if estimate <= REQUEST_TOKEN_BUDGET {
+            return (messages, attached);
+        }
+    }
+    let dropped = trim_history(&mut messages, REQUEST_TOKEN_BUDGET);
+    if dropped > 0 {
+        estimate = wire_token_estimate(&messages);
+        kovi::log::warn!("[surf] 摘图后仍超预算，丢掉最早 {dropped} 条历史，重估 {estimate:.0}");
+    }
+    let cut = truncate_longest_message(&mut messages, REQUEST_TOKEN_BUDGET);
+    if cut > 0 {
+        estimate = wire_token_estimate(&messages);
+        kovi::log::warn!("[surf] 仍超预算，截断最长正文 {cut} 字符，重估 {estimate:.0}");
+    }
+    (messages, attached)
+}
+
+/// 估算 wire 消息的 token 数，口径与 `surf::pricing::estimate_tokens` 一致：
+/// ASCII 4 字符/token，其余 1 token/字符。
+///
+/// 不序列化整份 JSON 再估算：那会为了一个读数再复制一遍几十 MB 的 base64。
+fn wire_token_estimate(messages: &[Value]) -> f64 {
+    let (wide, narrow) = messages.iter().fold((0_u64, 0_u64), |acc, message| {
+        let (wide, narrow) = json_char_counts(message);
+        (acc.0 + wide, acc.1 + narrow)
+    });
+    (wide + narrow.div_ceil(4)) as f64
+}
+
+fn json_char_counts(value: &Value) -> (u64, u64) {
+    match value {
+        Value::String(text) => char_counts(text),
+        Value::Array(items) => items.iter().fold((0, 0), |acc, item| {
+            let (wide, narrow) = json_char_counts(item);
+            (acc.0 + wide, acc.1 + narrow)
+        }),
+        Value::Object(map) => map.iter().fold((0, 0), |acc, (key, item)| {
+            let (key_wide, key_narrow) = char_counts(key);
+            let (wide, narrow) = json_char_counts(item);
+            (acc.0 + key_wide + wide, acc.1 + key_narrow + narrow)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => (0, 0),
+    }
+}
+
+fn char_counts(text: &str) -> (u64, u64) {
+    text.chars().fold((0_u64, 0_u64), |(wide, narrow), ch| {
+        if ch.is_ascii() {
+            (wide, narrow + 1)
+        } else {
+            (wide + 1, narrow)
+        }
+    })
+}
+
+/// 图片被预算摘掉时，在最后一条用户消息上留一句实话，免得她「看见」了空气。
+fn note_images_dropped(messages: &mut [Value]) {
+    let Some(last_user) = messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return;
+    };
+    if let Some(Value::String(text)) = last_user.get_mut("content") {
+        text.push_str("\n（本轮图片已因上下文预算省略，看不到。）");
+    }
+}
+
+/// 从最早的一轮开始丢历史，只在 `user` 边界切：这样不会把 assistant 的
+/// tool_calls 和它的 tool 结果拆散。返回丢掉的条数。
+fn trim_history(messages: &mut Vec<Value>, budget: f64) -> usize {
+    let keep = messages
+        .iter()
+        .position(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+        .unwrap_or(messages.len());
+    let mut dropped = 0;
+    while wire_token_estimate(messages) > budget {
+        let Some(cut) = (keep + 1..messages.len())
+            .find(|index| messages[*index].get("role").and_then(Value::as_str) == Some("user"))
+        else {
+            break;
+        };
+        dropped += cut - keep;
+        messages.drain(keep..cut);
+    }
+    dropped
+}
+
+/// 最后手段：把最长的那条正文按超出的比例截短，最多试四次。返回截掉的字符数。
+fn truncate_longest_message(messages: &mut [Value], budget: f64) -> usize {
+    let mut cut_total = 0;
+    for _ in 0..4 {
+        let estimate = wire_token_estimate(messages);
+        if estimate <= budget {
+            break;
+        }
+        let mut longest: Option<(usize, usize)> = None;
+        for (index, message) in messages.iter().enumerate() {
+            let Some(Value::String(text)) = message.get("content") else {
+                continue;
+            };
+            let chars = text.chars().count();
+            match longest {
+                Some((_, best)) if best >= chars => {}
+                _ => longest = Some((index, chars)),
+            }
+        }
+        let Some((index, chars)) = longest else {
+            break;
+        };
+        let ratio = ((estimate - budget) / estimate).clamp(0.0, 1.0);
+        let cut = (((chars as f64) * ratio).ceil() as usize).max(1).min(chars);
+        let keep_chars = chars - cut;
+        let Some(Value::String(text)) = messages[index].get_mut("content") else {
+            break;
+        };
+        let kept: String = text.chars().take(keep_chars).collect();
+        *text = format!("{kept}\n…（内容过长，已截断 {cut} 字符）");
+        cut_total += cut;
+    }
+    cut_total
+}
+
+/// 端点明确说「超上下文」。这句是供应商原文，只在 400 里出现。
+fn is_context_overflow(content: &str) -> bool {
+    let lowered = content.to_ascii_lowercase();
+    lowered.contains("maximum context length") || lowered.contains("context_length_exceeded")
 }
 
 fn user_with_images(text: &str, images: &[VisionImage]) -> Value {
@@ -757,6 +936,29 @@ async fn sticker_base64(
     }
 }
 
+/// 送进模型上下文的单图字节预算。
+///
+/// 这个端点的视觉输入按普通文本计 token：data URL 里的 base64 是 ASCII，
+/// 约 4 字符/token，所以一张图 ≈ `bytes × 4/3 ÷ 4 = bytes/3` 个 token。
+/// 2026-11-10 线上那张图顶到了配置上限 8 MiB，折算约 280 万 token，比
+/// 1,048,576 的上下文窗口还大；当时同一个 base64 又在工具结果里重复了一遍，
+/// 合计 5,514,572 token，整轮以 400 失败。
+///
+/// 256 KiB → 单图约 8.7 万 token，四张图 35 万，给对话与工具结果留足余量。
+const WIRE_IMAGE_BYTES: usize = 256 * 1024;
+
+/// 视觉输入的有效像素上限。字节预算是硬约束，像素上限只决定这 256 KiB
+/// 花在分辨率还是压缩质量上；再高的分辨率也会被重编码掉。
+const WIRE_IMAGE_PIXELS: u64 = 1_000_000;
+
+/// 配置上限与上行预算取小：进来的图允许大，送出去的必须小。
+fn wire_limits(max_bytes: usize, max_pixels: u64) -> (usize, u64) {
+    (
+        max_bytes.min(WIRE_IMAGE_BYTES),
+        max_pixels.min(WIRE_IMAGE_PIXELS),
+    )
+}
+
 async fn fetch_image_bytes(
     bot: &RuntimeBot,
     file: Option<String>,
@@ -764,6 +966,9 @@ async fn fetch_image_bytes(
     max_bytes: usize,
     max_pixels: u64,
 ) -> QqAnswer {
+    // 配置里的上限是「允许多大进来」，WIRE_* 是「实际送多大出去」：
+    // 下载与解码必须先接住大图，才有机会把它缩小。
+    let (wire_bytes, wire_pixels) = wire_limits(max_bytes, max_pixels);
     let mut resolved = url.filter(|value| !value.is_empty());
     if let Some(file) = file
         .as_deref()
@@ -780,7 +985,9 @@ async fn fetch_image_bytes(
                     .and_then(Value::as_str)
                     .filter(|value| !value.starts_with("http"))
                 {
-                    return bounded_base64("image/jpeg", encoded, max_bytes);
+                    // 这条路以前只查字节上限、完全不做缩放，是唯一能绕过
+                    // 像素预算的入口；现在和 URL 那条路走同一段重编码。
+                    return shrink_base64_image(encoded, max_bytes, wire_bytes, wire_pixels).await;
                 }
             }
             Err(error) => {
@@ -797,10 +1004,22 @@ async fn fetch_image_bytes(
         Ok(image) => image,
         Err(error) => return QqAnswer::Error(error.to_string()),
     };
-    let data_url = materialized.data_url;
+    shrink_data_url(materialized.data_url, max_bytes, wire_bytes, wire_pixels).await
+}
+
+/// 把 data URL 重编码到上行预算之内。
+async fn shrink_data_url(
+    data_url: String,
+    input_bytes: usize,
+    output_bytes: usize,
+    max_pixels: u64,
+) -> QqAnswer {
     let scaled = match kovi::tokio::task::spawn_blocking(move || {
-        crate::image_security::downscale_image_data_url_to_pixel_limit(
-            &data_url, max_bytes, max_pixels,
+        crate::image_security::shrink_image_data_url(
+            &data_url,
+            input_bytes,
+            output_bytes,
+            max_pixels,
         )
     })
     .await
@@ -809,7 +1028,44 @@ async fn fetch_image_bytes(
         Ok(Err(error)) => return QqAnswer::Error(error.to_string()),
         Err(error) => return QqAnswer::Error(format!("图片解码任务失败: {error}")),
     };
-    let Some((header, payload)) = scaled.split_once(',') else {
+    bounded_data_url(&scaled, output_bytes)
+}
+
+/// `get_image` 回来的裸 base64：先按签名补上真实格式，再走同一条缩图路径。
+async fn shrink_base64_image(
+    payload: &str,
+    input_bytes: usize,
+    output_bytes: usize,
+    max_pixels: u64,
+) -> QqAnswer {
+    let payload = payload.trim().trim_start_matches("base64://");
+    if payload.is_empty() {
+        return QqAnswer::Missing;
+    }
+    let mime = sniff_base64_mime(payload);
+    shrink_data_url(
+        format!("data:{mime};base64,{payload}"),
+        input_bytes,
+        output_bytes,
+        max_pixels,
+    )
+    .await
+}
+
+/// 从 base64 前缀判图片真实类型：解前 24 个字符（18 字节）就够看签名。
+///
+/// 声明错格式会被 `decode_validated_image_data_url` 的签名校验拒绝。
+fn sniff_base64_mime(payload: &str) -> &'static str {
+    let head: String = payload.chars().take(24).collect();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(head.as_bytes()) else {
+        return "image/jpeg";
+    };
+    crate::image_security::image_mime_from_signature(&bytes).unwrap_or("image/jpeg")
+}
+
+/// 把 data URL 拆回 mime + base64，并再确认一次上行预算。
+fn bounded_data_url(data_url: &str, output_bytes: usize) -> QqAnswer {
+    let Some((header, payload)) = data_url.split_once(',') else {
         return QqAnswer::Error("图片数据不是 data URL".into());
     };
     let mime = header
@@ -818,7 +1074,7 @@ async fn fetch_image_bytes(
         .next()
         .unwrap_or("image/jpeg")
         .to_string();
-    bounded_base64(&mime, payload, max_bytes)
+    bounded_base64(&mime, payload, output_bytes)
 }
 
 fn bounded_base64(mime: &str, payload: &str, max_bytes: usize) -> QqAnswer {
@@ -836,10 +1092,16 @@ fn bounded_base64(mime: &str, payload: &str, max_bytes: usize) -> QqAnswer {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use base64::Engine as _;
+
     use surf::agent::{ChatMessage, Completer, CompletionRequest};
     use surf::qq_port::ImageBytes;
 
-    use super::GatewayCompleter;
+    use super::{
+        GatewayCompleter, QqAnswer, REQUEST_TOKEN_BUDGET, WIRE_IMAGE_BYTES, WIRE_IMAGE_PIXELS,
+        fit_request, shrink_base64_image, wire_limits, wire_token_estimate,
+    };
+    use crate::host::llm::wire::MODEL_FAILURE_RESPONSE_PREFIX;
     use crate::model::llm_mock::{MockPayload, with_mock_payload_model};
 
     /// Same 1x1 PNG the surf wake test feeds the OneBot port.
@@ -1241,6 +1503,227 @@ mod tests {
         assert!(body.to_string().contains("看这张"));
         assert!(!body.to_string().contains("image_url"));
         assert!(!body.to_string().contains(TINY_PNG));
+    }
+
+    /// 预算闸只是估算；端点真报超限时也必须摘图重试，别让整轮静默死掉。
+    #[test]
+    fn context_overflow_retry_drops_images() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        install_vision_config(true);
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&bodies);
+        let result = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async move {
+                with_mock_payload_model(
+                    "surf overflow retry",
+                    move |body| {
+                        let mut seen = sink.lock().expect("capture");
+                        seen.push(body.clone());
+                        MockPayload {
+                            content: if seen.len() == 1 {
+                                format!(
+                                    "{MODEL_FAILURE_RESPONSE_PREFIX}模型请求返回 HTTP 400 Bad Request: invalid_request_error: This model's maximum context length is 1048576 tokens."
+                                )
+                            } else {
+                                "好".into()
+                            },
+                            tool_calls: Vec::new(),
+                        }
+                    },
+                    async {
+                        let mut completer = GatewayCompleter::new();
+                        completer.complete(&request()).await
+                    },
+                )
+                .await
+            });
+
+        assert!(result.is_ok(), "超限后应摘图重试成功");
+        let bodies = bodies.lock().expect("capture");
+        assert_eq!(bodies.len(), 2, "应恰好重试一次");
+        assert!(
+            bodies[0].to_string().contains("image_url"),
+            "第一次请求本该带图"
+        );
+        assert!(
+            !bodies[1].to_string().contains("image_url"),
+            "重试不该再带图：{}",
+            bodies[1]
+        );
+    }
+
+    fn install_vision_config(supports_vision: bool) {
+        let source = format!(
+            "[server_config]\nmodel_name = \"deepseek-flash\"\nsupports_vision = {supports_vision}\nrequires_auth = false\nenabled = true\nwire_api = \"chat_completions\"\n\n[vision]\nprovider = \"intrinsic\"\n"
+        );
+        let config = crate::config::validate_candidate(&source).expect("候选配置应合法");
+        crate::config::install(config).expect("应安装测试配置");
+    }
+
+    /// 2026-11-10 线上事故：一张图让请求到了 5,514,572 token（上限 1,048,576）。
+    /// 预算闸必须先把图摘掉，而不是把超限请求发出去换一个 400。
+    #[test]
+    fn oversized_image_is_dropped_before_the_request_leaves() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        install_vision_config(true);
+        let mut request = request();
+        // 4 MiB base64 ≈ 100 万 token：单图就超过整个预算。
+        request.messages[1].images = vec![ImageBytes {
+            mime: "image/jpeg".into(),
+            base64: "A".repeat(4 * 1024 * 1024),
+        }];
+
+        let (messages, attached) = fit_request(&request);
+
+        assert_eq!(attached, 0, "超预算的图必须被摘掉");
+        assert!(
+            !serde_json::to_string(&messages)
+                .expect("序列化")
+                .contains("image_url"),
+            "摘图后不该还有 image_url 分片"
+        );
+        assert!(
+            wire_token_estimate(&messages) <= REQUEST_TOKEN_BUDGET,
+            "摘图后仍超预算：{}",
+            wire_token_estimate(&messages)
+        );
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .expect("user message");
+        assert!(
+            last_user["content"]
+                .as_str()
+                .expect("text content")
+                .contains("图片已因上下文预算省略"),
+            "摘图后要告诉她看不到，别让她以为看见了：{last_user}"
+        );
+    }
+
+    #[test]
+    fn history_is_trimmed_at_user_boundaries_when_over_budget() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        install_vision_config(false);
+        // 每条 10 万字 CJK ≈ 10 万 token；8 轮 ≈ 160 万 token，必须丢。
+        let filler = "长".repeat(100_000);
+        let mut messages = vec![message("system", "system"), message("system", "runtime")];
+        for round in 0..8 {
+            messages.push(message("user", &format!("{filler}{round}")));
+            if round == 0 {
+                // 最早一轮里放一对 tool_calls/tool 结果：整轮被丢时必须一起走，
+                // 否则剩下的 tool 消息会因为找不到 assistant 配对被端点拒绝。
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    tool_calls: vec![super::ToolCall {
+                        id: "t1".into(),
+                        name: "qq_mark_read".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                    tool_call_id: String::new(),
+                    images: Vec::new(),
+                });
+                messages.push(message("tool", &filler));
+            } else {
+                messages.push(message("assistant", &filler));
+            }
+        }
+        let before = messages.len();
+        let request = CompletionRequest {
+            messages,
+            tools: Vec::new(),
+        };
+
+        let (fitted, attached) = fit_request(&request);
+
+        assert_eq!(attached, 0);
+        assert!(fitted.len() < before, "超预算时必须丢历史");
+        assert!(
+            wire_token_estimate(&fitted) <= REQUEST_TOKEN_BUDGET,
+            "裁剪后仍超预算：{}",
+            wire_token_estimate(&fitted)
+        );
+        let first = fitted
+            .iter()
+            .find(|message| message["role"] != "system")
+            .expect("history");
+        assert_eq!(first["role"], "user", "历史必须从一整轮的开头切入: {first}");
+        assert!(
+            !fitted.iter().any(|message| message["role"] == "tool"),
+            "最早那轮的 tool 结果应随整轮一起丢掉"
+        );
+    }
+
+    /// 配置允许 8 MiB 进来，但送进上下文的必须是 256 KiB 以内。
+    #[test]
+    fn base64_images_are_shrunk_to_the_wire_budget() {
+        let payload = noisy_png_base64(900, 900);
+        let raw_bytes = payload.len() * 3 / 4;
+        assert!(
+            raw_bytes > WIRE_IMAGE_BYTES * 4,
+            "夹具要明显超过预算，实际 {raw_bytes} 字节"
+        );
+
+        let answer = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(shrink_base64_image(
+                &format!("base64://{payload}"),
+                8 * 1024 * 1024,
+                WIRE_IMAGE_BYTES,
+                WIRE_IMAGE_PIXELS,
+            ));
+
+        let (mime, base64) = match answer {
+            QqAnswer::Image { mime, base64 } => (mime, base64),
+            other => panic!("应得到图片: {other:?}"),
+        };
+        assert!(
+            base64.len() * 3 / 4 <= WIRE_IMAGE_BYTES,
+            "送出 {} 字节，超过 {WIRE_IMAGE_BYTES} 的预算",
+            base64.len() * 3 / 4
+        );
+        assert!(
+            mime == "image/jpeg" || mime == "image/png",
+            "重编码后应是 JPEG/PNG: {mime}"
+        );
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&base64)
+            .expect("base64");
+        let decoded = image::load_from_memory(&bytes).expect("缩放结果应能解码");
+        let pixels = u64::from(decoded.width()) * u64::from(decoded.height());
+        assert!(pixels <= WIRE_IMAGE_PIXELS, "缩放后仍有 {pixels} 像素");
+    }
+
+    #[test]
+    fn wire_limits_clamp_the_configured_caps() {
+        assert_eq!(
+            wire_limits(8 * 1024 * 1024, 4_000_000),
+            (WIRE_IMAGE_BYTES, WIRE_IMAGE_PIXELS)
+        );
+        assert_eq!(
+            wire_limits(64 * 1024, 500_000),
+            (64 * 1024, 500_000),
+            "比预算更小的配置不该被放大"
+        );
+    }
+
+    /// 900x900 的伪噪声 PNG：体积够大，缩放后仍可解码。
+    fn noisy_png_base64(width: u32, height: u32) -> String {
+        let mut seed = 0x1234_5678_u32;
+        let bitmap = image::ImageBuffer::from_fn(width, height, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 16) as u8, (seed >> 8) as u8, seed as u8])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(bitmap)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("编码测试图片");
+        base64::engine::general_purpose::STANDARD.encode(&png)
     }
 
     #[test]

@@ -284,11 +284,7 @@ pub(crate) fn decode_validated_image_data_url(
         .and_then(|value| value.strip_suffix(";base64"))
         .and_then(parse_image_content_type)
         .ok_or_else(|| anyhow!("视觉图片只支持 Base64 编码的 PNG、JPEG 或 WebP"))?;
-    let max_encoded_len = max_bytes
-        .saturating_add(2)
-        .saturating_div(3)
-        .saturating_mul(4);
-    if encoded.len() > max_encoded_len {
+    if encoded.len() > encoded_len_limit(max_bytes) {
         return Err(image_size_error(max_bytes));
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -349,15 +345,28 @@ fn transcode_gif_to_png(bytes: &[u8], max_bytes: usize) -> Result<(String, Vec<u
 /// 再在护栏处失败；9-12 的线上巡检里这类失败出现过两次，而那台机器只有 1.1GB
 /// 可用内存。这里先只读文件头拿尺寸，需要缩小时让解码器**直接按目标尺寸解码**
 /// （`ImageReader::resize`），峰值内存只跟目标尺寸有关。
-pub(crate) fn downscale_image_data_url_to_pixel_limit(
+/// 把图片缩到「输入上限 / 像素上限 / 上行字节预算」三者之内，返回 data URL。
+///
+/// 为什么输入与上行要分开：模型端点的视觉输入按普通文本计 token，
+/// base64 约 4 字符/token，一张 8 MiB 的图折算约 280 万 token，比
+/// 1,048,576 的上下文窗口还大；而下载与解码侧又必须允许大图进来，才能把它
+/// 缩小。`input_bytes` 管进得来，`output_bytes` 管送出去。
+pub(crate) fn shrink_image_data_url(
     raw_url: &str,
-    max_bytes: usize,
+    input_bytes: usize,
+    output_bytes: usize,
     max_pixels: u64,
 ) -> Result<String> {
-    let (_, bytes) = decode_validated_image_data_url(raw_url, max_bytes)?;
-    if max_pixels == 0 {
-        return Ok(raw_url.to_string());
-    }
+    let (_, bytes) = decode_validated_image_data_url(raw_url, input_bytes)?;
+    let max_pixels = if max_pixels == 0 {
+        u64::MAX
+    } else {
+        max_pixels
+    };
+    let payload_chars = raw_url
+        .split_once(',')
+        .map(|(_, payload)| payload.len())
+        .unwrap_or(0);
     let reader = || {
         image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
             .with_guessed_format()
@@ -370,7 +379,7 @@ pub(crate) fn downscale_image_data_url_to_pixel_limit(
         return Err(anyhow!("图片尺寸无效: {width}x{height}"));
     }
     let pixels = u64::from(width) * u64::from(height);
-    if pixels <= max_pixels {
+    if pixels <= max_pixels && payload_chars <= encoded_len_limit(output_bytes) {
         return Ok(raw_url.to_string());
     }
 
@@ -380,7 +389,7 @@ pub(crate) fn downscale_image_data_url_to_pixel_limit(
             "图片过大（{pixels} 像素，超过可缩放上限 {MAX_DECODABLE_PIXELS}）"
         ));
     }
-    let ratio = (max_pixels as f64 / pixels as f64).sqrt();
+    let ratio = (max_pixels as f64 / pixels as f64).sqrt().min(1.0);
     let mut target_width = ((f64::from(width) * ratio).floor() as u32).max(1);
     let mut target_height = ((f64::from(height) * ratio).floor() as u32).max(1);
     // 先朴素解码一次，再缩：image 0.25 没有"按目标尺寸解码"的公开 API，
@@ -388,7 +397,7 @@ pub(crate) fn downscale_image_data_url_to_pixel_limit(
     let source = reader()?
         .decode()
         .map_err(|error| anyhow!("图片解码失败: {error}"))?;
-    for _ in 0..4 {
+    for _ in 0..5 {
         let decoded = if target_width * 2 < width || target_height * 2 < height {
             // 大幅缩小时 box 滤波（thumbnail）比卷积更快、质量也够
             image::DynamicImage::ImageRgba8(image::imageops::thumbnail(
@@ -404,16 +413,27 @@ pub(crate) fn downscale_image_data_url_to_pixel_limit(
             )
         };
         // 先试 PNG（截图与文字更清晰）；字节超限就退 JPEG，再不行继续缩。
-        if let Some(data_url) = encode_within_limit(&decoded, ImageFormat::Png, max_bytes)? {
+        if let Some(data_url) = encode_within_limit(&decoded, ImageFormat::Png, output_bytes)? {
             return Ok(data_url);
         }
-        if let Some(data_url) = encode_jpeg_within_limit(&decoded, 85, max_bytes)? {
+        if let Some(data_url) = encode_jpeg_within_limit(&decoded, 85, output_bytes)? {
+            return Ok(data_url);
+        }
+        if let Some(data_url) = encode_jpeg_within_limit(&decoded, 70, output_bytes)? {
             return Ok(data_url);
         }
         target_width = (target_width / 2).max(1);
         target_height = (target_height / 2).max(1);
     }
-    Err(anyhow!("图片缩放后仍超过 {max_bytes} 字节上限"))
+    Err(anyhow!("图片缩放后仍超过 {output_bytes} 字节上限"))
+}
+
+/// 一段 base64 在 `max_bytes` 原始字节下最多能有多长（含 base64 膨胀）。
+fn encoded_len_limit(max_bytes: usize) -> usize {
+    max_bytes
+        .saturating_add(2)
+        .saturating_div(3)
+        .saturating_mul(4)
 }
 
 fn encode_within_limit(
@@ -464,6 +484,14 @@ fn validate_image_signature(mime_type: &str, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// 从字节签名判断图片真实类型。
+///
+/// OneBot 的 `get_image` 只回 base64、不回 mime，而上行 data URL 必须声明
+/// 与字节一致的格式——`decode_validated_image_data_url` 会按签名校验。
+pub(crate) fn image_mime_from_signature(bytes: &[u8]) -> Option<&'static str> {
+    image_content_type_from_signature(bytes)
+}
+
 fn image_content_type_from_signature(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -488,11 +516,10 @@ fn encode_image_data_url(mime_type: &str, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_DECODABLE_PIXELS, decode_validated_image_data_url,
-        downscale_image_data_url_to_pixel_limit, image_content_type_from_signature,
+        MAX_DECODABLE_PIXELS, decode_validated_image_data_url, image_content_type_from_signature,
         is_public_image_ip, is_safe_onebot_image_file, parse_image_content_type,
-        resolve_image_content_type, transcode_gif_to_png, validate_image_signature,
-        validate_remote_image_url,
+        resolve_image_content_type, shrink_image_data_url, transcode_gif_to_png,
+        validate_image_signature, validate_remote_image_url,
     };
     use base64::Engine;
     use std::net::IpAddr;
@@ -627,7 +654,7 @@ mod tests {
     fn oversized_images_are_downscaled_to_the_pixel_limit() {
         // 2000x2000 = 400 万像素，上限压到 100 万：必须缩，且长宽比保持不变。
         let url = png_data_url(2000, 2000);
-        let scaled = downscale_image_data_url_to_pixel_limit(&url, 4 * 1024 * 1024, 1_000_000)
+        let scaled = shrink_image_data_url(&url, 4 * 1024 * 1024, 4 * 1024 * 1024, 1_000_000)
             .expect("超限图片应能被缩放");
         let (_, bytes) = decode_validated_image_data_url(&scaled, 4 * 1024 * 1024)
             .expect("缩放结果应是合法图片");
@@ -645,7 +672,7 @@ mod tests {
     #[test]
     fn images_within_the_limit_are_returned_untouched() {
         let url = png_data_url(200, 200);
-        let same = downscale_image_data_url_to_pixel_limit(&url, 4 * 1024 * 1024, 1_000_000)
+        let same = shrink_image_data_url(&url, 4 * 1024 * 1024, 4 * 1024 * 1024, 1_000_000)
             .expect("未超限的图片不该报错");
         assert_eq!(same, url, "没超限就不该重新编码（保持原图质量）");
     }
@@ -682,8 +709,8 @@ mod tests {
 
         // 上限设成"输入 JPEG 放得下、按像素上限重编 PNG 放不下"的量级。
         let limit = jpeg.len() * 3;
-        let scaled = downscale_image_data_url_to_pixel_limit(&url, limit, 200_000)
-            .expect("应能缩到字节上限内");
+        let scaled =
+            shrink_image_data_url(&url, limit, limit, 200_000).expect("应能缩到字节上限内");
         let (_, bytes) =
             decode_validated_image_data_url(&scaled, limit).expect("缩放结果应满足同一套校验");
         assert!(bytes.len() <= limit, "缩放后仍有 {} 字节", bytes.len());

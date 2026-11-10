@@ -21,6 +21,8 @@ struct Recording {
     seen: Vec<Vec<ImageBytes>>,
     /// The current user turn of each completion (history ignored).
     current: Vec<String>,
+    /// All `role: "tool"` bodies in each request, joined verbatim.
+    tool_results: Vec<String>,
     turns: Vec<Completion>,
 }
 
@@ -40,6 +42,15 @@ impl Completer for Recording {
         self.current.push(
             user.map(|message| message.content.clone())
                 .unwrap_or_default(),
+        );
+        self.tool_results.push(
+            request
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
         let next = if self.turns.is_empty() {
             Completion {
@@ -160,6 +171,7 @@ async fn image_only_private_message_wakes_and_its_bytes_ride_the_user_message() 
     let mut completer = Recording {
         seen: Vec::new(),
         current: Vec::new(),
+        tool_results: Vec::new(),
         turns: Vec::new(),
     };
     let done = run(
@@ -220,6 +232,7 @@ async fn quoted_image_is_loaded_with_get_msg_and_a_face_is_not() {
     let mut completer = Recording {
         seen: Vec::new(),
         current: Vec::new(),
+        tool_results: Vec::new(),
         turns: Vec::new(),
     };
     run(
@@ -256,6 +269,7 @@ async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
     let mut completer = Recording {
         seen: Vec::new(),
         current: Vec::new(),
+        tool_results: Vec::new(),
         turns: vec![Completion {
             content: String::new(),
             tool_calls: vec![ToolCall {
@@ -295,6 +309,71 @@ async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
     assert_eq!(completer.seen[1][0].base64, TINY_PNG);
 }
 
+/// 2026-11-10 线上事故：`qq_get_message_images` 把整张图的 base64 原样放进工具
+/// 结果，模型端点把 base64 当正文计 token（8 MiB ≈ 280 万），同一份字节又作为
+/// `image_url` 附件进了一次，请求到 5,514,572 token 被 400 拒绝。字节只能走
+/// `ToolOutcome::images` 侧通道，模型看到的结果里只留 mime/字节数。
+#[tokio::test(flavor = "multi_thread")]
+async fn message_images_tool_result_carries_no_base64() {
+    let mut host = host();
+    let msg = message(Kind::Group, 42, 10002, "芸汐在吗", false);
+    let (key, prompt, now) = wake(&mut host, &msg);
+    let tok = token(&host, &key);
+    let mut port = surf::qq_port::MapPort::default();
+    port.messages.insert(
+        9,
+        serde_json::json!({
+            "message": [{"type": "image", "data": {"file": "later-img", "url": ""}}]
+        }),
+    );
+    port.images
+        .insert("later-img".into(), ("image/png".into(), TINY_PNG.into()));
+    let mut completer = Recording {
+        seen: Vec::new(),
+        current: Vec::new(),
+        tool_results: Vec::new(),
+        turns: vec![Completion {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "img".into(),
+                name: "qq_get_message_images".into(),
+                arguments: serde_json::json!({
+                    "key": key,
+                    "token": tok,
+                    "messageId": "9"
+                }),
+            }],
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+            model: "deepseek-flash".into(),
+        }],
+    };
+    run(
+        &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        surf::agent::AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+
+    let tool_result = &completer.tool_results[1];
+    assert!(
+        tool_result.contains("\"imageBytes\":true"),
+        "工具结果应说明拿到了字节：{tool_result}"
+    );
+    assert!(
+        !tool_result.contains(TINY_PNG),
+        "工具结果里不该出现图片 base64：{tool_result}"
+    );
+    // 字节仍然要挂到视觉输入上——侧通道不能被砍掉。
+    assert_eq!(completer.seen[1][0].base64, TINY_PNG);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_port_image_budget_stops_further_fetches() {
     let mut host = host();
@@ -304,6 +383,7 @@ async fn the_port_image_budget_stops_further_fetches() {
     let mut completer = Recording {
         seen: Vec::new(),
         current: Vec::new(),
+        tool_results: Vec::new(),
         turns: Vec::new(),
     };
     run(
@@ -334,6 +414,7 @@ async fn vision_attachment_stays_off_unless_the_host_asks_for_it() {
     let mut completer = Recording {
         seen: Vec::new(),
         current: Vec::new(),
+        tool_results: Vec::new(),
         turns: Vec::new(),
     };
     run(
@@ -464,6 +545,7 @@ async fn qq_get_message_images_reports_already_in_context_without_refetch() {
     let mut completer = Recording {
         seen: Vec::new(),
         current: Vec::new(),
+        tool_results: Vec::new(),
         turns: vec![Completion {
             content: String::new(),
             tool_calls: vec![ToolCall {

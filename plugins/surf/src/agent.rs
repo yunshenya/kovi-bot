@@ -890,8 +890,9 @@ fn account_tool(
         }
     }
     if host.cfg.attach_inbound_images && call.name == "qq_get_message_images" && !outcome.is_error {
-        let extra = tools::image_bytes_from_value(&outcome.value);
-        absorb_tool_images(&mut state.messages, state.wake_user, &extra);
+        // 字节走 `ToolOutcome::images` 侧通道：`value` 里只有 mime/字节数，
+        // 否则整张图的 base64 会作为工具结果正文进模型上下文。
+        absorb_tool_images(&mut state.messages, state.wake_user, &outcome.images);
     }
     state.messages.push(ChatMessage {
         role: "tool".into(),

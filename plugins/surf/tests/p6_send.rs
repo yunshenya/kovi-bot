@@ -667,12 +667,17 @@ async fn forward_history_and_image_bytes_use_the_port() {
     .await;
     assert!(!images.is_error, "{}", images.value.to_json_string());
     assert!(images.value.get("imageBytes").is_true());
-    assert_eq!(
-        images.value.get("images").as_array().unwrap()[0]
-            .get("base64")
-            .as_str(),
-        Some("aGk=")
+    // 2026-11-10：base64 不能留在工具结果里——那会被模型端点当正文计 token。
+    let media = &images.value.get("images").as_array().unwrap()[0];
+    assert!(
+        media.get("base64").as_str().is_none(),
+        "工具结果不该带图片字节: {}",
+        images.value.to_json_string()
     );
+    assert_eq!(media.get("mime").as_str(), Some("image/png"));
+    // 字节改走 `ToolOutcome::images` 侧通道，循环据此挂成视觉输入。
+    assert_eq!(images.images.len(), 1);
+    assert_eq!(images.images[0].base64, "aGk=");
     host.cfg.current_mode = "closed-agent".into();
     port.history.insert(
         42,

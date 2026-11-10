@@ -71,6 +71,14 @@ pub struct ToolOutcome {
     /// When set, the agent loop parks and does not show `value` to the model
     /// until [`settle_wait`] runs at this clock time (or a new inbound wakes it).
     pub defer_until: Option<f64>,
+    /// 工具已经取到的图片字节，**不进** `value`。
+    ///
+    /// `value` 会被原样序列化成 `role: "tool"` 消息发给模型，而图片 base64
+    /// 在模型端点里就是普通文本：一张 8 MiB 的图是 1100 万字符、约 280 万
+    /// token。2026-11-10 线上一次唤醒因为同一张图既进了工具结果、又作为
+    /// `image_url` 附件，把请求顶到 5,514,572 token（上限 1,048,576），整轮
+    /// 以 400 失败。字节只走这条侧通道，由循环挂成视觉输入。
+    pub images: Vec<ImageBytes>,
 }
 
 impl ToolOutcome {
@@ -100,7 +108,14 @@ impl ToolOutcome {
             closed_turn,
             settle_turn: false,
             defer_until: None,
+            images: Vec::new(),
         }
+    }
+
+    /// 附上图片字节的侧通道。模型看到的 `value` 里只留 mime/字节数。
+    fn with_images(mut self, images: Vec<ImageBytes>) -> Self {
+        self.images = images;
+        self
     }
 }
 
@@ -2195,6 +2210,7 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         closed_turn: true,
         settle_turn: false,
         defer_until: None,
+        images: Vec::new(),
     }
 }
 
@@ -2610,6 +2626,7 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         closed_turn: true,
         settle_turn: true,
         defer_until: None,
+        images: Vec::new(),
     }
 }
 
@@ -2706,6 +2723,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             closed_turn: true,
             settle_turn: false,
             defer_until: None,
+            images: Vec::new(),
         };
     }
     let kind = if key.starts_with("private:") {
@@ -2774,6 +2792,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         closed_turn: true,
         settle_turn: false,
         defer_until: None,
+        images: Vec::new(),
     }
 }
 
@@ -4491,26 +4510,6 @@ pub async fn load_wake_images<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str)
     images
 }
 
-/// Image bytes already returned by `qq_get_message_images`, so a later model
-/// turn can attach them without fetching again.
-pub fn image_bytes_from_value(value: &Val) -> Vec<ImageBytes> {
-    let Some(items) = value.get("images").as_array() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            if item.get("kind").as_str().unwrap_or("image") != "image" {
-                return None;
-            }
-            image_bytes(
-                &item.get("mime").to_string_or_empty(),
-                &item.get("base64").to_string_or_empty(),
-            )
-        })
-        .collect()
-}
-
 fn image_bytes(mime: &str, raw: &str) -> Option<ImageBytes> {
     let base64 = raw.trim().trim_start_matches("base64://").to_string();
     if base64.is_empty() {
@@ -4594,8 +4593,8 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
         return ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"));
     }
     let mut images = Vec::new();
+    let mut fetched = Vec::new();
     let mut notes = Vec::new();
-    let mut with_bytes = false;
     for item in media.iter().take(5) {
         let file = nonempty_owned(item.get("file"));
         let url = nonempty_owned(item.get("url"));
@@ -4603,22 +4602,21 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
             images.push(item.clone());
             continue;
         }
-        match qq
-            .query(QqQuery::Image {
-                file: file.clone(),
-                url: url.clone(),
-            })
-            .await
-        {
+        match qq.query(QqQuery::Image { file, url }).await {
             QqAnswer::Image { mime, base64 } => {
-                with_bytes = true;
-                let bytes = (base64.len() * 3) / 4;
+                // 字节只走侧通道：base64 一旦留在 value 里，就会作为正文进
+                // 模型上下文（见 `ToolOutcome::images` 的注释）。
+                let Some(image) = image_bytes(&mime, &base64) else {
+                    images.push(item.clone());
+                    continue;
+                };
+                let bytes = (image.base64.len() * 3) / 4;
                 images.push(
                     item.clone()
-                        .with("mime", mime)
-                        .with("base64", base64)
+                        .with("mime", image.mime.clone())
                         .with("bytes", bytes as f64),
                 );
+                fetched.push(image);
             }
             QqAnswer::Error(error) => {
                 notes.push(error);
@@ -4629,6 +4627,7 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
             }
         }
     }
+    let with_bytes = !fetched.is_empty();
     let wake_has_any = host
         .conversations
         .get(&key)
@@ -4639,7 +4638,12 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
         .with("messageId", id)
         .with("images", Val::Arr(images))
         .with("imageBytes", with_bytes);
-    if !with_bytes {
+    if with_bytes {
+        value.set(
+            "note",
+            Val::str("图片字节已随本轮视觉输入发送，不在工具结果里重复。"),
+        );
+    } else {
         let note = if wake_has_any {
             "适配器没有返回这张图的字节；images 里仍是媒体元数据。本轮唤醒已附带其它图片——请先根据已有视觉内容描述，不要直接说看不到。"
         } else {
@@ -4653,7 +4657,7 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
             Val::Arr(notes.into_iter().map(Val::str).collect()),
         );
     }
-    ToolOutcome::ok(value)
+    ToolOutcome::ok(value).with_images(fetched)
 }
 
 async fn media_for_id<Q: QqPort>(host: &Host, qq: &mut Q, key: &str, id: &str) -> Vec<Val> {

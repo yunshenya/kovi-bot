@@ -37,4 +37,5 @@ pub(crate) use wire::{
 };
 
 pub(crate) use gateway::complete_chat_vision;
+pub(crate) use payload::ModelPayload;
 pub(crate) use trace::with_purpose;
