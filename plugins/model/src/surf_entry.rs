@@ -1119,6 +1119,12 @@ async fn owner_display_name(
     if let Ok(mut cache) = owner_name_cache().lock() {
         *cache = Some((owner_qq.to_string(), name.clone(), now));
     }
+    // 成功也要留一行读数：她认不认得出主人，第一件要查的就是「名字取到没有」。
+    // 失败分支各自已有日志，这里只补上成功的一次（缓存命中时不会重复打）。
+    match name.as_deref() {
+        Some(name) => info!("[surf] 主人昵称：解析到「{name}」（QQ {owner_qq}）"),
+        None => info!("[surf] 主人昵称：没取到（QQ {owner_qq}），提示词只报 QQ 号"),
+    }
     name
 }
 
