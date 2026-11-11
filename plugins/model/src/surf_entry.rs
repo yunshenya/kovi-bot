@@ -1145,9 +1145,14 @@ fn apply_owner_identity(
     if cfg.admin.get("qq").to_string_or_empty().is_empty() {
         cfg.admin = Val::obj().with("qq", owner).with("gentle", true);
     }
-    let name = observed_name
-        .and_then(crate::qq_render::usable_member_name)
-        .or(fetched_name);
+    let observed = observed_name.and_then(crate::qq_render::usable_member_name);
+    let name = match observed {
+        Some(name) => Some(name),
+        // 已经知道名字时不要拿查询结果覆盖：群里取到的是群名片、查询多半是昵称，
+        // 每来一条群友消息就翻回去，提示词里的名字会来回跳。
+        None if cfg.admin.get("displayName").to_string_or_empty().is_empty() => fetched_name,
+        None => None,
+    };
     if let Some(name) = name {
         cfg.admin.set("displayName", Val::str(name));
     }
@@ -1816,6 +1821,31 @@ mod tests {
         assert!(prompt.contains("tok-123"), "{prompt}");
         assert!(prompt.contains("job-9"), "{prompt}");
         assert!(prompt.contains("failed"), "{prompt}");
+    }
+
+    /// 主人名字不能被「查询结果」反复覆盖：群名片和昵称是同一个人的两个称呼，
+    /// 每来一条群友消息就把群名片翻回昵称，提示词里的主人名字会来回跳。
+    /// 变异：`apply_owner_identity` 里改回 `.or(fetched_name)` ⇒ 本条红。
+    #[test]
+    fn a_stale_lookup_does_not_clobber_the_group_name() {
+        let mut cfg = surf::inbound::HostCfg::from_pack(&surf::persona::RolePack::yunxi());
+        super::apply_owner_identity(
+            &mut cfg,
+            Some("3052405886"),
+            Some("云深不知处"),
+            Some("小猫ᓚᘏᗢ".into()),
+        );
+        assert_eq!(
+            cfg.admin.get("displayName").to_string_or_empty(),
+            "云深不知处",
+            "主人自己发言时群名片优先"
+        );
+        super::apply_owner_identity(&mut cfg, Some("3052405886"), None, Some("小猫ᓚᘏᗢ".into()));
+        assert_eq!(
+            cfg.admin.get("displayName").to_string_or_empty(),
+            "云深不知处",
+            "群友的消息不该把已经取到的群名片覆盖掉"
+        );
     }
 
     #[test]
