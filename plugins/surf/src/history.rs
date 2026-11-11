@@ -303,7 +303,7 @@ pub fn append_picked(
     now: f64,
     trigger: &str,
     fetched: f64,
-    owner_label: &str,
+    owner_qq: &str,
 ) -> HistorySummary {
     let summary = summarize_history(picked);
     let recent_limit = CONTEXT_RECENT_LIMIT.max(1.0) as usize;
@@ -324,7 +324,17 @@ pub fn append_picked(
             .with("quoteTargetIsSelf", false)
             .with("atSelf", candidate.get("atSelf").is_true())
             .with("isOwner", is_owner)
-            .with("ownerLabel", if is_owner { owner_label } else { "" })
+            .with(
+                "ownerLabel",
+                if is_owner {
+                    crate::admin_identity::owner_tag(
+                        owner_qq,
+                        &candidate.get("userId").to_string_or_empty(),
+                    )
+                } else {
+                    ""
+                },
+            )
             .with("isSelf", is_self)
             .with("origin", candidate.get("origin").to_string_or_empty())
             .with(

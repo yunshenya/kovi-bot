@@ -10,7 +10,6 @@
 
 use std::collections::HashSet;
 
-use crate::admin_identity::admin_marker;
 use crate::fish_guard;
 use crate::greeting::{self, GreetingMode};
 use crate::history::{self, HistoryConfig, HistorySummary};
@@ -1049,11 +1048,6 @@ pub fn apply_history(
             batch_wait_ms: None,
         };
     };
-    let owner_label = format!(
-        "{}管理员（ownerQQ {}）",
-        admin_marker(&host.cfg.admin),
-        host.cfg.owner_qq
-    );
     let summary = history::append_picked(
         st,
         &picked,
@@ -1061,7 +1055,7 @@ pub fn apply_history(
         now,
         "background",
         candidates.len() as f64,
-        &owner_label,
+        &host.cfg.owner_qq,
     );
     let wake = summary.incoming > 0.0 && config.wake && addressed;
     let batch_wait_ms = if wake {

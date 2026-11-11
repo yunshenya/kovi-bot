@@ -140,6 +140,18 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         None
     };
     let owner_qq = bot.get_main_admin().ok().map(|id| id.to_string());
+    // 「主人是谁」也要一条网络查询：同样先拿再上锁，别让一条慢查询卡住所有会话。
+    let owner_name = match owner_qq.as_deref() {
+        Some(owner) => {
+            owner_display_name(
+                bot,
+                owner,
+                (msg.kind == Kind::Group).then_some(msg.conversation_id),
+            )
+            .await
+        }
+        None => None,
+    };
 
     let mut slot = session_slot().lock().await;
     if slot.is_none() {
@@ -167,21 +179,12 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     if let Some(count) = member_count {
         session.host.cfg.member_count = count;
     }
-    if let Some(owner) = owner_qq {
-        if session.host.cfg.owner_qq.is_empty() {
-            session.host.cfg.owner_qq = owner.clone();
-        }
-        if session
-            .host
-            .cfg
-            .admin
-            .get("qq")
-            .to_string_or_empty()
-            .is_empty()
-        {
-            session.host.cfg.admin = Val::obj().with("qq", owner).with("gentle", true);
-        }
-    }
+    apply_owner_identity(
+        &mut session.host.cfg,
+        owner_qq.as_deref(),
+        msg.is_owner.then_some(msg.display_name.as_str()),
+        owner_name,
+    );
     let now = now_ms();
     let report = match session.handle(msg, now).await {
         Ok(report) => report,
@@ -1013,6 +1016,137 @@ fn member_display_name(data: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// 主人昵称的缓存：`(QQ, 名字, 解析时刻)`。解析失败也短路 60 秒，免得每条消息
+/// 都去敲一次 NapCat（它不回 action 时 kovi 的调用没有超时）。
+const OWNER_NAME_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const OWNER_NAME_MISS_TTL: Duration = Duration::from_secs(60);
+
+type OwnerNameCache = StdMutex<Option<(String, Option<String>, Instant)>>;
+
+fn owner_name_cache() -> &'static OwnerNameCache {
+    static CACHE: OnceLock<OwnerNameCache> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(None))
+}
+
+/// 取主人（`kovi.conf.toml` 的 `main_admin`）在 QQ 上的名字，让她知道
+/// 「主人」具体是谁。群聊里用群名片，私聊用昵称；两个都拿不到就返回 `None`，
+/// 提示词退回只报 QQ 号的老样子。
+async fn owner_display_name(
+    bot: &RuntimeBot,
+    owner_qq: &str,
+    group_id: Option<i64>,
+) -> Option<String> {
+    let owner_qq = owner_qq.trim();
+    let Ok(user_id) = owner_qq.parse::<i64>() else {
+        return None;
+    };
+    let now = Instant::now();
+    if let Ok(cache) = owner_name_cache().lock()
+        && let Some((qq, name, at)) = cache.as_ref()
+    {
+        let ttl = if name.is_some() {
+            OWNER_NAME_TTL
+        } else {
+            OWNER_NAME_MISS_TTL
+        };
+        if qq == owner_qq && now.duration_since(*at) < ttl {
+            return name.clone();
+        }
+    }
+    let mut name = None;
+    if let Some(group_id) = group_id {
+        name = match kovi::tokio::time::timeout(
+            AT_LOOKUP_TIMEOUT,
+            bot.get_group_member_info(group_id, user_id, false),
+        )
+        .await
+        {
+            Ok(Ok(response)) if response.status == "ok" => member_display_name(&response.data),
+            Ok(Ok(response)) => {
+                info!(
+                    "[surf] 主人昵称：get_group_member_info status={} {group_id}/{user_id}",
+                    response.status
+                );
+                None
+            }
+            Ok(Err(error)) => {
+                info!(
+                    "[surf] 主人昵称：get_group_member_info retcode={} {group_id}/{user_id}",
+                    error.retcode
+                );
+                None
+            }
+            Err(_) => {
+                info!(
+                    "[surf] 主人昵称：get_group_member_info 超时 {}s {group_id}/{user_id}",
+                    AT_LOOKUP_TIMEOUT.as_secs()
+                );
+                None
+            }
+        };
+    }
+    if name.is_none() {
+        name = match kovi::tokio::time::timeout(
+            AT_LOOKUP_TIMEOUT,
+            bot.get_stranger_info(user_id, false),
+        )
+        .await
+        {
+            Ok(Ok(response)) if response.status == "ok" => member_display_name(&response.data),
+            Ok(Ok(response)) => {
+                info!(
+                    "[surf] 主人昵称：get_stranger_info status={} {user_id}",
+                    response.status
+                );
+                None
+            }
+            Ok(Err(error)) => {
+                info!(
+                    "[surf] 主人昵称：get_stranger_info retcode={} {user_id}",
+                    error.retcode
+                );
+                None
+            }
+            Err(_) => {
+                info!(
+                    "[surf] 主人昵称：get_stranger_info 超时 {}s {user_id}",
+                    AT_LOOKUP_TIMEOUT.as_secs()
+                );
+                None
+            }
+        };
+    }
+    if let Ok(mut cache) = owner_name_cache().lock() {
+        *cache = Some((owner_qq.to_string(), name.clone(), now));
+    }
+    name
+}
+
+/// 把主人身份写进会话配置：QQ（用于「谁是管理员」）+ 名字（用于「主人叫什么」）。
+/// 名字优先用主人自己那条消息里的显示名——群里看到的就是它，比再查一次 OneBot 准。
+fn apply_owner_identity(
+    cfg: &mut surf::inbound::HostCfg,
+    owner_qq: Option<&str>,
+    observed_name: Option<&str>,
+    fetched_name: Option<String>,
+) {
+    let Some(owner) = owner_qq else {
+        return;
+    };
+    if cfg.owner_qq.is_empty() {
+        cfg.owner_qq = owner.to_string();
+    }
+    if cfg.admin.get("qq").to_string_or_empty().is_empty() {
+        cfg.admin = Val::obj().with("qq", owner).with("gentle", true);
+    }
+    let name = observed_name
+        .and_then(crate::qq_render::usable_member_name)
+        .or(fetched_name);
+    if let Some(name) = name {
+        cfg.admin.set("displayName", Val::str(name));
+    }
+}
+
 /// 把一条入站消息渲染成人看 QQ 的样子：`@芸汐 德国或者瑞士现在几点了？`。
 /// 私聊没有群成员概念，只渲染媒体标记。
 async fn rendered_incoming(bot: &RuntimeBot, segs: &Val, group_id: Option<i64>) -> String {
@@ -1259,6 +1393,13 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
     let Some(pool) = crate::yunxi::database::pool() else {
         return false;
     };
+    let owner_qq = bot.get_main_admin().ok().map(|id| id.to_string());
+    // 后台循环没有入站消息可取群名片，只能查 OneBot；查不到就沿用已经写进
+    // 会话配置的名字（`apply_owner_identity` 只在拿到名字时才覆盖）。
+    let owner_name = match owner_qq.as_deref() {
+        Some(owner) => owner_display_name(bot, owner, None).await,
+        None => None,
+    };
     let mut slot = session_slot().lock().await;
     if slot.is_none() {
         let seed = std::time::SystemTime::now()
@@ -1277,22 +1418,7 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
     session.host.cfg.deliver_outbound = true;
     session.host.cfg.instant_outbound = false;
     session.host.cfg.background = surf_tick_open();
-    if let Ok(owner) = bot.get_main_admin() {
-        let owner = owner.to_string();
-        if session.host.cfg.owner_qq.is_empty() {
-            session.host.cfg.owner_qq = owner.clone();
-        }
-        if session
-            .host
-            .cfg
-            .admin
-            .get("qq")
-            .to_string_or_empty()
-            .is_empty()
-        {
-            session.host.cfg.admin = Val::obj().with("qq", owner).with("gentle", true);
-        }
-    }
+    apply_owner_identity(&mut session.host.cfg, owner_qq.as_deref(), None, owner_name);
     true
 }
 

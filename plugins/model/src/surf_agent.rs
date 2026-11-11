@@ -550,6 +550,36 @@ impl KoviPort {
     }
 }
 
+/// 单个 QQ 资料查询的等待上限。kovi 的 OneBot 调用没有超时，卡住会把整轮
+/// 对话挂在这里；查不到资料远没有「这轮没回」严重。
+const USER_PROFILE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 先问群名片（群里看到的就是它），失败再退回昵称。
+async fn user_profile(bot: &RuntimeBot, user_id: i64, group_id: Option<i64>) -> QqAnswer {
+    if let Some(group_id) = group_id {
+        match kovi::tokio::time::timeout(
+            USER_PROFILE_TIMEOUT,
+            bot.get_group_member_info(group_id, user_id, false),
+        )
+        .await
+        {
+            Ok(Ok(response)) if response.status == "ok" => return QqAnswer::Json(response.data),
+            // 不在这个群 / 没有权限：不是错误，退回昵称。
+            Ok(_) | Err(_) => {}
+        }
+    }
+    match kovi::tokio::time::timeout(USER_PROFILE_TIMEOUT, bot.get_stranger_info(user_id, false))
+        .await
+    {
+        Ok(Ok(response)) if response.status == "ok" => QqAnswer::Json(response.data),
+        Ok(Ok(response)) => {
+            QqAnswer::Error(format!("get_stranger_info status={}", response.status))
+        }
+        Ok(Err(error)) => QqAnswer::Error(format!("get_stranger_info retcode={}", error.retcode)),
+        Err(_) => QqAnswer::Error("查询 QQ 资料超时".into()),
+    }
+}
+
 async fn query_onebot(bot: &RuntimeBot, query: QqQuery) -> QqAnswer {
     match query {
         QqQuery::GetMsg { message_id } => {
@@ -621,6 +651,7 @@ async fn query_onebot(bot: &RuntimeBot, query: QqQuery) -> QqAnswer {
                 Err(error) => QqAnswer::Error(error),
             }
         }
+        QqQuery::UserProfile { user_id, group_id } => user_profile(bot, user_id, group_id).await,
         QqQuery::Image { .. } => QqAnswer::Error("图片查询必须走带额度的端口".into()),
     }
 }

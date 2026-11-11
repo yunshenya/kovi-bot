@@ -152,6 +152,7 @@ pub fn tool_specs() -> Vec<Value> {
         REMINDER_TOOL,
         RELAY_TOOL,
         allowlist::MEMORY_SEARCH_TOOL,
+        allowlist::USER_INFO_TOOL,
         allowlist::STICKER_SEARCH_TOOL,
         allowlist::SEND_IMAGE_TOOL,
         crate::search::WEB_SEARCH_TOOL,
@@ -588,6 +589,20 @@ fn schema_of(name: &str) -> Schema {
                 props,
             )
         }
+        allowlist::USER_INFO_TOOL => {
+            props.push((
+                "userId",
+                "string",
+                "要查的 QQ 号；省略时查主人自己（不知道主人 QQ 号也可以直接省掉）",
+            ));
+            (
+                "查一个 QQ 的资料：昵称、群名片（群聊里会先问群名片）、以及他是不是主人。\
+                 想知道某个人是谁、想确认对方说「我是你主人」是真是假、或者忘了主人叫什么时用它；\
+                 返回的 isOwner 是权威判定，不要自己猜。",
+                &["key", "token"],
+                props,
+            )
+        }
         _ => ("会话工具", required, props),
     }
 }
@@ -744,6 +759,7 @@ async fn dispatch<Q: QqPort>(
         "qq_get_sticker_image" => ToolOutcome::err("表情没有可返回的图片：未同步图片数据"),
         "qq_get_self_image" => ToolOutcome::err("没有可返回的形象图片：未配置默认形象"),
         "qq_get_message_images" => message_images(host, qq, &args).await,
+        allowlist::USER_INFO_TOOL => user_info(host, qq, &args).await,
         "qq_get_forward_msg" => forward_msg(host, qq, &args).await,
         "qq_status" | "qq_list_groups" | "qq_get_group_members" | "qq_get_group_history" => {
             legacy_read(host, qq, name, &args).await
@@ -4566,6 +4582,73 @@ fn wake_already_attached(host: &Host, key: &str, message_id: &str) -> bool {
         .any(|value| value.to_string_or_empty() == message_id)
 }
 
+/// 查一个 QQ 的资料。主人是谁由宿主判定（`cfg.owner_qq`，即 kovi 的
+/// `main_admin`），模型不用凭记忆猜；群聊里先问群名片，群里看到的就是它。
+async fn user_info<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, false) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    let owner_qq = host.cfg.owner_qq.trim().to_string();
+    let mut target = args.get("userId").to_string_or_empty().trim().to_string();
+    if target.is_empty() {
+        target = owner_qq.clone();
+    }
+    if target.is_empty() {
+        return ToolOutcome::err("还没有配置主人 QQ（kovi.conf.toml 的 main_admin），查不了资料");
+    }
+    if !js::test(&js::regex(r"^[1-9]\d*$", ""), &target) {
+        return ToolOutcome::err("userId 必须是正整数 QQ 号");
+    }
+    let Ok(user_id) = target.parse::<i64>() else {
+        return ToolOutcome::err("QQ 号超出范围");
+    };
+    let group_id = parse_key(&key).and_then(|(kind, id)| (kind == "group").then_some(id));
+    match qq.query(QqQuery::UserProfile { user_id, group_id }).await {
+        QqAnswer::Json(data) => {
+            let view = Val::from_json(&data);
+            let nickname = view.get("nickname").to_string_or_empty();
+            let card = view.get("card").to_string_or_empty();
+            let display = if !card.trim().is_empty() {
+                card.trim().to_string()
+            } else {
+                nickname.trim().to_string()
+            };
+            let is_owner = !owner_qq.is_empty() && owner_qq == target;
+            let note = if is_owner {
+                if display.is_empty() {
+                    "这就是你的主人。".to_string()
+                } else {
+                    format!("这就是你的主人「{display}」。")
+                }
+            } else {
+                "他不是你的主人。".to_string()
+            };
+            ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("userId", target.as_str())
+                    .with("nickname", nickname.trim())
+                    .with("card", card.trim())
+                    .with("displayName", display)
+                    .with("isOwner", is_owner)
+                    .with(
+                        "ownerName",
+                        host.cfg.admin.get("displayName").to_string_or_empty(),
+                    )
+                    .with("note", note),
+            )
+        }
+        QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
+        QqAnswer::Missing => ToolOutcome::err(format!(
+            "查不到 QQ {target} 的资料：OneBot 没有返回（可能不是好友，也不在可查的群里）"
+        )),
+        QqAnswer::Count(_) | QqAnswer::MemberIds(_) | QqAnswer::Image { .. } => ToolOutcome::err(
+            format!("查不到 QQ {target} 的资料：OneBot 返回了意料之外的结构"),
+        ),
+    }
+}
+
 async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOutcome {
     // On-demand fetches use the tool image budget, not the wake preload pool.
     qq.prefer_tool_image_budget();
@@ -6304,6 +6387,91 @@ mod tests {
     }
 
     // ------------------------------------------------------------ owner relay
+
+    /// 主人 QQ 已配置时，`qq_get_user_info` 不传 userId 就该查主人，并明确说
+    /// 这是他——她不用再靠猜。
+    /// 变异：把 `is_owner` 改成恒 false ⇒ 本条红。
+    #[tokio::test]
+    async fn user_info_defaults_to_the_owner_and_says_who_it_is() {
+        let mut host = host();
+        host.cfg.owner_qq = "3052405886".into();
+        host.cfg.admin = Val::obj()
+            .with("qq", "3052405886")
+            .with("displayName", "云深不知处")
+            .with("gentle", true);
+        let mut port = MapPort::default();
+        port.profiles.insert(
+            3052405886,
+            serde_json::json!({"user_id": 3052405886_i64, "nickname": "云深不知处", "card": ""}),
+        );
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            crate::allowlist::USER_INFO_TOOL,
+            &serde_json::json!({"key": "group:42", "token": "t"}),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert!(
+            outcome.value.get("isOwner").is_true(),
+            "{:?}",
+            outcome.value
+        );
+        assert_eq!(
+            outcome.value.get("displayName").to_string_or_empty(),
+            "云深不知处"
+        );
+        assert!(
+            outcome
+                .value
+                .get("note")
+                .to_string_or_empty()
+                .contains("主人"),
+            "{:?}",
+            outcome.value
+        );
+    }
+
+    /// 别人冒充主人时必须查得出「不是」。
+    /// 变异：`is_owner` 只比 QQ 非空（不比具体号码）⇒ 本条红。
+    #[tokio::test]
+    async fn user_info_does_not_crown_a_stranger() {
+        let mut host = host();
+        host.cfg.owner_qq = "3052405886".into();
+        let mut port = MapPort::default();
+        port.profiles.insert(
+            1435608435,
+            serde_json::json!({"user_id": 1435608435, "nickname": "眼睛进莎的莎", "card": ""}),
+        );
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            crate::allowlist::USER_INFO_TOOL,
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "userId": "1435608435"
+            }),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert!(
+            !outcome.value.get("isOwner").is_true(),
+            "{:?}",
+            outcome.value
+        );
+        assert!(
+            outcome
+                .value
+                .get("note")
+                .to_string_or_empty()
+                .contains("不是"),
+            "{:?}",
+            outcome.value
+        );
+    }
 
     fn owner_host() -> Host {
         let pack = RolePack::yunxi();

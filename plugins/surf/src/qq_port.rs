@@ -54,6 +54,12 @@ pub enum QqQuery {
         file: Option<String>,
         url: Option<String>,
     },
+    /// 一个 QQ 的资料：`group_id` 给了就先问群名片（`get_group_member_info`），
+    /// 再退回昵称（`get_stranger_info`）。她靠它认出群里哪个是主人。
+    UserProfile {
+        user_id: i64,
+        group_id: Option<i64>,
+    },
 }
 
 /// One outbound OneBot action. The live adapter is `RuntimeBot`'s existing
@@ -175,6 +181,8 @@ pub struct MapPort {
     pub friend_history: HashMap<i64, serde_json::Value>,
     /// Keyed by OneBot file id, else by URL.
     pub images: HashMap<String, (String, String)>,
+    /// `get_stranger_info` / `get_group_member_info` payload, keyed by QQ.
+    pub profiles: HashMap<i64, serde_json::Value>,
     /// `get_group_list` payload: `[{group_id, group_name}]`.
     pub group_list: Option<serde_json::Value>,
     /// When false, [`QqPort::deliver`] is `Unsupported` and sends stay held.
@@ -224,6 +232,12 @@ impl QqPort for MapPort {
                 .unwrap_or(QqAnswer::Missing),
             QqQuery::FriendHistory { user_id, .. } => self
                 .friend_history
+                .get(&user_id)
+                .cloned()
+                .map(QqAnswer::Json)
+                .unwrap_or(QqAnswer::Missing),
+            QqQuery::UserProfile { user_id, .. } => self
+                .profiles
                 .get(&user_id)
                 .cloned()
                 .map(QqAnswer::Json)

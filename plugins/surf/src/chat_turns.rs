@@ -325,17 +325,34 @@ fn join_body(text: &str, markers: &str) -> String {
     }
 }
 
+/// 发言者。主人的消息带 `[主人·…]` 前缀：一行里既说清是谁，也说清是她主人。
+///
+/// 行里只渲染昵称时，主人在群里说话看起来和群友一模一样——2026-11-11 她因此
+/// 把主人当成了「群里的普通群友」。标记取存储时的 `ownerLabel`（主人 / 管理员），
+/// 旧行没有这个字段就退回「主人」（当时 isOwner 只可能是主人）。
 fn sender_of(message: &Val) -> String {
     let sender = message.get("sender").to_string_or_empty();
-    if !sender.trim().is_empty() {
-        return sender.trim().to_string();
-    }
-    let user_id = message.get("userId").to_string_or_empty();
-    if !user_id.trim().is_empty() {
-        user_id.trim().to_string()
+    let sender = if !sender.trim().is_empty() {
+        sender.trim().to_string()
     } else {
-        "未知".into()
+        let user_id = message.get("userId").to_string_or_empty();
+        if !user_id.trim().is_empty() {
+            user_id.trim().to_string()
+        } else {
+            "未知".into()
+        }
+    };
+    if !message.get("isOwner").is_true() {
+        return sender;
     }
+    let label = message.get("ownerLabel").to_string_or_empty();
+    // 只认这两个标签；旧版本存下来的长描述（「【管理员·温柔】管理员（ownerQQ …）」）
+    // 按主人处理，别把整句塞进行里。
+    let label = match label.trim() {
+        "管理员" => "管理员",
+        _ => "主人",
+    };
+    format!("{label}·{sender}")
 }
 
 /// Media and forwards used to live in the snapshot JSON; they are part of the
@@ -571,6 +588,25 @@ mod tests {
             chat.current[1].content.contains("[录、]"),
             "{:?}",
             chat.current[1]
+        );
+    }
+
+    /// 主人在群里说话必须带标记。2026-11-11 线上：主人问「我是你的主人」，
+    /// 她答「云深不知处就是群里的普通群友呀，不是主人」——行里只有昵称，
+    /// 存储里的 `isOwner` / `ownerLabel` 一个读者都没有。
+    /// 变异：`sender_of` 去掉 `isOwner` 分支 ⇒ 本条红（行变回 `[云深不知处]`）。
+    #[test]
+    fn the_owner_speaks_with_a_master_marker_in_any_group() {
+        let now = 1_793_000_000_000.0;
+        let mut owner_msg = msg("云深不知处", "我是你的主人", false, "", now - 1_000.0);
+        owner_msg.set("seq", Val::Num(1.0));
+        owner_msg.set("isOwner", Val::Bool(true));
+        owner_msg.set("ownerLabel", Val::str("主人"));
+        let mut st = state(&[], &[owner_msg], 1.0);
+        let turns = snapshot(&mut st, now);
+        assert_eq!(
+            turns,
+            vec![(TurnRole::User, "[主人·云深不知处] 我是你的主人".to_string())]
         );
     }
 

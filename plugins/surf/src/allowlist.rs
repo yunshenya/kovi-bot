@@ -118,6 +118,10 @@ pub const SEND_IMAGE_TOOL: &str = "qq_send_image";
 /// 同一套会话令牌与作用域隔离。
 pub const MEMORY_SEARCH_TOOL: &str = "qq_memory_search";
 
+/// 按 QQ 号查资料（昵称 / 群名片 / 是不是主人）。surfcore 没有这个工具：
+/// 它的提示词里只有主人的 QQ 号，「主人」在群里叫什么要等她自己猜。
+pub const USER_INFO_TOOL: &str = "qq_get_user_info";
+
 pub fn canonical_name(name: &str) -> &str {
     let name = name.trim();
     name.strip_prefix("mcp__web-search-safe__")
@@ -139,6 +143,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == MEMORY_SEARCH_TOOL
         || name == STICKER_SEARCH_TOOL
         || name == SEND_IMAGE_TOOL
+        || name == USER_INFO_TOOL
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -153,6 +158,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == MEMORY_SEARCH_TOOL
         || name == STICKER_SEARCH_TOOL
         || name == SEND_IMAGE_TOOL
+        || name == USER_INFO_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
     {
@@ -196,6 +202,14 @@ mod tests {
         assert!(!is_qq_tool(MEMORY_SEARCH_TOOL));
         assert!(is_allowed(MEMORY_SEARCH_TOOL));
         assert!(offered_in_schema(MEMORY_SEARCH_TOOL));
+    }
+
+    #[test]
+    fn user_info_is_an_extension_not_a_surfcore_tool() {
+        assert_eq!(SURFCORE_QQ_TOOLS.len(), 40);
+        assert!(!is_qq_tool(USER_INFO_TOOL));
+        assert!(is_allowed(USER_INFO_TOOL));
+        assert!(offered_in_schema(USER_INFO_TOOL));
     }
 
     #[test]

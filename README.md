@@ -73,6 +73,10 @@ api_key_env = "BOT_API_TOKEN"
 任何旧链路。`[identity] owner_person_id` 是 canonical owner（core `PersonId`），未配置时兼容
 `kovi.conf.toml` 的 `main_admin`。
 
+主人（`main_admin`）的昵称由宿主在运行时解析（群里用群名片、私聊用昵称，查不到就只报 QQ 号），
+写进唤醒提示的【管理员】段；主人在对话里发的消息带 `[主人·昵称]` 前缀，所以就算在群里、
+换了昵称也能认出是他。按 QQ 号查资料用 `qq_get_user_info`（见下方「工具」一节）。
+
 ## 连接 NapCat
 
 `6099` 是 NapCat WebUI 管理端口，不是机器人连接端口。本项目连接 NapCat 的 OneBot 11
@@ -164,6 +168,8 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
   目标可以写群号，也可以写群里的人/群名关键词——只在机器人已知的群里解析，唯一命中才发，
   多个命中会列出候选、不会猜；目标群必须在允许名单内，每轮最多 3 条，每次投递都写 `sends`
   审计；其它会话调用一律拒绝；
+- `qq_get_user_info`：按 QQ 号查昵称/群名片，并判定「是不是主人」（主人 QQ 来自 `kovi.conf.toml`
+  的 `main_admin`）；省略 `userId` 就查主人自己。群聊里会先问群名片，所以返回的就是群里看到的那个名字；
 - `web_search` / `web_fetch`：宿主注入的联网搜索与抓取（公网 HTTP/HTTPS，抓取侧做 SSRF
   校验并把连接钉在校验过的地址上）；`mcp__web-search-safe__*` 的旧拼写会映射到这两个名字；
 - `ask_user_question`（发到当前会话并等待回答）、`todo_write`、`qq_set_reminder`。

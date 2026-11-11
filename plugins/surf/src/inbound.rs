@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::admin_identity::admin_marker;
+use crate::admin_identity::owner_tag;
 use crate::closure::{self, classify_message};
 use crate::constants::{
     LARGE_GROUP_SOFT_GAP_MS, LARGE_GROUP_SOFT_PROBABILITY, MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE,
@@ -396,11 +396,11 @@ impl Host {
         sender_is_fish: bool,
         now: f64,
     ) {
-        let owner_label = format!(
-            "{}管理员（ownerQQ {}）",
-            admin_marker(&self.cfg.admin),
-            self.cfg.owner_qq
-        );
+        let owner_label = if msg.is_owner {
+            owner_tag(&self.cfg.owner_qq, &msg.user_id.to_string())
+        } else {
+            ""
+        };
         let text = if plain.is_empty() && social::segments_have_image(&msg.segments) {
             "[图片]"
         } else {
@@ -430,7 +430,7 @@ impl Host {
             &msg.user_id.to_string(),
             &[],
             sender_is_fish,
-            &owner_label,
+            owner_label,
             now,
             recent,
             unread,
