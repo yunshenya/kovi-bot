@@ -8,6 +8,9 @@
 //! adapter waits out the window, then pumps; tests pass a virtual clock.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use fancy_regex::Regex;
 
 use crate::admin_identity::owner_tag;
 use crate::closure::{self, classify_message};
@@ -33,7 +36,7 @@ use crate::store::memory::MemoryCardStore;
 use crate::token_guard::{self, DEFAULT_TZ, TokenGuard};
 use crate::wake_policy::{has_strict_direct_unread, is_hard_direct_wake_reason};
 use crate::wake_prompt::{self, PromptInput};
-use crate::wake_trigger::{AddressMatcher, wake_priority_v2};
+use crate::wake_trigger::{AddressMatcher, follow_up_reads_as_addressed, wake_priority_v2};
 
 const ROLE_RE: &str =
     "进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演";
@@ -313,6 +316,35 @@ const GROUP_SPEAKER_CAP: usize = 80;
 const FOLLOW_UP_WINDOW_MS: f64 = 120_000.0;
 /// 判断「刚才在对话里」时回看多久：只有收尾前 5 分钟发过言的人算参与者。
 const FOLLOW_UP_PARTICIPANT_MS: f64 = 300_000.0;
+
+/// 软唤醒（不是 @ / 叫名字 / 拍一拍这类硬直呼）被限流拦下后，最多值得等多久。
+///
+/// gap 与每分钟上限都会排一次重试，可一旦这一等就是几十秒，重试开跑时那句
+/// 触发话早就过期了 —— 2026-11-12 09:19 群 784469488：followUp 被 120 秒
+/// 防爆破拦下，重试到 09:21:45 才动，她回的是两分钟前的「被我发现问题然后
+/// 改了」。软唤醒过期就不补；硬直呼（被 @、被叫名字）照旧重试，它不会过期。
+const SOFT_WAKE_RETRY_MAX_MS: f64 = 15_000.0;
+
+/// 这次被拦下的唤醒还值不值得排重试：硬直呼一律排，软唤醒只在很快就能补上时排。
+fn soft_wake_retry_worth_it(reason: &str, wait_ms: f64) -> bool {
+    is_hard_direct_wake_reason(Some(reason)) || wait_ms <= SOFT_WAKE_RETRY_MAX_MS
+}
+
+/// 这条消息是不是只有媒体，没有一句人打的字。
+///
+/// `plain` 是渲染后的 QQ 样子（`render_segments` 把图片写成 `[图片]`、表情写成
+/// `[表情]`/`[表情:id]`、语音写成 `[语音]`……），所以「只剩占位符」就等于「只有
+/// 媒体」。收尾接话只认补的一句话：甩张图不算（线上 2026-11-11 `[图片]` 也把
+/// 她叫起来过）。
+fn plain_is_only_media(plain: &str) -> bool {
+    static MEDIA_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        js::regex(
+            r"^(\[(图片|表情[^\]]*|语音|视频|文件[^\]]*|转发消息|拍一拍)\])+$",
+            "",
+        )
+    });
+    js::test(&MEDIA_ONLY_RE, plain.trim())
+}
 
 impl Host {
     pub fn new(pack: RolePack, cfg: HostCfg, rng: Box<dyn Rng + Send + Sync>) -> Self {
@@ -1055,14 +1087,17 @@ impl Host {
             // 600 秒去重试只会把一条过期的软唤醒留到几小时后（2026-11-09
             // 线上：18:26 的概率唤醒被 27/20 拦下，之后每 10 分钟重试一次，
             // 20:17 主人一说话就借直呼豁免醒在主人和别人的对话里）。
-            // gap / rateLimit 才是短时限流，照旧排重试。
+            // gap / rateLimit 才是短时限流，照旧排重试；但等得久的软唤醒不排
+            // （见 [`SOFT_WAKE_RETRY_MAX_MS`]）：补上来的会是一句过期的话。
             if budget.reason != Some("day")
                 && let Some(retry_after) = budget.retry_after_ms.filter(|ms| *ms > 0.0)
             {
                 let wait = retry_after.clamp(1000.0, 60_000.0);
-                let st = self.conversations.get_mut(key).unwrap();
-                st.set("rateRetryReason", Val::str(reason));
-                st.set("rateRetryDueAt", Val::Num(now + wait));
+                if soft_wake_retry_worth_it(reason, wait) {
+                    let st = self.conversations.get_mut(key).unwrap();
+                    st.set("rateRetryReason", Val::str(reason));
+                    st.set("rateRetryDueAt", Val::Num(now + wait));
+                }
             }
             // surfcore only logs this block (`tokenGuardWakeBlock`); it does not
             // append gate-events.jsonl here. The writer exists for the send-path
@@ -1098,9 +1133,12 @@ impl Host {
                 .with("directBypassGap", self.cfg.token_guard.direct_bypass_gap),
         );
         if let crate::wake_trigger::RateGate::Deferred { retry_in_ms } = gate {
-            let st = self.conversations.get_mut(key).unwrap();
-            st.set("rateRetryReason", Val::str(reason));
-            st.set("rateRetryDueAt", Val::Num(now + retry_in_ms));
+            // 同上：软唤醒等得久就不补了，别把过期的话接回来。
+            if soft_wake_retry_worth_it(reason, retry_in_ms) {
+                let st = self.conversations.get_mut(key).unwrap();
+                st.set("rateRetryReason", Val::str(reason));
+                st.set("rateRetryDueAt", Val::Num(now + retry_in_ms));
+            }
             return Some(report(
                 key,
                 Decision::Blocked {
@@ -1562,7 +1600,12 @@ impl Host {
         plain: &str,
         now: f64,
     ) -> Option<String> {
-        if plain.trim().is_empty() {
+        if plain.trim().is_empty() || plain_is_only_media(plain) {
+            return None;
+        }
+        // 收尾后的 120 秒原本对参与者的每一句都放行，于是「被我发现问题然后
+        // 改了」这种自言自语也算接话。只认真的在跟她说的那一句。
+        if !msg.quote_target_is_self && !follow_up_reads_as_addressed(plain, &self.pack.name) {
             return None;
         }
         let st = self.conversations.get(key)?;
@@ -2844,9 +2887,11 @@ mod tests {
                 .with("at", now)
                 .with("cooldownUntil", now + 1_200_000.0),
         );
-        // 没参与刚才那段的人补一句：不接。
+        // 没参与刚才那段的人说一句明显在问人的话：仍然不接。
+        // 这一句必须过得去内容门槛（`你觉得呢`），否则它会被另一条判据拦下，
+        // 本条就测不到「参与者」这一格了。
         let stranger = h.handle_message(
-            &msg(Kind::Group, 10003, "乙", "你们在聊什么"),
+            &msg(Kind::Group, 10003, "乙", "你觉得呢"),
             &mut store,
             now + 60_000.0,
         );
@@ -2855,6 +2900,183 @@ mod tests {
             "{:?}",
             stranger.decision
         );
+    }
+
+    /// 媒体的占位符不是「人打的字」。变异：让 `plain_is_only_media` 恒
+    /// `false`，前三条断言红。
+    #[test]
+    fn media_placeholders_are_not_typed_text() {
+        for text in [
+            "[图片]",
+            "[表情:这样吗]",
+            "[图片][表情]",
+            "[语音]",
+            "[文件 a.pdf]",
+        ] {
+            assert!(plain_is_only_media(text), "{text}");
+        }
+        for text in ["[图片] 好看吗", "那你发一下", "在吗", ""] {
+            assert!(!plain_is_only_media(text), "{text}");
+        }
+    }
+
+    /// 收尾后的接话只认真的在跟她说的那一句：自言自语和纯图片都不算。
+    /// 变异：删掉 `follow_up_wake` 里 `follow_up_reads_as_addressed` 那道门，
+    /// 第一条断言红；删掉 `plain_is_only_media`，第三条断言红。
+    #[test]
+    fn a_follow_up_needs_a_line_addressed_to_her() {
+        let now = 1_793_000_000_000.0;
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeConfig", Val::obj());
+        h.conversations.insert("group:42".into(), conv);
+        let _ = h.handle_message(&msg(Kind::Group, 10002, "甲", "先这样"), &mut store, now);
+        h.conversations.get_mut("group:42").unwrap().set(
+            "closure",
+            Val::obj()
+                .with("at", now)
+                .with("cooldownUntil", now + 1_200_000.0),
+        );
+        // 2026-11-12 09:19 群 784469488 的原句：不是对她说的，不接。
+        let aside = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "被我发现问题然后改了"),
+            &mut store,
+            now + 10_000.0,
+        );
+        assert!(
+            matches!(aside.decision, Decision::Ingest),
+            "{:?}",
+            aside.decision
+        );
+        // 纯图片（渲染成 `[图片]`）：甩个图不算补了一句话。
+        let picture = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "[图片]"),
+            &mut store,
+            now + 20_000.0,
+        );
+        assert!(
+            matches!(picture.decision, Decision::Ingest),
+            "{:?}",
+            picture.decision
+        );
+        // 表情包的摘要是贴纸上的字，可能自带问句（`[表情:这样吗]`）。这类
+        // 消息只有媒体、没有人打的话，同样不算接话 —— 这条专门盯住媒体判据：
+        // 去掉 `plain_is_only_media` 它就会因为「吗」被当成问句醒过来。
+        let sticker = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "[表情:这样吗]"),
+            &mut store,
+            now + 25_000.0,
+        );
+        assert!(
+            matches!(sticker.decision, Decision::Ingest),
+            "{:?}",
+            sticker.decision
+        );
+        // 真接话仍然要能叫醒她（一次收尾只给一次）。
+        let follow = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "那你发一下"),
+            &mut store,
+            now + 30_000.0,
+        );
+        assert!(
+            matches!(follow.decision, Decision::Wake { ref reason } if reason == "followUp"),
+            "{:?}",
+            follow.decision
+        );
+    }
+
+    /// 被限流拦下的软唤醒不再排重试：补上来的只会是一句过期的话。
+    /// 硬直呼（被 @）照旧排，它不会过期。
+    /// 变异：把 `soft_wake_retry_worth_it` 改成恒 `true`，软唤醒那条断言红。
+    #[test]
+    fn a_blocked_soft_wake_is_not_retried_later() {
+        let now = 1_793_000_000_000.0;
+
+        // 软唤醒：followUp 撞上 120 秒最小间隔。大群档位下 followUp 不算直呼，
+        // 走的正是线上 784469488 那条路。
+        let mut h = host(vec![0.9]);
+        h.cfg.member_count = 200.0;
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeConfig", Val::obj());
+        conv.set("wakeTimes", Val::Arr(vec![Val::Num(now - 10_000.0)]));
+        conv.set("rateRetryDueAt", Val::Num(0.0));
+        conv.set("rateRetryReason", Val::str(""));
+        h.conversations.insert("group:42".into(), conv);
+        let _ = h.handle_message(&msg(Kind::Group, 10002, "甲", "先这样"), &mut store, now);
+        h.conversations.get_mut("group:42").unwrap().set(
+            "closure",
+            Val::obj()
+                .with("at", now)
+                .with("cooldownUntil", now + 1_200_000.0),
+        );
+        let scheduled = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "那你发一下"),
+            &mut store,
+            now + 60_000.0,
+        );
+        assert!(
+            matches!(scheduled.decision, Decision::Wake { ref reason } if reason == "followUp"),
+            "{:?}",
+            scheduled.decision
+        );
+        // 批量窗口收口时才过限流闸。
+        let fired = h.pump(now + 70_000.0);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(
+            matches!(
+                fired[0].decision,
+                Decision::Blocked {
+                    gate: "tokenGuard",
+                    ..
+                }
+            ),
+            "{:?}",
+            fired[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        assert_eq!(st.get("rateRetryDueAt").to_number(), 0.0);
+        assert!(st.get("rateRetryReason").to_string_or_empty().is_empty());
+        assert!(h.pump(now + 200_000.0).is_empty());
+
+        // 硬直呼：关掉「直呼跳过间隔」，@ 撞上间隔时仍然排重试。
+        let mut h = host(vec![0.9]);
+        h.cfg.token_guard.direct_bypass_gap = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        // 这里要的是默认触发器（含 atMention），所以不要清空 `wakeConfig`。
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeTimes", Val::Arr(vec![Val::Num(now - 10_000.0)]));
+        conv.set("rateRetryDueAt", Val::Num(0.0));
+        conv.set("rateRetryReason", Val::str(""));
+        h.conversations.insert("group:42".into(), conv);
+        let mut at = msg(Kind::Group, 10002, "甲", "在吗");
+        at.quote_target_is_self = true;
+        let scheduled = h.handle_message(&at, &mut store, now);
+        assert!(
+            matches!(scheduled.decision, Decision::Wake { ref reason } if reason == "atMention"),
+            "{:?}",
+            scheduled.decision
+        );
+        let fired = h.pump(now + 10_000.0);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(
+            matches!(
+                fired[0].decision,
+                Decision::Blocked {
+                    gate: "tokenGuard",
+                    ..
+                }
+            ),
+            "{:?}",
+            fired[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        assert!(st.get("rateRetryDueAt").to_number() > now);
+        assert_eq!(st.get("rateRetryReason").to_string_or_empty(), "atMention");
     }
 
     #[test]
@@ -3010,6 +3232,32 @@ mod tests {
         );
         assert!(
             matches!(&report.decision, Decision::Wake { reason } if reason == "directAddress"),
+            "{:?}",
+            report.decision
+        );
+    }
+
+    /// 大群里两个人互相对话时，「你 + 名词」的提问不是叫她。
+    /// 2026-11-12 09:01 群 751966140：大肥鱼喵问别人「你锅够大吗」，
+    /// 旧判据把它当直呼，她插了一句「鲸鱼做剁椒鱼头…」。
+    /// 变异：把 `DIRECT_YOU_RE` 换回旧版宽判据，这条立刻变成 Wake。
+    #[test]
+    fn large_group_ignores_a_you_question_aimed_at_someone_else() {
+        let mut h = host(vec![0.99]);
+        h.cfg.member_count = 200.0;
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("group:42".into(), conv);
+        let report = h.handle_message(
+            &msg(Kind::Group, 10002, "乙", "你锅够大吗"),
+            &mut store,
+            now,
+        );
+        assert!(
+            !matches!(&report.decision, Decision::Wake { .. }),
             "{:?}",
             report.decision
         );

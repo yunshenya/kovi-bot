@@ -103,19 +103,41 @@ re!(
 // 大群直呼用的更窄版本：排除“你们…”（对一群人说的），也排除正文里
 // 随便出现“说话”两个字（“说话那一节”不是叫她）。`NUDGE_RE` 太宽，只
 // 在整句很短时才算直呼。
+//
+// 只认「你/您 + 紧贴的谓语」这一种说法（“你觉得呢”“你能不能上这个控制台”）。
+// 旧判据是 `(你|您)(?!们).{0,10}(吗|呢|？|…)`：`你` 与后面任何一个疑问标记
+// 之间允许隔 10 个字，于是「名词短语 + 吗」的提问也算直呼 —— 2026-11-12
+// 09:01 群 751966140，大肥鱼喵在对别人说「你锅够大吗」（问锅够不够大），
+// 她醒了并回「鲸鱼做剁椒鱼头，那得用浴缸当锅吧」。那种「你 + 名词」的提问
+// 指向的是听话人而不是她。句首前 3 个字留给口语前缀（“那”“诶”）。
 re!(
     DIRECT_YOU_RE,
-    r"(你|您)(?!们).{0,10}(吗|呢|？|\?|怎么|是不是|能不能|行不行|有没有|有|没有|比|不如|强|弱|一半|厉害|垃圾|菜|赢|输)"
-);
-re!(
-    DIRECT_YOU_START_RE,
-    "^(你|您)(?!们)(是不是|行不行|能不能|会不会|觉得|有|没有)"
-);
-re!(
-    DIRECT_YOU_ARE_RE,
-    r"(你|您)(?!们)是[^？?！!。]{0,14}(还是|或者|吗|么|？|\?)"
+    r"^(?:.{0,3})?(你|您)(?!们)(觉得|认为|知道|怎么看|怎么想|怎么说|说|讲|叫什么|是不是|能不能|会不会|要不要|行不行|有没有)"
 );
 re!(SHORT_KW_RE, "^[a-z0-9]+$");
+
+// 收尾接话的第二人称：排除“你们”（对一群人说的）。
+re!(FOLLOW_UP_SECOND_PERSON_RE, r"(你|您)(?!们)");
+// 收尾接话里的问句标记。只判断「这一句是不是在问她」，不做句法分析。
+re!(
+    FOLLOW_UP_QUESTION_RE,
+    r"[?？]|吗|呢|怎么|为什么|为啥|哪|谁|多少|是不是|能不能|要不要|行不行|有没有|好不好"
+);
+
+/// 收尾接话的内容门槛：只认「这一句像是在跟她说话」。
+///
+/// 收尾后的 120 秒里，参与者说的**任何**一句都会唤醒她，于是「被我发现问题
+/// 然后改了」「byd」「[图片]」这类自言自语也会把她叫起来（2026-11-12 09:19
+/// 群 784469488：她收尾 10 秒后的一句「被我发现问题然后改了」，被限流拖到
+/// 两分钟后才回）。这里只放行三类：叫她的名字、第二人称「你/您」（不含
+/// 「你们」）、问句；其余当背景消息吞掉。
+pub fn follow_up_reads_as_addressed(text: &str, self_nickname: &str) -> bool {
+    let lower = text.to_lowercase();
+    if !self_nickname.is_empty() && lower.contains(&self_nickname.to_lowercase()) {
+        return true;
+    }
+    js::test(&FOLLOW_UP_SECOND_PERSON_RE, &lower) || js::test(&FOLLOW_UP_QUESTION_RE, &lower)
+}
 
 /// Persona-dependent address detection (`isDirectedAtAi`,
 /// `isDirectAddress`, the keyword part of `evaluateWakeTriggerV2`).
@@ -193,10 +215,7 @@ impl AddressMatcher {
     /// 的 `isDirectAddress` parity；小群仍走原来的宽判定。
     pub fn is_direct_you(&self, text: &Val) -> bool {
         let lower = text.to_string_or_empty().to_lowercase();
-        if js::test(&DIRECT_YOU_RE, &lower)
-            || js::test(&DIRECT_YOU_START_RE, &lower)
-            || js::test(&DIRECT_YOU_ARE_RE, &lower)
-        {
+        if js::test(&DIRECT_YOU_RE, &lower) {
             return true;
         }
         // 纯 nudge（“人呢”“你说话啊”）只在整句很短时算；长句里的“说话”
@@ -386,8 +405,9 @@ mod tests {
     }
 
     /// 大群直呼必须比 `is_direct_address` 窄：排除“你们…”和长句里的
-    /// “说话”。变异：把 `is_direct_you` 换回 `is_direct_address`，最后两条
-    /// 反例立刻红。
+    /// “说话”，也排除「你 + 名词」的提问（问的是听话人，不是她）。
+    /// 变异：把 `DIRECT_YOU_RE` 换回旧版 `(你|您)(?!们).{0,10}(吗|呢|？…)`
+    /// 或把 `is_direct_you` 换回 `is_direct_address`，下面的反例立刻红。
     #[test]
     fn direct_you_excludes_plural_and_incidental_speech() {
         let m = AddressMatcher::new("芸汐|云汐|ai", vec!["在吗".into()]);
@@ -398,8 +418,39 @@ mod tests {
             "那就这么定 等这轮聊完 我把那几条落到卡里说话那一节 改之前先给你看现在不动手",
             "你们有想过我这种普通网民的感受吗？",
             "今天天气不错",
+            // 2026-11-12 09:01 群 751966140：「你锅够大吗」是在问另一个
+            // 人的锅，旧判据把它算成大群直呼，她就插了一句剁椒鱼头。
+            "你锅够大吗",
+            // 同一类：名词短语 + 吗，指向听话人，不是在问她。
+            "你这表情包哪来的",
+            "诶你是在自己实现肥鱼吗",
         ] {
             assert!(!m.is_direct_you(&Val::str(text)), "{text}");
+        }
+    }
+
+    /// 收尾接话只认「像在跟她说话」的一句。变异：把 `follow_up_reads_as_addressed`
+    /// 改成恒 `true`，下面三条反例立刻红。
+    #[test]
+    fn follow_up_gate_reads_addressing() {
+        for text in [
+            "那你发一下",
+            "你觉得呢",
+            "在吗",
+            "芸汐你刚才说的那个",
+            "为啥",
+        ] {
+            assert!(follow_up_reads_as_addressed(text, "芸汐"), "{text}");
+        }
+        for text in [
+            // 2026-11-12 09:19 群 784469488：收尾 10 秒后的一句自言自语。
+            "被我发现问题然后改了",
+            "因为被改过了",
+            "byd",
+            "所以蚂蚁起义的时候记得先管梵蒂冈",
+            "你们俩聊",
+        ] {
+            assert!(!follow_up_reads_as_addressed(text, "芸汐"), "{text}");
         }
     }
 
