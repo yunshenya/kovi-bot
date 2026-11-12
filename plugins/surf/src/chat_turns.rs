@@ -30,6 +30,13 @@ pub const HISTORY_LINE_CHARS: usize = 200;
 pub const CURRENT_MESSAGES: usize = 12;
 /// Cap for the whole current block (the snapshot used `wakeMaxChars` for this).
 pub const CURRENT_MAX_CHARS: usize = 6000;
+/// Older unread that no longer fits in the render window is folded into a
+/// digest: at most this many lines.
+const BACKLOG_DIGEST_MAX_LINES: usize = 24;
+/// Per-line body cap in the digest.
+const BACKLOG_DIGEST_LINE_CHARS: usize = 80;
+/// Whole-digest cap so one long backlog cannot crowd the runtime prompt.
+const BACKLOG_DIGEST_MAX_CHARS: usize = 3000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnRole {
@@ -101,6 +108,12 @@ pub fn build(
     let (shown, current_turns) = current_block(&unread, self_name, image_message_ids);
     let unread_shown = shown.len();
     mark_seen(st, &shown);
+    // 渲染窗口只有最新 CURRENT_MESSAGES 条。更早的未读如果既不展示也不标记，
+    // `read_through` 的连续水位会被它们卡住：ack 一条也删不掉，下一轮又把同一段
+    // 尾巴（连同尾巴里的图）当成新消息重放（2026-11-12 13:59 线上）。
+    // 这里把更早的未读折叠成摘要，并一并标记为「已呈现」，水位才能越过积压。
+    let backlog: &[Val] = &unread[..unread.len().saturating_sub(unread_shown)];
+    mark_seen(st, backlog);
     let read_through = read_through(st);
 
     let tick = tick_notice(st, now);
@@ -142,11 +155,8 @@ pub fn build(
                 .into(),
         );
     }
-    let hidden = unread.len().saturating_sub(unread_shown);
-    if hidden > 0 {
-        notes.push(format!(
-            "还有 {hidden} 条更早的未读没有展示；需要时用 qq_get_context_snapshot(afterSeq={read_through}, include=[\"unread\"]) 继续读取，不要把它们当成不存在。"
-        ));
+    if !backlog.is_empty() {
+        notes.push(backlog_note(backlog));
     }
     // The watermark has to reach the model every wake: without it `qq_mark_read`
     // would acknowledge messages that arrived after this wake and were never
@@ -250,6 +260,63 @@ fn current_block(
         }
     }
     (shown, turns)
+}
+
+/// 更早未读的摘要。超出渲染窗口的未读不能再整段重放，但也不能静默丢掉：
+/// 逐条给出「时间 + 发送者 + 正文摘要」，行尾省略号表示截断；并告诉模型
+/// 去哪里取原文（快照的 recent 读的是 recentMessages，比 unread 长）。
+fn backlog_note(backlog: &[Val]) -> String {
+    // 只列离当前最近的一段：再往前的消息与眼前话题更远，留给快照去翻。
+    let start = backlog.len().saturating_sub(BACKLOG_DIGEST_MAX_LINES);
+    let mut lines: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for message in backlog[start..].iter().rev() {
+        let line = backlog_line(message);
+        let cost = line.chars().count() + 1;
+        if chars + cost > BACKLOG_DIGEST_MAX_CHARS {
+            break;
+        }
+        chars += cost;
+        lines.push(line);
+    }
+    lines.reverse();
+    let omitted = backlog.len().saturating_sub(lines.len());
+    let mut out = format!(
+        "【更早的未读（共 {} 条，只给摘要）】\n{}",
+        backlog.len(),
+        lines.join("\n")
+    );
+    if omitted > 0 {
+        out.push_str(&format!("\n- （另有 {omitted} 条更早的未读没有展开）"));
+    }
+    out.push_str(
+        "\n这些是摘要，不是完整原文。有人问「刚才/刚刚谁说了什么」而你要引用原话时，先用 qq_get_context_snapshot(limit=100) 查原文；查不到就直说没看到，不要拿摘要或别人的话顶替。",
+    );
+    out
+}
+
+/// `- 13:25 [发送者] 正文摘要`。
+fn backlog_line(message: &Val) -> String {
+    let text = text_of(message);
+    let body = join_body(&text, &media_markers(message, &text));
+    let body = clip(&one_line(&body), BACKLOG_DIGEST_LINE_CHARS);
+    format!("- {}[{}] {body}", clock_label(message), sender_of(message))
+}
+
+/// `13:25 `，取本地（Asia/Shanghai）时分；时间缺失时为空。
+fn clock_label(message: &Val) -> String {
+    let at = time_of(message);
+    if at <= 0.0 {
+        return String::new();
+    }
+    let full = crate::social::zh_cn_datetime(at);
+    let time = full.rsplit(' ').next().unwrap_or_default();
+    let hhmm: String = time.chars().take(5).collect();
+    if hhmm.is_empty() {
+        String::new()
+    } else {
+        format!("{hhmm} ")
+    }
 }
 
 /// Past messages: not unread, inside the window, last [`HISTORY_TURNS`].
@@ -475,8 +542,9 @@ fn mark_seen(st: &mut Val, shown: &[Val]) {
 }
 
 /// Contiguous watermark over the unread that the model has seen. Same rule the
-/// snapshot used: a gap (an unread line never shown) stops the watermark, so
-/// `qq_mark_read(throughSeq=…)` cannot swallow messages she never saw.
+/// snapshot used: a gap (an unread line neither rendered nor digested) stops
+/// the watermark, so `qq_mark_read(throughSeq=…)` cannot swallow messages she
+/// never got any view of.
 fn read_through(st: &Val) -> i64 {
     let seen: HashSet<i64> = arr(st.get("modelSeenSeqs"))
         .iter()
@@ -794,9 +862,14 @@ mod tests {
         assert_eq!(seen.len(), 2);
     }
 
-    /// The wake must not silently eat unread rows it never showed.
+    /// 超出展示窗口的未读：折叠成摘要、标记「已呈现」，让已读水位走过去。
+    ///
+    /// 2026-11-12 13:59 线上：30 条积压只展示最新 12 条，read_through 被没
+    /// 展示的 18 条卡住，close 一条都删不掉，下一轮又把同一段尾巴（连同图）
+    /// 当新消息重放。变异：删掉 `mark_seen(st, backlog)` ⇒ read_through 只剩 12，
+    /// 本条红。
     #[test]
-    fn hidden_unread_is_reported_not_folded_away() {
+    fn hidden_unread_is_summarized_and_the_watermark_advances() {
         let now = 1_793_000_000_000.0;
         let unread: Vec<Val> = (1..=15)
             .map(|seq| {
@@ -811,13 +884,24 @@ mod tests {
         let chat = build(&mut st, now, "direct", "芸汐", &HashSet::new());
         assert_eq!(chat.unread_total, 15);
         assert_eq!(chat.unread_shown, CURRENT_MESSAGES);
+        // 只标记、不删除：删除仍然由 ack 做，模型没回复时消息不能凭空消失。
         assert_eq!(arr(st.get("unread")).len(), 15);
+        assert_eq!(chat.read_through, 15);
+        let note = chat
+            .notes
+            .iter()
+            .find(|note| note.contains("更早的未读"))
+            .unwrap_or_else(|| panic!("没有更早未读的摘要: {:?}", chat.notes));
+        assert!(note.contains("共 3 条"), "{note}");
+        assert!(note.contains("第1条"), "摘要要包含最老的一条: {note}");
+        assert!(note.contains("第3条"), "{note}");
         assert!(
-            chat.notes
-                .iter()
-                .any(|note| note.contains("还有 3 条更早的未读")),
-            "{:?}",
-            chat.notes
+            !note.contains("第4条"),
+            "第4条在展示窗口里，不该进摘要: {note}"
+        );
+        assert!(
+            note.contains("qq_get_context_snapshot(limit=100)"),
+            "必须给出能取到原文的入口: {note}"
         );
     }
 }

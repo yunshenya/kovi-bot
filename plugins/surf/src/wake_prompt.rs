@@ -496,7 +496,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【主动机会】{key}\n原因：群里已经安静了一段时间，这是一次你可以主动冒泡的机会。\n优先主动开个话题、追问上次没聊完的事、分享一个刚想到的想法；如果一时想不到，可以用 web_search 搜一下当前热点/时事/网络热梗，再结合记忆里的群友兴趣挑一个自然角度。只要内容自然，就大胆开口；如果实在没话想说，再安静收尾（qq_mark_read 或 qq_set_wake_config）。"
         ),
         "history" => format!(
-            "【上线补历史】{key}\n原因：你刚上线，桥接用 QQ 历史记录把离线期间错过的消息补进了未读（消息带 history=true；若本次快照没内联，可调用 qq_get_context_snapshot(include=[\"unread\"]) 查看）。\n先快速扫一遍补上下文；这些是已经发生的旧消息，除非仍然相关，不要逐条回复或引用，也不要当成刚刚发生。看完可以用 qq_mark_read 或 qq_set_wake_config 安静收尾。"
+            "【上线补历史】{key}\n原因：你刚上线，桥接用 QQ 历史记录把离线期间错过的消息补进了未读（消息带 history=true；若本次没内联，可调用 qq_get_context_snapshot(limit=100) 查看）。\n先快速扫一遍补上下文；这些是已经发生的旧消息，除非仍然相关，不要逐条回复或引用，也不要当成刚刚发生。看完可以用 qq_mark_read 或 qq_set_wake_config 安静收尾。"
         ),
         "poke" => format!(
             "【唤醒】{key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
@@ -602,7 +602,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         st.get("agentToken").to_js_string()
     );
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
-    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n\n";
+    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n【先查原话】有人问「刚刚/刚才谁说了什么」「上面那条」而当前上下文里没有那句原话时，先 qq_get_context_snapshot(limit=100) 翻最近的记录；翻不到就直说没看到、问一句指的是哪条。不要拿上下文里相近的句子或别人的话顶上去——在群里把 A 的话安到 B 头上，比答「没看到」更糟。\n\n";
     let proactive = "【积极性】不要习惯性潜水：群里有你能接的话题就主动参与，偶尔插一句别人的话题也很正常；只有确实没话可说、对方已明确结束、或长时间没人说话时才潜水。但一段对话有自然终点：双方都收尾时不用硬续，可以安静收尾（qq_close_conversation）——结束不是终止，下次再自然接。\n\n";
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
@@ -775,6 +775,26 @@ mod tests {
         let prompt = build_wake_prompt(&state, &input("group:10001", "甲甲", &admin));
         assert!(!prompt.contains("已读乱回"), "{prompt}");
         assert!(prompt.contains("【不毒舌】"), "{prompt}");
+    }
+
+    /// 上下文里没有原话时，她要先去翻，翻不到就说没看到——不能拿相近的句子
+    /// 或别人的话顶替（2026-11-12 13:59：她把诗白的 p***hub 当成举报对象的
+    /// 发言，还在群里点错了人）。变异：删掉【先查原话】整段 ⇒ 本条红。
+    #[test]
+    fn the_prompt_tells_her_to_look_up_a_missing_quote() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("group:10001", "甲甲", &admin));
+        assert!(prompt.contains("【先查原话】"), "{prompt}");
+        assert!(
+            prompt.contains("qq_get_context_snapshot(limit=100)"),
+            "必须给出具体查法: {prompt}"
+        );
+        assert!(
+            prompt.contains("比答「没看到」更糟"),
+            "要说清点错人的代价比答不出更大: {prompt}"
+        );
     }
 
     #[test]

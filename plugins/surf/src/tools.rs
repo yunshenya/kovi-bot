@@ -590,6 +590,25 @@ fn schema_of(name: &str) -> Schema {
                 props,
             )
         }
+        "qq_get_context_snapshot" => {
+            props.push((
+                "afterSeq",
+                "number",
+                "从这条之后接着读；传 0 从最早的未读开始。带上它时从最老的一条返回，配合 nextAfterSeq 翻页",
+            ));
+            props.push((
+                "limit",
+                "integer",
+                "未读和最近消息各取多少条，默认 20，最多 100；找回上下文里没有的旧原话用 100",
+            ));
+            (
+                "一次拿未读 + 最近消息 + 活跃成员。回答「刚刚/刚才谁说了什么」\
+                 而上下文里没有原话时，先用它 limit=100 往回翻；翻不到就直说没看到，\
+                 不要把相近的句子或别人的话安上去。",
+                &["key", "token"],
+                props,
+            )
+        }
         allowlist::USER_INFO_TOOL => {
             props.push((
                 "userId",
@@ -3981,11 +4000,37 @@ fn get_unread(host: &mut Host, args: &Val) -> ToolOutcome {
         Ok(key) => key,
         Err(err) => return err,
     };
-    let limit = limit_of(args, 20.0, 100.0);
+    let limit = limit_of(args, 20.0, 100.0) as usize;
+    // afterSeq 出现就是「翻页」：>0 从这条之后开始，=0 从最早的未读开始。
+    // 不出现时保持原来的「取最新 limit 条」。
+    let after_raw = args.get("afterSeq").to_number();
+    let paged = args.has("afterSeq") && after_raw.is_finite() && after_raw >= 0.0;
+    let after = safe_nonneg(after_raw).unwrap_or(0);
     let st = host.conversations.get(&key).unwrap();
     let unread = array(st.get("unread"));
-    let start = unread.len().saturating_sub(limit as usize);
-    let slice: Vec<Val> = unread[start..].to_vec();
+    let filtered: Vec<Val> = if paged {
+        unread
+            .into_iter()
+            .filter(|m| safe_pos(m.get("seq").to_number()).is_some_and(|seq| seq > after))
+            .collect()
+    } else {
+        unread
+    };
+    let total = filtered.len();
+    // 翻页必须从最老的一条开始返回，否则每次都只拿到尾巴，nextAfterSeq
+    // 原地打转，积压永远翻不出来（2026-11-12 的 hidden 提示就指着这条死路）。
+    let slice: Vec<Val> = if paged {
+        filtered.into_iter().take(limit).collect()
+    } else {
+        let start = filtered.len().saturating_sub(limit);
+        filtered[start..].to_vec()
+    };
+    let next_after_seq = slice
+        .last()
+        .and_then(|m| safe_pos(m.get("seq").to_number()))
+        .or(if paged { Some(after) } else { None })
+        .unwrap_or(0);
+    let has_more = total > slice.len();
     let st = host.conversations.get_mut(&key).unwrap();
     let through = note_seen(st, &slice);
     let view: Vec<Val> = slice.iter().map(compact_model_message).collect();
@@ -3993,7 +4038,9 @@ fn get_unread(host: &mut Host, args: &Val) -> ToolOutcome {
         Val::obj()
             .with("ok", true)
             .with("messages", Val::Arr(view))
-            .with("readThroughSeq", through as f64),
+            .with("readThroughSeq", through as f64)
+            .with("nextAfterSeq", next_after_seq as f64)
+            .with("hasMore", has_more),
     )
 }
 
@@ -4147,7 +4194,9 @@ fn get_snapshot(host: &mut Host, args: &Val) -> ToolOutcome {
             .with(
                 "readThroughSeq",
                 unread.value.get("readThroughSeq").to_number(),
-            ),
+            )
+            .with("nextAfterSeq", unread.value.get("nextAfterSeq").to_number())
+            .with("hasMore", unread.value.get("hasMore").clone()),
     )
 }
 
@@ -5439,6 +5488,146 @@ mod tests {
             denied.value
         );
         assert_eq!(port.dialed, vec![7], "被拒绝的号码不该产生拨号");
+    }
+
+    /// 2026-11-12 13:59 线上：30 条积压时只展示最新 12 条，`read_through` 被
+    /// 没展示的 18 条卡住；close 一轮后一条未读都没删，下一轮又把同一段尾巴
+    /// （连同同一张图）当新消息喂进去，她把诗白的 p***hub 当成了举报对象的发言。
+    /// 变异：`chat_turns::build` 里去掉 `mark_seen(st, backlog)` ⇒ through=0、
+    /// removed=0，本条红。
+    #[test]
+    fn a_backlog_larger_than_the_wake_window_is_acknowledged_in_one_go() {
+        let now = 1_793_000_000_000.0;
+        let unread: Vec<Val> = (1..=30)
+            .map(|seq| {
+                Val::obj()
+                    .with("seq", seq as f64)
+                    .with("sender", "甲")
+                    .with("plain", format!("第{seq}条"))
+                    .with("time", now)
+            })
+            .collect();
+        let mut st = crate::social::new_conversation(&RolePack::yunxi());
+        st.set("unread", Val::Arr(unread.clone()));
+        st.set("recentMessages", Val::Arr(unread));
+        st.set("lastUnreadSeq", Val::Num(30.0));
+        st.set("lastReadThroughSeq", Val::Num(0.0));
+        let chat = crate::chat_turns::build(
+            &mut st,
+            now,
+            "atMention",
+            "芸汐",
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(chat.unread_shown, 12);
+        assert_eq!(super::read_through(&st), 30);
+        let removed = super::acknowledge(&mut st, Some(chat.read_through));
+        assert_eq!(removed, 30.0, "一次回复应把整段积压确认掉");
+        assert!(super::array(st.get("unread")).is_empty());
+
+        // 下一轮只该看到新消息；上一轮的尾巴不能再被当成新的重放。
+        st.set(
+            "unread",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("seq", 31.0)
+                    .with("sender", "乙")
+                    .with("plain", "我说你看到刚刚那个人的发言了吗")
+                    .with("time", now),
+            ]),
+        );
+        st.set("lastUnreadSeq", Val::Num(31.0));
+        let chat = crate::chat_turns::build(
+            &mut st,
+            now,
+            "atMention",
+            "芸汐",
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(chat.current.len(), 1, "{:?}", chat.current);
+        assert!(chat.current[0].content.contains("刚刚那个人的发言"));
+        assert!(
+            !chat.current[0].content.contains("第20条"),
+            "上一轮的尾巴被重放了: {:?}",
+            chat.current
+        );
+    }
+
+    /// afterSeq 必须从最老的一条开始翻；取尾巴会让 nextAfterSeq 原地打转，
+    /// 积压永远翻不出来（旧提示让人调 afterSeq，实际拿回同一批）。
+    /// 变异：afterSeq 分支改回 `tail` ⇒ 本条红。
+    #[test]
+    fn unread_paging_starts_from_the_oldest_after_seq() {
+        let mut host = host();
+        let now = 1_793_000_000_000.0;
+        let unread: Vec<Val> = (1..=30)
+            .map(|seq| {
+                Val::obj()
+                    .with("seq", seq as f64)
+                    .with("sender", "甲")
+                    .with("plain", format!("第{seq}条"))
+                    .with("time", now)
+            })
+            .collect();
+        {
+            let st = host.conversations.get_mut("group:42").unwrap();
+            st.set("unread", Val::Arr(unread));
+            st.set("lastUnreadSeq", Val::Num(30.0));
+        }
+        let args = Val::obj()
+            .with("key", "group:42")
+            .with("token", "t")
+            .with("afterSeq", Val::Num(10.0))
+            .with("limit", Val::Num(5.0));
+        let out = super::get_unread(&mut host, &args);
+        assert!(!out.is_error, "{:?}", out.value);
+        let seqs: Vec<i64> = super::array(out.value.get("messages"))
+            .iter()
+            .map(|m| m.get("seq").to_number() as i64)
+            .collect();
+        assert_eq!(seqs, vec![11, 12, 13, 14, 15], "{:?}", out.value);
+        assert_eq!(out.value.get("nextAfterSeq").to_number(), 15.0);
+        assert!(out.value.get("hasMore").is_true(), "{:?}", out.value);
+
+        // afterSeq=0 表示「从最早的未读开始」，这是把整段积压翻出来的入口。
+        let first_page = Val::obj()
+            .with("key", "group:42")
+            .with("token", "t")
+            .with("afterSeq", Val::Num(0.0))
+            .with("limit", Val::Num(5.0));
+        let out = super::get_unread(&mut host, &first_page);
+        let seqs: Vec<i64> = super::array(out.value.get("messages"))
+            .iter()
+            .map(|m| m.get("seq").to_number() as i64)
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5], "{:?}", out.value);
+    }
+
+    /// 快照是 balanced schema 里唯一可见的回看工具（unread/recent 两个
+    /// 读工具按 surfcore 的 balanced profile 是隐藏的）。它必须自带「翻不到
+    /// 就说没看到」的说明和 limit/afterSeq，否则模型遇到上下文里没有的原话
+    /// 又会拿相近的句子顶。
+    #[test]
+    fn the_visible_snapshot_tool_advertises_lookback_and_admits_missing_quotes() {
+        let specs = super::tool_specs();
+        let snapshot = specs
+            .iter()
+            .find(|spec| spec["function"]["name"] == "qq_get_context_snapshot")
+            .expect("qq_get_context_snapshot 不在 schema 里");
+        let description = snapshot
+            .pointer("/function/description")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        assert!(description.contains("没看到"), "{description}");
+        assert!(description.contains("limit=100"), "{description}");
+        for key in ["limit", "afterSeq"] {
+            assert!(
+                snapshot
+                    .pointer(&format!("/function/parameters/properties/{key}"))
+                    .is_some(),
+                "快照缺 {key} 参数"
+            );
+        }
     }
 
     fn host() -> Host {
