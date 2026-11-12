@@ -15,7 +15,7 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0"
 surf = { version = "0.1.0", path = "../surf" }
 thiserror.workspace = true
-sysinfo = "0.39.6"
+sysinfo = "0.40.1"
 chrono.workspace = true
 chrono-tz.workspace = true
 redis.workspace = true
@@ -33,7 +33,7 @@ uuid.workspace = true
 unicode-properties = "0.1.4"
 yunxi-core.workspace = true
 axum = "0.8"
-toml_edit = "0.22"
+toml_edit = "0.23"
 tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 tracing.workspace = true
 
