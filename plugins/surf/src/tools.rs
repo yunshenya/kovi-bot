@@ -5188,14 +5188,63 @@ async fn web_search_tool(args: &Val) -> ToolOutcome {
         .search(&query, limit, crate::search::MAX_RESULT_CHARS)
         .await
     {
-        Ok(results) => ToolOutcome::ok(
-            Val::obj()
-                .with("ok", true)
-                .with("query", query.as_str())
-                .with("results", results),
-        ),
-        Err(error) => ToolOutcome::err(format!("搜索失败：{error}")),
+        Ok(results) => {
+            tracing::info!("[surf] {}", search_log_line(&query, Ok(results.as_str())));
+            ToolOutcome::ok(
+                Val::obj()
+                    .with("ok", true)
+                    .with("query", query.as_str())
+                    .with("results", results),
+            )
+        }
+        Err(error) => {
+            tracing::info!("[surf] {}", search_log_line(&query, Err(error.as_str())));
+            ToolOutcome::err(format!("搜索失败：{error}"))
+        }
     }
+}
+
+/// 只读诊断行：搜索词、命中条数、首条标题。
+///
+/// 2026-11-12 11:48 那次「问的是 NapCatQQ 的 fork、搜的却是 `月月2.0`、结果
+/// 全是电影和 B 站同名 up」，事后只能从 audit 里看到 query，看不到结果，
+/// 于是「搜错了」和「没搜到」分不开。这一行只加读数，不参与任何判定。
+fn search_log_line(query: &str, results: Result<&str, &str>) -> String {
+    let query = truncate_for_log(query, 80);
+    match results {
+        Ok(text) => {
+            let hits = text
+                .lines()
+                .filter(|line| {
+                    line.trim_start()
+                        .split_once(". ")
+                        .is_some_and(|(index, _)| {
+                            !index.is_empty() && index.chars().all(|c| c.is_ascii_digit())
+                        })
+                })
+                .count();
+            let first = text
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix("1. "))
+                .map(|title| truncate_for_log(title, 60))
+                .unwrap_or_default();
+            format!("web_search query=\"{query}\" hits={hits} first=\"{first}\"")
+        }
+        Err(error) => format!(
+            "web_search query=\"{query}\" error=\"{}\"",
+            truncate_for_log(error, 120)
+        ),
+    }
+}
+
+fn truncate_for_log(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 async fn ask_user<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
@@ -5557,6 +5606,27 @@ mod tests {
         let error = outcome.value.get("error").to_string_or_empty();
         assert!(error.contains("已经发满"), "{error}");
         assert!(error.contains("qq_close_conversation"), "{error}");
+    }
+
+    /// 诊断行要能看出「搜的是不是那个词、有没有命中、第一条是什么」。
+    /// 变异：`hits` 统计或 `1. ` 标题提取任一改错即红。
+    #[test]
+    fn search_log_line_reports_query_hits_and_first_title() {
+        let block = "公开网页搜索结果：\n1. 月月（1986年琪琴高娃执导的剧情电影）_百度百科\n链接：https://baike.baidu.com/x\n摘要：……\n2. 月月-的抖音\n链接：https://douyin.com/y\n摘要：……";
+        let line = super::search_log_line("月月2.0 github 仓库", Ok(block));
+        assert!(line.contains("query=\"月月2.0 github 仓库\""), "{line}");
+        assert!(line.contains("hits=2"), "{line}");
+        assert!(
+            line.contains("first=\"月月（1986年琪琴高娃执导的剧情电影）_百度百科\""),
+            "{line}"
+        );
+
+        let empty = super::search_log_line("月月2.0", Ok("公开网页搜索结果：\n没有找到结果。"));
+        assert!(empty.contains("hits=0"), "{empty}");
+        assert!(empty.contains("first=\"\""), "{empty}");
+
+        let failed = super::search_log_line("月月2.0", Err("搜索源均不可用"));
+        assert!(failed.contains("error=\"搜索源均不可用\""), "{failed}");
     }
 
     /// 发满 3 条后再调 `qq_wait_for_messages`，必须立即返回 stopped，而不是
