@@ -43,10 +43,14 @@ pub fn group_outbound_cap() -> f64 {
 
 /// 群聊发满上限时的错误文本。模型看到「已发 n/3」才会收尾，而不是反复
 /// 重试同一句。
+///
+/// 只在**真的发满**时调用（`remaining <= 0`）。额度还有剩、只是这一批塞不下
+/// 的情况由 `hold` 截断发出，不走这里——旧文案把这句写在「已发 2 条」旁边，
+/// 模型读成「已经发满」就直接收尾，把还能发的那一条也丢了。
 #[must_use]
 pub fn group_outbound_error(used: f64, cap: f64) -> String {
     format!(
-        "群聊一次醒来最多发 {m} 条（已发 {b} 条）。发满就收尾：用 qq_close_conversation 结束本轮，不要再等新消息，也不要再调发送工具。",
+        "群聊一次醒来最多发 {m} 条，本轮已经发满（已发 {b} 条）。现在就收尾：用 qq_close_conversation 结束本轮，不要再等新消息，也不要再调发送工具。",
         m = js::num_to_string(cap),
         b = js::num_to_string(used)
     )

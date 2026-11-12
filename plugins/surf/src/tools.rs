@@ -891,12 +891,25 @@ fn hold(
         .unwrap_or(0.0);
     // 群聊硬上限独立于 token guard：`enabled = false` 只关掉成本/频率预算，
     // 不该把「一次醒来最多 3 条」也放回 8 条。
+    //
+    // 剩余额度不足时**只发得下的那几条**，不整批作废。2026-11-12 11:48 那次
+    // 「答应了去找、搜完一条没发」就是 `2 + 2 > 3` 被整批拒：第 3 条本来发得
+    // 出去，却跟着第 4 条一起被扔了，模型收到「发满就收尾」后直接结束了本轮。
+    let requested = count;
+    let mut messages = messages.to_vec();
+    let mut dropped = 0.0;
     if key.starts_with("group:") {
         let cap = token_guard::group_outbound_cap();
-        if used + count > cap {
+        let remaining = cap - used;
+        if remaining <= 0.0 {
             return ToolOutcome::err(token_guard::group_outbound_error(used, cap));
         }
+        if requested > remaining {
+            dropped = requested - remaining;
+            messages.truncate(remaining.floor().max(0.0) as usize);
+        }
     }
+    let count = messages.len().max(1) as f64;
     let check = token_guard::evaluate_outbound(used, count, &guard);
     if check.blocked {
         return ToolOutcome::err(check.error.unwrap_or_else(|| "发送被额度拦住".into()));
@@ -957,7 +970,22 @@ fn hold(
             Val::str("你已经连发了多条，确认是必要的吗？真人很少一口气补完。"),
         );
     }
-    if let Some(warn) = cjk_space_warning(messages) {
+    if dropped > 0.0 {
+        value.set(
+            "truncated",
+            Val::obj().with("requested", requested).with("sent", count),
+        );
+        value.set(
+            "note",
+            Val::str(format!(
+                "本轮群聊上限 {cap} 条，这次只发出了前 {sent} 条（原计划 {requested} 条）；额度已经用满，剩下的别再补发，直接收尾。",
+                cap = js::num_to_string(token_guard::group_outbound_cap()),
+                sent = js::num_to_string(count),
+                requested = js::num_to_string(requested),
+            )),
+        );
+    }
+    if let Some(warn) = cjk_space_warning(&messages) {
         value.set("warn", Val::str(warn));
     }
     ToolOutcome::from_parts(value, false, true, false)
@@ -1008,8 +1036,19 @@ async fn finish_held<Q: QqPort>(
     if !outcome.sent_held || !host.cfg.deliver_outbound {
         return outcome;
     }
+    // `into_tool` 按投递结果重建 value，`hold` 挂的截断说明会丢。先取出来再挂回去：
+    // 否则模型只看到 `ok: true, sent: 1`，不知道自己少发了一条、也不知道该收尾。
+    let truncated = outcome.value.get("truncated").clone();
+    let note = outcome.value.get("note").clone();
     let effect = crate::outbound::drain_latest(host, qq, key, now).await;
-    crate::outbound::into_tool(effect, key, queued, outcome)
+    let mut merged = crate::outbound::into_tool(effect, key, queued, outcome);
+    if !truncated.is_nullish() {
+        merged.value.set("truncated", truncated);
+    }
+    if !note.is_nullish() {
+        merged.value.set("note", note);
+    }
+    merged
 }
 
 fn fish_block(host: &Host, key: &str, now: f64) -> Option<String> {
@@ -5433,6 +5472,91 @@ mod tests {
             false,
         );
         assert!(!fourth.is_error, "{:?}", fourth.value);
+    }
+
+    /// 额度只剩 1 条、这次要发 2 条时，必须**发得下几条发几条**，而不是整批
+    /// 作废。线上 2026-11-12 11:48 就是 `2 + 2 > 3` 整批被拒，于是「搜完了」
+    /// 那句一条都没出去，用户只看到「等会儿」。
+    ///
+    /// 变异：把 `messages.truncate(remaining)` 删掉、恢复成 `return err`
+    /// （即回到 `used + count > cap` 整批判定），这条立刻红。
+    #[test]
+    fn group_cap_truncates_the_batch_instead_of_dropping_it() {
+        let mut host = host();
+        let now = 1_793_000_000_000.0;
+        host.conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("tokenTurnSent", Val::Num(2.0));
+        let outcome = super::hold(
+            &mut host,
+            "group:42",
+            "send",
+            &["第一句".into(), "第二句".into()],
+            Val::obj(),
+            now,
+            false,
+        );
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        // 只排进第 1 条：额度刚好用满 3/3。
+        assert_eq!(outcome.value.get("queued").to_number(), 1.0);
+        assert_eq!(
+            outcome.value.get("truncated").get("requested").to_number(),
+            2.0
+        );
+        assert_eq!(outcome.value.get("truncated").get("sent").to_number(), 1.0);
+        assert!(
+            outcome
+                .value
+                .get("note")
+                .to_string_or_empty()
+                .contains("别再补发"),
+            "{:?}",
+            outcome.value
+        );
+        let held = host
+            .conversations
+            .get("group:42")
+            .unwrap()
+            .get("heldOutbound");
+        let queued = held.as_array().expect("heldOutbound 应是数组");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].get("messages").as_array().map(<[Val]>::len),
+            Some(1)
+        );
+        assert_eq!(
+            host.conversations
+                .get("group:42")
+                .unwrap()
+                .get("tokenTurnSent")
+                .to_number(),
+            3.0
+        );
+    }
+
+    /// 发满之后再发，仍然是硬错（不截断成 0 条），文案要说「已经发满」。
+    #[test]
+    fn group_cap_still_rejects_when_the_turn_is_full() {
+        let mut host = host();
+        let now = 1_793_000_000_000.0;
+        host.conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("tokenTurnSent", Val::Num(3.0));
+        let outcome = super::hold(
+            &mut host,
+            "group:42",
+            "send",
+            &["第四句".into()],
+            Val::obj(),
+            now,
+            false,
+        );
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        let error = outcome.value.get("error").to_string_or_empty();
+        assert!(error.contains("已经发满"), "{error}");
+        assert!(error.contains("qq_close_conversation"), "{error}");
     }
 
     /// 发满 3 条后再调 `qq_wait_for_messages`，必须立即返回 stopped，而不是
