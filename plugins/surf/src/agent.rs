@@ -264,6 +264,14 @@ const DEFAULT_WAKE_BUDGET: WakeBudget = WakeBudget {
     stale_after: Duration::from_secs(6),
 };
 
+/// 图片预载离 `stale_after` 至少留这么多：图片再慢也不能把这一轮顶过
+/// “太旧了”的门槛，否则“丢图照回”又会退化成“整轮放弃”。
+const PREP_STALE_MARGIN: Duration = Duration::from_millis(400);
+
+/// 预载自己按预算收尾，这个兜底只防它内部的 `get_msg` 查询卡住（那条路
+/// 没有自己的超时）。留出余量，保证兜底触发时还没到 `stale_after`。
+const IMAGE_BACKSTOP_SLOP: Duration = Duration::from_millis(200);
+
 // 8 个参数：编排入口，多出来的是记忆归档（工具要查档案）。拆成结构体只会
 // 把同一批东西换个地方传，反而更难读。
 #[allow(clippy::too_many_arguments)]
@@ -364,17 +372,29 @@ async fn begin_run_with_budget<Q: QqPort>(
     // Resolve quoted bodies into the stored messages first: the turns below
     // render them inline, so the model never has to read a JSON side channel.
     let _ = tokio::time::timeout(budget.quote, tools::enrich_quoted_summaries(host, qq, key)).await;
-    let mut images_timed_out = false;
+    let mut images_dropped = false;
     let wake_images = if host.cfg.attach_inbound_images {
-        let remaining = budget.image.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            images_timed_out = true;
+        // 图片只是锦上添花：拉不下来就得丢图继续，不能把整轮判死。
+        // 2026-11-12 09:44 群 784469488：一条 @ 被十分钟前的两张旧图拖到
+        // 4s 预算用尽，整轮算 stale，直呼再也没有回。
+        let stale_left = budget
+            .stale_after
+            .saturating_sub(started.elapsed())
+            .saturating_sub(PREP_STALE_MARGIN);
+        let image_budget = budget.image.min(stale_left);
+        if image_budget.is_zero() {
+            images_dropped = true;
             Vec::new()
         } else {
-            match tokio::time::timeout(remaining, tools::load_wake_images(host, qq, key)).await {
+            match tokio::time::timeout(
+                image_budget + IMAGE_BACKSTOP_SLOP,
+                tools::load_wake_images(host, qq, key, now, image_budget),
+            )
+            .await
+            {
                 Ok(images) => images,
                 Err(_) => {
-                    images_timed_out = true;
+                    images_dropped = true;
                     Vec::new()
                 }
             }
@@ -382,12 +402,15 @@ async fn begin_run_with_budget<Q: QqPort>(
     } else {
         Vec::new()
     };
-    if images_timed_out || started.elapsed() >= budget.stale_after {
+    if images_dropped {
+        tracing::warn!("[surf] {key} 图片预载没在预算内取全，本轮按无图继续");
+    }
+    if started.elapsed() >= budget.stale_after {
         if let Some(st) = host.conversations.get_mut(key) {
             st.set("wakeAttachedImageMessageIds", Val::Arr(vec![]));
         }
         tracing::warn!(
-            "[surf] {key} 唤醒准备耗时 {:?}（图片超时={images_timed_out}），放弃本轮等新消息",
+            "[surf] {key} 唤醒准备耗时 {:?}，放弃本轮等新消息",
             started.elapsed()
         );
         return stale_loop(key, session_id, guard, options.call_mode);
@@ -1229,12 +1252,11 @@ mod tests {
         assert!(!prompt.contains("prefix:"));
     }
 
-    /// 图片预加载卡住时不能拖住整轮：超过预算就放弃这一轮，等下一轮新消息。
-    /// 2026-11-06 19:50 的一轮被一张图的 downloadRichMedia 卡了约 2 分钟，
-    /// 等模型开口时聊天已经刷过去 30 多条。
+    /// 图片预载卡住时不能拖住整轮，更不能把这一轮整个吞掉：超过预算就丢图、
+    /// 照常用文本回复。2026-11-12 09:44 群 784469488：一条 @ 被十分钟前的
+    /// 两张旧图拖到 4s，整轮被判 stale，直呼没有回。
     ///
-    /// 变异：去掉图片超时（让它等 500ms）⇒ stale 为 false，红；
-    /// 去掉 stale 判断 ⇒ prep_turn 去请求模型，红。
+    /// 变异：把 `images_dropped` 并回放弃条件 ⇒ `live.state.stale` 为真，红。
     struct SlowImage;
 
     impl crate::qq_port::QqPort for SlowImage {
@@ -1253,7 +1275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_wake_image_skips_the_stale_turn() {
+    async fn a_slow_wake_image_still_answers_the_turn() {
         let mut host = host();
         host.cfg.attach_inbound_images = true;
         let mut store = InMemoryMemoryCardStore::new();
@@ -1283,9 +1305,116 @@ mod tests {
             budget,
         )
         .await;
-        assert!(live.state.stale, "slow image must abandon this wake");
-        let prep = prep_turn(&mut host, &mut store, &mut port, live, 2_000.0).await;
-        match prep {
+        assert!(!live.state.stale, "图片超时不能让整轮作废");
+        match prep_turn(&mut host, &mut store, &mut port, live, 2_000.0).await {
+            TurnPrep::NeedCompletion { request, .. } => {
+                let user = request
+                    .messages
+                    .iter()
+                    .rfind(|message| message.role == "user")
+                    .expect("wake turn");
+                assert!(user.images.is_empty(), "拉不到的图不该挂在用户消息上");
+            }
+            _ => panic!("丢图之后仍然要问模型，不能整轮放弃"),
+        }
+    }
+
+    /// 预载真的卡住（引用消息的 `get_msg` 不返回）时，兜底超时触发，也必须
+    /// 丢图继续，不能把整轮作废。
+    ///
+    /// 变异：把 `images_dropped` 并回放弃条件 ⇒ `live.state.stale` 为真，红。
+    struct SlowQuote;
+
+    impl crate::qq_port::QqPort for SlowQuote {
+        fn query<'a>(
+            &'a mut self,
+            query: crate::qq_port::QqQuery,
+        ) -> crate::qq_port::BoxFuture<'a, crate::qq_port::QqAnswer> {
+            let slow = matches!(query, crate::qq_port::QqQuery::GetMsg { .. });
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                crate::qq_port::QqAnswer::Missing
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_wake_preload_still_answers_the_turn() {
+        let mut host = host();
+        host.cfg.attach_inbound_images = true;
+        let mut store = InMemoryMemoryCardStore::new();
+        let report = host.handle_message(&private_msg("看这张"), &mut store, 1_000.0);
+        assert!(matches!(report.decision, Decision::Wake { .. }));
+        // 未读里挂一个指向未知消息的引用：`media_for_id` 只能去问 OneBot，
+        // 而这正是兜底要防的那条没有自己超时的查询。
+        {
+            let st = host.conversations.get_mut("private:10001").unwrap();
+            let unread = st.get("unread").as_array().unwrap_or(&[]).to_vec();
+            let rebuilt: Vec<Val> = unread
+                .into_iter()
+                .map(|mut msg| {
+                    msg.set("replyMessageId", Val::str("999999"));
+                    msg
+                })
+                .collect();
+            st.set("unread", Val::Arr(rebuilt));
+        }
+
+        let budget = WakeBudget {
+            quote: Duration::from_millis(10),
+            image: Duration::from_millis(150),
+            stale_after: Duration::from_secs(1),
+        };
+        let mut port = SlowQuote;
+        let live = begin_run_with_budget(
+            &mut host,
+            "private:10001",
+            "wake",
+            &mut port,
+            2_000.0,
+            AgentOptions::default(),
+            budget,
+        )
+        .await;
+        assert!(!live.state.stale, "预载卡住也不能让整轮作废");
+        match prep_turn(&mut host, &mut store, &mut port, live, 2_000.0).await {
+            TurnPrep::NeedCompletion { .. } => {}
+            _ => panic!("预载卡住之后仍然要问模型"),
+        }
+    }
+
+    /// 准备真的拖过了 `stale_after` 仍然放弃：这条防的是“等她开口时群已经
+    /// 刷过去 30 多条”。丢图继续并不等于取消这个上限。
+    ///
+    /// 变异：去掉 `started.elapsed() >= budget.stale_after` 判断 ⇒ 红。
+    #[tokio::test]
+    async fn preparation_over_the_stale_budget_still_gives_up() {
+        let mut host = host();
+        host.cfg.attach_inbound_images = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let report = host.handle_message(&private_msg("在吗"), &mut store, 1_000.0);
+        assert!(matches!(report.decision, Decision::Wake { .. }));
+
+        let budget = WakeBudget {
+            quote: Duration::from_millis(10),
+            image: Duration::from_millis(20),
+            stale_after: Duration::ZERO,
+        };
+        let mut port = NoQq;
+        let live = begin_run_with_budget(
+            &mut host,
+            "private:10001",
+            "wake",
+            &mut port,
+            2_000.0,
+            AgentOptions::default(),
+            budget,
+        )
+        .await;
+        assert!(live.state.stale, "准备超过 stale_after 就该放弃这一轮");
+        match prep_turn(&mut host, &mut store, &mut port, live, 2_000.0).await {
             TurnPrep::Done(report) => {
                 assert_eq!(report.stopped.as_deref(), Some("wake-stale"));
                 assert_eq!(report.steps, 0);

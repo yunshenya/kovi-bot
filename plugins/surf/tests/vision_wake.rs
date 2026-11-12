@@ -3,6 +3,8 @@
 //! user message. The tool-calling client turns those bytes into `image_url`
 //! parts when `supports_vision` is on. No separate caption call lives here.
 
+use std::time::Duration;
+
 use surf::agent::{Completer, Completion, CompletionRequest, ProviderUsage, ToolCall, run};
 use surf::inbound::{Host, HostCfg};
 use surf::js::Val;
@@ -16,6 +18,9 @@ use surf::store::memory::InMemoryMemoryCardStore;
 /// 1x1 PNG. The port returns these bytes; the model client wraps them as a
 /// data URL. Nothing here downloads a picture.
 const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="; // pragma: allowlist secret (1x1 PNG test fixture)
+
+/// 直接调 `load_wake_images` 时给的整轮预载预算；和线上 `WakeBudget::image` 同量级。
+const FETCH_BUDGET: Duration = Duration::from_secs(4);
 
 struct Recording {
     seen: Vec<Vec<ImageBytes>>,
@@ -470,7 +475,8 @@ async fn wake_prefers_newest_message_images_when_budget_is_tight() {
 
     // BudgetPort returns success for the first Image query only.
     let mut port = BudgetPort { left: 1 };
-    let images = surf::tools::load_wake_images(&mut host, &mut port, key).await;
+    let images =
+        surf::tools::load_wake_images(&mut host, &mut port, key, 1_000.0, FETCH_BUDGET).await;
     assert_eq!(images.len(), 1);
     let ids = host
         .conversations
@@ -520,7 +526,8 @@ async fn wake_attaches_images_in_message_order() {
     port.images
         .insert("second".into(), ("image/png".into(), "SECOND".into()));
 
-    let images = surf::tools::load_wake_images(&mut host, &mut port, key).await;
+    let images =
+        surf::tools::load_wake_images(&mut host, &mut port, key, 1_000.0, FETCH_BUDGET).await;
     assert_eq!(
         images
             .iter()
@@ -529,6 +536,59 @@ async fn wake_attaches_images_in_message_order() {
         vec!["FIRST-A", "FIRST-B", "SECOND"],
         "图片顺序必须跟消息顺序一致，不能为了限额把消息倒序后直接交给模型"
     );
+}
+
+/// 每次都慢吞吞、最后什么也给不出来的图片端口；记下被问了几次。
+struct SlowImagePort {
+    queries: usize,
+}
+
+impl QqPort for SlowImagePort {
+    fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {
+        if matches!(query, QqQuery::Image { .. }) {
+            self.queries += 1;
+        }
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            QqAnswer::Missing
+        })
+    }
+}
+
+/// 拉失败的图要短期记住：同一张坏图不该让每次唤醒都白等一遍。
+/// 2026-11-12 09:44 群 784469488：两张十分钟前的旧图把 4s 预算吃光，
+/// 整轮 @ 被丢；没有这条缓存，之后每次唤醒还得再赔一次等待。
+///
+/// 变异：去掉 `wake_image_failure_active` 检查 ⇒ 第二次仍会去拉，红。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_wake_image_is_not_fetched_again_right_away() {
+    let mut host = host();
+    let key = "group:42";
+    let mut st = Val::obj();
+    st.set(
+        "unread",
+        Val::Arr(vec![
+            Val::obj()
+                .with("seq", 1_i64)
+                .with("messageId", "1")
+                .with("media", Val::Arr(vec![image_media("bad-pic")])),
+        ]),
+    );
+    host.conversations.insert(key.into(), st);
+
+    let mut port = SlowImagePort { queries: 0 };
+    let now = 1_000.0;
+    // 预算至少够 `WAKE_IMAGE_FAILURE_MIN_WAIT`：只等到几毫秒的超时不算
+    // “这张图拉不动”，那种情况下不写黑名单。
+    let budget = Duration::from_millis(700);
+    let first = surf::tools::load_wake_images(&mut host, &mut port, key, now, budget).await;
+    assert!(first.is_empty(), "超时的图不能进上下文");
+    assert_eq!(port.queries, 1);
+
+    let second =
+        surf::tools::load_wake_images(&mut host, &mut port, key, now + 1_000.0, budget).await;
+    assert!(second.is_empty());
+    assert_eq!(port.queries, 1, "失败过的图在黑名单期内不该再拉一遍");
 }
 
 #[tokio::test(flavor = "multi_thread")]

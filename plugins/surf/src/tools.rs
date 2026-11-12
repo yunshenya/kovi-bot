@@ -6,6 +6,7 @@
 //! slang/sticker vectors, or `pending_reminders`, and the session flushes them.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -4423,6 +4424,64 @@ fn quoted_body_of_onebot(data: &Val) -> String {
     labels.join(" ")
 }
 
+/// 单张图最多等多久。整轮预载另有总预算：一张卡住的图不能吃光全部时间，
+/// 但也不能让整轮都卡在它上面（2026-11-12 09:44 群 784469488：一条 @ 被
+/// 十分钟前的两张旧图拖到 4s 预算用尽，整轮被判 stale，直呼没有回）。
+const WAKE_IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 同一张图拉失败后，多久之内不再尝试。
+///
+/// NapCat 的 `downloadRichMedia` 会卡到几十秒，同一张坏图每次唤醒都白等一遍
+/// 没有意义。这个键只活在进程内的会话状态里：`export_conversation` 不导出它，
+/// 所以不会进 Postgres，恢复会话后自然重置。
+const WAKE_IMAGE_FAILURE_TTL_MS: f64 = 5.0 * 60.0 * 1000.0;
+
+/// 至少给了这么长的时间才算“这张图拉不动”；预算快用完时的几毫秒超时
+/// 是排队排到的，不该把图记进黑名单。
+const WAKE_IMAGE_FAILURE_MIN_WAIT: Duration = Duration::from_millis(500);
+
+/// 这个失败时间戳还在黑名单期内？时钟往回跳时不认（宁可重试一次）。
+fn wake_image_failure_fresh(failed_at: f64, now: f64) -> bool {
+    let age = now - failed_at;
+    failed_at.is_finite() && (0.0..WAKE_IMAGE_FAILURE_TTL_MS).contains(&age)
+}
+
+/// 这张图刚失败过、还没过黑名单期？
+fn wake_image_failure_active(host: &Host, key: &str, fetch_key: &str, now: f64) -> bool {
+    let Some(st) = host.conversations.get(key) else {
+        return false;
+    };
+    wake_image_failure_fresh(st.get("wakeImageFailedAt").get(fetch_key).to_number(), now)
+}
+
+fn note_wake_image_failure(host: &mut Host, key: &str, fetch_key: &str, now: f64) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    let mut failures = st.get("wakeImageFailedAt").clone();
+    if !matches!(failures, Val::Obj(_)) {
+        failures = Val::obj();
+    }
+    // 顺手清掉过期项，这个键不会越攒越长。
+    if let Val::Obj(entries) = &mut failures {
+        entries.retain(|(_, at)| wake_image_failure_fresh(at.to_number(), now));
+    }
+    failures.set(fetch_key, Val::Num(now));
+    st.set("wakeImageFailedAt", failures);
+}
+
+fn clear_wake_image_failure(host: &mut Host, key: &str, fetch_key: &str) {
+    let Some(st) = host.conversations.get_mut(key) else {
+        return;
+    };
+    let mut failures = st.get("wakeImageFailedAt").clone();
+    if !matches!(failures, Val::Obj(_)) {
+        return;
+    }
+    failures.remove(fetch_key);
+    st.set("wakeImageFailedAt", failures);
+}
+
 /// Pictures for the wake's current user turn: images on the unread messages
 /// that woke her, plus images on the message those lines quote. Bytes come
 /// from the same `get_msg` + image read `qq_get_message_images` uses.
@@ -4433,7 +4492,18 @@ fn quoted_body_of_onebot(data: &Val) -> String {
 /// contributed bytes are recorded on the conversation as
 /// `wakeAttachedImageMessageIds` so a later tool call can skip a mandatory
 /// re-fetch.
-pub async fn load_wake_images<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str) -> Vec<WakeImage> {
+///
+/// `budget` is the whole preload's time, not one picture's: the loader returns
+/// whatever it already has when the budget runs out, and a picture that fails
+/// is remembered so the next wake does not wait on it again.
+pub async fn load_wake_images<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    now: f64,
+    budget: Duration,
+) -> Vec<WakeImage> {
+    let deadline = Instant::now() + budget;
     let messages = {
         let Some(st) = host.conversations.get(key) else {
             return Vec::new();
@@ -4481,14 +4551,34 @@ pub async fn load_wake_images<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str)
         if fetched.len() >= WAKE_IMAGE_LIMIT {
             break;
         }
-        match qq
-            .query(QqQuery::Image {
+        let Some(fetch_key) = locator.fetch_key() else {
+            continue;
+        };
+        if wake_image_failure_active(host, key, &fetch_key, now) {
+            continue;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let wait = left.min(WAKE_IMAGE_FETCH_TIMEOUT);
+        match tokio::time::timeout(
+            wait,
+            qq.query(QqQuery::Image {
                 file: locator.file.clone(),
                 url: locator.url.clone(),
-            })
-            .await
+            }),
+        )
+        .await
         {
-            QqAnswer::Image { mime, base64 } => {
+            // 一张图超时不拖住整轮：记一笔、跳过它，后面的图照取。
+            // 预算快用完时只等到几毫秒，那不是这张图的错，不该进黑名单。
+            Err(_timed_out) if wait >= WAKE_IMAGE_FAILURE_MIN_WAIT => {
+                note_wake_image_failure(host, key, &fetch_key, now);
+            }
+            Err(_timed_out) => {}
+            Ok(QqAnswer::Image { mime, base64 }) => {
+                clear_wake_image_failure(host, key, &fetch_key);
                 let Some(image) = image_bytes(&mime, &base64) else {
                     continue;
                 };
@@ -4507,12 +4597,13 @@ pub async fn load_wake_images<Q: QqPort>(host: &mut Host, qq: &mut Q, key: &str)
                     },
                 ));
             }
-            QqAnswer::Error(error) if error == IMAGE_BUDGET_ERROR => break,
-            QqAnswer::Error(_)
-            | QqAnswer::Missing
-            | QqAnswer::Json(_)
-            | QqAnswer::Count(_)
-            | QqAnswer::MemberIds(_) => {}
+            Ok(QqAnswer::Error(error)) if error == IMAGE_BUDGET_ERROR => break,
+            // OneBot 明确报错（retcode）说明这张图这一会儿拉不动，记下来。
+            Ok(QqAnswer::Error(_)) => note_wake_image_failure(host, key, &fetch_key, now),
+            Ok(QqAnswer::Missing)
+            | Ok(QqAnswer::Json(_))
+            | Ok(QqAnswer::Count(_))
+            | Ok(QqAnswer::MemberIds(_)) => {}
         }
     }
     fetched.sort_by_key(|(rank, media_index, _)| (*rank, *media_index));
@@ -4549,6 +4640,14 @@ struct WakeImageLocator {
     source_message_id: String,
     file: Option<String>,
     url: Option<String>,
+}
+
+impl WakeImageLocator {
+    /// 拉取失败黑名单的键：优先 OneBot file id，其次 URL —— 与建 locator 时
+    /// 去重用的口径一致。
+    fn fetch_key(&self) -> Option<String> {
+        self.file.clone().or_else(|| self.url.clone())
+    }
 }
 
 fn push_image_locators_for_message(
