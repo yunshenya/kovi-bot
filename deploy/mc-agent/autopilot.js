@@ -1,0 +1,89 @@
+// 自选目标：没人喊她的时候，她自己决定该干什么。
+//
+// 为什么不用 LLM 每 30 秒想一次：那既贵又抖。真正"一直在忙"靠的是这一层**确定性
+// 规则**，LLM 只在"要计划 / 卡住了 / 有人说话"时介入。这样 120 次/小时的预算
+// 才花在需要推理的地方。
+//
+// 输入只读 summary() 里已经有的东西，输出是 goal 的形状（和 mc_bot_goal 一致）。
+
+const WOOD = ['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log']
+const FOOD = ['bread', 'cooked_beef', 'cooked_porkchop', 'apple', 'carrot', 'baked_potato', 'cooked_chicken']
+
+function countOf(inventory, names) {
+  let total = 0
+  for (const item of inventory || []) {
+    if (names.includes(String(item.name || '').replace(/^minecraft:/, ''))) total += Number(item.count) || 0
+  }
+  return total
+}
+
+/**
+ * 挑下一个自主动作。返回 null 表示"没什么可做的，安静待着"。
+ *
+ * @param {object} p
+ * @param {object} p.state  summary() 的结果（inventory / timeOfDay / health / food / goal / plan）
+ * @param {number} [p.seed] 用来挑方向；默认随机
+ */
+export function chooseIdleGoal({ state, seed } = {}) {
+  const s = state || {}
+  if (s.goal || (s.plan && s.plan.steps && s.plan.steps.some((step) => !step.done))) return null
+  const inventory = s.inventory || []
+  const hp = Number(s.health) || 20
+  const food = Number(s.food) || 20
+  const night = Number(s.timeOfDay) >= 13000 && Number(s.timeOfDay) < 23000
+  const wood = countOf(inventory, WOOD)
+  const hasBed = countOf(inventory, ['white_bed', 'red_bed', 'blue_bed', 'green_bed', 'black_bed']) > 0 || (s.nearby || []).includes('床')
+
+  // 天黑又没活干：有床就去睡（活着比多砍两棵树重要）
+  if (night && hasBed && hp > 6) {
+    return { kind: 'sleep', note: '天黑了，先去睡一觉' }
+  }
+  // 空手：先攒建材，这是所有建造的前提
+  if (wood < 16) {
+    return { kind: 'gather', block: 'oak_log', count: 16, note: '木头不够，先攒点建材' }
+  }
+  // 饿了：找吃的（背包里有就直接吃，靠 reflex；这里只负责打猎/采摘）
+  if (food <= 8) {
+    return { kind: 'gather', block: 'wheat', count: 8, note: '饿了，先弄点吃的' }
+  }
+  // 有煤没火把：夜里太危险
+  if (countOf(inventory, ['torch']) < 8 && countOf(inventory, ['coal', 'charcoal']) >= 1) {
+    return { kind: 'craft', item: 'torch', count: 8, note: '做点火把，晚上照路' }
+  }
+  // 什么都不缺：出去转转（探索也算"在玩"）
+  const dirs = [
+    { dx: 0, dz: -1, name: '北' },
+    { dx: 1, dz: 0, name: '东' },
+    { dx: 0, dz: 1, name: '南' },
+    { dx: -1, dz: 0, name: '西' },
+  ]
+  const pick = Number.isFinite(seed) ? Math.abs(Math.trunc(seed)) % dirs.length : Math.floor(Math.random() * dirs.length)
+  const dir = dirs[pick]
+  return {
+    kind: 'explore',
+    direction: dir.name,
+    distance: 40,
+    note: '闲着也是闲着，去' + dir.name + '边逛逛',
+  }
+}
+
+/** 自选动作 → 目标（探索没有现成的 goal 类型，落成"走到某个点"）。 */
+export function goalFromIdleChoice(choice, position) {
+  if (!choice) return null
+  if (choice.kind === 'explore') {
+    if (!position) return null
+    const dirs = { 北: [0, -1], 东: [1, 0], 南: [0, 1], 西: [-1, 0] }
+    const [dx, dz] = dirs[choice.direction] || [0, -1]
+    return {
+      kind: 'explore',
+      x: Math.round(position.x) + dx * (choice.distance || 40),
+      y: Math.round(position.y),
+      z: Math.round(position.z) + dz * (choice.distance || 40),
+      note: choice.note,
+    }
+  }
+  if (choice.kind === 'sleep') return { kind: 'sleep', note: choice.note }
+  if (choice.kind === 'gather') return { kind: 'gather', block: choice.block, count: choice.count, done: 0, note: choice.note }
+  if (choice.kind === 'craft') return { kind: 'craft', item: choice.item, count: choice.count, note: choice.note }
+  return null
+}
