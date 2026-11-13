@@ -87,6 +87,7 @@ GriefPrevention 领地保护会拒绝领地内的破坏，那不是她能绕过�
 |---|---|
 | 只给 `mc_bot_*` 动作工具（无 `mc_bot_status`、无 `qq_*`） | `tools::tick_tool_specs()` |
 | 就算硬调名单外工具也在分发层拒绝 | `tools::dispatch` 的 `TurnMode::Tick` 分支 |
+| 编出来的工具名（如 `mc_bot_gather`）不会被当成"功能没开" | `tools::unknown_tool_message`：明说"没有这个工具"，列出这一轮能用的名字，`gather/build/tunnel/farm` 会被点明是 `mc_bot_goal` 的 `kind` |
 | 最多执行一个动作，之后不再要 completion | `agent::prep_turn` 的 `tick_mode && steps >= 1` |
 | 一次给多个工具调用只留第一个 | `agent::absorb_completion` |
 | 输出 ≤ 200 token（temperature 仍是网关固定的 0.7） | `CompletionRequest::max_output_tokens` + `turn_guard::TICK_MAX_OUTPUT_TOKENS` |

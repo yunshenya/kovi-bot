@@ -1102,7 +1102,8 @@ fn mc_timeout(name: &str) -> std::time::Duration {
         MC_PLACE_TOOL | MC_DIG_TOOL | MC_GIVE_TOOL | MC_PLANT_TOOL => 40,
         MC_CONTAINER_TOOL | MC_SLEEP_TOOL => 30,
         MC_MOUNT_TOOL => 20,
-        MC_SCREENSHOT_TOOL => 15,
+        // 第一人称画面走 headless 浏览器，首帧要等区块和材质；60 秒兜底
+        MC_SCREENSHOT_TOOL => 60,
         MC_WAKE_TOOL | MC_DISMOUNT_TOOL => 10,
         _ => 25,
     };
@@ -1467,6 +1468,11 @@ async fn dispatch<Q: QqPort>(
 ) -> ToolOutcome {
     let name = allowlist::canonical_name(raw_name);
     if !allowlist::is_allowed(name) {
+        // 名字压根不存在时（模型编的），白名单那句「不在桥接名单内」会被读成
+        // "权限不够"，她会换个说法继续试同一个不存在的动作。先当"没有这个工具"处理。
+        if name.starts_with("mc_bot_") && !crate::mc::is_mc_tool(name) {
+            return ToolOutcome::err(unknown_tool_message(name, mode));
+        }
         return ToolOutcome::err(allowlist::reject_tool(name));
     }
     match mode {
@@ -1569,8 +1575,79 @@ async fn dispatch<Q: QqPort>(
                     .with("note", "上下文工具在进程内无独立后端"),
             )
         }
-        other => ToolOutcome::err(format!("工具未启用：{other}")),
+        // 走到这里说明这个名字根本不在工具表里——模型偶尔会自己编一个（实测编过
+        // `mc_bot_gather`）。以前回「工具未启用」，读起来像"功能没开"，她会以为
+        // 这个动作存在但被关了，接着继续试同一个名字。改成明确说没有这个工具，
+        // 并把这一轮真正能用的名字（和最近的候选）给它。
+        other => ToolOutcome::err(unknown_tool_message(other, mode)),
     }
+}
+
+/// 未知工具名的纠正信息：说清"没有这个工具"，给出这一轮可用的名字与最接近的候选。
+///
+/// 只在名字看起来是游戏工具（`mc_bot_` 前缀）时列全表；其余名字只提示按工具定义
+/// 重试，避免把几十个工具名塞进上下文。
+fn unknown_tool_message(name: &str, mode: TurnMode) -> String {
+    let candidates: Vec<&str> = if name.starts_with("mc_bot_") {
+        if matches!(mode, TurnMode::Tick) {
+            crate::mc::MC_WRITE_TOOLS.to_vec()
+        } else {
+            crate::mc::MC_TOOLS.to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    let mut message = format!("没有叫 {name} 的工具——它不在你的工具清单里。");
+    // `gather` / `build` / `tunnel` / `farm` 是 mc_bot_goal 的 kind，不是工具名。
+    let tail = name.strip_prefix("mc_bot_").unwrap_or(name);
+    if matches!(tail, "gather" | "build" | "tunnel" | "farm") {
+        message.push_str(&format!(
+            "提示：{tail} 是 mc_bot_goal 的 kind 取值——写成 mc_bot_goal 并传 kind=\"{tail}\"；\
+             一次挖方块用 mc_bot_mine（按方块名）或 mc_bot_dig（按坐标）。"
+        ));
+    } else if let Some(best) = closest_name(name, &candidates) {
+        message.push_str(&format!("最接近的是 {best}。"));
+    }
+    if !candidates.is_empty() {
+        message.push_str(&format!(
+            "这一轮能用的游戏动作：{}。",
+            candidates.join("、")
+        ));
+    }
+    message.push_str("请按工具定义里的名字重新调用，不要自造名字。");
+    message
+}
+
+/// 最近的候选名（编辑距离 ≤ 4 才给，避免瞎猜）。
+fn closest_name<'a>(name: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<(&'a str, usize)> = None;
+    for candidate in candidates {
+        let distance = levenshtein(name, candidate);
+        if best.map(|(_, d)| distance < d).unwrap_or(true) {
+            best = Some((candidate, distance));
+        }
+    }
+    match best {
+        Some((candidate, distance)) if distance <= 4 => Some(candidate),
+        _ => None,
+    }
+}
+
+/// 两字符串的编辑距离（插入/删除/替换各算 1）。工具名都不长，O(n·m) 无所谓。
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
 }
 
 fn auth(host: &Host, args: &Val, send: bool) -> Result<String, ToolOutcome> {
@@ -8495,6 +8572,91 @@ mod tests {
     ///
     /// Mutation: 去掉 `dispatch` 里的 `TurnMode::Tick` 分支 → 这条
     /// `qq_send_message` 会照常发出（`port.sent` 非空）→ red。
+    /// 编出来的工具名要当场纠正：说清"没有这个工具"，给候选和可用清单。
+    ///
+    /// 实测她调过 `mc_bot_gather`（不存在），旧文案回"工具未启用"，读起来像
+    /// 功能被关掉了，她会继续试同一个名字。Mutation: 把 unknown_tool_message
+    /// 换回 "工具未启用：{name}" → 这条 red。
+    #[tokio::test]
+    async fn hallucinated_tool_name_is_corrected_with_candidates() {
+        let mut host = host();
+        host.cfg.owner_qq = "10001".into();
+        let mut conv = crate::social::new_conversation(&RolePack::yunxi());
+        conv.set("agentToken", Val::str("t"));
+        host.conversations.insert("private:10001".into(), conv);
+        let mut store = crate::store::memory::InMemoryMemoryCardStore::new();
+        let mut port = MapPort::default();
+        let out = super::invoke_with_store(
+            &mut host,
+            &mut store,
+            &mut port,
+            "mc_bot_gather",
+            &serde_json::json!({"key": "private:10001", "token": "t"}),
+            1_793_000_000_000.0,
+            super::TurnMode::Chat,
+        )
+        .await;
+        let text = format!("{:?}", out.value);
+        assert!(out.is_error, "{text}");
+        assert!(text.contains("没有叫 mc_bot_gather 的工具"), "{text}");
+        assert!(!text.contains("工具未启用"), "别再写成「未启用」：{text}");
+        // 最近的候选应当被点出来（gather → goal）
+        assert!(
+            text.contains("mc_bot_goal 的 kind") && text.contains("gather"),
+            "应当指出 gather 是 goal 的 kind：{text}"
+        );
+        // 并且列出这一轮真正能用的名字
+        assert!(
+            text.contains("mc_bot_screenshot"),
+            "应当列出可用动作：{text}"
+        );
+        assert!(text.contains("mc_bot_mine"), "{text}");
+    }
+
+    /// 纠正文案本身：tick 回合只列能用的写工具，不能把截图也列进去。
+    ///
+    /// Mutation: 把 `matches!(mode, TurnMode::Tick)` 那个分支去掉（tick 也列
+    /// MC_TOOLS）→ 这条 red。
+    #[test]
+    fn unknown_tool_message_lists_mode_specific_candidates() {
+        let chat = super::unknown_tool_message("mc_bot_gather", super::TurnMode::Chat);
+        assert!(chat.contains("没有叫 mc_bot_gather 的工具"), "{chat}");
+        assert!(
+            chat.contains("mc_bot_screenshot"),
+            "聊天回合应列出截图：{chat}"
+        );
+
+        let tick = super::unknown_tool_message("mc_bot_gather", super::TurnMode::Tick);
+        assert!(tick.contains("mc_bot_mine"), "{tick}");
+        assert!(
+            !tick.contains("mc_bot_screenshot"),
+            "tick 回合不该把截图列成可用动作：{tick}"
+        );
+
+        // 不是 mc_bot_* 的名字：不列工具表，只要求按定义重试
+        let other = super::unknown_tool_message("qq_send_video", super::TurnMode::Chat);
+        assert!(other.contains("没有叫 qq_send_video 的工具"), "{other}");
+        assert!(other.contains("不要自造名字"), "{other}");
+        assert!(
+            !other.contains("mc_bot_"),
+            "无关名字别塞游戏工具表：{other}"
+        );
+    }
+
+    #[test]
+    fn levenshtein_and_closest_name_are_sane() {
+        assert_eq!(super::levenshtein("abc", "abc"), 0);
+        assert_eq!(super::levenshtein("abc", "abd"), 1);
+        assert_eq!(super::levenshtein("", "abc"), 3);
+        // gather 不在工具表里；最近的候选是按编辑距离算的（goto 比 goal 更近）
+        assert_eq!(
+            super::closest_name("mc_bot_gather", crate::mc::MC_TOOLS).map(str::to_string),
+            Some("mc_bot_goto".to_string())
+        );
+        // 差太远就别瞎猜
+        assert!(super::closest_name("qq_send_video_call", crate::mc::MC_TOOLS).is_none());
+    }
+
     /// 截图只能在主人私聊里用：群聊问一句「你在干嘛」不该拿到她身边的地形图。
     ///
     /// Mutation: 把 `owner_only` 里的 `|| name == MC_SCREENSHOT_TOOL` 去掉 →
