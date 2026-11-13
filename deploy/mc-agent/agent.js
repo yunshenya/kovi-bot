@@ -1364,6 +1364,9 @@ async function goalTick() {
     else if (goal.kind === 'farm') await stepFarm(goal)
     else throw new Error('不认识的目标类型: ' + goal.kind)
   } catch (e) {
+    // 睡着时做不了任何动作（服务端会拒绝），这不是"做不动"。
+    // 她刚躺下、这一步在检查和放置之间跨过了入眠，也不该记一次失败。
+    if (bot && bot.isSleeping) return
     goalFailures++
     const message = e && e.message ? e.message : String(e)
     // 失败必须进卡（需求 §九.5）：下一张卡里要看得见「同一件事失败了几次」。
