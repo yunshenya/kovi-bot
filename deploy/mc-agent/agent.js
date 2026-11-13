@@ -1992,6 +1992,16 @@ async function goalTick() {
     console.error('GOAL_STEP_ERROR', goal ? goal.kind : '?', message, e && e.stack ? e.stack.split('\n')[1] : '')
     // 分类失败原因，按类自救：找不到就换方向、够不着就换目标、环境不满足就换活。
     const cause = classifyFailure(message)
+    // explore 自己失败就收手：不然 switch → explore → timeout → switch 会无限刷
+    // （22 分钟里 56 次自救、50 次都是 explore 超时）
+    if (goal && goal.kind === 'explore' && cause === 'timeout') {
+      goal = null
+      goalFailures = 0
+      saveGoal(null)
+      setActivity('逛累了，歇会儿')
+      note('explore_giveup', true, { cause })
+      return
+    }
     const verdict = recoveryFor({
       cause,
       failures: goalFailures,

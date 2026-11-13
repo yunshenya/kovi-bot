@@ -48,7 +48,9 @@ export function recoveryFor({ cause, failures = 0, roams = 0, maxFailures = 3, m
 }
 
 /** 换活：连续做不动时给她一个低风险、几乎不会失败的活。 */
-export function switchTo({ position, seed = 0 }) {
+export const SWITCH_DISTANCE = 16
+
+export function switchTo({ position, seed = 0, distance = SWITCH_DISTANCE }) {
   const dirs = [
     { dx: 0, dz: -1, name: '北' },
     { dx: 1, dz: 0, name: '东' },
@@ -59,9 +61,11 @@ export function switchTo({ position, seed = 0 }) {
   const base = position || { x: 0, y: 64, z: 0 }
   return {
     kind: 'explore',
-    x: Math.round(base.x) + dir.dx * 40,
+    // 16 格：实测 40 格的目标点几乎必然寻路超时（22 分钟里 50 次 timeout 就是这么来的）
+    x: Math.round(base.x) + dir.dx * distance,
     y: Math.round(base.y),
-    z: Math.round(base.z) + dir.dz * 40,
+    z: Math.round(base.z) + dir.dz * distance,
+    distance,
     note: '这个活做不动，先' + dir.name + '边走走去看看',
   }
 }

@@ -44,7 +44,12 @@ check('差一次到上限还能试', recoveryFor({ cause: UNREACHABLE, failures:
 // 换的活必须是低风险的：只会是 explore（走过去看看）
 const alt = switchTo({ position: { x: 10, y: 64, z: 10 }, seed: 1 })
 check('换活是 explore', alt.kind === 'explore', JSON.stringify(alt))
-check('换活落在 40 格外的坐标', Math.abs(alt.x - 10) + Math.abs(alt.z - 10) === 40, JSON.stringify(alt))
+// 16 格：40 格的目标点几乎必然寻路超时（22 分钟里 50 次 timeout 就是这么来的）
+check('换活只走 16 格', Math.abs(alt.x - 10) + Math.abs(alt.z - 10) === 16, JSON.stringify(alt))
+check(
+  '可以自定义距离',
+  Math.abs(switchTo({ position: { x: 0, y: 64, z: 0 }, seed: 0, distance: 5 }).z) === 5,
+)
 check('方向随 seed 变', switchTo({ position: { x: 0, y: 64, z: 0 }, seed: 0 }).z !== switchTo({ position: { x: 0, y: 64, z: 0 }, seed: 1 }).z)
 check('没有位置也能给一个', switchTo({ position: null, seed: 0 }).kind === 'explore')
 
