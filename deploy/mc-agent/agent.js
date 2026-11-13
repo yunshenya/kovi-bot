@@ -840,6 +840,16 @@ async function doActionInner(body) {
       setActivity('种 ' + crop)
       return await plantCrop(crop, Number(a.x), Number(a.y), Number(a.z))
     }
+    case 'walk': {
+      // 诊断用：直接按住前进 N 毫秒，看物理到底有没有把她挪动。
+      const before = { ...pos() }
+      bot.setControlState('forward', true)
+      await new Promise((r) => setTimeout(r, Math.max(200, Math.min(3000, Number(a.ms || 1000)))))
+      bot.setControlState('forward', false)
+      const after = { ...pos() }
+      return { before, after, moved: before.x !== after.x || before.z !== after.z,
+        physics: bot.physicsEnabled, control: { ...bot.controlState } }
+    }
     case 'debug_path': {
       // 诊断用：寻路到底卡在哪。返回寻路器算出来的路径与运行环境。
       resetMovements()
