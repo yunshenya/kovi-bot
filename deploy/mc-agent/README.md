@@ -65,7 +65,7 @@ sudo systemctl enable --now mc-agent
 ```bash
 MC_HOST=minecraft.yunshen.life
 MC_PORT=25565
-MC_VERSION=1.21.11
+MC_VERSION=1.21.4             # 别改回 1.21.11：那版 mineflayer 走不动，见「已知问题」
 MC_USERNAME=yunxi
 AGENT_PORT=6097
 MC_OWNER_NAME=WeissHymmnos  # 只有这个 MC 名能让她做动作
@@ -193,10 +193,37 @@ LLM_ENABLED=0
 |---|---|
 | `does the account own minecraft?` | 账号没有 Java 版，或登错了账号 |
 | `Profile not found, please restart your launcher` | 新档案，sessionserver 还没同步；启动一次官方客户端或等 10–60 分钟 |
-| 进服几秒被踢（26.3+） | mineflayer 不发 `client_tick_end`，26.3 起会被踢；1.21.11 不受影响 |
+| 进服几秒被踢（**服务端** 26.3+） | mineflayer 不发 `client_tick_end`，26.3 起会被踢；本服（服务端 1.21.11）不受影响，客户端版本另见下一行 |
 | 聊天被拒 / secure profile | 服务端 `enforce-secure-profile=true` 时可能拒绝；必要时关掉（安全权衡） |
+| 能算路但一格不动（`walk` 位移为 0、`goto` 一律超时） | `MC_VERSION` 写成了 `1.21.11`：mineflayer 4.39 在该版本的碰撞/物理数据对不上，路径算得出来（`debug_path` 返回 `path_status: success`）但客户端推不动人。改成 `MC_VERSION=1.21.4`（服务器有 ViaVersion，老客户端能进）即恢复，**别改回去**，详见下节 |
 | 她反复死亡 | 没有装备/食物时正常；反射只保证「会反击、会跑、会吃」，不保证活 |
 | 完全没有自主动作 | 看 `TICK_DISABLED`：`BRAIN_ENABLED=1`、`TICK_URL`、`TICK_TOKEN` 缺一不可；再看 `~/.mc-agent/ticks.jsonl` 里最近几次的 `delivered`/`skip` |
+
+### 协议版本必须用 1.21.4（2026-11-13 实测）
+
+现象：她站在平地上、`physics: true`、目标就在两格外，`goto` 却 20–60 秒超时；
+`/action walk {"ms":1500}` 前后坐标完全一样（`moved: false`），而同一个目标
+`/action debug_path` 返回 `path_status: success, path_len: 4`——**路是通的，人不动**。
+
+根因是协议版本：`MC_VERSION=1.21.11` 时 mineflayer 4.39 的物理/碰撞判定对不上，
+客户端每帧都认为站不住，水平移动全被吃掉。改成 `MC_VERSION=1.21.4` 后同一条
+`walk` 立刻位移 1.2 格，建造随之正常（3×3 小屋真实砌出 13 块，逐块核过）。
+
+排查"走不动"时按顺序跑这两条，别先去调寻路参数：
+
+```bash
+TOKEN=$(cat ~/.mc-agent/api-token)
+# ① 裸前进：moved=false ⇒ 版本/物理问题；moved=true ⇒ 才轮到查寻路
+curl -sS -X POST http://127.0.0.1:6097/action -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"action":"walk","args":{"ms":1500}}'
+# ② 路径本身：status=success 但 ① 不动 ⇒ 客户端物理，不是寻路
+curl -sS -X POST http://127.0.0.1:6097/action -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"action":"debug_path","args":{"x":33,"y":66,"z":-289}}'
+```
+
+同一个根因的下游症状（不要逐个当独立 bug 修）：`goto` 报 `no path` /
+`Took to long to decide path to goal!` / `go-near timeout`，`bridge` 返回
+`{"bridge":0}`，采集类动作反复 `no path`。
 
 ## 边界
 
