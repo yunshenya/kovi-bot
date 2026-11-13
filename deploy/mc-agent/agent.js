@@ -671,6 +671,14 @@ async function goalTick() {
 
 function startGoalRunner() {
   goal = loadGoal()
+  if (goal && goal.kind !== 'gather') {
+    // 旧版本的规则自主会在 goal.json 里留下 instinct 目标（比如 explore）。
+    // 现在只有那颗脑子能下目标，这种残留直接丢掉：留着会让执行器每 2.5 秒
+    // 失败一次，还会在重连后立刻触发一次没用的 tick。
+    console.warn('GOAL_DROPPED', '不支持的目标类型', goal.kind)
+    goal = null
+    saveGoal(null)
+  }
   if (goal) {
     goalFailures = Number.isFinite(goal.failures) ? goal.failures : 0
     if (goalFailures === 0) goalFailures = 0
