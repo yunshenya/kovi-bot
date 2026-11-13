@@ -221,6 +221,14 @@ function itemId(name) {
   return bot.registry.itemsByName[String(name || '').replace(/^minecraft:/, '')] || null
 }
 
+function inventoryCount(name) {
+  const wanted = String(name || '').replace(/^minecraft:/, '')
+  return bot.inventory
+    .items()
+    .filter((i) => i.name.replace(/^minecraft:/, '') === wanted)
+    .reduce((sum, i) => sum + i.count, 0)
+}
+
 function inventoryItem(name) {
   const wanted = String(name || '').replace(/^minecraft:/, '')
   if (!wanted) return null
@@ -321,9 +329,26 @@ async function craftItem(name, count) {
   const recipes = bot.recipesFor(item.id, null, 1, table || null)
   const fallback = recipes.length ? recipes : bot.recipesFor(item.id, null, 1, null)
   if (!fallback.length) throw new Error('合成不了 ' + name + '：材料不够，或需要工作台')
-  if (table) await goNear(table.position, 3)
-  await withTimeout(bot.craft(fallback[0], Math.max(1, Math.min(64, count)), table || null), 45000, 'craft')
-  return { crafted: name, count }
+  const recipe = fallback[0]
+  // 1×1（比如原木→木板）不需要工作台：为了这种配方硬要走过去，
+  // 只会在地形不通时把本来能做的事判成 "no path"。
+  const needsTable = Boolean(recipe.requiresTable)
+  if (needsTable && !table) throw new Error(name + ' 需要工作台，但附近 16 格内没有')
+  if (needsTable && table) await goNear(table.position, 3)
+  // bot.craft 的 count 是"做几次配方"，不是"要几个产物"：
+  // 说"来 8 块木板"时应该做 2 次（每次 4 块），不是做 8 次。
+  const perCraft = Math.max(1, Number(recipe.result && recipe.result.count) || 1)
+  const operations = Math.max(1, Math.min(64, Math.ceil(count / perCraft)))
+  const before = inventoryCount(name)
+  try {
+    await withTimeout(bot.craft(recipe, operations, needsTable ? table : null), 45000, 'craft')
+  } catch (error) {
+    // 材料中途用完：已经做出来的算数，别把成功的一半报成失败。
+    const made = inventoryCount(name) - before
+    if (made > 0) return { crafted: name, count: made, partial: true, table: needsTable }
+    throw error
+  }
+  return { crafted: name, count: inventoryCount(name) - before, table: needsTable }
 }
 
 async function smeltItems(inputName, count, fuelName) {
