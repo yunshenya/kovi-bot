@@ -32,7 +32,9 @@ export function chooseIdleGoal({ state, seed } = {}) {
   const food = Number(s.food) || 20
   const night = Number(s.timeOfDay) >= 13000 && Number(s.timeOfDay) < 23000
   const wood = countOf(inventory, WOOD)
-  const hasBed = countOf(inventory, ['white_bed', 'red_bed', 'blue_bed', 'green_bed', 'black_bed']) > 0 || (s.nearby || []).includes('床')
+  // 只认"地上摆着的床"（nearbyFacilities 报 'bed'）。背包里带着床不算——
+  // 执行器的 sleep 只找已放置的床，带着床就决定睡必然失败（实测「附近 16 格没有床」）。
+  const hasBed = (s.nearby || []).includes('bed')
 
   // 天黑又没活干：有床就去睡（活着比多砍两棵树重要）
   if (night && hasBed && hp > 6) {

@@ -45,15 +45,21 @@ check('四个方向都能挑到', new Set(dirs).size === 4, dirs.join(','))
 const hungry = chooseIdleGoal({ state: { ...day, food: 5, inventory: inv([['oak_log', 32]]) } })
 check('饿了去弄吃的', hungry.kind === 'gather' && hungry.block === 'wheat', JSON.stringify(hungry))
 
-// 夜里且有床：去睡
+// 夜里且地上真有一张床：去睡
 const bed = chooseIdleGoal({
-  state: { ...night, inventory: inv([['oak_log', 32], ['white_bed', 1]]) },
+  state: { ...night, nearby: ['bed'], inventory: inv([['oak_log', 32]]) },
 })
-check('夜里去睡觉', bed.kind === 'sleep', JSON.stringify(bed))
+check('夜里有床就去睡觉', bed.kind === 'sleep', JSON.stringify(bed))
 
 // 夜里但没床：不睡（否则 goal 会一直失败）
 const noBed = chooseIdleGoal({ state: { ...night, inventory: inv([['oak_log', 32]]) } })
 check('没床不许睡', noBed.kind !== 'sleep', JSON.stringify(noBed))
+
+// 背包里带着床、但地上没摆：也不睡（她不会自己摆床，执行器只会找已放置的床）
+const carried = chooseIdleGoal({
+  state: { ...night, inventory: inv([['oak_log', 32], ['white_bed', 2]]) },
+})
+check('带着床但没摆出来，不许睡', carried.kind !== 'sleep', JSON.stringify(carried))
 
 // 血太少：不要挑活干（先保命，交给 reflex）
 const hurt = chooseIdleGoal({ state: { ...night, health: 4, inventory: inv([['oak_log', 32], ['white_bed', 1]]) } })

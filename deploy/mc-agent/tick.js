@@ -411,7 +411,8 @@ export function createBrain(deps) {
       lines.push(
         '最近动作：' + this.actionsLine(danger ? 5 : 3) +
           '｜可用动作：say/idle/goto/follow/gather/stop/set_goal' +
-          '/craft/smelt/place/dig/tunnel/container/give/sleep/fish/mount/plant/pillar/bridge/attack'
+          '/craft/smelt/place/dig/tunnel/container/give/sleep/fish/mount/plant/pillar/bridge/attack' +
+          '｜多步的活（造房子、挖矿道、开农田）先用 mc_bot_plan 拆步骤，别一步一个 goal 硬推'
       )
       // 危险时不受沉默配额约束（需求 §九.2 的例外：被叫、危险、承诺完成）。
       if (!quota.allowed && !danger) {
