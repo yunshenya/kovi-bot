@@ -23,21 +23,29 @@ pub const RECOMMENDED_SLEEP_MAX_MS: f64 = 7200000.0;
 /// 2026-11-04：0.05 → 0.15。主人要求她在群里更主动地接话；这个值同时是
 /// 新会话的默认概率与提示里的推荐值。
 pub const RECOMMENDED_PROBABILITY: f64 = 0.15;
-/// 群聊里 `probability` 触发器的地板（0 仍然表示关掉）。旧会话里已经写成
-/// 0.05 的配置不会自动改，靠这个地板立刻生效；同时 0.05 的用量太保守。
-pub const GROUP_PROBABILITY_FLOOR: f64 = 0.15;
 /// 大群（≥200 人或 10 分钟 ≥60 条）也保留一点主动机会。surfcore 的 large
 /// 档位把 probability 完全关掉，结果活跃群只剩 @ 能叫醒她；这里给 large
 /// 单独一条低频通道，避免把大群变成完全静音。
 pub const LARGE_GROUP_SOFT_PROBABILITY: f64 = 0.02;
 /// 大群未点名插话的最小间隔。普通群用更短的 [`INTERJECT_COOLDOWN_MS`]。
-pub const LARGE_GROUP_SOFT_GAP_MS: f64 = 30.0 * 60.0 * 1000.0;
+///
+/// 2026-11-13：30 分钟 → 60 分钟。大群的兜底通道要比普通群更紧，否则
+/// 「大群插话比小群还密」——原来的 30 分钟和普通群调完后的间隔一样长。
+pub const LARGE_GROUP_SOFT_GAP_MS: f64 = 60.0 * 60.0 * 1000.0;
 /// 普通群里，两次没被点名的 probability 插话至少隔这么久。
-pub const INTERJECT_COOLDOWN_MS: f64 = 10.0 * 60.0 * 1000.0;
+///
+/// 2026-11-13：10 分钟 → 30 分钟。线上群 641996763 一天里 33 条发言有 30 条
+/// 来自没被点名的软唤醒（probability 23 条），群友已经在说「咋老插话呢」
+/// 「闭嘴」。配合 [`INTERJECT_PER_HOUR`] = 1，实际节奏是「一小时最多一次」。
+pub const INTERJECT_COOLDOWN_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// 同一群一小时内最多几次没被点名的 probability 插话。
-pub const INTERJECT_PER_HOUR: usize = 4;
-/// 大群的小时上限，比普通群更低。
-pub const LARGE_INTERJECT_PER_HOUR: usize = 2;
+///
+/// 2026-11-13：4 → 1。滑动一小时窗口里只要插过一句，这一小时就不再开口；
+/// 想让她在某个群更活跃，应该调该群的 `probability`，而不是放开小时上限。
+pub const INTERJECT_PER_HOUR: usize = 1;
+/// 大群的小时上限，比普通群更低——两个都是 1，这里保留独立的常量是因为
+/// 大群还有更长的间隔，将来也可能再单独下调。
+pub const LARGE_INTERJECT_PER_HOUR: usize = 1;
 /// `socialV2.wake.maxWakePerMinute` — surfcore `src/bridge.js:944`.
 pub const MAX_WAKE_PER_MINUTE: f64 = 1.0;
 /// `socialV2.wake.maxWakePerHour` — surfcore `src/bridge.js:945`.

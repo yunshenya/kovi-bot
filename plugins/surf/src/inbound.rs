@@ -1515,18 +1515,13 @@ impl Host {
         });
         let st = self.conversations.get(&key).unwrap();
         let mut triggers = st.get("wakeConfig").get("triggers").clone();
-        // 群里默认更主动：配置里的 probability 正值不得低于地板（0 仍表示关掉）。
-        // 旧会话里模型按 0.05 的推荐值写过配置，这个地板让它们立刻生效。
+        // 群里不会再替模型把 probability 抬到地板：2026-11-13 线上发现
+        // 751966140 已经把概率压到 0.05，地板仍把它抬回 0.15，等于她没法
+        // 「自己小声点」——只有恰好写成 0 才关得掉。现在按配置原样执行，
+        // 0 仍然表示关掉；想让她更活跃就上调该群的 `probability`。
         // 放在宿主层而不是 `evaluate_wake_trigger_v2`，是为了让 surfcore 的
         // parity 向量保持原样。
         if msg.kind == Kind::Group {
-            let p = triggers.get("probability").to_number();
-            if p.is_finite() && p > 0.0 && p < crate::constants::GROUP_PROBABILITY_FLOOR {
-                triggers.set(
-                    "probability",
-                    Val::Num(crate::constants::GROUP_PROBABILITY_FLOOR),
-                );
-            }
             let send_times: Vec<f64> = st
                 .get("sendTimes")
                 .as_array()
@@ -2412,42 +2407,106 @@ mod tests {
         assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
     }
 
-    /// 群里配置成 0.05 的旧概率要按 0.15 的地板生效；0 仍然表示关掉。
-    /// 变异：去掉 `trigger` 里的地板分支，第一条即变 Ingest。
+    /// 群里配的 probability 就按配的那个值抽：模型把概率压到 0.05，就按 0.05
+    /// 抽，不再被 0.15 的地板抬回去；0 仍然表示关掉。
+    /// 变异：恢复「向上抬到 0.15」的地板，抽到 0.1 的第一条会变 Wake。
     #[test]
-    fn group_probability_floor_lifts_old_configs_but_zero_stays_off() {
-        let mut h = host(vec![0.1; 64]);
+    fn a_group_keeps_the_probability_the_model_configured() {
+        let now = 1_793_000_000_000.0;
+        let run = |roll: f64, probability: f64| {
+            let mut h = host(vec![roll; 64]);
+            let mut conv = social::new_conversation(&h.pack);
+            conv.set("bootstrapSent", Val::Bool(true));
+            let mut wc = conv.get("wakeConfig").clone();
+            let mut tr = wc.get("triggers").clone();
+            tr.set("probability", Val::Num(probability));
+            wc.set("triggers", tr);
+            conv.set("wakeConfig", wc);
+            h.conversations.insert("group:42".into(), conv);
+            let mut store = InMemoryMemoryCardStore::new();
+            h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now)
+                .decision
+        };
+        // 0.1 落在配置的 0.05 之上、旧地板 0.15 之下：只有地板还在时才会醒。
+        assert_eq!(run(0.1, 0.05), Decision::Ingest);
+        assert!(matches!(run(0.01, 0.05), Decision::Wake { reason } if reason == "probability"));
+        assert_eq!(run(0.0, 0.0), Decision::Ingest);
+    }
+
+    /// 线上 2026-11-13：小群里对别人说的「你…吗」把她叫醒，一天 5 次，群里
+    /// 当场说「咋老插话呢」。窄判据之后这类句子必须 Ingest；真的在叫她的
+    /// 「你觉得呢」仍然走 question。
+    /// 变异：把 `is_question_for_her` 换回 `is_directed_at_ai`，前四条都会 Wake。
+    #[test]
+    fn a_small_group_you_question_aimed_at_someone_else_stays_quiet() {
+        let mut h = host(vec![0.99; 64]);
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
         let now = 1_793_000_000_000.0;
         let mut conv = social::new_conversation(&h.pack);
         conv.set("bootstrapSent", Val::Bool(true));
-        let mut wc = conv.get("wakeConfig").clone();
-        let mut tr = wc.get("triggers").clone();
-        tr.set("probability", Val::Num(0.05));
-        wc.set("triggers", tr);
-        conv.set("wakeConfig", wc);
         h.conversations.insert("group:42".into(), conv);
-        let mut store = InMemoryMemoryCardStore::new();
-        // 抽到 0.1：旧阈值 0.05 不醒，地板 0.15 醒。
-        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
-        assert_eq!(
-            report.decision,
-            Decision::Wake {
-                reason: "probability".into()
-            }
+        for line in [
+            "你有懂的大佬吗",
+            "气的不会被查吗",
+            "Sir 哥 你那个店铺有推荐吗",
+            "你怎么喜欢上这玩意了",
+            "你直接去搜库拜来就有了",
+        ] {
+            let report = h.handle_message(&msg(Kind::Group, 10002, "乙", line), &mut store, now);
+            assert_eq!(report.decision, Decision::Ingest, "{line}");
+        }
+        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "你觉得呢"), &mut store, now);
+        assert!(
+            matches!(&report.decision, Decision::Wake { reason } if reason == "question"),
+            "{:?}",
+            report.decision
         );
+    }
 
-        let mut h = host(vec![0.01; 64]);
+    /// 一条消息在 @ 别人时，里面的「你」是对那个人说的，不算在叫她。
+    /// 变异：去掉 `!at_other`，「你觉得呢」会 Wake question。
+    #[test]
+    fn an_at_to_someone_else_is_not_a_question_for_her() {
+        let mut h = host(vec![0.99; 64]);
+        h.cfg.token_guard.enabled = false;
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
         let mut conv = social::new_conversation(&h.pack);
         conv.set("bootstrapSent", Val::Bool(true));
-        let mut wc = conv.get("wakeConfig").clone();
-        let mut tr = wc.get("triggers").clone();
-        tr.set("probability", Val::Num(0.0));
-        wc.set("triggers", tr);
-        conv.set("wakeConfig", wc);
         h.conversations.insert("group:42".into(), conv);
-        let mut store = InMemoryMemoryCardStore::new();
-        let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);
+        let mut message = msg(Kind::Group, 10002, "乙", "你觉得呢");
+        message.segments = Val::Arr(vec![
+            Val::obj()
+                .with("type", "at")
+                .with("data", Val::obj().with("qq", "12345")),
+        ]);
+        let report = h.handle_message(&message, &mut store, now);
         assert_eq!(report.decision, Decision::Ingest);
+    }
+
+    /// 未点名插话的最小间隔：20 分钟前插过一句，这一句仍不许开口；31 分钟前
+    /// 就可以（小时上限单独由 `hourly_interject_cap_blocks_another_chime` 守）。
+    /// 变异：把 `INTERJECT_COOLDOWN_MS` 改回 10 分钟，前半段会 Wake。
+    #[test]
+    fn a_second_chime_waits_thirty_minutes() {
+        let now = 1_793_000_000_000.0;
+        let run = |last_soft_wake_ago_ms: f64| {
+            let mut h = host(vec![0.0; 64]);
+            h.cfg.token_guard.enabled = false;
+            let mut conv = social::new_conversation(&h.pack);
+            conv.set("bootstrapSent", Val::Bool(true));
+            conv.set("lastSoftWakeAt", Val::Num(now - last_soft_wake_ago_ms));
+            h.conversations.insert("group:42".into(), conv);
+            let mut store = InMemoryMemoryCardStore::new();
+            h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now)
+                .decision
+        };
+        assert_eq!(run(20.0 * 60.0 * 1000.0), Decision::Ingest);
+        assert!(matches!(
+            run(31.0 * 60.0 * 1000.0),
+            Decision::Wake { reason } if reason == "probability"
+        ));
     }
 
     /// 深记忆要真的进唤醒提示：相关事实与人物画像都在 memory_card 之后。
@@ -3386,7 +3445,11 @@ mod tests {
     }
 
     /// 小时上限用完之后，即便冷却已过、骰子也会中，也不能再插话。
-    /// 变异：去掉 `interject_blocked` 的计数，这条会 Wake probability。
+    /// 变异：把 `INTERJECT_PER_HOUR` 改回 4，或去掉 `interject_blocked` 的
+    /// 计数，这条会 Wake probability。
+    ///
+    /// 夹具故意写死「1 条」而不是用 `INTERJECT_PER_HOUR` 造：拿常量当夹具，
+    /// 常量一改夹具跟着改，这条用例就永远绿了（2026-11-13 变异验证抓到过）。
     #[test]
     fn hourly_interject_cap_blocks_another_chime() {
         let mut h = host(vec![0.0]);
@@ -3397,11 +3460,7 @@ mod tests {
         conv.set("bootstrapSent", Val::Bool(true));
         conv.set(
             "interjectTimes",
-            Val::Arr(
-                (0..crate::constants::INTERJECT_PER_HOUR)
-                    .map(|index| Val::Num(now - 30.0 * 60.0 * 1000.0 + index as f64 * 1_000.0))
-                    .collect(),
-            ),
+            Val::Arr(vec![Val::Num(now - 50.0 * 60.0 * 1000.0)]),
         );
         h.conversations.insert("group:42".into(), conv);
         let report = h.handle_message(&msg(Kind::Group, 10002, "乙", "随便聊聊"), &mut store, now);

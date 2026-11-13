@@ -230,6 +230,17 @@ impl AddressMatcher {
             .any(|kw| lower.contains(&kw.to_lowercase()))
     }
 
+    /// 群聊里 `question` 用的判据：只认「你/您 + 紧贴的谓语」（“你觉得呢”
+    /// “你能不能上这个控制台”）。
+    ///
+    /// 比 [`is_direct_you`] 还窄一档，故意不含 `must_reply_keywords`（“在吗”）
+    /// 与短 nudge（“人呢”“说话啊”）：这两类在群里多半是在问别人，线上
+    /// 2026-11-13 也见过「还在吗」把她叫醒、她接一句才发现不是在问她。
+    /// 真要叫她，@ 与名字两条硬通道仍然在。
+    pub fn is_question_for_her(&self, text: &Val) -> bool {
+        js::test(&DIRECT_YOU_RE, &text.to_string_or_empty().to_lowercase())
+    }
+
     /// `evaluateWakeTriggerV2` — surfcore `src/bridge.js:13280`. Returns the
     /// wake reason, or `None` when the message should not wake the agent.
     /// `triggers` is `st.wakeConfig.triggers`; `event` the OneBot event;
@@ -253,17 +264,23 @@ impl AddressMatcher {
         if tr.get("anyMessage").truthy() && !large {
             return Some("anyMessage".into());
         }
-        if tr.get("atMention").truthy() {
-            let self_id = event.get("self_id").or(&Val::str("")).to_js_string();
-            let at_self = event.get("message").as_array().is_some_and(|segs| {
-                segs.iter().any(|s| {
-                    s.get("type").as_str() == Some("at")
-                        && s.get("data").get("qq").to_js_string() == self_id
+        // @ 段一次扫完：`at_self` 是「叫她」，`at_other` 是「这条消息在 @ 别人」。
+        // 后者对 question 很重要——2026-11-13 线上「Sir 哥 你那个店铺有推荐吗」
+        // 就是在问另一个人，旧判据却当成在问她。
+        let self_id = event.get("self_id").or(&Val::str("")).to_js_string();
+        let at_segments = event.get("message").as_array();
+        let at_mentioned = |wanted_self: bool| {
+            at_segments.is_some_and(|segs| {
+                segs.iter().any(|segment| {
+                    segment.get("type").as_str() == Some("at")
+                        && (segment.get("data").get("qq").to_js_string() == self_id) == wanted_self
                 })
-            });
-            if at_self || quote_target_is_self {
-                return Some("atMention".into());
-            }
+            })
+        };
+        let at_self = at_mentioned(true);
+        let at_other = at_mentioned(false);
+        if tr.get("atMention").truthy() && (at_self || quote_target_is_self) {
+            return Some("atMention".into());
         }
         if tr.get("nameMention").truthy() && !self_nickname.is_empty() {
             let lower = plain.to_string_or_empty().to_lowercase();
@@ -290,7 +307,14 @@ impl AddressMatcher {
                 }
             }
         }
-        if !large && tr.get("question").truthy() && self.is_directed_at_ai(plain) {
+        // 小群也不再拿「你…吗」当叫她。线上 2026-11-13 群 641996763 一天里
+        // 5 次 question 唤醒全是误判（「你有懂的大佬吗」「气的不会被查吗」
+        // 「Sir 哥 你那个店铺有推荐吗」「你怎么喜欢上这玩意了」「你直接去搜
+        // 库拜来就有了」），群友当场说「咋老插话呢」。判据换成只认「你/您 +
+        // 紧贴谓语」（见 [`AddressMatcher::is_question_for_her`]），并且这条
+        // 消息 @ 了别人时一律不算。只是被「提到」（AI/机器人/模型）而没叫她
+        // 的句子，也不再叫醒她。
+        if !large && tr.get("question").truthy() && !at_other && self.is_question_for_her(plain) {
             return Some("question".into());
         }
         if let Some(ids) = tr.get("speakerIds").as_array().filter(|i| !i.is_empty()) {
