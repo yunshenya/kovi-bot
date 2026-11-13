@@ -1,0 +1,7 @@
+node_modules/
+auth/
+api-token
+goal.json
+actions.jsonl
+*.log
+.env

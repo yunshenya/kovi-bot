@@ -1,0 +1,16 @@
+{
+  "name": "mc-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "芸汐的 Minecraft 具身后端：以真实玩家身份进服，暴露 state/action 给 kovi-bot",
+  "type": "module",
+  "scripts": {
+    "start": "node agent.js",
+    "login": "node login.js"
+  },
+  "dependencies": {
+    "mineflayer": "^4.39.0",
+    "mineflayer-collectblock": "^1.6.0",
+    "mineflayer-pathfinder": "^2.4.5"
+  }
+}

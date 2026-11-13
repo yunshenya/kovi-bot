@@ -1,0 +1,24 @@
+[Unit]
+Description=Minecraft embodied agent (mineflayer) for kovi-bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/mc-agent
+EnvironmentFile=/home/ubuntu/.mc-agent/env
+ExecStart=/opt/node/bin/node agent.js
+Restart=always
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/mc-agent /home/ubuntu/.mc-agent
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
