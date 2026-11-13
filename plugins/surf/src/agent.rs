@@ -117,6 +117,11 @@ pub struct ChatMessage {
 pub struct CompletionRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<Value>,
+    /// 本轮允许的输出上限；`None` 表示交给网关的默认值。
+    ///
+    /// 只有 tick 回合会填：这一轮不该写出长文本，压到
+    /// [`turn_guard::TICK_MAX_OUTPUT_TOKENS`] 才能真正限制住。
+    pub max_output_tokens: Option<u32>,
 }
 
 pub trait Completer: Send {
@@ -157,6 +162,10 @@ pub struct AgentOptions {
     pub max_repeated_errors: f64,
     /// 电话模式：只暴露挂断工具，避免聊天工具混进通话。
     pub call_mode: bool,
+    /// 游戏内自主决策回合（tick）：只暴露 `mc_bot_*` 动作工具，最多执行一个
+    /// 动作，输出压到 [`turn_guard::TICK_MAX_OUTPUT_TOKENS`]，文本不进 QQ。
+    /// 这一轮不跟人说话（`qq_*` 一律不执行），也不计入 no-action 次数。
+    pub tick_mode: bool,
 }
 
 impl Default for AgentOptions {
@@ -165,6 +174,7 @@ impl Default for AgentOptions {
             max_steps: turn_guard::DEFAULT_MAX_STEPS,
             max_repeated_errors: turn_guard::DEFAULT_MAX_REPEATED_ERRORS,
             call_mode: false,
+            tick_mode: false,
         }
     }
 }
@@ -243,6 +253,8 @@ struct Drive {
     /// on that message, not on a history turn or a reminder.
     wake_user: Option<usize>,
     call_mode: bool,
+    /// 游戏内自主决策回合。见 [`AgentOptions::tick_mode`]。
+    tick_mode: bool,
     /// The wake was abandoned before the model ran because preparing it took
     /// too long; `finish_drive` must not count it as a no-action turn.
     stale: bool,
@@ -369,11 +381,14 @@ async fn begin_run_with_budget<Q: QqPort>(
     // the turn for two minutes while the group moves on (2026-11-06 19:50:
     // one image timeout made her answer a message 30+ lines above).
     let started = Instant::now();
-    // Resolve quoted bodies into the stored messages first: the turns below
-    // render them inline, so the model never has to read a JSON side channel.
-    let _ = tokio::time::timeout(budget.quote, tools::enrich_quoted_summaries(host, qq, key)).await;
+    // tick 回合没有人在等她回话：不解析引用、不预载图片。这两步都是网络
+    // I/O，而「这轮太旧了」那道软放弃对她毫无意义——晚两秒决定挖不挖树没有代价。
+    if !options.tick_mode {
+        let _ =
+            tokio::time::timeout(budget.quote, tools::enrich_quoted_summaries(host, qq, key)).await;
+    }
     let mut images_dropped = false;
-    let wake_images = if host.cfg.attach_inbound_images {
+    let wake_images = if host.cfg.attach_inbound_images && !options.tick_mode {
         // 图片只是锦上添花：拉不下来就得丢图继续，不能把整轮判死。
         // 2026-11-12 09:44 群 784469488：一条 @ 被十分钟前的两张旧图拖到
         // 4s 预算用尽，整轮算 stale，直呼再也没有回。
@@ -405,7 +420,7 @@ async fn begin_run_with_budget<Q: QqPort>(
     if images_dropped {
         tracing::warn!("[surf] {key} 图片预载没在预算内取全，本轮按无图继续");
     }
-    if started.elapsed() >= budget.stale_after {
+    if !options.tick_mode && started.elapsed() >= budget.stale_after {
         if let Some(st) = host.conversations.get_mut(key) {
             st.set("wakeAttachedImageMessageIds", Val::Arr(vec![]));
         }
@@ -413,7 +428,7 @@ async fn begin_run_with_budget<Q: QqPort>(
             "[surf] {key} 唤醒准备耗时 {:?}，放弃本轮等新消息",
             started.elapsed()
         );
-        return stale_loop(key, session_id, guard, options.call_mode);
+        return stale_loop(key, session_id, guard, options.call_mode, options.tick_mode);
     }
     let image_message_ids: HashSet<String> = wake_images
         .iter()
@@ -501,7 +516,9 @@ async fn begin_run_with_budget<Q: QqPort>(
     // and the model answered in prose without calling a send tool
     // (production 2026-11-04 15:35: the owner got no reply at all).
     messages.push(system_message(&runtime));
-    if chat.current.is_empty() {
+    // 「本轮没有新消息，你可以接着说」是 QQ 闲聊的引导语；tick 回合已经在卡里
+    // 说明了这是游戏内决策，再叠一句会让她以为该回 QQ。
+    if chat.current.is_empty() && !options.tick_mode {
         messages.push(system_message(&chat.tick));
     }
     LiveLoop {
@@ -522,6 +539,7 @@ async fn begin_run_with_budget<Q: QqPort>(
             sent: false,
             wake_user,
             call_mode: options.call_mode,
+            tick_mode: options.tick_mode,
             stale: false,
         },
     }
@@ -530,7 +548,13 @@ async fn begin_run_with_budget<Q: QqPort>(
 /// A wake that gave up during preparation. It still needs a `LiveLoop` so the
 /// caller's `prep_turn` can run `finish_drive` (clear agentBusy, release the
 /// guard) without asking the model anything.
-fn stale_loop(key: &str, session_id: String, guard: TurnGuard, call_mode: bool) -> LiveLoop {
+fn stale_loop(
+    key: &str,
+    session_id: String,
+    guard: TurnGuard,
+    call_mode: bool,
+    tick_mode: bool,
+) -> LiveLoop {
     LiveLoop {
         state: Drive {
             key: key.to_string(),
@@ -549,6 +573,7 @@ fn stale_loop(key: &str, session_id: String, guard: TurnGuard, call_mode: bool) 
             sent: false,
             wake_user: None,
             call_mode,
+            tick_mode,
             stale: true,
         },
     }
@@ -587,13 +612,25 @@ pub async fn prep_turn<Q: QqPort>(
     if live.state.halt || live.state.closed {
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
+    // tick 回合只做一件事：模型给出一个动作，工具跑完就收工，不再回头问它
+    // 「还要不要做别的」。这是需求里「一次只允许一个工具调用」的硬保证——
+    // 提示词说的可以被忽略，这里不能。
+    if live.state.tick_mode && live.state.steps >= 1 {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
     let request = CompletionRequest {
         messages: live.state.messages.clone(),
-        tools: if live.state.call_mode {
+        tools: if live.state.tick_mode {
+            tools::tick_tool_specs()
+        } else if live.state.call_mode {
             tools::call_tool_specs()
         } else {
             tools::tool_specs()
         },
+        max_output_tokens: live
+            .state
+            .tick_mode
+            .then_some(turn_guard::TICK_MAX_OUTPUT_TOKENS),
     };
     TurnPrep::NeedCompletion {
         request,
@@ -613,7 +650,7 @@ pub async fn absorb_completion<Q: QqPort>(
     // Shared-port loops (tests / `run`) spent wake budget during begin_run;
     // switch so qq_get_message_images can still fetch the current message.
     qq.prefer_tool_image_budget();
-    let completion = match completion {
+    let mut completion = match completion {
         Ok(completion) => completion,
         Err(error) => {
             record_turn(host, &live.state.key, now, &error, &[], None);
@@ -621,6 +658,18 @@ pub async fn absorb_completion<Q: QqPort>(
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
     };
+    // tick 回合只做一个动作。模型有时一次给好几个调用；被丢掉的那些不会有
+    // tool 结果，留在 assistant 消息里就是协议错误，所以从源头只留第一个。
+    if live.state.tick_mode && completion.tool_calls.len() > 1 {
+        let kept = completion.tool_calls[0].name.clone();
+        let dropped = completion.tool_calls.len() - 1;
+        tracing::info!(
+            "[surf] {} tick 回合给了 {} 个工具调用，只执行第一个（{kept}），丢掉 {dropped} 个",
+            live.state.key,
+            dropped + 1
+        );
+        completion.tool_calls.truncate(1);
+    }
     live.state.steps += 1;
     live.state.step_no += 1.0;
     live.state.text = completion.content.clone();
@@ -662,6 +711,11 @@ pub async fn absorb_completion<Q: QqPort>(
     }
     if completion.tool_calls.is_empty() {
         if live.state.closed {
+            return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+        }
+        // tick 回合的正文是她的思考，不是台词：说与不说只由 `mc_bot_chat` 决定
+        // （需求 §九.1）。这里既不发给 QQ、也不 ack 未读——这轮没跟人说话。
+        if live.state.tick_mode {
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
         // 文本就是她说的话：本轮还没发过、文本非空，就按正常发送路径发出去。
@@ -757,16 +811,15 @@ async fn drain_pending<Q: QqPort>(
     while !state.pending_tools.is_empty() {
         let call = state.pending_tools.remove(0);
         log_call(host, &state.key, &state.session_id, &call, now);
-        let outcome = tools::invoke_with_store(
-            host,
-            store,
-            qq,
-            &call.name,
-            &call.arguments,
-            now,
-            state.call_mode,
-        )
-        .await;
+        let mode = if state.tick_mode {
+            tools::TurnMode::Tick
+        } else if state.call_mode {
+            tools::TurnMode::Call
+        } else {
+            tools::TurnMode::Chat
+        };
+        let outcome =
+            tools::invoke_with_store(host, store, qq, &call.name, &call.arguments, now, mode).await;
         if let Some(until) = outcome.defer_until {
             state.parked_call = Some(call);
             return Some(until);
@@ -866,8 +919,16 @@ async fn send_text_reply<Q: QqPort>(
         return false;
     }
     let args = serde_json::json!({"key": key, "token": token, "messages": text});
-    let outcome =
-        tools::invoke_with_store(host, store, qq, "qq_send_message", &args, now, false).await;
+    let outcome = tools::invoke_with_store(
+        host,
+        store,
+        qq,
+        "qq_send_message",
+        &args,
+        now,
+        tools::TurnMode::Chat,
+    )
+    .await;
     !outcome.is_error && outcome.value.get("sent").to_number() > 0.0
 }
 
@@ -953,7 +1014,9 @@ fn absorb_tool_images(
 }
 
 fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {
-    if !state.stale {
+    // tick 回合不是「她被叫醒却没动静」：不挖树、不走路都是合法决定，
+    // 不能让它在 QQ 的 no-action 计数里积累成「她一直不理人」。
+    if !state.stale && !state.tick_mode {
         finish_no_action(host, &state.key, now, state.closed);
     }
     if let Some(st) = host.conversations.get_mut(&state.key) {
@@ -1174,7 +1237,7 @@ mod tests {
     use super::*;
     use crate::inbound::{Host, HostCfg};
     use crate::persona::RolePack;
-    use crate::qq_port::NoQq;
+    use crate::qq_port::{MapPort, NoQq};
     use crate::rng::SeqRng;
     use crate::rollout::RolloutStage;
     use crate::runtime::{Decision, InboundMessage, Kind};
@@ -1793,5 +1856,249 @@ mod tests {
         let line = host.ledger.last().expect("应记一笔");
         assert!(!line.get("estimated").is_true(), "{line:?}");
         assert!(host.cfg.daily_cost_cny > 0.0);
+    }
+
+    // ── 游戏内自主决策（tick）回合 ─────────────────────────────────────
+    //
+    // 这一档的共同前提：tick 回合不是 QQ 对话。它只给游戏动作工具、只做一个
+    // 动作、不发 QQ、也不进「她一直不理人」的计数。
+
+    fn tick_options() -> AgentOptions {
+        AgentOptions {
+            tick_mode: true,
+            ..AgentOptions::default()
+        }
+    }
+
+    fn empty_completion() -> Completion {
+        Completion {
+            content: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".into()),
+            usage: None,
+            model: "deepseek-flash".into(),
+        }
+    }
+
+    /// tick 回合只给游戏动作工具，并把输出压到 200 token。
+    ///
+    /// Mutation: `prep_turn` 的 tick 分支退回 `tool_specs()` → 名单里出现
+    /// `qq_*` → red；`max_output_tokens` 改成 `None` → red。
+    #[tokio::test]
+    async fn tick_turn_offers_only_mc_action_tools_and_caps_output() {
+        let mut host = host();
+        let key = "private:10001";
+        let now = 1_793_000_000_000.0;
+        host.conversations.insert(
+            key.into(),
+            conversation(&host, vec![], vec![], "gameTick", now),
+        );
+        let live = begin_run(
+            &mut host,
+            key,
+            "【游戏内自主决策】",
+            &mut NoQq,
+            now,
+            tick_options(),
+        )
+        .await;
+        let prep = prep_turn(
+            &mut host,
+            &mut InMemoryMemoryCardStore::new(),
+            &mut NoQq,
+            live,
+            now,
+        )
+        .await;
+        let TurnPrep::NeedCompletion { request, .. } = prep else {
+            panic!("expected NeedCompletion before any model call");
+        };
+        let names: Vec<&str> = request
+            .tools
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "mc_bot_chat",
+                "mc_bot_goto",
+                "mc_bot_follow",
+                "mc_bot_mine",
+                "mc_bot_stop",
+                "mc_bot_goal",
+            ],
+            "tick 回合的工具集只该有游戏动作：{names:?}"
+        );
+        assert_eq!(
+            request.max_output_tokens,
+            Some(turn_guard::TICK_MAX_OUTPUT_TOKENS)
+        );
+        // 「本轮没有新消息，你可以接着说」是 QQ 闲聊的引导语，不能叠在情境卡后面。
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|message| message.content.contains("本轮没有新消息")),
+            "tick 回合不该带 QQ 闲聊引导语"
+        );
+    }
+
+    /// tick 回合做多一个动作就收工，不会回头再要一次 completion。
+    ///
+    /// Mutation: 去掉 `prep_turn` 里 `tick_mode && steps >= 1` 的早收尾 →
+    /// Scripted 会给出第二轮（空）completion，`report.steps` 变 2 → red。
+    #[tokio::test]
+    async fn tick_turn_runs_at_most_one_action() {
+        let mut host = host();
+        let key = "private:10001";
+        let now = 1_793_000_000_000.0;
+        host.conversations.insert(
+            key.into(),
+            conversation(&host, vec![], vec![], "gameTick", now),
+        );
+        let mut completer = Scripted {
+            turns: vec![Completion {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "t1".into(),
+                    name: "mc_bot_stop".into(),
+                    arguments: serde_json::json!({"key": key, "token": "t"}),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            }],
+        };
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let report = run(
+            &mut host,
+            &mut store,
+            key,
+            "【游戏内自主决策】",
+            &mut completer,
+            &mut port,
+            now,
+            tick_options(),
+        )
+        .await
+        .expect_done();
+        assert_eq!(report.steps, 1, "tick 回合不该再要第二次 completion");
+    }
+
+    /// 卡里的决策正文是她的思考，不是台词：不发 QQ、也不进暂存。
+    ///
+    /// Mutation: 去掉 `absorb_completion` 里空 tool_calls 的 tick 早退 →
+    /// 正文走 `send_text_reply` → `port.sent` 非空 → red。
+    #[tokio::test]
+    async fn tick_turn_keeps_its_thinking_out_of_qq() {
+        let mut host = host();
+        let key = "private:10001";
+        let now = 1_793_000_000_000.0;
+        host.conversations.insert(
+            key.into(),
+            conversation(&host, vec![], vec![], "gameTick", now),
+        );
+        let mut completer = Scripted {
+            turns: vec![Completion {
+                // 不是纯括号的思考：换成「（…）」会被 sanitize_reply_text 判成
+                // 舞台说明直接丢掉，那样即使实现退化成「发到 QQ」也看不出来。
+                content: "天快黑了，先回去。".into(),
+                ..empty_completion()
+            }],
+        };
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        run(
+            &mut host,
+            &mut store,
+            key,
+            "【游戏内自主决策】",
+            &mut completer,
+            &mut port,
+            now,
+            tick_options(),
+        )
+        .await
+        .expect_done();
+        assert!(port.sent.is_empty(), "{:?}", port.sent);
+        let st = host.conversations.get(key).unwrap();
+        assert!(
+            st.get("heldOutbound")
+                .as_array()
+                .is_none_or(|held| held.is_empty()),
+            "tick 的正文不该进暂存发送"
+        );
+    }
+
+    /// tick 回合不推进 QQ 的 no-action 计数（对照组证明这个计数器还在动）。
+    ///
+    /// Mutation: `finish_drive` 去掉 `!state.tick_mode` → tick 也 +1 → red。
+    #[tokio::test]
+    async fn tick_turn_does_not_count_as_an_ignored_wake() {
+        let mut host = host();
+        let key = "private:10001";
+        let now = 1_793_000_000_000.0;
+        host.conversations.insert(
+            key.into(),
+            conversation(&host, vec![], vec![], "gameTick", now),
+        );
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut port = MapPort::default();
+        let mut tick = Scripted {
+            turns: vec![empty_completion()],
+        };
+        run(
+            &mut host,
+            &mut store,
+            key,
+            "【游戏内自主决策】",
+            &mut tick,
+            &mut port,
+            now,
+            tick_options(),
+        )
+        .await
+        .expect_done();
+        let count = host
+            .conversations
+            .get(key)
+            .unwrap()
+            .get("wakeConfig")
+            .get("noActionCount")
+            .to_number();
+        assert_eq!(count, 0.0, "tick 回合不该算作「被叫醒却没动静」");
+
+        // 对照组：普通回合同样什么都没做，计数就该 +1。
+        let mut idle = Scripted {
+            turns: vec![empty_completion()],
+        };
+        run(
+            &mut host,
+            &mut store,
+            key,
+            "唤醒上下文",
+            &mut idle,
+            &mut port,
+            now + 1.0,
+            AgentOptions::default(),
+        )
+        .await
+        .expect_done();
+        let count = host
+            .conversations
+            .get(key)
+            .unwrap()
+            .get("wakeConfig")
+            .get("noActionCount")
+            .to_number();
+        assert_eq!(count, 1.0, "普通回合的空转仍要计数");
     }
 }

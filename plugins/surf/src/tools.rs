@@ -132,6 +132,38 @@ pub fn call_tool_specs() -> Vec<Value> {
     vec![spec(CALL_HANGUP_TOOL)]
 }
 
+/// 游戏内自主决策回合（tick）的工具集：只有会改变游戏世界的动作。
+///
+/// 不给 `mc_bot_status`（情境卡里已经写好状态，再查一遍等于白花一次往返），
+/// 也不给任何 `qq_*`——这一轮不跟人说话，说与不说只由 `mc_bot_chat` 决定。
+pub fn tick_tool_specs() -> Vec<Value> {
+    crate::mc::MC_WRITE_TOOLS
+        .iter()
+        .map(|name| spec(name))
+        .collect()
+}
+
+/// tick 回合的工具闸门（`dispatch` 在 tick 模式下先过这一道）。
+///
+/// 工具集已经收窄，但模型仍可能硬调名单外的名字；到这一层必须拒绝，
+/// 否则「这轮不许发 QQ / 不许查状态」就只靠提示词，等于没有。
+pub fn tick_allows(name: &str) -> bool {
+    crate::mc::MC_WRITE_TOOLS.contains(&name)
+}
+
+/// 一轮里"能用哪些工具"的口径。三种模式互斥，用一个枚举而不是叠 bool：
+/// 叠成 `call_mode: bool, tick_mode: bool` 之后，迟早会出现两个都为真的
+/// 调用点，而那时没有任何编译错误提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnMode {
+    /// 普通 QQ 聊天回合。
+    Chat,
+    /// 电话回合：只给挂断。
+    Call,
+    /// 游戏内自主决策回合：只给 `mc_bot_*` 动作。
+    Tick,
+}
+
 pub fn tool_specs() -> Vec<Value> {
     let mut specs = Vec::new();
     for name in allowlist::SURFCORE_QQ_TOOLS {
@@ -725,7 +757,7 @@ pub async fn invoke<Q: QqPort>(
     args: &Value,
     now: f64,
 ) -> ToolOutcome {
-    dispatch(host, None, qq, raw_name, args, now, false).await
+    dispatch(host, None, qq, raw_name, args, now, TurnMode::Chat).await
 }
 
 /// 带记忆归档访问的分发入口。
@@ -739,9 +771,9 @@ pub async fn invoke_with_store<Q: QqPort>(
     raw_name: &str,
     args: &Value,
     now: f64,
-    call_mode: bool,
+    mode: TurnMode,
 ) -> ToolOutcome {
-    dispatch(host, Some(store), qq, raw_name, args, now, call_mode).await
+    dispatch(host, Some(store), qq, raw_name, args, now, mode).await
 }
 
 async fn hangup_call<Q: QqPort>(qq: &mut Q) -> ToolOutcome {
@@ -913,17 +945,32 @@ async fn dispatch<Q: QqPort>(
     raw_name: &str,
     args: &Value,
     now: f64,
-    call_mode: bool,
+    mode: TurnMode,
 ) -> ToolOutcome {
     let name = allowlist::canonical_name(raw_name);
     if !allowlist::is_allowed(name) {
         return ToolOutcome::err(allowlist::reject_tool(name));
     }
-    if call_mode && name != CALL_HANGUP_TOOL {
-        return ToolOutcome::err(format!(
-            "电话模式不支持工具 {}；要挂电话请调用 {}。",
-            name, CALL_HANGUP_TOOL
-        ));
+    match mode {
+        TurnMode::Call => {
+            if name != CALL_HANGUP_TOOL {
+                return ToolOutcome::err(format!(
+                    "电话模式不支持工具 {}；要挂电话请调用 {}。",
+                    name, CALL_HANGUP_TOOL
+                ));
+            }
+        }
+        // 游戏内自主决策回合只做游戏里的一个动作。工具集已经收窄；模型硬调
+        // 名单外的名字（qq_*、qq_wait_for_messages、mc_bot_status）到这里拒绝。
+        TurnMode::Tick => {
+            if !tick_allows(name) {
+                return ToolOutcome::err(format!(
+                    "游戏内自主决策回合只允许一个 mc_bot_* 动作（say/goto/follow/mine/stop/goal）；\
+                     {name} 不在这轮的工具里。这轮不跟人说话，也不要查状态。"
+                ));
+            }
+        }
+        TurnMode::Chat => {}
     }
     if let Some(detail) = args.get(BAD_ARGUMENTS_KEY).and_then(Value::as_str) {
         return ToolOutcome::err(format!(
@@ -942,7 +989,8 @@ async fn dispatch<Q: QqPort>(
         | crate::mc::MC_GOTO_TOOL
         | crate::mc::MC_FOLLOW_TOOL
         | crate::mc::MC_MINE_TOOL
-        | crate::mc::MC_STOP_TOOL => mc_tool(host, name, &args).await,
+        | crate::mc::MC_STOP_TOOL
+        | crate::mc::MC_GOAL_TOOL => mc_tool(host, name, &args).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -7768,6 +7816,76 @@ mod tests {
         .await;
         assert!(!out.is_error, "{:?}", out.value);
         assert_eq!(out.value.get("group").to_string_or_empty(), "group:42");
+    }
+
+    /// tick 回合的工具集只有游戏动作：没有 `qq_*`，也没有 `mc_bot_status`
+    /// （卡里已经写好状态）。
+    ///
+    /// Mutation: 把 `tick_tool_specs` 改成 `tool_specs()` → 名单里出现
+    /// `qq_send_message` / `mc_bot_status` → red。
+    #[test]
+    fn tick_mode_offers_only_mc_actions() {
+        let specs = super::tick_tool_specs();
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "mc_bot_chat",
+                "mc_bot_goto",
+                "mc_bot_follow",
+                "mc_bot_mine",
+                "mc_bot_stop",
+                "mc_bot_goal",
+            ]
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("qq_") || *name == crate::mc::MC_STATUS_TOOL),
+            "tick 回合不该给 QQ 工具或状态查询：{names:?}"
+        );
+    }
+
+    /// 就算模型硬调名单外的工具，tick 回合也在分发层拒绝。
+    ///
+    /// Mutation: 去掉 `dispatch` 里的 `TurnMode::Tick` 分支 → 这条
+    /// `qq_send_message` 会照常发出（`port.sent` 非空）→ red。
+    #[tokio::test]
+    async fn tick_mode_refuses_qq_tools_at_dispatch() {
+        let mut host = host();
+        let mut store = crate::store::memory::InMemoryMemoryCardStore::new();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let args = serde_json::json!({
+            "key": "group:42",
+            "token": "t",
+            "messages": ["tick 不该发这句"]
+        });
+        let out = super::invoke_with_store(
+            &mut host,
+            &mut store,
+            &mut port,
+            "qq_send_message",
+            &args,
+            1_793_000_000_000.0,
+            super::TurnMode::Tick,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("只允许一个 mc_bot_* 动作"),
+            "{:?}",
+            out.value
+        );
+        assert!(port.sent.is_empty(), "{:?}", port.sent);
     }
 }
 

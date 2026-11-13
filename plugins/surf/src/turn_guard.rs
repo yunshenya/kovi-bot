@@ -20,6 +20,12 @@ pub const DEFAULT_MAX_REPEATED_ERRORS: f64 = 3.0;
 /// Fingerprint length cap. surfcore `src/turn-guard.js:32`.
 pub const ERROR_FINGERPRINT_MAX: usize = 240;
 
+/// 游戏内自主决策回合（tick）的输出上限。
+///
+/// 这一轮只够「一个工具调用 + 一句台词」：让她做决定，不是写独白。
+/// 200 是需求给定的硬上限（`docs/mc-brain.md` §四）。
+pub const TICK_MAX_OUTPUT_TOKENS: u32 = 200;
+
 /// Expected business rejections (do not count as repeated errors).
 /// surfcore `src/turn-guard.js:20`.
 static EXPECTED_REJECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
