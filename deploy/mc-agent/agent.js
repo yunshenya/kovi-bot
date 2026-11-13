@@ -1275,6 +1275,22 @@ async function stepBuild(g) {
     saveGoal(goal)
     return
   }
+  // 建造不走寻路：3×3 的小屋，站到中间就够得着所有格子；够不着就走两步。
+  // （这台服务器上 pathfinder 的 goto 对 3–4 格的目标也经常 20 秒超时，
+  //  但裸前进 walk 是好用的。）
+  const center = new Vec3(g.x + (g.w - 1) / 2, g.y, g.z + (g.d - 1) / 2)
+  if (bot.entity.position.distanceTo(center) > g.w) {
+    await goNear(center, 6)
+  }
+  const targetVec = new Vec3(missing.cell.x, missing.cell.y, missing.cell.z)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (bot.entity.position.distanceTo(targetVec) <= 4.4) break
+    await bot.lookAt(targetVec.offset(0, 1, 0), true)
+    bot.setControlState('forward', true)
+    await new Promise((r) => setTimeout(r, 600))
+    bot.setControlState('forward', false)
+    await new Promise((r) => setTimeout(r, 200))
+  }
   await placeAt(g.block, missing.cell.x, missing.cell.y, missing.cell.z)
   saveGoal(goal)
 }
