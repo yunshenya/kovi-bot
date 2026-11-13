@@ -999,6 +999,12 @@ async fn deliver_screenshot<Q: QqPort>(
         );
     }
     let bytes = base64.len() * 3 / 4;
+    // 审计里写清是哪一张：第一人称画面和俯视地形图是两种东西，别混成"俯视图"。
+    let label = if value.get("mode").and_then(|v| v.as_str()).unwrap_or("view") == "map" {
+        "俯视地形图"
+    } else {
+        "第一人称画面"
+    };
     let name = value
         .get("path")
         .and_then(|v| v.as_str())
@@ -1018,7 +1024,7 @@ async fn deliver_screenshot<Q: QqPort>(
                 .with("key", key)
                 .with("kind", "mc_screenshot")
                 .with("status", "sent")
-                .with("detail", format!("俯视图 {bytes} 字节"));
+                .with("detail", format!("{label} {bytes} 字节"));
             if let Some(id) = message_id {
                 row.set("messageId", Val::Num(id as f64));
             }
@@ -8569,11 +8575,47 @@ mod tests {
             out.value
         );
         assert!(out.value.get("sent").truthy(), "{:?}", out.value);
+        let audit = host
+            .audits
+            .iter()
+            .find(|(stream, row)| {
+                *stream == "sends"
+                    && row.get("kind").as_str() == Some("mc_screenshot")
+                    && row.get("status").as_str() == Some("sent")
+            })
+            .map(|(_, row)| row.clone())
+            .expect("发图要写 sends 审计");
         assert!(
-            host.audits.iter().any(|(stream, row)| *stream == "sends"
-                && row.get("kind").as_str() == Some("mc_screenshot")
-                && row.get("status").as_str() == Some("sent")),
-            "发图要写 sends 审计"
+            audit
+                .get("detail")
+                .as_str()
+                .unwrap_or("")
+                .contains("第一人称"),
+            "审计要写清是哪一种图：{:?}",
+            audit.get("detail")
+        );
+
+        // mode=map 时文案要跟着变，别永远写"第一人称画面"
+        let map_value =
+            serde_json::json!({ "path": "shot-map.png", "mode": "map", "base64": "AAAA" });
+        let mut port2 = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let _ = super::deliver_screenshot(&mut host, &mut port2, "private:10001", &map_value).await;
+        let last = host
+            .audits
+            .iter()
+            .filter(|(stream, row)| {
+                *stream == "sends" && row.get("kind").as_str() == Some("mc_screenshot")
+            })
+            .last()
+            .map(|(_, row)| row.clone())
+            .expect("第二次发图也要写审计");
+        assert!(
+            last.get("detail").as_str().unwrap_or("").contains("俯视"),
+            "{:?}",
+            last.get("detail")
         );
     }
 
