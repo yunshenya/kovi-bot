@@ -315,7 +315,9 @@ export function createBrain(deps) {
     quota() {
       const window = this.tickStarts.slice(-SILENCE_WINDOW)
       if (!window.length) return { allowed: true, used: 0 }
-      const used = this.says.filter((at) => at >= window[0]).length
+      // 只留窗口内的开口记录：says 长期不剪会一直长。
+      this.says = this.says.filter((at) => at >= window[0])
+      const used = this.says.length
       return { allowed: used < SILENCE_QUOTA, used }
     },
 
