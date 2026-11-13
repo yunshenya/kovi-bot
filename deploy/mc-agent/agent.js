@@ -20,6 +20,7 @@ import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
 import { classifyFailure, recoveryFor, switchTo } from './recover.js'
+import { restAction, restUntil, shouldRest } from './rest.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
 import {
   MARKER_ANIMAL,
@@ -1631,6 +1632,11 @@ const PLAN_FILE = path.join(LOG_DIR, 'plan.json')
 let plan = null
 let planStepIndex = null
 let lastAutoGoalAt = 0
+// 休息：连续干活久了就停一会儿，别凌晨两点还在挖矿。
+let activeSince = 0
+let goalsDoneSinceRest = 0
+let restingUntil = 0
+let lastRestAt = 0
 // 最近死亡时间戳（保命判定用）：连续死两次就回家躲 3 分钟。
 const deaths = []
 // 走过的地方（每 5 秒记一次，只留 24 条）：换活时优先回到已验证可达的点。
@@ -1780,6 +1786,8 @@ async function stepGather(g) {
         goalFailures = 0
         saveGoal(null)
         setActivity('歇一会儿')
+        goalsDoneSinceRest++
+        if (!activeSince) activeSince = Date.now()
         note('goal_done', true, { block: g.block, done })
       } else {
         saveGoal(goal)
@@ -1916,6 +1924,33 @@ let goalStepping = false
 
 async function goalTick() {
   if (goalStepping) return
+  // ── 休息 ──
+  if (restingUntil && Date.now() < restingUntil) {
+    if (goal) {
+      goal = null
+      saveGoal(null)
+    }
+    return
+  }
+  if (restingUntil && Date.now() >= restingUntil) {
+    restingUntil = 0
+    lastRestAt = Date.now()
+    activeSince = Date.now()
+    goalsDoneSinceRest = 0
+    note('rest_over', true, {})
+  }
+  if (shouldRest({ activeSince, goalsDone: goalsDoneSinceRest, lastRestAt, now: Date.now() })) {
+    const action = restAction({ timeOfDay: bot && bot.time ? bot.time.timeOfDay : 0, hasBed: nearbyFacilities().includes('bed') })
+    restingUntil = restUntil(Date.now())
+    activeSince = 0
+    note('rest', true, { kind: action.kind, until: new Date(restingUntil).toISOString() })
+    setActivity(action.note)
+    if (action.kind === 'sleep' && !goal) {
+      const bed = bot.findBlock({ matching: bedBlockIds(), maxDistance: 16 })
+      if (bed) setGoal({ kind: 'sleep', note: action.note, done: 0, owner: false })
+    }
+    return
+  }
   // ── 计划推进 ──
   if (plan && planStepIndex !== null && !goal) {
     // 上一步的 goal 已经清掉 = 做完了
@@ -1962,6 +1997,7 @@ async function goalTick() {
     const choice = chooseIdleGoal({ state: summary(), seed: Math.floor(Date.now() / 1000) })
     const autoGoal = goalFromIdleChoice(choice, bot.entity.position)
     if (autoGoal) {
+      if (!activeSince) activeSince = Date.now()
       setGoal(withStandableY(autoGoal))
       note('auto_goal', true, { kind: autoGoal.kind, note: autoGoal.note || '' })
       setActivity(autoGoal.note || ('自己找活干：' + autoGoal.kind))
