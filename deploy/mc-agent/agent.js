@@ -172,8 +172,8 @@ async function doActionInner(body) {
       const x = Math.floor(Number(a.x)), y = Math.floor(Number(a.y)), z = Math.floor(Number(a.z))
       if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
       await withTimeout(new Promise((resolve, reject) => {
-        const onGoal = () => { bot.pathfinder.removeListener('goal_reached', onGoal); resolve() }
-        bot.pathfinder.once('goal_reached', onGoal)
+        const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
+        bot.once('goal_reached', onGoal)
         bot.pathfinder.setGoal(new goals.GoalBlock(x, y, z))
         setTimeout(() => reject(new Error('no path')), 60000)
       }), 65000, 'goto')
@@ -466,31 +466,39 @@ function pickInstinct() {
 async function stepGather(g) {
   const id = bot.registry.blocksByName[g.block]
   if (!id) throw new Error('unknown block: ' + g.block)
-  const found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 1 })
+  const found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 4 })
   if (!found.length) {
     // 附近没有目标方块：先出去找一片林子，别原地硬等。
     goal = { kind: 'explore' }
     saveGoal(goal)
     return
   }
-  const block = bot.blockAt(found[0])
-  if (!block) return
-  busy++
-  try {
-    await withTimeout(bot.collectBlock.collect(block, { ignoreNoPath: true }), 30000, 'autonomy-gather')
-  } finally {
-    busy--
+  let lastError = null
+  for (const pos of found) {
+    const block = bot.blockAt(pos)
+    if (!block) continue
+    busy++
+    try {
+      await withTimeout(bot.collectBlock.collect(block, { ignoreNoPath: true }), 20000, 'autonomy-gather')
+      g.done = (g.done || 0) + 1
+      if (g.done >= (g.count || 16)) goal = null
+      saveGoal(goal)
+      note('autonomy_gather', true, { block: g.block, done: g.done })
+      return
+    } catch (e) {
+      // 树冠上的方块可能够不着；换下一个候选，不要整步失败。
+      lastError = e
+    } finally {
+      busy--
+    }
   }
-  g.done = (g.done || 0) + 1
-  if (g.done >= (g.count || 16)) goal = null
-  saveGoal(goal)
-  note('autonomy_gather', true, { block: g.block, done: g.done })
+  throw lastError || new Error('no reachable block')
 }
 
 async function stepExplore() {
   const me = bot.entity.position
   const angle = Math.random() * Math.PI * 2
-  const dist = 16 + Math.random() * 24
+  const dist = 8 + Math.random() * 16
   const target = {
     x: Math.floor(me.x + Math.cos(angle) * dist),
     y: Math.floor(me.y),
@@ -499,11 +507,20 @@ async function stepExplore() {
   busy++
   try {
     await withTimeout(new Promise((resolve, reject) => {
-      const onGoal = () => { bot.pathfinder.removeListener('goal_reached', onGoal); resolve() }
-      bot.pathfinder.once('goal_reached', onGoal)
-      bot.pathfinder.setGoal(new goals.GoalNear(target.x, target.y, target.z, 2))
+      const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
+      bot.once('goal_reached', onGoal)
+      bot.pathfinder.setGoal(new goals.GoalXZ(target.x, target.z))
       setTimeout(() => reject(new Error('no path')), 30000)
     }), 32000, 'autonomy-explore')
+  } catch (e) {
+    // 卡在树/坑里时掉头往回走一小段（来路一定是通的），下一轮重新选点。
+    try {
+      await bot.look(bot.entity.yaw + Math.PI, 0, true)
+      bot.setControlState('forward', true)
+      bot.setControlState('jump', true)
+    } catch {}
+    setTimeout(() => { try { bot.clearControlStates() } catch {} }, 700)
+    throw e
   } finally {
     busy--
   }
