@@ -779,6 +779,9 @@ async function doActionInner(body) {
       return await sleepInBed()
     }
     case 'wake': {
+      // 没睡着的时候 bot.wake() 会抛 "already awake"——调用方只是想确保她是醒的，
+      // 这不是错误，也不该让一个 HTTP 请求变成进程崩溃。
+      if (!bot.isSleeping) return { woke: false, alreadyAwake: true }
       bot.wake()
       setActivity('起床')
       return { woke: true }
@@ -827,7 +830,15 @@ function readBody(req) {
   })
 }
 
-const server = http.createServer(async (req, res) => {
+// 一个坏请求不能让整只 bot 陪葬：任何未捕获的错误都只记一行日志。
+process.on('unhandledRejection', (reason) => {
+  console.error('UNHANDLED_REJECTION', reason && reason.message ? reason.message : String(reason))
+})
+process.on('uncaughtException', (error) => {
+  console.error('UNCAUGHT_EXCEPTION', error && error.stack ? error.stack.split('\n')[0] : String(error))
+})
+
+async function handle(req, res) {
   const auth = req.headers.authorization || ''
   if (auth !== 'Bearer ' + API_TOKEN) return json(res, 401, { ok: false, error: 'unauthorized' })
 
@@ -880,6 +891,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
   return json(res, 404, { ok: false, error: 'not found' })
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((error) => {
+    console.error('HTTP_HANDLER_ERROR', error && error.message ? error.message : String(error))
+    try {
+      if (!res.headersSent) json(res, 500, { ok: false, error: 'internal' })
+    } catch {}
+  })
 })
 
 server.listen(API_PORT, '127.0.0.1', () => console.log('AGENT_LISTEN', API_PORT))
