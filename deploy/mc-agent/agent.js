@@ -22,6 +22,10 @@ const API_PORT = Number(process.env.AGENT_PORT || 6097)
 const TOKEN_FILE = process.env.AGENT_TOKEN_FILE || path.join(process.env.HOME, '.mc-agent', 'api-token')
 const LOG_DIR = process.env.HOME + '/.mc-agent'
 const ACTION_LOG = path.join(LOG_DIR, 'actions.jsonl')
+// 重连退避：15s → 30s → 60s → 120s → 240s → 300s 封顶。
+const RECONNECT_BASE_MS = 15000
+const RECONNECT_MAX_MS = 300000
+let reconnectAttempts = 0
 
 fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 })
 fs.mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 })
@@ -90,6 +94,7 @@ function connect() {
   })
 
   bot.once('spawn', () => {
+    reconnectAttempts = 0
     note('spawn', true, bot.entity.position)
     console.log('SPAWN', JSON.stringify(bot.entity.position))
   })
@@ -119,8 +124,13 @@ function connect() {
   })
   bot.on('end', (reason) => {
     status.connected = false
-    console.error('END', JSON.stringify(reason))
-    setTimeout(connect, 15000)
+    // 被踢/掉线后不要每 15 秒硬撞一次：GriefPrevention 的 anti-spam 会给
+    // "太频繁的登录" 记分（LoginCooldownSeconds），服务器那边还有
+    // connection-throttle。指数退避到 5 分钟封顶，成功进服就清零。
+    const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS)
+    reconnectAttempts += 1
+    console.error('END', JSON.stringify(reason), 'reconnect in', delay + 'ms')
+    setTimeout(connect, delay)
   })
 }
 
