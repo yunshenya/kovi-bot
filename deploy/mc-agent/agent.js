@@ -104,6 +104,8 @@ function connect() {
     moves.canDig = false
     moves.allow1by1towers = false
     bot.pathfinder.setMovements(moves)
+    // 默认 5 秒对"目标格被占/绕路"这类情况太紧，放宽到 12 秒。
+    bot.pathfinder.thinkTimeout = 12000
     console.log('LOGIN', bot.username)
   })
 
@@ -294,11 +296,13 @@ async function goNear(point, range = 3) {
   // 用 pathfinder.goto：它会在到达时 resolve、找不到路时 reject（noPath），
   // 不用自己监听 goal_reached —— 那个事件是全局的，上一轮的到达事件会把
   // 这一轮的 promise 提前 resolve，于是"走到一半就开始放方块"。
-  const goal = new goals.GoalNear(
-    Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range,
-  )
+  const target = new Vec3(Math.floor(point.x), Math.floor(point.y), Math.floor(point.z))
+  // 已经在够得着的范围里就别让寻路器参与：目标格常常就是刚放下的方块，
+  // 对寻路器来说是"不可站立的位置"，GoalNear 会在里面空转直到 thinkTimeout。
+  if (bot.entity.position.distanceTo(target) <= Math.max(1, range - 0.5)) return
   resetMovements()
-  await withTimeout(bot.pathfinder.goto(goal), 30000, 'go-near')
+  const goal = new goals.GoalNear(target.x, target.y, target.z, range)
+  await withTimeout(bot.pathfinder.goto(goal), 20000, 'go-near')
 }
 
 /** 拿在手上并确认服务器已经认：equip 解析 ≠ heldItem 已更新。 */
