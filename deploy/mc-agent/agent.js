@@ -1924,7 +1924,27 @@ async function goalTick() {
     else if (goal.kind === 'build') await stepBuild(goal)
     else if (goal.kind === 'tunnel') await stepTunnel(goal)
     else if (goal.kind === 'farm') await stepFarm(goal)
-    else throw new Error('不认识的目标类型: ' + goal.kind)
+    // 计划里的 sleep / craft / explore：计划步骤走的是同一套执行器，必须有人接。
+    // 第一版没有这三支，计划第二步写着 sleep 就直接抛"不认识的目标类型"（实测三次）。
+    else if (goal.kind === 'sleep') {
+      const bed = bot.findBlock({ matching: bot.registry.blocksByName.white_bed ? [bot.registry.blocksByName.white_bed.id] : [], maxDistance: 16 })
+      if (!bed) throw new Error('附近 16 格没有床')
+      await goNear(bed.position, 2)
+      await withTimeout(bot.sleep(bed), 15000, 'goal-sleep')
+      goal = null
+      saveGoal(null)
+      note('goal_done', true, { kind: 'sleep' })
+    } else if (goal.kind === 'craft') {
+      await doAction({ action: 'craft', args: { item: goal.item, count: goal.count } })
+      goal = null
+      saveGoal(null)
+      note('goal_done', true, { kind: 'craft', item: goal.item })
+    } else if (goal.kind === 'explore' || goal.kind === 'goto') {
+      await goNear({ x: goal.x, y: goal.y, z: goal.z }, 3)
+      goal = null
+      saveGoal(null)
+      note('goal_done', true, { kind: goal.kind })
+    } else throw new Error('不认识的目标类型: ' + goal.kind)
   } catch (e) {
     // 睡着时做不了任何动作（服务端会拒绝），这不是"做不动"。
     // 她刚躺下、这一步在检查和放置之间跨过了入眠，也不该记一次失败。
