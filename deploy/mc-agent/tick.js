@@ -515,6 +515,11 @@ export function createBrain(deps) {
       if (deps.isBusy() || !deps.isConnected()) return
       const raw = deps.state()
       if (!raw || !raw.ok) return
+      // 长期目标还活着的时候不要插一脚：执行器就是她自己的手，正在按她的
+      // 意思一块块做；这时候再来一张 tick 卡，她会去钓鱼/睡觉/走开，把
+      // 执行器打断（实测：建到 9/23 时她去钓鱼，目标随即被标成做不动）。
+      // 目标卡住（stalled）时例外——那正是要她想个新办法的时刻。
+      if (raw.goal && !raw.goal.stalled) return
       this.inFlight = true
       try {
         const now = Date.now()
