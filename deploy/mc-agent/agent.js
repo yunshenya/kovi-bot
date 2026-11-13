@@ -11,6 +11,16 @@ import pathfinderPkg from 'mineflayer-pathfinder'
 const { pathfinder, Movements, goals } = pathfinderPkg
 import collectBlockPkg from 'mineflayer-collectblock'
 import { createBrain } from './tick.js'
+import {
+  MARKER_ANIMAL,
+  MARKER_HOSTILE,
+  MARKER_OTHER,
+  MARKER_PLAYER,
+  MARKER_SELF,
+  colorFor,
+  createCanvas,
+  shade,
+} from './map.js'
 const collectBlock = collectBlockPkg.plugin || collectBlockPkg.default || collectBlockPkg
 
 const HOST = process.env.MC_HOST || 'minecraft.yunshen.life'
@@ -22,6 +32,9 @@ const API_PORT = Number(process.env.AGENT_PORT || 6097)
 const TOKEN_FILE = process.env.AGENT_TOKEN_FILE || path.join(process.env.HOME, '.mc-agent', 'api-token')
 const LOG_DIR = process.env.HOME + '/.mc-agent'
 const ACTION_LOG = path.join(LOG_DIR, 'actions.jsonl')
+const SHOT_DIR = path.join(LOG_DIR, 'shots')
+const SHOT_SCALE = 8 // 每格 8 像素
+const SHOT_KEEP = 24 // 只留最近 24 张，别把磁盘堆满
 // 重连退避：15s → 30s → 60s → 120s → 240s → 300s 封顶。
 const RECONNECT_BASE_MS = 15000
 const RECONNECT_MAX_MS = 300000
@@ -63,6 +76,96 @@ function note(action, ok, detail) {
 // 人味延迟（需求 §九.4）：固定节奏的即时响应最像机器。
 function jitter(minMs, maxMs) {
   return new Promise((resolve) => setTimeout(resolve, minMs + Math.random() * (maxMs - minMs)))
+}
+
+const AIR_NAMES = new Set(['air', 'cave_air', 'void_air'])
+
+/**
+ * 把她身边的方块画成一张俯视图。
+ *
+ * 不是"渲染画面"——mineflayer 没有渲染器，她看到的是方块数据。这张图是
+ * 她的**真实视野**：脚下每一格的方块（含墙和家具）、周围的生物位置、她
+ * 自己朝哪儿。所以它能回答"你在干什么"，而且不含任何伪造的示意图。
+ */
+function renderShot(radius) {
+  const p = bot.entity.position
+  const cx = Math.floor(p.x)
+  const cy = Math.floor(p.y)
+  const cz = Math.floor(p.z)
+  const span = radius * 2 + 1
+  const size = span * SHOT_SCALE
+  const canvas = createCanvas(size, size, [18, 20, 26])
+  let blocks = 0
+  for (let dz = -radius; dz <= radius; dz++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      const ground = bot.blockAt(new Vec3(cx + dx, cy - 1, cz + dz))
+      const here = bot.blockAt(new Vec3(cx + dx, cy, cz + dz))
+      let color = [34, 36, 44] // 悬空/未加载
+      if (ground && !AIR_NAMES.has(ground.name)) {
+        color = colorFor(ground.name)
+        blocks++
+      }
+      // 脚这一层有实体方块：墙、家具、堆起来的方块，压暗叠上去
+      if (here && !AIR_NAMES.has(here.name) && here.boundingBox !== 'empty') {
+        color = shade(colorFor(here.name), -2)
+      }
+      canvas.fillRect((dx + radius) * SHOT_SCALE, (dz + radius) * SHOT_SCALE, SHOT_SCALE, SHOT_SCALE, color)
+    }
+  }
+
+  const marks = []
+  for (const entity of Object.values(bot.entities)) {
+    if (!entity || entity === bot.entity || !entity.position) continue
+    const dx = Math.round(entity.position.x) - cx
+    const dz = Math.round(entity.position.z) - cz
+    if (Math.abs(dx) > radius || Math.abs(dz) > radius) continue
+    const hostile = isHostile(entity)
+    const animal = entity.type === 'animal' || entity.kind === 'Passive mobs'
+    const color =
+      entity.type === 'player' ? MARKER_PLAYER : hostile ? MARKER_HOSTILE : animal ? MARKER_ANIMAL : MARKER_OTHER
+    const px = (dx + radius) * SHOT_SCALE + SHOT_SCALE / 2
+    const pz = (dz + radius) * SHOT_SCALE + SHOT_SCALE / 2
+    canvas.dot(px, pz, 3, color)
+    if (marks.length < 12) {
+      marks.push({
+        name: entity.name,
+        type: entity.type,
+        dx,
+        dz,
+        dy: Math.round(entity.position.y) - cy,
+        distance: Number(bot.entity.position.distanceTo(entity.position).toFixed(1)),
+      })
+    }
+  }
+
+  // 她自己：白色箭头指向朝向（MC 的前方 = (-sin yaw, -cos yaw)）
+  const center = radius * SHOT_SCALE + SHOT_SCALE / 2
+  const yaw = bot.entity.yaw || 0
+  const fx = -Math.sin(yaw)
+  const fz = -Math.cos(yaw)
+  canvas.triangle(
+    [center + fx * 7, center + fz * 7],
+    [center - fz * 5 - fx * 3, center + fx * 5 - fz * 3],
+    [center + fz * 5 - fx * 3, center - fx * 5 - fz * 3],
+    MARKER_SELF,
+  )
+
+  return { png: canvas.toPng(), size, blocks, marks, center: { x: cx, y: cy, z: cz } }
+}
+
+/** 只留最近 SHOT_KEEP 张，失败不影响本次截图。 */
+function pruneShots() {
+  try {
+    const files = fs
+      .readdirSync(SHOT_DIR)
+      .filter((name) => name.startsWith('shot-') && name.endsWith('.png'))
+      .sort()
+    for (const stale of files.slice(0, Math.max(0, files.length - SHOT_KEEP))) {
+      fs.unlinkSync(path.join(SHOT_DIR, stale))
+    }
+  } catch (e) {
+    console.error('PRUNE_SHOTS', e && e.message ? e.message : String(e))
+  }
 }
 
 function withTimeout(promise, ms, label) {
@@ -858,6 +961,27 @@ async function doActionInner(body) {
       const after = { ...pos() }
       return { before, after, moved: before.x !== after.x || before.z !== after.z,
         physics: bot.physicsEnabled, control: { ...bot.controlState } }
+    }
+    case 'screenshot': {
+      // 主人问"你在干嘛 / 你现在什么样"时用：画一张俯视图给他。
+      const radius = Math.max(4, Math.min(24, Number(a.radius || 16)))
+      const shot = renderShot(radius)
+      fs.mkdirSync(SHOT_DIR, { recursive: true })
+      const file = path.join(SHOT_DIR, 'shot-' + Date.now() + '.png')
+      fs.writeFileSync(file, shot.png, { mode: 0o644 })
+      pruneShots()
+      setActivity('拍身边的俯视图')
+      return {
+        path: file,
+        width: shot.size,
+        height: shot.size,
+        bytes: shot.png.length,
+        radius,
+        center: shot.center,
+        blocks: shot.blocks,
+        entities: shot.marks,
+        base64: shot.png.toString('base64'),
+      }
     }
     case 'debug_path': {
       // 诊断用：寻路到底卡在哪。返回寻路器算出来的路径与运行环境。
