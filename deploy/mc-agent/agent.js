@@ -1216,7 +1216,15 @@ async function goalTick() {
     goalFailures++
     const message = e && e.message ? e.message : String(e)
     // 失败必须进卡（需求 §九.5）：下一张卡里要看得见「同一件事失败了几次」。
-    note('goal_gather', false, { block: goal ? goal.block : '', error: message, failures: goalFailures })
+    // 动作名要带上真正的 kind——以前一律写 goal_gather，build 失败也会被记成
+    // 「采集」，排查时根本看不出是哪一种目标在失败。
+    note('goal_' + (goal ? goal.kind : 'goal'), false, {
+      block: goal ? (goal.block || goal.crop || '') : '',
+      kind: goal ? goal.kind : '',
+      error: message,
+      failures: goalFailures,
+    })
+    console.error('GOAL_STEP_ERROR', goal ? goal.kind : '?', message, e && e.stack ? e.stack.split('\n')[1] : '')
     if (goalFailures >= 3 && goal) {
       // 连续三次做不动就停下，不自己绕路、不自己换目标：把失败写进卡里，
       // 让那颗脑子决定换做法还是先放下（需求 §五.4 / §九.5）。
