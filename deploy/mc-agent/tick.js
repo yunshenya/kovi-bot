@@ -266,6 +266,9 @@ export function createBrain(deps) {
     retryReason: '',
     retries: 0,
     pendingReason: '',
+    // 一次 sample 可能卡在 POST 上最多 8 秒；2 秒一拍会叠出好几个并发请求，
+    // 而它们的 diff 基线还没更新——那就会对同一次变化连发好几张卡。
+    inFlight: false,
     known: null,
     latest: null,
     latestGoal: null,
@@ -493,37 +496,42 @@ export function createBrain(deps) {
 
     async sample() {
       if (!enabled) return
+      if (this.inFlight) return
       if (deps.isBusy() || !deps.isConnected()) return
       const raw = deps.state()
       if (!raw || !raw.ok) return
-      const now = Date.now()
-      const snap = snapshot(raw, now)
-      this.latest = snap
-      this.latestGoal = raw.goal || null
-      // 第一帧只立基线，不触发：否则「刚上线就被打了一下」这种变化没有参照物，
-      // 要等到第一次 tick 才看得见。
-      if (!this.known) {
-        this.known = snap
-      }
-      if (this.retryAt) {
-        if (now < this.retryAt) return
-        const reason = this.retryReason || 'retry'
-        this.retryAt = 0
-        this.retryReason = ''
-        await this.fire(reason, snap, true)
-        return
-      }
-      const reason = this.pendingReason || this.diffReason(snap)
-      if (reason) {
-        const urgent = reason === 'death' || reason === 'goal_done' || reason === 'goal_failed'
-        if (urgent || now - this.lastAttemptAt >= MIN_GAP_SECS * 1000) {
-          await this.fire(reason, snap, urgent)
+      this.inFlight = true
+      try {
+        const now = Date.now()
+        const snap = snapshot(raw, now)
+        this.latest = snap
+        this.latestGoal = raw.goal || null
+        // 第一帧只立基线，不触发：否则「刚上线就被打了一下」这种变化没有参照物，
+        // 要等到第一次 tick 才看得见。
+        if (!this.known) {
+          this.known = snap
+        }
+        if (this.retryAt) {
+          if (now < this.retryAt) return
+          const reason = this.retryReason || 'retry'
+          this.retryAt = 0
+          this.retryReason = ''
+          await this.fire(reason, snap, true)
           return
         }
-        return
-      }
-      if (this.idleDue(now)) {
-        await this.fire('idle', snap, false)
+        const reason = this.pendingReason || this.diffReason(snap)
+        if (reason) {
+          const urgent = reason === 'death' || reason === 'goal_done' || reason === 'goal_failed'
+          if (urgent || now - this.lastAttemptAt >= MIN_GAP_SECS * 1000) {
+            await this.fire(reason, snap, urgent)
+          }
+          return
+        }
+        if (this.idleDue(now)) {
+          await this.fire('idle', snap, false)
+        }
+      } finally {
+        this.inFlight = false
       }
     },
 
