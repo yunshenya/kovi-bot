@@ -98,11 +98,13 @@ LLM_ENABLED=0
 |---|---|---|
 | GET | `/health` | 连接状态 |
 | GET | `/state` | 坐标、血量、饥饿、背包、在线玩家、最近敌对生物、天/时刻、当前目标与失败次数、最近动作、脑状态 |
-| POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `stop` / `goal` / `craft` / `smelt` / `place` / `dig` / `tunnel` / `container` / `give` / `sleep` / `wake` / `fish` / `mount` / `dismount` / `plant` / `pillar` / `bridge` / `attack` / `equip` / `drop` / `jump` / `look` / `wait` |
+| POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `stop` / `goal` / `craft` / `smelt` / `place` / `dig` / `tunnel` / `container` / `give` / `sleep` / `wake` / `fish` / `mount` / `dismount` / `plant` / `pillar` / `bridge` / `attack` / `equip` / `drop` / `jump` / `look` / `wait`，以及两个诊断动作 `walk` / `debug_path`（后者只读） |
 | GET | `/goal` | 当前目标、失败次数与 stalled 状态 |
 | POST | `/goal` | `{kind:"gather",block:"oak_log",count:16}` 设目标；`{clear:true}` 清空 |
 
-`attack` 拒绝玩家目标；`mine` 走 `collectBlock`，不做地形破坏。
+`attack` 对生物和玩家一视同仁（`times` 可连打，玩家会真掉血），不做友伤过滤；
+`mine` 走 `collectBlock`（只采自然方块，`ignoreNoPath`），精确拆指定坐标用 `dig`——
+`dig` 能拆玩家放的方块，但 GriefPrevention 领地内会被服务端拒绝。
 
 ## 单脑决策（tick）
 
