@@ -1399,13 +1399,9 @@ async fn dispatch<Q: QqPort>(
     match name {
         CALL_HANGUP_TOOL => hangup_call(qq).await,
         CALL_DIAL_TOOL => dial_call_tool(host, qq, &args).await,
-        crate::mc::MC_STATUS_TOOL
-        | crate::mc::MC_CHAT_TOOL
-        | crate::mc::MC_GOTO_TOOL
-        | crate::mc::MC_FOLLOW_TOOL
-        | crate::mc::MC_MINE_TOOL
-        | crate::mc::MC_STOP_TOOL
-        | crate::mc::MC_GOAL_TOOL => mc_tool(host, name, &args).await,
+        // 用 is_mc_tool 而不是再列一遍名字：两边各写一份的时候，新加的动作
+        // 会「schema 里有、执行时落进 other 分支」，报成看不懂的「工具未启用」。
+        mc if crate::mc::is_mc_tool(mc) => mc_tool(host, name, &args).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -8396,6 +8392,42 @@ mod tests {
     ///
     /// Mutation: 去掉 `dispatch` 里的 `TurnMode::Tick` 分支 → 这条
     /// `qq_send_message` 会照常发出（`port.sent` 非空）→ red。
+    #[tokio::test]
+    async fn every_mc_tool_reaches_the_mc_dispatch_arm() {
+        // 门禁：新的 mc_bot_* 必须由同一个判定接管。历史上这里是手写的一串
+        // "| MC_X_TOOL"，加一个动作忘了补一行，就会落进 other 分支、回
+        // 「工具未启用」——模型看到的是"功能没开"，实际只是没接线。
+        let mut host = host();
+        host.cfg.owner_qq = "10001".into();
+        let mut conv = crate::social::new_conversation(&RolePack::yunxi());
+        conv.set("agentToken", Val::str("t"));
+        host.conversations.insert("private:10001".into(), conv);
+        let mut store = crate::store::memory::InMemoryMemoryCardStore::new();
+        let mut port = MapPort::default();
+        for name in crate::mc::MC_TOOLS {
+            let out = super::invoke_with_store(
+                &mut host,
+                &mut store,
+                &mut port,
+                name,
+                &serde_json::json!({"key": "private:10001", "token": "t"}),
+                1_793_000_000_000.0,
+                super::TurnMode::Chat,
+            )
+            .await;
+            let text = format!("{:?}", out.value);
+            assert!(out.is_error, "{name} 在没有后端时应当报错");
+            assert!(
+                !text.contains("工具未启用") && !text.contains("未知的 MC 工具"),
+                "{name} 没有走到 mc_tool：{text}"
+            );
+            assert!(
+                text.contains("具身后端未配置"),
+                "{name} 应当停在 provider 未安装这一步：{text}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn tick_mode_refuses_qq_tools_at_dispatch() {
         let mut host = host();
