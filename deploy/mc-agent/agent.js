@@ -276,6 +276,20 @@ function pickBuildingBlock(preferred) {
   return any ? any.name : null
 }
 
+/** 干净的默认寻路参数（不开挖掘、不搭柱）。 */
+function defaultMovements() {
+  const moves = new Movements(bot)
+  moves.canDig = false
+  moves.allow1by1towers = false
+  return moves
+}
+
+/** 每次寻路前重置 movements：挖过通道之后残留的 canDig/allow1by1towers
+ *  会让寻路器认为"得先搭柱子"，短距离也规划不出来，表现为 goto 永远超时。 */
+function resetMovements() {
+  bot.pathfinder.setMovements(defaultMovements())
+}
+
 async function goNear(point, range = 3) {
   // 用 pathfinder.goto：它会在到达时 resolve、找不到路时 reject（noPath），
   // 不用自己监听 goal_reached —— 那个事件是全局的，上一轮的到达事件会把
@@ -283,6 +297,7 @@ async function goNear(point, range = 3) {
   const goal = new goals.GoalNear(
     Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range,
   )
+  resetMovements()
   await withTimeout(bot.pathfinder.goto(goal), 30000, 'go-near')
 }
 
@@ -344,7 +359,6 @@ async function pathWithDigging(x, y, z) {
   const moves = new Movements(bot)
   moves.canDig = true
   moves.allow1by1towers = true
-  const prev = bot.pathfinder.movements
   bot.pathfinder.setMovements(moves)
   try {
     await withTimeout(
@@ -353,7 +367,8 @@ async function pathWithDigging(x, y, z) {
       'tunnel',
     )
   } finally {
-    if (prev) bot.pathfinder.setMovements(prev)
+    // 恢复成干净默认值，而不是"上一个"——上一个可能就是上一次挖掘用的参数。
+    resetMovements()
   }
   return { position: pos() }
 }
@@ -610,6 +625,7 @@ async function doActionInner(body) {
     case 'goto': {
       const x = Math.floor(Number(a.x)), y = Math.floor(Number(a.y)), z = Math.floor(Number(a.z))
       if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
+      resetMovements()
       await withTimeout(bot.pathfinder.goto(new goals.GoalBlock(x, y, z)), 60000, 'goto')
       setActivity('走到 (' + x + ',' + y + ',' + z + ')')
       return { position: pos() }
