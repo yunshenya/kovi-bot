@@ -1672,6 +1672,25 @@ function goalFromStep(step) {
   return null
 }
 
+/**
+ * 探索/前往类目标的落脚层校正。
+ *
+ * 目标点常常是半空或山体里：40 格外的点 y 抄她当前高度，几乎必然寻路超时
+ * （实测 8 分钟里 explore 目标反复 go-near timeout）。这里统一在设置目标前把 y
+ * 换成"脚下一格实心、头顶两格空"的层。
+ */
+function withStandableY(goal) {
+  if (!goal || (goal.kind !== 'explore' && goal.kind !== 'goto')) return goal
+  if (!bot || !bot.entity) return goal
+  const solid = (bx, by, bz) => {
+    const block = bot.blockAt(new Vec3(Math.round(bx), Math.round(by), Math.round(bz)))
+    return Boolean(block) && !AIR_NAMES.has(block.name)
+  }
+  const y = pickStandableY({ x: goal.x, z: goal.z, fromY: bot.entity.position.y, isSolid: solid })
+  if (y !== null) goal.y = y
+  return goal
+}
+
 function setGoal(next) {
   goal = next
   goalFailures = 0
@@ -1904,7 +1923,7 @@ async function goalTick() {
     const next = nextStep(plan)
     if (next) {
       planStepIndex = next.index
-      setGoal(goalFromStep(next.step))
+      setGoal(withStandableY(goalFromStep(next.step)))
       setActivity('按计划：' + (next.step.note || next.step.kind))
       return
     }
@@ -1933,7 +1952,7 @@ async function goalTick() {
     const choice = chooseIdleGoal({ state: summary(), seed: Math.floor(Date.now() / 1000) })
     const autoGoal = goalFromIdleChoice(choice, bot.entity.position)
     if (autoGoal) {
-      setGoal(autoGoal)
+      setGoal(withStandableY(autoGoal))
       note('auto_goal', true, { kind: autoGoal.kind, note: autoGoal.note || '' })
       setActivity(autoGoal.note || ('自己找活干：' + autoGoal.kind))
       return
@@ -1969,10 +1988,13 @@ async function goalTick() {
       saveGoal(null)
       note('goal_done', true, { kind: 'craft', item: goal.item })
     } else if (goal.kind === 'explore' || goal.kind === 'goto') {
+      const kind = goal.kind
       await goNear({ x: goal.x, y: goal.y, z: goal.z }, 3)
       goal = null
       saveGoal(null)
-      note('goal_done', true, { kind: goal.kind })
+      // 注意：goal 已经清了，别再读 goal.kind（之前这里抛
+      // "Cannot read properties of null (reading 'kind')"，把一次成功记成失败）
+      note('goal_done', true, { kind })
     } else throw new Error('不认识的目标类型: ' + goal.kind)
   } catch (e) {
     // 睡着时做不了任何动作（服务端会拒绝），这不是"做不动"。
@@ -1994,7 +2016,7 @@ async function goalTick() {
     const cause = classifyFailure(message)
     // explore 自己失败就收手：不然 switch → explore → timeout → switch 会无限刷
     // （22 分钟里 56 次自救、50 次都是 explore 超时）
-    if (goal && goal.kind === 'explore' && cause === 'timeout') {
+    if (goal && goal.kind === 'explore' && (cause === 'timeout' || cause === 'unreachable')) {
       goal = null
       goalFailures = 0
       saveGoal(null)
@@ -2010,7 +2032,9 @@ async function goalTick() {
     note('goal_recover', true, { cause, action: verdict.action, reason: verdict.reason })
     if (verdict.action === 'switch' && goal) {
       // 换活：给一个几乎不会失败的探索目标，避免 stalled 之后干等
-      const alt = switchTo({ position: bot.entity.position, seed: Math.floor(Date.now() / 1000) })
+      const alt = withStandableY(
+        switchTo({ position: bot.entity.position, seed: Math.floor(Date.now() / 1000) }),
+      )
       goal = alt
       goalFailures = 0
       saveGoal(goal)
