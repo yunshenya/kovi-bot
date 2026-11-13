@@ -16,6 +16,7 @@ import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
 import { createTextureStore } from './textures.js'
 import { summarisePlayers } from './players.js'
 import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } from './combat.js'
+import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -1609,8 +1610,47 @@ async function stepGather(g) {
   setActivity('砍 ' + g.block)
   const id = bot.registry.blocksByName[g.block]
   if (!id) throw new Error('unknown block: ' + g.block)
-  const found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 4 })
-  if (!found.length) throw new Error('附近没有 ' + g.block)
+  let found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 4 })
+  if (!found.length) {
+    // 周围 24 格真的没有：换个方向走三十格再找（最多三次）。
+    // 以前这里直接抛错，失败三次目标就 stalled，她只能干等主人再喊一次。
+    const attempt = Number(g.roams || 0)
+    if (!shouldKeepRoaming({ attempt })) {
+      throw new Error('周围找过了（换过 ' + attempt + ' 个方向）还是没有 ' + g.block)
+    }
+    const from = bot.entity.position
+    const target = roamTarget({ x: from.x, y: from.y, z: from.z, attempt })
+    // 目标点的 y 不能照抄她的高度：平地上就是 20 多格悬空，GoalNear 永不可达。
+    const solid = (bx, by, bz) => {
+      const block = bot.blockAt(new Vec3(Math.round(bx), Math.round(by), Math.round(bz)))
+      return Boolean(block) && !AIR_NAMES.has(block.name)
+    }
+    const standY = pickStandableY({ x: target.x, z: target.z, fromY: from.y, isSolid: solid })
+    if (standY !== null) target.y = standY
+    setActivity('去' + target.direction + '边找' + g.block)
+    try {
+      await withPathLock(async () => {
+        resetMovements()
+        await withTimeout(
+          bot.pathfinder.goto(new goals.GoalNear(target.x, target.y, target.z, 3)),
+          25000,
+          'roam',
+          stopPathing,
+        )
+      })
+    } catch (e) {
+      // 这个方向走不过去：记一次尝试，下一个 tick 换方向（不算目标失败）。
+      g.roams = attempt + 1
+      saveGoal(g)
+      note('goal_roam', false, { block: g.block, direction: target.direction, error: e && e.message ? e.message : String(e) })
+      return
+    }
+    g.roams = attempt + 1
+    saveGoal(g)
+    note('goal_roam', true, { block: g.block, direction: target.direction, attempt: attempt + 1 })
+    found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 4 })
+    if (!found.length) return // 走到了还是没有：下一个 tick 换方向
+  }
   let lastError = null
   for (const pos of found) {
     const block = bot.blockAt(pos)
