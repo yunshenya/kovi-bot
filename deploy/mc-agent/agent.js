@@ -555,7 +555,11 @@ async function postGameEvent(from, message) {
     const res = await withTimeout(
       fetch(MC_EVENT_URL, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-mc-token': MC_EVENT_TOKEN },
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer ' + MC_EVENT_TOKEN,
+          'x-mc-token': MC_EVENT_TOKEN,
+        },
         body: JSON.stringify({ from, text: message }),
       }),
       8000,
