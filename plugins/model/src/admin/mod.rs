@@ -432,6 +432,51 @@ async fn mc_event(
 }
 
 #[derive(serde::Deserialize)]
+struct McTickBody {
+    card: String,
+}
+
+/// 情境卡长度上限。sidecar 平静时给 5 行、危险时给全量，两者都在几百字符
+/// 量级；4000 是"明显写错了"的门槛，不是正常上限。
+const MAX_TICK_CARD_CHARS: usize = 4000;
+
+/// 游戏内自主决策入口：`POST /api/mc/tick`。
+///
+/// 鉴权与 `/api/mc/event` 一致：`Authorization: Bearer` 由 `require_session`
+/// 中间件校验（和后台其他接口共用一条），这里再校验 `x-mc-token`——两句都
+/// 通过才说明是那台机器上的 sidecar。
+///
+/// 返回 `delivered`：`true` = 这一轮已经交给主人私聊那颗脑子；`false` =
+/// 没接住，`reason` 说明为什么（`busy` 可以 15 秒后重试，
+/// `owner-active` / `unread-pending` 要等下一次触发）。
+async fn mc_tick(
+    axum::extract::State(state): axum::extract::State<Arc<AdminState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<McTickBody>,
+) -> Result<Json<Value>, ApiError> {
+    let provided = headers
+        .get("x-mc-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(&state.token, provided) {
+        return Err(ApiError::unauthorized("x-mc-token 不正确"));
+    }
+    let card = body.card.trim().to_string();
+    if card.is_empty() || card.chars().count() > MAX_TICK_CARD_CHARS {
+        return Err(ApiError::bad_request("card 长度不合法"));
+    }
+    let Some(bot) = state.bot.clone() else {
+        return Err(ApiError::unavailable("机器人尚未就绪"));
+    };
+    let delivery = crate::surf_entry::inject_tick(bot, &card).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "delivered": delivery.delivered,
+        "reason": delivery.reason,
+    })))
+}
+
+#[derive(serde::Deserialize)]
 struct IndexQuery {
     #[serde(default)]
     token: Option<String>,
@@ -447,6 +492,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/status", get(status_api::status))
         .route("/api/mc/event", post(mc_event))
+        .route("/api/mc/tick", post(mc_tick))
         .route("/api/surf/state", get(surf_api::state))
         .route("/api/corpus/export", get(corpus_api::export))
         .route("/api/system", get(status_api::system))

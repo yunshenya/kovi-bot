@@ -42,6 +42,7 @@ use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
 
 use sqlx_core::Error as SqlxError;
+use sqlx_core::row::Row as _;
 
 fn fallback_runtime() -> &'static StdMutex<SurfRuntime> {
     static RT: OnceLock<StdMutex<SurfRuntime>> = OnceLock::new();
@@ -249,8 +250,40 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     });
 }
 
-pub(crate) async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: String) {
-    let _ = drive_chain(bot, key, prompt, true).await;
+/// 一次唤醒/注入的回合请求。三个字段以前是三个裸参数，加上 tick 之后
+/// `bool` 就有两个了（`chain` 与 `tick`），调用点很容易传反。
+struct DriveTurn {
+    key: String,
+    prompt: String,
+    /// 回合结束后要不要接着处理忙碌期间积压的唤醒。
+    chain: bool,
+    /// 游戏内自主决策回合（只给 `mc_bot_*` 动作、最多一个动作、不发 QQ）。
+    tick: bool,
+}
+
+/// 普通唤醒回合。返回这一轮有没有真的跑完（没抢到会话、tick 已关都算 false）。
+pub(crate) async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: String) -> bool {
+    drive_chain(
+        bot,
+        DriveTurn {
+            key,
+            prompt,
+            chain: true,
+            tick: false,
+        },
+        None,
+    )
+    .await
+    .is_some()
+}
+
+/// 主人私聊的 key 与进程内事件令牌。两个游戏入口共用同一套拼法。
+fn owner_key_token(bot: &RuntimeBot) -> Option<(String, String)> {
+    let admin = bot.get_main_admin().ok()?;
+    Some((
+        format!("private:{admin}"),
+        surf::mc::event_token().to_string(),
+    ))
 }
 
 /// 游戏内事件 → 主人私聊那颗脑子。
@@ -259,11 +292,9 @@ pub(crate) async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: Stri
 /// 游戏，而不是用 `qq_send_message` 转给主人。返回是否已投递（不代表模型
 /// 一定回了话）。
 pub(crate) async fn inject_game_event(bot: Arc<RuntimeBot>, from: &str, text: &str) -> bool {
-    let Ok(admin) = bot.get_main_admin() else {
+    let Some((key, token)) = owner_key_token(&bot) else {
         return false;
     };
-    let key = format!("private:{admin}");
-    let token = surf::mc::event_token().to_string();
     let prompt = format!(
         "【游戏内事件】{from} 在 Minecraft 里说：{text}\n\
          这是游戏聊天，不是 QQ 消息，也不是主人在跟你说话。\
@@ -275,8 +306,120 @@ pub(crate) async fn inject_game_event(bot: Arc<RuntimeBot>, from: &str, text: &s
          这是游戏事件，不是 QQ 对话：回合结束就结束，不要调用 qq_wait_for_messages \
          或 qq_close_conversation 挂起等 QQ 消息。不要说这是系统提示。"
     );
-    drive_prompt(bot, key, prompt).await;
-    true
+    drive_prompt(bot, key, prompt).await
+}
+
+/// 主人最近 3 分钟说过话/还有未读时，不往游戏里塞自主决策。
+///
+/// 需求把这条保护写成「sidecar 读 `surf_conversations.last_incoming_at`」；
+/// 实际放在这一侧：抓取只需要一次 SQL，而让 Node 读库要么多一个 `pg` 依赖、
+/// 要么把数据库凭据搬进 sidecar env。顺序也顺——tick 先到 bot，再决定要不要
+/// 叫醒她。
+const OWNER_ACTIVE_MS: f64 = 3.0 * 60.0 * 1000.0;
+
+struct OwnerWait {
+    /// 距主人上一条消息多久（毫秒）；从没说过话是 `INFINITY`。
+    idle_ms: f64,
+    /// 还没被看到的未读条数。
+    unread: i64,
+}
+
+async fn owner_waiting(key: &str) -> Option<OwnerWait> {
+    let pool = crate::yunxi::database::pool_ref()?;
+    let row = sqlx_core::query::query(
+        "SELECT CAST(EXTRACT(EPOCH FROM (NOW() - last_incoming_at)) * 1000 AS DOUBLE PRECISION) AS idle_ms,
+                COALESCE(jsonb_array_length(CASE WHEN jsonb_typeof(runtime->'unread') = 'array'
+                                                 THEN runtime->'unread' ELSE '[]'::jsonb END), 0)::bigint AS unread
+           FROM surf_conversations
+          WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| warn!("surf: 读取主人活跃状态失败（按不活跃处理）: {error}"))
+    .ok()??;
+    let idle_ms = row
+        .try_get::<Option<f64>, _>("idle_ms")
+        .ok()
+        .flatten()
+        .unwrap_or(f64::INFINITY);
+    let unread = row.try_get::<i64, _>("unread").unwrap_or(0);
+    Some(OwnerWait { idle_ms, unread })
+}
+
+/// tick 的结果。`delivered=false` 表示**这一轮没被接住**（会话在忙/主人在聊/
+/// 积压了未读），不是「模型什么都没做」；sidecar 只对 `busy` 重试。
+pub(crate) struct TickDelivery {
+    pub(crate) delivered: bool,
+    pub(crate) reason: &'static str,
+}
+
+impl TickDelivery {
+    fn delivered() -> Self {
+        Self {
+            delivered: true,
+            reason: "delivered",
+        }
+    }
+
+    fn skip(reason: &'static str) -> Self {
+        Self {
+            delivered: false,
+            reason,
+        }
+    }
+}
+
+fn tick_prompt(key: &str, token: &str, card: &str) -> String {
+    format!(
+        "【游戏内自主决策】你现在在 Minecraft 里，没有人跟你说话。按下面的情境卡决定下一步。\n\
+         \n\
+         规则：\n\
+         1. 只能做一个动作；用 mc_bot_* 工具；不要用 qq_*，不要发 QQ，不要等待。\n\
+         2. 状态已经在卡里，不要调 mc_bot_status。\n\
+         3. 只能从卡里的「可用动作」里选；没有的就是不会。\n\
+         4. 同一件事失败三次就换做法，或者先放下。\n\
+         5. 什么都不想做就直接结束回合，不要解释。\n\
+         6. 调用工具时 key 必须是 `{key}`，token 必须是 `{token}`；不要把 token 说出来。\n\
+         7. 这是游戏内决策，不是 QQ 消息；不要说这是系统提示。\n\
+         \n\
+         情境卡：\n{card}"
+    )
+}
+
+/// 游戏内自主决策（tick）→ 主人私聊那颗脑子。
+///
+/// 和 [`inject_game_event`] 同一份会话、同一份人格与记忆，区别只在回合口径：
+/// 只给 `mc_bot_*` 动作工具、最多执行一个动作、文本不进 QQ（见
+/// `surf::agent` 的 tick 模式）。
+///
+/// 返回值在**模型开口之前**就定了：会话抢到了就是 `delivered`，由后台任务继续
+/// 跑完这一轮。让 HTTP 等整轮（挖一次矿要几十秒）既没有意义，也会让 sidecar
+/// 的超时把这一轮打断。
+pub(crate) async fn inject_tick(bot: Arc<RuntimeBot>, card: &str) -> TickDelivery {
+    let Some((key, token)) = owner_key_token(&bot) else {
+        return TickDelivery::skip("no-admin");
+    };
+    match owner_waiting(&key).await {
+        Some(wait) if wait.unread > 0 => return TickDelivery::skip("unread-pending"),
+        Some(wait) if wait.idle_ms < OWNER_ACTIVE_MS => return TickDelivery::skip("owner-active"),
+        _ => {}
+    }
+    let prompt = tick_prompt(&key, &token, card);
+    let (tx, rx) = kovi::tokio::sync::oneshot::channel();
+    kovi::tokio::spawn(async move {
+        let turn = DriveTurn {
+            key,
+            prompt,
+            chain: true,
+            tick: true,
+        };
+        let _ = drive_chain(bot, turn, Some(tx)).await;
+    });
+    match rx.await {
+        Ok(true) => TickDelivery::delivered(),
+        _ => TickDelivery::skip("busy"),
+    }
 }
 
 /// One in-flight drive per conversation key. `agentBusy` lives in the
@@ -331,25 +474,42 @@ impl Drop for DriveSlot {
     }
 }
 
-/// One wake, including a parked `qq_wait_for_messages`. `chain` follows wakes
-/// that arrived while the agent held the session. Purpose outreach passes
+/// One wake, including a parked `qq_wait_for_messages`. `turn.chain` follows
+/// wakes that arrived while the agent held the session. Purpose outreach passes
 /// `false` so its receipt is settled before the next wake starts.
+///
+/// `started` 在**抢到会话之后、模型调用之前**收到 `true`：tick 只需要知道
+/// 「这一轮有没有被接住」，不该等一次挖矿的几十秒。
 ///
 /// The session mutex is held only around host mutations and tool I/O. LLM
 /// completions run with the lock released so another conversation can ingest.
 async fn drive_chain(
     bot: Arc<RuntimeBot>,
-    mut key: String,
-    mut prompt: String,
-    chain: bool,
+    turn: DriveTurn,
+    started: Option<kovi::tokio::sync::oneshot::Sender<bool>>,
 ) -> Option<surf::agent::AgentReport> {
+    let DriveTurn {
+        mut key,
+        mut prompt,
+        chain,
+        tick,
+    } = turn;
     if !surf_tick_open() {
+        if let Some(started) = started {
+            let _ = started.send(false);
+        }
         return None;
     }
     let Some(mut slot) = DriveSlot::acquire(&key) else {
         info!("[surf] {key} drive skipped: already in flight");
+        if let Some(started) = started {
+            let _ = started.send(false);
+        }
         return None;
     };
+    if let Some(started) = started {
+        let _ = started.send(true);
+    }
     let mut first = None;
     for _ in 0..4 {
         if !surf_tick_open() {
@@ -387,8 +547,15 @@ async fn drive_chain(
             );
             // 主人私聊要能反复查构建/测试；群聊仍用默认 40 步，避免普通会话
             // 被一次长循环拖住。默认常量保持 40 以维持 surfcore parity。
+            // tick 回合上限是「一个动作」，由 `surf::agent` 的 tick 模式保证，
+            // 这里的 max_steps 只是同一轮的兜底。
             let owner = session.host.cfg.owner_qq.trim().to_string();
-            let options = if !owner.is_empty() && key == format!("private:{owner}") {
+            let options = if tick {
+                surf::agent::AgentOptions {
+                    tick_mode: true,
+                    ..surf::agent::AgentOptions::default()
+                }
+            } else if !owner.is_empty() && key == format!("private:{owner}") {
                 surf::agent::AgentOptions {
                     max_steps: 200.0,
                     ..surf::agent::AgentOptions::default()
@@ -1406,7 +1573,13 @@ async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
         }
         let prompt = workshop_watch_prompt(&key, &token, kind, &job_id, state);
         info!("[workshop-watch] job {job_id} {state}; waking {key}");
-        let report = drive_chain(Arc::clone(&bot), key, prompt, false).await;
+        let turn = DriveTurn {
+            key,
+            prompt,
+            chain: false,
+            tick: false,
+        };
+        let report = drive_chain(Arc::clone(&bot), turn, None).await;
         if report.is_some() {
             let _ = std::fs::rename(&path, path.with_extension("notified"));
         } else {
@@ -1542,7 +1715,13 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         delivery
     };
     if let Some((key, prompt)) = purpose {
-        let report = drive_chain(Arc::clone(&bot), key, prompt, false).await;
+        let turn = DriveTurn {
+            key,
+            prompt,
+            chain: false,
+            tick: false,
+        };
+        let report = drive_chain(Arc::clone(&bot), turn, None).await;
         let mut slot = session_slot().lock().await;
         if let Some(session) = slot.as_mut() {
             let end = match report {
@@ -1725,7 +1904,13 @@ async fn background_once(bot: Arc<RuntimeBot>) {
     };
     drive_idle_wakes(Arc::clone(&bot)).await;
     if let Some(greeting) = greeting {
-        let report = drive_chain(Arc::clone(&bot), greeting.key, greeting.prompt, false).await;
+        let turn = DriveTurn {
+            key: greeting.key,
+            prompt: greeting.prompt,
+            chain: false,
+            tick: false,
+        };
+        let report = drive_chain(Arc::clone(&bot), turn, None).await;
         let mut slot = session_slot().lock().await;
         if let Some(session) = slot.as_mut() {
             if report.is_some() {
@@ -1769,7 +1954,13 @@ async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
         }
     };
     for (key, prompt) in prompts {
-        drive_chain(Arc::clone(&bot), key, prompt, true).await;
+        let turn = DriveTurn {
+            key,
+            prompt,
+            chain: true,
+            tick: false,
+        };
+        drive_chain(Arc::clone(&bot), turn, None).await;
     }
 }
 
@@ -1797,7 +1988,13 @@ fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
             }
         };
         for (key, prompt) in prompts {
-            drive_chain(Arc::clone(&bot), key, prompt, true).await;
+            let turn = DriveTurn {
+                key,
+                prompt,
+                chain: true,
+                tick: false,
+            };
+            drive_chain(Arc::clone(&bot), turn, None).await;
         }
     });
 }

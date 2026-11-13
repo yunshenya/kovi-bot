@@ -46,6 +46,8 @@ impl Completer for GatewayCompleter {
             let (messages, images) = fit_request(request);
             let estimate = wire_token_estimate(&messages);
             let specs = request.tools.clone();
+            // tick 回合把输出压到 200 token；其他回合沿用配置里的默认上限。
+            let max_output = request.max_output_tokens;
             if images > 0 {
                 kovi::log::info!(
                     "[surf] wake chat completion includes {images} image(s) model={model} est_tokens={estimate:.0}"
@@ -53,7 +55,7 @@ impl Completer for GatewayCompleter {
             }
             let mut payload = with_purpose(
                 "surf_wake",
-                complete_chat_vision(messages.clone(), &specs, None),
+                complete_chat_vision(messages.clone(), &specs, max_output),
             )
             .await;
             if is_model_error_response(&payload.content) {
@@ -65,7 +67,8 @@ impl Completer for GatewayCompleter {
                     );
                     let (bare, _) = wire_messages(request, false);
                     let retry =
-                        with_purpose("surf_wake", complete_chat_vision(bare, &specs, None)).await;
+                        with_purpose("surf_wake", complete_chat_vision(bare, &specs, max_output))
+                            .await;
                     if !is_model_error_response(&retry.content) {
                         payload = retry;
                         log_argumentless_tool_calls(&payload.tool_calls);
@@ -86,8 +89,11 @@ impl Completer for GatewayCompleter {
                 // value (`"dive"` for `diving`) would silently apply a config the
                 // model never asked for.
                 kovi::log::warn!("[surf] 模型给出的工具参数不是合法 JSON，重新请求一次");
-                let retry =
-                    with_purpose("surf_wake", complete_chat_vision(messages, &specs, None)).await;
+                let retry = with_purpose(
+                    "surf_wake",
+                    complete_chat_vision(messages, &specs, max_output),
+                )
+                .await;
                 if !is_model_error_response(&retry.content) {
                     log_argumentless_tool_calls(&retry.tool_calls);
                     payload = retry;
@@ -1168,6 +1174,7 @@ mod tests {
                 },
             ],
             tools: Vec::new(),
+            max_output_tokens: None,
         }
     }
 
@@ -1415,6 +1422,7 @@ mod tests {
                 tool_result,
             ],
             tools: Vec::new(),
+            max_output_tokens: None,
         }
     }
 
@@ -1668,6 +1676,7 @@ mod tests {
         let request = CompletionRequest {
             messages,
             tools: Vec::new(),
+            max_output_tokens: None,
         };
 
         let (fitted, attached) = fit_request(&request);
