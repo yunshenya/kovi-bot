@@ -416,7 +416,11 @@ export function createBrain(deps) {
           '｜多步的活（造房子、挖矿道、开农田）先用 mc_bot_plan 拆步骤，别一步一个 goal 硬推'
       )
       const hint = planHint(deps.state() || {})
-      if (hint) lines.push('⚠ ' + hint)
+      if (hint) {
+        // 提示还不够：实测 20 分钟 0 次调用。命中多步时把 mc_bot_plan 排到动作第一位。
+        lines.push('⚠ ' + hint)
+        lines.push('本轮优先动作：mc_bot_plan（先用它立计划，立完再逐条执行）')
+      }
       // 危险时不受沉默配额约束（需求 §九.2 的例外：被叫、危险、承诺完成）。
       if (!quota.allowed && !danger) {
         lines.push(

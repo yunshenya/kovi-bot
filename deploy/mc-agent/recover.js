@@ -50,7 +50,24 @@ export function recoveryFor({ cause, failures = 0, roams = 0, maxFailures = 3, m
 /** 换活：连续做不动时给她一个低风险、几乎不会失败的活。 */
 export const SWITCH_DISTANCE = 16
 
-export function switchTo({ position, seed = 0, distance = SWITCH_DISTANCE }) {
+/**
+ * 从"走过的地方"里挑一个点：她刚才站过，所以一定走得到。
+ *
+ * 盲选 16 格外的点会落在山体/半空里，寻路直接 noPath（实测 47 个动作里 11 次自救
+ * 大多是这么来的）。优先回头去一个已验证可达的位置。
+ */
+export function pickKnownGood({ history, seed = 0, minAge = 3 }) {
+  const list = (history || []).filter(
+    (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z),
+  )
+  if (list.length <= minAge) return null
+  // 挑"稍微早一点"的那条：离现在不远不近，不会原地打转
+  const index = list.length - 1 - minAge - (Math.abs(Math.trunc(seed)) % Math.max(1, list.length - minAge))
+  const pick = list[Math.max(0, index)]
+  return { x: Math.round(pick.x), y: Math.round(pick.y), z: Math.round(pick.z) }
+}
+
+export function switchTo({ position, history, seed = 0, distance = SWITCH_DISTANCE }) {
   const dirs = [
     { dx: 0, dz: -1, name: '北' },
     { dx: 1, dz: 0, name: '东' },
@@ -58,6 +75,17 @@ export function switchTo({ position, seed = 0, distance = SWITCH_DISTANCE }) {
     { dx: -1, dz: 0, name: '西' },
   ]
   const dir = dirs[Math.abs(Math.trunc(seed)) % dirs.length]
+  const known = pickKnownGood({ history, seed })
+  if (known) {
+    return {
+      kind: 'explore',
+      x: known.x,
+      y: known.y,
+      z: known.z,
+      known: true,
+      note: '回去刚才走过的地方转转',
+    }
+  }
   const base = position || { x: 0, y: 64, z: 0 }
   return {
     kind: 'explore',

@@ -1633,6 +1633,16 @@ let planStepIndex = null
 let lastAutoGoalAt = 0
 // 最近死亡时间戳（保命判定用）：连续死两次就回家躲 3 分钟。
 const deaths = []
+// 走过的地方（每 5 秒记一次，只留 24 条）：换活时优先回到已验证可达的点。
+const posHistory = []
+function rememberPosition() {
+  if (!bot || !bot.entity) return
+  const p = bot.entity.position
+  const last = posHistory[posHistory.length - 1]
+  if (last && Math.hypot(p.x - last.x, p.z - last.z) < 2) return
+  posHistory.push({ x: p.x, y: p.y, z: p.z })
+  if (posHistory.length > 24) posHistory.shift()
+}
 const HOME = homeFromEnv(process.env)
 let shelterUntil = 0
 
@@ -2033,7 +2043,11 @@ async function goalTick() {
     if (verdict.action === 'switch' && goal) {
       // 换活：给一个几乎不会失败的探索目标，避免 stalled 之后干等
       const alt = withStandableY(
-        switchTo({ position: bot.entity.position, seed: Math.floor(Date.now() / 1000) }),
+        switchTo({
+          position: bot.entity.position,
+          history: posHistory,
+          seed: Math.floor(Date.now() / 1000),
+        }),
       )
       goal = alt
       goalFailures = 0
@@ -2091,6 +2105,7 @@ function startGoalRunner() {
     if (brain) brain.noteGoalFailures(goalFailures)
   }
   setInterval(() => {
+    rememberPosition()
     goalTick().catch((e) => console.error('GOAL_ERROR', e && e.message ? e.message : e))
   }, 1000)
 }

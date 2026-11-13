@@ -8,6 +8,7 @@ import {
   UNKNOWN,
   UNREACHABLE,
   classifyFailure,
+  pickKnownGood,
   recoveryFor,
   switchTo,
 } from '../recover.js'
@@ -40,6 +41,37 @@ check('环境不满足 → 直接换活', recoveryFor({ cause: ENV, failures: 0 
 check('未知 → 再试一次', recoveryFor({ cause: UNKNOWN, failures: 0 }).action === 'retry')
 check('失败到上限 → 换活（不管原因）', recoveryFor({ cause: UNREACHABLE, failures: 2 }).action === 'switch')
 check('差一次到上限还能试', recoveryFor({ cause: UNREACHABLE, failures: 1 }).action === 'retry')
+
+// 优先回到"走过的地方"：那里验证过可达，不会 noPath
+const history = [
+  { x: 0, y: 64, z: 0 },
+  { x: 2, y: 64, z: 0 },
+  { x: 4, y: 64, z: 0 },
+  { x: 6, y: 64, z: 2 },
+  { x: 8, y: 64, z: 4 },
+  { x: 10, y: 65, z: 6 },
+]
+const known = switchTo({ position: { x: 30, y: 64, z: 30 }, history, seed: 0 })
+check('有历史就回历史点', known.known === true && known.z <= 6, JSON.stringify(known))
+check('回的点确实是走过的', history.some((h) => Math.round(h.x) === known.x && Math.round(h.z) === known.z), JSON.stringify(known))
+check('历史太少就退回盲选', switchTo({ position: { x: 0, y: 64, z: 0 }, history: history.slice(0, 2), seed: 0 }).known !== true)
+// 脏条目必须被过滤掉：混进一堆好位置里也不能被选中
+const mixed = [...history, null, { x: 'a', y: 1, z: 1 }, { x: 1 }]
+const picked = pickKnownGood({ history: mixed, seed: 2 })
+check(
+  '脏条目被忽略（选出来的一定是合法点）',
+  picked !== null && Number.isFinite(picked.x) && Number.isFinite(picked.y) && Number.isFinite(picked.z),
+  JSON.stringify(picked),
+)
+check('全是脏条目时才返回 null', pickKnownGood({ history: [null, { x: 'a' }, { z: 1 }], seed: 0 }) === null)
+
+// minAge：不能选"最近刚站的那个点"，否则等于原地打转
+const tail = history.slice(-3)
+check(
+  '不选最近三个位置（不然原地打转）',
+  !tail.some((h) => Math.round(h.x) === picked.x && Math.round(h.z) === picked.z),
+  JSON.stringify({ picked, tail }),
+)
 
 // 换的活必须是低风险的：只会是 explore（走过去看看）
 const alt = switchTo({ position: { x: 10, y: 64, z: 10 }, seed: 1 })
