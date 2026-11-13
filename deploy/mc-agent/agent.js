@@ -18,6 +18,7 @@ import { summarisePlayers } from './players.js'
 import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } from './combat.js'
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
+import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
 import {
   MARKER_ANIMAL,
@@ -348,7 +349,12 @@ function connect() {
     maybeReact(username, message)
   })
 
-  bot.on('death', () => { lastEvent = { type: 'death', at: Date.now() }; note('death', false, null) })
+  bot.on('death', () => {
+    lastEvent = { type: 'death', at: Date.now() }
+    deaths.push(Date.now())
+    if (deaths.length > 20) deaths.shift()
+    note('death', false, null)
+  })
   bot.on('kicked', (reason) => {
     status.connected = false
     status.lastError = 'kicked: ' + JSON.stringify(reason)
@@ -1011,7 +1017,7 @@ async function doActionInner(body) {
             '/20；刚打不动的目标会先搁置一分钟）',
         )
       }
-      if (verdict === 'flee') {
+      if (verdict === 'flee' || shouldFlee({ hp: bot.health, distance: dist })) {
         // 血太少：朝反方向退，不硬拼
         const dir = bot.entity.position.clone().minus(e.position).normalize()
         const away = bot.entity.position.clone().plus(dir.scaled(4))
@@ -1624,6 +1630,10 @@ const PLAN_FILE = path.join(LOG_DIR, 'plan.json')
 let plan = null
 let planStepIndex = null
 let lastAutoGoalAt = 0
+// 最近死亡时间戳（保命判定用）：连续死两次就回家躲 3 分钟。
+const deaths = []
+const HOME = homeFromEnv(process.env)
+let shelterUntil = 0
 
 function loadPlan() {
   try {
@@ -1899,6 +1909,24 @@ async function goalTick() {
     }
   }
   // ── 自选目标：没目标、没计划，就自己挑活干（30 秒最多一次）──
+  // 保命优先：刚连着死了两次，就别再自己派活了，先回家
+  if (!goal && !plan && status.connected && bot && bot.entity) {
+    const streak = deathStreak({ deaths, now: Date.now() })
+    if (streak.shelter && Date.now() < streak.until) {
+      if (!shelterUntil) {
+        shelterUntil = streak.until
+        note('shelter', true, { deaths: streak.deaths, until: new Date(streak.until).toISOString() })
+      }
+      const walkHome = shelterGoal({ position: bot.entity.position, home: HOME })
+      if (walkHome) {
+        setGoal(walkHome)
+        return
+      }
+    } else if (shelterUntil && Date.now() >= shelterUntil) {
+      shelterUntil = 0
+      note('shelter_over', true, {})
+    }
+  }
   if (!goal && !plan && Date.now() - lastAutoGoalAt > 30000 && status.connected && bot && bot.entity) {
     lastAutoGoalAt = Date.now()
     const choice = chooseIdleGoal({ state: summary(), seed: Math.floor(Date.now() / 1000) })
