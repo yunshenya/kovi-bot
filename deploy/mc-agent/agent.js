@@ -156,6 +156,13 @@ function renderShot(radius) {
   return { png: canvas.toPng(), size, blocks, marks, center: { x: cx, y: cy, z: cz } }
 }
 
+/** 写日志前把大块 base64 摘掉：截图本身已经落盘，日志里留个字节数就够。 */
+function summariseForLog(result) {
+  if (!result || typeof result !== 'object' || typeof result.base64 !== 'string') return result
+  const { base64, ...rest } = result
+  return { ...rest, base64Bytes: Math.floor((base64.length * 3) / 4) }
+}
+
 /** 只留最近 SHOT_KEEP 张，失败不影响本次截图。 */
 function pruneShots() {
   try {
@@ -1067,7 +1074,7 @@ async function handle(req, res) {
     try {
       body = await readBody(req)
       const result = await doAction(body)
-      note(body.action, true, result)
+      note(body.action, true, summariseForLog(result))
       return json(res, 200, { ok: true, result, state: summary() })
     } catch (e) {
       const msg = e && e.message ? e.message : String(e)
