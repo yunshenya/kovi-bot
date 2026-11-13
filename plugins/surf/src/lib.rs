@@ -30,6 +30,7 @@ pub mod inbound;
 pub mod journal;
 pub mod js;
 pub mod loops;
+pub mod mc;
 pub mod md_to_plain;
 pub mod memory_card;
 pub mod memory_fold;

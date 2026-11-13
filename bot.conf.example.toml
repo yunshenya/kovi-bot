@@ -373,3 +373,23 @@ token = ""
 session_ttl_secs = 43200
 # 监听非回环地址必须显式打开这一项，否则配置校验直接拒绝。
 allow_non_loopback = false
+
+# ── Minecraft 具身后端（mineflayer sidecar）──────────────────────────────
+# 让芸汐以真实玩家身份进服：查看状态、说话、移动、采集。
+#
+# 依赖机器人同一台机器上运行的 mc-agent（Node + mineflayer），它只监听回环
+# 地址，用 token 做认证。默认关闭：sidecar 没跑时打开，只会让每次工具调用
+# 返回连接错误。
+#
+# 权限：`mc_bot_status`（只读）在所有允许会话可用；其余工具（说话、移动、
+# 采集、停止）只在主人私聊可用。
+[minecraft]
+enabled = false
+# sidecar 的 HTTP 地址；只应指向回环地址。
+agent_url = "http://127.0.0.1:6097"
+# 认证 token：优先读环境变量，其次读文件。
+token_env = "MC_AGENT_TOKEN"
+# 留空表示 $HOME/.mc-agent/api-token（sidecar 首次启动生成，权限 0600）。
+token_file = ""
+# 单次调用超时（毫秒），夹在 500–60000 之间。
+request_timeout_ms = 20000

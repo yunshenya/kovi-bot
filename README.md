@@ -172,6 +172,10 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
   的 `main_admin`）；省略 `userId` 就查主人自己。群聊里会先问群名片，所以返回的就是群里看到的那个名字；
 - `web_search` / `web_fetch`：宿主注入的联网搜索与抓取（公网 HTTP/HTTPS，抓取侧做 SSRF
   校验并把连接钉在校验过的地址上）；`mcp__web-search-safe__*` 的旧拼写会映射到这两个名字；
+- `mc_bot_*`：Minecraft 具身后端（Node + mineflayer sidecar，默认关闭，见 `[minecraft]`）。
+  `mc_bot_status` 在任何允许会话可用；`mc_bot_chat` / `mc_bot_goto` / `mc_bot_follow` /
+  `mc_bot_mine` / `mc_bot_stop` **只在主人私聊可用**，每次调用带 25 秒硬超时，sidecar 只监听
+  回环地址；
 - `ask_user_question`（发到当前会话并等待回答）、`todo_write`、`qq_set_reminder`。
 
 没有本地命令执行、文件读写或通用 MCP 客户端。工具结果进入下一轮对话，发送类工具统一走宿主

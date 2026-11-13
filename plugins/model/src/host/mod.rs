@@ -9,6 +9,7 @@
 //! 现在多数条目还是转发；每搬走一块，转发就少一条。
 
 pub(crate) mod llm;
+pub(crate) mod mc;
 pub(crate) mod search;
 pub(crate) mod transport;
 pub(crate) mod vision;

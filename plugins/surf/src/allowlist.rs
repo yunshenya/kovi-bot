@@ -144,6 +144,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == STICKER_SEARCH_TOOL
         || name == SEND_IMAGE_TOOL
         || name == USER_INFO_TOOL
+        || crate::mc::is_mc_tool(name)
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -161,6 +162,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == USER_INFO_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
+        || crate::mc::is_mc_tool(name)
     {
         return true;
     }
@@ -194,6 +196,16 @@ mod tests {
         assert!(is_allowed(RELAY_TOOL));
         assert!(offered_in_schema(RELAY_TOOL));
         assert!(is_allowed("mcp__snowluma__qq_relay_group_message"));
+    }
+
+    #[test]
+    fn mc_tools_are_allowed_and_offered() {
+        // 漏一个名字，模型就调不到她；漏掉 allowlist 那一行，schema 里
+        // 有、执行时被 fail-closed 拒掉，症状更隐蔽。
+        for name in crate::mc::MC_TOOLS {
+            assert!(is_allowed(name), "{name} 必须在白名单里");
+            assert!(offered_in_schema(name), "{name} 必须出现在 schema 里");
+        }
     }
 
     #[test]

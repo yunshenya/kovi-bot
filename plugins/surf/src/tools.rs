@@ -161,6 +161,9 @@ pub fn tool_specs() -> Vec<Value> {
     ] {
         specs.push(spec(name));
     }
+    for name in crate::mc::MC_TOOLS {
+        specs.push(spec(name));
+    }
     specs
 }
 
@@ -215,6 +218,65 @@ fn schema_of(name: &str) -> Schema {
     let mut props = common;
     let required: &[&str] = &["key", "token"];
     match name {
+        crate::mc::MC_STATUS_TOOL => (
+            "查看她在 Minecraft 里的状态：坐标、维度、血量、饥饿、背包、在线玩家、附近敌对生物、最近聊天。只读，不改变任何东西。",
+            &["key", "token"],
+            vec![
+                ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+            ],
+        ),
+        crate::mc::MC_CHAT_TOOL => {
+            props.push((
+                "text",
+                "string",
+                "要在游戏里说的话（最多 200 字；换行会被替换，§ 颜色码会被丢弃）",
+            ));
+            (
+                "让芸汐以玩家身份在 Minecraft 里说一句话。只在主人私聊可用；群友想让她带话请让主人转达。",
+                &["key", "token", "text"],
+                props,
+            )
+        }
+        crate::mc::MC_GOTO_TOOL => {
+            props.push(("x", "number", "目标 X 坐标"));
+            props.push(("y", "number", "目标 Y 坐标"));
+            props.push(("z", "number", "目标 Z 坐标"));
+            (
+                "让芸汐走到指定坐标（自动寻路）。只在主人私聊可用；途中可能被地形或怪物打断。",
+                &["key", "token", "x", "y", "z"],
+                props,
+            )
+        }
+        crate::mc::MC_FOLLOW_TOOL => {
+            props.push(("player", "string", "要跟随的玩家用户名（区分大小写）"));
+            (
+                "让芸汐跟随一名在线玩家，保持 1–8 格距离。只在主人私聊可用。",
+                &["key", "token", "player"],
+                props,
+            )
+        }
+        crate::mc::MC_MINE_TOOL => {
+            props.push((
+                "block",
+                "string",
+                "方块 id，如 oak_log 或 minecraft:iron_ore",
+            ));
+            props.push(("count", "integer", "采集数量，1–64，默认 1"));
+            (
+                "让芸汐采集附近的指定方块（背包里要有合适的工具）。只在主人私聊可用。",
+                &["key", "token", "block"],
+                props,
+            )
+        }
+        crate::mc::MC_STOP_TOOL => (
+            "立刻停止芸汐当前的移动或采集动作。只在主人私聊可用。",
+            &["key", "token"],
+            vec![
+                ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+            ],
+        ),
         "qq_send_message" | "qq_send_burst" => {
             props.push((
                 "messages",
@@ -710,6 +772,91 @@ async fn dial_call_tool<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolO
     }
 }
 
+/// `mc_bot_*` 的统一入口：会话鉴权 → 写操作的主人门禁 → 宿主的 sidecar。
+///
+/// 只读的 `mc_bot_status` 在所有允许会话可用；其余工具只在主人私聊可用，
+/// 和 `qq_relay_group_message` 用同一条判据（`Host::owner_private`）。
+async fn mc_tool(host: &Host, name: &str, args: &Val) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if crate::mc::is_write_tool(name) && !host.owner_private(&key) {
+        return ToolOutcome::err(format!(
+            "{name} 只能在主管理员的私聊会话里用；群聊里请让主人转达"
+        ));
+    }
+    let Some(provider) = crate::mc::provider() else {
+        return ToolOutcome::err(
+            "Minecraft 具身后端未配置：请在 bot.conf.toml 打开 [minecraft].enabled 并重启",
+        );
+    };
+    let call = async {
+        if name == crate::mc::MC_STATUS_TOOL {
+            provider.state().await
+        } else {
+            let Some(action) = crate::mc::action_of(name) else {
+                return Err(format!("未知的 MC 工具：{name}"));
+            };
+            let payload = mc_payload(name, args)?;
+            provider.act(action, &payload).await
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(25), call).await {
+        Ok(Ok(value)) => ToolOutcome::ok(Val::from_json(&value)),
+        Ok(Err(error)) => ToolOutcome::err(format!("MC 调用失败：{error}")),
+        Err(_) => ToolOutcome::err("MC 调用超时（25 秒）；她可能卡在寻路或采集上"),
+    }
+}
+
+/// 把模型给的参数收敛成 sidecar 的 `args`。校验失败返回可读的中文错误，
+/// 让模型知道该改哪个字段，而不是收到一个 400。
+fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
+    use crate::mc::{
+        MAX_MINE_COUNT, sanitize_chat, valid_block_name, valid_coord, valid_player_name,
+    };
+    match name {
+        crate::mc::MC_CHAT_TOOL => {
+            let text = sanitize_chat(&args.get("text").to_string_or_empty())
+                .ok_or_else(|| "text 不能为空（去掉颜色码和空白后没有内容）".to_string())?;
+            Ok(serde_json::json!({ "text": text }))
+        }
+        crate::mc::MC_GOTO_TOOL => {
+            let x = args.get("x").to_number();
+            let y = args.get("y").to_number();
+            let z = args.get("z").to_number();
+            if !(valid_coord(x) && valid_coord(y) && valid_coord(z)) {
+                return Err("x/y/z 必须是 -30000000..30000000 之间的数字".to_string());
+            }
+            Ok(serde_json::json!({ "x": x, "y": y, "z": z }))
+        }
+        crate::mc::MC_FOLLOW_TOOL => {
+            let player = args.get("player").to_string_or_empty();
+            if !valid_player_name(&player) {
+                return Err("player 必须是合法的 Minecraft 用户名（字母/数字/下划线）".to_string());
+            }
+            Ok(serde_json::json!({ "player": player.trim() }))
+        }
+        crate::mc::MC_MINE_TOOL => {
+            let block = args.get("block").to_string_or_empty();
+            if !valid_block_name(&block) {
+                return Err(
+                    "block 必须是注册表里的方块 id，如 oak_log 或 minecraft:iron_ore".to_string(),
+                );
+            }
+            let raw = args.get("count").to_number();
+            let count = if raw.is_finite() && raw >= 1.0 {
+                (raw as u32).min(MAX_MINE_COUNT)
+            } else {
+                1
+            };
+            Ok(serde_json::json!({ "block": block.trim(), "count": count }))
+        }
+        crate::mc::MC_STOP_TOOL => Ok(serde_json::json!({})),
+        _ => Err(format!("未知的 MC 工具：{name}")),
+    }
+}
+
 async fn dispatch<Q: QqPort>(
     host: &mut Host,
     store: Option<&mut dyn MemoryCardStore>,
@@ -741,6 +888,12 @@ async fn dispatch<Q: QqPort>(
     match name {
         CALL_HANGUP_TOOL => hangup_call(qq).await,
         CALL_DIAL_TOOL => dial_call_tool(host, qq, &args).await,
+        crate::mc::MC_STATUS_TOOL
+        | crate::mc::MC_CHAT_TOOL
+        | crate::mc::MC_GOTO_TOOL
+        | crate::mc::MC_FOLLOW_TOOL
+        | crate::mc::MC_MINE_TOOL
+        | crate::mc::MC_STOP_TOOL => mc_tool(host, name, &args).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -5426,6 +5579,33 @@ mod tests {
     use crate::qq_port::MapPort;
     use crate::rng::SeqRng;
     use crate::rollout::RolloutStage;
+
+    #[test]
+    fn mc_tools_are_offered_with_key_and_token() {
+        let specs = super::tool_specs();
+        for name in crate::mc::MC_TOOLS {
+            let spec = specs
+                .iter()
+                .find(|spec| spec["function"]["name"] == *name)
+                .unwrap_or_else(|| panic!("{name} 必须出现在 tool_specs 里"));
+            let required = &spec["function"]["parameters"]["required"];
+            assert_eq!(required[0], "key", "{name} 必须要求 key");
+            assert_eq!(required[1], "token", "{name} 必须要求 token");
+        }
+    }
+
+    #[test]
+    fn mc_payload_sanitizes_chat_and_rejects_bad_coordinates() {
+        let chat = Val::from_json(&serde_json::json!({"text": "§6你好\nthere"}));
+        let payload = super::mc_payload(crate::mc::MC_CHAT_TOOL, &chat).expect("合法聊天");
+        assert_eq!(payload["text"], "你好 there");
+
+        let bad = Val::from_json(&serde_json::json!({"x": "nope", "y": 1, "z": 2}));
+        assert!(super::mc_payload(crate::mc::MC_GOTO_TOOL, &bad).is_err());
+
+        let follow = Val::from_json(&serde_json::json!({"player": "Steve 123"}));
+        assert!(super::mc_payload(crate::mc::MC_FOLLOW_TOOL, &follow).is_err());
+    }
 
     /// 记录拨号目标的测试端口；只实现 query 与 dial。
     #[derive(Default)]

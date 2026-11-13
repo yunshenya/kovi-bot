@@ -24,6 +24,7 @@ mod cognitive_model;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
 mod identity;
 mod memory;
+mod minecraft;
 mod qq_call;
 mod qq_sticker;
 mod qq_voice;
@@ -33,6 +34,7 @@ mod traffic;
 pub use admin::AdminConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use identity::IdentityConfig;
+pub use minecraft::MinecraftConfig;
 pub use qq_call::QqCallConfig;
 pub use qq_sticker::QqStickerConfig;
 pub use qq_voice::QqVoiceConfig;
@@ -88,6 +90,8 @@ pub struct ModelConfig {
     qq_call: QqCallConfig,
     /// 以 QQ 语音消息的形式说话（默认关闭）。
     qq_voice: QqVoiceConfig,
+    /// Minecraft 具身后端（默认关闭；依赖同机跑的 mineflayer sidecar）。
+    minecraft: MinecraftConfig,
     /// Intrinsic model and bounded fallback configuration.
     #[serde(rename = "model")]
     model: CognitiveModelConfig,
@@ -167,6 +171,10 @@ impl ModelConfig {
 
     pub fn qq_voice(&self) -> &QqVoiceConfig {
         &self.qq_voice
+    }
+
+    pub fn minecraft(&self) -> &MinecraftConfig {
+        &self.minecraft
     }
 
     pub fn model(&self) -> &CognitiveModelConfig {
