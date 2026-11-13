@@ -1031,6 +1031,10 @@ fn auth(host: &Host, args: &Val, send: bool) -> Result<String, ToolOutcome> {
             "agent token 无效"
         }));
     }
+    // 游戏事件注入：进程内事件令牌 + owner 私聊 + engine live。
+    if host.owner_private(&key) && token == crate::mc::event_token() && host.engine_live() {
+        return Ok(key);
+    }
     let Some(st) = host.conversations.get(&key) else {
         return Err(ToolOutcome::err("agent token 无效"));
     };

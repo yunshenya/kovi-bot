@@ -75,6 +75,15 @@ pub fn is_write_tool(name: &str) -> bool {
     MC_WRITE_TOOLS.contains(&name)
 }
 
+/// 进程内事件令牌：专给「游戏事件注入」用。
+///
+/// 会话 token 会在唤醒时轮换，注入侧来不及读到当前值；这个令牌在进程生命周期
+/// 内不变，只在 `owner_private` 且 engine live 时被 `auth` 接受。
+pub fn event_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
 /// 游戏内聊天的字符上限（含空格）。超过就截断，不报错。
 pub const MAX_CHAT_CHARS: usize = 200;
 /// Minecraft 用户名上限是 16，这里留出余地给未来的 Bedrock 名字。

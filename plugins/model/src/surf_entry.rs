@@ -263,9 +263,7 @@ pub(crate) async fn inject_game_event(bot: Arc<RuntimeBot>, from: &str, text: &s
         return false;
     };
     let key = format!("private:{admin}");
-    let Some(token) = conversation_token(&key).await else {
-        return false;
-    };
+    let token = surf::mc::event_token().to_string();
     let prompt = format!(
         "【游戏内事件】{from} 在 Minecraft 里说：{text}\n\
          这是游戏聊天，不是 QQ 消息，也不是主人在跟你说话。\
@@ -278,20 +276,6 @@ pub(crate) async fn inject_game_event(bot: Arc<RuntimeBot>, from: &str, text: &s
     );
     drive_prompt(bot, key, prompt).await;
     true
-}
-
-/// 读一个会话的 agent token（正常唤醒提示里也会带它）。
-async fn conversation_token(key: &str) -> Option<String> {
-    use sqlx_core::query::query;
-    use sqlx_core::row::Row;
-    let pool = crate::yunxi::database::pool()?;
-    let row =
-        query("select runtime->>'agentToken' as token from surf_conversations where key = $1")
-            .bind(key)
-            .fetch_optional(&pool)
-            .await
-            .ok()??;
-    row.try_get::<Option<String>, _>("token").ok().flatten()
 }
 
 /// One in-flight drive per conversation key. `agentBusy` lives in the
