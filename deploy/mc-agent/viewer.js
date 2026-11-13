@@ -4,7 +4,7 @@
 // 170MB 的 Chromium）。装不上、起不来、显存不够都不应该影响她走路/挖方块——
 // 所以这里的每个入口都可以失败，调用方拿到 null 就退回自带的体素光线投射。
 import http from 'node:http'
-import { inflateSync } from 'node:zlib'
+import { decodePng } from './png.js'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const DEFAULT_PORT = Number(process.env.VIEWER_PORT || 3007)
@@ -16,67 +16,6 @@ let browser = null // puppeteer 浏览器
 let starting = null // 正在启动的 promise（并发去重）
 let lastError = null
 let lastShotAt = 0
-
-/**
- * 解出 PNG 的像素（只支持 8 位 RGB/RGBA，够读 Chromium 的截图）。
- *
- * 用来判断"世界画出来了没有"：区块是逐步推过来的，页面刚打开时只有天空，
- * 这时候截图会得到一张空图。实测第一次就栽在这上面——截到 960×540 的纯天空。
- */
-export function decodePng(png) {
-  let offset = 8
-  let width = 0
-  let height = 0
-  let channels = 3
-  const idat = []
-  while (offset + 8 <= png.length) {
-    const length = png.readUInt32BE(offset)
-    const type = png.subarray(offset + 4, offset + 8).toString('ascii')
-    const data = png.subarray(offset + 8, offset + 8 + length)
-    if (type === 'IHDR') {
-      width = data.readUInt32BE(0)
-      height = data.readUInt32BE(4)
-      if (data[8] !== 8) throw new Error('只支持 8 位 PNG')
-      if (data[9] === 2) channels = 3
-      else if (data[9] === 6) channels = 4
-      else throw new Error('只支持 RGB/RGBA PNG')
-      if (data[12] !== 0) throw new Error('不支持交错 PNG')
-    } else if (type === 'IDAT') {
-      idat.push(data)
-    } else if (type === 'IEND') {
-      break
-    }
-    offset += 12 + length
-  }
-  const raw = inflateSync(Buffer.concat(idat))
-  const stride = width * channels
-  const out = Buffer.alloc(stride * height)
-  const paeth = (a, b, c) => {
-    const p = a + b - c
-    const pa = Math.abs(p - a)
-    const pb = Math.abs(p - b)
-    const pc = Math.abs(p - c)
-    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c
-  }
-  for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)]
-    const line = raw.subarray(y * (stride + 1) + 1, y * (stride + 1) + 1 + stride)
-    const prev = y > 0 ? out.subarray((y - 1) * stride, y * stride) : null
-    const cur = out.subarray(y * stride, (y + 1) * stride)
-    for (let i = 0; i < stride; i++) {
-      const a = i >= channels ? cur[i - channels] : 0
-      const b = prev ? prev[i] : 0
-      const c = prev && i >= channels ? prev[i - channels] : 0
-      let value = line[i]
-      if (filter === 1) value += a
-      else if (filter === 2) value += b
-      else if (filter === 3) value += (a + b) >> 1
-      else if (filter === 4) value += paeth(a, b, c)
-      cur[i] = value & 0xff
-    }
-  }
-  return { width, height, channels, data: out }
-}
 
 /** 非天空像素占比：天空是浅蓝（蓝明显大于红），地面/方块不是。 */
 export function nonSkyRatio(png) {
