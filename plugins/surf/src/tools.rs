@@ -425,7 +425,12 @@ fn schema_of(name: &str) -> Schema {
             (ATTACK_DESC, KEY_TOKEN, props)
         }
         crate::mc::MC_SCREENSHOT_TOOL => {
-            props.push(("radius", "integer", "拍多大范围（格），4–24，默认 16"));
+            props.push((
+                "mode",
+                "string",
+                "view 第一人称画面（默认）/ map 俯视地形图",
+            ));
+            props.push(("radius", "integer", "map 模式的半径（格），4–24，默认 16"));
             (SCREENSHOT_DESC, KEY_TOKEN, props)
         }
         crate::mc::MC_GOAL_TOOL => {
@@ -884,9 +889,10 @@ fn schema_of(name: &str) -> Schema {
     }
 }
 
-const SCREENSHOT_DESC: &str = "拍一张她身边的俯视图并发到当前会话。主人问「你在干嘛 / 你现在什么样 / 让我看看」时用它：\
-     图是她的真实视野（脚下每格方块、墙与家具、周围的玩家/敌对/动物、她自己朝向），不是示意图。\
-     拍完会直接发图，不需要再调发送工具；发完用一句话说明她在干什么即可。";
+const SCREENSHOT_DESC: &str = "拍一张她眼前的画面并发到当前会话。主人问「你在干嘛 / 你现在什么样 / 拍张图看看」时用它。\
+     默认是第一人称画面：从她眼睛看出去的地形、方块、天空、HUD，看得出她朝哪、面前是什么。\
+     需要看清周围布局（俯视地形图）时传 mode=map。拍完会直接发图，不用再调发送工具；\
+     发完用一句话说明她在干什么即可。";
 
 /// 参数解析失败时网关写入的标记键（模型可见的参数里没有这个键）。
 ///
@@ -1311,7 +1317,13 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
             } else {
                 16
             };
-            Ok(serde_json::json!({ "radius": radius }))
+            let mode = args.get("mode").to_string_or_empty();
+            let mode = if mode.trim().eq_ignore_ascii_case("map") {
+                "map"
+            } else {
+                "view"
+            };
+            Ok(serde_json::json!({ "mode": mode, "radius": radius }))
         }
         crate::mc::MC_GOAL_TOOL => {
             let clear = args.get("clear").to_json().as_bool().unwrap_or(false);
@@ -8589,8 +8601,13 @@ mod tests {
     #[test]
     fn screenshot_payload_clamps_radius() {
         let payload = super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &Val::obj())
-            .expect("默认半径应当合法");
+            .expect("默认参数应当合法");
         assert_eq!(payload["radius"], serde_json::json!(16));
+        assert_eq!(
+            payload["mode"],
+            serde_json::json!("view"),
+            "默认是第一人称画面"
+        );
 
         let big = Val::obj().with("radius", 999.0);
         let payload = super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &big).unwrap();
@@ -8602,6 +8619,24 @@ mod tests {
             payload["radius"],
             serde_json::json!(4),
             "半径下限 4（太小看不见东西）"
+        );
+
+        // mode 只认 map（大小写不敏感），不认识的回落到 view
+        let map = Val::obj().with("mode", "map");
+        assert_eq!(
+            super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &map).unwrap()["mode"],
+            serde_json::json!("map")
+        );
+        let upper = Val::obj().with("mode", "MAP");
+        assert_eq!(
+            super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &upper).unwrap()["mode"],
+            serde_json::json!("map")
+        );
+        let junk = Val::obj().with("mode", "panorama");
+        assert_eq!(
+            super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &junk).unwrap()["mode"],
+            serde_json::json!("view"),
+            "不认识的 mode 回落到第一人称"
         );
     }
 

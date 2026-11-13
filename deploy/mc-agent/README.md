@@ -98,7 +98,7 @@ LLM_ENABLED=0
 |---|---|---|
 | GET | `/health` | 连接状态 |
 | GET | `/state` | 坐标、血量、饥饿、背包、在线玩家、最近敌对生物、天/时刻、当前目标与失败次数、最近动作、脑状态 |
-| POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `stop` / `goal` / `craft` / `smelt` / `place` / `dig` / `tunnel` / `container` / `give` / `sleep` / `wake` / `fish` / `mount` / `dismount` / `plant` / `pillar` / `bridge` / `attack` / `equip` / `drop` / `jump` / `look` / `wait`，，`screenshot`（俯视图，返回 PNG 的 base64；bot 侧负责发到 QQ），以及两个诊断动作 `walk` / `debug_path`（后者只读） |
+| POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `stop` / `goal` / `craft` / `smelt` / `place` / `dig` / `tunnel` / `container` / `give` / `sleep` / `wake` / `fish` / `mount` / `dismount` / `plant` / `pillar` / `bridge` / `attack` / `equip` / `drop` / `jump` / `look` / `wait`，，`screenshot`（`mode=view` 第一人称画面 / `mode=map` 俯视地形图，返回 PNG 的 base64；bot 侧负责发到 QQ），以及两个诊断动作 `walk` / `debug_path`（后者只读） |
 | GET | `/goal` | 当前目标、失败次数与 stalled 状态 |
 | POST | `/goal` | `{kind:"gather",block:"oak_log",count:16}` 设目标；`{clear:true}` 清空 |
 

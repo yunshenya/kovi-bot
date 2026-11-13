@@ -11,6 +11,7 @@ import pathfinderPkg from 'mineflayer-pathfinder'
 const { pathfinder, Movements, goals } = pathfinderPkg
 import collectBlockPkg from 'mineflayer-collectblock'
 import { createBrain } from './tick.js'
+import { createSnapshot, renderFirstPerson } from './render.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -79,6 +80,54 @@ function jitter(minMs, maxMs) {
 }
 
 const AIR_NAMES = new Set(['air', 'cave_air', 'void_air'])
+const VIEW_WIDTH = 480
+const VIEW_HEIGHT = 270
+const VIEW_RADIUS = 24
+const VIEW_HEIGHT_SPAN = 12
+
+/**
+ * 第一人称画面：从她的眼睛做体素光线投射。
+ *
+ * 读一次方块表（约 60k 格）比在射线里逐格调 blockAt 快两个数量级；表外一律
+ * 当空气，所以远景靠雾和天空补。
+ */
+function renderView() {
+  const p = bot.entity.position
+  const snapshot = createSnapshot({
+    readBlock: (x, y, z) => {
+      const block = bot.blockAt(new Vec3(x, y, z))
+      return block ? block.name : 'air'
+    },
+    center: [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)],
+    radius: VIEW_RADIUS,
+    height: VIEW_HEIGHT_SPAN,
+  })
+  const night = Boolean(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000)
+  const canvas = renderFirstPerson({
+    snapshot,
+    eye: [p.x, p.y + 1.62, p.z], // 眼高：脚 + 1.62
+    yaw: bot.entity.yaw || 0,
+    pitch: bot.entity.pitch || 0,
+    width: VIEW_WIDTH,
+    height: VIEW_HEIGHT,
+    fov: 70,
+    hud: {
+      health: bot.health,
+      food: bot.food,
+      hotbarSlot: bot.quickBarSlot || 0,
+    },
+    night,
+  })
+  return {
+    png: canvas.toPng(),
+    size: { width: VIEW_WIDTH, height: VIEW_HEIGHT },
+    blocks: snapshot.solid,
+    night,
+    eye: { x: Number(p.x.toFixed(1)), y: Number((p.y + 1.62).toFixed(1)), z: Number(p.z.toFixed(1)) },
+    yaw: Number((bot.entity.yaw || 0).toFixed(2)),
+    pitch: Number((bot.entity.pitch || 0).toFixed(2)),
+  }
+}
 
 /**
  * 把她身边的方块画成一张俯视图。
@@ -973,25 +1022,36 @@ async function doActionInner(body) {
         physics: bot.physicsEnabled, control: { ...bot.controlState } }
     }
     case 'screenshot': {
-      // 主人问"你在干嘛 / 你现在什么样"时用：画一张俯视图给他。
+      // 主人问"你在干嘛 / 你现在什么样"时用。
+      // mode=view（默认）：她眼睛看到的第一人称画面；mode=map：俯视地形图。
+      const mode = String(a.mode || 'view') === 'map' ? 'map' : 'view'
       const radius = Math.max(4, Math.min(24, Number(a.radius || 16)))
-      const shot = renderShot(radius)
+      const shot = mode === 'map' ? { ...renderShot(radius), kind: 'map' } : { ...renderView(), kind: 'view' }
       fs.mkdirSync(SHOT_DIR, { recursive: true })
-      const file = path.join(SHOT_DIR, 'shot-' + Date.now() + '.png')
+      const file = path.join(SHOT_DIR, `shot-${shot.kind}-${Date.now()}.png`)
       fs.writeFileSync(file, shot.png, { mode: 0o644 })
       pruneShots()
-      setActivity('拍身边的俯视图')
-      return {
+      setActivity(mode === 'map' ? '拍身边的俯视图' : '拍眼前看到的')
+      const out = {
         path: file,
-        width: shot.size,
-        height: shot.size,
+        mode: shot.kind,
+        width: shot.size.width,
+        height: shot.size.height,
         bytes: shot.png.length,
-        radius,
-        center: shot.center,
+        radius: mode === 'map' ? radius : VIEW_RADIUS,
         blocks: shot.blocks,
-        entities: shot.marks,
         base64: shot.png.toString('base64'),
       }
+      if (mode === 'map') {
+        out.center = shot.center
+        out.entities = shot.marks
+      } else {
+        out.eye = shot.eye
+        out.yaw = shot.yaw
+        out.pitch = shot.pitch
+        out.night = shot.night
+      }
+      return out
     }
     case 'debug_path': {
       // 诊断用：寻路到底卡在哪。返回寻路器算出来的路径与运行环境。
