@@ -69,6 +69,14 @@ MC_VERSION=1.21.11
 MC_USERNAME=yunxi
 AGENT_PORT=6097
 AGENT_AUTONOMY=1
+
+# LLM 在环（游戏内聊天）；关掉就只保留规则驱动的自主循环
+LLM_ENABLED=1
+LLM_BASE_URL=https://api.deepseek.com
+LLM_MODEL=deepseek-flash
+LLM_API_KEY=...             # 与 kovi-bot 的 BOT_API_TOKEN 同一个 key，只放 0600 文件
+MC_OWNER_NAME=WeissHymmnos  # 只有这个 MC 名能让她做动作
+LLM_MAX_PER_HOUR=30
 ```
 
 ## HTTP 接口
@@ -109,6 +117,22 @@ AGENT_AUTONOMY=1
 - 血量 ≤ 8 时即使正在执行动作也允许反射介入。
 
 `AGENT_AUTONOMY=0` 可整体关闭自主循环（只保留显式动作与反射）。
+
+## LLM 在环（游戏内聊天）
+
+游戏里有人叫到她的名字（`芸汐` / `yunxi4869` / `yunxi`），或主人（`MC_OWNER_NAME`）
+说话时，sidecar 会把这批聊天连同她的状态发给模型，由模型决定「回一句」还是「做个动作」。
+
+- **工具**：`say`（所有人可用）、`follow` / `gather` / `stop`（**只有主人**能触发）；
+  非主人让她做事，工具直接返回「只有主人能让你做动作」，她只能回话。
+- **动作优先**：主人明确下令（跟着我/过来/砍 X/停下）但模型只回话没调工具时，
+  会再补一轮「你还没调用工具」的纠正，避免嘴上答应、身体不动。
+- **频率**：2.5 秒合并窗口、同一玩家 15 秒冷却、全局每小时 30 次（`LLM_MAX_PER_HOUR`）。
+- **注入边界**：聊天是不可信输入，系统提示明确「只有主人能让你做动作」；回复会去掉
+  颜色码、换行并截断到 200 字。
+- **调试**：`POST /react {from, text}` 可以模拟一条聊天，不用真的开游戏客户端。
+
+成本：每次反应约 1–2k token，按 `LLM_MAX_PER_HOUR` 封顶；`LLM_ENABLED=0` 可整体关掉。
 
 ## 安全
 
