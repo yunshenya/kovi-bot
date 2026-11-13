@@ -12,6 +12,7 @@ const { pathfinder, Movements, goals } = pathfinderPkg
 import collectBlockPkg from 'mineflayer-collectblock'
 import { createBrain } from './tick.js'
 import { createSnapshot, renderFirstPerson } from './render.js'
+import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -306,6 +307,8 @@ function connect() {
   })
   bot.on('end', (reason) => {
     status.connected = false
+    // viewer 绑在旧 bot 上，浏览器也一起关掉；重连后按需再起。
+    closeViewer().catch((e) => console.error('VIEWER_CLOSE', e && e.message ? e.message : String(e)))
     // 被踢/掉线后不要每 15 秒硬撞一次：GriefPrevention 的 anti-spam 会给
     // "太频繁的登录" 记分（LoginCooldownSeconds），服务器那边还有
     // connection-throttle。指数退避到 5 分钟封顶，成功进服就清零。
@@ -1026,7 +1029,34 @@ async function doActionInner(body) {
       // mode=view（默认）：她眼睛看到的第一人称画面；mode=map：俯视地形图。
       const mode = String(a.mode || 'view') === 'map' ? 'map' : 'view'
       const radius = Math.max(4, Math.min(24, Number(a.radius || 16)))
-      const shot = mode === 'map' ? { ...renderShot(radius), kind: 'map' } : { ...renderView(), kind: 'view' }
+      let shot
+      if (mode === 'view') {
+        // 先用真实材质（prismarine-viewer + headless Chromium）；这套依赖是可选的，
+        // 装不上/起不来/超时都退回自带的体素光线投射，绝不让截图把回合卡死。
+        // 默认走自带光线投射：真实材质那套已经能跑，但 prismarine-viewer 在
+        // 1.21.4 上渲染出来的区块几何是错的（方块飘在天上），先不让它当默认。
+        // 想试就传 engine=viewer 或设 VIEWER_ENGINE=viewer。
+        const engineWanted = String(a.engine || process.env.VIEWER_ENGINE || 'raycast')
+        if (engineWanted !== 'raycast') {
+          try {
+            const hi = await withTimeout(viewerScreenshot(bot), 45000, 'viewer')
+            shot = {
+              ...renderView(),
+              png: hi.png,
+              size: { width: hi.width, height: hi.height },
+              kind: 'view',
+              engine: 'viewer',
+            }
+          } catch (e) {
+            console.error('VIEWER_FALLBACK', e && e.message ? e.message : String(e))
+            shot = { ...renderView(), kind: 'view', engine: 'raycast' }
+          }
+        } else {
+          shot = { ...renderView(), kind: 'view', engine: 'raycast' }
+        }
+      } else {
+        shot = { ...renderShot(radius), kind: 'map', engine: 'map' }
+      }
       fs.mkdirSync(SHOT_DIR, { recursive: true })
       const file = path.join(SHOT_DIR, `shot-${shot.kind}-${Date.now()}.png`)
       fs.writeFileSync(file, shot.png, { mode: 0o644 })
@@ -1035,6 +1065,7 @@ async function doActionInner(body) {
       const out = {
         path: file,
         mode: shot.kind,
+        engine: shot.engine,
         width: shot.size.width,
         height: shot.size.height,
         bytes: shot.png.length,
@@ -1052,6 +1083,10 @@ async function doActionInner(body) {
         out.night = shot.night
       }
       return out
+    }
+    case 'viewer_status': {
+      // 只读诊断：prismarine-viewer / Chromium 装没装、跑没跑、上次为什么失败。
+      return viewerStatus()
     }
     case 'debug_path': {
       // 诊断用：寻路到底卡在哪。返回寻路器算出来的路径与运行环境。
@@ -1112,6 +1147,17 @@ function readBody(req) {
     req.on('data', (c) => { raw += c; if (raw.length > 65536) req.destroy() })
     req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}) } catch (e) { reject(e) } })
     req.on('error', reject)
+  })
+}
+
+// 停服务（systemctl restart/stop）时先把 Chromium 关掉再退出：
+// 不然子进程留在那儿，端口 3007 一直被占，下次启动的 viewer 会 EADDRINUSE。
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    console.error('SHUTDOWN', signal)
+    Promise.race([closeViewer(), new Promise((resolve) => setTimeout(resolve, 3000))])
+      .catch(() => {})
+      .finally(() => process.exit(0))
   })
 }
 

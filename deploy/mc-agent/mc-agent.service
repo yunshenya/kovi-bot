@@ -12,6 +12,10 @@ EnvironmentFile=/home/ubuntu/.mc-agent/env
 ExecStart=/opt/node/bin/node agent.js
 Restart=always
 RestartSec=15
+# 截图会拉起一个 Chromium 子进程：停服务时一起收掉，否则 systemd 会卡在
+# deactivating（实测卡了几分钟），端口 3007 也被旧进程占着。
+KillMode=mixed
+TimeoutStopSec=20
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

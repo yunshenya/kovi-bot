@@ -189,6 +189,33 @@ LLM_ENABLED=0
 - `~/.mc-agent/api-token`、`~/.mc-agent/auth/` 是凭据，权限 0600/0700，不要提交。
 - 账号密码不经过本服务：登录走微软 device code，本服务只保存 token。
 
+## 第一人称画面：两套引擎
+
+`screenshot` 的默认引擎是**自带光线投射**（`render.js`，零依赖、几何一定正确、
+方块是近似纯色）。可选引擎是 `prismarine-viewer` + headless Chromium（`viewer.js`，
+真实材质），开关：
+
+```bash
+VIEWER_ENGINE=viewer   # 或调用时传 engine=viewer；失败会自动退回光线投射
+CHROME_PATH=/home/ubuntu/.mc-agent/chrome/chrome/linux-131.0.6778.204/chrome-linux64/chrome
+```
+
+安装（这台机器到 Google Storage 只有十几 KB/s，Chromium 建议本地下好再传）：
+
+```bash
+cd ~/mc-agent
+# 依赖写在 package.json 里：prismarine-viewer / puppeteer / canvas
+sudo apt-get install -y build-essential libcairo2-dev libpango1.0-dev libjpeg-dev \
+  libgif-dev librsvg2-dev libpixman-1-dev   # node-canvas 要编译
+PUPPETEER_SKIP_DOWNLOAD=1 npm install
+# 然后把 chrome-linux64.zip 放到 ~/.mc-agent/chrome/chrome/linux-131.0.6778.204/ 解开
+```
+
+**当前状态**：真实材质能出图（960×540、约 200KB），但 prismarine-viewer 在
+1.21.4 上的区块几何是错的——方块会飘在天上，所以默认没启用它。诊断入口：
+`/action viewer_status`，以及日志里的 `VIEWER_RATIO`（每帧"非天空像素"占比，
+用来判断世界到底画出来没有）。
+
 ## 已知问题
 
 | 现象 | 原因 / 处理 |
