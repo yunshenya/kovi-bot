@@ -40,9 +40,11 @@ export function chooseIdleGoal({ state, seed } = {}) {
   if (night && hasBed && hp > 6) {
     return { kind: 'sleep', note: '天黑了，先去睡一觉' }
   }
-  // 空手：先攒建材，这是所有建造的前提
+  // 空手：先攒建材，这是所有建造的前提。
+  // 一次只要 6 个：做完就能立刻换花样（实测一次要 16 个的话，10 分钟只有 4 个动作，
+  // 看起来像"卡住了一样不动"）。
   if (wood < 16) {
-    return { kind: 'gather', block: 'oak_log', count: 16, note: '木头不够，先攒点建材' }
+    return { kind: 'gather', block: 'oak_log', count: 6, note: '木头不够，先攒点建材' }
   }
   // 饿了：找吃的（背包里有就直接吃，靠 reflex；这里只负责打猎/采摘）
   if (food <= 8) {
@@ -67,6 +69,31 @@ export function chooseIdleGoal({ state, seed } = {}) {
     distance: 40,
     note: '闲着也是闲着，去' + dir.name + '边逛逛',
   }
+}
+
+/**
+ * 这一轮该不该先用 mc_bot_plan 拆步骤。
+ *
+ * 实测：光在卡片里写"多步的活先立计划"没用，20 分钟一次 mc_bot_plan 都没被调用。
+ * 所以把判据收紧成"她手上正干着多步的活"或"主人刚说了造/建/挖"，命中就顶到卡片最前面。
+ */
+const MULTI_STEP_KINDS = new Set(['build', 'tunnel', 'farm'])
+const MULTI_STEP_WORDS = /(造|盖|建|挖条|挖个|开片|农田|房子|小屋|矿道|基地)/
+
+export function planHint(state) {
+  const s = state || {}
+  const goal = s.goal || null
+  if (goal && MULTI_STEP_KINDS.has(String(goal.kind || ''))) {
+    return '这轮是多步任务（' + goal.kind + '）：先用 mc_bot_plan 拆 3–6 步交给执行器，别一步一个 goal 硬推。'
+  }
+  const lastOwnerSays = (s.recentChat || [])
+    .slice(-3)
+    .map((row) => String(row && row.message ? row.message : ''))
+    .join(' ')
+  if (lastOwnerSays && MULTI_STEP_WORDS.test(lastOwnerSays) && !s.plan) {
+    return '主人这句话像是多步的活：先用 mc_bot_plan 拆步骤（3–6 步），再开始动手。'
+  }
+  return null
 }
 
 /** 自选动作 → 目标（探索没有现成的 goal 类型，落成"走到某个点"）。 */

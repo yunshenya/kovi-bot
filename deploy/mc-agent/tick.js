@@ -11,6 +11,7 @@
 //   3. 重试（delivered=false 且 reason=busy，15 秒后一次，不占预算）。
 
 import fs from 'node:fs'
+import { planHint } from './autopilot.js'
 import path from 'node:path'
 
 const LOG_DIR = process.env.HOME + '/.mc-agent'
@@ -414,6 +415,8 @@ export function createBrain(deps) {
           '/craft/smelt/place/dig/tunnel/container/give/sleep/fish/mount/plant/pillar/bridge/attack' +
           '｜多步的活（造房子、挖矿道、开农田）先用 mc_bot_plan 拆步骤，别一步一个 goal 硬推'
       )
+      const hint = planHint(deps.state() || {})
+      if (hint) lines.push('⚠ ' + hint)
       // 危险时不受沉默配额约束（需求 §九.2 的例外：被叫、危险、承诺完成）。
       if (!quota.allowed && !danger) {
         lines.push(

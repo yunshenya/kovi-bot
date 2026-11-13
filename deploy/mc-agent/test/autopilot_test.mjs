@@ -1,7 +1,7 @@
 // 自选目标：没人喊她时该干什么。
 //
 // 跑法：node deploy/mc-agent/test/autopilot_test.mjs
-import { chooseIdleGoal, goalFromIdleChoice } from '../autopilot.js'
+import { chooseIdleGoal, goalFromIdleChoice, planHint } from '../autopilot.js'
 
 let failed = 0
 function check(name, ok, detail) {
@@ -30,7 +30,8 @@ check(
 // 空手（线上最常见）：先攒木头
 const empty = chooseIdleGoal({ state: { ...day, inventory: [] } })
 check('空手先去砍树', empty.kind === 'gather' && empty.block === 'oak_log', JSON.stringify(empty))
-check('目标数量 16', empty.count === 16, String(empty.count))
+// 一次只采 6 个：做完就能换花样（16 个要砍好几分钟，看着像不动）
+check('一次只要 6 个', empty.count === 6, String(empty.count))
 
 // 木头够了、白天 → 出去逛（不能站着不动）
 const wood = chooseIdleGoal({ state: { ...day, inventory: inv([['oak_log', 32]]) }, seed: 1 })
@@ -72,6 +73,28 @@ const e = goalFromIdleChoice({ kind: 'explore', direction: '东', distance: 40 }
 check('探索落成坐标 40 格外的点', e.x === 50 && e.z === 10, JSON.stringify(e))
 check('探索北边是 z-40', goalFromIdleChoice({ kind: 'explore', direction: '北', distance: 40 }, { x: 0, y: 64, z: 0 }).z === -40)
 check('没有位置就不探索', goalFromIdleChoice({ kind: 'explore', direction: '北' }, null) === null)
+
+// ── 多步任务的提示 ──────────────────────────────────────────────────────
+// 光在卡片里写"多步的活先立计划"没用：20 分钟一次 mc_bot_plan 都没被调用。
+check(
+  '正在盖房子 → 提示先立计划',
+  String(planHint({ goal: { kind: 'build' } })).includes('mc_bot_plan'),
+  String(planHint({ goal: { kind: 'build' } })),
+)
+check('正在挖矿道 → 提示', String(planHint({ goal: { kind: 'tunnel' } })).includes('mc_bot_plan'))
+check('正在种地 → 提示', String(planHint({ goal: { kind: 'farm' } })).includes('mc_bot_plan'))
+check('只是采木头 → 不提示', planHint({ goal: { kind: 'gather' } }) === null)
+check(
+  '主人说要造房子 → 提示',
+  String(planHint({ recentChat: [{ message: '帮我造个小屋' }] })).includes('mc_bot_plan'),
+  String(planHint({ recentChat: [{ message: '帮我造个小屋' }] })),
+)
+check('主人只是闲聊 → 不提示', planHint({ recentChat: [{ message: '在干嘛' }] }) === null)
+check(
+  '已经有计划 → 不再提示',
+  planHint({ recentChat: [{ message: '帮我造个小屋' }], plan: '计划 0/3：…' }) === null,
+)
+check('空状态不崩', planHint({}) === null && planHint() === null)
 
 console.log(failed === 0 ? '\nautopilot.js: 全部通过' : `\nautopilot.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)
