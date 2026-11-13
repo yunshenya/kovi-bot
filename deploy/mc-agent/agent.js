@@ -1249,12 +1249,20 @@ async function stepFarm(g) {
   saveGoal(goal)
 }
 
+// goalTick 由 setInterval 每 2.5 秒调一次，但它自己会 await 一个可能几十秒
+// 的步骤（寻路 + 放置）。没有这道门，下一步会在上一步还没结束时开跑，两个
+// goto 互相 cancel —— 线上表现就是 "The goal was changed before it could be
+// completed!" 和 "go-near timeout"，一步都做不成。
+let goalStepping = false
+
 async function goalTick() {
   if (!goal || goal.stalled) return
+  if (goalStepping) return
   if (!bot || !bot.entity || !status.connected || busy > 0 || eating) return
   const now = Date.now()
   if (now - lastGoalStepAt < GOAL_STEP_MS) return
   lastGoalStepAt = now
+  goalStepping = true
   try {
     if (goal.kind === 'gather') await stepGather(goal)
     else if (goal.kind === 'build') await stepBuild(goal)
@@ -1283,6 +1291,8 @@ async function goalTick() {
       setActivity('目标做不动了')
       note('goal_failed', false, { block: goal.block, failures: goalFailures })
     }
+  } finally {
+    goalStepping = false
   }
   if (brain) brain.noteGoalFailures(goalFailures)
 }
