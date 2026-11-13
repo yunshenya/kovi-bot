@@ -435,6 +435,22 @@ fn schema_of(name: &str) -> Schema {
             props.push(("radius", "integer", "map 模式的半径（格），4–24，默认 16"));
             (SCREENSHOT_DESC, KEY_TOKEN, props)
         }
+        crate::mc::MC_TP_TOOL => {
+            props.push((
+                "player",
+                "string",
+                "传送到某个在线玩家身边（或下面三个坐标）",
+            ));
+            props.push(("x", "number", "目标坐标 x"));
+            props.push(("y", "number", "目标坐标 y"));
+            props.push(("z", "number", "目标坐标 z"));
+            (
+                "把她传送到玩家身边或指定坐标（服务器已给她 /tp 权限）。给 player 或给 x/y/z，二选一；\
+                 只在主人私聊可用。",
+                KEY_TOKEN,
+                props,
+            )
+        }
         crate::mc::MC_GOAL_TOOL => {
             props.push((
                 "kind",
@@ -1053,7 +1069,9 @@ async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val)
     };
     // 截图也归到"只有主人能用"：它把**她身边的世界**发到当前会话。
     // 若放行群聊，任何群都可以问一句"你在干嘛"就拿到她周围的地形图。
-    let owner_only = crate::mc::is_write_tool(name) || name == crate::mc::MC_SCREENSHOT_TOOL;
+    let owner_only = crate::mc::is_write_tool(name)
+        || name == crate::mc::MC_SCREENSHOT_TOOL
+        || name == crate::mc::MC_TP_TOOL;
     if owner_only && !host.owner_private(&key) {
         return ToolOutcome::err(format!(
             "{name} 只能在主管理员的私聊会话里用；群聊里请让主人转达"
@@ -1333,6 +1351,25 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
                 "view"
             };
             Ok(serde_json::json!({ "mode": mode, "radius": radius }))
+        }
+        crate::mc::MC_TP_TOOL => {
+            let player = args.get("player").to_string_or_empty();
+            if !player.trim().is_empty() {
+                if !valid_entity_name(player.trim()) {
+                    return Err("player 必须是玩家名（字母数字下划线）".to_string());
+                }
+                return Ok(serde_json::json!({ "player": player.trim() }));
+            }
+            let x = args.get("x").to_number();
+            let y = args.get("y").to_number();
+            let z = args.get("z").to_number();
+            if ![x, y, z].iter().all(|v| v.is_finite()) {
+                return Err("要么给 player，要么 x/y/z 三个数都給".to_string());
+            }
+            if x.abs() > 30_000_000.0 || z.abs() > 30_000_000.0 || !(-64.0..=320.0).contains(&y) {
+                return Err("坐标超出世界范围".to_string());
+            }
+            Ok(serde_json::json!({ "x": x, "y": y, "z": z }))
         }
         crate::mc::MC_GOAL_TOOL => {
             let clear = args.get("clear").to_json().as_bool().unwrap_or(false);
@@ -8642,6 +8679,48 @@ mod tests {
         assert!(
             !other.contains("mc_bot_"),
             "无关名字别塞游戏工具表：{other}"
+        );
+    }
+
+    /// tp 的参数：要么给玩家名，要么给坐标；越界与半截坐标都要拒。
+    #[test]
+    fn tp_payload_accepts_player_or_coordinates_only() {
+        let by_player = Val::obj().with("player", "wiseman_python");
+        let payload = super::mc_payload(crate::mc::MC_TP_TOOL, &by_player).expect("玩家名合法");
+        assert_eq!(payload["player"], serde_json::json!("wiseman_python"));
+
+        let by_xyz = Val::obj().with("x", 34.0).with("y", 68.0).with("z", -284.0);
+        let payload = super::mc_payload(crate::mc::MC_TP_TOOL, &by_xyz).expect("坐标合法");
+        assert_eq!(payload["x"], serde_json::json!(34.0));
+
+        // 半截坐标 = 拒
+        let half = Val::obj().with("x", 1.0).with("y", 2.0);
+        assert!(
+            super::mc_payload(crate::mc::MC_TP_TOOL, &half).is_err(),
+            "缺 z 不能放行"
+        );
+
+        // 越界坐标 = 拒
+        let far = Val::obj()
+            .with("x", 99999999.0)
+            .with("y", 68.0)
+            .with("z", 0.0);
+        assert!(
+            super::mc_payload(crate::mc::MC_TP_TOOL, &far).is_err(),
+            "x 越界"
+        );
+
+        let deep = Val::obj().with("x", 0.0).with("y", -1000.0).with("z", 0.0);
+        assert!(
+            super::mc_payload(crate::mc::MC_TP_TOOL, &deep).is_err(),
+            "y 越界"
+        );
+
+        // 名字里带空格/命令字符 = 拒（否则会拼出 /tp a b 之类）
+        let injected = Val::obj().with("player", "a b");
+        assert!(
+            super::mc_payload(crate::mc::MC_TP_TOOL, &injected).is_err(),
+            "带空格的玩家名不能当命令参数"
         );
     }
 

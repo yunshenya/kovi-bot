@@ -15,6 +15,7 @@ import { createSnapshot, renderFirstPerson } from './render.js'
 import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
 import { createTextureStore } from './textures.js'
 import { summarisePlayers } from './players.js'
+import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } from './combat.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -258,12 +259,41 @@ function pruneShots() {
   }
 }
 
-function withTimeout(promise, ms, label) {
+function withTimeout(promise, ms, label, onTimeout) {
   let timer
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(label + ' timeout after ' + ms + 'ms')), ms)
+    timer = setTimeout(() => {
+      // 超时只 reject 的话，promise 里的寻路还在跑：下一个动作再设目标，就撞出
+      // "The goal was changed before it could be completed!"（线上实测）。
+      try {
+        if (onTimeout) onTimeout()
+      } catch {}
+      reject(new Error(label + ' timeout after ' + ms + 'ms'))
+    }, ms)
   })
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+/** 停掉寻路与所有移动输入（超时、放弃、被更高的动作抢占时都用它）。 */
+function stopPathing() {
+  try {
+    bot.pathfinder.setGoal(null)
+  } catch {}
+  try {
+    bot.clearControlStates()
+  } catch {}
+}
+
+// 同一时刻只允许一个寻路目标。goto / goNear / 采掘 / 自主动作都从这里排队，
+// 否则两个动作同时 setGoal，先来的那个就报 goal was changed（实测 3 次/分钟）。
+let pathQueue = Promise.resolve()
+function withPathLock(fn) {
+  const run = pathQueue.then(fn, fn)
+  pathQueue = run.then(
+    () => {},
+    () => {},
+  )
+  return run
 }
 
 // 重连只能有一个待触发的定时器：end 与 error 两条路都会到这里，
@@ -505,9 +535,11 @@ async function goNear(point, range = 3) {
   // 已经在够得着的范围里就别让寻路器参与：目标格常常就是刚放下的方块，
   // 对寻路器来说是"不可站立的位置"，GoalNear 会在里面空转直到 thinkTimeout。
   if (bot.entity.position.distanceTo(target) <= Math.max(1, range - 0.5)) return
-  resetMovements()
-  const goal = new goals.GoalNear(target.x, target.y, target.z, range)
-  await withTimeout(bot.pathfinder.goto(goal), 20000, 'go-near')
+  await withPathLock(async () => {
+    resetMovements()
+    const goal = new goals.GoalNear(target.x, target.y, target.z, range)
+    await withTimeout(bot.pathfinder.goto(goal), 20000, 'go-near', stopPathing)
+  })
 }
 
 /** 拿在手上并确认服务器已经认：equip 解析 ≠ heldItem 已更新。 */
@@ -846,8 +878,10 @@ async function doActionInner(body) {
     case 'goto': {
       const x = Math.floor(Number(a.x)), y = Math.floor(Number(a.y)), z = Math.floor(Number(a.z))
       if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
-      resetMovements()
-      await withTimeout(bot.pathfinder.goto(new goals.GoalBlock(x, y, z)), 60000, 'goto')
+      await withPathLock(async () => {
+        resetMovements()
+        await withTimeout(bot.pathfinder.goto(new goals.GoalBlock(x, y, z)), 60000, 'goto', stopPathing)
+      })
       setActivity('走到 (' + x + ',' + y + ',' + z + ')')
       return { position: pos() }
     }
@@ -861,9 +895,50 @@ async function doActionInner(body) {
       }
       if (!p) throw new Error('没有叫 ' + target + ' 的在线玩家')
       const dist = Math.max(1, Math.min(8, Number(a.distance || 3)))
-      bot.pathfinder.setGoal(new goals.GoalFollow(p.entity, dist), true)
+      // 跟随是持久目标：先停掉正在跑的路径，再（在锁里）挂上新目标
+      stopPathing()
+      await withPathLock(async () => {
+        bot.pathfinder.setGoal(new goals.GoalFollow(p.entity, dist), true)
+      })
       setActivity('跟着 ' + target)
       return { following: target, distance: dist }
+    }
+    case 'teleport': {
+      // 需要 LuckPerms 的 minecraft.command.tp（服务器侧已给她）。只能在主人私聊触发
+      // （surf 侧把 tp 归成写工具），不会在群聊里被使唤着乱飞。
+      const player = String(a.player || '').trim()
+      const x = Number(a.x)
+      const y = Number(a.y)
+      const z = Number(a.z)
+      let command
+      if (player) {
+        if (!/^[A-Za-z0-9_]{1,16}$/.test(player)) throw new Error('player 必须是 1–16 位字母数字下划线')
+        command = '/tp ' + player
+      } else {
+        if (![x, y, z].every((v) => Number.isFinite(v))) throw new Error('要给 player，或 x/y/z 三个数')
+        if (Math.abs(x) > 30_000_000 || Math.abs(z) > 30_000_000 || y < -64 || y > 320) {
+          throw new Error('坐标超出世界范围')
+        }
+        command = '/tp ' + Math.round(x) + ' ' + Math.round(y) + ' ' + Math.round(z)
+      }
+      // 服务器上装了 Essentials，它把 /tp 覆盖成了自己的实现（没给权限就直接拒：
+      // 日志里是 "Essentials: yunxi4869 was denied access to command"）。
+      // 用 minecraft: 命名空间绕过插件覆盖，拿原版命令；再退到 Essentials 的写法。
+      const attempts = player
+        ? ['/minecraft:tp ' + player, '/tp ' + player]
+        : ['/minecraft:tp ' + x + ' ' + y + ' ' + z, '/tppos ' + x + ' ' + y + ' ' + z]
+      const before = pos()
+      for (const candidate of attempts) {
+        bot.chat(candidate)
+        await new Promise((r) => setTimeout(r, 900))
+        const now = pos()
+        if (now && before && Math.hypot(now.x - before.x, now.z - before.z) > 0.5) {
+          return { command: candidate, before, after: now }
+        }
+      }
+      throw new Error(
+        '传送命令都被服务器拒了（原版 minecraft.command.tp / Essentials essentials.tp 都没生效）',
+      )
     }
     case 'stop': {
       bot.pathfinder.setGoal(null)
@@ -913,15 +988,56 @@ async function doActionInner(body) {
     }
     case 'attack': {
       const target = String(a.entity || a.player || '')
-      const e = Object.values(bot.entities).find((x) => x !== bot.entity && x.name === target)
+      const e = Object.values(bot.entities).find((x) => x !== bot.entity && (x.name === target || x.username === target))
       if (!e) throw new Error('entity not found: ' + target)
+      const now = Date.now()
+      activeBlacklist(attackBlacklist, now)
+      const dist = e.position.distanceTo(bot.entity.position)
+      const verdict = decideCombat({
+        hp: bot.health,
+        distance: dist,
+        kind: e.kind,
+        targeted: Boolean(e.target && e.target === bot.entity),
+        blacklistedUntil: (attackBlacklist.get(target) || {}).until || 0,
+        now,
+      })
+      if (verdict === 'ignore') {
+        throw new Error(
+          target + ' 在 ' + Math.round(dist) + ' 格外，现在不值得追（血 ' + Math.round(bot.health) +
+            '/20；刚打不动的目标会先搁置一分钟）',
+        )
+      }
+      if (verdict === 'flee') {
+        // 血太少：朝反方向退，不硬拼
+        const dir = bot.entity.position.clone().minus(e.position).normalize()
+        const away = bot.entity.position.clone().plus(dir.scaled(4))
+        await withPathLock(async () => {
+          resetMovements()
+          await withTimeout(
+            bot.pathfinder.goto(new goals.GoalNear(Math.round(away.x), Math.round(away.y), Math.round(away.z), 2)),
+            12000,
+            'flee',
+            stopPathing,
+          ).catch(() => {})
+        })
+        return { fled: target, health: bot.health }
+      }
       const times = Math.max(1, Math.min(30, Number(a.times || 1)))
       setActivity('打 ' + target)
       for (let i = 0; i < times; i++) {
-        await goNear(e.position, 2)
+        try {
+          await goNear(e.position, 2)
+        } catch (err) {
+          // 走不过去就别再试同一只：进黑名单，让她换个做法
+          noteAttackFailure(attackBlacklist, target, Date.now())
+          throw new Error(
+            '走不到 ' + target + ' 身边（' + (err && err.message ? err.message : err) + '），先别追这只了',
+          )
+        }
         await withTimeout(bot.attack(e), 5000, 'attack')
         await new Promise((r) => setTimeout(r, 600))
       }
+      attackBlacklist.delete(target)
       return { attacked: target, times, type: e.type }
     }
     case 'equip': {
@@ -1330,6 +1446,9 @@ function bestWeapon() {
   return best
 }
 
+// 打不动的目标（走过去超时/够不着）在这里封一段时间，避免每轮都重试同一只怪。
+const attackBlacklist = new Map()
+
 async function reflex() {
   if (!bot || !bot.entity || !status.connected || eating) return
   const emergency = bot.health <= 8
@@ -1377,7 +1496,13 @@ async function reflex() {
     return
   }
 
-  if (dist <= 3.0 && now - lastAttackAt > 550) {
+  activeBlacklist(attackBlacklist, now)
+  const blacklisted = attackBlacklist.has(nearest.name)
+  if (
+    shouldReflexAttack({ hp: bot.health, distance: dist }) &&
+    !blacklisted &&
+    now - lastAttackAt > 550
+  ) {
     lastAttackAt = now
     const weapon = bestWeapon()
     try {
@@ -1492,7 +1617,14 @@ async function stepGather(g) {
     if (!block) continue
     busy++
     try {
-      await withTimeout(bot.collectBlock.collect(block, { ignoreNoPath: true }), 20000, 'goal-gather')
+      await withPathLock(async () => {
+        await withTimeout(
+          bot.collectBlock.collect(block, { ignoreNoPath: true }),
+          20000,
+          'goal-gather',
+          stopPathing,
+        )
+      })
       g.done = (g.done || 0) + 1
       if (g.done >= (g.count || 16)) {
         const done = g.done

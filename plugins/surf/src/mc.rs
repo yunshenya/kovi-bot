@@ -64,6 +64,8 @@ pub const MC_BRIDGE_TOOL: &str = "mc_bot_bridge";
 pub const MC_ATTACK_TOOL: &str = "mc_bot_attack";
 /// 拍一张她身边的俯视图并发到当前会话（主人问「你在干嘛」时用）。
 pub const MC_SCREENSHOT_TOOL: &str = "mc_bot_screenshot";
+/// 传送：服务器侧给她 `minecraft.command.tp` 权限，这里走 /tp 命令。
+pub const MC_TP_TOOL: &str = "mc_bot_tp";
 
 pub const MC_TOOLS: &[&str] = &[
     MC_STATUS_TOOL,
@@ -90,12 +92,16 @@ pub const MC_TOOLS: &[&str] = &[
     MC_BRIDGE_TOOL,
     MC_ATTACK_TOOL,
     MC_SCREENSHOT_TOOL,
+    MC_TP_TOOL,
 ];
 
 /// 会改变游戏世界（或在游戏里说话）的工具。
 ///
 /// `mc_bot_stop` 也在这里：它本身无害，但和移动类工具成对使用，
 /// 放进只读面会让模型在群聊里误停她的动作。
+/// tick 回合可用的动作。`mc_bot_status` / `mc_bot_screenshot` / `mc_bot_tp` 刻意不在
+/// 这里：状态查询、发图、传送都是"主人当面要"的能力，不该由自主循环自己发起
+/// （传送尤其——自主回合里她要是能 tp，就等于能跳过走路这件事）。
 pub const MC_WRITE_TOOLS: &[&str] = &[
     MC_CHAT_TOOL,
     MC_GOTO_TOOL,
@@ -142,6 +148,7 @@ pub fn action_of(name: &str) -> Option<&'static str> {
         MC_FISH_TOOL => Some("fish"),
         MC_MOUNT_TOOL => Some("mount"),
         MC_DISMOUNT_TOOL => Some("dismount"),
+        MC_TP_TOOL => Some("teleport"),
         MC_PLANT_TOOL => Some("plant"),
         MC_PILLAR_TOOL => Some("pillar"),
         MC_BRIDGE_TOOL => Some("bridge"),
