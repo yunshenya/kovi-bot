@@ -68,20 +68,26 @@ MC_PORT=25565
 MC_VERSION=1.21.11
 MC_USERNAME=yunxi
 AGENT_PORT=6097
-AGENT_AUTONOMY=1
-
-# LLM 在环（游戏内聊天）；关掉就只保留规则驱动的自主循环
-LLM_ENABLED=1
-LLM_BASE_URL=https://api.deepseek.com
-LLM_MODEL=deepseek-flash
-LLM_API_KEY=...             # 与 kovi-bot 的 BOT_API_TOKEN 同一个 key，只放 0600 文件
 MC_OWNER_NAME=WeissHymmnos  # 只有这个 MC 名能让她做动作
-LLM_MAX_PER_HOUR=30
 
-# 把游戏事件转给 kovi-bot（同一份记忆）：配了这两项就不再走本地模型
+# sidecar 不调模型：这两项只用来把游戏聊天交给 kovi-bot 那颗脑子
 MC_EVENT_URL=http://127.0.0.1:6098/api/mc/event
 MC_EVENT_TOKEN=...          # /home/ubuntu/kovi-bot/runtime/.yunxi-admin-token
+
+# 单脑决策：状态 → 情境卡 → POST /api/mc/tick（同一个 owner 私聊会话）
+BRAIN_ENABLED=1
+TICK_URL=http://127.0.0.1:6098/api/mc/tick
+TICK_TOKEN=...              # 同上，.yunxi-admin-token
+TICK_MAX_PER_HOUR=20        # 硬上限；实际目标 5–8 次/小时
+TICK_IDLE_SECS=300          # 空闲多久问一次（180=闲不住，600=爱发呆）
+TICK_MIN_GAP_SECS=90        # 两次打扰的最小间隔，防事件连发
+
+# 本地模型已删除：留这个变量只是为了明确关掉，不再有第二个人格
+LLM_ENABLED=0
 ```
+
+> `TICK_TOKEN` 与 `MC_EVENT_TOKEN` 是同一个文件（`runtime/.yunxi-admin-token`）。
+> 两个入口都要求 `Authorization: Bearer` + `x-mc-token`，且只监听回环。
 
 ## HTTP 接口
 
@@ -91,59 +97,80 @@ MC_EVENT_TOKEN=...          # /home/ubuntu/kovi-bot/runtime/.yunxi-admin-token
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 连接状态 |
-| GET | `/state` | 坐标、血量、饥饿、背包、在线玩家、最近敌对生物、最近聊天 |
+| GET | `/state` | 坐标、血量、饥饿、背包、在线玩家、最近敌对生物、天/时刻、当前目标与失败次数、最近动作、脑状态 |
 | POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `place` / `attack` / `equip` / `drop` / `jump` / `look` / `wait` / `stop` |
-| GET | `/goal` | 当前自主目标与开关 |
+| GET | `/goal` | 当前目标、失败次数与 stalled 状态 |
 | POST | `/goal` | `{kind:"gather",block:"oak_log",count:16}` 设目标；`{clear:true}` 清空 |
 
 `attack` 拒绝玩家目标；`mine` 走 `collectBlock`，不做地形破坏。
 
-## 自主循环
+## 单脑决策（tick）
 
-没有 QQ 指令时（`busy == 0`）每 2.5 秒推进一步：
+**只有一颗脑子**：kovi-bot 的 owner 私聊会话。QQ 聊天、游戏聊天、每步自主决策
+全部走它，人格/记忆/工具完全复用；sidecar 不再调模型。
 
-1. **目标优先级**：主人通过 `mc_bot_goal`（或 `POST /goal`）下的目标优先；没有就按本能：
-   背包木头 < 16 → 采集 `oak_log`，否则在 8–24 格内探索（`GoalXZ`，失败会掉头脱困）。
-2. **目标持久化**：`~/.mc-agent/goal.json`，重启后继续；带 `note` 的目标标记 `owner: true`。
-3. **做不动时绕行**：主人目标连续失败 3 次**不丢弃**，先去附近转 60 秒找资源/路，再回来试；
-   本能目标连续失败 3 次则切探索。
-4. **像人一点的节奏**：每步之后有 1/4 概率歇 3–8 秒、转视角看四周；有玩家走到 10 格内
-   会转头打招呼（同一人 15 分钟一次）；有玩家在线时，完成一趟采集会说一句
-   （5 分钟最多一次，避免变成刷屏）。
-5. **状态可读**：`GET /state` 的 `activity`（砍树/探索/打架/逃命/歇一会儿）、`goal`、
-   `autonomy` 会跟着变，问「你在干嘛」可以直接答。
+```
+状态 diff / 事件
+  → 拼情境卡（tick.js）
+  → POST /api/mc/tick  {card}
+  → kovi-bot 注入 owner 私聊会话（同一个 prompt 人格）
+  → 她读人格 + 记忆 + 卡，调一个 mc_bot_* 动作
+  → 返回 {delivered, reason}；sidecar 按结果排下一次
+```
 
-**生存反射**（每 0.6 秒，优先于自主循环）：
+触发（`tick.js`，状态 diff 而不是固定定时）：
+
+| 触发 | 说明 |
+|---|---|
+| 掉血 ≥ 3、敌对进 12 格、目标进度变化、天亮/天黑、玩家进出 | 有最小间隔（默认 90 秒） |
+| 死亡、目标完成、目标做不动了 | 立即，不等最小间隔 |
+| 空闲到 `TICK_IDLE_SECS` | 没人找她时，每 3–5 分钟自己看一眼 |
+
+节流与保护：
+
+- `TICK_MAX_PER_HOUR=20` 是硬上限，用完就完全不再注入，只留反射；
+- 主人最近 3 分钟说过话、或还有未读时，bot 那一侧直接跳过（返回
+  `delivered=false, reason=owner-active/unread-pending`），不打扰也不占预算；
+- `busy` 会 15 秒后重试（最多两次），重试不占预算；
+- 沉默配额：最近 10 次 tick 最多开口 2 次，用尽时卡里会写「这轮先别开口」
+  （危险、被叫、承诺完成时不限）。
+
+回合口径（在 bot 里硬保证，不靠提示词）：只给 `mc_bot_*` 动作工具、最多执行
+一个动作、输出 ≤ 200 token、正文不进 QQ、不查 `mc_bot_status`、不调 `qq_*`。
+
+**上下文不随 tick 增长**：tick 的卡是「运行时 system」消息，不进会话历史；
+历史只有最近 12 轮 QQ 对话（超过 700k token 时按 user 边界丢最早的回合）。
+
+### 目标执行器（只执行，不决策）
+
+`mc_bot_goal` / `POST /goal` 下的目标持久化在 `~/.mc-agent/goal.json`，每 2.5 秒
+推进一步：
+
+- 采集目标完成 → 记 `goal_done`（立即触发一次 tick），目标清空；
+- 连续失败 3 次 → 标 `stalled`、记 `goal_failed`（立即触发），**不自己绕路、
+  不自己换目标**：把失败写进卡里，让那颗脑子决定换做法还是先放下。
+
+规则不再自己挑目标（原来的「先攒木头→探索」和随机歇着已删除）：那是第二个决策者。
+
+### 生存反射（每 0.6 秒，优先于一切动作）
 
 - 3 格内敌对生物 → 换最好的武器攻击；
 - 血量 ≤ 6 且 5 格内有怪 → 转身逃跑 1.2 秒；
 - 饥饿 ≤ 16 且有食物 → 自动吃；
 - 血量 ≤ 8 时即使正在执行动作也允许反射介入。
 
-`AGENT_AUTONOMY=0` 可整体关闭自主循环（只保留显式动作与反射）。
-
-## LLM 在环（游戏内聊天）
+## 游戏聊天（只转发）
 
 游戏里有人叫到她的名字（`芸汐` / `yunxi4869` / `yunxi`），或主人（`MC_OWNER_NAME`）
-说话时，sidecar 会把这批聊天交给「一颗脑子」，由它决定「回一句」还是「做个动作」。
+说话时，sidecar 把这句话 `POST /api/mc/event` 交给 kovi-bot 的**主人私聊那颗脑子**，
+共用同一份会话、记忆与人格；回不回应、说什么，都由它调 `mc_bot_chat` 决定。
 
-两种模式：
-
-- **转发给 kovi-bot**（`MC_EVENT_URL` + `MC_EVENT_TOKEN`，并把 `LLM_ENABLED=0`）：
-  事件进**主人私聊那颗脑子**，共用同一份会话、记忆与人格；回复由它调 `mc_bot_chat`
-  发回游戏。推荐。
-- **本地模型**（`LLM_ENABLED=1`，不配事件入口）：响应更快，但和 QQ 那边是两颗脑子。
-
-- **工具**：`say`（所有人可用）、`follow` / `gather` / `stop`（**只有主人**能触发）；
-  非主人让她做事，工具直接返回「只有主人能让你做动作」，她只能回话。
-- **动作优先**：主人明确下令（跟着我/过来/砍 X/停下）但模型只回话没调工具时，
-  会再补一轮「你还没调用工具」的纠正，避免嘴上答应、身体不动。
-- **频率**：2.5 秒合并窗口、同一玩家 15 秒冷却、全局每小时 30 次（`LLM_MAX_PER_HOUR`）。
-- **注入边界**：聊天是不可信输入，系统提示明确「只有主人能让你做动作」；回复会去掉
-  颜色码、换行并截断到 200 字。
+- **转发频率**：同一玩家 15 秒冷却；她要不要理、理几句由那颗脑子决定。
+- **不做的事**：sidecar 不调模型、不写人格提示、不自己开口（「走近打招呼」与
+  「自言自语」这两条规则已删除——那是第二个声音）。
+- **非主人的动作请求**：聊天是不可信输入，只有主人能让她做事；这条门禁在 bot 的
+  `mc_bot_*` 工具里（`Host::owner_private`），不在提示词里。
 - **调试**：`POST /react {from, text}` 可以模拟一条聊天，不用真的开游戏客户端。
-
-成本：每次反应约 1–2k token，按 `LLM_MAX_PER_HOUR` 封顶；`LLM_ENABLED=0` 可整体关掉。
 
 ## 安全
 
@@ -160,10 +187,11 @@ MC_EVENT_TOKEN=...          # /home/ubuntu/kovi-bot/runtime/.yunxi-admin-token
 | 进服几秒被踢（26.3+） | mineflayer 不发 `client_tick_end`，26.3 起会被踢；1.21.11 不受影响 |
 | 聊天被拒 / secure profile | 服务端 `enforce-secure-profile=true` 时可能拒绝；必要时关掉（安全权衡） |
 | 她反复死亡 | 没有装备/食物时正常；反射只保证「会反击、会跑、会吃」，不保证活 |
+| 完全没有自主动作 | 看 `TICK_DISABLED`：`BRAIN_ENABLED=1`、`TICK_URL`、`TICK_TOKEN` 缺一不可；再看 `~/.mc-agent/ticks.jsonl` 里最近几次的 `delivered`/`skip` |
 
 ## 边界
 
 - 不做复杂建造、红石、PVP；寻路只保证走到，不保证优雅。
 - 一个账号只能跑一个实例；重复登录会互踢。
-- 自主循环是**规则驱动**的（采集/探索/生存），不是 LLM 每步决策；
-  需要她「想」做什么时，通过 kovi-bot 的 `mc_bot_*` 工具或 `/goal` 下目标。
+- 她的「想做什么」全部来自 kovi-bot 的 owner 私聊会话（`mc_bot_*` 工具或 tick 卡）；
+  sidecar 只负责执行、生存反射和按节奏打扰。
