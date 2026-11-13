@@ -335,6 +335,15 @@ async function placeAt(name, x, y, z) {
   if (existing && existing.name === name) return { already: true, placed: name }
   if (existing && existing.boundingBox !== 'empty') throw new Error('目标位置被占：' + existing.name)
   await goNear(target, 3)
+  // 不能站在要放方块的那一格上：服务端会拒绝"在玩家身体里放方块"，
+  // 报 "the block is still air"。先退开一格再放。
+  const feet = bot.entity.position.floored()
+  if (feet.x === target.x && feet.z === target.z && Math.abs(feet.y - target.y) <= 1) {
+    bot.setControlState('back', true)
+    await new Promise((r) => setTimeout(r, 500))
+    bot.setControlState('back', false)
+    await new Promise((r) => setTimeout(r, 250))
+  }
   assertReach(target)
   const faces = [[0, -1, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
   for (const [dx, dy, dz] of faces) {
