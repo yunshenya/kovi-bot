@@ -62,6 +62,8 @@ pub const MC_PILLAR_TOOL: &str = "mc_bot_pillar";
 pub const MC_BRIDGE_TOOL: &str = "mc_bot_bridge";
 /// 攻击指定目标（含玩家）。
 pub const MC_ATTACK_TOOL: &str = "mc_bot_attack";
+/// 拍一张她身边的俯视图并发到当前会话（主人问「你在干嘛」时用）。
+pub const MC_SCREENSHOT_TOOL: &str = "mc_bot_screenshot";
 
 pub const MC_TOOLS: &[&str] = &[
     MC_STATUS_TOOL,
@@ -87,6 +89,7 @@ pub const MC_TOOLS: &[&str] = &[
     MC_PILLAR_TOOL,
     MC_BRIDGE_TOOL,
     MC_ATTACK_TOOL,
+    MC_SCREENSHOT_TOOL,
 ];
 
 /// 会改变游戏世界（或在游戏里说话）的工具。
@@ -143,6 +146,7 @@ pub fn action_of(name: &str) -> Option<&'static str> {
         MC_PILLAR_TOOL => Some("pillar"),
         MC_BRIDGE_TOOL => Some("bridge"),
         MC_ATTACK_TOOL => Some("attack"),
+        MC_SCREENSHOT_TOOL => Some("screenshot"),
         _ => None,
     }
 }

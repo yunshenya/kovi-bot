@@ -424,6 +424,10 @@ fn schema_of(name: &str) -> Schema {
             props.push(("times", "integer", "连打几下，1–30，默认 1"));
             (ATTACK_DESC, KEY_TOKEN, props)
         }
+        crate::mc::MC_SCREENSHOT_TOOL => {
+            props.push(("radius", "integer", "拍多大范围（格），4–24，默认 16"));
+            (SCREENSHOT_DESC, KEY_TOKEN, props)
+        }
         crate::mc::MC_GOAL_TOOL => {
             props.push((
                 "kind",
@@ -880,6 +884,10 @@ fn schema_of(name: &str) -> Schema {
     }
 }
 
+const SCREENSHOT_DESC: &str = "拍一张她身边的俯视图并发到当前会话。主人问「你在干嘛 / 你现在什么样 / 让我看看」时用它：\
+     图是她的真实视野（脚下每格方块、墙与家具、周围的玩家/敌对/动物、她自己朝向），不是示意图。\
+     拍完会直接发图，不需要再调发送工具；发完用一句话说明她在干什么即可。";
+
 /// 参数解析失败时网关写入的标记键（模型可见的参数里没有这个键）。
 ///
 /// 网关能拿到模型原文、工具只能拿到解析后的对象；少了这个标记，非法参数会被当成
@@ -967,7 +975,64 @@ async fn dial_call_tool<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolO
 ///
 /// 只读的 `mc_bot_status` 在所有允许会话可用；其余工具只在主人私聊可用，
 /// 和 `qq_relay_group_message` 用同一条判据（`Host::owner_private`）。
-async fn mc_tool(host: &Host, name: &str, args: &Val) -> ToolOutcome {
+/// 把 sidecar 画好的俯视图发到当前会话。
+///
+/// sidecar 只返回 base64 与元信息；真正的投递走 `Outbound::Image`（和表情、
+/// 转发原图同一条通道），所以图片大小/像素的限额由宿主统一把关。
+async fn deliver_screenshot<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    value: &serde_json::Value,
+) -> ToolOutcome {
+    use crate::qq_port::{DeliverResult, Outbound};
+    let base64 = value.get("base64").and_then(|v| v.as_str()).unwrap_or("");
+    if base64.trim().is_empty() {
+        return ToolOutcome::err(
+            "图没画出来：sidecar 没返回图片数据（她可能刚连上、区块还没加载）",
+        );
+    }
+    let bytes = base64.len() * 3 / 4;
+    let name = value
+        .get("path")
+        .and_then(|v| v.as_str())
+        .and_then(|path| path.rsplit('/').next())
+        .unwrap_or("shot.png")
+        .to_string();
+    let item = Outbound::Image {
+        key: key.to_string(),
+        message_id: format!("mc-shot-{name}"),
+        image_base64: Some(base64.to_string()),
+        image_url: None,
+        reply_to: None,
+    };
+    match qq.deliver(&item).await {
+        DeliverResult::Sent { message_id } => {
+            let mut row = Val::obj()
+                .with("key", key)
+                .with("kind", "mc_screenshot")
+                .with("status", "sent")
+                .with("detail", format!("俯视图 {bytes} 字节"));
+            if let Some(id) = message_id {
+                row.set("messageId", Val::Num(id as f64));
+            }
+            host.audits.push(("sends", row));
+            let mut plain = value.clone();
+            if let Some(obj) = plain.as_object_mut() {
+                // base64 不进上下文：模型只需要知道"发出了、多大、拍了什么"。
+                obj.remove("base64");
+                obj.insert("sent".to_string(), serde_json::json!(true));
+            }
+            ToolOutcome::ok(Val::from_json(&plain))
+        }
+        DeliverResult::Failed { error } => ToolOutcome::err(format!("图拍好了但没发出去：{error}")),
+        DeliverResult::Unsupported => {
+            ToolOutcome::err("当前会话发不了图：只有主人私聊里能发（群聊里请回文字）")
+        }
+    }
+}
+
+async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val) -> ToolOutcome {
     let key = match auth(host, args, true) {
         Ok(key) => key,
         Err(err) => return err,
@@ -995,7 +1060,13 @@ async fn mc_tool(host: &Host, name: &str, args: &Val) -> ToolOutcome {
     };
     let budget = mc_timeout(name);
     match tokio::time::timeout(budget, call).await {
-        Ok(Ok(value)) => ToolOutcome::ok(Val::from_json(&value)),
+        Ok(Ok(value)) => {
+            // 截图不是"查状态"：拍完必须真的发到当前会话，否则主人看不到。
+            if name == crate::mc::MC_SCREENSHOT_TOOL {
+                return deliver_screenshot(host, qq, &key, &value).await;
+            }
+            ToolOutcome::ok(Val::from_json(&value))
+        }
         Ok(Err(error)) => ToolOutcome::err(format!("MC 调用失败：{error}")),
         Err(_) => ToolOutcome::err(format!(
             "MC 调用超时（{} 秒）；她可能卡在寻路、采集或合成上",
@@ -1016,6 +1087,7 @@ fn mc_timeout(name: &str) -> std::time::Duration {
         MC_PLACE_TOOL | MC_DIG_TOOL | MC_GIVE_TOOL | MC_PLANT_TOOL => 40,
         MC_CONTAINER_TOOL | MC_SLEEP_TOOL => 30,
         MC_MOUNT_TOOL => 20,
+        MC_SCREENSHOT_TOOL => 15,
         MC_WAKE_TOOL | MC_DISMOUNT_TOOL => 10,
         _ => 25,
     };
@@ -1228,6 +1300,16 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
             };
             Ok(serde_json::json!({ "entity": entity.trim(), "times": times }))
         }
+        crate::mc::MC_SCREENSHOT_TOOL => {
+            // 半径夹在 4–24：太小看不清东西，太大既慢又糊。缺省 16。
+            let radius = args.get("radius").to_number();
+            let radius = if radius.is_finite() {
+                (radius as u32).clamp(4, 24)
+            } else {
+                16
+            };
+            Ok(serde_json::json!({ "radius": radius }))
+        }
         crate::mc::MC_GOAL_TOOL => {
             let clear = args.get("clear").to_json().as_bool().unwrap_or(false);
             if clear {
@@ -1401,7 +1483,7 @@ async fn dispatch<Q: QqPort>(
         CALL_DIAL_TOOL => dial_call_tool(host, qq, &args).await,
         // 用 is_mc_tool 而不是再列一遍名字：两边各写一份的时候，新加的动作
         // 会「schema 里有、执行时落进 other 分支」，报成看不懂的「工具未启用」。
-        mc if crate::mc::is_mc_tool(mc) => mc_tool(host, name, &args).await,
+        mc if crate::mc::is_mc_tool(mc) => mc_tool(host, qq, name, &args).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -8392,6 +8474,98 @@ mod tests {
     ///
     /// Mutation: 去掉 `dispatch` 里的 `TurnMode::Tick` 分支 → 这条
     /// `qq_send_message` 会照常发出（`port.sent` 非空）→ red。
+    /// 截图必须真的投递出去，并且 base64 不进模型上下文。
+    ///
+    /// Mutation: 把 `deliver_screenshot` 里 `ToolOutcome::ok` 改成直接返回
+    /// 原 value（或去掉 qq.deliver）→ `port.sent` 为空 / 返回体里带 base64 → red。
+    #[tokio::test]
+    async fn screenshot_is_delivered_and_base64_stays_out_of_context() {
+        let mut host = host();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let value = serde_json::json!({
+            "path": "/home/ubuntu/.mc-agent/shots/shot-1.png",
+            "width": 264,
+            "height": 264,
+            "bytes": 1609,
+            "radius": 16,
+            "center": { "x": 34, "y": 66, "z": -286 },
+            "blocks": 568,
+            "entities": [{ "name": "zombie", "type": "hostile", "dx": 3, "dz": -2, "dy": 0, "distance": 3.6 }],
+            "base64": "iVBORw0KGgoAAAANSUhEUg=="
+        });
+        let out = super::deliver_screenshot(&mut host, &mut port, "private:10001", &value).await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(port.sent.len(), 1, "必须真的投递一条图片消息");
+        match &port.sent[0] {
+            crate::qq_port::Outbound::Image {
+                key,
+                image_base64,
+                image_url,
+                ..
+            } => {
+                assert_eq!(key, "private:10001");
+                assert_eq!(image_base64.as_deref(), Some("iVBORw0KGgoAAAANSUhEUg=="));
+                assert!(image_url.is_none());
+            }
+            other => panic!("应投递图片，实际是 {other:?}"),
+        }
+        assert!(
+            out.value.get("base64").is_nullish(),
+            "base64 不该进模型上下文：{:?}",
+            out.value
+        );
+        assert!(out.value.get("sent").truthy(), "{:?}", out.value);
+        assert!(
+            host.audits.iter().any(|(stream, row)| *stream == "sends"
+                && row.get("kind").as_str() == Some("mc_screenshot")
+                && row.get("status").as_str() == Some("sent")),
+            "发图要写 sends 审计"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_reports_failure_instead_of_pretending() {
+        let mut host = host();
+        // deliver=false 的端口发不出去，不能回 ok。
+        let mut port = MapPort::default();
+        let value = serde_json::json!({ "path": "shot-1.png", "base64": "AAAA" });
+        let out = super::deliver_screenshot(&mut host, &mut port, "private:10001", &value).await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(port.sent.is_empty());
+
+        // 没有图片数据时也不该说"发了"。
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let empty = serde_json::json!({ "path": "shot-1.png", "base64": "" });
+        let out = super::deliver_screenshot(&mut host, &mut port, "private:10001", &empty).await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(port.sent.is_empty());
+    }
+
+    #[test]
+    fn screenshot_payload_clamps_radius() {
+        let payload = super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &Val::obj())
+            .expect("默认半径应当合法");
+        assert_eq!(payload["radius"], serde_json::json!(16));
+
+        let big = Val::obj().with("radius", 999.0);
+        let payload = super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &big).unwrap();
+        assert_eq!(payload["radius"], serde_json::json!(24), "半径上限 24");
+
+        let tiny = Val::obj().with("radius", 1.0);
+        let payload = super::mc_payload(crate::mc::MC_SCREENSHOT_TOOL, &tiny).unwrap();
+        assert_eq!(
+            payload["radius"],
+            serde_json::json!(4),
+            "半径下限 4（太小看不见东西）"
+        );
+    }
+
     #[tokio::test]
     async fn every_mc_tool_reaches_the_mc_dispatch_arm() {
         // 门禁：新的 mc_bot_* 必须由同一个判定接管。历史上这里是手写的一串

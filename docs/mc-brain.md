@@ -66,6 +66,11 @@ mc-agent（Node + mineflayer）
 | 生存 | `sleep` `wake` `fish` `plant` `mount` `dismount` `attack`（生物与玩家都可） |
 | 目标 | `goal`：`gather` / `build` / `tunnel` / `farm`，由执行器逐格推进 |
 | 说话 | `chat`（游戏内） |
+| 报平安 | `screenshot`（把她身边的方块画成俯视图，直接发到当前 QQ 会话；tick 回合没有它） |
+
+`screenshot` 是**她自己看到的世界**：mineflayer 没有渲染器，这张图是逐格读方块
+画出来的俯视图（脚下每格方块、脚这一层的墙与家具、附近的玩家/敌对/动物、她自己的
+朝向），不是伪造的示意图。它只出现在 QQ 回合——tick 回合不给发图能力。
 
 代价与边界：`attack` 打玩家会真的掉血；`dig` 能挖别人的建筑——但服务器侧的
 GriefPrevention 领地保护会拒绝领地内的破坏，那不是她能绕过的。长动作各自的
