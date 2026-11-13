@@ -23,6 +23,9 @@ pub struct MinecraftConfig {
     token_file: String,
     /// 单次 HTTP 调用超时。
     request_timeout_ms: u64,
+    /// 主人在游戏里的名字；用来区分「主人让我做事」和「路人搭话」。
+    /// 留空时任何游戏内请求都只回话、不动手。
+    owner_name: String,
 }
 
 impl Default for MinecraftConfig {
@@ -33,6 +36,7 @@ impl Default for MinecraftConfig {
             token_env: "MC_AGENT_TOKEN".to_string(),
             token_file: String::new(),
             request_timeout_ms: 180_000,
+            owner_name: String::new(),
         }
     }
 }
@@ -52,6 +56,11 @@ impl MinecraftConfig {
 
     pub fn token_file(&self) -> &str {
         &self.token_file
+    }
+
+    /// 主人在游戏里的名字（和 sidecar 的 `MC_OWNER_NAME` 是同一个）。
+    pub fn owner_name(&self) -> &str {
+        &self.owner_name
     }
 
     /// 超时夹在 500 ms–60 s：太短会把正常寻路当失败，太长会让一轮工具
