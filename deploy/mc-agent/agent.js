@@ -73,6 +73,20 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
+// 重连只能有一个待触发的定时器：end 与 error 两条路都会到这里，
+// 没有去重就会同时连两次（互相踢下线）。
+let reconnectTimer = null
+function scheduleReconnect() {
+  if (reconnectTimer) return
+  const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS)
+  reconnectAttempts += 1
+  console.error('RECONNECT_IN', delay + 'ms')
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    connect()
+  }, delay)
+}
+
 function connect() {
   bot = mineflayer.createBot({
     host: HOST, port: PORT, version: VERSION,
@@ -115,11 +129,15 @@ function connect() {
   bot.on('error', (e) => {
     status.lastError = e && e.message ? e.message : String(e)
     console.error('BOT_ERROR', status.lastError)
-    // 认证/网络错误不一定会触发 `end`，不主动断开就会永远停在这里。
+    // 认证/网络错误不一定会触发 `end`：客户端可能根本没起来，quit() 也
+    // 静默失败。那时候进程会活着但永远不再尝试连接——实测 10 分钟没有任何
+    // 重连日志。所以除了 quit，还兜一层"5 秒后仍未连上就自己重排"。
     setTimeout(() => {
-      if (!status.connected) {
-        try { bot.quit() } catch {}
-      }
+      if (status.connected) return
+      try { bot.quit() } catch {}
+      setTimeout(() => {
+        if (!status.connected) scheduleReconnect()
+      }, 5000)
     }, 3000)
   })
   bot.on('end', (reason) => {
@@ -127,10 +145,8 @@ function connect() {
     // 被踢/掉线后不要每 15 秒硬撞一次：GriefPrevention 的 anti-spam 会给
     // "太频繁的登录" 记分（LoginCooldownSeconds），服务器那边还有
     // connection-throttle。指数退避到 5 分钟封顶，成功进服就清零。
-    const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS)
-    reconnectAttempts += 1
-    console.error('END', JSON.stringify(reason), 'reconnect in', delay + 'ms')
-    setTimeout(connect, delay)
+    console.error('END', JSON.stringify(reason))
+    scheduleReconnect()
   })
 }
 
