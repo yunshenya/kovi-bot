@@ -840,6 +840,42 @@ async function doActionInner(body) {
       setActivity('种 ' + crop)
       return await plantCrop(crop, Number(a.x), Number(a.y), Number(a.z))
     }
+    case 'debug_path': {
+      // 诊断用：寻路到底卡在哪。返回寻路器算出来的路径与运行环境。
+      resetMovements()
+      const target = [Number(a.x), Number(a.y), Number(a.z)]
+      const goal = new goals.GoalNear(target[0], target[1], target[2], 2)
+      const started = Date.now()
+      let path = null
+      let error = null
+      try {
+        path = bot.pathfinder.getPathTo(bot.pathfinder.movements, goal, 5000)
+      } catch (e) {
+        error = e && e.message ? e.message : String(e)
+      }
+      const elapsed = Date.now() - started
+      const entity = bot.entity || {}
+      return {
+        elapsed_ms: elapsed,
+        error,
+        path_status: path ? path.status : null,
+        path_len: path && path.path ? path.path.length : null,
+        on_ground: entity.onGround,
+        velocity: entity.velocity ? { x: entity.velocity.x, y: entity.velocity.y, z: entity.velocity.z } : null,
+        yaw: entity.yaw,
+        position: pos(),
+        movements: {
+          canDig: bot.pathfinder.movements.canDig,
+          allow1by1towers: bot.pathfinder.movements.allow1by1towers,
+          canOpenDoors: bot.pathfinder.movements.canOpenDoors,
+          blocksToAvoid: bot.pathfinder.movements.blocksToAvoid
+            ? bot.pathfinder.movements.blocksToAvoid.size
+            : null,
+        },
+        entity_count: Object.keys(bot.entities || {}).length,
+        pathfinder_think_timeout: bot.pathfinder.thinkTimeout,
+      }
+    }
     case 'pillar': {
       return await pillarUp(Number(a.height || 4), a.block ? String(a.block) : '')
     }
