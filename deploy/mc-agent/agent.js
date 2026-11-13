@@ -19,6 +19,7 @@ import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } 
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
+import { classifyFailure, recoveryFor, switchTo } from './recover.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
 import {
   MARKER_ANIMAL,
@@ -1989,6 +1990,29 @@ async function goalTick() {
       failures: goalFailures,
     })
     console.error('GOAL_STEP_ERROR', goal ? goal.kind : '?', message, e && e.stack ? e.stack.split('\n')[1] : '')
+    // 分类失败原因，按类自救：找不到就换方向、够不着就换目标、环境不满足就换活。
+    const cause = classifyFailure(message)
+    const verdict = recoveryFor({
+      cause,
+      failures: goalFailures,
+      roams: goal ? Number(goal.roams || 0) : 0,
+    })
+    note('goal_recover', true, { cause, action: verdict.action, reason: verdict.reason })
+    if (verdict.action === 'switch' && goal) {
+      // 换活：给一个几乎不会失败的探索目标，避免 stalled 之后干等
+      const alt = switchTo({ position: bot.entity.position, seed: Math.floor(Date.now() / 1000) })
+      goal = alt
+      goalFailures = 0
+      saveGoal(goal)
+      setActivity(alt.note || '换点别的活')
+      if (plan) {
+        // 计划里的这步做不动：标记失败，下一轮取下一步/重规划
+        if (planStepIndex !== null) markFailed(plan, planStepIndex)
+        planStepIndex = null
+        persistPlan()
+      }
+      return
+    }
     if (goalFailures >= 3 && goal) {
       // 连续三次做不动就停下，不自己绕路、不自己换目标：把失败写进卡里，
       // 让那颗脑子决定换做法还是先放下（需求 §五.4 / §九.5）。
