@@ -261,14 +261,36 @@ function pickBuildingBlock(preferred) {
 }
 
 async function goNear(point, range = 3) {
-  await withTimeout(new Promise((resolve, reject) => {
-    const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
-    bot.once('goal_reached', onGoal)
-    bot.pathfinder.setGoal(
-      new goals.GoalNear(Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range),
-    )
-    setTimeout(() => reject(new Error('no path')), 30000)
-  }), 32000, 'go-near')
+  // 用 pathfinder.goto：它会在到达时 resolve、找不到路时 reject（noPath），
+  // 不用自己监听 goal_reached —— 那个事件是全局的，上一轮的到达事件会把
+  // 这一轮的 promise 提前 resolve，于是"走到一半就开始放方块"。
+  const goal = new goals.GoalNear(
+    Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range,
+  )
+  await withTimeout(bot.pathfinder.goto(goal), 30000, 'go-near')
+}
+
+/** 拿在手上并确认服务器已经认：equip 解析 ≠ heldItem 已更新。 */
+async function holdItem(name) {
+  const wanted = String(name || '').replace(/^minecraft:/, '')
+  const item = inventoryItem(wanted)
+  if (!item) throw new Error('背包里没有 ' + wanted)
+  if (bot.heldItem && bot.heldItem.name.replace(/^minecraft:/, '') === wanted) return bot.heldItem
+  await withTimeout(bot.equip(item, 'hand'), 5000, 'equip')
+  for (let i = 0; i < 20; i++) {
+    if (bot.heldItem && bot.heldItem.name.replace(/^minecraft:/, '') === wanted) return bot.heldItem
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  throw new Error('切换手持物失败：' + wanted)
+}
+
+/** 目标点必须在手能够到的地方，否则说清楚"够不到"而不是丢一个底层错误。 */
+function assertReach(target) {
+  const distance = bot.entity.position.distanceTo(target)
+  if (distance > 4.6) {
+    throw new Error('够不到 (' + target.x + ',' + target.y + ',' + target.z + ')：还差 ' +
+      distance.toFixed(1) + ' 格')
+  }
 }
 
 /** 在 (x,y,z) 放一块方块：先走到旁边，再找一个相邻的可依附面。 */
@@ -277,14 +299,13 @@ async function placeAt(name, x, y, z) {
   const existing = bot.blockAt(target)
   if (existing && existing.name === name) return { already: true, placed: name }
   if (existing && existing.boundingBox !== 'empty') throw new Error('目标位置被占：' + existing.name)
-  const item = inventoryItem(name)
-  if (!item) throw new Error('背包里没有 ' + name)
   await goNear(target, 3)
+  assertReach(target)
   const faces = [[0, -1, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
   for (const [dx, dy, dz] of faces) {
     const ref = bot.blockAt(target.offset(dx, dy, dz))
     if (!ref || ref.boundingBox === 'empty') continue
-    await bot.equip(item, 'hand')
+    await holdItem(name)
     await withTimeout(bot.placeBlock(ref, new Vec3(-dx, -dy, -dz)), 8000, 'place')
     return { placed: name, position: { x: target.x, y: target.y, z: target.z } }
   }
@@ -310,12 +331,11 @@ async function pathWithDigging(x, y, z) {
   const prev = bot.pathfinder.movements
   bot.pathfinder.setMovements(moves)
   try {
-    await withTimeout(new Promise((resolve, reject) => {
-      const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
-      bot.once('goal_reached', onGoal)
-      bot.pathfinder.setGoal(new goals.GoalNear(Math.floor(x), Math.floor(y), Math.floor(z), 2))
-      setTimeout(() => reject(new Error('no path')), 80000)
-    }), 88000, 'tunnel')
+    await withTimeout(
+      bot.pathfinder.goto(new goals.GoalNear(Math.floor(x), Math.floor(y), Math.floor(z), 2)),
+      88000,
+      'tunnel',
+    )
   } finally {
     if (prev) bot.pathfinder.setMovements(prev)
   }
@@ -431,7 +451,7 @@ async function fishOnce() {
   const rod = bot.inventory.items().find((i) => i.name.endsWith('fishing_rod'))
   if (!rod) throw new Error('背包里没有钓竿')
   const before = bot.inventory.items().reduce((sum, i) => sum + i.count, 0)
-  await bot.equip(rod, 'hand')
+  await holdItem(rod.name)
   await withTimeout(bot.fish(), 60000, 'fish')
   const after = bot.inventory.items().reduce((sum, i) => sum + i.count, 0)
   const gained = after - before
@@ -466,7 +486,7 @@ async function plantCrop(cropName, x, y, z) {
   if (soil.name !== 'farmland') {
     const hoe = bot.inventory.items().find((i) => i.name.endsWith('_hoe'))
     if (!hoe) throw new Error('这块地要先用锄头翻：背包里没有锄头')
-    await bot.equip(hoe, 'hand')
+    await holdItem(hoe.name)
     await withTimeout(bot.activateBlock(soil), 8000, 'till')
     await new Promise((r) => setTimeout(r, 400))
     soil = bot.blockAt(soil.position)
@@ -474,7 +494,7 @@ async function plantCrop(cropName, x, y, z) {
   }
   const above = bot.blockAt(soil.position.offset(0, 1, 0))
   if (above && above.boundingBox !== 'empty') throw new Error('耕地上方被占：' + above.name)
-  await bot.equip(seed, 'hand')
+  await holdItem(seed.name)
   await withTimeout(bot.placeBlock(soil, new Vec3(0, 1, 0)), 8000, 'plant')
   return { planted: cropName, position: { x: soil.position.x, y: soil.position.y, z: soil.position.z } }
 }
@@ -482,12 +502,11 @@ async function plantCrop(cropName, x, y, z) {
 async function pillarUp(height, blockName) {
   const name = pickBuildingBlock(blockName)
   if (!name) throw new Error('背包里没有能垫脚的方块')
-  const item = inventoryItem(name)
   let done = 0
   for (let i = 0; i < Math.max(1, Math.min(16, height)); i++) {
     const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
     if (!below || below.boundingBox === 'empty') throw new Error('脚下没有可依附的方块')
-    await bot.equip(item, 'hand')
+    await holdItem(name)
     bot.setControlState('jump', true)
     await new Promise((r) => setTimeout(r, 260))
     try {
@@ -507,7 +526,6 @@ async function pillarUp(height, blockName) {
 async function bridgeForward(length, blockName) {
   const name = pickBuildingBlock(blockName)
   if (!name) throw new Error('背包里没有能铺路的方块')
-  const item = inventoryItem(name)
   let laid = 0
   for (let i = 0; i < Math.max(1, Math.min(16, length)); i++) {
     const yaw = bot.entity.yaw
@@ -516,7 +534,7 @@ async function bridgeForward(length, blockName) {
     const ahead = bot.entity.position.offset(dx, -1, dz).floored()
     const block = bot.blockAt(ahead)
     if (!block || block.boundingBox === 'empty') {
-      await bot.equip(item, 'hand')
+      await holdItem(name)
       // 找脚下前面那一块当依附面
       const ref = bot.blockAt(bot.entity.position.offset(0, -1, 0).floored())
       if (ref) {
@@ -576,12 +594,7 @@ async function doActionInner(body) {
     case 'goto': {
       const x = Math.floor(Number(a.x)), y = Math.floor(Number(a.y)), z = Math.floor(Number(a.z))
       if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
-      await withTimeout(new Promise((resolve, reject) => {
-        const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
-        bot.once('goal_reached', onGoal)
-        bot.pathfinder.setGoal(new goals.GoalBlock(x, y, z))
-        setTimeout(() => reject(new Error('no path')), 60000)
-      }), 65000, 'goto')
+      await withTimeout(bot.pathfinder.goto(new goals.GoalBlock(x, y, z)), 60000, 'goto')
       setActivity('走到 (' + x + ',' + y + ',' + z + ')')
       return { position: pos() }
     }
