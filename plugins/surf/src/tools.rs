@@ -275,7 +275,9 @@ fn schema_of(name: &str) -> Schema {
     let required: &[&str] = &["key", "token"];
     match name {
         crate::mc::MC_STATUS_TOOL => (
-            "查看她在 Minecraft 里的状态：坐标、维度、血量、饥饿、背包、在线玩家、附近敌对生物、最近聊天。只读，不改变任何东西。",
+            "查看她在 Minecraft 里的状态：坐标、维度、血量、饥饿、背包、玩家、附近敌对生物、最近聊天。只读，不改变任何东西。\
+             问「服务器上有几个人 / 谁在线」时看 `online.count` 与 `online.names`（服务器的玩家列表，含她自己，\
+             和服务器 list 命令口径一致）；`players` 只是**视野内**看得到的人（带距离），远处的人不在里面。",
             &["key", "token"],
             vec![
                 ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),

@@ -142,6 +142,18 @@ function playersSummary(players) {
     .join('、')
 }
 
+/** 在线人数一律取 tab 列表口径（含她自己），和服务器 `list` 对得上。 */
+function onlineSummary(state) {
+  const online = state.online || {}
+  const names = Array.isArray(online.names) ? online.names : []
+  const count = toNumber(online.count, names.length)
+  if (!count) return '0 人'
+  const others = names.filter((name) => name && name !== state.username)
+  if (!others.length) return count + ' 人（只有她）'
+  const shown = others.slice(0, 3).join('、') + (others.length > 3 ? ' 等' : '')
+  return count + ' 人：' + shown
+}
+
 function goalSummary(goal, failures) {
   const fails = toNumber(failures)
   if (!goal) return '无目标（失败 ' + fails + ' 次）'
@@ -210,7 +222,13 @@ function snapshot(state, now) {
     hp: toNumber(state.health),
     food: toNumber(state.food),
     position: state.position || null,
-    players: (state.players || []).map((player) => String(player.name || '')).filter(Boolean).sort(),
+    // 上下线检测用 tab 列表（在线名单）；视野内的玩家另有 state.players
+    players: (
+      (state.online && state.online.names) ||
+      (state.players || []).map((player) => String(player.name || ''))
+    )
+      .filter(Boolean)
+      .sort(),
     hostiles: toNumber(state.entities && state.entities.hostile),
     nearest: nearest
       ? { name: String(nearest.name || ''), distance: toNumber(nearest.distance) }
@@ -381,7 +399,8 @@ export function createBrain(deps) {
       const facilities = ((deps.state() || {}).nearby || []).join('/')
       lines.push(
         '背包：' + inventorySummary((deps.state() || {}).inventory) +
-          '｜附近：' + playersSummary((deps.state() || {}).players) +
+          '｜在线：' + onlineSummary(deps.state() || {}) +
+          '（视野内：' + playersSummary((deps.state() || {}).players) + '）' +
           '；敌对 ' + state.hostiles + '，最近 ' + (state.nearest ? state.nearest.name + ' ' + hostile : '无') +
           (facilities ? '｜设施：' + facilities : '')
       )

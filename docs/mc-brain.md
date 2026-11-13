@@ -36,7 +36,8 @@ mc-agent（Node + mineflayer）
 | `hostile` | 敌对进入 12 格，或换了一种 | 有 |
 | `goal-progress` | `goal.done` 变了 | 有 |
 | `dawn` / `dusk` | 白天 ↔ 夜里 | 有 |
-| `players` | 在线玩家集合变了 | 有 |
+| `online.names` | 在线名单（tab 列表，含她自己）变了 → 有人上下线 | 有 |
+| `players` | **视野内**的玩家（带距离）变了 | 有 |
 | `death` / `goal_done` / `goal_failed` | 事件 | 无（立即） |
 | `idle` | 距上次打扰 ≥ `TICK_IDLE_SECS`（默认 300 秒） | — |
 

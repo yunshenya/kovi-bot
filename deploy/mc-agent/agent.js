@@ -14,6 +14,7 @@ import { createBrain } from './tick.js'
 import { createSnapshot, renderFirstPerson } from './render.js'
 import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
 import { createTextureStore } from './textures.js'
+import { summarisePlayers } from './players.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -357,10 +358,19 @@ function summary() {
     return { ok: false, error: 'bot not spawned', status }
   }
   const inv = bot.inventory.items().map((i) => ({ name: i.name, count: i.count }))
-  const players = Object.values(bot.players)
-    .filter((p) => p.entity && p.username !== bot.username)
-    .map((p) => ({ name: p.username, distance: Math.round(p.entity.position.distanceTo(bot.entity.position)) }))
-    .sort((a, b) => a.distance - b.distance)
+  // tab 列表 = 真正在线的人（含她自己）；带了实体才算"视野内"。
+  // 以前只把有实体的算进 players，于是"有几个人在线"永远只报视野里那几位。
+  const {
+    online,
+    nearby: players,
+  } = summarisePlayers(
+    Object.entries(bot.players).map(([name, entry]) => ({
+      name,
+      hasEntity: Boolean(entry && entry.entity),
+      distance: entry && entry.entity ? entry.entity.position.distanceTo(bot.entity.position) : Number.NaN,
+    })),
+    bot.username,
+  )
   let hostile = 0, passive = 0, items = 0
   for (const e of Object.values(bot.entities)) {
     if (e === bot.entity) continue
@@ -393,6 +403,7 @@ function summary() {
     weather: bot.thunderState > 0 ? 'thunder' : (bot.rainState > 0 ? 'rain' : 'clear'),
     heldItem: bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null,
     inventory: inv,
+    online,
     players,
     entities: { hostile, passive, items },
     nearestHostile,
@@ -667,7 +678,10 @@ async function containerAction(x, y, z, op, itemName, count) {
 
 async function giveTo(playerName, itemName, count) {
   const target = bot.players[playerName]
-  if (!target || !target.entity) throw new Error('看不到玩家 ' + playerName)
+  if (target && !target.entity) {
+    throw new Error(playerName + ' 在线但不在视野内（没加载实体，先靠近他）')
+  }
+  if (!target) throw new Error('没有叫 ' + playerName + ' 的在线玩家')
   const item = inventoryItem(itemName)
   if (!item) throw new Error('背包里没有 ' + itemName)
   await goNear(target.entity.position, 2)
@@ -840,7 +854,12 @@ async function doActionInner(body) {
     case 'follow': {
       const target = String(a.player || '')
       const p = bot.players[target]
-      if (!p || !p.entity) throw new Error('player not found: ' + target)
+      // tab 列表里有、但没有实体 = 在线却在视野外（实测 wiseman_python 在 114 格外
+      // 就报过"player not found"，看着像人不存在，其实是跟不上）
+      if (p && !p.entity) {
+        throw new Error(target + ' 在线但不在视野内（没加载实体，先靠近他/等他过来）')
+      }
+      if (!p) throw new Error('没有叫 ' + target + ' 的在线玩家')
       const dist = Math.max(1, Math.min(8, Number(a.distance || 3)))
       bot.pathfinder.setGoal(new goals.GoalFollow(p.entity, dist), true)
       setActivity('跟着 ' + target)
