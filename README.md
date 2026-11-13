@@ -177,7 +177,8 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
   `mc_bot_mine` / `mc_bot_stop` / `mc_bot_goal` **只在主人私聊可用**，每次调用带 25 秒硬超时，
   sidecar 只监听回环地址；`mc_bot_goal` 下的是**长期目标**（`block` + `count` + `note`），
   会写进她的自主循环、在没人指挥时持续做，`clear=true` 清空；她只会采集和探索，复杂目标
-  需要先拆成能做的第一步；
+  需要先拆成能做的第一步；游戏内聊天由 sidecar 转发到主人私聊会话（同一份记忆与人格），
+  回复走 `mc_bot_chat`；
 - `ask_user_question`（发到当前会话并等待回答）、`todo_write`、`qq_set_reminder`。
 
 没有本地命令执行、文件读写或通用 MCP 客户端。工具结果进入下一轮对话，发送类工具统一走宿主
