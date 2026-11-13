@@ -21,6 +21,7 @@ import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
 import { classifyFailure, recoveryFor, switchTo } from './recover.js'
 import { restAction, restUntil, shouldRest } from './rest.js'
+import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
 import {
   MARKER_ANIMAL,
@@ -306,6 +307,7 @@ function withPathLock(fn) {
 // 没有去重就会同时连两次（互相踢下线）。
 let reconnectTimer = null
 function scheduleReconnect() {
+  if (inBed) return
   if (reconnectTimer) return
   const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS)
   reconnectAttempts += 1
@@ -1640,6 +1642,29 @@ let lastRestAt = 0
 // 最近死亡时间戳（保命判定用）：连续死两次就回家躲 3 分钟。
 const deaths = []
 // 走过的地方（每 5 秒记一次，只留 24 条）：换活时优先回到已验证可达的点。
+const BEDTIME_START = parseHour(process.env.MC_BEDTIME_START, DEFAULT_START)
+const BEDTIME_END = parseHour(process.env.MC_BEDTIME_END, DEFAULT_END)
+// 作息：到点直接下线（不是游戏里睡一觉继续玩），早上到点再上。
+let inBed = false
+function bedtimeTick() {
+  const asleep = inBedtime({ now: new Date(), startHour: BEDTIME_START, endHour: BEDTIME_END })
+  if (asleep && !inBed) {
+    inBed = true
+    const hours = Math.round((msUntilWake({ now: new Date(), startHour: BEDTIME_START, endHour: BEDTIME_END }) / 3600_000) * 10) / 10
+    note('bedtime', true, { startHour: BEDTIME_START, endHour: BEDTIME_END, wakeInHours: hours })
+    setActivity('睡了')
+    try {
+      bot.quit('晚安，我去睡了')
+    } catch {}
+    return
+  }
+  if (!asleep && inBed) {
+    inBed = false
+    note('wakeup', true, {})
+    connect()
+  }
+}
+
 const posHistory = []
 function rememberPosition() {
   if (!bot || !bot.entity) return
@@ -2141,6 +2166,10 @@ function startGoalRunner() {
     if (brain) brain.noteGoalFailures(goalFailures)
   }
   setInterval(() => {
+    bedtimeTick()
+  }, 60_000)
+  setInterval(() => {
+    if (inBed) return
     rememberPosition()
     goalTick().catch((e) => console.error('GOAL_ERROR', e && e.message ? e.message : e))
   }, 1000)
