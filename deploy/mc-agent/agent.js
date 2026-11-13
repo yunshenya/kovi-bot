@@ -389,6 +389,10 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readBody(req)
       if (!body.from || !body.text) return json(res, 400, { ok: false, error: 'from/text required' })
+      if (MC_EVENT_URL && MC_EVENT_TOKEN) {
+        postGameEvent(String(body.from), String(body.text)).catch(() => {})
+        return json(res, 200, { ok: true, forwarded: true })
+      }
       if (!LLM_ENABLED) return json(res, 400, { ok: false, error: 'LLM disabled' })
       reactToChat([{ from: String(body.from), message: String(body.text), at: Date.now() }]).catch(() => {})
       return json(res, 200, { ok: true, queued: true })
