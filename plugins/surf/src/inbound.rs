@@ -2246,6 +2246,11 @@ impl Host {
         if self.cfg.current_mode == "closed-agent" {
             return self.owner_private(key);
         }
+        // 主人自己的私聊永远放行：它是 owner 通道，不该被群/私聊白名单挡住。
+        // 游戏事件注入走的正是这个 key。
+        if self.owner_private(key) {
+            return true;
+        }
         self.listed(key)
     }
 
@@ -2380,6 +2385,20 @@ mod tests {
         assert_eq!(got.get("unread").as_array().map(|a| a.len()), Some(1));
         // A fresh session no longer defers new wakes behind the dead loop.
         assert!(h.schedule("private:10001", "private", 6000.0).is_some());
+    }
+
+    /// 主人私聊在 full 阶段也必须放行：它不在 allow_private 里时，
+    /// 游戏事件注入走的 `private:<owner>` 会被 mc 工具的 key 门禁拒掉。
+    /// 变异：删掉 mode_allow_list 里的 owner_private 分支，第一条断言红。
+    #[test]
+    fn owner_private_is_admitted_even_when_not_listed() {
+        let mut h = host(vec![0.0; 64]);
+        h.cfg.current_mode = "reserved2".into();
+        h.cfg.allow_private = vec!["20002".into()];
+        h.cfg.allow_all_when_empty = false;
+        assert!(h.key_allowed("private:10001"), "owner 私聊应放行");
+        assert!(h.key_allowed("private:20002"), "白名单里的私聊应放行");
+        assert!(!h.key_allowed("private:30003"), "不在白名单的私聊应拒绝");
     }
 
     #[test]
