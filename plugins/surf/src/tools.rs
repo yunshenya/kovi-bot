@@ -8606,10 +8606,9 @@ mod tests {
         let last = host
             .audits
             .iter()
-            .filter(|(stream, row)| {
+            .rfind(|(stream, row)| {
                 *stream == "sends" && row.get("kind").as_str() == Some("mc_screenshot")
             })
-            .last()
             .map(|(_, row)| row.clone())
             .expect("第二次发图也要写审计");
         assert!(
