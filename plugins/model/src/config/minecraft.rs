@@ -32,7 +32,7 @@ impl Default for MinecraftConfig {
             agent_url: "http://127.0.0.1:6097".to_string(),
             token_env: "MC_AGENT_TOKEN".to_string(),
             token_file: String::new(),
-            request_timeout_ms: 20_000,
+            request_timeout_ms: 180_000,
         }
     }
 }
@@ -57,7 +57,9 @@ impl MinecraftConfig {
     /// 超时夹在 500 ms–60 s：太短会把正常寻路当失败，太长会让一轮工具
     /// 调用卡死整个回合。
     pub fn request_timeout(&self) -> Duration {
-        Duration::from_millis(self.request_timeout_ms.clamp(500, 60_000))
+        // 熔炼/挖通道/钓鱼是分钟级的动作；上限放到 10 分钟，默认 3 分钟，
+        // 真正的单次预算在 surf::tools 里按动作给（最长 115 秒）。
+        Duration::from_millis(self.request_timeout_ms.clamp(500, 600_000))
     }
 }
 
@@ -72,7 +74,7 @@ mod tests {
         assert_eq!(cfg.agent_url(), "http://127.0.0.1:6097");
         assert_eq!(cfg.token_env(), "MC_AGENT_TOKEN");
         assert_eq!(cfg.token_file(), "");
-        assert_eq!(cfg.request_timeout(), Duration::from_millis(20_000));
+        assert_eq!(cfg.request_timeout(), Duration::from_millis(180_000));
     }
 
     #[test]

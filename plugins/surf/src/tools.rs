@@ -243,6 +243,30 @@ fn schema_of(name: &str) -> Schema {
             ],
         );
     }
+    // 这些动作共用同一套参数约定：会话 key/token 必填，坐标校验在 mc_payload 里。
+    const KEY_TOKEN: &[&str] = &["key", "token"];
+    const KEY_TOKEN_XYZ: &[&str] = &["key", "token", "x", "y", "z"];
+    const CRAFT_DESC: &str =
+        "合成物品（背包里有材料就行；3×3 配方需要附近有工作台）。一次只合成一种，数量 ≤64。";
+    const SMELT_DESC: &str = "在附近熔炉里烧东西（需要燃料）。每块约 10 秒，一次最多 8 块；调用会等到出结果，最长 115 秒。";
+    const PLACE_DESC: &str = "在指定坐标放一块方块（背包里要有）。她会先走到旁边再放。";
+    const DIG_DESC: &str =
+        "挖掉指定坐标的那一块，不区分是谁放的。基岩挖不动，别人领地内会被服务器拒绝。";
+    const TUNNEL_DESC: &str =
+        "挖一条通道走到目标点（会刨开挡路的方块）。适合下矿洞、挖台阶、钻墙；最长 90 秒。";
+    const CONTAINER_DESC: &str =
+        "开箱子/木桶：op=list 看清单，take 取出，put 存入；要先走到 3 格内。";
+    const GIVE_DESC: &str = "把背包里的东西丢给某个玩家（走到他身边再丢）。";
+    const SLEEP_DESC: &str = "找附近的床睡觉（只能夜里或雷雨）。";
+    const WAKE_DESC: &str = "起床。";
+    const FISH_DESC: &str = "钓鱼（要钓竿，附近要有水）。等一次上钩，最长 70 秒。";
+    const MOUNT_DESC: &str = "骑上附近的船/马/矿车/猪/骆驼；省略 entity 就找最近的。";
+    const DISMOUNT_DESC: &str = "下坐骑。";
+    const PLANT_DESC: &str = "种地：需要种子，必要时会先用锄头翻地。";
+    const PILLAR_DESC: &str = "往上垫方块爬高（背包里要有能垫脚的方块）。";
+    const BRIDGE_DESC: &str = "往前铺路（悬空时垫方块往前走）。";
+    const ATTACK_DESC: &str =
+        "攻击指定目标，生物或玩家都行（连打 times 下）。打玩家会真的造成伤害，想清楚再动手。";
     let common = vec![
         ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
         ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
@@ -309,13 +333,126 @@ fn schema_of(name: &str) -> Schema {
                 ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
             ],
         ),
+        crate::mc::MC_CRAFT_TOOL => {
+            props.push((
+                "item",
+                "string",
+                "要合成的物品 id（如 crafting_table、stick、iron_pickaxe）",
+            ));
+            props.push(("count", "integer", "合成几个，1–64，默认 1"));
+            (CRAFT_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_SMELT_TOOL => {
+            props.push((
+                "input",
+                "string",
+                "要烧的物品 id（如 iron_ore、sand、raw_beef）",
+            ));
+            props.push(("count", "integer", "烧几个，1–8，默认 1（每块约 10 秒）"));
+            props.push(("fuel", "string", "燃料 id；省略时自动用煤/木炭/木板/原木"));
+            (SMELT_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_PLACE_TOOL => {
+            props.push(("block", "string", "要放的方块 id（必须在背包里）"));
+            props.push(("x", "integer", "目标方块坐标 x"));
+            props.push(("y", "integer", "目标方块坐标 y"));
+            props.push(("z", "integer", "目标方块坐标 z"));
+            (PLACE_DESC, KEY_TOKEN_XYZ, props)
+        }
+        crate::mc::MC_DIG_TOOL => {
+            props.push(("x", "integer", "目标方块坐标 x"));
+            props.push(("y", "integer", "目标方块坐标 y"));
+            props.push(("z", "integer", "目标方块坐标 z"));
+            (DIG_DESC, KEY_TOKEN_XYZ, props)
+        }
+        crate::mc::MC_TUNNEL_TOOL => {
+            props.push(("x", "integer", "目标点 x"));
+            props.push(("y", "integer", "目标点 y"));
+            props.push(("z", "integer", "目标点 z"));
+            (TUNNEL_DESC, KEY_TOKEN_XYZ, props)
+        }
+        crate::mc::MC_CONTAINER_TOOL => {
+            props.push(("x", "integer", "容器坐标 x"));
+            props.push(("y", "integer", "容器坐标 y"));
+            props.push(("z", "integer", "容器坐标 z"));
+            props.push(("op", "string", "list 看清单 / take 取出 / put 存入"));
+            props.push(("item", "string", "物品 id（take/put 必填）"));
+            props.push(("count", "integer", "数量，默认整组，1–64"));
+            (CONTAINER_DESC, KEY_TOKEN_XYZ, props)
+        }
+        crate::mc::MC_GIVE_TOOL => {
+            props.push(("player", "string", "玩家名（游戏内名字，不是 QQ 名）"));
+            props.push(("item", "string", "物品 id（必须在背包里）"));
+            props.push(("count", "integer", "数量，1–64，默认 1"));
+            (GIVE_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_SLEEP_TOOL => (SLEEP_DESC, KEY_TOKEN, props),
+        crate::mc::MC_WAKE_TOOL => (WAKE_DESC, KEY_TOKEN, props),
+        crate::mc::MC_FISH_TOOL => (FISH_DESC, KEY_TOKEN, props),
+        crate::mc::MC_MOUNT_TOOL => {
+            props.push((
+                "entity",
+                "string",
+                "坐骑名（如 oak_boat、horse）；省略时找最近的",
+            ));
+            (MOUNT_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_DISMOUNT_TOOL => (DISMOUNT_DESC, KEY_TOKEN, props),
+        crate::mc::MC_PLANT_TOOL => {
+            props.push((
+                "crop",
+                "string",
+                "种子 id（如 wheat_seeds、carrot、potato）",
+            ));
+            props.push(("x", "integer", "耕地坐标 x；省略时在附近找"));
+            props.push(("y", "integer", "耕地坐标 y"));
+            props.push(("z", "integer", "耕地坐标 z"));
+            (PLANT_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_PILLAR_TOOL => {
+            props.push(("height", "integer", "垫几层，1–16，默认 4"));
+            props.push(("block", "string", "垫脚方块 id；省略时从背包里挑"));
+            (PILLAR_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_BRIDGE_TOOL => {
+            props.push(("length", "integer", "往前铺几格，1–16，默认 4"));
+            props.push(("block", "string", "铺路方块 id；省略时从背包里挑"));
+            (BRIDGE_DESC, KEY_TOKEN, props)
+        }
+        crate::mc::MC_ATTACK_TOOL => {
+            props.push(("entity", "string", "目标名（生物 id 或玩家名）"));
+            props.push(("times", "integer", "连打几下，1–30，默认 1"));
+            (ATTACK_DESC, KEY_TOKEN, props)
+        }
         crate::mc::MC_GOAL_TOOL => {
+            props.push((
+                "kind",
+                "string",
+                "gather 采集（默认）/ build 盖小屋（空心盒子 + 门洞）/ tunnel 挖通道到坐标 / farm 种一片地",
+            ));
             props.push((
                 "block",
                 "string",
-                "长期采集的方块 id（如 oak_log、iron_ore）；clear=true 时省略",
+                "gather/build 用的方块 id（gather 是要采的方块，build 是建材）",
             ));
-            props.push(("count", "integer", "目标数量，1–256，默认 16"));
+            props.push(("count", "integer", "gather 的目标数量，1–256，默认 16"));
+            props.push((
+                "x",
+                "integer",
+                "build 的一角 / tunnel 的终点 / farm 的一角，坐标 x",
+            ));
+            props.push(("y", "integer", "同上，坐标 y"));
+            props.push(("z", "integer", "同上，坐标 z"));
+            props.push(("w", "integer", "build：宽 1–12，默认 5"));
+            props.push(("d", "integer", "build：深 1–12，默认 5"));
+            props.push(("h", "integer", "build：高 1–6，默认 3"));
+            props.push((
+                "door",
+                "boolean",
+                "build：要不要在正面留 2 格门洞，默认 true",
+            ));
+            props.push(("crop", "string", "farm：种子 id（如 wheat_seeds）"));
+            props.push(("size", "integer", "farm：边长 1–6，默认 3"));
             props.push((
                 "note",
                 "string",
@@ -856,11 +993,33 @@ async fn mc_tool(host: &Host, name: &str, args: &Val) -> ToolOutcome {
             provider.act(action, &payload).await
         }
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(25), call).await {
+    let budget = mc_timeout(name);
+    match tokio::time::timeout(budget, call).await {
         Ok(Ok(value)) => ToolOutcome::ok(Val::from_json(&value)),
         Ok(Err(error)) => ToolOutcome::err(format!("MC 调用失败：{error}")),
-        Err(_) => ToolOutcome::err("MC 调用超时（25 秒）；她可能卡在寻路或采集上"),
+        Err(_) => ToolOutcome::err(format!(
+            "MC 调用超时（{} 秒）；她可能卡在寻路、采集或合成上",
+            budget.as_secs()
+        )),
     }
+}
+
+/// 每个动作的预算。寻路/采集是秒级，熔炼和挖通道是分钟级——
+/// 统一 25 秒会把「熔炼 8 块铁」判成失败，而 sidecar 其实还在干活。
+fn mc_timeout(name: &str) -> std::time::Duration {
+    use crate::mc::*;
+    let secs = match name {
+        MC_SMELT_TOOL => 115,
+        MC_TUNNEL_TOOL => 90,
+        MC_FISH_TOOL => 70,
+        MC_CRAFT_TOOL | MC_PILLAR_TOOL | MC_BRIDGE_TOOL | MC_ATTACK_TOOL => 60,
+        MC_PLACE_TOOL | MC_DIG_TOOL | MC_GIVE_TOOL | MC_PLANT_TOOL => 40,
+        MC_CONTAINER_TOOL | MC_SLEEP_TOOL => 30,
+        MC_MOUNT_TOOL => 20,
+        MC_WAKE_TOOL | MC_DISMOUNT_TOOL => 10,
+        _ => 25,
+    };
+    std::time::Duration::from_secs(secs)
 }
 
 /// 把模型给的参数收敛成 sidecar 的 `args`。校验失败返回可读的中文错误，
@@ -868,7 +1027,7 @@ async fn mc_tool(host: &Host, name: &str, args: &Val) -> ToolOutcome {
 fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
     use crate::mc::{
         MAX_GOAL_COUNT, MAX_MINE_COUNT, sanitize_chat, valid_block_name, valid_coord,
-        valid_player_name,
+        valid_entity_name, valid_player_name,
     };
     match name {
         crate::mc::MC_CHAT_TOOL => {
@@ -908,34 +1067,290 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "block": block.trim(), "count": count }))
         }
         crate::mc::MC_STOP_TOOL => Ok(serde_json::json!({})),
+        crate::mc::MC_CRAFT_TOOL => {
+            let item = args.get("item").to_string_or_empty();
+            if !valid_block_name(&item) {
+                return Err(
+                    "item 必须是物品 id（如 stick、crafting_table、iron_pickaxe）".to_string(),
+                );
+            }
+            let count = args.get("count").to_number();
+            let count = if count.is_finite() && count >= 1.0 {
+                (count as u32).min(64)
+            } else {
+                1
+            };
+            Ok(serde_json::json!({ "item": item.trim(), "count": count }))
+        }
+        crate::mc::MC_SMELT_TOOL => {
+            let input = args.get("input").to_string_or_empty();
+            if !valid_block_name(&input) {
+                return Err("input 必须是物品 id（如 iron_ore、sand、raw_beef）".to_string());
+            }
+            let count = args.get("count").to_number();
+            let count = if count.is_finite() && count >= 1.0 {
+                (count as u32).min(8)
+            } else {
+                1
+            };
+            let fuel = args.get("fuel").to_string_or_empty();
+            if !fuel.trim().is_empty() && !valid_block_name(&fuel) {
+                return Err("fuel 必须是物品 id（如 coal、charcoal、oak_planks）".to_string());
+            }
+            Ok(serde_json::json!({
+                "input": input.trim(),
+                "count": count,
+                "fuel": fuel.trim(),
+            }))
+        }
+        crate::mc::MC_PLACE_TOOL => {
+            let block = args.get("block").to_string_or_empty();
+            if !valid_block_name(&block) {
+                return Err("block 必须是方块 id（如 oak_planks、cobblestone）".to_string());
+            }
+            let (x, y, z) = mc_coords(args)?;
+            Ok(serde_json::json!({ "block": block.trim(), "x": x, "y": y, "z": z }))
+        }
+        crate::mc::MC_DIG_TOOL | crate::mc::MC_TUNNEL_TOOL => {
+            let (x, y, z) = mc_coords(args)?;
+            Ok(serde_json::json!({ "x": x, "y": y, "z": z }))
+        }
+        crate::mc::MC_CONTAINER_TOOL => {
+            let (x, y, z) = mc_coords(args)?;
+            let op = args.get("op").to_string_or_empty();
+            let op = if op.trim().is_empty() {
+                "list".to_string()
+            } else {
+                op.trim().to_string()
+            };
+            if !matches!(op.as_str(), "list" | "take" | "put") {
+                return Err("op 只能是 list / take / put".to_string());
+            }
+            let item = args.get("item").to_string_or_empty();
+            if op != "list" {
+                if !valid_block_name(&item) {
+                    return Err(format!("op={op} 时 item 必填，且必须是物品 id"));
+                }
+            } else if !item.trim().is_empty() && !valid_block_name(&item) {
+                return Err("item 必须是物品 id".to_string());
+            }
+            let count = args.get("count").to_number();
+            let count = if count.is_finite() && count >= 1.0 {
+                (count as u32).min(64)
+            } else {
+                0
+            };
+            Ok(serde_json::json!({
+                "x": x, "y": y, "z": z, "op": op,
+                "item": item.trim(), "count": count,
+            }))
+        }
+        crate::mc::MC_GIVE_TOOL => {
+            let player = args.get("player").to_string_or_empty();
+            if !valid_entity_name(&player) {
+                return Err("player 必须是游戏内玩家名".to_string());
+            }
+            let item = args.get("item").to_string_or_empty();
+            if !valid_block_name(&item) {
+                return Err("item 必须是物品 id".to_string());
+            }
+            let count = args.get("count").to_number();
+            let count = if count.is_finite() && count >= 1.0 {
+                (count as u32).min(64)
+            } else {
+                1
+            };
+            Ok(serde_json::json!({
+                "player": player.trim(), "item": item.trim(), "count": count,
+            }))
+        }
+        crate::mc::MC_SLEEP_TOOL | crate::mc::MC_WAKE_TOOL | crate::mc::MC_DISMOUNT_TOOL => {
+            Ok(serde_json::json!({}))
+        }
+        crate::mc::MC_FISH_TOOL => Ok(serde_json::json!({})),
+        crate::mc::MC_MOUNT_TOOL => {
+            let entity = args.get("entity").to_string_or_empty();
+            if !entity.trim().is_empty() && !valid_entity_name(&entity) {
+                return Err("entity 必须是生物 id（如 oak_boat、horse）".to_string());
+            }
+            Ok(serde_json::json!({ "entity": entity.trim() }))
+        }
+        crate::mc::MC_PLANT_TOOL => {
+            let crop = args.get("crop").to_string_or_empty();
+            if !valid_block_name(&crop) {
+                return Err("crop 必须是种子 id（如 wheat_seeds、carrot、potato）".to_string());
+            }
+            let mut payload = serde_json::json!({ "crop": crop.trim() });
+            if args.get("x").to_number().is_finite() {
+                let (x, y, z) = mc_coords(args)?;
+                payload["x"] = serde_json::json!(x);
+                payload["y"] = serde_json::json!(y);
+                payload["z"] = serde_json::json!(z);
+            }
+            Ok(payload)
+        }
+        crate::mc::MC_PILLAR_TOOL => {
+            let height = args.get("height").to_number();
+            let height = if height.is_finite() && height >= 1.0 {
+                (height as u32).min(16)
+            } else {
+                4
+            };
+            let block = args.get("block").to_string_or_empty();
+            if !block.trim().is_empty() && !valid_block_name(&block) {
+                return Err("block 必须是方块 id".to_string());
+            }
+            Ok(serde_json::json!({ "height": height, "block": block.trim() }))
+        }
+        crate::mc::MC_BRIDGE_TOOL => {
+            let length = args.get("length").to_number();
+            let length = if length.is_finite() && length >= 1.0 {
+                (length as u32).min(16)
+            } else {
+                4
+            };
+            let block = args.get("block").to_string_or_empty();
+            if !block.trim().is_empty() && !valid_block_name(&block) {
+                return Err("block 必须是方块 id".to_string());
+            }
+            Ok(serde_json::json!({ "length": length, "block": block.trim() }))
+        }
+        crate::mc::MC_ATTACK_TOOL => {
+            let entity = args.get("entity").to_string_or_empty();
+            if !valid_entity_name(&entity) {
+                return Err("entity 必须是生物 id 或玩家名".to_string());
+            }
+            let times = args.get("times").to_number();
+            let times = if times.is_finite() && times >= 1.0 {
+                (times as u32).min(30)
+            } else {
+                1
+            };
+            Ok(serde_json::json!({ "entity": entity.trim(), "times": times }))
+        }
         crate::mc::MC_GOAL_TOOL => {
             let clear = args.get("clear").to_json().as_bool().unwrap_or(false);
             if clear {
                 return Ok(serde_json::json!({ "clear": true }));
             }
-            let block = args.get("block").to_string_or_empty();
-            if !valid_block_name(&block) {
-                return Err(
-                    "block 必须是注册表里的方块 id（如 oak_log、iron_ore）；只想让她四处走走可以先设 oak_log"
-                        .to_string(),
-                );
-            }
-            let raw = args.get("count").to_number();
-            let count = if raw.is_finite() && raw >= 1.0 {
-                (raw as u32).min(MAX_GOAL_COUNT)
+            let kind = args.get("kind").to_string_or_empty();
+            let kind = if kind.trim().is_empty() {
+                "gather".to_string()
             } else {
-                16
+                kind.trim().to_string()
             };
             let note = crate::mc::sanitize_note(&args.get("note").to_string_or_empty());
-            Ok(serde_json::json!({
-                "kind": "gather",
-                "block": block.trim(),
-                "count": count,
-                "note": note,
-            }))
+            let block = args.get("block").to_string_or_empty();
+            match kind.as_str() {
+                "gather" => {
+                    if !valid_block_name(&block) {
+                        return Err(
+                            "block 必须是注册表里的方块 id（如 oak_log、iron_ore）；只想让她四处走走可以先设 oak_log"
+                                .to_string(),
+                        );
+                    }
+                    let raw = args.get("count").to_number();
+                    let count = if raw.is_finite() && raw >= 1.0 {
+                        (raw as u32).min(MAX_GOAL_COUNT)
+                    } else {
+                        16
+                    };
+                    Ok(serde_json::json!({
+                        "kind": "gather",
+                        "block": block.trim(),
+                        "count": count,
+                        "note": note,
+                    }))
+                }
+                "build" => {
+                    if !valid_block_name(&block) {
+                        return Err("build 需要 block：用哪种方块盖（如 oak_planks）".to_string());
+                    }
+                    let (x, y, z) = mc_coords(args)?;
+                    let w = mc_span(args, "w", 5, 12)?;
+                    let d = mc_span(args, "d", 5, 12)?;
+                    let h = mc_span(args, "h", 3, 6)?;
+                    let door = args.get("door").to_json().as_bool().unwrap_or(true);
+                    Ok(serde_json::json!({
+                        "kind": "build",
+                        "block": block.trim(),
+                        "x": x, "y": y, "z": z,
+                        "w": w, "d": d, "h": h,
+                        "door": door,
+                        "note": note,
+                    }))
+                }
+                "tunnel" => {
+                    let (x, y, z) = mc_coords(args)?;
+                    Ok(serde_json::json!({
+                        "kind": "tunnel",
+                        "x": x, "y": y, "z": z,
+                        "note": note,
+                    }))
+                }
+                "farm" => {
+                    let crop = {
+                        let raw = args.get("crop").to_string_or_empty();
+                        if raw.trim().is_empty() {
+                            block.clone()
+                        } else {
+                            raw
+                        }
+                    };
+                    if !valid_block_name(&crop) {
+                        return Err(
+                            "farm 需要 crop：种子 id（如 wheat_seeds、carrot、potato）".to_string()
+                        );
+                    }
+                    let size = mc_span(args, "size", 3, 6)?;
+                    let mut payload = serde_json::json!({
+                        "kind": "farm",
+                        "crop": crop.trim(),
+                        "size": size,
+                        "note": note,
+                    });
+                    if args.get("x").to_number().is_finite() {
+                        let (x, y, z) = mc_coords(args)?;
+                        payload["x"] = serde_json::json!(x);
+                        payload["y"] = serde_json::json!(y);
+                        payload["z"] = serde_json::json!(z);
+                    }
+                    Ok(payload)
+                }
+                other => Err(format!(
+                    "kind 只能是 gather / build / tunnel / farm，收到 {other}"
+                )),
+            }
         }
         _ => Err(format!("未知的 MC 工具：{name}")),
     }
+}
+
+/// 一个 1–max 的整型跨度（房子宽/深/高、农田边长）。
+fn mc_span(args: &Val, key: &str, default: u32, max: u32) -> Result<u32, String> {
+    let raw = args.get(key).to_number();
+    if !raw.is_finite() {
+        return Ok(default);
+    }
+    let value = raw.round();
+    if value < 1.0 || value > f64::from(max) {
+        return Err(format!("{key} 必须在 1–{max} 之间"));
+    }
+    Ok(value as u32)
+}
+
+/// 三个整数坐标：缺一个、或超出一个世界能表示的范围，就拒绝。
+fn mc_coords(args: &Val) -> Result<(i64, i64, i64), String> {
+    use crate::mc::valid_coord;
+    let mut out = [0i64; 3];
+    for (i, key) in ["x", "y", "z"].iter().enumerate() {
+        let value = args.get(key).to_number();
+        if !value.is_finite() || !valid_coord(value) {
+            return Err(format!("{key} 必须是有效坐标（-30000000..30000000）"));
+        }
+        out[i] = value.round() as i64;
+    }
+    Ok((out[0], out[1], out[2]))
 }
 
 async fn dispatch<Q: QqPort>(
@@ -7824,6 +8239,118 @@ mod tests {
     /// Mutation: 把 `tick_tool_specs` 改成 `tool_specs()` → 名单里出现
     /// `qq_send_message` / `mc_bot_status` → red。
     #[test]
+    fn mc_payload_validates_the_new_executor_tools() {
+        let ok =
+            |name: &str, value: serde_json::Value| super::mc_payload(name, &Val::from_json(&value));
+        // 正常路径：数量和坐标都被收敛到合法范围
+        let craft = ok(
+            crate::mc::MC_CRAFT_TOOL,
+            serde_json::json!({"item": "stick", "count": 999}),
+        )
+        .expect("craft");
+        assert_eq!(craft["count"], 64);
+        let smelt = ok(
+            crate::mc::MC_SMELT_TOOL,
+            serde_json::json!({"input": "iron_ore", "count": 99}),
+        )
+        .expect("smelt");
+        assert_eq!(smelt["count"], 8, "熔炼一次最多 8 块，否则会超过 HTTP 预算");
+        let place = ok(
+            crate::mc::MC_PLACE_TOOL,
+            serde_json::json!({"block": "oak_planks", "x": 1.6, "y": 70.4, "z": -3.2}),
+        )
+        .expect("place");
+        assert_eq!(place["x"], 2, "坐标要四舍五入到整数");
+        assert_eq!(place["y"], 70);
+        assert_eq!(place["z"], -3);
+        let container = ok(
+            crate::mc::MC_CONTAINER_TOOL,
+            serde_json::json!({"x": 0, "y": 64, "z": 0, "op": "take", "item": "oak_log"}),
+        )
+        .expect("container");
+        assert_eq!(container["op"], "take");
+        let farm = ok(
+            crate::mc::MC_GOAL_TOOL,
+            serde_json::json!({"kind": "farm", "crop": "wheat_seeds", "size": 3}),
+        )
+        .expect("farm goal");
+        assert_eq!(farm["kind"], "farm");
+        assert_eq!(farm["size"], 3);
+
+        // 拒绝路径：每一种都要给出能看懂的中文原因
+        let err = |name: &str, value: serde_json::Value| {
+            super::mc_payload(name, &Val::from_json(&value)).unwrap_err()
+        };
+        assert!(err(crate::mc::MC_CRAFT_TOOL, serde_json::json!({"item": ""})).contains("item"));
+        assert!(
+            err(
+                crate::mc::MC_SMELT_TOOL,
+                serde_json::json!({"input": "iron_ore", "fuel": "xx yy"})
+            )
+            .contains("fuel")
+        );
+        assert!(
+            err(crate::mc::MC_DIG_TOOL, serde_json::json!({"x": 1, "y": 2})).contains("z"),
+            "缺坐标要指名道姓"
+        );
+        assert!(
+            err(
+                crate::mc::MC_CONTAINER_TOOL,
+                serde_json::json!({"x": 0, "y": 64, "z": 0, "op": "steal", "item": "oak_log"})
+            )
+            .contains("list / take / put"),
+            "op 只允许三种"
+        );
+        assert!(
+            err(
+                crate::mc::MC_CONTAINER_TOOL,
+                serde_json::json!({"x": 0, "y": 64, "z": 0, "op": "take"})
+            )
+            .contains("item"),
+            "take 必须给 item"
+        );
+        assert!(
+            err(
+                crate::mc::MC_GIVE_TOOL,
+                serde_json::json!({"player": "Weiss Hymmnos", "item": "oak_log"})
+            )
+            .contains("player")
+        );
+        assert!(
+            err(
+                crate::mc::MC_ATTACK_TOOL,
+                serde_json::json!({"entity": "a b"})
+            )
+            .contains("entity")
+        );
+        assert!(
+            err(
+                crate::mc::MC_GOAL_TOOL,
+                serde_json::json!({"kind": "build", "block": "oak_planks", "x": 0, "y": 64, "z": 0, "w": 99})
+            )
+            .contains("w 必须在 1–12 之间")
+        );
+        assert!(
+            err(
+                crate::mc::MC_GOAL_TOOL,
+                serde_json::json!({"kind": "spaceship"})
+            )
+            .contains("gather / build / tunnel / farm")
+        );
+    }
+
+    #[test]
+    fn attack_tool_payload_keeps_the_player_name() {
+        let payload = super::mc_payload(
+            crate::mc::MC_ATTACK_TOOL,
+            &Val::from_json(&serde_json::json!({"entity": "WeissHymmnos", "times": 5})),
+        )
+        .expect("attack");
+        assert_eq!(payload["entity"], "WeissHymmnos");
+        assert_eq!(payload["times"], 5);
+    }
+
+    #[test]
     fn tick_mode_offers_only_mc_actions() {
         let specs = super::tick_tool_specs();
         let names: Vec<&str> = specs
@@ -7839,6 +8366,22 @@ mod tests {
                 "mc_bot_mine",
                 "mc_bot_stop",
                 "mc_bot_goal",
+                "mc_bot_craft",
+                "mc_bot_smelt",
+                "mc_bot_place",
+                "mc_bot_dig",
+                "mc_bot_tunnel",
+                "mc_bot_container",
+                "mc_bot_give",
+                "mc_bot_sleep",
+                "mc_bot_wake",
+                "mc_bot_fish",
+                "mc_bot_mount",
+                "mc_bot_dismount",
+                "mc_bot_plant",
+                "mc_bot_pillar",
+                "mc_bot_bridge",
+                "mc_bot_attack",
             ]
         );
         assert!(

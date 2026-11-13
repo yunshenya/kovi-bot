@@ -188,6 +188,7 @@ function summary() {
     blockAt: at ? at.name : null,
     day: dayOf(),
     clock: clockOf(bot.time.timeOfDay),
+    nearby: nearbyFacilities(),
     goalFailures,
     recentActions: brain ? brain.recentActions(5) : [],
     brain: brain && brain.enabled
@@ -210,6 +211,317 @@ function clockOf(timeOfDay) {
   const hours = (tod / 1000 + 6) % 24
   return String(Math.floor(hours)).padStart(2, '0') + ':' +
     String(Math.floor((hours % 1) * 60)).padStart(2, '0')
+}
+
+// ── 执行器能力：造物 / 容器 / 地形 ────────────────────────────────────
+// 脑子只说"做什么"，具体怎么抠在这里。每个能力都带超时，失败给出可读错误——
+// 错误会进 journal，也会出现在下一张情境卡里。
+
+function itemId(name) {
+  return bot.registry.itemsByName[String(name || '').replace(/^minecraft:/, '')] || null
+}
+
+function inventoryItem(name) {
+  const wanted = String(name || '').replace(/^minecraft:/, '')
+  if (!wanted) return null
+  return bot.inventory.items().find((i) => i.name.replace(/^minecraft:/, '') === wanted) || null
+}
+
+/** 附近某类方块；name 可以是数组，返回离得最近的那一块。 */
+function findNear(name, maxDistance = 16) {
+  const names = Array.isArray(name) ? name : [name]
+  const ids = names.map((n) => bot.registry.blocksByName[n]).filter(Boolean).map((b) => b.id)
+  if (!ids.length) return null
+  return bot.findBlock({ matching: ids, maxDistance })
+}
+
+function bedBlockIds() {
+  return Object.values(bot.registry.blocksByName)
+    .filter((b) => b.name.endsWith('_bed'))
+    .map((b) => b.id)
+}
+
+/** 手上有哪块能垫脚的方块（搭桥/搭柱/补路）。 */
+function pickBuildingBlock(preferred) {
+  if (preferred && inventoryItem(preferred)) return inventoryItem(preferred).name
+  for (const name of ['dirt', 'cobblestone', 'oak_planks', 'spruce_planks', 'stone', 'sand', 'oak_log']) {
+    const item = inventoryItem(name)
+    if (item) return item.name
+  }
+  const any = bot.inventory.items().find((i) => /(_planks|_log|dirt|cobblestone|stone|sand)$/.test(i.name))
+  return any ? any.name : null
+}
+
+async function goNear(point, range = 3) {
+  await withTimeout(new Promise((resolve, reject) => {
+    const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
+    bot.once('goal_reached', onGoal)
+    bot.pathfinder.setGoal(
+      new goals.GoalNear(Math.floor(point.x), Math.floor(point.y), Math.floor(point.z), range),
+    )
+    setTimeout(() => reject(new Error('no path')), 30000)
+  }), 32000, 'go-near')
+}
+
+/** 在 (x,y,z) 放一块方块：先走到旁边，再找一个相邻的可依附面。 */
+async function placeAt(name, x, y, z) {
+  const target = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z))
+  const existing = bot.blockAt(target)
+  if (existing && existing.name === name) return { already: true, placed: name }
+  if (existing && existing.boundingBox !== 'empty') throw new Error('目标位置被占：' + existing.name)
+  const item = inventoryItem(name)
+  if (!item) throw new Error('背包里没有 ' + name)
+  await goNear(target, 3)
+  const faces = [[0, -1, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
+  for (const [dx, dy, dz] of faces) {
+    const ref = bot.blockAt(target.offset(dx, dy, dz))
+    if (!ref || ref.boundingBox === 'empty') continue
+    await bot.equip(item, 'hand')
+    await withTimeout(bot.placeBlock(ref, new Vec3(-dx, -dy, -dz)), 8000, 'place')
+    return { placed: name, position: { x: target.x, y: target.y, z: target.z } }
+  }
+  throw new Error('目标位置没有可依附的方块')
+}
+
+/** 挖掉指定坐标的那一块（不区分是谁放的）。 */
+async function digAt(x, y, z) {
+  const block = bot.blockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)))
+  if (!block || block.boundingBox === 'empty') throw new Error('那里没有方块')
+  if (block.name === 'bedrock') throw new Error('基岩挖不动')
+  await goNear(block.position, 3)
+  const name = block.name
+  await withTimeout(bot.dig(block), 30000, 'dig')
+  return { dug: name, position: { x, y, z } }
+}
+
+/** 带挖掘的寻路：能刨开挡路的方块（下矿洞、挖台阶、钻墙）。 */
+async function pathWithDigging(x, y, z) {
+  const moves = new Movements(bot)
+  moves.canDig = true
+  moves.allow1by1towers = true
+  const prev = bot.pathfinder.movements
+  bot.pathfinder.setMovements(moves)
+  try {
+    await withTimeout(new Promise((resolve, reject) => {
+      const onGoal = () => { bot.removeListener('goal_reached', onGoal); resolve() }
+      bot.once('goal_reached', onGoal)
+      bot.pathfinder.setGoal(new goals.GoalNear(Math.floor(x), Math.floor(y), Math.floor(z), 2))
+      setTimeout(() => reject(new Error('no path')), 80000)
+    }), 88000, 'tunnel')
+  } finally {
+    if (prev) bot.pathfinder.setMovements(prev)
+  }
+  return { position: pos() }
+}
+
+async function craftItem(name, count) {
+  const item = itemId(name)
+  if (!item) throw new Error('不认识的物品：' + name)
+  const table = findNear('crafting_table', 16)
+  const recipes = bot.recipesFor(item.id, null, 1, table || null)
+  const fallback = recipes.length ? recipes : bot.recipesFor(item.id, null, 1, null)
+  if (!fallback.length) throw new Error('合成不了 ' + name + '：材料不够，或需要工作台')
+  if (table) await goNear(table.position, 3)
+  await withTimeout(bot.craft(fallback[0], Math.max(1, Math.min(64, count)), table || null), 45000, 'craft')
+  return { crafted: name, count }
+}
+
+async function smeltItems(inputName, count, fuelName) {
+  const furnaceBlock = findNear(['furnace', 'blast_furnace', 'smoker'], 16)
+  if (!furnaceBlock) throw new Error('附近没有熔炉')
+  const input = inventoryItem(inputName)
+  if (!input) throw new Error('背包里没有 ' + inputName)
+  const fuel = fuelName ? inventoryItem(fuelName) : null
+  const fuelItem = fuel || inventoryItem('coal') || inventoryItem('charcoal') ||
+    inventoryItem('oak_planks') || inventoryItem('oak_log')
+  if (!fuelItem) throw new Error('没有燃料（煤/木炭/木板/原木）')
+  await goNear(furnaceBlock.position, 3)
+  const furnace = await bot.openFurnace(furnaceBlock)
+  try {
+    const wanted = Math.min(count, input.count)
+    await furnace.putInput(input.type, null, wanted)
+    await furnace.putFuel(fuelItem.type, null, Math.max(1, Math.ceil(wanted / 8)))
+    const deadline = Date.now() + 100000  // HTTP 预算 115 秒
+    while (Date.now() < deadline) {
+      const out = furnace.outputItem()
+      if (out && out.count >= wanted) break
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    const taken = await furnace.takeOutput()
+    return { smelted: taken ? taken.name : inputName, count: taken ? taken.count : 0 }
+  } finally {
+    try { furnace.close() } catch {}
+  }
+}
+
+async function containerAction(x, y, z, op, itemName, count) {
+  const block = bot.blockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)))
+  if (!block || block.boundingBox === 'empty') throw new Error('那里没有方块')
+  await goNear(block.position, 3)
+  const chest = await bot.openContainer(block)
+  try {
+    if (op === 'list') {
+      return { items: chest.containerItems().map((i) => ({ name: i.name, count: i.count })) }
+    }
+    const wanted = Math.max(1, Math.min(64, count || 64))
+    if (op === 'take') {
+      const item = chest.containerItems().find((i) => i.name === itemName)
+      if (!item) throw new Error('容器里没有 ' + itemName)
+      await chest.withdraw(item.type, null, Math.min(wanted, item.count))
+      return { took: itemName, count: Math.min(wanted, item.count) }
+    }
+    if (op === 'put') {
+      const item = inventoryItem(itemName)
+      if (!item) throw new Error('背包里没有 ' + itemName)
+      await chest.deposit(item.type, null, Math.min(wanted, item.count))
+      return { put: itemName, count: Math.min(wanted, item.count) }
+    }
+    throw new Error('op 只能是 list/take/put')
+  } finally {
+    try { chest.close() } catch {}
+  }
+}
+
+async function giveTo(playerName, itemName, count) {
+  const target = bot.players[playerName]
+  if (!target || !target.entity) throw new Error('看不到玩家 ' + playerName)
+  const item = inventoryItem(itemName)
+  if (!item) throw new Error('背包里没有 ' + itemName)
+  await goNear(target.entity.position, 2)
+  await withTimeout(bot.lookAt(target.entity.position.offset(0, 1.2, 0)), 5000, 'look')
+  const n = Math.min(Math.max(1, count || 1), item.count)
+  await withTimeout(bot.toss(item.type, null, n), 8000, 'give')
+  return { gave: itemName, count: n, to: playerName }
+}
+
+async function sleepInBed() {
+  const bed = bot.findBlock({ matching: bedBlockIds(), maxDistance: 16 })
+  if (!bed) throw new Error('附近没有床')
+  await goNear(bed.position, 2)
+  await withTimeout(bot.sleep(bed), 20000, 'sleep')
+  return { sleeping: true, bed: bed.name }
+}
+
+async function fishOnce() {
+  const rod = bot.inventory.items().find((i) => i.name.endsWith('fishing_rod'))
+  if (!rod) throw new Error('背包里没有钓竿')
+  const before = bot.inventory.items().reduce((sum, i) => sum + i.count, 0)
+  await bot.equip(rod, 'hand')
+  await withTimeout(bot.fish(), 60000, 'fish')
+  const after = bot.inventory.items().reduce((sum, i) => sum + i.count, 0)
+  const gained = after - before
+  return { fished: true, gained }
+}
+
+async function mountEntity(name) {
+  const rideable = /(boat|raft|minecart|horse|donkey|mule|pig|strider|camel|llama|skeleton_horse|zombie_horse)/
+  const target = Object.values(bot.entities).find((e) => {
+    if (!e || e === bot.entity || !e.position) return false
+    if (e.position.distanceTo(bot.entity.position) > 8) return false
+    if (name) return e.name === name
+    return rideable.test(String(e.name || ''))
+  })
+  if (!target) throw new Error('附近没有可骑的（船/马/矿车/猪/骆驼）')
+  await goNear(target.position, 2)
+  await withTimeout(bot.mount(target), 15000, 'mount')
+  return { mounted: target.name }
+}
+
+async function plantCrop(cropName, x, y, z) {
+  const seed = inventoryItem(cropName)
+  if (!seed) throw new Error('背包里没有 ' + cropName)
+  let soil = null
+  if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+    soil = bot.blockAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)))
+  } else {
+    soil = findNear('farmland', 8) || findNear(['dirt', 'grass_block'], 6)
+  }
+  if (!soil) throw new Error('附近没有可种的地（耕地/泥土/草方块）')
+  await goNear(soil.position, 3)
+  if (soil.name !== 'farmland') {
+    const hoe = bot.inventory.items().find((i) => i.name.endsWith('_hoe'))
+    if (!hoe) throw new Error('这块地要先用锄头翻：背包里没有锄头')
+    await bot.equip(hoe, 'hand')
+    await withTimeout(bot.activateBlock(soil), 8000, 'till')
+    await new Promise((r) => setTimeout(r, 400))
+    soil = bot.blockAt(soil.position)
+    if (!soil || soil.name !== 'farmland') throw new Error('翻地失败：' + (soil ? soil.name : '?') )
+  }
+  const above = bot.blockAt(soil.position.offset(0, 1, 0))
+  if (above && above.boundingBox !== 'empty') throw new Error('耕地上方被占：' + above.name)
+  await bot.equip(seed, 'hand')
+  await withTimeout(bot.placeBlock(soil, new Vec3(0, 1, 0)), 8000, 'plant')
+  return { planted: cropName, position: { x: soil.position.x, y: soil.position.y, z: soil.position.z } }
+}
+
+async function pillarUp(height, blockName) {
+  const name = pickBuildingBlock(blockName)
+  if (!name) throw new Error('背包里没有能垫脚的方块')
+  const item = inventoryItem(name)
+  let done = 0
+  for (let i = 0; i < Math.max(1, Math.min(16, height)); i++) {
+    const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
+    if (!below || below.boundingBox === 'empty') throw new Error('脚下没有可依附的方块')
+    await bot.equip(item, 'hand')
+    bot.setControlState('jump', true)
+    await new Promise((r) => setTimeout(r, 260))
+    try {
+      await withTimeout(bot.placeBlock(below, new Vec3(0, 1, 0)), 6000, 'pillar')
+      done++
+    } catch (e) {
+      bot.setControlState('jump', false)
+      throw new Error('垫脚失败：' + (e && e.message ? e.message : e))
+    } finally {
+      bot.setControlState('jump', false)
+      await new Promise((r) => setTimeout(r, 200))
+    }
+  }
+  return { pillar: done, block: name }
+}
+
+async function bridgeForward(length, blockName) {
+  const name = pickBuildingBlock(blockName)
+  if (!name) throw new Error('背包里没有能铺路的方块')
+  const item = inventoryItem(name)
+  let laid = 0
+  for (let i = 0; i < Math.max(1, Math.min(16, length)); i++) {
+    const yaw = bot.entity.yaw
+    const dx = -Math.sin(yaw)
+    const dz = -Math.cos(yaw)
+    const ahead = bot.entity.position.offset(dx, -1, dz).floored()
+    const block = bot.blockAt(ahead)
+    if (!block || block.boundingBox === 'empty') {
+      await bot.equip(item, 'hand')
+      // 找脚下前面那一块当依附面
+      const ref = bot.blockAt(bot.entity.position.offset(0, -1, 0).floored())
+      if (ref) {
+        try {
+          await withTimeout(bot.placeBlock(ref, new Vec3(Math.round(dx), 0, Math.round(dz))), 6000, 'bridge')
+          laid++
+        } catch {}
+      }
+    }
+    bot.setControlState('forward', true)
+    await new Promise((r) => setTimeout(r, 350))
+    bot.setControlState('forward', false)
+    await new Promise((r) => setTimeout(r, 120))
+  }
+  return { bridge: laid, block: name }
+}
+
+// 附近设施：卡里要告诉她有没有工作台/熔炉/箱子/床/水，否则她不知道能做什么。
+let nearbyCache = { at: 0, value: [] }
+function nearbyFacilities() {
+  const now = Date.now()
+  if (now - nearbyCache.at < 5000) return nearbyCache.value
+  const found = []
+  if (findNear('crafting_table', 8)) found.push('crafting_table')
+  if (findNear(['furnace', 'blast_furnace', 'smoker'], 8)) found.push('furnace')
+  if (findNear(['chest', 'trapped_chest', 'barrel'], 8)) found.push('chest')
+  if (bot.findBlock({ matching: bedBlockIds(), maxDistance: 8 })) found.push('bed')
+  if (findNear(['water', 'lava'], 8)) found.push('water')
+  nearbyCache = { at: now, value: found }
+  return found
 }
 
 async function doAction(body) {
@@ -297,21 +609,24 @@ async function doActionInner(body) {
     }
     case 'place': {
       const name = String(a.block || '')
-      const item = bot.inventory.items().find((i) => i.name === name)
-      if (!item) throw new Error('not holding ' + name)
-      const ref = bot.blockAt(new Vec3(Number(a.x), Number(a.y), Number(a.z)))
-      if (!ref) throw new Error('no reference block')
-      await withTimeout(bot.equip(item, 'hand'), 5000, 'equip')
-      await withTimeout(bot.placeBlock(ref, new Vec3(0, 1, 0)), 10000, 'place')
-      return { placed: name }
+      if (!name) throw new Error('block required')
+      const x = Number(a.x), y = Number(a.y), z = Number(a.z)
+      if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
+      setActivity('放置 ' + name)
+      return await placeAt(name, x, y, z)
     }
     case 'attack': {
-      const target = String(a.entity || '')
+      const target = String(a.entity || a.player || '')
       const e = Object.values(bot.entities).find((x) => x !== bot.entity && x.name === target)
       if (!e) throw new Error('entity not found: ' + target)
-      if (e.type === 'player') throw new Error('refusing to attack players')
-      await withTimeout(bot.attack(e), 5000, 'attack')
-      return { attacked: target }
+      const times = Math.max(1, Math.min(30, Number(a.times || 1)))
+      setActivity('打 ' + target)
+      for (let i = 0; i < times; i++) {
+        await goNear(e.position, 2)
+        await withTimeout(bot.attack(e), 5000, 'attack')
+        await new Promise((r) => setTimeout(r, 600))
+      }
+      return { attacked: target, times, type: e.type }
     }
     case 'equip': {
       const item = bot.inventory.items().find((i) => i.name === String(a.item || ''))
@@ -336,12 +651,123 @@ async function doActionInner(body) {
         setGoal(null)
         return { cleared: true }
       }
-      const block = String(a.block || '')
-      if (!block) throw new Error('block required')
-      const count = Math.max(1, Math.min(256, Number(a.count || 16)))
+      const kind = String(a.kind || 'gather')
       const note = String(a.note || '').slice(0, 120)
-      setGoal({ kind: 'gather', block, count, done: 0, note })
-      return { goal }
+      const xyz = [Number(a.x), Number(a.y), Number(a.z)]
+      const hasXyz = xyz.every(Number.isFinite)
+      if (kind === 'gather') {
+        const block = String(a.block || '')
+        if (!block) throw new Error('block required')
+        setGoal({ kind, block, count: Math.max(1, Math.min(256, Number(a.count || 16))), done: 0, note })
+        return { goal }
+      }
+      if (kind === 'build') {
+        const block = String(a.block || '')
+        if (!block) throw new Error('block required')
+        if (!hasXyz) throw new Error('x,y,z required')
+        const w = Math.max(1, Math.min(12, Number(a.w || 5)))
+        const d = Math.max(1, Math.min(12, Number(a.d || 5)))
+        const h = Math.max(1, Math.min(6, Number(a.h || 3)))
+        const door = a.door !== false
+        const plan = buildPlan(block, xyz[0], xyz[1], xyz[2], w, d, h, door)
+        if (plan.length > 400) throw new Error('太大了：' + plan.length + ' 块，控制在 400 块以内')
+        setGoal({
+          kind, block, x: xyz[0], y: xyz[1], z: xyz[2], w, d, h, door,
+          total: plan.length, placed: 0, note,
+        })
+        return { goal }
+      }
+      if (kind === 'tunnel') {
+        if (!hasXyz) throw new Error('x,y,z required')
+        setGoal({ kind, x: xyz[0], y: xyz[1], z: xyz[2], note })
+        return { goal }
+      }
+      if (kind === 'farm') {
+        const crop = String(a.crop || a.block || '')
+        if (!crop) throw new Error('crop required')
+        const size = Math.max(1, Math.min(6, Number(a.size || 3)))
+        setGoal({
+          kind, crop, size,
+          x: hasXyz ? xyz[0] : null,
+          y: hasXyz ? xyz[1] : null,
+          z: hasXyz ? xyz[2] : null,
+          done: 0, total: size * size, note,
+        })
+        return { goal }
+      }
+      throw new Error('不认识的 goal kind：' + kind + '（gather/build/tunnel/farm）')
+    }
+    case 'craft': {
+      const name = String(a.item || '')
+      if (!name) throw new Error('item required')
+      setActivity('合成 ' + name)
+      return await craftItem(name, Math.max(1, Math.min(64, Number(a.count || 1))))
+    }
+    case 'smelt': {
+      const input = String(a.input || a.item || '')
+      if (!input) throw new Error('input required')
+      setActivity('熔炼 ' + input)
+      return await smeltItems(input, Math.max(1, Math.min(64, Number(a.count || 1))),
+        a.fuel ? String(a.fuel) : '')
+    }
+    case 'dig': {
+      const x = Number(a.x), y = Number(a.y), z = Number(a.z)
+      if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
+      setActivity('挖 (' + x + ',' + y + ',' + z + ')')
+      return await digAt(x, y, z)
+    }
+    case 'tunnel': {
+      const x = Number(a.x), y = Number(a.y), z = Number(a.z)
+      if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
+      setActivity('挖通道去 (' + x + ',' + y + ',' + z + ')')
+      return await pathWithDigging(x, y, z)
+    }
+    case 'container': {
+      const x = Number(a.x), y = Number(a.y), z = Number(a.z)
+      if (![x, y, z].every(Number.isFinite)) throw new Error('x,y,z required')
+      const op = String(a.op || 'list')
+      setActivity('翻容器')
+      return await containerAction(x, y, z, op, String(a.item || ''), Number(a.count || 0))
+    }
+    case 'give': {
+      const player = String(a.player || '')
+      const item = String(a.item || '')
+      if (!player || !item) throw new Error('player/item required')
+      setActivity('给 ' + player + ' ' + item)
+      return await giveTo(player, item, Number(a.count || 1))
+    }
+    case 'sleep': {
+      setActivity('睡觉')
+      return await sleepInBed()
+    }
+    case 'wake': {
+      bot.wake()
+      setActivity('起床')
+      return { woke: true }
+    }
+    case 'fish': {
+      setActivity('钓鱼')
+      return await fishOnce()
+    }
+    case 'mount': {
+      return await mountEntity(a.entity ? String(a.entity) : '')
+    }
+    case 'dismount': {
+      bot.dismount()
+      setActivity('下坐骑')
+      return { dismounted: true }
+    }
+    case 'plant': {
+      const crop = String(a.crop || a.seed || '')
+      if (!crop) throw new Error('crop required')
+      setActivity('种 ' + crop)
+      return await plantCrop(crop, Number(a.x), Number(a.y), Number(a.z))
+    }
+    case 'pillar': {
+      return await pillarUp(Number(a.height || 4), a.block ? String(a.block) : '')
+    }
+    case 'bridge': {
+      return await bridgeForward(Number(a.length || 4), a.block ? String(a.block) : '')
     }
     default:
       throw new Error('unknown action: ' + action)
@@ -652,6 +1078,103 @@ async function stepGather(g) {
   throw lastError || new Error('够不着 ' + g.block)
 }
 
+/** 空心小屋的蓝图：地板 + 四面墙，正面中间留 2 格门洞。 */
+function buildPlan(block, x, y, z, w, d, h, door) {
+  const cells = []
+  const mid = Math.floor(d / 2)
+  for (let dy = 0; dy < h; dy++) {
+    for (let dx = 0; dx < w; dx++) {
+      for (let dz = 0; dz < d; dz++) {
+        const floor = dy === 0
+        const wall = dx === 0 || dx === w - 1 || dz === 0 || dz === d - 1
+        if (!floor && !wall) continue
+        // 门洞开在 x 最小那一面的中间，1-2 格高
+        if (door && dx === 0 && dz === mid && (dy === 1 || dy === 2)) continue
+        cells.push({ x: x + dx, y: y + dy, z: z + dz })
+      }
+    }
+  }
+  return cells
+}
+
+/** 建造一步：补一块墙/地板；位置被别的方块占了就先挖掉。 */
+async function stepBuild(g) {
+  setActivity('建造 ' + g.block)
+  const plan = buildPlan(g.block, g.x, g.y, g.z, g.w, g.d, g.h, g.door)
+  let placed = 0
+  let missing = null
+  for (const cell of plan) {
+    const block = bot.blockAt(new Vec3(cell.x, cell.y, cell.z))
+    if (block && block.name === g.block) {
+      placed++
+      continue
+    }
+    if (!missing) missing = { cell, occupied: block && block.boundingBox !== 'empty' ? block.name : '' }
+  }
+  g.placed = placed
+  g.total = plan.length
+  if (!missing) {
+    goal = null
+    goalFailures = 0
+    saveGoal(null)
+    setActivity('房子盖好了')
+    note('goal_done', true, { kind: 'build', block: g.block, total: plan.length })
+    return
+  }
+  if (missing.occupied) {
+    await digAt(missing.cell.x, missing.cell.y, missing.cell.z)
+    saveGoal(goal)
+    return
+  }
+  await placeAt(g.block, missing.cell.x, missing.cell.y, missing.cell.z)
+  saveGoal(goal)
+}
+
+/** 挖通道：开挖掘寻路走到目标点。 */
+async function stepTunnel(g) {
+  setActivity('挖通道')
+  await pathWithDigging(g.x, g.y, g.z)
+  goal = null
+  goalFailures = 0
+  saveGoal(null)
+  setActivity('通道挖通了')
+  note('goal_done', true, { kind: 'tunnel', x: g.x, y: g.y, z: g.z })
+}
+
+/** 种地：一格一格翻土 + 下种。 */
+async function stepFarm(g) {
+  setActivity('种 ' + g.crop)
+  const cx = Number.isFinite(g.x) ? g.x : Math.floor(bot.entity.position.x)
+  const cz = Number.isFinite(g.z) ? g.z : Math.floor(bot.entity.position.z)
+  const cy = Number.isFinite(g.y) ? g.y : Math.floor(bot.entity.position.y) - 1
+  let done = 0
+  let planted = false
+  for (let dx = 0; dx < g.size; dx++) {
+    for (let dz = 0; dz < g.size; dz++) {
+      const soil = bot.blockAt(new Vec3(cx + dx, cy, cz + dz))
+      const above = bot.blockAt(new Vec3(cx + dx, cy + 1, cz + dz))
+      const already = above && /_wheat$|_carrots$|_potatoes$|_beetroots$|_melon_stem$|_pumpkin_stem$/.test(above.name)
+      if (already) { done++; continue }
+      if (!planted) {
+        await plantCrop(g.crop, cx + dx, cy, cz + dz)
+        planted = true
+        done++
+      }
+    }
+  }
+  g.done = done
+  g.total = g.size * g.size
+  if (done >= g.total) {
+    goal = null
+    goalFailures = 0
+    saveGoal(null)
+    setActivity('种完了')
+    note('goal_done', true, { kind: 'farm', crop: g.crop, total: g.total })
+    return
+  }
+  saveGoal(goal)
+}
+
 async function goalTick() {
   if (!goal || goal.stalled) return
   if (!bot || !bot.entity || !status.connected || busy > 0 || eating) return
@@ -659,8 +1182,11 @@ async function goalTick() {
   if (now - lastGoalStepAt < GOAL_STEP_MS) return
   lastGoalStepAt = now
   try {
-    if (goal.kind !== 'gather') throw new Error('不认识的目标类型: ' + goal.kind)
-    await stepGather(goal)
+    if (goal.kind === 'gather') await stepGather(goal)
+    else if (goal.kind === 'build') await stepBuild(goal)
+    else if (goal.kind === 'tunnel') await stepTunnel(goal)
+    else if (goal.kind === 'farm') await stepFarm(goal)
+    else throw new Error('不认识的目标类型: ' + goal.kind)
   } catch (e) {
     goalFailures++
     const message = e && e.message ? e.message : String(e)
@@ -681,7 +1207,8 @@ async function goalTick() {
 
 function startGoalRunner() {
   goal = loadGoal()
-  if (goal && goal.kind !== 'gather') {
+  const KNOWN_GOAL_KINDS = ['gather', 'build', 'tunnel', 'farm']
+  if (goal && !KNOWN_GOAL_KINDS.includes(goal.kind)) {
     // 旧版本的规则自主会在 goal.json 里留下 instinct 目标（比如 explore）。
     // 现在只有那颗脑子能下目标，这种残留直接丢掉：留着会让执行器每 2.5 秒
     // 失败一次，还会在重连后立刻触发一次没用的 tick。

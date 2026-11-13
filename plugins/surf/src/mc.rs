@@ -28,8 +28,40 @@ pub const MC_FOLLOW_TOOL: &str = "mc_bot_follow";
 pub const MC_MINE_TOOL: &str = "mc_bot_mine";
 /// 停止当前动作（清空寻路与控制状态）。
 pub const MC_STOP_TOOL: &str = "mc_bot_stop";
-/// 下长期目标（写进她的自主循环）。
+/// 下长期目标（写进自主执行器）。
 pub const MC_GOAL_TOOL: &str = "mc_bot_goal";
+/// 合成物品（需要材料；3×3 配方还要附近有工作台）。
+pub const MC_CRAFT_TOOL: &str = "mc_bot_craft";
+/// 熔炼（需要附近有熔炉与燃料）。
+pub const MC_SMELT_TOOL: &str = "mc_bot_smelt";
+/// 在指定坐标放一块方块。
+pub const MC_PLACE_TOOL: &str = "mc_bot_place";
+/// 挖掉指定坐标的那一块（不区分是谁放的）。
+pub const MC_DIG_TOOL: &str = "mc_bot_dig";
+/// 挖一条通道走到目标点（会刨开挡路的方块）。
+pub const MC_TUNNEL_TOOL: &str = "mc_bot_tunnel";
+/// 开箱子/木桶：列清单、取、存。
+pub const MC_CONTAINER_TOOL: &str = "mc_bot_container";
+/// 把背包里的东西丢给某个玩家。
+pub const MC_GIVE_TOOL: &str = "mc_bot_give";
+/// 找张床睡下。
+pub const MC_SLEEP_TOOL: &str = "mc_bot_sleep";
+/// 起床。
+pub const MC_WAKE_TOOL: &str = "mc_bot_wake";
+/// 钓鱼（要钓竿与水）。
+pub const MC_FISH_TOOL: &str = "mc_bot_fish";
+/// 骑上附近的船/马/矿车。
+pub const MC_MOUNT_TOOL: &str = "mc_bot_mount";
+/// 下坐骑。
+pub const MC_DISMOUNT_TOOL: &str = "mc_bot_dismount";
+/// 种地（需要锄头与种子）。
+pub const MC_PLANT_TOOL: &str = "mc_bot_plant";
+/// 垫方块往上爬。
+pub const MC_PILLAR_TOOL: &str = "mc_bot_pillar";
+/// 往前铺桥。
+pub const MC_BRIDGE_TOOL: &str = "mc_bot_bridge";
+/// 攻击指定目标（含玩家）。
+pub const MC_ATTACK_TOOL: &str = "mc_bot_attack";
 
 pub const MC_TOOLS: &[&str] = &[
     MC_STATUS_TOOL,
@@ -39,6 +71,22 @@ pub const MC_TOOLS: &[&str] = &[
     MC_MINE_TOOL,
     MC_STOP_TOOL,
     MC_GOAL_TOOL,
+    MC_CRAFT_TOOL,
+    MC_SMELT_TOOL,
+    MC_PLACE_TOOL,
+    MC_DIG_TOOL,
+    MC_TUNNEL_TOOL,
+    MC_CONTAINER_TOOL,
+    MC_GIVE_TOOL,
+    MC_SLEEP_TOOL,
+    MC_WAKE_TOOL,
+    MC_FISH_TOOL,
+    MC_MOUNT_TOOL,
+    MC_DISMOUNT_TOOL,
+    MC_PLANT_TOOL,
+    MC_PILLAR_TOOL,
+    MC_BRIDGE_TOOL,
+    MC_ATTACK_TOOL,
 ];
 
 /// 会改变游戏世界（或在游戏里说话）的工具。
@@ -52,6 +100,22 @@ pub const MC_WRITE_TOOLS: &[&str] = &[
     MC_MINE_TOOL,
     MC_STOP_TOOL,
     MC_GOAL_TOOL,
+    MC_CRAFT_TOOL,
+    MC_SMELT_TOOL,
+    MC_PLACE_TOOL,
+    MC_DIG_TOOL,
+    MC_TUNNEL_TOOL,
+    MC_CONTAINER_TOOL,
+    MC_GIVE_TOOL,
+    MC_SLEEP_TOOL,
+    MC_WAKE_TOOL,
+    MC_FISH_TOOL,
+    MC_MOUNT_TOOL,
+    MC_DISMOUNT_TOOL,
+    MC_PLANT_TOOL,
+    MC_PILLAR_TOOL,
+    MC_BRIDGE_TOOL,
+    MC_ATTACK_TOOL,
 ];
 
 /// 工具名 → sidecar 的 action 名。`mc_bot_status` 不走 action。
@@ -63,8 +127,34 @@ pub fn action_of(name: &str) -> Option<&'static str> {
         MC_MINE_TOOL => Some("mine"),
         MC_STOP_TOOL => Some("stop"),
         MC_GOAL_TOOL => Some("goal"),
+        MC_CRAFT_TOOL => Some("craft"),
+        MC_SMELT_TOOL => Some("smelt"),
+        MC_PLACE_TOOL => Some("place"),
+        MC_DIG_TOOL => Some("dig"),
+        MC_TUNNEL_TOOL => Some("tunnel"),
+        MC_CONTAINER_TOOL => Some("container"),
+        MC_GIVE_TOOL => Some("give"),
+        MC_SLEEP_TOOL => Some("sleep"),
+        MC_WAKE_TOOL => Some("wake"),
+        MC_FISH_TOOL => Some("fish"),
+        MC_MOUNT_TOOL => Some("mount"),
+        MC_DISMOUNT_TOOL => Some("dismount"),
+        MC_PLANT_TOOL => Some("plant"),
+        MC_PILLAR_TOOL => Some("pillar"),
+        MC_BRIDGE_TOOL => Some("bridge"),
+        MC_ATTACK_TOOL => Some("attack"),
         _ => None,
     }
+}
+
+/// 实体名（生物 id 或玩家名）：字母数字下划线，允许 `minecraft:` 前缀。
+pub fn valid_entity_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
 }
 
 pub fn is_mc_tool(name: &str) -> bool {

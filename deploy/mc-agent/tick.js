@@ -145,13 +145,23 @@ function playersSummary(players) {
 function goalSummary(goal, failures) {
   const fails = toNumber(failures)
   if (!goal) return '无目标（失败 ' + fails + ' 次）'
+  const note = goal.note ? '，' + clip(goal.note, 24) : ''
+  const stalled = goal.stalled ? '，已停下' : ''
+  const tail = note + stalled + '（失败 ' + fails + ' 次）'
+  if (goal.kind === 'build') {
+    return '建造 ' + (goal.block || '?') + ' ' + toNumber(goal.placed) + '/' + toNumber(goal.total) +
+      '（' + toNumber(goal.w) + '×' + toNumber(goal.d) + '×' + toNumber(goal.h) + '）' + tail
+  }
+  if (goal.kind === 'tunnel') {
+    return '挖通道到 (' + toNumber(goal.x) + ',' + toNumber(goal.y) + ',' + toNumber(goal.z) + ')' + tail
+  }
+  if (goal.kind === 'farm') {
+    return '种 ' + (goal.crop || '?') + ' ' + toNumber(goal.done) + '/' + toNumber(goal.total) + tail
+  }
   const done = toNumber(goal.done)
   const count = toNumber(goal.count, 0)
   const progress = count > 0 ? done + '/' + count : String(done)
-  const note = goal.note ? '，' + clip(goal.note, 24) : ''
-  const stalled = goal.stalled ? '，已停下' : ''
-  return '采集 ' + (goal.block || goal.kind || '?') + ' ' + progress + note + stalled +
-    '（失败 ' + fails + ' 次）'
+  return '采集 ' + (goal.block || goal.kind || '?') + ' ' + progress + tail
 }
 
 function describeAction(entry) {
@@ -205,8 +215,10 @@ function snapshot(state, now) {
     nearest: nearest
       ? { name: String(nearest.name || ''), distance: toNumber(nearest.distance) }
       : null,
-    goalDone: goal ? toNumber(goal.done) : 0,
-    goalBlock: goal ? String(goal.block || '') : '',
+    goalDone: goal
+      ? toNumber(goal.kind === 'build' ? goal.placed : goal.done)
+      : 0,
+    goalBlock: goal ? String(goal.block || goal.crop || '') : '',
     timeOfDay: toNumber(state.timeOfDay),
     day: toNumber(state.day, 1),
     clock: clockOf(state.timeOfDay),
@@ -366,17 +378,20 @@ export function createBrain(deps) {
       const hostile = state.nearest
         ? toNumber(state.nearest.distance) + ' 格'
         : '无'
+      const facilities = ((deps.state() || {}).nearby || []).join('/')
       lines.push(
         '背包：' + inventorySummary((deps.state() || {}).inventory) +
           '｜附近：' + playersSummary((deps.state() || {}).players) +
-          '；敌对 ' + state.hostiles + '，最近 ' + (state.nearest ? state.nearest.name + ' ' + hostile : '无')
+          '；敌对 ' + state.hostiles + '，最近 ' + (state.nearest ? state.nearest.name + ' ' + hostile : '无') +
+          (facilities ? '｜设施：' + facilities : '')
       )
       lines.push('目标：' + goalSummary(goal, this.failures))
       const because = REASON_LABELS[reason] || reason
       lines.push('最近：' + this.eventsLine(now, danger ? 5 : 3) + '（触发：' + because + '）')
       lines.push(
         '最近动作：' + this.actionsLine(danger ? 5 : 3) +
-          '｜可用动作：say/idle/goto/follow/gather/stop/set_goal'
+          '｜可用动作：say/idle/goto/follow/gather/stop/set_goal' +
+          '/craft/smelt/place/dig/tunnel/container/give/sleep/fish/mount/plant/pillar/bridge/attack'
       )
       // 危险时不受沉默配额约束（需求 §九.2 的例外：被叫、危险、承诺完成）。
       if (!quota.allowed && !danger) {
