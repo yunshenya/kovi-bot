@@ -47,6 +47,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 现状 | Core 拥有什么、每条边界的理由 |
 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 现状 | 记忆召回的质量口径与实测 |
 | [`deep-memory.md`](deep-memory.md) | 现状 | 深记忆的事实、画像、表达卡与后台蒸馏 |
+| [`mc-brain.md`](mc-brain.md) | 现状 | Minecraft 里的单脑决策：sidecar 递情境卡，同一个 owner 会话决定一个动作 |
 | [`self-improvement-sandbox.md`](self-improvement-sandbox.md) | 设计稿 | 给她一个能改代码、但不能接管生产的沙箱（三平面、VM 规格、分阶段） |
 
 ## 3. 运维
