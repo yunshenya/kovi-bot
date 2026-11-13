@@ -396,6 +396,42 @@ async fn onebot_info(state: &Arc<AdminState>) -> Value {
 }
 
 #[derive(serde::Deserialize)]
+struct McEventBody {
+    from: String,
+    text: String,
+}
+
+/// 游戏内聊天投递入口：只接受本机 sidecar，用管理 Token 走 `x-mc-token`。
+///
+/// 它把事件交给主人私聊那颗脑子（同一份会话与记忆），回复走 `mc_bot_chat`。
+async fn mc_event(
+    axum::extract::State(state): axum::extract::State<Arc<AdminState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<McEventBody>,
+) -> Result<Json<Value>, ApiError> {
+    let provided = headers
+        .get("x-mc-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(&state.token, provided) {
+        return Err(ApiError::unauthorized("x-mc-token 不正确"));
+    }
+    let from = body.from.trim().to_string();
+    let text = body.text.trim().to_string();
+    if from.is_empty() || text.is_empty() || from.chars().count() > 32 || text.chars().count() > 200
+    {
+        return Err(ApiError::bad_request("from/text 长度不合法"));
+    }
+    let Some(bot) = state.bot.clone() else {
+        return Err(ApiError::unavailable("机器人尚未就绪"));
+    };
+    kovi::tokio::spawn(async move {
+        crate::surf_entry::inject_game_event(bot, &from, &text).await;
+    });
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(serde::Deserialize)]
 struct IndexQuery {
     #[serde(default)]
     token: Option<String>,
@@ -410,6 +446,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/session", get(auth::session))
         .route("/api/logout", post(auth::logout))
         .route("/api/status", get(status_api::status))
+        .route("/api/mc/event", post(mc_event))
         .route("/api/surf/state", get(surf_api::state))
         .route("/api/corpus/export", get(corpus_api::export))
         .route("/api/system", get(status_api::system))

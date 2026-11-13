@@ -77,6 +77,10 @@ LLM_MODEL=deepseek-flash
 LLM_API_KEY=...             # 与 kovi-bot 的 BOT_API_TOKEN 同一个 key，只放 0600 文件
 MC_OWNER_NAME=WeissHymmnos  # 只有这个 MC 名能让她做动作
 LLM_MAX_PER_HOUR=30
+
+# 把游戏事件转给 kovi-bot（同一份记忆）：配了这两项就不再走本地模型
+MC_EVENT_URL=http://127.0.0.1:6098/api/mc/event
+MC_EVENT_TOKEN=...          # /home/ubuntu/kovi-bot/runtime/.yunxi-admin-token
 ```
 
 ## HTTP 接口
@@ -121,7 +125,14 @@ LLM_MAX_PER_HOUR=30
 ## LLM 在环（游戏内聊天）
 
 游戏里有人叫到她的名字（`芸汐` / `yunxi4869` / `yunxi`），或主人（`MC_OWNER_NAME`）
-说话时，sidecar 会把这批聊天连同她的状态发给模型，由模型决定「回一句」还是「做个动作」。
+说话时，sidecar 会把这批聊天交给「一颗脑子」，由它决定「回一句」还是「做个动作」。
+
+两种模式：
+
+- **转发给 kovi-bot**（`MC_EVENT_URL` + `MC_EVENT_TOKEN`，并把 `LLM_ENABLED=0`）：
+  事件进**主人私聊那颗脑子**，共用同一份会话、记忆与人格；回复由它调 `mc_bot_chat`
+  发回游戏。推荐。
+- **本地模型**（`LLM_ENABLED=1`，不配事件入口）：响应更快，但和 QQ 那边是两颗脑子。
 
 - **工具**：`say`（所有人可用）、`follow` / `gather` / `stop`（**只有主人**能触发）；
   非主人让她做事，工具直接返回「只有主人能让你做动作」，她只能回话。

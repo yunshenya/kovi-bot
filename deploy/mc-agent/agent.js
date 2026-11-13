@@ -521,6 +521,10 @@ const LLM_MODEL = process.env.LLM_MODEL || 'deepseek-flash'
 const LLM_API_KEY = process.env.LLM_API_KEY || ''
 const OWNER_NAME = (process.env.MC_OWNER_NAME || '').trim()
 const LLM_MAX_PER_HOUR = Number(process.env.LLM_MAX_PER_HOUR || 30)
+// 配了事件入口就把游戏聊天转给 kovi-bot 那颗脑子（同一份记忆），
+// 不再用本地模型，避免两个回合同时回话。
+const MC_EVENT_URL = (process.env.MC_EVENT_URL || '').trim()
+const MC_EVENT_TOKEN = process.env.MC_EVENT_TOKEN || ''
 const HER_NAMES = ['芸汐', 'yunxi4869', 'yunxi']
 
 const LLM_TOOLS = [
@@ -546,12 +550,38 @@ function mentionsHer(text) {
   return HER_NAMES.some((n) => t.includes(n))
 }
 
+async function postGameEvent(from, message) {
+  try {
+    const res = await withTimeout(
+      fetch(MC_EVENT_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mc-token': MC_EVENT_TOKEN },
+        body: JSON.stringify({ from, text: message }),
+      }),
+      8000,
+      'mc-event',
+    )
+    if (!res.ok) {
+      console.error('MC_EVENT_HTTP', res.status)
+      return
+    }
+    note('event_forward', true, { from })
+  } catch (e) {
+    console.error('MC_EVENT_ERROR', e && e.message ? e.message : e)
+  }
+}
+
 function maybeReact(from, message) {
-  if (!LLM_ENABLED || !LLM_API_KEY || !from || from === bot.username) return
+  if (!from || from === bot.username) return
   const now = Date.now()
   if (now - (lastReactAt.get(from) || 0) < 15000) return
   if (!mentionsHer(message) && from !== OWNER_NAME) return
   lastReactAt.set(from, now)
+  if (MC_EVENT_URL && MC_EVENT_TOKEN) {
+    postGameEvent(from, message).catch(() => {})
+    return
+  }
+  if (!LLM_ENABLED || !LLM_API_KEY) return
   pendingChat.push({ from, message, at: now })
   if (pendingChat.length > 6) pendingChat.shift()
   if (reactTimer) return
