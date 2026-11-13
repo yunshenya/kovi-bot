@@ -20,7 +20,7 @@ mc-agent（Node + mineflayer）
 
 | 角色 | 负责 | 不负责 |
 |---|---|---|
-| 那颗脑子（owner 私聊会话） | 决定"做什么"：`say` / `goto` / `follow` / `mine` / `stop` / `goal` | 执行、保命 |
+| 那颗脑子（owner 私聊会话） | 决定"做什么"：22 个 `mc_bot_*` 动作（见 §4） | 执行、保命 |
 | 执行器（`agent.js`） | 把动作做出来；推进已下达的目标；记 journal | 选目标 |
 | 反射（`agent.js` 的 `reflex`） | 低血逃、3 格反击、饥饿自动吃 | 决策 |
 
@@ -54,7 +54,24 @@ mc-agent（Node + mineflayer）
 - **预算**：`TICK_MAX_PER_HOUR=20` 硬上限，用完就完全不再注入，只留反射。
 - **聊天**：游戏聊天走 `/api/mc/event`，不进 tick 队列，所以"被叫"不会重复触发。
 
-## 4. 回合口径（硬保证在代码里，不靠提示词）
+## 4. 她能做的动作
+
+| 类 | 动作 |
+|---|---|
+| 移动 | `goto` `follow` `tunnel`（开挖掘寻路，能刨开挡路方块）`pillar`（垫脚上升）`bridge`（往前铺路）`stop` |
+| 采集 | `mine`（按方块 id 采）`dig`（精确挖坐标上那一块，不区分是谁放的） |
+| 建造 | `place`（绝对坐标 + 自动依附）`goal{kind:build}`（空心小屋，w×d×h，正面留门洞） |
+| 造物 | `craft`（需要材料；3×3 要工作台）`smelt`（熔炉 + 燃料，一次 ≤8 块） |
+| 容器 | `container`（list / take / put）`give`（走到玩家身边丢给他） |
+| 生存 | `sleep` `wake` `fish` `plant` `mount` `dismount` `attack`（生物与玩家都可） |
+| 目标 | `goal`：`gather` / `build` / `tunnel` / `farm`，由执行器逐格推进 |
+| 说话 | `chat`（游戏内） |
+
+代价与边界：`attack` 打玩家会真的掉血；`dig` 能挖别人的建筑——但服务器侧的
+GriefPrevention 领地保护会拒绝领地内的破坏，那不是她能绕过的。长动作各自的
+预算写在 `surf::tools::mc_timeout`（熔炼 115 秒、挖通道 90 秒、钓鱼 70 秒）。
+
+## 5. 回合口径（硬保证在代码里，不靠提示词）
 
 `AgentOptions { tick_mode: true }`（`plugins/surf/src/agent.rs`）：
 
@@ -72,7 +89,7 @@ mc-agent（Node + mineflayer）
 `submit_memory` 不在 tick 的工具集里；深记忆蒸馏只吃 QQ 的 `recentMessages`
 （`Session::distill_due`），tick 不写那里，所以 tick 回合不会触发蒸馏。
 
-## 5. 情境卡
+## 6. 情境卡
 
 平静 5 行，危险/失败时全量（出处：`tick.js` 的 `renderCard`）：
 
@@ -90,7 +107,7 @@ mc-agent（Node + mineflayer）
 设计约束：只写她看得到的东西（都是 `/state` 里真实存在的字段）；"触发"折进第 4 行，
 不额外占一行；"可用动作"由系统给，不写进常驻提示。
 
-## 6. 人味约束与落点
+## 7. 人味约束与落点
 
 | 约束 | 落点 |
 |---|---|
@@ -101,7 +118,7 @@ mc-agent（Node + mineflayer）
 | 失败必须进卡 | `goalTick`/`/action` 失败 → `note(动作名, false, {error})` → journal → 下一张卡 |
 | 连续没新信息可以更闲 | `tick.js` 的 `quietStreak` / `idleSecs` |
 
-## 7. 成本与上下文
+## 8. 成本与上下文
 
 - 每次 tick 输入约 3–6k token，2–4 秒；6 次/小时约 20–35k token/小时。
 - **上下文不随 tick 线性增长**：tick 的卡是 `begin_run` 的"运行时 system"消息，
@@ -110,7 +127,7 @@ mc-agent（Node + mineflayer）
   surf 的预算闸（`surf_agent::fit_request`）在超过 700k token 时按 user 边界丢最早的
   回合——所以既不需要 tick 专用折叠，也不会被 tick 撑爆。
 
-## 8. 验收
+## 9. 验收
 
 | 项 | 怎么验 |
 |---|---|
@@ -121,7 +138,7 @@ mc-agent（Node + mineflayer）
 | 20 次/小时后停止注入 | `TICK_BUDGET_EXHAUSTED` 日志 |
 | 上下文不随时间线性膨胀 | 看 token 使用曲线（每轮 prompt token 只随 QQ 历史变化） |
 
-## 9. 排查
+## 10. 排查
 
 - `TICK_DISABLED`：`BRAIN_ENABLED` / `TICK_URL` / `TICK_TOKEN` 缺一不可。
 - `TICK_SKIPPED owner-active`：主人在聊，属预期；`unread-pending` 是有未读没回。
@@ -129,7 +146,7 @@ mc-agent（Node + mineflayer）
 - 回合没动作：看 bot 日志 `[surf] private:... loop steps=...`，以及 `turn-calls` 审计。
 - 目标不推进：`/goal` 看 `stalled`；`goal.json` 在 `~/.mc-agent/`。
 
-## 10. 相关
+## 11. 相关
 
 - sidecar 侧说明：[`deploy/mc-agent/README.md`](../deploy/mc-agent/README.md)
 - 引擎与灰度：[`surf-rollout.md`](surf-rollout.md)

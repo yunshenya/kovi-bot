@@ -98,7 +98,7 @@ LLM_ENABLED=0
 |---|---|---|
 | GET | `/health` | 连接状态 |
 | GET | `/state` | 坐标、血量、饥饿、背包、在线玩家、最近敌对生物、天/时刻、当前目标与失败次数、最近动作、脑状态 |
-| POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `place` / `attack` / `equip` / `drop` / `jump` / `look` / `wait` / `stop` |
+| POST | `/action` | `{action, args}`：`say` / `goto` / `follow` / `mine` / `stop` / `goal` / `craft` / `smelt` / `place` / `dig` / `tunnel` / `container` / `give` / `sleep` / `wake` / `fish` / `mount` / `dismount` / `plant` / `pillar` / `bridge` / `attack` / `equip` / `drop` / `jump` / `look` / `wait` |
 | GET | `/goal` | 当前目标、失败次数与 stalled 状态 |
 | POST | `/goal` | `{kind:"gather",block:"oak_log",count:16}` 设目标；`{clear:true}` 清空 |
 
@@ -146,7 +146,16 @@ LLM_ENABLED=0
 `mc_bot_goal` / `POST /goal` 下的目标持久化在 `~/.mc-agent/goal.json`，每 2.5 秒
 推进一步：
 
-- 采集目标完成 → 记 `goal_done`（立即触发一次 tick），目标清空；
+目标有四种：
+
+| kind | 参数 | 执行器怎么推 |
+|---|---|---|
+| `gather` | `block` `count` | 每 2.5 秒采一格，`done/count` |
+| `build` | `block` `x,y,z` `w,d,h` `door` | 空心小屋逐块补（地板+四壁，正面留 2 格门洞），最多 400 块；位置被占先挖掉 |
+| `tunnel` | `x,y,z` | 开挖掘寻路走过去（会刨开挡路方块） |
+| `farm` | `crop` `size`（可选 `x,y,z`） | 一格一格翻土 + 下种 |
+
+- 目标完成 → 记 `goal_done`（立即触发一次 tick），目标清空；
 - 连续失败 3 次 → 标 `stalled`、记 `goal_failed`（立即触发），**不自己绕路、
   不自己换目标**：把失败写进卡里，让那颗脑子决定换做法还是先放下。
 
