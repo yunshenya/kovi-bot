@@ -118,7 +118,10 @@ function renderShot(radius) {
     if (!entity || entity === bot.entity || !entity.position) continue
     const dx = Math.round(entity.position.x) - cx
     const dz = Math.round(entity.position.z) - cz
-    if (Math.abs(dx) > radius || Math.abs(dz) > radius) continue
+    const dy = Math.round(entity.position.y) - cy
+    // 同一平面上的才算"在身边"：洞里 60 格下的僵尸画上去只会误导。
+    if (Math.abs(dx) > radius || Math.abs(dz) > radius || Math.abs(dy) > 6) continue
+    if (bot.entity.position.distanceTo(entity.position) > radius + 6) continue
     const hostile = isHostile(entity)
     const animal = entity.type === 'animal' || entity.kind === 'Passive mobs'
     const color =
@@ -132,7 +135,7 @@ function renderShot(radius) {
         type: entity.type,
         dx,
         dz,
-        dy: Math.round(entity.position.y) - cy,
+        dy,
         distance: Number(bot.entity.position.distanceTo(entity.position).toFixed(1)),
       })
     }
