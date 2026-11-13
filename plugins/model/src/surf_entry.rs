@@ -494,6 +494,8 @@ async fn drive_chain(
         chain,
         tick,
     } = turn;
+    // 只有这一轮是游戏内决策；链上来的后续回合都是普通 QQ 唤醒。
+    let mut turn_is_tick = tick;
     if !surf_tick_open() {
         if let Some(started) = started {
             let _ = started.send(false);
@@ -550,7 +552,7 @@ async fn drive_chain(
             // tick 回合上限是「一个动作」，由 `surf::agent` 的 tick 模式保证，
             // 这里的 max_steps 只是同一轮的兜底。
             let owner = session.host.cfg.owner_qq.trim().to_string();
-            let options = if tick {
+            let options = if turn_is_tick {
                 surf::agent::AgentOptions {
                     tick_mode: true,
                     ..surf::agent::AgentOptions::default()
@@ -661,6 +663,10 @@ async fn drive_chain(
         if first.is_none() {
             first = Some(finished);
         }
+        // 这一轮已经结束。接下来链上来的回合是 tick 期间积压的 QQ 唤醒——
+        // 那一轮必须能发 QQ、能查状态，否则主人的话永远等不到回复。
+        // （旧写法把 `tick` 当成整个函数的常量，链式回合会一起被当成游戏回合。）
+        turn_is_tick = false;
         // 忙碌期间到达的消息被 `schedule` 压进 `pendingWakeReasons`；回合结束时
         // **无论是不是链式唤醒**都必须把它翻译成 `pendingWakeReason`。后台的
         // 主动开口/问候回合走 `chain=false`，以前在这里直接 break，于是那段时间
