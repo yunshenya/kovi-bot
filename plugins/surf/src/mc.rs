@@ -28,6 +28,8 @@ pub const MC_FOLLOW_TOOL: &str = "mc_bot_follow";
 pub const MC_MINE_TOOL: &str = "mc_bot_mine";
 /// 停止当前动作（清空寻路与控制状态）。
 pub const MC_STOP_TOOL: &str = "mc_bot_stop";
+/// 下长期目标（写进她的自主循环）。
+pub const MC_GOAL_TOOL: &str = "mc_bot_goal";
 
 pub const MC_TOOLS: &[&str] = &[
     MC_STATUS_TOOL,
@@ -36,6 +38,7 @@ pub const MC_TOOLS: &[&str] = &[
     MC_FOLLOW_TOOL,
     MC_MINE_TOOL,
     MC_STOP_TOOL,
+    MC_GOAL_TOOL,
 ];
 
 /// 会改变游戏世界（或在游戏里说话）的工具。
@@ -48,6 +51,7 @@ pub const MC_WRITE_TOOLS: &[&str] = &[
     MC_FOLLOW_TOOL,
     MC_MINE_TOOL,
     MC_STOP_TOOL,
+    MC_GOAL_TOOL,
 ];
 
 /// 工具名 → sidecar 的 action 名。`mc_bot_status` 不走 action。
@@ -58,6 +62,7 @@ pub fn action_of(name: &str) -> Option<&'static str> {
         MC_FOLLOW_TOOL => Some("follow"),
         MC_MINE_TOOL => Some("mine"),
         MC_STOP_TOOL => Some("stop"),
+        MC_GOAL_TOOL => Some("goal"),
         _ => None,
     }
 }
@@ -76,6 +81,10 @@ pub const MAX_CHAT_CHARS: usize = 200;
 pub const MAX_PLAYER_NAME_CHARS: usize = 32;
 pub const MAX_BLOCK_NAME_CHARS: usize = 64;
 pub const MAX_MINE_COUNT: u32 = 64;
+/// 长期目标的数量上限：一组 64，留出余量到 4 组。
+pub const MAX_GOAL_COUNT: u32 = 256;
+/// 目标备注的字符上限（写进状态、回给模型时会截断）。
+pub const MAX_GOAL_NOTE_CHARS: usize = 120;
 /// 原版世界边界。
 pub const MAX_COORD: f64 = 30_000_000.0;
 
@@ -123,6 +132,14 @@ pub fn valid_block_name(name: &str) -> bool {
 
 pub fn valid_coord(v: f64) -> bool {
     v.is_finite() && (-MAX_COORD..=MAX_COORD).contains(&v)
+}
+
+/// 目标备注：去掉控制字符（换行、制表符等）、首尾空白，按字符截断到
+/// [`MAX_GOAL_NOTE_CHARS`]。备注只用于展示和回给模型，不参与执行。
+pub fn sanitize_note(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    trimmed.chars().take(MAX_GOAL_NOTE_CHARS).collect()
 }
 
 pub type McFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -179,6 +196,7 @@ mod tests {
             MC_FOLLOW_TOOL,
             MC_MINE_TOOL,
             MC_STOP_TOOL,
+            MC_GOAL_TOOL,
         ] {
             assert!(is_write_tool(name), "{name} 必须算写操作");
         }
@@ -214,5 +232,13 @@ mod tests {
         assert!(!valid_coord(f64::INFINITY));
         assert!(!valid_coord(MAX_COORD + 1.0));
         assert!(!valid_coord(-MAX_COORD - 1.0));
+    }
+
+    #[test]
+    fn goal_note_is_cleaned_and_truncated() {
+        assert_eq!(sanitize_note("  攒一组铁\n"), "攒一组铁");
+        assert_eq!(sanitize_note("a\tb"), "ab");
+        let long = "字".repeat(MAX_GOAL_NOTE_CHARS + 10);
+        assert_eq!(sanitize_note(&long).chars().count(), MAX_GOAL_NOTE_CHARS);
     }
 }

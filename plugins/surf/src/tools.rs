@@ -277,6 +277,28 @@ fn schema_of(name: &str) -> Schema {
                 ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
             ],
         ),
+        crate::mc::MC_GOAL_TOOL => {
+            props.push((
+                "block",
+                "string",
+                "长期采集的方块 id（如 oak_log、iron_ore）；clear=true 时省略",
+            ));
+            props.push(("count", "integer", "目标数量，1–256，默认 16"));
+            props.push((
+                "note",
+                "string",
+                "给这个目标的自然语言备注（最多 120 字，会显示在她的状态里）",
+            ));
+            props.push(("clear", "boolean", "true 表示清空当前长期目标"));
+            (
+                "给芸汐下长期目标，她会写进自主循环、在没人指挥时持续做。\
+                 例如「去攒一组铁」→ block=iron_ore, count=64, note=攒一组铁。\
+                 注意：她目前只会采集和探索，不会合成/冶炼；复杂目标先拆成能做的第一步，\
+                 并告诉她为什么先做这一步。clear=true 清空当前目标。",
+                &["key", "token"],
+                props,
+            )
+        }
         "qq_send_message" | "qq_send_burst" => {
             props.push((
                 "messages",
@@ -813,7 +835,8 @@ async fn mc_tool(host: &Host, name: &str, args: &Val) -> ToolOutcome {
 /// 让模型知道该改哪个字段，而不是收到一个 400。
 fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
     use crate::mc::{
-        MAX_MINE_COUNT, sanitize_chat, valid_block_name, valid_coord, valid_player_name,
+        MAX_GOAL_COUNT, MAX_MINE_COUNT, sanitize_chat, valid_block_name, valid_coord,
+        valid_player_name,
     };
     match name {
         crate::mc::MC_CHAT_TOOL => {
@@ -853,6 +876,32 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "block": block.trim(), "count": count }))
         }
         crate::mc::MC_STOP_TOOL => Ok(serde_json::json!({})),
+        crate::mc::MC_GOAL_TOOL => {
+            let clear = args.get("clear").to_json().as_bool().unwrap_or(false);
+            if clear {
+                return Ok(serde_json::json!({ "clear": true }));
+            }
+            let block = args.get("block").to_string_or_empty();
+            if !valid_block_name(&block) {
+                return Err(
+                    "block 必须是注册表里的方块 id（如 oak_log、iron_ore）；只想让她四处走走可以先设 oak_log"
+                        .to_string(),
+                );
+            }
+            let raw = args.get("count").to_number();
+            let count = if raw.is_finite() && raw >= 1.0 {
+                (raw as u32).min(MAX_GOAL_COUNT)
+            } else {
+                16
+            };
+            let note = crate::mc::sanitize_note(&args.get("note").to_string_or_empty());
+            Ok(serde_json::json!({
+                "kind": "gather",
+                "block": block.trim(),
+                "count": count,
+                "note": note,
+            }))
+        }
         _ => Err(format!("未知的 MC 工具：{name}")),
     }
 }
@@ -5605,6 +5654,25 @@ mod tests {
 
         let follow = Val::from_json(&serde_json::json!({"player": "Steve 123"}));
         assert!(super::mc_payload(crate::mc::MC_FOLLOW_TOOL, &follow).is_err());
+    }
+
+    #[test]
+    fn mc_goal_payload_accepts_gather_and_clear() {
+        let goal = Val::from_json(&serde_json::json!({
+            "block": "iron_ore", "count": 64, "note": "攒一组铁\n"
+        }));
+        let payload = super::mc_payload(crate::mc::MC_GOAL_TOOL, &goal).expect("合法目标");
+        assert_eq!(payload["kind"], "gather");
+        assert_eq!(payload["block"], "iron_ore");
+        assert_eq!(payload["count"], 64);
+        assert_eq!(payload["note"], "攒一组铁");
+
+        let clear = Val::from_json(&serde_json::json!({"clear": true}));
+        let cleared = super::mc_payload(crate::mc::MC_GOAL_TOOL, &clear).expect("清空");
+        assert_eq!(cleared["clear"], true);
+
+        let bad = Val::from_json(&serde_json::json!({"block": "Iron Ore"}));
+        assert!(super::mc_payload(crate::mc::MC_GOAL_TOOL, &bad).is_err());
     }
 
     /// 记录拨号目标的测试端口；只实现 query 与 dial。
