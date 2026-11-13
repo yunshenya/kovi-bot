@@ -2,7 +2,7 @@
 //
 // 跑法：node deploy/mc-agent/test/texture_test.mjs
 import { deflateSync } from 'node:zlib'
-import { createTextureStore, faceUv, sampleTexture } from '../textures.js'
+import { blockTint, createTextureStore, faceUv, sampleTexture } from '../textures.js'
 
 let failed = 0
 function check(name, ok, detail) {
@@ -122,6 +122,22 @@ check('不透明处照常取色', sampleTexture(hole, 0.1, 0.5).join(',') === '8
 const blankPng = makePng(2, 2, () => [0, 0, 0, 0])
 const blank = createTextureStore({ resolve: () => dataUri(blankPng) }).get('blank')
 check('全透明贴图有兜底色', sampleTexture(blank, 0.5, 0.5).join(',') === '128,128,128')
+
+// ── 生物群系染色 ────────────────────────────────────────────────────────
+// 树叶贴图是灰度的（实测 oak_leaves 平均色 144,144,144），不染色树冠就是灰的
+check('树叶要染色', blockTint('oak_leaves') !== null && blockTint('spruce_leaves') !== null)
+check('草类要染色', blockTint('short_grass') !== null && blockTint('vine') !== null)
+check('石头不染色', blockTint('stone') === null && blockTint('oak_planks') === null)
+const grey = makePng(1, 1, () => [144, 144, 144, 255])
+const leafTex = createTextureStore({ resolve: () => dataUri(grey) }).get('oak_leaves')
+const leaf = sampleTexture(leafTex, 0.5, 0.5)
+const tint = blockTint('oak_leaves')
+const tinted = leaf.map((c, i) => Math.round(c * tint[i]))
+check(
+  '染完是绿色（g 最大、b 最小）',
+  tinted[1] > tinted[0] && tinted[1] > tinted[2],
+  tinted.join(','),
+)
 
 // ── 缓存与失败处理 ──────────────────────────────────────────────────────
 let loads = 0

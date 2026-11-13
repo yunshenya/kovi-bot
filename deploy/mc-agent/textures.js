@@ -84,6 +84,28 @@ export function faceUv(point, block, normal) {
   return [fx, 1 - fy]
 }
 
+// 现代 Minecraft 把树叶/草的贴图做成**灰度**，运行时按生物群系染色。
+// 不补这一步，树冠会是一坨灰色（实测就是这样）。
+const FOLIAGE_TINT = [0.47, 0.75, 0.35] // 树叶（平原橡树附近）
+const GRASS_TINT = [0.57, 0.74, 0.35] // 草/藤/睡莲/甘蔗
+const TINTED_GRASS = new Set([
+  'grass',
+  'short_grass',
+  'tall_grass',
+  'fern',
+  'large_fern',
+  'vine',
+  'lily_pad',
+  'sugar_cane',
+])
+
+/** 这块方块要不要按生物群系染色（返回 RGB 乘数或 null）。 */
+export function blockTint(name) {
+  if (/_leaves$/.test(name)) return FOLIAGE_TINT
+  if (TINTED_GRASS.has(name)) return GRASS_TINT
+  return null
+}
+
 /** 最近邻采样（贴图是 16×16，放大后要保留像素感，不做插值）。 */
 export function sampleTexture(texture, u, v) {
   if (!texture) return null

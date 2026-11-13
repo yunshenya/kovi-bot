@@ -7,7 +7,7 @@
 //
 // 它没有材质贴图（方块用近似色），但透视、朝向、遮挡、天空、雾、HUD 都是真的。
 import { colorFor, createCanvas } from './map.js'
-import { faceUv, sampleTexture } from './textures.js'
+import { blockTint, faceUv, sampleTexture } from './textures.js'
 
 /** 方块 id 表：把名字压成 int16，射线里只比整数。 */
 function makePalette() {
@@ -296,7 +296,13 @@ export function renderFirstPerson({
         if (texture) {
           const [u, v] = faceUv(hit.point, [hit.x, hit.y, hit.z], hit.normal)
           const texel = sampleTexture(texture, u, v)
-          if (texel) base = texel
+          if (texel) {
+            // 树叶/草的贴图是灰度，靠生物群系染色才是绿色
+            const tint = blockTint(name)
+            base = tint
+              ? texel.map((c, i) => Math.max(0, Math.min(255, Math.round(c * tint[i]))))
+              : texel
+          }
         }
         const shadeFactor = faceShade(hit.normal) * (texture ? 1 : blockJitter(hit.x, hit.y, hit.z))
         // 天光：露天的方块按昼夜给足光，埋在里面/洞里的压暗（留个下限，

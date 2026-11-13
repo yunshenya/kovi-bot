@@ -200,11 +200,16 @@ VIEWER_ENGINE=viewer   # 或调用时传 engine=viewer；失败会自动退回�
 CHROME_PATH=/home/ubuntu/.mc-agent/chrome/chrome/linux-131.0.6778.204/chrome-linux64/chrome
 ```
 
+> **这套依赖默认不装**（见 `package.json`：prismarine-viewer / puppeteer / canvas 都不在里面）。
+> 服务器上曾经装过一轮（约 1 GB node_modules + 240 MB Chromium），因为几何问题没解决、
+> 平时用不上，已清掉。要用时按下文自己装回来。
+
 安装（这台机器到 Google Storage 只有十几 KB/s，Chromium 建议本地下好再传）：
 
 ```bash
 cd ~/mc-agent
-# 依赖写在 package.json 里：prismarine-viewer / puppeteer / canvas
+# 三个依赖要手工加回来（默认不在 package.json 里）
+npm install --no-audit --no-fund prismarine-viewer@1 puppeteer@23 canvas
 sudo apt-get install -y build-essential libcairo2-dev libpango1.0-dev libjpeg-dev \
   libgif-dev librsvg2-dev libpixman-1-dev   # node-canvas 要编译
 PUPPETEER_SKIP_DOWNLOAD=1 npm install
