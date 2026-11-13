@@ -17,6 +17,8 @@ import { createTextureStore } from './textures.js'
 import { summarisePlayers } from './players.js'
 import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } from './combat.js'
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
+import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
+import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -435,6 +437,7 @@ function summary() {
     heldItem: bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null,
     inventory: inv,
     online,
+    plan: plan ? describePlan(plan) : null,
     players,
     entities: { hostile, passive, items },
     nearestHostile,
@@ -1249,6 +1252,28 @@ async function doActionInner(body) {
       }
       return out
     }
+    case 'plan': {
+      // 模型给一份 3–6 步的计划；校验与规整在 plan.js（脏步骤会被丢掉）。
+      if (a.clear) {
+        plan = null
+        planStepIndex = null
+        persistPlan()
+        setActivity('放下计划')
+        return { cleared: true }
+      }
+      const created = createPlan(a.steps, { now: Date.now(), source: 'brain' })
+      if (!created) throw new Error('计划为空或每一步都不合法（kind 只能是 gather/build/tunnel/farm/goto/explore/sleep/craft）')
+      plan = created
+      planStepIndex = null
+      // 新计划立刻接管：手上的 goal 先放下，否则计划要等旧目标做完才动
+      goal = null
+      goalFailures = 0
+      saveGoal(null)
+      persistPlan()
+      note('plan_set', true, { plan: describePlan(plan) })
+      setActivity('按计划来')
+      return { plan: describePlan(plan), steps: plan.steps.length }
+    }
     case 'viewer_status': {
       // 只读诊断：prismarine-viewer / Chromium 装没装、跑没跑、上次为什么失败。
       return viewerStatus()
@@ -1593,6 +1618,49 @@ function loadGoal() {
 function saveGoal(g) {
   try { fs.writeFileSync(GOAL_FILE, JSON.stringify(g)) } catch {}
 }
+// ── 计划（多步目标）────────────────────────────────────────────────────
+// 计划存在 plan.json 里，跨 tick 跨重启；执行器每轮取一步转成 goal 推进。
+const PLAN_FILE = path.join(LOG_DIR, 'plan.json')
+let plan = null
+let planStepIndex = null
+let lastAutoGoalAt = 0
+
+function loadPlan() {
+  try {
+    plan = JSON.parse(fs.readFileSync(PLAN_FILE, 'utf8'))
+    if (plan && !Array.isArray(plan.steps)) plan = null
+  } catch {
+    plan = null
+  }
+  planStepIndex = null
+}
+
+function persistPlan() {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true })
+    fs.writeFileSync(PLAN_FILE, plan ? JSON.stringify(plan) : 'null')
+  } catch (e) {
+    console.error('PLAN_SAVE_FAIL', e && e.message ? e.message : String(e))
+  }
+}
+
+/** 计划的一步 → 现有 goal 机制（gather/build/tunnel/farm/sleep/craft/goto/explore）。 */
+function goalFromStep(step) {
+  if (!step) return null
+  const base = { kind: step.kind, note: step.note || '', done: 0 }
+  if (step.kind === 'gather') return { ...base, block: step.block, count: step.count, done: 0 }
+  if (step.kind === 'build') {
+    return { ...base, block: step.block, x: step.x, y: step.y, z: step.z, w: step.w, d: step.d, h: step.h }
+  }
+  if (step.kind === 'tunnel' || step.kind === 'goto' || step.kind === 'explore') {
+    return { ...base, x: step.x, y: step.y, z: step.z }
+  }
+  if (step.kind === 'farm') return { ...base, crop: step.crop, x: step.x, y: step.y, z: step.z, count: step.count }
+  if (step.kind === 'sleep') return { kind: 'sleep', note: step.note || '', done: 0 }
+  if (step.kind === 'craft') return { kind: 'craft', item: step.item, count: step.count, note: step.note || '' }
+  return null
+}
+
 function setGoal(next) {
   goal = next
   goalFailures = 0
@@ -1807,8 +1875,42 @@ async function stepFarm(g) {
 let goalStepping = false
 
 async function goalTick() {
-  if (!goal || goal.stalled) return
   if (goalStepping) return
+  // ── 计划推进 ──
+  if (plan && planStepIndex !== null && !goal) {
+    // 上一步的 goal 已经清掉 = 做完了
+    markDone(plan, planStepIndex)
+    planStepIndex = null
+    persistPlan()
+    note('plan_step_done', true, { plan: describePlan(plan) })
+  }
+  if (plan && planFinished(plan)) {
+    note('plan_done', true, { plan: describePlan(plan) })
+    plan = null
+    persistPlan()
+  }
+  if (!goal && plan) {
+    const next = nextStep(plan)
+    if (next) {
+      planStepIndex = next.index
+      setGoal(goalFromStep(next.step))
+      setActivity('按计划：' + (next.step.note || next.step.kind))
+      return
+    }
+  }
+  // ── 自选目标：没目标、没计划，就自己挑活干（30 秒最多一次）──
+  if (!goal && !plan && Date.now() - lastAutoGoalAt > 30000 && status.connected && bot && bot.entity) {
+    lastAutoGoalAt = Date.now()
+    const choice = chooseIdleGoal({ state: summary(), seed: Math.floor(Date.now() / 1000) })
+    const autoGoal = goalFromIdleChoice(choice, bot.entity.position)
+    if (autoGoal) {
+      setGoal(autoGoal)
+      note('auto_goal', true, { kind: autoGoal.kind, note: autoGoal.note || '' })
+      setActivity(autoGoal.note || ('自己找活干：' + autoGoal.kind))
+      return
+    }
+  }
+  if (!goal || goal.stalled) return
   if (!bot || !bot.entity || !status.connected || busy > 0 || eating) return
   // 睡着的时候放不了方块（服务端直接拒），失败三次就会把目标标成 stalled。
   // 这不是"做不动"，是她该睡了：跳过这一步，等她醒来/被叫醒再继续。
@@ -1845,6 +1947,17 @@ async function goalTick() {
       goal.stalled = true
       goal.failures = goalFailures
       saveGoal(goal)
+      if (plan && planStepIndex !== null) {
+        const verdict = markFailed(plan, planStepIndex)
+        persistPlan()
+        note('plan_step_failed', false, { plan: describePlan(plan), retry: verdict.retry, replan: verdict.replan })
+        if (verdict.replan) {
+          // 这步放弃了：清掉当前目标，让下一轮去取下一步（或重新规划）
+          planStepIndex = null
+          goal = null
+          saveGoal(null)
+        }
+      }
       setActivity('目标做不动了')
       note('goal_failed', false, { block: goal.block, failures: goalFailures })
     }
@@ -1876,6 +1989,7 @@ function startGoalRunner() {
   }, 1000)
 }
 
+loadPlan()
 startReflexes()
 // 决策引擎：只按节奏问那颗脑子「现在做什么」，以及在真的发生了什么时立刻问。
 // 没有 TICK_URL/TICK_TOKEN 或 BRAIN_ENABLED!=1 时它只打印 TICK_DISABLED，

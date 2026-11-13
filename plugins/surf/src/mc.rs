@@ -66,6 +66,8 @@ pub const MC_ATTACK_TOOL: &str = "mc_bot_attack";
 pub const MC_SCREENSHOT_TOOL: &str = "mc_bot_screenshot";
 /// 传送：服务器侧给她 `minecraft.command.tp` 权限，这里走 /tp 命令。
 pub const MC_TP_TOOL: &str = "mc_bot_tp";
+/// 多步计划：把「造个房子」拆成 3–6 步交给执行器逐步推进。
+pub const MC_PLAN_TOOL: &str = "mc_bot_plan";
 
 pub const MC_TOOLS: &[&str] = &[
     MC_STATUS_TOOL,
@@ -93,6 +95,7 @@ pub const MC_TOOLS: &[&str] = &[
     MC_ATTACK_TOOL,
     MC_SCREENSHOT_TOOL,
     MC_TP_TOOL,
+    MC_PLAN_TOOL,
 ];
 
 /// 会改变游戏世界（或在游戏里说话）的工具。
@@ -125,6 +128,7 @@ pub const MC_WRITE_TOOLS: &[&str] = &[
     MC_PILLAR_TOOL,
     MC_BRIDGE_TOOL,
     MC_ATTACK_TOOL,
+    MC_PLAN_TOOL,
 ];
 
 /// 工具名 → sidecar 的 action 名。`mc_bot_status` 不走 action。
@@ -149,6 +153,7 @@ pub fn action_of(name: &str) -> Option<&'static str> {
         MC_MOUNT_TOOL => Some("mount"),
         MC_DISMOUNT_TOOL => Some("dismount"),
         MC_TP_TOOL => Some("teleport"),
+        MC_PLAN_TOOL => Some("plan"),
         MC_PLANT_TOOL => Some("plant"),
         MC_PILLAR_TOOL => Some("pillar"),
         MC_BRIDGE_TOOL => Some("bridge"),

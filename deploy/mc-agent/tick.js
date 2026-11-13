@@ -405,6 +405,7 @@ export function createBrain(deps) {
           (facilities ? '｜设施：' + facilities : '')
       )
       lines.push('目标：' + goalSummary(goal, this.failures))
+      if (state.plan) lines.push('计划：' + String(state.plan))
       const because = REASON_LABELS[reason] || reason
       lines.push('最近：' + this.eventsLine(now, danger ? 5 : 3) + '（触发：' + because + '）')
       lines.push(

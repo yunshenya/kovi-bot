@@ -435,6 +435,20 @@ fn schema_of(name: &str) -> Schema {
             props.push(("radius", "integer", "map 模式的半径（格），4–24，默认 16"));
             (SCREENSHOT_DESC, KEY_TOKEN, props)
         }
+        crate::mc::MC_PLAN_TOOL => {
+            props.push((
+                "steps",
+                "array",
+                "计划步骤（1–8 步）。每步一个对象：kind = gather/build/tunnel/farm/goto/explore/sleep/craft，再带该类型要的参数（gather: block,count；build: block,x,y,z,w,d,h；tunnel/goto/explore: x,y,z；farm: crop,x,y,z,count；craft: item,count）",
+            ));
+            props.push(("clear", "boolean", "传 true 清掉当前计划"));
+            (
+                "给她一份多步计划，执行器会一步步做；某步做不动会自动要求重规划。\
+                 复杂的活（造房子、挖矿道、开农田）先用它拆步骤；一次性小动作不要用计划。",
+                KEY_TOKEN,
+                props,
+            )
+        }
         crate::mc::MC_TP_TOOL => {
             props.push((
                 "player",
@@ -1351,6 +1365,31 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
                 "view"
             };
             Ok(serde_json::json!({ "mode": mode, "radius": radius }))
+        }
+        crate::mc::MC_PLAN_TOOL => {
+            if args.get("clear").to_json().as_bool().unwrap_or(false) {
+                return Ok(serde_json::json!({ "clear": true }));
+            }
+            let steps = args.get("steps").to_json();
+            let Some(items) = steps.as_array() else {
+                return Err("steps 必须是数组".to_string());
+            };
+            if items.is_empty() || items.len() > 8 {
+                return Err("计划要有 1–8 步".to_string());
+            }
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    return Err("每一步必须是对象".to_string());
+                };
+                let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(
+                    kind,
+                    "gather" | "build" | "tunnel" | "farm" | "goto" | "explore" | "sleep" | "craft"
+                ) {
+                    return Err(format!("不认识的步骤类型：{kind}"));
+                }
+            }
+            Ok(serde_json::json!({ "steps": items }))
         }
         crate::mc::MC_TP_TOOL => {
             let player = args.get("player").to_string_or_empty();
@@ -8597,6 +8636,7 @@ mod tests {
                 "mc_bot_pillar",
                 "mc_bot_bridge",
                 "mc_bot_attack",
+                "mc_bot_plan",
             ]
         );
         assert!(
@@ -8721,6 +8761,40 @@ mod tests {
         assert!(
             super::mc_payload(crate::mc::MC_TP_TOOL, &injected).is_err(),
             "带空格的玩家名不能当命令参数"
+        );
+    }
+
+    /// 计划工具：只收认识的步骤类型；空计划与超长计划都拒。
+    #[test]
+    fn plan_payload_accepts_known_steps_only() {
+        let good = Val::from_json(&serde_json::json!({
+            "steps": [
+                { "kind": "gather", "block": "oak_log", "count": 32 },
+                { "kind": "build", "block": "oak_planks", "x": 1, "y": 64, "z": 1, "w": 5, "d": 5, "h": 4 }
+            ]
+        }));
+        let payload = super::mc_payload(crate::mc::MC_PLAN_TOOL, &good).expect("合法计划");
+        assert_eq!(payload["steps"].as_array().map(|a| a.len()), Some(2));
+
+        let unknown = Val::from_json(&serde_json::json!({ "steps": [{ "kind": "dance" }] }));
+        assert!(
+            super::mc_payload(crate::mc::MC_PLAN_TOOL, &unknown).is_err(),
+            "未知类型要拒"
+        );
+
+        let empty = Val::from_json(&serde_json::json!({ "steps": [] }));
+        assert!(
+            super::mc_payload(crate::mc::MC_PLAN_TOOL, &empty).is_err(),
+            "空计划要拒"
+        );
+
+        let not_array = Val::from_json(&serde_json::json!({ "steps": "nope" }));
+        assert!(super::mc_payload(crate::mc::MC_PLAN_TOOL, &not_array).is_err());
+
+        let clear = Val::obj().with("clear", true);
+        assert_eq!(
+            super::mc_payload(crate::mc::MC_PLAN_TOOL, &clear).unwrap()["clear"],
+            serde_json::json!(true)
         );
     }
 

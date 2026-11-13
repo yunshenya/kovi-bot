@@ -1943,6 +1943,7 @@ mod tests {
                 "mc_bot_pillar",
                 "mc_bot_bridge",
                 "mc_bot_attack",
+                "mc_bot_plan",
             ],
             "tick 回合的工具集只该有游戏动作：{names:?}"
         );
