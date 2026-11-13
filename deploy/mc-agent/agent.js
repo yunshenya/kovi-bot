@@ -1334,6 +1334,9 @@ async function goalTick() {
   if (!goal || goal.stalled) return
   if (goalStepping) return
   if (!bot || !bot.entity || !status.connected || busy > 0 || eating) return
+  // 睡着的时候放不了方块（服务端直接拒），失败三次就会把目标标成 stalled。
+  // 这不是"做不动"，是她该睡了：跳过这一步，等她醒来/被叫醒再继续。
+  if (bot.isSleeping) return
   const now = Date.now()
   if (now - lastGoalStepAt < GOAL_STEP_MS) return
   lastGoalStepAt = now
