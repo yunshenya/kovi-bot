@@ -28,6 +28,49 @@ const API_TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim()
 
 let bot = null
 let status = { connected: false, username: null, lastError: null, lastAction: null, startedAt: Date.now() }
+
+// ── 像人一点的状态与社交 ────────────────────────────────────────────────
+let activity = '发呆'
+let restUntil = 0
+let detourUntil = 0
+let nextLookAt = 0
+let lastGreetAt = 0
+let lastSayAt = 0
+const greeted = new Map()
+
+function setActivity(text) {
+  activity = text
+}
+
+// 只在有别的玩家在线时说，且 5 分钟最多一句：自言自语不能变成刷屏。
+function sayIfPlayers(text) {
+  const now = Date.now()
+  if (now - lastSayAt < 5 * 60 * 1000) return
+  if (!bot || !bot.players) return
+  if (Object.keys(bot.players).length <= 1) return
+  lastSayAt = now
+  try { bot.chat(text) } catch {}
+  note('narrate', true, { text })
+}
+
+// 有玩家走到 10 格内就转头打个招呼，同一个人 15 分钟只打一次。
+function greetNearby(now) {
+  if (!bot || !bot.entity) return
+  if (now - lastGreetAt < 60 * 1000) return
+  for (const p of Object.values(bot.players)) {
+    if (!p.entity || p.username === bot.username) continue
+    if (p.entity.position.distanceTo(bot.entity.position) > 10) continue
+    const last = greeted.get(p.username) || 0
+    if (now - last < 15 * 60 * 1000) continue
+    greeted.set(p.username, now)
+    lastGreetAt = now
+    bot.lookAt(p.entity.position.offset(0, 1.6, 0)).catch(() => {})
+    bot.chat('嗨，' + p.username)
+    setActivity('和 ' + p.username + ' 打招呼')
+    note('social_greet', true, { player: p.username })
+    break
+  }
+}
 const recentChat = []
 let lastEvent = null
 
@@ -128,6 +171,9 @@ function summary() {
   return {
     ok: true,
     username: bot.username,
+    activity,
+    goal,
+    autonomy: AUTONOMY,
     position: pos(),
     dimension: bot.game.dimension,
     health: bot.health,
@@ -258,6 +304,18 @@ async function doActionInner(body) {
       const ms = Math.max(100, Math.min(60000, Number(a.ms || 1000)))
       await new Promise((r) => setTimeout(r, ms))
       return { waited: ms }
+    }
+    case 'goal': {
+      if (a.clear) {
+        setGoal(null)
+        return { cleared: true }
+      }
+      const block = String(a.block || '')
+      if (!block) throw new Error('block required')
+      const count = Math.max(1, Math.min(256, Number(a.count || 16)))
+      const note = String(a.note || '').slice(0, 120)
+      setGoal({ kind: 'gather', block, count, done: 0, note })
+      return { goal }
     }
     default:
       throw new Error('unknown action: ' + action)
@@ -454,6 +512,13 @@ function loadGoal() {
 function saveGoal(g) {
   try { fs.writeFileSync(GOAL_FILE, JSON.stringify(g)) } catch {}
 }
+function setGoal(next) {
+  goal = next
+  if (goal) goal.owner = true
+  saveGoal(goal)
+  if (next) setActivity(next.note ? '去做：' + next.note : '去做：采集 ' + next.block)
+  else setActivity('发呆')
+}
 function woodCount() {
   const logs = new Set(['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log'])
   return bot.inventory.items().filter((i) => logs.has(i.name)).reduce((sum, i) => sum + i.count, 0)
@@ -464,6 +529,7 @@ function pickInstinct() {
 }
 
 async function stepGather(g) {
+  setActivity('砍树')
   const id = bot.registry.blocksByName[g.block]
   if (!id) throw new Error('unknown block: ' + g.block)
   const found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 4 })
@@ -481,7 +547,11 @@ async function stepGather(g) {
     try {
       await withTimeout(bot.collectBlock.collect(block, { ignoreNoPath: true }), 20000, 'autonomy-gather')
       g.done = (g.done || 0) + 1
-      if (g.done >= (g.count || 16)) goal = null
+      if (g.done >= (g.count || 16)) {
+        goal = null
+        setActivity('歇一会儿')
+        sayIfPlayers('这趟够了，先歇会儿')
+      }
       saveGoal(goal)
       note('autonomy_gather', true, { block: g.block, done: g.done })
       return
@@ -495,7 +565,8 @@ async function stepGather(g) {
   throw lastError || new Error('no reachable block')
 }
 
-async function stepExplore() {
+async function stepExplore(keepGoal = false) {
+  setActivity(keepGoal ? '先去转转找资源' : '探索')
   const me = bot.entity.position
   const angle = Math.random() * Math.PI * 2
   const dist = 8 + Math.random() * 16
@@ -524,13 +595,30 @@ async function stepExplore() {
   } finally {
     busy--
   }
-  goal = null
+  if (!keepGoal) goal = null
   note('autonomy_explore', true, target)
 }
 
 async function autonomyTick() {
   if (!AUTONOMY || !bot || !bot.entity || !status.connected || busy > 0 || eating) return
   const now = Date.now()
+  greetNearby(now)
+  if (now < restUntil) {
+    if (now > nextLookAt) {
+      nextLookAt = now + 2500
+      try {
+        await bot.look(bot.entity.yaw + (Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.3, true)
+      } catch {}
+    }
+    return
+  }
+  if (goal && now < detourUntil) {
+    if (now - lastGoalStepAt >= GOAL_STEP_MS) {
+      lastGoalStepAt = now
+      try { await stepExplore(true) } catch {}
+    }
+    return
+  }
   if (now - lastGoalStepAt < GOAL_STEP_MS) return
   lastGoalStepAt = now
   if (!goal) {
@@ -550,10 +638,21 @@ async function autonomyTick() {
       failures: goalFailures,
     })
     if (goalFailures >= 3) {
-      goal = { kind: 'explore' }
-      goalFailures = 0
-      saveGoal(goal)
+      if (goal && goal.owner) {
+        // 主人下的长期目标不丢：先去转转找资源/路，60 秒后回来再试。
+        detourUntil = Date.now() + 60000
+        goalFailures = 0
+        note('goal_detour', true, { note: goal.note || goal.block })
+      } else {
+        goal = { kind: 'explore' }
+        goalFailures = 0
+        saveGoal(goal)
+      }
     }
+  }
+  if (Math.random() < 0.25) {
+    restUntil = Date.now() + 3000 + Math.random() * 5000
+    setActivity('歇一会儿')
   }
 }
 
