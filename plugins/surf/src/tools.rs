@@ -1037,7 +1037,10 @@ async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val)
         Ok(key) => key,
         Err(err) => return err,
     };
-    if crate::mc::is_write_tool(name) && !host.owner_private(&key) {
+    // 截图也归到"只有主人能用"：它把**她身边的世界**发到当前会话。
+    // 若放行群聊，任何群都可以问一句"你在干嘛"就拿到她周围的地形图。
+    let owner_only = crate::mc::is_write_tool(name) || name == crate::mc::MC_SCREENSHOT_TOOL;
+    if owner_only && !host.owner_private(&key) {
         return ToolOutcome::err(format!(
             "{name} 只能在主管理员的私聊会话里用；群聊里请让主人转达"
         ));
@@ -8474,6 +8477,42 @@ mod tests {
     ///
     /// Mutation: 去掉 `dispatch` 里的 `TurnMode::Tick` 分支 → 这条
     /// `qq_send_message` 会照常发出（`port.sent` 非空）→ red。
+    /// 截图只能在主人私聊里用：群聊问一句「你在干嘛」不该拿到她身边的地形图。
+    ///
+    /// Mutation: 把 `owner_only` 里的 `|| name == MC_SCREENSHOT_TOOL` 去掉 →
+    /// 群聊下发不出去/发出去了 → 这条 red。
+    #[tokio::test]
+    async fn screenshot_is_refused_in_group_chat() {
+        let mut host = host();
+        // host() 的配置允许 group:42；用群 key 调截图必须被挡在 provider 之前。
+        host.cfg.allow_groups = vec!["42".into()];
+        let mut conv = crate::social::new_conversation(&RolePack::yunxi());
+        conv.set("agentToken", Val::str("t"));
+        host.conversations.insert("group:42".into(), conv);
+        let mut store = crate::store::memory::InMemoryMemoryCardStore::new();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let out = super::invoke_with_store(
+            &mut host,
+            &mut store,
+            &mut port,
+            crate::mc::MC_SCREENSHOT_TOOL,
+            &serde_json::json!({"key": "group:42", "token": "t"}),
+            1_793_000_000_000.0,
+            super::TurnMode::Chat,
+        )
+        .await;
+        let text = format!("{:?}", out.value);
+        assert!(out.is_error, "{text}");
+        assert!(
+            text.contains("主管理员的私聊") && text.contains("群聊"),
+            "应说明只有主人能用、群聊不行：{text}"
+        );
+        assert!(port.sent.is_empty(), "群聊里一张都不该发");
+    }
+
     /// 截图必须真的投递出去，并且 base64 不进模型上下文。
     ///
     /// Mutation: 把 `deliver_screenshot` 里 `ToolOutcome::ok` 改成直接返回
