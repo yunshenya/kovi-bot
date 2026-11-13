@@ -7,6 +7,7 @@
 //
 // 它没有材质贴图（方块用近似色），但透视、朝向、遮挡、天空、雾、HUD 都是真的。
 import { colorFor, createCanvas } from './map.js'
+import { faceUv, sampleTexture } from './textures.js'
 
 /** 方块 id 表：把名字压成 int16，射线里只比整数。 */
 function makePalette() {
@@ -53,6 +54,42 @@ export function createSnapshot({ readBlock, center, radius = 24, height = 12 }) 
       }
     }
   }
+  // 发光方块：截图里要有"火把照亮周围"的感觉。数量很少（她身边通常 0–3 个），
+  // 直接当点光源算，比做完整光照传播便宜得多。
+  const LIGHT_NAMES = /(torch|lantern|glowstone|shroomlight|lava|magma|campfire|fire|sea_lantern|jack_o_lantern)/
+  const lights = []
+  for (let dy = 0; dy < h; dy++) {
+    for (let dz = 0; dz < w; dz++) {
+      for (let dx = 0; dx < w; dx++) {
+        const id = cells[(dy * w + dz) * w + dx]
+        if (!id) continue
+        const name = palette.nameOf(id)
+        if (name === 'lava' || LIGHT_NAMES.test(name)) {
+          lights.push({
+            x: cx + dx - radius + 0.5,
+            y: cy + dy - height + 0.5,
+            z: cz + dz - radius + 0.5,
+            power: name === 'lava' ? 0.7 : 1,
+          })
+          if (lights.length >= 48) break
+        }
+      }
+    }
+  }
+
+  // 每列最高的实心方块（快照内坐标）。她在地下时，头顶的方块会挡住天光——
+  // 没有这张表，地洞里和露天一样亮，画面就"不对味"了。
+  const skyTop = new Int16Array(w * w).fill(-1)
+  for (let dz = 0; dz < w; dz++) {
+    for (let dx = 0; dx < w; dx++) {
+      for (let dy = h - 1; dy >= 0; dy--) {
+        if (cells[(dy * w + dz) * w + dx] !== 0) {
+          skyTop[dz * w + dx] = dy
+          break
+        }
+      }
+    }
+  }
   return {
     w,
     h,
@@ -62,6 +99,17 @@ export function createSnapshot({ readBlock, center, radius = 24, height = 12 }) 
     cells,
     palette,
     solid,
+    skyTop,
+    lights,
+    /** 这块头顶有没有露天（没有实心方块压着）。 */
+    isSkyOpen(x, y, z) {
+      const dx = Math.floor(x) - cx + radius
+      const dy = Math.floor(y) - cy + height
+      const dz = Math.floor(z) - cz + radius
+      if (dx < 0 || dz < 0 || dx >= w || dz >= w || dy >= h) return true
+      const top = skyTop[dz * w + dx]
+      return top < 0 || dy >= top
+    },
     /** 世界坐标 → 方块名（越界返回 ''）。 */
     at(x, y, z) {
       const dx = Math.floor(x) - cx + radius
@@ -126,7 +174,22 @@ export function traceRay(snapshot, origin, dir, maxDist = 96) {
     const dz = z - cz + radius
     if (dx < 0 || dy < 0 || dz < 0 || dx >= w || dy >= h || dz >= w) return null
     const id = snapshot.cellAt(dx, dy, dz)
-    if (id !== 0) return { id, normal, distance: travelled, x, y, z }
+    if (id !== 0) {
+      return {
+        id,
+        normal,
+        distance: travelled,
+        x,
+        y,
+        z,
+        // 交点：origin + dir * travelled（贴图 UV 要用它的步进小数部分）
+        point: [
+          origin[0] + dir[0] * travelled,
+          origin[1] + dir[1] * travelled,
+          origin[2] + dir[2] * travelled,
+        ],
+      }
+    }
     if (tMaxX < tMaxY && tMaxX < tMaxZ) {
       x += stepX
       travelled = tMaxX
@@ -199,6 +262,7 @@ export function renderFirstPerson({
   maxDist = 96,
   hud = null,
   night = false,
+  textures = null,
 }) {
   const canvas = createCanvas(width, height, [12, 14, 20])
   const { forward, right, up } = cameraBasis(yaw, pitch)
@@ -226,9 +290,32 @@ export function renderFirstPerson({
         rgb = skyColor(dir[1], night)
       } else {
         const name = snapshot.palette.nameOf(hit.id)
-        const base = colorFor(name)
-        const shadeFactor = faceShade(hit.normal) * blockJitter(hit.x, hit.y, hit.z)
-        const ambient = night ? 0.5 : 1
+        // 有贴图就用贴图（16×16 最近邻），没有就退回纯色。
+        const texture = textures ? textures.get(name) : null
+        let base = colorFor(name)
+        if (texture) {
+          const [u, v] = faceUv(hit.point, [hit.x, hit.y, hit.z], hit.normal)
+          const texel = sampleTexture(texture, u, v)
+          if (texel) base = texel
+        }
+        const shadeFactor = faceShade(hit.normal) * (texture ? 1 : blockJitter(hit.x, hit.y, hit.z))
+        // 天光：露天的方块按昼夜给足光，埋在里面/洞里的压暗（留个下限，
+        // 否则夜里的地洞截图是一片纯黑，主人什么也看不出来）
+        const open = snapshot.isSkyOpen(hit.x, hit.y, hit.z)
+        let ambient = night ? (open ? 0.5 : 0.34) : open ? 1 : 0.6
+        // 附近的火把/岩浆再补一点
+        if (snapshot.lights && snapshot.lights.length) {
+          let boost = 0
+          for (const light of snapshot.lights) {
+            const dx = hit.point[0] - light.x
+            const dy = hit.point[1] - light.y
+            const dz = hit.point[2] - light.z
+            const d2 = dx * dx + dy * dy + dz * dz
+            if (d2 > 100) continue
+            boost += (light.power * 1.6) / (1 + d2 * 0.35)
+          }
+          ambient += Math.min(0.9, boost)
+        }
         let lit = base.map((c) => Math.max(0, Math.min(255, Math.round(c * shadeFactor * ambient))))
         if (name === 'water') {
           // 水面半透：往天空色混一点，看着像水

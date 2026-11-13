@@ -148,6 +148,80 @@ check('画面下方是地面（绿最多）', bottomPixel[1] > bottomPixel[0] &&
 const crosshair = decoded.get(32 + 3, 18)
 check('准星画在正中', crosshair.some((c) => c > 200), crosshair.join(','))
 
+// ── 天光 ────────────────────────────────────────────────────────────────
+// 假世界：y<=0 草地，z=-4 一排石墙（y=1..3），x=2,z=0 一格原木
+check('地面是露天的', snapshot.isSkyOpen(0, 0, 0))
+check('墙顶之上是露天的', snapshot.isSkyOpen(0, 4, -4))
+check('墙里面的方块不算露天', !snapshot.isSkyOpen(0, 1, -4))
+
+// 头顶加一块盖子 → 下面就不露天了
+const roofed = createSnapshot({
+  readBlock: (x, y, z) => (y <= 0 ? 'grass_block' : y === 4 && x === 0 && z === 0 ? 'stone' : 'air'),
+  center: [0, 0, 0],
+  radius: 2,
+  height: 6,
+})
+check('有盖子时下面不露天', !roofed.isSkyOpen(0, 1, 0))
+check('盖子这一层仍然露天', roofed.isSkyOpen(0, 4, 0))
+check('盖子外面不受影响', roofed.isSkyOpen(2, 1, 2))
+
+// 渲染上要能看出差别：同一个位置、同样朝下看，有盖子的那块地要更暗
+function centerPixel(snap, eye) {
+  const canvas = renderFirstPerson({
+    snapshot: snap,
+    eye,
+    yaw: 0,
+    pitch: -Math.PI / 2,
+    width: 8,
+    height: 8,
+    hud: null,
+  })
+  return decode(canvas.toPng()).get(4, 4)
+}
+const litPixel = centerPixel(snapshot, [0.5, 3.5, 0.5])
+const darkPixel = centerPixel(roofed, [0.5, 3.5, 0.5])
+const sum = (px) => px[0] + px[1] + px[2]
+check(
+  '洞里的地面比露天暗',
+  sum(darkPixel) < sum(litPixel),
+  `${darkPixel.join(',')} vs ${litPixel.join(',')}`,
+)
+
+// ── 发光方块 ────────────────────────────────────────────────────────────
+const withTorch = createSnapshot({
+  readBlock: (x, y, z) => {
+    if (y <= 0) return 'grass_block'
+    if (x === 1 && y === 1 && z === 0) return 'torch'
+    if (x === 2 && y === 1 && z === 0) return 'glowstone'
+    return 'air'
+  },
+  center: [0, 0, 0],
+  radius: 3,
+  height: 3,
+})
+check('火把被记成光源', withTorch.lights.some((l) => Math.abs(l.x - 1.5) < 0.01 && l.y === 1.5), JSON.stringify(withTorch.lights))
+check('萤石被记成光源', withTorch.lights.some((l) => Math.abs(l.x - 2.5) < 0.01), JSON.stringify(withTorch.lights))
+check('普通方块不算光源', snapshot.lights.length === 0, String(snapshot.lights.length))
+
+// 洞里放个火把，应该比没火把亮（同一个位置、同样朝下）
+const roofedWithTorch = createSnapshot({
+  readBlock: (x, y, z) => {
+    if (y <= 0) return 'grass_block'
+    if (y === 4 && x === 0 && z === 0) return 'stone'
+    if (y === 1 && x === 0 && z === 1) return 'torch'
+    return 'air'
+  },
+  center: [0, 0, 0],
+  radius: 2,
+  height: 6,
+})
+const torchPixel = centerPixel(roofedWithTorch, [0.5, 3.5, 0.5])
+check(
+  '火把照亮了洞里的地面',
+  sum(torchPixel) > sum(darkPixel),
+  `${torchPixel.join(',')} vs ${darkPixel.join(',')}`,
+)
+
 // 夜里的画面必须比白天暗（否则"凌晨三点"的截图看着像正午）
 const nightCanvas = renderFirstPerson({
   snapshot,

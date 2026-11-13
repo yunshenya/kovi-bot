@@ -13,6 +13,7 @@ import collectBlockPkg from 'mineflayer-collectblock'
 import { createBrain } from './tick.js'
 import { createSnapshot, renderFirstPerson } from './render.js'
 import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
+import { createTextureStore } from './textures.js'
 import {
   MARKER_ANIMAL,
   MARKER_HOSTILE,
@@ -81,6 +82,32 @@ function jitter(minMs, maxMs) {
 }
 
 const AIR_NAMES = new Set(['air', 'cave_air', 'void_air'])
+// 方块贴图：minecraft-assets 按版本给 16×16 PNG。装不上/取不到就返回 null，
+// 渲染退回纯色——截图不该因为一张贴图挂掉。
+let textureStore = null
+let textureVersion = null
+async function getTextures() {
+  const version = (bot && bot.version) || VERSION
+  if (textureStore && textureVersion === version) return textureStore
+  try {
+    const mod = await import('minecraft-assets')
+    const load = mod.default || mod
+    const assets = load(version)
+    const content = assets.textureContent || {}
+    textureStore = createTextureStore({
+      resolve: (name) => {
+        const entry = content[name]
+        return entry && typeof entry.texture === 'string' ? entry.texture : null
+      },
+    })
+    textureVersion = version
+  } catch (e) {
+    console.error('TEXTURES_UNAVAILABLE', e && e.message ? e.message : String(e))
+    textureStore = null
+  }
+  return textureStore
+}
+
 const VIEW_WIDTH = 480
 const VIEW_HEIGHT = 270
 const VIEW_RADIUS = 24
@@ -92,7 +119,7 @@ const VIEW_HEIGHT_SPAN = 12
  * 读一次方块表（约 60k 格）比在射线里逐格调 blockAt 快两个数量级；表外一律
  * 当空气，所以远景靠雾和天空补。
  */
-function renderView() {
+async function renderView() {
   const p = bot.entity.position
   const snapshot = createSnapshot({
     readBlock: (x, y, z) => {
@@ -104,8 +131,10 @@ function renderView() {
     height: VIEW_HEIGHT_SPAN,
   })
   const night = Boolean(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000)
+  const textures = await getTextures()
   const canvas = renderFirstPerson({
     snapshot,
+    textures,
     eye: [p.x, p.y + 1.62, p.z], // 眼高：脚 + 1.62
     yaw: bot.entity.yaw || 0,
     pitch: bot.entity.pitch || 0,
@@ -1041,7 +1070,7 @@ async function doActionInner(body) {
           try {
             const hi = await withTimeout(viewerScreenshot(bot), 45000, 'viewer')
             shot = {
-              ...renderView(),
+              ...(await renderView()),
               png: hi.png,
               size: { width: hi.width, height: hi.height },
               kind: 'view',
@@ -1049,10 +1078,10 @@ async function doActionInner(body) {
             }
           } catch (e) {
             console.error('VIEWER_FALLBACK', e && e.message ? e.message : String(e))
-            shot = { ...renderView(), kind: 'view', engine: 'raycast' }
+            shot = { ...(await renderView()), kind: 'view', engine: 'raycast' }
           }
         } else {
-          shot = { ...renderView(), kind: 'view', engine: 'raycast' }
+          shot = { ...(await renderView()), kind: 'view', engine: 'raycast' }
         }
       } else {
         shot = { ...renderShot(radius), kind: 'map', engine: 'map' }

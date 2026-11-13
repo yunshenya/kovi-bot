@@ -9,6 +9,7 @@
     "login": "node login.js"
   },
   "dependencies": {
+    "minecraft-assets": "^1.8.0",
     "mineflayer": "^4.39.0",
     "mineflayer-collectblock": "^1.6.0",
     "mineflayer-pathfinder": "^2.4.5",
