@@ -1862,10 +1862,10 @@ function withStandableY(goal) {
 function setGoal(next) {
   goal = next
   goalFailures = 0
-  // 换了新目标就重新数「原地失败」：判定针对的是"同一个目标原地卡住"，
-  // 不是"这一小时里她挪没挪窝"。
+  // 换了新目标就重新数「原地失败」：判定针对的是"同一个目标原地卡住"。
+  // 起点记成"刚下目标时的坐标"，这样第一次失败就能看出这一趟动没动过。
   stuckStreak = 0
-  stuckAt = null
+  stuckAt = bot && bot.entity ? { ...pos() } : null
   if (goal) {
     goal.owner = true
     goal.stalled = false
@@ -2276,17 +2276,27 @@ async function goalTick() {
     // 「原地失败」：连续几次失败而坐标几乎没动，比"四面都是墙"更该认账——
     // 她可能只有一侧有一格空气，几何判据看不出来，但一样一步都走不了。
     const here = pos()
-    const moved = stuckAt ? Math.hypot(here.x - stuckAt.x, here.y - stuckAt.y, here.z - stuckAt.z) : Infinity
+    const moved = stuckAt ? Math.hypot(here.x - stuckAt.x, here.y - stuckAt.y, here.z - stuckAt.z) : 0
     stuckStreak = moved < 1 ? stuckStreak + 1 : 1
     stuckAt = here
     // 分类失败原因，按类自救：找不到就换方向、够不着就换目标、环境不满足就换活。
     // 「出不去」和「路太远」错误串一模一样（都是 No path to the goal!），只能看现场。
+    const noMove = moved < 1.5
     const cause = escalateToDigOut({ stuckFailures: stuckStreak, boxed: sealedInside() })
       ? ENCLOSED
       : classifyFailure(message)
     // explore 自己失败就收手：不然 switch → explore → timeout → switch 会无限刷
     // （22 分钟里 56 次自救、50 次都是 explore 超时）
+    // 但如果她这一趟一格都没挪动，那就不是"逛累了"，是出不去：直接改成挖出去。
     if (goal && goal.kind === 'explore' && (cause === 'timeout' || cause === 'unreachable')) {
+      if (noMove) {
+        goal = { kind: 'escape', note: '原地一步没动，自己挖出去', done: 0 }
+        goalFailures = 0
+        saveGoal(goal)
+        setActivity('一步都走不动，自己挖出去')
+        note('escape_start', true, { cause, moved: Math.round(moved * 10) / 10 })
+        return
+      }
       goal = null
       goalFailures = 0
       saveGoal(null)
