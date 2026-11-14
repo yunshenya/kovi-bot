@@ -48,7 +48,8 @@ pub struct PresetSubstitution {
 pub const SURFCORE_PERSONA_WORDS: &[&str] = &["小鲸鱼"];
 
 /// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`；kovi 补了
-/// `qq_memory_search` 的触发说明与收尾/舞台说明约束，其余保持原样。
+/// `qq_memory_search` 的触发说明、收尾/舞台说明约束，以及「群里叫某人优先
+/// @ 而不是写名字」那条（真人几乎都是 @ 一下），其余保持原样。
 pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -262,6 +263,24 @@ mod tests {
         let p = pack.compose("qq-private", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
         assert!(p.text.contains("那是他在表达"), "{}", p.text);
         assert!(p.text.contains("不要当成礼物收下"), "{}", p.text);
+    }
+
+    /// 群里叫某人要用 @（atUserId），不要写名字——真人几乎都是 @ 一下，名字只
+    /// 偶尔用。2026-11-14 用户点名要这条：群里称呼别念名字，@ 更像真人。
+    /// 变异：把场景里「要叫谁就用 @」或预设里「群里叫某人时优先 @」删掉 ⇒ 红。
+    #[test]
+    fn group_scene_prefers_at_over_names() {
+        let pack = RolePack::yunxi();
+        let p = pack.compose("qq-group", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
+        assert!(p.text.contains("要叫谁就用 @"), "{}", p.text);
+        assert!(p.text.contains("atUserId"), "{}", p.text);
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("群聊里叫某人时优先 @"),
+            "preset lost the @-over-names rule"
+        );
+        // 私聊不适用：那里没有群成员可 @。
+        let private = pack.compose("qq-private", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
+        assert!(!private.text.contains("要叫谁就用 @"), "{}", private.text);
     }
 
     #[test]
