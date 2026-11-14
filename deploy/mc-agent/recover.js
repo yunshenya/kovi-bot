@@ -2,12 +2,14 @@
 //
 // 线上 `goal_failed` 是最多的 tick 触发源（122 次里 25 次），但错误都被压成一句话，
 // 于是所有失败走同一条路：再试一次 → stalled → 干等。这里把失败分成几类：
-//   找不到目标 / 够不着 / 寻路超时 / 环境不满足 —— 每类给不同的自救。
+//   找不到目标 / 够不着 / 寻路超时 / 环境不满足 / 被围住 —— 每类给不同的自救。
 
 export const NO_TARGET = 'no_target'
 export const UNREACHABLE = 'unreachable'
 export const TIMEOUT = 'timeout'
 export const ENV = 'env'
+/** 四周连头顶都是实心方块：不是"路太远"，是根本没有路，只能挖出去。 */
+export const ENCLOSED = 'enclosed'
 export const UNKNOWN = 'unknown'
 
 /** 从错误消息判定失败类型（sidecar 里那些错误本来就带这些词）。 */
@@ -30,6 +32,9 @@ export function classifyFailure(error) {
  * @param {number} [p.maxRoams=3]
  */
 export function recoveryFor({ cause, failures = 0, roams = 0, maxFailures = 3, maxRoams = 3 }) {
+  // 被围住优先于"失败到上限就换活"：换活换的还是同一条走不动的路，
+  // 2026-11-14 线上就是这么每 30 秒刷一次 explore、刷了 169 次。
+  if (cause === ENCLOSED) return { action: 'dig_out', reason: '四周都是石头，先挖出去' }
   if (failures + 1 >= maxFailures) return { action: 'switch', reason: '连续失败到上限，换点别的活' }
   if (cause === NO_TARGET) {
     if (roams < maxRoams) return { action: 'roam', reason: '换个方向找找' }
@@ -96,4 +101,17 @@ export function switchTo({ position, history, seed = 0, distance = SWITCH_DISTAN
     distance,
     note: '这个活做不动，先' + dir.name + '边走走去看看',
   }
+}
+
+/**
+ * 被围住时往上一跳的目标。
+ *
+ * 不一次挖到地表：直接 tunnel 到 40 格高的地表连试两次都超时（88 秒 ×2），
+ * 而只挖 5 格的短跳一次就上去了。所以拆成小跳，一跳一跳往上啃。
+ */
+export function digOutHop({ position, hop = 5 }) {
+  if (!position) return null
+  const { x, y, z } = position
+  if (![x, y, z].every(Number.isFinite)) return null
+  return { x: Math.round(x), y: Math.round(y) + hop, z: Math.round(z) }
 }

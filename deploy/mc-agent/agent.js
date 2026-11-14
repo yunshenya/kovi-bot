@@ -19,7 +19,7 @@ import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } 
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
-import { classifyFailure, recoveryFor, switchTo } from './recover.js'
+import { ENCLOSED, classifyFailure, digOutHop, recoveryFor, switchTo } from './recover.js'
 import { restAction, restUntil, shouldRest } from './rest.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
@@ -539,6 +539,30 @@ function defaultMovements() {
  *  会让寻路器认为"得先搭柱子"，短距离也规划不出来，表现为 goto 永远超时。 */
 function resetMovements() {
   bot.pathfinder.setMovements(defaultMovements())
+}
+
+/**
+ * 她被石头封在一个小洞里了吗：脚那一层和头那一层的四面都实心、头顶也实心。
+ *
+ * 为什么要单独判：被围住和"路太远"在错误串上长得一模一样（都是 No path to the
+ * goal!），但自救方式相反——路太远该换目标，被围住只能挖出去。2026-11-14 她
+ * 挖隧道进了 1×1 的井里，之后 70 分钟里 169 次 explore 全是 noPath，因为
+ * defaultMovements 不许挖。
+ */
+function sealedInside() {
+  if (!bot || !bot.entity) return false
+  const p = bot.entity.position
+  const base = new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+  const solid = (dx, dy, dz) => {
+    const block = bot.blockAt(base.offset(dx, dy, dz))
+    return Boolean(block) && block.boundingBox !== 'empty'
+  }
+  const around = []
+  for (const dy of [0, 1]) {
+    around.push([1, dy, 0], [-1, dy, 0], [0, dy, 1], [0, dy, -1])
+  }
+  around.push([0, 2, 0])
+  return around.every(([dx, dy, dz]) => solid(dx, dy, dz))
 }
 
 async function goNear(point, range = 3) {
@@ -1618,9 +1642,16 @@ function startReflexes() {
 // 决定休息/探索——那是第二个决策者，正是这一轮要拆掉的东西。
 const GOAL_FILE = path.join(LOG_DIR, 'goal.json')
 const GOAL_STEP_MS = 2500
+// 被围住时最多往上挖几跳（一跳约 5 格）。12 跳能把 y=7 挖到 y=41，
+// 留一点余量；再多就是工具/方块不够了，别一直挖下去。
+const MAX_ESCAPE_HOPS = 16
+// explore 挖不动过一次之后，这么多毫秒内不再自选 explore：线上就是这样每 30 秒
+// 刷一次、70 分钟刷了 169 次，还顺手把每小时 20 次的 tick 额度烧光。
+const EXPLORE_GIVEUP_COOLDOWN_MS = 5 * 60_000
 let goal = null
 let lastGoalStepAt = 0
 let goalFailures = 0
+let exploreGiveupUntil = 0
 
 function loadGoal() {
   try { return JSON.parse(fs.readFileSync(GOAL_FILE, 'utf8')) } catch { return null }
@@ -2019,9 +2050,24 @@ async function goalTick() {
   }
   if (!goal && !plan && Date.now() - lastAutoGoalAt > 30000 && status.connected && bot && bot.entity) {
     lastAutoGoalAt = Date.now()
+    // 先看她是不是被石头封住了：这种状态下自选 explore 一定 noPath，
+    // 挑一百次也出不去，只会 30 秒刷一次（线上 169 次）。直接改成往上挖。
+    if (sealedInside()) {
+      if (!activeSince) activeSince = Date.now()
+      setGoal({ kind: 'escape', note: '被石头围住了，自己挖出去', done: 0 })
+      note('auto_goal', true, { kind: 'escape', note: '被石头围住了，自己挖出去' })
+      setActivity('被石头围住了，自己挖出去')
+      return
+    }
     const choice = chooseIdleGoal({ state: summary(), seed: Math.floor(Date.now() / 1000) })
     const autoGoal = goalFromIdleChoice(choice, bot.entity.position)
     if (autoGoal) {
+      // explore/goto 刚失败过就冷却一会儿：同一条走不动的路，再挑十次也一样。
+      const roaming = autoGoal.kind === 'explore' || autoGoal.kind === 'goto'
+      if (roaming && Date.now() < exploreGiveupUntil) {
+        note('auto_goal_cooled', true, { kind: autoGoal.kind })
+        return
+      }
       if (!activeSince) activeSince = Date.now()
       setGoal(withStandableY(autoGoal))
       note('auto_goal', true, { kind: autoGoal.kind, note: autoGoal.note || '' })
@@ -2066,6 +2112,41 @@ async function goalTick() {
       // 注意：goal 已经清了，别再读 goal.kind（之前这里抛
       // "Cannot read properties of null (reading 'kind')"，把一次成功记成失败）
       note('goal_done', true, { kind })
+    } else if (goal.kind === 'escape') {
+      // 被围住时的自救：一跳 5 格往上挖。不一次挖到地表——实测直接 tunnel 到
+      // 40 格高的地表连试两次都是 `tunnel timeout after 88000ms`，而 5 格一跳
+      // 一跳一个准（12 跳从 y=7 挖到 y=41）。
+      const hop = goal.done < MAX_ESCAPE_HOPS ? digOutHop({ position: bot.entity.position }) : null
+      if (!hop) {
+        const hops = Number(goal.done || 0)
+        goal = null
+        saveGoal(null)
+        setActivity('挖了半天还在石头里，先歇会儿')
+        note('escape_giveup', true, { hops })
+        return
+      }
+      const before = pos()
+      try {
+        await pathWithDigging(hop.x, hop.y, hop.z)
+      } catch (e) {
+        // 这一跳没挖通不算目标失败：下一跳换个位置接着挖，别把自救也记成做不动。
+        const error = e && e.message ? e.message : String(e)
+        goal.done = Number(goal.done || 0) + 1
+        saveGoal(goal)
+        note('escape_hop', false, { hop: goal.done, from: before, error })
+        return
+      }
+      goal.done = Number(goal.done || 0) + 1
+      if (!sealedInside()) {
+        const hops = Number(goal.done || 0)
+        goal = null
+        saveGoal(null)
+        setActivity('爬出来了')
+        note('escape_out', true, { hops, at: pos() })
+        return
+      }
+      saveGoal(goal)
+      note('escape_hop', true, { hop: goal.done, y: pos().y })
     } else throw new Error('不认识的目标类型: ' + goal.kind)
   } catch (e) {
     // 睡着时做不了任何动作（服务端会拒绝），这不是"做不动"。
@@ -2084,7 +2165,9 @@ async function goalTick() {
     })
     console.error('GOAL_STEP_ERROR', goal ? goal.kind : '?', message, e && e.stack ? e.stack.split('\n')[1] : '')
     // 分类失败原因，按类自救：找不到就换方向、够不着就换目标、环境不满足就换活。
-    const cause = classifyFailure(message)
+    // 「被围住」和「路太远」错误串一模一样（都是 No path to the goal!），只能看
+    // 现场判断：四周加头顶都是实心，那就不是换个目标能解决的事。
+    const cause = sealedInside() ? ENCLOSED : classifyFailure(message)
     // explore 自己失败就收手：不然 switch → explore → timeout → switch 会无限刷
     // （22 分钟里 56 次自救、50 次都是 explore 超时）
     if (goal && goal.kind === 'explore' && (cause === 'timeout' || cause === 'unreachable')) {
@@ -2092,7 +2175,10 @@ async function goalTick() {
       goalFailures = 0
       saveGoal(null)
       setActivity('逛累了，歇会儿')
-      note('explore_giveup', true, { cause })
+      // 再挂一段冷却：否则空闲自选目标 30 秒后又挑一个 explore，还是同一条走不动
+      // 的路，只能把 tick 额度烧光（线上 169 次就是这么来的）。
+      exploreGiveupUntil = Date.now() + EXPLORE_GIVEUP_COOLDOWN_MS
+      note('explore_giveup', true, { cause, cooldownMs: EXPLORE_GIVEUP_COOLDOWN_MS })
       return
     }
     const verdict = recoveryFor({
@@ -2101,7 +2187,26 @@ async function goalTick() {
       roams: goal ? Number(goal.roams || 0) : 0,
     })
     note('goal_recover', true, { cause, action: verdict.action, reason: verdict.reason })
+    if (verdict.action === 'dig_out') {
+      // 被石头围住：改成一个"往上挖"的目标，由 step 一跳一跳执行。
+      goal = { kind: 'escape', note: '被石头围住了，自己挖出去', done: 0 }
+      goalFailures = 0
+      saveGoal(goal)
+      setActivity('被石头围住了，自己挖出去')
+      note('escape_start', true, { at: pos() })
+      return
+    }
     if (verdict.action === 'switch' && goal) {
+      // 冷却期内别再换个"同样走不动"的探索目标：换活换的还是 goNear，路没变就还是
+      // noPath。线上就是这样每 30 秒换一次、换了 169 次还在原地。
+      if (Date.now() < exploreGiveupUntil) {
+        goal = null
+        goalFailures = 0
+        saveGoal(null)
+        setActivity('换了几次都不动，先歇会儿')
+        note('switch_cooled', true, { cause })
+        return
+      }
       // 换活：给一个几乎不会失败的探索目标，避免 stalled 之后干等
       const alt = withStandableY(
         switchTo({
@@ -2114,6 +2219,7 @@ async function goalTick() {
       goalFailures = 0
       saveGoal(goal)
       setActivity(alt.note || '换点别的活')
+      exploreGiveupUntil = Date.now() + EXPLORE_GIVEUP_COOLDOWN_MS
       if (plan) {
         // 计划里的这步做不动：标记失败，下一轮取下一步/重规划
         if (planStepIndex !== null) markFailed(plan, planStepIndex)

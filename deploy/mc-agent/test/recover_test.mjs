@@ -3,11 +3,13 @@
 // 跑法：node deploy/mc-agent/test/recover_test.mjs
 import {
   ENV,
+  ENCLOSED,
   NO_TARGET,
   TIMEOUT,
   UNKNOWN,
   UNREACHABLE,
   classifyFailure,
+  digOutHop,
   pickKnownGood,
   recoveryFor,
   switchTo,
@@ -84,6 +86,25 @@ check(
 )
 check('方向随 seed 变', switchTo({ position: { x: 0, y: 64, z: 0 }, seed: 0 }).z !== switchTo({ position: { x: 0, y: 64, z: 0 }, seed: 1 }).z)
 check('没有位置也能给一个', switchTo({ position: null, seed: 0 }).kind === 'explore')
+
+// 被围住：换目标/换活都救不了，只能挖出去
+check('「被围住」→ 挖出去', recoveryFor({ cause: ENCLOSED, failures: 0 }).action === 'dig_out')
+check(
+  '被围住优先于「失败到上限就换活」',
+  recoveryFor({ cause: ENCLOSED, failures: 9 }).action === 'dig_out',
+  '线上 169 次 explore 全是这么来的：围住了还去换活',
+)
+check(
+  '「被围住」和「够不着」判得出来是两回事',
+  recoveryFor({ cause: UNREACHABLE, failures: 0 }).action !== 'dig_out',
+)
+// 一跳 5 格：直接挖到 40 格高的地表连试两次都超时（88s ×2），5 格一跳一次就上去
+const hop = digOutHop({ position: { x: 46.4, y: 7, z: 33.3 } })
+check('挖出去是一跳一跳往上', hop && hop.y === 12, JSON.stringify(hop))
+check('跳的 x/z 取整、不横向乱跑', hop && hop.x === 46 && hop.z === 33, JSON.stringify(hop))
+check('可以自定义跳多高', digOutHop({ position: { x: 0, y: 10, z: 0 }, hop: 8 }).y === 18)
+check('没有位置就不给目标', digOutHop({ position: null }) === null)
+check('坐标不合法就不给目标', digOutHop({ position: { x: 'a', y: 1, z: 1 } }) === null)
 
 console.log(failed === 0 ? '\nrecover.js: 全部通过' : `\nrecover.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)
