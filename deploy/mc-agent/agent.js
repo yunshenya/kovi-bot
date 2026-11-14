@@ -21,6 +21,7 @@ import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
 import { ENCLOSED, boxedIn, classifyFailure, digOutHop, recoveryFor, switchTo } from './recover.js'
 import { restAction, restUntil, shouldRest } from './rest.js'
+import { pickJunk } from './storage.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
 import {
@@ -516,6 +517,12 @@ function bedBlockIds() {
     .map((b) => b.id)
 }
 
+function chestBlockIds() {
+  return Object.values(bot.registry.blocksByName)
+    .filter((b) => b.name === 'chest' || b.name === 'trapped_chest' || b.name === 'barrel')
+    .map((b) => b.id)
+}
+
 /** 手上有哪块能垫脚的方块（搭桥/搭柱/补路）。 */
 function pickBuildingBlock(preferred) {
   if (preferred && inventoryItem(preferred)) return inventoryItem(preferred).name
@@ -740,6 +747,85 @@ async function containerAction(x, y, z, op, itemName, count) {
   } finally {
     try { chest.close() } catch {}
   }
+}
+
+/** 把背包里的一件方块放到脚边空地（目标格是空气、下面是实心）。 */
+async function placeBlockItem(name) {
+  const item = inventoryItem(name)
+  if (!item) return null
+  const base = bot.entity.position.floored()
+  for (const [dx, dz] of [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ]) {
+    const target = base.offset(dx, 0, dz)
+    const at = bot.blockAt(target)
+    if (!at || at.boundingBox !== 'empty') continue
+    const below = bot.blockAt(target.offset(0, -1, 0))
+    if (!below || below.boundingBox === 'empty') continue
+    await holdItem(name)
+    try {
+      await withTimeout(bot.placeBlock(below, new Vec3(0, 1, 0)), 6000, 'place-' + name)
+    } catch {
+      continue
+    }
+    const placed = bot.blockAt(target)
+    if (placed && placed.name === name) return placed
+  }
+  return null
+}
+
+/** 附近有箱子（或木桶）就用，没有就自己做一只放下来。 */
+async function ensureChest() {
+  const found = bot.findBlock({ matching: chestBlockIds(), maxDistance: 24 })
+  if (found) return found
+  if (!inventoryItem('chest')) {
+    // 箱子是 3×3 配方，得有工作台；背包里有就放一只，附近有就直接用。
+    let table = findNear('crafting_table', 8)
+    if (!table) {
+      if (!inventoryItem('crafting_table')) return null
+      table = await placeBlockItem('crafting_table')
+      if (!table) return null
+    }
+    try {
+      await craftItem('chest', 1)
+    } catch {
+      return null
+    }
+  }
+  return placeBlockItem('chest')
+}
+
+/**
+ * 背包快满了就腾地方：找/放一个箱子，把不值钱的存进去。
+ *
+ * 必须先做这一步，否则 collectBlock 在背包满时会去找箱子，找不到直接抛
+ * `There are no defined chest locations!`，采集当场失败（线上每 16 秒一次）。
+ */
+async function makeRoomForLoot() {
+  const free = typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 0
+  if (free >= 2) return { skipped: true, free }
+  const chest = await ensureChest()
+  if (!chest) throw new Error('附近没有箱子，背包又满了，先不挖了')
+  await goNear(chest.position, 3)
+  const box = await bot.openContainer(chest)
+  let moved = 0
+  try {
+    for (const item of pickJunk(bot.inventory.items())) {
+      try {
+        await box.deposit(item.type, null, item.count)
+        moved += item.count
+      } catch {
+        // 某一种存不进去不该让整趟白跑：继续存下一种。
+      }
+    }
+  } finally {
+    try { box.close() } catch {}
+  }
+  if (moved === 0) throw new Error('背包满了，箱子也塞不进去东西')
+  return { chest: chest.position, moved }
 }
 
 async function giveTo(playerName, itemName, count) {
@@ -1000,6 +1086,9 @@ async function doActionInner(body) {
       setActivity('挖 ' + name)
       const id = bot.registry.blocksByName[name]
       if (!id) throw new Error('unknown block: ' + name)
+      // 同上：背包满了 collectBlock 会去找箱子，找不到就抛。
+      const room = await makeRoomForLoot()
+      if (room && room.moved) note('stash', true, { moved: room.moved, chest: room.chest })
       const found = bot.findBlocks({ matching: id.id, maxDistance: Number(a.radius || 32), count })
       if (!found.length) throw new Error('no ' + name + ' nearby')
       const dug = []
@@ -1774,6 +1863,9 @@ function setGoal(next) {
 
 async function stepGather(g) {
   setActivity('砍 ' + g.block)
+  // 背包满了先存一趟：不然 collectBlock 会去找箱子，找不到就整步失败。
+  const room = await makeRoomForLoot()
+  if (room && room.moved) note('stash', true, { moved: room.moved, chest: room.chest })
   const id = bot.registry.blocksByName[g.block]
   if (!id) throw new Error('unknown block: ' + g.block)
   let found = bot.findBlocks({ matching: id.id, maxDistance: 24, count: 4 })
