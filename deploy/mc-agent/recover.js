@@ -115,3 +115,27 @@ export function digOutHop({ position, hop = 5 }) {
   if (![x, y, z].every(Number.isFinite)) return null
   return { x: Math.round(x), y: Math.round(y) + hop, z: Math.round(z) }
 }
+
+/**
+ * 她是不是被夹在一条 1 格宽的竖井/通道里：脚那一层和头那一层的四面都是实心。
+ *
+ * 为什么不用「头顶也实心」当判据：线上她正是从一条竖井往上挖，头顶已经是空气，
+ * 但四面还是墙——那种状态下 explore 依然永远 noPath，所以必须按「四面」判。
+ *
+ * `isSolid(dx, dy, dz)` 由调用方给（相对她脚下方块的偏移），这样这层判断是纯的，
+ * 不用起 mineflayer 也能测。
+ */
+export function boxedIn(isSolid) {
+  if (typeof isSolid !== 'function') return false
+  const around = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+    [1, 1, 0],
+    [-1, 1, 0],
+    [0, 1, 1],
+    [0, 1, -1],
+  ]
+  return around.every(([dx, dy, dz]) => isSolid(dx, dy, dz))
+}

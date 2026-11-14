@@ -19,7 +19,7 @@ import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } 
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
-import { ENCLOSED, classifyFailure, digOutHop, recoveryFor, switchTo } from './recover.js'
+import { ENCLOSED, boxedIn, classifyFailure, digOutHop, recoveryFor, switchTo } from './recover.js'
 import { restAction, restUntil, shouldRest } from './rest.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
@@ -542,27 +542,23 @@ function resetMovements() {
 }
 
 /**
- * 她被石头封在一个小洞里了吗：脚那一层和头那一层的四面都实心、头顶也实心。
+ * 她被夹在 1 格宽的竖井/通道里了吗：脚那一层和头那一层的四面都是实心。
  *
- * 为什么要单独判：被围住和"路太远"在错误串上长得一模一样（都是 No path to the
- * goal!），但自救方式相反——路太远该换目标，被围住只能挖出去。2026-11-14 她
+ * 为什么要单独判：被夹住和"路太远"在错误串上长得一模一样（都是 No path to the
+ * goal!），但自救方式相反——路太远该换目标，被夹住只能挖出去。2026-11-14 她
  * 挖隧道进了 1×1 的井里，之后 70 分钟里 169 次 explore 全是 noPath，因为
  * defaultMovements 不许挖。
+ *
+ * 判据只看四面、不看头顶：她正是从竖井往上挖，头顶早就通了，四面还是墙。
  */
 function sealedInside() {
   if (!bot || !bot.entity) return false
   const p = bot.entity.position
   const base = new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
-  const solid = (dx, dy, dz) => {
+  return boxedIn((dx, dy, dz) => {
     const block = bot.blockAt(base.offset(dx, dy, dz))
     return Boolean(block) && block.boundingBox !== 'empty'
-  }
-  const around = []
-  for (const dy of [0, 1]) {
-    around.push([1, dy, 0], [-1, dy, 0], [0, dy, 1], [0, dy, -1])
-  }
-  around.push([0, 2, 0])
-  return around.every(([dx, dy, dz]) => solid(dx, dy, dz))
+  })
 }
 
 async function goNear(point, range = 3) {

@@ -8,6 +8,7 @@ import {
   TIMEOUT,
   UNKNOWN,
   UNREACHABLE,
+  boxedIn,
   classifyFailure,
   digOutHop,
   pickKnownGood,
@@ -105,6 +106,18 @@ check('跳的 x/z 取整、不横向乱跑', hop && hop.x === 46 && hop.z === 33
 check('可以自定义跳多高', digOutHop({ position: { x: 0, y: 10, z: 0 }, hop: 8 }).y === 18)
 check('没有位置就不给目标', digOutHop({ position: null }) === null)
 check('坐标不合法就不给目标', digOutHop({ position: { x: 'a', y: 1, z: 1 } }) === null)
+
+// 夹住判据：只看脚/头两层的四面，不看头顶
+const wallsOnly = (open) => (dx, dy, dz) => !(open.some((o) => o[0] === dx && o[1] === dy && o[2] === dz))
+check('四面都是墙 → 夹住了', boxedIn(wallsOnly([])) === true)
+check(
+  '头顶通、四面还是墙 → 仍然算夹住',
+  boxedIn(wallsOnly([])) === true,
+  '线上她就是从竖井往上挖：头顶早通了，explore 依旧永远 noPath',
+)
+check('东边有一格空 → 没夹住', boxedIn(wallsOnly([[1, 0, 0]])) === false)
+check('只有头层东边通 → 没夹住', boxedIn(wallsOnly([[1, 1, 0]])) === false)
+check('不给判据就返回 false', boxedIn(null) === false && boxedIn('x') === false)
 
 console.log(failed === 0 ? '\nrecover.js: 全部通过' : `\nrecover.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)
