@@ -3023,18 +3023,26 @@ async fn collect_sticker<Q: QqPort>(
             "这条消息里没有可收藏的图片/表情；请确认 messageId 是当前会话里的图片/表情消息",
         );
     }
-    if url.trim().is_empty() {
+    // 收藏即快照：QQ 的图片地址带签名（`multimedia.nt.qq.com.cn/download?...rkey=`），
+    // 有效期只有一天上下。以前只在没有地址时才去取字节，有地址就直接存地址，于是
+    // 收藏的贴纸当天能发、第二天回 400，表现成「存了却永远用不了」——2026-11-12
+    // 收藏的 #340~#342 就是这样烂掉的（11-12 还能发，11-13 就报没有可发送的图片）。
+    // 所以这里无论有没有地址都先把字节抓下来；抓不到就不收，绝不留一条以后必然
+    // 发不出去的记录。
+    if base64.trim().is_empty() {
         if let QqAnswer::Image { base64: bytes, .. } = qq
             .query(QqQuery::Image {
-                file: Some(file.clone()),
-                url: None,
+                file: (!file.trim().is_empty()).then(|| file.clone()),
+                url: (!url.trim().is_empty()).then(|| url.clone()),
             })
             .await
         {
             base64 = bytes;
         }
         if base64.trim().is_empty() {
-            return ToolOutcome::err("这个表情没有可发送的图片地址或图片数据，不能收藏");
+            return ToolOutcome::err(
+                "这个表情取不到图片数据（地址可能已过期），没有收藏；请对方重发一次再收",
+            );
         }
     }
     let sticker_id = format!(
@@ -7757,6 +7765,8 @@ mod tests {
                 }]
             }),
         );
+        port.images
+            .insert("abc".into(), ("image/png".into(), "aGVsbG8=".into()));
         let before = host.stickers.len();
         let args = serde_json::json!({
             "key": "group:42",
@@ -7828,6 +7838,91 @@ mod tests {
                 "key": "group:42",
                 "token": "t",
                 "messageId": "1208296043"
+            }),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(host.stickers.len(), before);
+        assert!(!host.stickers_dirty);
+    }
+
+    /// 收藏必须落成字节快照，不能只记一条 QQ 的带签名地址。
+    ///
+    /// 线上 2026-11-12 收藏的 #340~#342 当时能发，11-13 就全部
+    /// `没有可发送的图片`——地址过期了，而库里只有地址。这条盯的就是
+    /// 「有地址也照样把字节取下来」。
+    /// 变异：把 `if base64.trim().is_empty()` 改回 `if url.trim().is_empty()`
+    /// ⇒ 有地址时跳过下载、base64 为空 ⇒ 本条红。
+    #[tokio::test]
+    async fn collect_sticker_snapshots_the_bytes_behind_the_url() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        port.messages.insert(
+            1208296044,
+            serde_json::json!({
+                "message": [{
+                    "type": "image",
+                    "data": {"file": "expiring", "url": "https://example.com/will-expire.png"}
+                }]
+            }),
+        );
+        port.images.insert(
+            "expiring".into(),
+            ("image/png".into(), "c25hcHNob3Q=".into()),
+        );
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_collect_sticker",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "messageId": "1208296044",
+                "remark": "白毛打勾"
+            }),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        let id = outcome.value.get("stickerId").to_string_or_empty();
+        let saved = host
+            .stickers
+            .iter()
+            .find(|entry| entry.get("id").to_string_or_empty() == id)
+            .expect("收藏的贴纸不在库里");
+        assert_eq!(
+            saved.get("base64").to_string_or_empty(),
+            "c25hcHNob3Q=",
+            "只存了地址、没存字节：这张贴纸会随地址过期而永久失效"
+        );
+    }
+
+    /// 地址已经过期、又取不到字节时，收藏必须失败——宁可不收，也不留一条
+    /// 以后必然发不出去的记录。
+    /// 变异：把失败分支改回「有地址就存」⇒ 本条红（会存进一条 url-only）。
+    #[tokio::test]
+    async fn collect_sticker_refuses_a_sticker_whose_image_is_already_gone() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        port.messages.insert(
+            1208296045,
+            serde_json::json!({
+                "message": [{
+                    "type": "image",
+                    "data": {"file": "gone", "url": "https://example.com/expired-400.png"}
+                }]
+            }),
+        );
+        let before = host.stickers.len();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_collect_sticker",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "messageId": "1208296045"
             }),
             1_793_000_000_000.0,
         )
