@@ -11,6 +11,7 @@ import {
   boxedIn,
   classifyFailure,
   digOutHop,
+  escalateToDigOut,
   pickKnownGood,
   recoveryFor,
   switchTo,
@@ -118,6 +119,18 @@ check(
 check('东边有一格空 → 没夹住', boxedIn(wallsOnly([[1, 0, 0]])) === false)
 check('只有头层东边通 → 没夹住', boxedIn(wallsOnly([[1, 1, 0]])) === false)
 check('不给判据就返回 false', boxedIn(null) === false && boxedIn('x') === false)
+
+// mineflayer 的原话带一个 the：以前的正则匹配不上，全部落到 unknown
+check('「No path to the goal!」→ 够不着', classifyFailure(new Error('No path to the goal!')) === UNREACHABLE)
+check('「no path」小写也认', classifyFailure('no path') === UNREACHABLE)
+
+// 原地失败也要认账：有一侧透气的竖井，几何判据看不出来
+check('原地失败 3 次 → 该挖出去', escalateToDigOut({ stuckFailures: 3 }) === true)
+check('原地失败 2 次 → 再试一次', escalateToDigOut({ stuckFailures: 2 }) === false)
+check('四面都是墙 → 第一次就挖', escalateToDigOut({ stuckFailures: 0, boxed: true }) === true)
+check('默认阈值是 3', escalateToDigOut({ stuckFailures: 3, threshold: undefined }) === true)
+check('可以自己定阈值', escalateToDigOut({ stuckFailures: 5, threshold: 5 }) === true)
+check('什么都不给也不崩', escalateToDigOut() === false)
 
 console.log(failed === 0 ? '\nrecover.js: 全部通过' : `\nrecover.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)

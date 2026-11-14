@@ -16,11 +16,31 @@ export const UNKNOWN = 'unknown'
 export function classifyFailure(error) {
   const text = String(error && error.message ? error.message : error || '')
   if (/周围找过了|附近没有|没有 oak|unknown block/.test(text)) return NO_TARGET
-  if (/够不着|走不到|noPath|path to goal|unreachable/.test(text)) return UNREACHABLE
+  // mineflayer 的原话是「No path to the goal!」，中间有个 the——以前的
+  // `path to goal` 匹配不上，于是全部落到 unknown，走的是 retry/switch，
+  // 而不是"够不着"那条路（线上日志里 cause=unknown 就是这么来的）。
+  if (/够不着|走不到|no ?path|path to (the )?goal|unreachable/i.test(text)) return UNREACHABLE
   if (/timeout|超时/.test(text)) return TIMEOUT
   if (/没有床|背包里没有|附近没有床|need|不能|睡不了/.test(text)) return ENV
   return UNKNOWN
 }
+
+/**
+ * 该不该改成"挖出去"。
+ *
+ * 两个信号任一成立就算：
+ * - `boxed`：四面墙的几何判据（最准，但看不见"只有一侧空、其实也出不去"）；
+ * - `stuckFailures`：连续几次移动类目标失败，而她的坐标几乎没动。
+ *
+ * 为什么要有第二条：2026-11-14 她卡在一条 1 格宽的竖井里，某一侧恰好有一格
+ * 空气，几何判据判 false，于是还在原地 retry/switch，日志里刷的全是
+ * `cause: unknown`。人一步没挪，这比"四面都是墙"更该认账。
+ */
+export function escalateToDigOut({ stuckFailures = 0, threshold = 3, boxed = false } = {}) {
+  if (boxed) return true
+  return Number(stuckFailures) >= Number(threshold)
+}
+
 
 /**
  * 下一次该怎么办。

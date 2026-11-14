@@ -19,7 +19,15 @@ import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } 
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
-import { ENCLOSED, boxedIn, classifyFailure, digOutHop, recoveryFor, switchTo } from './recover.js'
+import {
+  ENCLOSED,
+  boxedIn,
+  classifyFailure,
+  digOutHop,
+  escalateToDigOut,
+  recoveryFor,
+  switchTo,
+} from './recover.js'
 import { restAction, restUntil, shouldRest } from './rest.js'
 import { pickJunk } from './storage.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
@@ -1737,6 +1745,9 @@ let goal = null
 let lastGoalStepAt = 0
 let goalFailures = 0
 let exploreGiveupUntil = 0
+// 「原地失败」计数：连续几次移动失败但她几乎没挪窝，就说明不是路远，是出不去。
+let stuckAt = null
+let stuckStreak = 0
 
 function loadGoal() {
   try { return JSON.parse(fs.readFileSync(GOAL_FILE, 'utf8')) } catch { return null }
@@ -1851,6 +1862,10 @@ function withStandableY(goal) {
 function setGoal(next) {
   goal = next
   goalFailures = 0
+  // 换了新目标就重新数「原地失败」：判定针对的是"同一个目标原地卡住"，
+  // 不是"这一小时里她挪没挪窝"。
+  stuckStreak = 0
+  stuckAt = null
   if (goal) {
     goal.owner = true
     goal.stalled = false
@@ -2252,10 +2267,23 @@ async function goalTick() {
       failures: goalFailures,
     })
     console.error('GOAL_STEP_ERROR', goal ? goal.kind : '?', message, e && e.stack ? e.stack.split('\n')[1] : '')
+    // escape 自己的失败在它的分支里已经处理过（哪一跳没挖通就换下一跳），
+    // 这里再走一遍通用自救只会把 done 清零、原地重来。
+    if (goal && goal.kind === 'escape') {
+      note('escape_hop', false, { error: message })
+      return
+    }
+    // 「原地失败」：连续几次失败而坐标几乎没动，比"四面都是墙"更该认账——
+    // 她可能只有一侧有一格空气，几何判据看不出来，但一样一步都走不了。
+    const here = pos()
+    const moved = stuckAt ? Math.hypot(here.x - stuckAt.x, here.y - stuckAt.y, here.z - stuckAt.z) : Infinity
+    stuckStreak = moved < 1 ? stuckStreak + 1 : 1
+    stuckAt = here
     // 分类失败原因，按类自救：找不到就换方向、够不着就换目标、环境不满足就换活。
-    // 「被围住」和「路太远」错误串一模一样（都是 No path to the goal!），只能看
-    // 现场判断：四周加头顶都是实心，那就不是换个目标能解决的事。
-    const cause = sealedInside() ? ENCLOSED : classifyFailure(message)
+    // 「出不去」和「路太远」错误串一模一样（都是 No path to the goal!），只能看现场。
+    const cause = escalateToDigOut({ stuckFailures: stuckStreak, boxed: sealedInside() })
+      ? ENCLOSED
+      : classifyFailure(message)
     // explore 自己失败就收手：不然 switch → explore → timeout → switch 会无限刷
     // （22 分钟里 56 次自救、50 次都是 explore 超时）
     if (goal && goal.kind === 'explore' && (cause === 'timeout' || cause === 'unreachable')) {
