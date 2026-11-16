@@ -52,6 +52,25 @@ export function shouldFleeRanged({ hp, distance, ranged = false, maxDistance = 1
 }
 
 /**
+ * 现在算不算"被威胁"，威胁时应该打断正在进行的动作。
+ *
+ * 为什么单拎出来：reflex 以前是 `busy > 0 && health > 8` 就直接 return，于是她
+ * 一边寻路/砍树一边被僵尸贴着打、全程不还手也不跑。2026-11-16 的三次死亡里，
+ * 有两次僵尸已经贴到 0.9 / 2.7 格。
+ */
+export function isThreatened({
+  hp,
+  meleeDistance = Infinity,
+  shooterDistance = Infinity,
+  meleeRange = 3,
+  shooterRange = 16,
+  shooterHp = 16,
+}) {
+  if (Number.isFinite(meleeDistance) && meleeDistance <= meleeRange) return true
+  return Number.isFinite(shooterDistance) && hp <= shooterHp && shooterDistance <= shooterRange
+}
+
+/**
  * 自动反击（reflex）：贴脸才打，不追。
  *
  * `armed` 是"手里有没有剑/斧"。空手打僵尸是必死的：一拳 1 点伤害、僵尸 20 点血，

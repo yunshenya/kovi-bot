@@ -22,6 +22,7 @@ import {
   shouldReflexAttack,
   shouldReflexFlee,
   isRangedHostile,
+  isThreatened,
   shouldFleeRanged,
 } from './combat.js'
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
@@ -1639,10 +1640,24 @@ const attackBlacklist = new Map()
 
 async function reflex() {
   if (!bot || !bot.entity || !status.connected || eating) return
-  const emergency = bot.health <= 8
-  if (busy > 0 && !emergency) return
   const me = bot.entity
   const now = Date.now()
+  // 先把"身边有没有威胁"算出来，再决定要不要因为 busy 而跳过。
+  // 以前是 `busy > 0 && health > 8` 就直接 return，于是她一边寻路/砍树一边被
+  // 僵尸贴着打，全程不还手也不跑——2026-11-16 三次死亡里两次是僵尸在 0.9 格。
+  const nearest = bot.nearestEntity(
+    (e) => isHostile(e) && e.position.distanceTo(me.position) <= 8,
+  )
+  const dist = nearest ? nearest.position.distanceTo(me.position) : Infinity
+  // 远程怪同样要能打断：骷髅 16 格就放箭，不打断的话她还在砍树挨射。
+  const shooter = bot.nearestEntity(
+    (e) => isHostile(e) && isRangedHostile(e.name) && e.position.distanceTo(me.position) <= 16,
+  )
+  const shooterDist = shooter ? shooter.position.distanceTo(me.position) : Infinity
+  // 贴脸近战、或者被远程怪瞄着且血不多：都算威胁，要能打断正在进行的动作。
+  const threatened = isThreatened({ hp: bot.health, meleeDistance: dist, shooterDistance: shooterDist })
+  const emergency = bot.health <= 8 || threatened
+  if (busy > 0 && !emergency) return
 
   if (!eating && bot.food <= 16 && now - lastEatAt > 5000) {
     const food = bot.inventory.items().find((i) => FOOD_NAMES.has(i.name))
@@ -1663,12 +1678,9 @@ async function reflex() {
 
   // 远程怪先处理：骷髅 16 格就能放箭，而下面那段只扫 8 格内的怪，
   // 于是她站在那儿挨射、血一路掉到 4 都没反应（2026-11-16 实录）。
-  const shooter = bot.nearestEntity(
-    (e) => isHostile(e) && isRangedHostile(e.name) && e.position.distanceTo(me.position) <= 16,
-  )
   if (
     shooter &&
-    shouldFleeRanged({ hp: bot.health, distance: shooter.position.distanceTo(me.position), ranged: true })
+    shouldFleeRanged({ hp: bot.health, distance: shooterDist, ranged: true })
   ) {
     const dir = me.position.clone().minus(shooter.position)
     if (dir.length() > 0) dir.normalize()
@@ -1689,11 +1701,8 @@ async function reflex() {
     return
   }
 
-  const nearest = bot.nearestEntity(
-    (e) => isHostile(e) && e.position.distanceTo(me.position) <= 8,
-  )
+  // nearest / dist 在上面就算好了（要用来决定能不能因为 busy 跳过）。
   if (!nearest) return
-  const dist = nearest.position.distanceTo(me.position)
 
   // 低血先脱离：朝反方向跑一小段。
   const weapon = bestWeapon()

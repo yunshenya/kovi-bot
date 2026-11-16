@@ -11,6 +11,7 @@ import {
   shouldReflexAttack,
   shouldReflexFlee,
   isRangedHostile,
+  isThreatened,
   shouldFleeRanged,
 } from '../combat.js'
 
@@ -110,6 +111,14 @@ check('被骷髅 14 格瞄着、血 16 → 先躲', shouldFleeRanged({ hp: 16, d
 check('血 18 还能扛', shouldFleeRanged({ hp: 18, distance: 14, ranged: true }) === false)
 check('20 格外不用躲', shouldFleeRanged({ hp: 8, distance: 20, ranged: true }) === false)
 check('近战怪不走这条', shouldFleeRanged({ hp: 8, distance: 3, ranged: false }) === false)
+
+// 打断判定：贴脸近战、或被远程怪瞄着且血不多 —— 都该打断正在做的事
+check('僵尸贴到 2.7 格 → 算威胁', isThreatened({ hp: 20, meleeDistance: 2.7 }) === true)
+check('怪在 5 格外、血满 → 不算威胁', isThreatened({ hp: 20, meleeDistance: 5 }) === false)
+check('骷髅 14 格、血 16 → 算威胁', isThreatened({ hp: 16, shooterDistance: 14 }) === true)
+check('骷髅 14 格、血 18 → 可以继续干活', isThreatened({ hp: 18, shooterDistance: 14 }) === false)
+check('骷髅 20 格 → 够不着', isThreatened({ hp: 8, shooterDistance: 20 }) === false)
+check('身边没怪 → 不算威胁', isThreatened({ hp: 20 }) === false)
 
 console.log(failed === 0 ? '\ncombat.js: 全部通过' : `\ncombat.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)
