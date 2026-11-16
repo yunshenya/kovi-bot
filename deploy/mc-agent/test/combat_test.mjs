@@ -9,6 +9,7 @@ import {
   decideCombat,
   noteAttackFailure,
   shouldReflexAttack,
+  shouldReflexFlee,
 } from '../combat.js'
 
 let failed = 0
@@ -83,6 +84,20 @@ check('过期条目被清掉', !cleaning.has('a') && cleaning.has('b'), JSON.str
 check('reflex：血满贴脸才打', shouldReflexAttack({ hp: 20, distance: 2 }) === true)
 check('reflex：5 格外的怪不动手', shouldReflexAttack({ hp: 20, distance: 5 }) === false)
 check('reflex：血 8 不动手', shouldReflexAttack({ hp: 8, distance: 2 }) === false)
+
+// 空手：一拳 1 点，僵尸 20 点血、每 1.5 秒敲她 3–4 点 —— 空手对打必输
+check('reflex：空手血满也不打', shouldReflexAttack({ hp: 20, distance: 2, armed: false }) === false)
+check('reflex：空手血 18 也不打', shouldReflexAttack({ hp: 18, distance: 1.5, armed: false }) === false)
+check('reflex：默认算带武器（老行为不变）', shouldReflexAttack({ hp: 20, distance: 2 }) === true)
+
+// 逃不逃：带武器时血 ≤6 才跑，空手时门槛抬到 16
+check('逃：带武器血 5 贴脸 → 跑', shouldReflexFlee({ hp: 5, distance: 3 }) === true)
+check('逃：带武器血 12 贴脸 → 不跑（还能打）', shouldReflexFlee({ hp: 12, distance: 3 }) === false)
+check('逃：空手血 14 → 跑', shouldReflexFlee({ hp: 14, distance: 3, armed: false }) === true)
+check('逃：空手血 16 → 跑（门槛含等号）', shouldReflexFlee({ hp: 16, distance: 3, armed: false }) === true)
+check('逃：空手血 18 → 不跑', shouldReflexFlee({ hp: 18, distance: 3, armed: false }) === false)
+check('逃：怪在 8 格外的不用跑', shouldReflexFlee({ hp: 5, distance: 8, armed: false }) === false)
+check('逃：血量非法不误判', shouldReflexFlee({ hp: NaN, distance: 3 }) === false)
 
 console.log(failed === 0 ? '\ncombat.js: 全部通过' : `\ncombat.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)

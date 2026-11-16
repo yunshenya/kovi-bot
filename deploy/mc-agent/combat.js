@@ -33,9 +33,28 @@ export function decideCombat({ hp, distance, kind, targeted = false, blacklisted
   return IGNORE
 }
 
-/** 自动反击（reflex）：贴脸才打，不追。 */
-export function shouldReflexAttack({ hp, distance, maxDistance = 2.6, minHp = 10 }) {
+/**
+ * 自动反击（reflex）：贴脸才打，不追。
+ *
+ * `armed` 是"手里有没有剑/斧"。空手打僵尸是必死的：一拳 1 点伤害、僵尸 20 点血，
+ * 而它每 1.5 秒敲她 3–4 点。2026-11-14 到 16 的 365 次死亡里有 180 次，最后一个
+ * 动作就是空手 `reflex_fight`。
+ */
+export function shouldReflexAttack({ hp, distance, armed = true, maxDistance = 2.6, minHp = 10 }) {
+  if (!armed) return false
   return hp >= minHp && distance <= maxDistance
+}
+
+/**
+ * 该不该掉头跑。
+ *
+ * 有武器时只在血 ≤6 的时候跑（还能打就打完）；空手时门槛抬到 16：她 20 点血，
+ * 空手跟僵尸换血几乎必输，早点拉距离才有活路。
+ */
+export function shouldReflexFlee({ hp, distance, armed = true, maxDistance = 5, fleeHp = 6, unarmedFleeHp = 16 }) {
+  if (!Number.isFinite(hp) || !Number.isFinite(distance)) return false
+  if (distance > maxDistance) return false
+  return hp <= (armed ? fleeHp : unarmedFleeHp)
 }
 
 /**

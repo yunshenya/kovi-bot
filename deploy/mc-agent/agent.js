@@ -15,7 +15,13 @@ import { createSnapshot, renderFirstPerson } from './render.js'
 import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
 import { createTextureStore } from './textures.js'
 import { summarisePlayers } from './players.js'
-import { activeBlacklist, decideCombat, noteAttackFailure, shouldReflexAttack } from './combat.js'
+import {
+  activeBlacklist,
+  decideCombat,
+  noteAttackFailure,
+  shouldReflexAttack,
+  shouldReflexFlee,
+} from './combat.js'
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
 import { deathStreak, homeFromEnv, shelterGoal, shouldFlee } from './survive.js'
@@ -366,7 +372,20 @@ function connect() {
     lastEvent = { type: 'death', at: Date.now() }
     deaths.push(Date.now())
     if (deaths.length > 20) deaths.shift()
-    note('death', false, null)
+    // 记下死在哪、谁在打她、手里有没有家伙：以前这里只写一个 null，
+    // 365 次死亡全靠猜（2026-11-16 复盘时连"是不是空手"都要从背包倒推）。
+    let at = null
+    let hostile = null
+    let held = null
+    try {
+      at = pos()
+      held = bot.heldItem ? bot.heldItem.name : null
+      const target = bot.nearestEntity((e) => isHostile(e) && e.position)
+      if (target) {
+        hostile = { name: target.name, distance: Math.round(target.position.distanceTo(bot.entity.position) * 10) / 10 }
+      }
+    } catch {}
+    note('death', false, { at, held, hostile })
   })
   bot.on('kicked', (reason) => {
     status.connected = false
@@ -852,8 +871,16 @@ async function giveTo(playerName, itemName, count) {
 }
 
 async function sleepInBed() {
-  const bed = bot.findBlock({ matching: bedBlockIds(), maxDistance: 16 })
-  if (!bed) throw new Error('附近没有床')
+  let bed = bot.findBlock({ matching: bedBlockIds(), maxDistance: 16 })
+  if (!bed) {
+    // 她背包里常备床（两张 white_bed），但以前从来不放下来，于是每条「睡觉」
+    // 都变成 `附近没有床` 失败——夜里就这么空着手在野外跟僵尸耗。
+    const item = bot.inventory.items().find((i) => i.name.endsWith('_bed'))
+    if (!item) throw new Error('附近没有床，背包里也没有')
+    bed = await placeBlockItem(item.name)
+    if (!bed) throw new Error('附近没有床，床也没地方放')
+    note('bed_placed', true, { bed: bed.name, at: { x: bed.position.x, y: bed.position.y, z: bed.position.z } })
+  }
   await goNear(bed.position, 2)
   await withTimeout(bot.sleep(bed), 20000, 'sleep')
   return { sleeping: true, bed: bed.name }
@@ -1633,7 +1660,11 @@ async function reflex() {
   const dist = nearest.position.distanceTo(me.position)
 
   // 低血先脱离：朝反方向跑一小段。
-  if (bot.health <= 6 && dist <= 5) {
+  const weapon = bestWeapon()
+  const armed = Boolean(weapon)
+  // 血少、或者手里没剑：先脱离。空手跟僵尸换血是必输的——线上 365 次死亡里
+  // 180 次最后一个动作就是空手贴脸 `reflex_fight`。
+  if (shouldReflexFlee({ hp: bot.health, distance: dist, armed })) {
     const dir = me.position.clone().minus(nearest.position)
     if (dir.length() > 0) dir.normalize()
     const away = me.position.clone().plus(dir.scaled(4))
@@ -1644,7 +1675,7 @@ async function reflex() {
     setTimeout(() => { try { bot.clearControlStates() } catch {} }, 1200)
     if (now - lastReflexLog > 8000) {
       lastReflexLog = now
-      note('reflex_flee', true, { health: bot.health, target: nearest.name })
+      note('reflex_flee', true, { health: bot.health, target: nearest.name, armed })
     }
     return
   }
@@ -1652,12 +1683,11 @@ async function reflex() {
   activeBlacklist(attackBlacklist, now)
   const blacklisted = attackBlacklist.has(nearest.name)
   if (
-    shouldReflexAttack({ hp: bot.health, distance: dist }) &&
+    shouldReflexAttack({ hp: bot.health, distance: dist, armed }) &&
     !blacklisted &&
     now - lastAttackAt > 550
   ) {
     lastAttackAt = now
-    const weapon = bestWeapon()
     try {
       if (weapon && (!bot.heldItem || bot.heldItem.name !== weapon.name)) {
         await bot.equip(weapon, 'hand')
@@ -1666,7 +1696,7 @@ async function reflex() {
     try { bot.attack(nearest) } catch {}
     if (now - lastReflexLog > 10000) {
       lastReflexLog = now
-      note('reflex_fight', true, { target: nearest.name, health: bot.health })
+      note('reflex_fight', true, { target: nearest.name, health: bot.health, weapon: weapon ? weapon.name : '空手' })
     }
   }
 }
