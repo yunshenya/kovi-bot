@@ -10,6 +10,8 @@ import {
   noteAttackFailure,
   shouldReflexAttack,
   shouldReflexFlee,
+  isRangedHostile,
+  shouldFleeRanged,
 } from '../combat.js'
 
 let failed = 0
@@ -98,6 +100,16 @@ check('逃：空手血 16 → 跑（门槛含等号）', shouldReflexFlee({ hp: 
 check('逃：空手血 18 → 不跑', shouldReflexFlee({ hp: 18, distance: 3, armed: false }) === false)
 check('逃：怪在 8 格外的不用跑', shouldReflexFlee({ hp: 5, distance: 8, armed: false }) === false)
 check('逃：血量非法不误判', shouldReflexFlee({ hp: NaN, distance: 3 }) === false)
+
+// 远程怪：骷髅 16 格就能放箭，而近战判定只看 8 格
+check('骷髅算远程', isRangedHostile('skeleton') === true)
+check('带命名空间也认', isRangedHostile('minecraft:stray') === true)
+check('僵尸不是远程', isRangedHostile('zombie') === false)
+check('空名字不崩', isRangedHostile('') === false && isRangedHostile(null) === false)
+check('被骷髅 14 格瞄着、血 16 → 先躲', shouldFleeRanged({ hp: 16, distance: 14, ranged: true }) === true)
+check('血 18 还能扛', shouldFleeRanged({ hp: 18, distance: 14, ranged: true }) === false)
+check('20 格外不用躲', shouldFleeRanged({ hp: 8, distance: 20, ranged: true }) === false)
+check('近战怪不走这条', shouldFleeRanged({ hp: 8, distance: 3, ranged: false }) === false)
 
 console.log(failed === 0 ? '\ncombat.js: 全部通过' : `\ncombat.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)

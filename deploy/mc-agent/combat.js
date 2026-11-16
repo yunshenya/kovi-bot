@@ -34,6 +34,24 @@ export function decideCombat({ hp, distance, kind, targeted = false, blacklisted
 }
 
 /**
+ * 会远程打的敌对生物。它们能在十几格外放箭，而 reflex 只扫 8 格内的怪——
+ * 2026-11-16 她血从 20 掉到 4 却一直「站着不动」，就是被视野外十几格的骷髅
+ * 当靶子射，近战判定完全没看见。
+ */
+export const RANGED_HOSTILES = new Set(['skeleton', 'stray', 'bogged', 'pillager', 'blaze', 'witch'])
+
+export function isRangedHostile(name) {
+  return RANGED_HOSTILES.has(String(name || '').replace(/^minecraft:/, ''))
+}
+
+/** 被远程怪盯上、血又不多：先离开这条射线。 */
+export function shouldFleeRanged({ hp, distance, ranged = false, maxDistance = 16, fleeHp = 16 }) {
+  if (!ranged) return false
+  if (!Number.isFinite(hp) || !Number.isFinite(distance)) return false
+  return hp <= fleeHp && distance <= maxDistance
+}
+
+/**
  * 自动反击（reflex）：贴脸才打，不追。
  *
  * `armed` 是"手里有没有剑/斧"。空手打僵尸是必死的：一拳 1 点伤害、僵尸 20 点血，

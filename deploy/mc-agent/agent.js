@@ -21,6 +21,8 @@ import {
   noteAttackFailure,
   shouldReflexAttack,
   shouldReflexFlee,
+  isRangedHostile,
+  shouldFleeRanged,
 } from './combat.js'
 import { pickStandableY, roamTarget, shouldKeepRoaming } from './roam.js'
 import { goalFromIdleChoice, chooseIdleGoal } from './autopilot.js'
@@ -1657,6 +1659,34 @@ async function reflex() {
       }
       return
     }
+  }
+
+  // 远程怪先处理：骷髅 16 格就能放箭，而下面那段只扫 8 格内的怪，
+  // 于是她站在那儿挨射、血一路掉到 4 都没反应（2026-11-16 实录）。
+  const shooter = bot.nearestEntity(
+    (e) => isHostile(e) && isRangedHostile(e.name) && e.position.distanceTo(me.position) <= 16,
+  )
+  if (
+    shooter &&
+    shouldFleeRanged({ hp: bot.health, distance: shooter.position.distanceTo(me.position), ranged: true })
+  ) {
+    const dir = me.position.clone().minus(shooter.position)
+    if (dir.length() > 0) dir.normalize()
+    const away = me.position.clone().plus(dir.scaled(6))
+    try { await bot.lookAt(away) } catch {}
+    bot.setControlState('forward', true)
+    bot.setControlState('sprint', true)
+    setTimeout(() => { try { bot.clearControlStates() } catch {} }, 1500)
+    if (now - lastReflexLog > 8000) {
+      lastReflexLog = now
+      note('reflex_flee', true, {
+        target: shooter.name,
+        ranged: true,
+        health: bot.health,
+        distance: Math.round(shooter.position.distanceTo(me.position) * 10) / 10,
+      })
+    }
+    return
   }
 
   const nearest = bot.nearestEntity(
