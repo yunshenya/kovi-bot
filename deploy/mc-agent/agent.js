@@ -694,7 +694,13 @@ async function pathWithDigging(x, y, z) {
 async function craftItem(name, count) {
   const item = itemId(name)
   if (!item) throw new Error('不认识的物品：' + name)
-  const table = findNear('crafting_table', 16)
+  let table = findNear('crafting_table', 16)
+  if (!table && inventoryItem('crafting_table')) {
+    // 背包里带着工作台就先放一张。以前这里只找"地上已经摆着的"，于是她明明
+    // 背着 3 张工作台，所有 3×3 配方（剑、箱子、镐）全都做不了，报
+    // 「需要工作台，但附近 16 格内没有」——剑就是这么一直没做出来的。
+    table = await placeBlockItem('crafting_table')
+  }
   const recipes = bot.recipesFor(item.id, null, 1, table || null)
   const fallback = recipes.length ? recipes : bot.recipesFor(item.id, null, 1, null)
   if (!fallback.length) throw new Error('合成不了 ' + name + '：材料不够，或需要工作台')

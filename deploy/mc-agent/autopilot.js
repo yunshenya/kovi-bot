@@ -7,6 +7,7 @@
 // 输入只读 summary() 里已经有的东西，输出是 goal 的形状（和 mc_bot_goal 一致）。
 
 const WOOD = ['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log']
+const PLANKS = ['oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks']
 const FOOD = ['bread', 'cooked_beef', 'cooked_porkchop', 'apple', 'carrot', 'baked_potato', 'cooked_chicken']
 
 function countOf(inventory, names) {
@@ -39,6 +40,16 @@ export function chooseIdleGoal({ state, seed } = {}) {
   // 天黑又没活干：有床就去睡（活着比多砍两棵树重要）
   if (night && hasBed && hp > 6) {
     return { kind: 'sleep', note: '天黑了，先去睡一觉' }
+  }
+  // 手里没武器：材料够就做一把木剑。空手跟僵尸换血是必输的——2026-11-13~16 的
+  // 365 次死亡里 180 次最后一个动作是空手 reflex_fight。
+  // 只做"现在就能做完"的那一步：木板/木棍不齐就不在这里绕，交给下面的攒建材、
+  // 弄吃的这些正经活（否则这条规则会把所有别的目标都顶掉）。
+  const hasWeapon = inventory.some((item) =>
+    /_(sword|axe)$/.test(String(item && item.name ? item.name : '').replace(/^minecraft:/, '')),
+  )
+  if (hp > 6 && !hasWeapon && countOf(inventory, PLANKS) >= 2 && countOf(inventory, ['stick']) >= 1) {
+    return { kind: 'craft', item: 'wooden_sword', count: 1, note: '手上没武器，先做把木剑' }
   }
   // 空手：先攒建材，这是所有建造的前提。
   // 一次只要 6 个：做完就能立刻换花样（实测一次要 16 个的话，10 分钟只有 4 个动作，

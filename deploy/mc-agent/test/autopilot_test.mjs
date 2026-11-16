@@ -38,6 +38,18 @@ const wood = chooseIdleGoal({ state: { ...day, inventory: inv([['oak_log', 32]])
 check('木头够了就探索', wood.kind === 'explore', JSON.stringify(wood))
 check('探索有方向和 40 格', Boolean(wood.direction) && wood.distance === 40, JSON.stringify(wood))
 
+// 空手但木板/木棍齐了：先做把木剑（线上 365 次死亡里 180 次是空手硬打）
+const swordless = chooseIdleGoal({
+  state: { ...day, inventory: inv([['oak_log', 32], ['oak_planks', 8], ['stick', 4]]) },
+})
+check('空手有材料 → 先做木剑', swordless.kind === 'craft' && swordless.item === 'wooden_sword', JSON.stringify(swordless))
+const armed = chooseIdleGoal({
+  state: { ...day, inventory: inv([['oak_log', 32], ['oak_planks', 8], ['stick', 4], ['stone_sword', 1]]) },
+})
+check('已经有剑 → 不再做', armed.kind === 'explore', JSON.stringify(armed))
+const noStick = chooseIdleGoal({ state: { ...day, inventory: inv([['oak_log', 32], ['oak_planks', 8]]) } })
+check('材料不齐就不抢别的活', noStick.kind === 'explore', JSON.stringify(noStick))
+
 // 探索方向会随 seed 变（不是永远往北）
 const dirs = [0, 1, 2, 3].map((seed) => chooseIdleGoal({ state: { ...day, inventory: inv([['oak_log', 32]]) }, seed }).direction)
 check('四个方向都能挑到', new Set(dirs).size === 4, dirs.join(','))
