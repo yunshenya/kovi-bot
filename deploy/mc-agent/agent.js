@@ -611,6 +611,12 @@ async function goNear(point, range = 3) {
   // 对寻路器来说是"不可站立的位置"，GoalNear 会在里面空转直到 thinkTimeout。
   const gap = bot.entity.position.distanceTo(target)
   if (gap <= Math.max(1, range - 0.5)) return
+  // 比 searchRadius（96）还远两倍以上的目标，A* 结构上就规划不出来：
+  // 线上她收到"回家"这类 335 格外的 goto，改 90 秒预算后也只是把 20 秒的
+  // 白等拉长到 90 秒（走了 0.2–3.7 格）。这种直接判死，让脑子分几段走。
+  if (gap > MAX_WALK_GAP) {
+    throw new Error('目标太远（直线 ' + Math.round(gap) + ' 格，单次寻路上限 ' + MAX_WALK_GAP + '），先分几段走')
+  }
   // 20 秒只够走 60–70 格。线上那颗脑子会下 335 格外的 goto（"回家"），
   // 用固定 20 秒等于每次都必然超时——2026-11-17 的诊断里就是
   // `目标准星 34,66,-288；出发 -21,76,43；还差 334.8 格`。
@@ -2237,6 +2243,9 @@ async function stepFarm(g) {
   saveGoal(goal)
 }
 
+// 单次寻路能接受的直线距离上限：searchRadius（96）的两倍。
+const MAX_WALK_GAP = 192
+
 // goalTick 由 setInterval 每 2.5 秒调一次，但它自己会 await 一个可能几十秒
 // 的步骤（寻路 + 放置）。没有这道门，下一步会在上一步还没结束时开跑，两个
 // goto 互相 cancel —— 线上表现就是 "The goal was changed before it could be
@@ -2312,10 +2321,16 @@ async function digOutTunnel({
     const block = bot.blockAt(new Vec3(Math.floor(at.x) + dx, Math.floor(at.y) + up, Math.floor(at.z) + dz))
     return Boolean(block) && block.boundingBox === 'block'
   }
+  // 方向在整个 attempt 里只挑一次。以前每步都重新挑，于是刚挖开的那一侧
+  // "要挖的方块数"变成 0、反而成了最省的一面，她下一步就掉头往回走——
+  // 线上表现为 x 在 -5.7 / -4.3 之间来回跳、16 跳全废（2026-11-17 13:54）。
+  let dir = null
   for (let step = 0; step < maxSteps; step++) {
     if (escaped()) return { out: true, steps: step }
-    const dir = pickTunnelDirection({ solidCount: (dx, dz) => Number(solidAt(dx, dz, 0)) + Number(solidAt(dx, dz, 1)) })
-    if (!dir) return { out: false, reason: '没有可挖的方向' }
+    if (!dir) {
+      dir = pickTunnelDirection({ solidCount: (dx, dz) => Number(solidAt(dx, dz, 0)) + Number(solidAt(dx, dz, 1)) })
+      if (!dir) return { out: false, reason: '没有可挖的方向' }
+    }
     // 先头后脚：先开上面一格，免得挖脚时头顶那块掉下来/挡视线。
     for (const up of [1, 0]) {
       const at = bot.entity.position

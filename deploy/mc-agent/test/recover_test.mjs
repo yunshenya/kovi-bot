@@ -118,6 +118,7 @@ check('「no path」小写也认', classifyFailure('no path') === UNREACHABLE)
 
 // 原地失败也要认账：有一侧透气的竖井，几何判据看不出来
 check('原地失败 3 次 → 该挖出去', escalateToDigOut({ stuckFailures: 3 }) === true)
+check('目标太远归到「够不着」（换目标而不是干等）', classifyFailure(new Error('目标太远（直线 335 格，单次寻路上限 192），先分几段走')) === UNREACHABLE)
 check('原地失败 2 次 → 再试一次', escalateToDigOut({ stuckFailures: 2 }) === false)
 check('四面都是墙 → 第一次就挖', escalateToDigOut({ stuckFailures: 0, boxed: true }) === true)
 check('默认阈值是 3', escalateToDigOut({ stuckFailures: 3, threshold: undefined }) === true)

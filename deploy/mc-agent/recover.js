@@ -19,7 +19,7 @@ export function classifyFailure(error) {
   // mineflayer 的原话是「No path to the goal!」，中间有个 the——以前的
   // `path to goal` 匹配不上，于是全部落到 unknown，走的是 retry/switch，
   // 而不是"够不着"那条路（线上日志里 cause=unknown 就是这么来的）。
-  if (/够不着|走不到|no ?path|path to (the )?goal|unreachable/i.test(text)) return UNREACHABLE
+  if (/够不着|走不到|太远|no ?path|path to (the )?goal|unreachable/i.test(text)) return UNREACHABLE
   if (/timeout|超时/.test(text)) return TIMEOUT
   if (/没有床|背包里没有|附近没有床|need|不能|睡不了/.test(text)) return ENV
   return UNKNOWN
