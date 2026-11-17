@@ -2270,7 +2270,17 @@ async function stepCraftGoal(g) {
 
 async function stepGotoGoal(g) {
   const kind = g.kind
+  const from = pos()
+  const far = from ? Math.hypot(g.x - from.x, g.z - from.z) : 0
   await goNear({ x: g.x, y: g.y, z: g.z }, 3)
+  // "走过去了"要看位移，不能只看 goNear 返回：2026-11-17 21:48 线上连着几条
+  // explore 目标 1 秒内 goal_done，但她一格没动（卡在坑里，寻路直接 noPath，
+  // 而 goNear 在"已经在范围内"时会早退）。假完成会绕过失败计数，自救永远不触发。
+  const after = pos()
+  const moved = from && after ? Math.hypot(after.x - from.x, after.z - from.z) : 0
+  if (far > 3 && moved < 1) {
+    throw new Error('原地没动（目标 ' + g.x + ',' + g.y + ',' + g.z + '，还差 ' + Math.round(far) + ' 格）')
+  }
   goal = null
   saveGoal(null)
   note('goal_done', true, { kind })
@@ -2292,14 +2302,18 @@ async function stepGotoGoal(g) {
  * 直到 `sealedInside()` 为假、走出 maxSteps、或遇到挖不动/岩浆水。整段有时限，
  * 不会再出现"一跳 88 秒"。
  */
-async function digOutTunnel({ maxSteps = ESCAPE_TUNNEL_STEPS, perBlockMs = ESCAPE_DIG_MS } = {}) {
+async function digOutTunnel({
+  maxSteps = ESCAPE_TUNNEL_STEPS,
+  perBlockMs = ESCAPE_DIG_MS,
+  escaped = () => !sealedInside(),
+} = {}) {
   const solidAt = (dx, dz, up) => {
     const at = bot.entity.position
     const block = bot.blockAt(new Vec3(Math.floor(at.x) + dx, Math.floor(at.y) + up, Math.floor(at.z) + dz))
     return Boolean(block) && block.boundingBox === 'block'
   }
   for (let step = 0; step < maxSteps; step++) {
-    if (!sealedInside()) return { out: true, steps: step }
+    if (escaped()) return { out: true, steps: step }
     const dir = pickTunnelDirection({ solidCount: (dx, dz) => Number(solidAt(dx, dz, 0)) + Number(solidAt(dx, dz, 1)) })
     if (!dir) return { out: false, reason: '没有可挖的方向' }
     // 先头后脚：先开上面一格，免得挖脚时头顶那块掉下来/挡视线。
@@ -2323,7 +2337,7 @@ async function digOutTunnel({ maxSteps = ESCAPE_TUNNEL_STEPS, perBlockMs = ESCAP
     await new Promise((r) => setTimeout(r, 700))
     bot.setControlState('forward', false)
   }
-  return { out: !sealedInside(), steps: maxSteps }
+  return { out: escaped(), steps: maxSteps }
 }
 
 async function stepEscapeGoal(g) {
@@ -2333,7 +2347,12 @@ async function stepEscapeGoal(g) {
   // 也会触发自救（stuckStreak ≥ 3），于是站在草地上的她照样带着一个 escape
   // 目标一跳接一跳地挖（线上 done 到了 8，每跳 88 秒），僵尸就在旁边把她反复打死
   // ——2026-11-17 21:04 那串 8 秒三次死亡就是这么来的。
-  if (!sealedInside()) {
+  // stuck：连续几次移动失败、一步没挪动。她可能"有空气但走不出去"（1 格宽竖井
+  // 带一侧空腔），几何判据 sealedInside() 判不出来——2026-11-17 21:48 线上就是
+  // 这种坑：四个方向 debug_path 全 noPath，但 escape 一进来就被判 not_sealed。
+  const stuck = g.stuck === true
+  const start = pos()
+  if (!stuck && !sealedInside()) {
     const hops = Number(g.done || 0)
     goal = null
     saveGoal(null)
@@ -2349,8 +2368,14 @@ async function stepEscapeGoal(g) {
     note('escape_giveup', true, { hops })
     return true
   }
-  const before = pos()
-  const result = await digOutTunnel()
+  const before = start
+  const escaped = stuck
+    ? () => {
+        const now = pos()
+        return Boolean(now && start) && Math.hypot(now.x - start.x, now.z - start.z) > 2
+      }
+    : () => !sealedInside()
+  const result = await digOutTunnel({ escaped })
   if (result.out) {
     const hops = Number(g.done || 0) + 1
     goal = null
@@ -2532,7 +2557,7 @@ async function goalTick() {
     // 但如果她这一趟一格都没挪动，那就不是"逛累了"，是出不去：直接改成挖出去。
     if (goal && goal.kind === 'explore' && (cause === 'timeout' || cause === 'unreachable')) {
       if (noMove) {
-        goal = { kind: 'escape', note: '原地一步没动，自己挖出去', done: 0 }
+        goal = { kind: 'escape', note: '原地一步没动，自己挖出去', done: 0, stuck: true }
         goalFailures = 0
         saveGoal(goal)
         setActivity('一步都走不动，自己挖出去')
@@ -2557,7 +2582,7 @@ async function goalTick() {
     note('goal_recover', true, { cause, action: verdict.action, reason: verdict.reason })
     if (verdict.action === 'dig_out') {
       // 被石头围住：改成一个"往上挖"的目标，由 step 一跳一跳执行。
-      goal = { kind: 'escape', note: '被石头围住了，自己挖出去', done: 0 }
+      goal = { kind: 'escape', note: '被石头围住了，自己挖出去', done: 0, stuck: true }
       goalFailures = 0
       saveGoal(goal)
       setActivity('被石头围住了，自己挖出去')
