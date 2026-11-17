@@ -9,7 +9,6 @@ dns.setDefaultResultOrder('ipv4first')
 import mineflayer from 'mineflayer'
 import pathfinderPkg from 'mineflayer-pathfinder'
 const { pathfinder, Movements, goals } = pathfinderPkg
-import collectBlockPkg from 'mineflayer-collectblock'
 import { createBrain } from './tick.js'
 import { createSnapshot, renderFirstPerson } from './render.js'
 import { closeViewer, viewerScreenshot, viewerStatus } from './viewer.js'
@@ -52,7 +51,6 @@ import {
   createCanvas,
   shade,
 } from './map.js'
-const collectBlock = collectBlockPkg.plugin || collectBlockPkg.default || collectBlockPkg
 
 const HOST = process.env.MC_HOST || 'minecraft.yunshen.life'
 const PORT = Number(process.env.MC_PORT || 25565)
@@ -344,7 +342,6 @@ function connect() {
     onMsaCode: (d) => console.log('DEVICE_CODE_URL', d.verification_uri, 'DEVICE_CODE', d.user_code),
   })
   bot.loadPlugin(pathfinder)
-  bot.loadPlugin(collectBlock)
 
   bot.once('login', () => {
     status.connected = true
@@ -1198,7 +1195,9 @@ async function doActionInner(body) {
       for (const p of found) {
         const b = bot.blockAt(p)
         if (!b) continue
-        await withTimeout(bot.collectBlock.collect(b, { ignoreNoPath: true }), 30000, 'mine')
+        // 和 gather 一样绕开 collectBlock：它自己会再算一次路，是堆炸掉的主嫌。
+        await goNear(b.position, 2)
+        await withTimeout(bot.dig(b), 20000, 'mine')
         dug.push({ x: p.x, y: p.y, z: p.z, name: b.name })
         if (dug.length >= count) break
       }
@@ -2094,14 +2093,13 @@ async function stepGather(g) {
     if (!block) continue
     busy++
     try {
-      await withPathLock(async () => {
-        await withTimeout(
-          bot.collectBlock.collect(block, { ignoreNoPath: true }),
-          20000,
-          'goal-gather',
-          stopPathing,
-        )
-      })
+      // 不再用 mineflayer-collectblock：它内部会自己再算一次路
+      // （GoalLookAtBlock），而那条路径是进服后把堆从 46M 冲到 1.79G 的
+      // 主要嫌疑（2026-11-17 21:31 再加 searchRadius 之后仍连崩四次）。
+      // 这里只做两件事：走到够得着的位置（goNear 自带带距离预算的寻路），挖掉。
+      await goNear(block.position, 2)
+      if (!bot.canDigBlock(block)) throw new Error('挖不了 ' + block.name)
+      await withTimeout(bot.dig(block), 20000, 'goal-dig')
       g.done = (g.done || 0) + 1
       if (g.done >= (g.count || 16)) {
         const done = g.done
@@ -2681,11 +2679,6 @@ setInterval(() => {
     'goal=' + (goal ? goal.kind : 'none'),
     'at=' + JSON.stringify(pos()),
   )
-  try {
-    if (bot && bot.collectBlock && typeof bot.collectBlock.cancelTask === 'function') {
-      bot.collectBlock.cancelTask(() => {})
-    }
-  } catch {}
   try { stopPathing() } catch {}
 }, 1000).unref()
 // 决策引擎：只按节奏问那颗脑子「现在做什么」，以及在真的发生了什么时立刻问。
