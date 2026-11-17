@@ -1,7 +1,7 @@
 // 休息：不能一直玩。
 //
 // 跑法：node deploy/mc-agent/test/rest_test.mjs
-import { ACTIVE_GOALS, ACTIVE_MS, REST_MS, isNight, restAction, restUntil, shouldRest } from '../rest.js'
+import { ACTIVE_GOALS, ACTIVE_MS, REST_MS, canSleep, isNight, restAction, restUntil, shouldRest } from '../rest.js'
 
 let failed = 0
 function check(name, ok, detail) {
@@ -37,6 +37,18 @@ check('脏输入不算夜晚', isNight('x') === false && isNight(undefined) === 
 check('夜里有床就睡', restAction({ timeOfDay: 15000, hasBed: true }).kind === 'sleep')
 check('夜里没床就站着歇', restAction({ timeOfDay: 15000, hasBed: false }).kind === 'idle')
 check('白天都站着歇', restAction({ timeOfDay: 1000, hasBed: true }).kind === 'idle')
+
+// 能不能睡：原版只认夜里（12542–23460）和雷雨。白天去点床，服务端不回 sleep，
+// mineflayer 等 3 秒抛 `bot is not sleeping`（线上 19 次 sleep 失败的主要来源）。
+check('白天点了也没用 → 不许睡', canSleep({ timeOfDay: 1000 }) === false)
+check('正午 → 不许睡', canSleep({ timeOfDay: 6000 }) === false)
+check('日落边界 12542 开始能睡', canSleep({ timeOfDay: 12542 }) === true)
+check('深夜 → 能睡', canSleep({ timeOfDay: 18000 }) === true)
+check('日出边界 23460 还能睡', canSleep({ timeOfDay: 23460 }) === true)
+check('23461 已经醒来 → 不许睡', canSleep({ timeOfDay: 23461 }) === false)
+check('雷雨天白天也能睡', canSleep({ timeOfDay: 1000, thunder: true }) === true)
+check('时间戳超出一圈也按环形算（24500 等于 500，白天）', canSleep({ timeOfDay: 24500 }) === false)
+check('脏输入不许睡（宁可不动手，也不白等 3 秒）', canSleep({ timeOfDay: 'x' }) === false && canSleep({}) === false)
 
 console.log(failed === 0 ? '\nrest.js: 全部通过' : `\nrest.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)

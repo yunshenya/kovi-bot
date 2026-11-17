@@ -38,7 +38,7 @@ import {
   recoveryFor,
   switchTo,
 } from './recover.js'
-import { restAction, restUntil, shouldRest } from './rest.js'
+import { canSleep, restAction, restUntil, shouldRest } from './rest.js'
 import { pickJunk } from './storage.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
 import { createPlan, describePlan, markDone, markFailed, nextStep, planFinished } from './plan.js'
@@ -610,7 +610,25 @@ async function goNear(point, range = 3) {
   await withPathLock(async () => {
     resetMovements()
     const goal = new goals.GoalNear(target.x, target.y, target.z, range)
-    await withTimeout(bot.pathfinder.goto(goal), 20000, 'go-near', stopPathing)
+    const from = pos()
+    try {
+      await withTimeout(bot.pathfinder.goto(goal), 20000, 'go-near', stopPathing)
+    } catch (e) {
+      // 超时只说"20 秒没走到"，看不出是路太远还是根本没在动：线上 381 次
+      // go-near 超时全是这一句，排查时只能猜。把目标、出发点、实际挪了多少、
+      // 还差多远写进错误串（classifyFailure 仍按 "timeout" 归类）。
+      const at = pos()
+      // 断线时 pos() 会给 null：只退化成"目标 + 位置没拿到"，别让诊断本身抛错。
+      const detail =
+        at && from
+          ? `目标准星 ${target.x},${target.y},${target.z}；` +
+            `出发 ${Math.round(from.x)},${Math.round(from.y)},${Math.round(from.z)}；` +
+            `走了 ${Math.round(Math.hypot(at.x - from.x, at.y - from.y, at.z - from.z) * 10) / 10} 格；` +
+            `还差 ${Math.round(Math.hypot(target.x - at.x, target.y - at.y, target.z - at.z) * 10) / 10} 格`
+          : `目标准星 ${target.x},${target.y},${target.z}（当时拿不到她的位置）`
+      const message = e && e.message ? e.message : String(e)
+      throw new Error(`${message}（${detail}）`)
+    }
   })
 }
 
@@ -880,7 +898,21 @@ async function giveTo(playerName, itemName, count) {
   return { gave: itemName, count: n, to: playerName }
 }
 
+/**
+ * 现在这张床能不能睡。白天点床服务端不理，mineflayer 只会等 3 秒再抛
+ * `bot is not sleeping`——线上 19 次 sleep 失败里大部分就是这么白等的。
+ */
+function canSleepNow() {
+  if (!bot || !bot.time) return true
+  return canSleep({ timeOfDay: bot.time.timeOfDay, thunder: Boolean(bot.thunderState > 0) })
+}
+
 async function sleepInBed() {
+  if (!canSleepNow()) {
+    // 明确说"现在睡不了"（classifyFailure 把「睡不了」归 ENV），
+    // 直接换别的活，而不是白等 3 秒再记一次失败。
+    throw new Error('现在是白天，睡不了，等天黑或雷雨')
+  }
   let bed = bot.findBlock({ matching: bedBlockIds(), maxDistance: 16 })
   if (!bed) {
     // 她背包里常备床（两张 white_bed），但以前从来不放下来，于是每条「睡觉」
@@ -2152,6 +2184,100 @@ async function stepFarm(g) {
 // completed!" 和 "go-near timeout"，一步都做不成。
 let goalStepping = false
 
+// ── 计划/目标里的「一步」──────────────────────────────────────────────
+// 这几个种类只有"一整步"的动作，和 stepGather/stepBuild 那类逐次推进的
+// 采集目标不同：成功就把 goal 清掉。抽成函数是为了让「执行器认识哪些种类」
+// 只有一份清单（下面的 GOAL_STEPS）——启动时校验 goal.json 也读它。
+// 以前那份 KNOWN_GOAL_KINDS 是另抄的四个种类，于是执行器自己写的 escape
+// 目标在重启后被当成"旧版本残留"丢掉（线上 `GOAL_DROPPED 不支持的目标类型 escape`）。
+
+/** 睡觉：和 mc_bot_sleep 动作走同一份实现（找任意 *_bed、没床就从背包放）。 */
+async function stepSleepGoal() {
+  await sleepInBed()
+  goal = null
+  saveGoal(null)
+  note('goal_done', true, { kind: 'sleep' })
+}
+
+async function stepCraftGoal(g) {
+  // item 要在清 goal 之前取：先 `goal = null` 再读 `goal.item` 会抛
+  // "Cannot read properties of null (reading 'item')"，把一次成功的合成记成失败。
+  const item = g.item
+  await doAction({ action: 'craft', args: { item, count: g.count } })
+  goal = null
+  saveGoal(null)
+  note('goal_done', true, { kind: 'craft', item })
+}
+
+async function stepGotoGoal(g) {
+  const kind = g.kind
+  await goNear({ x: g.x, y: g.y, z: g.z }, 3)
+  goal = null
+  saveGoal(null)
+  note('goal_done', true, { kind })
+}
+
+/**
+ * 被围住时的自救：一跳 5 格往上挖。不一次挖到地表——实测直接 tunnel 到
+ * 40 格高的地表连试两次都是 `tunnel timeout after 88000ms`，而 5 格一跳
+ * 一跳一个准（12 跳从 y=7 挖到 y=41）。
+ *
+ * 返回 true 表示"这一轮到此为止"（放弃 / 这一跳失败 / 已经爬出来）：
+ * 这些分支以前是直接 `return`，跳过 goalTick 里 catch 之后的通用自救，
+ * 否则会把 done 清零、原地重来。
+ */
+async function stepEscapeGoal(g) {
+  const hop = g.done < MAX_ESCAPE_HOPS ? digOutHop({ position: bot.entity.position }) : null
+  if (!hop) {
+    const hops = Number(g.done || 0)
+    goal = null
+    saveGoal(null)
+    setActivity('挖了半天还在石头里，先歇会儿')
+    note('escape_giveup', true, { hops })
+    return true
+  }
+  const before = pos()
+  try {
+    await pathWithDigging(hop.x, hop.y, hop.z)
+  } catch (e) {
+    // 这一跳没挖通不算目标失败：下一跳换个位置接着挖，别把自救也记成做不动。
+    const error = e && e.message ? e.message : String(e)
+    g.done = Number(g.done || 0) + 1
+    saveGoal(g)
+    note('escape_hop', false, { hop: g.done, from: before, error })
+    return true
+  }
+  g.done = Number(g.done || 0) + 1
+  if (!sealedInside()) {
+    const hops = Number(g.done || 0)
+    goal = null
+    saveGoal(null)
+    setActivity('爬出来了')
+    note('escape_out', true, { hops, at: pos() })
+    return true
+  }
+  saveGoal(g)
+  note('escape_hop', true, { hop: g.done, y: pos().y })
+  return false
+}
+
+/**
+ * 执行器认识的 goal 种类 —— **唯一清单**。
+ * 启动时校验持久化的 goal.json、goalTick 取分支，都读这一份；加一个种类
+ * 就必须在这里挂上实现，否则 Map 构造时就会因为函数未定义而启动失败。
+ */
+const GOAL_STEPS = new Map([
+  ['gather', stepGather],
+  ['build', stepBuild],
+  ['tunnel', stepTunnel],
+  ['farm', stepFarm],
+  ['sleep', stepSleepGoal],
+  ['craft', stepCraftGoal],
+  ['explore', stepGotoGoal],
+  ['goto', stepGotoGoal],
+  ['escape', stepEscapeGoal],
+])
+
 async function goalTick() {
   if (goalStepping) return
   // ── 休息 ──
@@ -2259,69 +2385,9 @@ async function goalTick() {
   lastGoalStepAt = now
   goalStepping = true
   try {
-    if (goal.kind === 'gather') await stepGather(goal)
-    else if (goal.kind === 'build') await stepBuild(goal)
-    else if (goal.kind === 'tunnel') await stepTunnel(goal)
-    else if (goal.kind === 'farm') await stepFarm(goal)
-    // 计划里的 sleep / craft / explore：计划步骤走的是同一套执行器，必须有人接。
-    // 第一版没有这三支，计划第二步写着 sleep 就直接抛"不认识的目标类型"（实测三次）。
-    else if (goal.kind === 'sleep') {
-      const bed = bot.findBlock({ matching: bot.registry.blocksByName.white_bed ? [bot.registry.blocksByName.white_bed.id] : [], maxDistance: 16 })
-      if (!bed) throw new Error('附近 16 格没有床')
-      await goNear(bed.position, 2)
-      await withTimeout(bot.sleep(bed), 15000, 'goal-sleep')
-      goal = null
-      saveGoal(null)
-      note('goal_done', true, { kind: 'sleep' })
-    } else if (goal.kind === 'craft') {
-      await doAction({ action: 'craft', args: { item: goal.item, count: goal.count } })
-      goal = null
-      saveGoal(null)
-      note('goal_done', true, { kind: 'craft', item: goal.item })
-    } else if (goal.kind === 'explore' || goal.kind === 'goto') {
-      const kind = goal.kind
-      await goNear({ x: goal.x, y: goal.y, z: goal.z }, 3)
-      goal = null
-      saveGoal(null)
-      // 注意：goal 已经清了，别再读 goal.kind（之前这里抛
-      // "Cannot read properties of null (reading 'kind')"，把一次成功记成失败）
-      note('goal_done', true, { kind })
-    } else if (goal.kind === 'escape') {
-      // 被围住时的自救：一跳 5 格往上挖。不一次挖到地表——实测直接 tunnel 到
-      // 40 格高的地表连试两次都是 `tunnel timeout after 88000ms`，而 5 格一跳
-      // 一跳一个准（12 跳从 y=7 挖到 y=41）。
-      const hop = goal.done < MAX_ESCAPE_HOPS ? digOutHop({ position: bot.entity.position }) : null
-      if (!hop) {
-        const hops = Number(goal.done || 0)
-        goal = null
-        saveGoal(null)
-        setActivity('挖了半天还在石头里，先歇会儿')
-        note('escape_giveup', true, { hops })
-        return
-      }
-      const before = pos()
-      try {
-        await pathWithDigging(hop.x, hop.y, hop.z)
-      } catch (e) {
-        // 这一跳没挖通不算目标失败：下一跳换个位置接着挖，别把自救也记成做不动。
-        const error = e && e.message ? e.message : String(e)
-        goal.done = Number(goal.done || 0) + 1
-        saveGoal(goal)
-        note('escape_hop', false, { hop: goal.done, from: before, error })
-        return
-      }
-      goal.done = Number(goal.done || 0) + 1
-      if (!sealedInside()) {
-        const hops = Number(goal.done || 0)
-        goal = null
-        saveGoal(null)
-        setActivity('爬出来了')
-        note('escape_out', true, { hops, at: pos() })
-        return
-      }
-      saveGoal(goal)
-      note('escape_hop', true, { hop: goal.done, y: pos().y })
-    } else throw new Error('不认识的目标类型: ' + goal.kind)
+    const step = GOAL_STEPS.get(goal.kind)
+    if (!step) throw new Error('不认识的目标类型: ' + goal.kind)
+    if ((await step(goal)) === true) return
   } catch (e) {
     // 睡着时做不了任何动作（服务端会拒绝），这不是"做不动"。
     // 她刚躺下、这一步在检查和放置之间跨过了入眠，也不该记一次失败。
@@ -2453,11 +2519,14 @@ async function goalTick() {
 
 function startGoalRunner() {
   goal = loadGoal()
-  const KNOWN_GOAL_KINDS = ['gather', 'build', 'tunnel', 'farm']
-  if (goal && !KNOWN_GOAL_KINDS.includes(goal.kind)) {
-    // 旧版本的规则自主会在 goal.json 里留下 instinct 目标（比如 explore）。
-    // 现在只有那颗脑子能下目标，这种残留直接丢掉：留着会让执行器每 2.5 秒
-    // 失败一次，还会在重连后立刻触发一次没用的 tick。
+  // 校验读的必须是执行器真正实现的那份清单（GOAL_STEPS），不能另抄一份：
+  // 2026-11-17 那份手抄的四种（gather/build/tunnel/farm）漏了 escape，
+  // 而 escape 正是执行器自己在"被石头围住"时写进 goal.json 的，于是每次重启
+  // 都把它当旧版本残留丢掉（`GOAL_DROPPED 不支持的目标类型 escape`）。
+  if (goal && !GOAL_STEPS.has(goal.kind)) {
+    // 旧版本的规则自主会在 goal.json 里留下 instinct 目标。现在只有那颗脑子
+    // 能下目标，这种残留直接丢掉：留着会让执行器每 2.5 秒失败一次，
+    // 还会在重连后立刻触发一次没用的 tick。
     console.warn('GOAL_DROPPED', '不支持的目标类型', goal.kind)
     goal = null
     saveGoal(null)

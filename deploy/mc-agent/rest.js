@@ -16,6 +16,25 @@ export function isNight(timeOfDay) {
 }
 
 /**
+ * 现在这张床能不能睡。
+ *
+ * 原版只在夜里（12542–23460）或雷雨天接受睡觉；白天点了也没用，服务端不回
+ * `sleep` 事件，而 mineflayer 只会等 3 秒然后抛 `bot is not sleeping`。
+ * 线上 2026-11-17 有 19 次 sleep 失败就是这条路：明明天亮着，目标执行器还是
+ * 每 2.5 秒去点一次床，白等 3 秒再记一次失败。
+ *
+ * 时间窗用原版常量（12542 = 日落、23460 = 日出）；`isNight` 的 13000–23000
+ * 是"该去休息"的口径，两者用途不同，不要合并。
+ */
+export function canSleep({ timeOfDay, thunder = false } = {}) {
+  if (thunder) return true
+  const t = Number(timeOfDay)
+  if (!Number.isFinite(t)) return false
+  const tod = ((t % 24000) + 24000) % 24000
+  return tod >= 12542 && tod <= 23460
+}
+
+/**
  * 该不该去休息。
  * @param {object} p
  * @param {number} p.activeSince   这轮连续干活的起点（毫秒时间戳；0 表示没在干活）
