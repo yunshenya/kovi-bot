@@ -1825,6 +1825,16 @@ function maybeReact(from, message) {
   postGameEvent(from, message).catch(() => {})
 }
 
+function reportMemory() {
+  const m = process.memoryUsage()
+  console.log(
+    'MEM',
+    'heap=' + Math.round(m.heapUsed / 1048576) + 'M',
+    'total=' + Math.round(m.heapTotal / 1048576) + 'M',
+    'rss=' + Math.round(m.rss / 1048576) + 'M',
+  )
+}
+
 function startReflexes() {
   setInterval(() => {
     reflex().catch((e) => console.error('REFLEX_ERROR', e && e.message ? e.message : e))
@@ -2549,6 +2559,12 @@ function startGoalRunner() {
 
 loadPlan()
 startReflexes()
+// 内存读数（每分钟一行，只在 journal 里）：2026-11-17 09:41–10:34 崩了 47 次，
+// 每次进服约 45 秒就把 1.8G 堆吃满，之后又自己好了——日志里什么线索都没有。
+// 有这条曲线，下次再涨就能对上"崩之前她在干什么"。
+// 用 unref：这个定时器不该拖住任何退出路径。
+setInterval(reportMemory, 60_000).unref()
+reportMemory()
 // 决策引擎：只按节奏问那颗脑子「现在做什么」，以及在真的发生了什么时立刻问。
 // 没有 TICK_URL/TICK_TOKEN 或 BRAIN_ENABLED!=1 时它只打印 TICK_DISABLED，
 // 游戏里就只剩反射与已下达目标的执行。
