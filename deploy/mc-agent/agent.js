@@ -606,13 +606,19 @@ async function goNear(point, range = 3) {
   const target = new Vec3(Math.floor(point.x), Math.floor(point.y), Math.floor(point.z))
   // 已经在够得着的范围里就别让寻路器参与：目标格常常就是刚放下的方块，
   // 对寻路器来说是"不可站立的位置"，GoalNear 会在里面空转直到 thinkTimeout。
-  if (bot.entity.position.distanceTo(target) <= Math.max(1, range - 0.5)) return
+  const gap = bot.entity.position.distanceTo(target)
+  if (gap <= Math.max(1, range - 0.5)) return
+  // 20 秒只够走 60–70 格。线上那颗脑子会下 335 格外的 goto（"回家"），
+  // 用固定 20 秒等于每次都必然超时——2026-11-17 的诊断里就是
+  // `目标准星 34,66,-288；出发 -21,76,43；还差 334.8 格`。
+  // 按距离放大（每格 0.35 秒，下限 20 秒、上限 90 秒），近处行为不变。
+  const budgetMs = Math.min(90_000, Math.max(20_000, 20_000 + (gap - 55) * 350))
   await withPathLock(async () => {
     resetMovements()
     const goal = new goals.GoalNear(target.x, target.y, target.z, range)
     const from = pos()
     try {
-      await withTimeout(bot.pathfinder.goto(goal), 20000, 'go-near', stopPathing)
+      await withTimeout(bot.pathfinder.goto(goal), budgetMs, 'go-near', stopPathing)
     } catch (e) {
       // 超时只说"20 秒没走到"，看不出是路太远还是根本没在动：线上 381 次
       // go-near 超时全是这一句，排查时只能猜。把目标、出发点、实际挪了多少、
