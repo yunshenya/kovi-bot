@@ -85,7 +85,28 @@ step "10.5 配置读者";     run config-readers python3 scripts/ci-check-config
 step "11 release 构建";   run release cargo build --release --locked
 step "12 供应链"
 run ripsecrets ripsecrets --strict-ignore .
-run audit cargo audit --deny warnings --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429
+# audit 的 ignore 名单从 workflow 正本抽（`run: >-` 折叠标量），不在这里手抄：
+# 2026-11-17 加 chrono/chrono-tz 两条时，手抄的那份立刻就和 CI 漂了。
+audit_cmd="$(python3 - <<'PYAUDIT'
+import re
+from pathlib import Path
+
+workflow = Path(".github/workflows/ci.yml").read_text()
+pattern = (
+    r"^      - name: Check advisories\n"
+    r"(?:^        [^\n]*\n)*?^        run: >-\n"
+    r"(?P<body>(?:^          [^\n]*\n)+)"
+)
+matches = list(re.finditer(pattern, workflow, re.MULTILINE))
+if len(matches) != 1:
+    raise SystemExit("无法唯一抽取 workflow 的 advisories 步骤")
+lines = [line.strip() for line in matches[0]["body"].splitlines() if line.strip()]
+if not lines or not lines[0].startswith("cargo audit"):
+    raise SystemExit("advisories 步骤里抽出来的不是 cargo audit")
+print(" ".join(lines))
+PYAUDIT
+)" || { echo "[FAIL] 抽不出 audit 命令（解析坏了）——这一段跳过等于没跑"; fail="$fail audit-cmd"; }
+[ -n "${audit_cmd:-}" ] && run audit bash -c "$audit_cmd"
 run deny cargo deny --all-features check
 
 step "13 真库门禁（干净库：${DB_NAME}）"

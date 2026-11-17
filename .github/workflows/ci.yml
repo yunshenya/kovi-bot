@@ -299,6 +299,9 @@ jobs:
       - name: Check advisories
         # Ignores match deny.toml. paste: candle-core/tokenizers. zip: candle-core 0.11
         # reads archive members and cannot take zip 9 (RUSTSEC-2026-0367/0368/0369/0429).
+        # chrono/chrono-tz: unmaintained-only advisories covering every version (latest
+        # published is 0.4.45 / 0.10.4), and chrono is a transitive dependency of sqlx,
+        # kovi and croner, so no in-repo upgrade can clear them (RUSTSEC-2026-0543/0555).
         run: >-
           cargo audit --deny warnings
           --ignore RUSTSEC-2024-0436
@@ -306,6 +309,8 @@ jobs:
           --ignore RUSTSEC-2026-0368
           --ignore RUSTSEC-2026-0369
           --ignore RUSTSEC-2026-0429
+          --ignore RUSTSEC-2026-0543
+          --ignore RUSTSEC-2026-0555
 
       - name: Check licenses, sources, and dependency policy
         run: cargo deny --all-features check
