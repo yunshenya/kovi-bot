@@ -355,7 +355,7 @@ function connect() {
     moves.allow1by1towers = false
     bot.pathfinder.setMovements(moves)
     // 默认 5 秒对"目标格被占/绕路"这类情况太紧，放宽到 12 秒。
-    bot.pathfinder.thinkTimeout = 12000
+    bot.pathfinder.thinkTimeout = 8000
     // **必须有上限**：mineflayer-pathfinder 默认 searchRadius = -1（不限搜索范围），
     // A* 的 maxCost = 起点估计 + searchRadius。目标在够不着的地方时（铁矿石在山体
     // 里、335 格外的"回家"），搜索空间会无限展开——2026-11-17 21:15/21:16 连着
@@ -2662,6 +2662,32 @@ startReflexes()
 // 用 unref：这个定时器不该拖住任何退出路径。
 setInterval(reportMemory, 60_000).unref()
 reportMemory()
+
+// ── 堆守卫 ──────────────────────────────────────────────────────────────
+// 光给 searchRadius 设上限还不够：2026-11-17 21:31 又在挖矿目标上连崩四次
+// （挖矿的 A* 是三维搜索，96² 再乘纵向就很大）。A* 每 tick 只算 40ms 就让出
+// 事件循环，所以 1 秒级的检查能抢在 V8 中止之前把寻路/采集停掉，换来的是
+// "这一步失败"而不是"整个进程 1.8G 崩掉"。
+const HEAP_GUARD_BYTES = 700 * 1024 * 1024
+let heapGuardAt = 0
+setInterval(() => {
+  const used = process.memoryUsage().heapUsed
+  if (used <= HEAP_GUARD_BYTES) return
+  if (Date.now() - heapGuardAt < 5000) return
+  heapGuardAt = Date.now()
+  console.error(
+    'HEAP_GUARD',
+    'heap=' + Math.round(used / 1048576) + 'M',
+    'goal=' + (goal ? goal.kind : 'none'),
+    'at=' + JSON.stringify(pos()),
+  )
+  try {
+    if (bot && bot.collectBlock && typeof bot.collectBlock.cancelTask === 'function') {
+      bot.collectBlock.cancelTask(() => {})
+    }
+  } catch {}
+  try { stopPathing() } catch {}
+}, 1000).unref()
 // 决策引擎：只按节奏问那颗脑子「现在做什么」，以及在真的发生了什么时立刻问。
 // 没有 TICK_URL/TICK_TOKEN 或 BRAIN_ENABLED!=1 时它只打印 TICK_DISABLED，
 // 游戏里就只剩反射与已下达目标的执行。
