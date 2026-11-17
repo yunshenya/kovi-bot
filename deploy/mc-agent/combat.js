@@ -95,6 +95,38 @@ export function shouldReflexFlee({ hp, distance, armed = true, maxDistance = 5, 
 }
 
 /**
+ * 逃跑落点：从威胁所在的位置朝她的反方向走 `distance` 格。
+ *
+ * 只用 vec3 真有的方法（`clone` / `set`，长度自己用 `Math.hypot` 算），因为
+ * mineflayer 依赖的 vec3@0.1.x **没有 `length()`**（有的是 `norm()`）。线上
+ * 2026-11-17 当天 7,455 次 `REFLEX_ERROR dir.length is not a function` 就是
+ * reflex 那两个逃跑分支抛的：一被怪贴脸就崩在算方向上，既不跑也不还手，站着
+ * 挨打（19:56:41–42 连报三次，19:56:44 死亡）。`doAction` 里那条 flee 分支
+ * 当时写的是未判零的 `normalize()`，和威胁重合时会给出 NaN 目标。
+ *
+ * 返回 `from` 的同类型拷贝（mineflayer 的 `lookAt` 与寻路目标都要求 Vec3）；
+ * 和威胁重合时不产生 NaN，退回原地。
+ *
+ * @param {object} p
+ * @param {{x:number,y:number,z:number}} p.from    她的位置
+ * @param {{x:number,y:number,z:number}} p.threat  威胁的位置
+ * @param {number} [p.distance]                    退多远（格）
+ */
+export function fleeTarget({ from, threat, distance = 4 }) {
+  const dx = from.x - threat.x
+  const dy = from.y - threat.y
+  const dz = from.z - threat.z
+  const len = Math.hypot(dx, dy, dz)
+  const target = from.clone()
+  if (!Number.isFinite(len) || len === 0) return target
+  return target.set(
+    from.x + (dx / len) * distance,
+    from.y + (dy / len) * distance,
+    from.z + (dz / len) * distance,
+  )
+}
+
+/**
  * 打不动的目标记一笔。一次失败封 60 秒，两次封 3 分钟——
  * 不然"走过去→超时→再走过去"会自己循环到天亮。
  */

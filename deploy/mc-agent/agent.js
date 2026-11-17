@@ -18,6 +18,7 @@ import { summarisePlayers } from './players.js'
 import {
   activeBlacklist,
   decideCombat,
+  fleeTarget,
   noteAttackFailure,
   shouldReflexAttack,
   shouldReflexFlee,
@@ -1176,8 +1177,7 @@ async function doActionInner(body) {
       }
       if (verdict === 'flee' || shouldFlee({ hp: bot.health, distance: dist })) {
         // 血太少：朝反方向退，不硬拼
-        const dir = bot.entity.position.clone().minus(e.position).normalize()
-        const away = bot.entity.position.clone().plus(dir.scaled(4))
+        const away = fleeTarget({ from: bot.entity.position, threat: e.position, distance: 4 })
         await withPathLock(async () => {
           resetMovements()
           await withTimeout(
@@ -1682,9 +1682,7 @@ async function reflex() {
     shooter &&
     shouldFleeRanged({ hp: bot.health, distance: shooterDist, ranged: true })
   ) {
-    const dir = me.position.clone().minus(shooter.position)
-    if (dir.length() > 0) dir.normalize()
-    const away = me.position.clone().plus(dir.scaled(6))
+    const away = fleeTarget({ from: me.position, threat: shooter.position, distance: 6 })
     try { await bot.lookAt(away) } catch {}
     bot.setControlState('forward', true)
     bot.setControlState('sprint', true)
@@ -1710,9 +1708,7 @@ async function reflex() {
   // 血少、或者手里没剑：先脱离。空手跟僵尸换血是必输的——线上 365 次死亡里
   // 180 次最后一个动作就是空手贴脸 `reflex_fight`。
   if (shouldReflexFlee({ hp: bot.health, distance: dist, armed })) {
-    const dir = me.position.clone().minus(nearest.position)
-    if (dir.length() > 0) dir.normalize()
-    const away = me.position.clone().plus(dir.scaled(4))
+    const away = fleeTarget({ from: me.position, threat: nearest.position, distance: 4 })
     try { await bot.lookAt(away) } catch {}
     bot.setControlState('forward', true)
     bot.setControlState('sprint', true)

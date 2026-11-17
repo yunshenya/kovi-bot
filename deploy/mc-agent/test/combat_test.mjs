@@ -7,6 +7,7 @@ import {
   IGNORE,
   activeBlacklist,
   decideCombat,
+  fleeTarget,
   noteAttackFailure,
   shouldReflexAttack,
   shouldReflexFlee,
@@ -119,6 +120,45 @@ check('骷髅 14 格、血 16 → 算威胁', isThreatened({ hp: 16, shooterDist
 check('骷髅 14 格、血 18 → 可以继续干活', isThreatened({ hp: 18, shooterDistance: 14 }) === false)
 check('骷髅 20 格 → 够不着', isThreatened({ hp: 8, shooterDistance: 20 }) === false)
 check('身边没怪 → 不算威胁', isThreatened({ hp: 20 }) === false)
+
+// 逃跑落点：线上 7,455 次 `dir.length is not a function`（2026-11-17 当天）。
+// mineflayer 依赖的 vec3@0.1.x 只有 norm()，**没有 length()**，所以下面这个桩
+// 故意照着它的方法集写、也故意不提供 length()：把 fleeTarget 改回
+// `dir.length()` 这套写法，这条测试立刻炸。
+class FakeVec3 {
+  constructor(x, y, z) { this.x = x; this.y = y; this.z = z }
+  clone() { return new FakeVec3(this.x, this.y, this.z) }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this }
+  plus(v) { return new FakeVec3(this.x + v.x, this.y + v.y, this.z + v.z) }
+  minus(v) { return new FakeVec3(this.x - v.x, this.y - v.y, this.z - v.z) }
+  scaled(n) { return new FakeVec3(this.x * n, this.y * n, this.z * n) }
+  norm() { return Math.hypot(this.x, this.y, this.z) }
+  normalize() {
+    const d = this.norm()
+    if (d > 0) this.set(this.x / d, this.y / d, this.z / d)
+    return this
+  }
+}
+
+const me = new FakeVec3(10, 64, 10)
+const zombie = new FakeVec3(10, 64, 11)
+const away = fleeTarget({ from: me, threat: zombie, distance: 4 })
+check('逃跑落点：朝威胁的反方向退 4 格', away.x === 10 && away.y === 64 && away.z === 6, JSON.stringify(away))
+check('逃跑落点：不改动她的原位置', me.x === 10 && me.y === 64 && me.z === 10, JSON.stringify(me))
+check('逃跑落点：返回新对象（不是同一个引用）', away !== me)
+const diagonal = fleeTarget({ from: new FakeVec3(0, 64, 0), threat: new FakeVec3(3, 64, 4), distance: 5 })
+check(
+  '逃跑落点：斜着来的怪也按方向退（3-4-5 三角形）',
+  Math.abs(diagonal.x + 3) < 1e-9 && Math.abs(diagonal.z + 4) < 1e-9 && Math.abs(diagonal.y - 64) < 1e-9,
+  JSON.stringify(diagonal),
+)
+const stacked = fleeTarget({ from: new FakeVec3(5, 64, 5), threat: new FakeVec3(5, 64, 5), distance: 4 })
+check(
+  '逃跑落点：和怪重合时不产生 NaN，退回原地',
+  stacked.x === 5 && stacked.y === 64 && stacked.z === 5,
+  JSON.stringify(stacked),
+)
+check('vec3 桩与真实 vec3@0.1.x 一致：没有 length()', typeof away.length === 'undefined')
 
 console.log(failed === 0 ? '\ncombat.js: 全部通过' : `\ncombat.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)
