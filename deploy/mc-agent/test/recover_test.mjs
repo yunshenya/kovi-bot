@@ -10,9 +10,9 @@ import {
   UNREACHABLE,
   boxedIn,
   classifyFailure,
-  digOutHop,
   escalateToDigOut,
   pickKnownGood,
+  pickTunnelDirection,
   recoveryFor,
   switchTo,
 } from '../recover.js'
@@ -100,14 +100,6 @@ check(
   '「被围住」和「够不着」判得出来是两回事',
   recoveryFor({ cause: UNREACHABLE, failures: 0 }).action !== 'dig_out',
 )
-// 一跳 5 格：直接挖到 40 格高的地表连试两次都超时（88s ×2），5 格一跳一次就上去
-const hop = digOutHop({ position: { x: 46.4, y: 7, z: 33.3 } })
-check('挖出去是一跳一跳往上', hop && hop.y === 12, JSON.stringify(hop))
-check('跳的 x/z 取整、不横向乱跑', hop && hop.x === 46 && hop.z === 33, JSON.stringify(hop))
-check('可以自定义跳多高', digOutHop({ position: { x: 0, y: 10, z: 0 }, hop: 8 }).y === 18)
-check('没有位置就不给目标', digOutHop({ position: null }) === null)
-check('坐标不合法就不给目标', digOutHop({ position: { x: 'a', y: 1, z: 1 } }) === null)
-
 // 夹住判据：只看脚/头两层的四面，不看头顶
 const wallsOnly = (open) => (dx, dy, dz) => !(open.some((o) => o[0] === dx && o[1] === dy && o[2] === dz))
 check('四面都是墙 → 夹住了', boxedIn(wallsOnly([])) === true)
@@ -131,6 +123,18 @@ check('四面都是墙 → 第一次就挖', escalateToDigOut({ stuckFailures: 0
 check('默认阈值是 3', escalateToDigOut({ stuckFailures: 3, threshold: undefined }) === true)
 check('可以自己定阈值', escalateToDigOut({ stuckFailures: 5, threshold: 5 }) === true)
 check('什么都不给也不崩', escalateToDigOut() === false)
+
+// 挖隧道自救的选向：线上 841 次 escape_hop 都是 `tunnel timeout after 88000ms`，
+// 根因是"往上挖 5 格"这种目标 pathfinder 结构上到不了（它不会挖天花板）。
+// 现在自己挑一面挖过去，所以这层的选向必须是"要挖的方块最少"的那一面。
+const counts = (map) => ({ solidCount: (dx, dz) => map[dx + ',' + dz] })
+check('东边全空 → 往东挖', pickTunnelDirection(counts({ '1,0': 0, '0,1': 2, '-1,0': 2, '0,-1': 2 })).dx === 1)
+check('南边最空 → 往南挖', pickTunnelDirection(counts({ '1,0': 2, '0,1': 0, '-1,0': 1, '0,-1': 2 })).dx === 0 && pickTunnelDirection(counts({ '1,0': 2, '0,1': 0, '-1,0': 1, '0,-1': 2 })).dz === 1)
+check('西边只要挖一块 → 选西', pickTunnelDirection(counts({ '1,0': 2, '0,1': 2, '-1,0': 1, '0,-1': 2 })).dx === -1)
+check('全都一样 → 按 东/南/西/北 取第一个', pickTunnelDirection(counts({ '1,0': 2, '0,1': 2, '-1,0': 2, '0,-1': 2 })).name === '东')
+check('某面拿不到数据（NaN）就跳过', pickTunnelDirection({ solidCount: (dx) => (dx === 1 ? NaN : 0) }).dx === 0)
+check('没有计数函数 → null', pickTunnelDirection({}) === null && pickTunnelDirection() === null)
+check('选出来的方向带方块数（给日志用）', pickTunnelDirection(counts({ '1,0': 0, '0,1': 2, '-1,0': 2, '0,-1': 2 })).count === 0)
 
 console.log(failed === 0 ? '\nrecover.js: 全部通过' : `\nrecover.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)

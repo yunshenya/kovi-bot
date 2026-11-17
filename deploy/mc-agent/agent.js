@@ -33,8 +33,8 @@ import {
   ENCLOSED,
   boxedIn,
   classifyFailure,
-  digOutHop,
   escalateToDigOut,
+  pickTunnelDirection,
   recoveryFor,
   switchTo,
 } from './recover.js'
@@ -1851,6 +1851,9 @@ const GOAL_STEP_MS = 2500
 // 被围住时最多往上挖几跳（一跳约 5 格）。12 跳能把 y=7 挖到 y=41，
 // 留一点余量；再多就是工具/方块不够了，别一直挖下去。
 const MAX_ESCAPE_HOPS = 16
+// 手动挖隧道自救的边界：单块最多挖 8 秒（没镐子挖石头就是慢），一步最多 4 格。
+const ESCAPE_DIG_MS = 8000
+const ESCAPE_TUNNEL_STEPS = 4
 // explore 挖不动过一次之后，这么多毫秒内不再自选 explore：线上就是这样每 30 秒
 // 刷一次、70 分钟刷了 169 次，还顺手把每小时 20 次的 tick 额度烧光。
 const EXPLORE_GIVEUP_COOLDOWN_MS = 5 * 60_000
@@ -2236,9 +2239,63 @@ async function stepGotoGoal(g) {
  * 这些分支以前是直接 `return`，跳过 goalTick 里 catch 之后的通用自救，
  * 否则会把 done 清零、原地重来。
  */
+/**
+ * 手动挖一条两格高的隧道自救（不走 pathfinder）。
+ *
+ * 每步：挑一个"正前方要挖的方块最少"的方向 → 挖掉脚/头两格 → 朝那边走一小步，
+ * 直到 `sealedInside()` 为假、走出 maxSteps、或遇到挖不动/岩浆水。整段有时限，
+ * 不会再出现"一跳 88 秒"。
+ */
+async function digOutTunnel({ maxSteps = ESCAPE_TUNNEL_STEPS, perBlockMs = ESCAPE_DIG_MS } = {}) {
+  const solidAt = (dx, dz, up) => {
+    const at = bot.entity.position
+    const block = bot.blockAt(new Vec3(Math.floor(at.x) + dx, Math.floor(at.y) + up, Math.floor(at.z) + dz))
+    return Boolean(block) && block.boundingBox === 'block'
+  }
+  for (let step = 0; step < maxSteps; step++) {
+    if (!sealedInside()) return { out: true, steps: step }
+    const dir = pickTunnelDirection({ solidCount: (dx, dz) => Number(solidAt(dx, dz, 0)) + Number(solidAt(dx, dz, 1)) })
+    if (!dir) return { out: false, reason: '没有可挖的方向' }
+    // 先头后脚：先开上面一格，免得挖脚时头顶那块掉下来/挡视线。
+    for (const up of [1, 0]) {
+      const at = bot.entity.position
+      const block = bot.blockAt(new Vec3(Math.floor(at.x) + dir.dx, Math.floor(at.y) + up, Math.floor(at.z) + dir.dz))
+      if (!block || block.boundingBox !== 'block') continue
+      if (/lava|water/.test(block.name)) return { out: false, reason: '前方是 ' + block.name }
+      // 挖不动就别硬挖（没带镐子挖石头会很慢）：交给下一次换方向或放弃。
+      try {
+        await withTimeout(bot.dig(block), perBlockMs, 'escape-dig')
+      } catch (e) {
+        return { out: false, reason: '挖不动 ' + block.name }
+      }
+    }
+    const at = bot.entity.position
+    try {
+      await withTimeout(bot.lookAt(new Vec3(at.x + dir.dx, at.y + 1, at.z + dir.dz)), 3000, 'escape-look')
+    } catch {}
+    bot.setControlState('forward', true)
+    await new Promise((r) => setTimeout(r, 700))
+    bot.setControlState('forward', false)
+  }
+  return { out: !sealedInside(), steps: maxSteps }
+}
+
 async function stepEscapeGoal(g) {
-  const hop = g.done < MAX_ESCAPE_HOPS ? digOutHop({ position: bot.entity.position }) : null
-  if (!hop) {
+  // 已经不在石头里了 —— 立刻收手。
+  //
+  // 以前没有这道门：`sealedInside()` 只在**挖成功之后**才检查，而"原地一步没动"
+  // 也会触发自救（stuckStreak ≥ 3），于是站在草地上的她照样带着一个 escape
+  // 目标一跳接一跳地挖（线上 done 到了 8，每跳 88 秒），僵尸就在旁边把她反复打死
+  // ——2026-11-17 21:04 那串 8 秒三次死亡就是这么来的。
+  if (!sealedInside()) {
+    const hops = Number(g.done || 0)
+    goal = null
+    saveGoal(null)
+    setActivity('没被围住，不用挖')
+    note('escape_out', true, { hops, at: pos(), reason: 'not_sealed' })
+    return true
+  }
+  if (Number(g.done || 0) >= MAX_ESCAPE_HOPS) {
     const hops = Number(g.done || 0)
     goal = null
     saveGoal(null)
@@ -2247,28 +2304,20 @@ async function stepEscapeGoal(g) {
     return true
   }
   const before = pos()
-  try {
-    await pathWithDigging(hop.x, hop.y, hop.z)
-  } catch (e) {
-    // 这一跳没挖通不算目标失败：下一跳换个位置接着挖，别把自救也记成做不动。
-    const error = e && e.message ? e.message : String(e)
-    g.done = Number(g.done || 0) + 1
-    saveGoal(g)
-    note('escape_hop', false, { hop: g.done, from: before, error })
-    return true
-  }
-  g.done = Number(g.done || 0) + 1
-  if (!sealedInside()) {
-    const hops = Number(g.done || 0)
+  const result = await digOutTunnel()
+  if (result.out) {
+    const hops = Number(g.done || 0) + 1
     goal = null
     saveGoal(null)
     setActivity('爬出来了')
-    note('escape_out', true, { hops, at: pos() })
+    note('escape_out', true, { hops, at: pos(), steps: result.steps })
     return true
   }
+  // 这一跳没挖通不算目标失败：下一跳换个方向接着挖，别把自救也记成做不动。
+  g.done = Number(g.done || 0) + 1
   saveGoal(g)
-  note('escape_hop', true, { hop: g.done, y: pos().y })
-  return false
+  note('escape_hop', false, { hop: g.done, from: before, error: result.reason || '挖了几格还是没出去' })
+  return true
 }
 
 /**

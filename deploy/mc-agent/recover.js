@@ -129,11 +129,32 @@ export function switchTo({ position, history, seed = 0, distance = SWITCH_DISTAN
  * 不一次挖到地表：直接 tunnel 到 40 格高的地表连试两次都超时（88 秒 ×2），
  * 而只挖 5 格的短跳一次就上去了。所以拆成小跳，一跳一跳往上啃。
  */
-export function digOutHop({ position, hop = 5 }) {
-  if (!position) return null
-  const { x, y, z } = position
-  if (![x, y, z].every(Number.isFinite)) return null
-  return { x: Math.round(x), y: Math.round(y) + hop, z: Math.round(z) }
+/**
+ * 挖隧道自救时挑方向：四面里选“正前方两格（脚+头）要挖的方块最少”的一边。
+ *
+ * 为什么不继续用 pathfinder 的 canDig：它只挖水平路径上的方块，**不会向上挖
+ * 天花板**。原来那个自救目标定在她头顶 5 格，结构上就到不了——线上 855 次
+ * escape_hop 里 841 次是 `tunnel timeout after 88000ms`，一跳 88 秒。
+ * 现在改成自己挑方向、亲手挖两格高隧道。
+ *
+ * `solidCount(dx, dz)` 由调用方给（返回该方向脚+头两格的实心数），这一层是纯函数。
+ * 平手时按 东/南/西/北 的顺序取第一个。
+ */
+export function pickTunnelDirection({ solidCount } = {}) {
+  if (typeof solidCount !== 'function') return null
+  const dirs = [
+    { name: '东', dx: 1, dz: 0 },
+    { name: '南', dx: 0, dz: 1 },
+    { name: '西', dx: -1, dz: 0 },
+    { name: '北', dx: 0, dz: -1 },
+  ]
+  let best = null
+  for (const dir of dirs) {
+    const count = Number(solidCount(dir.dx, dir.dz))
+    if (!Number.isFinite(count)) continue
+    if (!best || count < best.count) best = { ...dir, count }
+  }
+  return best
 }
 
 /**
