@@ -356,6 +356,12 @@ function connect() {
     bot.pathfinder.setMovements(moves)
     // 默认 5 秒对"目标格被占/绕路"这类情况太紧，放宽到 12 秒。
     bot.pathfinder.thinkTimeout = 12000
+    // **必须有上限**：mineflayer-pathfinder 默认 searchRadius = -1（不限搜索范围），
+    // A* 的 maxCost = 起点估计 + searchRadius。目标在够不着的地方时（铁矿石在山体
+    // 里、335 格外的"回家"），搜索空间会无限展开——2026-11-17 21:15/21:16 连着
+    // 两次 OOM 就是它：进服后加载的 gather 目标一开跑，堆从 46M 直接冲到 1.79G，
+    // 而同一份代码在没有目标时稳在 45–55M。96 格够日常绕路和挖矿，又不会把堆吃满。
+    bot.pathfinder.searchRadius = 96
     console.log('LOGIN', bot.username)
   })
 
@@ -913,7 +919,14 @@ function canSleepNow() {
   return canSleep({ timeOfDay: bot.time.timeOfDay, thunder: Boolean(bot.thunderState > 0) })
 }
 
+// 刚试过睡不了就别马上再试：夜里 `there are monsters nearby` / `bot is not sleeping`
+// 会连着刷（线上 19 次失败里多数是成对出现，间隔 20 秒）。
+let sleepBlockedUntil = 0
+
 async function sleepInBed() {
+  if (Date.now() < sleepBlockedUntil) {
+    throw new Error('刚试过睡不了，等一会儿再睡')
+  }
   if (!canSleepNow()) {
     // 明确说"现在睡不了"（classifyFailure 把「睡不了」归 ENV），
     // 直接换别的活，而不是白等 3 秒再记一次失败。
@@ -930,7 +943,14 @@ async function sleepInBed() {
     note('bed_placed', true, { bed: bed.name, at: { x: bed.position.x, y: bed.position.y, z: bed.position.z } })
   }
   await goNear(bed.position, 2)
-  await withTimeout(bot.sleep(bed), 20000, 'sleep')
+  try {
+    await withTimeout(bot.sleep(bed), 20000, 'sleep')
+  } catch (e) {
+    // 床被占 / 有怪 / 服务端没回 sleep 事件：两分钟内别再试同一张床。
+    sleepBlockedUntil = Date.now() + 120_000
+    throw e
+  }
+  sleepBlockedUntil = 0
   return { sleeping: true, bed: bed.name }
 }
 
@@ -1831,13 +1851,35 @@ function maybeReact(from, message) {
   postGameEvent(from, message).catch(() => {})
 }
 
+function wrappedCount(value) {
+  if (!value) return 0
+  if (typeof value.size === 'number') return value.size
+  if (Array.isArray(value)) return value.length
+  return Object.keys(value).length
+}
+
 function reportMemory() {
   const m = process.memoryUsage()
+  // 除了堆，还打三个“可能是它”的规模：实体、已加载区块列、背包条目。
+  // 2026-11-17 21:15/21:16 连着崩两次都是进服后 ~45 秒、堆从 46M 直接到 1.79G，
+  // 只有这两组数字能把“实体风暴 / 区块风暴 / 其它”分开。
+  const entities = bot && bot.entities ? wrappedCount(bot.entities) : 0
+  const columns = bot && bot.world
+    ? (typeof bot.world.getColumns === 'function'
+      ? wrappedCount(bot.world.getColumns())
+      : wrappedCount(bot.world.columns))
+    : 0
+  const inventory = bot && bot.inventory && typeof bot.inventory.items === 'function'
+    ? bot.inventory.items().length
+    : 0
   console.log(
     'MEM',
     'heap=' + Math.round(m.heapUsed / 1048576) + 'M',
     'total=' + Math.round(m.heapTotal / 1048576) + 'M',
     'rss=' + Math.round(m.rss / 1048576) + 'M',
+    'ents=' + entities,
+    'cols=' + columns,
+    'inv=' + inventory,
   )
 }
 
