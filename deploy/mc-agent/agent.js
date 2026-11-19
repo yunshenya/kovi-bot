@@ -881,25 +881,55 @@ async function ensureChest() {
 async function makeRoomForLoot() {
   const free = typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 0
   if (free >= 2) return { skipped: true, free }
-  const chest = await ensureChest()
-  if (!chest) throw new Error('附近没有箱子，背包又满了，先不挖了')
-  await goNear(chest.position, 3)
-  const box = await bot.openContainer(chest)
-  let moved = 0
+  let chestError = null
   try {
-    for (const item of pickJunk(bot.inventory.items())) {
-      try {
-        await box.deposit(item.type, null, item.count)
-        moved += item.count
-      } catch {
-        // 某一种存不进去不该让整趟白跑：继续存下一种。
+    const chest = await ensureChest()
+    if (!chest) throw new Error('附近没有箱子')
+    await goNear(chest.position, 3)
+    const box = await bot.openContainer(chest)
+    let moved = 0
+    try {
+      for (const item of pickJunk(bot.inventory.items())) {
+        try {
+          await box.deposit(item.type, null, item.count)
+          moved += item.count
+        } catch {
+          // 某一种存不进去不该让整趟白跑：继续存下一种。
+        }
       }
+    } finally {
+      try { box.close() } catch {}
     }
-  } finally {
-    try { box.close() } catch {}
+    if (moved > 0) return { chest: chest.position, moved }
+    chestError = new Error('背包满了，箱子也塞不进去东西')
+  } catch (e) {
+    chestError = e
   }
-  if (moved === 0) throw new Error('背包满了，箱子也塞不进去东西')
-  return { chest: chest.position, moved }
+  // 箱子指望不上（没有、够不着、也是满的）就丢地上的垃圾换格子：
+  // 2026-11-19 她就是 36 格塞满砾石/花岗岩，采集一直报「背包满了，箱子也塞不进去东西」。
+  const dropped = await dropJunkForRoom(2)
+  if (dropped > 0) return { dropped, chestError: chestError && chestError.message }
+  throw chestError || new Error('背包满了，腾不出地方')
+}
+
+/**
+ * 把垃圾丢在地上换空格：只丢 `pickJunk` 认的那几类（圆石/土/砾石/腐肉…），
+ * 工具、食物、矿石、木头、火把一概不动。
+ */
+async function dropJunkForRoom(need = 2) {
+  let dropped = 0
+  const free = () => (typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 0)
+  for (const item of pickJunk(bot.inventory.items())) {
+    if (free() >= need) break
+    try {
+      await withTimeout(bot.toss(item.type, null, item.count), 5000, 'drop-junk')
+      dropped += item.count
+      note('drop_junk', true, { item: item.name, count: item.count })
+    } catch {
+      // 丢不出去就试下一种。
+    }
+  }
+  return dropped
 }
 
 async function giveTo(playerName, itemName, count) {
@@ -2392,10 +2422,25 @@ async function ensurePickaxeForEscape() {
   const log = bot.inventory.items().find((i) => /_log$/.test(i.name.replace(/^minecraft:/, '')))
   if (!log) throw new Error('没有镐子，背包里也没有原木可以合木镐')
   const planks = log.name.replace(/^minecraft:/, '').replace(/_log$/, '_planks')
-  if (inventoryCount(planks) < 3) await craftItem(planks, 3)
-  if (inventoryCount('stick') < 2) await craftItem('stick', 2)
-  await craftItem('wooden_pickaxe', 1)
-  return pickaxeInHand()
+  const free = typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 0
+  if (free < 1) await makeRoomForLoot()
+  // 木板可能被别的活（比如脑子刚下的"做把木剑"）吃掉，合镐子前再补一次。
+  let lastError = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (inventoryCount(planks) < 3) await craftItem(planks, 3)
+    if (inventoryCount('stick') < 2) await craftItem('stick', 2)
+    if (inventoryCount(planks) < 3) throw new Error('木板不够做镐子（还差 ' + (3 - inventoryCount(planks)) + ' 块）')
+    try {
+      await craftItem('wooden_pickaxe', 1)
+      lastError = null
+    } catch (e) {
+      lastError = e
+    }
+    const pick = pickaxeInHand()
+    if (pick) return pick
+    if (!lastError) lastError = new Error('craftItem 说做完了，背包里却没有镐子')
+  }
+  throw new Error('木镐合不出来：' + (lastError && lastError.message ? lastError.message : '未知原因'))
 }
 
 async function stepEscapeGoal(g) {
