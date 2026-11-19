@@ -33,10 +33,14 @@ import {
   boxedIn,
   classifyFailure,
   escalateToDigOut,
+  escapeProbeTargets,
+  pathGetsOut,
   pickTunnelDirection,
   recoveryFor,
+  resumeEscapeHops,
   switchTo,
 } from './recover.js'
+import { pickFood } from './food.js'
 import { canSleep, restAction, restUntil, shouldRest } from './rest.js'
 import { pickJunk } from './storage.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
@@ -1671,12 +1675,6 @@ const HOSTILE_NAMES = new Set([
   'guardian','elder_guardian','shulker','silverfish','endermite','vex','warden','breeze','bogged',
 ])
 
-const FOOD_NAMES = new Set([
-  'bread','cooked_beef','cooked_porkchop','cooked_chicken','cooked_mutton','cooked_salmon',
-  'cooked_cod','baked_potato','apple','golden_apple','carrot','melon_slice','sweet_berries',
-  'cooked_rabbit',
-])
-
 function isHostile(e) {
   if (!e || e === bot.entity || e.type === 'player') return false
   return e.kind === 'Hostile mobs' || HOSTILE_NAMES.has(e.name)
@@ -1723,7 +1721,7 @@ async function reflex() {
   if (busy > 0 && !emergency) return
 
   if (!eating && bot.food <= 16 && now - lastEatAt > 5000) {
-    const food = bot.inventory.items().find((i) => FOOD_NAMES.has(i.name))
+    const food = pickFood(bot.inventory.items(), bot.registry && bot.registry.foodsByName)
     if (food) {
       eating = true
       lastEatAt = now
@@ -1907,6 +1905,9 @@ const MAX_ESCAPE_HOPS = 16
 // 手动挖隧道自救的边界：单块最多挖 8 秒（没镐子挖石头就是慢），一步最多 4 格。
 const ESCAPE_DIG_MS = 8000
 const ESCAPE_TUNNEL_STEPS = 4
+// 自救要"能规划出这么远的路"才算脱困：4 格是死胡同的量级，5 格才像真的出去了。
+const ESCAPE_PROBE_STEPS = 5
+const ESCAPE_PROBE_MS = 800
 // explore 挖不动过一次之后，这么多毫秒内不再自选 explore：线上就是这样每 30 秒
 // 刷一次、70 分钟刷了 169 次，还顺手把每小时 20 次的 tick 额度烧光。
 const EXPLORE_GIVEUP_COOLDOWN_MS = 5 * 60_000
@@ -2355,52 +2356,107 @@ async function digOutTunnel({
   return { out: escaped(), steps: maxSteps }
 }
 
+// 上一轮自救挖到第几跳：脑子中途下一个新目标会把 escape 换掉，这里记着，
+// 新开的 escape 在同一地点接着数，否则 16 跳的上限永远够不着。
+let escapeProgress = null
+
+/** 她手里有没有镐子（石头挖不挖得动）。 */
+function pickaxeInHand() {
+  const item = bot.inventory.items().find((i) => /_pickaxe$/.test(i.name.replace(/^minecraft:/, '')))
+  return item ? item.name : null
+}
+
+/** 真的能走远了吗：朝四个方向各探一条路，有一条能规划出 ESCAPE_PROBE_STEPS 格才算。 */
+function canWalkAway(minSteps = ESCAPE_PROBE_STEPS) {
+  if (!bot || !bot.entity) return false
+  for (const target of escapeProbeTargets(bot.entity.position, minSteps)) {
+    const goalNear = new goals.GoalNear(target.x, target.y, target.z, 1)
+    let result = null
+    try {
+      result = bot.pathfinder.getPathTo(defaultMovements(), goalNear, ESCAPE_PROBE_MS)
+    } catch {
+      result = null
+    }
+    if (pathGetsOut(result, minSteps)) return true
+  }
+  return false
+}
+
+/**
+ * 自救前先把镐子弄到手：没有镐子就凿石头，一跳 8 秒还挖不动，永远出不去。
+ * 只用手边有的东西（原木 → 木板 → 木棍 → 木镐），不认识的配方就抛错让上层记下。
+ */
+async function ensurePickaxeForEscape() {
+  const has = pickaxeInHand()
+  if (has) return has
+  const log = bot.inventory.items().find((i) => /_log$/.test(i.name.replace(/^minecraft:/, '')))
+  if (!log) throw new Error('没有镐子，背包里也没有原木可以合木镐')
+  const planks = log.name.replace(/^minecraft:/, '').replace(/_log$/, '_planks')
+  if (inventoryCount(planks) < 3) await craftItem(planks, 3)
+  if (inventoryCount('stick') < 2) await craftItem('stick', 2)
+  await craftItem('wooden_pickaxe', 1)
+  return pickaxeInHand()
+}
+
 async function stepEscapeGoal(g) {
-  // 已经不在石头里了 —— 立刻收手。
+  // 自救的完成判据只有一个：**能规划出一条真的走得出去的路**（≥5 格）。
   //
-  // 以前没有这道门：`sealedInside()` 只在**挖成功之后**才检查，而"原地一步没动"
-  // 也会触发自救（stuckStreak ≥ 3），于是站在草地上的她照样带着一个 escape
-  // 目标一跳接一跳地挖（线上 done 到了 8，每跳 88 秒），僵尸就在旁边把她反复打死
-  // ——2026-11-17 21:04 那串 8 秒三次死亡就是这么来的。
-  // stuck：连续几次移动失败、一步没挪动。她可能"有空气但走不出去"（1 格宽竖井
-  // 带一侧空腔），几何判据 sealedInside() 判不出来——2026-11-17 21:48 线上就是
-  // 这种坑：四个方向 debug_path 全 noPath，但 escape 一进来就被判 not_sealed。
-  const stuck = g.stuck === true
+  // 以前分两种：不 stuck 时看 `!sealedInside()`（四面里有一面不再是实心），
+  // stuck 时看"水平挪了 2 格"。两种都会把 1 格凹龛当成出口——2026-11-19 她卡在
+  // 一个 3 格大的石头口袋里，两头都报过 escape_out，可 4 格外的路照样 noPath，
+  // 于是出去→卡住→再自救，整天在同一个洞里空转。
   const start = pos()
-  if (!stuck && !sealedInside()) {
+  const escaped = () => !sealedInside() && canWalkAway()
+  if (!sealedInside() && canWalkAway()) {
     const hops = Number(g.done || 0)
+    escapeProgress = null
     goal = null
     saveGoal(null)
-    setActivity('没被围住，不用挖')
-    note('escape_out', true, { hops, at: pos(), reason: 'not_sealed' })
+    setActivity('出来了')
+    note('escape_out', true, { hops, at: pos(), reason: 'can_walk' })
     return true
+  }
+  // 接着上一轮挖：脑子中途换目标会把 escape 顶掉，跳数不能跟着归零。
+  const carried = resumeEscapeHops(escapeProgress, start, Date.now())
+  if (carried > Number(g.done || 0)) {
+    g.done = carried
+    saveGoal(g)
   }
   if (Number(g.done || 0) >= MAX_ESCAPE_HOPS) {
     const hops = Number(g.done || 0)
+    escapeProgress = { x: start.x, z: start.z, done: hops, at: Date.now() }
     goal = null
     saveGoal(null)
     setActivity('挖了半天还在石头里，先歇会儿')
     note('escape_giveup', true, { hops })
     return true
   }
+  // 先置办工具：没有镐子就凿石头，一跳 8 秒还挖不动，永远出不去。
+  if (!g.toolTried) {
+    g.toolTried = true
+    try {
+      const pick = await ensurePickaxeForEscape()
+      if (pick) note('escape_tool', true, { pickaxe: pick })
+    } catch (e) {
+      const message = e && e.message ? e.message : String(e)
+      note('escape_no_pickaxe', false, { error: message })
+    }
+    saveGoal(g)
+  }
   const before = start
-  const escaped = stuck
-    ? () => {
-        const now = pos()
-        return Boolean(now && start) && Math.hypot(now.x - start.x, now.z - start.z) > 2
-      }
-    : () => !sealedInside()
   const result = await digOutTunnel({ escaped })
   if (result.out) {
     const hops = Number(g.done || 0) + 1
+    escapeProgress = null
     goal = null
     saveGoal(null)
     setActivity('爬出来了')
-    note('escape_out', true, { hops, at: pos(), steps: result.steps })
+    note('escape_out', true, { hops, at: pos(), steps: result.steps, stuck: g.stuck === true })
     return true
   }
   // 这一跳没挖通不算目标失败：下一跳换个方向接着挖，别把自救也记成做不动。
   g.done = Number(g.done || 0) + 1
+  escapeProgress = { x: start.x, z: start.z, done: Number(g.done), at: Date.now() }
   saveGoal(g)
   note('escape_hop', false, { hop: g.done, from: before, error: result.reason || '挖了几格还是没出去' })
   return true
@@ -2572,7 +2628,12 @@ async function goalTick() {
     // 但如果她这一趟一格都没挪动，那就不是"逛累了"，是出不去：直接改成挖出去。
     if (goal && goal.kind === 'explore' && (cause === 'timeout' || cause === 'unreachable')) {
       if (noMove) {
-        goal = { kind: 'escape', note: '原地一步没动，自己挖出去', done: 0, stuck: true }
+        goal = {
+          kind: 'escape',
+          note: '原地一步没动，自己挖出去',
+          done: resumeEscapeHops(escapeProgress, pos(), Date.now()),
+          stuck: true,
+        }
         goalFailures = 0
         saveGoal(goal)
         setActivity('一步都走不动，自己挖出去')
@@ -2597,7 +2658,12 @@ async function goalTick() {
     note('goal_recover', true, { cause, action: verdict.action, reason: verdict.reason })
     if (verdict.action === 'dig_out') {
       // 被石头围住：改成一个"往上挖"的目标，由 step 一跳一跳执行。
-      goal = { kind: 'escape', note: '被石头围住了，自己挖出去', done: 0, stuck: true }
+      goal = {
+        kind: 'escape',
+        note: '被石头围住了，自己挖出去',
+        done: resumeEscapeHops(escapeProgress, pos(), Date.now()),
+        stuck: true,
+      }
       goalFailures = 0
       saveGoal(goal)
       setActivity('被石头围住了，自己挖出去')

@@ -11,9 +11,12 @@ import {
   boxedIn,
   classifyFailure,
   escalateToDigOut,
+  escapeProbeTargets,
+  pathGetsOut,
   pickKnownGood,
   pickTunnelDirection,
   recoveryFor,
+  resumeEscapeHops,
   switchTo,
 } from '../recover.js'
 
@@ -136,6 +139,22 @@ check('全都一样 → 按 东/南/西/北 取第一个', pickTunnelDirection(c
 check('某面拿不到数据（NaN）就跳过', pickTunnelDirection({ solidCount: (dx) => (dx === 1 ? NaN : 0) }).dx === 0)
 check('没有计数函数 → null', pickTunnelDirection({}) === null && pickTunnelDirection() === null)
 check('选出来的方向带方块数（给日志用）', pickTunnelDirection(counts({ '1,0': 0, '0,1': 2, '-1,0': 2, '0,-1': 2 })).count === 0)
+
+// 自救的完成判据：能规划出 ≥5 格的路才算出去
+check('四个探路落点都在 5 格外', escapeProbeTargets({ x: 10, y: 31, z: 20 }, 5).length === 4)
+check('探路落点按整数格算', JSON.stringify(escapeProbeTargets({ x: 10.7, y: 31.2, z: 20.9 }, 5)[0]) === JSON.stringify({ x: 15, y: 31, z: 20 }))
+check('坐标坏了就没有落点', escapeProbeTargets({ x: NaN, y: 1, z: 1 }).length === 0 && escapeProbeTargets(null).length === 0)
+check('5 格的路算出去了', pathGetsOut({ status: 'success', path: [1, 2, 3, 4, 5] }, 5) === true)
+check('4 格的路不算（死胡同）', pathGetsOut({ status: 'success', path: [1, 2, 3, 4] }, 5) === false)
+check('noPath 不算', pathGetsOut({ status: 'noPath', path: [1, 2, 3, 4, 5] }, 5) === false)
+check('空结果不算', pathGetsOut(null, 5) === false && pathGetsOut({ status: 'success' }, 5) === false)
+
+// 被打断的自救要接着挖
+const prev = { x: 100, z: 50, done: 7, at: 1_000_000 }
+check('原地重开 → 接着上一轮的 7 跳', resumeEscapeHops(prev, { x: 100.4, y: 31, z: 50.2 }, 1_010_000) === 7)
+check('挪了 5 格 → 旧跳数不认', resumeEscapeHops(prev, { x: 105, y: 31, z: 50 }, 1_010_000) === 0)
+check('过了 30 分钟 → 旧跳数不认', resumeEscapeHops(prev, { x: 100, y: 31, z: 50 }, 1_000_000 + 31 * 60_000) === 0)
+check('没有上一轮 → 0', resumeEscapeHops(null, { x: 1, y: 2, z: 3 }, 1_000_000) === 0)
 
 console.log(failed === 0 ? '\nrecover.js: 全部通过' : `\nrecover.js: ${failed} 条失败`)
 process.exit(failed === 0 ? 0 : 1)

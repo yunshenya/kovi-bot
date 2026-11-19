@@ -180,3 +180,52 @@ export function boxedIn(isSolid) {
   ]
   return around.every(([dx, dy, dz]) => isSolid(dx, dy, dz))
 }
+
+/** 自救探路的四个落点：离她 `steps` 格、同一高度的四个正方向。 */
+export function escapeProbeTargets(position, steps = 5) {
+  const p = position || {}
+  const x = Math.floor(Number(p.x))
+  const y = Math.floor(Number(p.y))
+  const z = Math.floor(Number(p.z))
+  if (![x, y, z].every(Number.isFinite)) return []
+  return [
+    { x: x + steps, y, z },
+    { x: x - steps, y, z },
+    { x, y, z: z + steps },
+    { x, y, z: z - steps },
+  ]
+}
+
+/**
+ * 自救到底算不算"出来了"：规划器给出的路要真的能走 `minSteps` 格。
+ *
+ * 旧判据是「四面里有一面不再是实心」（`!sealedInside()`）或「水平挪了 2 格」，
+ * 两种都会把 1 格凹龛当成出口：2026-11-19 她在同一个 3 格大的石头口袋里两头都
+ * 报过 `escape_out`，可 4 格外的路照样 `noPath`，于是出去→卡住→再自救，空转。
+ */
+export function pathGetsOut(result, minSteps = 5) {
+  if (!result || result.status !== 'success') return false
+  const path = Array.isArray(result.path) ? result.path : []
+  return path.length >= Math.max(1, Number(minSteps) || 1)
+}
+
+/**
+ * 被打断的自救接着挖：同一地点、30 分钟内，把上一轮的跳数带过来。
+ *
+ * 旧行为是每来一次新的 explore 失败就新开一个 `escape`、`done` 归 0：
+ * 2026-11-19 实测 done 走到 4→7→10→14 后突然重置，16 跳的上限永远到不了。
+ */
+export function resumeEscapeHops(previous, position, now, ttlMs = 30 * 60_000) {
+  if (!previous) return 0
+  const done = Number(previous.done)
+  if (!Number.isFinite(done) || done <= 0) return 0
+  const at = Number(previous.at)
+  if (!Number.isFinite(at) || now - at > ttlMs) return 0
+  const p = position || {}
+  const dx = Number(p.x) - Number(previous.x)
+  const dz = Number(p.z) - Number(previous.z)
+  if (!Number.isFinite(dx) || !Number.isFinite(dz)) return 0
+  // 位置差超过 3 格说明她已经换地方了，旧跳数不认。
+  if (Math.hypot(dx, dz) > 3) return 0
+  return Math.floor(done)
+}

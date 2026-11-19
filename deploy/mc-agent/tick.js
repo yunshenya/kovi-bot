@@ -406,6 +406,22 @@ export function createBrain(deps) {
           (facilities ? '｜设施：' + facilities : '')
       )
       lines.push('目标：' + goalSummary(goal, this.failures))
+      // 自救卡住时把"缺什么"直接摊给脑子：她不缺决心，缺的是镐子。
+      const inventory = (deps.state() || {}).inventory || []
+      const plainName = (value) => String(value || '').replace(/^minecraft:/, '')
+      const hasPickaxe = inventory.some((item) => /_pickaxe$/.test(plainName(item && item.name)))
+      const logs = inventory
+        .filter((item) => /_log$/.test(plainName(item && item.name)))
+        .reduce((sum, item) => sum + (Number(item && item.count) || 0), 0)
+      const escaping = Boolean(goal && goal.kind === 'escape')
+      if (!hasPickaxe && (escaping || this.failures >= 2)) {
+        lines.push(
+          '⚠ 自救：手里没有镐子，石头挖不动' +
+            (logs > 0
+              ? '；背包有 ' + logs + ' 根原木，先 mc_bot_craft 木板→木棍→木镐，再继续挖'
+              : '；背包也没有原木，先弄木头或请主人送工具')
+        )
+      }
       if (state.plan) lines.push('计划：' + String(state.plan))
       const because = REASON_LABELS[reason] || reason
       lines.push('最近：' + this.eventsLine(now, danger ? 5 : 3) + '（触发：' + because + '）')
