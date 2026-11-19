@@ -1574,6 +1574,67 @@ async function doActionInner(body) {
         pathfinder_think_timeout: bot.pathfinder.thinkTimeout,
       }
     }
+    case 'debug_craft': {
+      // 诊断用：3×3 的合成为什么"假成功"。直接调 bot.craft 一次，把配方、
+      // 产物前后数量、窗口类型原样带回来，不猜。
+      const wanted = String(a.item || 'wooden_pickaxe')
+      const item = itemId(wanted)
+      if (!item) throw new Error('不认识的物品：' + wanted)
+      let table = findNear('crafting_table', 16)
+      let placedAt = null
+      if (!table && inventoryItem('crafting_table')) {
+        const block = await placeBlockItem('crafting_table')
+        table = block || null
+        placedAt = block && block.position ? block.position : null
+      }
+      const recipes = bot.recipesFor(item.id, null, 1, table || null)
+      const nameOf = (id) => (bot.registry.items[id] ? bot.registry.items[id].name : 'id:' + id)
+      const describe = (recipe) =>
+        (recipe.delta || []).map((d) => nameOf(d.id) + (d.count < 0 ? '×' + -d.count : '←' + d.count)).join(' + ')
+      const usable = recipes.filter((recipe) =>
+        (recipe.delta || [])
+          .filter((d) => d.count < 0)
+          .every((d) => inventoryCount(nameOf(d.id)) >= -d.count)
+      )
+      const before = inventoryCount(wanted)
+      const out = {
+        table: table && table.position ? table.position : null,
+        placedAt,
+        recipeCount: recipes.length,
+        requiresTable: recipes.length ? Boolean(recipes[0].requiresTable) : null,
+        recipes: recipes.map(describe),
+        usable: usable.map(describe),
+        before,
+        windowBefore: bot.currentWindow ? bot.currentWindow.type : null,
+      }
+      // 先看看工作台窗口到底能不能打开、里面是不是 3×3 的合成格。
+      try {
+        const opened = await withTimeout(bot.openBlock(table), 8000, 'debug-open')
+        out.window = {
+          type: opened.type,
+          slots: opened.slots ? opened.slots.length : null,
+          crafting: opened.crafting ? { result: Boolean(opened.crafting.resultSlot) } : null,
+        }
+        try { await bot.closeWindow(opened) } catch {}
+      } catch (e) {
+        out.openError = e && e.message ? e.message : String(e)
+      }
+      if (usable.length) {
+        try {
+          await withTimeout(bot.craft(usable[0], 1, usable[0].requiresTable ? table : null), 30000, 'debug-craft')
+        } catch (e) {
+          out.error = e && e.message ? e.message : String(e)
+        }
+      } else {
+        out.error = '没有材料齐全的配方'
+      }
+      out.after = inventoryCount(wanted)
+      out.windowAfter = bot.currentWindow ? bot.currentWindow.type : null
+      out.materials = bot.inventory.items()
+        .filter((i) => /(plank|stick|log)$/.test(i.name))
+        .map((i) => i.name + '×' + i.count)
+      return out
+    }
     case 'pillar': {
       return await pillarUp(Number(a.height || 4), a.block ? String(a.block) : '')
     }
