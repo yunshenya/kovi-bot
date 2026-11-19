@@ -27,6 +27,9 @@ const CONTENT_ROOT_TAGS: [&str; 2] = ["main", "article"];
 /// 选中的正文根不足这么多字就退回整个 body：那多半是卡片摘要，不是正文。
 const MIN_CONTENT_ROOT_CHARS: usize = 200;
 
+/// 一次抓取最多跟随几跳重定向。
+const MAX_REDIRECT_HOPS: usize = 3;
+
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(SOURCE_TIMEOUT)
@@ -251,16 +254,62 @@ async fn fetch_page(raw_url: &str, max_chars: usize) -> Result<String> {
 /// 已经过 `validate_public_url` 的 URL 走这里。
 ///
 /// 拆出来是为了让测试能直接驱动"重定向策略"这一层：测试用的本地服务器在
-/// 127.0.0.1 上，必然过不了公网校验；这里只验证**客户端不会跟随 302**，
-/// 校验本身由 `validate_public_url` 的用例覆盖。
+/// 127.0.0.1 上，必然过不了公网校验，所以校验函数由调用方注入；生产路径只传
+/// [`validate_public_url`]，**每一跳都重新校验**，跳到内网照样拒绝。
 async fn fetch_page_with_url(url: url::Url, max_chars: usize) -> Result<String> {
-    let client = pinned_client(&url).await?;
-    let response = client
-        .get(url.as_str())
-        .header("User-Agent", USER_AGENT)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?;
+    fetch_following_redirects(url, max_chars, validate_public_url).await
+}
+
+/// 跟随重定向抓取，最多 [`MAX_REDIRECT_HOPS`] 跳。
+///
+/// 短链（`b23.tv` 之类）与 `http://`→`https://` 的规范化跳转都很常见，不跟随就等于
+/// 读不到；但每跳都必须重新过 SSRF 校验，否则一个公网 URL 回 302 到
+/// `169.254.169.254` 就把内网读出来了。
+async fn fetch_following_redirects(
+    mut url: url::Url,
+    max_chars: usize,
+    validate: fn(&str) -> Result<url::Url>,
+) -> Result<String> {
+    let mut hops = 0;
+    loop {
+        let client = pinned_client(&url).await?;
+        let response = send_get(&client, &url).await?;
+        if !response.status().is_redirection() {
+            return read_page(response, max_chars).await;
+        }
+        if hops >= MAX_REDIRECT_HOPS {
+            return Err(anyhow!("网页跳转超过 {MAX_REDIRECT_HOPS} 次"));
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| anyhow!("网页跳转缺少有效的 Location"))?;
+        let next = url
+            .join(location)
+            .map_err(|_| anyhow!("网页跳转地址无效"))?;
+        url = validate(next.as_str())?;
+        hops += 1;
+    }
+}
+
+/// 发一次 GET；跨境线路偶发握手失败，GET 幂等，连接层失败重试一次。
+async fn send_get(client: &reqwest::Client, url: &url::Url) -> Result<reqwest::Response> {
+    let request = || {
+        client
+            .get(url.as_str())
+            .header("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(15))
+            .send()
+    };
+    match request().await {
+        Ok(response) => Ok(response),
+        Err(error) if error.is_connect() => request().await.map_err(Into::into),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn read_page(response: reqwest::Response, max_chars: usize) -> Result<String> {
     if !response.status().is_success() {
         return Err(anyhow!("网页读取返回 HTTP {}", response.status()));
     }
@@ -518,12 +567,12 @@ mod tests {
         );
     }
 
-    /// IP 字面量分支必须同样不跟随重定向。
+    /// 302 到内网地址必须在跟随之前被拦下。
     ///
-    /// 变异：把 `pinned_client` 的 `Host::Ipv4(_) | Host::Ipv6(_)` 分支改回
-    /// `return Ok(CLIENT.clone())`，目标服务器会收到请求，本用例变红。
+    /// 变异：把 `fetch_following_redirects` 里 `url = validate(next.as_str())?`
+    /// 改成直接用 `next`，目标服务器会收到请求，本用例变红。
     #[tokio::test]
-    async fn ip_literal_redirects_are_not_followed() {
+    async fn redirect_to_private_address_is_refused() {
         let target = TcpListener::bind("127.0.0.1:0").expect("target listener");
         let target_port = target.local_addr().expect("target addr").port();
         let redirect = TcpListener::bind("127.0.0.1:0").expect("redirect listener");
@@ -548,12 +597,120 @@ mod tests {
 
         target.set_nonblocking(true).expect("nonblocking");
         let followed = target.accept().is_ok();
+        assert!(!followed, "web_fetch 不应跟随重定向到内网地址（SSRF）");
+        let error = result.expect_err("跳到内网应在校验阶段被拒绝");
+        // 本地目标用的是随机端口，`validate_public_url` 会先撞上端口规则再撞内网规则，
+        // 两条都算"没被放行"。
+        let message = error.to_string();
         assert!(
-            !followed,
-            "web_fetch 不应跟随 IP 字面量 URL 的 302 到内网地址"
+            message.contains("内网") || message.contains("端口"),
+            "{message}"
         );
-        let error = result.expect_err("302 不是 2xx，应返回错误");
-        assert!(error.to_string().contains("302"), "{error}");
+    }
+
+    /// 公网之间的跳转要跟，且返回的是最终页面的正文。
+    ///
+    /// 变异：把 `fetch_following_redirects` 里的 `continue` 改成直接
+    /// `read_page` 收尾，拿到的会是 302 空响应，本用例变红。
+    #[tokio::test]
+    async fn redirects_are_followed_to_the_final_page() {
+        let (target_url, target_thread) = serve_once(
+            "200 OK",
+            "<html><body><main><p>跳转后的正文</p></main></body></html>",
+        );
+        let (redirect_url, redirect_thread) = serve_once_redirect(&target_url);
+
+        let url = url::Url::parse(&redirect_url).expect("url");
+        let text = super::fetch_following_redirects(url, 1_000, permissive_url)
+            .await
+            .expect("应跟随跳转");
+        target_thread.join().expect("target thread");
+        redirect_thread.join().expect("redirect thread");
+        assert!(text.contains("跳转后的正文"), "{text}");
+    }
+
+    /// 自己指向自己的跳转不能无限跟。
+    ///
+    /// 变异：把 `if hops >= MAX_REDIRECT_HOPS` 判断删掉，循环永远不退出，
+    /// 本条用例会挂到 accept 超时后变红。
+    #[tokio::test]
+    async fn redirect_loops_stop_after_the_hop_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let self_url = format!("http://127.0.0.1:{port}/loop");
+        let expected = super::MAX_REDIRECT_HOPS + 1;
+        let redirect_target = self_url.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut served = 0;
+            while served < expected && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0_u8; 2048];
+                        let _ = stream.read(&mut request);
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        served += 1;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            served
+        });
+
+        let url = url::Url::parse(&self_url).expect("url");
+        let result = super::fetch_following_redirects(url, 1_000, permissive_url).await;
+        let served = server.join().expect("server thread");
+        assert!(
+            served >= expected,
+            "跳转循环没有被截断：只发了 {served} 次请求"
+        );
+        let error = result.expect_err("超过跳数上限应返回错误");
+        assert!(error.to_string().contains("跳转超过"), "{error}");
+    }
+
+    /// 测试用的放行校验：只解析，不做公网检查（本地服务器过不了真校验）。
+    fn permissive_url(raw: &str) -> anyhow::Result<url::Url> {
+        url::Url::parse(raw).map_err(|error| anyhow::anyhow!(error.to_string()))
+    }
+
+    /// 起一个只回一次 200 的本地服务器，返回 URL 与线程句柄。
+    fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            stream.write_all(response.as_bytes()).expect("write");
+        });
+        (format!("http://127.0.0.1:{port}/page"), handle)
+    }
+
+    /// 起一个只回一次 302 的本地服务器。
+    fn serve_once_redirect(location: &str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            stream.write_all(response.as_bytes()).expect("write");
+        });
+        (format!("http://127.0.0.1:{port}/start"), handle)
     }
 
     #[test]
