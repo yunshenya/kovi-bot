@@ -41,6 +41,7 @@ import {
   switchTo,
 } from './recover.js'
 import { pickFood } from './food.js'
+import { OUTPUT_SLOT, dirtyGridSlots, findSourceSlot, missingIngredients } from './craft_gui.js'
 import { canSleep, restAction, restUntil, shouldRest } from './rest.js'
 import { pickJunk } from './storage.js'
 import { DEFAULT_END, DEFAULT_START, inBedtime, msUntilWake, parseHour } from './bedtime.js'
@@ -732,6 +733,70 @@ async function pathWithDigging(x, y, z) {
   return { position: pos() }
 }
 
+/**
+ * 手动走一遍工作台：摆料 → 点产物 → 收进背包。
+ *
+ * 为什么不用 `bot.craft`：在这套版本上它对 3×3 是"假成功"——窗口能开、材料
+ * 也齐，它不报错也不产出（2026-11-19 实测，1×1/2×2 正常）。这里自己点击，
+ * 每一步都对着窗口槽位算，宁可报错也不装作做完了。
+ */
+async function craftWithTable(recipe, table, times = 1) {
+  const window = await withTimeout(bot.openBlock(table), 10000, 'open-table')
+  const settle = async () => {
+    if (typeof bot.waitForTicks === 'function') {
+      await bot.waitForTicks(3)
+    } else {
+      await new Promise((r) => setTimeout(r, 120))
+    }
+  }
+  const click = async (slot, button = 0, mode = 0) => {
+    await bot.clickWindow(slot, button, mode)
+    await settle()
+  }
+  try {
+    // 上一次失败可能把材料留在了九宫格里，先清干净。
+    for (const slot of dirtyGridSlots(window.slots)) {
+      await click(slot, 0, 1)
+    }
+    let made = 0
+    for (let round = 0; round < times; round++) {
+      const missing = missingIngredients(recipe, window.slots)
+      if (!missing.length) {
+        // 料齐了：shift 点击产物格，一次把这一轮做出来。
+        await click(OUTPUT_SLOT, 0, 1)
+        made += 1
+        continue
+      }
+      for (const cell of missing) {
+        if (cell.id < 0) continue
+        const src = findSourceSlot(window.slots, cell.id)
+        if (src < 0) throw new Error('工作台里找不到材料（id ' + cell.id + '）')
+        // 左键拿起整叠 → 右键往合成格放一个 → 余下的放回原格。
+        for (let n = 0; n < cell.need; n++) {
+          await click(src, 0, 0)
+          await click(cell.slot, 1, 0)
+          await click(src, 0, 0)
+        }
+      }
+      if (!window.slots[OUTPUT_SLOT]) {
+        const grid = window.slots.slice(1, 10).map((slot) => (slot ? slot.name + '×' + slot.count : '空'))
+        const inventory = bot.inventory.items().filter((i) => /(plank|stick)/.test(i.name)).map((i) => i.name + '×' + i.count)
+        throw new Error('工作台没算出产物：格子[' + grid.join(',') + '] 背包[' + inventory.join(',') + ']')
+      }
+      // 取出产物：左键拿起产物、再左键放进背包空格。
+      // shift 点击（mode=1）在这个版本上不可靠，实测取不出来。
+      await click(OUTPUT_SLOT, 0, 0)
+      const empty = window.slots.findIndex((slot, index) => index >= 10 && !slot)
+      if (empty < 0) throw new Error('背包没有空格放产物')
+      await click(empty, 0, 0)
+      made += 1
+    }
+    return made
+  } finally {
+    try { await bot.closeWindow(window) } catch {}
+  }
+}
+
 async function craftItem(name, count) {
   const item = itemId(name)
   if (!item) throw new Error('不认识的物品：' + name)
@@ -745,7 +810,15 @@ async function craftItem(name, count) {
   const recipes = bot.recipesFor(item.id, null, 1, table || null)
   const fallback = recipes.length ? recipes : bot.recipesFor(item.id, null, 1, null)
   if (!fallback.length) throw new Error('合成不了 ' + name + '：材料不够，或需要工作台')
-  const recipe = fallback[0]
+  // 配方表按木种分好几条（橡木镐/金合欢镐…）：挑材料真的在背包里的那一条，
+  // 否则会把"拿了做不了的那条"当成功，点完什么都不发生。
+  const nameOf = (id) => (bot.registry.items[id] ? bot.registry.items[id].name : '')
+  const usable = fallback.filter((candidate) =>
+    (candidate.delta || [])
+      .filter((d) => d.count < 0)
+      .every((d) => inventoryCount(nameOf(d.id)) >= -d.count)
+  )
+  const recipe = usable[0] || fallback[0]
   // 1×1（比如原木→木板）不需要工作台：为了这种配方硬要走过去，
   // 只会在地形不通时把本来能做的事判成 "no path"。
   const needsTable = Boolean(recipe.requiresTable)
@@ -757,14 +830,22 @@ async function craftItem(name, count) {
   const operations = Math.max(1, Math.min(64, Math.ceil(count / perCraft)))
   const before = inventoryCount(name)
   try {
-    await withTimeout(bot.craft(recipe, operations, needsTable ? table : null), 45000, 'craft')
+    if (needsTable) {
+      // mineflayer 的 bot.craft 在 3×3 上是"假成功"（不报错也不产出），自己点。
+      await withTimeout(craftWithTable(recipe, table, operations), 60000, 'craft-table')
+    } else {
+      await withTimeout(bot.craft(recipe, operations, null), 45000, 'craft')
+    }
   } catch (error) {
     // 材料中途用完：已经做出来的算数，别把成功的一半报成失败。
     const made = inventoryCount(name) - before
     if (made > 0) return { crafted: name, count: made, partial: true, table: needsTable }
     throw error
   }
-  return { crafted: name, count: inventoryCount(name) - before, table: needsTable }
+  const made = inventoryCount(name) - before
+  // 产出 0 就是没做成：以前这里返回 count:0 还报 ok，上层以为合出来了。
+  if (made <= 0) throw new Error('合成没有产出：' + name + '（配方需要工作台：' + needsTable + '）')
+  return { crafted: name, count: made, table: needsTable }
 }
 
 async function smeltItems(inputName, count, fuelName) {
@@ -848,7 +929,9 @@ async function placeBlockItem(name) {
     const placed = bot.blockAt(target)
     if (placed && placed.name === name) return placed
   }
-  return null
+  // 放不下就明说：以前这里返回 null，上层只看到"合成不了"，
+  // 真正的原因（1 格深的洞里四面都是墙）被藏起来了。
+  throw new Error('放不下 ' + name + '：身边四格都没有能放的平面')
 }
 
 /** 附近有箱子（或木桶）就用，没有就自己做一只放下来。 */
@@ -1602,6 +1685,7 @@ async function doActionInner(body) {
         placedAt,
         recipeCount: recipes.length,
         requiresTable: recipes.length ? Boolean(recipes[0].requiresTable) : null,
+        shapes: recipes.map((r) => JSON.stringify(r.inShape)),
         recipes: recipes.map(describe),
         usable: usable.map(describe),
         before,
