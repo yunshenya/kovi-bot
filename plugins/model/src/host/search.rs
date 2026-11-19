@@ -6,7 +6,7 @@
 //! HTML。全部来源都失败时返回可读错误，绝不在"没搜到"与"搜不了"之间含糊。
 
 use anyhow::{Result, anyhow};
-use scraper::{Html, Selector};
+use scraper::{Html, Node, Selector};
 use serde_json::Value;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -15,6 +15,17 @@ use surf::search::{SearchFuture, WebProvider};
 const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6);
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; kovi-bot/1.0)";
+
+/// 这些标签里的文本不是正文。`<script>` 要单独算一笔：GitHub 一类站点把几十 KB
+/// 的 JSON 塞在 body 的内嵌脚本里，混进正文会把真正的内容整段挤出 `max_chars`。
+const NON_CONTENT_TAGS: [&str; 6] = ["script", "style", "noscript", "template", "svg", "iframe"];
+
+/// 正文根候选，按优先级取页面上第一个存在的。`main` 在前：列表页里 `article`
+/// 只是其中一张卡片，取 `main` 才拿得到整页内容。
+const CONTENT_ROOT_TAGS: [&str; 2] = ["main", "article"];
+
+/// 选中的正文根不足这么多字就退回整个 body：那多半是卡片摘要，不是正文。
+const MIN_CONTENT_ROOT_CHARS: usize = 200;
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -268,17 +279,64 @@ async fn fetch_page_with_url(url: url::Url, max_chars: usize) -> Result<String> 
     let body = read_bounded(response).await?;
     let body = String::from_utf8_lossy(&body);
     let text = if content_type.contains("html") || body.contains("<html") {
-        let document = Html::parse_document(&body);
-        let body_selector = Selector::parse("body").map_err(|_| anyhow!("网页解析失败"))?;
-        document
-            .select(&body_selector)
-            .next()
-            .map(|element| element.text().collect::<Vec<_>>().join(" "))
-            .unwrap_or_else(|| body.to_string())
+        html_to_text(&body, max_chars)
     } else {
-        body.to_string()
+        truncate_chars(&clean_text(&body), max_chars)
     };
-    Ok(truncate_chars(&clean_text(&text), max_chars))
+    Ok(text)
+}
+
+/// 把 HTML 抽成可读正文。
+///
+/// 两条规则缺一不可，都是为了别让"页面框架"占满 `max_chars` 窗口：
+/// 1. `<script>` / `<style>` 等标签里的文本不算正文；
+/// 2. 有 `<article>` / `<main>` 时只取它们的子树，导航栏和页脚不进正文。
+///
+/// 2026-11-19 的线上症状：抓 GitHub 仓库页只返回导航与内嵌 JSON，README 落在
+/// 4000 字窗口之外，模型据此判断"页面是空的"。
+fn html_to_text(html: &str, max_chars: usize) -> String {
+    let document = Html::parse_document(html);
+    let content_root = CONTENT_ROOT_TAGS
+        .iter()
+        .filter_map(|tag| Selector::parse(tag).ok())
+        .filter_map(|selector| document.select(&selector).next())
+        .find(|element| {
+            element
+                .text()
+                .map(|text| text.chars().count())
+                .sum::<usize>()
+                >= MIN_CONTENT_ROOT_CHARS
+        })
+        .map(|element| element.id());
+
+    let mut text = String::new();
+    for node in document.tree.nodes() {
+        let Node::Text(value) = node.value() else {
+            continue;
+        };
+        let mut in_body = false;
+        let mut in_content = false;
+        let mut hidden = false;
+        let mut cursor = Some(node);
+        while let Some(current) = cursor {
+            if let Node::Element(element) = current.value() {
+                let name = element.name();
+                if NON_CONTENT_TAGS.contains(&name) {
+                    hidden = true;
+                    break;
+                }
+                in_body |= name == "body";
+                in_content |= content_root.is_some_and(|id| current.id() == id);
+            }
+            cursor = current.parent();
+        }
+        if hidden || !in_body || (content_root.is_some() && !in_content) {
+            continue;
+        }
+        text.push_str(value);
+        text.push(' ');
+    }
+    truncate_chars(&clean_text(&text), max_chars)
 }
 
 fn validate_public_url(raw_url: &str) -> Result<url::Url> {
@@ -402,7 +460,9 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_brave_results, format_duckduckgo_results, normalize_duckduckgo_url};
+    use super::{
+        format_brave_results, format_duckduckgo_results, html_to_text, normalize_duckduckgo_url,
+    };
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -506,5 +566,50 @@ mod tests {
         assert!(text.contains("1. 示例标题"), "{text}");
         assert!(text.contains("链接：https://example.com/z"), "{text}");
         assert!(text.contains("摘要：示例摘要"), "{text}");
+    }
+
+    /// 内嵌脚本里的 JSON 不能算正文。
+    ///
+    /// 变异：把 `NON_CONTENT_TAGS` 的判断删掉，5 KB 的 JSON 会占满 4000 字窗口，
+    /// `真正的正文` 被挤掉，本条变红。
+    #[test]
+    fn script_payload_is_not_page_text() {
+        let payload = "x".repeat(5_000);
+        let html = format!(
+            r#"<html><body><article><script type="application/json">{{"props":"{payload}"}}</script>
+            <p>真正的正文</p></article></body></html>"#
+        );
+        let text = html_to_text(&html, 4_000);
+        assert!(text.contains("真正的正文"), "{text}");
+        assert!(!text.contains("props"), "{text}");
+    }
+
+    /// 有 `<main>` / `<article>` 时导航栏不该进正文窗口。
+    ///
+    /// 变异：把正文根偏好去掉（一律取整个 body），4 KB 导航会把 `正文在这里` 挤到
+    /// 窗口外，本条变红。
+    #[test]
+    fn content_root_wins_over_page_chrome() {
+        let nav = "导航".repeat(2_000);
+        let body = "正文在这里".repeat(50);
+        // `main` 优先；只有 `article` 时也走正文根。
+        for root in ["main", "article"] {
+            let html = format!(
+                r#"<html><body><header><nav>{nav}</nav></header><{root}><p>{body}</p></{root}></body></html>"#
+            );
+            let text = html_to_text(&html, 4_000);
+            assert!(text.contains("正文在这里"), "{root}: {text}");
+            assert!(!text.contains("导航"), "{root}: {text}");
+        }
+    }
+
+    /// 没有正文根时退回整个 body，且不把 `<head>` 里的标题当成正文。
+    #[test]
+    fn body_text_is_used_without_content_root() {
+        let html = r#"<html><head><title>页面标题</title></head>
+            <body><p>只有 body 的页面</p></body></html>"#;
+        let text = html_to_text(html, 4_000);
+        assert!(text.contains("只有 body 的页面"), "{text}");
+        assert!(!text.contains("页面标题"), "{text}");
     }
 }
