@@ -2533,6 +2533,7 @@ async function digOutTunnel({
   maxSteps = ESCAPE_TUNNEL_STEPS,
   perBlockMs = ESCAPE_DIG_MS,
   escaped = () => !sealedInside(),
+  dir: wantedDir = null,
 } = {}) {
   const solidAt = (dx, dz, up) => {
     const at = bot.entity.position
@@ -2542,12 +2543,14 @@ async function digOutTunnel({
   // 方向在整个 attempt 里只挑一次。以前每步都重新挑，于是刚挖开的那一侧
   // "要挖的方块数"变成 0、反而成了最省的一面，她下一步就掉头往回走——
   // 线上表现为 x 在 -5.7 / -4.3 之间来回跳、16 跳全废（2026-11-17 13:54）。
-  let dir = null
+  // 方向可以由调用方固定：跨"跳"重挑方向时，身后刚挖空的那面最省，
+  // 她下一跳就掉头走回去——线上表现为 x 在 -14 和 -24 之间来回。
+  let dir = wantedDir || null
   for (let step = 0; step < maxSteps; step++) {
-    if (escaped()) return { out: true, steps: step }
+    if (escaped()) return { out: true, steps: step, dir }
     if (!dir) {
       dir = pickTunnelDirection({ solidCount: (dx, dz) => Number(solidAt(dx, dz, 0)) + Number(solidAt(dx, dz, 1)) })
-      if (!dir) return { out: false, reason: '没有可挖的方向' }
+      if (!dir) return { out: false, reason: '没有可挖的方向', dir: null }
     }
     // 先头后脚：先开上面一格，免得挖脚时头顶那块掉下来/挡视线。
     for (const up of [1, 0]) {
@@ -2570,7 +2573,7 @@ async function digOutTunnel({
     await new Promise((r) => setTimeout(r, 700))
     bot.setControlState('forward', false)
   }
-  return { out: escaped(), steps: maxSteps }
+  return { out: escaped(), steps: maxSteps, dir }
 }
 
 // 上一轮自救挖到第几跳：脑子中途下一个新目标会把 escape 换掉，这里记着，
@@ -2684,7 +2687,10 @@ async function stepEscapeGoal(g) {
     saveGoal(g)
   }
   const before = start
-  const result = await digOutTunnel({ escaped })
+  // 同一地点接着上一跳的方向挖：不固定的话，每跳都会挑"身后刚挖空的那面"，
+  // 于是她在 -14 和 -24 之间来回走，16 跳全废。
+  const resumeDir = escapeProgress && escapeProgress.dir ? escapeProgress.dir : null
+  const result = await digOutTunnel({ escaped, dir: resumeDir })
   if (result.out) {
     const hops = Number(g.done || 0) + 1
     escapeProgress = null
@@ -2696,7 +2702,7 @@ async function stepEscapeGoal(g) {
   }
   // 这一跳没挖通不算目标失败：下一跳换个方向接着挖，别把自救也记成做不动。
   g.done = Number(g.done || 0) + 1
-  escapeProgress = { x: start.x, z: start.z, done: Number(g.done), at: Date.now() }
+  escapeProgress = { x: start.x, z: start.z, done: Number(g.done), dir: result.dir || resumeDir, at: Date.now() }
   saveGoal(g)
   note('escape_hop', false, { hop: g.done, from: before, error: result.reason || '挖了几格还是没出去' })
   return true
