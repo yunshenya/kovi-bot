@@ -800,12 +800,42 @@ async function craftWithTable(recipe, table, times = 1) {
 async function craftItem(name, count) {
   const item = itemId(name)
   if (!item) throw new Error('不认识的物品：' + name)
+  // 满背包时合成出来的东西塞不进去：先腾地方，别让产物掉在地上。
+  const freeSlots = typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 1
+  if (freeSlots < 1) {
+    try {
+      await makeRoomForLoot()
+    } catch {
+      // 腾不出格子也先试着合（有的产物会并进已有的堆），失败在下面统一报。
+    }
+  }
   let table = findNear('crafting_table', 16)
-  if (!table && inventoryItem('crafting_table')) {
-    // 背包里带着工作台就先放一张。以前这里只找"地上已经摆着的"，于是她明明
-    // 背着 3 张工作台，所有 3×3 配方（剑、箱子、镐）全都做不了，报
-    // 「需要工作台，但附近 16 格内没有」——剑就是这么一直没做出来的。
-    table = await placeBlockItem('crafting_table')
+  if (table) {
+    try {
+      await goNear(table.position, 3)
+    } catch {
+      // 找到的台子在够不着的地方（她卡在坑里、台子在上层）：不能拿它当能用，
+      // 否则后面 craftWithTable 只能干等 windowOpen 超时。
+      table = null
+    }
+  }
+  if (!table) {
+    // 只有"非得工作台"的配方才值得为它摆一张：2×2 的木板/木棍不需要。
+    const withoutTable = bot.recipesFor(item.id, null, 1, null)
+    if (!withoutTable.length) {
+      // 背包里没有就现做一张（工作台自己是 2×2，不需要工作台）。
+      if (!inventoryItem('crafting_table')) await craftItem('crafting_table', 1)
+      try {
+        table = await placeBlockItem('crafting_table')
+      } catch (error) {
+        // 1 格深的坑里四面都是实心，摆不下台子：先手挖一格腾位置再摆。
+        // 没镐子凿石头慢（一块 8 秒），但总比"永远合不出镐子"强。
+        const reason = error && error.message ? error.message : String(error)
+        if (!reason.includes('放不下')) throw error
+        await digOutTunnel({ maxSteps: 1, escaped: () => false })
+        table = await placeBlockItem('crafting_table')
+      }
+    }
   }
   const recipes = bot.recipesFor(item.id, null, 1, table || null)
   const fallback = recipes.length ? recipes : bot.recipesFor(item.id, null, 1, null)
@@ -842,7 +872,17 @@ async function craftItem(name, count) {
     if (made > 0) return { crafted: name, count: made, partial: true, table: needsTable }
     throw error
   }
-  const made = inventoryCount(name) - before
+  let made = inventoryCount(name) - before
+  // 产出 0 常见于"合成了但没地方放"：腾一次格子再试一次，仍为 0 才报错。
+  if (made <= 0) {
+    await makeRoomForLoot()
+    await withTimeout(
+      needsTable ? craftWithTable(recipe, table, operations) : bot.craft(recipe, operations, null),
+      60000,
+      'craft-retry'
+    )
+    made = inventoryCount(name) - before
+  }
   // 产出 0 就是没做成：以前这里返回 count:0 还报 ok，上层以为合出来了。
   if (made <= 0) throw new Error('合成没有产出：' + name + '（配方需要工作台：' + needsTable + '）')
   return { crafted: name, count: made, table: needsTable }
@@ -1002,7 +1042,9 @@ async function makeRoomForLoot() {
 async function dropJunkForRoom(need = 2) {
   let dropped = 0
   const free = () => (typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 0)
-  for (const item of pickJunk(bot.inventory.items())) {
+  // keep=0：紧迫时连"每种留一组"也不留。她 36 格是十几种垃圾各占一格，
+  // 按默认 keep=1 算出来能丢的是 0，于是"腾地方"永远腾不出来。
+  for (const item of pickJunk(bot.inventory.items(), { keep: 0 })) {
     if (free() >= need) break
     try {
       await withTimeout(bot.toss(item.type, null, item.count), 5000, 'drop-junk')
