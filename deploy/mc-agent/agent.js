@@ -2569,6 +2569,14 @@ async function ensurePickaxeForEscape() {
   const planks = log.name.replace(/^minecraft:/, '').replace(/_log$/, '_planks')
   const free = typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 0
   if (free < 1) await makeRoomForLoot()
+  // 工作台得先有：3×3 的镐子没它合不了，而死过一次之后她身上通常一张都没有。
+  // 工作台自己是 2×2（4 块木板），不需要工作台——这一步以前漏了，于是镐子
+  // 永远停在「合成不了：需要工作台」。
+  if (!findNear('crafting_table', 16) && !inventoryItem('crafting_table')) {
+    if (inventoryCount(planks) < 4) await craftItem(planks, 4)
+    await craftItem('crafting_table', 1)
+    note('escape_table', true, { planks })
+  }
   // 木板可能被别的活（比如脑子刚下的"做把木剑"）吃掉，合镐子前再补一次。
   let lastError = null
   for (let attempt = 0; attempt < 2; attempt++) {
