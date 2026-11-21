@@ -1097,20 +1097,6 @@ async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error
     Ok(())
 }
 
-/// Read the four audit streams back as JSONL, in insertion order.
-pub async fn export_audit_jsonl(pool: &PgPool, stream: &str) -> Result<String, sqlx_core::Error> {
-    let rows: Vec<(Json<serde_json::Value>,)> =
-        query_as("SELECT payload FROM surf_audit_events WHERE stream = $1 ORDER BY id")
-            .bind(stream)
-            .fetch_all(pool)
-            .await?;
-    let vals: Vec<Val> = rows
-        .into_iter()
-        .map(|(Json(v),)| Val::from_json(&v))
-        .collect();
-    Ok(export::jsonl(&vals))
-}
-
 /// `token-usage.jsonl` from the ledger.
 pub async fn export_ledger_jsonl(pool: &PgPool) -> Result<String, sqlx_core::Error> {
     let rows: Vec<(Json<serde_json::Value>,)> =
@@ -1122,10 +1108,6 @@ pub async fn export_ledger_jsonl(pool: &PgPool) -> Result<String, sqlx_core::Err
         .map(|(Json(v),)| Val::from_json(&v))
         .collect();
     Ok(export::jsonl(&vals))
-}
-
-pub fn memory_paths() -> Val {
-    flat_memory_paths()
 }
 
 async fn save_slang(pool: &PgPool, entries: &[Val]) -> Result<(), sqlx_core::Error> {

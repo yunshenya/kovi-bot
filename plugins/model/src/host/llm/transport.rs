@@ -14,7 +14,6 @@ use kovi::serde_json::{Map, Value};
 use reqwest::Client;
 use tracing::warn;
 
-use super::ProgressSink;
 use super::output::{strip_prompt_echo, strip_thinking_notices};
 use crate::host::llm::payload::{ModelCallFailure, ModelPayload, ModelUsage, extract_usage};
 use crate::host::llm::wire::NativeToolCall;
@@ -35,7 +34,6 @@ pub(crate) async fn round_trip_model_request(
     request_timeout_secs: u64,
     configured_retries: u8,
     max_response_bytes: usize,
-    progress: Option<&dyn ProgressSink>,
     queue_wait_ms: u128,
 ) -> Result<ModelPayload, ModelCallFailure> {
     // 测试替身：装了就用它，不走网络。放在最前面，连重试逻辑一起跳过——
@@ -95,7 +93,6 @@ pub(crate) async fn round_trip_model_request(
                 let status = response.status();
                 match read_model_payload(
                     response,
-                    progress,
                     max_response_bytes,
                     stream_idle_timeout(Duration::from_secs(request_timeout_secs)),
                 )
@@ -343,7 +340,6 @@ pub(crate) fn finalize_native_tool_calls(deltas: &[NativeToolCallDelta]) -> Vec<
 
 pub(crate) async fn read_model_payload(
     mut response: reqwest::Response,
-    reporter: Option<&dyn ProgressSink>,
     max_response_bytes: usize,
     stream_idle_timeout: Duration,
 ) -> Result<ModelPayload, String> {
@@ -438,16 +434,12 @@ pub(crate) async fn read_model_payload(
         if is_event_stream && !stream_completed {
             warn!("模型流式响应在终态事件前结束，使用已接收的完整正文");
         }
-        return finalize_model_payload(
-            ModelPayload {
-                content: streamed_content,
-                tool_calls: finalize_native_tool_calls(&tool_deltas),
-                finish_reason,
-                usage: stream_usage,
-            },
-            reporter,
-        )
-        .await;
+        return finalize_model_payload(ModelPayload {
+            content: streamed_content,
+            tool_calls: finalize_native_tool_calls(&tool_deltas),
+            finish_reason,
+            usage: stream_usage,
+        });
     }
 
     if is_event_stream {
@@ -468,22 +460,15 @@ pub(crate) async fn read_model_payload(
         .and_then(Value::as_str)
         .map(str::to_string);
     let usage = extract_usage(&value);
-    finalize_model_payload(
-        ModelPayload {
-            content,
-            tool_calls,
-            finish_reason,
-            usage,
-        },
-        reporter,
-    )
-    .await
+    finalize_model_payload(ModelPayload {
+        content,
+        tool_calls,
+        finish_reason,
+        usage,
+    })
 }
 
-pub(crate) async fn finalize_model_payload(
-    mut payload: ModelPayload,
-    reporter: Option<&dyn ProgressSink>,
-) -> Result<ModelPayload, String> {
+pub(crate) fn finalize_model_payload(mut payload: ModelPayload) -> Result<ModelPayload, String> {
     let visible = strip_prompt_echo(&payload.content).unwrap_or_default();
     if visible != payload.content.trim() {
         kovi::log::warn!(
@@ -495,10 +480,6 @@ pub(crate) async fn finalize_model_payload(
     let content = strip_thinking_notices(visible);
     if content.is_empty() && payload.tool_calls.is_empty() {
         return Err("模型响应剥离思考或内部标记后缺少可读内容".to_string());
-    }
-    // 结束标记可能在后续 SSE 事件中才到达，完整响应到齐前不能把思考里的状态提示发出去。
-    if let Some(reporter) = reporter {
-        reporter.note_visible_output(visible).await;
     }
     payload.content = content;
     Ok(payload)

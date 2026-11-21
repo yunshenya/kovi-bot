@@ -335,11 +335,6 @@ fn neighbor_list(key: &str) -> &'static [&'static str] {
     }
 }
 
-/// `isStickerEmotion` — surfcore `src/sticker-semantics.js:77`.
-pub fn is_sticker_emotion(key: &str) -> bool {
-    !normalize_emotion_key(key).is_empty()
-}
-
 /// `normalizeEmotionKey` — surfcore `src/sticker-semantics.js:81`.
 pub fn normalize_emotion_key(key: &str) -> String {
     let k = key.trim().to_lowercase();

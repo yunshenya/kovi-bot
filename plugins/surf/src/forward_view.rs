@@ -17,12 +17,6 @@ pub fn format_forward(data: &Val) -> Val {
     format_capped(data, DEFAULT_MESSAGES, MAX_CHARS)
 }
 
-/// Nested nodes inside a forward. surfcore passes `maxMessages: 3` on the
-/// recursive fetch; the port spec caps a nested preview at 5.
-pub fn format_forward_nested(data: &Val) -> Val {
-    format_capped(data, NESTED_PREVIEW, 120)
-}
-
 fn format_capped(data: &Val, max_messages: usize, max_chars: usize) -> Val {
     let raw = if let Some(items) = data.as_array() {
         items.to_vec()

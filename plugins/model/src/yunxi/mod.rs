@@ -190,11 +190,6 @@ pub(crate) fn memory_store() -> Option<Arc<PostgresMemoryStore>> {
     MEMORY_STORE.get().cloned()
 }
 
-#[allow(dead_code)]
-pub(crate) fn relation_store() -> Option<Arc<PostgresRelationStore>> {
-    RELATION_STORE.get().cloned()
-}
-
 pub(crate) async fn export_person_json(person_id: uuid::Uuid) -> Result<String> {
     let store = IDENTITY_STORE
         .get()

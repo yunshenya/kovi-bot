@@ -5,7 +5,6 @@
 
 use chrono::{Duration, TimeZone};
 
-use crate::js::Val;
 use crate::purpose_engine::local_date_key;
 use crate::rng::Rng;
 use crate::token_guard::DEFAULT_TZ;
@@ -176,12 +175,6 @@ pub fn build_morning_greeting_prompt(
 
 pub fn sent_today(stored_date: &str, now: f64) -> bool {
     !stored_date.is_empty() && stored_date == local_date_key(now)
-}
-
-pub fn greeting_state(date: &str, now: f64) -> Val {
-    Val::obj()
-        .with("lastMorningDate", date)
-        .with("lastMorningAt", now)
 }
 
 #[cfg(test)]

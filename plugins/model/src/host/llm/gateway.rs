@@ -100,7 +100,6 @@ pub(crate) async fn complete_chat_vision(
         server_config.request_timeout_secs(),
         server_config.max_retries(),
         config.traffic().max_model_response_bytes(),
-        None,
         queue_wait_ms,
     )
     .await
