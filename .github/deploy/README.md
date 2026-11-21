@@ -64,8 +64,11 @@ PostgreSQL、Redis 和 NapCat 应仅监听回环地址或受控私网，生产�
 
 ## Intrinsic 模型资产
 
-本地发布包不包含 Intrinsic 权重，发布流程也不会自动下载模型。如果服务器没有预装完整
-bundle，`model.intrinsic.asset_dir` 找不到 `manifest.toml` 时会按设计退回 deterministic fallback。
+Core 默认构建不包含本地 Intrinsic 权重后端。需要 MiniMind / SigLIP 时，编译命令须显式传入
+`--features yunxi-core/local-inference`；仅安装权重不会启用该能力。
+
+本地发布包不包含 Intrinsic 权重，发布流程也不会自动下载模型。启用本地推理后，如果服务器
+没有预装完整 bundle，`model.intrinsic.asset_dir` 找不到 `manifest.toml` 时会按设计退回 deterministic fallback。
 
 如果生产需要本地 Intrinsic 推理，应从固定 revision 的模型发行地址下载 text 或 full bundle，
 校验其中 manifest 的文件大小和 SHA-256，再安装到稳定目录
