@@ -11,11 +11,8 @@
 //! host only keeps the bookkeeping Core cannot do (identity, journal, lifecycle
 //! snapshot, autonomous scheduling).
 
-mod blind_eval_driver;
 mod journal;
 mod state;
-
-pub use blind_eval_driver::{blind_stage, report_stage};
 
 use std::fmt;
 use std::future::Future;

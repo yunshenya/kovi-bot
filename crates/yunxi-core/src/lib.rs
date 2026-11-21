@@ -90,7 +90,6 @@
 pub mod action;
 pub mod asset;
 pub mod behavioral;
-pub mod blind_eval;
 pub mod calibration;
 pub mod confidence;
 pub mod conversation;

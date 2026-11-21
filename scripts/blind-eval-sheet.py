@@ -4,6 +4,8 @@
     scripts/blind-eval-sheet.py sheet  <blind-view.json> <out-prefix>
     scripts/blind-eval-sheet.py score  <filled.tsv>      <out-scores.json>
 
+Rust `blind-eval` 入口已退役；本脚本保留用于转换已有的历史盲评材料。
+
 # 为什么要有这一步
 
 协议要求三轴盲评里**必须有人工标注**那一半，
@@ -58,7 +60,7 @@ def load_pairs(path: pathlib.Path) -> list[dict]:
         fail(f"读不了盲化对照 {path}：{error}")
     pairs = view.get("pairs")
     if not isinstance(pairs, list) or not pairs:
-        fail(f"{path} 里没有 pairs——先用 `blind-eval blind <材料> > <这里>` 生成")
+        fail(f"{path} 里没有 pairs——请提供已有的历史盲化对照；Rust `blind-eval` 入口已退役")
     for pair in pairs:
         for key in ("probe_id", "input", "a", "b"):
             if key not in pair:
@@ -155,7 +157,7 @@ def cmd_score(tsv_path: pathlib.Path, out_path: pathlib.Path) -> None:
         json.dumps({"scores": scores}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
     )
     print(f"{len(scores)} 条评分 → {out_path}")
-    print("把它并进材料文件的 `scores` 字段，再跑 `blind-eval report <材料>`。")
+    print("可将结果归档到历史材料的 `scores` 字段；Rust `blind-eval report` 入口已退役。")
 
 
 def main(argv: list[str]) -> None:
