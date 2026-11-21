@@ -1,5 +1,7 @@
 //! 本体模型的**受约束决策语言**。
 //!
+//! 决策草稿和工具契约默认可用；字符级生成语言及其测试要求 `local-inference`。
+//!
 //! # 为什么是受约束解码，而不是"让模型把结构写对"
 //!
 //! 让模型自由生成结构化文本、再写解析器去猜，是明令禁止的做法：格式约束会削弱
@@ -8,7 +10,7 @@
 //!
 //! 这里提供两半，缺一不可：
 //!
-//! 1. [`DecisionGrammar`]：一个字符级状态机，说清楚"这个决策语言里，下一个字符
+//! 1. `DecisionGrammar`：一个字符级状态机，说清楚"这个决策语言里，下一个字符
 //!    允许是什么"。它同时也是**合法性判据**：`feed` 返回 false 就是这条路已经死了。
 //! 2. 采样侧的"取分数最高、且仍在语法里的 token"。贪心解码下，这与
 //!    "把 logits 掩码后再 argmax"是同一件事——被掩掉的 token 分数视作负无穷，
@@ -32,16 +34,25 @@ use crate::executive::arbiter::ToolParameter;
 use crate::executive::plan::DecisionDisposition;
 
 /// 决策行：这一轮她决定怎么办。
+#[cfg(feature = "local-inference")]
 const DECISION_SPEAK: &str = "说";
+#[cfg(feature = "local-inference")]
 const DECISION_WAIT: &str = "等";
+#[cfg(feature = "local-inference")]
 const DECISION_SILENCE: &str = "沉默";
+#[cfg(feature = "local-inference")]
 const DECISION_KEYWORDS: [&str; 3] = [DECISION_SPEAK, DECISION_WAIT, DECISION_SILENCE];
 
 /// 字段行的前缀。
+#[cfg(feature = "local-inference")]
 const FIELD_TEXT: &str = "文本：";
+#[cfg(feature = "local-inference")]
 const FIELD_REASON: &str = "理由：";
+#[cfg(feature = "local-inference")]
 const FIELD_TOOL: &str = "工具：";
+#[cfg(feature = "local-inference")]
 const FIELD_GOAL: &str = "目标：";
+#[cfg(feature = "local-inference")]
 const FIELD_PARAM: &str = "参数：";
 
 /// `说` 之后允许出现的字段。
@@ -49,13 +60,17 @@ const FIELD_PARAM: &str = "参数：";
 /// `预期：` 暂时不在里面：Core 的 `PlanExpectation` 要的是**事件类型 + 时限**，
 /// 不是一句话。让它收自由文本等于收一个没有读者的字段——那正是这一轮在清的东西。
 /// 等它的取值空间能受约束地表达出来，再加回来。
+#[cfg(feature = "local-inference")]
 const REPLY_FIELDS: [Field; 3] = [Field::Text, Field::Tool, Field::Goal];
 /// `等` / `沉默` 之后只允许一条理由。
+#[cfg(feature = "local-inference")]
 const SILENT_FIELDS: [Field; 1] = [Field::Reason];
 
 /// 自由文本字段的字符上限（正文、理由、目标、预期）。
+#[cfg(feature = "local-inference")]
 pub const MAX_FREE_FIELD_CHARS: usize = 512;
 /// 工具名的字符上限。
+#[cfg(feature = "local-inference")]
 pub const MAX_TOOL_NAME_CHARS: usize = 64;
 
 /// 一条**受约束的生成语言**：说清楚"下一个字符还合不合法"，
@@ -63,6 +78,7 @@ pub const MAX_TOOL_NAME_CHARS: usize = 64;
 ///
 /// 采样侧只需要这三件事就能把生成限制在语言之内；具体是决策语言还是
 /// 一个只有两个取值的答案空间，对采样循环没有区别。
+#[cfg(feature = "local-inference")]
 pub trait TokenLanguage: Clone + Send {
     /// 吃进一段新文本。`false` 表示这条路已经非法。
     fn feed_str(&mut self, text: &str) -> bool;
@@ -77,6 +93,7 @@ pub trait TokenLanguage: Clone + Send {
 /// 分类这一类问题适合它：答案本来就那么几个，让模型自由发挥再由上层去猜
 /// 它想说的是哪一个，是把可判定的问题变成不可判定的。这里直接把答案空间
 /// 交给采样，写不出这几个取值之外的东西。
+#[cfg(feature = "local-inference")]
 #[derive(Debug, Clone, Default)]
 pub struct AnswerSpace {
     options: Vec<String>,
@@ -84,6 +101,7 @@ pub struct AnswerSpace {
     dead: bool,
 }
 
+#[cfg(feature = "local-inference")]
 impl AnswerSpace {
     #[must_use]
     pub fn new<I, S>(options: I) -> Self
@@ -99,6 +117,7 @@ impl AnswerSpace {
     }
 }
 
+#[cfg(feature = "local-inference")]
 impl TokenLanguage for AnswerSpace {
     fn feed_str(&mut self, text: &str) -> bool {
         for character in text.chars() {
@@ -131,6 +150,7 @@ impl TokenLanguage for AnswerSpace {
     }
 }
 
+#[cfg(feature = "local-inference")]
 impl TokenLanguage for DecisionGrammar {
     fn feed_str(&mut self, text: &str) -> bool {
         Self::feed_str(self, text)
@@ -146,6 +166,7 @@ impl TokenLanguage for DecisionGrammar {
 }
 
 /// 一个字段行。
+#[cfg(feature = "local-inference")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Text,
@@ -156,6 +177,7 @@ enum Field {
     Param,
 }
 
+#[cfg(feature = "local-inference")]
 impl Field {
     const fn prefix(self) -> &'static str {
         match self {
@@ -222,6 +244,7 @@ pub struct DecisionDraft {
 ///
 /// 它同时是判据与生成约束：`feed` 回答"这个字符还合法吗"，
 /// [`Self::is_complete`] 回答"停在这里算不算一个完整决策"。
+#[cfg(feature = "local-inference")]
 #[derive(Debug, Clone, Default)]
 pub struct DecisionGrammar {
     disposition: Option<DecisionDisposition>,
@@ -244,6 +267,7 @@ pub struct DecisionGrammar {
     dead: bool,
 }
 
+#[cfg(feature = "local-inference")]
 impl DecisionGrammar {
     /// 带上这一轮的工具契约。
     ///
@@ -511,11 +535,12 @@ impl DecisionGrammar {
 }
 
 /// 工具名允许的字符：宿主声明的是标识符，不是一句话。
+#[cfg(feature = "local-inference")]
 fn is_tool_name_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-' | ':')
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-inference"))]
 mod tests {
     use super::*;
 

@@ -39,4 +39,3 @@ tracing.workspace = true
 
 [dev-dependencies]
 log = "0.4"
-tracing = { workspace = true }

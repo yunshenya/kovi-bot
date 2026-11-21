@@ -7,16 +7,9 @@ publish = false
 
 [dependencies]
 chrono.workspace = true
-rand = "0.8"
-regex = "1"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
-sqlx-core.workspace = true
-sqlx-postgres.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 # Core enforces its action-execution budget with Tokio's timer and the Mind
 # snapshot budget already assumes a reactor, so this host drives Core on a real
 # (single-threaded) Tokio runtime instead of a hand-rolled spin loop.

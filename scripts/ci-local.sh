@@ -42,8 +42,8 @@ step "0.1 workflow 自检"; run workflow-selftest ./scripts/test-check-workflow.
 step "1 fmt";            run fmt cargo fmt --all -- --check
 step "2 clippy";         run clippy cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step "3 平台依赖边界"
-# 直接执行 workflow 的正本：CLI 已允许导出工具使用 sqlx，Core 仍禁止。
-# 手抄第二份规则会把 CI 允许的依赖误判为失败，也会漏掉未来新增的边界。
+# 直接执行 workflow 的正本：Core 和 CLI 都禁止平台与数据库依赖。
+# 不另抄规则，避免漏掉未来的边界变化。
 boundary_script="$(mktemp)"
 if python3 - >"$boundary_script" <<'PY'
 from pathlib import Path
@@ -65,6 +65,7 @@ else
   echo "[FAIL] 无法读取正本平台依赖边界"; fail="$fail platform-deps"
 fi
 rm -f "$boundary_script"
+step "3.1 默认依赖与本地推理 feature"; run local-inference ./scripts/ci-check-local-inference.sh
 step "3.5 记忆引用对拍自检（夹具）"
 # 这条路径在真机上要等"有注入键 + 有语料回复"的轮次攒够才跑得到，而"写好了但没跑过"
 # 已经害过两次（§9.130/§9.131 里那两个 bug 就是这么藏的）。夹具让它在**每次本地全套**

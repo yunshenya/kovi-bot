@@ -195,6 +195,10 @@ PostgreSQL 里的长期记忆与语料。逐页说明见
 
 ## 测试与 CI
 
+默认构建不启用 Core 的本地权重推理。需要 MiniMind / SigLIP 后端时，给 Cargo 命令加
+`--features yunxi-core/local-inference`（例如 `cargo build -p yunxi-cli --features yunxi-core/local-inference --locked`）。
+CI 同时验证默认依赖边界与 Core 的全 feature 测试。
+
 CI 正本是 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)；本地按同一套跑：
 
 ```bash

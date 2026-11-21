@@ -24,13 +24,17 @@ pub use health::ModelHealth;
 pub use intrinsic::{
     BoundedInferenceCache, BuiltinIntrinsicEngine, COMPLETION_COMPLETE_LABEL,
     COMPLETION_INCOMPLETE_LABEL, DeterministicIntrinsicEngine, InputCompletion,
-    IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime, IntrinsicCancelOnDrop,
-    IntrinsicGenerationControl, IntrinsicInferenceEngine, IntrinsicInferenceError,
-    IntrinsicInferenceFuture, IntrinsicInferenceOutput, IntrinsicModelBackend,
-    IntrinsicModelRuntime, IntrinsicRuntimeConfig, IntrinsicRuntimeError, IntrinsicRuntimeMetrics,
-    IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback, IntrinsicTurnContext, MiniMindEngine,
-    TextInferenceRequest, UnavailableIntrinsicEngine, VisionInferenceRequest, completion_prompt,
-    estimate_tokens, lexical_completion, neutralize_chatml_markers, truncate_to_tokens,
+    IntrinsicCancelOnDrop, IntrinsicGenerationControl, IntrinsicInferenceEngine,
+    IntrinsicInferenceError, IntrinsicInferenceFuture, IntrinsicInferenceOutput,
+    IntrinsicModelBackend, IntrinsicModelRuntime, IntrinsicRuntimeConfig, IntrinsicRuntimeError,
+    IntrinsicRuntimeMetrics, IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback,
+    IntrinsicTurnContext, TextInferenceRequest, UnavailableIntrinsicEngine, VisionInferenceRequest,
+    completion_prompt, estimate_tokens, lexical_completion, neutralize_chatml_markers,
+    truncate_to_tokens,
+};
+#[cfg(feature = "local-inference")]
+pub use intrinsic::{
+    IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime, MiniMindEngine,
 };
 pub use manifest::{
     INTRINSIC_MANIFEST_VERSION, IntrinsicAsset, IntrinsicAssetRole, IntrinsicModelManifest,
