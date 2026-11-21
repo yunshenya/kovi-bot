@@ -19,13 +19,15 @@
 要求：`rust-toolchain.toml` 指定的 Rust、OneBot 11 服务（NapCat）、PostgreSQL，以及兼容
 OpenAI Chat Completions 的模型 API。Redis 可选，不可用时短期运行态回退到进程内。
 
-仓库只跟踪不含真实账号、主机和 Token 的模板。首次运行前复制并按注释替换占位值：
+仓库跟踪不含密钥的 `bot.conf.toml` 发布基准；请沿用其中的人格和提示词，按
+`bot.conf.example.toml` 的注释调整配置。只有基准文件不存在时才从模板创建，不要直接覆盖现有文件。
+OneBot 配置与环境变量保存在被忽略的本机文件中，首次运行前创建缺少的文件并替换占位值：
 
 ```bash
-cp bot.conf.example.toml bot.conf.toml
-cp kovi.conf.example.toml kovi.conf.toml
-cp kovi.plugin.example.toml kovi.plugin.toml
-cp .env.example .env
+test -e bot.conf.toml || cp bot.conf.example.toml bot.conf.toml
+test -e kovi.conf.toml || cp kovi.conf.example.toml kovi.conf.toml
+test -e kovi.plugin.toml || cp kovi.plugin.example.toml kovi.plugin.toml
+test -e .env || cp .env.example .env
 ```
 
 - `kovi.conf.toml`：所有者 QQ（`[config] main_admin`）与 OneBot Token（`[server]`）。
@@ -90,16 +92,17 @@ WebSocket 服务端（默认 `ws://127.0.0.1:3001`）。NapCat 和机器人同�
 
 日常发布走本地快速通道 [`scripts/deploy-local.sh`](scripts/deploy-local.sh)：在开发机交叉编译
 Linux 二进制，直连服务器上传，复用服务端既有的原子切换、readiness 校验与失败自动回滚。
-GitHub Actions 不再自动发布（见工作流里的守卫说明）。
+GitHub Actions 发布已禁用，手动触发也只返回禁用提示。
 
 ```bash
 ./scripts/deploy-local.sh           # 编译 → 打包 → 上传 → 原子切换 → 等 readiness
 ./scripts/deploy-local.sh --help    # --no-build / --password-auth / --require-clean 等
 ```
 
-发布包只带二进制与 `REVISION`，`.env` 与 `*.toml` 由服务端从上一版 release 继承；部署专属
-覆盖写 `runtime/bot.conf.override.toml`（不随发布重写）。配置 schema 变更时，**同批**清掉
-旧 release 配置里已删除的键，否则后台保存会以未知键拒收（启动只告警）。
+发布包带二进制、`REVISION` 和仅用于缺键提示的 `bot.conf.example.toml`，模板检查后删除。
+`.env` 与生产 `*.toml` 由服务端从上一版 release 继承；部署专属覆盖写
+`runtime/bot.conf.override.toml`（不随发布重写）。配置 schema 变更时，**同批**清掉旧 release
+配置里已删除的键，否则后台保存会以未知键拒收（启动只告警）。
 
 ## 管理后台
 
