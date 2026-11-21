@@ -643,20 +643,55 @@ mod tests {
         let redirect_target = self_url.clone();
         let server = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let remaining_timeout = || {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("redirect fixture deadline")
+            };
             let mut served = 0;
             while served < expected && std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Darwin 上 accept 出来的连接会继承监听器的非阻塞状态。
+                        stream.set_nonblocking(false).expect("blocking stream");
                         let mut request = [0_u8; 2048];
-                        let _ = stream.read(&mut request);
+                        let mut request_len = 0;
+                        loop {
+                            assert!(request_len < request.len(), "request headers exceed limit");
+                            stream
+                                .set_read_timeout(Some(remaining_timeout()))
+                                .expect("read timeout");
+                            let read = stream
+                                .read(&mut request[request_len..])
+                                .expect("read request headers");
+                            assert_ne!(
+                                read, 0,
+                                "connection closed before complete request headers"
+                            );
+                            request_len += read;
+                            if request[..request_len]
+                                .windows(4)
+                                .any(|window| window == b"\r\n\r\n")
+                            {
+                                break;
+                            }
+                        }
                         let response = format!(
                             "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\n\
                              Content-Length: 0\r\nConnection: close\r\n\r\n"
                         );
-                        let _ = stream.write_all(response.as_bytes());
+                        stream
+                            .set_write_timeout(Some(remaining_timeout()))
+                            .expect("write timeout");
+                        stream
+                            .write_all(response.as_bytes())
+                            .expect("write redirect response");
                         served += 1;
                     }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept redirect request: {error}"),
                 }
             }
             served
@@ -665,12 +700,12 @@ mod tests {
         let url = url::Url::parse(&self_url).expect("url");
         let result = super::fetch_following_redirects(url, 1_000, permissive_url).await;
         let served = server.join().expect("server thread");
+        let error = result.expect_err("超过跳数上限应返回错误");
+        assert!(error.to_string().contains("跳转超过"), "{error:?}");
         assert!(
             served >= expected,
             "跳转循环没有被截断：只发了 {served} 次请求"
         );
-        let error = result.expect_err("超过跳数上限应返回错误");
-        assert!(error.to_string().contains("跳转超过"), "{error}");
     }
 
     /// 测试用的放行校验：只解析，不做公网检查（本地服务器过不了真校验）。
