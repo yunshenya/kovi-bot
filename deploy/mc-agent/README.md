@@ -16,9 +16,14 @@ QQ → kovi-bot（surf agent）→ mc_bot_* 工具 → mc-agent（本目录）�
 
 ## 安装
 
+从本仓库根目录执行，复制全部顶层 `*.js` 运行模块、依赖声明和 systemd 单元。
+`agent.js` 会导入多个本地模块，渲染模块还会间接导入 `png.js`，只复制入口和登录脚本无法启动：
+
 ```bash
-mkdir -p ~/mc-agent && cd ~/mc-agent
-# 把本目录的 agent.js / login.js / package.json 拷进来
+mkdir -p ~/mc-agent
+cp deploy/mc-agent/*.js deploy/mc-agent/package.json \
+  deploy/mc-agent/mc-agent.service ~/mc-agent/
+cd ~/mc-agent
 npm install --no-audit --no-fund
 ```
 
