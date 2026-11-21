@@ -321,11 +321,24 @@ const FOLLOW_UP_PARTICIPANT_MS: f64 = 300_000.0;
 /// 触发话早就过期了 —— 2026-11-12 09:19 群 784469488：followUp 被 120 秒
 /// 防爆破拦下，重试到 09:21:45 才动，她回的是两分钟前的「被我发现问题然后
 /// 改了」。软唤醒过期就不补；硬直呼（被 @、被叫名字）照旧重试，它不会过期。
+///
+/// 2026-11-21：收尾接话（followUp）改在 [`Host::direct_wake`] 里直接跳过
+/// 最小间隔——它紧接在她自己的发言之后，等 74 秒再补就是没回。这条策略现在
+/// 只约束其它软唤醒。
 const SOFT_WAKE_RETRY_MAX_MS: f64 = 15_000.0;
 
 /// 这次被拦下的唤醒还值不值得排重试：硬直呼一律排，软唤醒只在很快就能补上时排。
 fn soft_wake_retry_worth_it(reason: &str, wait_ms: f64) -> bool {
     is_hard_direct_wake_reason(Some(reason)) || wait_ms <= SOFT_WAKE_RETRY_MAX_MS
+}
+
+/// 收尾接话（[`Host::follow_up_wake`]）的唤醒原因。
+///
+/// 它是软唤醒——不占硬直呼的每日豁免，也照旧受 `followUpAt`（每次收尾一次）
+/// 限制——但必须跳过 120 秒最小间隔：对方是接着她刚说完的那句话说的，等到
+/// 间隔结束再补，那句触发话已经过期了。
+fn is_follow_up_wake(reason: &str) -> bool {
+    reason.split(':').next() == Some("followUp")
 }
 
 /// 这条消息是不是只有媒体，没有一句人打的字。
@@ -1676,6 +1689,12 @@ impl Host {
     fn direct_wake(&self, key: &str, reason: &str, large: bool, bypass: bool) -> bool {
         let st = self.conversations.get(key);
         let unread = st.map(|s| s.get("unread")).unwrap_or(&Val::Undefined);
+        // 收尾接话是唯一跳过 120 秒最小间隔的软唤醒：它是同一个人在她刚收尾
+        // 后接着说的一句，等 74 秒再补就是没回。名额由 `followUpAt`（每次
+        // 收尾一次）限住，每日上限与花费仍由 [`Self::direct_day_wake`] 把关。
+        if is_follow_up_wake(reason) {
+            return true;
+        }
         if large {
             is_hard_direct_wake_reason(Some(reason))
                 || has_strict_direct_unread(unread, &self.pack.name, false)
@@ -3068,24 +3087,21 @@ mod tests {
         );
     }
 
-    /// 被限流拦下的软唤醒不再排重试：补上来的只会是一句过期的话。
-    /// 硬直呼（被 @）照旧排，它不会过期。
-    /// 变异：把 `soft_wake_retry_worth_it` 改成恒 `true`，软唤醒那条断言红。
+    /// 收尾接话不能被 120 秒最小间隔吞掉：它是同一个人在她刚说完之后接的一句，
+    /// 等间隔过去再回等于没回。2026-11-21 群 784469488：@ 唤醒后 46 秒，主人
+    /// 追问「可信度怎么样」，被间隔拦下、软唤醒又不重试，消息一直留在未读。
+    /// 变异：把 `direct_wake` 里的 `is_follow_up_wake` 去掉，这条会红。
     #[test]
-    fn a_blocked_soft_wake_is_not_retried_later() {
+    fn a_large_group_follow_up_beats_the_wake_gap() {
         let now = 1_793_000_000_000.0;
-
-        // 软唤醒：followUp 撞上 120 秒最小间隔。大群档位下 followUp 不算直呼，
-        // 走的正是线上 784469488 那条路。
         let mut h = host(vec![0.9]);
         h.cfg.member_count = 200.0;
         let mut store = InMemoryMemoryCardStore::new();
         let mut conv = social::new_conversation(&h.pack);
         conv.set("bootstrapSent", Val::Bool(true));
         conv.set("wakeConfig", Val::obj());
+        // 10 秒前刚醒过：还差 110 秒才到 120 秒最小间隔。
         conv.set("wakeTimes", Val::Arr(vec![Val::Num(now - 10_000.0)]));
-        conv.set("rateRetryDueAt", Val::Num(0.0));
-        conv.set("rateRetryReason", Val::str(""));
         h.conversations.insert("group:42".into(), conv);
         let _ = h.handle_message(&msg(Kind::Group, 10002, "甲", "先这样"), &mut store, now);
         h.conversations.get_mut("group:42").unwrap().set(
@@ -3097,7 +3113,7 @@ mod tests {
         let scheduled = h.handle_message(
             &msg(Kind::Group, 10002, "甲", "那你发一下"),
             &mut store,
-            now + 60_000.0,
+            now + 1_000.0,
         );
         assert!(
             matches!(scheduled.decision, Decision::Wake { ref reason } if reason == "followUp"),
@@ -3105,7 +3121,46 @@ mod tests {
             scheduled.decision
         );
         // 批量窗口收口时才过限流闸。
-        let fired = h.pump(now + 70_000.0);
+        let fired = h.pump(now + 9_000.0);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(
+            matches!(fired[0].decision, Decision::Wake { ref reason } if reason == "followUp"),
+            "{:?}",
+            fired[0].decision
+        );
+    }
+
+    /// 被限流拦下的软唤醒不再排重试：补上来的只会是一句过期的话。
+    /// 硬直呼（被 @）照旧排，它不会过期。
+    /// 变异：把 `soft_wake_retry_worth_it` 改成恒 `true`，软唤醒那条断言红。
+    #[test]
+    fn a_blocked_soft_wake_is_not_retried_later() {
+        let now = 1_793_000_000_000.0;
+
+        // 软唤醒：大群里「你能不能…」这种不带 @ 的直呼（directAddress）撞上
+        // 120 秒最小间隔。followUp 不走这条路（见上一条）。
+        let mut h = host(vec![0.9]);
+        h.cfg.member_count = 200.0;
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("wakeConfig", Val::obj());
+        conv.set("wakeTimes", Val::Arr(vec![Val::Num(now - 10_000.0)]));
+        conv.set("rateRetryDueAt", Val::Num(0.0));
+        conv.set("rateRetryReason", Val::str(""));
+        h.conversations.insert("group:42".into(), conv);
+        let scheduled = h.handle_message(
+            &msg(Kind::Group, 10002, "甲", "你能不能上这个控制台"),
+            &mut store,
+            now,
+        );
+        assert!(
+            matches!(scheduled.decision, Decision::Wake { ref reason } if reason == "directAddress"),
+            "{:?}",
+            scheduled.decision
+        );
+        // 批量窗口收口时才过限流闸。
+        let fired = h.pump(now + 10_000.0);
         assert_eq!(fired.len(), 1, "{fired:?}");
         assert!(
             matches!(
