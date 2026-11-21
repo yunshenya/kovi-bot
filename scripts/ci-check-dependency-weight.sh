@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 默认产物必须保持轻量；本地权重推理由 yunxi-core/local-inference 显式启用。
-# 不传 --no-default-features：误把 local-inference 加回 default 时也必须被门禁抓到。
+# 默认产物必须保持轻量；Core / CLI 禁止引入本地权重推理重依赖。
+# 不传 --no-default-features：重依赖进入默认构建时也必须被门禁抓到。
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,12 +20,8 @@ for package in yunxi-core yunxi-cli kovi-bot; do
     $1 == "candle-core" || $1 == "tokenizers" || ($1 == "image" && package != "kovi-bot") { print }
   ')"
   if [[ -n "$forbidden" ]]; then
-    printf '[FAIL] %s 的默认依赖包含本地推理重依赖：\n%s\n' "$package" "$forbidden" >&2
+    printf '[FAIL] %s 的默认依赖包含禁止的重依赖：\n%s\n' "$package" "$forbidden" >&2
     exit 1
   fi
   printf '[OK] %s 默认依赖边界\n' "$package"
 done
-
-# feature 关闭后 workspace 默认测试看不到权重后端；显式打开全部 feature 跑 Core 全部 target。
-printf '[check] yunxi-core 全 feature 测试\n'
-cargo test -p yunxi-core --all-targets --all-features --locked

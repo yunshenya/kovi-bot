@@ -62,28 +62,14 @@ PostgreSQL、Redis 和 NapCat 应仅监听回环地址或受控私网，生产�
 修改模型地址、Token 或白名单时，应备份并修改服务器当前配置或 runtime 覆盖，再按需重载或
 重启服务；不要切回 Actions 发布。发布前核对配置 schema，移除已删除的键，避免后台保存因未知键拒收。
 
-## Intrinsic 模型资产
+## 模型服务
 
-Core 默认构建不包含本地 Intrinsic 权重后端。需要 MiniMind / SigLIP 时，编译命令须显式传入
-`--features yunxi-core/local-inference`；仅安装权重不会启用该能力。
+Core 的本地 Intrinsic 权重推理后端已退役，发布不再提供启用该后端的 feature。
+当前 surf 消息链路通过 `[server_config]` 连接兼容 OpenAI Chat Completions 的模型服务；
+模型服务可位于本机或远端，配置方式见[主 README](../../README.md#配置)。
 
-本地发布包不包含 Intrinsic 权重，发布流程也不会自动下载模型。启用本地推理后，如果服务器
-没有预装完整 bundle，`model.intrinsic.asset_dir` 找不到 `manifest.toml` 时会按设计退回 deterministic fallback。
-
-如果生产需要本地 Intrinsic 推理，应从固定 revision 的模型发行地址下载 text 或 full bundle，
-校验其中 manifest 的文件大小和 SHA-256，再安装到稳定目录
-`/home/ubuntu/kovi-bot/models/yunxi-intrinsic/minimind-3o`。不要把权重放进
-`current` 或某个具体的 `releases/<sha>`，也不要直接从可变的 `main`、`latest` 或未经校验的
-URL 复制。本地发布会在每个 release 下创建 `models` 到稳定目录的软链接，因此原子切换、
-回滚和旧 release 清理都不会影响已安装的 bundle；升级模型后应重新校验 manifest 并重启服务。
-只使用远程 OpenAI-compatible 模型时则无需下载本地 bundle。
-
-本地手动安装可以在源码目录执行：
-
-```bash
-./scripts/download-model.sh --variant text
-# 或：./scripts/download-model.sh --variant full
-```
+发布包不包含模型权重，发布流程也不会自动下载模型。已有本地权重不会被当前 Core 加载，
+不需要为部署安装旧 Intrinsic bundle。
 
 ## 5. 本地快速发布
 

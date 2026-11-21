@@ -82,8 +82,11 @@ jobs:
             fi
           done
 
-      - name: Verify default dependency weight and local inference feature
-        run: ./scripts/ci-check-local-inference.sh
+      - name: Verify the dependency weight gate itself
+        run: ./scripts/test-ci-check-dependency-weight.sh
+
+      - name: Verify default dependency weight
+        run: ./scripts/ci-check-dependency-weight.sh
 
       # 「声明了但没接线」基线（2026-09-18 加）。评审发现最主导的一类 finding 是
       # "机制存在、文档齐、测试绿、但没有生产者或没有读者"，而 fmt / clippy / 测试
@@ -287,18 +290,12 @@ jobs:
         run: ripsecrets --strict-ignore .
 
       - name: Check advisories
-        # Ignores match deny.toml. paste: candle-core/tokenizers. zip: candle-core 0.11
-        # reads archive members and cannot take zip 9 (RUSTSEC-2026-0367/0368/0369/0429).
+        # Ignores match deny.toml.
         # chrono/chrono-tz: unmaintained-only advisories covering every version (latest
         # published is 0.4.45 / 0.10.4), and chrono is a transitive dependency of sqlx,
         # kovi and croner, so no in-repo upgrade can clear them (RUSTSEC-2026-0543/0555).
         run: >-
           cargo audit --deny warnings
-          --ignore RUSTSEC-2024-0436
-          --ignore RUSTSEC-2026-0367
-          --ignore RUSTSEC-2026-0368
-          --ignore RUSTSEC-2026-0369
-          --ignore RUSTSEC-2026-0429
           --ignore RUSTSEC-2026-0543
           --ignore RUSTSEC-2026-0555
 

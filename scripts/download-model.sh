@@ -5,7 +5,8 @@ usage() {
     cat <<'USAGE'
 Usage: scripts/download-model.sh [options]
 
-Download the pinned MiniMind-3o runtime bundle into the default asset path.
+Download the pinned MiniMind-3o assets for historical experiment reproduction.
+The bot no longer loads these weights; QQ uses the [server_config] model endpoint.
 
 Options:
   --variant text|full       Download text-only (default) or text+vision assets

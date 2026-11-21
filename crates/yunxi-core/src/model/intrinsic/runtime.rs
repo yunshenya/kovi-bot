@@ -435,14 +435,6 @@ impl IntrinsicModelRuntime {
         }
     }
 
-    pub async fn classify_completion(
-        &self,
-        request: TextInferenceRequest,
-    ) -> Result<InputCompletion, IntrinsicInferenceError> {
-        self.classify_completion_with_control(request, IntrinsicGenerationControl::new())
-            .await
-    }
-
     pub async fn classify_completion_with_control(
         &self,
         request: TextInferenceRequest,

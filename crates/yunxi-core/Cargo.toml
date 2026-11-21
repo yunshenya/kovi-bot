@@ -5,20 +5,12 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
-[features]
-default = []
-# Weight-backed MiniMind/SigLIP inference is opt-in; host contracts stay lightweight.
-local-inference = ["dep:candle-core", "dep:image", "dep:tokenizers"]
-
 [dependencies]
 chrono.workspace = true
-candle-core = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokenizers = { workspace = true, optional = true }
 toml.workspace = true
 tokio.workspace = true
 tracing.workspace = true

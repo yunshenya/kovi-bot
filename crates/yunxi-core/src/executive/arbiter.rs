@@ -151,43 +151,6 @@ impl ToolParameterKind {
             Self::Text { max_chars } => value.chars().count() <= *max_chars,
         }
     }
-
-    /// 生成过程中"到目前为止还合法"的判据，用来做受约束解码。
-    ///
-    /// 与 [`Self::admits`] 的区别：这里允许**还没写完**的前缀。没有它，
-    /// 约束就只能事后校验，等于又回到"让模型写对、写错就丢"。
-    #[must_use]
-    pub fn admits_prefix(&self, prefix: &str) -> bool {
-        match self {
-            Self::Choice { options } => options.iter().any(|option| option.starts_with(prefix)),
-            Self::Integer { min, max } => {
-                if prefix.is_empty() {
-                    return true;
-                }
-                let unsigned = prefix.strip_prefix('-').unwrap_or(prefix);
-                if unsigned.is_empty() {
-                    // 只写了负号：还得看这个区间里到底有没有负数。
-                    return prefix.starts_with('-') && *min < 0;
-                }
-                if !unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return false;
-                }
-                // 数值本身还可能是更长数字的前缀；只排除"怎么接都落不进区间"的。
-                unsigned
-                    .parse::<i64>()
-                    .map(|parsed| {
-                        let magnitude = if prefix.starts_with('-') {
-                            -parsed
-                        } else {
-                            parsed
-                        };
-                        magnitude <= *max && magnitude >= *min
-                    })
-                    .unwrap_or(false)
-            }
-            Self::Text { max_chars } => prefix.chars().count() <= *max_chars,
-        }
-    }
 }
 
 /// 宿主声明的一个工具参数。

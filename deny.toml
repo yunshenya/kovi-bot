@@ -8,13 +8,6 @@ targets = [
 version = 2
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2024-0436", reason = "paste is a transitive proc-macro dependency of candle-core/tokenizers; no compatible maintained replacement is available in the current dependency versions. Revisit when those upstream crates update." },
-    # zip 9 fixes RUSTSEC-2026-0367/0368/0369/0429, but candle-core 0.11.0 (latest) requires zip ^8.6.
-    # candle only reads or writes members (ZipArchive::new, by_index/by_name, ZipWriter) and does not call extract().
-    { id = "RUSTSEC-2026-0367", reason = "zip extract preserves SUID/SGID bits. Only patched in zip >=9, which candle-core 0.11.0 cannot take (zip ^8.6). candle-core never calls ZipArchive::extract or ZipStreamReader::extract. Revisit when candle accepts zip 9." },
-    { id = "RUSTSEC-2026-0368", reason = "ZipArchive::extract can plant symlinks outside the destination. Only patched in zip >=9, which candle-core 0.11.0 cannot take (zip ^8.6). candle-core never calls extract(). Revisit when candle accepts zip 9." },
-    { id = "RUSTSEC-2026-0369", reason = "extract() applies Unix permissions through symlinks. Only patched in zip >=9, which candle-core 0.11.0 cannot take (zip ^8.6). candle-core never calls extract(). Revisit when candle accepts zip 9." },
-    { id = "RUSTSEC-2026-0429", reason = "extract() aborts the process on a symlink entry with a large declared size. Only patched in zip >=9, which candle-core 0.11.0 cannot take (zip ^8.6). candle-core never calls extract(). Revisit when candle accepts zip 9." },
     # chrono / chrono-tz 只是 unmaintained（informational），没有任何已知漏洞，而且
     # 两条公告对**所有版本**生效（patched = []），0.4.45 / 0.10.4 已是 crates.io 最新版。
     # chrono 还是 kovi、sqlx-core/sqlx-postgres 0.8.6（DateTime 绑定）、croner 的传递依赖，

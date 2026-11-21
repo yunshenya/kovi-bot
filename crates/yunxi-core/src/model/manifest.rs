@@ -241,19 +241,6 @@ impl IntrinsicModelManifest {
         Ok(manifest)
     }
 
-    /// Load and verify every asset named by `manifest.toml`.
-    pub fn load_from_dir(root: impl AsRef<Path>) -> Result<Self, ManifestError> {
-        let root = root.as_ref();
-        let manifest_path = root.join("manifest.toml");
-        let raw = fs::read_to_string(&manifest_path).map_err(|source| ManifestError::Io {
-            path: manifest_path,
-            message: source.to_string(),
-        })?;
-        let manifest = Self::from_toml_str(&raw)?;
-        manifest.verify_assets(root)?;
-        Ok(manifest)
-    }
-
     pub fn verify_assets(&self, root: impl AsRef<Path>) -> Result<(), ManifestError> {
         self.validate()?;
         let root = root.as_ref();

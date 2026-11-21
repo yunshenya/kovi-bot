@@ -166,7 +166,6 @@ fn update_social_scene @ crates/yunxi-core/src/world_model/mod.rs
 fn upsert_episode @ crates/yunxi-core/src/behavioral.rs
 fn upsert_feeling @ crates/yunxi-core/src/behavioral.rs
 fn utility @ crates/yunxi-core/src/world_model/prediction.rs
-fn validate_directory @ crates/yunxi-core/src/model/intrinsic/loader.rs
 fn validate_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
 fn validate_without_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
 fn verify_assets @ crates/yunxi-core/src/model/manifest.rs

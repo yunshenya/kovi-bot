@@ -32,10 +32,6 @@ pub use intrinsic::{
     completion_prompt, estimate_tokens, lexical_completion, neutralize_chatml_markers,
     truncate_to_tokens,
 };
-#[cfg(feature = "local-inference")]
-pub use intrinsic::{
-    IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime, MiniMindEngine,
-};
 pub use manifest::{
     INTRINSIC_MANIFEST_VERSION, IntrinsicAsset, IntrinsicAssetRole, IntrinsicModelManifest,
     MAX_INTRINSIC_ASSETS, ManifestError,

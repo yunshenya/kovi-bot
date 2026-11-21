@@ -65,7 +65,8 @@ else
   echo "[FAIL] 无法读取正本平台依赖边界"; fail="$fail platform-deps"
 fi
 rm -f "$boundary_script"
-step "3.1 默认依赖与本地推理 feature"; run local-inference ./scripts/ci-check-local-inference.sh
+step "3.1 依赖体积门禁自检"; run dependency-weight-selftest ./scripts/test-ci-check-dependency-weight.sh
+step "3.2 默认依赖体积"; run dependency-weight ./scripts/ci-check-dependency-weight.sh
 step "3.5 记忆引用对拍自检（夹具）"
 # 这条路径在真机上要等"有注入键 + 有语料回复"的轮次攒够才跑得到，而"写好了但没跑过"
 # 已经害过两次（§9.130/§9.131 里那两个 bug 就是这么藏的）。夹具让它在**每次本地全套**

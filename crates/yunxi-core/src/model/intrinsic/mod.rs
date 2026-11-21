@@ -1,8 +1,4 @@
-//! Intrinsic model domain wrapper and runtime implementation.
-//!
-//! Weight-backed MiniMind/SigLIP inference and asset loading require the
-//! `local-inference` feature. Host contracts and deterministic engines are
-//! available without it.
+//! Intrinsic model contracts, backend mapping, and deterministic runtime engines.
 
 mod cache;
 mod completion;
@@ -10,15 +6,9 @@ mod config;
 mod context;
 mod generation;
 mod grammar;
-#[cfg(feature = "local-inference")]
-mod loader;
-#[cfg(feature = "local-inference")]
-mod minimind;
 mod runtime;
 mod text;
 mod tokenizer;
-#[cfg(feature = "local-inference")]
-mod vision;
 
 use crate::executive::plan::{DecisionDisposition, PlannerInput, PlannerOutput};
 use crate::model::{
@@ -39,10 +29,6 @@ pub use context::IntrinsicTurnContext;
 pub use generation::{
     BuiltinIntrinsicEngine, DeterministicIntrinsicEngine, UnavailableIntrinsicEngine,
 };
-#[cfg(feature = "local-inference")]
-pub use loader::{IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime};
-#[cfg(feature = "local-inference")]
-pub use minimind::MiniMindEngine;
 pub use runtime::{
     DecisionDraft, GrammarTool, IntrinsicCancelOnDrop, IntrinsicGenerationControl,
     IntrinsicInferenceEngine, IntrinsicInferenceError, IntrinsicInferenceFuture,
@@ -52,8 +38,6 @@ pub use runtime::{
 };
 pub use text::{bounded_text_prompt, neutralize_chatml_markers};
 pub use tokenizer::{estimate_tokens, truncate_to_tokens};
-#[cfg(feature = "local-inference")]
-pub use vision::validate_vision_input;
 
 /// Adapter from bounded Intrinsic generation to the existing declarative
 /// planner contract. It only emits a simple reply intent; tool, permission,
