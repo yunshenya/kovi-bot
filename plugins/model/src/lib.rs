@@ -218,45 +218,17 @@ pub(crate) mod sticker_library;
 pub mod test_support {
     use crate::image_security::validate_remote_image_url;
     use crate::redis_store;
-    use std::time::Duration;
 
     pub fn accepts_public_image_url(raw_url: &str) -> bool {
         validate_remote_image_url(raw_url).is_ok()
     }
 
-    pub async fn redis_runtime_round_trip() -> anyhow::Result<()> {
-        let store = redis_store::get()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("REDIS_URL 未指向可用 Redis"))?;
-        let suffix = format!(
-            "integration-black-box:{}:{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        );
-        store
-            .set_expiring_text(&suffix, "round-trip", Duration::from_secs(30))
-            .await?;
+    pub async fn redis_health_check() -> anyhow::Result<()> {
+        redis_store::check_readiness().await?;
         anyhow::ensure!(
-            store.take_text(&suffix).await? == Some("round-trip".to_string()),
-            "Redis 临时值往返失败"
+            redis_store::health_status().await == "已启用且连通",
+            "Redis 应已配置且连通"
         );
-        anyhow::ensure!(
-            store
-                .increment_expiring(&suffix, Duration::from_secs(30))
-                .await?
-                == 1,
-            "Redis 计数器第一次递增失败"
-        );
-        anyhow::ensure!(
-            store
-                .increment_expiring(&suffix, Duration::from_secs(30))
-                .await?
-                == 2,
-            "Redis 计数器第二次递增失败"
-        );
-        store.delete(&suffix).await?;
         Ok(())
     }
 }

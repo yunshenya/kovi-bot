@@ -18,7 +18,7 @@
 1. 名单**从 cargo 抽**（`cargo test -p model --lib -- --ignored --list`），不解析源码：
    `#[ignore]` 上面可以挂别的属性、可以带理由字符串，正则数它一定会数漂。
 2. "登记过"的口径**从 ci.yml 抽**（`ci-db-gate-names.py --coverage`）：只要 workflow 里
-   点了名就算，含 Redis 步骤（本机没 Redis，但 CI 有）与不带 `--ignored` 的那批。
+   点了名就算，含 Redis 步骤（本机需单独提供服务，CI 由 service 提供）与不带 `--ignored` 的那批。
 3. 剩下的每条必须出现在 `scripts/ignored-test-exemptions.txt` 里，**且理由非空**。
 4. 豁免清单**不许有僵尸条目**：清单里写了、但它已经不在 `#[ignore]` 名单里（改名、
    删掉、或者已经接进 CI），一样报错。这一条与"有 schema、有文档、没有读者"是同一个
@@ -27,13 +27,9 @@
 # 范围
 
 只查 `-p model --lib`：那是真库门禁逐条按名字跑的那个 target，也是本文件的判据能
-从 cargo 拿到权威名单的那个 target。仓里另有 3 条 `#[ignore]` 在别的 target 里，
-它们不在本门禁范围内（列在这里以防有人重新数一遍）：
-
-- `crates/yunxi-core/src/model/intrinsic/minimind.rs` 两条：要随包的 0.1B 与 180MB
-  视觉权重（`models/` 已 gitignore），一条只打印耗时；
-- `plugins/model/tests/boundary_integration.rs` 一条：要 Redis；它**已经在 CI 里**
-  （`Run black-box Redis integration test`，带 `--features integration-tests`）。
+从 cargo 拿到权威名单的那个 target。`boundary_integration` 另有一条 Redis
+用例不在本门禁 target 内，它**已经在 CI 里**
+  （`Run black-box Redis readiness test`，带 `--features integration-tests`）。
 
 用法:
     python3 scripts/ci-check-ignored-tests.py

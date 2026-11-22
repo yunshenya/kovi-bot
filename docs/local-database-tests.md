@@ -65,16 +65,27 @@ done
 所以看到第一轮红一片，**先原样再跑一遍**再下结论。（这也说明这些用例对**库的既有
 状态**敏感——与 `AGENTS.md` §1.1 那条"整批跑与逐条跑隔离条件不同"是同一类。）
 
-## 5. 恒不通过的 4 条（按设计就不是自动化用例）
+## 5. Redis 单独提供服务
 
-| 用例 | `ignored` 理由（原文） |
-|---|---|
-| `model::tool_access::tests::live_model_reaches_for_the_recall_tools` | 需要 `BOT_API_TOKEN` 与真实模型端点；**跑一次会真的花钱** |
-| `model::utils::tests::live_model_calls_reply_action_tool` | 同上 |
-| `redis_store::tests::redis_runtime_store_round_trips` | requires Redis via `REDIS_URL` |
-| `yunxi::memory_store::tests::production_recall_diagnostic_is_read_only` | manual production diagnostic（读 `KOVI_DIAG_QUERIES`，是给人手动跑的诊断） |
+旧的 Redis 临时键往返用例已随无消费者的数据接口删除；现在门禁覆盖真实 PING、
+readiness/健康状态，以及旧 Tokio 运行时退出后重新建立连接。旧版的人工诊断与真实模型
+用例也已移除，不能再把它们列作失败豁免。
 
-**这 4 条之外全绿，才算本机真库这一关过了。**
+本机请使用**本轮独占的临时 Redis**，选择随机空闲端口，以
+`redis-server --bind 127.0.0.1 --port "$REDIS_TEST_PORT" --save '' --appendonly no`
+关闭持久化。不要指向共享实例；测试结束后停止自己启动的 Redis。
+
+```bash
+export REDIS_URL="redis://127.0.0.1:${REDIS_TEST_PORT:?}/0"
+./scripts/ci-assert-tests-ran.sh redis_store::tests::redis_health_reconnects_across_tokio_runtimes \
+  cargo test -p model --lib --locked \
+  redis_store::tests::redis_health_reconnects_across_tokio_runtimes -- --ignored --exact
+./scripts/ci-assert-tests-ran.sh redis_health_is_ready_through_the_black_box_api \
+  cargo test -p model --features integration-tests --test boundary_integration --locked \
+  redis_health_is_ready_through_the_black_box_api -- --ignored --exact
+```
+
+两条用例都不创建业务键；缺少或无法连接 `REDIS_URL` 时必须失败，不能算作通过。
 
 ## 6. 已知的坑（都实际踩过）
 

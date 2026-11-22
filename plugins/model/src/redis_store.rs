@@ -1,17 +1,15 @@
-//! Redis 运行态存储。
+//! Redis 连接与健康检查。
 //!
-//! Redis 只保存可重建、带 TTL 的热数据；长期记忆和用户资料仍由 PostgreSQL 负责。
+//! 当前只负责可选 Redis 的连接、重试与 readiness，不写入业务数据。
 
 use anyhow::{Context, Result, anyhow};
 use kovi::tokio::runtime::{Handle, Id as RuntimeId};
 use kovi::tokio::sync::Mutex;
 use redis::aio::ConnectionManager;
-use redis::{AsyncCommands, Script};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const DEFAULT_KEY_PREFIX: &str = "kovi";
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REDIS_COMMAND_TIMEOUT: Duration = Duration::from_millis(800);
 const REDIS_INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -23,7 +21,6 @@ static REDIS_STATE: LazyLock<Mutex<RedisConnectionState>> =
 struct RedisConnectionState {
     store: Option<Arc<RedisStore>>,
     configured_url: Option<String>,
-    configured_prefix: String,
     retry_after: Option<Instant>,
     retry_delay: Duration,
 }
@@ -33,7 +30,6 @@ impl Default for RedisConnectionState {
         Self {
             store: None,
             configured_url: None,
-            configured_prefix: DEFAULT_KEY_PREFIX.to_string(),
             retry_after: None,
             retry_delay: REDIS_INITIAL_RETRY_DELAY,
         }
@@ -51,7 +47,6 @@ impl RedisConnectionState {
 #[derive(Clone)]
 pub(crate) struct RedisStore {
     connection: ConnectionManager,
-    key_prefix: String,
     runtime_id: RuntimeId,
 }
 
@@ -77,21 +72,14 @@ pub(crate) async fn get() -> Option<Arc<RedisStore>> {
         .ok()
         .filter(|url| !url.trim().is_empty())?;
     let url = url.trim().to_string();
-    let key_prefix = std::env::var("REDIS_KEY_PREFIX")
-        .ok()
-        .filter(|prefix| !prefix.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_KEY_PREFIX.to_string());
     let runtime_id = Handle::current().id();
     let now = Instant::now();
     let mut state = REDIS_STATE.lock().await;
 
     // 配置改变时立即丢弃旧连接并重新建立，避免进程必须重启才能生效。
-    if state.configured_url.as_deref() != Some(url.as_str())
-        || state.configured_prefix != key_prefix
-    {
+    if state.configured_url.as_deref() != Some(url.as_str()) {
         state.store = None;
         state.configured_url = Some(url.clone());
-        state.configured_prefix = key_prefix.clone();
         state.retry_after = None;
         state.retry_delay = REDIS_INITIAL_RETRY_DELAY;
     }
@@ -117,7 +105,7 @@ pub(crate) async fn get() -> Option<Arc<RedisStore>> {
         return None;
     }
 
-    match connect(&url, key_prefix, runtime_id).await {
+    match connect(&url, runtime_id).await {
         Some(store) => {
             let store = Arc::new(store);
             state.store = Some(Arc::clone(&store));
@@ -132,7 +120,7 @@ pub(crate) async fn get() -> Option<Arc<RedisStore>> {
     }
 }
 
-async fn connect(url: &str, key_prefix: String, runtime_id: RuntimeId) -> Option<RedisStore> {
+async fn connect(url: &str, runtime_id: RuntimeId) -> Option<RedisStore> {
     let client = match redis::Client::open(url) {
         Ok(client) => client,
         Err(error) => {
@@ -156,7 +144,6 @@ async fn connect(url: &str, key_prefix: String, runtime_id: RuntimeId) -> Option
         };
     Some(RedisStore {
         connection,
-        key_prefix,
         runtime_id,
     })
 }
@@ -211,10 +198,6 @@ pub(crate) async fn check_readiness() -> Result<()> {
 }
 
 impl RedisStore {
-    fn key(&self, suffix: &str) -> String {
-        format!("{}:v1:{}", self.key_prefix, suffix)
-    }
-
     async fn ping(&self) -> Result<()> {
         let mut connection = self.connection.clone();
         let _: String = kovi::tokio::time::timeout(
@@ -226,92 +209,13 @@ impl RedisStore {
         .context("Redis 探活失败")?;
         Ok(())
     }
-
-    pub(crate) async fn set_expiring_text(
-        &self,
-        suffix: &str,
-        value: &str,
-        ttl: Duration,
-    ) -> Result<()> {
-        let mut connection = self.connection.clone();
-        kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            connection.set_ex(self.key(suffix), value, ttl.as_secs().max(1)),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 写入临时状态超时"))?
-        .context("Redis 写入临时状态失败")
-    }
-
-    pub(crate) async fn take_text(&self, suffix: &str) -> Result<Option<String>> {
-        let mut connection = self.connection.clone();
-        kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            Script::new(
-                r#"
-            local value = redis.call('GET', KEYS[1])
-            redis.call('DEL', KEYS[1])
-            return value
-            "#,
-            )
-            .key(self.key(suffix))
-            .invoke_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 读取并删除临时状态超时"))?
-        .context("Redis 读取并删除临时状态失败")
-    }
-
-    pub(crate) async fn delete(&self, suffix: &str) -> Result<()> {
-        let mut connection = self.connection.clone();
-        let _: i64 =
-            kovi::tokio::time::timeout(REDIS_COMMAND_TIMEOUT, connection.del(self.key(suffix)))
-                .await
-                .map_err(|_| anyhow!("Redis 删除临时状态超时"))?
-                .context("Redis 删除临时状态失败")?;
-        Ok(())
-    }
-
-    /// 写入一个无 TTL 的哈希字段（用于跨重启保留的小状态，如群禁言）。
-    /// 删除一个哈希字段。
-    /// 读取整个哈希（field -> value）。
-    /// 在时间窗口内原子递增计数；返回窗口内当前次数。
-    pub(crate) async fn increment_expiring(&self, suffix: &str, window: Duration) -> Result<i64> {
-        let mut connection = self.connection.clone();
-        kovi::tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            Script::new(
-                r#"
-            local count = redis.call('INCR', KEYS[1])
-            if count == 1 then
-                redis.call('EXPIRE', KEYS[1], ARGV[1])
-            end
-            return count
-            "#,
-            )
-            .key(self.key(suffix))
-            .arg(window.as_secs().max(1))
-            .invoke_async(&mut connection),
-        )
-        .await
-        .map_err(|_| anyhow!("Redis 限流计数超时"))?
-        .context("Redis 限流计数失败")
-    }
-}
-
-#[cfg(test)]
-fn now_millis() -> Result<i64> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
-        .map_err(|error| anyhow!("系统时间异常: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{REDIS_INITIAL_RETRY_DELAY, REDIS_MAX_RETRY_DELAY, RedisConnectionState, get};
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
+    use std::time::Instant;
 
     #[test]
     fn connection_failures_schedule_bounded_retries_instead_of_caching_none_forever() {
@@ -330,45 +234,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires Redis via REDIS_URL"]
-    fn redis_runtime_store_round_trips() {
-        let suffix = format!(
-            "integration:{}:{}",
-            std::process::id(),
-            super::now_millis().expect("系统时间应可用")
-        );
+    fn redis_health_reconnects_across_tokio_runtimes() {
         let first_runtime = kovi::tokio::runtime::Runtime::new().expect("应创建首个测试运行时");
-        first_runtime.block_on(async {
+        let first_store = first_runtime.block_on(async {
             let store = get().await.expect("REDIS_URL 应指向可用 Redis");
+            store.ping().await.expect("首个运行时应能 PING Redis");
             store
-                .set_expiring_text(&suffix, "round-trip", Duration::from_secs(30))
-                .await
-                .expect("应写入临时文本");
         });
         drop(first_runtime);
 
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建第二个测试运行时")
             .block_on(async {
-                let store = get().await.expect("REDIS_URL 应指向可用 Redis");
-                assert_eq!(
-                    store.take_text(&suffix).await.expect("应取出临时文本"),
-                    Some("round-trip".to_string())
+                let store = get().await.expect("第二个运行时应重新连接 Redis");
+                assert!(
+                    !Arc::ptr_eq(&first_store, &store),
+                    "不能复用已退出运行时创建的连接管理器"
                 );
                 assert_eq!(
-                    store
-                        .increment_expiring(&suffix, Duration::from_secs(30))
-                        .await
-                        .expect("首次计数应成功"),
-                    1
+                    store.runtime_id,
+                    kovi::tokio::runtime::Handle::current().id()
                 );
-                assert_eq!(
-                    store
-                        .increment_expiring(&suffix, Duration::from_secs(30))
-                        .await
-                        .expect("第二次计数应成功"),
-                    2
-                );
-                store.delete(&suffix).await.expect("应清理集成测试键");
+                super::check_readiness()
+                    .await
+                    .expect("第二个运行时的 Redis readiness 应通过");
+                assert_eq!(super::health_status().await, "已启用且连通");
             });
     }
 }

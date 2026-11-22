@@ -10,11 +10,10 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use uuid::Uuid;
 use yunxi_core::{
-    AffectState, ConversationId, ConversationKind, ConversationMember, ConversationMemberStore,
-    ConversationMemberStoreError, ConversationMemberStoreFuture, ExternalConversation,
-    ExternalIdentity, Goal, GoalKind, GoalState, IdentityStore, IdentityStoreError,
-    IdentityStoreFuture, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryScope, MemoryScopeKind,
-    MessageId, OpenLoop, OpenLoopKind, OpenLoopStatus, Owner, PersonId, PlatformId, RelationState,
+    AffectState, ConversationId, ConversationKind, ExternalConversation, ExternalIdentity, Goal,
+    GoalKind, GoalState, IdentityStore, IdentityStoreError, IdentityStoreFuture, Memory,
+    MemoryDraft, MemoryId, MemoryKind, MemoryScope, MemoryScopeKind, MessageId, OpenLoop,
+    OpenLoopKind, OpenLoopStatus, Owner, PersonId, PlatformId, RelationState,
 };
 
 #[derive(Debug, Clone)]
@@ -1159,152 +1158,6 @@ impl IdentityStore for PostgresIdentityStore {
         external: &'a ExternalConversation,
     ) -> IdentityStoreFuture<'a, ConversationId> {
         Box::pin(async move { self.resolve_conversation(external).await })
-    }
-}
-
-impl ConversationMemberStore for PostgresIdentityStore {
-    fn upsert<'a>(
-        &'a self,
-        member: &'a ConversationMember,
-    ) -> ConversationMemberStoreFuture<'a, ConversationMember> {
-        Box::pin(async move {
-            member
-                .validate()
-                .map_err(|error| ConversationMemberStoreError::InvalidRequest {
-                    reason: error.to_string(),
-                })?;
-            let mut transaction = self
-                .pool
-                .begin()
-                .await
-                .map_err(ConversationMemberStoreError::storage)?;
-            if !owner_lock::lock_and_owner_exists(
-                &mut transaction,
-                DurableOwner::Person(member.person_id().into_uuid()),
-            )
-            .await
-            .map_err(ConversationMemberStoreError::storage)?
-            {
-                return Err(ConversationMemberStoreError::InvalidRequest {
-                    reason: "canonical person does not exist".to_owned(),
-                });
-            }
-            if !owner_lock::lock_and_owner_exists(
-                &mut transaction,
-                DurableOwner::Conversation(member.conversation_id().into_uuid()),
-            )
-            .await
-            .map_err(ConversationMemberStoreError::storage)?
-            {
-                return Err(ConversationMemberStoreError::InvalidRequest {
-                    reason: "canonical conversation does not exist".to_owned(),
-                });
-            }
-            query(
-                "INSERT INTO yunxi_conversation_members
-                    (conversation_id, person_id, role)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (conversation_id, person_id) DO UPDATE SET
-                    role = EXCLUDED.role, updated_at = NOW()",
-            )
-            .bind(member.conversation_id().into_uuid())
-            .bind(member.person_id().into_uuid())
-            .bind(member.role())
-            .execute(&mut *transaction)
-            .await
-            .map_err(ConversationMemberStoreError::storage)?;
-            transaction
-                .commit()
-                .await
-                .map_err(ConversationMemberStoreError::storage)?;
-            Ok(member.clone())
-        })
-    }
-
-    fn get(
-        &self,
-        conversation_id: ConversationId,
-        person_id: PersonId,
-    ) -> ConversationMemberStoreFuture<'_, Option<ConversationMember>> {
-        Box::pin(async move {
-            let row = query(
-                "SELECT role FROM yunxi_conversation_members
-                 WHERE conversation_id = $1 AND person_id = $2",
-            )
-            .bind(conversation_id.into_uuid())
-            .bind(person_id.into_uuid())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ConversationMemberStoreError::storage)?;
-            let Some(row) = row else {
-                return Ok(None);
-            };
-            let role = row
-                .try_get::<Option<String>, _>("role")
-                .map_err(ConversationMemberStoreError::storage)?;
-            let member = ConversationMember::new(conversation_id, person_id)
-                .with_role(role)
-                .map_err(|error| ConversationMemberStoreError::InvalidRequest {
-                    reason: error.to_string(),
-                })?;
-            Ok(Some(member))
-        })
-    }
-
-    fn list(
-        &self,
-        conversation_id: ConversationId,
-        limit: usize,
-    ) -> ConversationMemberStoreFuture<'_, Vec<ConversationMember>> {
-        Box::pin(async move {
-            let limit = limit.min(256);
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
-            let rows = query(
-                "SELECT person_id, role FROM yunxi_conversation_members
-                 WHERE conversation_id = $1 ORDER BY updated_at DESC, person_id LIMIT $2",
-            )
-            .bind(conversation_id.into_uuid())
-            .bind(i64::try_from(limit).unwrap_or(256))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(ConversationMemberStoreError::storage)?;
-            rows.into_iter()
-                .map(|row| {
-                    let person_id = row
-                        .try_get::<Uuid, _>("person_id")
-                        .map_err(ConversationMemberStoreError::storage)?;
-                    let role = row
-                        .try_get::<Option<String>, _>("role")
-                        .map_err(ConversationMemberStoreError::storage)?;
-                    ConversationMember::new(conversation_id, PersonId::from_uuid(person_id))
-                        .with_role(role)
-                        .map_err(|error| ConversationMemberStoreError::InvalidRequest {
-                            reason: error.to_string(),
-                        })
-                })
-                .collect()
-        })
-    }
-
-    fn remove(
-        &self,
-        conversation_id: ConversationId,
-        person_id: PersonId,
-    ) -> ConversationMemberStoreFuture<'_, bool> {
-        Box::pin(async move {
-            let result = query(
-                "DELETE FROM yunxi_conversation_members
-                 WHERE conversation_id = $1 AND person_id = $2",
-            )
-            .bind(conversation_id.into_uuid())
-            .bind(person_id.into_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(ConversationMemberStoreError::storage)?;
-            Ok(result.rows_affected() != 0)
-        })
     }
 }
 

@@ -180,13 +180,13 @@ jobs:
           admin::sticker_api::tests::sticker_api_round_trips_over_http
           -- --ignored --exact
 
-      - name: Run black-box Redis integration test
+      - name: Run black-box Redis readiness test
         env:
           REDIS_URL: redis://127.0.0.1:6379/15
         run: >-
-          ./scripts/ci-assert-tests-ran.sh redis_runtime_store_round_trips_through_the_black_box_api
+          ./scripts/ci-assert-tests-ran.sh redis_health_is_ready_through_the_black_box_api
           cargo test -p model --features integration-tests --test boundary_integration --locked
-          redis_runtime_store_round_trips_through_the_black_box_api -- --ignored --exact
+          redis_health_is_ready_through_the_black_box_api -- --ignored --exact
 
       # 发布闸门的三值语义：`inconclusive`（安静期，门禁诚实地说"窗口里没有可判的
       # 东西"）不是失败。混成"非 pass"时，闸门会长期红着，还谎报"有失败判定"。
@@ -246,13 +246,13 @@ jobs:
       - name: Verify every ignored test is wired or exempt
         run: python3 scripts/ci-check-ignored-tests.py
 
-      - name: Run Redis integration tests
+      - name: Run Redis cross-runtime reconnect test
         env:
           REDIS_URL: redis://127.0.0.1:6379/15
         run: >-
-          ./scripts/ci-assert-tests-ran.sh redis_store::tests::redis_runtime_store_round_trips
+          ./scripts/ci-assert-tests-ran.sh redis_store::tests::redis_health_reconnects_across_tokio_runtimes
           cargo test -p model --lib --locked
-          redis_store::tests::redis_runtime_store_round_trips -- --ignored --exact
+          redis_store::tests::redis_health_reconnects_across_tokio_runtimes -- --ignored --exact
 
       - name: Verify generated build output is bounded
         run: |

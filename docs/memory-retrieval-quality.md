@@ -30,7 +30,7 @@
 4. **多样性**：MMR λ 负责散开；硬去重只收近乎同一句（字符 n-gram Jaccard ≥ 0.8，或两边都有向量时 cosine ≥ 0.95）。「他喜欢爵士」/「他最近在学爵士钢琴」/「他去看了爵士演出」必须三条都在。
 5. **预算**：每源 4、总计 8、约 1600 字。档案单独成段，不占这条预算。
 6. **失败**：嵌入超时/故障只 WARN，改走 IDF。账本写入失败不影响召回。
-7. **可观测**：每源 `info` 一行 `policy=… q_info=… cutoff=… cand=… inj=… scores=[+/-…]`；写入 `yunxi_memory_recalls` 的 `combined_millis` / `cutoff_millis` / `query_info_millis` / `injected`（附加列）；回放 `decision_reason` 追加 `retrieval=…`。
+7. **可观测**：每源 `info` 一行 `policy=… q_info=… cutoff=… cand=… inj=… scores=[+/-…]`；写入 `yunxi_memory_recalls` 的 `combined_millis` / `cutoff_millis` / `query_info_millis` / `injected`（附加列）。
 
 没有交叉编码器重排：本机 rerank 是额外模型调用，本轮用 embedding cosine + IDF 已够，且有超时。
 
@@ -58,5 +58,4 @@
 
 - 窗口拼查询可能把上一轮无关闲聊带进检索。靠地板和 MMR 压；窗口默认 6。
 - 无嵌入时短句召回为空：宁可漏、不灌噪声。有窗口语境时短句会变得有信息量。
-- `LAST_TRACE` 是进程内互斥量，并发群可能串行日志。回放仍带 query 文本可对账。
-- 宿主媒体标记（#48 已合入）：caption / 卡片 / 展开转发的载荷可以召回；`[图片，未查看]` 等空占位不进查询。回放里 understanding-gate 与 `retrieval=` 痕迹可同时写入 `decision_reason`。
+- 宿主媒体标记（#48 已合入）：caption / 卡片 / 展开转发的载荷可以召回；`[图片，未查看]` 等空占位不进查询。检索痕迹通过本次调用的日志与召回账本对账。

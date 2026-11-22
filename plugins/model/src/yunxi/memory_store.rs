@@ -805,7 +805,6 @@ impl MemoryStore for PostgresMemoryStore {
                     query.text().chars().filter(|c| !c.is_whitespace()).count()
                 );
                 kovi::log::info!("memory retrieval {trace}");
-                super::retrieval_audit::record(trace);
                 return Ok(Vec::new());
             }
             // **只读 Core 这一份。** 这里曾经还会把 legacy 表的行合并进来（读侧兼容）；
@@ -843,7 +842,6 @@ impl MemoryStore for PostgresMemoryStore {
                 let selected = decision.injected_memories();
                 let trace = decision.format_trace();
                 kovi::log::info!("memory retrieval {trace}");
-                super::retrieval_audit::record(trace);
                 record_recall(&selected);
                 if crate::config::get().memory().recall_log_enabled() {
                     let event = recall_event_from_decision(

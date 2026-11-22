@@ -1,6 +1,6 @@
 #![cfg(feature = "integration-tests")]
 
-use model::test_support::{accepts_public_image_url, redis_runtime_round_trip};
+use model::test_support::{accepts_public_image_url, redis_health_check};
 
 #[test]
 fn ssrf_policy_rejects_private_and_redirect_prone_sources() {
@@ -17,9 +17,9 @@ fn ssrf_policy_rejects_private_and_redirect_prone_sources() {
 
 #[test]
 #[ignore = "requires Redis via REDIS_URL"]
-fn redis_runtime_store_round_trips_through_the_black_box_api() {
+fn redis_health_is_ready_through_the_black_box_api() {
     let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
     runtime
-        .block_on(redis_runtime_round_trip())
-        .expect("Redis 集成往返应成功");
+        .block_on(redis_health_check())
+        .expect("Redis readiness 与健康检查应通过");
 }

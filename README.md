@@ -17,7 +17,8 @@
 ## 快速开始
 
 要求：`rust-toolchain.toml` 指定的 Rust、OneBot 11 服务（NapCat）、PostgreSQL，以及兼容
-OpenAI Chat Completions 的模型 API。Redis 可选，不可用时短期运行态回退到进程内。
+OpenAI Chat Completions 的模型 API。Redis 可选；设置 `REDIS_URL` 后，启动会校验连通性，
+运行时提供健康检查。当前 Redis 不保存业务数据。
 
 仓库跟踪不含密钥的 `bot.conf.toml` 发布基准；请沿用其中的人格和提示词，按
 `bot.conf.example.toml` 的注释调整配置。只有基准文件不存在时才从模板创建，不要直接覆盖现有文件。

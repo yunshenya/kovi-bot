@@ -20,7 +20,6 @@ pub(crate) mod planted_truth;
 pub(crate) mod qq;
 mod relation_store;
 pub(crate) mod release_gate;
-mod retrieval_audit;
 mod schema;
 pub(crate) mod task_entry_store;
 pub(crate) mod task_runner;
