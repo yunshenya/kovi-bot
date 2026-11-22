@@ -3,7 +3,7 @@
 //! shapes match what the in-memory engine produced. Synthetic ids only.
 mod common;
 
-use surf::export::{self, daily_document};
+use surf::export;
 use surf::inbound::{Host, HostCfg};
 use surf::journal::{self, ledger_line};
 use surf::js::Val;
@@ -82,14 +82,6 @@ fn exporter_matches_the_social_v2_save_shape() {
         .with("status", "confirmed")
         .with("count", 3.0)]);
     assert!(slang.contains("yyds"));
-    let daily = daily_document(
-        "2026-10-26",
-        now,
-        &Val::obj().with("cost", 1.5).with("tokens", 10.0),
-        &Val::obj(),
-        &Val::obj(),
-    );
-    assert!(daily.contains("\"day\": \"2026-10-26\"") || daily.contains("2026-10-26"));
     let line = ledger_line(
         "turn",
         now,

@@ -128,11 +128,6 @@ pub fn compact_model_data(data: &Val) -> Val {
     }
 }
 
-/// `serializeModelData` — surfcore `src/qq-model-view.js:78`.
-pub fn serialize_model_data(data: &Val) -> String {
-    compact_model_data(data).to_json_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,7 +139,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            serialize_model_data(&Val::obj().with("messages", Val::Arr(vec![msg]))),
+            compact_model_data(&Val::obj().with("messages", Val::Arr(vec![msg]))).to_json_string(),
             r#"{"messages":[{"seq":3,"text":"hi","media":[{"index":1}]}]}"#
         );
     }
@@ -157,7 +152,8 @@ mod tests {
             .with("replyMessageId", "77")
             .with("quotedText", "这句话你说的")
             .with("quotedSender", "甲");
-        let out = serialize_model_data(&Val::obj().with("messages", Val::Arr(vec![msg])));
+        let out =
+            compact_model_data(&Val::obj().with("messages", Val::Arr(vec![msg]))).to_json_string();
         assert!(out.contains(r#""replyMessageId":"77""#), "{out}");
         assert!(out.contains(r#""quotedText":"这句话你说的""#), "{out}");
         assert!(out.contains(r#""quotedSender":"甲""#), "{out}");
@@ -167,7 +163,8 @@ mod tests {
             .with("replyMessageId", "")
             .with("quotedText", "")
             .with("quotedSender", "");
-        let out2 = serialize_model_data(&Val::obj().with("messages", Val::Arr(vec![empty])));
+        let out2 = compact_model_data(&Val::obj().with("messages", Val::Arr(vec![empty])))
+            .to_json_string();
         assert!(!out2.contains("replyMessageId"), "{out2}");
         assert!(!out2.contains("quotedText"), "{out2}");
         assert!(!out2.contains("quotedSender"), "{out2}");

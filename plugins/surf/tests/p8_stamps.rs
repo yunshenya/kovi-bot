@@ -52,7 +52,7 @@ fn a_file_edit_blocks_the_in_memory_save() {
     base.insert(name.as_str(), adopted);
     let mut disk = StampBook::default();
     disk.capture(&name, &path);
-    let stale = config_stamps::guard_memory_save(&base, &disk).unwrap_err();
+    let stale = base.stale_keys(&disk);
     assert_eq!(stale, vec![name.clone()]);
 
     config_stamps::adopt_named(&name, &path);

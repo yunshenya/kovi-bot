@@ -249,34 +249,6 @@ pub fn gate_event(event: &Val, now: f64, id: &str) -> Val {
         .with("ack", false)
 }
 
-/// `appendPublicFeed` body — surfcore `src/bridge.js:720`. `None` when the
-/// text is empty. reserved2 returns before this runs; chat mode would call it.
-pub fn public_feed(
-    group_id: &str,
-    sender_id: &str,
-    sender_name: &str,
-    is_owner: bool,
-    text: &str,
-    now: f64,
-) -> Option<Val> {
-    let text = text.replace(['\r', '\n'], " ");
-    let text = text.trim();
-    let text: String = text.chars().take(1200).collect();
-    if text.is_empty() {
-        return None;
-    }
-    let name: String = sender_name.chars().take(60).collect();
-    Some(
-        Val::obj()
-            .with("at", iso(now))
-            .with("groupId", group_id)
-            .with("senderId", sender_id)
-            .with("senderName", name)
-            .with("isOwner", is_owner)
-            .with("text", text),
-    )
-}
-
 /// One `tool-calls.jsonl` object. The inbound path does not invoke tools
 /// (P5); the writer still accepts the row the send/tool path will append.
 pub fn tool_call(entry: &Val, now: f64) -> Val {
@@ -358,9 +330,5 @@ mod tests {
         );
         assert_eq!(row.get("event").as_str(), Some("fish.bypass"));
         assert!(row.get("actor").get("isOwner").is_true());
-        let feed =
-            public_feed("42", "10001", "甲", false, "你好\n呀", 1_793_000_000_000.0).unwrap();
-        assert_eq!(feed.get("text").as_str(), Some("你好 呀"));
-        assert!(public_feed("42", "1", "甲", false, "  ", 0.0).is_none());
     }
 }

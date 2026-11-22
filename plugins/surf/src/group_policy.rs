@@ -16,9 +16,6 @@ pub const DEFAULT_LARGE_THRESHOLD: f64 = 200.0;
 pub const DEFAULT_ACTIVE_WINDOW_MS: f64 = 10.0 * 60.0 * 1000.0;
 /// `DEFAULT_GROUP_POLICY.activeMessageThreshold` — surfcore `src/group-policy.js:19`.
 pub const DEFAULT_ACTIVE_MESSAGE_THRESHOLD: f64 = 60.0;
-/// Trigger bases a large group ignores. surfcore `src/group-policy.js:73`.
-pub const LARGE_GROUP_SKIPPED_TRIGGERS: [&str; 4] =
-    ["question", "keyword", "probability", "anyMessage"];
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,15 +142,6 @@ pub fn group_tier(key: &str, member_count: f64, activity_count: f64, policy: &Va
     out("small", "default", false)
 }
 
-/// `shouldSkipTriggerForTier` — surfcore `src/group-policy.js:70`.
-pub fn should_skip_trigger_for_tier(reason: Option<&str>, tier: &str) -> bool {
-    if tier != "large" {
-        return false;
-    }
-    let base = reason.unwrap_or("").split(':').next().unwrap_or("");
-    LARGE_GROUP_SKIPPED_TRIGGERS.contains(&base)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,7 +157,5 @@ mod tests {
             "activity"
         );
         assert!(!group_tier("group:1", 10.0, 5.0, &Val::Undefined).large);
-        assert!(should_skip_trigger_for_tier(Some("keyword:x"), "large"));
-        assert!(!should_skip_trigger_for_tier(Some("atMention"), "large"));
     }
 }

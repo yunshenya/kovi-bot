@@ -2,14 +2,11 @@
 //! The same store contract run against the in-memory and Postgres impls.
 mod common;
 
-use surf::js::Val;
-use surf::pg::{self, PgMemoryCardStore, PgPurposeStateStore};
-use surf::purpose_engine::create_purpose_state;
+use surf::pg::{self, PgMemoryCardStore};
 use surf::store::memory::{
     ArchiveSection, ArchivedLine, FILE_CARD, FILE_FULL_JSONL, FILE_FULL_STATS, FILE_INBOX,
     InMemoryMemoryCardStore, MemoryCardStore,
 };
-use surf::store::purpose::{InMemoryPurposeStateStore, PurposeStateStore};
 
 /// Behaviour every [`MemoryCardStore`] must share (mirrors Node `fs` semantics).
 fn memory_contract(store: &mut dyn MemoryCardStore) {
@@ -113,28 +110,9 @@ fn snapshot(store: &dyn MemoryCardStore) -> Vec<(String, Option<String>)> {
     .collect()
 }
 
-fn purpose_contract(store: &mut dyn PurposeStateStore) {
-    assert!(store.load().is_none());
-    let mut state = create_purpose_state(1_793_000_000_000.0);
-    state.set("countToday", Val::Num(3.0));
-    store.save(&state);
-    assert_eq!(
-        store.load().expect("saved").get("countToday").to_number(),
-        3.0
-    );
-    state.set("countToday", Val::Num(4.0));
-    store.save(&state);
-    assert_eq!(store.load().expect("saved").to_json(), state.to_json());
-}
-
 #[test]
 fn memory_contract_in_memory() {
     memory_contract(&mut InMemoryMemoryCardStore::new());
-}
-
-#[test]
-fn purpose_contract_in_memory() {
-    purpose_contract(&mut InMemoryPurposeStateStore::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -176,27 +154,6 @@ async fn memory_contract_postgres() {
         .expect("reload");
     assert!(!after.exists(FILE_CARD));
     drop(after);
-    db.drop_schema().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn purpose_contract_postgres() {
-    let Some(db) = common::test_db("purpose").await else {
-        return;
-    };
-    pg::migrate(&db.pool).await.expect("migrate");
-    let mut store = PgPurposeStateStore::load(db.pool.clone(), "xiaojingyu")
-        .await
-        .expect("load");
-    purpose_contract(&mut store);
-    assert!(store.is_dirty());
-    let expected = store.load().expect("state").to_json();
-    store.flush().await.expect("flush");
-    let reloaded = PgPurposeStateStore::load(db.pool.clone(), "xiaojingyu")
-        .await
-        .expect("reload");
-    assert_eq!(reloaded.load().expect("persisted").to_json(), expected);
-    drop((store, reloaded));
     db.drop_schema().await;
 }
 

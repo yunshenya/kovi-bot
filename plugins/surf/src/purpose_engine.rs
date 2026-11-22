@@ -6,8 +6,7 @@
 //! (`evaluatePurposeTick` → `markPurposeDelivered` → `applyPurposeOutcome`),
 //! and the "what should she say" pipeline (materials → goals → seeds →
 //! selection → prompt → memo parse). Everything is deterministic: time is
-//! passed in as `now` (ms) and randomness as `&mut dyn Rng`; the store trait in
-//! `store::purpose` only moves the state JSON around.
+//! passed in as `now` (ms) and randomness as `&mut dyn Rng`.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;

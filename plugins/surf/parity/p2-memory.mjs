@@ -73,7 +73,7 @@ function mkCard(o = {}, now = 1_793_000_000_000) {
   };
 }
 
-export function genCases({ add, NOW }) {
+export function genCases({ add, skip, NOW }) {
   const ago = (ms) => new Date(NOW - ms).toISOString();
 
   // ── config ────────────────────────────────────────────────────────────
@@ -150,27 +150,8 @@ export function genCases({ add, NOW }) {
   add('mc.refreshInitialState', { card: mkCard({ records: [mkRec({ n: 9, id: 'me', source: 'qq-owner', tags: ['owner', 'initial', 'first'], kind: 'firstMeet', pinned: true, firstMet: true, isInitial: true, importance: 100, text: '和主人的初次相遇' })], firstMetSource: 'manual', firstMetEventId: 'me', firstMetRecordIds: ['me'] }, NOW) });
   add('mc.refreshInitialState', { card: mkCard({ records: [mkRec({ n: 10, id: 'me2', source: 'manual', sourceId: 'first-meet:abc', tags: ['owner', 'first'], text: '合并的初次相遇' })], firstMetSource: 'manual', firstMetEventId: 'me2', firstMetRecordIds: ['me2'] }, NOW) });
 
-  // ── designateFirstMeeting / mergeMemories / clearFirstMeeting ─────────
-  const dcard = () => mkCard({ records: [mkRec({ n: 1, id: 'a', source: 'qq-owner', tags: ['owner'], text: '最早认识的那天', createdAt: ago(50 * DAY) }), mkRec({ n: 2, id: 'b', source: 'qq-owner', tags: ['owner'], text: '一起在群里聊到很晚', createdAt: ago(47 * DAY) }), mkRec({ n: 3, id: 'c', source: 'qq-owner', tags: ['owner'], text: '主人夸了我', createdAt: ago(42 * DAY) }), mkRec({ n: 4, id: 'x', source: 'qq-group', text: '群友的话' })] }, NOW);
-  add('mc.designateFirstMeeting', { card: dcard(), ids: [] });
-  add('mc.designateFirstMeeting', { card: dcard(), ids: ['b'], now: NOW });
-  add('mc.designateFirstMeeting', { card: dcard(), ids: ['a', 'b', 'c'], now: NOW });
-  add('mc.designateFirstMeeting', { card: dcard(), ids: ['a', 'a', 'b'], now: NOW });
-  add('mc.designateFirstMeeting', { card: dcard(), ids: ['zz'], now: NOW });
-  add('mc.designateFirstMeeting', { card: dcard(), ids: ['x'], now: NOW });
-  add('mc.designateFirstMeeting', { card: dcard(), ids: ['a', 'x'], now: NOW });
-  const mcard = () => mkCard({ records: [mkRec({ n: 1, id: 'o', source: 'qq-owner', tags: ['owner'], text: '最初的主人互动', createdAt: ago(40 * DAY) }), mkRec({ n: 2, id: 'b1', source: 'bili-video', platform: 'bili', scope: 'bili', tags: ['bili'], title: '鲸鱼娘', text: '在 B 站看了《鲸鱼娘》', createdAt: ago(10 * DAY) }), mkRec({ n: 3, id: 'b2', source: 'bili-video', platform: 'bili', scope: 'bili', tags: ['bili'], title: '猫猫', text: '在 B 站看了《猫猫》', createdAt: ago(9 * DAY) }), mkRec({ n: 4, id: 'q1', source: 'manual', platform: 'qq', scope: 'qq', tags: ['manual'], text: '手动记的一条 QQ 事', createdAt: ago(2 * DAY) })] }, NOW);
-  add('mc.mergeMemories', { card: mcard(), ids: ['b1'], opts: { now: NOW } });
-  add('mc.mergeMemories', { card: mcard(), ids: ['b1', 'b2'], opts: { title: '周末刷到的两个视频', pinned: true, now: NOW } });
-  add('mc.mergeMemories', { card: mcard(), ids: ['b1', 'b2'], opts: { title: '', pinned: false, now: NOW } });
-  add('mc.mergeMemories', { card: mcard(), ids: ['b1', 'b2', 'q1'], opts: { pinned: false, now: NOW } });
-  add('mc.mergeMemories', { card: mcard(), ids: ['zb1', 'b2'], opts: { now: NOW } });
-  add('mc.mergeMemories', { card: mcard(), ids: ['b1', 'b1'], opts: { now: NOW } });
-  const fmcard = () => mkCard({ records: [mkRec({ n: 1, id: 'e', source: 'manual', sourceId: 'first-meet:xyz', tags: ['owner', 'first'], kind: 'firstMeet', pinned: true, firstMet: true, text: '和主人的初次相遇' }), mkRec({ n: 2, id: 'a', source: 'qq-owner', tags: ['owner'], text: '最早认识的那天', createdAt: ago(50 * DAY) })], firstMetSource: 'manual', firstMetEventId: 'e', firstMetRecordIds: ['e'] }, NOW);
-  add('mc.mergeMemories', { card: fmcard(), ids: ['e', 'a'], opts: { now: NOW } });
-  add('mc.clearFirstMeeting', { card: fmcard() });
-  add('mc.clearFirstMeeting', { card: mkCard({ firstMetSource: 'auto', records: [mkRec({ n: 1, id: 'a', source: 'qq-owner', tags: ['owner'], text: '最早认识的那天' })] }, NOW) });
-  add('mc.clearFirstMeeting', { card: mkCard({}, NOW) });
+  // Retired management cases; reserve their ids.
+  skip(17);
 
   // ── scoreMemory ───────────────────────────────────────────────────────
   const SCORES = [
@@ -195,7 +176,7 @@ export function genCases({ add, NOW }) {
     add('mc.scoreMemory', { input, config: { maxChars: 4000 } });
   }
 
-  // ── addMemoryRecord / addManualMemory ─────────────────────────────────
+  // ── addMemoryRecord ───────────────────────────────────────────────────
   const baseRecords = [mkRec({ n: 1, id: 'r1', source: 'qq-owner', tags: ['owner'], text: '主人说今天想你了', sourceId: 's1', createdAt: ago(1 * DAY) })];
   const ADD = [
     { text: '新的一条群消息，内容还挺长', source: 'qq-group', speaker: '甲' },
@@ -211,10 +192,8 @@ export function genCases({ add, NOW }) {
     add('mc.addMemoryRecord', { card: mkCard({ records: baseRecords }, NOW), input, config: {}, now: NOW });
     add('mc.addMemoryRecord', { card: mkCard({ records: baseRecords }, NOW), input, config: { maxRecords: 100 } , now: NOW });
   }
-  add('mc.addManualMemory', { card: mkCard({ records: [] }, NOW), payload: { text: '手动记下的一件事' }, config: {}, now: NOW });
-  add('mc.addManualMemory', { card: mkCard({ records: [] }, NOW), payload: { text: '一条B站手记', scope: 'bili', title: '标题', importance: 88, tags: ['a'] }, config: {}, now: NOW });
-  add('mc.addManualMemory', { card: mkCard({ records: [] }, NOW), payload: { text: '共享的手记', scope: 'shared', importance: 'x' }, config: {}, now: NOW });
-  add('mc.addManualMemory', { card: mkCard({ records: [] }, NOW), payload: { text: '' }, config: {}, now: NOW });
+  // Retired manual management cases.
+  skip(4);
 
   // ── touchMemories ─────────────────────────────────────────────────────
   const touchCard = () => mkCard({ records: [
@@ -357,14 +336,8 @@ export function genCases({ add, NOW }) {
   add('mc.renderFullMemoryCard', { records: [], truncated: false, now: NOW });
   add('mc.renderFullMemoryCard', { records: null, truncated: false, now: NOW });
 
-  // ── notify ────────────────────────────────────────────────────────────
-  add('mc.shouldNotifyOwner', { card: mkCard({}, NOW), level: 1, now: NOW });
-  add('mc.shouldNotifyOwner', { card: mkCard({ alerts: { level: 1, at: null, acknowledgedLevel: 0, acknowledgedAt: null, lastNotified: { 1: NOW - 60_000 } } }, NOW), level: 1, now: NOW });
-  add('mc.shouldNotifyOwner', { card: mkCard({ alerts: { level: 2, at: null, acknowledgedLevel: 0, acknowledgedAt: null, lastNotified: { 2: NOW - 13 * 60 * 60 * 1000 } } }, NOW), level: 2, now: NOW });
-  add('mc.shouldNotifyOwner', { card: mkCard({}, NOW), level: 0, now: NOW });
-  add('mc.shouldNotifyOwner', { card: mkCard({ alerts: {} }, NOW), level: 3, now: NOW, cooldownMs: 1000 });
-  add('mc.markOwnerNotified', { card: mkCard({}, NOW), level: 1, now: NOW });
-  add('mc.markOwnerNotified', { card: mkCard({ alerts: { level: 2, at: null, acknowledgedLevel: 0, acknowledgedAt: null, lastNotified: {} } }, NOW), level: 2, now: NOW });
+  // Retired owner-notification cases.
+  skip(7);
 
   // ── misc ──────────────────────────────────────────────────────────────
   add('mc.createEmptyFullStats', { now: NOW });
@@ -389,31 +362,10 @@ export async function handlers({ src }) {
       mc.refreshInitialState(card);
       return card;
     },
-    'mc.designateFirstMeeting': (a, c) => {
-      const card = clone(a.card);
-      const result = mc.designateFirstMeeting(card, a.ids, { now: nowOf(c) });
-      return { result, card };
-    },
-    'mc.mergeMemories': (a, c) => {
-      const card = clone(a.card);
-      const o = a.opts ?? {};
-      const result = mc.mergeMemories(card, a.ids, { title: o.title, pinned: o.pinned, now: nowOf(c) });
-      return { result, card };
-    },
-    'mc.clearFirstMeeting': (a) => {
-      const card = clone(a.card);
-      const result = mc.clearFirstMeeting(card);
-      return { result, card };
-    },
     'mc.scoreMemory': (a) => mc.scoreMemory(a.input ?? {}, a.config ?? {}),
     'mc.addMemoryRecord': (a, c) => {
       const card = clone(a.card);
       const result = mc.addMemoryRecord(card, a.input, a.config ?? {}, nowOf(c));
-      return { result, card };
-    },
-    'mc.addManualMemory': (a, c) => {
-      const card = clone(a.card);
-      const result = mc.addManualMemory(card, a.payload, a.config ?? {}, nowOf(c));
       return { result, card };
     },
     'mc.touchMemories': (a, c) => {
@@ -448,12 +400,6 @@ export async function handlers({ src }) {
     'mc.renderMemoryCard': (a, c) => mc.renderMemoryCard(a.card, { config: a.config ?? {}, full: a.full, platform: a.platform, maxChars: a.maxChars, now: nowOf(c) }),
     'mc.memoryCardStatus': (a, c) => mc.memoryCardStatus(a.card, a.config ?? {}, nowOf(c)),
     'mc.renderFullMemoryCard': (a, c) => mc.renderFullMemoryCard(a.records, { now: nowOf(c), truncated: !!a.truncated }),
-    'mc.shouldNotifyOwner': (a, c) => mc.shouldNotifyOwner(a.card, a.level, nowOf(c), a.cooldownMs),
-    'mc.markOwnerNotified': (a, c) => {
-      const card = clone(a.card);
-      mc.markOwnerNotified(card, a.level, nowOf(c));
-      return card;
-    },
     'mc.createEmptyFullStats': (a) => mc.createEmptyFullStats(a.now),
     'mc.resolveMemoryCardPaths': (a) => mc.resolveMemoryCardPaths(a.dir),
   };

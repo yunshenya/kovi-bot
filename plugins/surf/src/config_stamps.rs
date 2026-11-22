@@ -110,13 +110,6 @@ pub fn ensure_current(name: &str, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// In-memory editor holds `base`. `current` is the disk now.
-/// `Err` lists the keys that moved. The caller must not write.
-pub fn guard_memory_save(base: &StampBook, current: &StampBook) -> Result<(), Vec<String>> {
-    let stale = base.stale_keys(current);
-    if stale.is_empty() { Ok(()) } else { Err(stale) }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StampBook {
     stamps: BTreeMap<String, String>,

@@ -9,7 +9,6 @@
 
 pub mod memory;
 pub mod memory_deep;
-pub mod purpose;
 pub mod session;
 pub mod stamps;
 
@@ -19,7 +18,6 @@ use sqlx_core::migrate::{Migration, MigrationType, Migrator};
 use sqlx_postgres::{PgPool, PgPoolOptions};
 
 pub use memory::PgMemoryCardStore;
-pub use purpose::PgPurposeStateStore;
 
 /// `(version, description, sql)` for every surf migration, in order.
 pub const MIGRATIONS: &[(i64, &str, &str)] = &[

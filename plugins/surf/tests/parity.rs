@@ -139,9 +139,6 @@ fn run(fname: &str, a: &Val, case: &Val) -> Result<Val, String> {
             dflt(a.get("activityCount"), Val::Num(0.0)).to_number(),
             a.get("policy"),
         )),
-        "shouldSkipTriggerForTier" => {
-            group_policy::should_skip_trigger_for_tier(a.get("reason").as_str(), &s("tier")).into()
-        }
         "looksLikeUnfinished" => v2_wait::looks_like_unfinished(&s("text")).into(),
         "sensitiveTest" => sensitive::is_sensitive(&a.get("text").to_js_string()).into(),
         "evaluateWakeBudget" => ser(&token_guard::evaluate_wake_budget(
@@ -232,10 +229,6 @@ fn run(fname: &str, a: &Val, case: &Val) -> Result<Val, String> {
             )
             .to_val()
         }
-        "normalizeClosureRecord" => {
-            closure::normalize_closure_record(a.get("raw"), a.get("config"))
-                .map_or(Val::Null, |r| r.to_val())
-        }
         "closureSuppressesWake" => {
             closure::closure_suppresses_wake(a.get("record"), a.get("reason").as_str(), now).into()
         }
@@ -247,23 +240,9 @@ fn run(fname: &str, a: &Val, case: &Val) -> Result<Val, String> {
             assess(a.get("input"), now).as_ref(),
             a.get("config"),
         )),
-        "buildContextSnapshot" => {
-            let o = a.get("opts");
-            let mut rng = rng_of(case);
-            context_snapshot::build_context_snapshot(
-                &dflt(o.get("key"), Val::str("")),
-                &dflt(o.get("st"), Val::obj()),
-                &dflt(o.get("include"), Val::Null),
-                &dflt(o.get("caps"), Val::obj()),
-                &dflt(o.get("afterSeq"), Val::Num(0.0)),
-                dflt(o.get("now"), Val::Num(now)).to_number(),
-                &mut rng,
-            )
-        }
         "jsRadix36" => js::to_radix36(a.get("value").to_number()).into(),
         "compactModelMessage" => model_view::compact_model_message(a.get("message")),
         "compactModelData" => model_view::compact_model_data(a.get("data")),
-        "serializeModelData" => model_view::serialize_model_data(a.get("data")).into(),
         "mdToPlain" => md_to_plain::md_to_plain(a.get("md")).into(),
         "splitForQQ" => Val::Arr(
             md_to_plain::split_for_qq(&s("text"), &nn(a.get("max")))
@@ -352,69 +331,10 @@ fn run(fname: &str, a: &Val, case: &Val) -> Result<Val, String> {
             }
         }
         "batchWindowMs" => wake_trigger::batch_window_ms(a.get("batchWindowMs")).into(),
-        "personaSceneFromKey" => {
-            persona_layers::persona_scene_from_key(&s("key"), &s("platform")).into()
-        }
         "composePersonaLayers" => ser(&persona_layers::compose_persona_layers(a.get("opts"))),
         "parseRoleSections" => ser(&role_card::parse_role_sections(&s("text"))),
         "selectRoleText" => role_card::select_role_text(&s("text"), &s("mode")).into(),
-        "parseCnyText" => token_budget::parse_cny_text(a.get("input"))
-            .ok()
-            .flatten()
-            .map_or(Val::Null, Val::from),
-        "parseTokenText" => token_budget::parse_token_text(a.get("input"))
-            .ok()
-            .flatten()
-            .map_or(Val::Null, Val::from),
-        "normalizeLimitPair" => ser(&token_budget::normalize_limit_pair(a.get("input"))?),
-        "normalizeLimits" => {
-            token_budget::normalize_limits(a.get("input"), &token_budget::default_limits())?
-                .to_val()
-        }
-        "normalizeUsage" => ser(&token_budget::normalize_usage(a.get("input"))),
-        "collectHits" => {
-            let o = a.get("opts");
-            let threshold = dflt(o.get("threshold"), Val::Num(1.0)).to_number();
-            let scopes = if o.get("scopes").is_undefined() {
-                token_budget::all_scopes()
-            } else {
-                strs(o.get("scopes"))
-            };
-            ser(&token_budget::collect_hits(
-                a.get("usage"),
-                a.get("limits"),
-                threshold,
-                &scopes,
-            )?)
-        }
-        "evaluateBudget" => {
-            let o = a.get("opts");
-            let scopes = if o.get("scopes").is_undefined() {
-                token_budget::all_scopes()
-            } else {
-                strs(o.get("scopes"))
-            };
-            token_budget::evaluate_budget(a.get("usage"), a.get("limits"), &scopes)?.to_val()
-        }
-        "collectAlerts" => ser(&token_budget::collect_alerts(
-            a.get("usage"),
-            a.get("limits"),
-        )?),
-        "formatMoney" => token_budget::format_money(a.get("value")).into(),
-        "formatTokens" => token_budget::format_tokens(a.get("value")).into(),
-        "blockMessage" => {
-            let limits =
-                token_budget::normalize_limits(a.get("limits"), &token_budget::default_limits())?
-                    .to_val();
-            let v = token_budget::evaluate_budget(
-                a.get("usage"),
-                &limits,
-                &token_budget::all_scopes(),
-            )?;
-            token_budget::block_message(&v.hits, token_budget::BLOCK_MESSAGE_PREFIX).into()
-        }
-        "localDayKey" => token_budget::local_day_key(a.get("now").to_number(), DEFAULT_TZ).into(),
-        "closureStatus" => closure::closure_status(a.get("record"), now).unwrap_or(Val::Null),
+        "localDayKey" => export::today_key(a.get("now").to_number()).into(),
         other => p2_memory::run(other, a, case)
             .or_else(|| p2_purpose::run(other, a, case))
             .unwrap_or_else(|| panic!("no Rust handler for {other}"))?,
@@ -449,8 +369,7 @@ fn surfcore_parity() {
     let results = &expected["results"];
     let mut per_fn: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut failures = Vec::new();
-    // Deserialize straight into `Val` so object key order survives
-    // (serializeModelData output depends on it).
+    // Deserialize straight into `Val` so object key order survives.
     let ordered: Val = serde_json::from_str(CASES).unwrap();
     for (c, case) in cases["cases"]
         .as_array()

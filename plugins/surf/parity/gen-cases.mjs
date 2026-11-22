@@ -55,7 +55,8 @@ for (const o of [
   { key: 'group:123', memberCount: 900, activityCount: 0, policy: { overrides: { 'group:123': 'small' } } },
   { key: 'group:9', memberCount: 900, activityCount: 900, policy: { enabled: false } },
 ]) add('groupTier', o);
-for (const r of ['question', 'keyword:芸汐', 'probability', 'anyMessage', 'atMention', 'nameMention', 'replyCheck']) for (const t of ['large', 'small']) add('shouldSkipTriggerForTier', { reason: r, tier: t });
+// Retired shouldSkipTriggerForTier cases 0035–0048; reserve their ids.
+n += 14;
 
 // ── v2-wait / sensitive ─────────────────────────────────────────────────────
 for (const t of TEXTS) add('looksLikeUnfinished', { text: t });
@@ -152,7 +153,8 @@ add('closurePromptBlock', { input: { kind: 'group', now: NOW, messages: [msg(1, 
 add('makeClosureRecord', { input: { kind: 'group', now: NOW, messages: [msg(1, '甲', '晚安', MIN)] }, opts: { key: 'group:7', kind: 'group', body: { summary: '长'.repeat(200), nextOpening: '下次问问' } } });
 add('makeClosureRecord', { input: { kind: 'private', now: NOW, messages: [msg(1, '甲', '好的', MIN)] }, opts: { key: 'private:3', kind: 'private', body: { reason: 'busy' }, config: { cooldownMs: 120000, maxSummaryChars: 20 } } });
 add('makeClosureRecord', { input: null, opts: { key: 5, body: { reason: 'nope', summary: '😀'.repeat(170) } } });
-for (const r of [null, [], { at: 0 }, { at: 'x' }, { at: NOW, reason: 'tired', summary: 's', cooldownUntil: 0, reopenedAt: -3, lastOtherKind: 3, reopenReason: '原因'.repeat(30), turns: '4' }, { at: NOW + 0.4, kind: 'private', lastSelfKind: 'ack' }]) add('normalizeClosureRecord', { raw: r, config: {} });
+// Retired normalizeClosureRecord cases; reserve their ids.
+n += 6;
 for (const reason of ['probability', 'replyCheck', 'proactiveCheck:x', 'atMention', 'private', '']) for (const r of [null, { cooldownUntil: NOW + 1 }, { cooldownUntil: NOW }, { cooldownUntil: 0 }]) add('closureSuppressesWake', { record: r, reason });
 for (const r of [null, { ...rec }, { ...rec, reopenedAt: NOW - 30_000 }, { ...rec, reopenedAt: NOW - 90_000 }]) add('reopenClosure', { record: r, opts: { reason: '新消息'.repeat(20) } });
 add('closeGate', { input: null, config: { enabled: false } });
@@ -160,17 +162,8 @@ add('closeGate', { input: null, config: {} });
 for (const c of conv.slice(4, 8)) add('closeGate', { input: { now: NOW, ...c }, config: {} });
 add('closeGate', { input: { now: NOW, ...conv[5] }, config: { requireNoOpenQuestion: false } });
 
-// ── context snapshot (fixed RNG) ────────────────────────────────────────────
-const st = {
-  unread: [msg(5, '甲', '第一条未读', 3 * MIN), msg(6, '乙', '长'.repeat(250), 2 * MIN, { quoteTargetIsSelf: true }), self(7, '我自己', MIN), msg(8, '甲', '  有   空格  ', 30_000, { media: [{ type: 'image' }] })],
-  recentMessages: [msg(1, '甲', 'a', 9 * MIN), msg(2, '乙', 'b', 8 * MIN), msg(3, '甲', 'c', 7 * MIN), self(4, 'd', 6 * MIN), msg(5, '丙', 'e'.repeat(300), 5 * MIN, { hasMedia: true }), { seq: 9, user_id: 777, text: 'x', at: NOW - 1 }],
-  lastWakeReason: 'atMention', lastAiReplyAt: NOW - MIN, closure: { at: NOW - 3 * MIN, reason: 'natural', summary: 'S'.repeat(220), nextOpening: 'N'.repeat(130) },
-  wakeConfig: { mode: 'diving', infinite: false, sleepUntil: NOW + 3600_000, triggers: { atMention: true } },
-};
-add('buildContextSnapshot', { opts: { key: 'group:7', st, now: NOW }, rng: [0.123456789] });
-add('buildContextSnapshot', { opts: { key: 'group:7', st, now: NOW, caps: { unread: 1, recent: 2, activeMembers: 1, textChars: 10 }, afterSeq: 5, include: ['unread', 'social', 'bogus'] }, rng: [0.987654321] });
-add('buildContextSnapshot', { opts: { key: 'private:1', st: {}, now: NOW, include: [] }, rng: [0.5] });
-add('buildContextSnapshot', { opts: { key: 'private:1', st: { unread: [null, msg(1, '甲', 'x', 1)], recentMessages: [null] }, now: NOW, caps: { textChars: 5000, unread: 0 } }, rng: [0.000001] });
+// Keep the remaining fixture IDs stable after removing four retired cases.
+n += 4;
 for (const r of [0, 0.1, 0.25, 0.3333333333333333, 0.7071067811865476, 0.9999999999999999, 1e-10, 0.4242]) add('jsRadix36', { value: r });
 
 // ── qq-model-view ───────────────────────────────────────────────────────────
@@ -187,7 +180,8 @@ add('compactModelMessage', { message: [1, 2] });
 add('compactModelMessage', { message: 'str' });
 add('compactModelData', { data: { ok: true, messages: mv.slice(0, 2), nested: { newMessages: [mv[2]], other: [{ messages: 'not-array' }] } } });
 add('compactModelData', { data: [{ messages: [mv[3]] }, 5, null] });
-add('serializeModelData', { data: { messages: [mv[0]], n: 1.5, s: '中文' } });
+// Retired serializeModelData case 0447; reserve its id.
+n += 1;
 
 // ── md-to-plain / split ─────────────────────────────────────────────────────
 const MD = [
@@ -261,7 +255,8 @@ for (const [times, direct, perMin, perHour, guard] of [
 for (const v of [undefined, 0, 500, 8000, 20000, '3000', 'x']) add('batchWindowMs', { batchWindowMs: v });
 
 // ── persona layers / role card ──────────────────────────────────────────────
-for (const [k, p] of [['group:1', ''], ['private:2', ''], ['', 'bili'], ['', 'pet'], ['x', 'qq'], [null, null]]) add('personaSceneFromKey', { key: k, platform: p });
+// Retired personaSceneFromKey cases 0629–0634; reserve their ids.
+n += 6;
 const CORE = '# 你是谁\n你是测试角色。\n## 说话 〔二代〕\n用工具发言。\n## 分条 [v1]\n用空格分条。\n## 通用\n温柔一点。';
 for (const o of [
   { core: CORE },
@@ -279,35 +274,15 @@ for (const o of [
 ]) add('composePersonaLayers', { opts: o });
 for (const t of [CORE, '无标题正文\n# H1 （二代）\n二代内容\n### H3（reserved）\nv1 内容', '', '#没空格不是标题\n## 〔2代〕  多  空格  ']) { add('parseRoleSections', { text: t }); add('selectRoleText', { text: t, mode: 'v2' }); add('selectRoleText', { text: t, mode: 'v1' }); }
 
-// ── token budget ────────────────────────────────────────────────────────────
-for (const t of ['¥8', '￥8.5', '8元', '8 CNY', '  ', '1,234.5', 'abc', '0', '-3', '8.123456', null]) add('parseCnyText', { input: t });
-for (const t of ['8000000', '8M', '8m', '8,000,000', '2万', '1.5亿', '3k tokens', '10个', 'x1', '0', '', '1.0000004']) add('parseTokenText', { input: t });
-for (const v of [null, 8, '¥9', 'bad', { value: '2万', unit: 'tokens' }, { value: 5, unit: 'cny' }, { cny: '3', tokens: '1k' }, { yuan: 2, token: 50.6 }, [1], { cny: -1, tokens: 0 }, { tokens: 'zzz' }]) add('normalizeLimitPair', { input: v });
-for (const v of [null, {}, { limits: { qq: 3, total: { tokens: '1M' } } }, { qq: null, bili: 5 }]) add('normalizeLimits', { input: v });
-const usage = { qq: { cost: 6.5, tokens: 900000 }, bili: { cny: 1, totalTokens: 100.4 }, other: { cost: -1, tokens: 'x' } };
-add('normalizeUsage', { input: usage });
-add('normalizeUsage', { input: null });
-const limits = { qq: { cny: 8, tokens: 1000000 }, bili: { cny: 1 }, other: null, total: { cny: 7.5 } };
-add('collectHits', { usage, limits, opts: { threshold: 0.8 } });
-add('collectHits', { usage, limits, opts: { threshold: 1, scopes: ['qq', 'total'] } });
-add('evaluateBudget', { usage, limits, opts: {} });
-add('evaluateBudget', { usage, limits, opts: { scopes: ['qq'] } });
-add('evaluateBudget', { usage: { qq: { cost: 100 } }, limits: {}, opts: {} });
-add('collectAlerts', { usage, limits });
-for (const v of [0, 1, 0.125, 1.005, 1234567.891, -5, 'x', 8, 0.005, 2.675]) add('formatMoney', { value: v });
-for (const v of [0, 999, 1000, 1234567.6, -3]) add('formatTokens', { value: v });
-add('blockMessage', { usage, limits });
-add('blockMessage', { usage: {}, limits });
+// Retired budget-only cases 0659–0721; keep later case ids stable.
+n += 63;
 for (const t of [NOW, 1798732800000 - 1, 1798732800000]) add('localDayKey', { now: t });
 
-// ── P2: closureStatus ────────────────────────────────────────────────────────
-for (const record of [null, {}, { at: 0 }, { at: NOW - 5 * MIN, reason: 'farewell', summary: '聊完了', nextOpening: '下次问问考试', cooldownUntil: NOW + 15 * MIN, reopenedAt: 0 },
-  { at: String(NOW - 30 * MIN), cooldownUntil: NOW - MIN }, { at: NOW, cooldownUntil: NOW }, { at: 'x', reason: null, summary: undefined, cooldownUntil: 'y', reopenedAt: 'z' },
-  { at: 1793000000000 - 15 * 3600_000 }, { at: 86_400_000 / 3, reason: 0, summary: 0 }, { at: 1798732800000 - 1, cooldownUntil: 1798732800000 + 1, reopenedAt: NOW }])
-  add('closureStatus', { record });
+// Retired closureStatus cases; reserve their ids.
+n += 10;
 
 // ── P2 engines (appended so earlier case ids stay stable) ───────────────────
-for (const m of [await import('./p2-memory.mjs'), await import('./p2-purpose.mjs')]) m.genCases({ add, NOW, MIN, msg });
+for (const m of [await import('./p2-memory.mjs'), await import('./p2-purpose.mjs')]) m.genCases({ add, skip: (count) => { n += count; }, NOW, MIN, msg });
 
 fs.writeFileSync(OUT, JSON.stringify({ version: 1, surfcoreCommit: '59ec306', now: NOW, timezone: 'Asia/Shanghai', cases }, null, 1) + '\n');
 console.log(`wrote ${cases.length} cases -> ${path.relative(process.cwd(), OUT)}`);

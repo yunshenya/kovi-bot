@@ -35,36 +35,10 @@ pub fn run(fname: &str, a: &Val, case: &Val) -> Option<Result<Val, String>> {
             mc::refresh_initial_state(&mut card);
             card
         }
-        "mc.designateFirstMeeting" => {
-            let mut card = clone_card(a);
-            let result = mc::designate_first_meeting(&mut card, a.get("ids"), now);
-            Val::obj().with("result", result).with("card", card)
-        }
-        "mc.mergeMemories" => {
-            let mut card = clone_card(a);
-            let o = a.get("opts");
-            let title = dflt(o.get("title"), Val::str(""));
-            let pinned = match o.get("pinned") {
-                Val::Undefined => true,
-                v => v.truthy(),
-            };
-            let result = mc::merge_memories(&mut card, a.get("ids"), &title, pinned, now);
-            Val::obj().with("result", result).with("card", card)
-        }
-        "mc.clearFirstMeeting" => {
-            let mut card = clone_card(a);
-            let result = mc::clear_first_meeting(&mut card);
-            Val::obj().with("result", result).with("card", card)
-        }
         "mc.scoreMemory" => mc::score_memory(a.get("input"), a.get("config")),
         "mc.addMemoryRecord" => {
             let mut card = clone_card(a);
             let result = mc::add_memory_record(&mut card, a.get("input"), a.get("config"), now);
-            Val::obj().with("result", result).with("card", card)
-        }
-        "mc.addManualMemory" => {
-            let mut card = clone_card(a);
-            let result = mc::add_manual_memory(&mut card, a.get("payload"), a.get("config"), now);
             Val::obj().with("result", result).with("card", card)
         }
         "mc.touchMemories" => {
@@ -116,21 +90,6 @@ pub fn run(fname: &str, a: &Val, case: &Val) -> Option<Result<Val, String>> {
         "mc.memoryCardStatus" => mc::memory_card_status(a.get("card"), a.get("config"), now),
         "mc.renderFullMemoryCard" => {
             mc::render_full_memory_card(a.get("records"), now, a.get("truncated").truthy()).into()
-        }
-        "mc.shouldNotifyOwner" => {
-            let cooldown = dflt(a.get("cooldownMs"), Val::Num(12.0 * 60.0 * 60.0 * 1000.0));
-            mc::should_notify_owner(
-                a.get("card"),
-                a.get("level").to_number(),
-                now,
-                cooldown.to_number(),
-            )
-            .into()
-        }
-        "mc.markOwnerNotified" => {
-            let mut card = clone_card(a);
-            mc::mark_owner_notified(&mut card, a.get("level").to_number(), now);
-            card
         }
         "mc.createEmptyFullStats" => mc::create_empty_full_stats(a.get("now").to_number()),
         "mc.resolveMemoryCardPaths" => mc::resolve_memory_card_paths(a.get("dir")),

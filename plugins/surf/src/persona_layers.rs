@@ -25,21 +25,6 @@ pub fn scene_label(scene: &str) -> Option<&'static str> {
     }
 }
 
-/// `personaSceneFromKey` — surfcore `src/persona-layers.js:32`.
-pub fn persona_scene_from_key(key: &str, platform: &str) -> &'static str {
-    if key.starts_with("group:") {
-        "qq-group"
-    } else if key.starts_with("private:") {
-        "qq-private"
-    } else if platform == "bili" {
-        "bili"
-    } else if platform == "pet" {
-        "pet"
-    } else {
-        ""
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct LayerCounts {
     pub identity: f64,
@@ -196,12 +181,6 @@ pub fn compose_persona_layers(opts: &Val) -> ComposedPersona {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scene_from_key() {
-        assert_eq!(persona_scene_from_key("group:1", ""), "qq-group");
-        assert_eq!(persona_scene_from_key("x", "pet"), "pet");
-    }
 
     #[test]
     fn budget_drops_later_layers() {

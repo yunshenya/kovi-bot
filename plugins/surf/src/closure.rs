@@ -867,43 +867,6 @@ pub fn make_closure_record(
     }
 }
 
-/// `normalizeClosureRecord` — surfcore `src/conversation-closure.js:463`.
-pub fn normalize_closure_record(raw: &Val, config: &Val) -> Option<ClosureRecord> {
-    if !raw.is_object() {
-        return None;
-    }
-    let at = raw.get("at").to_number();
-    if !at.is_finite() || at <= 0.0 {
-        return None;
-    }
-    let cfg = normalize_closure_config(config);
-    let cooldown = raw.get("cooldownUntil").to_number();
-    let reopened = raw.get("reopenedAt").to_number();
-    let kind_str = |k: &str| raw.get(k).as_str().map(str::to_string);
-    Some(ClosureRecord {
-        at: js::round(at),
-        key: raw.get("key").to_string_or_empty(),
-        kind: if raw.get("kind").strict_eq(&Val::str("private")) {
-            "private"
-        } else {
-            "group"
-        },
-        reason: valid_reason(raw.get("reason")).unwrap_or_else(|| "natural".into()),
-        summary: truncate_chars(raw.get("summary"), cfg.max_summary_chars),
-        next_opening: truncate_chars(raw.get("nextOpening"), cfg.max_next_opening_chars),
-        cooldown_until: if cooldown > 0.0 {
-            cooldown
-        } else {
-            at + cfg.cooldown_ms
-        },
-        turns: js::or_num(raw.get("turns").to_number(), 0.0),
-        last_other_kind: kind_str("lastOtherKind"),
-        last_self_kind: kind_str("lastSelfKind"),
-        reopened_at: if reopened > 0.0 { reopened } else { 0.0 },
-        reopen_reason: truncate_chars(raw.get("reopenReason").or(&Val::str("")), 40.0),
-    })
-}
-
 /// `closureSuppressesWake` — surfcore `src/conversation-closure.js:493`.
 pub fn closure_suppresses_wake(record: &Val, reason: Option<&str>, now: f64) -> bool {
     let until = record.get("cooldownUntil").to_number();
@@ -933,66 +896,6 @@ pub fn reopen_closure(record: &Val, reason: &Val, now: f64) -> Option<Val> {
     out.set("reopenedAt", Val::Num(now));
     out.set("reopenReason", Val::Str(truncate_chars(&reason, 40.0)));
     Some(out)
-}
-
-/// `new Date(ms).toLocaleString()` under the parity runtime (default `en-US`
-/// locale, `TZ=Asia/Shanghai`), e.g. `10/26/2026, 3:33:20 PM`. The JS output
-/// depends on the host locale; the port pins the parity driver's.
-pub fn to_locale_string_en_us(ms: f64) -> String {
-    use chrono::{Datelike, TimeZone, Timelike};
-    if !ms.is_finite() {
-        return "Invalid Date".into();
-    }
-    let Some(t) = crate::token_guard::DEFAULT_TZ
-        .timestamp_millis_opt(ms as i64)
-        .single()
-    else {
-        return "Invalid Date".into();
-    };
-    let h = t.hour();
-    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
-    format!(
-        "{}/{}/{}, {}:{:02}:{:02} {}",
-        t.month(),
-        t.day(),
-        t.year(),
-        h12,
-        t.minute(),
-        t.second(),
-        if h < 12 { "AM" } else { "PM" }
-    )
-}
-
-/// `closureStatus` — surfcore `src/conversation-closure.js:417`. Console /
-/// status summary of a closure record; `None` when there is no record.
-pub fn closure_status(record: &Val, now: f64) -> Option<Val> {
-    if !record.truthy() || !record.get("at").truthy() {
-        return None;
-    }
-    let num0 = |k: &str| js::or_num(record.get(k).to_number(), 0.0);
-    let nullish_or = |k: &str, d: &str| {
-        let v = record.get(k);
-        if v.is_nullish() {
-            Val::str(d)
-        } else {
-            v.clone()
-        }
-    };
-    let at = num0("at");
-    Some(
-        Val::obj()
-            .with("at", at)
-            .with("atText", to_locale_string_en_us(at))
-            .with("reason", nullish_or("reason", "natural"))
-            .with("summary", nullish_or("summary", ""))
-            .with("nextOpening", nullish_or("nextOpening", ""))
-            .with("cooldownUntil", num0("cooldownUntil"))
-            .with(
-                "cooldownActive",
-                record.get("cooldownUntil").to_number() > now,
-            )
-            .with("reopenedAt", num0("reopenedAt")),
-    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
