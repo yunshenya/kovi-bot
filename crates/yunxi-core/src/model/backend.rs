@@ -13,9 +13,8 @@
 //!    └── 换规划策略改这里              └── 换模型/换宿主改这里
 //! ```
 //!
-//! 换一个宿主不该动 `Planner`；换一个规划策略不该动端口。所以端口归 `model/`
-//! （与 `IntrinsicModelBackend`、`CognitiveModelStack` 这些实现放在一起），
-//! 规划逻辑留在 `planner/`。
+//! 换一个宿主不该动 `Planner`；换一个规划策略不该动端口。所以端口归 `model/`，
+//! 规划逻辑留在 `planner/`，具体模型实现由宿主提供。
 //!
 //! # 已知取舍：模块级存在一条双向引用
 //!
@@ -126,18 +125,6 @@ impl ModelExecution {
             attributed => attributed,
         }
     }
-
-    /// 把"这次是降级来的"标上；不改变来源与版本。
-    #[must_use]
-    pub fn mark_fallback(self) -> Self {
-        match self {
-            Self::Intrinsic { version, .. } => Self::Intrinsic {
-                fallback_used: true,
-                version,
-            },
-            other => other,
-        }
-    }
 }
 
 /// Platform-neutral model boundary.  An implementation may use a local
@@ -177,7 +164,7 @@ pub trait ModelBackend: Send + Sync {
     ///
     /// 默认实现把结果标成 [`ModelExecution::Unattributed`]：一个后端如果不知道
     /// 该报告什么，就**如实说不确定**，而不是让上层拿调用前的意图当执行事实。
-    /// 复合后端（[`super::CognitiveModelStack`]）与本体后端会覆盖它。
+    /// 能确认执行来源的宿主后端应覆盖它。
     fn complete_attributed<'a>(&'a self, input: &'a PlannerInput) -> ModelResponseFuture<'a> {
         let future = self.complete(input);
         Box::pin(async move {

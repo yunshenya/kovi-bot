@@ -9,6 +9,7 @@ pub struct CognitiveModelConfig {
     fallback: ModelFallbackConfig,
 }
 
+/// 保留旧本地模型配置的往返兼容；图片额度仍供现用外部模型链路使用。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct IntrinsicConfig {
@@ -52,7 +53,6 @@ impl Default for ModelFallbackConfig {
     fn default() -> Self {
         Self {
             strong_to_intrinsic: true,
-            // 文字兜底默认关：见字段文档——它换来的那一句通常不如不说。
             max_model_attempts: 2,
         }
     }
@@ -130,7 +130,7 @@ impl ModelFallbackConfig {
         Ok(())
     }
 
-    /// 文字回合能不能回退到本地模型（视觉回退不看这个开关）。
+    /// 旧回退策略的兼容表示；现用 Surf 模型链路不消费该策略。
     #[must_use]
     pub const fn policy(&self) -> ModelFallbackPolicy {
         ModelFallbackPolicy {
@@ -150,10 +150,8 @@ mod tests {
     use super::ModelFallbackConfig;
 
     #[test]
-    fn text_fallback_is_off_by_default_while_vision_keeps_its_path() {
+    fn legacy_fallback_defaults_remain_valid() {
         let config = ModelFallbackConfig::default();
-        // 文字回合不回退本地模型：线上实测它换来的是一句碎片（群里发出过 `1`）。
-        // 视觉回退的总开关保持原样：看图本来就是本地模型的能力，不能被顺手关掉。
         assert!(config.strong_to_intrinsic);
         assert!(config.validate().is_ok());
     }

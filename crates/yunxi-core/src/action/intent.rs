@@ -126,22 +126,6 @@ impl CognitiveIntent {
         }
     }
 
-    #[must_use]
-    pub fn respond_to(
-        conversation_id: ConversationId,
-        content: MessageContent,
-        reply_to: Option<MessageId>,
-    ) -> Self {
-        Self::Speak {
-            target: SpeakTarget::Conversation(conversation_id),
-            medium: SpeakMedium::Message,
-            content,
-            is_turn_output: true,
-            reply_to,
-            motive: None,
-        }
-    }
-
     /// 主动接触一个人：不是本轮产出，因此带动机。
     #[must_use]
     pub fn proactive(
@@ -331,11 +315,14 @@ mod tests {
     #[test]
     fn intent_conversion_keeps_platform_neutral_targets() {
         let conversation = ConversationId::new();
-        let intent = CognitiveIntent::respond_to(
-            conversation,
-            MessageContent::text("answer"),
-            Some(MessageId::new()),
-        );
+        let intent = CognitiveIntent::Speak {
+            target: SpeakTarget::Conversation(conversation),
+            medium: SpeakMedium::Message,
+            content: MessageContent::text("answer"),
+            is_turn_output: true,
+            reply_to: Some(MessageId::new()),
+            motive: None,
+        };
         let ProposedAction::Speak(action) = intent.propose_action().expect("valid intent") else {
             panic!("intent should become a speak action");
         };

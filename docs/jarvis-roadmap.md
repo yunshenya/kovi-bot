@@ -17,7 +17,7 @@
 | 人格"活的投影"（self-model + affect + relation 合成） | `core_model.rs::affect_tone_guidance` | ✅（阶段 A+B） |
 | 信念冲突塑造回复 | `mind/decision.rs` + `core_model.rs` | ✅ |
 | 有界自主续聊 / 主动联络 / 开环跟进 | `autonomous.rs`, `proactive.rs`, `open_loop_scheduler.rs` | ✅ |
-| 韧性大脑（强→本地 Intrinsic→确定性兜底） | `model/intrinsic`, `CognitiveModelStack` | ✅ |
+| 韧性大脑（强→本地 Intrinsic→确定性兜底） | 历史本地模型运行栈 | 已退役；现用 QQ 链路通过 `[server_config]` 调用外部模型 |
 | **世界事实记忆 + 主动开环缝** | `yunxi/mod.rs::observe_world_fact(scope, summary, importance, watch)` | ✅ |
 | **已有监视器接入世界感知** | `agent_runs.rs` 完成时回喂核心 | ✅（部分） |
 

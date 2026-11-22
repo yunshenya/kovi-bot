@@ -276,24 +276,6 @@ impl ToolCall {
         }
         Ok(())
     }
-
-    /// 渲染成 [`CognitiveIntent::Act`] 的 `input`。
-    ///
-    /// 形态是**每行一条 `name=value`**，顺序与声明一致：顺序由契约决定而不是由
-    /// 模型的输出顺序决定，否则同一次调用会因为字段先后不同而产生两种形态。
-    #[must_use]
-    pub fn render_input(&self, declared: &[ToolParameter]) -> String {
-        declared
-            .iter()
-            .filter_map(|parameter| {
-                self.arguments
-                    .iter()
-                    .find(|(name, _)| *name == parameter.name)
-                    .map(|(name, value)| format!("{name}={value}"))
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }
 
 const fn default_may_carry_foreign_text() -> bool {
@@ -460,19 +442,6 @@ impl ActionDescriptor {
             domain: None,
             params: Vec::new(),
         }
-    }
-
-    /// 声明这个工具接受的参数。
-    ///
-    /// 契约是**宿主的事实**：Core 不知道某个工具该收什么，只知道怎么校验。
-    /// 不声明就是没有契约——`参数：` 行不会出现，行为与该字段出现之前一致。
-    #[must_use]
-    pub fn with_params<I>(mut self, params: I) -> Self
-    where
-        I: IntoIterator<Item = ToolParameter>,
-    {
-        self.params = params.into_iter().collect();
-        self
     }
 
     /// 贴上领域/能力标签（见 [`Self::domain`]）。

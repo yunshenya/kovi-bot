@@ -8041,8 +8041,8 @@ mod tests {
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
     };
     use crate::model::{
-        CognitiveCapabilitySnapshot, CognitiveModelStack, CognitiveTier, IntrinsicModelVersion,
-        ModelBackend, ModelBackendFuture, ModelFallbackPolicy, ModelHealth,
+        CognitiveCapabilitySnapshot, CognitiveTier, IntrinsicModelVersion, ModelBackend,
+        ModelBackendFuture, ModelExecution, ModelHealth, ModelResponse, ModelResponseFuture,
     };
     use crate::motivation::goal::{Goal, GoalDraft, GoalKind};
     use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
@@ -9781,15 +9781,11 @@ mod tests {
     async fn the_decision_ledger_records_the_model_that_actually_answered() {
         let version =
             IntrinsicModelVersion::new("mini", "v1", "manifest-hash").expect("valid version");
-        let stack = CognitiveModelStack::new(
-            Arc::new(AnsweringModel) as Arc<dyn ModelBackend>,
-            Some(Arc::new(UnavailableStrongModel) as Arc<dyn ModelBackend>),
-            ModelFallbackPolicy::default(),
-        )
-        .expect("fallback policy should validate");
         let (_handle, mut runtime) =
             CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
-        runtime = runtime.with_planner(Planner::new(Arc::new(stack)));
+        runtime = runtime.with_planner(Planner::from_model(AttributedFallbackModel {
+            version: version.clone(),
+        }));
         runtime
             .executive()
             .set_capability(CognitiveCapabilitySnapshot {
@@ -9847,11 +9843,25 @@ mod tests {
         assert_eq!(last.intrinsic_model_version, None);
     }
 
-    struct UnavailableStrongModel;
+    struct AttributedFallbackModel {
+        version: IntrinsicModelVersion,
+    }
 
-    impl ModelBackend for UnavailableStrongModel {
+    impl ModelBackend for AttributedFallbackModel {
         fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
-            Box::pin(async { Err(crate::ModelBackendError::Unavailable) })
+            Box::pin(async { Ok(DecisionPlan::silent()) })
+        }
+
+        fn complete_attributed<'a>(&'a self, input: &'a PlannerInput) -> ModelResponseFuture<'a> {
+            Box::pin(async move {
+                Ok(ModelResponse {
+                    plan: self.complete(input).await?,
+                    execution: ModelExecution::Intrinsic {
+                        fallback_used: true,
+                        version: Some(self.version.clone()),
+                    },
+                })
+            })
         }
     }
 
@@ -15480,16 +15490,6 @@ mod tests {
             crate::ExpressionDecision::Silence(silence)
                 if silence.reason() == crate::ExpressionSilenceReason::NotForHer
         ));
-        // Core 的候选不只是躺在 `PlannerInput` 里：本体模型的输入必须真的把它渲染
-        // 出来，否则"模型可以基于完整上下文改判"这条承诺没有载体。
-        let rendered = crate::IntrinsicTurnContext::from_planner_input(
-            seen.last().expect("模型看过的那一份输入还在"),
-        )
-        .render();
-        assert!(
-            rendered.contains("Core 的候选") && rendered.contains("这句话不是冲她来的"),
-            "表达候选必须进模型输入：{rendered}"
-        );
         drop(seen);
         // 候选与模型接受结果都要留下痕迹，否则"她为什么没说话"仍不可见。
         let decisions = runtime.executive().snapshot().recent_decisions;

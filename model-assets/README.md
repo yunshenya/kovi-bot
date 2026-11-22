@@ -1,11 +1,11 @@
 # Intrinsic model metadata
 
-This directory contains the small, tracked metadata used to install the
-external MiniMind-3o runtime bundles. The actual weight files stay outside the
-Git repository under `models/yunxi-intrinsic/`.
+This directory preserves the small, tracked metadata for historical
+MiniMind-3o experiments. The actual weight files stay outside the Git repository
+under `models/yunxi-intrinsic/`. The current bot uses the external model API
+configured by `[server_config]`; it does not load these bundles.
 
-Each variant has a complete manifest because the runtime verifies every listed
-asset before loading it:
+Each historical variant has a complete asset manifest:
 
 - `yunxi-intrinsic/minimind-3o-text/manifest.toml` enables text inference only.
 - `yunxi-intrinsic/minimind-3o-full/manifest.toml` includes the vision assets.
