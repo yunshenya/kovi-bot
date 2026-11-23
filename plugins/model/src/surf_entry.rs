@@ -1725,7 +1725,14 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |elapsed| elapsed.as_nanos() as u64);
         match Session::open(pool, RolePack::yunxi(), Box::new(SplitMix64::new(seed))).await {
-            Ok(session) => *slot = Some(session),
+            Ok(session) => {
+                // 续火花的运行状态存在 PG 里：重启后芸汐仍然知道今天发没发。
+                match surf::pg::spark::load(session.pool()).await {
+                    Ok(runtime) => surf::spark::replace_runtime(runtime),
+                    Err(error) => warn!("surf: 续火花状态读取失败，按空状态继续: {error}"),
+                }
+                *slot = Some(session)
+            }
             Err(error) => {
                 warn!("surf: 后台循环打不开 Postgres 会话: {error}");
                 return false;
@@ -2141,6 +2148,7 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     } else {
         deliver_spark_report(bot, &report).await;
     }
+    persist_spark_state().await;
 }
 
 /// 两次二维码之间至少隔半小时：过期之后每分钟刷一张，只会让人更不想扫。
@@ -2232,6 +2240,7 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
                     state.sent_date.clear();
                     state.retry_at = 0.0;
                 });
+                persist_spark_state().await;
                 deliver_spark_report(bot, "抖音登录好了，下一轮我继续发。").await;
                 return;
             }
@@ -2248,6 +2257,7 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
         }
     }
     with_spark_state(|state| state.login_polling = false);
+    persist_spark_state().await;
     deliver_spark_report(
         bot,
         "抖音二维码过期了。需要的话跟我说「续火花」，我再发一张。",
@@ -2299,6 +2309,22 @@ fn spark_report(outcome: &SparkRound, missing: &[String]) -> String {
         text.push_str(&format!("\n没找到：{}", missing.join("、")));
     }
     text
+}
+
+/// 把进程内的续火花状态写回 PG。失败只告警：下一轮还会再写一次，
+/// 不该因为一次 upsert 失败就把当天的发送流程打断。
+async fn persist_spark_state() {
+    let pool = {
+        let slot = session_slot().lock().await;
+        slot.as_ref().map(|session| session.pool().clone())
+    };
+    let Some(pool) = pool else {
+        return;
+    };
+    let runtime = surf::spark::runtime_snapshot();
+    if let Err(error) = surf::pg::spark::store(&pool, &runtime).await {
+        warn!("surf: 续火花状态落库失败: {error}");
+    }
 }
 
 /// 把结果投到主人的私聊。会话没载入时不新建空白状态——那会在 flush 时

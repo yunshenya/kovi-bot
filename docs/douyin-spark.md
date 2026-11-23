@@ -65,6 +65,23 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 返回的是 `skipped: true`，不会真的多发一条。反过来，如果只靠 sidecar 去重，
 机器人会在每个补跑窗口里反复打 HTTP——所以两层都要。
 
+### 4.1 进程内状态与 PG
+
+`surf_spark_runtime`（单行表，`id = 1`）保存 `sent_date` / `retry_at` /
+`login_offered_at` / `login_polling` / `last_result`。启动时 `Session::open`
+之后读一次，之后每轮结束、每次扫码结束时写回。
+
+两个细节：
+
+- **读回来会清掉 `running` / `login_polling`**：它们描述的是「进程内正在做」，
+  重启后那个任务已经不在了。不清的话，一个崩溃留下的 `running = true` 会让
+  之后每一轮都以为自己还在跑，从此再也不发。
+- 写失败只告警，不打断当天的发送（下一轮还会再写一次）。
+
+进程内那份仍是缓存：落库发生在每轮结束，如果进程在一轮中间被杀，这一轮的
+`sent_date` 不会落库；但 sidecar 的 `sent.json` 会拦住重复发送，所以最坏
+情况只是她显示「今天还没发」，实际不会多发一条。
+
 ## 5. 权限
 
 `dy_spark_status`、`dy_spark_send`、`dy_spark_login` 都只在主人私聊可用：

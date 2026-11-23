@@ -168,6 +168,7 @@ pub struct SparkLastResult {
 /// 以前它藏在 `surf_entry` 的私有静态里，`dy_spark_status` 看不见——芸汐
 /// 只能从历史里猜「今天发没发」。挪到这里之后，后台任务和工具读同一份。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SparkRuntime {
     /// 已经跑过一轮的本地日期（`2026-12-03`）。
     pub sent_date: String,
@@ -184,6 +185,25 @@ pub struct SparkRuntime {
 }
 
 static RUNTIME: OnceLock<Mutex<SparkRuntime>> = OnceLock::new();
+
+impl SparkRuntime {
+    /// 重启后清掉「此刻正在做」的瞬时标记。
+    ///
+    /// `running` / `login_polling` 描述的是**进程内**正在发生的事；从库里读
+    /// 回来的时候那些任务早就不在了。清掉是安全的：下一拍会按 sent_date /
+    /// retry_at 重新判断，而 sidecar 的发送台账仍然拦着重复发送。
+    #[must_use]
+    pub fn after_restart(mut self) -> Self {
+        self.running = false;
+        self.login_polling = false;
+        self
+    }
+}
+
+/// 用落库的状态覆盖进程内那份（启动时调一次）。
+pub fn replace_runtime(next: SparkRuntime) {
+    with_runtime(|state| *state = next.after_restart());
+}
 
 /// 读改写进程内状态。锁中毒时继续用里面的值——比丢掉状态安全。
 pub fn with_runtime<T>(f: impl FnOnce(&mut SparkRuntime) -> T) -> T {
@@ -694,6 +714,37 @@ mod tests {
         let second = pick_template(&pool, at(23, 0)).expect("非空池");
         assert_eq!(first, second, "同一天不能换模板");
         assert!(pick_template(&[], at(9, 0)).is_none());
+    }
+
+    #[test]
+    fn after_restart_clears_transient_flags_only() {
+        let runtime = SparkRuntime {
+            sent_date: "2026-12-03".into(),
+            retry_at: at(22, 45),
+            running: true,
+            login_offered_at: at(22, 10),
+            login_polling: true,
+            last_result: Some(SparkLastResult {
+                at: at(22, 1),
+                at_text: "12-03 22:01".into(),
+                ok: false,
+                summary: "失败 1".into(),
+            }),
+        };
+        let restored = runtime.after_restart();
+        assert!(!restored.running, "重启后不能认为任务还在跑");
+        assert!(!restored.login_polling, "重启后不能认为还在等扫码");
+        assert_eq!(restored.sent_date, "2026-12-03");
+        assert_eq!(restored.retry_at, at(22, 45));
+        assert_eq!(restored.login_offered_at, at(22, 10));
+        assert_eq!(
+            restored
+                .last_result
+                .as_ref()
+                .map(|item| item.summary.as_str()),
+            Some("失败 1"),
+            "上次结果要留着，她才能回答「昨天怎么失败了」"
+        );
     }
 
     #[test]

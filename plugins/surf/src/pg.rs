@@ -10,6 +10,7 @@
 pub mod memory;
 pub mod memory_deep;
 pub mod session;
+pub mod spark;
 pub mod stamps;
 
 use std::borrow::Cow;
@@ -50,6 +51,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         20261105000003,
         "surf archive record id",
         include_str!("../migrations/20261105000003_surf_archive_record_id.sql"),
+    ),
+    (
+        20261124000001,
+        "surf spark runtime",
+        include_str!("../migrations/20261124000001_surf_spark_runtime.sql"),
     ),
 ];
 
