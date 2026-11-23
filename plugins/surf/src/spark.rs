@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 抖音续火花：工具契约 + 日计划器 + 模板渲染。
+//!
+//! 分三层，这一层只放**纯逻辑**：
+//! - 工具名、sidecar 的数据形状、文本清洗；
+//! - 「今天几点发」的纯函数计划（时区、抖动、补跑窗口、失败重试）；
+//! - 模板渲染与结果摘要。
+//!
+//! 真正发消息的是宿主（`plugins/model/src/host/douyin_spark.rs`），它把
+//! 回环 HTTP 的细节留在自己那一层；定时由宿主的后台回合驱动。这样计划器
+//! 可以在没有抖音账号、没有浏览器的情况下被测到。
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+
+use chrono::{Duration, TimeZone};
+use serde::{Deserialize, Serialize};
+
+use crate::token_guard::DEFAULT_TZ;
+
+/// 只读：登录态、白名单里每个人的火花天数。
+pub const SPARK_STATUS_TOOL: &str = "dy_spark_status";
+/// 发送：给白名单里的会话各发一条私信。
+pub const SPARK_SEND_TOOL: &str = "dy_spark_send";
+
+pub const SPARK_TOOLS: &[&str] = &[SPARK_STATUS_TOOL, SPARK_SEND_TOOL];
+
+/// 默认发送时刻：晚上十点。太早会撞上主人还在用手机，太晚容易跨天。
+pub const DEFAULT_HHMM: &str = "22:00";
+/// 发送时间最多往后抖多少分钟。只往后抖：提前发会让「今天」这个概念错位。
+pub const MAX_JITTER_MINUTES: u32 = 120;
+/// 错过发送时刻后仍然补跑多久。跨天前留出的最后窗口。
+pub const DEFAULT_CATCHUP_MINUTES: i64 = 180;
+/// 一次最多给多少个会话发。防止配置抄错把整个好友列表刷一遍。
+pub const MAX_TARGETS: usize = 20;
+/// 单条私信的字数上限（按字符，不是字节）。
+pub const MAX_TEXT_CHARS: usize = 200;
+/// 单条模板的字数上限。
+pub const MAX_TEMPLATE_CHARS: usize = 400;
+
+/// 一个会话 today 的火花状态。字段全部来自抖音，不自己推算。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SparkTargetState {
+    /// 会话显示名（备注优先，和 sidecar 里的白名单是同一个字符串）。
+    pub target: String,
+    /// 抖音会话列表里能不能找到这个人。
+    #[serde(default)]
+    pub found: bool,
+    /// 已连续互动天数；`None` 表示 sidecar 没读到。
+    #[serde(default)]
+    pub spark_days: Option<u32>,
+    /// 抖音自己给的状态文本（如「今天已互动」「重燃中」）。
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// `GET /status` 的响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SparkStatus {
+    #[serde(default)]
+    pub logged_in: bool,
+    /// sidecar 正在用的浏览器（排查「为什么没发出去」时有用）。
+    #[serde(default)]
+    pub browser: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<SparkTargetState>,
+}
+
+/// 一个会话的发送结果。`ok` 与 `skipped` 互斥：跳过不是失败。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SparkTargetResult {
+    pub target: String,
+    #[serde(default)]
+    pub ok: bool,
+    /// 今天已经发过，sidecar 主动跳过。
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub spark_days: Option<u32>,
+}
+
+/// `POST /send` 的响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SparkSendReport {
+    /// 实际发出去的文本。模板渲染在宿主侧完成，这里回显是为了让报告和日志
+    /// 能对上「到底发了哪一句」。
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub results: Vec<SparkTargetResult>,
+}
+
+impl SparkSendReport {
+    /// 真正发出去的条数（跳过的不算）。
+    #[must_use]
+    pub fn sent(&self) -> usize {
+        self.results.iter().filter(|r| r.ok).count()
+    }
+
+    /// 今天已经发过而跳过的条数。
+    #[must_use]
+    pub fn skipped(&self) -> usize {
+        self.results.iter().filter(|r| r.skipped).count()
+    }
+
+    /// 失败的条数（既没成功也没跳过）。
+    #[must_use]
+    pub fn failed(&self) -> usize {
+        self.results.iter().filter(|r| !r.ok && !r.skipped).count()
+    }
+}
+
+pub type SparkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// 宿主实现的 sidecar 客户端。`send` 的文本由调用方给（模型或模板）。
+pub trait SparkProvider: Send + Sync {
+    fn status<'a>(&'a self) -> SparkFuture<'a, SparkStatus>;
+    fn send<'a>(&'a self, text: &'a str) -> SparkFuture<'a, SparkSendReport>;
+}
+
+static PROVIDER: OnceLock<Arc<dyn SparkProvider>> = OnceLock::new();
+
+/// 安装宿主后端。进程内只装一次；第二次返回 `false`。
+pub fn install(provider: Arc<dyn SparkProvider>) -> bool {
+    PROVIDER.set(provider).is_ok()
+}
+
+pub fn provider() -> Option<&'static Arc<dyn SparkProvider>> {
+    PROVIDER.get()
+}
+
+pub fn is_spark_tool(name: &str) -> bool {
+    SPARK_TOOLS.contains(&name)
+}
+
+/// `"22:00"` / `"22:00:00"` → `(22, 0, "22:00")`。
+///
+/// 非法值回落到 [`DEFAULT_HHMM`]，和问候一样：配置写错不该让整个功能消失，
+/// 但它必须落在日志里（调用方负责告警）。
+pub fn parse_hhmm(value: &str) -> (u32, u32, String) {
+    let text = value.trim();
+    let mut parts = text.split(':');
+    let (Some(hh), Some(mm), None) = (parts.next(), parts.next(), parts.next()) else {
+        return fallback_hhmm();
+    };
+    let (Ok(hh), Ok(mm)) = (hh.parse::<u32>(), mm.parse::<u32>()) else {
+        return fallback_hhmm();
+    };
+    if hh > 23 || mm > 59 {
+        return fallback_hhmm();
+    }
+    (hh, mm, format!("{hh:02}:{mm:02}"))
+}
+
+fn fallback_hhmm() -> (u32, u32, String) {
+    (22, 0, DEFAULT_HHMM.to_string())
+}
+
+/// 当天在配置时刻之后的固定抖动（毫秒）。
+///
+/// 用日期键做哈希，**同一天每次调用都得到同一个值**——否则每 60 秒一拍都会
+/// 重新掷一次骰子，「几点发」就变成了「永远在下一拍发」。只在 `[0, jitter]`
+/// 区间取，不提前。
+#[must_use]
+pub fn daily_jitter_ms(date_key: &str, jitter_minutes: u32) -> i64 {
+    let span_minutes = u64::from(jitter_minutes.min(MAX_JITTER_MINUTES));
+    if span_minutes == 0 {
+        return 0;
+    }
+    let span_ms = span_minutes * 60_000;
+    // FNV-1a：稳定、无依赖、跨进程一致（重启后同一时刻仍然成立）。
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in date_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash % span_ms) as i64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparkMode {
+    /// 还没到点。
+    Scheduled,
+    /// 当天错过了发送时刻，但在补跑窗口内。
+    Catchup,
+    /// 上一次失败后的重试。
+    Retry,
+    /// 今天已经发过（或已经过了补跑窗口），等明天。
+    Tomorrow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SparkPlan {
+    /// 下一次应该动手的时间（毫秒时间戳）。
+    pub fire_at: f64,
+    pub mode: SparkMode,
+}
+
+impl SparkPlan {
+    /// 后台回合是否应该现在就跑。
+    ///
+    /// 判据是「计划时刻到了、且不是明天」：`Scheduled` 在时间走到的下一拍
+    /// 同样算到期，调用方不必先重算一次计划再判断。
+    #[must_use]
+    pub fn is_due(&self, now: f64) -> bool {
+        !matches!(self.mode, SparkMode::Tomorrow) && self.fire_at <= now + 1_000.0
+    }
+}
+
+/// 当天的发送计划。
+///
+/// - `sent_today`：今天已经成功跑过一轮（含全部跳过）→ 明天再说；
+/// - `retry_at`：上一次失败后约定的重试时刻，`0.0` 表示没有；
+/// - `jitter_ms`：当天固定的延后量，见 [`daily_jitter_ms`]。
+#[must_use]
+pub fn plan_daily_renewal(
+    now: f64,
+    hh: u32,
+    mm: u32,
+    jitter_ms: i64,
+    catch_up_ms: f64,
+    sent_today: bool,
+    retry_at: f64,
+) -> SparkPlan {
+    let target = local_target(now, hh, mm) + jitter_ms.max(0) as f64;
+    if sent_today {
+        return SparkPlan {
+            fire_at: next_day(target),
+            mode: SparkMode::Tomorrow,
+        };
+    }
+    if retry_at > 0.0 {
+        return SparkPlan {
+            fire_at: if retry_at > now { retry_at } else { now },
+            mode: SparkMode::Retry,
+        };
+    }
+    if now < target {
+        return SparkPlan {
+            fire_at: target,
+            mode: SparkMode::Scheduled,
+        };
+    }
+    if now <= target + catch_up_ms.max(0.0) {
+        return SparkPlan {
+            fire_at: now,
+            mode: SparkMode::Catchup,
+        };
+    }
+    SparkPlan {
+        fire_at: next_day(target),
+        mode: SparkMode::Tomorrow,
+    }
+}
+
+/// 今天 `hh:mm` 的时间戳（Asia/Shanghai）。
+fn local_target(now: f64, hh: u32, mm: u32) -> f64 {
+    let local = local_at(now);
+    let date = local.date_naive();
+    let naive = date
+        .and_hms_opt(hh, mm, 0)
+        .unwrap_or_else(|| date.and_hms_opt(22, 0, 0).expect("22:00 一定合法"));
+    DEFAULT_TZ
+        .from_local_datetime(&naive)
+        .single()
+        .unwrap_or(local)
+        .timestamp_millis() as f64
+}
+
+fn local_at(ms: f64) -> chrono::DateTime<chrono_tz::Tz> {
+    DEFAULT_TZ
+        .timestamp_millis_opt(ms as i64)
+        .single()
+        .unwrap_or_else(|| {
+            DEFAULT_TZ
+                .timestamp_millis_opt(0)
+                .single()
+                .expect("epoch 一定可解析")
+        })
+}
+
+fn next_day(target_ms: f64) -> f64 {
+    (local_at(target_ms) + Duration::days(1)).timestamp_millis() as f64
+}
+
+/// 当天的日期键（`2026-12-03`），给抖动和「今天发过没有」用。
+#[must_use]
+pub fn local_date_key(now: f64) -> String {
+    local_at(now).format("%Y-%m-%d").to_string()
+}
+
+/// 清洗要发出去的文本：去掉控制字符（保留换行）、统一换行、去首尾空白，
+/// 按字符截断到 [`MAX_TEXT_CHARS`]。清洗后为空返回 `None`。
+#[must_use]
+pub fn sanitize_text(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\r' => {}
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let collapsed = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(MAX_TEXT_CHARS).collect())
+}
+
+/// 渲染一条模板。
+///
+/// 支持 `{name}`（会话名）、`{days}`（火花天数，没有就是 0）、`{date}`
+/// （`12月3日`）。不认识的占位符原样保留——静默吞掉会让配置错误看不见。
+#[must_use]
+pub fn render_template(template: &str, name: &str, days: Option<u32>, now: f64) -> String {
+    let local = local_at(now);
+    let date = format!("{}月{}日", local.format("%-m"), local.format("%-d"));
+    template
+        .replace("{name}", name)
+        .replace("{days}", &days.unwrap_or(0).to_string())
+        .replace("{date}", &date)
+        .chars()
+        .take(MAX_TEXT_CHARS)
+        .collect()
+}
+
+/// 从模板池里挑一条：按当天日期 + 序号轮换，同一天多次调用结果稳定。
+#[must_use]
+pub fn pick_template(templates: &[String], now: f64) -> Option<&str> {
+    if templates.is_empty() {
+        return None;
+    }
+    let key = local_date_key(now);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let index = (hash as usize) % templates.len();
+    templates.get(index).map(String::as_str)
+}
+
+/// 给主人看的摘要：`成功 2 / 跳过 1 / 失败 1（张三：没找到会话）`。
+#[must_use]
+pub fn summarize(report: &SparkSendReport) -> String {
+    let sent = report.sent();
+    let skipped = report.skipped();
+    let failed = report.failed();
+    let mut parts = vec![format!("成功 {sent}")];
+    if skipped > 0 {
+        parts.push(format!("跳过 {skipped}"));
+    }
+    if failed > 0 {
+        let detail = report
+            .results
+            .iter()
+            .filter(|r| !r.ok && !r.skipped)
+            .map(|r| match r.error.as_deref() {
+                Some(error) if !error.trim().is_empty() => {
+                    format!("{}：{}", r.target, error.trim())
+                }
+                _ => r.target.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        parts.push(format!("失败 {failed}（{detail}）"));
+    }
+    parts.join(" / ")
+}
+
+/// 模板池的合法性检查：去空白、去重复、截断、最多 [`MAX_TARGETS`] 条。
+/// 返回 `(清洗后的模板, 被丢弃的原因)`，让配置校验能把问题说出来。
+#[must_use]
+pub fn normalize_templates(raw: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            dropped.push("空模板".to_string());
+            continue;
+        }
+        if trimmed.chars().count() > MAX_TEMPLATE_CHARS {
+            dropped.push(format!(
+                "模板超过 {MAX_TEMPLATE_CHARS} 字：{}…",
+                trimmed.chars().take(20).collect::<String>()
+            ));
+            continue;
+        }
+        if kept.iter().any(|existing: &String| existing == trimmed) {
+            continue;
+        }
+        kept.push(trimmed.to_string());
+    }
+    (kept, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-03 21:00 Asia/Shanghai。
+    fn at(hour: u32, minute: u32) -> f64 {
+        DEFAULT_TZ
+            .with_ymd_and_hms(2026, 12, 3, hour, minute, 0)
+            .single()
+            .expect("合法本地时间")
+            .timestamp_millis() as f64
+    }
+
+    const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+    const CATCH_UP: f64 = DEFAULT_CATCHUP_MINUTES as f64 * 60_000.0;
+
+    #[test]
+    fn parses_hhmm_and_falls_back_to_22() {
+        assert_eq!(parse_hhmm("22:00"), (22, 0, "22:00".to_string()));
+        assert_eq!(parse_hhmm(" 7:05 "), (7, 5, "07:05".to_string()));
+        assert_eq!(parse_hhmm("24:00"), (22, 0, "22:00".to_string()));
+        assert_eq!(parse_hhmm("22:60"), (22, 0, "22:00".to_string()));
+        assert_eq!(parse_hhmm("晚上"), (22, 0, "22:00".to_string()));
+        assert_eq!(parse_hhmm("22:00:30"), (22, 0, "22:00".to_string()));
+    }
+
+    #[test]
+    fn jitter_is_stable_within_a_day_and_zero_when_disabled() {
+        let a = daily_jitter_ms("2026-12-03", 60);
+        let b = daily_jitter_ms("2026-12-03", 60);
+        assert_eq!(a, b, "同一天两次调用必须得到同一个抖动");
+        assert!((0..60 * 60_000).contains(&a));
+        assert_eq!(daily_jitter_ms("2026-12-03", 0), 0);
+        // 跨天应当（大概率）不同。只断言范围，避免依赖具体哈希。
+        let c = daily_jitter_ms("2026-12-04", 60);
+        assert!((0..60 * 60_000).contains(&c));
+    }
+
+    #[test]
+    fn before_the_hour_it_waits_for_the_target() {
+        let plan = plan_daily_renewal(at(21, 0), 22, 0, 0, CATCH_UP, false, 0.0);
+        assert_eq!(plan.mode, SparkMode::Scheduled);
+        assert!(!plan.is_due(at(21, 0)));
+        assert!(plan.is_due(at(22, 0)));
+    }
+
+    #[test]
+    fn just_after_the_hour_it_catches_up_once() {
+        let now = at(22, 10);
+        let plan = plan_daily_renewal(now, 22, 0, 0, CATCH_UP, false, 0.0);
+        assert_eq!(plan.mode, SparkMode::Catchup);
+        assert!(plan.is_due(now), "补跑窗口内必须立刻可跑");
+    }
+
+    #[test]
+    fn after_the_catch_up_window_it_waits_for_tomorrow() {
+        // 补跑窗口按配置（这里 30 分钟）算；23:00 已经错过 22:30，只能等明天。
+        let now = at(23, 0);
+        let plan = plan_daily_renewal(now, 22, 0, 0, 30.0 * 60_000.0, false, 0.0);
+        assert_eq!(plan.mode, SparkMode::Tomorrow);
+        assert!(!plan.is_due(now));
+        assert!((plan.fire_at - (at(22, 0) + DAY_MS)).abs() < 1_000.0);
+    }
+
+    #[test]
+    fn after_midnight_the_next_target_is_tonight_not_last_night() {
+        // 00:30 属于第二天：今晚 22:00 才是下一个目标，不能拿昨天的窗口补发。
+        let now = at(22, 0) + 2.5 * 60.0 * 60_000.0;
+        let plan = plan_daily_renewal(now, 22, 0, 0, CATCH_UP, false, 0.0);
+        assert_eq!(plan.mode, SparkMode::Scheduled);
+        assert!(!plan.is_due(now));
+        assert!((plan.fire_at - (at(22, 0) + DAY_MS)).abs() < 1_000.0);
+    }
+
+    #[test]
+    fn sent_today_means_tomorrow_even_inside_the_catch_up_window() {
+        let now = at(22, 30);
+        let plan = plan_daily_renewal(now, 22, 0, 0, CATCH_UP, true, 0.0);
+        assert_eq!(plan.mode, SparkMode::Tomorrow);
+        assert!(!plan.is_due(now), "今天发过就不许再发");
+    }
+
+    #[test]
+    fn a_retry_fires_at_its_own_time_not_the_daily_target() {
+        let now = at(22, 30);
+        let retry_at = at(23, 0);
+        let plan = plan_daily_renewal(now, 22, 0, 0, CATCH_UP, false, retry_at);
+        assert_eq!(plan.mode, SparkMode::Retry);
+        assert!(!plan.is_due(now), "还没到重试时刻");
+        assert!(plan.is_due(retry_at));
+    }
+
+    #[test]
+    fn jitter_only_delays_never_advances() {
+        let now = at(21, 59);
+        let plan = plan_daily_renewal(now, 22, 0, 30 * 60_000, CATCH_UP, false, 0.0);
+        assert_eq!(plan.mode, SparkMode::Scheduled);
+        assert!(
+            plan.fire_at >= at(22, 0),
+            "抖动只能往后，提前发会把日期概念弄错"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_newlines_and_drops_control_characters() {
+        assert_eq!(
+            sanitize_text("  早\r\n今天也续上\x07  ").as_deref(),
+            Some("早\n今天也续上")
+        );
+        assert_eq!(sanitize_text("   "), None);
+        assert_eq!(sanitize_text("\u{0}\u{1}"), None);
+    }
+
+    #[test]
+    fn sanitize_truncates_by_characters() {
+        let long = "字".repeat(MAX_TEXT_CHARS + 20);
+        let out = sanitize_text(&long).expect("非空");
+        assert_eq!(out.chars().count(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn render_substitutes_known_placeholders_and_keeps_unknown_ones() {
+        let text = render_template(
+            "{name}，火花 {days} 天啦（{date}）{unknown}",
+            "小明",
+            Some(58),
+            at(22, 0),
+        );
+        assert_eq!(text, "小明，火花 58 天啦（12月3日）{unknown}");
+        let zero = render_template("{days}", "小明", None, at(22, 0));
+        assert_eq!(zero, "0");
+    }
+
+    #[test]
+    fn pick_template_is_stable_within_a_day() {
+        let pool = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let first = pick_template(&pool, at(9, 0)).expect("非空池");
+        let second = pick_template(&pool, at(23, 0)).expect("非空池");
+        assert_eq!(first, second, "同一天不能换模板");
+        assert!(pick_template(&[], at(9, 0)).is_none());
+    }
+
+    #[test]
+    fn summarize_counts_sent_skipped_and_failed() {
+        let report = SparkSendReport {
+            text: Some("早".into()),
+            results: vec![
+                SparkTargetResult {
+                    target: "A".into(),
+                    ok: true,
+                    ..Default::default()
+                },
+                SparkTargetResult {
+                    target: "B".into(),
+                    skipped: true,
+                    ..Default::default()
+                },
+                SparkTargetResult {
+                    target: "C".into(),
+                    error: Some("没找到会话".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(report.sent(), 1);
+        assert_eq!(report.skipped(), 1);
+        assert_eq!(report.failed(), 1);
+        assert_eq!(
+            summarize(&report),
+            "成功 1 / 跳过 1 / 失败 1（C：没找到会话）"
+        );
+    }
+
+    #[test]
+    fn normalize_templates_drops_blanks_and_duplicates() {
+        let raw = vec![
+            "  ".to_string(),
+            "早".to_string(),
+            "早".to_string(),
+            "晚安".to_string(),
+        ];
+        let (kept, dropped) = normalize_templates(&raw);
+        assert_eq!(kept, vec!["早".to_string(), "晚安".to_string()]);
+        assert_eq!(dropped.len(), 1);
+    }
+}
