@@ -14,7 +14,10 @@ use fancy_regex::Regex;
 
 use crate::admin_identity::owner_tag;
 use crate::closure::{self, classify_message};
-use crate::constants::{LARGE_GROUP_SOFT_PROBABILITY, MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE};
+use crate::constants::{
+    DIRECT_RETRY_MAX_MS, DIRECT_WAKE_MIN_GAP_MS, DIRECT_WAKE_WINDOW_MS, DIRECT_WAKES_PER_WINDOW,
+    LARGE_GROUP_SOFT_PROBABILITY, MAX_WAKE_PER_HOUR, MAX_WAKE_PER_MINUTE,
+};
 use crate::debounce::{self, Arrival, DebounceConfig, DebounceState, Shape};
 use crate::fish_guard::{self, FishGuardConfig};
 use crate::group_policy::{self, group_tier};
@@ -32,7 +35,9 @@ use crate::slang::{self, with_slang_context};
 use crate::social::{self, append_message, limits, new_conversation};
 use crate::store::memory::MemoryCardStore;
 use crate::token_guard::{self, DEFAULT_TZ, TokenGuard};
-use crate::wake_policy::{has_strict_direct_unread, is_hard_direct_wake_reason};
+use crate::wake_policy::{
+    has_strict_direct_unread, is_hard_direct_wake_reason, is_paced_direct_wake_reason,
+};
 use crate::wake_prompt::{self, PromptInput};
 use crate::wake_trigger::{AddressMatcher, follow_up_reads_as_addressed, wake_priority_v2};
 
@@ -1134,6 +1139,73 @@ impl Host {
                 None,
             ));
         }
+        // 硬直呼也要有节奏。`direct_wake` 让 @ / 叫名字 / 拍一拍跳过 120 秒
+        // 间隔，但「跳过间隔」不等于「可以一直叫」：2026-11-22 16:07–16:13，
+        // 同一个群友连 @ 了 13 次，她回了 21 条。单轮上限只管一轮，这里管
+        // 「一轮接一轮」：
+        //   1. 她刚说完的 45 秒内，新的硬直呼排到窗口结束，和后面的消息
+        //      合并成一次回答（不丢，只是晚一点）；
+        //   2. 10 分钟内硬直呼超过 3 轮就停下；剩余等待 ≤2 分钟才补一次，
+        //      更久的不补——补上来的是几分钟前的话。
+        // 软直呼（directAddress）仍然只受 120 秒间隔约束，不走这里。
+        if key.starts_with("group:") && is_paced_direct_wake_reason(Some(reason)) {
+            let st = self.conversations.get(key).unwrap();
+            let last_reply = st.get("lastAiReplyAt").to_number();
+            let recent: Vec<f64> = st
+                .get("directWakeTimes")
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(Val::to_number)
+                        .filter(|t| t.is_finite() && *t > 0.0 && now - *t < DIRECT_WAKE_WINDOW_MS)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if recent.len() >= DIRECT_WAKES_PER_WINDOW {
+                let oldest = recent.iter().copied().fold(f64::INFINITY, f64::min);
+                let wait = oldest + DIRECT_WAKE_WINDOW_MS - now;
+                // 留 500ms 余量：窗口末尾的浮点比较不能让它自己转圈重试。
+                if wait > 500.0 && wait <= DIRECT_RETRY_MAX_MS {
+                    let st = self.conversations.get_mut(key).unwrap();
+                    st.set("rateRetryReason", Val::str(reason));
+                    st.set("rateRetryDueAt", Val::Num(now + wait + 250.0));
+                    return Some(report(
+                        key,
+                        Decision::Blocked {
+                            gate: "directCap",
+                            detail: format!("{}/{}", recent.len(), DIRECT_WAKES_PER_WINDOW),
+                        },
+                        Some(wait),
+                        None,
+                    ));
+                }
+                return Some(report(
+                    key,
+                    Decision::Blocked {
+                        gate: "directCap",
+                        detail: format!("{}/{}", recent.len(), DIRECT_WAKES_PER_WINDOW),
+                    },
+                    None,
+                    None,
+                ));
+            }
+            if last_reply > 0.0 && now - last_reply < DIRECT_WAKE_MIN_GAP_MS {
+                let wait = DIRECT_WAKE_MIN_GAP_MS - (now - last_reply);
+                let st = self.conversations.get_mut(key).unwrap();
+                st.set("rateRetryReason", Val::str(reason));
+                st.set("rateRetryDueAt", Val::Num(now + wait + 250.0));
+                return Some(report(
+                    key,
+                    Decision::Blocked {
+                        gate: "directPacing",
+                        detail: format!("{:.0}s", wait / 1000.0),
+                    },
+                    Some(wait),
+                    None,
+                ));
+            }
+        }
         let wake_times: Vec<f64> = self
             .conversations
             .get(key)
@@ -1192,6 +1264,18 @@ impl Host {
                 times = times.split_off(times.len() - 200);
             }
             st.set("wakeTimes", Val::Arr(times));
+            if key.starts_with("group:") && is_paced_direct_wake_reason(Some(reason)) {
+                let mut direct = st
+                    .get("directWakeTimes")
+                    .as_array()
+                    .map(|items| items.to_vec())
+                    .unwrap_or_default();
+                direct.push(Val::Num(now));
+                if direct.len() > 20 {
+                    direct = direct.split_off(direct.len() - 20);
+                }
+                st.set("directWakeTimes", Val::Arr(direct));
+            }
             st.set("tokenTurnSent", Val::Num(0.0));
             st.set("relayTurnSent", Val::Num(0.0));
             if let Val::Obj(_) = st.get("wakeConfig") {
@@ -3213,6 +3297,104 @@ mod tests {
         let st = h.conversations.get("group:42").unwrap();
         assert!(st.get("rateRetryDueAt").to_number() > now);
         assert_eq!(st.get("rateRetryReason").to_string_or_empty(), "atMention");
+    }
+
+    /// 她刚说完的 45 秒内，新的 @ 不直接唤醒，而是排到窗口结束、和后面的
+    /// 消息合并回答。2026-11-22 群 641996763 的 21 条就是「每 20 秒 @ 一次、
+    /// 每次都立刻醒」堆出来的。
+    /// 变异：删掉 `fire` 里的 `directPacing` 段，`pump(now+10s)` 会直接 Wake。
+    #[test]
+    fn a_hard_direct_wake_waits_out_her_just_sent_line() {
+        let now = 1_793_000_000_000.0;
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set("lastAiReplyAt", Val::Num(now - 10_000.0));
+        h.conversations.insert("group:42".into(), conv);
+        let mut at = msg(Kind::Group, 10002, "甲", "在吗");
+        at.quote_target_is_self = true;
+        let scheduled = h.handle_message(&at, &mut store, now);
+        assert!(
+            matches!(scheduled.decision, Decision::Wake { ref reason } if reason == "atMention"),
+            "{:?}",
+            scheduled.decision
+        );
+        let blocked = h.pump(now + 10_000.0);
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert!(
+            matches!(
+                blocked[0].decision,
+                Decision::Blocked {
+                    gate: "directPacing",
+                    ..
+                }
+            ),
+            "{:?}",
+            blocked[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        let due = st.get("rateRetryDueAt").to_number();
+        assert!(due > now + 10_000.0 && due <= now + 50_000.0, "{due}");
+        assert_eq!(st.get("rateRetryReason").to_string_or_empty(), "atMention");
+        // 45 秒窗口过后重试，这一次真的醒；醒来后记进 directWakeTimes。
+        let fired = h.pump(now + 60_000.0);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(
+            matches!(fired[0].decision, Decision::Wake { .. }),
+            "{:?}",
+            fired[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        assert_eq!(st.get("directWakeTimes").as_array().unwrap().len(), 1);
+    }
+
+    /// 10 分钟内第 4 次硬直呼不再自动醒；不排几分钟后的重试（补上来的是
+    /// 过期的话）。@ 仍然能把消息留在未读，等窗口过去或下一条消息。
+    /// 变异：把 `DIRECT_WAKES_PER_WINDOW` 改成 4，或删掉 `directCap` 段。
+    #[test]
+    fn a_fourth_hard_direct_wake_in_ten_minutes_stops() {
+        let now = 1_793_000_000_000.0;
+        let mut h = host(vec![0.9]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        conv.set(
+            "directWakeTimes",
+            Val::Arr(vec![
+                Val::Num(now - 10_000.0),
+                Val::Num(now - 40_000.0),
+                Val::Num(now - 70_000.0),
+            ]),
+        );
+        h.conversations.insert("group:42".into(), conv);
+        let mut at = msg(Kind::Group, 10002, "甲", "在吗");
+        at.quote_target_is_self = true;
+        let scheduled = h.handle_message(&at, &mut store, now);
+        assert!(
+            matches!(scheduled.decision, Decision::Wake { ref reason } if reason == "atMention"),
+            "{:?}",
+            scheduled.decision
+        );
+        let blocked = h.pump(now + 10_000.0);
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert!(
+            matches!(
+                blocked[0].decision,
+                Decision::Blocked {
+                    gate: "directCap",
+                    ..
+                }
+            ),
+            "{:?}",
+            blocked[0].decision
+        );
+        let st = h.conversations.get("group:42").unwrap();
+        // 最近一轮在 70 秒前，离窗口结束还有 ~8.8 分钟：不排重试。
+        let retry_due = st.get("rateRetryDueAt").to_number();
+        assert!(!retry_due.is_finite() || retry_due == 0.0, "{retry_due}");
+        assert!(st.get("rateRetryReason").to_string_or_empty().is_empty());
+        assert!(h.pump(now + 200_000.0).is_empty());
     }
 
     #[test]

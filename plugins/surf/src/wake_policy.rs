@@ -15,6 +15,15 @@ pub fn is_hard_direct_wake_reason(reason: Option<&str>) -> bool {
     HARD_DIRECT_REASONS.contains(&base)
 }
 
+/// 需要按“人”的节奏节流的硬直呼：@、叫名字、拍一拍。
+///
+/// `admin` 是运维指令、`private` 是私聊，都不该被“10 分钟 3 轮”卡住；
+/// 群里的闲聊入口只有前三种。
+pub(crate) fn is_paced_direct_wake_reason(reason: Option<&str>) -> bool {
+    let base = reason.unwrap_or("").split(':').next().unwrap_or("");
+    matches!(base, "atMention" | "nameMention" | "poke")
+}
+
 /// `hasStrictDirectUnread` — surfcore `src/wake-policy.js:23`. `unread` is the
 /// raw unread list (loosely shaped message records).
 pub fn has_strict_direct_unread(unread: &Val, self_nickname: &str, include_owner: bool) -> bool {
@@ -54,6 +63,19 @@ mod tests {
         assert!(is_hard_direct_wake_reason(Some("private:x")));
         assert!(!is_hard_direct_wake_reason(Some("question")));
         assert!(!is_hard_direct_wake_reason(None));
+    }
+
+    /// 群聊节奏只卡 @ / 叫名字 / 拍一拍；`admin` 是运维指令、`private` 是私聊，
+    /// 不能被“10 分钟 3 轮”卡住。
+    /// 变异：把函数体改回 `is_hard_direct_wake_reason` ⇒ 本条红。
+    #[test]
+    fn admin_commands_are_not_paced_like_group_chat() {
+        assert!(is_paced_direct_wake_reason(Some("atMention")));
+        assert!(is_paced_direct_wake_reason(Some("nameMention")));
+        assert!(is_paced_direct_wake_reason(Some("poke")));
+        assert!(!is_paced_direct_wake_reason(Some("admin")));
+        assert!(!is_paced_direct_wake_reason(Some("private:1")));
+        assert!(!is_paced_direct_wake_reason(None));
     }
 
     #[test]

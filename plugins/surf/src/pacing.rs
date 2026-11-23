@@ -20,7 +20,7 @@ use chrono::Timelike;
 use crate::constants::{
     AUTO_REPLY_CHECK_MS, INTERJECT_COOLDOWN_MS, INTERJECT_PER_HOUR, LARGE_GROUP_SOFT_GAP_MS,
     LARGE_INTERJECT_PER_HOUR, PROACTIVE_CHECK_MAX_MS, PROACTIVE_CHECK_MIN_MS,
-    PROACTIVE_IDLE_THRESHOLD_MS, PROACTIVE_PROBABILITY,
+    PROACTIVE_IDLE_THRESHOLD_MS, PROACTIVE_PROBABILITY, PROACTIVE_STALE_MS,
 };
 use crate::js::Val;
 use crate::wake_trigger::AddressMatcher;
@@ -326,6 +326,13 @@ pub fn poll_proactive(
     if !group_quiet(st, now) {
         return false;
     }
+    // 只接“刚安静下来”的场：安静超过 45 分钟，最近一条已经是旧话，
+    // 这时候翻出来点评像翻旧账。旧版没有上界，21:14 那次就是在安静
+    // 70 分钟后去点评一张一小时前的图。
+    let incoming = st.get("lastIncomingAt").to_number();
+    if incoming > 0.0 && now - incoming > PROACTIVE_STALE_MS {
+        return false;
+    }
     let mut prob = PROACTIVE_PROBABILITY;
     if live_thoughts(st, now) {
         prob *= 1.4;
@@ -424,7 +431,7 @@ pub fn unsolicited_send_block(
     }
     if base == "proactiveCheck" && !group_quiet(st, now) {
         return Some(
-            "群里已经又有人说话了，这次主动机会取消。不要插进正在进行的话题，直接收尾。".into(),
+            "群里已经又有人说话了，这次主动机会取消。先看未读：如果有人直接问你、或在等你回答，就先回他；只是群友自己聊，就别插进去，直接收尾。".into(),
         );
     }
     let held = st.get("pacingSpeakHold").is_true();
@@ -543,6 +550,45 @@ mod tests {
             false,
             false
         ));
+    }
+
+    /// 主动冒泡只接“刚安静下来”的场：安静 45 分钟以上，最近一条已经是旧话，
+    /// 再醒就是翻旧账（21:14 那次在安静 70 分钟后点评一小时前的图）。
+    /// 变异：删掉 `PROACTIVE_STALE_MS` 那段，第一条断言会红。
+    #[test]
+    fn proactive_does_not_open_on_a_stale_thread() {
+        let now = 3.0 * 3_600_000.0;
+        let mut st = Val::obj()
+            .with("lastIncomingAt", now - PROACTIVE_STALE_MS - 1_000.0)
+            .with("bootstrapSent", true)
+            .with("proactiveNextCheckAt", now);
+        assert!(!poll_proactive(&mut st, now, Some(0.0), false, false));
+        // 同一时刻，最近一条在 20 分钟前：还在“刚安静下来”的窗口里。
+        st.set("lastIncomingAt", Val::Num(now - 20.0 * 60.0 * 1000.0));
+        st.set("proactiveNextCheckAt", Val::Num(now));
+        assert!(poll_proactive(&mut st, now, Some(0.0), false, false));
+    }
+
+    /// 主动机会被“群里又有人说话”取消时，不能连中途进来的直接提问一起吞掉：
+    /// 21:15:30 那次就是按旧文案直接收尾，群友问的“现在红石能用了吗”没答，
+    /// 一分钟后变成“为什么不理我”。
+    /// 变异：把文案改回“直接收尾”，本条红。
+    #[test]
+    fn a_cancelled_proactive_still_answers_a_direct_question() {
+        let matcher = matcher();
+        let now = 1_000_000.0;
+        let st = Val::obj()
+            .with("agentBusy", true)
+            .with("lastWakeReason", "proactiveCheck")
+            .with("lastIncomingAt", now - 60_000.0)
+            .with(
+                "unread",
+                Val::Arr(vec![line("现在红石能用了吗", now, false)]),
+            );
+        let text = unsolicited_send_block(&st, &matcher, "90000", "芸汐", now)
+            .expect("主动机会取消时应给出提醒");
+        assert!(text.contains("直接问你"), "{text}");
+        assert!(text.contains("先回他"), "{text}");
     }
 
     #[test]

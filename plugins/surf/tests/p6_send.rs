@@ -358,6 +358,7 @@ async fn drain_failure_leaves_the_item_held_and_does_not_count_it_sent() {
 async fn counters_update_only_after_a_successful_receipt() {
     let mut host = host("reserved2");
     enable_send(&mut host);
+    let mut store = surf::store::memory::InMemoryMemoryCardStore::new();
     let msg = message(Kind::Group, 42, 10002, "芸汐在吗", false);
     let (key, prompt, now) = wake(&mut host, &msg);
     let tok = token(&host, &key);
@@ -365,19 +366,16 @@ async fn counters_update_only_after_a_successful_receipt() {
     port.receipts.push_back(DeliverResult::Failed {
         error: "先失败".into(),
     });
-    port.receipts.push_back(DeliverResult::Sent {
-        message_id: Some(7),
-    });
     let _ = run(
         &mut host,
-        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
+        &mut store,
         &key,
         &prompt,
         &mut Scripted {
             turns: vec![completion(vec![call(
                 "s",
                 "qq_send_message",
-                json!({"key": key, "token": tok, "messages": ["没发出去", "发出去了"]}),
+                json!({"key": key, "token": tok, "messages": ["没发出去"]}),
             )])],
         },
         &mut port,
@@ -386,9 +384,57 @@ async fn counters_update_only_after_a_successful_receipt() {
     )
     .await
     .expect_done();
+    // 群聊一轮 1 条，失败与成功必须分两轮；先确认失败那一轮没有动计数。
+    let st = host.conversations.get(&key).unwrap();
+    assert!(st.get("sendTimes").as_array().unwrap().is_empty());
+    assert_eq!(st.get("lastAiReplyAt").to_number(), 0.0);
+    assert!(
+        st.get("recentMessages")
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m.get("isSelf").is_true())
+    );
+
+    let later = now + 130_000.0;
+    let again = host.handle_message(
+        &message(Kind::Group, 42, 10002, "芸汐还在吗", false),
+        &mut store,
+        later,
+    );
+    assert!(
+        matches!(again.decision, Decision::Wake { .. }),
+        "{:?}",
+        again.decision
+    );
+    let fired = host.pump(later + 8_000.0);
+    assert_eq!(fired.len(), 1);
+    let later_prompt = fired[0].prompt.clone().unwrap();
+    let later_token = token(&host, &key);
+    port.receipts.push_back(DeliverResult::Sent {
+        message_id: Some(7),
+    });
+    let _ = run(
+        &mut host,
+        &mut store,
+        &key,
+        &later_prompt,
+        &mut Scripted {
+            turns: vec![completion(vec![call(
+                "s",
+                "qq_send_message",
+                json!({"key": key, "token": later_token, "messages": ["发出去了"]}),
+            )])],
+        },
+        &mut port,
+        later + 8_000.0,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
     let st = host.conversations.get(&key).unwrap();
     assert_eq!(st.get("sendTimes").as_array().unwrap().len(), 1);
-    assert_eq!(st.get("lastAiReplyAt").to_number(), now);
+    assert_eq!(st.get("lastAiReplyAt").to_number(), later + 8_000.0);
     let self_lines: Vec<_> = st
         .get("recentMessages")
         .as_array()
@@ -416,9 +462,10 @@ async fn three_channel_failures_suspend_auto_wakes() {
     let (key, prompt, now) = wake(&mut host, &msg);
     let tok = token(&host, &key);
     let mut port = delivering();
-    // 群聊一轮最多发 2 条（`DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN`），三次连续
-    // 通道失败必须跨两轮：先发两条，再叫醒一次补第三条。
-    for _ in 0..2 {
+    // 群聊一轮最多发 1 条（`DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN`），三次连续
+    // 通道失败必须跨三轮。第 3 轮排在第 1 轮 10 分钟后，避开「3 轮/10 分钟」
+    // 的直呼节流；否则这里会先撞上节流而不是通道失败。
+    for _ in 0..3 {
         port.receipts.push_back(DeliverResult::Failed {
             error: "通道断开".into(),
         });
@@ -432,7 +479,7 @@ async fn three_channel_failures_suspend_auto_wakes() {
             turns: vec![completion(vec![call(
                 "s",
                 "qq_send_message",
-                json!({"key": key, "token": tok, "messages": ["一", "二"]}),
+                json!({"key": key, "token": tok, "messages": ["一"]}),
             )])],
         },
         &mut port,
@@ -447,52 +494,59 @@ async fn three_channel_failures_suspend_auto_wakes() {
             .unwrap()
             .get("sendFailureStreak")
             .to_number(),
-        2.0
+        1.0
     );
 
-    // 130 秒后再叫醒她一次：避开「同一会话两次苏醒至少隔 120 秒」的闸。
-    let later = now + 130_000.0;
-    let again = host.handle_message(
-        &message(Kind::Group, 42, 10002, "芸汐还在吗", false),
-        &mut store,
-        later,
-    );
-    assert!(
-        matches!(again.decision, Decision::Wake { .. }),
-        "{:?}",
-        again.decision
-    );
-    let fired = host.pump(later + 8_000.0);
-    assert_eq!(fired.len(), 1);
-    let later_prompt = fired[0].prompt.clone().unwrap();
-    let later_token = token(&host, &key);
-    port.receipts.push_back(DeliverResult::Failed {
-        error: "通道断开".into(),
-    });
-    let _ = run(
-        &mut host,
-        &mut store,
-        &key,
-        &later_prompt,
-        &mut Scripted {
-            turns: vec![completion(vec![call(
-                "s",
-                "qq_send_message",
-                json!({"key": key, "token": later_token, "messages": ["三"]}),
-            )])],
-        },
-        &mut port,
-        later + 8_000.0,
-        AgentOptions::default(),
-    )
-    .await
-    .expect_done();
+    for (index, at) in [now + 130_000.0, now + 610_000.0].iter().enumerate() {
+        // 每次叫醒要避开「同一会话两次苏醒至少隔 120 秒」的闸。
+        let again = host.handle_message(
+            &message(Kind::Group, 42, 10002, "芸汐还在吗", false),
+            &mut store,
+            *at,
+        );
+        assert!(
+            matches!(again.decision, Decision::Wake { .. }),
+            "{:?}",
+            again.decision
+        );
+        let fired = host.pump(*at + 8_000.0);
+        assert_eq!(fired.len(), 1);
+        let later_prompt = fired[0].prompt.clone().unwrap();
+        let later_token = token(&host, &key);
+        let _ = run(
+            &mut host,
+            &mut store,
+            &key,
+            &later_prompt,
+            &mut Scripted {
+                turns: vec![completion(vec![call(
+                    "s",
+                    "qq_send_message",
+                    json!({"key": key, "token": later_token, "messages": [format!("第{}条", index + 2)]}),
+                )])],
+            },
+            &mut port,
+            *at + 8_000.0,
+            AgentOptions::default(),
+        )
+        .await
+        .expect_done();
+        assert_eq!(
+            host.conversations
+                .get(&key)
+                .unwrap()
+                .get("sendFailureStreak")
+                .to_number(),
+            index as f64 + 2.0
+        );
+    }
+
     let st = host.conversations.get(&key).unwrap();
     assert!(st.get("sendTimes").as_array().unwrap().is_empty());
     assert_eq!(st.get("sendFailureStreak").to_number(), 3.0);
     assert_eq!(
         st.get("wakeSuspendedUntil").to_number(),
-        later + 8_000.0 + SEND_CHANNEL_SUSPEND_MS
+        now + 610_000.0 + 8_000.0 + SEND_CHANNEL_SUSPEND_MS
     );
 }
 

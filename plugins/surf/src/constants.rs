@@ -101,6 +101,21 @@ pub const PROACTIVE_CHECK_MAX_MS: f64 = 5_400_000.0;
 pub const PROACTIVE_IDLE_THRESHOLD_MS: f64 = 900_000.0;
 /// `socialV2.proactive.probability` — surfcore `src/bridge.js:1003`.
 pub const PROACTIVE_PROBABILITY: f64 = 0.3;
+/// 主动冒泡的“新鲜度”上限：群安静超过 45 分钟，最近一条已经是旧话，
+/// 这时候再醒就是翻旧账。`group_quiet` 只要求安静 ≥15 分钟，需要这个上界
+/// 把“刚安静下来”的窗口夹出来。
+pub(crate) const PROACTIVE_STALE_MS: f64 = 45.0 * 60.0 * 1000.0;
+
+/// 群聊里可按人节流的硬直呼（@ / 叫名字 / 拍一拍）在她刚发完言后的冷却：
+/// 这段时间里新的直呼不立即唤醒，排到窗口结束、和后面的消息合并成一次回答。
+/// `admin` 是运维指令、`private` 是私聊，不走这条。
+pub(crate) const DIRECT_WAKE_MIN_GAP_MS: f64 = 45_000.0;
+/// 硬直呼的滑动窗口与窗口内上限：10 分钟最多 3 轮。
+pub(crate) const DIRECT_WAKE_WINDOW_MS: f64 = 600_000.0;
+pub(crate) const DIRECT_WAKES_PER_WINDOW: usize = 3;
+/// 撞上 10 分钟上限时，最多愿意等这么久再补一次；再久就不补了（补上来
+/// 的是几分钟前的话）。
+pub(crate) const DIRECT_RETRY_MAX_MS: f64 = 120_000.0;
 /// `socialV2.context.recentLimit` — surfcore `src/bridge.js:1010`.
 pub const CONTEXT_RECENT_LIMIT: f64 = 100.0;
 /// `socialV2.context.unreadLimit` — surfcore `src/bridge.js:1011`.

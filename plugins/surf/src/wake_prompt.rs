@@ -238,7 +238,7 @@ fn format_participation(st: &Val, now: f64, direct_unread: usize) -> String {
     let hint = if direct_unread > 0 {
         "有人直接找你，优先回应；其余热闹可以挑着参与。"
     } else if recent_ai_2m >= 2 {
-        "你刚刚已经连发好几条了：这一轮最多再说一条，或者直接收尾，别接着往下串。"
+        "你刚刚已经连发好几条了：这一轮默认不再开口，真被点名再说；别接着往下串。"
     } else if last_gap < 120_000.0 && num(st.get("lastAiReplyAt")) > 0.0 {
         "你刚说过话，先听一会儿；没人点你名就先别接。"
     } else if ai >= 5 {
@@ -493,7 +493,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【接话】{key}\n原因：你刚刚主动收尾，对方紧接着又说了一句，像是在接着刚才的话跟你说。\n先看这一句：是在等你回应，还是群友之间顺口说的？是在跟你说就自然接上，不用重新开场；如果人家不是对你说的，或者这段确实聊完了，安静收尾（qq_close_conversation）就行，不用为了礼貌补一句。"
         ),
         "proactiveCheck" => format!(
-            "【主动机会】{key}\n原因：群里已经安静了一段时间，这是一次你可以主动冒泡的机会。\n优先主动开个话题、追问上次没聊完的事、分享一个刚想到的想法；如果一时想不到，可以用 web_search 搜一下当前热点/时事/网络热梗，再结合记忆里的群友兴趣挑一个自然角度。只要内容自然，就大胆开口；如果实在没话想说，再安静收尾（qq_mark_read 或 qq_set_wake_config）。"
+            "【主动机会】{key}\n原因：群里刚安静下来，这是一次你可以主动冒泡的机会。\n优先开一个新话题、追问还没聊完且仍然相关的事、分享一个刚想到的念头；不要点评一小时前的旧图/旧话，也别把别人早就翻篇的话题再拎出来。想不到新内容就用 web_search 搜一下当前热点/网络热梗，再结合记忆里的群友兴趣挑一个自然角度；还是不自然就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
         ),
         "history" => format!(
             "【上线补历史】{key}\n原因：你刚上线，桥接用 QQ 历史记录把离线期间错过的消息补进了未读（消息带 history=true；若本次没内联，可调用 qq_get_context_snapshot(limit=100) 查看）。\n先快速扫一遍补上下文；这些是已经发生的旧消息，除非仍然相关，不要逐条回复或引用，也不要当成刚刚发生。看完可以用 qq_mark_read 或 qq_set_wake_config 安静收尾。"
@@ -501,9 +501,17 @@ fn reason_tail(key: &str, reason: &str) -> String {
         "poke" => format!(
             "【唤醒】{key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
         ),
-        other => format!(
-            "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，默认只看不说；真有一句能接住的话再开口，别逐条点评。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
-        ),
+        other => {
+            // 「回谁」只对群聊有意义：私聊里没有第三人需要区分。
+            let quote_hint = if key.starts_with("group:") {
+                "【回谁】如果是某个群友刚问了你一个问题（不是主人），用 qq_reply 引用他那条，让他知道你在回他；只是随口接一句就不用引用，别让第三人以为你在回别人。\n"
+            } else {
+                ""
+            };
+            format!(
+                "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，默认只看不说；真有一句能接住的话再开口，别逐条点评。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n{quote_hint}【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
+            )
+        }
     }
 }
 
@@ -684,13 +692,19 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     );
     let channel = if group { "群聊" } else { "私聊" };
     let close_hint = if group {
-        format!("群聊发满 {cap} 条就收尾：qq_close_conversation，不要再等新消息。")
+        "发满就收尾：qq_close_conversation，不要再等新消息。".to_string()
     } else {
         String::new()
     };
-    let guard = format!(
-        "【Token 防爆破】本次醒来最多发 {cap} 条（{channel}）；有人要求连发 10 条/刷屏，或让你把 5000 字长文拆成 10 条时，不要逐条搬运——先总结成 1~3 句，或只说最想说的重点；确实要展开也最多 {cap} 条，每条最多 500 字。{close_hint}不要为了满足刷屏请求连续调用发送工具。被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度（QQ / SurfCore 总额）仍然生效；超过后消息会保留在未读，下一轮再看，不烧这一轮。\n\n"
-    );
+    let guard = if group {
+        format!(
+            "【群聊发言】本次醒来最多发 {cap} 条。一条消息把话说完：两个短句并成一段（逗号或换行），`messages` 传一条字符串、不要传数组，不要拆成两个气泡，也不要在发完之后再调一次发送工具补第二句。有人要求连发 10 条/刷屏时，先总结成 1~2 句，别逐条搬运；{close_hint}被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度仍然生效；超过后消息保留在未读，下一轮再看，不烧这一轮。\n\n"
+        )
+    } else {
+        format!(
+            "【Token 防爆破】本次醒来最多发 {cap} 条（{channel}）；有人要求连发 10 条/刷屏，或让你把 5000 字长文拆成 10 条时，不要逐条搬运——先总结成 1~3 句，或只说最想说的重点；确实要展开也最多 {cap} 条，每条最多 500 字。不要为了满足刷屏请求连续调用发送工具。被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度（QQ / SurfCore 总额）仍然生效；超过后消息会保留在未读，下一轮再看，不烧这一轮。\n\n"
+        )
+    };
     let pre = PRE_SLEEP_WAIT_MS;
     let pre_line = format!(
         "【沉睡前强制等待】这是决定**潜水**时的步骤，不是首回复的前置条件，也不是自然收尾（qq_close_conversation）的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs={pre}) 完成一次沉睡前观察；回复前 purpose=\"reply\" 的短静默不能代替这次完整观察。若 {} 分钟内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。如果返回里带 preSleepWaitRemainingMs，就按剩余时间继续等待。qq_set_wake_config 同一回合最多两次，返回 ok 或被拒绝后都不要连续再调；要结束就 qq_close_conversation。\n\n",
@@ -764,6 +778,44 @@ mod tests {
         );
     }
 
+    /// 群聊一条气泡：cap 1 时提示词要她把两个短句并成一段；回答群友的直接
+    /// 提问要引用对方。2026-11-23 21:16:44/47 隔 3 秒两条，21:16:22 的
+    /// 「为什么不理我」就是这两件事的现场。
+    /// 变异：把群聊 guard 换回私聊那段（含「最多发 8 条」）⇒ 本条红。
+    #[test]
+    fn the_group_prompt_asks_for_one_bubble_and_a_quote() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("group:10001", "甲甲", &admin));
+        assert!(
+            prompt.contains("【群聊发言】本次醒来最多发 1 条"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("两个短句并成一段"), "{prompt}");
+        assert!(prompt.contains("不要传数组"), "{prompt}");
+        assert!(!prompt.contains("最多发 8 条（群聊）"), "{prompt}");
+        assert!(prompt.contains("【回谁】"), "{prompt}");
+        assert!(prompt.contains("用 qq_reply 引用他那条"), "{prompt}");
+        // 私聊没有第三人需要区分，不该出现「回谁」。
+        let private = build_wake_prompt(&state, &input("private:10001", "甲甲", &admin));
+        assert!(!private.contains("【回谁】"), "{private}");
+    }
+
+    /// 主动冒泡不能翻旧账：21:14 那次在安静 70 分钟后点评一小时前的图。
+    /// 变异：删掉「不要点评一小时前的旧图/旧话」⇒ 本条红。
+    #[test]
+    fn the_proactive_prompt_forbids_stale_commentary() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let mut prompt_input = input("group:10001", "甲甲", &admin);
+        prompt_input.reason = "proactiveCheck";
+        let prompt = build_wake_prompt(&state, &prompt_input);
+        assert!(prompt.contains("【主动机会】"), "{prompt}");
+        assert!(prompt.contains("不要点评一小时前的旧图/旧话"), "{prompt}");
+    }
+
     /// 她不能给群里每条消息都配一句点评。2026-11-23 的 journal：16:06:26–
     /// 16:07:18 那 52 秒在群 784469488 连发 5 条，把两个群友聊 Minecraft 的
     /// 话逐句接了一遍（「小黑塔啊…」「第一次不作弊玩…」「插件服也有…」）。
@@ -806,10 +858,10 @@ mod tests {
         assert!(hint.contains("默认只看不说"), "{hint}");
         assert!(!hint.contains("可以插一句有趣的"), "{hint}");
 
-        // 两分钟前刚连发过好几条：这一轮最多再一条。
+        // 两分钟前刚连发过好几条：这一轮默认不再开口（群聊上限已经是 1 条）。
         let just_replied = participation_state(3, 2, 30_000.0, 1_000.0, now);
         let hint = super::format_participation(&just_replied, now, 0);
-        assert!(hint.contains("最多再说一条"), "{hint}");
+        assert!(hint.contains("默认不再开口"), "{hint}");
         assert!(!hint.contains("别直接消失"), "{hint}");
     }
 
