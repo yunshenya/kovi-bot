@@ -145,6 +145,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == SEND_IMAGE_TOOL
         || name == USER_INFO_TOOL
         || crate::mc::is_mc_tool(name)
+        || crate::spark::is_spark_tool(name)
 }
 
 pub fn offered_in_schema(name: &str) -> bool {

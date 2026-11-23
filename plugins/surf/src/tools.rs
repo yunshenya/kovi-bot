@@ -196,6 +196,9 @@ pub fn tool_specs() -> Vec<Value> {
     for name in crate::mc::MC_TOOLS {
         specs.push(spec(name));
     }
+    for name in crate::spark::SPARK_TOOLS {
+        specs.push(spec(name));
+    }
     specs
 }
 
@@ -240,6 +243,27 @@ fn schema_of(name: &str) -> Schema {
             vec![
                 ("key", "string", "会话 key，格式 private:QQ号"),
                 ("uin", "integer", "要拨打的 QQ 号；省略时打给主人"),
+            ],
+        );
+    }
+    if name == crate::spark::SPARK_STATUS_TOOL {
+        return (
+            "查看抖音续火花的登录态，以及配置里每个人今天的火花天数。只读，不会发消息。",
+            &["key", "token"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+            ],
+        );
+    }
+    if name == crate::spark::SPARK_SEND_TOOL {
+        return (
+            "立刻给配置里的抖音好友各发一条私信续火花。text 是你写的那句话：像日常聊天，             二十字以内，不要提「火花」，不要署名。同一个目标一天只发一次；只允许主人在私聊里用。",
+            &["key", "token", "text"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                ("text", "string", "要发出去的那句话（会发给名单里的每个人）"),
             ],
         );
     }
@@ -1076,6 +1100,87 @@ async fn deliver_screenshot<Q: QqPort>(
     }
 }
 
+/// 抖音续火花工具。两个都只允许主人私聊——发送会以主人自己的抖音账号发出。
+async fn spark_tool(host: &mut Host, name: &str, args: &Val) -> ToolOutcome {
+    let send = name == crate::spark::SPARK_SEND_TOOL;
+    let key = match auth(host, args, send) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if !host.owner_private(&key) {
+        return ToolOutcome::err(
+            "抖音续火花只能在主管理员的私聊会话里用：消息会以主人自己的抖音账号发出",
+        );
+    }
+    let Some(provider) = crate::spark::provider() else {
+        return ToolOutcome::err(
+            "抖音续火花后端未配置：请在 bot.conf.toml 打开 [douyin_spark].enabled 并重启",
+        );
+    };
+    if !send {
+        return match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status())
+            .await
+        {
+            Ok(Ok(status)) => {
+                let targets: Vec<serde_json::Value> = status
+                    .targets
+                    .iter()
+                    .map(|item| {
+                        serde_json::json!({
+                            "target": item.target,
+                            "found": item.found,
+                            "spark_days": item.spark_days,
+                            "state": item.state,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "logged_in": status.logged_in,
+                    "browser": status.browser,
+                    "targets": targets,
+                });
+                ToolOutcome::ok(Val::from_json(&payload))
+            }
+            Ok(Err(error)) => ToolOutcome::err(format!("抖音状态查询失败：{error}")),
+            Err(_) => ToolOutcome::err("抖音状态查询超时（30 秒）"),
+        };
+    }
+    let raw = args.get("text").to_string_or_empty();
+    let Some(text) = crate::spark::sanitize_text(&raw) else {
+        return ToolOutcome::err("text 不能为空（去掉控制字符后没有内容）");
+    };
+    let targets = provider.targets();
+    if targets.is_empty() {
+        return ToolOutcome::err("抖音目标名单为空：先在 [douyin_spark].targets 里填 1–2 个会话名");
+    }
+    let messages: Vec<crate::spark::SparkMessage> = targets
+        .into_iter()
+        .map(|target| crate::spark::SparkMessage {
+            target,
+            text: text.clone(),
+        })
+        .collect();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        provider.send(&messages),
+    )
+    .await
+    {
+        Ok(Ok(report)) => {
+            let payload = serde_json::json!({
+                "summary": crate::spark::summarize(&report),
+                "sent": report.sent(),
+                "skipped": report.skipped(),
+                "failed": report.failed(),
+                "results": report.results,
+            });
+            ToolOutcome::ok(Val::from_json(&payload))
+        }
+        Ok(Err(error)) => ToolOutcome::err(format!("抖音发送失败：{error}")),
+        Err(_) => ToolOutcome::err("抖音发送超时（120 秒）：sidecar 可能卡在浏览器上"),
+    }
+}
+
 async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val) -> ToolOutcome {
     let key = match auth(host, args, true) {
         Ok(key) => key,
@@ -1589,6 +1694,7 @@ async fn dispatch<Q: QqPort>(
         // 用 is_mc_tool 而不是再列一遍名字：两边各写一份的时候，新加的动作
         // 会「schema 里有、执行时落进 other 分支」，报成看不懂的「工具未启用」。
         mc if crate::mc::is_mc_tool(mc) => mc_tool(host, qq, name, &args).await,
+        spark if crate::spark::is_spark_tool(spark) => spark_tool(host, name, &args).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -9186,5 +9292,33 @@ mod call_mode_tests {
     #[test]
     fn hangup_tool_is_allowed_without_session_key() {
         assert!(crate::allowlist::is_allowed(CALL_HANGUP_TOOL));
+    }
+
+    /// 抖音续火花：schema 必须走自己的分支，且发送必须要求 text。
+    ///
+    /// 少写一个 schema 分支不会报错——`schema_of` 的兜底会返回「会话工具」
+    /// 加 key/token，看起来完全正常；模型于是永远不知道要写什么，
+    /// 调用只会反复失败。这条测试盯的就是那个静默兜底。
+    #[test]
+    fn spark_tools_have_their_own_schema_and_are_offered() {
+        use crate::spark::{SPARK_SEND_TOOL, SPARK_STATUS_TOOL, SPARK_TOOLS};
+        let specs = tool_specs();
+        for name in SPARK_TOOLS {
+            assert!(crate::allowlist::is_allowed(name), "{name} 不在白名单里");
+            assert!(
+                specs.iter().any(|spec| spec["function"]["name"] == *name),
+                "{name} 没有进 tool_specs"
+            );
+            let (description, required, _) = schema_of(name);
+            assert!(description.contains("抖音"), "{name} 的描述落回了通用分支");
+            assert!(required.contains(&"token"), "{name} 必须带会话 token");
+        }
+        let (_, required, _) = schema_of(SPARK_SEND_TOOL);
+        assert!(
+            required.contains(&"text"),
+            "发送必须要求 text，否则模型会空调用"
+        );
+        let (_, required, _) = schema_of(SPARK_STATUS_TOOL);
+        assert!(!required.contains(&"text"), "状态查询不该要求 text");
     }
 }
