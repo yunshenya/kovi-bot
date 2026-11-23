@@ -51,6 +51,31 @@ CHAT_HEADER = (
 SPARK_DAYS = re.compile(r"(\d+)\s*天")
 CHAT_URL = "https://www.douyin.com/chat"
 
+# 登录墙：URL 落到登录/通行证页，或者页面上出现这些文案。
+LOGIN_URL_HINTS = ("login", "passport")
+LOGIN_TEXT_HINTS = ("扫码登录", "验证码登录", "手机号登录", "登录后查看", "请先登录")
+
+
+def detect_login_wall(
+    url: str,
+    has_search_box: bool,
+    visible_texts: list[str],
+) -> bool:
+    """页面是不是登录墙。
+
+    纯函数，方便测：URL 命中登录/通行证页直接判定；否则只有在**找不到搜索框**
+    时才看文案——正常聊天页的侧边栏也可能出现「登录」二字，有搜索框就说明
+    已经进来了。
+    """
+    lowered = (url or "").lower()
+    if any(hint in lowered for hint in LOGIN_URL_HINTS):
+        return True
+    if has_search_box:
+        return False
+    return any(
+        hint in text for text in visible_texts for hint in LOGIN_TEXT_HINTS
+    )
+
 
 class LoginRequired(RuntimeError):
     """登录态缺失或失效。调用方应当让主人重新扫码，而不是重试。"""
@@ -121,6 +146,8 @@ class DouyinBrowser:
         self._context.set_default_timeout(15_000)
         self._page = self._context.new_page()
         self._page.goto(CHAT_URL, wait_until="domcontentloaded")
+        # 先判登录墙，再关弹窗：关弹窗可能把扫码框一起关掉，反而看不见了。
+        self._assert_not_login_wall(5_000)
         self._dismiss_popups()
         return self._page
 
@@ -132,10 +159,62 @@ class DouyinBrowser:
             except Exception:  # noqa: BLE001 - 弹窗不是每次都有
                 continue
 
+    # ── 登录态 ──────────────────────────────────────────────────────────
+
+    def _wait_for(self, selectors: tuple[str, ...], timeout_ms: int):
+        """在 `timeout_ms` 内轮询，等某个选择器真的可见。"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            found = self._first(selectors)
+            if found is not None:
+                return found
+            self._page.wait_for_timeout(250)
+        return None
+
+    def _visible_login_texts(self) -> list[str]:
+        texts = []
+        for hint in LOGIN_TEXT_HINTS:
+            try:
+                locator = self._page.get_by_text(hint, exact=False).first
+                if locator.count() > 0 and locator.is_visible():
+                    texts.append(hint)
+            except Exception:  # noqa: BLE001 - 元素在检查途中消失
+                continue
+        return texts
+
+    def _assert_not_login_wall(self, wait_ms: int) -> None:
+        """确认页面已经进了聊天页；登录墙就抛 `LoginRequired`。
+
+        `wait_ms > 0` 用于冷启动（首帧可能还没渲染完，先给搜索框一点时间）；
+        已打开的页面传 0，只做一次快速检查。判据见 [`detect_login_wall`]。
+
+        命中时把浏览器整个关掉：下次调用会重新载入 `state.json`，主人补好
+        登录态之后不用重启进程。
+        """
+        box = (
+            self._wait_for(SEARCH_INPUTS, wait_ms)
+            if wait_ms > 0
+            else self._first(SEARCH_INPUTS)
+        )
+        if box is not None:
+            return
+        if detect_login_wall(self._page.url, False, self._visible_login_texts()):
+            self.close()
+            raise LoginRequired(
+                "登录态已失效：state.json 过期了，需要重新运行 `python agent.py login` 扫码"
+            )
+
+    def _require_login(self) -> None:
+        if self._page is None:
+            # 冷启动：_ensure_page 内部已经做过带等待的登录墙检查。
+            self._ensure_page()
+            return
+        self._assert_not_login_wall(0)
+
     # ── 动作 ────────────────────────────────────────────────────────────
 
     def status(self, targets: list[str]) -> dict[str, Any]:
-        page = self._ensure_page()
+        self._require_login()
         out = []
         for target in targets:
             entry: dict[str, Any] = {
@@ -163,7 +242,7 @@ class DouyinBrowser:
         messages: list[dict[str, str]],
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        self._ensure_page()
+        self._require_login()
         results = []
         last_text = None
         for index, message in enumerate(messages):

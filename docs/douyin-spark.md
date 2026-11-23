@@ -44,6 +44,10 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 今天已经跑过一轮（含「全部跳过」）就等明天。登录态失效**不重试**：那件事只能
 由主人重新扫码，重试只会刷日志。
 
+「失效」由 sidecar 判定：页面 URL 落到登录/通行证页，或者找不到搜索框且页面上
+出现「扫码登录」这类文案，`/status` 就返回 `logged_in: false`。所以 QQ 里的提示
+是「要重新扫码」，不会误报成「没找到会话」。
+
 ## 4. 去重为什么分两层
 
 - **sidecar** 记 `sent.json`（日期 → 会话名），同一天同一个会话只发一次；
@@ -63,7 +67,8 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 
 | 现象 | 先看 |
 |---|---|
-| 日志里「sidecar 返回 409」 | 登录态过期，sidecar 上重新 `login` 扫码 |
+| 日志里「登录态失效，要重新扫码」 | `state.json` 过期或缺失；sidecar 上重新 `login` 扫码 |
+| 日志里「sidecar 返回 409」 | 发送时才发现没有登录态；同上 |
 | 日志里「请求 … 失败」 | sidecar 没起、端口不对、token 不匹配 |
 | 「没找到：某某」 | 名字和抖音里的显示名不一致；先在 sidecar 上 `probe 某某` |
 | 报告没到 QQ | 主人私聊会话没载入（日志有 warn）；或静默门控拦了 |

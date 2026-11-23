@@ -22,7 +22,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from agent import AgentState, Handler
-from douyin import MockBrowser
+from douyin import LoginRequired, MockBrowser, detect_login_wall
 
 
 class ContractTest(unittest.TestCase):
@@ -133,6 +133,53 @@ class ContractTest(unittest.TestCase):
         self.assertEqual([item["target"] for item in payload["results"]], ["小明", "小红"])
         self.assertFalse(payload["results"][0]["skipped"])
         self.assertTrue(payload["results"][1]["skipped"])
+
+
+class LoginWallTest(unittest.TestCase):
+    """登录墙判定是纯函数，不需要浏览器。"""
+
+    def test_login_url_is_a_wall_regardless_of_search_box(self):
+        self.assertTrue(
+            detect_login_wall("https://www.douyin.com/login/?redirect=chat", True, [])
+        )
+        self.assertTrue(detect_login_wall("https://passport.douyin.com/x", False, []))
+
+    def test_search_box_wins_over_stray_login_text(self):
+        # 正常聊天页的侧边栏也可能有「登录」字样；有搜索框就说明已经进来了。
+        self.assertFalse(
+            detect_login_wall("https://www.douyin.com/chat", True, ["扫码登录"])
+        )
+
+    def test_no_search_box_plus_login_text_is_a_wall(self):
+        self.assertTrue(
+            detect_login_wall("https://www.douyin.com/chat", False, ["扫码登录"])
+        )
+        self.assertTrue(
+            detect_login_wall("https://www.douyin.com/chat", False, ["请先登录后查看"])
+        )
+
+    def test_no_search_box_without_login_text_is_not_a_wall(self):
+        # 加载慢、弹窗遮住搜索框：交给后续的「找不到会话」，不要误报登录失效。
+        self.assertFalse(
+            detect_login_wall("https://www.douyin.com/chat", False, ["全部", "朋友"])
+        )
+
+
+class ExpiredBrowser(MockBrowser):
+    def status(self, targets):
+        raise LoginRequired("state.json 过期")
+
+
+class ExpiredLoginTest(unittest.TestCase):
+    def test_expired_state_reports_logged_out_not_empty_targets(self):
+        home = Path(tempfile.mkdtemp(prefix="spark-expired-"))
+        try:
+            state = AgentState(home, ExpiredBrowser())
+            payload = state.status(["小明"])
+            self.assertFalse(payload["logged_in"], "过期必须报 logged_in: false")
+            self.assertEqual(payload["targets"], [])
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
 
 
 if __name__ == "__main__":

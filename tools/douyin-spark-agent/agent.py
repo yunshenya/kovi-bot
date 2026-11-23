@@ -89,7 +89,12 @@ class AgentState:
         with self.lock:
             if not self.browser.logged_in():
                 return {"logged_in": False, "browser": self.browser.name, "targets": []}
-            return self.browser.status(targets)
+            try:
+                return self.browser.status(targets)
+            except LoginRequired:
+                # 过期也是「没登录」：机器人靠这个字段决定「要重新扫码」，
+                # 而不是把它当成「找不到会话」去重试。
+                return {"logged_in": False, "browser": self.browser.name, "targets": []}
 
     def send(self, messages: list[dict[str, str]], dry_run: bool) -> dict[str, Any]:
         with self.lock:
