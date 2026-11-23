@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import tempfile
@@ -18,7 +19,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 
 from agent import AgentState, Handler
@@ -32,7 +33,7 @@ class ContractTest(unittest.TestCase):
         self.state = AgentState(self.home, self.browser)
         self.token = "test-token"
         handler = type("BoundHandler", (Handler,), {"state": self.state, "token": self.token})
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server = HTTPServer(("127.0.0.1", 0), handler)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -116,6 +117,33 @@ class ContractTest(unittest.TestCase):
 
     def test_missing_text_is_rejected(self):
         status, _ = self.post("/send", {"messages": [{"target": "小明", "text": ""}]})
+        self.assertEqual(status, 400)
+
+    # ── 扫码登录 ────────────────────────────────────────────────────────
+
+    def test_login_start_returns_a_scannable_png(self):
+        status, payload = self.post("/login/start")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["session_id"])
+        self.assertGreater(payload["expires_in_seconds"], 0)
+        raw = base64.b64decode(payload["qr_base64"])
+        self.assertTrue(raw.startswith(b"\x89PNG"), "二维码必须是 PNG")
+
+    def test_login_poll_reports_waiting_then_confirmed(self):
+        _, started = self.post("/login/start")
+        session_id = started["session_id"]
+        _, first = self.post("/login/poll", {"session_id": session_id})
+        self.assertEqual(first["status"], "waiting")
+        _, second = self.post("/login/poll", {"session_id": session_id})
+        self.assertEqual(second["status"], "confirmed")
+
+    def test_login_poll_without_session_is_expired(self):
+        status, payload = self.post("/login/poll", {"session_id": "nope"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "expired")
+
+    def test_login_poll_requires_session_id(self):
+        status, _ = self.post("/login/poll", {})
         self.assertEqual(status, 400)
 
     def test_results_follow_request_order_when_some_are_skipped(self):

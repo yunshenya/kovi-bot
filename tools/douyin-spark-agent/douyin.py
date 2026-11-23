@@ -55,6 +55,18 @@ CHAT_URL = "https://www.douyin.com/chat"
 LOGIN_URL_HINTS = ("login", "passport")
 LOGIN_TEXT_HINTS = ("扫码登录", "验证码登录", "手机号登录", "登录后查看", "请先登录")
 
+# 登录完成判据：抖音扫码并在手机上确认后才会下发这几个 cookie 之一。
+LOGIN_COOKIE_HINTS = ("sessionid", "sid_guard", "uid_tt")
+# 二维码元素。取不到就退回整页截图（用户也能扫）。
+LOGIN_QR_SELECTORS = (
+    "img[src*='qrcode']",
+    "[class*='qrcode'] img",
+    "[class*='qrcode']",
+    "canvas",
+)
+# 一张二维码给多久。抖音自己的码大约 1 分钟刷新一次。
+LOGIN_TTL_SECONDS = 120
+
 
 def detect_login_wall(
     url: str,
@@ -108,6 +120,7 @@ class DouyinBrowser:
         self._browser = None
         self._context = None
         self._page = None
+        self._logins: dict[str, dict[str, Any]] = {}
 
     # ── 生命周期 ────────────────────────────────────────────────────────
 
@@ -115,6 +128,8 @@ class DouyinBrowser:
         return self.state_file.exists()
 
     def close(self) -> None:
+        for session_id in list(self._logins):
+            self._close_login(session_id)
         for close in (
             lambda: self._context and self._context.close(),
             lambda: self._browser and self._browser.close(),
@@ -126,6 +141,14 @@ class DouyinBrowser:
                 pass
         self._page = self._context = self._browser = self._playwright = None
 
+    def _ensure_browser(self) -> None:
+        if self._browser is not None:
+            return
+        from playwright.sync_api import sync_playwright
+
+        self._playwright = sync_playwright().start()
+        self._browser = self._playwright.chromium.launch(headless=self.headless)
+
     def _ensure_page(self):
         if self._page is not None:
             return self._page
@@ -133,10 +156,7 @@ class DouyinBrowser:
             raise LoginRequired(
                 f"没有登录态：先在能开窗口的机器上运行 `python agent.py login` 生成 {self.state_file}"
             )
-        from playwright.sync_api import sync_playwright
-
-        self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(headless=self.headless)
+        self._ensure_browser()
         self._context = self._browser.new_context(
             storage_state=str(self.state_file),
             locale="zh-CN",
@@ -210,6 +230,88 @@ class DouyinBrowser:
             self._ensure_page()
             return
         self._assert_not_login_wall(0)
+
+    def start_login(self) -> dict[str, Any]:
+        """开一个不带登录态的 context，截一张二维码给调用方。
+
+        调用方（机器人）负责把图片发给主人；这边只管把码截下来并保留现场，
+        等 `poll_login` 确认。
+        """
+        import base64
+        import uuid
+
+        self._ensure_browser()
+        self._expire_logins()
+        context = self._browser.new_context(
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1280, "height": 860},
+        )
+        page = context.new_page()
+        page.set_default_timeout(15_000)
+        page.goto("https://www.douyin.com/", wait_until="domcontentloaded")
+        image = self._capture_qr(page)
+        session_id = uuid.uuid4().hex
+        self._logins[session_id] = {
+            "context": context,
+            "started": time.monotonic(),
+        }
+        return {
+            "session_id": session_id,
+            "qr_base64": base64.b64encode(image).decode("ascii"),
+            "expires_in_seconds": LOGIN_TTL_SECONDS,
+        }
+
+    def poll_login(self, session_id: str) -> dict[str, Any]:
+        session = self._logins.get(session_id)
+        if session is None:
+            return {"status": "expired"}
+        if time.monotonic() - session["started"] > LOGIN_TTL_SECONDS:
+            self._close_login(session_id)
+            return {"status": "expired"}
+        cookies = session["context"].cookies()
+        if any(
+            any(hint in cookie.get("name", "").lower() for hint in LOGIN_COOKIE_HINTS)
+            and cookie.get("value")
+            for cookie in cookies
+        ):
+            session["context"].storage_state(path=str(self.state_file))
+            try:
+                os.chmod(self.state_file, 0o600)
+            except OSError:
+                pass
+            self._close_login(session_id)
+            # 主 context 还是旧的未登录状态：整个关掉，下次请求会重新载入 state。
+            self.close()
+            return {"status": "confirmed"}
+        return {"status": "waiting"}
+
+    def _capture_qr(self, page) -> bytes:
+        """截二维码：优先截二维码元素，取不到就截整页（用户也能扫）。"""
+        for selector in LOGIN_QR_SELECTORS:
+            try:
+                locator = page.locator(selector).first
+                if locator.count() > 0 and locator.is_visible():
+                    return locator.screenshot()
+            except Exception:  # noqa: BLE001 - 元素不可截图就换下一个
+                continue
+        return page.screenshot()
+
+    def _expire_logins(self) -> None:
+        """清掉超时未扫的登录现场，避免 context 越积越多。"""
+        now = time.monotonic()
+        for session_id, session in list(self._logins.items()):
+            if now - session["started"] > LOGIN_TTL_SECONDS:
+                self._close_login(session_id)
+
+    def _close_login(self, session_id: str) -> None:
+        session = self._logins.pop(session_id, None)
+        if session is None:
+            return
+        try:
+            session["context"].close()
+        except Exception:  # noqa: BLE001 - 关闭失败不影响结论
+            pass
 
     # ── 动作 ────────────────────────────────────────────────────────────
 
@@ -360,16 +462,42 @@ class DouyinBrowser:
         return None
 
 
+# 1×1 的合法 PNG：联调时当二维码用，够验证「能不能把图发出去」。
+MOCK_QR_PNG_BASE64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PzWvWQAAAABJRU5ErkJggg=="
+)
+
+
 class MockBrowser:
     """不开浏览器的替身：给联调、CI 和「先跑通链路」用。"""
 
     name = "mock"
 
-    def __init__(self) -> None:
+    def __init__(self, logged_in: bool = True) -> None:
         self.sent: list[dict[str, str]] = []
+        self._logged_in = logged_in
+        self._login_polls = 0
 
     def logged_in(self) -> bool:
-        return True
+        return self._logged_in
+
+    def start_login(self) -> dict[str, Any]:
+        self._login_polls = 0
+        return {
+            "session_id": "mock-login",
+            "qr_base64": MOCK_QR_PNG_BASE64,
+            "expires_in_seconds": 60,
+        }
+
+    def poll_login(self, session_id: str) -> dict[str, Any]:
+        if session_id != "mock-login":
+            return {"status": "expired"}
+        self._login_polls += 1
+        # 第一次轮询仍在等，第二次确认——模拟「人扫码需要一点时间」。
+        if self._login_polls >= 2:
+            self._logged_in = True
+            return {"status": "confirmed"}
+        return {"status": "waiting"}
 
     def close(self) -> None:
         return None

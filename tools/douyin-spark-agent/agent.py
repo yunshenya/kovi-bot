@@ -23,7 +23,7 @@ import secrets
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +95,14 @@ class AgentState:
                 # 过期也是「没登录」：机器人靠这个字段决定「要重新扫码」，
                 # 而不是把它当成「找不到会话」去重试。
                 return {"logged_in": False, "browser": self.browser.name, "targets": []}
+
+    def login_start(self) -> dict[str, Any]:
+        with self.lock:
+            return self.browser.start_login()
+
+    def login_poll(self, session_id: str) -> dict[str, Any]:
+        with self.lock:
+            return self.browser.poll_login(session_id)
 
     def send(self, messages: list[dict[str, str]], dry_run: bool) -> dict[str, Any]:
         with self.lock:
@@ -221,6 +229,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json(200, self.state.status(targets))
                 return
+            if self.path == "/login/start":
+                self._json(200, self.state.login_start())
+                return
+            if self.path == "/login/poll":
+                session_id = payload.get("session_id")
+                if not isinstance(session_id, str) or not session_id:
+                    self._json(400, {"error": "session_id 不能为空"})
+                    return
+                self._json(200, self.state.login_poll(session_id))
+                return
             if self.path == "/send":
                 messages = payload.get("messages") or []
                 if not isinstance(messages, list) or not messages:
@@ -263,7 +281,9 @@ def serve(args: argparse.Namespace) -> None:
         )
     state = AgentState(home, browser, dry_run=args.dry_run)
     handler = type("BoundHandler", (Handler,), {"state": state, "token": token})
-    server = ThreadingHTTPServer((args.host, args.port), handler)
+    # 单线程：Playwright 的同步 API 绑定创建它的线程，跨线程使用会直接报错。
+    # 这个 sidecar 只有机器人一个客户端，请求本来就串行，没必要开线程池。
+    server = HTTPServer((args.host, args.port), handler)
     print(
         f"[douyin-spark-agent] 监听 http://{args.host}:{args.port} "
         f"（browser={browser.name}, dry_run={args.dry_run}）",
