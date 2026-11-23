@@ -1,0 +1,334 @@
+"""抖音网页版的浏览器适配层。
+
+这一层是全项目唯一**依赖抖音页面结构**的地方：登录态、找会话、读火花天数、
+输入并发送。页面改版时只需要改这里，`agent.py` 的 HTTP 契约不用动。
+
+诚实声明：仓库里没有可验证的抖音账号，所以下面的选择器是按网页版私信的
+常见结构写的，并且每个动作都带多个候选。第一次在你自己的账号上跑，建议
+先 `python agent.py probe 好友名` 看它到底找到了什么、`--dry-run` 看它准备
+输入什么，确认无误再真的发送。
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+# 会话搜索框。按优先级尝试；抖音改版时通常只需要在这里补一条。
+SEARCH_INPUTS = (
+    "input[placeholder*='搜索']",
+    "input[type='search']",
+    "[data-e2e='search-input'] input",
+    ".search-input input",
+)
+
+# 搜索结果 / 会话列表里的一项。
+CHAT_ITEMS = (
+    "[data-e2e='conversation-item']",
+    "[data-e2e='chat-item']",
+    ".conversation-item",
+    ".chat-item",
+)
+
+# 聊天输入框。
+CHAT_INPUTS = (
+    "[contenteditable='true']",
+    "div[data-e2e='chat-input']",
+    "textarea[placeholder]",
+)
+
+# 会话标题区（读火花天数用）。取不到就退化成整页文本里找。
+CHAT_HEADER = (
+    "[data-e2e='chat-header']",
+    ".chat-header",
+    ".conversation-header",
+)
+
+SPARK_DAYS = re.compile(r"(\d+)\s*天")
+CHAT_URL = "https://www.douyin.com/chat"
+
+
+class LoginRequired(RuntimeError):
+    """登录态缺失或失效。调用方应当让主人重新扫码，而不是重试。"""
+
+
+class ChatNotFound(RuntimeError):
+    """在会话列表/搜索结果里找不到这个人。"""
+
+
+class DouyinBrowser:
+    """一个进程内复用的浏览器实例。
+
+    Playwright 的启动是秒级的，而 HTTP 请求可能一分钟才来一次；所以实例
+    懒启动，并在两次请求之间保持存活。所有页面操作串行（`agent.py` 用一把
+    锁保证），不做并发标签页。
+    """
+
+    name = "chromium"
+
+    def __init__(
+        self,
+        state_file: Path,
+        headless: bool = True,
+        pacing_seconds: tuple[float, float] = (2.0, 5.0),
+    ) -> None:
+        self.state_file = state_file
+        self.headless = headless
+        self.pacing_seconds = pacing_seconds
+        self._playwright = None
+        self._browser = None
+        self._context = None
+        self._page = None
+
+    # ── 生命周期 ────────────────────────────────────────────────────────
+
+    def logged_in(self) -> bool:
+        return self.state_file.exists()
+
+    def close(self) -> None:
+        for close in (
+            lambda: self._context and self._context.close(),
+            lambda: self._browser and self._browser.close(),
+            lambda: self._playwright and self._playwright.stop(),
+        ):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - 关闭失败不该掩盖主流程
+                pass
+        self._page = self._context = self._browser = self._playwright = None
+
+    def _ensure_page(self):
+        if self._page is not None:
+            return self._page
+        if not self.state_file.exists():
+            raise LoginRequired(
+                f"没有登录态：先在能开窗口的机器上运行 `python agent.py login` 生成 {self.state_file}"
+            )
+        from playwright.sync_api import sync_playwright
+
+        self._playwright = sync_playwright().start()
+        self._browser = self._playwright.chromium.launch(headless=self.headless)
+        self._context = self._browser.new_context(
+            storage_state=str(self.state_file),
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1280, "height": 860},
+        )
+        self._context.set_default_timeout(15_000)
+        self._page = self._context.new_page()
+        self._page.goto(CHAT_URL, wait_until="domcontentloaded")
+        self._dismiss_popups()
+        return self._page
+
+    def _dismiss_popups(self) -> None:
+        """关掉「打开 App」「升级提示」这类挡视线的东西，失败也无所谓。"""
+        for label in ("以后再说", "暂不", "关闭", "知道了", "取消"):
+            try:
+                self._page.get_by_text(label, exact=True).first.click(timeout=1_500)
+            except Exception:  # noqa: BLE001 - 弹窗不是每次都有
+                continue
+
+    # ── 动作 ────────────────────────────────────────────────────────────
+
+    def status(self, targets: list[str]) -> dict[str, Any]:
+        page = self._ensure_page()
+        out = []
+        for target in targets:
+            entry: dict[str, Any] = {
+                "target": target,
+                "found": False,
+                "spark_days": None,
+                "state": None,
+            }
+            try:
+                self._open_chat(target)
+                entry["found"] = True
+                entry["spark_days"] = self._read_spark_days()
+                entry["state"] = self._read_state_text()
+            except ChatNotFound:
+                entry["state"] = "没找到会话"
+            except Exception as error:  # noqa: BLE001 - 单个目标失败不该中断整轮
+                entry["state"] = f"读取失败：{error}"
+            out.append(entry)
+            time.sleep(random.uniform(0.8, 1.6))
+        del page
+        return {"logged_in": True, "browser": self.name, "targets": out}
+
+    def send(
+        self,
+        messages: list[dict[str, str]],
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        self._ensure_page()
+        results = []
+        last_text = None
+        for index, message in enumerate(messages):
+            target = message["target"]
+            text = message["text"]
+            last_text = text
+            result: dict[str, Any] = {
+                "target": target,
+                "ok": False,
+                "skipped": False,
+                "error": None,
+                "spark_days": None,
+            }
+            try:
+                self._open_chat(target)
+                result["spark_days"] = self._read_spark_days()
+                self._type_message(text, submit=not dry_run)
+                result["ok"] = True
+            except ChatNotFound:
+                result["error"] = "没找到会话"
+            except LoginRequired:
+                raise
+            except Exception as error:  # noqa: BLE001 - 逐目标报错
+                result["error"] = str(error)
+            results.append(result)
+            if index + 1 < len(messages):
+                time.sleep(random.uniform(*self.pacing_seconds))
+        return {"text": last_text, "results": results}
+
+    # ── 页面细节 ────────────────────────────────────────────────────────
+
+    def _open_chat(self, target: str) -> None:
+        page = self._ensure_page()
+        box = self._first(SEARCH_INPUTS)
+        if box is None:
+            raise ChatNotFound("页面上没有搜索框（可能没进到私信页，或登录态已失效）")
+        box.click()
+        box.fill("")
+        box.type(target, delay=60)
+        time.sleep(1.5)
+        item = self._find_item(target)
+        if item is None:
+            raise ChatNotFound(f"搜索结果里没有 {target}")
+        item.click()
+        time.sleep(1.2)
+        self._assert_header(target)
+
+    def _find_item(self, target: str):
+        for selector in CHAT_ITEMS:
+            locator = self._page.locator(selector).filter(has_text=target)
+            if locator.count() > 0:
+                return locator.first
+        # 退路：按可见文本精确点。
+        exact = self._page.get_by_text(target, exact=True)
+        if exact.count() > 0:
+            return exact.first
+        return None
+
+    def _assert_header(self, target: str) -> None:
+        """确认右侧打开的确实是这个人，避免发错人。"""
+        for selector in CHAT_HEADER:
+            header = self._page.locator(selector).first
+            if header.count() > 0:
+                text = header.inner_text()
+                if target not in text:
+                    raise ChatNotFound(f"打开的会话不是 {target}（标题：{text.strip()[:40]}）")
+                return
+        # 没有可靠标题区时，用「页面上还能看到这个名字」做弱校验。
+        if self._page.get_by_text(target, exact=False).count() == 0:
+            raise ChatNotFound(f"打开会话后页面上看不到 {target}")
+
+    def _header_text(self) -> str:
+        for selector in CHAT_HEADER:
+            header = self._page.locator(selector).first
+            if header.count() > 0:
+                return header.inner_text()
+        return ""
+
+    def _read_spark_days(self) -> int | None:
+        text = self._header_text()
+        match = SPARK_DAYS.search(text)
+        return int(match.group(1)) if match else None
+
+    def _read_state_text(self) -> str | None:
+        text = self._header_text().strip()
+        if not text:
+            return None
+        # 标题里除名字之外的那点信息（「今天已互动」「重燃中」之类）。
+        return text.splitlines()[-1].strip()[:40] or None
+
+    def _type_message(self, text: str, submit: bool) -> None:
+        box = self._first(CHAT_INPUTS)
+        if box is None:
+            raise RuntimeError("找不到聊天输入框")
+        box.click()
+        box.type(text, delay=40)
+        time.sleep(0.6)
+        if not submit:
+            return
+        self._page.keyboard.press("Enter")
+        time.sleep(1.2)
+        # 发出去之后输入框应该被清空；没清空就当失败，避免「以为发了」。
+        remaining = box.inner_text().strip()
+        if remaining:
+            raise RuntimeError("按了回车但输入框里还有内容，可能没发出去")
+
+    def _first(self, selectors: tuple[str, ...]):
+        for selector in selectors:
+            locator = self._page.locator(selector).first
+            try:
+                if locator.count() > 0 and locator.is_visible():
+                    return locator
+            except Exception:  # noqa: BLE001 - 元素在检查途中消失
+                continue
+        return None
+
+
+class MockBrowser:
+    """不开浏览器的替身：给联调、CI 和「先跑通链路」用。"""
+
+    name = "mock"
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, str]] = []
+
+    def logged_in(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        return None
+
+    def status(self, targets: list[str]) -> dict[str, Any]:
+        return {
+            "logged_in": True,
+            "browser": self.name,
+            "targets": [
+                {
+                    "target": target,
+                    "found": True,
+                    "spark_days": (sum(ord(ch) for ch in target) % 400) + 1,
+                    "state": "今天已互动",
+                }
+                for target in targets
+            ],
+        }
+
+    def send(
+        self,
+        messages: list[dict[str, str]],
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        results = []
+        for message in messages:
+            if not dry_run:
+                self.sent.append(dict(message))
+            results.append(
+                {
+                    "target": message["target"],
+                    "ok": True,
+                    "skipped": False,
+                    "error": None,
+                    "spark_days": 1,
+                }
+            )
+        return {
+            "text": messages[-1]["text"] if messages else None,
+            "results": results,
+        }

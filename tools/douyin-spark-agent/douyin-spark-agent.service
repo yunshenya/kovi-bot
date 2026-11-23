@@ -1,0 +1,26 @@
+[Unit]
+Description=douyin-spark-agent (抖音续火花 sidecar)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=douyin-spark
+WorkingDirectory=/opt/douyin-spark/app
+# token 从文件读（$HOME/.douyin-spark-agent/api-token，0600），不写进 unit。
+Environment=DOUYIN_SPARK_HOST=127.0.0.1
+Environment=DOUYIN_SPARK_PORT=6096
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/douyin-spark/.cache/ms-playwright
+ExecStart=/opt/douyin-spark/app/.venv/bin/python /opt/douyin-spark/app/agent.py serve
+Restart=always
+RestartSec=5
+# 浏览器要写临时目录；其它路径只读。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/douyin-spark/.cache /opt/douyin-spark/.config
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

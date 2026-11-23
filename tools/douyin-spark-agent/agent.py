@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""douyin-spark-agent：抖音续火花的浏览器 sidecar。
+
+它只做三件事：保存登录态、按名字找人、把一句话发出去。**不做定时**——
+「几点发、发什么、失败了怎么办」都在机器人那边（`plugins/model`），这样
+换发送端时只改这个进程，Rust 侧不用动。
+
+    python agent.py login          # 扫码一次，生成 state.json
+    python agent.py serve          # 启动回环 HTTP 服务（默认）
+    python agent.py probe 小明      # 看看能不能找到这个人、读到几天火花
+    python agent.py send --dry-run --text "在吗" --target 小明
+
+只监听 127.0.0.1；所有请求都要 Bearer token（首次启动生成，权限 0600）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from douyin import ChatNotFound, DouyinBrowser, LoginRequired, MockBrowser
+
+DEFAULT_PORT = 6096
+MAX_BODY_BYTES = 64 * 1024
+MAX_MESSAGES = 20
+
+
+def home_dir() -> Path:
+    return Path(os.environ.get("DOUYIN_SPARK_HOME", Path.home() / ".douyin-spark-agent"))
+
+
+class AgentState:
+    """登录态、发送台账与浏览器实例。"""
+
+    def __init__(self, home: Path, browser, dry_run: bool = False) -> None:
+        self.home = home
+        self.state_file = home / "state.json"
+        self.sent_file = home / "sent.json"
+        self.browser = browser
+        self.dry_run = dry_run
+        self.lock = threading.Lock()
+        self.home.mkdir(parents=True, exist_ok=True)
+
+    # ── 台账 ────────────────────────────────────────────────────────────
+
+    def _load_sent(self) -> dict[str, list[str]]:
+        try:
+            raw = json.loads(self.sent_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _save_sent(self, ledger: dict[str, list[str]]) -> None:
+        tmp = self.sent_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.sent_file)
+
+    @staticmethod
+    def today() -> str:
+        return time.strftime("%Y-%m-%d")
+
+    def already_sent(self, target: str) -> bool:
+        return target in self._load_sent().get(self.today(), [])
+
+    def mark_sent(self, target: str) -> None:
+        ledger = self._load_sent()
+        day = self.today()
+        ledger.setdefault(day, [])
+        if target not in ledger[day]:
+            ledger[day].append(target)
+        # 只留最近 14 天，台账不会无限长。
+        for key in sorted(ledger)[:-14]:
+            del ledger[key]
+        self._save_sent(ledger)
+
+    # ── 业务 ────────────────────────────────────────────────────────────
+
+    def status(self, targets: list[str]) -> dict[str, Any]:
+        with self.lock:
+            if not self.browser.logged_in():
+                return {"logged_in": False, "browser": self.browser.name, "targets": []}
+            return self.browser.status(targets)
+
+    def send(self, messages: list[dict[str, str]], dry_run: bool) -> dict[str, Any]:
+        with self.lock:
+            if not self.browser.logged_in():
+                raise LoginRequired("没有登录态：先运行 `python agent.py login` 扫码")
+            # 结果按请求顺序回填：先占位，跳过的直接写，其余交给浏览器。
+            results: list[dict[str, Any]] = [
+                {
+                    "target": message["target"],
+                    "ok": False,
+                    "skipped": False,
+                    "error": None,
+                    "spark_days": None,
+                }
+                for message in messages
+            ]
+            pending: list[tuple[int, dict[str, str]]] = []
+            for index, message in enumerate(messages):
+                if not dry_run and self.already_sent(message["target"]):
+                    results[index]["skipped"] = True
+                else:
+                    pending.append((index, message))
+            if pending:
+                report = self.browser.send(
+                    [message for _, message in pending], dry_run=dry_run
+                )
+                for (index, _), item in zip(pending, report["results"]):
+                    results[index] = item
+                    if not dry_run and item.get("ok"):
+                        self.mark_sent(item["target"])
+            text = messages[-1]["text"] if messages else None
+            return {"text": text, "results": results}
+
+
+def read_token(path: Path, create: bool) -> str:
+    if path.exists():
+        return path.read_text(encoding="utf-8").strip()
+    if not create:
+        raise SystemExit(f"token 文件不存在：{path}")
+    token = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(token + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    print(f"[douyin-spark-agent] 已生成 token：{path}（权限 0600）")
+    print(f"[douyin-spark-agent] token = {token}")
+    return token
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "douyin-spark-agent/0.1"
+    protocol_version = "HTTP/1.1"
+
+    # 由 make_server 注入
+    state: AgentState
+    token: str
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - 覆盖基类
+        if os.environ.get("DOUYIN_SPARK_VERBOSE"):
+            print(f"[agent] {fmt % args}", flush=True)
+
+    # ── 基础 ────────────────────────────────────────────────────────────
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        header = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not header.startswith(prefix):
+            self._json(401, {"error": "缺少 Bearer token"})
+            return False
+        if not secrets.compare_digest(header[len(prefix) :], self.token):
+            self._json(401, {"error": "token 不正确"})
+            return False
+        return True
+
+    def _body(self) -> dict[str, Any] | None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._json(400, {"error": "请求体为空或过大"})
+            return None
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except ValueError as error:
+            self._json(400, {"error": f"请求体不是合法 JSON：{error}"})
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    # ── 路由 ────────────────────────────────────────────────────────────
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+        if self.path != "/health":
+            self._json(404, {"error": "没有这个接口"})
+            return
+        if not self._authorized():
+            return
+        self._json(
+            200,
+            {
+                "ok": True,
+                "logged_in": self.state.browser.logged_in(),
+                "browser": self.state.browser.name,
+            },
+        )
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+        if not self._authorized():
+            return
+        payload = self._body()
+        if payload is None:
+            return
+        try:
+            if self.path == "/status":
+                targets = payload.get("targets") or []
+                if not isinstance(targets, list) or not all(
+                    isinstance(item, str) for item in targets
+                ):
+                    self._json(400, {"error": "targets 必须是字符串数组"})
+                    return
+                self._json(200, self.state.status(targets))
+                return
+            if self.path == "/send":
+                messages = payload.get("messages") or []
+                if not isinstance(messages, list) or not messages:
+                    self._json(400, {"error": "messages 不能为空"})
+                    return
+                if len(messages) > MAX_MESSAGES:
+                    self._json(400, {"error": f"一次最多 {MAX_MESSAGES} 条"})
+                    return
+                cleaned = []
+                for item in messages:
+                    if not isinstance(item, dict):
+                        self._json(400, {"error": "messages 的每一项必须是对象"})
+                        return
+                    target = str(item.get("target") or "").strip()
+                    text = str(item.get("text") or "").strip()
+                    if not target or not text:
+                        self._json(400, {"error": "target/text 不能为空"})
+                        return
+                    cleaned.append({"target": target, "text": text})
+                dry_run = bool(payload.get("dry_run"))
+                self._json(200, self.state.send(cleaned, dry_run))
+                return
+            self._json(404, {"error": "没有这个接口"})
+        except LoginRequired as error:
+            self._json(409, {"error": str(error)})
+        except Exception as error:  # noqa: BLE001 - 兜住浏览器异常，回 JSON
+            self._json(500, {"error": f"{type(error).__name__}: {error}"})
+
+
+def serve(args: argparse.Namespace) -> None:
+    home = home_dir()
+    token = read_token(home / "api-token", create=True)
+    if args.mock:
+        browser = MockBrowser()
+    else:
+        browser = DouyinBrowser(
+            state_file=home / "state.json",
+            headless=not args.headful,
+            pacing_seconds=(args.pacing_min, args.pacing_max),
+        )
+    state = AgentState(home, browser, dry_run=args.dry_run)
+    handler = type("BoundHandler", (Handler,), {"state": state, "token": token})
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+    print(
+        f"[douyin-spark-agent] 监听 http://{args.host}:{args.port} "
+        f"（browser={browser.name}, dry_run={args.dry_run}）",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        state.browser.close()
+
+
+def login(args: argparse.Namespace) -> None:
+    home = home_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=False)
+        context = browser.new_context(locale="zh-CN", timezone_id="Asia/Shanghai")
+        page = context.new_page()
+        page.goto("https://www.douyin.com/", wait_until="domcontentloaded")
+        print("浏览器已打开：请用手机抖音扫码登录，登录完成后回到终端按回车。", flush=True)
+        input()
+        context.storage_state(path=str(home / "state.json"))
+        os.chmod(home / "state.json", 0o600)
+        browser.close()
+    print(f"[douyin-spark-agent] 登录态已保存到 {home / 'state.json'}")
+
+
+def probe(args: argparse.Namespace) -> None:
+    home = home_dir()
+    browser = DouyinBrowser(state_file=home / "state.json", headless=not args.headful)
+    try:
+        status = browser.status([args.target])
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+    finally:
+        browser.close()
+
+
+def send_cli(args: argparse.Namespace) -> None:
+    home = home_dir()
+    state = AgentState(home, DouyinBrowser(state_file=home / "state.json", headless=not args.headful))
+    messages = [{"target": target, "text": args.text} for target in args.target]
+    try:
+        report = state.send(messages, dry_run=args.dry_run)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    finally:
+        state.browser.close()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="抖音续火花 sidecar")
+    parser.add_argument("--host", default=os.environ.get("DOUYIN_SPARK_HOST", "127.0.0.1"))
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("DOUYIN_SPARK_PORT", DEFAULT_PORT))
+    )
+    parser.add_argument("--headful", action="store_true", help="显示浏览器窗口（调试用）")
+    parser.add_argument("--dry-run", action="store_true", help="只输入不发送")
+    parser.add_argument("--mock", action="store_true", help="不开浏览器，用固定数据")
+    parser.add_argument("--pacing-min", type=float, default=2.0)
+    parser.add_argument("--pacing-max", type=float, default=5.0)
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("serve", help="启动 HTTP 服务（默认）")
+    sub.add_parser("login", help="扫码登录并保存登录态")
+
+    probe_parser = sub.add_parser("probe", help="测试能否找到某个会话")
+    probe_parser.add_argument("target")
+
+    send_parser = sub.add_parser("send", help="直接发一条（绕过机器人）")
+    send_parser.add_argument("--text", required=True)
+    send_parser.add_argument("--target", action="append", required=True)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    command = args.command or "serve"
+    if command == "serve":
+        serve(args)
+    elif command == "login":
+        login(args)
+    elif command == "probe":
+        probe(args)
+    elif command == "send":
+        send_cli(args)
+    else:
+        raise SystemExit(f"未知命令：{command}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

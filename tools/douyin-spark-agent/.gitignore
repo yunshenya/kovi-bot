@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+# 登录态、控制面 token、发送台账：都是凭据或运行数据，绝不入库。
+state.json
+sent.json
+sent.tmp
+api-token
