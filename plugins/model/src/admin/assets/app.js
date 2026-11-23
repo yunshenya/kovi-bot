@@ -1332,7 +1332,7 @@
       mood: '情绪', topic: '话题', traffic: '流量与资源上限', tools: '工具', reminders: '提醒',
       agent_tasks: '跨群问答任务', agent_runs: 'Agent Run', world_sensors: '世界传感器',
       world_model: 'World Model', gag_ledger: '梗账本', vision: '图片理解', qq_call: '语音通话',
-      qq_voice: '语音消息', executive: 'Executive', model: '模型路由', admin: '管理后台',
+      qq_voice: '语音消息', douyin_spark: '抖音火花', executive: 'Executive', model: '模型路由', admin: '管理后台',
       config: '框架', server: 'OneBot 连接', access_list: '访问白名单', plugin: '插件',
     };
     return names[key] || key;

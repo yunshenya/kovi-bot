@@ -352,3 +352,39 @@ token_env = "MC_AGENT_TOKEN"
 token_file = ""
 # 单次调用超时（毫秒），夹在 500–60000 之间。
 request_timeout_ms = 20000
+
+# ── 抖音续火花（浏览器 sidecar）──────────────────────────────────────────
+# 每天晚上替给主人和几个熟人各发一条私信，把抖音的「火花」续上。
+#
+# 依赖机器人同一台机器上运行的 douyin-spark-agent（Python + Playwright），
+# 它只监听回环地址，用 token 做认证。默认关闭：sidecar 没跑时打开，只会
+# 让每天的续火花任务在日志里报连接失败，不影响 QQ 这边。
+#
+# 权限：`dy_spark_status` 与 `dy_spark_send` 都只在主人私聊可用——发送会以
+# 主人自己的抖音账号发出，不能让群里任何人触发。
+[douyin_spark]
+enabled = false
+# sidecar 的 HTTP 地址；只接受回环地址（127.0.0.1 / localhost / ::1）。
+agent_url = "http://127.0.0.1:6096"
+# 认证 token：优先读环境变量，其次读文件。
+token_env = "DY_SPARK_TOKEN"
+# 留空表示 $HOME/.douyin-spark-agent/api-token（sidecar 首次启动生成，0600）。
+token_file = ""
+# 单次调用超时（毫秒），夹在 1000–300000 之间。浏览器启动比纯 HTTP 慢。
+request_timeout_ms = 120000
+# 每天几点发（Asia/Shanghai），格式 HH:MM。
+send_hhmm = "22:00"
+# 要续火花的会话显示名（备注优先），最多 20 个。
+# 建议先只放 1–2 个熟人试两天，确认 sidecar 找到的是对的人。
+targets = []
+# 模型不可用时的兜底文案池；支持 {name} / {days} / {date}。
+# 留空则用内置的三句（只在模型调用失败时才会用到）。
+templates = []
+# 在发送时刻之后随机延后多少分钟（只延后，不提前，最多 120）。
+jitter_minutes = 30
+# 错过发送时刻后还能补跑多久（最多 720 分钟）。
+catch_up_minutes = 120
+# 失败后隔多久重试一次（最多 180 分钟）。一天只补一次。
+retry_minutes = 45
+# 是否让模型按人格写当天那句话；关掉就只用模板池。
+model_text = true

@@ -21,6 +21,7 @@ use tracing::info;
 
 mod admin;
 mod cognitive_model;
+mod douyin_spark;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
 mod identity;
 mod memory;
@@ -33,6 +34,7 @@ mod traffic;
 
 pub use admin::AdminConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
+pub use douyin_spark::DouyinSparkConfig;
 pub use identity::IdentityConfig;
 pub use minecraft::MinecraftConfig;
 pub use qq_call::QqCallConfig;
@@ -92,6 +94,8 @@ pub struct ModelConfig {
     qq_voice: QqVoiceConfig,
     /// Minecraft 具身后端（默认关闭；依赖同机跑的 mineflayer sidecar）。
     minecraft: MinecraftConfig,
+    /// 抖音续火花（默认关闭；依赖同机跑的浏览器 sidecar）。
+    douyin_spark: DouyinSparkConfig,
     /// Intrinsic model and bounded fallback configuration.
     #[serde(rename = "model")]
     model: CognitiveModelConfig,
@@ -141,6 +145,7 @@ impl ModelConfig {
         self.qq_voice.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
+        self.douyin_spark.validate()?;
         info!("配置验证通过");
         Ok(())
     }
@@ -175,6 +180,10 @@ impl ModelConfig {
 
     pub fn minecraft(&self) -> &MinecraftConfig {
         &self.minecraft
+    }
+
+    pub fn douyin_spark(&self) -> &DouyinSparkConfig {
+        &self.douyin_spark
     }
 
     pub fn model(&self) -> &CognitiveModelConfig {
