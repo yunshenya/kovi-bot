@@ -1156,6 +1156,28 @@ pub async fn deliver_spark_qr<Q: QqPort>(
 }
 
 /// 抖音续火花工具。两个都只允许主人私聊——发送会以主人自己的抖音账号发出。
+/// 三个抖音工具走哪条分支。
+///
+/// 不要用一个 `!send` 之类的否定判断分流：`dy_spark_login` 也不是 send，
+/// 会被只读分支吃掉——2026-11-24 线上就是这么坏过一次（模型调了 login，
+/// 拿回来的却是状态，二维码没生成）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SparkAction {
+    Status,
+    Login,
+    Send,
+}
+
+fn spark_action(name: &str) -> SparkAction {
+    if name == crate::spark::SPARK_STATUS_TOOL {
+        SparkAction::Status
+    } else if name == crate::spark::SPARK_LOGIN_TOOL {
+        SparkAction::Login
+    } else {
+        SparkAction::Send
+    }
+}
+
 async fn spark_tool<Q: QqPort>(
     host: &mut Host,
     qq: &mut Q,
@@ -1163,8 +1185,8 @@ async fn spark_tool<Q: QqPort>(
     args: &Val,
     now: f64,
 ) -> ToolOutcome {
-    let send = name == crate::spark::SPARK_SEND_TOOL;
-    let key = match auth(host, args, send) {
+    let action = spark_action(name);
+    let key = match auth(host, args, action == SparkAction::Send) {
         Ok(key) => key,
         Err(err) => return err,
     };
@@ -1178,7 +1200,7 @@ async fn spark_tool<Q: QqPort>(
             "抖音续火花后端未配置：请在 bot.conf.toml 打开 [douyin_spark].enabled 并重启",
         );
     };
-    if !send {
+    if action == SparkAction::Status {
         return match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status())
             .await
         {
@@ -1196,7 +1218,7 @@ async fn spark_tool<Q: QqPort>(
             Err(_) => ToolOutcome::err("抖音状态查询超时（30 秒）"),
         };
     }
-    if name == crate::spark::SPARK_LOGIN_TOOL {
+    if action == SparkAction::Login {
         // 已经登录就不用发码，免得主人白扫一次。
         match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status()).await {
             Ok(Ok(status)) if status.logged_in => {
@@ -9381,6 +9403,26 @@ mod call_mode_tests {
     /// 少写一个 schema 分支不会报错——`schema_of` 的兜底会返回「会话工具」
     /// 加 key/token，看起来完全正常；模型于是永远不知道要写什么，
     /// 调用只会反复失败。这条测试盯的就是那个静默兜底。
+    #[test]
+    fn spark_login_is_not_swallowed_by_the_readonly_branch() {
+        use crate::spark::{SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL};
+        assert_eq!(
+            spark_action(SPARK_STATUS_TOOL),
+            SparkAction::Status,
+            "状态查询走只读分支"
+        );
+        assert_eq!(
+            spark_action(SPARK_LOGIN_TOOL),
+            SparkAction::Login,
+            "扫码登录必须走登录分支，不能被只读分支吃掉"
+        );
+        assert_eq!(
+            spark_action(SPARK_SEND_TOOL),
+            SparkAction::Send,
+            "发送走发送分支"
+        );
+    }
+
     #[test]
     fn spark_tools_have_their_own_schema_and_are_offered() {
         use crate::spark::{SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL, SPARK_TOOLS};
