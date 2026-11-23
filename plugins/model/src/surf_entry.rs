@@ -2047,7 +2047,9 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             }
         }
     }
-    maybe_run_spark(Arc::clone(&bot)).await;
+    // 续火花整轮可能跑几分钟（浏览器开关标签页）；spawn 出去，别把
+    // 目的扫描、提醒、问候都堵在后面。内部有 running 闸门，不会并发跑。
+    kovi::tokio::spawn(maybe_run_spark(Arc::clone(&bot)));
     // 问候回合也是 `chain=false`：它结束时只把忙碌期间的消息翻译成
     // `pendingWakeReason`，不会自己继续跑。这里再 pump 一次，把这些唤醒交给
     // 同一条 agent 链路，而不是等下一次 60 秒 tick。

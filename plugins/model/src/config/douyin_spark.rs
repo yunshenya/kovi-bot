@@ -134,9 +134,13 @@ impl DouyinSparkConfig {
         self.model_text
     }
 
-    /// 启动前校验。默认关闭时不拦启动，但**打开之后**配错必须当场说出来：
-    /// 这个功能出错的方式是「一天没发」，静默失败要等到火花断了才发现。
+    /// 启动前校验。**只在启用时**校验：一个没启用的段写错，不该让整个机器人
+    /// 起不来。反过来，打开之后配错必须当场说出来——这个功能出错的方式是
+    /// 「一天没发」，静默失败要等到火花断了才发现。
     pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         let url = url::Url::parse(self.agent_url.trim())
             .map_err(|error| anyhow::anyhow!("[douyin_spark].agent_url 不是合法 URL: {error}"))?;
         if url.scheme() != "http" {
@@ -252,8 +256,21 @@ mod tests {
     }
 
     #[test]
+    fn disabled_section_does_not_block_startup() {
+        // 没启用的段写错，不该让整个机器人起不来；打开之后才严格。
+        let cfg = DouyinSparkConfig {
+            enabled: false,
+            agent_url: "不是 URL".to_string(),
+            send_hhmm: "25:99".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok(), "关闭时不该拦启动");
+    }
+
+    #[test]
     fn rejects_non_loopback_agents() {
         let cfg = DouyinSparkConfig {
+            enabled: true,
             agent_url: "http://192.168.1.10:6096".to_string(),
             ..Default::default()
         };
@@ -265,12 +282,14 @@ mod tests {
     fn rejects_bad_send_time() {
         for bad in ["25:00", "22:00:00", "22:60", ""] {
             let cfg = DouyinSparkConfig {
+                enabled: true,
                 send_hhmm: bad.to_string(),
                 ..Default::default()
             };
             assert!(cfg.validate().is_err(), "{bad} 应当被拒绝");
         }
         let ok = DouyinSparkConfig {
+            enabled: true,
             send_hhmm: "7:05".to_string(),
             ..Default::default()
         };
@@ -280,6 +299,7 @@ mod tests {
     #[test]
     fn rejects_too_many_targets() {
         let cfg = DouyinSparkConfig {
+            enabled: true,
             targets: (0..=spark::MAX_TARGETS)
                 .map(|index| format!("好友{index}"))
                 .collect(),
@@ -292,14 +312,17 @@ mod tests {
     fn rejects_absurd_windows() {
         for cfg in [
             DouyinSparkConfig {
+                enabled: true,
                 jitter_minutes: spark::MAX_JITTER_MINUTES + 1,
                 ..Default::default()
             },
             DouyinSparkConfig {
+                enabled: true,
                 catch_up_minutes: MAX_CATCH_UP_MINUTES + 1,
                 ..Default::default()
             },
             DouyinSparkConfig {
+                enabled: true,
                 retry_minutes: MAX_RETRY_MINUTES + 1,
                 ..Default::default()
             },
@@ -311,6 +334,7 @@ mod tests {
     #[test]
     fn rejects_overlong_template() {
         let cfg = DouyinSparkConfig {
+            enabled: true,
             templates: vec!["字".repeat(spark::MAX_TEMPLATE_CHARS + 1)],
             ..Default::default()
         };
