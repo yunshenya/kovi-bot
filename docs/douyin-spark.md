@@ -1,0 +1,81 @@
+> **状态：** 现状 · 2026-11-24 · 每日续火花：芸汐定「几点发、发什么、怎么报」，浏览器 sidecar 只负责把话发出去
+
+# 抖音续火花
+
+每天到点，替主人给白名单里的几个熟人各发一条私信，把抖音的「火花」续上。
+
+## 1. 分工
+
+| 角色 | 负责 | 不负责 |
+|---|---|---|
+| 机器人（`plugins/model`） | 什么时候发、发什么、失败怎么办、结果报给谁 | 打开浏览器、登录态、点页面 |
+| sidecar（`tools/douyin-spark-agent`） | 保存登录态、按名字找会话、输入并发送、当天去重 | 定时、文案、重试策略 |
+| `plugins/surf` | 日计划器（纯函数）、工具契约、文本清洗 | HTTP、浏览器 |
+
+```
+background_once（每 60 秒一拍）                    plugins/model/src/surf_entry.rs
+  → plan_daily_renewal(now, hh, mm, jitter, sent_date, retry_at)
+  → POST /status   {targets}                        sidecar
+  → 模型逐目标写一句（原生工具调用 submit_spark_messages）
+       └ 失败 → 模板池 render_template
+  → POST /send     {messages}                       sidecar
+  → deliver_plain → 主人私聊
+```
+
+## 2. 配置
+
+全在 `bot.conf.toml` 的 `[douyin_spark]`，每个键的含义见
+[`bot.conf.example.toml`](../bot.conf.example.toml)。默认 `enabled = false`。
+
+关键几条：
+
+- `agent_url` 只接受回环地址——token 发到别的机器等于把控制面交出去；
+- `targets` 是**会话显示名**（备注优先），最多 20 个；
+- `jitter_minutes` 只往后抖，不提前：提前发会让「今天」这个概念错位；
+- `catch_up_minutes` 只在当天补跑；过了零点等今晚，不拿昨天的窗口补发；
+- `model_text = false` 时只用模板池，不调模型。
+
+## 3. 什么时候会发
+
+1. 到点（`send_hhmm` + 当天固定抖动，见 `surf::spark::daily_jitter_ms`）；
+2. 当天错过了，但在补跑窗口内（`Catchup`）；
+3. 上一次失败，到了重试时刻（`Retry`，一天只补一次）。
+
+今天已经跑过一轮（含「全部跳过」）就等明天。登录态失效**不重试**：那件事只能
+由主人重新扫码，重试只会刷日志。
+
+## 4. 去重为什么分两层
+
+- **sidecar** 记 `sent.json`（日期 → 会话名），同一天同一个会话只发一次；
+- **机器人**只记进程内的 `sent_date` / `retry_at`。
+
+进程内状态在重启后会丢，但 sidecar 的台账不会：重启后最多多打一次 `/send`，
+返回的是 `skipped: true`，不会真的多发一条。反过来，如果只靠 sidecar 去重，
+机器人会在每个补跑窗口里反复打 HTTP——所以两层都要。
+
+## 5. 权限
+
+`dy_spark_status` 与 `dy_spark_send` 都只在主人私聊可用：消息会以主人自己的
+抖音账号发出，群里任何人能触发就等于把账号交出去。两个工具都不在 tick 回合的
+工具集里。
+
+## 6. 排障
+
+| 现象 | 先看 |
+|---|---|
+| 日志里「sidecar 返回 409」 | 登录态过期，sidecar 上重新 `login` 扫码 |
+| 日志里「请求 … 失败」 | sidecar 没起、端口不对、token 不匹配 |
+| 「没找到：某某」 | 名字和抖音里的显示名不一致；先在 sidecar 上 `probe 某某` |
+| 报告没到 QQ | 主人私聊会话没载入（日志有 warn）；或静默门控拦了 |
+| 一条都没发 | `targets` 为空、`logged_in: false`、或今天已经发过 |
+
+sidecar 侧：`probe`、`send --dry-run`、`serve --mock`，见它的 README。
+
+## 7. 已知局限
+
+- **页面选择器没有在真实账号上验证过**（仓库里没有可用账号）。`douyin.py` 顶部
+  集中了所有选择器并带多候选与退路；第一次用之前先 `probe` / `--dry-run`。
+- 抖音网页改版会让选择器失效；改 `douyin.py` 即可，HTTP 契约与 Rust 侧不动。
+- 浏览器自动化模拟的是手动操作，抖音社区公约不允许，有限流/封号风险。默认取值
+  已经是最保守的（一天一条、只对白名单、随机间隔）。
+- 它只负责「替你这边发一条」。火花能否点亮取决于抖音的判定和对方回不回。
