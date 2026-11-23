@@ -402,6 +402,105 @@ mod tests {
         assert_eq!(spec["function"]["parameters"]["required"][0], "messages");
     }
 
+    /// 起一个只应答一次的 HTTP 桩，返回 (base_url, 收到的请求, join handle)。
+    fn stub_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
+        let address = listener.local_addr().expect("本地地址");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("接受连接");
+            let mut buffer = [0u8; 8192];
+            let read = stream.read(&mut buffer).expect("读请求");
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            tx.send(request).expect("回传请求");
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("写响应");
+        });
+        (format!("http://{address}"), rx, handle)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    }
+
+    fn provider(base: String) -> HostSpark {
+        HostSpark {
+            base,
+            token: Some("test-token".into()),
+            client: reqwest::Client::new(),
+            targets: vec!["小明".into()],
+        }
+    }
+
+    /// 契约测试：Python sidecar 真正返回的那几个字段，Rust 这边要能解析。
+    /// 字段名漂移（`logged_in` → `loggedIn` 之类）不会编译报错，只会让每天
+    /// 的续火花静默失败，所以用桩把形状钉住。
+    #[test]
+    fn status_parses_the_sidecar_contract() {
+        let body = r#"{"logged_in":true,"browser":"chromium","targets":[{"target":"小明","found":true,"spark_days":58,"state":"今天已互动"}]}"#;
+        let (base, request, handle) = stub_server("200 OK", body);
+        let status = runtime()
+            .block_on(provider(base).status())
+            .expect("状态应可解析");
+        assert!(status.logged_in);
+        assert_eq!(status.browser.as_deref(), Some("chromium"));
+        assert_eq!(status.targets.len(), 1);
+        assert_eq!(status.targets[0].target, "小明");
+        assert_eq!(status.targets[0].spark_days, Some(58));
+        let request = request.recv().expect("桩应收到请求");
+        // HTTP 头名大小写不敏感，hyper 发的是小写；按小写比对。
+        let lowered = request.to_lowercase();
+        assert!(
+            lowered.contains("authorization: bearer test-token"),
+            "{request}"
+        );
+        assert!(request.contains("/status"), "{request}");
+        handle.join().expect("桩线程");
+    }
+
+    #[test]
+    fn send_parses_results_and_posts_messages_verbatim() {
+        let body = r#"{"text":"早","results":[{"target":"小明","ok":true,"skipped":false,"error":null,"spark_days":58},{"target":"小红","ok":false,"skipped":true,"error":null,"spark_days":null}]}"#;
+        let (base, request, handle) = stub_server("200 OK", body);
+        let messages = vec![
+            SparkMessage {
+                target: "小明".into(),
+                text: "早".into(),
+            },
+            SparkMessage {
+                target: "小红".into(),
+                text: "早".into(),
+            },
+        ];
+        let report = runtime()
+            .block_on(provider(base).send(&messages))
+            .expect("发送结果应可解析");
+        assert_eq!(report.sent(), 1);
+        assert_eq!(report.skipped(), 1);
+        assert_eq!(report.failed(), 0);
+        assert_eq!(report.text.as_deref(), Some("早"));
+        let request = request.recv().expect("桩应收到请求");
+        assert!(request.contains("\"target\":\"小明\""), "{request}");
+        assert!(request.contains("/send"), "{request}");
+        handle.join().expect("桩线程");
+    }
+
     #[test]
     fn token_falls_back_to_file() {
         let dir = std::env::temp_dir().join(format!("spark-token-{}", uuid::Uuid::new_v4()));
