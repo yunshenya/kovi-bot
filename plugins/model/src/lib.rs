@@ -278,6 +278,7 @@ async fn main() {
     boot_plugin_logging();
     crate::host::search::install();
     crate::host::mc::install();
+    crate::host::douyin_spark::install();
     clear_ready_marker();
     // 数据库必须先加载完成，避免第一条消息在存储就绪前被处理。
     for attempt in 1..=DATABASE_INIT_MAX_ATTEMPTS {

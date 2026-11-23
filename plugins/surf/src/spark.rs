@@ -113,12 +113,24 @@ impl SparkSendReport {
     }
 }
 
+/// 一条待发的私信：发给谁、发什么。
+///
+/// 逐目标传文本而不是「一句话发给所有人」：每天给几个朋友发一模一样的
+/// 内容，既是风控最讨厌的形状，也不像真人。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkMessage {
+    pub target: String,
+    pub text: String,
+}
+
 pub type SparkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// 宿主实现的 sidecar 客户端。`send` 的文本由调用方给（模型或模板）。
+/// 宿主实现的 sidecar 客户端。文本由调用方给（模型或模板）。
 pub trait SparkProvider: Send + Sync {
     fn status<'a>(&'a self) -> SparkFuture<'a, SparkStatus>;
-    fn send<'a>(&'a self, text: &'a str) -> SparkFuture<'a, SparkSendReport>;
+    fn send<'a>(&'a self, messages: &'a [SparkMessage]) -> SparkFuture<'a, SparkSendReport>;
+    /// 配置里的目标名单。工具层用它把「一句话」铺成逐目标的私信。
+    fn targets(&self) -> Vec<String>;
 }
 
 static PROVIDER: OnceLock<Arc<dyn SparkProvider>> = OnceLock::new();

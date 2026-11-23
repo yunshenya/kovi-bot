@@ -68,6 +68,27 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
+/// 今天的续火花状态。故意只放在进程内：sidecar 自己按「今天已发」去重，
+/// 重启后最多多打一次 `/send`，不会真的多发消息。
+#[derive(Default)]
+struct SparkRuntime {
+    /// 已经跑过一轮的本地日期（`2026-12-03`）。
+    sent_date: String,
+    /// 下一次重试的时刻；`0.0` 表示没有。
+    retry_at: f64,
+    /// 正在跑。后台回合之间不能并发做同一件事。
+    running: bool,
+}
+
+fn with_spark_state<T>(f: impl FnOnce(&mut SparkRuntime) -> T) -> T {
+    static STATE: OnceLock<StdMutex<SparkRuntime>> = OnceLock::new();
+    let mut guard = STATE
+        .get_or_init(|| StdMutex::new(SparkRuntime::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
 fn current_rollout() -> surf::rollout::RolloutConfig {
     crate::config::get().surf_rollout().clone()
 }
@@ -2026,10 +2047,176 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             }
         }
     }
+    maybe_run_spark(Arc::clone(&bot)).await;
     // 问候回合也是 `chain=false`：它结束时只把忙碌期间的消息翻译成
     // `pendingWakeReason`，不会自己继续跑。这里再 pump 一次，把这些唤醒交给
     // 同一条 agent 链路，而不是等下一次 60 秒 tick。
     drive_idle_wakes(Arc::clone(&bot)).await;
+}
+
+/// 这一轮续火花的结果。
+enum SparkRound {
+    /// sidecar 的登录态失效，需要主人重新扫码。
+    LoginExpired,
+    /// 没有可发送的目标（配置为空，或所有目标都没找到会话）。
+    NothingToSend,
+    /// 真的发出去了（含「今天已发」被 sidecar 跳过的）。
+    Sent(surf::spark::SparkSendReport),
+    /// 状态查询或发送失败。
+    Failed(String),
+}
+
+/// 到点就跑一轮：查登录态 → 让模型（或模板）逐目标写一句 → 发给 sidecar。
+///
+/// 不在会话锁里做 HTTP：浏览器开关标签页是分钟级的，占着锁会把整个群的
+/// 入站堵住。报告在往返结束之后单独投递。
+async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
+    let cfg = crate::config::get().douyin_spark().clone();
+    if !cfg.enabled() {
+        return;
+    }
+    let Some(provider) = surf::spark::provider() else {
+        // install() 已经把「为什么没装上」写进日志了，这里不重复刷屏。
+        return;
+    };
+    let now = now_ms();
+    let date = surf::spark::local_date_key(now);
+    let (hh, mm, _) = cfg.send_time();
+    let jitter = surf::spark::daily_jitter_ms(&date, cfg.jitter_minutes());
+    let (sent_date, retry_at, running) =
+        with_spark_state(|state| (state.sent_date.clone(), state.retry_at, state.running));
+    if running {
+        return;
+    }
+    let plan = surf::spark::plan_daily_renewal(
+        now,
+        hh,
+        mm,
+        jitter,
+        cfg.catch_up().as_millis() as f64,
+        sent_date == date,
+        retry_at,
+    );
+    if !plan.is_due(now) {
+        return;
+    }
+    let claimed = with_spark_state(|state| {
+        if state.running {
+            false
+        } else {
+            state.running = true;
+            true
+        }
+    });
+    if !claimed {
+        return;
+    }
+    // 最后一道闸：sidecar 的 HTTP 每次都有超时，但浏览器卡死时可能一直
+    // 不返回；整轮再兜 10 分钟，不能让后台回合被一个卡住的浏览器拖住。
+    let (outcome, missing) = kovi::tokio::time::timeout(
+        Duration::from_secs(600),
+        run_spark_round(&cfg, provider.as_ref()),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        (
+            SparkRound::Failed("sidecar 超过 10 分钟没有返回".to_string()),
+            Vec::new(),
+        )
+    });
+    let succeeded = matches!(&outcome, SparkRound::Sent(report) if report.failed() == 0);
+    with_spark_state(|state| {
+        state.running = false;
+        if succeeded {
+            state.sent_date = date.clone();
+            state.retry_at = 0.0;
+        } else if matches!(&outcome, SparkRound::LoginExpired) {
+            // 登录态失效没有自动化可做：今天不再重试，等主人扫码。
+            state.sent_date = date.clone();
+            state.retry_at = 0.0;
+        } else {
+            state.retry_at = now + cfg.retry().as_millis() as f64;
+        }
+    });
+    let report = spark_report(&outcome, &missing);
+    info!("surf: {report}");
+    deliver_spark_report(bot, &report).await;
+}
+
+async fn run_spark_round(
+    cfg: &crate::config::DouyinSparkConfig,
+    provider: &dyn surf::spark::SparkProvider,
+) -> (SparkRound, Vec<String>) {
+    let status = match provider.status().await {
+        Ok(status) => status,
+        Err(error) => return (SparkRound::Failed(error), Vec::new()),
+    };
+    let missing: Vec<String> = status
+        .targets
+        .iter()
+        .filter(|item| !item.found)
+        .map(|item| item.target.clone())
+        .collect();
+    if !status.logged_in {
+        return (SparkRound::LoginExpired, missing);
+    }
+    let messages = crate::host::douyin_spark::compose_messages(cfg, &status, now_ms()).await;
+    if messages.is_empty() {
+        return (SparkRound::NothingToSend, missing);
+    }
+    match provider.send(&messages).await {
+        Ok(report) => (SparkRound::Sent(report), missing),
+        Err(error) => (SparkRound::Failed(error), missing),
+    }
+}
+
+/// 给主人看的一句话。成功时报数量，失败时报原因，找不到的人单独列一行。
+fn spark_report(outcome: &SparkRound, missing: &[String]) -> String {
+    let mut text = match outcome {
+        SparkRound::LoginExpired => {
+            "抖音续火花没跑：sidecar 那边登录态失效，要重新扫码。".to_string()
+        }
+        SparkRound::NothingToSend => {
+            "抖音续火花没发：没有可发送的目标（[douyin_spark].targets 为空，或一个都没找到）。"
+                .to_string()
+        }
+        SparkRound::Failed(error) => format!("抖音续火花没跑：{error}"),
+        SparkRound::Sent(report) => format!("抖音续火花：{}", surf::spark::summarize(report)),
+    };
+    if !missing.is_empty() {
+        text.push_str(&format!("\n没找到：{}", missing.join("、")));
+    }
+    text
+}
+
+/// 把结果投到主人的私聊。会话没载入时不新建空白状态——那会在 flush 时
+/// 把库里的历史覆盖掉（2026-11-06 线上真实发生过）。
+async fn deliver_spark_report(bot: Arc<RuntimeBot>, text: &str) {
+    let mut slot = session_slot().lock().await;
+    let Some(session) = slot.as_mut() else {
+        warn!("surf: 抖音续火花报告没有发出：会话未就绪");
+        return;
+    };
+    let Some(key) = loops::owner_key(&session.host) else {
+        warn!("surf: 抖音续火花报告没有发出：没配置主人 QQ");
+        return;
+    };
+    if !session.host.conversations.contains_key(&key) {
+        warn!("surf: 抖音续火花报告没有发出：主人私聊会话未载入");
+        return;
+    }
+    let mut port = KoviPort::new(Arc::clone(&bot));
+    let outcome =
+        surf::tools::deliver_plain(&mut session.host, &mut port, &key, text, now_ms()).await;
+    if outcome.is_error {
+        warn!(
+            "surf: 抖音续火花报告发送失败: {}",
+            outcome.value.get("error").to_string_or_empty()
+        );
+    }
+    if let Err(error) = session.save_background().await {
+        warn!("surf: 抖音续火花报告落库失败: {error}");
+    }
 }
 
 async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
