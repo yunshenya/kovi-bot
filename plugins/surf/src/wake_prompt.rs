@@ -611,6 +611,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     );
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
     let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n【先查原话】有人问「刚刚/刚才谁说了什么」「上面那条」而当前上下文里没有那句原话时，先 qq_get_context_snapshot(limit=100) 翻最近的记录；翻不到就直说没看到、问一句指的是哪条。不要拿上下文里相近的句子或别人的话顶上去——在群里把 A 的话安到 B 头上，比答「没看到」更糟。\n\n";
+    let spark = spark_prompt_line(crate::spark::provider().is_some());
     let proactive = "【别当解说】最像机器人、也最招人烦的说话方式，是给群里每一条消息都配一句点评（「X 那句…」「Y 这波…」）。别人聊自己的事时不用逐条反应：挑一条你真有话说的接一句就够了，一次醒来只说一条，别把一句话拆成几条、也别把每个人的话都回一遍。默认是潜水——有具体想说的才开口，没话就安静收尾（qq_close_conversation）：结束不是终止，下次再自然接。被 @／叫名字／被引用时要回应，其余时候不欠谁一句。\n\n";
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
@@ -711,9 +712,28 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{spark}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
+}
+
+/// 抖音续火花的常驻说明。没装 sidecar（`[douyin_spark].enabled = false`）时为空。
+///
+/// 为什么要写进提示词：工具 schema 只告诉她「有这个动作」，不告诉她「每天
+/// 有个后台任务在替主人发私信」。少了这一段，她会在被问「今天续了吗」时凭
+/// 印象答，或者把后台那条报告当成自己刚说过的话。
+pub fn spark_prompt_line(installed: bool) -> &'static str {
+    if !installed {
+        return "";
+    }
+    "【抖音续火花】每天到点（以 dy_spark_status 返回的 send_hhmm 为准）有一个后台任务，\
+     用主人自己的抖音号给名单里的几个人各发一条私信；那不是我聊天时发的，但发出去的\
+     话会记在对话历史里。\n\
+     - 被问「今天续了吗 / 发了吗」：先调 dy_spark_status 看 runtime.sent_today 和\
+     runtime.last_result，不要凭印象答。\n\
+     - 主人说「续火花」：先查状态；没登录就调 dy_spark_login 把二维码发给他，登录着就\
+     调 dy_spark_send。\n\
+     - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
 }
 
 /// Fish-guard sentence for the prompt (`fishGuardPromptLineFor`).
@@ -782,6 +802,15 @@ mod tests {
     /// 提问要引用对方。2026-11-23 21:16:44/47 隔 3 秒两条，21:16:22 的
     /// 「为什么不理我」就是这两件事的现场。
     /// 变异：把群聊 guard 换回私聊那段（含「最多发 8 条」）⇒ 本条红。
+    #[test]
+    fn spark_block_only_appears_when_the_sidecar_is_installed() {
+        assert!(super::spark_prompt_line(false).is_empty());
+        let line = super::spark_prompt_line(true);
+        assert!(line.contains("dy_spark_status"), "{line}");
+        assert!(line.contains("dy_spark_login"), "{line}");
+        assert!(line.contains("不要自己编"), "{line}");
+    }
+
     #[test]
     fn the_group_prompt_asks_for_one_bubble_and_a_quote() {
         let pack = RolePack::yunxi();

@@ -68,11 +68,13 @@ pub(crate) fn install() {
     if targets.is_empty() {
         tracing::warn!("抖音续火花已启用，但 [douyin_spark].targets 为空：只为空列表扫描");
     }
+    let (_, _, send_hhmm) = cfg.send_time();
     let provider = HostSpark {
         base,
         token,
         client,
         targets,
+        send_hhmm,
     };
     if surf::spark::install(Arc::new(provider)) {
         tracing::info!("抖音续火花后端已安装");
@@ -107,6 +109,7 @@ struct HostSpark {
     token: Option<String>,
     client: reqwest::Client,
     targets: Vec<String>,
+    send_hhmm: String,
 }
 
 impl HostSpark {
@@ -169,6 +172,10 @@ impl SparkProvider for HostSpark {
 
     fn targets(&self) -> Vec<String> {
         self.targets.clone()
+    }
+
+    fn schedule_hint(&self) -> Option<String> {
+        (!self.send_hhmm.is_empty()).then(|| self.send_hhmm.clone())
     }
 
     fn login_start<'a>(&'a self) -> SparkFuture<'a, SparkLoginQr> {
@@ -470,6 +477,7 @@ mod tests {
             token: Some("test-token".into()),
             client: reqwest::Client::new(),
             targets: vec!["小明".into()],
+            send_hhmm: "22:00".into(),
         }
     }
 

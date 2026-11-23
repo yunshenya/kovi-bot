@@ -12,7 +12,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{Duration, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,106 @@ pub struct SparkMessage {
     pub text: String,
 }
 
+/// 上一次跑完的结果，给 `dy_spark_status` 和提示词看。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparkLastResult {
+    /// 毫秒时间戳。
+    pub at: f64,
+    /// 本地时间的人话（`12-03 22:01`），模型不用自己换算。
+    pub at_text: String,
+    /// 这一轮是否全部成功（被 sidecar 跳过算成功）。
+    pub ok: bool,
+    /// 给主人看的摘要，和 QQ 里那条报告同一句话。
+    pub summary: String,
+}
+
+/// 进程内的续火花状态。
+///
+/// 以前它藏在 `surf_entry` 的私有静态里，`dy_spark_status` 看不见——芸汐
+/// 只能从历史里猜「今天发没发」。挪到这里之后，后台任务和工具读同一份。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SparkRuntime {
+    /// 已经跑过一轮的本地日期（`2026-12-03`）。
+    pub sent_date: String,
+    /// 下一次重试的时刻；`0.0` 表示没有。
+    pub retry_at: f64,
+    /// 正在跑。后台回合之间不能并发做同一件事。
+    pub running: bool,
+    /// 上一次发登录二维码的时间；用来做冷却。
+    pub login_offered_at: f64,
+    /// 正在等主人扫码。
+    pub login_polling: bool,
+    /// 上一次的结果。
+    pub last_result: Option<SparkLastResult>,
+}
+
+static RUNTIME: OnceLock<Mutex<SparkRuntime>> = OnceLock::new();
+
+/// 读改写进程内状态。锁中毒时继续用里面的值——比丢掉状态安全。
+pub fn with_runtime<T>(f: impl FnOnce(&mut SparkRuntime) -> T) -> T {
+    let mut guard = RUNTIME
+        .get_or_init(|| Mutex::new(SparkRuntime::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+/// 一份拷贝，给工具层拼 JSON。
+#[must_use]
+pub fn runtime_snapshot() -> SparkRuntime {
+    with_runtime(|state| state.clone())
+}
+
+/// 本地时间的人话：`12-03 22:01`。
+#[must_use]
+pub fn local_stamp(now: f64) -> String {
+    local_at(now).format("%m-%d %H:%M").to_string()
+}
+
+/// `dy_spark_status` 的返回体：登录态 + 每人天数 + 后台运行状态。
+#[must_use]
+pub fn status_view(
+    status: &SparkStatus,
+    runtime: &SparkRuntime,
+    send_hhmm: Option<&str>,
+    now: f64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "logged_in": status.logged_in,
+        "browser": status.browser,
+        "send_hhmm": send_hhmm.unwrap_or(""),
+        "targets": status
+            .targets
+            .iter()
+            .map(|item| serde_json::json!({
+                "target": item.target,
+                "found": item.found,
+                "spark_days": item.spark_days,
+                "state": item.state,
+            }))
+            .collect::<Vec<_>>(),
+        "runtime": {
+            "sent_today": !runtime.sent_date.is_empty()
+                && runtime.sent_date == local_date_key(now),
+            "sent_date": runtime.sent_date,
+            "retry_at": runtime.retry_at,
+            "retry_at_text": if runtime.retry_at > 0.0 {
+                local_stamp(runtime.retry_at)
+            } else {
+                String::new()
+            },
+            "running": runtime.running,
+            "login_polling": runtime.login_polling,
+            "login_offered_at_text": if runtime.login_offered_at > 0.0 {
+                local_stamp(runtime.login_offered_at)
+            } else {
+                String::new()
+            },
+            "last_result": runtime.last_result,
+        },
+    })
+}
+
 pub type SparkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
 /// 宿主实现的 sidecar 客户端。文本由调用方给（模型或模板）。
@@ -162,6 +262,8 @@ pub trait SparkProvider: Send + Sync {
     fn login_start<'a>(&'a self) -> SparkFuture<'a, SparkLoginQr>;
     /// 问一次扫码进度。
     fn login_poll<'a>(&'a self, session_id: &'a str) -> SparkFuture<'a, SparkLoginState>;
+    /// 配置里的发送时刻（`HH:MM`），给状态查询和提示词用。
+    fn schedule_hint(&self) -> Option<String>;
 }
 
 static PROVIDER: OnceLock<Arc<dyn SparkProvider>> = OnceLock::new();
@@ -592,6 +694,53 @@ mod tests {
         let second = pick_template(&pool, at(23, 0)).expect("非空池");
         assert_eq!(first, second, "同一天不能换模板");
         assert!(pick_template(&[], at(9, 0)).is_none());
+    }
+
+    #[test]
+    fn status_view_reports_shared_runtime() {
+        let status = SparkStatus {
+            logged_in: false,
+            browser: Some("chromium".into()),
+            targets: vec![SparkTargetState {
+                target: "小明".into(),
+                found: true,
+                spark_days: Some(58),
+                state: Some("今天已互动".into()),
+            }],
+        };
+        let runtime = SparkRuntime {
+            sent_date: local_date_key(at(12, 0)),
+            retry_at: 0.0,
+            running: false,
+            login_offered_at: at(12, 0),
+            login_polling: true,
+            last_result: Some(SparkLastResult {
+                at: at(12, 0),
+                at_text: local_stamp(at(12, 0)),
+                ok: true,
+                summary: "成功 1".into(),
+            }),
+        };
+        let view = status_view(&status, &runtime, Some("22:00"), at(12, 0));
+        assert_eq!(view["logged_in"], false);
+        assert_eq!(view["send_hhmm"], "22:00");
+        assert_eq!(view["targets"][0]["spark_days"], 58);
+        assert_eq!(view["runtime"]["sent_today"], true);
+        assert_eq!(view["runtime"]["login_polling"], true);
+        assert_eq!(view["runtime"]["last_result"]["ok"], true);
+        assert_eq!(view["runtime"]["last_result"]["summary"], "成功 1");
+    }
+
+    #[test]
+    fn status_view_does_not_claim_today_after_a_day_rolls_over() {
+        let status = SparkStatus::default();
+        let runtime = SparkRuntime {
+            sent_date: local_date_key(at(12, 0) - DAY_MS),
+            ..Default::default()
+        };
+        let view = status_view(&status, &runtime, None, at(12, 0));
+        assert_eq!(view["runtime"]["sent_today"], false, "昨天的日期不算今天");
+        assert_eq!(view["send_hhmm"], "", "没配时间时不编一个");
     }
 
     #[test]

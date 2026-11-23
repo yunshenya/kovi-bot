@@ -68,29 +68,10 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-/// 今天的续火花状态。故意只放在进程内：sidecar 自己按「今天已发」去重，
-/// 重启后最多多打一次 `/send`，不会真的多发消息。
-#[derive(Default)]
-struct SparkRuntime {
-    /// 已经跑过一轮的本地日期（`2026-12-03`）。
-    sent_date: String,
-    /// 下一次重试的时刻；`0.0` 表示没有。
-    retry_at: f64,
-    /// 正在跑。后台回合之间不能并发做同一件事。
-    running: bool,
-    /// 上一次发登录二维码的时间；用来做冷却，避免每分钟刷一张。
-    login_offered_at: f64,
-    /// 正在等主人扫码。
-    login_polling: bool,
-}
-
-fn with_spark_state<T>(f: impl FnOnce(&mut SparkRuntime) -> T) -> T {
-    static STATE: OnceLock<StdMutex<SparkRuntime>> = OnceLock::new();
-    let mut guard = STATE
-        .get_or_init(|| StdMutex::new(SparkRuntime::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(&mut guard)
+/// 续火花的进程内状态在 `surf::spark`：后台任务和 `dy_spark_status`
+/// 读写同一份，芸汐才能查到「今天发没发」。
+fn with_spark_state<T>(f: impl FnOnce(&mut surf::spark::SparkRuntime) -> T) -> T {
+    surf::spark::with_runtime(f)
 }
 
 fn current_rollout() -> surf::rollout::RolloutConfig {
@@ -2145,6 +2126,14 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
         }
     });
     let report = spark_report(&outcome, &missing);
+    with_spark_state(|state| {
+        state.last_result = Some(surf::spark::SparkLastResult {
+            at: now,
+            at_text: surf::spark::local_stamp(now),
+            ok: succeeded,
+            summary: report.clone(),
+        });
+    });
     info!("surf: {report}");
     if matches!(&outcome, SparkRound::LoginExpired) {
         // 掉登录时别只报「要重新扫码」：直接把码发过去，主人扫一下就好。

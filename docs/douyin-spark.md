@@ -86,7 +86,36 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 
 sidecar 侧：`probe`、`send --dry-run`、`serve --mock`，见它的 README。
 
-## 7. 已知局限
+## 7. 芸汐知道什么
+
+工具 schema 每次 chat 请求都会带过去，所以她「看得见」三个动作；但光有 schema
+只知道有动作，不知道有后台任务。所以装了 sidecar（`enabled = true`）时，唤醒
+提示词里会多一段【抖音续火花】：
+
+- 每天到点有一个后台任务在用主人自己的抖音号发私信；
+- 被问「今天续了吗」先查 `dy_spark_status`，不要凭印象答；
+- 主人说「续火花」时：没登录发码、登录着就发；
+- 名单/时间/失败原因以工具返回为准。
+
+`dy_spark_status` 返回两类东西：
+
+| 字段 | 含义 |
+|---|---|
+| `logged_in` / `browser` | sidecar 的登录态 |
+| `send_hhmm` | 配置的发送时刻 |
+| `targets[]` | 每个人的 `spark_days / found / state` |
+| `runtime.sent_today` | 今天是否已经跑过一轮（按本地日期比对） |
+| `runtime.last_result` | 上一轮的 `at_text / ok / summary`，和 QQ 里那条报告同一句话 |
+| `runtime.retry_at_text` | 下一次重试的时刻（空表示没有） |
+| `runtime.login_polling` | 是否正在等主人扫码 |
+
+后台发出去的文案会被记进对话历史（`origin: bot`、`sender: 我`），所以她知道
+「自己说过」；**二维码图片不进文本历史**，历史里只有那句说明。
+
+她仍然不知道的：sidecar 是怎么实现的、进程重启会丢进程内状态（发送台账在
+sidecar 里兜底）、二维码的 `session_id`。这些也不需要她知道。
+
+## 8. 已知局限
 
 - **页面选择器没有在真实账号上验证过**（仓库里没有可用账号）。`douyin.py` 顶部
   集中了所有选择器并带多候选与退路；第一次用之前先 `probe` / `--dry-run`。

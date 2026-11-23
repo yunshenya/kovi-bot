@@ -1183,23 +1183,13 @@ async fn spark_tool<Q: QqPort>(
             .await
         {
             Ok(Ok(status)) => {
-                let targets: Vec<serde_json::Value> = status
-                    .targets
-                    .iter()
-                    .map(|item| {
-                        serde_json::json!({
-                            "target": item.target,
-                            "found": item.found,
-                            "spark_days": item.spark_days,
-                            "state": item.state,
-                        })
-                    })
-                    .collect();
-                let payload = serde_json::json!({
-                    "logged_in": status.logged_in,
-                    "browser": status.browser,
-                    "targets": targets,
-                });
+                let runtime = crate::spark::runtime_snapshot();
+                let payload = crate::spark::status_view(
+                    &status,
+                    &runtime,
+                    provider.schedule_hint().as_deref(),
+                    now,
+                );
                 ToolOutcome::ok(Val::from_json(&payload))
             }
             Ok(Err(error)) => ToolOutcome::err(format!("抖音状态查询失败：{error}")),
