@@ -1832,7 +1832,7 @@ fn hold(
         .filter(|used| used.is_finite())
         .unwrap_or(0.0);
     // 群聊硬上限独立于 token guard：`enabled = false` 只关掉成本/频率预算，
-    // 不该把「一次醒来最多 3 条」也放回 8 条。
+    // 不该把「一次醒来最多 2 条」也放回 8 条。
     //
     // 剩余额度不足时**只发得下的那几条**，不整批作废。2026-11-12 11:48 那次
     // 「答应了去找、搜完一条没发」就是 `2 + 2 > 3` 被整批拒：第 3 条本来发得
@@ -3833,7 +3833,7 @@ fn wait_messages(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         return ToolOutcome::err("purpose 必须是 messages（等后续消息）或 reply（回复前短静默）");
     }
     let reply = purpose == "reply";
-    // 群聊发满 3 条后不再续等。没有这道闸，模型会用一次 5–10 分钟的
+    // 群聊发满 2 条后不再续等。没有这道闸，模型会用一次 5–10 分钟的
     // qq_wait_for_messages 把单轮拖成一场连续对话，看起来就是泄洪。
     if key.starts_with("group:") {
         let st = host.conversations.get(&key).unwrap();
@@ -6635,16 +6635,26 @@ mod tests {
             .with("purpose", purpose)
     }
 
-    /// 群聊 3 条是硬上限：把 `group_outbound_cap` 改回 8，第二次 hold 就不会
+    /// 群聊 2 条是硬上限：把 `group_outbound_cap` 改回 8，第三次 hold 就不会
     /// 报错，这条测试立刻红。私聊仍允许第 4 条，避免把长回答也压掉。
     #[test]
-    fn group_turn_cap_blocks_the_fourth_message_but_private_keeps_eight() {
+    fn group_turn_cap_blocks_the_third_message_but_private_keeps_eight() {
         let mut host = host();
         let now = 1_793_000_000_000.0;
         host.conversations
             .get_mut("group:42")
             .unwrap()
-            .set("tokenTurnSent", Val::Num(2.0));
+            .set("tokenTurnSent", Val::Num(1.0));
+        let second = super::hold(
+            &mut host,
+            "group:42",
+            "send",
+            &["二".into()],
+            Val::obj(),
+            now,
+            false,
+        );
+        assert!(!second.is_error, "{:?}", second.value);
         let third = super::hold(
             &mut host,
             "group:42",
@@ -6654,21 +6664,11 @@ mod tests {
             now,
             false,
         );
-        assert!(!third.is_error, "{:?}", third.value);
-        let fourth = super::hold(
-            &mut host,
-            "group:42",
-            "send",
-            &["四".into()],
-            Val::obj(),
-            now,
-            false,
-        );
-        assert!(fourth.is_error, "{:?}", fourth.value);
+        assert!(third.is_error, "{:?}", third.value);
         assert!(
-            fourth.value.get("error").to_string_or_empty().contains("3"),
+            third.value.get("error").to_string_or_empty().contains("2"),
             "{:?}",
-            fourth.value
+            third.value
         );
 
         let mut private = host;
@@ -6702,7 +6702,7 @@ mod tests {
         host.conversations
             .get_mut("group:42")
             .unwrap()
-            .set("tokenTurnSent", Val::Num(2.0));
+            .set("tokenTurnSent", Val::Num(1.0));
         let outcome = super::hold(
             &mut host,
             "group:42",
@@ -6713,7 +6713,7 @@ mod tests {
             false,
         );
         assert!(!outcome.is_error, "{:?}", outcome.value);
-        // 只排进第 1 条：额度刚好用满 3/3。
+        // 只排进第 1 条：额度刚好用满 2/2。
         assert_eq!(outcome.value.get("queued").to_number(), 1.0);
         assert_eq!(
             outcome.value.get("truncated").get("requested").to_number(),
@@ -6746,7 +6746,7 @@ mod tests {
                 .unwrap()
                 .get("tokenTurnSent")
                 .to_number(),
-            3.0
+            2.0
         );
     }
 
@@ -6758,12 +6758,12 @@ mod tests {
         host.conversations
             .get_mut("group:42")
             .unwrap()
-            .set("tokenTurnSent", Val::Num(3.0));
+            .set("tokenTurnSent", Val::Num(2.0));
         let outcome = super::hold(
             &mut host,
             "group:42",
             "send",
-            &["第四句".into()],
+            &["第三句".into()],
             Val::obj(),
             now,
             false,
@@ -6795,7 +6795,7 @@ mod tests {
         assert!(failed.contains("error=\"搜索源均不可用\""), "{failed}");
     }
 
-    /// 发满 3 条后再调 `qq_wait_for_messages`，必须立即返回 stopped，而不是
+    /// 发满 2 条后再调 `qq_wait_for_messages`，必须立即返回 stopped，而不是
     /// park 5–10 分钟继续等新消息。变异：去掉 `turn-message-cap` 分支即红。
     #[test]
     fn a_group_turn_at_the_cap_stops_waiting() {
@@ -6804,7 +6804,7 @@ mod tests {
         host.conversations
             .get_mut("group:42")
             .unwrap()
-            .set("tokenTurnSent", Val::Num(3.0));
+            .set("tokenTurnSent", Val::Num(2.0));
         let out = super::wait_messages(&mut host, &wait_args("messages"), now);
         assert!(!out.is_error, "{:?}", out.value);
         assert!(out.value.get("stopped").is_true(), "{:?}", out.value);

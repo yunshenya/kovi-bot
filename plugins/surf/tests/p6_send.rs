@@ -411,29 +411,78 @@ async fn counters_update_only_after_a_successful_receipt() {
 async fn three_channel_failures_suspend_auto_wakes() {
     let mut host = host("reserved2");
     enable_send(&mut host);
+    let mut store = surf::store::memory::InMemoryMemoryCardStore::new();
     let msg = message(Kind::Group, 42, 10002, "芸汐在吗", false);
     let (key, prompt, now) = wake(&mut host, &msg);
     let tok = token(&host, &key);
     let mut port = delivering();
-    for _ in 0..3 {
+    // 群聊一轮最多发 2 条（`DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN`），三次连续
+    // 通道失败必须跨两轮：先发两条，再叫醒一次补第三条。
+    for _ in 0..2 {
         port.receipts.push_back(DeliverResult::Failed {
             error: "通道断开".into(),
         });
     }
     let _ = run(
         &mut host,
-        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
+        &mut store,
         &key,
         &prompt,
         &mut Scripted {
             turns: vec![completion(vec![call(
                 "s",
                 "qq_send_message",
-                json!({"key": key, "token": tok, "messages": ["一", "二", "三"]}),
+                json!({"key": key, "token": tok, "messages": ["一", "二"]}),
             )])],
         },
         &mut port,
         now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert_eq!(
+        host.conversations
+            .get(&key)
+            .unwrap()
+            .get("sendFailureStreak")
+            .to_number(),
+        2.0
+    );
+
+    // 130 秒后再叫醒她一次：避开「同一会话两次苏醒至少隔 120 秒」的闸。
+    let later = now + 130_000.0;
+    let again = host.handle_message(
+        &message(Kind::Group, 42, 10002, "芸汐还在吗", false),
+        &mut store,
+        later,
+    );
+    assert!(
+        matches!(again.decision, Decision::Wake { .. }),
+        "{:?}",
+        again.decision
+    );
+    let fired = host.pump(later + 8_000.0);
+    assert_eq!(fired.len(), 1);
+    let later_prompt = fired[0].prompt.clone().unwrap();
+    let later_token = token(&host, &key);
+    port.receipts.push_back(DeliverResult::Failed {
+        error: "通道断开".into(),
+    });
+    let _ = run(
+        &mut host,
+        &mut store,
+        &key,
+        &later_prompt,
+        &mut Scripted {
+            turns: vec![completion(vec![call(
+                "s",
+                "qq_send_message",
+                json!({"key": key, "token": later_token, "messages": ["三"]}),
+            )])],
+        },
+        &mut port,
+        later + 8_000.0,
         AgentOptions::default(),
     )
     .await
@@ -443,7 +492,7 @@ async fn three_channel_failures_suspend_auto_wakes() {
     assert_eq!(st.get("sendFailureStreak").to_number(), 3.0);
     assert_eq!(
         st.get("wakeSuspendedUntil").to_number(),
-        now + SEND_CHANNEL_SUSPEND_MS
+        later + 8_000.0 + SEND_CHANNEL_SUSPEND_MS
     );
 }
 

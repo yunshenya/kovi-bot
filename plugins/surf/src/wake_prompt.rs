@@ -238,14 +238,14 @@ fn format_participation(st: &Val, now: f64, direct_unread: usize) -> String {
     let hint = if direct_unread > 0 {
         "有人直接找你，优先回应；其余热闹可以挑着参与。"
     } else if recent_ai_2m >= 2 {
-        "你刚刚已经连回过好几次了，这轮可以少说，但别直接消失；有值得接的仍要自然接一句。"
+        "你刚刚已经连发好几条了：这一轮最多再说一条，或者直接收尾，别接着往下串。"
     } else if last_gap < 120_000.0 && num(st.get("lastAiReplyAt")) > 0.0 {
-        "你刚说过话，先听一会儿；有能接住的话再自然接，不用硬等点名。"
+        "你刚说过话，先听一会儿；没人点你名就先别接。"
     } else if ai >= 5 {
-        "你最近发言偏多，这轮可以少说，但遇到真正想说的仍主动说。"
+        "你最近发言偏多：这一轮默认不说话，除非被点名或确有要紧事。"
     } else if five_others.len() >= 10 || (five_others.len() >= 6 && senders.len() >= 3) {
         return format!(
-            "【参与度参考】你最近 1 小时发言 {ai} 次，群友发言 {other} 条；近5分钟群聊 {} 条{}。群聊正热（近5分钟{}条{}在聊），不用逐条关注；挑最值得接的一句主动参与，插不上再潜水。",
+            "【参与度参考】你最近 1 小时发言 {ai} 次，群友发言 {other} 条；近5分钟群聊 {} 条{}。群聊正热（近5分钟{}条{}在聊），不用逐条关注；真要开口就挑一条接一句，没话就潜水。",
             five_others.len(),
             if senders.is_empty() {
                 String::new()
@@ -260,11 +260,11 @@ fn format_participation(st: &Val, now: f64, direct_unread: usize) -> String {
             },
         );
     } else if other >= 10 && ai == 0 {
-        "群聊很热闹但没叫你，可以插一句有趣的，或只看不说。"
+        "群聊很热闹但没叫你：默认只看不说，除非这条你确实有话要接。"
     } else if other < 3 && ai > 0 {
-        "群聊有点冷，不要一个人撑场；但有想法时仍可主动抛一句。"
+        "群聊有点冷，不要一个人撑场；有具体想说的再抛一句。"
     } else if ai <= 1 && other >= 10 {
-        "这轮可以简短接一句，别潜水；挑一个点参与。"
+        "热闹不代表要你接：有一句真能接住的话就说一句，没话就潜水。"
     } else {
         ""
     };
@@ -502,7 +502,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【唤醒】{key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
         ),
         other => format!(
-            "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，可以插一句有趣的/相关的，插不上再看情况潜水；不要一上来就划走。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
+            "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，默认只看不说；真有一句能接住的话再开口，别逐条点评。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
         ),
     }
 }
@@ -603,7 +603,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     );
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
     let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n【先查原话】有人问「刚刚/刚才谁说了什么」「上面那条」而当前上下文里没有那句原话时，先 qq_get_context_snapshot(limit=100) 翻最近的记录；翻不到就直说没看到、问一句指的是哪条。不要拿上下文里相近的句子或别人的话顶上去——在群里把 A 的话安到 B 头上，比答「没看到」更糟。\n\n";
-    let proactive = "【积极性】不要习惯性潜水：群里有你能接的话题就主动参与，偶尔插一句别人的话题也很正常；只有确实没话可说、对方已明确结束、或长时间没人说话时才潜水。但一段对话有自然终点：双方都收尾时不用硬续，可以安静收尾（qq_close_conversation）——结束不是终止，下次再自然接。\n\n";
+    let proactive = "【别当解说】最像机器人、也最招人烦的说话方式，是给群里每一条消息都配一句点评（「X 那句…」「Y 这波…」）。别人聊自己的事时不用逐条反应：挑一条你真有话说的接一句就够了，一次醒来只说一条，别把一句话拆成几条、也别把每个人的话都回一遍。默认是潜水——有具体想说的才开口，没话就安静收尾（qq_close_conversation）：结束不是终止，下次再自然接。被 @／叫名字／被引用时要回应，其余时候不欠谁一句。\n\n";
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
         String::new()
@@ -762,6 +762,85 @@ mod tests {
             !hint.contains("别人发来一张图、你说「收下了」时要真的收"),
             "{hint}"
         );
+    }
+
+    /// 她不能给群里每条消息都配一句点评。2026-11-23 的 journal：16:06:26–
+    /// 16:07:18 那 52 秒在群 784469488 连发 5 条，把两个群友聊 Minecraft 的
+    /// 话逐句接了一遍（「小黑塔啊…」「第一次不作弊玩…」「插件服也有…」）。
+    /// 变异：把 proactive 换回「群里有你能接的话题就主动参与」⇒ 本条红。
+    #[test]
+    fn the_participation_block_forbids_commentating_every_line() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let prompt = build_wake_prompt(&state, &input("group:10001", "甲甲", &admin));
+        assert!(prompt.contains("【别当解说】"), "{prompt}");
+        assert!(prompt.contains("一次醒来只说一条"), "{prompt}");
+        assert!(
+            !prompt.contains("不要习惯性潜水"),
+            "「有话题就主动参与」又回来了：{prompt}"
+        );
+        assert!(
+            !prompt.contains("插一句别人的话题也很正常"),
+            "「插一句很正常」是逐句点评的许可证：{prompt}"
+        );
+    }
+
+    /// 参与度提示只陈述事实，不再把她往「开口」上推。旧的四句里最直接的是
+    /// 「别潜水」和「可以插一句有趣的」，群里没点名叫她时这两句就是刷屏的起点。
+    /// 变异：任一句改回旧文案 ⇒ 对应断言红。
+    #[test]
+    fn participation_hints_do_not_push_her_to_speak() {
+        let now = 1_793_000_000_000.0;
+        let minutes = 60_000.0;
+
+        // 群里很热闹（10 条以上、都在 5 分钟外所以不算「正热」）、她一小时内只说过一句。
+        let quiet = participation_state(12, 1, 20.0 * minutes, 6.0 * minutes, now);
+        let hint = super::format_participation(&quiet, now, 0);
+        assert!(hint.contains("热闹不代表要你接"), "{hint}");
+        assert!(!hint.contains("别潜水"), "{hint}");
+
+        // 热闹但没叫她，她一小时内没开过口。
+        let silent = participation_state(12, 0, 20.0 * minutes, 6.0 * minutes, now);
+        let hint = super::format_participation(&silent, now, 0);
+        assert!(hint.contains("默认只看不说"), "{hint}");
+        assert!(!hint.contains("可以插一句有趣的"), "{hint}");
+
+        // 两分钟前刚连发过好几条：这一轮最多再一条。
+        let just_replied = participation_state(3, 2, 30_000.0, 1_000.0, now);
+        let hint = super::format_participation(&just_replied, now, 0);
+        assert!(hint.contains("最多再说一条"), "{hint}");
+        assert!(!hint.contains("别直接消失"), "{hint}");
+    }
+
+    /// 群友发言按时间铺开：`other` 条在 `others_age_ms` 之前，`ai` 条在
+    /// `ai_age_ms` 之前。够 `format_participation` 算「1 小时内 / 5 分钟内」。
+    fn participation_state(
+        other: usize,
+        ai: usize,
+        others_age_ms: f64,
+        ai_age_ms: f64,
+        now: f64,
+    ) -> Val {
+        let mut messages = Vec::new();
+        for index in 0..other {
+            messages.push(
+                Val::obj()
+                    .with("plain", Val::str("在聊"))
+                    .with("isSelf", Val::Bool(false))
+                    .with("sender", Val::str(format!("群友{index}")))
+                    .with("time", Val::Num(now - others_age_ms)),
+            );
+        }
+        for _ in 0..ai {
+            messages.push(
+                Val::obj()
+                    .with("plain", Val::str("我接了一句"))
+                    .with("isSelf", Val::Bool(true))
+                    .with("time", Val::Num(now - ai_age_ms)),
+            );
+        }
+        Val::obj().with("recentMessages", Val::Arr(messages))
     }
 
     /// 反 AI 味那一段可以教她别当客服，但不能顺手给毒舌发许可证：人格卡写的是
