@@ -91,7 +91,6 @@ fn into_state @ crates/yunxi-core/src/state/cognitive.rs
 fn into_string @ crates/yunxi-core/src/identity.rs
 fn is_active_now @ crates/yunxi-core/src/behavioral.rs
 fn is_ambient_group_message @ crates/yunxi-core/src/executive/plan.rs
-fn is_due @ crates/yunxi-core/src/behavioral.rs
 fn is_episode @ crates/yunxi-core/src/behavioral.rs
 fn is_feeling @ crates/yunxi-core/src/behavioral.rs
 fn is_instant @ crates/yunxi-core/src/world_model/temporal.rs
