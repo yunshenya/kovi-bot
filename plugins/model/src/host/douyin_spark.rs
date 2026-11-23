@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use surf::spark::{
-    MAX_TARGETS, SparkFuture, SparkMessage, SparkProvider, SparkSendReport, SparkStatus,
-    render_template, sanitize_text,
+    MAX_TARGETS, SparkFuture, SparkLoginQr, SparkLoginState, SparkMessage, SparkProvider,
+    SparkSendReport, SparkStatus, render_template, sanitize_text,
 };
 
 use crate::config::DouyinSparkConfig;
@@ -170,6 +170,31 @@ impl SparkProvider for HostSpark {
     fn targets(&self) -> Vec<String> {
         self.targets.clone()
     }
+
+    fn login_start<'a>(&'a self) -> SparkFuture<'a, SparkLoginQr> {
+        Box::pin(async move {
+            let value = self.post("/login/start", &json!({})).await?;
+            serde_json::from_value::<SparkLoginQr>(value)
+                .map_err(|error| format!("解析抖音二维码失败：{error}"))
+        })
+    }
+
+    fn login_poll<'a>(&'a self, session_id: &'a str) -> SparkFuture<'a, SparkLoginState> {
+        Box::pin(async move {
+            let value = self
+                .post("/login/poll", &json!({ "session_id": session_id }))
+                .await?;
+            let reply: LoginPollReply = serde_json::from_value(value)
+                .map_err(|error| format!("解析抖音扫码进度失败：{error}"))?;
+            Ok(reply.status)
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LoginPollReply {
+    #[serde(default)]
+    status: SparkLoginState,
 }
 
 /// 组装这一轮要发的私信。模型写得出来就用模型的，写不出来用模板。
@@ -499,6 +524,48 @@ mod tests {
         assert!(request.contains("\"target\":\"小明\""), "{request}");
         assert!(request.contains("/send"), "{request}");
         handle.join().expect("桩线程");
+    }
+
+    #[test]
+    fn login_start_parses_qr_and_ttl() {
+        let body = r#"{"session_id":"s-1","qr_base64":"iVBORw0KGgo=","expires_in_seconds":120}"#;
+        let (base, request, handle) = stub_server("200 OK", body);
+        let qr = runtime()
+            .block_on(provider(base).login_start())
+            .expect("二维码应可解析");
+        assert_eq!(qr.session_id, "s-1");
+        assert_eq!(qr.qr_base64, "iVBORw0KGgo=");
+        assert_eq!(qr.expires_in_seconds, 120);
+        let request = request.recv().expect("桩应收到请求");
+        assert!(request.contains("/login/start"), "{request}");
+        handle.join().expect("桩线程");
+    }
+
+    #[test]
+    fn login_poll_maps_each_status() {
+        for (body, expected) in [
+            (
+                r#"{"status":"waiting"}"#,
+                surf::spark::SparkLoginState::Waiting,
+            ),
+            (
+                r#"{"status":"confirmed"}"#,
+                surf::spark::SparkLoginState::Confirmed,
+            ),
+            (
+                r#"{"status":"expired"}"#,
+                surf::spark::SparkLoginState::Expired,
+            ),
+        ] {
+            let (base, request, handle) = stub_server("200 OK", body);
+            let state = runtime()
+                .block_on(provider(base).login_poll("s-1"))
+                .expect("扫码进度应可解析");
+            assert_eq!(state, expected, "响应体 {body}");
+            let request = request.recv().expect("桩应收到请求");
+            assert!(request.contains("\"session_id\":\"s-1\""), "{request}");
+            handle.join().expect("桩线程");
+        }
     }
 
     #[test]

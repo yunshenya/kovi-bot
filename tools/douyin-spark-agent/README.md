@@ -41,6 +41,14 @@ python3 -m venv .venv
 
 这个判定同样依赖页面结构，第一次用请在真账号上确认一次（`probe` 就能看到结果）。
 
+掉登录之后不用再跑 `login`：机器人会调 `/login/start` 拿一张二维码发到你的
+QQ 私聊，扫完在手机上确认即可；它每 3 秒问一次 `/login/poll`，成功后自己
+继续当天那一轮。二维码 120 秒过期，过期了跟芸汐说「续火花」会再发一张。
+
+> 服务是**单线程**的：Playwright 的同步 API 绑定创建它的线程，开线程池会让
+> 浏览器对象在别的线程里被使用。这个 sidecar 只有机器人一个客户端，请求本来
+> 就串行，不需要并发。
+
 ## 二、启动服务
 
 ```bash
@@ -71,6 +79,8 @@ targets = ["小明", "小红"]
 | GET | `/health` | — | `{"ok":true,"logged_in":bool,"browser":"chromium"}` |
 | POST | `/status` | `{"targets":["小明"]}` | `{"logged_in":true,"browser":"chromium","targets":[{"target":"小明","found":true,"spark_days":58,"state":"今天已互动"}]}` |
 | POST | `/send` | `{"messages":[{"target":"小明","text":"早"}],"dry_run":false}` | `{"text":"早","results":[{"target":"小明","ok":true,"skipped":false,"error":null,"spark_days":58}]}` |
+| POST | `/login/start` | `{}` | `{"session_id":"…","qr_base64":"iVBOR…","expires_in_seconds":120}` |
+| POST | `/login/poll` | `{"session_id":"…"}` | `{"status":"waiting"|"confirmed"|"expired"}` |
 
 约定：
 

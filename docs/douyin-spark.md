@@ -16,6 +16,8 @@
 background_once（每 60 秒一拍）                    plugins/model/src/surf_entry.rs
   → plan_daily_renewal(now, hh, mm, jitter, sent_date, retry_at)
   → POST /status   {targets}                        sidecar
+       └ logged_in: false → POST /login/start → 二维码发到主人私聊
+                          → 每 3 秒 POST /login/poll，确认后下一拍继续
   → 模型逐目标写一句（原生工具调用 submit_spark_messages）
        └ 失败 → 模板池 render_template
   → POST /send     {messages}                       sidecar
@@ -48,6 +50,12 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 出现「扫码登录」这类文案，`/status` 就返回 `logged_in: false`。所以 QQ 里的提示
 是「要重新扫码」，不会误报成「没找到会话」。
 
+判到失效之后，机器人不是只发一句提示：它调 `/login/start` 拿一张二维码，
+配一句说明发到主人私聊，然后每 3 秒 `/login/poll` 一次。主人扫码并在手机上
+确认后，状态清零，下一拍继续发当天那一轮。二维码 120 秒过期；两次二维码之间
+至少隔 30 分钟，避免过期后每分钟刷一张。主人也可以在 QQ 里说「续火花」触发
+`dy_spark_login` 再要一张。
+
 ## 4. 去重为什么分两层
 
 - **sidecar** 记 `sent.json`（日期 → 会话名），同一天同一个会话只发一次；
@@ -59,15 +67,17 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 
 ## 5. 权限
 
-`dy_spark_status` 与 `dy_spark_send` 都只在主人私聊可用：消息会以主人自己的
-抖音账号发出，群里任何人能触发就等于把账号交出去。两个工具都不在 tick 回合的
-工具集里。
+`dy_spark_status`、`dy_spark_send`、`dy_spark_login` 都只在主人私聊可用：
+消息会以主人自己的抖音账号发出，而登录二维码**等同于登录凭据**——谁扫到谁就
+能登进这个号。三个工具都不在 tick 回合的工具集里。
 
 ## 6. 排障
 
 | 现象 | 先看 |
 |---|---|
-| 日志里「登录态失效，要重新扫码」 | `state.json` 过期或缺失；sidecar 上重新 `login` 扫码 |
+| 私聊里收到二维码 | 登录态失效，机器人已经替你出了一张；用手机抖音扫，扫完在手机上确认 |
+| 二维码提示过期 | 120 秒没扫完；跟芸汐说「续火花」再要一张（或等下一轮） |
+| 日志里「登录态失效，要重新扫码」 | 二维码没生成出来（sidecar 侧看 `login` 是否可用） |
 | 日志里「sidecar 返回 409」 | 发送时才发现没有登录态；同上 |
 | 日志里「请求 … 失败」 | sidecar 没起、端口不对、token 不匹配 |
 | 「没找到：某某」 | 名字和抖音里的显示名不一致；先在 sidecar 上 `probe 某某` |

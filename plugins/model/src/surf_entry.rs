@@ -78,6 +78,10 @@ struct SparkRuntime {
     retry_at: f64,
     /// 正在跑。后台回合之间不能并发做同一件事。
     running: bool,
+    /// 上一次发登录二维码的时间；用来做冷却，避免每分钟刷一张。
+    login_offered_at: f64,
+    /// 正在等主人扫码。
+    login_polling: bool,
 }
 
 fn with_spark_state<T>(f: impl FnOnce(&mut SparkRuntime) -> T) -> T {
@@ -2142,7 +2146,124 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     });
     let report = spark_report(&outcome, &missing);
     info!("surf: {report}");
-    deliver_spark_report(bot, &report).await;
+    if matches!(&outcome, SparkRound::LoginExpired) {
+        // 掉登录时别只报「要重新扫码」：直接把码发过去，主人扫一下就好。
+        offer_spark_login(bot).await;
+    } else {
+        deliver_spark_report(bot, &report).await;
+    }
+}
+
+/// 两次二维码之间至少隔半小时：过期之后每分钟刷一张，只会让人更不想扫。
+const SPARK_LOGIN_COOLDOWN_MS: f64 = 30.0 * 60.0 * 1000.0;
+/// 轮询间隔。扫码+手机确认通常在十几秒内。
+const SPARK_LOGIN_POLL_MS: u64 = 3_000;
+
+/// 生成二维码并发到主人私聊，然后起一个轮询任务等确认。
+async fn offer_spark_login(bot: Arc<RuntimeBot>) {
+    let Some(provider) = surf::spark::provider() else {
+        return;
+    };
+    let now = now_ms();
+    let (offered_at, polling) =
+        with_spark_state(|state| (state.login_offered_at, state.login_polling));
+    if polling || now - offered_at < SPARK_LOGIN_COOLDOWN_MS {
+        return;
+    }
+    with_spark_state(|state| {
+        state.login_offered_at = now;
+        state.login_polling = true;
+    });
+    let qr = match provider.login_start().await {
+        Ok(qr) => qr,
+        Err(error) => {
+            with_spark_state(|state| state.login_polling = false);
+            warn!("surf: 抖音二维码生成失败: {error}");
+            deliver_spark_report(bot, &format!("抖音登录态失效，二维码也没生成出来：{error}"))
+                .await;
+            return;
+        }
+    };
+    if !deliver_login_qr(Arc::clone(&bot), &qr).await {
+        with_spark_state(|state| state.login_polling = false);
+        return;
+    }
+    kovi::tokio::spawn(poll_spark_login(
+        bot,
+        qr.session_id.clone(),
+        qr.expires_in_seconds,
+    ));
+}
+
+/// 把二维码投到主人私聊。会话没载入时不新建空白状态（会覆盖历史）。
+async fn deliver_login_qr(bot: Arc<RuntimeBot>, qr: &surf::spark::SparkLoginQr) -> bool {
+    let mut slot = session_slot().lock().await;
+    let Some(session) = slot.as_mut() else {
+        warn!("surf: 抖音二维码没有发出：会话未就绪");
+        return false;
+    };
+    let Some(key) = loops::owner_key(&session.host) else {
+        warn!("surf: 抖音二维码没有发出：没配置主人 QQ");
+        return false;
+    };
+    if !session.host.conversations.contains_key(&key) {
+        warn!("surf: 抖音二维码没有发出：主人私聊会话未载入");
+        return false;
+    }
+    let mut port = KoviPort::new(bot);
+    let result =
+        surf::tools::deliver_spark_qr(&mut session.host, &mut port, &key, qr, now_ms()).await;
+    if let Err(error) = &result {
+        warn!("surf: 抖音二维码发送失败: {error}");
+    }
+    if let Err(error) = session.save_background().await {
+        warn!("surf: 抖音二维码落库失败: {error}");
+    }
+    result.is_ok()
+}
+
+/// 等主人扫码。确认之后把状态清掉，下一拍就会继续发今天那一轮。
+async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds: u64) {
+    let Some(provider) = surf::spark::provider() else {
+        with_spark_state(|state| state.login_polling = false);
+        return;
+    };
+    let deadline = now_ms() + (ttl_seconds.max(10) as f64) * 1000.0;
+    let mut failures = 0_u32;
+    loop {
+        if now_ms() > deadline {
+            break;
+        }
+        kovi::tokio::time::sleep(Duration::from_millis(SPARK_LOGIN_POLL_MS)).await;
+        match provider.login_poll(&session_id).await {
+            Ok(surf::spark::SparkLoginState::Confirmed) => {
+                with_spark_state(|state| {
+                    state.login_polling = false;
+                    state.login_offered_at = 0.0;
+                    state.sent_date.clear();
+                    state.retry_at = 0.0;
+                });
+                deliver_spark_report(bot, "抖音登录好了，下一轮我继续发。").await;
+                return;
+            }
+            Ok(surf::spark::SparkLoginState::Expired) => break,
+            Ok(surf::spark::SparkLoginState::Waiting) => {}
+            Err(error) => {
+                failures += 1;
+                warn!("surf: 抖音扫码进度查询失败: {error}");
+                // sidecar 挂了就别一直问到超时，三次够了。
+                if failures >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    with_spark_state(|state| state.login_polling = false);
+    deliver_spark_report(
+        bot,
+        "抖音二维码过期了。需要的话跟我说「续火花」，我再发一张。",
+    )
+    .await;
 }
 
 async fn run_spark_round(

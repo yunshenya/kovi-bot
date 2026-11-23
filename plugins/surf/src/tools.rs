@@ -267,6 +267,17 @@ fn schema_of(name: &str) -> Schema {
             ],
         );
     }
+    if name == crate::spark::SPARK_LOGIN_TOOL {
+        return (
+            "抖音登录态失效时用：让 sidecar 生成一张登录二维码并发到当前私聊，主人用手机抖音扫码确认即可。\
+             已经在登录态时只回一句话，不发图。只允许主人在私聊里用。",
+            &["key", "token"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+            ],
+        );
+    }
     // 这些动作共用同一套参数约定：会话 key/token 必填，坐标校验在 mc_payload 里。
     const KEY_TOKEN: &[&str] = &["key", "token"];
     const KEY_TOKEN_XYZ: &[&str] = &["key", "token", "x", "y", "z"];
@@ -1100,8 +1111,58 @@ async fn deliver_screenshot<Q: QqPort>(
     }
 }
 
+/// 把登录二维码发到当前会话：先一句说明，再一张图。
+///
+/// 图片走 `Outbound::Image`（base64），和 MC 截图同一条投递路径；二维码等同
+/// 登录凭据，调用方必须先确认这是主人的私聊。
+pub async fn deliver_spark_qr<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    key: &str,
+    qr: &crate::spark::SparkLoginQr,
+    now: f64,
+) -> Result<(), String> {
+    let text = format!(
+        "抖音登录态失效了。用手机抖音扫下面这张二维码（{} 秒内有效），扫完在手机上确认；\
+         好了之后跟我说一声「续火花」。",
+        qr.expires_in_seconds
+    );
+    let outcome = deliver_plain(host, qq, key, &text, now).await;
+    if outcome.is_error {
+        return Err(outcome.value.get("error").to_string_or_empty());
+    }
+    let item = crate::qq_port::Outbound::Image {
+        key: key.to_string(),
+        message_id: format!("spark-login-{}", qr.session_id),
+        image_base64: Some(qr.qr_base64.clone()),
+        image_url: None,
+        reply_to: None,
+    };
+    match qq.deliver(&item).await {
+        crate::qq_port::DeliverResult::Sent { .. } => {
+            host.audits.push((
+                "sends",
+                Val::obj()
+                    .with("key", key)
+                    .with("kind", "spark_login_qr")
+                    .with("status", "sent")
+                    .with("detail", format!("session {}", qr.session_id)),
+            ));
+            Ok(())
+        }
+        crate::qq_port::DeliverResult::Failed { error } => Err(error),
+        crate::qq_port::DeliverResult::Unsupported => Err("当前会话不支持发图".to_string()),
+    }
+}
+
 /// 抖音续火花工具。两个都只允许主人私聊——发送会以主人自己的抖音账号发出。
-async fn spark_tool(host: &mut Host, name: &str, args: &Val) -> ToolOutcome {
+async fn spark_tool<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    name: &str,
+    args: &Val,
+    now: f64,
+) -> ToolOutcome {
     let send = name == crate::spark::SPARK_SEND_TOOL;
     let key = match auth(host, args, send) {
         Ok(key) => key,
@@ -1143,6 +1204,37 @@ async fn spark_tool(host: &mut Host, name: &str, args: &Val) -> ToolOutcome {
             }
             Ok(Err(error)) => ToolOutcome::err(format!("抖音状态查询失败：{error}")),
             Err(_) => ToolOutcome::err("抖音状态查询超时（30 秒）"),
+        };
+    }
+    if name == crate::spark::SPARK_LOGIN_TOOL {
+        // 已经登录就不用发码，免得主人白扫一次。
+        match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status()).await {
+            Ok(Ok(status)) if status.logged_in => {
+                return ToolOutcome::ok(Val::from_json(&serde_json::json!({
+                    "logged_in": true,
+                    "message": "抖音登录着，不用扫码。",
+                })));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return ToolOutcome::err(format!("抖音状态查询失败：{error}")),
+            Err(_) => return ToolOutcome::err("抖音状态查询超时（30 秒）"),
+        }
+        let qr =
+            match tokio::time::timeout(std::time::Duration::from_secs(60), provider.login_start())
+                .await
+            {
+                Ok(Ok(qr)) => qr,
+                Ok(Err(error)) => return ToolOutcome::err(format!("二维码生成失败：{error}")),
+                Err(_) => return ToolOutcome::err("二维码生成超时（60 秒）：浏览器可能卡住了"),
+            };
+        return match deliver_spark_qr(host, qq, &key, &qr, now).await {
+            Ok(()) => ToolOutcome::ok(Val::from_json(&serde_json::json!({
+                "delivered": true,
+                "session_id": qr.session_id,
+                "expires_in_seconds": qr.expires_in_seconds,
+                "message": "二维码已发到私聊；扫完在手机上确认，然后跟我说「续火花」。",
+            }))),
+            Err(error) => ToolOutcome::err(format!("二维码已生成，但发送失败：{error}")),
         };
     }
     let raw = args.get("text").to_string_or_empty();
@@ -1694,7 +1786,7 @@ async fn dispatch<Q: QqPort>(
         // 用 is_mc_tool 而不是再列一遍名字：两边各写一份的时候，新加的动作
         // 会「schema 里有、执行时落进 other 分支」，报成看不懂的「工具未启用」。
         mc if crate::mc::is_mc_tool(mc) => mc_tool(host, qq, name, &args).await,
-        spark if crate::spark::is_spark_tool(spark) => spark_tool(host, name, &args).await,
+        spark if crate::spark::is_spark_tool(spark) => spark_tool(host, qq, name, &args, now).await,
         "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
         "qq_reply" => send_reply(host, qq, &args, now).await,
         "qq_send_group_message" | "qq_send_private_message" => {
@@ -9301,7 +9393,7 @@ mod call_mode_tests {
     /// 调用只会反复失败。这条测试盯的就是那个静默兜底。
     #[test]
     fn spark_tools_have_their_own_schema_and_are_offered() {
-        use crate::spark::{SPARK_SEND_TOOL, SPARK_STATUS_TOOL, SPARK_TOOLS};
+        use crate::spark::{SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL, SPARK_TOOLS};
         let specs = tool_specs();
         for name in SPARK_TOOLS {
             assert!(crate::allowlist::is_allowed(name), "{name} 不在白名单里");
@@ -9320,5 +9412,8 @@ mod call_mode_tests {
         );
         let (_, required, _) = schema_of(SPARK_STATUS_TOOL);
         assert!(!required.contains(&"text"), "状态查询不该要求 text");
+        let (_, required, _) = schema_of(SPARK_LOGIN_TOOL);
+        assert!(!required.contains(&"text"), "扫码登录不该要求 text");
+        assert_eq!(required.len(), 2, "扫码登录只要 key/token");
     }
 }

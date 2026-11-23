@@ -23,8 +23,10 @@ use crate::token_guard::DEFAULT_TZ;
 pub const SPARK_STATUS_TOOL: &str = "dy_spark_status";
 /// 发送：给白名单里的会话各发一条私信。
 pub const SPARK_SEND_TOOL: &str = "dy_spark_send";
+/// 登录：让 sidecar 出一张二维码，发到当前私聊。
+pub const SPARK_LOGIN_TOOL: &str = "dy_spark_login";
 
-pub const SPARK_TOOLS: &[&str] = &[SPARK_STATUS_TOOL, SPARK_SEND_TOOL];
+pub const SPARK_TOOLS: &[&str] = &[SPARK_STATUS_TOOL, SPARK_SEND_TOOL, SPARK_LOGIN_TOOL];
 
 /// 默认发送时刻：晚上十点。太早会撞上主人还在用手机，太晚容易跨天。
 pub const DEFAULT_HHMM: &str = "22:00";
@@ -115,6 +117,31 @@ impl SparkSendReport {
 
 /// 一条待发的私信：发给谁、发什么。
 ///
+/// 一次扫码登录的现场：二维码 + 它多久过期。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkLoginQr {
+    pub session_id: String,
+    /// PNG 的 base64（不带 `data:` / `base64://` 前缀）。
+    pub qr_base64: String,
+    /// sidecar 那张码的有效期。轮询按它超时。
+    #[serde(default = "default_login_ttl")]
+    pub expires_in_seconds: u64,
+}
+
+fn default_login_ttl() -> u64 {
+    120
+}
+
+/// 扫码进度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SparkLoginState {
+    #[default]
+    Waiting,
+    Confirmed,
+    Expired,
+}
+
 /// 逐目标传文本而不是「一句话发给所有人」：每天给几个朋友发一模一样的
 /// 内容，既是风控最讨厌的形状，也不像真人。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +158,10 @@ pub trait SparkProvider: Send + Sync {
     fn send<'a>(&'a self, messages: &'a [SparkMessage]) -> SparkFuture<'a, SparkSendReport>;
     /// 配置里的目标名单。工具层用它把「一句话」铺成逐目标的私信。
     fn targets(&self) -> Vec<String>;
+    /// 开一次扫码登录，返回二维码。
+    fn login_start<'a>(&'a self) -> SparkFuture<'a, SparkLoginQr>;
+    /// 问一次扫码进度。
+    fn login_poll<'a>(&'a self, session_id: &'a str) -> SparkFuture<'a, SparkLoginState>;
 }
 
 static PROVIDER: OnceLock<Arc<dyn SparkProvider>> = OnceLock::new();
