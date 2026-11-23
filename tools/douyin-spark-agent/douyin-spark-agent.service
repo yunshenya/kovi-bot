@@ -11,7 +11,8 @@ WorkingDirectory=/opt/douyin-spark/app
 Environment=DOUYIN_SPARK_HOST=127.0.0.1
 Environment=DOUYIN_SPARK_PORT=6096
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/douyin-spark/.cache/ms-playwright
-ExecStart=/opt/douyin-spark/app/.venv/bin/python /opt/douyin-spark/app/agent.py serve
+# 抖音对无头浏览器直接返回「验证码中间页」，所以必须有头 + Xvfb。
+ExecStart=/usr/bin/xvfb-run -a /opt/douyin-spark/app/.venv/bin/python /opt/douyin-spark/app/agent.py serve
 Restart=always
 RestartSec=5
 # 浏览器要写临时目录；其它路径只读。

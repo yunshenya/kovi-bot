@@ -276,7 +276,7 @@ def serve(args: argparse.Namespace) -> None:
     else:
         browser = DouyinBrowser(
             state_file=home / "state.json",
-            headless=not args.headful,
+            headless=args.headless,
             pacing_seconds=(args.pacing_min, args.pacing_max),
         )
     state = AgentState(home, browser, dry_run=args.dry_run)
@@ -318,7 +318,7 @@ def login(args: argparse.Namespace) -> None:
 
 def probe(args: argparse.Namespace) -> None:
     home = home_dir()
-    browser = DouyinBrowser(state_file=home / "state.json", headless=not args.headful)
+    browser = DouyinBrowser(state_file=home / "state.json", headless=args.headless)
     try:
         status = browser.status([args.target])
         print(json.dumps(status, ensure_ascii=False, indent=2))
@@ -328,7 +328,7 @@ def probe(args: argparse.Namespace) -> None:
 
 def send_cli(args: argparse.Namespace) -> None:
     home = home_dir()
-    state = AgentState(home, DouyinBrowser(state_file=home / "state.json", headless=not args.headful))
+    state = AgentState(home, DouyinBrowser(state_file=home / "state.json", headless=args.headless))
     messages = [{"target": target, "text": args.text} for target in args.target]
     try:
         report = state.send(messages, dry_run=args.dry_run)
@@ -343,7 +343,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--port", type=int, default=int(os.environ.get("DOUYIN_SPARK_PORT", DEFAULT_PORT))
     )
-    parser.add_argument("--headful", action="store_true", help="显示浏览器窗口（调试用）")
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="无头运行（抖音会返回验证码中间页；服务器上用 xvfb-run 跑有头）",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只输入不发送")
     parser.add_argument("--mock", action="store_true", help="不开浏览器，用固定数据")
     parser.add_argument("--pacing-min", type=float, default=2.0)

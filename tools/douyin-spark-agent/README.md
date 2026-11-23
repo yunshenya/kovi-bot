@@ -12,18 +12,21 @@
 
 - Python 3.9+
 - Playwright + Chromium
+- **Xvfb**（服务器上必须）：抖音对无头浏览器直接返回「验证码中间页」，
+  无头截图只会得到一张空白页。所以 sidecar 默认**有头**运行，靠 Xvfb 提供显示。
 
 ```bash
+sudo apt-get install -y xvfb
 cd tools/douyin-spark-agent
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m playwright install chromium
+.venv/bin/python -m playwright install --with-deps chromium
 ```
 
 ## 一、扫码登录（只做一次）
 
 ```bash
-.venv/bin/python agent.py login
+xvfb-run -a .venv/bin/python agent.py login   # 服务器上
 ```
 
 浏览器会打开抖音首页，用手机扫码登录，登录完成后回到终端按回车；登录态写到
@@ -52,8 +55,10 @@ QQ 私聊，扫完在手机上确认即可；它每 3 秒问一次 `/login/poll`
 ## 二、启动服务
 
 ```bash
-.venv/bin/python agent.py serve
+xvfb-run -a .venv/bin/python agent.py serve
 ```
+
+（`--headless` 只用于调试；真连抖音时会被拦。）
 
 首次启动会生成 `~/.douyin-spark-agent/api-token`（0600）并打印一次。把这个
 token 交给机器人：
@@ -129,6 +134,8 @@ journalctl -u douyin-spark-agent -f
 
 ## 七、局限（先读这一段）
 
+- **抖音会拦无头浏览器**：无头访问首页会得到「验证码中间页」，二维码是空白。
+  sidecar 因此默认有头，服务器上必须用 Xvfb（systemd 单元里已经写好 `xvfb-run`）。
 - **页面选择器没有在真实账号上验证过。** 仓库里没有可用的抖音账号，所以
   `douyin.py` 里的选择器是按网页版私信的常见结构写的，每个动作都带多个候选和
   一层退路。第一次用之前请先 `probe` / `--dry-run`，确认它找到的是对的人、

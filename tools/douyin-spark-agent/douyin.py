@@ -58,6 +58,15 @@ LOGIN_TEXT_HINTS = ("扫码登录", "验证码登录", "手机号登录", "登�
 # 登录完成判据：抖音扫码并在手机上确认后才会下发这几个 cookie 之一。
 LOGIN_COOKIE_HINTS = ("sessionid", "sid_guard", "uid_tt")
 # 二维码元素。取不到就退回整页截图（用户也能扫）。
+# 登录面板。抖音首页默认不弹；点「登录」之后整块面板出现，二维码在里面。
+# 直接截这块面板，比猜二维码元素稳：面板里的二维码可能是 svg、背景图或
+# 动态渲染的，换一种实现就换一个选择器。
+LOGIN_MODAL_SELECTORS = (
+    "[class*=douyin_login]",
+    "[class*=login-panel]",
+    "[class*=loginPanel]",
+)
+
 LOGIN_QR_SELECTORS = (
     "img[src*='qrcode']",
     "[class*='qrcode'] img",
@@ -147,7 +156,29 @@ class DouyinBrowser:
         from playwright.sync_api import sync_playwright
 
         self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(headless=self.headless)
+        self._browser = self._playwright.chromium.launch(
+            headless=self.headless,
+            args=(
+                # 抖音对无头浏览器的判定很直接：无头直接给「验证码中间页」。
+                # 有头 + Xvfb 才拿得到真正的首页和登录面板。
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ),
+        )
+
+    def _new_context(self, storage_state: str | None):
+        context = self._browser.new_context(
+            storage_state=storage_state,
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1280, "height": 860},
+        )
+        # Playwright 默认 navigator.webdriver = true，抖音会拿它做判定。
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        )
+        return context
 
     def _ensure_page(self):
         if self._page is not None:
@@ -157,12 +188,7 @@ class DouyinBrowser:
                 f"没有登录态：先在能开窗口的机器上运行 `python agent.py login` 生成 {self.state_file}"
             )
         self._ensure_browser()
-        self._context = self._browser.new_context(
-            storage_state=str(self.state_file),
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            viewport={"width": 1280, "height": 860},
-        )
+        self._context = self._new_context(str(self.state_file))
         self._context.set_default_timeout(15_000)
         self._page = self._context.new_page()
         self._page.goto(CHAT_URL, wait_until="domcontentloaded")
@@ -242,14 +268,11 @@ class DouyinBrowser:
 
         self._ensure_browser()
         self._expire_logins()
-        context = self._browser.new_context(
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            viewport={"width": 1280, "height": 860},
-        )
+        context = self._new_context(None)
         page = context.new_page()
         page.set_default_timeout(15_000)
         page.goto("https://www.douyin.com/", wait_until="domcontentloaded")
+        self._open_login_modal(page)
         image = self._capture_qr(page)
         session_id = uuid.uuid4().hex
         self._logins[session_id] = {
@@ -286,9 +309,39 @@ class DouyinBrowser:
             return {"status": "confirmed"}
         return {"status": "waiting"}
 
+    def _open_login_modal(self, page) -> None:
+        """点开「登录」面板。
+
+        用 JS click 而不是 locator.click：点完之后抖音会起一次导航等待，
+        Playwright 的自动等待会卡在那里（实测 5 秒超时，但面板其实已经开了）。
+        """
+        for selector in ("text=登录", "[data-e2e='login-button']"):
+            try:
+                locator = page.locator(selector).first
+                if locator.count() > 0:
+                    locator.evaluate("e => e.click()")
+                    break
+            except Exception:  # noqa: BLE001 - 换下一个候选
+                continue
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            for selector in LOGIN_MODAL_SELECTORS:
+                try:
+                    modal = page.locator(selector).first
+                    if modal.count() > 0 and modal.is_visible():
+                        # 面板出现后二维码还要渲染一两拍。
+                        page.wait_for_timeout(1_500)
+                        return
+                except Exception:  # noqa: BLE001 - 面板还没挂上
+                    continue
+            page.wait_for_timeout(400)
+
     def _capture_qr(self, page) -> bytes:
-        """截二维码：优先截二维码元素，取不到就截整页（用户也能扫）。"""
-        for selector in LOGIN_QR_SELECTORS:
+        """截登录面板：优先面板，其次二维码元素，最后整页。
+
+        截图范围带上了「扫码登录 / 如何扫码」的说明，主人扫之前不用猜。
+        """
+        for selector in (*LOGIN_MODAL_SELECTORS, *LOGIN_QR_SELECTORS):
             try:
                 locator = page.locator(selector).first
                 if locator.count() > 0 and locator.is_visible():
