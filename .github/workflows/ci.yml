@@ -98,6 +98,11 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
+      # 抖音续火花 sidecar 的 HTTP 契约测试：不开浏览器、不需要账号，
+      # 只依赖标准库。没有这一步，tools/ 下的测试会静默腐烂。
+      - name: Run douyin-spark-agent contract tests
+        run: python3 -m unittest discover -s tools/douyin-spark-agent -p 'test_*.py' -v
+
   integration:
     name: Integration and release
     # Pull requests and manual runs. A push to main skips this job.
