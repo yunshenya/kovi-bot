@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use kovi::tokio::sync::Notify;
 
 use kovi::RuntimeBot;
-use kovi::log::{info, warn};
-use surf::inbound::describe_report;
+use kovi::log::{debug, info, warn};
+use surf::inbound::{TurnReport, describe_report};
 use surf::js::Val;
 use surf::loops::{self, PurposeEnd, ReminderEffect};
 use surf::persona::RolePack;
@@ -98,12 +98,42 @@ fn quote_targets_self(segments: &Val, self_id: i64) -> bool {
     })
 }
 
+/// 一条决定进 journal 的级别：常态的 `ingest` 降到 debug，动作留在 info。
+/// 见 [`Decision::is_chatter`]。
+fn log_decision(key: &str, decision: &Decision) {
+    let line = describe(key, decision);
+    if decision.is_chatter() {
+        debug!("{line}");
+    } else {
+        info!("{line}");
+    }
+}
+
+/// 同上，输入换成批窗口/定时器产出的回合报告（会带 `prompt_chars`）。
+fn log_report(report: &TurnReport) {
+    let line = describe_report(report);
+    if report.decision.is_chatter() {
+        debug!("{line}");
+    } else {
+        info!("{line}");
+    }
+}
+
+/// 批窗口收口时，这条报告还要不要补一行。
+///
+/// `Wake` 在 ingest 时已经由 [`log_decision`] 打过一行；收口时同样的决定再打
+/// 一遍，同一次唤醒就会出现两条一模一样的 `wake (…) — decided`。只有收口时被
+/// 改成拦下/丢弃的那几种才是新信息。
+fn pump_report_needs_log(decision: &Decision) -> bool {
+    !matches!(decision, Decision::Wake { .. })
+}
+
 fn fallback_decide(m: &InboundMessage) {
     let d = match fallback_runtime().lock() {
         Ok(mut rt) => rt.on_message(m, now_ms()),
         Err(poisoned) => poisoned.into_inner().on_message(m, now_ms()),
     };
-    info!("{}", describe(&m.key(), &d));
+    log_decision(&m.key(), &d);
 }
 
 async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
@@ -195,7 +225,7 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
             return;
         }
     };
-    info!("{}", describe_report(&report));
+    log_report(&report);
     if session
         .host
         .conversations
@@ -229,7 +259,11 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
             Ok(reports) => reports
                 .into_iter()
                 .filter_map(|report| {
-                    info!("{}", describe_report(&report));
+                    // 这次唤醒在 ingest 时已经打过一行；收口时只有「被改成拦下/
+                    // 丢弃」的那几种才是新信息，别再打第二遍同一个 Wake。
+                    if pump_report_needs_log(&report.decision) {
+                        log_report(&report);
+                    }
                     report.prompt.map(|prompt| (report.key, prompt))
                 })
                 .collect::<Vec<_>>(),
@@ -239,12 +273,9 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
             }
         };
         drop(slot);
+        // 「wake prompt ready」由 `drive_prompt` 统一打一次：批窗口与直呼两条
+        // 路径都会走到那里，先前在这里再打一行，每次唤醒会出现两条一模一样的。
         for (key, prompt) in prompts {
-            info!(
-                "[surf] {} wake prompt ready ({} chars), entering agent loop",
-                key,
-                prompt.chars().count()
-            );
             drive_prompt(Arc::clone(&bot), key, prompt).await;
         }
     });
@@ -1235,16 +1266,43 @@ fn member_display_name(data: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// 主人昵称的缓存：`(QQ, 名字, 解析时刻)`。解析失败也短路 60 秒，免得每条消息
-/// 都去敲一次 NapCat（它不回 action 时 kovi 的调用没有超时）。
+/// 主人昵称的缓存。解析失败也短路，免得每条消息都去敲一次 NapCat（它不回
+/// action 时 kovi 的调用没有超时）。
 const OWNER_NAME_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// 第一次解析失败后多久重试；每连续失败一次翻倍，封顶 [`OWNER_NAME_MISS_MAX_TTL`]。
+///
+/// 2026-11-23：原先固定 60 秒重试一次。NapCat 对 `get_stranger_info` 的失败是
+/// 确定性的（`retcode=1200 Cannot read properties of null (reading 'coreInfo')`），
+/// 一分钟追一次唤不回来，却让 journal 一天多出两千多行 `[Warn] Api return error`
+/// 加两行 `主人昵称：…`。失败就按指数退避，别把「取不到名字」当成每分钟要报的事。
 const OWNER_NAME_MISS_TTL: Duration = Duration::from_secs(60);
+/// 失败重试的上限：名字取不到只是提示词里少一个称呼，半小时后重试足够。
+const OWNER_NAME_MISS_MAX_TTL: Duration = Duration::from_secs(30 * 60);
 
-type OwnerNameCache = StdMutex<Option<(String, Option<String>, Instant)>>;
+/// 一次解析的结果。`misses` 是连续失败次数：成功清零，用来算下次重试的间隔，
+/// 也决定「还是没取到」要不要再写一行（只有第一次进 journal）。
+#[derive(Clone, Debug)]
+struct OwnerNameEntry {
+    qq: String,
+    name: Option<String>,
+    at: Instant,
+    misses: u32,
+}
+
+type OwnerNameCache = StdMutex<Option<OwnerNameEntry>>;
 
 fn owner_name_cache() -> &'static OwnerNameCache {
     static CACHE: OnceLock<OwnerNameCache> = OnceLock::new();
     CACHE.get_or_init(|| StdMutex::new(None))
+}
+
+/// 连续失败 `misses` 次之后，隔多久再试一次。
+fn owner_name_retry_after(misses: u32) -> Duration {
+    // 60s → 2min → 4min → 8min → 16min → 30min（封顶）
+    let factor = 1_u32 << misses.min(5);
+    OWNER_NAME_MISS_TTL
+        .saturating_mul(factor)
+        .min(OWNER_NAME_MISS_MAX_TTL)
 }
 
 /// 取主人（`kovi.conf.toml` 的 `main_admin`）在 QQ 上的名字，让她知道
@@ -1260,18 +1318,24 @@ async fn owner_display_name(
         return None;
     };
     let now = Instant::now();
+    let mut previous_misses = 0;
     if let Ok(cache) = owner_name_cache().lock()
-        && let Some((qq, name, at)) = cache.as_ref()
+        && let Some(entry) = cache.as_ref()
+        && entry.qq == owner_qq
     {
-        let ttl = if name.is_some() {
+        let ttl = if entry.name.is_some() {
             OWNER_NAME_TTL
         } else {
-            OWNER_NAME_MISS_TTL
+            owner_name_retry_after(entry.misses)
         };
-        if qq == owner_qq && now.duration_since(*at) < ttl {
-            return name.clone();
+        if now.duration_since(entry.at) < ttl {
+            return entry.name.clone();
         }
+        previous_misses = entry.misses;
     }
+    // 每次尝试失败时的读数。攒起来，整次尝试只在最后打一行——原来每个失败
+    // 分支各打一行 info，加上 OneBot 自己那条 warn，一次失败要写三行。
+    let mut missed_because = String::new();
     let mut name = None;
     if let Some(group_id) = group_id {
         name = match kovi::tokio::time::timeout(
@@ -1282,22 +1346,22 @@ async fn owner_display_name(
         {
             Ok(Ok(response)) if response.status == "ok" => member_display_name(&response.data),
             Ok(Ok(response)) => {
-                info!(
-                    "[surf] 主人昵称：get_group_member_info status={} {group_id}/{user_id}",
+                missed_because = format!(
+                    "get_group_member_info status={} {group_id}/{user_id}",
                     response.status
                 );
                 None
             }
             Ok(Err(error)) => {
-                info!(
-                    "[surf] 主人昵称：get_group_member_info retcode={} {group_id}/{user_id}",
+                missed_because = format!(
+                    "get_group_member_info retcode={} {group_id}/{user_id}",
                     error.retcode
                 );
                 None
             }
             Err(_) => {
-                info!(
-                    "[surf] 主人昵称：get_group_member_info 超时 {}s {group_id}/{user_id}",
+                missed_because = format!(
+                    "get_group_member_info 超时 {}s {group_id}/{user_id}",
                     AT_LOOKUP_TIMEOUT.as_secs()
                 );
                 None
@@ -1313,36 +1377,49 @@ async fn owner_display_name(
         {
             Ok(Ok(response)) if response.status == "ok" => member_display_name(&response.data),
             Ok(Ok(response)) => {
-                info!(
-                    "[surf] 主人昵称：get_stranger_info status={} {user_id}",
-                    response.status
-                );
+                missed_because = format!("get_stranger_info status={} {user_id}", response.status);
                 None
             }
             Ok(Err(error)) => {
-                info!(
-                    "[surf] 主人昵称：get_stranger_info retcode={} {user_id}",
-                    error.retcode
-                );
+                missed_because = format!("get_stranger_info retcode={} {user_id}", error.retcode);
                 None
             }
             Err(_) => {
-                info!(
-                    "[surf] 主人昵称：get_stranger_info 超时 {}s {user_id}",
+                missed_because = format!(
+                    "get_stranger_info 超时 {}s {user_id}",
                     AT_LOOKUP_TIMEOUT.as_secs()
                 );
                 None
             }
         };
     }
+    let misses = if name.is_some() {
+        0
+    } else {
+        previous_misses.saturating_add(1)
+    };
+    let retry_in = owner_name_retry_after(misses);
     if let Ok(mut cache) = owner_name_cache().lock() {
-        *cache = Some((owner_qq.to_string(), name.clone(), now));
+        *cache = Some(OwnerNameEntry {
+            qq: owner_qq.to_string(),
+            name: name.clone(),
+            at: now,
+            misses,
+        });
     }
     // 成功也要留一行读数：她认不认得出主人，第一件要查的就是「名字取到没有」。
-    // 失败分支各自已有日志，这里只补上成功的一次（缓存命中时不会重复打）。
+    // 失败只在第一次进 journal，之后按退避静默重试，免得同一条确定性失败
+    // 一天写两千行。
     match name.as_deref() {
         Some(name) => info!("[surf] 主人昵称：解析到「{name}」（QQ {owner_qq}）"),
-        None => info!("[surf] 主人昵称：没取到（QQ {owner_qq}），提示词只报 QQ 号"),
+        None if previous_misses == 0 => info!(
+            "[surf] 主人昵称：没取到（QQ {owner_qq}，{missed_because}），{} 秒后再试；提示词只报 QQ 号",
+            retry_in.as_secs()
+        ),
+        None => debug!(
+            "[surf] 主人昵称：还是没取到（QQ {owner_qq}，{missed_because}，第 {misses} 次），{} 秒后再试",
+            retry_in.as_secs()
+        ),
     }
     name
 }
@@ -1969,7 +2046,7 @@ async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
             Ok(reports) => reports
                 .into_iter()
                 .filter_map(|report| {
-                    info!("{}", describe_report(&report));
+                    log_report(&report);
                     report.prompt.map(|prompt| (report.key, prompt))
                 })
                 .collect::<Vec<_>>(),
@@ -2175,5 +2252,58 @@ mod tests {
     fn greeting_context_is_empty_without_recent_messages() {
         let conversation = Val::obj();
         assert!(super::greeting_context(&conversation, "小明", 10).is_empty());
+    }
+
+    /// 同一次唤醒只写一行 `wake (…) — decided`：ingest 时已经打过，批窗口收口
+    /// 不再重复。收口时被改成拦下/丢弃的才是新信息，要留下。
+    ///
+    /// 变异：`pump_report_needs_log` 改成恒 `true`，第一条断言红。
+    #[test]
+    fn a_batched_wake_is_not_logged_twice() {
+        use surf::runtime::Decision;
+        assert!(!super::pump_report_needs_log(&Decision::Wake {
+            reason: "probability".into(),
+        }));
+        assert!(!super::pump_report_needs_log(&Decision::Wake {
+            reason: "followUp".into(),
+        }));
+        assert!(super::pump_report_needs_log(&Decision::Blocked {
+            gate: "tokenGuard",
+            detail: "wake gap".into(),
+        }));
+        assert!(super::pump_report_needs_log(&Decision::Drop {
+            reason: "empty text",
+        }));
+        assert!(super::pump_report_needs_log(&Decision::Ingest));
+    }
+
+    /// 主人昵称解析失败按指数退避重试：60s → 2min → 4min …，封顶 30 分钟。
+    /// NapCat 的 `retcode=1200` 是确定性失败，一分钟追一次只会刷 journal。
+    ///
+    /// 变异：`owner_name_retry_after` 把 `factor` 写死成 1（或去掉 `min`），
+    /// 第二条断言红。
+    #[test]
+    fn owner_name_retries_back_off_after_a_miss() {
+        use std::time::Duration;
+        assert_eq!(
+            super::owner_name_retry_after(0),
+            Duration::from_secs(60),
+            "第一次失败隔一分钟重试"
+        );
+        assert_eq!(
+            super::owner_name_retry_after(1),
+            Duration::from_secs(120),
+            "连续失败要翻倍，不是每分钟敲一次 NapCat"
+        );
+        assert_eq!(super::owner_name_retry_after(2), Duration::from_secs(240));
+        assert_eq!(
+            super::owner_name_retry_after(5),
+            super::OWNER_NAME_MISS_MAX_TTL
+        );
+        assert_eq!(
+            super::owner_name_retry_after(99),
+            super::OWNER_NAME_MISS_MAX_TTL,
+            "退避必须封顶，否则溢出成零间隔"
+        );
     }
 }

@@ -78,6 +78,18 @@ pub enum Decision {
     Held { gate: &'static str, detail: String },
 }
 
+impl Decision {
+    /// 这条决定该不该按 debug 记。
+    ///
+    /// `Ingest` 是「群里有人说了一句、没轮到她」的常态：热闹的群一天上千条，
+    /// 每条写一行 info 会把真正的动作（唤醒 / 被拦 / 丢弃）淹掉。复盘「她为什么
+    /// 没醒」时用 `RUST_LOG=debug` 打开即可。其余几种都是动作，留在 info。
+    #[must_use]
+    pub fn is_chatter(&self) -> bool {
+        matches!(self, Decision::Ingest)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ConvState {
     bootstrap_sent: bool,
@@ -276,6 +288,29 @@ mod tests {
             is_owner: false,
             quote_target_is_self: false,
             sender_blocked: false,
+        }
+    }
+
+    /// 只有 `Ingest` 是常态噪音，其余几种都是要看的动作。
+    /// 变异：`is_chatter` 改成恒 `true`（或恒 `false`），本条红。
+    #[test]
+    fn only_ingest_is_chatter() {
+        assert!(Decision::Ingest.is_chatter());
+        for decision in [
+            Decision::Drop { reason: "self" },
+            Decision::Blocked {
+                gate: "fishGuard",
+                detail: "冷却".into(),
+            },
+            Decision::Wake {
+                reason: "probability".into(),
+            },
+            Decision::Held {
+                gate: "roleMode",
+                detail: "命令".into(),
+            },
+        ] {
+            assert!(!decision.is_chatter(), "{decision:?} 不该按 debug 记");
         }
     }
 
