@@ -309,32 +309,67 @@ class DouyinBrowser:
             return {"status": "confirmed"}
         return {"status": "waiting"}
 
+    def _login_entry(self, page):
+        """页头的「登录」入口。
+
+        **必须精确匹配**：`text=登录` 是子串匹配，会先命中「登录后免费畅享」
+        这类文案，点上去毫无反应——线上就是这样连续失败了几轮。
+        """
+        for locator in (
+            page.get_by_text("登录", exact=True),
+            page.locator("[data-e2e='login-button']"),
+            page.get_by_role("button", name="登录", exact=True),
+        ):
+            try:
+                first = locator.first
+                if first.count() > 0 and first.is_visible():
+                    return first
+            except Exception:  # noqa: BLE001 - 换下一个候选
+                continue
+        return None
+
     def _open_login_modal(self, page) -> None:
         """点开「登录」面板。
 
-        用 JS click 而不是 locator.click：点完之后抖音会起一次导航等待，
-        Playwright 的自动等待会卡在那里（实测 5 秒超时，但面板其实已经开了）。
+        三个坑：
+        1. `domcontentloaded` 时页头还没渲染，先给页面 3 秒稳定，再等入口可见；
+        2. `text=登录` 是子串匹配，会点到「登录后免费畅享」那种文案，必须精确匹配；
+        3. 用 JS click 而不是 locator.click：点完之后抖音会起一次导航等待，
+           Playwright 的自动等待会卡在那里（实测 5 秒超时，但面板其实已经开了）。
         """
-        for selector in ("text=登录", "[data-e2e='login-button']"):
-            try:
-                locator = page.locator(selector).first
-                if locator.count() > 0:
-                    locator.evaluate("e => e.click()")
-                    break
-            except Exception:  # noqa: BLE001 - 换下一个候选
-                continue
+        page.wait_for_timeout(3_000)
+        entry = None
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            for selector in LOGIN_MODAL_SELECTORS:
-                try:
-                    modal = page.locator(selector).first
-                    if modal.count() > 0 and modal.is_visible():
-                        # 面板出现后二维码还要渲染一两拍。
-                        page.wait_for_timeout(1_500)
-                        return
-                except Exception:  # noqa: BLE001 - 面板还没挂上
-                    continue
+            entry = self._login_entry(page)
+            if entry is not None:
+                break
             page.wait_for_timeout(400)
+
+        # 点两次的机会：偶尔第一次点在了还没挂好的节点上。
+        for _ in range(2):
+            if self._login_modal_visible(page):
+                break
+            if entry is not None:
+                try:
+                    entry.evaluate("e => e.click()")
+                except Exception:  # noqa: BLE001 - 节点被重渲染掉了
+                    pass
+            page.wait_for_timeout(1_500)
+
+        if self._login_modal_visible(page):
+            # 面板出现后二维码还要渲染一两拍。
+            page.wait_for_timeout(2_000)
+
+    def _login_modal_visible(self, page) -> bool:
+        for selector in LOGIN_MODAL_SELECTORS:
+            try:
+                modal = page.locator(selector).first
+                if modal.count() > 0 and modal.is_visible():
+                    return True
+            except Exception:  # noqa: BLE001 - 面板还没挂上
+                continue
+        return False
 
     def _capture_qr(self, page) -> bytes:
         """截登录面板：优先面板，其次二维码元素，最后整页。
