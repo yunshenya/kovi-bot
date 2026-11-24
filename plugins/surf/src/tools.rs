@@ -1358,6 +1358,15 @@ async fn spark_tool<Q: QqPort>(
     .await
     {
         Ok(Ok(report)) => {
+            // 工具路径的发送也要记进进程内状态：否则 dy_spark_status 会说
+            // 「今天还没发过」，模型就会把 sidecar 的当日去重猜成别的原因。
+            if report.sent() + report.skipped() > 0 {
+                let stamp = crate::spark::local_date_key(now);
+                crate::spark::with_runtime(|state| {
+                    state.sent_date = stamp;
+                    state.retry_at = 0.0;
+                });
+            }
             let payload = serde_json::json!({
                 "summary": crate::spark::summarize(&report),
                 "sent": report.sent(),

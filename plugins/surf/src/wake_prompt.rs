@@ -748,7 +748,8 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
      - 主人问「我有哪些抖音好友 / 点亮到几了」：调 dy_spark_friends；要发给某个\
      好友时说「给某某发」，dy_spark_send 带上 target，只发那一个。\n\
      - dy_spark_send 的返回就是结果：发了、跳过、失败都要在 QQ 里回一句，不要静默\
-     结束；跳过就说「今天已经发过了」，不要改口说发不出去。\n\
+     结束。skipped=true 的唯一解释就是「今天已经发过了」，直接这么说；不要猜\
+     「没点亮 / 被限制 / 发不出去」。\n\
      - 名单为空但主人说「续火花」：先 dy_spark_friends，把会话名作为 target 传给\
      dy_spark_send；不要因为 status 里 targets 为空就说发不出去。\n\
      - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
