@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -392,9 +393,8 @@ class DouyinBrowser:
                     pass
             page.wait_for_timeout(1_500)
 
-        if self._login_modal_visible(page):
-            # 面板出现后二维码还要渲染一两拍。
-            page.wait_for_timeout(2_000)
+        # 面板出现后二维码还要 8~10 秒才加载（先显示 logo 占位），
+        # 这里不再傻等固定时长，交给 `_wait_for_qr_data` 盯着。
 
     def _login_modal_visible(self, page) -> bool:
         for selector in LOGIN_MODAL_SELECTORS:
@@ -407,10 +407,19 @@ class DouyinBrowser:
         return False
 
     def _capture_qr(self, page) -> bytes:
-        """截登录面板：优先面板，其次二维码元素，最后整页。
+        """取二维码：等它真正加载出来，再拿 512×512 的原图。
 
-        截图范围带上了「扫码登录 / 如何扫码」的说明，主人扫之前不用猜。
+        坑：面板刚出现时二维码位置只有一个 logo 占位，真实二维码要 8~10 秒
+        才以 `data:image/png` 的形式挂进来。之前等 2 秒就截面板，发出去的是
+        空白占位图。这里直接读 `img.src` 的 data URL，比截 178px 的显示尺寸清楚。
         """
+        data_url = self._wait_for_qr_data(page, timeout_seconds=15)
+        if data_url is not None:
+            try:
+                return base64.b64decode(data_url.split(",", 1)[1])
+            except (IndexError, ValueError):
+                pass
+        # 退化路径：面板截图（带扫码说明），再退到整页。
         for selector in (*LOGIN_MODAL_SELECTORS, *LOGIN_QR_SELECTORS):
             try:
                 locator = page.locator(selector).first
@@ -419,6 +428,31 @@ class DouyinBrowser:
             except Exception:  # noqa: BLE001 - 元素不可截图就换下一个
                 continue
         return page.screenshot()
+
+    def _wait_for_qr_data(self, page, timeout_seconds: float) -> str | None:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                data_url = page.evaluate(
+                    """() => {
+                      const modal = document.querySelector('[class*=douyin_login]');
+                      if (!modal) return null;
+                      for (const img of modal.querySelectorAll('img')) {
+                        const src = img.currentSrc || img.src || '';
+                        if (src.startsWith('data:image/')
+                            && img.naturalWidth >= 200 && img.clientWidth >= 120) {
+                          return src;
+                        }
+                      }
+                      return null;
+                    }"""
+                )
+            except Exception:  # noqa: BLE001 - 页面正在重渲染
+                data_url = None
+            if data_url:
+                return data_url
+            page.wait_for_timeout(500)
+        return None
 
     def _expire_logins(self) -> None:
         """清掉超时未扫的登录现场，避免 context 越积越多。"""
