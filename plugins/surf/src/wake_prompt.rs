@@ -737,9 +737,8 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
     if !installed {
         return "";
     }
-    "【抖音续火花】每天到点（以 dy_spark_status 返回的 send_hhmm 为准）有一个后台任务，\
-     用主人自己的抖音号给名单里的几个人各发一条私信；那不是我聊天时发的，但发出去的\
-     话会记在对话历史里。\n\
+    "【抖音续火花】你每天会用主人的抖音号给名单里的几个熟人各发一句私信，把火花续上；\
+     到点前后系统会按你定的时间替你发出去（话按你的语气写），发出去的话会记在对话历史里。\n\
      - 被问「今天续了吗 / 发了吗」：先调 dy_spark_status 看 runtime.sent_today 和\
      runtime.last_result，不要凭印象答。\n\
      - 主人说「续火花」：先查状态；没登录就调 dy_spark_login 把二维码发给他，登录着就\

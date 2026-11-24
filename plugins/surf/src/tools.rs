@@ -249,7 +249,7 @@ fn schema_of(name: &str) -> Schema {
     }
     if name == crate::schedule::SCHEDULE_TOOL {
         return (
-            "查看/修改每天自动跑的定时任务（早安与抖音续火花）。\
+            "查看/调整你每天的安排（早安与抖音续火花）。\
              action=list 看当前时刻、下次触发和续火花的自动发送名单；\
              set_daily 改「以后每天」的时刻（task + hhmm）；\
              set_once 只改某一天那一次（task + hhmm，date 省略=明天）；\
@@ -1474,7 +1474,7 @@ fn schedule_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         Err(err) => return err,
     };
     if !host.owner_private(&key) {
-        return ToolOutcome::err("定时任务只能由主人在私聊里改：它会改掉每天自动跑的时刻和名单");
+        return ToolOutcome::err("这些安排只能由主人在私聊里改：它会改掉每天自动跑的时刻和名单");
     }
     let message = match apply_schedule_action(host, args, now) {
         Ok(message) => message,
@@ -1492,7 +1492,7 @@ fn apply_schedule_action(host: &mut Host, args: &Val, now: f64) -> Result<String
     let action = args.get("action").to_string_or_empty();
     let action = action.trim();
     match action {
-        "list" => Ok("下面是现在的定时任务；next_run 是下一次真正会跑的时刻。".into()),
+        "list" => Ok("下面是现在的安排；next_run 是下一次真正会跑的时刻。".into()),
         "set_daily" => {
             let task = require_schedule_task(args)?;
             let hhmm = require_hhmm(args)?;
@@ -1710,7 +1710,7 @@ fn require_schedule_task(args: &Val) -> Result<String, ToolOutcome> {
     }
     if !crate::schedule::is_task(&task) {
         return Err(ToolOutcome::err(format!(
-            "没有这个定时任务：「{task}」；只有 douyin_spark 和 morning_greeting"
+            "没有这个安排：「{task}」；只有 douyin_spark 和 morning_greeting"
         )));
     }
     Ok(task)

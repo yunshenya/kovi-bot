@@ -463,14 +463,15 @@ pub fn prompt_line(has_spark: bool, greetings_enabled: bool) -> &'static str {
     if !has_spark && !greetings_enabled {
         return "";
     }
-    "【定时任务】早安和抖音续火花各有一个每天自动跑的后台任务。被问「几点发 / 明天什么时候」时调 \
-     scheduled_tasks，以返回的 next_run 为准；不要凭印象答，也不要说「看看配置里那个点」。\n\
-     - 主人说得模糊（「早点」「别太晚」「那会儿我在忙」）：自己挑一个具体时刻（续火花挑 \
-     20:00–23:00、早安挑 06:00–09:00），用 set_daily 或 set_once 改好，然后回一句改成了几点；\
-     不要反问「几点」。\n\
-     - 他说「今天别发」用 skip，「这周先别发」用 pause（N 天），说恢复用 resume。\n\
-     - 名单只按他点名加减（add_target / remove_target）；不要自己加人——那是用他的号给\
-     别人发私信。\n\n"
+    "【你每天的安排】你每天会做两件事：晚上给名单里的人续火花，早上叫主人起床。时间是按你的习惯\
+     定的，不是任务——觉得不合适就自己改（set_daily 改以后每天、set_once 只改某一天）；今天\
+     不想发就 skip，这几天不想发就 pause，想恢复就 resume。他说得模糊（「早点」「别太晚」\
+     「那会儿我在忙」）就按你的判断定个具体时间（想想他最近几点睡、今天说没说累，别只挑整点），\
+     不要反问「几点」。改完不用汇报，聊到相关的\
+     话顺口提一句就行；被问「几点发」时调 scheduled_tasks 看 next_run，别凭印象，也别说\
+     「配置里那个点」。\
+     名单只按主人点名加减（add_target / remove_target）；不要自己加人——那是用他的号给别人发\
+     私信。\n\n"
 }
 
 #[cfg(test)]
@@ -641,8 +642,9 @@ mod tests {
         assert!(prompt_line(false, true).contains("scheduled_tasks"));
     }
 
-    /// 自主边界写在提示词里：模糊偏好自己定时、不许自己加人。
-    /// 变异：删掉「不要自己加人」那一句 ⇒ 本条红。
+    /// 自主边界写在提示词里：模糊偏好自己定时、不许自己加人；而且不能把这件事
+    /// 说成「定时任务」或排成时段表——那股助理味正是要消掉的东西。
+    /// 变异：把「顺口」改成「必须汇报」、或把标题写回「定时任务」⇒ 本条红。
     #[test]
     fn the_prompt_allows_a_time_choice_but_not_new_recipients() {
         let line = prompt_line(true, true);
@@ -650,5 +652,14 @@ mod tests {
         assert!(line.contains("skip"), "{line}");
         assert!(line.contains("pause"), "{line}");
         assert!(line.contains("不要自己加人"), "{line}");
+        assert!(
+            line.contains("顺口"),
+            "只要求顺口提一句，不逼她汇报：{line}"
+        );
+        assert!(!line.contains("定时任务"), "别让她把这件事当成任务：{line}");
+        assert!(
+            !line.contains("20:00–23:00"),
+            "别把时段写成规则表，让她按当天的情况判断：{line}"
+        );
     }
 }
