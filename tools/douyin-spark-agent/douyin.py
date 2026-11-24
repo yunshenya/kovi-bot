@@ -312,7 +312,9 @@ class DouyinBrowser:
         import uuid
 
         self._ensure_browser()
-        self._expire_logins()
+        # 新码就是最新意图：旧会话的页面全部关掉，既省资源也避免二维码
+        # 因为多个页面抢渲染而迟迟加载不出来。
+        self._close_all_logins()
         context = self._new_context(None)
         page = context.new_page()
         page.set_default_timeout(15_000)
@@ -350,6 +352,10 @@ class DouyinBrowser:
         if names != session.get("cookies"):
             session["cookies"] = names
             print(f"[login] {session_id[:8]} cookies={names}", flush=True)
+        modal = self._login_modal_text(session)
+        if modal != session.get("modal"):
+            session["modal"] = modal
+            print(f"[login] {session_id[:8]} 面板={modal!r}", flush=True)
         if self._session_has_login(session):
             print(f"[login] {session_id[:8]} 确认登录，写入 state.json", flush=True)
             self._persist_login(session)
@@ -364,6 +370,21 @@ class DouyinBrowser:
             return session["context"].cookies()
         except Exception:  # noqa: BLE001 - context 已关闭
             return []
+
+    def _login_modal_text(self, session) -> str:
+        page = session.get("page")
+        if page is None:
+            return ""
+        try:
+            text = page.evaluate(
+                """() => {
+                  const m = document.querySelector('[class*=douyin_login]');
+                  return m ? (m.innerText || '').slice(0, 120) : '';
+                }"""
+            )
+        except Exception:  # noqa: BLE001 - 页面正在重渲染
+            return ""
+        return (text or "").strip()
 
     def peek_logins(self) -> list[dict[str, Any]]:
         """调试用：看看每个登录会话里现在有哪些 cookie、页面停在哪。"""
@@ -382,6 +403,7 @@ class DouyinBrowser:
                     "cookies": names,
                     "logged_in": self._session_has_login(session),
                     "url": page.url if page is not None else "",
+                    "modal": self._login_modal_text(session),
                 }
             )
         return rows
@@ -454,21 +476,14 @@ class DouyinBrowser:
         才以 `data:image/png` 的形式挂进来。之前等 2 秒就截面板，发出去的是
         空白占位图。这里直接读 `img.src` 的 data URL，比截 178px 的显示尺寸清楚。
         """
-        data_url = self._wait_for_qr_data(page, timeout_seconds=15)
-        if data_url is not None:
-            try:
-                return base64.b64decode(data_url.split(",", 1)[1])
-            except (IndexError, ValueError):
-                pass
-        # 退化路径：面板截图（带扫码说明），再退到整页。
-        for selector in (*LOGIN_MODAL_SELECTORS, *LOGIN_QR_SELECTORS):
-            try:
-                locator = page.locator(selector).first
-                if locator.count() > 0 and locator.is_visible():
-                    return locator.screenshot()
-            except Exception:  # noqa: BLE001 - 元素不可截图就换下一个
-                continue
-        return page.screenshot()
+        data_url = self._wait_for_qr_data(page, timeout_seconds=25)
+        if data_url is None:
+            # 宁可不发，也不要把占位 logo 当成二维码发出去。
+            raise RuntimeError("二维码没加载出来（抖音登录面板只有占位图），稍后再试")
+        try:
+            return base64.b64decode(data_url.split(",", 1)[1])
+        except (IndexError, ValueError) as error:
+            raise RuntimeError(f"二维码图片解不开：{error}") from error
 
     def _wait_for_qr_data(self, page, timeout_seconds: float) -> str | None:
         deadline = time.monotonic() + timeout_seconds
@@ -502,6 +517,10 @@ class DouyinBrowser:
             if now - session["started"] > LOGIN_TTL_SECONDS:
                 self._close_login(session_id)
 
+    def _close_all_logins(self) -> None:
+        for session_id in list(self._logins):
+            self._close_login(session_id)
+
     def _close_login(self, session_id: str) -> None:
         session = self._logins.pop(session_id, None)
         if session is None:
@@ -534,7 +553,6 @@ class DouyinBrowser:
                 entry["state"] = f"读取失败：{error}"
             out.append(entry)
             time.sleep(random.uniform(0.8, 1.6))
-        del page
         return {"logged_in": True, "browser": self.name, "targets": out}
 
     def send(
@@ -575,7 +593,7 @@ class DouyinBrowser:
     # ── 页面细节 ────────────────────────────────────────────────────────
 
     def _open_chat(self, target: str) -> None:
-        page = self._ensure_page()
+        self._ensure_page()
         box = self._first(SEARCH_INPUTS)
         if box is None:
             raise ChatNotFound("页面上没有搜索框（可能没进到私信页，或登录态已失效）")

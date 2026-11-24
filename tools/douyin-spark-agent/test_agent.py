@@ -212,6 +212,19 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(payload["results"][1]["skipped"])
 
 
+class StatusPathTest(unittest.TestCase):
+    """登录之后的只读路径不能因为一个未定义变量就 500。"""
+
+    def test_status_with_no_targets_does_not_touch_an_undefined_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = DouyinBrowser(state_file=Path(tmp) / "state.json", headless=True)
+            browser._require_login = lambda: None  # 不真的开浏览器
+            self.assertEqual(
+                browser.status([]),
+                {"logged_in": True, "browser": "chromium", "targets": []},
+            )
+
+
 class HarvestTest(unittest.TestCase):
     """扫码结果不能只活在内存里：没有轮询者时也要能落盘。"""
 
