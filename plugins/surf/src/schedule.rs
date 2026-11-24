@@ -54,6 +54,10 @@ pub struct TaskOverride {
     pub next_at: f64,
     /// 续火花的自动发送名单。`None` 表示不覆盖；`Some([])` 表示明确不发。
     pub targets: Option<Vec<String>>,
+    /// 跳过哪一天的本地日期（`YYYY-MM-DD`）；空串表示没有。
+    pub skip_date: String,
+    /// 暂停到哪个时刻（毫秒）；`0.0` 表示没有。到点自动恢复，不会卡死。
+    pub paused_until: f64,
 }
 
 /// 两个任务的全部覆盖。缺省即「全部沿用配置」。
@@ -94,6 +98,23 @@ impl ScheduleBook {
         self.tasks
             .get(task)
             .map(|item| item.next_at)
+            .filter(|value| *value > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    /// 要跳过的那一天（`YYYY-MM-DD`）；空串表示没有。
+    pub fn skip_date(&self, task: &str) -> &str {
+        self.tasks
+            .get(task)
+            .map(|item| item.skip_date.as_str())
+            .unwrap_or("")
+    }
+
+    /// 暂停到的时刻；`0.0` 表示没有。
+    pub fn paused_until(&self, task: &str) -> f64 {
+        self.tasks
+            .get(task)
+            .map(|item| item.paused_until)
             .filter(|value| *value > 0.0)
             .unwrap_or(0.0)
     }
@@ -143,6 +164,40 @@ impl ScheduleBook {
         };
         let changed = item.next_at > 0.0;
         item.next_at = 0.0;
+        changed
+    }
+
+    /// 记下「跳过哪一天」。日期由调用方校验/归一化。
+    pub fn set_skip(&mut self, task: &str, date: &str) {
+        self.tasks.entry(task.to_string()).or_default().skip_date = date.to_string();
+    }
+
+    pub fn clear_skip(&mut self, task: &str) -> bool {
+        let Some(item) = self.tasks.get_mut(task) else {
+            return false;
+        };
+        let changed = !item.skip_date.is_empty();
+        item.skip_date.clear();
+        changed
+    }
+
+    pub fn set_pause_until(&mut self, task: &str, at: f64) {
+        self.tasks.entry(task.to_string()).or_default().paused_until = at;
+    }
+
+    pub fn clear_pause(&mut self, task: &str) -> bool {
+        let Some(item) = self.tasks.get_mut(task) else {
+            return false;
+        };
+        let changed = item.paused_until > 0.0;
+        item.paused_until = 0.0;
+        changed
+    }
+
+    /// 恢复：取消暂停和跳过。返回是否有改动。
+    pub fn resume(&mut self, task: &str) -> bool {
+        let mut changed = self.clear_pause(task);
+        changed |= self.clear_skip(task);
         changed
     }
 
@@ -216,12 +271,25 @@ impl ScheduleBook {
         Ok(targets)
     }
 
-    /// 落库前的清理：丢掉昨天以前的一次性时刻。返回是否有改动。
+    /// 落库前的清理：昨天的跳过、已经到点的暂停、更早的一次性时刻。
+    /// 返回是否有改动。
     pub fn prune(&mut self, now: f64) -> bool {
         let tasks: Vec<String> = self.tasks.keys().cloned().collect();
+        let today = local_date_key(now);
         let mut changed = false;
         for task in tasks {
             changed |= self.clear_stale_one_off(&task, now);
+            let stale_skip = {
+                let date = self.skip_date(&task);
+                !date.is_empty() && date < today.as_str()
+            };
+            if stale_skip {
+                changed |= self.clear_skip(&task);
+            }
+            let paused = self.paused_until(&task);
+            if paused > 0.0 && paused <= now {
+                changed |= self.clear_pause(&task);
+            }
         }
         changed
     }
@@ -291,6 +359,27 @@ pub fn local_day(now: f64) -> NaiveDate {
 /// 明天的日期键。`set_once` 省略 date 时用它。
 pub fn tomorrow_date_key(now: f64) -> String {
     local_date_key(now + 24.0 * 60.0 * 60.0 * 1000.0)
+}
+
+/// `days` 天后那一天的本地 00:00。`pause` 用它：暂停 3 天 = 到第 3 天结束为止，
+/// 第 4 天零点恢复。
+pub fn day_start_after(now: f64, days: u32) -> f64 {
+    let day = local_day(now) + chrono::Duration::days(i64::from(days));
+    ms_on(day, 0, 0)
+}
+
+/// 校验「跳过哪一天」：今天到一周之内（更长用 pause）。返回归一化的日期键。
+pub fn validate_skip_date(now: f64, date: &str) -> Result<String, String> {
+    let day = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+        .map_err(|_| "日期格式应为 YYYY-MM-DD（例如 2026-11-24）".to_string())?;
+    let today = local_day(now);
+    if day < today {
+        return Err(format!("{} 已经过去了", day));
+    }
+    if day > today + chrono::Duration::days(7) {
+        return Err("跳过只支持一周之内；更长时间用 pause（暂停 N 天）".to_string());
+    }
+    Ok(day.format("%Y-%m-%d").to_string())
 }
 
 /// 今天的目标时刻。
@@ -374,9 +463,14 @@ pub fn prompt_line(has_spark: bool, greetings_enabled: bool) -> &'static str {
     if !has_spark && !greetings_enabled {
         return "";
     }
-    "【定时任务】早安和抖音续火花各有一个每天自动跑的后台任务。被问「几点发 / 明天什么时候」、\
-     要改时刻、要改每天自动发给谁时，调 scheduled_tasks，以它返回的 next_run 为准；不要凭印象答，\
-     也不要说「看看配置里那个点」。只改下一次用 set_once（默认明天），改以后每天都用 set_daily。\n\n"
+    "【定时任务】早安和抖音续火花各有一个每天自动跑的后台任务。被问「几点发 / 明天什么时候」时调 \
+     scheduled_tasks，以返回的 next_run 为准；不要凭印象答，也不要说「看看配置里那个点」。\n\
+     - 主人说得模糊（「早点」「别太晚」「那会儿我在忙」）：自己挑一个具体时刻（续火花挑 \
+     20:00–23:00、早安挑 06:00–09:00），用 set_daily 或 set_once 改好，然后回一句改成了几点；\
+     不要反问「几点」。\n\
+     - 他说「今天别发」用 skip，「这周先别发」用 pause（N 天），说恢复用 resume。\n\
+     - 名单只按他点名加减（add_target / remove_target）；不要自己加人——那是用他的号给\
+     别人发私信。\n\n"
 }
 
 #[cfg(test)]
@@ -491,6 +585,47 @@ mod tests {
     }
 
     #[test]
+    fn skip_and_pause_clear_themselves_when_they_expire() {
+        let now = at(24, 14, 0);
+        let mut book = ScheduleBook::default();
+        book.set_skip(SPARK_TASK, "2026-11-24");
+        assert!(!book.prune(now), "今天还没过完，跳过不能清");
+        assert_eq!(book.skip_date(SPARK_TASK), "2026-11-24");
+
+        let three_days = day_start_after(now, 3);
+        book.set_pause_until(GREETING_TASK, three_days);
+        assert!(book.paused_until(GREETING_TASK) > now);
+        assert!(!book.prune(now), "暂停没到点不能清");
+
+        assert!(
+            book.prune(now + 24.0 * 60.0 * 60.0 * 1000.0),
+            "第二天的跳过要清掉"
+        );
+        assert_eq!(book.skip_date(SPARK_TASK), "");
+        assert!(book.prune(three_days), "暂停到点要自动清掉");
+        assert_eq!(book.paused_until(GREETING_TASK), 0.0);
+
+        book.set_skip(SPARK_TASK, "2026-11-25");
+        book.set_pause_until(SPARK_TASK, three_days);
+        assert!(book.resume(SPARK_TASK), "resume 要把两者都清掉");
+        assert_eq!(book.skip_date(SPARK_TASK), "");
+        assert_eq!(book.paused_until(SPARK_TASK), 0.0);
+        assert!(!book.resume(SPARK_TASK), "没有可恢复的就不算改动");
+    }
+
+    #[test]
+    fn a_skip_date_is_limited_to_the_coming_week() {
+        let now = at(24, 14, 0);
+        assert_eq!(
+            validate_skip_date(now, " 2026-11-24 ").as_deref(),
+            Ok("2026-11-24")
+        );
+        assert!(validate_skip_date(now, "2026-11-23").is_err(), "过去的日期");
+        assert!(validate_skip_date(now, "2026-12-02").is_err(), "超过一周");
+        assert!(validate_skip_date(now, "明天").is_err(), "非日期格式");
+    }
+
+    #[test]
     fn once_at_rejects_dates_in_the_past_and_times_already_gone() {
         let now = at(24, 14, 0);
         assert!(once_at(now, "2026-11-23", "09:00").is_err());
@@ -504,5 +639,16 @@ mod tests {
         assert!(prompt_line(false, false).is_empty());
         assert!(prompt_line(true, true).contains("scheduled_tasks"));
         assert!(prompt_line(false, true).contains("scheduled_tasks"));
+    }
+
+    /// 自主边界写在提示词里：模糊偏好自己定时、不许自己加人。
+    /// 变异：删掉「不要自己加人」那一句 ⇒ 本条红。
+    #[test]
+    fn the_prompt_allows_a_time_choice_but_not_new_recipients() {
+        let line = prompt_line(true, true);
+        assert!(line.contains("不要反问"), "{line}");
+        assert!(line.contains("skip"), "{line}");
+        assert!(line.contains("pause"), "{line}");
+        assert!(line.contains("不要自己加人"), "{line}");
     }
 }

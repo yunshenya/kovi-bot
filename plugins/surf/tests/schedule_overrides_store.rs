@@ -26,6 +26,8 @@ async fn schedule_overrides_round_trip() {
     book.set_daily(SPARK_TASK, "21:30").expect("daily");
     book.set_once(GREETING_TASK, 1_796_000_000_000.0);
     book.add_target(&[], "未定格的回忆").expect("target");
+    book.set_skip(SPARK_TASK, "2026-11-25");
+    book.set_pause_until(GREETING_TASK, 1_797_000_000_000.0);
     pg::schedule::store(&db.pool, &book).await.expect("store");
 
     let loaded = pg::schedule::load(&db.pool).await.expect("load");
@@ -35,6 +37,8 @@ async fn schedule_overrides_round_trip() {
         "每日覆盖要能读回来"
     );
     assert_eq!(loaded.one_off(GREETING_TASK), 1_796_000_000_000.0);
+    assert_eq!(loaded.skip_date(SPARK_TASK), "2026-11-25");
+    assert_eq!(loaded.paused_until(GREETING_TASK), 1_797_000_000_000.0);
     assert_eq!(
         loaded.targets(&[]),
         vec!["未定格的回忆".to_string()],
@@ -55,6 +59,8 @@ async fn schedule_overrides_round_trip() {
     assert!(loaded.targets(&["甲".to_string()]).is_empty());
 
     let mut cleared = loaded.clone();
+    assert!(cleared.resume(GREETING_TASK));
+    assert_eq!(cleared.paused_until(GREETING_TASK), 0.0);
     assert!(cleared.clear_targets());
     pg::schedule::store(&db.pool, &cleared)
         .await

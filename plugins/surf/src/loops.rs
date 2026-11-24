@@ -1127,13 +1127,18 @@ pub fn plan_greeting(host: &mut Host, now: f64) -> Option<GreetingDelivery> {
     let (hh, mm, text) = greeting::parse_greeting_time(&daily);
     let sent = greeting::sent_today(&host.greeting_sent_date, now);
     let one_off = host.schedules.one_off(crate::schedule::GREETING_TASK);
+    let today = crate::schedule::local_date_key(now);
     let plan = greeting::plan_morning_greeting_at(
         now,
-        hh,
-        mm,
-        sent,
-        host.greeting_retry_delay_ms,
-        one_off,
+        &greeting::GreetingRenewal {
+            hh,
+            mm,
+            sent_today: sent,
+            retry_delay_ms: host.greeting_retry_delay_ms,
+            one_off,
+            skip_today: host.schedules.skip_date(crate::schedule::GREETING_TASK) == today,
+            paused_until: host.schedules.paused_until(crate::schedule::GREETING_TASK),
+        },
     );
     let due = match plan.mode {
         GreetingMode::Catchup | GreetingMode::Retry => true,

@@ -463,6 +463,8 @@ pub fn plan_daily_renewal(
         sent_today,
         retry_at,
         one_off: 0.0,
+        skip_today: false,
+        paused_until: 0.0,
     };
     plan_with(now, &input, jitter_ms, jitter_ms)
 }
@@ -481,6 +483,10 @@ pub struct DailyRenewal {
     /// 一次性时刻（毫秒），`0.0` = 没有。它只覆盖自己那一天，也不再叠加
     /// 抖动——主人点名了「九点」就不该被随机推到九点十几分。
     pub one_off: f64,
+    /// 今天这一天跳过（主人说「今天别发」）。
+    pub skip_today: bool,
+    /// 暂停到这个时刻（毫秒），`0.0` = 没有。到点自动恢复。
+    pub paused_until: f64,
 }
 
 /// 和 [`plan_daily_renewal`] 一样，但抖动按**各自那天**的日期键计算。
@@ -502,6 +508,34 @@ fn plan_with(
     today_jitter_ms: i64,
     tomorrow_jitter_ms: i64,
 ) -> SparkPlan {
+    // 暂停优先于一切：暂停期间连重试也不做；下次触发落在恢复那天的目标时刻。
+    if input.paused_until > now {
+        let resume = input.paused_until;
+        let jitter = daily_jitter_ms(&local_date_key(resume), input.jitter_minutes);
+        return SparkPlan {
+            fire_at: crate::schedule::target_today(
+                resume,
+                input.hh,
+                input.mm,
+                jitter,
+                input.one_off,
+            ),
+            mode: SparkMode::Tomorrow,
+        };
+    }
+    // 今天跳过：不补跑、不重试，等明天。
+    if input.skip_today {
+        return SparkPlan {
+            fire_at: crate::schedule::target_tomorrow(
+                now,
+                input.hh,
+                input.mm,
+                tomorrow_jitter_ms,
+                input.one_off,
+            ),
+            mode: SparkMode::Tomorrow,
+        };
+    }
     let target =
         crate::schedule::target_today(now, input.hh, input.mm, today_jitter_ms, input.one_off);
     if input.sent_today {
@@ -516,7 +550,8 @@ fn plan_with(
             mode: SparkMode::Tomorrow,
         };
     }
-    if input.retry_at > 0.0 {
+    // 只认当天的重试：前几天留下的重试不该在今天零点突然把消息发出去。
+    if input.retry_at > 0.0 && local_date_key(input.retry_at) == local_date_key(now) {
         return SparkPlan {
             fire_at: if input.retry_at > now {
                 input.retry_at
@@ -717,6 +752,8 @@ mod tests {
             sent_today: sent,
             retry_at: retry,
             one_off,
+            skip_today: false,
+            paused_until: 0.0,
         }
     }
 
@@ -820,6 +857,71 @@ mod tests {
         let plan =
             plan_daily_renewal_minutes(late, &renewal(22, 0, 0, false, 0.0, tomorrow_morning));
         assert_eq!(plan.mode, SparkMode::Catchup, "{plan:?}");
+    }
+
+    #[test]
+    fn skipping_today_waits_for_tomorrow_instead_of_catching_up() {
+        let before = at(21, 0);
+        let plan = plan_daily_renewal_minutes(
+            before,
+            &DailyRenewal {
+                skip_today: true,
+                ..renewal(22, 0, 0, false, 0.0, 0.0)
+            },
+        );
+        assert_eq!(plan.mode, SparkMode::Tomorrow);
+        assert!(
+            (plan.fire_at - (at(22, 0) + DAY_MS)).abs() < 1_000.0,
+            "跳过今天之后的下一次是明天 22:00：{plan:?}"
+        );
+
+        // 已经过了 22:00、还在补跑窗口里，也不能补：今天就是不发。
+        let in_window = at(22, 30);
+        let plan = plan_daily_renewal_minutes(
+            in_window,
+            &DailyRenewal {
+                skip_today: true,
+                ..renewal(22, 0, 0, false, 0.0, 0.0)
+            },
+        );
+        assert_eq!(plan.mode, SparkMode::Tomorrow);
+        assert!(!plan.is_due(in_window), "跳过之后补跑窗口也不该触发");
+    }
+
+    #[test]
+    fn a_pause_hides_the_task_until_it_expires() {
+        let now = at(21, 0);
+        let resume = at(22, 0) + 2.0 * DAY_MS;
+        let input = DailyRenewal {
+            paused_until: resume,
+            ..renewal(22, 0, 0, false, 0.0, 0.0)
+        };
+        let plan = plan_daily_renewal_minutes(now, &input);
+        assert_eq!(plan.mode, SparkMode::Tomorrow, "暂停期间不跑");
+        assert!(!plan.is_due(now));
+        assert_eq!(
+            crate::schedule::local_date_key(plan.fire_at),
+            crate::schedule::local_date_key(resume),
+            "下次触发要落在恢复那一天：{plan:?}"
+        );
+
+        // 恢复时刻正好是当天的目标时刻：到点就跑（Catchup 立即触发）。
+        let plan = plan_daily_renewal_minutes(resume, &input);
+        assert_eq!(plan.mode, SparkMode::Catchup, "{plan:?}");
+        assert!((plan.fire_at - resume).abs() < 1_000.0);
+    }
+
+    #[test]
+    fn a_retry_from_an_earlier_day_is_ignored() {
+        let now = at(10, 0);
+        let yesterday_retry = at(23, 0) - DAY_MS;
+        let plan = plan_daily_renewal_minutes(now, &renewal(22, 0, 0, false, yesterday_retry, 0.0));
+        assert_eq!(
+            plan.mode,
+            SparkMode::Scheduled,
+            "昨天的重试不该在今天零点/上午突然发出去：{plan:?}"
+        );
+        assert!((plan.fire_at - at(22, 0)).abs() < 1_000.0);
     }
 
     #[test]

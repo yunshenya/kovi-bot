@@ -63,6 +63,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "surf task overrides",
         include_str!("../migrations/20261124000002_surf_task_overrides.sql"),
     ),
+    (
+        20261124000003,
+        "surf task overrides pause",
+        include_str!("../migrations/20261124000003_surf_task_overrides_pause.sql"),
+    ),
 ];
 
 /// The sqlx migrator for surf's own tables.

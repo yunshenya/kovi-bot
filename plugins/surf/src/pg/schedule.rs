@@ -13,17 +13,17 @@ use sqlx_postgres::PgPool;
 
 use crate::schedule::{ScheduleBook, TaskOverride, is_task};
 
-type OverrideRow = (String, String, f64, Option<Json<Vec<String>>>);
+type OverrideRow = (String, String, f64, Option<Json<Vec<String>>>, String, f64);
 
 pub async fn load(pool: &PgPool) -> Result<ScheduleBook, sqlx_core::Error> {
     let rows: Vec<OverrideRow> = query_as(
-        "SELECT task, daily_hhmm, next_at, targets
+        "SELECT task, daily_hhmm, next_at, targets, skip_date, paused_until
            FROM surf_task_overrides",
     )
     .fetch_all(pool)
     .await?;
     let mut book = ScheduleBook::default();
-    for (task, daily_hhmm, next_at, targets) in rows {
+    for (task, daily_hhmm, next_at, targets, skip_date, paused_until) in rows {
         if !is_task(&task) {
             tracing::warn!("surf: 忽略未知定时任务覆盖 task={task}");
             continue;
@@ -34,6 +34,8 @@ pub async fn load(pool: &PgPool) -> Result<ScheduleBook, sqlx_core::Error> {
                 daily_hhmm,
                 next_at,
                 targets: targets.map(|Json(list)| list),
+                skip_date,
+                paused_until,
             },
         );
     }
@@ -47,18 +49,23 @@ pub async fn store(pool: &PgPool, book: &ScheduleBook) -> Result<(), sqlx_core::
         }
         let targets = item.targets.clone().map(Json);
         query(
-            "INSERT INTO surf_task_overrides (task, daily_hhmm, next_at, targets)
-             VALUES ($1, $2, $3, $4)
+            "INSERT INTO surf_task_overrides
+                 (task, daily_hhmm, next_at, targets, skip_date, paused_until)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (task) DO UPDATE SET
                  daily_hhmm = EXCLUDED.daily_hhmm,
                  next_at = EXCLUDED.next_at,
                  targets = EXCLUDED.targets,
+                 skip_date = EXCLUDED.skip_date,
+                 paused_until = EXCLUDED.paused_until,
                  updated_at = NOW()",
         )
         .bind(task)
         .bind(&item.daily_hhmm)
         .bind(item.next_at)
         .bind(targets)
+        .bind(&item.skip_date)
+        .bind(item.paused_until)
         .execute(pool)
         .await?;
     }

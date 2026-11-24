@@ -253,6 +253,7 @@ fn schema_of(name: &str) -> Schema {
              action=list 看当前时刻、下次触发和续火花的自动发送名单；\
              set_daily 改「以后每天」的时刻（task + hhmm）；\
              set_once 只改某一天那一次（task + hhmm，date 省略=明天）；\
+             skip 跳过某一天（date 省略=今天）；pause 暂停 N 天（days）；resume 恢复；\
              clear 撤销改动（task + what=daily/once/targets）；\
              add_target / remove_target 改续火花的自动发送名单（target）。\
              只允许主人在私聊里用。",
@@ -263,7 +264,7 @@ fn schema_of(name: &str) -> Schema {
                 (
                     "action",
                     "string",
-                    "list | set_daily | set_once | clear | add_target | remove_target",
+                    "list | set_daily | set_once | skip | pause | resume | clear | add_target | remove_target",
                 ),
                 (
                     "task",
@@ -275,7 +276,16 @@ fn schema_of(name: &str) -> Schema {
                     "string",
                     "24 小时制 HH:MM，如 09:00（set_daily / set_once 必填）",
                 ),
-                ("date", "string", "仅 set_once：YYYY-MM-DD；省略=明天"),
+                (
+                    "date",
+                    "string",
+                    "仅 set_once / skip：YYYY-MM-DD；set_once 省略=明天，skip 省略=今天",
+                ),
+                (
+                    "days",
+                    "integer",
+                    "仅 pause：暂停几天（1–30），第 N 天零点恢复",
+                ),
                 (
                     "what",
                     "string",
@@ -1534,6 +1544,62 @@ fn apply_schedule_action(host: &mut Host, args: &Val, now: f64) -> Result<String
                 hhmm
             ))
         }
+        "skip" => {
+            let task = require_schedule_task(args)?;
+            let raw_date = args.get("date").to_string_or_empty();
+            let date = if raw_date.trim().is_empty() {
+                crate::schedule::local_date_key(now)
+            } else {
+                raw_date.trim().to_string()
+            };
+            let date = crate::schedule::validate_skip_date(now, &date).map_err(ToolOutcome::err)?;
+            if date == crate::schedule::local_date_key(now)
+                && schedule_ran_today(host, &task, now, now)
+            {
+                return Ok(format!(
+                    "{}今天已经发过了，不用跳过。",
+                    crate::schedule::task_title(&task)
+                ));
+            }
+            host.schedules.set_skip(&task, &date);
+            host.schedules_dirty = true;
+            Ok(format!(
+                "{} {} 不跑；之后照常。要恢复用 resume。",
+                crate::schedule::task_title(&task),
+                date
+            ))
+        }
+        "pause" => {
+            let task = require_schedule_task(args)?;
+            let days = args.get("days").to_number();
+            if !days.is_finite() || days.fract() != 0.0 || !(1.0..=30.0).contains(&days) {
+                return Err(ToolOutcome::err(
+                    "days 必须是 1–30 的整数（暂停几天，从第 N 天零点恢复）",
+                ));
+            }
+            let until = crate::schedule::day_start_after(now, days as u32);
+            host.schedules.set_pause_until(&task, until);
+            host.schedules.clear_skip(&task);
+            host.schedules_dirty = true;
+            Ok(format!(
+                "{}暂停 {days} 天，{} 零点起恢复；恢复后照常跑。要提前恢复用 resume。",
+                crate::schedule::task_title(&task),
+                crate::schedule::local_date_key(until)
+            ))
+        }
+        "resume" => {
+            let task = require_schedule_task(args)?;
+            let changed = host.schedules.resume(&task);
+            if changed {
+                host.schedules_dirty = true;
+                Ok(format!(
+                    "{}的暂停/跳过已取消，按每天的时刻继续。",
+                    crate::schedule::task_title(&task)
+                ))
+            } else {
+                Ok("本来就没有暂停或跳过。".into())
+            }
+        }
         "clear" => {
             let task = require_schedule_task(args)?;
             let what = args.get("what").to_string_or_empty();
@@ -1688,6 +1754,12 @@ fn schedule_view(host: &Host, now: f64) -> serde_json::Value {
         crate::spark::with_runtime(|state| (state.sent_date.clone(), state.retry_at));
     let sent_today = !sent_date.is_empty() && sent_date == crate::spark::local_date_key(now);
     let (hh, mm) = crate::schedule::hhmm_parts(&daily);
+    let today = crate::schedule::local_date_key(now);
+    let skip_date = host
+        .schedules
+        .skip_date(crate::schedule::SPARK_TASK)
+        .to_string();
+    let paused_until = host.schedules.paused_until(crate::schedule::SPARK_TASK);
     let (next_run, next_mode) = match &hint {
         Some(hint) => {
             let plan = crate::spark::plan_daily_renewal_minutes(
@@ -1700,12 +1772,18 @@ fn schedule_view(host: &Host, now: f64) -> serde_json::Value {
                     sent_today,
                     retry_at,
                     one_off,
+                    skip_today: skip_date == today,
+                    paused_until,
                 },
             );
-            (
-                crate::schedule::stamp(plan.fire_at),
-                spark_mode_key(plan.mode),
-            )
+            let mode = if paused_until > now {
+                "paused"
+            } else if skip_date == today {
+                "skipped"
+            } else {
+                spark_mode_key(plan.mode)
+            };
+            (crate::schedule::stamp(plan.fire_at), mode)
         }
         None => (String::new(), "disabled"),
     };
@@ -1731,6 +1809,12 @@ fn schedule_view(host: &Host, now: f64) -> serde_json::Value {
         "next_run": next_run,
         "next_mode": next_mode,
         "sent_today": sent_today,
+        "skip_date": skip_date,
+        "paused_until": if paused_until > 0.0 {
+            crate::schedule::stamp(paused_until)
+        } else {
+            String::new()
+        },
         "targets": targets,
         "targets_source": if host.schedules.targets_overridden() {
             "tool"
@@ -1747,19 +1831,32 @@ fn schedule_view(host: &Host, now: f64) -> serde_json::Value {
     let (hh, mm, _) = crate::greeting::parse_greeting_time(&daily);
     let sent = crate::greeting::sent_today(&host.greeting_sent_date, now);
     let one_off = host.schedules.one_off(crate::schedule::GREETING_TASK);
+    let skip_date = host
+        .schedules
+        .skip_date(crate::schedule::GREETING_TASK)
+        .to_string();
+    let paused_until = host.schedules.paused_until(crate::schedule::GREETING_TASK);
     let (next_run, next_mode) = if host.cfg.greetings_enabled {
         let plan = crate::greeting::plan_morning_greeting_at(
             now,
-            hh,
-            mm,
-            sent,
-            host.greeting_retry_delay_ms,
-            one_off,
+            &crate::greeting::GreetingRenewal {
+                hh,
+                mm,
+                sent_today: sent,
+                retry_delay_ms: host.greeting_retry_delay_ms,
+                one_off,
+                skip_today: skip_date == today,
+                paused_until,
+            },
         );
-        (
-            crate::schedule::stamp(plan.fire_at),
-            greeting_mode_key(plan.mode),
-        )
+        let mode = if paused_until > now {
+            "paused"
+        } else if skip_date == today {
+            "skipped"
+        } else {
+            greeting_mode_key(plan.mode)
+        };
+        (crate::schedule::stamp(plan.fire_at), mode)
     } else {
         (String::new(), "disabled")
     };
@@ -1784,6 +1881,12 @@ fn schedule_view(host: &Host, now: f64) -> serde_json::Value {
         "next_run": next_run,
         "next_mode": next_mode,
         "sent_today": sent,
+        "skip_date": skip_date,
+        "paused_until": if paused_until > 0.0 {
+            crate::schedule::stamp(paused_until)
+        } else {
+            String::new()
+        },
     }));
 
     serde_json::json!({
@@ -10115,6 +10218,91 @@ mod call_mode_tests {
             0.0,
             "被拒绝的调用不能留下一次性时刻"
         );
+    }
+
+    #[test]
+    fn skip_pause_and_resume_move_the_task_state() {
+        use crate::token_guard::DEFAULT_TZ;
+        use chrono::TimeZone;
+
+        let mut host = super::tests::owner_host();
+        host.cfg.greetings_enabled = true;
+        let now = DEFAULT_TZ
+            .with_ymd_and_hms(2026, 11, 24, 9, 0, 0)
+            .unwrap()
+            .timestamp_millis() as f64;
+        let call = |host: &mut Host, value: serde_json::Value| {
+            let args = Val::from_json(&value);
+            schedule_tool(host, &args, now)
+        };
+
+        let skipped = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token",
+                "action": "skip", "task": GREETING_TASK, "date": "2026-11-24"
+            }),
+        );
+        assert!(!skipped.is_error, "{:?}", skipped.value);
+        assert_eq!(host.schedules.skip_date(GREETING_TASK), "2026-11-24");
+        let listing = call(
+            &mut host,
+            serde_json::json!({"key": "private:7", "token": "owner-token", "action": "list"}),
+        );
+        let tasks = listing
+            .value
+            .get("tasks")
+            .get("tasks")
+            .as_array()
+            .unwrap()
+            .to_vec();
+        let greeting = tasks
+            .iter()
+            .find(|task| task.get("task").to_string_or_empty() == GREETING_TASK)
+            .expect("早安要在列表里");
+        assert_eq!(
+            greeting.get("next_mode").to_string_or_empty(),
+            "skipped",
+            "跳过今天之后列表要说清楚"
+        );
+
+        let paused = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token",
+                "action": "pause", "task": GREETING_TASK, "days": 3
+            }),
+        );
+        assert!(!paused.is_error, "{:?}", paused.value);
+        assert_eq!(
+            host.schedules.paused_until(GREETING_TASK),
+            crate::schedule::day_start_after(now, 3),
+            "暂停到第 3 天结束（零点恢复）"
+        );
+        assert_eq!(
+            host.schedules.skip_date(GREETING_TASK),
+            "",
+            "暂停已经覆盖了跳过，不用两份状态"
+        );
+
+        let resumed = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token",
+                "action": "resume", "task": GREETING_TASK
+            }),
+        );
+        assert!(!resumed.is_error, "{:?}", resumed.value);
+        assert_eq!(host.schedules.paused_until(GREETING_TASK), 0.0);
+
+        let bad = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token",
+                "action": "pause", "task": GREETING_TASK, "days": 0
+            }),
+        );
+        assert!(bad.is_error, "0 天必须拒绝");
     }
 
     #[test]

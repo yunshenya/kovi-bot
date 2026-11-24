@@ -2096,6 +2096,8 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     let daily = schedule.daily_hhmm(surf::schedule::SPARK_TASK, &base_daily);
     let (hh, mm) = surf::schedule::hhmm_parts(&daily);
     let one_off = schedule.one_off(surf::schedule::SPARK_TASK);
+    let skip_today = schedule.skip_date(surf::schedule::SPARK_TASK) == date;
+    let paused_until = schedule.paused_until(surf::schedule::SPARK_TASK);
     let targets = schedule.targets(&cfg.targets());
     let (sent_date, retry_at, running) =
         with_spark_state(|state| (state.sent_date.clone(), state.retry_at, state.running));
@@ -2112,6 +2114,8 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
             sent_today: sent_date == date,
             retry_at,
             one_off,
+            skip_today,
+            paused_until,
         },
     );
     if !plan.is_due(now) {

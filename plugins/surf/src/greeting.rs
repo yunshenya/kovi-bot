@@ -64,32 +64,71 @@ pub fn plan_morning_greeting(
     sent_today: bool,
     retry_delay_ms: f64,
 ) -> GreetingPlan {
-    plan_morning_greeting_at(now, hh, mm, sent_today, retry_delay_ms, 0.0)
+    plan_morning_greeting_at(
+        now,
+        &GreetingRenewal {
+            hh,
+            mm,
+            sent_today,
+            retry_delay_ms,
+            one_off: 0.0,
+            skip_today: false,
+            paused_until: 0.0,
+        },
+    )
 }
 
-/// 带一次性时刻的早安计划。
+/// 一次早安计划计算的输入。和续火花的 `DailyRenewal` 对称：参数多了之后
+/// 位置参数容易传错，收成结构体。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreetingRenewal {
+    pub hh: u32,
+    pub mm: u32,
+    pub sent_today: bool,
+    pub retry_delay_ms: f64,
+    /// 一次性时刻（毫秒，`0.0` = 没有）：只覆盖它自己那一天。
+    pub one_off: f64,
+    /// 今天这一天跳过（主人说「今天别发」）。
+    pub skip_today: bool,
+    /// 暂停到这个时刻（毫秒），`0.0` = 没有。
+    pub paused_until: f64,
+}
+
+/// 带一次性时刻 / 跳过 / 暂停的早安计划。
 ///
-/// `one_off`（毫秒，`0.0` = 没有）只覆盖它自己那一天：主人说「明天九点叫我」
-/// 不该把以后每天都改成九点，也不该被今天的补发窗口抢先。
-pub fn plan_morning_greeting_at(
-    now: f64,
-    hh: u32,
-    mm: u32,
-    sent_today: bool,
-    retry_delay_ms: f64,
-    one_off: f64,
-) -> GreetingPlan {
-    let target = crate::schedule::target_today(now, hh, mm, 0, one_off);
-    let within_grace = now >= target && now - target <= GREETING_GRACE_MS;
-    if sent_today {
+/// `one_off` 只覆盖它自己那一天：主人说「明天九点叫我」不该把以后每天都改成
+/// 九点，也不该被今天的补发窗口抢先。
+pub fn plan_morning_greeting_at(now: f64, input: &GreetingRenewal) -> GreetingPlan {
+    // 暂停优先于一切；下次触发落在恢复那天。
+    if input.paused_until > now {
         return GreetingPlan {
-            fire_at: crate::schedule::target_tomorrow(now, hh, mm, 0, one_off),
+            fire_at: crate::schedule::target_today(
+                input.paused_until,
+                input.hh,
+                input.mm,
+                0,
+                input.one_off,
+            ),
             mode: GreetingMode::Tomorrow,
         };
     }
-    if retry_delay_ms > 0.0 && within_grace {
+    if input.skip_today {
         return GreetingPlan {
-            fire_at: (now + retry_delay_ms).min(target + GREETING_GRACE_MS),
+            fire_at: crate::schedule::target_tomorrow(now, input.hh, input.mm, 0, input.one_off),
+            mode: GreetingMode::Tomorrow,
+        };
+    }
+    let target = crate::schedule::target_today(now, input.hh, input.mm, 0, input.one_off);
+    let within_grace = now >= target && now - target <= GREETING_GRACE_MS;
+    if input.sent_today {
+        return GreetingPlan {
+            fire_at: crate::schedule::target_tomorrow(now, input.hh, input.mm, 0, input.one_off),
+            mode: GreetingMode::Tomorrow,
+        };
+    }
+    if input.retry_delay_ms > 0.0 && within_grace {
+        return GreetingPlan {
+            fire_at: (now + input.retry_delay_ms).min(target + GREETING_GRACE_MS),
             mode: GreetingMode::Retry,
         };
     }
@@ -106,7 +145,7 @@ pub fn plan_morning_greeting_at(
         };
     }
     GreetingPlan {
-        fire_at: crate::schedule::target_tomorrow(now, hh, mm, 0, one_off),
+        fire_at: crate::schedule::target_tomorrow(now, input.hh, input.mm, 0, input.one_off),
         mode: GreetingMode::Tomorrow,
     }
 }
@@ -182,21 +221,68 @@ mod tests {
             .timestamp_millis() as f64
     }
 
+    fn renewal(sent: bool, retry: f64, one_off: f64) -> GreetingRenewal {
+        GreetingRenewal {
+            hh: 8,
+            mm: 0,
+            sent_today: sent,
+            retry_delay_ms: retry,
+            one_off,
+            skip_today: false,
+            paused_until: 0.0,
+        }
+    }
+
     #[test]
     fn a_one_off_morning_moves_only_that_day() {
         let now = at(7, 0);
         let tomorrow_nine = at(9, 0) + 24.0 * 60.0 * 60.0 * 1000.0;
-        let plan = plan_morning_greeting_at(now, 8, 0, false, 0.0, tomorrow_nine);
+        let plan = plan_morning_greeting_at(
+            now,
+            &GreetingRenewal {
+                one_off: tomorrow_nine,
+                ..renewal(false, 0.0, tomorrow_nine)
+            },
+        );
         assert_eq!(plan.mode, GreetingMode::Scheduled);
         assert!(
             (plan.fire_at - at(8, 0)).abs() < 1_000.0,
             "今天还是 08:00：{plan:?}"
         );
-        let done = plan_morning_greeting_at(now, 8, 0, true, 0.0, tomorrow_nine);
+        let done = plan_morning_greeting_at(now, &renewal(false, 0.0, tomorrow_nine));
+        assert_eq!(done.mode, GreetingMode::Scheduled, "当天还没到 08:00");
+        let done = plan_morning_greeting_at(now, &renewal(true, 0.0, tomorrow_nine));
         assert_eq!(done.mode, GreetingMode::Tomorrow);
         assert!(
             (done.fire_at - tomorrow_nine).abs() < 1_000.0,
             "今天发过之后，下一次是明天 09:00：{done:?}"
+        );
+    }
+
+    #[test]
+    fn skip_and_pause_keep_the_greeting_quiet() {
+        let now = at(7, 0);
+        let skipped = plan_morning_greeting_at(
+            now,
+            &GreetingRenewal {
+                skip_today: true,
+                ..renewal(false, 0.0, 0.0)
+            },
+        );
+        assert_eq!(skipped.mode, GreetingMode::Tomorrow);
+        assert!((skipped.fire_at - (at(8, 0) + 24.0 * 60.0 * 60.0 * 1000.0)).abs() < 1_000.0);
+
+        let paused = plan_morning_greeting_at(
+            now,
+            &GreetingRenewal {
+                paused_until: at(7, 0) + 3.0 * 24.0 * 60.0 * 60.0 * 1000.0,
+                ..renewal(false, 0.0, 0.0)
+            },
+        );
+        assert_eq!(paused.mode, GreetingMode::Tomorrow, "暂停期间不跑");
+        assert!(
+            (paused.fire_at - (at(8, 0) + 3.0 * 24.0 * 60.0 * 60.0 * 1000.0)).abs() < 1_000.0,
+            "恢复之后的下一个 08:00：{paused:?}"
         );
     }
 
