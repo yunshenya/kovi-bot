@@ -22,6 +22,7 @@ fn sample() -> SparkRuntime {
             ok: false,
             summary: "失败 1（小明：没找到会话）".into(),
         }),
+        ..Default::default()
     }
 }
 

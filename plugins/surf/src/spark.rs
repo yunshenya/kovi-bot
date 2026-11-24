@@ -182,6 +182,10 @@ pub struct SparkRuntime {
     pub login_polling: bool,
     /// 上一次的结果。
     pub last_result: Option<SparkLastResult>,
+    /// 工具路径刚发出去、还没人认领的扫码会话。
+    pub login_session: String,
+    /// 这个会话的截止时间（毫秒）；到点还没扫完就不必再轮询。
+    pub login_session_until: f64,
 }
 
 static RUNTIME: OnceLock<Mutex<SparkRuntime>> = OnceLock::new();
@@ -196,6 +200,8 @@ impl SparkRuntime {
     pub fn after_restart(mut self) -> Self {
         self.running = false;
         self.login_polling = false;
+        self.login_session.clear();
+        self.login_session_until = 0.0;
         self
     }
 }
@@ -218,6 +224,23 @@ pub fn with_runtime<T>(f: impl FnOnce(&mut SparkRuntime) -> T) -> T {
 #[must_use]
 pub fn runtime_snapshot() -> SparkRuntime {
     with_runtime(|state| state.clone())
+}
+
+/// 后台轮询要不要接手这个扫码会话；返回剩余秒数。
+///
+/// 工具路径发完码就结束了，由后台任务接手轮询；已经在轮询、会话为空或
+/// 已过期时都不接手。
+#[must_use]
+pub fn pending_login_poll_seconds(
+    session: &str,
+    until: f64,
+    polling: bool,
+    now: f64,
+) -> Option<u64> {
+    if session.is_empty() || polling || until <= now {
+        return None;
+    }
+    Some(((until - now) / 1000.0).ceil().max(10.0) as u64)
 }
 
 /// 本地时间的人话：`12-03 22:01`。
@@ -717,6 +740,31 @@ mod tests {
     }
 
     #[test]
+    fn pending_login_poll_only_runs_for_a_live_unclaimed_session() {
+        let now = at(12, 0);
+        assert_eq!(
+            pending_login_poll_seconds("", now + 60_000.0, false, now),
+            None,
+            "没有待认领的会话"
+        );
+        assert_eq!(
+            pending_login_poll_seconds("s1", now, false, now),
+            None,
+            "过期的会话不再轮询"
+        );
+        assert_eq!(
+            pending_login_poll_seconds("s1", now + 60_000.0, true, now),
+            None,
+            "已经在轮询，别起第二个"
+        );
+        assert_eq!(
+            pending_login_poll_seconds("s1", now + 60_000.0, false, now),
+            Some(60),
+            "剩下的秒数就是轮询窗口"
+        );
+    }
+
+    #[test]
     fn after_restart_clears_transient_flags_only() {
         let runtime = SparkRuntime {
             sent_date: "2026-12-03".into(),
@@ -730,6 +778,7 @@ mod tests {
                 ok: false,
                 summary: "失败 1".into(),
             }),
+            ..Default::default()
         };
         let restored = runtime.after_restart();
         assert!(!restored.running, "重启后不能认为任务还在跑");
@@ -771,6 +820,7 @@ mod tests {
                 ok: true,
                 summary: "成功 1".into(),
             }),
+            ..Default::default()
         };
         let view = status_view(&status, &runtime, Some("22:00"), at(12, 0));
         assert_eq!(view["logged_in"], false);

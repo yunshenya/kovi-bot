@@ -1240,12 +1240,19 @@ async fn spark_tool<Q: QqPort>(
                 Err(_) => return ToolOutcome::err("二维码生成超时（60 秒）：浏览器可能卡住了"),
             };
         return match deliver_spark_qr(host, qq, &key, &qr, now).await {
-            Ok(()) => ToolOutcome::ok(Val::from_json(&serde_json::json!({
-                "delivered": true,
-                "session_id": qr.session_id,
-                "expires_in_seconds": qr.expires_in_seconds,
-                "message": "二维码已发到私聊；扫完在手机上确认，然后跟我说「续火花」。",
-            }))),
+            Ok(()) => {
+                // 工具这边发完就结束了，把会话交给后台轮询：扫完自动汇报。
+                crate::spark::with_runtime(|state| {
+                    state.login_session = qr.session_id.clone();
+                    state.login_session_until = now + qr.expires_in_seconds as f64 * 1000.0;
+                });
+                ToolOutcome::ok(Val::from_json(&serde_json::json!({
+                    "delivered": true,
+                    "session_id": qr.session_id,
+                    "expires_in_seconds": qr.expires_in_seconds,
+                    "message": "二维码已发到私聊；扫完并在手机上确认，成功了我再告诉你。",
+                })))
+            }
             Err(error) => ToolOutcome::err(format!("二维码已生成，但发送失败：{error}")),
         };
     }

@@ -63,6 +63,7 @@ pub async fn load(pool: &PgPool) -> Result<SparkRuntime, sqlx_core::Error> {
         login_offered_at,
         login_polling,
         last_result,
+        ..Default::default()
     }
     .after_restart())
 }

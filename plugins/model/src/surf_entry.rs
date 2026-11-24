@@ -1554,6 +1554,8 @@ pub(crate) async fn on_private_message(
 /// 60s background passes. The task is started with the other plugin loops.
 /// Stage `off` returns before the session lock and never sends.
 pub(crate) fn spawn_background(bot: Arc<RuntimeBot>) {
+    // 工具路径发出去的二维码由这个小循环接手轮询；它只读内存状态，很便宜。
+    spawn_spark_login_watch(Arc::clone(&bot));
     kovi::tokio::spawn(async move {
         kovi::tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
@@ -2219,6 +2221,46 @@ async fn deliver_login_qr(bot: Arc<RuntimeBot>, qr: &surf::spark::SparkLoginQr) 
     result.is_ok()
 }
 
+/// 每 5 秒看一眼有没有待认领的扫码会话。
+fn spawn_spark_login_watch(bot: Arc<RuntimeBot>) {
+    kovi::tokio::spawn(async move {
+        loop {
+            maybe_poll_pending_spark_login(Arc::clone(&bot)).await;
+            kovi::tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+}
+
+/// 工具路径只负责发码；轮到谁去问「扫了没有」，是这里。
+async fn maybe_poll_pending_spark_login(bot: Arc<RuntimeBot>) {
+    if surf::spark::provider().is_none() {
+        return;
+    }
+    let now = now_ms();
+    let (session, until, polling) = with_spark_state(|state| {
+        (
+            state.login_session.clone(),
+            state.login_session_until,
+            state.login_polling,
+        )
+    });
+    if session.is_empty() {
+        return;
+    }
+    let Some(ttl) = surf::spark::pending_login_poll_seconds(&session, until, polling, now) else {
+        // 过期且没人在轮询：清掉，别每 5 秒看一次。
+        if !polling && until <= now {
+            with_spark_state(|state| {
+                state.login_session.clear();
+                state.login_session_until = 0.0;
+            });
+        }
+        return;
+    };
+    with_spark_state(|state| state.login_polling = true);
+    kovi::tokio::spawn(poll_spark_login(bot, session, ttl));
+}
+
 /// 等主人扫码。确认之后把状态清掉，下一拍就会继续发今天那一轮。
 async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds: u64) {
     let Some(provider) = surf::spark::provider() else {
@@ -2239,6 +2281,8 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
                     state.login_offered_at = 0.0;
                     state.sent_date.clear();
                     state.retry_at = 0.0;
+                    state.login_session.clear();
+                    state.login_session_until = 0.0;
                 });
                 persist_spark_state().await;
                 deliver_spark_report(bot, "抖音登录好了，下一轮我继续发。").await;
@@ -2256,7 +2300,11 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
             }
         }
     }
-    with_spark_state(|state| state.login_polling = false);
+    with_spark_state(|state| {
+        state.login_polling = false;
+        state.login_session.clear();
+        state.login_session_until = 0.0;
+    });
     persist_spark_state().await;
     deliver_spark_report(
         bot,

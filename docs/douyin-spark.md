@@ -56,6 +56,13 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 至少隔 30 分钟，避免过期后每分钟刷一张。主人也可以在 QQ 里说「续火花」触发
 `dy_spark_login` 再要一张。
 
+扫码结果的回收有两道保险：
+
+- 机器人侧：工具发完码后把 `session_id` 记进进程内状态，后台每 5 秒看一眼，
+  有人认领就起一个 `/login/poll` 轮询（扫完自动发「登录好了」）；
+- sidecar 侧：任何一次 `/status` / `/health` 都会顺手检查还活着的登录会话，
+  里面有登录 cookie 就落 `state.json`。轮询没接上时，问一句状态也能收回来。
+
 ## 4. 去重为什么分两层
 
 - **sidecar** 记 `sent.json`（日期 → 会话名），同一天同一个会话只发一次；
