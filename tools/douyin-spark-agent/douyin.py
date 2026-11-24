@@ -37,6 +37,15 @@ CHAT_ITEMS = (
 )
 
 # 聊天输入框。
+# 只由零宽字符组成的“空输入框”：Slate 的占位实现。
+ZERO_WIDTH = "\u200b\u200c\u200d\ufeff"
+# 发送按钮：新私信页是 msg-input 里的红色圆形按钮（svg.e2e-send-msg-btn）。
+SEND_BUTTONS = (
+    ".e2e-send-msg-btn",
+    "[class*=publishBtn]",
+    "button[class*=send]",
+)
+
 CHAT_INPUTS = (
     "div[data-e2e='msg-input'] [contenteditable='true']",
     "div.zone-container[contenteditable='true']",
@@ -136,6 +145,13 @@ def detect_login_stage(text: str) -> str:
     if "身份验证" in text and ("接收短信验证码" in text or "手机刷脸验证" in text):
         return "verification"
     return "waiting"
+
+
+def strip_zero_width(text: str) -> str:
+    """去掉 Slate 编辑器里的零宽占位符，再判断是不是真的空。"""
+    for char in ZERO_WIDTH:
+        text = text.replace(char, "")
+    return text.strip()
 
 
 def parse_friend_item(text: str) -> tuple[str, str]:
@@ -931,16 +947,26 @@ class DouyinBrowser:
         if box is None:
             raise RuntimeError("找不到聊天输入框")
         box.click()
-        box.type(text, delay=40)
+        # 新私信页是 Slate（contenteditable + beforeinput）：keyboard.type 在
+        # Xvfb 里不产生 input 事件，写不进去；insert_text 走 Input.insertText。
+        self._page.keyboard.insert_text(text)
         time.sleep(0.6)
+        if not strip_zero_width(box.inner_text()):
+            raise RuntimeError("文字没写进输入框")
         if not submit:
+            # dry-run 不能把草稿留在框里，重开主页面把它丢掉。
+            self._reset_page()
             return
-        self._page.keyboard.press("Enter")
-        time.sleep(1.2)
+        button = self._first(SEND_BUTTONS)
+        if button is None:
+            self._page.keyboard.press("Enter")
+        else:
+            button.click()
+        time.sleep(1.5)
         # 发出去之后输入框应该被清空；没清空就当失败，避免「以为发了」。
-        remaining = box.inner_text().strip()
-        if remaining:
-            raise RuntimeError("按了回车但输入框里还有内容，可能没发出去")
+        if strip_zero_width(box.inner_text()):
+            self._reset_page()
+            raise RuntimeError("点了发送但输入框里还有内容，可能没发出去")
 
     def _first(self, selectors: tuple[str, ...]):
         for selector in selectors:

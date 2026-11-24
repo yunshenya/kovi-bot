@@ -31,6 +31,7 @@ from douyin import (
     detect_login_stage,
     detect_login_wall,
     parse_friend_item,
+    strip_zero_width,
 )
 
 
@@ -217,6 +218,12 @@ class ContractTest(unittest.TestCase):
         self.assertEqual([item["target"] for item in payload["results"]], ["小明", "小红"])
         self.assertFalse(payload["results"][0]["skipped"])
         self.assertTrue(payload["results"][1]["skipped"])
+
+
+class ZeroWidthTest(unittest.TestCase):
+    def test_placeholder_only_counts_as_empty(self):
+        self.assertEqual(strip_zero_width("\u200b"), "")
+        self.assertEqual(strip_zero_width("abc\u200b"), "abc")
 
 
 class FriendItemTest(unittest.TestCase):
