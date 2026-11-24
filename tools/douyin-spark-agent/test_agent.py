@@ -16,6 +16,7 @@ import json
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -23,7 +24,7 @@ from http.server import HTTPServer
 from pathlib import Path
 
 from agent import AgentState, Handler
-from douyin import LoginRequired, MockBrowser, detect_login_wall
+from douyin import DouyinBrowser, LoginRequired, MockBrowser, detect_login_wall
 
 
 class ContractTest(unittest.TestCase):
@@ -161,6 +162,56 @@ class ContractTest(unittest.TestCase):
         self.assertEqual([item["target"] for item in payload["results"]], ["小明", "小红"])
         self.assertFalse(payload["results"][0]["skipped"])
         self.assertTrue(payload["results"][1]["skipped"])
+
+
+class HarvestTest(unittest.TestCase):
+    """扫码结果不能只活在内存里：没有轮询者时也要能落盘。"""
+
+    class FakeContext:
+        def __init__(self, cookies):
+            self._cookies = cookies
+            self.closed = False
+
+        def cookies(self):
+            return self._cookies
+
+        def storage_state(self, path):
+            Path(path).write_text('{"cookies": []}', encoding="utf-8")
+
+        def close(self):
+            self.closed = True
+
+    def test_status_harvests_a_confirmed_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            browser = DouyinBrowser(state_file=state, headless=True)
+            context = self.FakeContext([{"name": "sessionid", "value": "abc123"}])
+            browser._logins = {"s1": {"context": context, "started": 0.0}}
+            self.assertFalse(state.exists(), "还没收割时不该有 state.json")
+            self.assertTrue(browser.logged_in(), "有登录 cookie 就该算已登录")
+            self.assertTrue(state.exists(), "扫码结果必须落盘")
+            self.assertEqual(browser._logins, {}, "收完要把登录现场清掉")
+            self.assertTrue(context.closed)
+
+    def test_status_does_not_harvest_an_unscanned_qr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            browser = DouyinBrowser(state_file=state, headless=True)
+            context = self.FakeContext([{"name": "ttwid", "value": "guest"}])
+            browser._logins = {"s1": {"context": context, "started": 0.0}}
+            self.assertFalse(browser.logged_in())
+            self.assertFalse(state.exists(), "没登录不能写出一个假的 state.json")
+            self.assertIn("s1", browser._logins, "没确认的会话留给下面的轮询")
+
+    def test_poll_login_confirms_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            browser = DouyinBrowser(state_file=state, headless=True)
+            context = self.FakeContext([{"name": "sid_guard", "value": "x"}])
+            browser._logins = {"s1": {"context": context, "started": time.monotonic()}}
+            self.assertEqual(browser.poll_login("s1"), {"status": "confirmed"})
+            self.assertTrue(state.exists())
+            self.assertEqual(browser._logins, {})
 
 
 class LoginWallTest(unittest.TestCase):

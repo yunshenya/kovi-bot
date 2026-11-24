@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import time
@@ -134,7 +135,50 @@ class DouyinBrowser:
     # ── 生命周期 ────────────────────────────────────────────────────────
 
     def logged_in(self) -> bool:
-        return self.state_file.exists()
+        if self.state_file.exists():
+            return True
+        # 扫码确认后的 cookie 落在登录 context 里。轮询没接上时（比如工具路径
+        # 发完码就结束了），任何一次状态查询都顺手把结果收下来，否则登录态
+        # 只活在内存里，state.json 永远不出现。
+        return self.harvest_pending_login()
+
+    def harvest_pending_login(self) -> bool:
+        for session_id, session in list(self._logins.items()):
+            if not self._session_has_login(session):
+                continue
+            self._persist_login(session)
+            self._close_login(session_id)
+            self._reset_page()
+            return True
+        return False
+
+    def _session_has_login(self, session) -> bool:
+        try:
+            cookies = session["context"].cookies()
+        except Exception:  # noqa: BLE001 - context 已关闭就当没登录
+            return False
+        return any(
+            any(hint in cookie.get("name", "").lower() for hint in LOGIN_COOKIE_HINTS)
+            and cookie.get("value")
+            for cookie in cookies
+        )
+
+    def _persist_login(self, session) -> None:
+        session["context"].storage_state(path=str(self.state_file))
+        try:
+            os.chmod(self.state_file, 0o600)
+        except OSError:
+            pass
+
+    def _reset_page(self) -> None:
+        """丢掉用旧登录态建的主 context，下次请求用新 state 重开。"""
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:  # noqa: BLE001 - 关不掉也不影响结论
+                pass
+        self._context = None
+        self._page = None
 
     def close(self) -> None:
         for session_id in list(self._logins):
@@ -292,20 +336,11 @@ class DouyinBrowser:
         if time.monotonic() - session["started"] > LOGIN_TTL_SECONDS:
             self._close_login(session_id)
             return {"status": "expired"}
-        cookies = session["context"].cookies()
-        if any(
-            any(hint in cookie.get("name", "").lower() for hint in LOGIN_COOKIE_HINTS)
-            and cookie.get("value")
-            for cookie in cookies
-        ):
-            session["context"].storage_state(path=str(self.state_file))
-            try:
-                os.chmod(self.state_file, 0o600)
-            except OSError:
-                pass
+        if self._session_has_login(session):
+            self._persist_login(session)
             self._close_login(session_id)
-            # 主 context 还是旧的未登录状态：整个关掉，下次请求会重新载入 state。
-            self.close()
+            # 主 context 还是旧的未登录状态：关掉它，下次请求会用新 state 重开。
+            self._reset_page()
             return {"status": "confirmed"}
         return {"status": "waiting"}
 
