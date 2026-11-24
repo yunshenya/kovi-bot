@@ -747,6 +747,10 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
      dy_spark_login；已经登录时它会直接说不用扫。\n\
      - 主人问「我有哪些抖音好友 / 点亮到几了」：调 dy_spark_friends；要发给某个\
      好友时说「给某某发」，dy_spark_send 带上 target，只发那一个。\n\
+     - dy_spark_send 的返回就是结果：发了、跳过、失败都要在 QQ 里回一句，不要静默\
+     结束；跳过就说「今天已经发过了」，不要改口说发不出去。\n\
+     - 名单为空但主人说「续火花」：先 dy_spark_friends，把会话名作为 target 传给\
+     dy_spark_send；不要因为 status 里 targets 为空就说发不出去。\n\
      - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
 }
 
@@ -826,6 +830,10 @@ mod tests {
         assert!(
             line.contains("给我一张"),
             "要二维码的触发词必须写明: {line}"
+        );
+        assert!(
+            line.contains("不要静默"),
+            "发完必须汇报，否则主人以为没发: {line}"
         );
         assert!(line.contains("不要自己编"), "{line}");
     }
