@@ -10,14 +10,18 @@ WorkingDirectory=/opt/douyin-spark/app
 # token 从文件读（$HOME/.douyin-spark-agent/api-token，0600），不写进 unit。
 Environment=DOUYIN_SPARK_HOST=127.0.0.1
 Environment=DOUYIN_SPARK_PORT=6096
+# 登录会话（浏览器 context）保留多久：抖音的「身份验证」页要人操作，留足时间。
+Environment=DOUYIN_SPARK_LOGIN_TTL_SECONDS=600
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/douyin-spark/.cache/ms-playwright
 # 抖音对无头浏览器直接返回「验证码中间页」，所以必须有头 + Xvfb。
-ExecStart=/usr/bin/xvfb-run -a /opt/douyin-spark/app/.venv/bin/python /opt/douyin-spark/app/agent.py serve
+# 固定 :99（run-with-display.sh），x11vnc 才能接上去做交互式验证。
+ExecStart=/opt/douyin-spark/app/run-with-display.sh
 Restart=always
 RestartSec=5
 # 浏览器要写临时目录；其它路径只读。
 NoNewPrivileges=true
-PrivateTmp=true
+# 关掉私有 /tmp：X11 的 socket 在 /tmp/.X11-unix，x11vnc 要能看见它。
+PrivateTmp=false
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/opt/douyin-spark/.cache /opt/douyin-spark/.config

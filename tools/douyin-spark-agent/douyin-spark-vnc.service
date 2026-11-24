@@ -1,0 +1,13 @@
+[Unit]
+Description=x11vnc for douyin-spark-agent (:99)
+After=douyin-spark-agent.service
+
+[Service]
+# User 必须和 sidecar 的 X server 属主一致，否则 MIT-SHM 会 BadAccess 直接退出。
+User=douyin-spark
+ExecStart=/usr/bin/x11vnc -display :99 -localhost -nopw -forever -shared -rfbport 5900 -quiet
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

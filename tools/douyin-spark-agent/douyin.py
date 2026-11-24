@@ -57,6 +57,47 @@ CHAT_URL = "https://www.douyin.com/chat"
 LOGIN_URL_HINTS = ("login", "passport")
 LOGIN_TEXT_HINTS = ("扫码登录", "验证码登录", "手机号登录", "登录后查看", "请先登录")
 
+# 伪装成 macOS 浏览器时的固定值，来源是 Mac 上实测的指纹。
+# 实验结论：只改 UA/平台/核心数/内存/语言/WebGL 过不了抖音的设备检查——
+# 服务器上扫码后仍然卡在「需在手机上进行确认」。保留它是为了下次排查时
+# 能一键复现这组对照，不要指望它替代交互式验证（见 docs 第 9 节）。
+MAC_PROFILE = {
+    "user_agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+    ),
+    "init_script": r"""
+Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'});
+Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 10});
+Object.defineProperty(navigator, 'deviceMemory', {get: () => 16});
+Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh']});
+Object.defineProperty(navigator, 'userAgentData', {get: () => ({
+  brands: [
+    {brand: 'Google Chrome', version: '148'},
+    {brand: 'Chromium', version: '148'},
+    {brand: 'Not?A_Brand', version: '24'}
+  ],
+  mobile: false,
+  platform: 'macOS'
+})});
+(() => {
+  const patch = (proto) => {
+    if (!proto) return;
+    const original = proto.getParameter;
+    proto.getParameter = function (name) {
+      if (name === 37445) return 'Google Inc. (Apple)';
+      if (name === 37446) {
+        return 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)';
+      }
+      return original.call(this, name);
+    };
+  };
+  patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+  patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+})();
+""",
+}
+
 # 登录完成判据：抖音扫码并在手机上确认后才会下发这几个 cookie 之一。
 LOGIN_COOKIE_HINTS = ("sessionid", "sid_guard", "uid_tt")
 # 二维码元素。取不到就退回整页截图（用户也能扫）。
@@ -75,8 +116,11 @@ LOGIN_QR_SELECTORS = (
     "[class*='qrcode']",
     "canvas",
 )
-# 一张二维码给多久。抖音自己的码大约 1 分钟刷新一次。
-LOGIN_TTL_SECONDS = 120
+# 一张二维码给多久。抖音自己的码大约 1 分钟刷新一次；这里管的是**登录会话**
+# （浏览器 context）保留多久，页面里的码会自己刷新，扫窗口里当前那张就行。
+LOGIN_TTL_SECONDS = float(os.environ.get("DOUYIN_SPARK_LOGIN_TTL_SECONDS", "120"))
+# 等二维码加载出来最多多久。走代理时页面会明显变慢，可以用环境变量调大。
+QR_WAIT_SECONDS = float(os.environ.get("DOUYIN_SPARK_QR_WAIT_SECONDS", "25"))
 
 
 def detect_login_wall(
@@ -123,10 +167,17 @@ class DouyinBrowser:
         state_file: Path,
         headless: bool = True,
         pacing_seconds: tuple[float, float] = (2.0, 5.0),
+        profile: str = "",
+        proxy: str = "",
     ) -> None:
         self.state_file = state_file
         self.headless = headless
         self.pacing_seconds = pacing_seconds
+        # `mac`：把 Linux 服务器伪装成 macOS 浏览器（UA/平台/核心数/内存/
+        # 语言/WebGL），用于验证抖音的设备风控到底看哪些字段。
+        self.profile = profile
+        # 实验用：`socks5://127.0.0.1:11080` 之类，强制浏览器从指定出口走。
+        self.proxy = proxy
         self._playwright = None
         self._browser = None
         self._context = None
@@ -201,8 +252,12 @@ class DouyinBrowser:
         from playwright.sync_api import sync_playwright
 
         self._playwright = sync_playwright().start()
+        launch_options = {}
+        if self.proxy:
+            launch_options["proxy"] = {"server": self.proxy}
         self._browser = self._playwright.chromium.launch(
             headless=self.headless,
+            **launch_options,
             args=(
                 # 抖音对无头浏览器的判定很直接：无头直接给「验证码中间页」。
                 # 有头 + Xvfb 才拿得到真正的首页和登录面板。
@@ -213,16 +268,20 @@ class DouyinBrowser:
         )
 
     def _new_context(self, storage_state: str | None):
-        context = self._browser.new_context(
-            storage_state=storage_state,
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            viewport={"width": 1280, "height": 860},
-        )
+        options = {
+            "storage_state": storage_state,
+            "locale": "zh-CN",
+            "timezone_id": "Asia/Shanghai",
+            "viewport": {"width": 1280, "height": 860},
+        }
+        init_script = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        if self.profile == "mac":
+            options["user_agent"] = MAC_PROFILE["user_agent"]
+            options["extra_http_headers"] = {"Accept-Language": "zh-CN,zh;q=0.9"}
+            init_script += MAC_PROFILE["init_script"]
+        context = self._browser.new_context(**options)
         # Playwright 默认 navigator.webdriver = true，抖音会拿它做判定。
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-        )
+        context.add_init_script(init_script)
         return context
 
     def _ensure_page(self):
@@ -371,6 +430,53 @@ class DouyinBrowser:
         except Exception:  # noqa: BLE001 - context 已关闭
             return []
 
+    def _session_page(self, session_id: str):
+        session = self._logins.get(session_id)
+        if session is None:
+            raise RuntimeError("登录会话已过期")
+        page = session.get("page")
+        if page is None:
+            raise RuntimeError("登录会话没有页面")
+        return page
+
+    def screenshot_login(self, session_id: str) -> bytes:
+        """截当前登录页面：Xvfb 里看不见的验证界面，用它给人看。"""
+        return self._session_page(session_id).screenshot()
+
+    def click_login(self, session_id: str, text: str, exact: bool = False) -> dict[str, Any]:
+        page = self._session_page(session_id)
+        locator = page.get_by_text(text, exact=exact).first
+        if locator.count() == 0:
+            raise RuntimeError(f"页面上没有「{text}」")
+        label = (locator.inner_text() or "").strip()[:40]
+        # 用 JS click：页面上可能有透明层拦截 pointer events，普通 click 会超时。
+        locator.evaluate("e => e.click()")
+        return {"clicked": label}
+
+    def type_login(self, session_id: str, text: str) -> dict[str, Any]:
+        page = self._session_page(session_id)
+        for selector in (
+            "input[placeholder*=验证码]",
+            "input[placeholder*=短信]",
+            "input[type=tel]",
+            "input:visible",
+        ):
+            locator = page.locator(selector).first
+            if locator.count() > 0 and locator.is_visible():
+                # 这套验证码框只认真实鼠标点击：focus() 之后键盘输入进不去。
+                # 用 page.mouse 点输入框中心（绕开 Playwright 的命中目标检查），
+                # 再发真实键盘事件。
+                box = locator.bounding_box()
+                if box is not None:
+                    page.mouse.click(
+                        box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                    )
+                else:
+                    locator.focus()
+                page.keyboard.type(text, delay=60)
+                return {"typed": len(text)}
+        raise RuntimeError("页面上没有可见输入框")
+
     def _login_modal_text(self, session) -> str:
         page = session.get("page")
         if page is None:
@@ -476,7 +582,7 @@ class DouyinBrowser:
         才以 `data:image/png` 的形式挂进来。之前等 2 秒就截面板，发出去的是
         空白占位图。这里直接读 `img.src` 的 data URL，比截 178px 的显示尺寸清楚。
         """
-        data_url = self._wait_for_qr_data(page, timeout_seconds=25)
+        data_url = self._wait_for_qr_data(page, timeout_seconds=QR_WAIT_SECONDS)
         if data_url is None:
             # 宁可不发，也不要把占位 logo 当成二维码发出去。
             raise RuntimeError("二维码没加载出来（抖音登录面板只有占位图），稍后再试")

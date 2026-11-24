@@ -1,0 +1,11 @@
+[Unit]
+Description=noVNC for douyin-spark-agent (127.0.0.1:6080 -> 5900)
+After=douyin-spark-vnc.service
+
+[Service]
+ExecStart=/usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

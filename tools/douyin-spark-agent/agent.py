@@ -34,7 +34,9 @@ MAX_BODY_BYTES = 64 * 1024
 MAX_MESSAGES = 20
 
 
-def home_dir() -> Path:
+def home_dir(override: str = "") -> Path:
+    if override:
+        return Path(override).expanduser()
     return Path(os.environ.get("DOUYIN_SPARK_HOME", Path.home() / ".douyin-spark-agent"))
 
 
@@ -107,6 +109,24 @@ class AgentState:
     def login_peek(self) -> dict[str, Any]:
         with self.lock:
             return {"sessions": self.browser.peek_logins()}
+
+    def login_screenshot(self, session_id: str) -> dict[str, Any]:
+        with self.lock:
+            import base64
+
+            return {
+                "png_base64": base64.b64encode(
+                    self.browser.screenshot_login(session_id)
+                ).decode("ascii")
+            }
+
+    def login_click(self, session_id: str, text: str, exact: bool = False) -> dict[str, Any]:
+        with self.lock:
+            return self.browser.click_login(session_id, text, exact)
+
+    def login_type(self, session_id: str, text: str) -> dict[str, Any]:
+        with self.lock:
+            return self.browser.type_login(session_id, text)
 
     def send(self, messages: list[dict[str, str]], dry_run: bool) -> dict[str, Any]:
         with self.lock:
@@ -243,6 +263,36 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/login/start":
                 self._json(200, self.state.login_start())
                 return
+            if self.path == "/login/screenshot":
+                session_id = payload.get("session_id")
+                if not isinstance(session_id, str) or not session_id:
+                    self._json(400, {"error": "session_id 不能为空"})
+                    return
+                self._json(200, self.state.login_screenshot(session_id))
+                return
+            if self.path == "/login/click":
+                session_id = payload.get("session_id")
+                text = payload.get("text")
+                if not isinstance(session_id, str) or not session_id:
+                    self._json(400, {"error": "session_id 不能为空"})
+                    return
+                if not isinstance(text, str) or not text.strip():
+                    self._json(400, {"error": "text 不能为空"})
+                    return
+                exact = bool(payload.get("exact", False))
+                self._json(200, self.state.login_click(session_id, text.strip(), exact))
+                return
+            if self.path == "/login/type":
+                session_id = payload.get("session_id")
+                text = payload.get("text")
+                if not isinstance(session_id, str) or not session_id:
+                    self._json(400, {"error": "session_id 不能为空"})
+                    return
+                if not isinstance(text, str) or not text:
+                    self._json(400, {"error": "text 不能为空"})
+                    return
+                self._json(200, self.state.login_type(session_id, text))
+                return
             if self.path == "/login/peek":
                 self._json(200, self.state.login_peek())
                 return
@@ -283,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(args: argparse.Namespace) -> None:
-    home = home_dir()
+    home = home_dir(args.home)
     token = read_token(home / "api-token", create=True)
     if args.mock:
         browser = MockBrowser()
@@ -292,6 +342,8 @@ def serve(args: argparse.Namespace) -> None:
             state_file=home / "state.json",
             headless=args.headless,
             pacing_seconds=(args.pacing_min, args.pacing_max),
+            profile=args.profile,
+            proxy=args.proxy,
         )
     state = AgentState(home, browser, dry_run=args.dry_run)
     handler = type("BoundHandler", (Handler,), {"state": state, "token": token})
@@ -313,7 +365,7 @@ def serve(args: argparse.Namespace) -> None:
 
 
 def login(args: argparse.Namespace) -> None:
-    home = home_dir()
+    home = home_dir(args.home)
     home.mkdir(parents=True, exist_ok=True)
     from playwright.sync_api import sync_playwright
 
@@ -331,8 +383,11 @@ def login(args: argparse.Namespace) -> None:
 
 
 def probe(args: argparse.Namespace) -> None:
-    home = home_dir()
-    browser = DouyinBrowser(state_file=home / "state.json", headless=args.headless)
+    home = home_dir(args.home)
+    browser = DouyinBrowser(
+        state_file=home / "state.json", headless=args.headless, profile=args.profile,
+        proxy=args.proxy,
+    )
     try:
         status = browser.status([args.target])
         print(json.dumps(status, ensure_ascii=False, indent=2))
@@ -341,8 +396,14 @@ def probe(args: argparse.Namespace) -> None:
 
 
 def send_cli(args: argparse.Namespace) -> None:
-    home = home_dir()
-    state = AgentState(home, DouyinBrowser(state_file=home / "state.json", headless=args.headless))
+    home = home_dir(args.home)
+    state = AgentState(
+        home,
+        DouyinBrowser(
+            state_file=home / "state.json", headless=args.headless, profile=args.profile,
+            proxy=args.proxy,
+        ),
+    )
     messages = [{"target": target, "text": args.text} for target in args.target]
     try:
         report = state.send(messages, dry_run=args.dry_run)
@@ -364,6 +425,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true", help="只输入不发送")
     parser.add_argument("--mock", action="store_true", help="不开浏览器，用固定数据")
+    parser.add_argument(
+        "--profile",
+        default=os.environ.get("DOUYIN_SPARK_PROFILE", ""),
+        help="浏览器指纹 profile；mac = 伪装成 macOS（实验用）",
+    )
+    parser.add_argument(
+        "--home",
+        default=os.environ.get("DOUYIN_SPARK_HOME", ""),
+        help="运行数据目录，默认 ~/.douyin-spark-agent",
+    )
+    parser.add_argument(
+        "--proxy",
+        default=os.environ.get("DOUYIN_SPARK_PROXY", ""),
+        help="浏览器代理，如 socks5://127.0.0.1:11080（实验用）",
+    )
     parser.add_argument("--pacing-min", type=float, default=2.0)
     parser.add_argument("--pacing-max", type=float, default=5.0)
     sub = parser.add_subparsers(dest="command")
