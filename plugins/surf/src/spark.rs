@@ -27,12 +27,15 @@ pub const SPARK_SEND_TOOL: &str = "dy_spark_send";
 pub const SPARK_LOGIN_TOOL: &str = "dy_spark_login";
 /// 扫码后到了「身份验证」页：把主人发来的短信验证码填进去。
 pub const SPARK_LOGIN_CODE_TOOL: &str = "dy_spark_login_code";
+/// 列出抖音私信里的会话与火花进度（只读）。
+pub const SPARK_FRIENDS_TOOL: &str = "dy_spark_friends";
 
 pub const SPARK_TOOLS: &[&str] = &[
     SPARK_STATUS_TOOL,
     SPARK_SEND_TOOL,
     SPARK_LOGIN_TOOL,
     SPARK_LOGIN_CODE_TOOL,
+    SPARK_FRIENDS_TOOL,
 ];
 
 /// 默认发送时刻：晚上十点。太早会撞上主人还在用手机，太晚容易跨天。
@@ -152,6 +155,15 @@ pub enum SparkLoginState {
     SmsSent,
     /// 验证码不对或验证失败，这张码不能再用了。
     Failed,
+}
+
+/// 私信列表里的一个会话。`spark` 是抖音自己标的进度（`点亮中 1/3`），
+/// 拿不到时为空串。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkFriend {
+    pub name: String,
+    #[serde(default)]
+    pub spark: String,
 }
 
 /// 逐目标传文本而不是「一句话发给所有人」：每天给几个朋友发一模一样的
@@ -319,6 +331,8 @@ pub trait SparkProvider: Send + Sync {
     fn login_poll<'a>(&'a self, session_id: &'a str) -> SparkFuture<'a, SparkLoginState>;
     /// 把主人发来的短信验证码填进「身份验证」页并点「验证」。
     fn login_code<'a>(&'a self, session_id: &'a str, code: &'a str) -> SparkFuture<'a, ()>;
+    /// 列出私信里的会话与火花进度。只读。
+    fn friends<'a>(&'a self) -> SparkFuture<'a, Vec<SparkFriend>>;
     /// 配置里的发送时刻（`HH:MM`），给状态查询和提示词用。
     fn schedule_hint(&self) -> Option<String>;
 }

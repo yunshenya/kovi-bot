@@ -32,7 +32,9 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 关键几条：
 
 - `agent_url` 只接受回环地址——token 发到别的机器等于把控制面交出去；
-- `targets` 是**会话显示名**（备注优先），最多 20 个；
+- `targets` 是**会话显示名**（备注优先），最多 20 个；这是**自动发送**的白名单。
+  想让芸汐临时发给某个好友，说「给某某发」即可（`dy_spark_send` 带 `target`，
+  只发那一个，不进名单）；名单用 `dy_spark_friends` 查。
 - `jitter_minutes` 只往后抖，不提前：提前发会让「今天」这个概念错位；
 - `catch_up_minutes` 只在当天补跑；过了零点等今晚，不拿昨天的窗口补发；
 - `model_text = false` 时只用模板池，不调模型。
@@ -91,9 +93,13 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 
 ## 5. 权限
 
-`dy_spark_status`、`dy_spark_send`、`dy_spark_login` 都只在主人私聊可用：
+`dy_spark_status`、`dy_spark_send`、`dy_spark_login`、`dy_spark_login_code`、
+`dy_spark_friends` 都只在主人私聊可用：
 消息会以主人自己的抖音账号发出，而登录二维码**等同于登录凭据**——谁扫到谁就
-能登进这个号。三个工具都不在 tick 回合的工具集里。
+能登进这个号。这几个工具都不在 tick 回合的工具集里。
+
+`dy_spark_friends` 只读会话列表（名字 + 火花进度），不发消息；`dy_spark_send`
+带 `target` 时只发那一个会话，省略才按 `targets` 名单全员发。
 
 ## 6. 排障
 

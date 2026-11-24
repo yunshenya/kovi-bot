@@ -30,6 +30,7 @@ from douyin import (
     MockBrowser,
     detect_login_stage,
     detect_login_wall,
+    parse_friend_item,
 )
 
 
@@ -216,6 +217,17 @@ class ContractTest(unittest.TestCase):
         self.assertEqual([item["target"] for item in payload["results"]], ["小明", "小红"])
         self.assertFalse(payload["results"][0]["skipped"])
         self.assertTrue(payload["results"][1]["skipped"])
+
+
+class FriendItemTest(unittest.TestCase):
+    """会话列表要能认出名字和火花进度，不然「有哪些好友」就答不出来。"""
+
+    def test_parses_name_and_spark_progress(self):
+        text = "未定格的回忆\n点亮中 1/3\n10:29\n[比心][比心][比心]"
+        self.assertEqual(parse_friend_item(text), ("未定格的回忆", "点亮中 1/3"))
+
+    def test_plain_conversation_has_no_spark(self):
+        self.assertEqual(parse_friend_item("小明\n10:29\n在吗"), ("小明", ""))
 
 
 class LoginStageTest(unittest.TestCase):

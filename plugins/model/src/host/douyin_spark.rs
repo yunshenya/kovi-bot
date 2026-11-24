@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use surf::spark::{
-    MAX_TARGETS, SparkFuture, SparkLoginQr, SparkLoginState, SparkMessage, SparkProvider,
-    SparkSendReport, SparkStatus, render_template, sanitize_text,
+    MAX_TARGETS, SparkFriend, SparkFuture, SparkLoginQr, SparkLoginState, SparkMessage,
+    SparkProvider, SparkSendReport, SparkStatus, render_template, sanitize_text,
 };
 
 use crate::config::DouyinSparkConfig;
@@ -197,6 +197,15 @@ impl SparkProvider for HostSpark {
         })
     }
 
+    fn friends<'a>(&'a self) -> SparkFuture<'a, Vec<SparkFriend>> {
+        Box::pin(async move {
+            let value = self.post("/friends", &json!({})).await?;
+            let reply: FriendsReply = serde_json::from_value(value)
+                .map_err(|error| format!("解析抖音好友列表失败：{error}"))?;
+            Ok(reply.friends)
+        })
+    }
+
     fn login_code<'a>(&'a self, session_id: &'a str, code: &'a str) -> SparkFuture<'a, ()> {
         Box::pin(async move {
             let body = json!({ "session_id": session_id, "code": code });
@@ -204,6 +213,12 @@ impl SparkProvider for HostSpark {
             Ok(())
         })
     }
+}
+
+#[derive(serde::Deserialize)]
+struct FriendsReply {
+    #[serde(default)]
+    friends: Vec<SparkFriend>,
 }
 
 #[derive(serde::Deserialize)]
@@ -554,6 +569,21 @@ mod tests {
         assert_eq!(qr.expires_in_seconds, 120);
         let request = request.recv().expect("桩应收到请求");
         assert!(request.contains("/login/start"), "{request}");
+        handle.join().expect("桩线程");
+    }
+
+    #[test]
+    fn friends_parses_the_list() {
+        let body = r#"{"friends":[{"name":"未定格的回忆","spark":"点亮中 1/3"},{"name":"小明","spark":""}]}"#;
+        let (base, request, handle) = stub_server("200 OK", body);
+        let friends = runtime()
+            .block_on(provider(base).friends())
+            .expect("好友列表应可解析");
+        assert_eq!(friends.len(), 2);
+        assert_eq!(friends[0].name, "未定格的回忆");
+        assert_eq!(friends[0].spark, "点亮中 1/3");
+        let request = request.recv().expect("桩应收到请求");
+        assert!(request.contains("/friends"), "{request}");
         handle.join().expect("桩线程");
     }
 

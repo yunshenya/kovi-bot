@@ -745,6 +745,8 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
      dy_spark_login_code 填进去；不要重新调 dy_spark_login 发码。\n\
      - 主人要抖音二维码（「给我一张」「发个码」「二维码」）或问怎么登录：调\
      dy_spark_login；已经登录时它会直接说不用扫。\n\
+     - 主人问「我有哪些抖音好友 / 点亮到几了」：调 dy_spark_friends；要发给某个\
+     好友时说「给某某发」，dy_spark_send 带上 target，只发那一个。\n\
      - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
 }
 

@@ -264,6 +264,22 @@ fn schema_of(name: &str) -> Schema {
                 ("key", "string", "会话 key，格式 private:QQ号"),
                 ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
                 ("text", "string", "要发出去的那句话（会发给名单里的每个人）"),
+                (
+                    "target",
+                    "string",
+                    "只发给这个会话名（省略则发给名单里的所有人）",
+                ),
+            ],
+        );
+    }
+    if name == crate::spark::SPARK_FRIENDS_TOOL {
+        return (
+            "列出抖音私信里的会话和火花进度（只读，不会发消息）。主人问「我有哪些抖音好友 / \
+             点亮到几了」时用；拿到名字后可以用 dy_spark_send 指定 target 发。",
+            &["key", "token"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
             ],
         );
     }
@@ -1169,6 +1185,8 @@ enum SparkAction {
     Login,
     /// 扫码后的身份验证页：填主人发来的短信验证码。
     LoginCode,
+    /// 列出私信会话与火花进度。
+    Friends,
     Send,
 }
 
@@ -1179,8 +1197,20 @@ fn spark_action(name: &str) -> SparkAction {
         SparkAction::Login
     } else if name == crate::spark::SPARK_LOGIN_CODE_TOOL {
         SparkAction::LoginCode
+    } else if name == crate::spark::SPARK_FRIENDS_TOOL {
+        SparkAction::Friends
     } else {
         SparkAction::Send
+    }
+}
+
+/// 主人点名了 target 就只发它，否则用配置里的名单。
+fn spark_target_selection(explicit: &str, configured: Vec<String>) -> Vec<String> {
+    let explicit = explicit.trim();
+    if explicit.is_empty() {
+        configured
+    } else {
+        vec![explicit.to_string()]
     }
 }
 
@@ -1228,6 +1258,22 @@ async fn spark_tool<Q: QqPort>(
             }))),
             Ok(Err(error)) => ToolOutcome::err(format!("提交验证码失败：{error}")),
             Err(_) => ToolOutcome::err("提交验证码超时（30 秒）"),
+        };
+    }
+    if action == SparkAction::Friends {
+        return match tokio::time::timeout(std::time::Duration::from_secs(30), provider.friends())
+            .await
+        {
+            Ok(Ok(friends)) => ToolOutcome::ok(Val::from_json(&serde_json::json!({
+                "friends": friends,
+                "message": if friends.is_empty() {
+                    "私信列表里没有可见的会话。"
+                } else {
+                    "可以按名字让主人选，或者直接说「给某某发」让我发。"
+                },
+            }))),
+            Ok(Err(error)) => ToolOutcome::err(format!("读取抖音好友列表失败：{error}")),
+            Err(_) => ToolOutcome::err("读取抖音好友列表超时（30 秒）"),
         };
     }
     if action == SparkAction::Status {
@@ -1290,9 +1336,13 @@ async fn spark_tool<Q: QqPort>(
     let Some(text) = crate::spark::sanitize_text(&raw) else {
         return ToolOutcome::err("text 不能为空（去掉控制字符后没有内容）");
     };
-    let targets = provider.targets();
+    // 主人点名给某个会话发时只发它；省略才用配置里的名单。
+    let targets =
+        spark_target_selection(&args.get("target").to_string_or_empty(), provider.targets());
     if targets.is_empty() {
-        return ToolOutcome::err("抖音目标名单为空：先在 [douyin_spark].targets 里填 1–2 个会话名");
+        return ToolOutcome::err(
+            "抖音目标名单为空：先让主人说「给某某发」，或在 [douyin_spark].targets 里填会话名",
+        );
     }
     let messages: Vec<crate::spark::SparkMessage> = targets
         .into_iter()
@@ -9443,7 +9493,8 @@ mod call_mode_tests {
     #[test]
     fn spark_login_is_not_swallowed_by_the_readonly_branch() {
         use crate::spark::{
-            SPARK_LOGIN_CODE_TOOL, SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL,
+            SPARK_FRIENDS_TOOL, SPARK_LOGIN_CODE_TOOL, SPARK_LOGIN_TOOL, SPARK_SEND_TOOL,
+            SPARK_STATUS_TOOL,
         };
         assert_eq!(
             spark_action(SPARK_STATUS_TOOL),
@@ -9461,9 +9512,28 @@ mod call_mode_tests {
             "填验证码必须走独立分支，不能被发送分支吃掉"
         );
         assert_eq!(
+            spark_action(SPARK_FRIENDS_TOOL),
+            SparkAction::Friends,
+            "好友列表必须走只读分支，不能被发送分支吃掉"
+        );
+        assert_eq!(
             spark_action(SPARK_SEND_TOOL),
             SparkAction::Send,
             "发送走发送分支"
+        );
+    }
+
+    #[test]
+    fn explicit_target_overrides_the_configured_list() {
+        assert_eq!(
+            spark_target_selection(" 未定格的回忆 ", vec!["小明".into()]),
+            vec!["未定格的回忆".to_string()],
+            "点名的会话优先，且要去掉首尾空格"
+        );
+        assert_eq!(
+            spark_target_selection("", vec!["小明".into()]),
+            vec!["小明".to_string()],
+            "没点名就用名单"
         );
     }
 
@@ -9488,6 +9558,10 @@ mod call_mode_tests {
         assert!(
             required.contains(&"text"),
             "发送必须要求 text，否则模型会空调用"
+        );
+        assert!(
+            !required.contains(&"target"),
+            "target 必须可选：省略时发给名单全员"
         );
         let (_, required, _) = schema_of(SPARK_STATUS_TOOL);
         assert!(!required.contains(&"text"), "状态查询不该要求 text");

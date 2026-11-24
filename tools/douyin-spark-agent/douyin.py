@@ -136,6 +136,28 @@ def detect_login_stage(text: str) -> str:
     return "waiting"
 
 
+def parse_friend_item(text: str) -> tuple[str, str]:
+    """从会话条目文案里取「名字 + 火花进度」。
+
+    抖音私信列表一条大概长这样：
+        未定格的回忆
+        点亮中 1/3
+        10:29
+        [比心][比心][比心]
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "", ""
+    name = lines[0]
+    spark = ""
+    for line in lines[1:]:
+        match = re.search(r"(点亮中\s*\d+/\d+|已点亮|火花[^\s]*)", line)
+        if match:
+            spark = match.group(1)
+            break
+    return name, spark
+
+
 def detect_login_wall(
     url: str,
     has_search_box: bool,
@@ -296,6 +318,34 @@ class DouyinBrowser:
         # Playwright 默认 navigator.webdriver = true，抖音会拿它做判定。
         context.add_init_script(init_script)
         return context
+
+    def list_friends(self) -> dict[str, Any]:
+        """读私信列表：名字 + 火花进度。只读，不发消息。"""
+        page = self._ensure_page()
+        friends: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for selector in (
+            "[class*=conversation]",
+            "[class*=chat-item]",
+            "[class*=session]",
+        ):
+            locator = page.locator(selector)
+            count = locator.count()
+            if count == 0:
+                continue
+            for index in range(min(count, 80)):
+                try:
+                    text = locator.nth(index).inner_text(timeout=1_000).strip()
+                except Exception:  # noqa: BLE001 - 列表滚动时节点可能消失
+                    continue
+                name, spark = parse_friend_item(text)
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                friends.append({"name": name, "spark": spark})
+            if friends:
+                break
+        return {"friends": friends}
 
     def _ensure_page(self):
         if self._page is not None:

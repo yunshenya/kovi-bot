@@ -132,6 +132,12 @@ class AgentState:
         with self.lock:
             return self.browser.fill_login(session_id, text)
 
+    def friends(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.browser.logged_in():
+                raise LoginRequired("没有登录态：先扫码登录")
+            return self.browser.list_friends()
+
     def login_code(self, session_id: str, code: str) -> dict[str, Any]:
         with self.lock:
             return self.browser.submit_login_code(session_id, code)
@@ -259,6 +265,12 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             return
         try:
+            if self.path == "/friends":
+                try:
+                    self._json(200, self.state.friends())
+                except LoginRequired as error:
+                    self._json(409, {"error": str(error)})
+                return
             if self.path == "/status":
                 targets = payload.get("targets") or []
                 if not isinstance(targets, list) or not all(
