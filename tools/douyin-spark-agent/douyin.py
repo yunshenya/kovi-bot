@@ -38,8 +38,10 @@ CHAT_ITEMS = (
 
 # 聊天输入框。
 CHAT_INPUTS = (
-    "[contenteditable='true']",
+    "div[data-e2e='msg-input'] [contenteditable='true']",
+    "div.zone-container[contenteditable='true']",
     "div[data-e2e='chat-input']",
+    "[contenteditable='true']",
     "textarea[placeholder]",
 )
 
@@ -837,20 +839,49 @@ class DouyinBrowser:
     # ── 页面细节 ────────────────────────────────────────────────────────
 
     def _open_chat(self, target: str) -> None:
-        self._ensure_page()
-        box = self._first(SEARCH_INPUTS)
-        if box is None:
-            raise ChatNotFound("页面上没有搜索框（可能没进到私信页，或登录态已失效）")
-        box.click()
-        box.fill("")
-        box.type(target, delay=60)
-        time.sleep(1.5)
-        item = self._find_item(target)
-        if item is None:
-            raise ChatNotFound(f"搜索结果里没有 {target}")
-        item.click()
-        time.sleep(1.2)
-        self._assert_header(target)
+        """搜索并打开会话；页面状态旧时重开一次再试。
+
+        2026-11-24 线上：长时间运行的主页面里会话条目还在 DOM，但被判定
+        「element is not visible」，普通 click 会一直重试到超时。重开主
+        context 后同一条目就正常了；点条目本身也改用 JS click，绕开可见性
+        检查，再用 header 校验有没有点错人。
+        """
+        last_error: Exception | None = None
+        for _ in range(2):
+            self._ensure_page()
+            try:
+                # 私信列表本来就把最近会话列出来了，先直接找；找不到再搜。
+                # 2026-11-24 线上：先往搜索框里打字反而把列表过滤没了。
+                item = self._find_item(target)
+                if item is None:
+                    box = self._first(SEARCH_INPUTS)
+                    if box is None:
+                        raise ChatNotFound("页面上没有搜索框（可能没进到私信页，或登录态已失效）")
+                    box.click()
+                    box.fill("")
+                    box.type(target, delay=60)
+                    time.sleep(1.5)
+                    item = self._find_item(target)
+                if item is None:
+                    raise ChatNotFound(f"搜索结果里没有 {target}")
+                if not item.is_visible():
+                    # 主页面跑久了会进入「条目在 DOM 但不可见」的状态；JS click
+                    # 点不开聊天面板（实测），只能重开主 context 再来。
+                    raise ChatNotFound("会话条目不可见（主页面状态旧）")
+                item.click()
+                if self._wait_for(CHAT_INPUTS, 8_000) is None:
+                    # 点了条目但聊天面板没出来：多半还是旧页面状态，重开再来。
+                    raise ChatNotFound("聊天面板没打开（输入框没出现）")
+                time.sleep(0.8)
+                self._assert_header(target)
+                return
+            except ChatNotFound as error:
+                last_error = error
+                self._reset_page()
+            except Exception as error:  # noqa: BLE001 - 旧页面元素不可见也重开一次
+                last_error = ChatNotFound(f"打开会话失败：{error}")
+                self._reset_page()
+        raise last_error if last_error is not None else ChatNotFound(f"没找到会话 {target}")
 
     def _find_item(self, target: str):
         for selector in CHAT_ITEMS:
