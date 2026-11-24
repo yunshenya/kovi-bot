@@ -322,7 +322,10 @@ class DouyinBrowser:
         session_id = uuid.uuid4().hex
         self._logins[session_id] = {
             "context": context,
+            "page": page,
             "started": time.monotonic(),
+            "polls": 0,
+            "cookies": [],
         }
         return {
             "session_id": session_id,
@@ -334,16 +337,54 @@ class DouyinBrowser:
         session = self._logins.get(session_id)
         if session is None:
             return {"status": "expired"}
+        session["polls"] = session.get("polls", 0) + 1
+        if session["polls"] == 1:
+            print(f"[login] 开始轮询 {session_id[:8]}", flush=True)
         if time.monotonic() - session["started"] > LOGIN_TTL_SECONDS:
+            print(f"[login] {session_id[:8]} 过期", flush=True)
             self._close_login(session_id)
             return {"status": "expired"}
+        names = sorted(
+            {cookie.get("name", "") for cookie in self._cookie_list(session) if cookie.get("name")}
+        )
+        if names != session.get("cookies"):
+            session["cookies"] = names
+            print(f"[login] {session_id[:8]} cookies={names}", flush=True)
         if self._session_has_login(session):
+            print(f"[login] {session_id[:8]} 确认登录，写入 state.json", flush=True)
             self._persist_login(session)
             self._close_login(session_id)
             # 主 context 还是旧的未登录状态：关掉它，下次请求会用新 state 重开。
             self._reset_page()
             return {"status": "confirmed"}
         return {"status": "waiting"}
+
+    def _cookie_list(self, session) -> list[dict]:
+        try:
+            return session["context"].cookies()
+        except Exception:  # noqa: BLE001 - context 已关闭
+            return []
+
+    def peek_logins(self) -> list[dict[str, Any]]:
+        """调试用：看看每个登录会话里现在有哪些 cookie、页面停在哪。"""
+        now = time.monotonic()
+        rows = []
+        for session_id, session in self._logins.items():
+            names = sorted(
+                {cookie.get("name", "") for cookie in self._cookie_list(session) if cookie.get("name")}
+            )
+            page = session.get("page")
+            rows.append(
+                {
+                    "session_id": session_id,
+                    "age_seconds": round(now - session.get("started", now), 1),
+                    "polls": session.get("polls", 0),
+                    "cookies": names,
+                    "logged_in": self._session_has_login(session),
+                    "url": page.url if page is not None else "",
+                }
+            )
+        return rows
 
     def _login_entry(self, page):
         """页头的「登录」入口。

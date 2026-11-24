@@ -104,6 +104,10 @@ class AgentState:
         with self.lock:
             return self.browser.poll_login(session_id)
 
+    def login_peek(self) -> dict[str, Any]:
+        with self.lock:
+            return {"sessions": self.browser.peek_logins()}
+
     def send(self, messages: list[dict[str, str]], dry_run: bool) -> dict[str, Any]:
         with self.lock:
             if not self.browser.logged_in():
@@ -238,6 +242,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/login/start":
                 self._json(200, self.state.login_start())
+                return
+            if self.path == "/login/peek":
+                self._json(200, self.state.login_peek())
                 return
             if self.path == "/login/poll":
                 session_id = payload.get("session_id")
