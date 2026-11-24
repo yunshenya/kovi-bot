@@ -409,6 +409,58 @@ pub fn daily_jitter_ms(date_key: &str, jitter_minutes: u32) -> i64 {
     (hash % span_ms) as i64
 }
 
+/// 一轮失败的性质。决定「还要不要补一次」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundFailure {
+    /// 暂时性失败（sidecar 卡住、HTTP 错误）：当天还能补一次。
+    Transient,
+    /// 名单为空 / 一个都没找到：配置问题，重试不会变好。
+    NothingToSend,
+    /// 登录态失效：只能等主人扫码。
+    LoginExpired,
+}
+
+/// 失败之后怎么处置。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterFailure {
+    /// 今天到此为止，`date` 是要写进 `sent_date` 的那一天。
+    Done { date: String },
+    /// 到这个时刻再补一次。
+    RetryAt(f64),
+}
+
+/// 一轮失败后的状态迁移。纯函数，方便把「一天只补一次」这条规则钉住。
+///
+/// - 配置问题（名单为空）和登录失效不重试：前者重试不会变好，后者只能等扫码；
+/// - 暂时性失败只补一次：补跑也失败就收工；
+/// - 补跑跨过零点时，「跑过一轮」的日期记在**原来那一轮**的日期上，不能把
+///   第二天 22:00 的那一轮也吞掉。
+#[must_use]
+pub fn after_failure(
+    failure: RoundFailure,
+    retrying: bool,
+    now: f64,
+    retry_ms: f64,
+    last_retry_at: f64,
+) -> AfterFailure {
+    match failure {
+        RoundFailure::NothingToSend | RoundFailure::LoginExpired => AfterFailure::Done {
+            date: local_date_key(now),
+        },
+        RoundFailure::Transient if retrying => {
+            let failed_at = if last_retry_at > retry_ms {
+                last_retry_at - retry_ms
+            } else {
+                now
+            };
+            AfterFailure::Done {
+                date: local_date_key(failed_at),
+            }
+        }
+        RoundFailure::Transient => AfterFailure::RetryAt(now + retry_ms),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SparkMode {
     /// 还没到点。
@@ -550,8 +602,10 @@ fn plan_with(
             mode: SparkMode::Tomorrow,
         };
     }
-    // 只认当天的重试：前几天留下的重试不该在今天零点突然把消息发出去。
-    if input.retry_at > 0.0 && local_date_key(input.retry_at) == local_date_key(now) {
+    // 过期重试的判据是「今天零点以前」：昨天中午留下的重试不该在今天突然发出去，
+    // 但 23:40 失败后约在次日 00:25 的那次重试是有效的——不能拿「日期不同」当过期
+    // （2026-11-24 线上就是这条写错，导致 23:40 之后每一拍照跑一次）。
+    if input.retry_at > 0.0 && input.retry_at > crate::schedule::day_start_after(now, 0) {
         return SparkPlan {
             fire_at: if input.retry_at > now {
                 input.retry_at
@@ -943,6 +997,74 @@ mod tests {
             plan.fire_at >= at(22, 0),
             "抖动只能往后，提前发会把日期概念弄错"
         );
+    }
+
+    #[test]
+    fn a_retry_after_midnight_is_honored_instead_of_catch_up_looping() {
+        // 23:40 失败、45 分钟后重试落在次日 00:25。2026-11-24 线上把它当成
+        // 「不是今天的重试」忽略掉，于是落回补跑窗口，每 60 秒发一次。
+        let now = at(23, 40);
+        let retry_at = now + 45.0 * 60_000.0;
+        let plan = plan_daily_renewal_minutes(now, &renewal(22, 0, 0, false, retry_at, 0.0));
+        assert_eq!(plan.mode, SparkMode::Retry, "{plan:?}");
+        assert!(!plan.is_due(now), "还没到重试时刻");
+        assert!(plan.is_due(retry_at), "到点要能跑");
+
+        let plan = plan_daily_renewal_minutes(now, &renewal(22, 0, 0, false, 0.0, 0.0));
+        assert_eq!(plan.mode, SparkMode::Catchup, "没排重试时才走补跑");
+    }
+
+    #[test]
+    fn config_errors_are_terminal_and_a_retry_failure_stops_for_the_day() {
+        let now = at(22, 30);
+        let retry_ms = 45.0 * 60_000.0;
+        assert_eq!(
+            after_failure(RoundFailure::NothingToSend, false, now, retry_ms, 0.0),
+            AfterFailure::Done {
+                date: local_date_key(now)
+            },
+            "名单为空重试也不会变好，报一次就够"
+        );
+        assert_eq!(
+            after_failure(RoundFailure::LoginExpired, false, now, retry_ms, 0.0),
+            AfterFailure::Done {
+                date: local_date_key(now)
+            }
+        );
+        assert_eq!(
+            after_failure(RoundFailure::Transient, false, now, retry_ms, 0.0),
+            AfterFailure::RetryAt(now + retry_ms),
+            "第一次暂时性失败才排补跑"
+        );
+        assert_eq!(
+            after_failure(RoundFailure::Transient, true, now, retry_ms, now),
+            AfterFailure::Done {
+                date: local_date_key(now)
+            },
+            "补跑也失败就收工，不能每 45 分钟一直发"
+        );
+    }
+
+    #[test]
+    fn a_retry_that_crossed_midnight_does_not_eat_the_next_day() {
+        // 23:40 失败、00:25 补跑也失败：只记 11-24 跑过，11-25 的 22:00 照常。
+        let failed_at = at(23, 40);
+        let retry_at = failed_at + 45.0 * 60_000.0;
+        let after = after_failure(
+            RoundFailure::Transient,
+            true,
+            retry_at,
+            45.0 * 60_000.0,
+            retry_at,
+        );
+        assert_eq!(
+            after,
+            AfterFailure::Done {
+                date: local_date_key(failed_at)
+            },
+            "补跑跨零点时，不能把第二天记成已跑过"
+        );
+        assert_ne!(local_date_key(failed_at), local_date_key(retry_at));
     }
 
     #[test]

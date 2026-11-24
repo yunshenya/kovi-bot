@@ -2146,17 +2146,35 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
         )
     });
     let succeeded = matches!(&outcome, SparkRound::Sent(report) if report.failed() == 0);
+    let failure = match &outcome {
+        SparkRound::Sent(_) => None,
+        SparkRound::LoginExpired => Some(surf::spark::RoundFailure::LoginExpired),
+        SparkRound::NothingToSend => Some(surf::spark::RoundFailure::NothingToSend),
+        SparkRound::Failed(_) => Some(surf::spark::RoundFailure::Transient),
+    };
+    let retrying = plan.mode == surf::spark::SparkMode::Retry;
     with_spark_state(|state| {
         state.running = false;
         if succeeded {
             state.sent_date = date.clone();
             state.retry_at = 0.0;
-        } else if matches!(&outcome, SparkRound::LoginExpired) {
-            // 登录态失效没有自动化可做：今天不再重试，等主人扫码。
-            state.sent_date = date.clone();
-            state.retry_at = 0.0;
-        } else {
-            state.retry_at = now + cfg.retry().as_millis() as f64;
+            return;
+        }
+        let Some(failure) = failure else {
+            return;
+        };
+        match surf::spark::after_failure(
+            failure,
+            retrying,
+            now,
+            cfg.retry().as_millis() as f64,
+            retry_at,
+        ) {
+            surf::spark::AfterFailure::RetryAt(at) => state.retry_at = at,
+            surf::spark::AfterFailure::Done { date: done } => {
+                state.sent_date = done;
+                state.retry_at = 0.0;
+            }
         }
     });
     // 这一轮不管成没成，用过的一次性时刻都清掉：失败有 retry_at 接手，
@@ -2372,6 +2390,10 @@ async fn run_spark_round(
     targets: &[String],
     provider: &dyn surf::spark::SparkProvider,
 ) -> (SparkRound, Vec<String>) {
+    // 名单是空的就别去开浏览器了：status 只会白跑一趟，结论还是没目标可发。
+    if targets.is_empty() {
+        return (SparkRound::NothingToSend, Vec::new());
+    }
     let status = match provider.status(targets).await {
         Ok(status) => status,
         Err(error) => return (SparkRound::Failed(error), Vec::new()),
