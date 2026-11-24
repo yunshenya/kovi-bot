@@ -14,7 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{Duration, TimeZone};
+use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::token_guard::DEFAULT_TZ;
@@ -319,9 +319,22 @@ pub fn status_view(
 
 pub type SparkFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
+/// 配置里的每日计划。工具层用它在不碰配置文件的前提下算出「下次几点」。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SparkPlanHint {
+    /// `HH:MM`（已归一化）。
+    pub hhmm: String,
+    /// 发送时刻之后最多随机延后多少分钟。
+    pub jitter_minutes: u32,
+    /// 错过发送时刻后还能补跑多久（毫秒）。
+    pub catch_up_ms: i64,
+}
+
 /// 宿主实现的 sidecar 客户端。文本由调用方给（模型或模板）。
 pub trait SparkProvider: Send + Sync {
-    fn status<'a>(&'a self) -> SparkFuture<'a, SparkStatus>;
+    /// 查状态。`targets` 是**生效**名单（工具覆盖优先于配置）：状态里的火花
+    /// 天数按它来查，所以不能再用「安装时冻结的那份配置」。
+    fn status<'a>(&'a self, targets: &'a [String]) -> SparkFuture<'a, SparkStatus>;
     fn send<'a>(&'a self, messages: &'a [SparkMessage]) -> SparkFuture<'a, SparkSendReport>;
     /// 配置里的目标名单。工具层用它把「一句话」铺成逐目标的私信。
     fn targets(&self) -> Vec<String>;
@@ -333,8 +346,8 @@ pub trait SparkProvider: Send + Sync {
     fn login_code<'a>(&'a self, session_id: &'a str, code: &'a str) -> SparkFuture<'a, ()>;
     /// 列出私信里的会话与火花进度。只读。
     fn friends<'a>(&'a self) -> SparkFuture<'a, Vec<SparkFriend>>;
-    /// 配置里的发送时刻（`HH:MM`），给状态查询和提示词用。
-    fn schedule_hint(&self) -> Option<String>;
+    /// 配置里的每日计划（时刻、抖动、补跑窗口），给状态查询和 `scheduled_tasks` 用。
+    fn plan_hint(&self) -> SparkPlanHint;
 }
 
 static PROVIDER: OnceLock<Arc<dyn SparkProvider>> = OnceLock::new();
@@ -426,7 +439,8 @@ impl SparkPlan {
     }
 }
 
-/// 当天的发送计划。
+/// 当天的发送计划（不含一次性时刻；要一次性用
+/// [`plan_daily_renewal_minutes`]）。
 ///
 /// - `sent_today`：今天已经成功跑过一轮（含全部跳过）→ 明天再说；
 /// - `retry_at`：上一次失败后约定的重试时刻，`0.0` 表示没有；
@@ -441,16 +455,74 @@ pub fn plan_daily_renewal(
     sent_today: bool,
     retry_at: f64,
 ) -> SparkPlan {
-    let target = local_target(now, hh, mm) + jitter_ms.max(0) as f64;
-    if sent_today {
+    let input = DailyRenewal {
+        hh,
+        mm,
+        jitter_minutes: 0,
+        catch_up_ms,
+        sent_today,
+        retry_at,
+        one_off: 0.0,
+    };
+    plan_with(now, &input, jitter_ms, jitter_ms)
+}
+
+/// 一次计划计算的输入。参数到了八个之后，位置参数开始容易传错（`hh` 与
+/// `jitter` 都是数字），所以收成一个结构体。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DailyRenewal {
+    pub hh: u32,
+    pub mm: u32,
+    /// 发送时刻之后最多随机延后多少分钟，按各自那天的日期键计算。
+    pub jitter_minutes: u32,
+    pub catch_up_ms: f64,
+    pub sent_today: bool,
+    pub retry_at: f64,
+    /// 一次性时刻（毫秒），`0.0` = 没有。它只覆盖自己那一天，也不再叠加
+    /// 抖动——主人点名了「九点」就不该被随机推到九点十几分。
+    pub one_off: f64,
+}
+
+/// 和 [`plan_daily_renewal`] 一样，但抖动按**各自那天**的日期键计算。
+///
+/// 后台回合和状态查询都必须走这一条：`plan.fire_at` 在 `Tomorrow` 模式下会被
+/// 显示成「明天几点发」，拿今天的抖动去算明天会差几十分钟到两小时。
+#[must_use]
+pub fn plan_daily_renewal_minutes(now: f64, input: &DailyRenewal) -> SparkPlan {
+    let today_jitter = daily_jitter_ms(&local_date_key(now), input.jitter_minutes);
+    let tomorrow_jitter = daily_jitter_ms(&local_date_key(now + DAY_MS), input.jitter_minutes);
+    plan_with(now, input, today_jitter, tomorrow_jitter)
+}
+
+const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
+fn plan_with(
+    now: f64,
+    input: &DailyRenewal,
+    today_jitter_ms: i64,
+    tomorrow_jitter_ms: i64,
+) -> SparkPlan {
+    let target =
+        crate::schedule::target_today(now, input.hh, input.mm, today_jitter_ms, input.one_off);
+    if input.sent_today {
         return SparkPlan {
-            fire_at: next_day(target),
+            fire_at: crate::schedule::target_tomorrow(
+                now,
+                input.hh,
+                input.mm,
+                tomorrow_jitter_ms,
+                input.one_off,
+            ),
             mode: SparkMode::Tomorrow,
         };
     }
-    if retry_at > 0.0 {
+    if input.retry_at > 0.0 {
         return SparkPlan {
-            fire_at: if retry_at > now { retry_at } else { now },
+            fire_at: if input.retry_at > now {
+                input.retry_at
+            } else {
+                now
+            },
             mode: SparkMode::Retry,
         };
     }
@@ -460,30 +532,22 @@ pub fn plan_daily_renewal(
             mode: SparkMode::Scheduled,
         };
     }
-    if now <= target + catch_up_ms.max(0.0) {
+    if now <= target + input.catch_up_ms.max(0.0) {
         return SparkPlan {
             fire_at: now,
             mode: SparkMode::Catchup,
         };
     }
     SparkPlan {
-        fire_at: next_day(target),
+        fire_at: crate::schedule::target_tomorrow(
+            now,
+            input.hh,
+            input.mm,
+            tomorrow_jitter_ms,
+            input.one_off,
+        ),
         mode: SparkMode::Tomorrow,
     }
-}
-
-/// 今天 `hh:mm` 的时间戳（Asia/Shanghai）。
-fn local_target(now: f64, hh: u32, mm: u32) -> f64 {
-    let local = local_at(now);
-    let date = local.date_naive();
-    let naive = date
-        .and_hms_opt(hh, mm, 0)
-        .unwrap_or_else(|| date.and_hms_opt(22, 0, 0).expect("22:00 一定合法"));
-    DEFAULT_TZ
-        .from_local_datetime(&naive)
-        .single()
-        .unwrap_or(local)
-        .timestamp_millis() as f64
 }
 
 fn local_at(ms: f64) -> chrono::DateTime<chrono_tz::Tz> {
@@ -496,10 +560,6 @@ fn local_at(ms: f64) -> chrono::DateTime<chrono_tz::Tz> {
                 .single()
                 .expect("epoch 一定可解析")
         })
-}
-
-fn next_day(target_ms: f64) -> f64 {
-    (local_at(target_ms) + Duration::days(1)).timestamp_millis() as f64
 }
 
 /// 当天的日期键（`2026-12-03`），给抖动和「今天发过没有」用。
@@ -641,6 +701,25 @@ mod tests {
     const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
     const CATCH_UP: f64 = DEFAULT_CATCHUP_MINUTES as f64 * 60_000.0;
 
+    fn renewal(
+        hh: u32,
+        mm: u32,
+        jitter: u32,
+        sent: bool,
+        retry: f64,
+        one_off: f64,
+    ) -> DailyRenewal {
+        DailyRenewal {
+            hh,
+            mm,
+            jitter_minutes: jitter,
+            catch_up_ms: CATCH_UP,
+            sent_today: sent,
+            retry_at: retry,
+            one_off,
+        }
+    }
+
     #[test]
     fn parses_hhmm_and_falls_back_to_22() {
         assert_eq!(parse_hhmm("22:00"), (22, 0, "22:00".to_string()));
@@ -705,6 +784,42 @@ mod tests {
         let plan = plan_daily_renewal(now, 22, 0, 0, CATCH_UP, true, 0.0);
         assert_eq!(plan.mode, SparkMode::Tomorrow);
         assert!(!plan.is_due(now), "今天发过就不许再发");
+    }
+
+    #[test]
+    fn a_one_off_only_moves_the_run_on_its_own_day() {
+        let now = at(14, 0);
+        let tomorrow_morning = at(9, 0) + DAY_MS;
+
+        // 今天还没跑：今天的 22:00 照旧，一次性是明天的事。
+        let plan =
+            plan_daily_renewal_minutes(now, &renewal(22, 0, 0, false, 0.0, tomorrow_morning));
+        assert_eq!(plan.mode, SparkMode::Scheduled);
+        assert!((plan.fire_at - at(22, 0)).abs() < 1_000.0, "{plan:?}");
+
+        // 今天跑过之后：下一次是明天 09:00，而不是明天 22:00。
+        let plan = plan_daily_renewal_minutes(now, &renewal(22, 0, 0, true, 0.0, tomorrow_morning));
+        assert_eq!(plan.mode, SparkMode::Tomorrow);
+        assert!(
+            (plan.fire_at - tomorrow_morning).abs() < 1_000.0,
+            "{plan:?}"
+        );
+
+        // 到了那一天：09:00 就是目标，且不叠抖动。
+        let morning = tomorrow_morning - 60.0 * 60_000.0;
+        let plan =
+            plan_daily_renewal_minutes(morning, &renewal(22, 0, 120, false, 0.0, tomorrow_morning));
+        assert_eq!(plan.mode, SparkMode::Scheduled);
+        assert!(
+            (plan.fire_at - tomorrow_morning).abs() < 1_000.0,
+            "{plan:?}"
+        );
+
+        // 到了那天的窗口内还没跑：立刻补跑，而不是等 22:00。
+        let late = tomorrow_morning + 10.0 * 60_000.0;
+        let plan =
+            plan_daily_renewal_minutes(late, &renewal(22, 0, 0, false, 0.0, tomorrow_morning));
+        assert_eq!(plan.mode, SparkMode::Catchup, "{plan:?}");
     }
 
     #[test]

@@ -1117,9 +1117,24 @@ pub fn plan_greeting(host: &mut Host, now: f64) -> Option<GreetingDelivery> {
     if !host.key_allowed(&key) {
         return None;
     }
-    let (hh, mm, text) = greeting::parse_greeting_time(&host.cfg.greeting_hhmm);
+    if host.schedules.prune(now) {
+        host.schedules_dirty = true;
+    }
+    // 工具改过的时刻优先于 `HostCfg::greeting_hhmm`（代码默认 08:00，没有配置键）。
+    let daily = host
+        .schedules
+        .daily_hhmm(crate::schedule::GREETING_TASK, &host.cfg.greeting_hhmm);
+    let (hh, mm, text) = greeting::parse_greeting_time(&daily);
     let sent = greeting::sent_today(&host.greeting_sent_date, now);
-    let plan = greeting::plan_morning_greeting(now, hh, mm, sent, host.greeting_retry_delay_ms);
+    let one_off = host.schedules.one_off(crate::schedule::GREETING_TASK);
+    let plan = greeting::plan_morning_greeting_at(
+        now,
+        hh,
+        mm,
+        sent,
+        host.greeting_retry_delay_ms,
+        one_off,
+    );
     let due = match plan.mode {
         GreetingMode::Catchup | GreetingMode::Retry => true,
         GreetingMode::Scheduled => plan.fire_at <= now + 1_000.0,
@@ -1158,6 +1173,13 @@ pub fn note_greeting_sent(host: &mut Host, now: f64) {
     host.greeting_sent_date = purpose_engine::local_date_key(now);
     host.greeting_retry_delay_ms = 0.0;
     host.greeting_dirty = true;
+    // 这次跑的就是那一天的一次性时刻：用过就清，别让它明天又生效。
+    if host
+        .schedules
+        .clear_consumed_one_off(crate::schedule::GREETING_TASK, now)
+    {
+        host.schedules_dirty = true;
+    }
 }
 
 pub fn note_greeting_retry(host: &mut Host) {

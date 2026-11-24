@@ -96,6 +96,7 @@ impl Session {
         host.group_speakers = load_group_speakers(&pool).await?;
         host.reminders = load_pending_reminders(&pool).await?;
         host.greeting_sent_date = load_greeting_date(&pool).await?;
+        host.schedules = super::schedule::load(&pool).await?;
         Ok(Self { host, pool, memory })
     }
 
@@ -127,6 +128,17 @@ impl Session {
         if self.host.slang_dirty {
             save_slang(&self.pool, &self.host.slang_entries).await?;
             self.host.slang_dirty = false;
+        }
+        self.save_schedules().await?;
+        Ok(())
+    }
+
+    /// 只写定时任务覆盖。后台回合（比如续火花）改了一次性时刻之后单独落库，
+    /// 不必顺带把无关的 purpose/reminder 行也写一遍。
+    pub async fn save_schedules(&mut self) -> Result<(), sqlx_core::Error> {
+        if self.host.schedules_dirty {
+            super::schedule::store(&self.pool, &self.host.schedules).await?;
+            self.host.schedules_dirty = false;
         }
         Ok(())
     }

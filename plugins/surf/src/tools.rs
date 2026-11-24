@@ -184,6 +184,7 @@ pub fn tool_specs() -> Vec<Value> {
         "workshop_deploy",
         REMINDER_TOOL,
         RELAY_TOOL,
+        crate::schedule::SCHEDULE_TOOL,
         allowlist::MEMORY_SEARCH_TOOL,
         allowlist::USER_INFO_TOOL,
         allowlist::STICKER_SEARCH_TOOL,
@@ -243,6 +244,48 @@ fn schema_of(name: &str) -> Schema {
             vec![
                 ("key", "string", "会话 key，格式 private:QQ号"),
                 ("uin", "integer", "要拨打的 QQ 号；省略时打给主人"),
+            ],
+        );
+    }
+    if name == crate::schedule::SCHEDULE_TOOL {
+        return (
+            "查看/修改每天自动跑的定时任务（早安与抖音续火花）。\
+             action=list 看当前时刻、下次触发和续火花的自动发送名单；\
+             set_daily 改「以后每天」的时刻（task + hhmm）；\
+             set_once 只改某一天那一次（task + hhmm，date 省略=明天）；\
+             clear 撤销改动（task + what=daily/once/targets）；\
+             add_target / remove_target 改续火花的自动发送名单（target）。\
+             只允许主人在私聊里用。",
+            &["key", "token", "action"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                (
+                    "action",
+                    "string",
+                    "list | set_daily | set_once | clear | add_target | remove_target",
+                ),
+                (
+                    "task",
+                    "string",
+                    "任务 id：douyin_spark（抖音续火花）或 morning_greeting（早安）；add/remove_target 不需要",
+                ),
+                (
+                    "hhmm",
+                    "string",
+                    "24 小时制 HH:MM，如 09:00（set_daily / set_once 必填）",
+                ),
+                ("date", "string", "仅 set_once：YYYY-MM-DD；省略=明天"),
+                (
+                    "what",
+                    "string",
+                    "仅 clear：daily（恢复配置时刻）| once（取消一次性）| targets（恢复配置名单）",
+                ),
+                (
+                    "target",
+                    "string",
+                    "仅 add_target / remove_target：抖音会话显示名",
+                ),
             ],
         );
     }
@@ -1236,6 +1279,9 @@ async fn spark_tool<Q: QqPort>(
             "抖音续火花后端未配置：请在 bot.conf.toml 打开 [douyin_spark].enabled 并重启",
         );
     };
+    // 生效名单：工具覆盖（`scheduled_tasks`）优先于配置。状态、扫码、发送
+    // 三条路径必须看同一份，否则「状态里没这个人、发的时候却有」。
+    let auto_targets = host.schedules.targets(&provider.targets());
     if action == SparkAction::LoginCode {
         let code = args.get("code").to_string_or_empty();
         let code = code.trim();
@@ -1277,17 +1323,30 @@ async fn spark_tool<Q: QqPort>(
         };
     }
     if action == SparkAction::Status {
-        return match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status())
-            .await
+        let base = provider.plan_hint().hhmm;
+        let daily = host
+            .schedules
+            .daily_hhmm(crate::schedule::SPARK_TASK, &base);
+        return match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            provider.status(&auto_targets),
+        )
+        .await
         {
             Ok(Ok(status)) => {
                 let runtime = crate::spark::runtime_snapshot();
-                let payload = crate::spark::status_view(
-                    &status,
-                    &runtime,
-                    provider.schedule_hint().as_deref(),
-                    now,
-                );
+                let mut payload = crate::spark::status_view(&status, &runtime, Some(&daily), now);
+                // 一次性时刻与「下次几点」由 `scheduled_tasks` 那一层算：状态里
+                // 只说 `send_hhmm` 会把「明天九点」说成「每天二十二点」。
+                let schedule = schedule_view(host, now);
+                if let (Some(target), Some(task)) = (
+                    payload.as_object_mut(),
+                    schedule["tasks"].as_array().and_then(|tasks| tasks.first()),
+                ) {
+                    for key in ["one_off", "next_run", "next_mode", "targets_source"] {
+                        target.insert(key.to_string(), task[key].clone());
+                    }
+                }
                 ToolOutcome::ok(Val::from_json(&payload))
             }
             Ok(Err(error)) => ToolOutcome::err(format!("抖音状态查询失败：{error}")),
@@ -1296,7 +1355,12 @@ async fn spark_tool<Q: QqPort>(
     }
     if action == SparkAction::Login {
         // 已经登录就不用发码，免得主人白扫一次。
-        match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status()).await {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            provider.status(&auto_targets),
+        )
+        .await
+        {
             Ok(Ok(status)) if status.logged_in => {
                 return ToolOutcome::ok(Val::from_json(&serde_json::json!({
                     "logged_in": true,
@@ -1336,12 +1400,12 @@ async fn spark_tool<Q: QqPort>(
     let Some(text) = crate::spark::sanitize_text(&raw) else {
         return ToolOutcome::err("text 不能为空（去掉控制字符后没有内容）");
     };
-    // 主人点名给某个会话发时只发它；省略才用配置里的名单。
-    let targets =
-        spark_target_selection(&args.get("target").to_string_or_empty(), provider.targets());
+    // 主人点名给某个会话发时只发它；省略才用生效名单。
+    let targets = spark_target_selection(&args.get("target").to_string_or_empty(), auto_targets);
     if targets.is_empty() {
         return ToolOutcome::err(
-            "抖音目标名单为空：先让主人说「给某某发」，或在 [douyin_spark].targets 里填会话名",
+            "抖音目标名单为空：先让主人说「给某某发」，或用 scheduled_tasks 的 add_target \
+             把会话名加进每天自动发的名单",
         );
     }
     let messages: Vec<crate::spark::SparkMessage> = targets
@@ -1366,6 +1430,14 @@ async fn spark_tool<Q: QqPort>(
                     state.sent_date = stamp;
                     state.retry_at = 0.0;
                 });
+                // 今天已经发过，今天的一次性时刻就赶不上了：当场清掉，别让
+                // `scheduled_tasks list` 还显示一个永远不会触发的时刻。
+                if host
+                    .schedules
+                    .clear_consumed_one_off(crate::schedule::SPARK_TASK, now)
+                {
+                    host.schedules_dirty = true;
+                }
             }
             let payload = serde_json::json!({
                 "summary": crate::spark::summarize(&report),
@@ -1378,6 +1450,363 @@ async fn spark_tool<Q: QqPort>(
         }
         Ok(Err(error)) => ToolOutcome::err(format!("抖音发送失败：{error}")),
         Err(_) => ToolOutcome::err("抖音发送超时（120 秒）：sidecar 可能卡在浏览器上"),
+    }
+}
+
+/// `scheduled_tasks`：查/改早安与抖音续火花的定时任务。
+///
+/// 只做三件事：改每日时刻、改某一天的一次性时刻、改续火花的自动发送名单。
+/// 覆盖存在 `Host::schedules` 里，由会话 flush 落 `surf_task_overrides`；
+/// 不碰配置文件，所以不需要重启、也不会把运维写的注释冲掉。
+fn schedule_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if !host.owner_private(&key) {
+        return ToolOutcome::err("定时任务只能由主人在私聊里改：它会改掉每天自动跑的时刻和名单");
+    }
+    let message = match apply_schedule_action(host, args, now) {
+        Ok(message) => message,
+        Err(err) => return err,
+    };
+    let view = schedule_view(host, now);
+    let payload = serde_json::json!({
+        "message": message,
+        "tasks": view,
+    });
+    ToolOutcome::ok(Val::from_json(&payload))
+}
+
+fn apply_schedule_action(host: &mut Host, args: &Val, now: f64) -> Result<String, ToolOutcome> {
+    let action = args.get("action").to_string_or_empty();
+    let action = action.trim();
+    match action {
+        "list" => Ok("下面是现在的定时任务；next_run 是下一次真正会跑的时刻。".into()),
+        "set_daily" => {
+            let task = require_schedule_task(args)?;
+            let hhmm = require_hhmm(args)?;
+            host.schedules
+                .set_daily(&task, &hhmm)
+                .map_err(ToolOutcome::err)?;
+            host.schedules_dirty = true;
+            let daily = host
+                .schedules
+                .daily_hhmm(&task, &default_daily(host, &task));
+            let one_off = host.schedules.one_off(&task);
+            let pending = if one_off > 0.0 {
+                format!(
+                    "；{} 还有一次单独安排（{}），会优先于每天的时刻，要取消用 clear once",
+                    crate::schedule::stamp(one_off),
+                    crate::schedule::task_title(&task)
+                )
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "{}改成每天 {daily} 了（从现在起一直生效）{pending}。",
+                crate::schedule::task_title(&task)
+            ))
+        }
+        "set_once" => {
+            let task = require_schedule_task(args)?;
+            let hhmm = require_hhmm(args)?;
+            let raw_date = args.get("date").to_string_or_empty();
+            let date = if raw_date.trim().is_empty() {
+                crate::schedule::tomorrow_date_key(now)
+            } else {
+                raw_date.trim().to_string()
+            };
+            let at = crate::schedule::once_at(now, &date, &hhmm).map_err(ToolOutcome::err)?;
+            if schedule_ran_today(host, &task, at, now) {
+                return Err(ToolOutcome::err(format!(
+                    "{}今天这一轮已经跑过了，set_once 赶不上今天；要现在补发就直说，\
+                     或把日期改到明天",
+                    crate::schedule::task_title(&task)
+                )));
+            }
+            host.schedules.set_once(&task, at);
+            host.schedules_dirty = true;
+            Ok(format!(
+                "{}只在 {} {} 跑一次；每天的时刻不变。",
+                crate::schedule::task_title(&task),
+                date,
+                hhmm
+            ))
+        }
+        "clear" => {
+            let task = require_schedule_task(args)?;
+            let what = args.get("what").to_string_or_empty();
+            let what = what.trim();
+            let changed = match what {
+                "daily" => host.schedules.clear_daily(&task),
+                "once" => host.schedules.clear_once(&task),
+                "targets" if task == crate::schedule::SPARK_TASK => host.schedules.clear_targets(),
+                "targets" => {
+                    return Err(ToolOutcome::err(
+                        "只有抖音续火花有自动发送名单；早安没有 targets",
+                    ));
+                }
+                other => {
+                    return Err(ToolOutcome::err(format!(
+                        "what 只能是 daily / once / targets，收到「{other}」"
+                    )));
+                }
+            };
+            if changed {
+                host.schedules_dirty = true;
+                Ok(format!(
+                    "{}的{}已经改回配置值了。",
+                    crate::schedule::task_title(&task),
+                    match what {
+                        "daily" => "每日时刻",
+                        "once" => "一次性时刻",
+                        _ => "自动发送名单",
+                    }
+                ))
+            } else {
+                Ok("本来就没有改过，不用清。".into())
+            }
+        }
+        "add_target" | "remove_target" => {
+            let target = args.get("target").to_string_or_empty();
+            let target = target.trim();
+            if target.is_empty() {
+                return Err(ToolOutcome::err("target 不能为空：要加/移的抖音会话显示名"));
+            }
+            let base = crate::spark::provider()
+                .map(|provider| provider.targets())
+                .ok_or_else(|| {
+                    ToolOutcome::err(
+                        "抖音续火花没启用（[douyin_spark].enabled = false），名单改了也不会跑",
+                    )
+                })?;
+            let list = if action == "add_target" {
+                host.schedules
+                    .add_target(&base, target)
+                    .map_err(ToolOutcome::err)?
+            } else {
+                host.schedules
+                    .remove_target(&base, target)
+                    .map_err(ToolOutcome::err)?
+            };
+            host.schedules_dirty = true;
+            let shown = if list.is_empty() {
+                "（空）".to_string()
+            } else {
+                list.join("、")
+            };
+            let tail = if list.is_empty() {
+                "；名单空了，到点那一轮会报「没有可发送的目标」"
+            } else {
+                ""
+            };
+            Ok(format!(
+                "{}：自动发送名单现在是 {shown}{tail}。",
+                if action == "add_target" {
+                    "加好了"
+                } else {
+                    "移出了"
+                }
+            ))
+        }
+        other => Err(ToolOutcome::err(format!(
+            "action 只能是 list / set_daily / set_once / clear / add_target / remove_target，\
+             收到「{other}」"
+        ))),
+    }
+}
+
+/// 这个任务今天是不是已经跑过一轮。一次性时刻若落在今天、而今天已经跑过，
+/// 它不可能再生效——与其静默吞掉，不如当场说清。
+fn schedule_ran_today(host: &Host, task: &str, at: f64, now: f64) -> bool {
+    let today = crate::schedule::local_date_key(now);
+    if crate::schedule::local_date_key(at) != today {
+        return false;
+    }
+    match task {
+        crate::schedule::SPARK_TASK => {
+            let sent = crate::spark::with_runtime(|state| state.sent_date.clone());
+            sent == today
+        }
+        crate::schedule::GREETING_TASK => host.greeting_sent_date == today,
+        _ => false,
+    }
+}
+
+fn require_schedule_task(args: &Val) -> Result<String, ToolOutcome> {
+    let task = args.get("task").to_string_or_empty();
+    let task = task.trim().to_string();
+    if task.is_empty() {
+        return Err(ToolOutcome::err(
+            "task 不能为空：douyin_spark（抖音续火花）或 morning_greeting（早安）",
+        ));
+    }
+    if !crate::schedule::is_task(&task) {
+        return Err(ToolOutcome::err(format!(
+            "没有这个定时任务：「{task}」；只有 douyin_spark 和 morning_greeting"
+        )));
+    }
+    Ok(task)
+}
+
+fn require_hhmm(args: &Val) -> Result<String, ToolOutcome> {
+    let raw = args.get("hhmm").to_string_or_empty();
+    crate::schedule::parse_hhmm_strict(&raw)
+        .ok_or_else(|| ToolOutcome::err(format!("时刻「{raw}」不对：写成 HH:MM，例如 09:00")))
+}
+
+/// 这个任务在配置里的每日时刻（用作「清掉覆盖」之后的回落值）。
+fn default_daily(host: &Host, task: &str) -> String {
+    match task {
+        crate::schedule::SPARK_TASK => crate::spark::provider()
+            .map(|provider| provider.plan_hint().hhmm)
+            .unwrap_or_default(),
+        _ => host.cfg.greeting_hhmm.clone(),
+    }
+}
+
+/// 工具返回的定时任务视图。只读，不触发发送。
+fn schedule_view(host: &Host, now: f64) -> serde_json::Value {
+    let mut tasks = Vec::new();
+
+    // 抖音续火花
+    let hint = crate::spark::provider().map(|provider| provider.plan_hint());
+    let base_targets = crate::spark::provider()
+        .map(|provider| provider.targets())
+        .unwrap_or_default();
+    let targets = host.schedules.targets(&base_targets);
+    let base_daily = hint
+        .as_ref()
+        .map(|hint| hint.hhmm.clone())
+        .unwrap_or_default();
+    let daily = host
+        .schedules
+        .daily_hhmm(crate::schedule::SPARK_TASK, &base_daily);
+    let one_off = host.schedules.one_off(crate::schedule::SPARK_TASK);
+    let (sent_date, retry_at) =
+        crate::spark::with_runtime(|state| (state.sent_date.clone(), state.retry_at));
+    let sent_today = !sent_date.is_empty() && sent_date == crate::spark::local_date_key(now);
+    let (hh, mm) = crate::schedule::hhmm_parts(&daily);
+    let (next_run, next_mode) = match &hint {
+        Some(hint) => {
+            let plan = crate::spark::plan_daily_renewal_minutes(
+                now,
+                &crate::spark::DailyRenewal {
+                    hh,
+                    mm,
+                    jitter_minutes: hint.jitter_minutes,
+                    catch_up_ms: hint.catch_up_ms as f64,
+                    sent_today,
+                    retry_at,
+                    one_off,
+                },
+            );
+            (
+                crate::schedule::stamp(plan.fire_at),
+                spark_mode_key(plan.mode),
+            )
+        }
+        None => (String::new(), "disabled"),
+    };
+    tasks.push(serde_json::json!({
+        "task": crate::schedule::SPARK_TASK,
+        "title": crate::schedule::task_title(crate::schedule::SPARK_TASK),
+        "enabled": hint.is_some(),
+        "daily": daily,
+        "daily_source": if host
+            .schedules
+            .daily_overridden(crate::schedule::SPARK_TASK)
+        {
+            "tool"
+        } else {
+            "config"
+        },
+        "jitter_minutes": hint.as_ref().map(|hint| hint.jitter_minutes).unwrap_or(0),
+        "one_off": if one_off > 0.0 {
+            crate::schedule::stamp(one_off)
+        } else {
+            String::new()
+        },
+        "next_run": next_run,
+        "next_mode": next_mode,
+        "sent_today": sent_today,
+        "targets": targets,
+        "targets_source": if host.schedules.targets_overridden() {
+            "tool"
+        } else {
+            "config"
+        },
+    }));
+
+    // 早安
+    let base_daily = host.cfg.greeting_hhmm.clone();
+    let daily = host
+        .schedules
+        .daily_hhmm(crate::schedule::GREETING_TASK, &base_daily);
+    let (hh, mm, _) = crate::greeting::parse_greeting_time(&daily);
+    let sent = crate::greeting::sent_today(&host.greeting_sent_date, now);
+    let one_off = host.schedules.one_off(crate::schedule::GREETING_TASK);
+    let (next_run, next_mode) = if host.cfg.greetings_enabled {
+        let plan = crate::greeting::plan_morning_greeting_at(
+            now,
+            hh,
+            mm,
+            sent,
+            host.greeting_retry_delay_ms,
+            one_off,
+        );
+        (
+            crate::schedule::stamp(plan.fire_at),
+            greeting_mode_key(plan.mode),
+        )
+    } else {
+        (String::new(), "disabled")
+    };
+    tasks.push(serde_json::json!({
+        "task": crate::schedule::GREETING_TASK,
+        "title": crate::schedule::task_title(crate::schedule::GREETING_TASK),
+        "enabled": host.cfg.greetings_enabled,
+        "daily": daily,
+        "daily_source": if host
+            .schedules
+            .daily_overridden(crate::schedule::GREETING_TASK)
+        {
+            "tool"
+        } else {
+            "default"
+        },
+        "one_off": if one_off > 0.0 {
+            crate::schedule::stamp(one_off)
+        } else {
+            String::new()
+        },
+        "next_run": next_run,
+        "next_mode": next_mode,
+        "sent_today": sent,
+    }));
+
+    serde_json::json!({
+        "now": crate::schedule::stamp(now),
+        "tasks": tasks,
+    })
+}
+
+fn spark_mode_key(mode: crate::spark::SparkMode) -> &'static str {
+    match mode {
+        crate::spark::SparkMode::Scheduled => "scheduled",
+        crate::spark::SparkMode::Catchup => "catchup",
+        crate::spark::SparkMode::Retry => "retry",
+        crate::spark::SparkMode::Tomorrow => "tomorrow",
+    }
+}
+
+fn greeting_mode_key(mode: crate::greeting::GreetingMode) -> &'static str {
+    match mode {
+        crate::greeting::GreetingMode::Scheduled => "scheduled",
+        crate::greeting::GreetingMode::Catchup => "catchup",
+        crate::greeting::GreetingMode::Retry => "retry",
+        crate::greeting::GreetingMode::Tomorrow => "tomorrow",
     }
 }
 
@@ -1940,6 +2369,7 @@ async fn dispatch<Q: QqPort>(
         }
         "qq_report_feedback" => feedback(host, &args, now),
         "qq_set_reminder" => set_reminder(host, &args, now),
+        crate::schedule::SCHEDULE_TOOL => schedule_tool(host, &args, now),
         crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         "ask_user_question" => ask_user(host, qq, &args, now).await,
@@ -8325,7 +8755,7 @@ mod tests {
         );
     }
 
-    fn owner_host() -> Host {
+    pub(super) fn owner_host() -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
         cfg.owner_qq = "7".into();
@@ -9474,6 +9904,7 @@ mod tests {
 #[cfg(test)]
 mod call_mode_tests {
     use super::*;
+    use crate::schedule::{GREETING_TASK, SPARK_TASK};
 
     #[test]
     fn call_mode_offers_only_the_hangup_tool() {
@@ -9529,6 +9960,160 @@ mod call_mode_tests {
             spark_action(SPARK_SEND_TOOL),
             SparkAction::Send,
             "发送走发送分支"
+        );
+    }
+
+    #[test]
+    fn scheduled_tasks_lists_both_tasks_and_edits_overrides() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        let call = |host: &mut Host, value: serde_json::Value| {
+            let args = Val::from_json(&value);
+            schedule_tool(host, &args, now)
+        };
+        assert!(
+            crate::allowlist::is_allowed(crate::schedule::SCHEDULE_TOOL),
+            "工具必须在白名单里，否则 dispatch 会把它当成不存在的工具"
+        );
+        assert!(
+            super::tool_specs()
+                .iter()
+                .any(|spec| spec["function"]["name"] == crate::schedule::SCHEDULE_TOOL),
+            "工具必须进 schema，否则她根本看不到它"
+        );
+        let listed = call(
+            &mut host,
+            serde_json::json!({"key": "private:7", "token": "owner-token", "action": "list"}),
+        );
+        assert!(!listed.is_error, "{:?}", listed.value);
+        let tasks = listed
+            .value
+            .get("tasks")
+            .get("tasks")
+            .as_array()
+            .expect("tasks 数组")
+            .to_vec();
+        assert_eq!(tasks.len(), 2, "早安和续火花都要列出来");
+        assert_eq!(tasks[0].get("task").to_string_or_empty(), SPARK_TASK);
+        assert_eq!(tasks[1].get("task").to_string_or_empty(), GREETING_TASK);
+
+        let set = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token",
+                "action": "set_daily", "task": SPARK_TASK, "hhmm": "9:05"
+            }),
+        );
+        assert!(!set.is_error, "{:?}", set.value);
+        assert_eq!(
+            host.schedules.daily_hhmm(SPARK_TASK, "22:00"),
+            "09:05",
+            "每日时刻必须落到覆盖里，而不是只回一句话"
+        );
+        assert!(host.schedules_dirty, "改完要标记落库");
+        assert!(
+            set.value
+                .get("message")
+                .to_string_or_empty()
+                .contains("09:05"),
+            "回执要说清改成了几点：{:?}",
+            set.value
+        );
+
+        let cleared = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token",
+                "action": "clear", "task": SPARK_TASK, "what": "daily"
+            }),
+        );
+        assert!(!cleared.is_error, "{:?}", cleared.value);
+        assert_eq!(
+            host.schedules.daily_hhmm(SPARK_TASK, "22:00"),
+            "22:00",
+            "清掉覆盖之后回到配置"
+        );
+
+        let unknown = call(
+            &mut host,
+            serde_json::json!({"key": "private:7", "token": "owner-token", "action": "nope"}),
+        );
+        assert!(unknown.is_error);
+    }
+
+    #[test]
+    fn scheduled_tasks_rejects_bad_times_and_non_owner_keys() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        let args = Val::from_json(&serde_json::json!({
+            "key": "private:7", "token": "owner-token",
+            "action": "set_daily", "task": SPARK_TASK, "hhmm": "25:00"
+        }));
+        let refused = schedule_tool(&mut host, &args, now);
+        assert!(refused.is_error, "24 点以后必须拒绝");
+        assert_eq!(
+            host.schedules.daily_hhmm(SPARK_TASK, "22:00"),
+            "22:00",
+            "拒绝的调用不能改状态"
+        );
+
+        // 群聊里不给改：它会改掉每天自动跑的时刻和名单。
+        let pack = host.pack.clone();
+        let mut group = crate::social::new_conversation(&pack);
+        group.set("agentToken", Val::str("group-token"));
+        host.conversations.insert("group:42".into(), group);
+        let args = Val::from_json(&serde_json::json!({
+            "key": "group:42", "token": "group-token",
+            "action": "set_daily", "task": SPARK_TASK, "hhmm": "21:00"
+        }));
+        let refused = schedule_tool(&mut host, &args, now);
+        assert!(refused.is_error, "群聊里必须拒绝");
+        assert!(
+            refused
+                .value
+                .get("error")
+                .to_string_or_empty()
+                .contains("私聊"),
+            "{:?}",
+            refused.value
+        );
+    }
+
+    #[test]
+    fn set_once_is_refused_when_todays_run_already_happened() {
+        use crate::token_guard::DEFAULT_TZ;
+        use chrono::TimeZone;
+
+        let mut host = super::tests::owner_host();
+        let now = DEFAULT_TZ
+            .with_ymd_and_hms(2026, 11, 24, 9, 0, 0)
+            .unwrap()
+            .timestamp_millis() as f64;
+        host.greeting_sent_date = "2026-11-24".into();
+        let args = Val::from_json(&serde_json::json!({
+            "key": "private:7", "token": "owner-token",
+            "action": "set_once", "task": GREETING_TASK,
+            "date": "2026-11-24", "hhmm": "10:00"
+        }));
+        let refused = schedule_tool(&mut host, &args, now);
+        assert!(
+            refused.is_error,
+            "今天已经跑过就不能再排今天：{:?}",
+            refused.value
+        );
+        assert!(
+            refused
+                .value
+                .get("error")
+                .to_string_or_empty()
+                .contains("已经跑过"),
+            "{:?}",
+            refused.value
+        );
+        assert_eq!(
+            host.schedules.one_off(GREETING_TASK),
+            0.0,
+            "被拒绝的调用不能留下一次性时刻"
         );
     }
 

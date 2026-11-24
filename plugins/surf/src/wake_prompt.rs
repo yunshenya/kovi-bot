@@ -541,6 +541,8 @@ pub struct PromptInput<'a> {
     pub stickers: &'a [Val],
     pub fish_line: &'a str,
     pub direct_unread: usize,
+    /// 定时任务的常驻说明（没有任务时为空）。见 [`crate::schedule::prompt_line`]。
+    pub schedules_line: &'a str,
 }
 
 /// `buildWakePromptV2`.
@@ -620,6 +622,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
     let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n【先查原话】有人问「刚刚/刚才谁说了什么」「上面那条」而当前上下文里没有那句原话时，先 qq_get_context_snapshot(limit=100) 翻最近的记录；翻不到就直说没看到、问一句指的是哪条。不要拿上下文里相近的句子或别人的话顶上去——在群里把 A 的话安到 B 头上，比答「没看到」更糟。\n\n";
     let spark = spark_prompt_line(crate::spark::provider().is_some());
+    let schedules = input.schedules_line;
     let proactive = "【别当解说】最像机器人、也最招人烦的说话方式，是给群里每一条消息都配一句点评（「X 那句…」「Y 这波…」）。别人聊自己的事时不用逐条反应：挑一条你真有话说的接一句就够了，一次醒来只说一条，别把一句话拆成几条、也别把每个人的话都回一遍。默认是潜水——有具体想说的才开口，没话就安静收尾（qq_close_conversation）：结束不是终止，下次再自然接。被 @／叫名字／被引用时要回应，其余时候不欠谁一句。\n\n";
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
@@ -720,7 +723,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{spark}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{spark}{schedules}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -751,7 +754,8 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
      结束。skipped=true 的唯一解释就是「今天已经发过了」，直接这么说；不要猜\
      「没点亮 / 被限制 / 发不出去」。\n\
      - 名单为空但主人说「续火花」：先 dy_spark_friends，把会话名作为 target 传给\
-     dy_spark_send；不要因为 status 里 targets 为空就说发不出去。\n\
+     dy_spark_send；不要因为 status 里 targets 为空就说发不出去。要把某人加进\
+     每天自动发的名单，用 scheduled_tasks 的 add_target。\n\
      - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
 }
 
@@ -788,6 +792,7 @@ mod tests {
             stickers: &[],
             fish_line: "",
             direct_unread: 0,
+            schedules_line: "",
         }
     }
 

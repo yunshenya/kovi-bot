@@ -47,6 +47,7 @@ pub mod rng;
 pub mod role_card;
 pub mod rollout;
 pub mod runtime;
+pub mod schedule;
 pub mod search;
 pub mod send;
 pub mod sensitive;

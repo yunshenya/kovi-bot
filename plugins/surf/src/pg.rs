@@ -9,6 +9,7 @@
 
 pub mod memory;
 pub mod memory_deep;
+pub mod schedule;
 pub mod session;
 pub mod spark;
 pub mod stamps;
@@ -56,6 +57,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         20261124000001,
         "surf spark runtime",
         include_str!("../migrations/20261124000001_surf_spark_runtime.sql"),
+    ),
+    (
+        20261124000002,
+        "surf task overrides",
+        include_str!("../migrations/20261124000002_surf_task_overrides.sql"),
     ),
 ];
 

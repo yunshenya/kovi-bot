@@ -144,6 +144,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == STICKER_SEARCH_TOOL
         || name == SEND_IMAGE_TOOL
         || name == USER_INFO_TOOL
+        || name == crate::schedule::SCHEDULE_TOOL
         || crate::mc::is_mc_tool(name)
         || crate::spark::is_spark_tool(name)
 }
@@ -161,6 +162,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == STICKER_SEARCH_TOOL
         || name == SEND_IMAGE_TOOL
         || name == USER_INFO_TOOL
+        || name == crate::schedule::SCHEDULE_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
         || crate::mc::is_mc_tool(name)

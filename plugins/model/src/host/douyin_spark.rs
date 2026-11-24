@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use surf::spark::{
     MAX_TARGETS, SparkFriend, SparkFuture, SparkLoginQr, SparkLoginState, SparkMessage,
-    SparkProvider, SparkSendReport, SparkStatus, render_template, sanitize_text,
+    SparkPlanHint, SparkProvider, SparkSendReport, SparkStatus, render_template, sanitize_text,
 };
 
 use crate::config::DouyinSparkConfig;
@@ -64,17 +64,15 @@ pub(crate) fn install() {
             cfg.token_file()
         );
     }
-    let targets = cfg.targets();
-    if targets.is_empty() {
+    if cfg.targets().is_empty() {
         tracing::warn!("抖音续火花已启用，但 [douyin_spark].targets 为空：只为空列表扫描");
     }
-    let (_, _, send_hhmm) = cfg.send_time();
+    // 名单与时刻不在这里冻结：`scheduled_tasks` 能改它们，管理后台也会改配置，
+    // 冻结在安装时会让工具/状态看到旧值。HostSpark 每次现读配置。
     let provider = HostSpark {
         base,
         token,
         client,
-        targets,
-        send_hhmm,
     };
     if surf::spark::install(Arc::new(provider)) {
         tracing::info!("抖音续火花后端已安装");
@@ -108,8 +106,6 @@ struct HostSpark {
     base: String,
     token: Option<String>,
     client: reqwest::Client,
-    targets: Vec<String>,
-    send_hhmm: String,
 }
 
 impl HostSpark {
@@ -143,9 +139,9 @@ impl HostSpark {
 }
 
 impl SparkProvider for HostSpark {
-    fn status<'a>(&'a self) -> SparkFuture<'a, SparkStatus> {
+    fn status<'a>(&'a self, targets: &'a [String]) -> SparkFuture<'a, SparkStatus> {
         Box::pin(async move {
-            let body = json!({ "targets": self.targets });
+            let body = json!({ "targets": targets });
             let value = self.post("/status", &body).await?;
             serde_json::from_value::<SparkStatus>(value)
                 .map_err(|error| format!("解析抖音 sidecar 状态失败：{error}"))
@@ -171,11 +167,18 @@ impl SparkProvider for HostSpark {
     }
 
     fn targets(&self) -> Vec<String> {
-        self.targets.clone()
+        crate::config::get().douyin_spark().targets()
     }
 
-    fn schedule_hint(&self) -> Option<String> {
-        (!self.send_hhmm.is_empty()).then(|| self.send_hhmm.clone())
+    fn plan_hint(&self) -> SparkPlanHint {
+        let config = crate::config::get();
+        let cfg = config.douyin_spark();
+        let (_, _, hhmm) = cfg.send_time();
+        SparkPlanHint {
+            hhmm,
+            jitter_minutes: cfg.jitter_minutes(),
+            catch_up_ms: cfg.catch_up().as_millis() as i64,
+        }
     }
 
     fn login_start<'a>(&'a self) -> SparkFuture<'a, SparkLoginQr> {
@@ -230,19 +233,19 @@ struct LoginPollReply {
 /// 组装这一轮要发的私信。模型写得出来就用模型的，写不出来用模板。
 pub(crate) async fn compose_messages(
     cfg: &DouyinSparkConfig,
+    targets: &[String],
     status: &SparkStatus,
     now: f64,
 ) -> Vec<SparkMessage> {
-    let targets = cfg.targets();
     if targets.is_empty() {
         return Vec::new();
     }
     if cfg.model_text()
-        && let Some(messages) = model_messages(&targets, status, now).await
+        && let Some(messages) = model_messages(targets, status, now).await
     {
         return messages;
     }
-    template_messages(cfg, &targets, status, now)
+    template_messages(cfg, targets, status, now)
 }
 
 /// 让模型逐目标写一句。返回 `None` 表示这次调用不可用（失败、没给工具调用、
@@ -499,8 +502,6 @@ mod tests {
             base,
             token: Some("test-token".into()),
             client: reqwest::Client::new(),
-            targets: vec!["小明".into()],
-            send_hhmm: "22:00".into(),
         }
     }
 
@@ -511,8 +512,9 @@ mod tests {
     fn status_parses_the_sidecar_contract() {
         let body = r#"{"logged_in":true,"browser":"chromium","targets":[{"target":"小明","found":true,"spark_days":58,"state":"今天已互动"}]}"#;
         let (base, request, handle) = stub_server("200 OK", body);
+        let targets = vec!["小明".to_string()];
         let status = runtime()
-            .block_on(provider(base).status())
+            .block_on(provider(base).status(&targets))
             .expect("状态应可解析");
         assert!(status.logged_in);
         assert_eq!(status.browser.as_deref(), Some("chromium"));

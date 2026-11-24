@@ -245,6 +245,10 @@ pub struct Host {
     pub greeting_sent_date: String,
     pub greeting_retry_delay_ms: f64,
     pub greeting_dirty: bool,
+    /// 定时任务的运行时覆盖（`surf_task_overrides`）：每日时刻、一次性时刻、
+    /// 续火花的自动发送名单。空 = 全部沿用配置。
+    pub schedules: crate::schedule::ScheduleBook,
+    pub schedules_dirty: bool,
     /// Next `seq` for a token-ledger line.
     pub ledger_seq: f64,
     rng: Box<dyn Rng + Send + Sync>,
@@ -396,6 +400,8 @@ impl Host {
             greeting_sent_date: String::new(),
             greeting_retry_delay_ms: 0.0,
             greeting_dirty: false,
+            schedules: crate::schedule::ScheduleBook::default(),
+            schedules_dirty: false,
             ledger_seq: 0.0,
             rng,
             audit_at: HashMap::new(),
@@ -1428,6 +1434,10 @@ impl Host {
             .and_then(|id| self.cfg.aliases.get(id))
             .map(String::as_str)
             .unwrap_or("");
+        let schedules_line = crate::schedule::prompt_line(
+            crate::spark::provider().is_some(),
+            self.cfg.greetings_enabled,
+        );
         let input = PromptInput {
             key,
             reason,
@@ -1445,6 +1455,7 @@ impl Host {
             stickers: &stickers,
             fish_line: &fish_line,
             direct_unread,
+            schedules_line,
         };
         // PromptInput holds refs into self. Build the base prompt first.
         let base = {

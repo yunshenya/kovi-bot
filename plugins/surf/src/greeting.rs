@@ -3,11 +3,8 @@
 //! (59ec306). The clock is Asia/Shanghai, the same zone as the purpose engine.
 //! The background loop leaves this off unless `greetings_enabled` is set.
 
-use chrono::{Duration, TimeZone};
-
 use crate::purpose_engine::local_date_key;
 use crate::rng::Rng;
-use crate::token_guard::DEFAULT_TZ;
 
 /// Missed greetings can still go out for three hours.
 pub const GREETING_GRACE_MS: f64 = 3.0 * 60.0 * 60.0 * 1000.0;
@@ -67,23 +64,26 @@ pub fn plan_morning_greeting(
     sent_today: bool,
     retry_delay_ms: f64,
 ) -> GreetingPlan {
-    let local = DEFAULT_TZ
-        .timestamp_millis_opt(now as i64)
-        .single()
-        .unwrap_or_else(|| DEFAULT_TZ.timestamp_millis_opt(0).single().unwrap());
-    let date = local.date_naive();
-    let target_naive = date
-        .and_hms_opt(hh, mm, 0)
-        .unwrap_or_else(|| date.and_hms_opt(8, 0, 0).unwrap());
-    let target = DEFAULT_TZ
-        .from_local_datetime(&target_naive)
-        .single()
-        .unwrap_or(local)
-        .timestamp_millis() as f64;
+    plan_morning_greeting_at(now, hh, mm, sent_today, retry_delay_ms, 0.0)
+}
+
+/// 带一次性时刻的早安计划。
+///
+/// `one_off`（毫秒，`0.0` = 没有）只覆盖它自己那一天：主人说「明天九点叫我」
+/// 不该把以后每天都改成九点，也不该被今天的补发窗口抢先。
+pub fn plan_morning_greeting_at(
+    now: f64,
+    hh: u32,
+    mm: u32,
+    sent_today: bool,
+    retry_delay_ms: f64,
+    one_off: f64,
+) -> GreetingPlan {
+    let target = crate::schedule::target_today(now, hh, mm, 0, one_off);
     let within_grace = now >= target && now - target <= GREETING_GRACE_MS;
     if sent_today {
         return GreetingPlan {
-            fire_at: next_day(target),
+            fire_at: crate::schedule::target_tomorrow(now, hh, mm, 0, one_off),
             mode: GreetingMode::Tomorrow,
         };
     }
@@ -106,17 +106,9 @@ pub fn plan_morning_greeting(
         };
     }
     GreetingPlan {
-        fire_at: next_day(target),
+        fire_at: crate::schedule::target_tomorrow(now, hh, mm, 0, one_off),
         mode: GreetingMode::Tomorrow,
     }
-}
-
-fn next_day(target_ms: f64) -> f64 {
-    let local = DEFAULT_TZ
-        .timestamp_millis_opt(target_ms as i64)
-        .single()
-        .unwrap_or_else(|| DEFAULT_TZ.timestamp_millis_opt(0).single().unwrap());
-    (local + Duration::days(1)).timestamp_millis() as f64
 }
 
 pub fn pick_theme(rng: &mut dyn Rng) -> &'static str {
@@ -180,6 +172,7 @@ pub fn sent_today(stored_date: &str, now: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_guard::DEFAULT_TZ;
     use chrono::TimeZone;
 
     fn at(hour: u32, minute: u32) -> f64 {
@@ -187,6 +180,24 @@ mod tests {
             .with_ymd_and_hms(2026, 10, 24, hour, minute, 0)
             .unwrap()
             .timestamp_millis() as f64
+    }
+
+    #[test]
+    fn a_one_off_morning_moves_only_that_day() {
+        let now = at(7, 0);
+        let tomorrow_nine = at(9, 0) + 24.0 * 60.0 * 60.0 * 1000.0;
+        let plan = plan_morning_greeting_at(now, 8, 0, false, 0.0, tomorrow_nine);
+        assert_eq!(plan.mode, GreetingMode::Scheduled);
+        assert!(
+            (plan.fire_at - at(8, 0)).abs() < 1_000.0,
+            "今天还是 08:00：{plan:?}"
+        );
+        let done = plan_morning_greeting_at(now, 8, 0, true, 0.0, tomorrow_nine);
+        assert_eq!(done.mode, GreetingMode::Tomorrow);
+        assert!(
+            (done.fire_at - tomorrow_nine).abs() < 1_000.0,
+            "今天发过之后，下一次是明天 09:00：{done:?}"
+        );
     }
 
     #[test]

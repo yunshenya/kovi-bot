@@ -1,4 +1,4 @@
-> **状态：** 现状 · 2026-11-24 · 每日续火花：芸汐定「几点发、发什么、怎么报」，浏览器 sidecar 只负责把话发出去
+> **状态：** 现状 · 2026-11-24 · 每日续火花：芸汐定「几点发、发什么、怎么报」，也能在聊天里改时刻和自动名单；浏览器 sidecar 只负责把话发出去
 
 # 抖音续火花
 
@@ -14,7 +14,8 @@
 
 ```
 background_once（每 60 秒一拍）                    plugins/model/src/surf_entry.rs
-  → plan_daily_renewal(now, hh, mm, jitter, sent_date, retry_at)
+  → 读 surf_task_overrides：每日时刻 / 一次性时刻 / 自动发送名单
+  → plan_daily_renewal_minutes(now, &DailyRenewal{ hh, mm, jitter, sent_today, retry_at, one_off })
   → POST /status   {targets}                        sidecar
        └ logged_in: false → POST /login/start → 二维码发到主人私聊
                           → 每 3 秒 POST /login/poll，确认后下一拍继续
@@ -34,7 +35,9 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 - `agent_url` 只接受回环地址——token 发到别的机器等于把控制面交出去；
 - `targets` 是**会话显示名**（备注优先），最多 20 个；这是**自动发送**的白名单。
   想让芸汐临时发给某个好友，说「给某某发」即可（`dy_spark_send` 带 `target`，
-  只发那一个，不进名单）；名单用 `dy_spark_friends` 查。
+  只发那一个，不进名单）；名单用 `dy_spark_friends` 查。要让某人进每天自动发的
+  名单，说「把某某加进自动名单」——她调 `scheduled_tasks` 的 `add_target`，
+  落 `surf_task_overrides`，**不改配置文件**。
 - `jitter_minutes` 只往后抖，不提前：提前发会让「今天」这个概念错位；
 - `catch_up_minutes` 只在当天补跑；过了零点等今晚，不拿昨天的窗口补发；
 - `model_text = false` 时只用模板池，不调模型。
@@ -43,7 +46,9 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 
 1. 到点（`send_hhmm` + 当天固定抖动，见 `surf::spark::daily_jitter_ms`）；
 2. 当天错过了，但在补跑窗口内（`Catchup`）；
-3. 上一次失败，到了重试时刻（`Retry`，一天只补一次）。
+3. 上一次失败，到了重试时刻（`Retry`，一天只补一次）；
+4. 她改过一次性时刻（`scheduled_tasks` 的 `set_once`）：**只覆盖它自己那一天**，
+   不叠抖动，也不改每天的时刻。跑完（成功或失败）就清掉，失败交给 `Retry`。
 
 今天已经跑过一轮（含「全部跳过」）就等明天。登录态失效**不重试**：那件事只能
 由主人重新扫码，重试只会刷日志。
@@ -94,7 +99,7 @@ background_once（每 60 秒一拍）                    plugins/model/src/surf_
 ## 5. 权限
 
 `dy_spark_status`、`dy_spark_send`、`dy_spark_login`、`dy_spark_login_code`、
-`dy_spark_friends` 都只在主人私聊可用：
+`dy_spark_friends` 以及改时刻/名单的 `scheduled_tasks` 都只在主人私聊可用：
 消息会以主人自己的抖音账号发出，而登录二维码**等同于登录凭据**——谁扫到谁就
 能登进这个号。这几个工具都不在 tick 回合的工具集里。
 
@@ -118,7 +123,7 @@ sidecar 侧：`probe`、`send --dry-run`、`serve --mock`，见它的 README。
 
 ## 7. 芸汐知道什么
 
-工具 schema 每次 chat 请求都会带过去，所以她「看得见」三个动作；但光有 schema
+工具 schema 每次 chat 请求都会带过去，所以她「看得见」这几个动作；但光有 schema
 只知道有动作，不知道有后台任务。所以装了 sidecar（`enabled = true`）时，唤醒
 提示词里会多一段【抖音续火花】：
 
@@ -126,6 +131,21 @@ sidecar 侧：`probe`、`send --dry-run`、`serve --mock`，见它的 README。
 - 被问「今天续了吗」先查 `dy_spark_status`，不要凭印象答；
 - 主人说「续火花」时：没登录发码、登录着就发；
 - 名单/时间/失败原因以工具返回为准。
+
+她还能改定时任务本身：`scheduled_tasks`（只在她和主人的私聊里可用）。
+
+| action | 作用 |
+|---|---|
+| `list` | 早安 + 续火花的每日时刻、一次性时刻、`next_run`、自动发送名单 |
+| `set_daily` | 改「以后每天」的时刻（`task` + `hhmm`） |
+| `set_once` | 只改某一天的一次（`task` + `hhmm`，`date` 省略=明天） |
+| `clear` | `what=daily/once/targets`，撤销工具改过的值，回落到配置 |
+| `add_target` / `remove_target` | 改每天自动续火花的名单 |
+
+覆盖存在 `surf_task_overrides`（`pg::schedule`），优先级：
+一次性 > 每日覆盖 > 配置；名单：工具覆盖（含显式空）> 配置。配置仍是底座，
+管理后台改 `[douyin_spark]` 依然生效（没有覆盖时）。所以「明天九点发」不需要
+重启、也不需要改 `runtime/bot.conf.override.toml`。
 
 `dy_spark_status` 返回两类东西：
 
@@ -138,12 +158,17 @@ sidecar 侧：`probe`、`send --dry-run`、`serve --mock`，见它的 README。
 | `runtime.last_result` | 上一轮的 `at_text / ok / summary`，和 QQ 里那条报告同一句话 |
 | `runtime.retry_at_text` | 下一次重试的时刻（空表示没有） |
 | `runtime.login_polling` | 是否正在等主人扫码 |
+| `one_off` / `next_run` / `next_mode` | 一次性时刻与下一次真正会跑的时刻（与 `scheduled_tasks` 同一份计算） |
 
 后台发出去的文案会被记进对话历史（`origin: bot`、`sender: 我`），所以她知道
 「自己说过」；**二维码图片不进文本历史**，历史里只有那句说明。
 
 她仍然不知道的：sidecar 是怎么实现的、进程重启会丢进程内状态（发送台账在
 sidecar 里兜底）、二维码的 `session_id`。这些也不需要她知道。
+
+早安同理：`HostCfg::greeting_hhmm` 的默认值是 08:00（没有配置键），
+`scheduled_tasks` 的 `set_daily` / `set_once` 对它同样生效；启用与否仍由
+`[surf].greetings_enabled` 决定，工具只显示状态、不改开关。
 
 ## 8. 已知局限
 

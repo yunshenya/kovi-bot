@@ -2077,21 +2077,42 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     };
     let now = now_ms();
     let date = surf::spark::local_date_key(now);
-    let (hh, mm, _) = cfg.send_time();
-    let jitter = surf::spark::daily_jitter_ms(&date, cfg.jitter_minutes());
+    // 生效时刻与名单来自会话里的覆盖（`scheduled_tasks` 写的），不是配置快照：
+    // 她说「明天九点发」之后，后台这一轮必须真的在九点跑。
+    let schedule = {
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        if session.host.schedules.prune(now) {
+            session.host.schedules_dirty = true;
+            if let Err(error) = session.save_schedules().await {
+                warn!("surf: 定时任务覆盖落库失败: {error}");
+            }
+        }
+        session.host.schedules.clone()
+    };
+    let base_daily = cfg.send_time().2;
+    let daily = schedule.daily_hhmm(surf::schedule::SPARK_TASK, &base_daily);
+    let (hh, mm) = surf::schedule::hhmm_parts(&daily);
+    let one_off = schedule.one_off(surf::schedule::SPARK_TASK);
+    let targets = schedule.targets(&cfg.targets());
     let (sent_date, retry_at, running) =
         with_spark_state(|state| (state.sent_date.clone(), state.retry_at, state.running));
     if running {
         return;
     }
-    let plan = surf::spark::plan_daily_renewal(
+    let plan = surf::spark::plan_daily_renewal_minutes(
         now,
-        hh,
-        mm,
-        jitter,
-        cfg.catch_up().as_millis() as f64,
-        sent_date == date,
-        retry_at,
+        &surf::spark::DailyRenewal {
+            hh,
+            mm,
+            jitter_minutes: cfg.jitter_minutes(),
+            catch_up_ms: cfg.catch_up().as_millis() as f64,
+            sent_today: sent_date == date,
+            retry_at,
+            one_off,
+        },
     );
     if !plan.is_due(now) {
         return;
@@ -2111,7 +2132,7 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     // 不返回；整轮再兜 10 分钟，不能让后台回合被一个卡住的浏览器拖住。
     let (outcome, missing) = kovi::tokio::time::timeout(
         Duration::from_secs(600),
-        run_spark_round(&cfg, provider.as_ref()),
+        run_spark_round(&cfg, &targets, provider.as_ref()),
     )
     .await
     .unwrap_or_else(|_| {
@@ -2134,6 +2155,22 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
             state.retry_at = now + cfg.retry().as_millis() as f64;
         }
     });
+    // 这一轮不管成没成，用过的一次性时刻都清掉：失败有 retry_at 接手，
+    // 留着它会让之后每一拍都拿一个已经过去的时刻重新判一次。
+    {
+        let mut slot = session_slot().lock().await;
+        if let Some(session) = slot.as_mut()
+            && session
+                .host
+                .schedules
+                .clear_consumed_one_off(surf::schedule::SPARK_TASK, now)
+        {
+            session.host.schedules_dirty = true;
+            if let Err(error) = session.save_schedules().await {
+                warn!("surf: 定时任务覆盖落库失败: {error}");
+            }
+        }
+    }
     let report = spark_report(&outcome, &missing);
     with_spark_state(|state| {
         state.last_result = Some(surf::spark::SparkLastResult {
@@ -2328,9 +2365,10 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
 
 async fn run_spark_round(
     cfg: &crate::config::DouyinSparkConfig,
+    targets: &[String],
     provider: &dyn surf::spark::SparkProvider,
 ) -> (SparkRound, Vec<String>) {
-    let status = match provider.status().await {
+    let status = match provider.status(targets).await {
         Ok(status) => status,
         Err(error) => return (SparkRound::Failed(error), Vec::new()),
     };
@@ -2343,7 +2381,8 @@ async fn run_spark_round(
     if !status.logged_in {
         return (SparkRound::LoginExpired, missing);
     }
-    let messages = crate::host::douyin_spark::compose_messages(cfg, &status, now_ms()).await;
+    let messages =
+        crate::host::douyin_spark::compose_messages(cfg, targets, &status, now_ms()).await;
     if messages.is_empty() {
         return (SparkRound::NothingToSend, missing);
     }
