@@ -25,8 +25,15 @@ pub const SPARK_STATUS_TOOL: &str = "dy_spark_status";
 pub const SPARK_SEND_TOOL: &str = "dy_spark_send";
 /// 登录：让 sidecar 出一张二维码，发到当前私聊。
 pub const SPARK_LOGIN_TOOL: &str = "dy_spark_login";
+/// 扫码后到了「身份验证」页：把主人发来的短信验证码填进去。
+pub const SPARK_LOGIN_CODE_TOOL: &str = "dy_spark_login_code";
 
-pub const SPARK_TOOLS: &[&str] = &[SPARK_STATUS_TOOL, SPARK_SEND_TOOL, SPARK_LOGIN_TOOL];
+pub const SPARK_TOOLS: &[&str] = &[
+    SPARK_STATUS_TOOL,
+    SPARK_SEND_TOOL,
+    SPARK_LOGIN_TOOL,
+    SPARK_LOGIN_CODE_TOOL,
+];
 
 /// 默认发送时刻：晚上十点。太早会撞上主人还在用手机，太晚容易跨天。
 pub const DEFAULT_HHMM: &str = "22:00";
@@ -134,12 +141,17 @@ fn default_login_ttl() -> u64 {
 
 /// 扫码进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum SparkLoginState {
     #[default]
     Waiting,
     Confirmed,
     Expired,
+    /// 扫码后到了「身份验证」页：sidecar 已经替人点了「接收短信验证码」，
+    /// 等主人把手机收到的码发回来。
+    SmsSent,
+    /// 验证码不对或验证失败，这张码不能再用了。
+    Failed,
 }
 
 /// 逐目标传文本而不是「一句话发给所有人」：每天给几个朋友发一模一样的
@@ -305,6 +317,8 @@ pub trait SparkProvider: Send + Sync {
     fn login_start<'a>(&'a self) -> SparkFuture<'a, SparkLoginQr>;
     /// 问一次扫码进度。
     fn login_poll<'a>(&'a self, session_id: &'a str) -> SparkFuture<'a, SparkLoginState>;
+    /// 把主人发来的短信验证码填进「身份验证」页并点「验证」。
+    fn login_code<'a>(&'a self, session_id: &'a str, code: &'a str) -> SparkFuture<'a, ()>;
     /// 配置里的发送时刻（`HH:MM`），给状态查询和提示词用。
     fn schedule_hint(&self) -> Option<String>;
 }

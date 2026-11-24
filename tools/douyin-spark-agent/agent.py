@@ -128,6 +128,14 @@ class AgentState:
         with self.lock:
             return self.browser.type_login(session_id, text)
 
+    def login_fill(self, session_id: str, text: str) -> dict[str, Any]:
+        with self.lock:
+            return self.browser.fill_login(session_id, text)
+
+    def login_code(self, session_id: str, code: str) -> dict[str, Any]:
+        with self.lock:
+            return self.browser.submit_login_code(session_id, code)
+
     def send(self, messages: list[dict[str, str]], dry_run: bool) -> dict[str, Any]:
         with self.lock:
             if not self.browser.logged_in():
@@ -281,6 +289,28 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 exact = bool(payload.get("exact", False))
                 self._json(200, self.state.login_click(session_id, text.strip(), exact))
+                return
+            if self.path == "/login/code":
+                session_id = payload.get("session_id")
+                code = payload.get("code")
+                if not isinstance(session_id, str) or not session_id:
+                    self._json(400, {"error": "session_id 不能为空"})
+                    return
+                if not isinstance(code, str) or not code.strip():
+                    self._json(400, {"error": "code 不能为空"})
+                    return
+                self._json(200, self.state.login_code(session_id, code.strip()))
+                return
+            if self.path == "/login/fill":
+                session_id = payload.get("session_id")
+                text = payload.get("text")
+                if not isinstance(session_id, str) or not session_id:
+                    self._json(400, {"error": "session_id 不能为空"})
+                    return
+                if not isinstance(text, str) or not text:
+                    self._json(400, {"error": "text 不能为空"})
+                    return
+                self._json(200, self.state.login_fill(session_id, text))
                 return
             if self.path == "/login/type":
                 session_id = payload.get("session_id")

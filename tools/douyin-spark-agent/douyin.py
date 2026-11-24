@@ -123,6 +123,19 @@ LOGIN_TTL_SECONDS = float(os.environ.get("DOUYIN_SPARK_LOGIN_TTL_SECONDS", "120"
 QR_WAIT_SECONDS = float(os.environ.get("DOUYIN_SPARK_QR_WAIT_SECONDS", "25"))
 
 
+def detect_login_stage(text: str) -> str:
+    """把登录页文案归类：到了身份验证页 / 验证失败 / 还没到。
+
+    抖音扫码后对陌生环境会插一页「身份验证」（刷脸/收短信码/发短信）。
+    这一步必须人点，但脚本可以替人点「接收短信验证码」并把码填回去。
+    """
+    if any(hint in text for hint in ("验证码错误", "验证失败", "校验失败", "操作过于频繁")):
+        return "failed"
+    if "身份验证" in text and ("接收短信验证码" in text or "手机刷脸验证" in text):
+        return "verification"
+    return "waiting"
+
+
 def detect_login_wall(
     url: str,
     has_search_box: bool,
@@ -422,7 +435,38 @@ class DouyinBrowser:
             # 主 context 还是旧的未登录状态：关掉它，下次请求会用新 state 重开。
             self._reset_page()
             return {"status": "confirmed"}
+        stage = detect_login_stage(self._login_page_text(session))
+        if stage == "failed":
+            print(f"[login] {session_id[:8]} 验证失败", flush=True)
+            return {"status": "failed"}
+        if stage == "verification" and not session.get("sms_clicked"):
+            page = session.get("page")
+            locator = (
+                page.get_by_text("接收短信验证码", exact=False).first
+                if page is not None
+                else None
+            )
+            if locator is not None and locator.count() > 0:
+                locator.evaluate("e => e.click()")
+                session["sms_clicked"] = True
+                time.sleep(2)
+                match = re.search(r"1\d{2}\*{4,}\d{2}", self._login_page_text(session))
+                session["sms_phone"] = match.group(0) if match else ""
+                print(
+                    f"[login] {session_id[:8]} 已点短信验证 phone={session['sms_phone']}",
+                    flush=True,
+                )
+                return {"status": "sms_sent", "phone": session["sms_phone"]}
         return {"status": "waiting"}
+
+    def _login_page_text(self, session) -> str:
+        page = session.get("page")
+        if page is None:
+            return ""
+        try:
+            return page.locator("body").inner_text(timeout=2_000)
+        except Exception:  # noqa: BLE001 - 页面可能已经关了
+            return ""
 
     def _cookie_list(self, session) -> list[dict]:
         try:
@@ -452,6 +496,50 @@ class DouyinBrowser:
         # 用 JS click：页面上可能有透明层拦截 pointer events，普通 click 会超时。
         locator.evaluate("e => e.click()")
         return {"clicked": label}
+
+    def _fill_visible_input(self, page, text: str) -> None:
+        for selector in (
+            "input[placeholder*=验证码]",
+            "input[placeholder*=手机]",
+            "input[type=tel]",
+            "input:visible",
+        ):
+            locator = page.locator(selector).first
+            if locator.count() > 0 and locator.is_visible():
+                locator.evaluate(
+                    """(el, value) => {
+                      const setter = Object.getOwnPropertyDescriptor(
+                        HTMLInputElement.prototype, 'value'
+                      ).set;
+                      setter.call(el, value);
+                      el.dispatchEvent(new Event('input', {bubbles: true}));
+                      el.dispatchEvent(new Event('change', {bubbles: true}));
+                      el.dispatchEvent(new Event('blur', {bubbles: true}));
+                    }""",
+                    text,
+                )
+                return
+        raise RuntimeError("页面上没有可见输入框")
+
+    def fill_login(self, session_id: str, text: str) -> dict[str, Any]:
+        """用原生 setter 写受控输入框。
+
+        `fill()` 直接改 DOM value，React 的值追踪器会认为"没变"而不触发
+        onChange，渲染回 placeholder；必须走 proto 上的原生 setter，再派发
+        input/change，React 才会把状态更新。
+        """
+        self._fill_visible_input(self._session_page(session_id), text)
+        return {"filled": len(text)}
+
+    def submit_login_code(self, session_id: str, code: str) -> dict[str, Any]:
+        """填验证码并点「验证」：扫码后的身份验证页就这一步。"""
+        page = self._session_page(session_id)
+        self._fill_visible_input(page, code)
+        button = page.get_by_text("验证", exact=True).first
+        if button.count() == 0:
+            raise RuntimeError("页面上没有「验证」按钮")
+        button.evaluate("e => e.click()")
+        return {"submitted": True}
 
     def type_login(self, session_id: str, text: str) -> dict[str, Any]:
         page = self._session_page(session_id)

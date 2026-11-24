@@ -2268,6 +2268,8 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
     };
     let deadline = now_ms() + (ttl_seconds.max(10) as f64) * 1000.0;
     let mut failures = 0_u32;
+    let mut sms_notified = false;
+    let mut outcome = "抖音二维码过期了。需要的话跟我说「续火花」，我再发一张。";
     loop {
         if now_ms() > deadline {
             break;
@@ -2288,6 +2290,22 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
                 return;
             }
             Ok(surf::spark::SparkLoginState::Expired) => break,
+            Ok(surf::spark::SparkLoginState::SmsSent) => {
+                // 扫码后到了「身份验证」页，sidecar 已经替人点了「接收短信验证码」。
+                // 只提醒一次：后面的轮询会一直回 sms_sent，直到主人把码发回来。
+                if !sms_notified {
+                    sms_notified = true;
+                    deliver_spark_report(
+                        bot.clone(),
+                        "抖音要短信验证：验证码已经发到你手机，把 6 位码发我，我替你填。",
+                    )
+                    .await;
+                }
+            }
+            Ok(surf::spark::SparkLoginState::Failed) => {
+                outcome = "抖音验证没通过：验证码不对或已过期。需要的话我再发一张码。";
+                break;
+            }
             Ok(surf::spark::SparkLoginState::Waiting) => {}
             Err(error) => {
                 failures += 1;
@@ -2305,11 +2323,7 @@ async fn poll_spark_login(bot: Arc<RuntimeBot>, session_id: String, ttl_seconds:
         state.login_session_until = 0.0;
     });
     persist_spark_state().await;
-    deliver_spark_report(
-        bot,
-        "抖音二维码过期了。需要的话跟我说「续火花」，我再发一张。",
-    )
-    .await;
+    deliver_spark_report(bot, outcome).await;
 }
 
 async fn run_spark_round(

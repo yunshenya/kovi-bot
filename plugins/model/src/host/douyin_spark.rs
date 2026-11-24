@@ -196,6 +196,14 @@ impl SparkProvider for HostSpark {
             Ok(reply.status)
         })
     }
+
+    fn login_code<'a>(&'a self, session_id: &'a str, code: &'a str) -> SparkFuture<'a, ()> {
+        Box::pin(async move {
+            let body = json!({ "session_id": session_id, "code": code });
+            self.post("/login/code", &body).await?;
+            Ok(())
+        })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -550,6 +558,18 @@ mod tests {
     }
 
     #[test]
+    fn login_code_posts_the_code() {
+        let (base, request, handle) = stub_server("200 OK", r#"{"submitted":true}"#);
+        runtime()
+            .block_on(provider(base).login_code("s-1", "035365"))
+            .expect("提交验证码");
+        let request = request.recv().expect("桩应收到请求");
+        assert!(request.contains("/login/code"), "{request}");
+        assert!(request.contains("\"code\":\"035365\""), "{request}");
+        handle.join().expect("桩线程");
+    }
+
+    #[test]
     fn login_poll_maps_each_status() {
         for (body, expected) in [
             (
@@ -563,6 +583,14 @@ mod tests {
             (
                 r#"{"status":"expired"}"#,
                 surf::spark::SparkLoginState::Expired,
+            ),
+            (
+                r#"{"status":"sms_sent"}"#,
+                surf::spark::SparkLoginState::SmsSent,
+            ),
+            (
+                r#"{"status":"failed"}"#,
+                surf::spark::SparkLoginState::Failed,
             ),
         ] {
             let (base, request, handle) = stub_server("200 OK", body);

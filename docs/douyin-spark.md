@@ -152,10 +152,27 @@ sidecar 里兜底）、二维码的 `session_id`。这些也不需要她知道�
 
 ## 9. 扫码之后的「身份验证」
 
-抖音对陌生环境会在扫码后弹「身份验证」页（手机刷脸 / 接收短信验证码 / 发送短信验证）。
-这个页面只存在于 sidecar 的浏览器里，而且输入框被一层透明 div 盖住——脚本的
-`click` 会超时、`fill` 写不进受控组件、`focus()` 后键盘也落不进去。**正确做法是让人
-直接操作那台浏览器**：
+抖音对陌生环境会在扫码后插一页「身份验证」（手机刷脸 / 接收短信验证码 / 发送短信验证）。
+这个页面在 sidecar 的浏览器里，**默认走自动填码**：
+
+1. `poll_login` 用页面文案认出「身份验证」页（`detect_login_stage`），
+   自动点「接收短信验证码」，返回 `{"status":"sms_sent","phone":"132****49"}`；
+2. 后台轮询看到 `sms_sent`，让芸汐在 QQ 里说「验证码发到你手机了，把 6 位码发我」；
+3. 主人把码发来 → 调 `dy_spark_login_code`（owner 私聊专用）→
+   sidecar `/login/code` 用**原生 setter + input 事件**写进受控输入框，再 JS 点「验证」；
+4. 下一拍 `poll_login` 拿到 `sessionid` → 写 `state.json`，返回 `confirmed`。
+
+为什么不能用普通的 `fill` / `click`：
+
+- 输入框是 React 受控组件，`fill` 直接改 DOM `value` 不触发 `onChange`，
+  渲染回 placeholder；必须走 `HTMLInputElement.prototype.value` 的原生 setter，
+  再派发 `input`/`change`；
+- 页面上有一层透明 div 拦截 pointer events，Playwright 的 `click()` 会一直重试到超时；
+  按钮用 `locator.evaluate("e => e.click()")`，绕开命中检查。
+
+### 9.1 noVNC 兜底
+
+页面改版或验证方式变成必须人工时，可以让人直接操作那台浏览器：
 
 1. 服务器装 `x11vnc` + `novnc`：`douyin-spark-vnc.service` 把 `:99` 投到
    `127.0.0.1:5900`，`douyin-spark-novnc.service` 再把 5900 转成
@@ -163,7 +180,7 @@ sidecar 里兜底）、二维码的 `session_id`。这些也不需要她知道�
 2. 本机用 SSH 隧道把 6080 映射过来：
    `ssh -N -L 127.0.0.1:6080:127.0.0.1:6080 <server>`，然后打开
    `http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=scale`；
-3. 画面里就是服务器浏览器的实时桌面，选验证方式、填手机号/验证码即可。
+3. 画面里就是服务器浏览器的实时桌面。
 
 前提是 sidecar 跑在**固定 display** 上（`run-with-display.sh` 用 `:99`）——
 `xvfb-run -a` 每次会挑不同 display，x11vnc 接不上。`LOGIN_TTL_SECONDS` 默认
@@ -172,5 +189,6 @@ sidecar 里兜底）、二维码的 `session_id`。这些也不需要她知道�
 安全：VNC 没有密码，但只监听 `127.0.0.1`，必须经过 SSH 隧道访问；**不要**把
 5900/6080 暴露到公网——那等于把服务器浏览器的完全控制权交出去。
 
-排障用的接口：`/login/screenshot`（当前页面 PNG）、`/login/click`（按文字点击）、
-`/login/type`（往输入框填字），都要求 owner token，和其余控制面接口一致。
+排障接口：`/login/screenshot`（当前页面 PNG）、`/login/click`（按文字点击）、
+`/login/type`（键盘输入）、`/login/fill`（原生 setter 写值）、`/login/code`
+（填码并点验证），都要求 owner token。

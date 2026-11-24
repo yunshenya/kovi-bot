@@ -267,6 +267,18 @@ fn schema_of(name: &str) -> Schema {
             ],
         );
     }
+    if name == crate::spark::SPARK_LOGIN_CODE_TOOL {
+        return (
+            "抖音扫码后会出现「身份验证」页：把主人发来的短信验证码填进去并点「验证」。\
+             只在主人私聊可用；验证码只用于这一次登录。",
+            &["key", "token", "code"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                ("code", "string", "主人手机刚收到的 4–8 位短信验证码"),
+            ],
+        );
+    }
     if name == crate::spark::SPARK_LOGIN_TOOL {
         return (
             "抖音登录态失效时用：让 sidecar 生成一张登录二维码并发到当前私聊，主人用手机抖音扫码确认即可。\
@@ -1155,6 +1167,8 @@ pub async fn deliver_spark_qr<Q: QqPort>(
 enum SparkAction {
     Status,
     Login,
+    /// 扫码后的身份验证页：填主人发来的短信验证码。
+    LoginCode,
     Send,
 }
 
@@ -1163,6 +1177,8 @@ fn spark_action(name: &str) -> SparkAction {
         SparkAction::Status
     } else if name == crate::spark::SPARK_LOGIN_TOOL {
         SparkAction::Login
+    } else if name == crate::spark::SPARK_LOGIN_CODE_TOOL {
+        SparkAction::LoginCode
     } else {
         SparkAction::Send
     }
@@ -1190,6 +1206,30 @@ async fn spark_tool<Q: QqPort>(
             "抖音续火花后端未配置：请在 bot.conf.toml 打开 [douyin_spark].enabled 并重启",
         );
     };
+    if action == SparkAction::LoginCode {
+        let code = args.get("code").to_string_or_empty();
+        let code = code.trim();
+        if !(4..=8).contains(&code.len()) || !code.chars().all(|ch| ch.is_ascii_digit()) {
+            return ToolOutcome::err("code 应该是 4–8 位数字（手机短信里那串）");
+        }
+        let session = crate::spark::runtime_snapshot().login_session;
+        if session.is_empty() {
+            return ToolOutcome::err("没有进行中的扫码会话：先调 dy_spark_login 发一张码");
+        }
+        return match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            provider.login_code(&session, code),
+        )
+        .await
+        {
+            Ok(Ok(())) => ToolOutcome::ok(Val::from_json(&serde_json::json!({
+                "submitted": true,
+                "message": "验证码已填进去，正在等抖音确认；确认后我会汇报。",
+            }))),
+            Ok(Err(error)) => ToolOutcome::err(format!("提交验证码失败：{error}")),
+            Err(_) => ToolOutcome::err("提交验证码超时（30 秒）"),
+        };
+    }
     if action == SparkAction::Status {
         return match tokio::time::timeout(std::time::Duration::from_secs(30), provider.status())
             .await
@@ -9402,7 +9442,9 @@ mod call_mode_tests {
     /// 调用只会反复失败。这条测试盯的就是那个静默兜底。
     #[test]
     fn spark_login_is_not_swallowed_by_the_readonly_branch() {
-        use crate::spark::{SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL};
+        use crate::spark::{
+            SPARK_LOGIN_CODE_TOOL, SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL,
+        };
         assert_eq!(
             spark_action(SPARK_STATUS_TOOL),
             SparkAction::Status,
@@ -9414,6 +9456,11 @@ mod call_mode_tests {
             "扫码登录必须走登录分支，不能被只读分支吃掉"
         );
         assert_eq!(
+            spark_action(SPARK_LOGIN_CODE_TOOL),
+            SparkAction::LoginCode,
+            "填验证码必须走独立分支，不能被发送分支吃掉"
+        );
+        assert_eq!(
             spark_action(SPARK_SEND_TOOL),
             SparkAction::Send,
             "发送走发送分支"
@@ -9422,7 +9469,10 @@ mod call_mode_tests {
 
     #[test]
     fn spark_tools_have_their_own_schema_and_are_offered() {
-        use crate::spark::{SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL, SPARK_TOOLS};
+        use crate::spark::{
+            SPARK_LOGIN_CODE_TOOL, SPARK_LOGIN_TOOL, SPARK_SEND_TOOL, SPARK_STATUS_TOOL,
+            SPARK_TOOLS,
+        };
         let specs = tool_specs();
         for name in SPARK_TOOLS {
             assert!(crate::allowlist::is_allowed(name), "{name} 不在白名单里");
@@ -9444,5 +9494,10 @@ mod call_mode_tests {
         let (_, required, _) = schema_of(SPARK_LOGIN_TOOL);
         assert!(!required.contains(&"text"), "扫码登录不该要求 text");
         assert_eq!(required.len(), 2, "扫码登录只要 key/token");
+        let (_, required, _) = schema_of(SPARK_LOGIN_CODE_TOOL);
+        assert!(
+            required.contains(&"code"),
+            "填验证码必须要求 code，否则模型会空调用"
+        );
     }
 }

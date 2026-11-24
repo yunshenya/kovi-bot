@@ -24,7 +24,13 @@ from http.server import HTTPServer
 from pathlib import Path
 
 from agent import AgentState, Handler
-from douyin import DouyinBrowser, LoginRequired, MockBrowser, detect_login_wall
+from douyin import (
+    DouyinBrowser,
+    LoginRequired,
+    MockBrowser,
+    detect_login_stage,
+    detect_login_wall,
+)
 
 
 def _read_http_response(sock):
@@ -210,6 +216,20 @@ class ContractTest(unittest.TestCase):
         self.assertEqual([item["target"] for item in payload["results"]], ["小明", "小红"])
         self.assertFalse(payload["results"][0]["skipped"])
         self.assertTrue(payload["results"][1]["skipped"])
+
+
+class LoginStageTest(unittest.TestCase):
+    """扫码后的身份验证页要靠文案认出来：认错就点不到短信、也填不了码。"""
+
+    def test_verification_page_is_recognized(self):
+        text = "身份验证\n为保障账号安全，请先完成身份验证\n接收短信验证码\n手机刷脸验证"
+        self.assertEqual(detect_login_stage(text), "verification")
+
+    def test_wrong_code_is_a_failure(self):
+        self.assertEqual(detect_login_stage("验证码错误，请重新输入"), "failed")
+
+    def test_qr_page_is_not_verification(self):
+        self.assertEqual(detect_login_stage("扫码登录\n验证码登录\n密码登录"), "waiting")
 
 
 class StatusPathTest(unittest.TestCase):

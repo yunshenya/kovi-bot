@@ -733,6 +733,8 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
      runtime.last_result，不要凭印象答。\n\
      - 主人说「续火花」：先查状态；没登录就调 dy_spark_login 把二维码发给他，登录着就\
      调 dy_spark_send。\n\
+     - 扫码后如果我说「抖音要短信验证」：让主人把 6 位验证码发来，收到后调\
+     dy_spark_login_code 填进去；不要重新调 dy_spark_login 发码。\n\
      - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
 }
 
