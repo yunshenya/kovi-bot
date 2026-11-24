@@ -508,8 +508,16 @@ fn reason_tail(key: &str, reason: &str) -> String {
             } else {
                 ""
             };
+            // 2026-11-24 11:46 私聊「给我一张」：模型等到静默后直接
+            // qq_set_wake_config 潜水，一个字没回。私聊里对方就是主人，
+            // 直接提请求时不该一声不吭地睡。
+            let private_hint = if key.starts_with("group:") {
+                ""
+            } else {
+                "【主人私聊】对方直接提了请求（哪怕说不清要什么）：先回一句或调对应工具，不要一声不吭直接潜水（qq_set_wake_config）；拿不准就问一句他要什么。\n"
+            };
             format!(
-                "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，默认只看不说；真有一句能接住的话再开口，别逐条点评。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n{quote_hint}【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
+                "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，默认只看不说；真有一句能接住的话再开口，别逐条点评。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n{quote_hint}{private_hint}【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
             )
         }
     }
@@ -735,6 +743,8 @@ pub fn spark_prompt_line(installed: bool) -> &'static str {
      调 dy_spark_send。\n\
      - 扫码后如果我说「抖音要短信验证」：让主人把 6 位验证码发来，收到后调\
      dy_spark_login_code 填进去；不要重新调 dy_spark_login 发码。\n\
+     - 主人要抖音二维码（「给我一张」「发个码」「二维码」）或问怎么登录：调\
+     dy_spark_login；已经登录时它会直接说不用扫。\n\
      - 名单、时间、上次失败原因都以工具返回为准，不要自己编。\n\n"
 }
 
@@ -810,6 +820,11 @@ mod tests {
         let line = super::spark_prompt_line(true);
         assert!(line.contains("dy_spark_status"), "{line}");
         assert!(line.contains("dy_spark_login"), "{line}");
+        assert!(line.contains("dy_spark_login_code"), "{line}");
+        assert!(
+            line.contains("给我一张"),
+            "要二维码的触发词必须写明: {line}"
+        );
         assert!(line.contains("不要自己编"), "{line}");
     }
 
@@ -831,6 +846,14 @@ mod tests {
         // 私聊没有第三人需要区分，不该出现「回谁」。
         let private = build_wake_prompt(&state, &input("private:10001", "甲甲", &admin));
         assert!(!private.contains("【回谁】"), "{private}");
+        assert!(
+            private.contains("不要一声不吭直接潜水"),
+            "私聊要能回一句，不能直接睡: {private}"
+        );
+        assert!(
+            !prompt.contains("不要一声不吭直接潜水"),
+            "群聊不该带私聊这条: {prompt}"
+        );
     }
 
     /// 主动冒泡不能翻旧账：21:14 那次在安静 70 分钟后点评一小时前的图。
