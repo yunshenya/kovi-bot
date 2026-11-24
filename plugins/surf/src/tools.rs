@@ -1111,26 +1111,17 @@ async fn deliver_screenshot<Q: QqPort>(
     }
 }
 
-/// 把登录二维码发到当前会话：先一句说明，再一张图。
+/// 把登录二维码发到当前会话——**只发图**。
 ///
-/// 图片走 `Outbound::Image`（base64），和 MC 截图同一条投递路径；二维码等同
+/// 主人要的是能直接扫的码；说明文字、登录面板截图都不发。图片走
+/// `Outbound::Image`（base64），和 MC 截图同一条投递路径；二维码等同
 /// 登录凭据，调用方必须先确认这是主人的私聊。
 pub async fn deliver_spark_qr<Q: QqPort>(
     host: &mut Host,
     qq: &mut Q,
     key: &str,
     qr: &crate::spark::SparkLoginQr,
-    now: f64,
 ) -> Result<(), String> {
-    let text = format!(
-        "抖音登录态失效了。用手机抖音扫下面这张二维码（{} 秒内有效），扫完在手机上确认；\
-         好了之后跟我说一声「续火花」。",
-        qr.expires_in_seconds
-    );
-    let outcome = deliver_plain(host, qq, key, &text, now).await;
-    if outcome.is_error {
-        return Err(outcome.value.get("error").to_string_or_empty());
-    }
     let item = crate::qq_port::Outbound::Image {
         key: key.to_string(),
         message_id: format!("spark-login-{}", qr.session_id),
@@ -1155,7 +1146,6 @@ pub async fn deliver_spark_qr<Q: QqPort>(
     }
 }
 
-/// 抖音续火花工具。两个都只允许主人私聊——发送会以主人自己的抖音账号发出。
 /// 三个抖音工具走哪条分支。
 ///
 /// 不要用一个 `!send` 之类的否定判断分流：`dy_spark_login` 也不是 send，
@@ -1239,7 +1229,7 @@ async fn spark_tool<Q: QqPort>(
                 Ok(Err(error)) => return ToolOutcome::err(format!("二维码生成失败：{error}")),
                 Err(_) => return ToolOutcome::err("二维码生成超时（60 秒）：浏览器可能卡住了"),
             };
-        return match deliver_spark_qr(host, qq, &key, &qr, now).await {
+        return match deliver_spark_qr(host, qq, &key, &qr).await {
             Ok(()) => {
                 // 工具这边发完就结束了，把会话交给后台轮询：扫完自动汇报。
                 crate::spark::with_runtime(|state| {
@@ -1250,7 +1240,7 @@ async fn spark_tool<Q: QqPort>(
                     "delivered": true,
                     "session_id": qr.session_id,
                     "expires_in_seconds": qr.expires_in_seconds,
-                    "message": "二维码已发到私聊；扫完并在手机上确认，成功了我再告诉你。",
+                    "message": "二维码已作为图片发出。不要再补文字说明，直接收尾；扫完确认后我会自动汇报。",
                 })))
             }
             Err(error) => ToolOutcome::err(format!("二维码已生成，但发送失败：{error}")),

@@ -2210,8 +2210,7 @@ async fn deliver_login_qr(bot: Arc<RuntimeBot>, qr: &surf::spark::SparkLoginQr) 
         return false;
     }
     let mut port = KoviPort::new(bot);
-    let result =
-        surf::tools::deliver_spark_qr(&mut session.host, &mut port, &key, qr, now_ms()).await;
+    let result = surf::tools::deliver_spark_qr(&mut session.host, &mut port, &key, qr).await;
     if let Err(error) = &result {
         warn!("surf: 抖音二维码发送失败: {error}");
     }
