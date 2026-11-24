@@ -27,6 +27,27 @@ from agent import AgentState, Handler
 from douyin import DouyinBrowser, LoginRequired, MockBrowser, detect_login_wall
 
 
+def _read_http_response(sock):
+    """读一条完整的 HTTP/1.x 响应，返回 (头, 体)。"""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    head, _, body = buf.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1])
+    while len(body) < length:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        body += chunk
+    return head, body
+
+
 class ContractTest(unittest.TestCase):
     def setUp(self) -> None:
         self.home = Path(tempfile.mkdtemp(prefix="spark-agent-"))
@@ -70,6 +91,33 @@ class ContractTest(unittest.TestCase):
     def test_wrong_token_is_rejected(self):
         status, _ = self.post("/status", {"targets": ["小明"]}, token="nope")
         self.assertEqual(status, 401)
+
+    def test_a_second_client_is_not_blocked_by_an_idle_connection(self):
+        """单线程服务器不能被一条 keep-alive 连接占死。
+
+        回归的是线上真事：HTTP/1.1 默认长连接，处理线程回完一个请求后停在
+        那条连接上等下一个请求，健康检查和后台轮询全被堵在 accept 外面。
+        """
+        import socket
+
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        raw.sendall(
+            (
+                "GET /health HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                "Connection: keep-alive\r\n\r\n"
+            ).encode()
+        )
+        head, body = _read_http_response(raw)
+        self.assertIn(b"Connection: close", head)
+        self.assertIn(b'"ok": true', body)
+        # 服务端应当主动关掉这条连接，而不是停在这里等下一个请求。
+        self.assertEqual(raw.recv(65536), b"")
+        raw.close()
+
+        status, _ = self.post("/status", {"targets": []})
+        self.assertEqual(status, 200, "另一条连接必须能被处理")
 
     # ── 状态 ────────────────────────────────────────────────────────────
 

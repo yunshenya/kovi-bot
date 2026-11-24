@@ -154,6 +154,8 @@ def read_token(path: Path, create: bool) -> str:
 class Handler(BaseHTTPRequestHandler):
     server_version = "douyin-spark-agent/0.1"
     protocol_version = "HTTP/1.1"
+    # 连接上 30 秒没有新请求就关掉：单线程服务器不能被一条空闲连接占死。
+    timeout = 30
 
     # 由 make_server 注入
     state: AgentState
@@ -170,6 +172,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        # 单线程 + keep-alive 是灾难：回完一个请求后处理线程会停在这条连接上
+        # 等下一个请求，别的客户端（健康检查、后台轮询）全被堵在 accept 外面。
+        # 每个响应都显式关连接，线程回到 accept。
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
