@@ -1,6 +1,6 @@
 # 自我调度：她自己的一份安排（`plans`）
 
-> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；生产尚未发布
+> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task` 已上线（`945c6003`），提醒已并进同一张表（待发布）
 
 **这份文档回答什么：** 她怎么给自己排事、到点怎么被叫醒、怎么算做完、出问题
 看哪里。契约以 `plugins/surf/src/plan.rs`、`plugins/surf/src/pg/plan.rs` 与
@@ -17,7 +17,7 @@
 | 机制 | 管什么 | 存储 |
 |---|---|---|
 | `scheduled_tasks`（早安 / 续火花） | 每天固定的两个后台动作，时刻与名单可改 | `surf_task_overrides` |
-| `qq_set_reminder` | 到点发一句话（提醒，不花模型） | `surf_reminders` |
+| `qq_set_reminder` | 到点发一句话（提醒，不花模型；已并进 `plans`，`kind=reminder`） | `surf_plans` |
 | 工坊后台任务 | 长任务跑完叫醒她 | `runtime/workshop-watch/*.json` |
 | **`plans`** | **她自己排的「到点做一件事」，带可执行判据** | **`surf_plans`** |
 
@@ -32,7 +32,7 @@
 |---|---|
 | `id` / `key` | `plan-<uuid>`；在哪个会话做、向谁交代（`task` 固定主人私聊） |
 | `source` | `self`（她自己排的）/ `owner` / `system` |
-| `kind` | 目前只有 `task`；`watch` / `routine` 留给后续迁移 |
+| `kind` | `task`（到点叫醒她去做，必须带 `verify`）或 `reminder`（到点直接发 `goal`，不叫醒模型） |
 | `title` / `goal` | 一句话标题；到点时给她的完整指令 |
 | `done_when` | 自然语言判据（给她看的，不是机器判据） |
 | `verify` | **可执行判据**：一条命令，退出码 0 才算通过 |
@@ -47,6 +47,11 @@ planned --到点--> running --plans done--> done
    `-- attempts >= 3 --> blocked
 ```
 
+- **提醒**（`kind=reminder`）：没有验证、没有回合；tick 到点把 `goal` 原样发到
+  `key`，成功记 `done`（`daily` 的滚到下一次）。空内容 / 目标不在白名单 /
+  端口永久拒绝 ⇒ `cancelled`（`last_error` 记原因）；限频等暂时性失败留 `planned`
+  下一拍再试；目标会话没载入也先挂着，不新建空白状态。提醒**不受**每日预算与
+  安静时段限制——那是她（或主人）明确指定的时刻。
 - `paused` / `cancelled` 是人工闸门；`blocked` 需要她（或主人）处理。
 - `daily` 的条目在**验证通过**之后才滚到第二天的同一时刻，`attempts` 归零；
   验证没过就还在当天重试（先滚走会丢掉这一天的重做机会）。
@@ -55,7 +60,7 @@ planned --到点--> running --plans done--> done
 
 1. 她在主人私聊里 `plans add`：`title` + `goal` + `dueAt`（或 `dueInMinutes`）+
    `verify`。**没有 `verify` 的 `task` 会被拒绝**——没法用命令验证的事，用
-   `qq_set_reminder` 提醒自己。
+   `qq_set_reminder` 提醒自己（它写的是同一张表的 `kind=reminder` 行）。
 2. `background_once` 每 60 秒扫一次：挑出最早到点的一条，先 `mark_running`
    （`attempts + 1`），把提示词连同会话令牌交给 `DriveTurn` 叫醒她。这一拍要是
    没真正开跑（会话正忙 / tick 关着），`attempts` 会还回去——没叫醒不算失败。
@@ -97,7 +102,8 @@ planned --到点--> running --plans done--> done
 
 ## 6. 还没做
 
-- 把 `qq_set_reminder`、工坊 watch、早安 / 续火花并进同一张表（当前并存，
-  但已经在同一个 tick 里排队）。
+- 工坊 watch、早安 / 续火花仍走各自旧路径（同一个 tick，两套账）。
+- `surf_reminders` 表已经没有读写（提醒全部走 `surf_plans`）；表本身留着，
+  等一次带批准的删除迁移，不要顺手 `DROP`。
 - 后台面板上的「她今天在做什么」视图。
-- 生产发布：代码已落地，尚未发布。
+- 提醒迁移尚未发布。

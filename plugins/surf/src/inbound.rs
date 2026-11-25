@@ -230,12 +230,6 @@ pub struct Host {
     pub slang_dirty: bool,
     /// Sticker notes changed by `qq_sticker_note` and not yet flushed.
     pub stickers_dirty: bool,
-    /// Reminder rows waiting for `surf_reminders`.
-    pub pending_reminders: Vec<Val>,
-    /// Working copy of `surf_reminders` (pending plus rows this process just
-    /// fired or cancelled). The session flushes `reminders_dirty`.
-    pub reminders: Vec<Val>,
-    pub reminders_dirty: bool,
     /// 她自己的一份安排（`surf_plans`）。`plans_dirty` 只表示要落库。
     pub plans: Vec<Val>,
     pub plans_dirty: bool,
@@ -398,9 +392,6 @@ impl Host {
             prompts: HashMap::new(),
             slang_dirty: false,
             stickers_dirty: false,
-            pending_reminders: Vec::new(),
-            reminders: Vec::new(),
-            reminders_dirty: false,
             plans: Vec::new(),
             plans_dirty: false,
             plan_verify_session: String::new(),

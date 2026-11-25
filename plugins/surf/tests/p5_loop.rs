@@ -220,11 +220,9 @@ async fn send_memory_and_reminder_are_held_then_the_turn_closes() {
             .as_str(),
         Some("甲在找芸汐")
     );
-    assert_eq!(host.pending_reminders.len(), 1);
-    assert_eq!(
-        host.pending_reminders[0].get("message").as_str(),
-        Some("提醒甲喝水")
-    );
+    assert_eq!(host.plans.len(), 1, "提醒现在记在 plans 里");
+    assert_eq!(host.plans[0].get("goal").as_str(), Some("提醒甲喝水"));
+    assert_eq!(host.plans[0].get("kind").as_str(), Some("reminder"));
     assert!(!st.get("modelTurns").as_array().unwrap().is_empty());
     assert_eq!(st.get("lastReadThroughSeq").to_number(), 1.0);
 }
@@ -402,12 +400,13 @@ async fn postgres_persists_the_loop() {
     .await
     .expect("held");
     assert_eq!(held, 1);
-    let reminders: i64 =
-        sqlx_core::query_scalar::query_scalar("SELECT COUNT(*) FROM surf_reminders")
-            .fetch_one(session.pool())
-            .await
-            .expect("reminders");
-    assert_eq!(reminders, 1);
+    let reminders: i64 = sqlx_core::query_scalar::query_scalar(
+        "SELECT COUNT(*) FROM surf_plans WHERE kind = 'reminder'",
+    )
+    .fetch_one(session.pool())
+    .await
+    .expect("reminders");
+    assert_eq!(reminders, 1, "提醒现在落在 surf_plans");
     let calls: i64 = sqlx_core::query_scalar::query_scalar(
         "SELECT COUNT(*) FROM surf_audit_events WHERE stream = 'tool-calls'",
     )

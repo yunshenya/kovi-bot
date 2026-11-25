@@ -94,7 +94,6 @@ impl Session {
             host.purpose_state = state;
         }
         host.group_speakers = load_group_speakers(&pool).await?;
-        host.reminders = load_pending_reminders(&pool).await?;
         host.plans = super::plan::load(&pool).await?;
         host.greeting_sent_date = load_greeting_date(&pool).await?;
         host.schedules = super::schedule::load(&pool).await?;
@@ -112,10 +111,6 @@ impl Session {
             )
             .await?;
             self.host.purpose_dirty = false;
-        }
-        if self.host.reminders_dirty {
-            save_reminders(&self.pool, &self.host.reminders).await?;
-            self.host.reminders_dirty = false;
         }
         if self.host.plans_dirty {
             super::plan::store(&self.pool, &self.host.plans).await?;
@@ -145,14 +140,6 @@ impl Session {
             super::schedule::store(&self.pool, &self.host.schedules).await?;
             self.host.schedules_dirty = false;
         }
-        Ok(())
-    }
-
-    /// Replace the in-memory reminder list with pending rows from Postgres.
-    /// Dirty receipts are written first so a fired row is not loaded back.
-    pub async fn reload_reminders(&mut self) -> Result<(), sqlx_core::Error> {
-        self.save_background().await?;
-        self.host.reminders = load_pending_reminders(&self.pool).await?;
         Ok(())
     }
 
@@ -451,17 +438,8 @@ impl Session {
         if let Some(key) = loops::greeting_key(&self.host) {
             keys.push(key);
         }
-        for row in &self.host.reminders {
-            if row.get("status").as_str() == Some("pending") && row.get("dueAt").to_number() <= now
-            {
-                let key = row.get("key").to_string_or_empty();
-                if !key.is_empty() && self.host.key_allowed(&key) {
-                    keys.push(key);
-                }
-            }
-        }
-        // 她自己的安排：到点要叫醒的会话也先载入。目前只会是主人私聊，但把
-        // 规则写在这里，以后有别的会话来源时不用再猜。
+        // 她自己的安排：到点要叫醒/要发提醒的会话先载入。提醒可以指向任意会话，
+        // 任务目前只会是主人私聊；规则写在一起，以后有别的来源不用再猜。
         for plan in &self.host.plans {
             if plan.get("status").as_str() == Some(crate::plan::STATUS_PLANNED)
                 && plan.get("dueAt").to_number() <= now
@@ -652,10 +630,6 @@ impl Session {
         if self.host.plans_dirty {
             super::plan::store(&self.pool, &self.host.plans).await?;
             self.host.plans_dirty = false;
-        }
-        let reminders = std::mem::take(&mut self.host.pending_reminders);
-        for row in &reminders {
-            insert_reminder(&self.pool, row).await?;
         }
         upsert_session(&self.pool, key).await?;
         Ok(())
@@ -1192,99 +1166,6 @@ async fn save_purpose(pool: &PgPool, character: &str, state: &Val) -> Result<(),
     Ok(())
 }
 
-async fn load_pending_reminders(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
-    type Row = (
-        String,
-        String,
-        i64,
-        String,
-        String,
-        Json<serde_json::Value>,
-        DateTime<Utc>,
-        String,
-        String,
-        String,
-        DateTime<Utc>,
-    );
-    let rows: Vec<Row> = query_as(
-        "SELECT id, key, creator_user_id, kind, message, payload, due_at, timezone,
-                repeat_kind, status, created_at
-         FROM surf_reminders WHERE status = 'pending' ORDER BY due_at, id",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(
-                id,
-                key,
-                creator,
-                kind,
-                message,
-                Json(payload),
-                due,
-                timezone,
-                repeat,
-                status,
-                created,
-            )| {
-                Val::obj()
-                    .with("id", id)
-                    .with("key", key)
-                    .with("creatorUserId", creator as f64)
-                    .with("kind", kind)
-                    .with("message", message)
-                    .with("payload", Val::from_json(&payload))
-                    .with("dueAt", due.timestamp_millis() as f64)
-                    .with("timezone", timezone)
-                    .with("repeatKind", repeat)
-                    .with("status", status)
-                    .with("createdAt", created.timestamp_millis() as f64)
-            },
-        )
-        .collect())
-}
-
-async fn save_reminders(pool: &PgPool, rows: &[Val]) -> Result<(), sqlx_core::Error> {
-    for row in rows {
-        let id = row.get("id").to_string_or_empty();
-        if id.is_empty() {
-            continue;
-        }
-        let due = ms_to_dt(row.get("dueAt").to_number()).unwrap_or_else(Utc::now);
-        let created = ms_to_dt(row.get("createdAt").to_number()).unwrap_or_else(Utc::now);
-        let payload = if row.get("payload").is_object() {
-            row.get("payload").to_json()
-        } else {
-            row.to_json()
-        };
-        query(
-            "INSERT INTO surf_reminders (
-                id, key, creator_user_id, kind, message, payload, due_at, timezone,
-                repeat_kind, status, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-             ON CONFLICT (id) DO UPDATE SET
-                status = EXCLUDED.status, due_at = EXCLUDED.due_at, message = EXCLUDED.message,
-                payload = EXCLUDED.payload",
-        )
-        .bind(&id)
-        .bind(row.get("key").to_string_or_empty())
-        .bind(row.get("creatorUserId").to_number() as i64)
-        .bind(row.get("kind").to_string_or_empty())
-        .bind(row.get("message").to_string_or_empty())
-        .bind(Json(payload))
-        .bind(due)
-        .bind(row.get("timezone").to_string_or_empty())
-        .bind(row.get("repeatKind").to_string_or_empty())
-        .bind(row.get("status").to_string_or_empty())
-        .bind(created)
-        .execute(pool)
-        .await?;
-    }
-    Ok(())
-}
-
 async fn load_greeting_date(pool: &PgPool) -> Result<String, sqlx_core::Error> {
     let row: Option<Json<serde_json::Value>> =
         query_scalar("SELECT value FROM surf_documents WHERE name = 'greetings'")
@@ -1309,35 +1190,6 @@ async fn save_greeting(pool: &PgPool, date: &str, retry_ms: f64) -> Result<(), s
          ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
     .bind(Json(value))
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_reminder(pool: &PgPool, row: &Val) -> Result<(), sqlx_core::Error> {
-    let id = row.get("id").to_string_or_empty();
-    if id.is_empty() {
-        return Ok(());
-    }
-    let due = ms_to_dt(row.get("dueAt").to_number()).unwrap_or_else(Utc::now);
-    let created = ms_to_dt(row.get("createdAt").to_number()).unwrap_or_else(Utc::now);
-    query(
-        "INSERT INTO surf_reminders (
-            id, key, creator_user_id, kind, message, payload, due_at, timezone, repeat_kind, status, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(&id)
-    .bind(row.get("key").to_string_or_empty())
-    .bind(row.get("creatorUserId").to_number() as i64)
-    .bind(row.get("kind").to_string_or_empty())
-    .bind(row.get("message").to_string_or_empty())
-    .bind(Json(row.to_json()))
-    .bind(due)
-    .bind(row.get("timezone").to_string_or_empty())
-    .bind(row.get("repeatKind").to_string_or_empty())
-    .bind(row.get("status").to_string_or_empty())
-    .bind(created)
     .execute(pool)
     .await?;
     Ok(())

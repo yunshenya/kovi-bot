@@ -268,6 +268,29 @@ async fn purpose_fire_drains_then_the_gap_skips() {
     }
 }
 
+fn reminder_plan(id: &str, key: &str, text: &str, due: f64) -> Val {
+    Val::obj()
+        .with("id", id)
+        .with("key", key)
+        .with("source", "self")
+        .with("kind", "reminder")
+        .with("title", "提醒")
+        .with("goal", text)
+        .with("doneWhen", "")
+        .with("verify", "")
+        .with("dueAt", due)
+        .with("repeatKind", "none")
+        .with("repeatHhmm", "")
+        .with("status", "planned")
+        .with("attempts", 0.0)
+        .with("lastError", "")
+        .with("lastResult", "")
+        .with("createdAt", due)
+        .with("updatedAt", due)
+        .with("startedAt", 0.0)
+        .with("finishedAt", 0.0)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn due_reminder_fires_and_a_disallowed_one_is_cancelled() {
     let now = at(24, 14, 0);
@@ -275,37 +298,16 @@ async fn due_reminder_fires_and_a_disallowed_one_is_cancelled() {
     // 后台循环先载入会话，提醒才会发；没载入时提醒会挂起而不是新建空白状态。
     host.conversations
         .insert("private:10001".into(), new_conversation(&host.pack));
-    host.reminders = vec![
-        Val::obj()
-            .with("id", "later")
-            .with("key", "private:10001")
-            .with("message", "还没到")
-            .with("dueAt", now + 60_000.0)
-            .with("kind", "once")
-            .with("repeatKind", "none")
-            .with("status", "pending"),
-        Val::obj()
-            .with("id", "due")
-            .with("key", "private:10001")
-            .with("message", "记得面试")
-            .with("dueAt", now - 1_000.0)
-            .with("kind", "once")
-            .with("repeatKind", "none")
-            .with("status", "pending"),
-        Val::obj()
-            .with("id", "nope")
-            .with("key", "group:99")
-            .with("message", "不在白名单")
-            .with("dueAt", now - 1_000.0)
-            .with("kind", "once")
-            .with("repeatKind", "none")
-            .with("status", "pending"),
+    host.plans = vec![
+        reminder_plan("later", "private:10001", "还没到", now + 60_000.0),
+        reminder_plan("due", "private:10001", "记得面试", now - 1_000.0),
+        reminder_plan("nope", "group:99", "不在白名单", now - 1_000.0),
     ];
     let mut port = MapPort {
         deliver: true,
         ..MapPort::default()
     };
-    let first = loops::fire_next_reminder(&mut host, &mut port, now)
+    let first = loops::fire_due_reminder(&mut host, &mut port, now)
         .await
         .expect("a due reminder");
     assert_eq!(
@@ -319,7 +321,7 @@ async fn due_reminder_fires_and_a_disallowed_one_is_cancelled() {
         item,
         surf::qq_port::Outbound::Text { text, .. } if text == "记得面试"
     )));
-    let second = loops::fire_next_reminder(&mut host, &mut port, now)
+    let second = loops::fire_due_reminder(&mut host, &mut port, now)
         .await
         .expect("the disallowed reminder");
     assert_eq!(
@@ -330,36 +332,32 @@ async fn due_reminder_fires_and_a_disallowed_one_is_cancelled() {
         }
     );
     assert!(
-        loops::fire_next_reminder(&mut host, &mut port, now)
+        loops::fire_due_reminder(&mut host, &mut port, now)
             .await
             .is_none()
     );
     let later = host
-        .reminders
+        .plans
         .iter()
         .find(|row| row.get("id").as_str() == Some("later"))
         .unwrap();
-    assert_eq!(later.get("status").as_str(), Some("pending"));
+    assert_eq!(later.get("status").as_str(), Some("planned"));
     let fired = host
-        .reminders
+        .plans
         .iter()
         .find(|row| row.get("id").as_str() == Some("due"))
         .unwrap();
-    assert_eq!(fired.get("status").as_str(), Some("fired"));
+    assert_eq!(fired.get("status").as_str(), Some("done"));
 
     host.cfg.background = false;
-    host.reminders.push(
-        Val::obj()
-            .with("id", "legacy")
-            .with("key", "private:10001")
-            .with("message", "不该发")
-            .with("dueAt", now - 1.0)
-            .with("status", "pending")
-            .with("kind", "once")
-            .with("repeatKind", "none"),
-    );
+    host.plans.push(reminder_plan(
+        "legacy",
+        "private:10001",
+        "不该发",
+        now - 1.0,
+    ));
     assert!(
-        loops::fire_next_reminder(&mut host, &mut port, now)
+        loops::fire_due_reminder(&mut host, &mut port, now)
             .await
             .is_none()
     );
@@ -507,26 +505,22 @@ fn purpose_does_not_create_a_blank_conversation() {
 
 /// 提醒的目标会话没载入时挂起（下一轮再试），不能新建空白状态。
 ///
-/// 变异：恢复 `fire_next_reminder` 里的 `ensure_conversation` ⇒ 红。
+/// 变异：`fire_due_reminder` 里改成新建会话而不是挂起 ⇒ 红。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_waits_for_its_conversation_instead_of_creating_one() {
     let now = at(24, 14, 0);
     let mut host = host();
-    host.reminders = vec![
-        Val::obj()
-            .with("id", "due")
-            .with("key", "private:10001")
-            .with("message", "记得面试")
-            .with("dueAt", now - 1_000.0)
-            .with("kind", "once")
-            .with("repeatKind", "none")
-            .with("status", "pending"),
-    ];
+    host.plans = vec![reminder_plan(
+        "due",
+        "private:10001",
+        "记得面试",
+        now - 1_000.0,
+    )];
     let mut port = MapPort {
         deliver: true,
         ..MapPort::default()
     };
-    let effect = loops::fire_next_reminder(&mut host, &mut port, now).await;
+    let effect = loops::fire_due_reminder(&mut host, &mut port, now).await;
     match effect {
         Some(ReminderEffect::LeftPending { reason, .. }) => {
             assert_eq!(reason, "conversation-not-loaded");
@@ -534,7 +528,7 @@ async fn a_reminder_waits_for_its_conversation_instead_of_creating_one() {
         other => panic!("expected a parked reminder, got {other:?}"),
     }
     assert!(!host.conversations.contains_key("private:10001"));
-    assert_eq!(host.reminders[0].get("status").as_str(), Some("pending"));
+    assert_eq!(host.plans[0].get("status").as_str(), Some("planned"));
     assert!(port.sent.is_empty());
 }
 
@@ -805,22 +799,17 @@ async fn postgres_records_a_fired_reminder_and_a_purpose_skip() {
     .expect("purpose row");
     assert_eq!(reason, "quiet");
 
-    session.host.reminders.push(
-        Val::obj()
-            .with("id", "rem-1")
-            .with("key", "private:10001")
-            .with("creatorUserId", 10001.0)
-            .with("kind", "once")
-            .with("message", "记得面试")
-            .with("dueAt", now - 1_000.0)
-            .with("timezone", "Asia/Shanghai")
-            .with("repeatKind", "none")
-            .with("status", "pending")
-            .with("createdAt", now - 60_000.0),
-    );
-    session.host.reminders_dirty = true;
-    session.save_background().await.expect("insert reminder");
-    session.reload_reminders().await.expect("reload");
+    session.host.plans.push(reminder_plan(
+        "rem-1",
+        "private:10001",
+        "记得面试",
+        now - 1_000.0,
+    ));
+    session.host.plans_dirty = true;
+    session
+        .save_background()
+        .await
+        .expect("insert reminder plan");
     // 生产路径里 `hydrate_background_conversations` 已经载入目标会话；提醒本身
     // 不再新建空白状态，所以这里显式补上这一步。
     assert!(
@@ -832,18 +821,17 @@ async fn postgres_records_a_fired_reminder_and_a_purpose_skip() {
         deliver: true,
         ..MapPort::default()
     };
-    let effect = loops::fire_next_reminder(&mut session.host, &mut port, now)
+    let effect = loops::fire_due_reminder(&mut session.host, &mut port, now)
         .await
         .expect("due");
     assert!(matches!(effect, ReminderEffect::Fired { .. }));
     session.save_background().await.expect("fired");
-    let status: String = sqlx_core::query_scalar::query_scalar(
-        "SELECT status FROM surf_reminders WHERE id = 'rem-1'",
-    )
-    .fetch_one(session.pool())
-    .await
-    .expect("status");
-    assert_eq!(status, "fired");
+    let status: String =
+        sqlx_core::query_scalar::query_scalar("SELECT status FROM surf_plans WHERE id = 'rem-1'")
+            .fetch_one(session.pool())
+            .await
+            .expect("status");
+    assert_eq!(status, "done");
     db.drop_schema().await;
 }
 

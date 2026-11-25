@@ -1864,7 +1864,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             };
             session.host.cfg.background = true;
             let mut port = KoviPort::new(Arc::clone(&bot));
-            let effect = loops::fire_next_reminder(&mut session.host, &mut port, now_ms()).await;
+            let effect = loops::fire_due_reminder(&mut session.host, &mut port, now_ms()).await;
             if effect.is_some()
                 && let Err(error) = session.save_background().await
             {

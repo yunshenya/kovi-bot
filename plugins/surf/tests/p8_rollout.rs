@@ -84,21 +84,33 @@ fn stage_off_stops_background_without_writing_or_sending() {
     assert_eq!(host.purpose_state.to_json_string(), before);
     assert!(loops::plan_greeting(&mut host, at(9, 0)).is_none());
     assert!(loops::plan_history(&mut host, now).is_empty());
-    host.reminders.push(
+    host.plans.push(
         Val::obj()
             .with("id", "due")
             .with("key", "private:10001")
-            .with("message", "不该发")
+            .with("source", "self")
+            .with("kind", "reminder")
+            .with("title", "提醒")
+            .with("goal", "不该发")
+            .with("doneWhen", "")
+            .with("verify", "")
             .with("dueAt", now - 1.0)
-            .with("status", "pending")
-            .with("kind", "once")
-            .with("repeatKind", "none"),
+            .with("repeatKind", "none")
+            .with("repeatHhmm", "")
+            .with("status", "planned")
+            .with("attempts", 0.0)
+            .with("lastError", "")
+            .with("lastResult", "")
+            .with("createdAt", now)
+            .with("updatedAt", now)
+            .with("startedAt", 0.0)
+            .with("finishedAt", 0.0),
     );
     let mut port = MapPort::default();
     let fired = tokio_fire(&mut host, &mut port, now);
     assert!(fired.is_none());
     assert!(port.sent.is_empty());
-    assert_eq!(host.reminders[0].get("status").as_str(), Some("pending"));
+    assert_eq!(host.plans[0].get("status").as_str(), Some("planned"));
 }
 
 fn tokio_fire(
@@ -110,7 +122,7 @@ fn tokio_fire(
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(loops::fire_next_reminder(host, port, now))
+    runtime.block_on(loops::fire_due_reminder(host, port, now))
 }
 
 #[test]

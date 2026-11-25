@@ -31,9 +31,6 @@ pub const PURPOSE_TICK_MS: f64 = 60_000.0;
 pub const PURPOSE_RECEIPT_MS: f64 = 20.0 * 60.0 * 1000.0;
 /// Memory-card merge cadence — spec M27, plugin writer every 10 minutes.
 pub const MEMORY_MAINTAIN_INTERVAL_MS: f64 = 10.0 * 60.0 * 1000.0;
-/// kovi's default self-alarm grace. surfcore has no reminder file; a self-alarm
-/// older than this is cancelled instead of dumped after a restart.
-pub const REMINDER_SELF_ALARM_GRACE_MS: f64 = 3_600_000.0;
 
 const MINUTE: f64 = 60_000.0;
 const HOUR: f64 = 60.0 * MINUTE;
@@ -639,9 +636,9 @@ fn sent_since(host: &Host, key: &str, since: f64) -> Vec<String> {
         .collect()
 }
 
-/// Send the earliest due reminder through the P6 drain. One row per call so
-/// the session lock can be dropped between sends.
-pub async fn fire_next_reminder<Q: QqPort>(
+/// 到点发一条提醒（`plans` 里系 `kind=reminder` 的条目）。不叫醒模型，直接走
+/// 同一条发送路径；一次一条，让调用方在两条之间放掉会话锁。
+pub async fn fire_due_reminder<Q: QqPort>(
     host: &mut Host,
     qq: &mut Q,
     now: f64,
@@ -649,35 +646,19 @@ pub async fn fire_next_reminder<Q: QqPort>(
     if !background(host) {
         return None;
     }
-    let index = host
-        .reminders
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.get("status").as_str() == Some("pending") && row.get("dueAt").to_number() <= now
-        })
-        .min_by(|(_, left), (_, right)| {
-            left.get("dueAt")
-                .to_number()
-                .partial_cmp(&right.get("dueAt").to_number())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|(index, _)| index)?;
-    let row = host.reminders[index].clone();
-    let id = row.get("id").to_string_or_empty();
-    let key = row.get("key").to_string_or_empty();
-    let message = row.get("message").to_string_or_empty();
-    let message = message.trim().to_string();
-    if message.is_empty() {
-        return Some(cancel(host, index, &id, "empty"));
+    let index = crate::plan::next_reminder(&host.plans, now)?;
+    let id = host.plans[index].get("id").to_string_or_empty();
+    let key = host.plans[index].get("key").to_string_or_empty();
+    let text = host.plans[index]
+        .get("goal")
+        .to_string_or_empty()
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Some(cancel_reminder(host, index, &id, "empty", now));
     }
     if !host.key_allowed(&key) {
-        return Some(cancel(host, index, &id, "not-allowed"));
-    }
-    let kind = row.get("kind").to_string_or_empty();
-    let due = row.get("dueAt").to_number();
-    if kind == "self_alarm" && now - due > REMINDER_SELF_ALARM_GRACE_MS {
-        return Some(cancel(host, index, &id, "stale"));
+        return Some(cancel_reminder(host, index, &id, "not-allowed", now));
     }
     // 提醒可以指向任意会话；这条会话没载入时先挂起，不能新建空白状态
     // （新建后一旦 flush，就会把库里的历史覆盖掉）。
@@ -687,21 +668,38 @@ pub async fn fire_next_reminder<Q: QqPort>(
             reason: "conversation-not-loaded".into(),
         });
     }
-    let outcome = tools::deliver_plain(host, qq, &key, &message, now).await;
+    let outcome = tools::deliver_plain(host, qq, &key, &text, now).await;
     if outcome.is_error {
         let error = outcome.value.get("error").to_string_or_empty();
         if retry_later(&error) {
             return Some(ReminderEffect::LeftPending { id, reason: error });
         }
-        return Some(cancel(host, index, &id, "send-failed"));
+        return Some(cancel_reminder(host, index, &id, "send-failed", now));
     }
     if outcome.value.get("sent").to_number() > 0.0 {
-        return Some(mark_fired(host, index, &id, &key, now));
+        crate::plan::reminder_delivered(&mut host.plans[index], now);
+        host.plans_dirty = true;
+        return Some(ReminderEffect::Fired { id, key });
     }
     Some(ReminderEffect::LeftPending {
         id,
         reason: "not-delivered".into(),
     })
+}
+
+fn cancel_reminder(
+    host: &mut Host,
+    index: usize,
+    id: &str,
+    reason: &str,
+    now: f64,
+) -> ReminderEffect {
+    crate::plan::reminder_cancelled(&mut host.plans[index], now, reason);
+    host.plans_dirty = true;
+    ReminderEffect::Cancelled {
+        id: id.to_string(),
+        reason: reason.to_string(),
+    }
 }
 
 fn retry_later(error: &str) -> bool {
@@ -710,67 +708,6 @@ fn retry_later(error: &str) -> bool {
         || error.contains("鱼群")
         || error.contains("静默")
         || error.contains("暂停")
-}
-
-fn cancel(host: &mut Host, index: usize, id: &str, reason: &str) -> ReminderEffect {
-    if let Some(row) = host.reminders.get_mut(index) {
-        row.set("status", Val::str("cancelled"));
-        row.set("cancelReason", Val::str(reason));
-    }
-    host.reminders_dirty = true;
-    ReminderEffect::Cancelled {
-        id: id.to_string(),
-        reason: reason.to_string(),
-    }
-}
-
-fn mark_fired(host: &mut Host, index: usize, id: &str, key: &str, now: f64) -> ReminderEffect {
-    let repeat = host
-        .reminders
-        .get(index)
-        .map(|row| row.get("repeatKind").to_string_or_empty())
-        .unwrap_or_default();
-    let due = host
-        .reminders
-        .get(index)
-        .map(|row| row.get("dueAt").to_number())
-        .unwrap_or(now);
-    let timezone = host
-        .reminders
-        .get(index)
-        .map(|row| row.get("timezone").to_string_or_empty())
-        .unwrap_or_default();
-    if let Some(next) = next_occurrence(due, &repeat, &timezone, now) {
-        if let Some(row) = host.reminders.get_mut(index) {
-            row.set("dueAt", Val::Num(next));
-            row.set("status", Val::str("pending"));
-            row.set("lastFiredAt", Val::Num(now));
-        }
-    } else if let Some(row) = host.reminders.get_mut(index) {
-        row.set("status", Val::str("fired"));
-        row.set("firedAt", Val::Num(now));
-    }
-    host.reminders_dirty = true;
-    ReminderEffect::Fired {
-        id: id.to_string(),
-        key: key.to_string(),
-    }
-}
-
-fn next_occurrence(due: f64, repeat: &str, timezone: &str, now: f64) -> Option<f64> {
-    let step = match repeat {
-        "daily" => 86_400_000.0,
-        "weekly" => 7.0 * 86_400_000.0,
-        _ => return None,
-    };
-    let _ = timezone;
-    let mut next = due + step;
-    let mut hops = 0;
-    while next <= now && hops < 8 {
-        next += step;
-        hops += 1;
-    }
-    (next > now).then_some(next)
 }
 
 /// Slang windows that have reached the extract threshold and cooled down.

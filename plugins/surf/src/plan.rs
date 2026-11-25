@@ -33,8 +33,10 @@ pub use crate::workshop_chat::{VerifyResult, run_verify};
 /// 工具名。
 pub const PLAN_TOOL: &str = "plans";
 
-/// 目前只有一种需要唤醒的类别：到点叫她去做一件事。
+/// 到点叫她去做一件事（必须有可执行判据）。
 pub const KIND_TASK: &str = "task";
+/// 到点直接把一句话发出去（提醒）。不叫醒模型，也不需要判据。
+pub const KIND_REMINDER: &str = "reminder";
 
 pub const STATUS_PLANNED: &str = "planned";
 pub const STATUS_RUNNING: &str = "running";
@@ -215,10 +217,28 @@ pub fn parse_due(args: &Val, now: f64) -> Result<f64, String> {
 
 /// 从工具参数构造一行新安排。`key` 是调用者所在会话（由工具层校验必须是主人私聊）。
 pub fn build_row(args: &Val, key: &str, now: f64) -> Result<Val, String> {
-    let title = required_text(args, "title", MAX_TITLE_CHARS)?;
+    let kind = match args.get("kind").to_string_or_empty().trim() {
+        "" | KIND_TASK => KIND_TASK,
+        KIND_REMINDER => KIND_REMINDER,
+        other => return Err(format!("kind 只能是 task 或 reminder，收到「{other}」")),
+    };
     let goal = required_text(args, "goal", MAX_GOAL_CHARS)?;
+    let title = if kind == KIND_REMINDER && args.get("title").to_string_or_empty().trim().is_empty()
+    {
+        format!("提醒：{}", goal.chars().take(40).collect::<String>())
+    } else {
+        required_text(args, "title", MAX_TITLE_CHARS)?
+    };
     let done_when = optional_text(args, "doneWhen", MAX_DONE_WHEN_CHARS)?;
-    let verify = required_text(args, "verify", MAX_VERIFY_CHARS)?;
+    let verify = if kind == KIND_TASK {
+        required_text(args, "verify", MAX_VERIFY_CHARS)?
+    } else {
+        let verify = optional_text(args, "verify", MAX_VERIFY_CHARS)?;
+        if !verify.is_empty() {
+            return Err("提醒不需要 verify：到点把这句话发出去就是全部".into());
+        }
+        verify
+    };
     let due = parse_due(args, now)?;
     let repeat = match args.get("repeatKind").to_string_or_empty().trim() {
         "" | REPEAT_NONE => REPEAT_NONE,
@@ -235,7 +255,7 @@ pub fn build_row(args: &Val, key: &str, now: f64) -> Result<Val, String> {
         .with("id", id)
         .with("key", key)
         .with("source", "self")
-        .with("kind", KIND_TASK)
+        .with("kind", kind)
         .with("title", title)
         .with("goal", goal)
         .with("doneWhen", done_when)
@@ -251,6 +271,93 @@ pub fn build_row(args: &Val, key: &str, now: f64) -> Result<Val, String> {
         .with("updatedAt", now)
         .with("startedAt", 0.0)
         .with("finishedAt", 0.0))
+}
+
+/// 一条提醒（`qq_set_reminder` 用它写进同一张表）。
+pub fn build_reminder(key: &str, message: &str, due: f64, now: f64) -> Result<Val, String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("提醒内容不能为空".into());
+    }
+    if message.chars().count() > MAX_GOAL_CHARS {
+        return Err(format!("提醒内容太长了（最多 {MAX_GOAL_CHARS} 字）"));
+    }
+    if !due.is_finite() || due <= now {
+        return Err("提醒时间已过".into());
+    }
+    let head: String = message.chars().take(40).collect();
+    let id = format!("plan-{}", uuid::Uuid::new_v4().simple());
+    Ok(Val::obj()
+        .with("id", id)
+        .with("key", key)
+        .with("source", "self")
+        .with("kind", KIND_REMINDER)
+        .with("title", format!("提醒：{head}"))
+        .with("goal", message)
+        .with("doneWhen", "")
+        .with("verify", "")
+        .with("dueAt", due)
+        .with("repeatKind", REPEAT_NONE)
+        .with("repeatHhmm", "")
+        .with("status", STATUS_PLANNED)
+        .with("attempts", 0.0)
+        .with("lastError", "")
+        .with("lastResult", "")
+        .with("createdAt", now)
+        .with("updatedAt", now)
+        .with("startedAt", 0.0)
+        .with("finishedAt", 0.0))
+}
+
+pub fn is_reminder(plan: &Val) -> bool {
+    plan.get("kind").as_str() == Some(KIND_REMINDER)
+}
+
+/// 下一条到点的提醒。提醒不受每日预算与安静时段限制——那是她自己（或主人）
+/// 明确指定的时刻。
+pub fn next_reminder(plans: &[Val], now: f64) -> Option<usize> {
+    plans
+        .iter()
+        .enumerate()
+        .filter(|(_, plan)| is_reminder(plan) && status_of(plan) == STATUS_PLANNED)
+        .filter(|(_, plan)| {
+            let due = plan.get("dueAt").to_number();
+            due > 0.0 && due <= now
+        })
+        .min_by(|(_, left), (_, right)| {
+            left.get("dueAt")
+                .to_number()
+                .partial_cmp(&right.get("dueAt").to_number())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+}
+
+/// 提醒发出去了：每日重复的滚到下一次，否则结束。
+pub fn reminder_delivered(plan: &mut Val, now: f64) {
+    plan.set("lastResult", Val::str("已发出"));
+    plan.set("lastError", Val::str(""));
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+    if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY) {
+        let hhmm = plan.get("repeatHhmm").to_string_or_empty();
+        if let Some(next) = next_daily_after(now, &hhmm) {
+            plan.set("status", Val::str(STATUS_PLANNED));
+            plan.set("dueAt", Val::Num(next));
+            plan.set("attempts", Val::Num(0.0));
+            plan.set("startedAt", Val::Num(0.0));
+            return;
+        }
+    }
+    plan.set("status", Val::str(STATUS_DONE));
+}
+
+/// 提醒发不出去（目标不允许、内容为空、端口永久拒绝）：取消并记原因。
+pub fn reminder_cancelled(plan: &mut Val, now: f64, reason: &str) {
+    plan.set("status", Val::str(STATUS_CANCELLED));
+    plan.set("lastError", Val::str(reason));
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
 }
 
 pub fn status_of(plan: &Val) -> &str {
@@ -291,6 +398,8 @@ pub fn next_task(plans: &[Val], now: f64, limits: &Limits) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, plan)| status_of(plan) == STATUS_PLANNED)
+        // 提醒只发消息、不叫醒模型；别让一条挂着没发出去的提醒被当成任务唤醒。
+        .filter(|(_, plan)| !is_reminder(plan))
         .filter(|(_, plan)| {
             let due = plan.get("dueAt").to_number();
             due > 0.0 && due <= now
@@ -524,6 +633,7 @@ pub fn view_row(plan: &Val) -> serde_json::Value {
     serde_json::json!({
         "id": plan.get("id").to_string_or_empty(),
         "title": plan.get("title").to_string_or_empty(),
+        "kind": plan.get("kind").to_string_or_empty(),
         "due": schedule::stamp(plan.get("dueAt").to_number()),
         "dueAtMs": plan.get("dueAt").to_number(),
         "status": plan.get("status").to_string_or_empty(),
@@ -562,7 +672,7 @@ pub fn prompt_line(plans: &[Val], now: f64) -> String {
     let mut line = String::from(
         "【你自己的安排】你能给自己排事：`plans add` 写清要做什么、什么时候、怎么算做完——\
          task 必须带 verify（一条真能跑起来的验证命令，比如 `cargo test -p surf plan`），\
-         跑不过就是没做完；没法用命令验证的事，用 qq_set_reminder 提醒自己。到点你会被叫醒，\
+         跑不过就是没做完；没法用命令验证的事，用 qq_set_reminder 提醒自己（提醒也记在这张表上）。到点你会被叫醒，\
          做完 `plans done`，做不成 `plans fail` 说清卡在哪。有人问你「明天要做什么」先 \
          `plans list` 查，别凭印象。",
     );
@@ -763,5 +873,71 @@ mod tests {
         assert!(prompt.contains("第 2 次"), "{prompt}");
         assert!(prompt.contains("上次超时"), "{prompt}");
         assert!(prompt.contains("plans done"), "{prompt}");
+    }
+
+    #[test]
+    fn a_reminder_needs_no_verify_and_ignores_one() {
+        let now = at(10, 0);
+        let mut reminder = args("true");
+        reminder.set("kind", Val::str(KIND_REMINDER));
+        reminder.set("verify", Val::str(""));
+        let row = build_row(&reminder, "private:123", now).expect("reminder row");
+        assert_eq!(row.get("kind").as_str(), Some(KIND_REMINDER));
+        assert!(row.get("verify").to_string_or_empty().is_empty());
+
+        reminder.set("verify", Val::str("cargo test"));
+        let error = build_row(&reminder, "private:123", now).unwrap_err();
+        assert!(error.contains("verify"), "{error}");
+    }
+
+    #[test]
+    fn a_reminder_built_by_the_old_tool_lands_in_the_same_table() {
+        let now = at(10, 0);
+        let row = build_reminder("private:123", "记得喝水", now + 60_000.0, now).expect("reminder");
+        assert_eq!(row.get("kind").as_str(), Some(KIND_REMINDER));
+        assert_eq!(row.get("goal").as_str(), Some("记得喝水"));
+        assert_eq!(row.get("status").as_str(), Some(STATUS_PLANNED));
+        assert_eq!(row.get("repeatKind").as_str(), Some(REPEAT_NONE));
+    }
+
+    #[test]
+    fn reminder_selection_ignores_tasks_and_quiet_hours() {
+        let limits = Limits::default();
+        let night = at(2, 0);
+        let mut task = row(STATUS_PLANNED, night - 1_000.0, "self", 0.0);
+        task.set("kind", Val::str(KIND_TASK));
+        let mut reminder = row(STATUS_PLANNED, night - 1_000.0, "self", 0.0);
+        reminder.set("kind", Val::str(KIND_REMINDER));
+        let plans = vec![task, reminder];
+        // 任务在安静时段不启动；提醒照发。
+        assert_eq!(next_task(&plans, night, &limits), None);
+        assert_eq!(next_reminder(&plans, night), Some(1));
+
+        // 白天：到点的提醒不能被当成任务唤醒（它会一直挂着等发送）。
+        let noon = at(12, 0);
+        let mut reminder = row(STATUS_PLANNED, noon - 1_000.0, "self", 0.0);
+        reminder.set("kind", Val::str(KIND_REMINDER));
+        assert_eq!(next_task(&[reminder], noon, &limits), None);
+    }
+
+    #[test]
+    fn a_daily_reminder_rolls_after_it_was_sent() {
+        let now = at(18, 0);
+        let mut plan =
+            build_reminder("private:123", "吃药", now, now - 60_000.0).expect("reminder");
+        plan.set("repeatKind", Val::str(REPEAT_DAILY));
+        plan.set("repeatHhmm", Val::str("18:00"));
+        reminder_delivered(&mut plan, now);
+        assert_eq!(status_of(&plan), STATUS_PLANNED);
+        assert_eq!(plan.get("dueAt").to_number(), at(18, 0) + DAY_MS);
+    }
+
+    #[test]
+    fn a_reminder_that_cannot_be_sent_is_cancelled_not_retried() {
+        let now = at(18, 0);
+        let mut plan = build_reminder("private:123", "x", now, now - 60_000.0).expect("reminder");
+        reminder_cancelled(&mut plan, now, "not-allowed");
+        assert_eq!(status_of(&plan), STATUS_CANCELLED);
+        assert_eq!(plan.get("lastError").as_str(), Some("not-allowed"));
     }
 }

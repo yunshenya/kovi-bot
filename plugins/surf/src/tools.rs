@@ -3,7 +3,7 @@
 //! MCP definitions and the bridge handlers they call (59ec306). Sends are
 //! validated and then queued on the conversation (`heldOutbound`); nothing is
 //! written to OneBot. State mutations go through the conversation object, the
-//! slang/sticker vectors, or `pending_reminders`, and the session flushes them.
+//! slang/sticker vectors, or `plans`, and the session flushes them.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -303,7 +303,7 @@ fn schema_of(name: &str) -> Schema {
     if name == crate::plan::PLAN_TOOL {
         return (
             "你自己的安排：给自己排一件到点要做的事。\
-             action=add 新建（title + goal + dueAt 或 dueInMinutes + verify）；\
+             action=add 新建（kind=task 默认、必须带 verify；kind=reminder 到点直接把 goal 发出去）；\
              list 看全部安排；done 回执做完（planId + result）；\
              fail 回执做不成（planId + error）；reschedule 改期（planId + dueAt）；\
              pause / resume / cancel 暂停 / 恢复 / 取消。\
@@ -314,6 +314,11 @@ fn schema_of(name: &str) -> Schema {
             vec![
                 ("key", "string", "会话 key，格式 private:QQ号"),
                 ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                (
+                    "kind",
+                    "string",
+                    "仅 add：task（默认，必须带 verify）或 reminder（到点直接发这句话）",
+                ),
                 (
                     "action",
                     "string",
@@ -871,7 +876,8 @@ fn schema_of(name: &str) -> Schema {
             props.push(("delayMs", "number", "从现在起的延迟"));
             props.push(("dueAtMs", "number", "绝对到期时间（毫秒）"));
             (
-                "记下一条提醒。到点由后台循环经同一条发送路径发出，成功后标为 fired。",
+                "记一条提醒：到点把 message 原样发到当前会话。它和你的其它安排存在同一张表里，\
+                 后台循环直接发出，不叫醒你；不发消息、只想提醒自己做事的，用 plans。",
                 &["key", "token", "message"],
                 props,
             )
@@ -7102,10 +7108,6 @@ fn set_reminder(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         Err(err) => return err,
     };
     let message = args.get("message").to_string_or_empty();
-    let message = message.trim().to_string();
-    if message.is_empty() {
-        return ToolOutcome::err("提醒内容不能为空");
-    }
     let due = if args.has("dueAtMs") && args.get("dueAtMs").to_number().is_finite() {
         args.get("dueAtMs").to_number()
     } else if args.has("delayMs") && args.get("delayMs").to_number().is_finite() {
@@ -7113,28 +7115,13 @@ fn set_reminder(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     } else {
         return ToolOutcome::err("dueAtMs 或 delayMs 不能为空");
     };
-    if due <= now {
-        return ToolOutcome::err("提醒时间已过");
-    }
-    let creator = host.cfg.owner_qq.parse::<i64>().unwrap_or(0);
-    let id = format!("rem-{}", now as u64);
-    let row = Val::obj()
-        .with("id", id.as_str())
-        .with("key", key.as_str())
-        .with("creatorUserId", creator as f64)
-        .with("kind", "once")
-        .with("message", message.as_str())
-        .with("dueAt", due)
-        .with("timezone", "Asia/Shanghai")
-        .with("repeatKind", "none")
-        .with("status", "pending")
-        .with("createdAt", now);
-    host.pending_reminders.push(row.clone());
-    if let Some(st) = host.conversations.get_mut(&key) {
-        let mut queued = array(st.get("remindersQueued"));
-        queued.push(row);
-        st.set("remindersQueued", Val::Arr(queued));
-    }
+    let row = match crate::plan::build_reminder(&key, &message, due, now) {
+        Ok(row) => row,
+        Err(error) => return ToolOutcome::err(error),
+    };
+    let id = row.get("id").to_string_or_empty();
+    host.plans.push(row);
+    host.plans_dirty = true;
     ToolOutcome::ok(
         Val::obj()
             .with("ok", true)
