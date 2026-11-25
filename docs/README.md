@@ -50,6 +50,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 | [`mc-brain.md`](mc-brain.md) | 现状 | Minecraft 里的单脑决策：sidecar 递情境卡，同一个 owner 会话决定一个动作 |
 | [`douyin-spark.md`](douyin-spark.md) | 现状 | 每日续火花：机器人定时间/文案/重试，sidecar 只负责发送；掉登录发二维码，芸汐可查状态 |
 | [`self-improvement-sandbox.md`](self-improvement-sandbox.md) | 设计稿 | 给她一个能改代码、但不能接管生产的沙箱（三平面、VM 规格、分阶段） |
+| [`self-scheduling.md`](self-scheduling.md) | 现状 | 她自己的一份安排（`plans`）：到点叫醒、回执、可执行验证与两道闸门 |
 
 ## 3. 运维
 
