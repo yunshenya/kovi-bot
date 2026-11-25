@@ -1580,6 +1580,15 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             Ok(row) => row,
             Err(error) => return ToolOutcome::err(error),
         };
+        // 每天新排的任务有上限：给自己留的事不能变成刷屏式排期。
+        if crate::plan::self_plans_created_today(&host.plans, now)
+            >= crate::plan::MAX_SELF_PLANS_PER_DAY
+        {
+            return ToolOutcome::err(format!(
+                "今天自己排的任务已经够数了（每天最多 {} 条），剩下的明天再排。",
+                crate::plan::MAX_SELF_PLANS_PER_DAY
+            ));
+        }
         let view = crate::plan::view_row(&row);
         let due = row.get("dueAt").to_number();
         host.plans.push(row);
@@ -1595,7 +1604,13 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         return ToolOutcome::ok(Val::from_json(&payload));
     }
     if action == "list" {
-        let view: Vec<serde_json::Value> = host.plans.iter().map(crate::plan::view_row).collect();
+        // 自查窗口是固定骨架，不算「她排的事」，列出来只会让她以为多出三条待办。
+        let view: Vec<serde_json::Value> = host
+            .plans
+            .iter()
+            .filter(|plan| !crate::plan::is_checkin(plan))
+            .map(crate::plan::view_row)
+            .collect();
         let message = if view.is_empty() {
             "现在没有安排。"
         } else {
@@ -1614,6 +1629,9 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         return ToolOutcome::err(
             "早安/续火花不是待办：改时刻用 scheduled_tasks 的 set_daily / set_once / skip / pause / resume",
         );
+    }
+    if host.plans.get(index).is_some_and(crate::plan::is_checkin) {
+        return ToolOutcome::err("自查时段不是待办：不用改它，到点会自己叫你；要改就改具体任务");
     }
     let message = match action.as_str() {
         "done" => {
@@ -10678,6 +10696,52 @@ mod call_mode_tests {
             host.plans[0].get("dueAt").to_number(),
             now + 3_600_000.0,
             "routine 行不能被她用 plans 改"
+        );
+    }
+
+    /// 每天新排的任务有上限：第三条要被拒，且不能落库。
+    #[test]
+    fn plans_tool_caps_new_tasks_per_day() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        let add = |host: &mut Host, title: &str| {
+            let value = serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "add",
+                "title": title, "goal": "g", "dueInMinutes": 30, "verify": "true"
+            });
+            plans_tool(host, &Val::from_json(&value), now)
+        };
+        assert!(!add(&mut host, "一").is_error);
+        assert!(!add(&mut host, "二").is_error);
+        let third = add(&mut host, "三");
+        assert!(third.is_error, "{:?}", third.value);
+        assert_eq!(host.plans.len(), 2, "超限的那条不能落库");
+    }
+
+    /// 自查窗口是宿主骨架，她能看见（走 done 之外的动作）也只能被拒绝。
+    #[test]
+    fn plans_tool_refuses_to_edit_checkin_slots() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        host.plans
+            .extend(crate::plan::checkin_rows("private:7", now));
+        let value = serde_json::json!({
+            "key": "private:7", "token": "owner-token", "action": "reschedule",
+            "planId": "checkin-1030", "dueInMinutes": 30
+        });
+        let outcome = plans_tool(&mut host, &Val::from_json(&value), now);
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        let listed = plans_tool(
+            &mut host,
+            &Val::from_json(&serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "list"
+            })),
+            now,
+        );
+        assert_eq!(
+            listed.value.get("plans").as_array().map(|rows| rows.len()),
+            Some(0),
+            "自查不该出现在「她排的事」列表里"
         );
     }
 }

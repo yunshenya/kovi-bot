@@ -55,6 +55,22 @@ async fn schedule_overrides_round_trip_through_plan_rows() {
     .expect("routine rows");
     assert_eq!(rows, 2, "早安和续火花各一行");
 
+    let checkins: i64 = sqlx_core::query_scalar::query_scalar(
+        "SELECT COUNT(*) FROM surf_plans WHERE kind = 'checkin'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("checkin rows");
+    assert_eq!(checkins, 3, "三条自查窗口");
+
+    let ids: Vec<String> = sqlx_core::query_scalar::query_scalar(
+        "SELECT id FROM surf_plans WHERE kind = 'checkin' ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("checkin ids");
+    assert_eq!(ids, vec!["checkin-1030", "checkin-1530", "checkin-2030"]);
+
     let mut loaded = open(&db.pool).await;
     assert_eq!(
         loaded.host.schedules.daily_hhmm(SPARK_TASK, "22:00"),

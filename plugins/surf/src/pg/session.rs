@@ -97,6 +97,17 @@ impl Session {
         host.plans = super::plan::load(&pool).await?;
         host.greeting_sent_date = load_greeting_date(&pool).await?;
         host.schedules = crate::schedule::book_from_rows(&host.plans);
+        // 自查窗口是宿主投的固定骨架：缺了就补，已有的保留原状态。
+        let owner = host.cfg.owner_qq.trim().to_string();
+        if !owner.is_empty()
+            && crate::plan::seed_checkins(
+                &mut host.plans,
+                &format!("private:{owner}"),
+                now_fallback(),
+            )
+        {
+            host.plans_dirty = true;
+        }
         Ok(Self { host, pool, memory })
     }
 
@@ -144,12 +155,16 @@ impl Session {
         if owner.is_empty() {
             return Ok(());
         }
+        let now = now_fallback();
+        let key = format!("private:{owner}");
+        // 自查行与 routine 行一样是宿主投影：owner 解析出来之后补齐。
+        if crate::plan::seed_checkins(&mut self.host.plans, &key, now) {
+            self.host.plans_dirty = true;
+        }
         let has_rows = self.host.plans.iter().any(crate::plan::is_routine);
         if !self.host.schedules_dirty && has_rows {
             return Ok(());
         }
-        let now = now_fallback();
-        let key = format!("private:{owner}");
         let rows = crate::schedule::routine_rows(
             &self.host.schedules,
             &key,

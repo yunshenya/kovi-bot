@@ -42,6 +42,13 @@ pub const KIND_WATCH: &str = "watch";
 /// 每天固定跑的后台动作（早安 / 抖音续火花）：只存它们的时刻覆盖与名单，
 /// 执行仍由各自的计划器负责。这张表是它们的**唯一持久化位置**。
 pub const KIND_ROUTINE: &str = "routine";
+/// 自查窗口：到点叫醒她，让她自己决定要不要给自己排点新事。
+/// 不是待办，也没有判据——看过就算完，每天按时滚到下一次。
+pub const KIND_CHECKIN: &str = "checkin";
+/// 一天里的自查时刻（本地时间）。别太密，留出「想」的时间。
+pub const CHECKIN_SLOTS: [&str; 3] = ["10:30", "15:30", "20:30"];
+/// 每天最多允许她新排几条自己的任务（自查与对话里的 `plans add` 都算）。
+pub const MAX_SELF_PLANS_PER_DAY: u32 = 2;
 
 pub const STATUS_PLANNED: &str = "planned";
 pub const STATUS_RUNNING: &str = "running";
@@ -357,6 +364,104 @@ pub fn is_routine(plan: &Val) -> bool {
     plan.get("kind").as_str() == Some(KIND_ROUTINE)
 }
 
+pub fn is_checkin(plan: &Val) -> bool {
+    plan.get("kind").as_str() == Some(KIND_CHECKIN)
+}
+
+/// 三条每日自查行（`checkin-1030` / `checkin-1530` / `checkin-2030`）。
+/// 行本身是宿主投的固定骨架，`payload` 不用；醒来的提示词由 [`wake_prompt`] 给。
+pub fn checkin_rows(owner_key: &str, now: f64) -> Vec<Val> {
+    CHECKIN_SLOTS
+        .iter()
+        .filter_map(|&slot| {
+            let due = next_daily_at(now, slot)?;
+            Some(
+                Val::obj()
+                    .with("id", format!("checkin-{}", slot.replace(':', "")))
+                    .with("key", owner_key)
+                    .with("source", "system")
+                    .with("kind", KIND_CHECKIN)
+                    .with("title", "自查：想想要不要给自己找点事")
+                    .with(
+                        "goal",
+                        "先看手上已经排了什么；想给自己排新事就 plans add（必须带真能跑的 verify）；没有就安静结束，不要为了凑数硬排。",
+                    )
+                    .with("doneWhen", "")
+                    .with("verify", "")
+                    .with("dueAt", due)
+                    .with("repeatKind", REPEAT_DAILY)
+                    .with("repeatHhmm", slot)
+                    .with("status", STATUS_PLANNED)
+                    .with("attempts", 0.0)
+                    .with("lastError", "")
+                    .with("lastResult", "")
+                    .with("createdAt", now)
+                    .with("updatedAt", now)
+                    .with("startedAt", 0.0)
+                    .with("finishedAt", 0.0),
+            )
+        })
+        .collect()
+}
+
+/// 补齐缺的自查行（已有行保留原状态：重启不该把「今天已经自查过」重置）。
+/// 返回是否有行被新增或改了归属。
+pub fn seed_checkins(plans: &mut Vec<Val>, owner_key: &str, now: f64) -> bool {
+    if owner_key.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for row in checkin_rows(owner_key, now) {
+        let id = row.get("id").to_string_or_empty();
+        match plans
+            .iter_mut()
+            .find(|plan| plan.get("id").to_string_or_empty() == id)
+        {
+            Some(existing) => {
+                if existing.get("key").as_str() != Some(owner_key) {
+                    existing.set("key", Val::str(owner_key));
+                    changed = true;
+                }
+            }
+            None => {
+                plans.push(row);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// 自查回合结束：这一轮没有「做没做完」——看过就算完，每日的滚到下一次。
+pub fn settle_checkin(plan: &mut Val, now: f64) {
+    plan.set("lastResult", Val::str("自查结束"));
+    plan.set("lastError", Val::str(""));
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+    plan.set("attempts", Val::Num(0.0));
+    plan.set("startedAt", Val::Num(0.0));
+    if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY)
+        && let Some(next) = next_daily_at(now, &plan.get("repeatHhmm").to_string_or_empty())
+    {
+        plan.set("status", Val::str(STATUS_PLANNED));
+        plan.set("dueAt", Val::Num(next));
+        return;
+    }
+    plan.set("status", Val::str(STATUS_DONE));
+}
+
+/// 今天已经挂出去的、她自己新排的任务数（每日新排上限用）。
+pub fn self_plans_created_today(plans: &[Val], now: f64) -> u32 {
+    let day_start = local_day_start(now);
+    plans
+        .iter()
+        .filter(|plan| plan.get("kind").as_str() == Some(KIND_TASK))
+        .filter(|plan| plan.get("source").as_str() == Some("self"))
+        .filter(|plan| is_active(plan))
+        .filter(|plan| plan.get("createdAt").to_number() >= day_start)
+        .count() as u32
+}
+
 /// 一条 routine 行：`payload.task` 标出是哪件每日动作，`payload.override`
 /// 放原 `surf_task_overrides` 的字段（每日时刻/一次性/名单/跳过/暂停）。
 pub fn routine_row(
@@ -524,6 +629,15 @@ pub fn mark_running(plan: &mut Val, now: f64) {
 pub fn wake_prompt(plan: &Val, token: &str) -> String {
     let key = plan.get("key").to_string_or_empty();
     let title = plan.get("title").to_string_or_empty();
+    if is_checkin(plan) {
+        return format!(
+            "【会话】{key}\n【会话令牌】{token}\n\n【自查时间】这个点没人叫你，是你自己留给自己的。\n\
+             先 plans list 看看手上已经排了什么；再想想接下来有没有想给自己做的事——\n\
+             想做的就 plans add 排上（必须有真能跑的 verify，做完要跑得过），每天最多新排 {MAX_SELF_PLANS_PER_DAY} 条。\n\
+             排完用 qq_send_message 给主人一句话，说你给自己排了什么；\n\
+             没有想做的就直接结束，不要调 qq_send_message，也不要为了凑数硬排。"
+        );
+    }
     if is_watch(plan) {
         let goal = plan.get("goal").to_string_or_empty();
         return format!(
@@ -751,6 +865,13 @@ pub fn view_row(plan: &Val) -> serde_json::Value {
 /// 日历、任务必须带验证」。少了这段，她会只排提醒，或者把「想做的事」当成已经
 /// 安排好了。
 pub fn prompt_line(plans: &[Val], now: f64) -> String {
+    // 自查是固定的每日窗口，不当成「她排的事」播报。
+    let plans: Vec<Val> = plans
+        .iter()
+        .filter(|plan| !is_checkin(plan))
+        .cloned()
+        .collect();
+    let plans = plans.as_slice();
     let blocked = plans
         .iter()
         .filter(|plan| status_of(plan) == STATUS_BLOCKED)
@@ -1073,5 +1194,63 @@ mod tests {
         let mut routine = row(STATUS_PLANNED, noon - 1_000.0, "system", 0.0);
         routine.set("kind", Val::str(KIND_ROUTINE));
         assert_eq!(next_task(&[routine], noon, &limits), None);
+    }
+
+    #[test]
+    fn checkin_rows_are_seeded_once_and_daily() {
+        let now = at(9, 0);
+        let mut plans = Vec::new();
+        assert!(seed_checkins(&mut plans, "private:123", now));
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].get("id").as_str(), Some("checkin-1030"));
+        assert_eq!(plans[2].get("id").as_str(), Some("checkin-2030"));
+        assert_eq!(plans[0].get("dueAt").to_number(), at(10, 30));
+        assert_eq!(plans[0].get("repeatKind").as_str(), Some(REPEAT_DAILY));
+        assert!(is_checkin(&plans[0]));
+        assert!(
+            !seed_checkins(&mut plans, "private:123", now),
+            "补齐是幂等的"
+        );
+        assert_eq!(plans.len(), 3);
+    }
+
+    #[test]
+    fn a_due_checkin_wakes_her_and_rolls_to_tomorrow() {
+        let limits = Limits::default();
+        let mut plans = Vec::new();
+        seed_checkins(&mut plans, "private:123", at(9, 0));
+        let now = at(10, 31);
+        let index = next_task(&plans, now, &limits).expect("到了自查时刻应叫醒");
+        assert_eq!(plans[index].get("id").as_str(), Some("checkin-1030"));
+        mark_running(&mut plans[index], now);
+        settle_checkin(&mut plans[index], now + 60_000.0);
+        assert_eq!(status_of(&plans[index]), STATUS_PLANNED);
+        assert_eq!(plans[index].get("dueAt").to_number(), at(10, 30) + DAY_MS);
+        assert_eq!(plans[index].get("attempts").to_number(), 0.0);
+    }
+
+    #[test]
+    fn the_checkin_prompt_asks_her_to_plan_or_stay_quiet() {
+        let mut plans = Vec::new();
+        seed_checkins(&mut plans, "private:123", at(9, 0));
+        let prompt = wake_prompt(&plans[0], "tok");
+        assert!(prompt.contains("自查"), "{prompt}");
+        assert!(prompt.contains("plans add"), "{prompt}");
+        assert!(prompt.contains("不要调 qq_send_message"), "{prompt}");
+    }
+
+    #[test]
+    fn the_daily_new_plan_cap_only_counts_today_and_active() {
+        let now = at(12, 0);
+        let mut today = row(STATUS_PLANNED, now + 1_000.0, "self", 0.0);
+        today.set("createdAt", Val::Num(now - 1_000.0));
+        let mut yesterday = row(STATUS_PLANNED, now + 2_000.0, "self", 0.0);
+        yesterday.set("createdAt", Val::Num(now - DAY_MS));
+        let mut finished = row(STATUS_DONE, now - 5_000.0, "self", 0.0);
+        finished.set("createdAt", Val::Num(now));
+        assert_eq!(
+            self_plans_created_today(&[today, yesterday, finished], now),
+            1
+        );
     }
 }

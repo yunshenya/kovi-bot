@@ -2156,7 +2156,12 @@ async fn finish_plan_turn(plan_id: &str) {
                 verify_for_run = Some((verify, session.host.plan_verify_session.clone()));
             }
         } else if status == surf::plan::STATUS_RUNNING {
-            if surf::plan::is_watch(&session.host.plans[index]) {
+            if surf::plan::is_checkin(&session.host.plans[index]) {
+                // 自查没有「做没做完」：看过就算完，每日的滚到下一次。
+                surf::plan::settle_checkin(&mut session.host.plans[index], now);
+                session.host.plans_dirty = true;
+                info!("[plans] {plan_id} 自查结束（滚到下一次）");
+            } else if surf::plan::is_watch(&session.host.plans[index]) {
                 // 工坊通知只要送到她眼前就算完成；她没回执不该反复重试。
                 surf::plan::watch_handled(&mut session.host.plans[index], now);
                 session.host.plans_dirty = true;

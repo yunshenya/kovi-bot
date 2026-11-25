@@ -943,7 +943,7 @@
 
   /** 她自己的一份安排（`surf_plans`）在概览里的短标签。 */
   function planKindLabel(kind) {
-    return ({ task: '任务', reminder: '提醒', watch: '工坊', routine: '作息' })[kind] || kind || '—';
+    return ({ task: '任务', reminder: '提醒', watch: '工坊', routine: '作息', checkin: '自查' })[kind] || kind || '—';
   }
 
   function planStatusLabel(status) {

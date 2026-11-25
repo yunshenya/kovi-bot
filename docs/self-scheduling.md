@@ -1,6 +1,6 @@
 # 自我调度：她自己的一份安排（`plans`）
 
-> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task` / 提醒 / 工坊通知 / routine 均已上线（`347a864a`），概览页可看「她今天在做什么」（`5d79b4b8`）
+> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task` / 提醒 / 工坊通知 / routine 均已上线（`347a864a`），概览页可看「她今天在做什么」（`5d79b4b8`），自查窗口已接上（见 §3.1）
 
 **这份文档回答什么：** 她怎么给自己排事、到点怎么被叫醒、怎么算做完、出问题
 看哪里。契约以 `plugins/surf/src/plan.rs`、`plugins/surf/src/pg/plan.rs` 与
@@ -20,6 +20,7 @@
 | `qq_set_reminder` | 到点发一句话（提醒，不花模型；已并进 `plans`，`kind=reminder`） | `surf_plans` |
 | 工坊后台任务 | 长任务跑完 → 落一条 `kind=watch` 的 plan，由 tick 叫醒她（`runtime/workshop-watch/*.json` 仍然登记待办的 job） | `surf_plans` |
 | **`plans`** | **她自己排的「到点做一件事」，带可执行判据** | **`surf_plans`** |
+| 自查窗口 | 每天 10:30 / 15:30 / 20:30 安静叫醒她一次，让她自己决定要不要排新事（`kind=checkin`，不要求回执） | `surf_plans` |
 
 主动开口（`purpose` / `pacing`）**不在这张表里**：它回答的是「现在要不要说话」，
 不是「哪件事什么时候做完」。两者共用同一条唤醒通道（`DriveTurn`）。
@@ -32,7 +33,7 @@
 |---|---|
 | `id` / `key` | `plan-<uuid>`；在哪个会话做、向谁交代（`task` 固定主人私聊） |
 | `source` | `self`（她自己排的）/ `owner` / `system` |
-| `kind` | `task`（到点叫醒她去做，必须带 `verify`）/ `reminder`（到点直接发 `goal`，不叫醒模型）/ `watch`（宿主投递的通知，叫醒她但不要求判据）/ `routine`（早安/续火花的时刻覆盖，执行仍由各自计划器） |
+| `kind` | `task`（到点叫醒她去做，必须带 `verify`）/ `reminder`（到点直接发 `goal`，不叫醒模型）/ `watch`（宿主投递的通知，叫醒她但不要求判据）/ `routine`（早安/续火花的时刻覆盖，执行仍由各自计划器）/ `checkin`（每日自查窗口，看过就算完） |
 | `title` / `goal` | 一句话标题；到点时给她的完整指令 |
 | `done_when` | 自然语言判据（给她看的，不是机器判据） |
 | `verify` | **可执行判据**：一条命令，退出码 0 才算通过 |
@@ -61,6 +62,12 @@ planned --到点--> running --plans done--> done
   （每日时刻 / 一次性 / 名单 / 跳过 / 暂停）。启动时由这两行还原内存里的
   `ScheduleBook`，`scheduled_tasks` 改完覆盖后投影回这两行——`surf_task_overrides`
   已经不再读写。tick 和计划器照旧，routine 行不会被当成 task 唤醒。
+- **自查**（`kind=checkin`，三行固定 id `checkin-1030` / `checkin-1530` /
+  `checkin-2030`，`source=system`）：宿主在会话启动/后台保存时补齐，已有的行
+  保留原状态。到点走和其它任务同一条唤醒通道，但**没有 `verify`、也不要求回执**：
+  回合结束一律 `settle_checkin` 记 `lastResult=自查结束`，`daily` 的滚到下一次。
+  她不会在 `plans list` 里看到这三条（列表与常驻提示都过滤掉），也不能用
+  `plans` 改它们。
 - `paused` / `cancelled` 是人工闸门；`blocked` 需要她（或主人）处理。
 - `daily` 的条目在**验证通过**之后才滚到第二天的同一时刻，`attempts` 归零；
   验证没过就还在当天重试（先滚走会丢掉这一天的重做机会）。
@@ -82,6 +89,22 @@ planned --到点--> running --plans done--> done
 5. `blocked` 的条数会出现在她主人私聊的常驻提示里（`plans list` 里 `status=blocked`），
    她下一次面对主人时会提一句。
 
+## 3.1 自查窗口：让她自己「想起来」做事
+
+只有 `plans` 工具还不够——她得先有个时刻去想「要不要给自己排点事」。自查窗口
+补的就是这一步：每天三个固定时刻（`CHECKIN_SLOTS = 10:30 / 15:30 / 20:30`，
+本地时间），tick 在主人私聊安静叫醒她，提示词是：
+
+- 先 `plans list` 看手上有什么；
+- 想给自己排事就 `plans add`（必须带真能跑过的 `verify`），**每天最多新排
+  `MAX_SELF_PLANS_PER_DAY = 2` 条**（超过会被工具拒绝）；
+- 排完用 `qq_send_message` 给主人一句话说排了什么；
+- 没想做的就直接结束、**不要发消息**，也不要为了凑数硬排。
+
+所以「她自己在做事情」的可见信号有两种：主人收到她「我给自己排了 X」的一句话，
+或概览页「她今天在做什么」里出现新的任务/完成记录。检查窗口本身没有判据、
+不需要回执，也不会占用每日预算（`source=system`）。
+
 ## 4. 闸门（2026-11-25 与主人确认）
 
 - **全权自主**：没有人工审批；她能自己新建安排，也能在安排里使用工坊、电脑、
@@ -92,6 +115,8 @@ planned --到点--> running --plans done--> done
   这段时间不启动她自己排的新回合；主人安排的事不受影响。
 - **连续失败**：`MAX_ATTEMPTS = 3` 后 `blocked`，不再自动重试。
 - **同时挂着**：`MAX_ACTIVE = 50`，挡住模型一次生成几十条。
+- **每天新排**：`MAX_SELF_PLANS_PER_DAY = 2`，自查/对话里 `plans add` 都算
+  （只数今天创建且还活着的任务；取消/完成的让出名额）。
 
 ## 5. 排障
 
