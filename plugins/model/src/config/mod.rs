@@ -26,6 +26,7 @@ mod douyin_spark;
 mod identity;
 mod memory;
 mod minecraft;
+mod plans;
 mod qq_call;
 mod qq_sticker;
 mod qq_voice;
@@ -37,6 +38,7 @@ pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackCo
 pub use douyin_spark::DouyinSparkConfig;
 pub use identity::IdentityConfig;
 pub use minecraft::MinecraftConfig;
+pub use plans::PlansConfig;
 pub use qq_call::QqCallConfig;
 pub use qq_sticker::QqStickerConfig;
 pub use qq_voice::QqVoiceConfig;
@@ -101,6 +103,8 @@ pub struct ModelConfig {
     model: CognitiveModelConfig,
     /// 自带 Web 管理后台（配置 + 记忆）。
     admin: AdminConfig,
+    /// 她自己排的事：每日预算与安静时段（安排本身在她的表里）。
+    plans: PlansConfig,
 }
 
 impl ModelConfig {
@@ -202,6 +206,11 @@ impl ModelConfig {
 
     pub fn admin(&self) -> &AdminConfig {
         &self.admin
+    }
+
+    /// 她自己那份安排的闸门（每日预算 / 安静时段）。
+    pub fn plans_limits(&self) -> surf::plan::Limits {
+        self.plans.limits()
     }
 
     fn create_default_config_file(config_path: &Path) -> anyhow::Result<()> {

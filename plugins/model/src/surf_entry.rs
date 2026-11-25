@@ -87,6 +87,7 @@ fn surf_tick_open() -> bool {
 fn apply_rollout(host: &mut surf::inbound::Host) {
     let rollout = crate::config::get().surf_rollout().clone();
     host.cfg.apply_rollout(&rollout);
+    host.cfg.plan_limits = crate::config::get().plans_limits();
 }
 
 fn segments(original: &serde_json::Value) -> Val {
@@ -1876,6 +1877,56 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             Some(ReminderEffect::Fired { .. } | ReminderEffect::Cancelled { .. }) => {}
         }
     }
+    // —— 她自己排的事（`surf_plans`）：到点标记 running、放锁叫醒、回来落账。
+    // 验证命令在她的 Ubuntu 上跑（workshopd），所以那一步也在锁外。
+    let plan_wake = {
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        session.host.cfg.background = true;
+        let now = now_ms();
+        let limits = session.host.cfg.plan_limits;
+        match surf::plan::next_task(&session.host.plans, now, &limits) {
+            None => None,
+            Some(index) => {
+                let key = session.host.plans[index].get("key").to_string_or_empty();
+                let token = session
+                    .host
+                    .conversations
+                    .get(&key)
+                    .map(|st| st.get("agentToken").to_string_or_empty())
+                    .unwrap_or_default();
+                if token.trim().is_empty() {
+                    // 会话还没从库里载入：这条留着下一拍再叫，别新建空白状态。
+                    None
+                } else {
+                    surf::plan::mark_running(&mut session.host.plans[index], now);
+                    session.host.plans_dirty = true;
+                    let plan_id = session.host.plans[index].get("id").to_string_or_empty();
+                    let prompt = surf::plan::wake_prompt(&session.host.plans[index], &token);
+                    if let Err(error) = session.flush_conversation(&key).await {
+                        warn!("surf: 安排会话落库失败: {error}");
+                    }
+                    if let Err(error) = session.save_background().await {
+                        warn!("surf: 安排状态落库失败: {error}");
+                    }
+                    Some((key, plan_id, prompt))
+                }
+            }
+        }
+    };
+    if let Some((key, plan_id, prompt)) = plan_wake {
+        info!("[plans] waking {key} for {plan_id}");
+        let turn = DriveTurn {
+            key,
+            prompt,
+            chain: false,
+            tick: false,
+        };
+        let _ = drive_chain(Arc::clone(&bot), turn, None).await;
+        finish_plan_turn(&plan_id).await;
+    }
     {
         let mut slot = session_slot().lock().await;
         if let Some(session) = slot.as_mut() {
@@ -2066,6 +2117,91 @@ enum SparkRound {
 ///
 /// 不在会话锁里做 HTTP：浏览器开关标签页是分钟级的，占着锁会把整个群的
 /// 入站堵住。报告在往返结束之后单独投递。
+/// 一个 `plans` 回合结束后的落账：没回执 → 重试；说做完了 → 跑验证命令，
+/// 退出码 0 才算完。验证在她的 Ubuntu 上跑，所以必须在锁外执行。
+async fn finish_plan_turn(plan_id: &str) {
+    let pending_verify = {
+        let mut slot = session_slot().lock().await;
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        let now = now_ms();
+        let Some(index) = surf::plan::find(&session.host.plans, plan_id) else {
+            return;
+        };
+        let status = surf::plan::status_of(&session.host.plans[index]).to_string();
+        let mut verify_for_run = None;
+        if status == surf::plan::STATUS_DONE {
+            let verify = session.host.plans[index]
+                .get("verify")
+                .to_string_or_empty()
+                .trim()
+                .to_string();
+            if !verify.is_empty() {
+                verify_for_run = Some((verify, session.host.plan_verify_session.clone()));
+            }
+        } else if status == surf::plan::STATUS_RUNNING {
+            let outcome = surf::plan::settle_unfinished(&mut session.host.plans[index], now);
+            session.host.plans_dirty = true;
+            info!("[plans] {plan_id} 没有回执：{outcome:?}");
+        }
+        if session.host.plans_dirty
+            && let Err(error) = session.save_background().await
+        {
+            warn!("surf: 安排落账失败: {error}");
+        }
+        verify_for_run
+    };
+    let Some((command, session_id)) = pending_verify else {
+        return;
+    };
+    let (session_id, result) = match surf::plan::run_verify(command, session_id, 300).await {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("[plans] {plan_id} 验证跑不了: {error}");
+            let mut slot = session_slot().lock().await;
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            if let Some(index) = surf::plan::find(&session.host.plans, plan_id) {
+                surf::plan::settle_verify(
+                    &mut session.host.plans[index],
+                    now_ms(),
+                    false,
+                    &format!("验证跑不了：{error}"),
+                );
+                session.host.plans_dirty = true;
+            }
+            if let Err(error) = session.save_background().await {
+                warn!("surf: 验证结果落库失败: {error}");
+            }
+            return;
+        }
+    };
+    let mut slot = session_slot().lock().await;
+    let Some(session) = slot.as_mut() else {
+        return;
+    };
+    session.host.plan_verify_session = session_id;
+    if let Some(index) = surf::plan::find(&session.host.plans, plan_id) {
+        let outcome = surf::plan::settle_verify(
+            &mut session.host.plans[index],
+            now_ms(),
+            result.ok,
+            &result.output,
+        );
+        session.host.plans_dirty = true;
+        info!(
+            "[plans] {plan_id} 验证{}（exit={}）：{outcome:?}",
+            if result.ok { "通过" } else { "没通过" },
+            result.exit_code
+        );
+    }
+    if let Err(error) = session.save_background().await {
+        warn!("surf: 验证结果落库失败: {error}");
+    }
+}
+
 async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     let cfg = crate::config::get().douyin_spark().clone();
     if !cfg.enabled() {
