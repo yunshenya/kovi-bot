@@ -9,7 +9,7 @@
 
 use super::ApiError;
 use axum::Json;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use serde_json::{Value, json};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
@@ -22,6 +22,12 @@ const MEMORY_LIMIT: i64 = 20;
 const MEMORY_TEXT_CHARS: usize = 280;
 /// 最近失败发送最多回多少条。
 const FAILED_SEND_LIMIT: i64 = 10;
+/// 概览「她今天在做什么」最多列多少条。
+const PLAN_LIMIT: i64 = 20;
+/// 需要人看一眼的安排（卡住 / 失败 / 暂停）最多列多少条。
+const PLAN_ATTENTION_LIMIT: i64 = 5;
+/// 安排标题 / 结果在面板里最多显示多少字符。
+const PLAN_TEXT_CHARS: usize = 120;
 
 pub(crate) async fn state() -> Result<Json<Value>, ApiError> {
     let pool = crate::yunxi::database::pool_ref()
@@ -68,6 +74,14 @@ pub(crate) async fn state() -> Result<Json<Value>, ApiError> {
             Value::Null
         }
     };
+    let plans = match plans(pool).await {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("surf 安排读取失败: {error}");
+            errors.push(format!("plans: {error}"));
+            Value::Null
+        }
+    };
 
     Ok(Json(json!({
         "conversations": conversations,
@@ -75,6 +89,7 @@ pub(crate) async fn state() -> Result<Json<Value>, ApiError> {
         "deep_memory": deep,
         "usage": usage,
         "sends": sends,
+        "plans": plans,
         "errors": errors,
     })))
 }
@@ -254,6 +269,96 @@ async fn failed_sends(pool: &PgPool) -> Result<Value, sqlx_core::Error> {
     Ok(json!({"failed": failed}))
 }
 
+/// 「今天」按固定时区算（与 `usage()` 一致，不跟随数据库/宿主时区），返回
+/// 左闭右开的绝对时刻窗。纯函数，边界单独测。
+fn day_window(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let tz = chrono_tz::Asia::Shanghai;
+    let today = now.with_timezone(&tz).date_naive();
+    let start = tz
+        .from_local_datetime(&today.and_hms_opt(0, 0, 0).expect("每天都有零点"))
+        .single()
+        .expect("上海时区的零点不会有歧义")
+        .with_timezone(&Utc);
+    (start, start + ChronoDuration::days(1))
+}
+
+/// 她自己的一份安排（`surf_plans`）：今天要做的、以及卡住需要人看一眼的。
+/// 只读，失败由调用方降级成 `errors`。
+async fn plans(pool: &PgPool) -> Result<Value, sqlx_core::Error> {
+    let (start, end) = day_window(Utc::now());
+    let counts: PgRow = query(
+        "SELECT count(*) FILTER (WHERE due_at >= $1 AND due_at < $2)::bigint AS scheduled,
+                count(*) FILTER (WHERE finished_at >= $1 AND finished_at < $2 AND status = 'done')::bigint AS done,
+                count(*) FILTER (WHERE finished_at >= $1 AND finished_at < $2 AND status = 'failed')::bigint AS failed
+           FROM surf_plans",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_one(pool)
+    .await?;
+    let rows = query(
+        "SELECT id, kind, status, title, goal, attempts, source,
+                to_char(due_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') AS due_text,
+                COALESCE(last_error, '') AS last_error,
+                COALESCE(last_result, '') AS last_result
+           FROM surf_plans
+          WHERE (due_at >= $1 AND due_at < $2)
+             OR (finished_at >= $1 AND finished_at < $2)
+          ORDER BY (status IN ('planned', 'running', 'paused', 'blocked')) DESC, due_at ASC
+          LIMIT $3",
+    )
+    .bind(start)
+    .bind(end)
+    .bind(PLAN_LIMIT)
+    .fetch_all(pool)
+    .await?;
+    let today: Vec<Value> = rows.iter().map(plan_entry).collect();
+    let attention_rows = query(
+        "SELECT id, kind, status, title, goal, attempts, source,
+                to_char(due_at AT TIME ZONE 'Asia/Shanghai', 'MM-DD HH24:MI') AS due_text,
+                COALESCE(last_error, '') AS last_error,
+                COALESCE(last_result, '') AS last_result
+           FROM surf_plans
+          WHERE status IN ('blocked', 'failed', 'paused')
+          ORDER BY due_at ASC
+          LIMIT $1",
+    )
+    .bind(PLAN_ATTENTION_LIMIT)
+    .fetch_all(pool)
+    .await?;
+    let attention: Vec<Value> = attention_rows.iter().map(plan_entry).collect();
+    Ok(json!({
+        "counts": {
+            "scheduled": counts.try_get::<i64, _>("scheduled").unwrap_or(0),
+            "done": counts.try_get::<i64, _>("done").unwrap_or(0),
+            "failed": counts.try_get::<i64, _>("failed").unwrap_or(0),
+        },
+        "today": today,
+        "attention": attention,
+    }))
+}
+
+fn plan_entry(row: &PgRow) -> Value {
+    json!({
+        "id": row.try_get::<String, _>("id").unwrap_or_default(),
+        "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
+        "status": row.try_get::<String, _>("status").unwrap_or_default(),
+        "title": truncate(&row.try_get::<String, _>("title").unwrap_or_default(), PLAN_TEXT_CHARS),
+        "goal": truncate(&row.try_get::<String, _>("goal").unwrap_or_default(), PLAN_TEXT_CHARS),
+        "due_text": row.try_get::<String, _>("due_text").unwrap_or_default(),
+        "attempts": row.try_get::<i32, _>("attempts").unwrap_or(0),
+        "source": row.try_get::<String, _>("source").unwrap_or_default(),
+        "last_error": truncate(
+            &row.try_get::<String, _>("last_error").unwrap_or_default(),
+            PLAN_TEXT_CHARS,
+        ),
+        "last_result": truncate(
+            &row.try_get::<String, _>("last_result").unwrap_or_default(),
+            PLAN_TEXT_CHARS,
+        ),
+    })
+}
+
 /// 按字符截断（JSON 里的 UTF-8 文本，不能按字节切）。
 fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -266,11 +371,26 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{day_window, truncate};
+    use chrono::{DateTime, Utc};
 
     #[test]
     fn truncate_counts_characters_not_bytes() {
         assert_eq!(truncate("小鲸鱼", 2), "小…");
         assert_eq!(truncate("abc", 5), "abc");
+    }
+
+    #[test]
+    fn the_day_window_follows_shanghai_not_utc() {
+        // 上海 22:00 已经是 UTC 同一天的 14:00；窗口必须落在上海的 00:00–24:00。
+        let now: DateTime<Utc> = "2026-11-25T14:00:00Z".parse().expect("时刻");
+        let (start, end) = day_window(now);
+        assert_eq!(start.to_rfc3339(), "2026-11-24T16:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2026-11-25T16:00:00+00:00");
+        assert_eq!(end - start, chrono::Duration::days(1));
+
+        // 上海 01:00（UTC 前一天 17:00）仍属于上海的同一天。
+        let late: DateTime<Utc> = "2026-11-24T17:00:00Z".parse().expect("时刻");
+        assert_eq!(day_window(late).0, start);
     }
 }

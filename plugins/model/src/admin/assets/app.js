@@ -941,6 +941,15 @@
         h('span', { class: 'hint', text: memoryBreakdown(counts) })));
   }
 
+  /** 她自己的一份安排（`surf_plans`）在概览里的短标签。 */
+  function planKindLabel(kind) {
+    return ({ task: '任务', reminder: '提醒', watch: '工坊', routine: '作息' })[kind] || kind || '—';
+  }
+
+  function planStatusLabel(status) {
+    return ({ planned: '待做', running: '在做', done: '完成', failed: '失败', blocked: '卡住', paused: '暂停', cancelled: '取消' })[status] || status || '—';
+  }
+
   /** surf 运行态：当前记忆卡、花费与投递失败（legacy `yunxi_*` 表已不再写入）。 */
   function surfCard(surf) {
     if (!surf || surf.error) {
@@ -967,6 +976,29 @@
     for (const item of failed.slice(0, 5)) {
       body.append(h('div', { class: 'hint warn-text', style: 'margin-top:6px' },
         `发送失败 · ${item.key || '—'} · ${item.detail || ''}`));
+    }
+    const plans = surf.plans || {};
+    if (!plans.error) {
+      const counts = plans.counts || {};
+      body.append(h('div', { class: 'hint', style: 'margin-top:10px', text: '她今天在做什么' }));
+      if (!(plans.today || []).length) {
+        body.append(h('div', { class: 'hint', text: '今天没有安排。' }));
+      }
+      for (const item of (plans.today || []).slice(0, 10)) {
+        body.append(h('div', { class: 'hint', style: 'display:flex;gap:8px;align-items:baseline;margin-top:6px' },
+          h('span', { class: 'pill', text: planKindLabel(item.kind) }),
+          h('span', { class: 'mono', text: item.due_text || '' }),
+          h('span', { class: 'ellipsis', title: item.title || '', text: item.title || '' }),
+          h('span', {
+            class: item.status === 'done' ? 'ok-text'
+              : (item.status === 'failed' || item.status === 'blocked') ? 'warn-text' : 'hint',
+            text: planStatusLabel(item.status),
+          })));
+      }
+      body.append(h('div', { class: 'hint', text: `今天 ${counts.done ?? 0} 件收口 · ${counts.failed ?? 0} 件失败` }));
+      for (const item of (plans.attention || []).slice(0, 5)) {
+        body.append(h('div', { class: 'hint warn-text', text: `待处理 · ${item.title || ''} · ${item.last_error || planStatusLabel(item.status)}` }));
+      }
     }
     if ((surf.errors || []).length) {
       body.append(h('div', { class: 'hint warn-text', text: `部分数据读不到：${surf.errors.join('；')}` }));

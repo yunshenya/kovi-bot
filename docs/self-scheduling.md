@@ -110,8 +110,6 @@ planned --到点--> running --plans done--> done
   工作副本（`/home/ubuntu/kovi-bot/workshop/chat/self`）里真能跑。
 
 ## 6. 还没做
-
-- 后台面板上的「她今天在做什么」视图。
 - `surf_reminders` 与 `surf_task_overrides` 两张表已经没有读写（前者并入提醒、
   后者并入 routine 行）；表本身留着，等一次带批准的删除迁移，不要顺手 `DROP`。
 - 原 `surf_task_overrides` 里的数据没有自动迁移：本机与生产上都是 0 行，所以
