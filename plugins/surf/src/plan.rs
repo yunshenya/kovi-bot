@@ -404,7 +404,6 @@ pub fn settle_not_started(plan: &mut Val, now: f64) {
 pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcome {
     let tail = tail_chars(output.trim(), 400);
     if ok {
-        plan.set("status", Val::str(STATUS_DONE));
         plan.set("lastError", Val::str(""));
         plan.set(
             "lastResult",
@@ -416,6 +415,19 @@ pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcom
         );
         plan.set("finishedAt", Val::Num(now));
         plan.set("updatedAt", Val::Num(now));
+        // 每日重复的安排：验证通过才滚到下一次。「她说做完了」还不是终点——
+        // 验证没过就还得重做这一天，所以不能在她回执时就提前滚走。
+        if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY) {
+            let hhmm = plan.get("repeatHhmm").to_string_or_empty();
+            if let Some(next) = next_daily_after(now, &hhmm) {
+                plan.set("status", Val::str(STATUS_PLANNED));
+                plan.set("dueAt", Val::Num(next));
+                plan.set("attempts", Val::Num(0.0));
+                plan.set("startedAt", Val::Num(0.0));
+                return Outcome::Done;
+            }
+        }
+        plan.set("status", Val::str(STATUS_DONE));
         return Outcome::Done;
     }
     let attempts = plan.get("attempts").to_number();
@@ -435,25 +447,15 @@ pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcom
     }
 }
 
-/// 她自己回执「做完了」。每日重复的安排会滚到下一次，返回下一次的时刻。
-pub fn done(plan: &mut Val, now: f64, result: &str) -> Option<f64> {
+/// 她自己回执「做完了」。每日重复的安排等她验证通过后再滚到下一次
+/// （见 [`settle_verify`]）；这里只记结果。
+pub fn done(plan: &mut Val, now: f64, result: &str) {
     let result = tail_chars(result.trim(), 400);
     plan.set("lastResult", Val::str(result.as_str()));
     plan.set("lastError", Val::str(""));
     plan.set("finishedAt", Val::Num(now));
     plan.set("updatedAt", Val::Num(now));
-    if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY) {
-        let hhmm = plan.get("repeatHhmm").to_string_or_empty();
-        if let Some(next) = next_daily_after(now, &hhmm) {
-            plan.set("status", Val::str(STATUS_PLANNED));
-            plan.set("dueAt", Val::Num(next));
-            plan.set("attempts", Val::Num(0.0));
-            plan.set("startedAt", Val::Num(0.0));
-            return Some(next);
-        }
-    }
     plan.set("status", Val::str(STATUS_DONE));
-    None
 }
 
 /// 她自己回执「做不成」。这是终态：她判断过做不了，不自动重试。
@@ -720,14 +722,21 @@ mod tests {
     }
 
     #[test]
-    fn a_daily_plan_rolls_to_the_next_day_after_done() {
+    fn a_daily_plan_rolls_only_after_verification_passes() {
         let now = at(18, 0);
         let mut plan = row(STATUS_RUNNING, now, "self", now);
         plan.set("repeatKind", Val::str(REPEAT_DAILY));
         plan.set("repeatHhmm", Val::str("18:00"));
-        let next = done(&mut plan, now + 60_000.0, "ok").expect("next run");
+        // 回执「做完了」但验证还没跑：不能提前滚走，否则验证失败就没法重做这一天。
+        done(&mut plan, now + 60_000.0, "ok");
+        assert_eq!(status_of(&plan), STATUS_DONE);
+        assert_eq!(plan.get("dueAt").to_number(), now);
+        // 验证通过后才滚到第二天同一时刻。
+        let outcome = settle_verify(&mut plan, now + 120_000.0, true, "ok");
+        assert_eq!(outcome, Outcome::Done);
         assert_eq!(status_of(&plan), STATUS_PLANNED);
-        assert_eq!(next, at(18, 0) + DAY_MS);
+        assert_eq!(plan.get("dueAt").to_number(), at(18, 0) + DAY_MS);
+        assert_eq!(plan.get("attempts").to_number(), 0.0);
     }
 
     #[test]

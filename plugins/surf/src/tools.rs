@@ -1605,16 +1605,16 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let message = match action.as_str() {
         "done" => {
             let result = args.get("result").to_string_or_empty();
-            let next = host
-                .plans
-                .get_mut(index)
-                .and_then(|plan| crate::plan::done(plan, now, &result));
-            match next {
-                Some(next) => format!(
-                    "这条做完了；每天重复，下一次是 {}。",
-                    crate::schedule::stamp(next)
-                ),
-                None => "这条做完了。".to_string(),
+            let repeat = host.plans.get(index).is_some_and(|plan| {
+                plan.get("repeatKind").as_str() == Some(crate::plan::REPEAT_DAILY)
+            });
+            if let Some(plan) = host.plans.get_mut(index) {
+                crate::plan::done(plan, now, &result);
+            }
+            if repeat {
+                "这条做完了；验证通过后会自动滚到下一次。".to_string()
+            } else {
+                "这条做完了。".to_string()
             }
         }
         "fail" => {
