@@ -1924,8 +1924,26 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             chain: false,
             tick: false,
         };
-        let _ = drive_chain(Arc::clone(&bot), turn, None).await;
-        finish_plan_turn(&plan_id).await;
+        // `drive_chain` 拿不到回合（会话正忙 / tick 关掉）时返回 None 且不会
+        // 回执；用 started 区分「没叫醒」和「叫醒了但没做完」——前者不该算
+        // 她一次失败，否则主人在聊天时会把安排白白耗成 blocked。
+        let (started_tx, started_rx) = kovi::tokio::sync::oneshot::channel();
+        let _ = drive_chain(Arc::clone(&bot), turn, Some(started_tx)).await;
+        let started = started_rx.await.unwrap_or(false);
+        if started {
+            finish_plan_turn(&plan_id).await;
+        } else {
+            let mut slot = session_slot().lock().await;
+            if let Some(session) = slot.as_mut()
+                && let Some(index) = surf::plan::find(&session.host.plans, &plan_id)
+            {
+                surf::plan::settle_not_started(&mut session.host.plans[index], now_ms());
+                session.host.plans_dirty = true;
+                if let Err(error) = session.save_background().await {
+                    warn!("surf: 安排退回落库失败: {error}");
+                }
+            }
+        }
     }
     {
         let mut slot = session_slot().lock().await;

@@ -386,6 +386,20 @@ pub fn settle_unfinished(plan: &mut Val, now: f64) -> Outcome {
     }
 }
 
+/// 这一拍没真正叫醒（会话正忙 / tick 关了）：退回 `planned`，并把这轮的
+/// `attempts` 还回去——没跑过的回合不该算她一次失败。
+pub fn settle_not_started(plan: &mut Val, now: f64) {
+    let attempts = plan.get("attempts").to_number();
+    plan.set("attempts", Val::Num((attempts - 1.0).max(0.0)));
+    plan.set("status", Val::str(STATUS_PLANNED));
+    plan.set("dueAt", Val::Num(now + RETRY_GAP_MS));
+    plan.set(
+        "lastError",
+        Val::str("这一拍没有叫醒（会话正忙或 tick 关着），不算一次尝试"),
+    );
+    plan.set("updatedAt", Val::Num(now));
+}
+
 /// 验证命令的结果落账。成功才叫做完；失败就重试，连续失败进 `blocked`。
 pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcome {
     let tail = tail_chars(output.trim(), 400);
@@ -676,6 +690,18 @@ mod tests {
                 assert_eq!(status_of(&plan), STATUS_BLOCKED);
             }
         }
+    }
+
+    #[test]
+    fn a_busy_conversation_does_not_burn_an_attempt() {
+        let now = at(12, 0);
+        let mut plan = row(STATUS_PLANNED, now, "self", 0.0);
+        mark_running(&mut plan, now);
+        assert_eq!(plan.get("attempts").to_number(), 1.0);
+        settle_not_started(&mut plan, now);
+        assert_eq!(plan.get("attempts").to_number(), 0.0);
+        assert_eq!(status_of(&plan), STATUS_PLANNED);
+        assert_eq!(plan.get("dueAt").to_number(), now + RETRY_GAP_MS);
     }
 
     #[test]
