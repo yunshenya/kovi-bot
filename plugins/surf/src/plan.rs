@@ -37,6 +37,8 @@ pub const PLAN_TOOL: &str = "plans";
 pub const KIND_TASK: &str = "task";
 /// 到点直接把一句话发出去（提醒）。不叫醒模型，也不需要判据。
 pub const KIND_REMINDER: &str = "reminder";
+/// 宿主投递进来的通知（工坊任务完成）：到点叫醒她，不需要判据。
+pub const KIND_WATCH: &str = "watch";
 
 pub const STATUS_PLANNED: &str = "planned";
 pub const STATUS_RUNNING: &str = "running";
@@ -313,6 +315,56 @@ pub fn is_reminder(plan: &Val) -> bool {
     plan.get("kind").as_str() == Some(KIND_REMINDER)
 }
 
+/// 宿主投递的通知（工坊任务完成）。`source=system`：不受预算与安静时段限制。
+pub fn build_watch(key: &str, job_id: &str, kind: &str, state: &str, now: f64) -> Val {
+    let title = format!("工坊任务 {job_id} 已{state}");
+    let goal = format!(
+        "你交接的 {kind} 任务 {job_id} 已经 {state}。结果用 workshop_job 看；\
+         要审阅代码用 workshop_diff。要不要告诉主人、什么时候告诉、说多少，由你决定；\
+         不要发空消息，也不要重复启动这个任务。"
+    );
+    let id = format!("plan-{}", uuid::Uuid::new_v4().simple());
+    Val::obj()
+        .with("id", id)
+        .with("key", key)
+        .with("source", "system")
+        .with("kind", KIND_WATCH)
+        .with("title", title)
+        .with("goal", goal)
+        .with("doneWhen", "")
+        .with("verify", "")
+        .with("dueAt", now)
+        .with("repeatKind", REPEAT_NONE)
+        .with("repeatHhmm", "")
+        .with("status", STATUS_PLANNED)
+        .with("attempts", 0.0)
+        .with("lastError", "")
+        .with("lastResult", "")
+        .with("createdAt", now)
+        .with("updatedAt", now)
+        .with("startedAt", 0.0)
+        .with("finishedAt", 0.0)
+}
+
+pub fn is_watch(plan: &Val) -> bool {
+    plan.get("kind").as_str() == Some(KIND_WATCH)
+}
+
+/// 工坊通知是「告诉过她就够了」：她没回执也按已处理结束，不像 task 那样重试。
+pub fn watch_handled(plan: &mut Val, now: f64) {
+    plan.set("status", Val::str(STATUS_DONE));
+    if plan
+        .get("lastResult")
+        .to_string_or_empty()
+        .trim()
+        .is_empty()
+    {
+        plan.set("lastResult", Val::str("已通知"));
+    }
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+}
+
 /// 下一条到点的提醒。提醒不受每日预算与安静时段限制——那是她自己（或主人）
 /// 明确指定的时刻。
 pub fn next_reminder(plans: &[Val], now: f64) -> Option<usize> {
@@ -432,6 +484,13 @@ pub fn mark_running(plan: &mut Val, now: f64) {
 pub fn wake_prompt(plan: &Val, token: &str) -> String {
     let key = plan.get("key").to_string_or_empty();
     let title = plan.get("title").to_string_or_empty();
+    if is_watch(plan) {
+        let goal = plan.get("goal").to_string_or_empty();
+        return format!(
+            "【会话】{key}\n【会话令牌】{token}\n\n【工坊通知】{title}\n{goal}\n\
+             处理完调 plans done（result 写一句你怎么处理的）；不打算处理也调 plans done，别让它挂着。"
+        );
+    }
     let goal = plan.get("goal").to_string_or_empty();
     let done_when = plan.get("doneWhen").to_string_or_empty();
     let verify = plan.get("verify").to_string_or_empty();
@@ -939,5 +998,31 @@ mod tests {
         reminder_cancelled(&mut plan, now, "not-allowed");
         assert_eq!(status_of(&plan), STATUS_CANCELLED);
         assert_eq!(plan.get("lastError").as_str(), Some("not-allowed"));
+    }
+
+    #[test]
+    fn a_workshop_notice_is_a_system_watch_plan() {
+        let now = at(12, 0);
+        let plan = build_watch("private:123", "job-9", "deploy", "failed", now);
+        assert_eq!(plan.get("kind").as_str(), Some(KIND_WATCH));
+        assert_eq!(plan.get("source").as_str(), Some("system"));
+        assert_eq!(plan.get("status").as_str(), Some(STATUS_PLANNED));
+        assert_eq!(plan.get("dueAt").to_number(), now);
+        assert!(is_watch(&plan));
+        // 通知不需要验证，也不该被提醒路径抢走。
+        assert_eq!(next_reminder(std::slice::from_ref(&plan), now), None);
+        // 白天预算/安静时段对它无效：它必须能叫醒她。
+        let plans = vec![plan];
+        assert_eq!(next_task(&plans, now, &Limits::default()), Some(0));
+    }
+
+    #[test]
+    fn a_watch_without_a_receipt_is_closed_instead_of_retried() {
+        let now = at(12, 0);
+        let mut plan = build_watch("private:123", "job-9", "agent", "done", now);
+        mark_running(&mut plan, now);
+        watch_handled(&mut plan, now + 60_000.0);
+        assert_eq!(status_of(&plan), STATUS_DONE);
+        assert_eq!(plan.get("lastResult").as_str(), Some("已通知"));
     }
 }

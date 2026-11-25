@@ -1,6 +1,6 @@
 # 自我调度：她自己的一份安排（`plans`）
 
-> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task` 已上线（`945c6003`），提醒已并进同一张表（待发布）
+> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task`/提醒已上线（`6a337865`），工坊通知已并进（待发布）
 
 **这份文档回答什么：** 她怎么给自己排事、到点怎么被叫醒、怎么算做完、出问题
 看哪里。契约以 `plugins/surf/src/plan.rs`、`plugins/surf/src/pg/plan.rs` 与
@@ -18,7 +18,7 @@
 |---|---|---|
 | `scheduled_tasks`（早安 / 续火花） | 每天固定的两个后台动作，时刻与名单可改 | `surf_task_overrides` |
 | `qq_set_reminder` | 到点发一句话（提醒，不花模型；已并进 `plans`，`kind=reminder`） | `surf_plans` |
-| 工坊后台任务 | 长任务跑完叫醒她 | `runtime/workshop-watch/*.json` |
+| 工坊后台任务 | 长任务跑完 → 落一条 `kind=watch` 的 plan，由 tick 叫醒她（`runtime/workshop-watch/*.json` 仍然登记待办的 job） | `surf_plans` |
 | **`plans`** | **她自己排的「到点做一件事」，带可执行判据** | **`surf_plans`** |
 
 主动开口（`purpose` / `pacing`）**不在这张表里**：它回答的是「现在要不要说话」，
@@ -32,7 +32,7 @@
 |---|---|
 | `id` / `key` | `plan-<uuid>`；在哪个会话做、向谁交代（`task` 固定主人私聊） |
 | `source` | `self`（她自己排的）/ `owner` / `system` |
-| `kind` | `task`（到点叫醒她去做，必须带 `verify`）或 `reminder`（到点直接发 `goal`，不叫醒模型） |
+| `kind` | `task`（到点叫醒她去做，必须带 `verify`）/ `reminder`（到点直接发 `goal`，不叫醒模型）/ `watch`（宿主投递的通知，叫醒她但不要求判据） |
 | `title` / `goal` | 一句话标题；到点时给她的完整指令 |
 | `done_when` | 自然语言判据（给她看的，不是机器判据） |
 | `verify` | **可执行判据**：一条命令，退出码 0 才算通过 |
@@ -52,6 +52,10 @@ planned --到点--> running --plans done--> done
   端口永久拒绝 ⇒ `cancelled`（`last_error` 记原因）；限频等暂时性失败留 `planned`
   下一拍再试；目标会话没载入也先挂着，不新建空白状态。提醒**不受**每日预算与
   安静时段限制——那是她（或主人）明确指定的时刻。
+- **工坊通知**（`kind=watch`，`source=system`）：工坊任务结束时不直接叫醒她，
+  而是落一条 watch plan，由 tick 统一唤醒（≤60 s）。首轮对话允许她调用工具时
+  一样；**没有回执就按「已通知」收尾**，不像 `task` 那样重试——通知送到就够了。
+  该拍没叫醒（会话正忙）仍然只推迟、不算失败。
 - `paused` / `cancelled` 是人工闸门；`blocked` 需要她（或主人）处理。
 - `daily` 的条目在**验证通过**之后才滚到第二天的同一时刻，`attempts` 归零；
   验证没过就还在当天重试（先滚走会丢掉这一天的重做机会）。
@@ -102,8 +106,9 @@ planned --到点--> running --plans done--> done
 
 ## 6. 还没做
 
-- 工坊 watch、早安 / 续火花仍走各自旧路径（同一个 tick，两套账）。
+- 早安 / 续火花仍走 `surf_task_overrides` + 各自的计划器（同一个 tick，两套账）；
+  它们有追发、重试、名单这些专属逻辑，迁移收益大、风险也最大，放最后。
 - `surf_reminders` 表已经没有读写（提醒全部走 `surf_plans`）；表本身留着，
   等一次带批准的删除迁移，不要顺手 `DROP`。
 - 后台面板上的「她今天在做什么」视图。
-- 提醒迁移尚未发布。
+- 提醒与工坊通知的迁移尚未发布。

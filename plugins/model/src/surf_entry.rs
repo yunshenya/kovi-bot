@@ -1581,7 +1581,7 @@ pub(crate) fn spawn_workshop_watch(bot: Arc<RuntimeBot>) {
         kovi::tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
             if surf_tick_open() && ensure_session(&bot).await {
-                workshop_watch_once(Arc::clone(&bot)).await;
+                workshop_watch_once().await;
             }
             kovi::tokio::time::sleep(Duration::from_secs(10)).await;
         }
@@ -1604,7 +1604,7 @@ fn workshop_job_status(job_id: &str) -> Option<serde_json::Value> {
     Some(value)
 }
 
-async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
+async fn workshop_watch_once() {
     let Ok(entries) = std::fs::read_dir(WORKSHOP_WATCH_DIR) else {
         return;
     };
@@ -1672,45 +1672,42 @@ async fn workshop_watch_once(bot: Arc<RuntimeBot>) {
         if state == "running" || state == "started" {
             continue;
         }
-        let token = {
-            let slot = session_slot().lock().await;
-            slot.as_ref()
-                .and_then(|session| session.host.conversations.get(&key))
-                .map(|st| st.get("agentToken").to_string_or_empty())
-                .unwrap_or_default()
+        // 通知不再直接叫醒她：落一条 `kind=watch` 的 plan，让 60s tick 统一唤醒。
+        // 这样它和其它安排共用同一个回执、预算与可见性（`plans list`）。
+        let queued = {
+            let mut slot = session_slot().lock().await;
+            match slot.as_mut() {
+                Some(session) => {
+                    session.host.plans.push(surf::plan::build_watch(
+                        &key,
+                        &job_id,
+                        kind,
+                        state,
+                        now_ms(),
+                    ));
+                    session.host.plans_dirty = true;
+                    match session.save_background().await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            warn!("[workshop-watch] 通知落库失败: {error}");
+                            false
+                        }
+                    }
+                }
+                None => false,
+            }
         };
-        if token.is_empty() {
-            warn!("[workshop-watch] {key} 没有会话令牌，跳过");
-            continue;
-        }
-        let prompt = workshop_watch_prompt(&key, &token, kind, &job_id, state);
-        info!("[workshop-watch] job {job_id} {state}; waking {key}");
-        let turn = DriveTurn {
-            key,
-            prompt,
-            chain: false,
-            tick: false,
-        };
-        let report = drive_chain(Arc::clone(&bot), turn, None).await;
-        if report.is_some() {
+        if queued {
+            info!("[workshop-watch] job {job_id} {state}; queued plan for {key}");
             let _ = std::fs::rename(&path, path.with_extension("notified"));
         } else {
-            warn!("[workshop-watch] job {job_id} 唤醒失败，稍后重试");
+            warn!("[workshop-watch] job {job_id} 通知没排上，稍后重试");
         }
     }
 }
 
 /// 工坊通知的唤醒提示。`key` 与 `token` 必须都给：工具鉴权两样都要，
 /// 少一个模型就只能猜，而猜出来的 key 会被 `key_allowed` 拒掉。
-fn workshop_watch_prompt(key: &str, token: &str, kind: &str, job_id: &str, state: &str) -> String {
-    format!(
-        "【会话】{key}\n【会话令牌】{token}（调用二代状态工具时请在参数中带上此令牌）\n\n\
-         【工坊自动通知】你交接的 {kind} 任务 {job_id} 已 {state}。\n\
-         结果用 workshop_job 看；如果要审阅代码，用 workshop_diff。\n\
-         要不要告诉主人、什么时候告诉、说多少，由你决定。不要发空消息，不要重复启动这个任务。"
-    )
-}
-
 async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
     let Some(pool) = crate::yunxi::database::pool() else {
         return false;
@@ -2159,9 +2156,16 @@ async fn finish_plan_turn(plan_id: &str) {
                 verify_for_run = Some((verify, session.host.plan_verify_session.clone()));
             }
         } else if status == surf::plan::STATUS_RUNNING {
-            let outcome = surf::plan::settle_unfinished(&mut session.host.plans[index], now);
-            session.host.plans_dirty = true;
-            info!("[plans] {plan_id} 没有回执：{outcome:?}");
+            if surf::plan::is_watch(&session.host.plans[index]) {
+                // 工坊通知只要送到她眼前就算完成；她没回执不该反复重试。
+                surf::plan::watch_handled(&mut session.host.plans[index], now);
+                session.host.plans_dirty = true;
+                info!("[plans] {plan_id} 工坊通知已收尾（没有回执）");
+            } else {
+                let outcome = surf::plan::settle_unfinished(&mut session.host.plans[index], now);
+                session.host.plans_dirty = true;
+                info!("[plans] {plan_id} 没有回执：{outcome:?}");
+            }
         }
         if session.host.plans_dirty
             && let Err(error) = session.save_background().await
@@ -2764,20 +2768,24 @@ mod tests {
     }
 
     #[test]
-    fn workshop_prompt_carries_both_the_key_and_the_token() {
+    fn workshop_notice_is_a_watch_plan_carrying_key_token_and_job() {
         // 2026-11-04 线上：提示里只有 token、没有 key，模型猜的 key 被
         // `key_allowed` 拒成「目标不在当前模式允许范围内」，于是回头问主人要 QQ 号。
-        let prompt = super::workshop_watch_prompt(
+        let plan = surf::plan::build_watch(
             "private:3052405886",
-            "tok-123",
-            "agent",
             "job-9",
+            "agent",
             "failed",
+            1_793_000_000_000.0,
         );
+        let prompt = surf::plan::wake_prompt(&plan, "tok-123");
         assert!(prompt.contains("private:3052405886"), "{prompt}");
         assert!(prompt.contains("tok-123"), "{prompt}");
         assert!(prompt.contains("job-9"), "{prompt}");
         assert!(prompt.contains("failed"), "{prompt}");
+        assert!(prompt.contains("【工坊通知】"), "{prompt}");
+        assert_eq!(plan.get("kind").as_str(), Some("watch"));
+        assert_eq!(plan.get("source").as_str(), Some("system"));
     }
 
     /// 主人名字不能被「查询结果」反复覆盖：群名片和昵称是同一个人的两个称呼，
