@@ -9,6 +9,7 @@
 
 pub mod memory;
 pub mod memory_deep;
+pub mod plan;
 pub mod schedule;
 pub mod session;
 pub mod spark;
@@ -67,6 +68,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         20261124000003,
         "surf task overrides pause",
         include_str!("../migrations/20261124000003_surf_task_overrides_pause.sql"),
+    ),
+    (
+        20261125000001,
+        "surf plans",
+        include_str!("../migrations/20261125000001_surf_plans.sql"),
     ),
 ];
 

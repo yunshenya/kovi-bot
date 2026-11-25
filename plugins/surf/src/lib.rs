@@ -39,6 +39,7 @@ pub mod pacing;
 pub mod persona;
 pub mod persona_layers;
 pub mod pg;
+pub mod plan;
 pub mod pricing;
 pub mod purpose_engine;
 pub mod qq_port;

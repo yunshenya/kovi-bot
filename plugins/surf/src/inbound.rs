@@ -127,6 +127,9 @@ pub struct HostCfg {
     /// `background` is set.
     pub history_enabled: bool,
     pub history_include_private: bool,
+    /// 她自己那份安排的每日预算与安静时段（`[plans]`）。缺省值见
+    /// [`crate::plan::Limits::default`]。
+    pub plan_limits: crate::plan::Limits,
     /// Gray-rollout stage. `Off` admits nobody, which is the safe default when
     /// the adapter has not applied `[surf]`. Tests that want the pre-P8
     /// allow-list set [`RolloutStage::Full`].
@@ -176,6 +179,7 @@ impl HostCfg {
             memory_maintain: true,
             history_enabled: true,
             history_include_private: true,
+            plan_limits: crate::plan::Limits::default(),
             rollout: RolloutStage::Off,
             pilot_group: None,
             attach_inbound_images: false,
@@ -232,6 +236,12 @@ pub struct Host {
     /// fired or cancelled). The session flushes `reminders_dirty`.
     pub reminders: Vec<Val>,
     pub reminders_dirty: bool,
+    /// 她自己的一份安排（`surf_plans`）。`plans_dirty` 只表示要落库。
+    pub plans: Vec<Val>,
+    pub plans_dirty: bool,
+    /// `plans` 的验证命令用过的 workshop 会话。只活在进程内：workshopd 重启后
+    /// 它自然失效，`run_verify` 会重新 `open`。
+    pub plan_verify_session: String,
     /// Purpose-outreach state (`surf_purpose_state`).
     pub purpose_state: Val,
     pub purpose_dirty: bool,
@@ -391,6 +401,9 @@ impl Host {
             pending_reminders: Vec::new(),
             reminders: Vec::new(),
             reminders_dirty: false,
+            plans: Vec::new(),
+            plans_dirty: false,
+            plan_verify_session: String::new(),
             purpose_state: Val::obj(),
             purpose_dirty: false,
             purpose_run: Val::Null,
@@ -1438,6 +1451,12 @@ impl Host {
             crate::spark::provider().is_some(),
             self.cfg.greetings_enabled,
         );
+        // 安排只在主人私聊里说：那里才有工坊/电脑工具，也是到点叫醒她的地方。
+        let plans_line = if self.owner_private(key) {
+            crate::plan::prompt_line(&self.plans, now)
+        } else {
+            String::new()
+        };
         let input = PromptInput {
             key,
             reason,
@@ -1456,6 +1475,7 @@ impl Host {
             fish_line: &fish_line,
             direct_unread,
             schedules_line,
+            plans_line: &plans_line,
         };
         // PromptInput holds refs into self. Build the base prompt first.
         let base = {

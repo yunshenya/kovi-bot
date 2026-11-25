@@ -95,6 +95,7 @@ impl Session {
         }
         host.group_speakers = load_group_speakers(&pool).await?;
         host.reminders = load_pending_reminders(&pool).await?;
+        host.plans = super::plan::load(&pool).await?;
         host.greeting_sent_date = load_greeting_date(&pool).await?;
         host.schedules = super::schedule::load(&pool).await?;
         Ok(Self { host, pool, memory })
@@ -115,6 +116,10 @@ impl Session {
         if self.host.reminders_dirty {
             save_reminders(&self.pool, &self.host.reminders).await?;
             self.host.reminders_dirty = false;
+        }
+        if self.host.plans_dirty {
+            super::plan::store(&self.pool, &self.host.plans).await?;
+            self.host.plans_dirty = false;
         }
         if self.host.greeting_dirty {
             save_greeting(
@@ -455,6 +460,18 @@ impl Session {
                 }
             }
         }
+        // 她自己的安排：到点要叫醒的会话也先载入。目前只会是主人私聊，但把
+        // 规则写在这里，以后有别的会话来源时不用再猜。
+        for plan in &self.host.plans {
+            if plan.get("status").as_str() == Some(crate::plan::STATUS_PLANNED)
+                && plan.get("dueAt").to_number() <= now
+            {
+                let key = plan.get("key").to_string_or_empty();
+                if !key.is_empty() && self.host.key_allowed(&key) {
+                    keys.push(key);
+                }
+            }
+        }
         keys.sort();
         keys.dedup();
         for key in keys {
@@ -631,6 +648,10 @@ impl Session {
         if self.host.stickers_dirty {
             save_stickers(&self.pool, &self.host.stickers).await?;
             self.host.stickers_dirty = false;
+        }
+        if self.host.plans_dirty {
+            super::plan::store(&self.pool, &self.host.plans).await?;
+            self.host.plans_dirty = false;
         }
         let reminders = std::mem::take(&mut self.host.pending_reminders);
         for row in &reminders {

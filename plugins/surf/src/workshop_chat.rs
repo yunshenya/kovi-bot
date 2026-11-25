@@ -43,3 +43,77 @@ pub(crate) fn call(payload: Value) -> Result<Value, String> {
     }
     Ok(value)
 }
+
+/// 一条验证命令的结果（`plans` 的 `verify`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyResult {
+    pub ok: bool,
+    pub exit_code: i64,
+    pub output: String,
+}
+
+/// 跑一条验证命令：退出码 0 才算通过。
+///
+/// `session_id` 是上一次用过的 workshop 会话；workshopd 重启后它会失效，这时
+/// 自动重新 `open` 一次（只重试一次，避免在 daemon 反复重启时打转）。
+pub async fn run_verify(
+    command: String,
+    session_id: String,
+    timeout_sec: u64,
+) -> Result<(String, VerifyResult), String> {
+    tokio::task::spawn_blocking(move || run_verify_blocking(&command, &session_id, timeout_sec))
+        .await
+        .map_err(|error| format!("验证任务没跑起来: {error}"))?
+}
+
+fn run_verify_blocking(
+    command: &str,
+    session_id: &str,
+    timeout_sec: u64,
+) -> Result<(String, VerifyResult), String> {
+    let mut session = session_id.trim().to_string();
+    for attempt in 0..2 {
+        if session.is_empty() {
+            session = open_self()?;
+        }
+        let payload = serde_json::json!({
+            "op": "run",
+            "sessionId": session,
+            "command": command,
+            "timeoutSec": timeout_sec,
+        });
+        match call(payload) {
+            Ok(value) => {
+                let exit_code = value.get("exitCode").and_then(Value::as_i64).unwrap_or(-1);
+                let output = value
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                return Ok((
+                    session,
+                    VerifyResult {
+                        ok: exit_code == 0,
+                        exit_code,
+                        output,
+                    },
+                ));
+            }
+            Err(error) if attempt == 0 && error.contains("会话不存在") => {
+                // workshopd 重启过：旧会话没了，重新开一个再试一次。
+                session.clear();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err("workshopd 会话反复失效".to_string())
+}
+
+fn open_self() -> Result<String, String> {
+    let value = call(serde_json::json!({"op": "open", "project": "self"}))?;
+    value
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "workshopd 没有返回会话 id".to_string())
+}

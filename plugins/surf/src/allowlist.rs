@@ -88,6 +88,7 @@ pub const SAFE_EXACT: &[&str] = &[
     "workshop_job",
     "workshop_diff",
     "workshop_deploy",
+    crate::plan::PLAN_TOOL,
     "compress",
     "decompress",
     "search_context",
@@ -145,6 +146,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == SEND_IMAGE_TOOL
         || name == USER_INFO_TOOL
         || name == crate::schedule::SCHEDULE_TOOL
+        || name == crate::plan::PLAN_TOOL
         || crate::mc::is_mc_tool(name)
         || crate::spark::is_spark_tool(name)
 }
@@ -163,6 +165,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == SEND_IMAGE_TOOL
         || name == USER_INFO_TOOL
         || name == crate::schedule::SCHEDULE_TOOL
+        || name == crate::plan::PLAN_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
         || crate::mc::is_mc_tool(name)

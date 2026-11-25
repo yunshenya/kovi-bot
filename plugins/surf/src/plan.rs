@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 她自己的安排（`plans` / `surf_plans`）。
+//!
+//! 一条安排回答三个问题：**她打算在什么时候做什么、怎么算做完、做完没有**。
+//! 早安 / 续火花这类固定动作仍由 [`crate::schedule`] 与各自的计划器负责；
+//! 这张表承接「额外冒出来的一件事」，两者共用 `background_once` 的 60s 唤醒通道。
+//!
+//! 2026-11-25 与主人确认的三条口径：
+//! - 她能自己新建安排，不必主人先开口；
+//! - 全权自主：没有人工审批，只受每日预算与安静时段（[`Limits`]）限制；
+//! - 可执行判据优先：`task` 必须带 `verify`，跑不过就是没做完——长任务最常见的
+//!   失败是「活没干完就说做完了」，所以不信自述，只信命令退出码。
+//!
+//! 状态机：
+//! ```text
+//! planned --到点--> running --plans done--> done
+//!    ^                  |--plans fail--> failed
+//!    |                  `--回合结束没有回执--> planned（attempts+1，10 分钟后重试）
+//!    `-- attempts >= 3 --> blocked
+//! ```
+
+use chrono::{TimeZone, Timelike};
+use chrono_tz::Tz;
+
+use crate::js::Val;
+use crate::schedule;
+use crate::token_guard::DEFAULT_TZ;
+
+/// 验证命令要跑在她的 Ubuntu 上（workshopd）；把入口从这里转出去，
+/// `workshop_chat` 本身仍留在 crate 内部。
+pub use crate::workshop_chat::{VerifyResult, run_verify};
+
+/// 工具名。
+pub const PLAN_TOOL: &str = "plans";
+
+/// 目前只有一种需要唤醒的类别：到点叫她去做一件事。
+pub const KIND_TASK: &str = "task";
+
+pub const STATUS_PLANNED: &str = "planned";
+pub const STATUS_RUNNING: &str = "running";
+pub const STATUS_DONE: &str = "done";
+pub const STATUS_FAILED: &str = "failed";
+pub const STATUS_BLOCKED: &str = "blocked";
+pub const STATUS_CANCELLED: &str = "cancelled";
+pub const STATUS_PAUSED: &str = "paused";
+
+pub const REPEAT_NONE: &str = "none";
+pub const REPEAT_DAILY: &str = "daily";
+
+/// 连续这么多次没回执 / 验证不过，就进 `blocked`。
+pub const MAX_ATTEMPTS: u32 = 3;
+/// 没做成之后隔多久重试。
+pub const RETRY_GAP_MS: f64 = 10.0 * 60_000.0;
+/// 同时挂着的安排上限：挡住模型一次生成几十条。
+pub const MAX_ACTIVE: usize = 50;
+pub const MAX_TITLE_CHARS: usize = 80;
+pub const MAX_GOAL_CHARS: usize = 2_000;
+pub const MAX_VERIFY_CHARS: usize = 500;
+pub const MAX_DONE_WHEN_CHARS: usize = 300;
+/// 最多排到一年后；再远就是「想」而不是「安排」了。
+const MAX_HORIZON_MS: f64 = 400.0 * 24.0 * 60.0 * 60_000.0;
+const DAY_MS: f64 = 24.0 * 60.0 * 60_000.0;
+
+/// 每日预算与安静时段。上限内不打扰主人，超了就等到下一天。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// 她自己排的事每天最多叫醒几次（按「今天开始跑过的计划」计）。
+    pub max_self_runs_per_day: u32,
+    /// 安静时段的起止（本地时间的分钟数）。安静时段内不启动她自己排的新回合；
+    /// 主人安排的事不受影响。
+    pub quiet_start_min: i64,
+    pub quiet_end_min: i64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_self_runs_per_day: 20,
+            quiet_start_min: 60,   // 01:00
+            quiet_end_min: 7 * 60, // 07:00
+        }
+    }
+}
+
+impl Limits {
+    /// 从 `[plans]` 配置里的 `HH:MM` 构造；任何一项不合法就退回默认值，
+    /// 不让一个手误把整条调度关掉。
+    pub fn from_config(max_self_runs_per_day: u32, quiet_start: &str, quiet_end: &str) -> Self {
+        let default = Self::default();
+        let start = schedule::parse_hhmm_strict(quiet_start)
+            .map(|hhmm| minute_of_hhmm(&hhmm))
+            .unwrap_or(default.quiet_start_min);
+        let end = schedule::parse_hhmm_strict(quiet_end)
+            .map(|hhmm| minute_of_hhmm(&hhmm))
+            .unwrap_or(default.quiet_end_min);
+        Self {
+            max_self_runs_per_day: if max_self_runs_per_day == 0 {
+                default.max_self_runs_per_day
+            } else {
+                max_self_runs_per_day
+            },
+            quiet_start_min: start,
+            quiet_end_min: end,
+        }
+    }
+}
+
+fn minute_of_hhmm(hhmm: &str) -> i64 {
+    let (hh, mm) = schedule::hhmm_parts(hhmm);
+    i64::from(hh) * 60 + i64::from(mm)
+}
+
+/// 本地时区的时刻。`ms` 只来自本进程的时钟与数据库，越界时回落到纪元。
+pub fn local(ms: f64) -> chrono::DateTime<Tz> {
+    let utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
+    utc.with_timezone(&DEFAULT_TZ)
+}
+
+/// 本地时间的当天 0 点（毫秒）。
+pub fn local_day_start(now: f64) -> f64 {
+    let dt = local(now);
+    let secs =
+        f64::from(dt.hour()) * 3_600.0 + f64::from(dt.minute()) * 60.0 + f64::from(dt.second());
+    now - secs * 1_000.0 - f64::from(dt.timestamp_subsec_millis())
+}
+
+fn local_minute_of_day(now: f64) -> i64 {
+    let dt = local(now);
+    i64::from(dt.hour()) * 60 + i64::from(dt.minute())
+}
+
+fn in_quiet_hours(now: f64, limits: &Limits) -> bool {
+    let (start, end) = (limits.quiet_start_min, limits.quiet_end_min);
+    if start == end {
+        return false;
+    }
+    let minute = local_minute_of_day(now);
+    if start < end {
+        minute >= start && minute < end
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// `HH:MM` 在 `now` 之后的下一次本地时刻。
+fn next_daily_after(now: f64, hhmm: &str) -> Option<f64> {
+    let (hh, mm) = schedule::hhmm_parts(hhmm);
+    let day = local(now).date_naive();
+    let at = DEFAULT_TZ
+        .from_local_datetime(&day.and_hms_opt(hh, mm, 0)?)
+        .single()?
+        .timestamp_millis() as f64;
+    if at > now {
+        Some(at)
+    } else {
+        Some(at + DAY_MS)
+    }
+}
+
+fn required_text(args: &Val, name: &str, max_chars: usize) -> Result<String, String> {
+    let value = args.get(name).to_string_or_empty();
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return Err(format!("{name} 不能为空"));
+    }
+    if value.chars().count() > max_chars {
+        return Err(format!("{name} 太长了（最多 {max_chars} 字）"));
+    }
+    Ok(value)
+}
+
+fn optional_text(args: &Val, name: &str, max_chars: usize) -> Result<String, String> {
+    let value = args.get(name).to_string_or_empty();
+    let value = value.trim().to_string();
+    if value.chars().count() > max_chars {
+        return Err(format!("{name} 太长了（最多 {max_chars} 字）"));
+    }
+    Ok(value)
+}
+
+fn parse_due_text(text: &str, now: f64) -> Result<f64, String> {
+    if let Some((date, hhmm)) = text.split_once(' ') {
+        return schedule::once_at(now, date.trim(), hhmm.trim());
+    }
+    let Some(hhmm) = schedule::parse_hhmm_strict(text) else {
+        return Err(format!(
+            "时间「{text}」看不懂：写成 \"YYYY-MM-DD HH:MM\" 或 \"HH:MM\"（如 18:30）"
+        ));
+    };
+    next_daily_after(now, &hhmm).ok_or_else(|| "算不出这个时刻".to_string())
+}
+
+/// 解析 `dueAtMs` / `dueInMinutes` / `dueAt`。改期时也用它。
+pub fn parse_due(args: &Val, now: f64) -> Result<f64, String> {
+    let due = if args.has("dueAtMs") && args.get("dueAtMs").to_number().is_finite() {
+        args.get("dueAtMs").to_number()
+    } else if args.has("dueInMinutes") && args.get("dueInMinutes").to_number().is_finite() {
+        now + args.get("dueInMinutes").to_number() * 60_000.0
+    } else if !args.get("dueAt").to_string_or_empty().trim().is_empty() {
+        parse_due_text(args.get("dueAt").to_string_or_empty().trim(), now)?
+    } else {
+        return Err(
+            "要给一个时间：dueAt（\"2026-11-25 18:00\" 或 \"18:00\"）或 dueInMinutes".into(),
+        );
+    };
+    if !due.is_finite() || due <= now + 30_000.0 {
+        return Err("时间必须比现在晚（至少 1 分钟后）".into());
+    }
+    if due - now > MAX_HORIZON_MS {
+        return Err("排得太远了，最多一年内".into());
+    }
+    Ok(due)
+}
+
+/// 从工具参数构造一行新安排。`key` 是调用者所在会话（由工具层校验必须是主人私聊）。
+pub fn build_row(args: &Val, key: &str, now: f64) -> Result<Val, String> {
+    let title = required_text(args, "title", MAX_TITLE_CHARS)?;
+    let goal = required_text(args, "goal", MAX_GOAL_CHARS)?;
+    let done_when = optional_text(args, "doneWhen", MAX_DONE_WHEN_CHARS)?;
+    let verify = required_text(args, "verify", MAX_VERIFY_CHARS)?;
+    let due = parse_due(args, now)?;
+    let repeat = match args.get("repeatKind").to_string_or_empty().trim() {
+        "" | REPEAT_NONE => REPEAT_NONE,
+        REPEAT_DAILY => REPEAT_DAILY,
+        other => return Err(format!("repeatKind 只能是 none 或 daily，收到「{other}」")),
+    };
+    let repeat_hhmm = if repeat == REPEAT_DAILY {
+        local(due).format("%H:%M").to_string()
+    } else {
+        String::new()
+    };
+    let id = format!("plan-{}", uuid::Uuid::new_v4().simple());
+    Ok(Val::obj()
+        .with("id", id)
+        .with("key", key)
+        .with("source", "self")
+        .with("kind", KIND_TASK)
+        .with("title", title)
+        .with("goal", goal)
+        .with("doneWhen", done_when)
+        .with("verify", verify)
+        .with("dueAt", due)
+        .with("repeatKind", repeat)
+        .with("repeatHhmm", repeat_hhmm)
+        .with("status", STATUS_PLANNED)
+        .with("attempts", 0.0)
+        .with("lastError", "")
+        .with("lastResult", "")
+        .with("createdAt", now)
+        .with("updatedAt", now)
+        .with("startedAt", 0.0)
+        .with("finishedAt", 0.0))
+}
+
+pub fn status_of(plan: &Val) -> &str {
+    plan.get("status").as_str().unwrap_or("")
+}
+
+pub fn is_active(plan: &Val) -> bool {
+    matches!(
+        status_of(plan),
+        STATUS_PLANNED | STATUS_RUNNING | STATUS_PAUSED | STATUS_BLOCKED
+    )
+}
+
+/// 当前挂着的安排条数（给上限用）。
+pub fn active_count(plans: &[Val]) -> usize {
+    plans.iter().filter(|plan| is_active(plan)).count()
+}
+
+/// 今天的预算里已经用掉几次。`startedAt` 只在真正被叫醒时写，所以重试
+/// 同一件事不会重复计数（重试仍受次数上限约束，见 [`MAX_ATTEMPTS`]）。
+fn self_runs_today(plans: &[Val], now: f64) -> u32 {
+    let day_start = local_day_start(now);
+    plans
+        .iter()
+        .filter(|plan| plan.get("source").as_str() == Some("self"))
+        .filter(|plan| plan.get("startedAt").to_number() >= day_start)
+        .count() as u32
+}
+
+/// 下一条该叫醒她的安排。
+///
+/// 只看 `planned` 且到点的；自己的安排受安静时段与每日预算限制。主人安排的
+/// 事（`source != self`）不受这两道闸门限制——那是他当场要的。
+pub fn next_task(plans: &[Val], now: f64, limits: &Limits) -> Option<usize> {
+    let quiet = in_quiet_hours(now, limits);
+    let used = self_runs_today(plans, now);
+    plans
+        .iter()
+        .enumerate()
+        .filter(|(_, plan)| status_of(plan) == STATUS_PLANNED)
+        .filter(|(_, plan)| {
+            let due = plan.get("dueAt").to_number();
+            due > 0.0 && due <= now
+        })
+        .filter(|(_, plan)| {
+            if plan.get("source").as_str() != Some("self") {
+                return true;
+            }
+            !quiet && used < limits.max_self_runs_per_day
+        })
+        .min_by(|(_, left), (_, right)| {
+            left.get("dueAt")
+                .to_number()
+                .partial_cmp(&right.get("dueAt").to_number())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+}
+
+/// 标记这一轮开始跑：`attempts` 在这里加一，重试次数按「真正跑过几次」算。
+pub fn mark_running(plan: &mut Val, now: f64) {
+    let attempts = plan.get("attempts").to_number() + 1.0;
+    plan.set("status", Val::str(STATUS_RUNNING));
+    plan.set("attempts", Val::Num(attempts));
+    plan.set("startedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+}
+
+/// 到点叫醒她时用的提示词。
+pub fn wake_prompt(plan: &Val, token: &str) -> String {
+    let key = plan.get("key").to_string_or_empty();
+    let title = plan.get("title").to_string_or_empty();
+    let goal = plan.get("goal").to_string_or_empty();
+    let done_when = plan.get("doneWhen").to_string_or_empty();
+    let verify = plan.get("verify").to_string_or_empty();
+    let attempts = plan.get("attempts").to_number() as i64;
+    let last = {
+        let error = plan.get("lastError").to_string_or_empty();
+        let result = plan.get("lastResult").to_string_or_empty();
+        if !error.trim().is_empty() {
+            format!("上次卡在：{error}")
+        } else if !result.trim().is_empty() {
+            format!("上次结果：{result}")
+        } else {
+            "第一次做".to_string()
+        }
+    };
+    let done_line = if done_when.trim().is_empty() {
+        String::new()
+    } else {
+        format!("怎么算做完：{done_when}\n")
+    };
+    format!(
+        "【会话】{key}\n【会话令牌】{token}\n\n\
+         【你自己的安排】{title}\n\
+         到点了。这是你自己排的事，不是主人的命令：能做就做，做不了就说清卡在哪，别硬撑。\n\
+         要做什么：{goal}\n\
+         {done_line}\
+         验证命令：{verify}\n\
+         （验证跑不过就是没做完，会被打回重试；连续 {MAX_ATTEMPTS} 次进 blocked。）\n\
+         这是第 {attempts} 次做；{last}\n\
+         现在去做：该调工具就调，别只想着做。做完调 plans done（result 写一句结果）；\
+         真做不成调 plans fail（error 写清卡在哪）。不要假装做完。"
+    )
+}
+
+/// 回合结束后的落账结果，调用方据此决定要不要落库 / 提醒。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Retry,
+    Blocked,
+    Failed,
+}
+
+/// 回合结束了但状态还是 `running`：她没有回执。按「没做完」重试，连续
+/// `MAX_ATTEMPTS` 次进 `blocked`。
+pub fn settle_unfinished(plan: &mut Val, now: f64) -> Outcome {
+    let attempts = plan.get("attempts").to_number();
+    plan.set(
+        "lastError",
+        Val::str("回合结束了但没有回执（没调 plans done / plans fail）"),
+    );
+    plan.set("updatedAt", Val::Num(now));
+    if attempts >= f64::from(MAX_ATTEMPTS) {
+        plan.set("status", Val::str(STATUS_BLOCKED));
+        plan.set("finishedAt", Val::Num(now));
+        Outcome::Blocked
+    } else {
+        plan.set("status", Val::str(STATUS_PLANNED));
+        plan.set("dueAt", Val::Num(now + RETRY_GAP_MS));
+        Outcome::Retry
+    }
+}
+
+/// 验证命令的结果落账。成功才叫做完；失败就重试，连续失败进 `blocked`。
+pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcome {
+    let tail = tail_chars(output.trim(), 400);
+    if ok {
+        plan.set("status", Val::str(STATUS_DONE));
+        plan.set("lastError", Val::str(""));
+        plan.set(
+            "lastResult",
+            Val::str(if tail.is_empty() {
+                "验证通过"
+            } else {
+                tail.as_str()
+            }),
+        );
+        plan.set("finishedAt", Val::Num(now));
+        plan.set("updatedAt", Val::Num(now));
+        return Outcome::Done;
+    }
+    let attempts = plan.get("attempts").to_number();
+    plan.set(
+        "lastError",
+        Val::str(format!("验证没通过：{tail}").as_str()),
+    );
+    plan.set("updatedAt", Val::Num(now));
+    if attempts >= f64::from(MAX_ATTEMPTS) {
+        plan.set("status", Val::str(STATUS_BLOCKED));
+        plan.set("finishedAt", Val::Num(now));
+        Outcome::Blocked
+    } else {
+        plan.set("status", Val::str(STATUS_PLANNED));
+        plan.set("dueAt", Val::Num(now + RETRY_GAP_MS));
+        Outcome::Retry
+    }
+}
+
+/// 她自己回执「做完了」。每日重复的安排会滚到下一次，返回下一次的时刻。
+pub fn done(plan: &mut Val, now: f64, result: &str) -> Option<f64> {
+    let result = tail_chars(result.trim(), 400);
+    plan.set("lastResult", Val::str(result.as_str()));
+    plan.set("lastError", Val::str(""));
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+    if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY) {
+        let hhmm = plan.get("repeatHhmm").to_string_or_empty();
+        if let Some(next) = next_daily_after(now, &hhmm) {
+            plan.set("status", Val::str(STATUS_PLANNED));
+            plan.set("dueAt", Val::Num(next));
+            plan.set("attempts", Val::Num(0.0));
+            plan.set("startedAt", Val::Num(0.0));
+            return Some(next);
+        }
+    }
+    plan.set("status", Val::str(STATUS_DONE));
+    None
+}
+
+/// 她自己回执「做不成」。这是终态：她判断过做不了，不自动重试。
+pub fn fail(plan: &mut Val, now: f64, error: &str) {
+    let error = tail_chars(error.trim(), 400);
+    plan.set("status", Val::str(STATUS_FAILED));
+    plan.set(
+        "lastError",
+        Val::str(if error.is_empty() {
+            "她回执做不成（没写原因）"
+        } else {
+            error.as_str()
+        }),
+    );
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+}
+
+/// 改期：清掉上一轮的错误，重新排队。
+pub fn reschedule(plan: &mut Val, now: f64, due: f64) {
+    plan.set("status", Val::str(STATUS_PLANNED));
+    plan.set("dueAt", Val::Num(due));
+    plan.set("attempts", Val::Num(0.0));
+    plan.set("lastError", Val::str(""));
+    plan.set("updatedAt", Val::Num(now));
+}
+
+pub fn pause(plan: &mut Val, now: f64) {
+    plan.set("status", Val::str(STATUS_PAUSED));
+    plan.set("updatedAt", Val::Num(now));
+}
+
+pub fn resume(plan: &mut Val, now: f64) {
+    if status_of(plan) == STATUS_PAUSED {
+        plan.set("status", Val::str(STATUS_PLANNED));
+        plan.set("updatedAt", Val::Num(now));
+    }
+}
+
+pub fn cancel(plan: &mut Val, now: f64) {
+    plan.set("status", Val::str(STATUS_CANCELLED));
+    plan.set("finishedAt", Val::Num(now));
+    plan.set("updatedAt", Val::Num(now));
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    text.chars().skip(count - max).collect()
+}
+
+pub fn find(plans: &[Val], id: &str) -> Option<usize> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    plans
+        .iter()
+        .position(|plan| plan.get("id").as_str() == Some(id))
+}
+
+/// 给工具返回值用的单条视图。
+pub fn view_row(plan: &Val) -> serde_json::Value {
+    serde_json::json!({
+        "id": plan.get("id").to_string_or_empty(),
+        "title": plan.get("title").to_string_or_empty(),
+        "due": schedule::stamp(plan.get("dueAt").to_number()),
+        "dueAtMs": plan.get("dueAt").to_number(),
+        "status": plan.get("status").to_string_or_empty(),
+        "attempts": plan.get("attempts").to_number() as i64,
+        "verify": plan.get("verify").to_string_or_empty(),
+        "doneWhen": plan.get("doneWhen").to_string_or_empty(),
+        "repeat": plan.get("repeatKind").to_string_or_empty(),
+        "lastResult": plan.get("lastResult").to_string_or_empty(),
+        "lastError": plan.get("lastError").to_string_or_empty(),
+    })
+}
+
+/// 主人私聊里常驻的那段说明。
+///
+/// 为什么必须写进提示词：工具 schema 只说「有这个动作」，不告诉她「这是她自己的
+/// 日历、任务必须带验证」。少了这段，她会只排提醒，或者把「想做的事」当成已经
+/// 安排好了。
+pub fn prompt_line(plans: &[Val], now: f64) -> String {
+    let blocked = plans
+        .iter()
+        .filter(|plan| status_of(plan) == STATUS_BLOCKED)
+        .count();
+    let next = plans
+        .iter()
+        .filter(|plan| status_of(plan) == STATUS_PLANNED)
+        .map(|plan| {
+            (
+                plan.get("dueAt").to_number(),
+                plan.get("title").to_string_or_empty(),
+            )
+        })
+        .filter(|(due, _)| *due > now)
+        .min_by(|(left, _), (right, _)| {
+            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    let mut line = String::from(
+        "【你自己的安排】你能给自己排事：`plans add` 写清要做什么、什么时候、怎么算做完——\
+         task 必须带 verify（一条真能跑起来的验证命令，比如 `cargo test -p surf plan`），\
+         跑不过就是没做完；没法用命令验证的事，用 qq_set_reminder 提醒自己。到点你会被叫醒，\
+         做完 `plans done`，做不成 `plans fail` 说清卡在哪。有人问你「明天要做什么」先 \
+         `plans list` 查，别凭印象。",
+    );
+    if let Some((due, title)) = next {
+        line.push_str(&format!(
+            "\n你最近一条安排：{}「{}」。",
+            schedule::stamp(due),
+            title
+        ));
+    }
+    if blocked > 0 {
+        line.push_str(&format!(
+            "\n有 {blocked} 条安排卡住了（`plans list` 里 status=blocked），记得跟主人说一声。"
+        ));
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(hour: u32, minute: u32) -> f64 {
+        DEFAULT_TZ
+            .with_ymd_and_hms(2026, 11, 25, hour, minute, 0)
+            .unwrap()
+            .timestamp_millis() as f64
+    }
+
+    fn args(verify: &str) -> Val {
+        Val::obj()
+            .with("title", "跑一遍 surf 的 plan 测试")
+            .with("goal", "确认新加的调度逻辑没把已有用例弄坏")
+            .with("doneWhen", "cargo test 全绿")
+            .with("verify", verify)
+            .with("dueAt", "18:00")
+    }
+
+    fn row(status: &str, due: f64, source: &str, started: f64) -> Val {
+        Val::obj()
+            .with("id", format!("plan-{status}-{due}"))
+            .with("key", "private:123")
+            .with("source", source)
+            .with("kind", KIND_TASK)
+            .with("title", "t")
+            .with("goal", "g")
+            .with("doneWhen", "")
+            .with("verify", "true")
+            .with("dueAt", due)
+            .with("repeatKind", REPEAT_NONE)
+            .with("repeatHhmm", "")
+            .with("status", status)
+            .with("attempts", 0.0)
+            .with("lastError", "")
+            .with("lastResult", "")
+            .with("createdAt", due)
+            .with("updatedAt", due)
+            .with("startedAt", started)
+            .with("finishedAt", 0.0)
+    }
+
+    #[test]
+    fn a_task_without_an_executable_check_is_rejected() {
+        let now = at(10, 0);
+        assert!(build_row(&args("true"), "private:123", now).is_ok());
+        let error = build_row(&args("   "), "private:123", now).unwrap_err();
+        assert!(error.contains("verify"), "{error}");
+    }
+
+    #[test]
+    fn due_accepts_a_local_stamp_or_a_bare_time() {
+        let now = at(10, 0);
+        assert_eq!(parse_due_text("2026-11-25 18:30", now), Ok(at(18, 30)));
+        assert_eq!(parse_due_text("18:30", now), Ok(at(18, 30)));
+        // 已经过去的钟点滚到明天。
+        assert_eq!(parse_due_text("09:00", now), Ok(at(9, 0) + DAY_MS));
+        assert!(parse_due_text("25:00", now).is_err());
+    }
+
+    #[test]
+    fn quiet_hours_and_budget_hold_back_her_own_plans() {
+        let limits = Limits::default();
+        // 02:00 在安静时段里：自己的安排不启动，主人的照跑。
+        let night = at(2, 0);
+        let plans = vec![row(STATUS_PLANNED, night - 60_000.0, "self", 0.0)];
+        assert_eq!(next_task(&plans, night, &limits), None);
+        let plans = vec![row(STATUS_PLANNED, night - 60_000.0, "owner", 0.0)];
+        assert_eq!(next_task(&plans, night, &limits), Some(0));
+
+        // 白天预算用光之后，自己的安排不再启动。
+        let noon = at(12, 0);
+        let used = limits.max_self_runs_per_day as f64;
+        let plans: Vec<Val> = (0..used as i64)
+            .map(|i| {
+                row(
+                    STATUS_DONE,
+                    noon - 60_000.0,
+                    "self",
+                    noon - 3_600_000.0 + i as f64,
+                )
+            })
+            .chain(std::iter::once(row(
+                STATUS_PLANNED,
+                noon - 60_000.0,
+                "self",
+                0.0,
+            )))
+            .collect();
+        assert_eq!(next_task(&plans, noon, &limits), None);
+    }
+
+    #[test]
+    fn a_run_without_a_receipt_retries_then_blocks() {
+        let now = at(12, 0);
+        let mut plan = row(STATUS_PLANNED, now, "self", 0.0);
+        // 字面量 3：这是产品口径（三次不成就算卡住）。用 MAX_ATTEMPTS 自己
+        // 写循环，改坏那个常量测试也不会红，等于自己证明自己。
+        for attempt in 1..=3u32 {
+            mark_running(&mut plan, now);
+            let outcome = settle_unfinished(&mut plan, now);
+            if attempt < 3 {
+                assert_eq!(outcome, Outcome::Retry);
+                assert_eq!(status_of(&plan), STATUS_PLANNED);
+                assert_eq!(plan.get("dueAt").to_number(), now + RETRY_GAP_MS);
+            } else {
+                assert_eq!(outcome, Outcome::Blocked);
+                assert_eq!(status_of(&plan), STATUS_BLOCKED);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_verification_reopens_the_plan_and_keeps_the_output() {
+        let now = at(12, 0);
+        let mut plan = row(STATUS_RUNNING, now, "self", now);
+        plan.set("attempts", Val::Num(1.0));
+        let outcome = settle_verify(&mut plan, now, false, "test failed: boom");
+        assert_eq!(outcome, Outcome::Retry);
+        assert_eq!(status_of(&plan), STATUS_PLANNED);
+        assert!(
+            plan.get("lastError").to_string_or_empty().contains("boom"),
+            "{}",
+            plan.get("lastError").to_string_or_empty()
+        );
+    }
+
+    #[test]
+    fn a_daily_plan_rolls_to_the_next_day_after_done() {
+        let now = at(18, 0);
+        let mut plan = row(STATUS_RUNNING, now, "self", now);
+        plan.set("repeatKind", Val::str(REPEAT_DAILY));
+        plan.set("repeatHhmm", Val::str("18:00"));
+        let next = done(&mut plan, now + 60_000.0, "ok").expect("next run");
+        assert_eq!(status_of(&plan), STATUS_PLANNED);
+        assert_eq!(next, at(18, 0) + DAY_MS);
+    }
+
+    #[test]
+    fn the_prompt_line_lists_the_next_plan_and_blocked_ones() {
+        let now = at(10, 0);
+        let plans = vec![
+            row(STATUS_PLANNED, at(18, 0), "self", 0.0),
+            row(STATUS_BLOCKED, at(9, 0), "self", 0.0),
+        ];
+        let line = prompt_line(&plans, now);
+        assert!(line.contains("plans add"), "{line}");
+        assert!(line.contains("18:00"), "{line}");
+        assert!(line.contains("1 条安排卡住"), "{line}");
+    }
+
+    #[test]
+    fn the_wake_prompt_carries_the_verification_and_the_attempt() {
+        let mut plan = row(STATUS_RUNNING, at(18, 0), "self", at(18, 0));
+        plan.set("attempts", Val::Num(2.0));
+        plan.set("lastError", Val::str("上次超时"));
+        let prompt = wake_prompt(&plan, "token-1");
+        assert!(prompt.contains("【会话令牌】token-1"), "{prompt}");
+        assert!(prompt.contains("验证命令：true"), "{prompt}");
+        assert!(prompt.contains("第 2 次"), "{prompt}");
+        assert!(prompt.contains("上次超时"), "{prompt}");
+        assert!(prompt.contains("plans done"), "{prompt}");
+    }
+}

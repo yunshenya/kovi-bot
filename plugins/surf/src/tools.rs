@@ -185,6 +185,7 @@ pub fn tool_specs() -> Vec<Value> {
         REMINDER_TOOL,
         RELAY_TOOL,
         crate::schedule::SCHEDULE_TOOL,
+        crate::plan::PLAN_TOOL,
         allowlist::MEMORY_SEARCH_TOOL,
         allowlist::USER_INFO_TOOL,
         allowlist::STICKER_SEARCH_TOOL,
@@ -296,6 +297,66 @@ fn schema_of(name: &str) -> Schema {
                     "string",
                     "仅 add_target / remove_target：抖音会话显示名",
                 ),
+            ],
+        );
+    }
+    if name == crate::plan::PLAN_TOOL {
+        return (
+            "你自己的安排：给自己排一件到点要做的事。\
+             action=add 新建（title + goal + dueAt 或 dueInMinutes + verify）；\
+             list 看全部安排；done 回执做完（planId + result）；\
+             fail 回执做不成（planId + error）；reschedule 改期（planId + dueAt）；\
+             pause / resume / cancel 暂停 / 恢复 / 取消。\
+             到点会叫醒你，做完必须回执（没回执按没做完重试，连续 3 次进 blocked）。\
+             验证命令跑不过就是没做完；没法用命令验证的事，用 qq_set_reminder 提醒自己。\
+             只允许主人在私聊里用。",
+            &["key", "token", "action"],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                (
+                    "action",
+                    "string",
+                    "add | list | done | fail | reschedule | pause | resume | cancel",
+                ),
+                (
+                    "planId",
+                    "string",
+                    "仅 done/fail/reschedule/pause/resume/cancel：安排 id",
+                ),
+                ("title", "string", "仅 add：一句话标题（最多 80 字）"),
+                (
+                    "goal",
+                    "string",
+                    "仅 add：到点要做什么（说清背景与要交付的东西）",
+                ),
+                (
+                    "doneWhen",
+                    "string",
+                    "仅 add：怎么算做完（自然语言，可选；verify 才是判据）",
+                ),
+                (
+                    "verify",
+                    "string",
+                    "仅 add，task 必填：一条能跑的验证命令，退出码 0 才算做完（如 `cargo test -p surf plan`）",
+                ),
+                (
+                    "dueAt",
+                    "string",
+                    "仅 add/reschedule：\"YYYY-MM-DD HH:MM\" 或 \"HH:MM\"（今天/明天最近的一次）",
+                ),
+                (
+                    "dueInMinutes",
+                    "number",
+                    "仅 add：多少分钟后（与 dueAt 二选一）",
+                ),
+                (
+                    "repeatKind",
+                    "string",
+                    "仅 add：none（默认）或 daily（每天同一时刻）",
+                ),
+                ("result", "string", "仅 done：一句话结果"),
+                ("error", "string", "仅 fail：卡在哪"),
             ],
         );
     }
@@ -1488,6 +1549,125 @@ fn schedule_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     ToolOutcome::ok(Val::from_json(&payload))
 }
 
+/// `plans`：她自己的安排。
+///
+/// 与 `scheduled_tasks` 的分工：那张表改的是「每天固定跑的后台任务」，这张表是
+/// 「额外冒出来的一件事」。两条路最终都走 `background_once` 的 60s tick。
+fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+    let key = match auth(host, args, true) {
+        Ok(key) => key,
+        Err(err) => return err,
+    };
+    if !host.owner_private(&key) {
+        return ToolOutcome::err("自己的安排只能在主人私聊里排：到点叫醒你的回合也在那里");
+    }
+    let action = args.get("action").to_string_or_empty();
+    let action = action.trim().to_string();
+    if action == "add" {
+        if crate::plan::active_count(&host.plans) >= crate::plan::MAX_ACTIVE {
+            return ToolOutcome::err(format!(
+                "挂着的安排已经有 {} 条了，先做完或取消一些再排",
+                crate::plan::MAX_ACTIVE
+            ));
+        }
+        let row = match crate::plan::build_row(args, &key, now) {
+            Ok(row) => row,
+            Err(error) => return ToolOutcome::err(error),
+        };
+        let view = crate::plan::view_row(&row);
+        let due = row.get("dueAt").to_number();
+        host.plans.push(row);
+        host.plans_dirty = true;
+        let payload = serde_json::json!({
+            "message": format!(
+                "排好了：{} 做「{}」。到点会叫醒你；做完调 plans done，验证不过会打回重试。",
+                crate::schedule::stamp(due),
+                view["title"]
+            ),
+            "plan": view,
+        });
+        return ToolOutcome::ok(Val::from_json(&payload));
+    }
+    if action == "list" {
+        let view: Vec<serde_json::Value> = host.plans.iter().map(crate::plan::view_row).collect();
+        let message = if view.is_empty() {
+            "现在没有安排。"
+        } else {
+            "这些是现在的安排（含已经结束的历史）；status=blocked 的要处理或跟主人说。"
+        };
+        let payload = serde_json::json!({ "message": message, "plans": view });
+        return ToolOutcome::ok(Val::from_json(&payload));
+    }
+    let id = args.get("planId").to_string_or_empty();
+    let Some(index) = crate::plan::find(&host.plans, &id) else {
+        return ToolOutcome::err(format!("没有这个安排：{id}（先 plans list 看 id）"));
+    };
+    let message = match action.as_str() {
+        "done" => {
+            let result = args.get("result").to_string_or_empty();
+            let next = host
+                .plans
+                .get_mut(index)
+                .and_then(|plan| crate::plan::done(plan, now, &result));
+            match next {
+                Some(next) => format!(
+                    "这条做完了；每天重复，下一次是 {}。",
+                    crate::schedule::stamp(next)
+                ),
+                None => "这条做完了。".to_string(),
+            }
+        }
+        "fail" => {
+            let error = args.get("error").to_string_or_empty();
+            if let Some(plan) = host.plans.get_mut(index) {
+                crate::plan::fail(plan, now, &error);
+            }
+            "记下了：这条做不成（不会再自动重试；要重来用 reschedule）。".to_string()
+        }
+        "reschedule" => {
+            let due = match crate::plan::parse_due(args, now) {
+                Ok(due) => due,
+                Err(error) => return ToolOutcome::err(error),
+            };
+            if let Some(plan) = host.plans.get_mut(index) {
+                crate::plan::reschedule(plan, now, due);
+            }
+            format!("改到 {} 了。", crate::schedule::stamp(due))
+        }
+        "pause" => {
+            if let Some(plan) = host.plans.get_mut(index) {
+                crate::plan::pause(plan, now);
+            }
+            "这条先暂停了；要恢复用 resume。".to_string()
+        }
+        "resume" => {
+            if let Some(plan) = host.plans.get_mut(index) {
+                crate::plan::resume(plan, now);
+            }
+            "这条恢复排队了。".to_string()
+        }
+        "cancel" => {
+            if let Some(plan) = host.plans.get_mut(index) {
+                crate::plan::cancel(plan, now);
+            }
+            "这条取消了。".to_string()
+        }
+        other => {
+            return ToolOutcome::err(format!(
+                "action 不认识：{other}（add / list / done / fail / reschedule / pause / resume / cancel）"
+            ));
+        }
+    };
+    host.plans_dirty = true;
+    let view = host
+        .plans
+        .get(index)
+        .map(crate::plan::view_row)
+        .unwrap_or(serde_json::Value::Null);
+    let payload = serde_json::json!({ "message": message, "plan": view });
+    ToolOutcome::ok(Val::from_json(&payload))
+}
+
 fn apply_schedule_action(host: &mut Host, args: &Val, now: f64) -> Result<String, ToolOutcome> {
     let action = args.get("action").to_string_or_empty();
     let action = action.trim();
@@ -2473,6 +2653,7 @@ async fn dispatch<Q: QqPort>(
         "qq_report_feedback" => feedback(host, &args, now),
         "qq_set_reminder" => set_reminder(host, &args, now),
         crate::schedule::SCHEDULE_TOOL => schedule_tool(host, &args, now),
+        crate::plan::PLAN_TOOL => plans_tool(host, &args, now),
         crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         "ask_user_question" => ask_user(host, qq, &args, now).await,
@@ -10355,5 +10536,112 @@ mod call_mode_tests {
             required.contains(&"code"),
             "填验证码必须要求 code，否则模型会空调用"
         );
+    }
+
+    /// `plans`：她自己的安排。必须进 schema、进白名单、只在主人私聊里可用，
+    /// 而且 task 没有验证命令时必须拒绝——否则「做完」没有判据。
+    #[test]
+    fn plans_tool_is_owner_only_and_requires_a_verifiable_task() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        assert!(crate::allowlist::is_allowed(crate::plan::PLAN_TOOL));
+        assert!(
+            super::tool_specs()
+                .iter()
+                .any(|spec| spec["function"]["name"] == crate::plan::PLAN_TOOL),
+            "工具必须进 schema，否则她根本看不到它"
+        );
+        let call = |host: &mut Host, value: serde_json::Value| {
+            plans_tool(host, &Val::from_json(&value), now)
+        };
+        // 群聊里不能排自己的事：到点叫醒她的回合在主人私聊。
+        let refused = call(
+            &mut host,
+            serde_json::json!({
+                "key": "group:42", "token": "owner-token", "action": "add",
+                "title": "t", "goal": "g", "dueInMinutes": 30, "verify": "true"
+            }),
+        );
+        assert!(refused.is_error, "{:?}", refused.value);
+        // 没有验证命令的 task 不算安排。
+        let no_verify = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "add",
+                "title": "t", "goal": "g", "dueInMinutes": 30
+            }),
+        );
+        assert!(no_verify.is_error, "{:?}", no_verify.value);
+        assert!(host.plans.is_empty());
+
+        let added = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "add",
+                "title": "跑一遍 plan 用例", "goal": "确认没弄坏既有调度",
+                "dueInMinutes": 30, "verify": "cargo test -p surf plan"
+            }),
+        );
+        assert!(!added.is_error, "{:?}", added.value);
+        assert_eq!(host.plans.len(), 1);
+        assert!(host.plans_dirty);
+        let id = added.value.get("plan").get("id").to_string_or_empty();
+        assert!(id.starts_with("plan-"), "{id}");
+
+        let listed = call(
+            &mut host,
+            serde_json::json!({"key": "private:7", "token": "owner-token", "action": "list"}),
+        );
+        assert_eq!(
+            listed.value.get("plans").as_array().map(|rows| rows.len()),
+            Some(1)
+        );
+
+        let done = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "done",
+                "planId": id, "result": "跑过了"
+            }),
+        );
+        assert!(!done.is_error, "{:?}", done.value);
+        assert_eq!(host.plans[0].get("status").as_str(), Some("done"));
+    }
+
+    #[test]
+    fn plans_tool_reschedules_and_cancels() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        let call = |host: &mut Host, value: serde_json::Value| {
+            plans_tool(host, &Val::from_json(&value), now)
+        };
+        let added = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "add",
+                "title": "t", "goal": "g", "dueInMinutes": 30, "verify": "true"
+            }),
+        );
+        let id = added.value.get("plan").get("id").to_string_or_empty();
+        let moved = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "reschedule",
+                "planId": id, "dueInMinutes": 90
+            }),
+        );
+        assert!(!moved.is_error, "{:?}", moved.value);
+        assert_eq!(
+            host.plans[0].get("dueAt").to_number(),
+            now + 90.0 * 60_000.0
+        );
+        let cancelled = call(
+            &mut host,
+            serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "cancel", "planId": id
+            }),
+        );
+        assert!(!cancelled.is_error, "{:?}", cancelled.value);
+        assert_eq!(host.plans[0].get("status").as_str(), Some("cancelled"));
     }
 }
