@@ -96,13 +96,15 @@ impl Session {
         host.group_speakers = load_group_speakers(&pool).await?;
         host.plans = super::plan::load(&pool).await?;
         host.greeting_sent_date = load_greeting_date(&pool).await?;
-        host.schedules = super::schedule::load(&pool).await?;
+        host.schedules = crate::schedule::book_from_rows(&host.plans);
         Ok(Self { host, pool, memory })
     }
 
     /// Persist purpose state, reminder receipts, greeting date, and slang rows
     /// touched by a background pass.
     pub async fn save_background(&mut self) -> Result<(), sqlx_core::Error> {
+        // routine 行先于 plans 落库：它们本身就是 plans 的一部分。
+        self.save_schedules().await?;
         if self.host.purpose_dirty {
             save_purpose(
                 &self.pool,
@@ -129,17 +131,37 @@ impl Session {
             save_slang(&self.pool, &self.host.slang_entries).await?;
             self.host.slang_dirty = false;
         }
-        self.save_schedules().await?;
         Ok(())
     }
 
-    /// 只写定时任务覆盖。后台回合（比如续火花）改了一次性时刻之后单独落库，
-    /// 不必顺带把无关的 purpose/reminder 行也写一遍。
+    /// 把内存里的 routine 覆盖书投影成 `surf_plans` 的两行。
+    ///
+    /// 这两行是**唯一持久化位置**：`scheduled_tasks` 改完书之后由这里落库，
+    /// 启动时用 [`crate::schedule::book_from_rows`] 还原。owner 还没解析出来
+    /// （启动早期）时保留 `dirty`，等下一拍再写。
     pub async fn save_schedules(&mut self) -> Result<(), sqlx_core::Error> {
-        if self.host.schedules_dirty {
-            super::schedule::store(&self.pool, &self.host.schedules).await?;
-            self.host.schedules_dirty = false;
+        let owner = self.host.cfg.owner_qq.trim().to_string();
+        if owner.is_empty() {
+            return Ok(());
         }
+        let has_rows = self.host.plans.iter().any(crate::plan::is_routine);
+        if !self.host.schedules_dirty && has_rows {
+            return Ok(());
+        }
+        let now = now_fallback();
+        let key = format!("private:{owner}");
+        let rows = crate::schedule::routine_rows(
+            &self.host.schedules,
+            &key,
+            &self.host.cfg.greeting_hhmm,
+            now,
+        );
+        self.host
+            .plans
+            .retain(|plan| !crate::plan::is_routine(plan));
+        self.host.plans.extend(rows);
+        self.host.plans_dirty = true;
+        self.host.schedules_dirty = false;
         Ok(())
     }
 
@@ -627,6 +649,8 @@ impl Session {
             save_stickers(&self.pool, &self.host.stickers).await?;
             self.host.stickers_dirty = false;
         }
+        // 回合里改过 routine 覆盖（`scheduled_tasks`）就先投影再落盘。
+        self.save_schedules().await?;
         if self.host.plans_dirty {
             super::plan::store(&self.pool, &self.host.plans).await?;
             self.host.plans_dirty = false;

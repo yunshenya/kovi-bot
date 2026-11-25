@@ -39,6 +39,9 @@ pub const KIND_TASK: &str = "task";
 pub const KIND_REMINDER: &str = "reminder";
 /// 宿主投递进来的通知（工坊任务完成）：到点叫醒她，不需要判据。
 pub const KIND_WATCH: &str = "watch";
+/// 每天固定跑的后台动作（早安 / 抖音续火花）：只存它们的时刻覆盖与名单，
+/// 执行仍由各自的计划器负责。这张表是它们的**唯一持久化位置**。
+pub const KIND_ROUTINE: &str = "routine";
 
 pub const STATUS_PLANNED: &str = "planned";
 pub const STATUS_RUNNING: &str = "running";
@@ -148,7 +151,7 @@ fn in_quiet_hours(now: f64, limits: &Limits) -> bool {
 }
 
 /// `HH:MM` 在 `now` 之后的下一次本地时刻。
-fn next_daily_after(now: f64, hhmm: &str) -> Option<f64> {
+pub fn next_daily_at(now: f64, hhmm: &str) -> Option<f64> {
     let (hh, mm) = schedule::hhmm_parts(hhmm);
     let day = local(now).date_naive();
     let at = DEFAULT_TZ
@@ -192,7 +195,7 @@ fn parse_due_text(text: &str, now: f64) -> Result<f64, String> {
             "时间「{text}」看不懂：写成 \"YYYY-MM-DD HH:MM\" 或 \"HH:MM\"（如 18:30）"
         ));
     };
-    next_daily_after(now, &hhmm).ok_or_else(|| "算不出这个时刻".to_string())
+    next_daily_at(now, &hhmm).ok_or_else(|| "算不出这个时刻".to_string())
 }
 
 /// 解析 `dueAtMs` / `dueInMinutes` / `dueAt`。改期时也用它。
@@ -350,6 +353,43 @@ pub fn is_watch(plan: &Val) -> bool {
     plan.get("kind").as_str() == Some(KIND_WATCH)
 }
 
+pub fn is_routine(plan: &Val) -> bool {
+    plan.get("kind").as_str() == Some(KIND_ROUTINE)
+}
+
+/// 一条 routine 行：`payload.task` 标出是哪件每日动作，`payload.override`
+/// 放原 `surf_task_overrides` 的字段（每日时刻/一次性/名单/跳过/暂停）。
+pub fn routine_row(
+    task: &str,
+    title: &str,
+    key: &str,
+    due_at: f64,
+    payload: serde_json::Value,
+    now: f64,
+) -> Val {
+    Val::obj()
+        .with("id", format!("routine-{task}"))
+        .with("key", key)
+        .with("source", "system")
+        .with("kind", KIND_ROUTINE)
+        .with("title", title)
+        .with("goal", "")
+        .with("doneWhen", "")
+        .with("verify", "")
+        .with("dueAt", due_at)
+        .with("repeatKind", REPEAT_DAILY)
+        .with("repeatHhmm", "")
+        .with("status", STATUS_PLANNED)
+        .with("attempts", 0.0)
+        .with("lastError", "")
+        .with("lastResult", "")
+        .with("payload", Val::from_json(&payload))
+        .with("createdAt", now)
+        .with("updatedAt", now)
+        .with("startedAt", 0.0)
+        .with("finishedAt", 0.0)
+}
+
 /// 工坊通知是「告诉过她就够了」：她没回执也按已处理结束，不像 task 那样重试。
 pub fn watch_handled(plan: &mut Val, now: f64) {
     plan.set("status", Val::str(STATUS_DONE));
@@ -393,7 +433,7 @@ pub fn reminder_delivered(plan: &mut Val, now: f64) {
     plan.set("updatedAt", Val::Num(now));
     if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY) {
         let hhmm = plan.get("repeatHhmm").to_string_or_empty();
-        if let Some(next) = next_daily_after(now, &hhmm) {
+        if let Some(next) = next_daily_at(now, &hhmm) {
             plan.set("status", Val::str(STATUS_PLANNED));
             plan.set("dueAt", Val::Num(next));
             plan.set("attempts", Val::Num(0.0));
@@ -450,8 +490,8 @@ pub fn next_task(plans: &[Val], now: f64, limits: &Limits) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, plan)| status_of(plan) == STATUS_PLANNED)
-        // 提醒只发消息、不叫醒模型；别让一条挂着没发出去的提醒被当成任务唤醒。
-        .filter(|(_, plan)| !is_reminder(plan))
+        // 提醒只发消息、routine 由各自的计划器跑；它们都不能被当成任务唤醒。
+        .filter(|(_, plan)| !is_reminder(plan) && !is_routine(plan))
         .filter(|(_, plan)| {
             let due = plan.get("dueAt").to_number();
             due > 0.0 && due <= now
@@ -587,7 +627,7 @@ pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcom
         // 验证没过就还得重做这一天，所以不能在她回执时就提前滚走。
         if plan.get("repeatKind").as_str() == Some(REPEAT_DAILY) {
             let hhmm = plan.get("repeatHhmm").to_string_or_empty();
-            if let Some(next) = next_daily_after(now, &hhmm) {
+            if let Some(next) = next_daily_at(now, &hhmm) {
                 plan.set("status", Val::str(STATUS_PLANNED));
                 plan.set("dueAt", Val::Num(next));
                 plan.set("attempts", Val::Num(0.0));
@@ -1024,5 +1064,14 @@ mod tests {
         watch_handled(&mut plan, now + 60_000.0);
         assert_eq!(status_of(&plan), STATUS_DONE);
         assert_eq!(plan.get("lastResult").as_str(), Some("已通知"));
+    }
+
+    #[test]
+    fn a_routine_row_is_never_picked_as_a_task() {
+        let limits = Limits::default();
+        let noon = at(12, 0);
+        let mut routine = row(STATUS_PLANNED, noon - 1_000.0, "system", 0.0);
+        routine.set("kind", Val::str(KIND_ROUTINE));
+        assert_eq!(next_task(&[routine], noon, &limits), None);
     }
 }

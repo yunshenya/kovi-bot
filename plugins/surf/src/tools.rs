@@ -1533,7 +1533,7 @@ async fn spark_tool<Q: QqPort>(
 /// `scheduled_tasks`：查/改早安与抖音续火花的定时任务。
 ///
 /// 只做三件事：改每日时刻、改某一天的一次性时刻、改续火花的自动发送名单。
-/// 覆盖存在 `Host::schedules` 里，由会话 flush 落 `surf_task_overrides`；
+/// 覆盖存在 `Host::schedules` 里，flush 时投影成 `surf_plans` 的 routine 行；
 /// 不碰配置文件，所以不需要重启、也不会把运维写的注释冲掉。
 fn schedule_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let key = match auth(host, args, true) {

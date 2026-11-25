@@ -1,6 +1,6 @@
 # 自我调度：她自己的一份安排（`plans`）
 
-> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task`/提醒已上线（`6a337865`），工坊通知已并进（待发布）
+> **状态：** 现状 · 2026-11-25 · 一张表 + 一个 60s tick；`task`/提醒已上线（`6a337865`），工坊通知与 routine 已并进（待发布）
 
 **这份文档回答什么：** 她怎么给自己排事、到点怎么被叫醒、怎么算做完、出问题
 看哪里。契约以 `plugins/surf/src/plan.rs`、`plugins/surf/src/pg/plan.rs` 与
@@ -16,7 +16,7 @@
 
 | 机制 | 管什么 | 存储 |
 |---|---|---|
-| `scheduled_tasks`（早安 / 续火花） | 每天固定的两个后台动作，时刻与名单可改 | `surf_task_overrides` |
+| `scheduled_tasks`（早安 / 续火花） | 每天固定的两个后台动作，时刻与名单可改（执行仍由各自计划器，覆盖存在 `kind=routine` 行里） | `surf_plans` |
 | `qq_set_reminder` | 到点发一句话（提醒，不花模型；已并进 `plans`，`kind=reminder`） | `surf_plans` |
 | 工坊后台任务 | 长任务跑完 → 落一条 `kind=watch` 的 plan，由 tick 叫醒她（`runtime/workshop-watch/*.json` 仍然登记待办的 job） | `surf_plans` |
 | **`plans`** | **她自己排的「到点做一件事」，带可执行判据** | **`surf_plans`** |
@@ -32,7 +32,7 @@
 |---|---|
 | `id` / `key` | `plan-<uuid>`；在哪个会话做、向谁交代（`task` 固定主人私聊） |
 | `source` | `self`（她自己排的）/ `owner` / `system` |
-| `kind` | `task`（到点叫醒她去做，必须带 `verify`）/ `reminder`（到点直接发 `goal`，不叫醒模型）/ `watch`（宿主投递的通知，叫醒她但不要求判据） |
+| `kind` | `task`（到点叫醒她去做，必须带 `verify`）/ `reminder`（到点直接发 `goal`，不叫醒模型）/ `watch`（宿主投递的通知，叫醒她但不要求判据）/ `routine`（早安/续火花的时刻覆盖，执行仍由各自计划器） |
 | `title` / `goal` | 一句话标题；到点时给她的完整指令 |
 | `done_when` | 自然语言判据（给她看的，不是机器判据） |
 | `verify` | **可执行判据**：一条命令，退出码 0 才算通过 |
@@ -56,6 +56,11 @@ planned --到点--> running --plans done--> done
   而是落一条 watch plan，由 tick 统一唤醒（≤60 s）。首轮对话允许她调用工具时
   一样；**没有回执就按「已通知」收尾**，不像 `task` 那样重试——通知送到就够了。
   该拍没叫醒（会话正忙）仍然只推迟、不算失败。
+- **routine**（`kind=routine`，两行固定 id `routine-morning_greeting` /
+  `routine-douyin_spark`）：`payload` 存原来 `surf_task_overrides` 的那几个字段
+  （每日时刻 / 一次性 / 名单 / 跳过 / 暂停）。启动时由这两行还原内存里的
+  `ScheduleBook`，`scheduled_tasks` 改完覆盖后投影回这两行——`surf_task_overrides`
+  已经不再读写。tick 和计划器照旧，routine 行不会被当成 task 唤醒。
 - `paused` / `cancelled` 是人工闸门；`blocked` 需要她（或主人）处理。
 - `daily` 的条目在**验证通过**之后才滚到第二天的同一时刻，`attempts` 归零；
   验证没过就还在当天重试（先滚走会丢掉这一天的重做机会）。
@@ -106,9 +111,9 @@ planned --到点--> running --plans done--> done
 
 ## 6. 还没做
 
-- 早安 / 续火花仍走 `surf_task_overrides` + 各自的计划器（同一个 tick，两套账）；
-  它们有追发、重试、名单这些专属逻辑，迁移收益大、风险也最大，放最后。
-- `surf_reminders` 表已经没有读写（提醒全部走 `surf_plans`）；表本身留着，
-  等一次带批准的删除迁移，不要顺手 `DROP`。
 - 后台面板上的「她今天在做什么」视图。
-- 提醒与工坊通知的迁移尚未发布。
+- `surf_reminders` 与 `surf_task_overrides` 两张表已经没有读写（前者并入提醒、
+  后者并入 routine 行）；表本身留着，等一次带批准的删除迁移，不要顺手 `DROP`。
+- 原 `surf_task_overrides` 里的数据没有自动迁移：本机与生产上都是 0 行，所以
+  这次直接换了存储；有数据的部署需要先手工搬进 routine 行。
+- 提醒 / 工坊通知 / routine 的迁移尚未发布。

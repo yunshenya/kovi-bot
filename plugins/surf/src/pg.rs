@@ -10,7 +10,6 @@
 pub mod memory;
 pub mod memory_deep;
 pub mod plan;
-pub mod schedule;
 pub mod session;
 pub mod spark;
 pub mod stamps;

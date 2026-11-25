@@ -454,6 +454,92 @@ pub fn stamp(ms: f64) -> String {
     local_at(ms).format("%m-%d %H:%M").to_string()
 }
 
+/// 把当前的 schedule book 投影成 `surf_plans` 里的两行 routine。
+///
+/// 这张表是它们的**唯一持久化位置**（`surf_task_overrides` 只作为历史存在）。
+/// `due_at` 只是给她看的「下一次大概什么时候」；真正触发仍由各自计划器判断，
+/// 所以这里算错时间不会导致漏发或多发。
+pub fn routine_rows(
+    book: &ScheduleBook,
+    owner_key: &str,
+    greeting_hhmm: &str,
+    now: f64,
+) -> Vec<crate::js::Val> {
+    let mut rows = Vec::new();
+    let greeting = next_run(book, GREETING_TASK, greeting_hhmm, now);
+    rows.push(crate::plan::routine_row(
+        GREETING_TASK,
+        task_title(GREETING_TASK),
+        owner_key,
+        greeting,
+        routine_payload(book, GREETING_TASK),
+        now,
+    ));
+    // 续火花即使 sidecar 没装也要留一行：否则它之前的覆盖会在下一次落库时丢掉。
+    // 这里的 hhmm 只用于展示「下次大概几点」，真正执行仍读配置。
+    let spark_hhmm = crate::spark::provider()
+        .map(|provider| provider.plan_hint().hhmm)
+        .filter(|hhmm| !hhmm.trim().is_empty())
+        .unwrap_or_else(|| "22:00".to_string());
+    let spark = next_run(book, SPARK_TASK, &spark_hhmm, now);
+    rows.push(crate::plan::routine_row(
+        SPARK_TASK,
+        task_title(SPARK_TASK),
+        owner_key,
+        spark,
+        routine_payload(book, SPARK_TASK),
+        now,
+    ));
+    rows
+}
+
+fn routine_payload(book: &ScheduleBook, task: &str) -> serde_json::Value {
+    let item = book.entry(task).cloned().unwrap_or_default();
+    serde_json::json!({ "task": task, "override": item })
+}
+
+fn next_run(book: &ScheduleBook, task: &str, base_hhmm: &str, now: f64) -> f64 {
+    let once = book.one_off(task);
+    if once > now {
+        return once;
+    }
+    let hhmm = book.daily_hhmm(task, base_hhmm);
+    crate::plan::next_daily_at(now, &hhmm).unwrap_or(0.0)
+}
+
+/// 从 `surf_plans` 的 routine 行还原出内存里的 schedule book。坏行跳过并告警。
+pub fn book_from_rows(rows: &[crate::js::Val]) -> ScheduleBook {
+    let mut book = ScheduleBook::default();
+    for row in rows {
+        if row.get("kind").as_str() != Some(crate::plan::KIND_ROUTINE) {
+            continue;
+        }
+        let payload = row.get("payload");
+        let Some(task) = payload.get("task").as_str() else {
+            tracing::warn!(
+                "surf: routine 行缺少 task，忽略 id={}",
+                row.get("id").to_string_or_empty()
+            );
+            continue;
+        };
+        if !is_task(task) {
+            tracing::warn!("surf: 忽略未知 routine task={task}");
+            continue;
+        }
+        let override_val = payload.get("override");
+        if override_val.is_nullish() {
+            continue;
+        }
+        match serde_json::from_value::<TaskOverride>(override_val.to_json()) {
+            Ok(item) => {
+                book.tasks.insert(task.to_string(), item);
+            }
+            Err(error) => tracing::warn!("surf: routine {task} 的 override 解析失败: {error}"),
+        }
+    }
+    book
+}
+
 /// 定时任务的常驻说明。
 ///
 /// 为什么必须写进提示词：工具 schema 只说「有这个动作」，不告诉她「早安和
@@ -661,5 +747,32 @@ mod tests {
             !line.contains("20:00–23:00"),
             "别把时段写成规则表，让她按当天的情况判断：{line}"
         );
+    }
+
+    #[test]
+    fn routine_rows_round_trip_through_their_payload() {
+        let now = at(24, 14, 0);
+        let mut book = ScheduleBook::default();
+        book.set_daily(SPARK_TASK, "9:05").expect("daily");
+        book.set_pause_until(GREETING_TASK, 1_797_000_000_000.0);
+        let rows = routine_rows(&book, "private:1", "08:00", now);
+        assert_eq!(rows.len(), 2, "早安和续火花各一行");
+        assert_eq!(rows[0].get("id").as_str(), Some("routine-morning_greeting"));
+        assert_eq!(rows[1].get("id").as_str(), Some("routine-douyin_spark"));
+        let loaded = book_from_rows(&rows);
+        assert_eq!(loaded.daily_hhmm(SPARK_TASK, "22:00"), "09:05");
+        assert_eq!(loaded.paused_until(GREETING_TASK), 1_797_000_000_000.0);
+        assert!(loaded.daily_overridden(SPARK_TASK));
+    }
+
+    #[test]
+    fn a_broken_routine_row_is_skipped_instead_of_killing_the_book() {
+        let rows = vec![
+            crate::js::Val::obj()
+                .with("kind", crate::plan::KIND_ROUTINE)
+                .with("payload", crate::js::Val::obj().with("task", "nope")),
+        ];
+        let book = book_from_rows(&rows);
+        assert_eq!(book, ScheduleBook::default());
     }
 }
