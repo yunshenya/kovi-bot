@@ -1608,6 +1608,13 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     let Some(index) = crate::plan::find(&host.plans, &id) else {
         return ToolOutcome::err(format!("没有这个安排：{id}（先 plans list 看 id）"));
     };
+    // 早安/续火花是每日固定动作，覆盖只存在 routine 行的 payload 里；用 plans
+    // 改它们只会改到展示行、改不到真正执行的书。挡在这里，指回 scheduled_tasks。
+    if host.plans.get(index).is_some_and(crate::plan::is_routine) {
+        return ToolOutcome::err(
+            "早安/续火花不是待办：改时刻用 scheduled_tasks 的 set_daily / set_once / skip / pause / resume",
+        );
+    }
     let message = match action.as_str() {
         "done" => {
             let result = args.get("result").to_string_or_empty();
@@ -10630,5 +10637,47 @@ mod call_mode_tests {
         );
         assert!(!cancelled.is_error, "{:?}", cancelled.value);
         assert_eq!(host.plans[0].get("status").as_str(), Some("cancelled"));
+    }
+
+    #[test]
+    fn plans_tool_refuses_to_edit_daily_routines() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        host.plans.push(
+            Val::obj()
+                .with("id", "routine-morning_greeting")
+                .with("key", "private:7")
+                .with("source", "system")
+                .with("kind", "routine")
+                .with("title", "早安")
+                .with("goal", "")
+                .with("doneWhen", "")
+                .with("verify", "")
+                .with("dueAt", now + 3_600_000.0)
+                .with("repeatKind", "daily")
+                .with("repeatHhmm", "08:00")
+                .with("status", "planned")
+                .with("attempts", 0.0)
+                .with("lastError", "")
+                .with("lastResult", "")
+                .with("createdAt", now)
+                .with("updatedAt", now)
+                .with("startedAt", 0.0)
+                .with("finishedAt", 0.0),
+        );
+        let outcome = plans_tool(
+            &mut host,
+            &Val::from_json(&serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "reschedule",
+                "planId": "routine-morning_greeting", "dueInMinutes": 30
+            })),
+            now,
+        );
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(
+            host.plans[0].get("dueAt").to_number(),
+            now + 3_600_000.0,
+            "routine 行不能被她用 plans 改"
+        );
     }
 }
