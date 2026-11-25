@@ -48,7 +48,8 @@ planned --到点--> running --plans done--> done
 ```
 
 - `paused` / `cancelled` 是人工闸门；`blocked` 需要她（或主人）处理。
-- `daily` 的条目在 `plans done` 之后自动滚到第二天的同一时刻，`attempts` 归零。
+- `daily` 的条目在**验证通过**之后才滚到第二天的同一时刻，`attempts` 归零；
+  验证没过就还在当天重试（先滚走会丢掉这一天的重做机会）。
 
 ## 3. 一次闭环
 
@@ -56,7 +57,8 @@ planned --到点--> running --plans done--> done
    `verify`。**没有 `verify` 的 `task` 会被拒绝**——没法用命令验证的事，用
    `qq_set_reminder` 提醒自己。
 2. `background_once` 每 60 秒扫一次：挑出最早到点的一条，先 `mark_running`
-   （`attempts + 1`），把提示词连同会话令牌交给 `DriveTurn` 叫醒她。
+   （`attempts + 1`），把提示词连同会话令牌交给 `DriveTurn` 叫醒她。这一拍要是
+   没真正开跑（会话正忙 / tick 关着），`attempts` 会还回去——没叫醒不算失败。
 3. 她在回合里用工具做事（读代码、`workshop_agent`、`computer_run`、查资料…），
    结束时调 `plans done`（附一句结果）或 `plans fail`（附卡点）。
 4. `finish_plan_turn` 落账：
