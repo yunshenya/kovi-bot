@@ -163,7 +163,13 @@ def check_code_refs(quiet: bool) -> list[str]:
         if not base.is_dir():
             continue
         for root, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in {"target", "node_modules", ".git"}]
+            # 跳过构建产物与虚拟环境：tools/ 下有个带 playwright 的 .venv，
+            # 它自带的 api.json 里出现的 docs/… 路径不是本仓库的引用。
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in {"target", "node_modules", ".git", ".venv", "venv", "__pycache__"}
+            ]
             for name in filenames:
                 if not name.endswith(CODE_SCAN_SUFFIXES):
                     continue
