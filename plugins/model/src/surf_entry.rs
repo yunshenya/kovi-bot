@@ -1773,10 +1773,68 @@ async fn sync_config_stamps(session: &surf::pg::session::Session) {
     }
 }
 
+/// 供应商不可用/恢复的告警去重：存「已经私聊通知过的那一段」的段号。
+///
+/// `None` = 当前没有待通知的故障段（一直可用，或恢复通知已经发过）。
+static ALERTED_OUTAGE_SEGMENT: StdMutex<Option<u64>> = StdMutex::new(None);
+
+/// 供应商可用性变化时私聊主人一次（不可用一次、恢复一次，同一段不重复）。
+///
+/// 为什么必须主动推送：2026-09-23 与 2026-11-26 两次模型账户余额耗尽，日志里都有
+/// `[ERROR] 模型供应商连续 3 次拒绝`、管理面板也一直报 `available: false`，
+/// 但两次都是隔了一两天才被发现的——没人盯日志，也没人刷面板。故障通知只有落到
+/// 会看的地方（主人私聊）才算数，多打一行日志只会多淹一行。
+///
+/// 去重靠 [`crate::model::provider_health`] 的故障段号，不靠时间：熔断冷却会抖动，
+/// 时间口径会在同一个故障里重复发消息。
+async fn notify_provider_outage(bot: &RuntimeBot) {
+    let outage = crate::model::provider_health::outage();
+    let message = {
+        let mut alerted = ALERTED_OUTAGE_SEGMENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (&outage, *alerted) {
+            // 同一段里已经通知过：静默。
+            (Some(outage), Some(segment)) if segment == outage.segment => return,
+            (Some(outage), _) => {
+                *alerted = Some(outage.segment);
+                format!(
+                    "【模型告警】{}。\n\n这类错误通常是账户余额不足（HTTP 402），充值后会自动恢复，不需要重启。",
+                    outage.summary()
+                )
+            }
+            (None, Some(_)) => {
+                *alerted = None;
+                "【模型恢复】外部对话模型已恢复：一次成功的调用已经接上，之前被挡下的回合会陆续重跑。"
+                    .to_owned()
+            }
+            (None, None) => return,
+        }
+    };
+    // 取主人 QQ 可能是一条网络查询，只有真要发消息时才查。
+    let Ok(admin) = bot.get_main_admin() else {
+        warn!("[health] 告警没能发出：取不到主人 QQ");
+        return;
+    };
+    match crate::surf_agent::raw_api(
+        bot,
+        "send_private_msg",
+        kovi::serde_json::json!({ "user_id": admin, "message": message }),
+    )
+    .await
+    {
+        Ok(_) => warn!("[health] 已私聊主人：{message}"),
+        Err(error) => warn!("[health] 告警私聊发送失败: {error}"),
+    }
+}
+
 async fn background_once(bot: Arc<RuntimeBot>) {
     if !surf_tick_open() {
         return;
     }
+    // 模型不可用的通知排在最前面：它不该依赖会话/PG 是否开得起来——恰恰是这类
+    // 全链路故障时，人最需要先收到消息。
+    notify_provider_outage(&bot).await;
     if !ensure_session(&bot).await {
         return;
     }
@@ -1957,7 +2015,14 @@ async fn background_once(bot: Arc<RuntimeBot>) {
     }
     // 深记忆蒸馏：先在锁内挑窗口，再放锁调模型，最后回锁写库。模型调用绝不
     // 占着 session 锁，否则一个慢请求会把整个群的入站都堵住。
-    let windows = {
+    //
+    // 供应商已判定不可用（终态拒绝 / 熔断中）时干脆不挑：这些窗口每一个都注定
+    // 被闸挡下，挑了只是把同样的失败再算一遍——2026-11-26 余额耗尽那次，每小时
+    // 88 轮"蒸馏"全是这么刷出来的，而且每一轮还会打三条"模型没调工具"的假警告。
+    // 恢复后 distill_due 会把积压的窗口照常挑出来，一条都不会漏。
+    let windows = if crate::model::provider_health::outage().is_some() {
+        Vec::new()
+    } else {
         let mut slot = session_slot().lock().await;
         slot.as_mut()
             .map(|session| {

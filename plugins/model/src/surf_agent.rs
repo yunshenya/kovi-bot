@@ -769,7 +769,11 @@ fn send_chain() -> &'static Mutex<()> {
     CHAIN.get_or_init(|| Mutex::new(()))
 }
 
-async fn raw_api(bot: &RuntimeBot, action: &str, params: Value) -> Result<Value, String> {
+pub(crate) async fn raw_api(
+    bot: &RuntimeBot,
+    action: &str,
+    params: Value,
+) -> Result<Value, String> {
     let (response_tx, response_rx) = oneshot::channel();
     let request = SendApi::new(action, params);
     match kovi::tokio::time::timeout(

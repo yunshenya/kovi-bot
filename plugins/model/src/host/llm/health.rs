@@ -84,6 +84,11 @@ pub(crate) struct ProviderOutage {
     pub(crate) last_at: DateTime<Local>,
     /// 这一段里被熔断挡下、**根本没有出网**的调用次数。
     pub(crate) suppressed: u64,
+    /// 故障段序号：每进入一段新的不可用就加一，一次成功不归零。
+    ///
+    /// 给需要「这一段已经通知过人了」的消费方用（余额告警）：它们按 60 秒的节奏
+    /// 轮询，没有段号就只能靠时间去猜，而时间猜法在冷却抖动时会重复发消息。
+    pub(crate) segment: u64,
 }
 
 impl ProviderOutage {
@@ -124,6 +129,8 @@ struct State {
     probing_until: Option<Instant>,
     suppressed: u64,
     last_suppressed_log: Option<Instant>,
+    /// 故障段序号；见 [`ProviderOutage::segment`]。
+    segment: u64,
 }
 
 impl Default for State {
@@ -139,6 +146,7 @@ impl Default for State {
             probing_until: None,
             suppressed: 0,
             last_suppressed_log: None,
+            segment: 0,
         }
     }
 }
@@ -225,6 +233,11 @@ pub(crate) fn record_terminal_failure(status: u16, detail: &str) -> bool {
         return already_reported;
     }
     // 认定不可用：开闸（挡下后续调用），并把冷却翻倍备用。
+    // 刚跨过门槛的那一下才是"新的一段"：告警按段去重，段号只在这里推进，
+    // 后续同一段的失败不会让它变，于是消费方不会重复通知。
+    if state.streak == OUTAGE_STREAK {
+        state.segment = state.segment.saturating_add(1);
+    }
     let cooldown_secs = state.cooldown.as_secs();
     state.open_until = Some(now + state.cooldown);
     state.cooldown = (state.cooldown * 2).min(BREAKER_MAX_COOLDOWN);
@@ -315,6 +328,7 @@ pub(crate) fn outage() -> Option<ProviderOutage> {
         since: state.since.unwrap_or_else(Local::now),
         last_at: state.last_at.unwrap_or_else(Local::now),
         suppressed: state.suppressed,
+        segment: state.segment,
     })
 }
 
@@ -425,6 +439,39 @@ mod tests {
             outage().expect("第二段").suppressed,
             0,
             "挡下的次数属于「刚刚结束的那一段」；不归零就没法归因"
+        );
+    }
+
+    /// 段号是告警去重的唯一依据：同一段只该让上层通知一次，断开后重新进入要换号。
+    ///
+    /// **变异对照**：把 `record_terminal_failure` 里的 `segment += 1` 去掉 ⇒ 第二段
+    /// 断言红（第二段仍报 1）；把它挪到"每次失败都加"⇒ 第一段不重复那句红。
+    #[test]
+    fn the_segment_number_changes_only_when_a_new_outage_begins() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        let first = outage().expect("第一段").segment;
+        assert_eq!(first, 1, "第一次进入不可用就是第 1 段");
+        // 同一段里继续失败、被挡下的调用都不该换段：换了上层就会重复通知。
+        for _ in 0..2 {
+            record_terminal_failure(402, "余额不足");
+            let _ = breaker_error();
+        }
+        assert_eq!(
+            outage().expect("仍在第一段").segment,
+            first,
+            "同一段里的后续失败不能推进段号，否则告警会重复发"
+        );
+        record_call_success();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        assert_eq!(
+            outage().expect("第二段").segment,
+            first + 1,
+            "恢复后再次不可用是新的一段，必须换号才能再通知一次"
         );
     }
 
