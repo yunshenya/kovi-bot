@@ -1773,10 +1773,11 @@ async fn sync_config_stamps(session: &surf::pg::session::Session) {
     }
 }
 
-/// 供应商不可用/恢复的告警去重：存「已经私聊通知过的那一段」的段号。
+/// 供应商告警的去重状态：`(已通知的故障段号, 已通知时的真·恢复次数)`。
 ///
-/// `None` = 当前没有待通知的故障段（一直可用，或恢复通知已经发过）。
-static ALERTED_OUTAGE_SEGMENT: StdMutex<Option<u64>> = StdMutex::new(None);
+/// 两个字段都要：只看段号会让 reload（`reset_state` 把 streak 清零、`outage()`
+/// 变回 `None`）被误当成"已恢复"；只看恢复次数则无法区分"同一段里的第二次 tick"。
+static ALERTED_OUTAGE: StdMutex<(Option<u64>, u64)> = StdMutex::new((None, 0));
 
 /// 供应商可用性变化时私聊主人一次（不可用一次、恢复一次，同一段不重复）。
 ///
@@ -1789,26 +1790,36 @@ static ALERTED_OUTAGE_SEGMENT: StdMutex<Option<u64>> = StdMutex::new(None);
 /// 时间口径会在同一个故障里重复发消息。
 async fn notify_provider_outage(bot: &RuntimeBot) {
     let outage = crate::model::provider_health::outage();
+    // 恢复只能由「真的成功过一次」推进，不能由「当前看起来可用」推断：
+    // config reload 会把 streak 清零，那一刻 outage() 也是 None，但它不是恢复。
+    let recovered = crate::model::provider_health::recovered_seq();
     let message = {
-        let mut alerted = ALERTED_OUTAGE_SEGMENT
+        let mut alerted = ALERTED_OUTAGE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match (&outage, *alerted) {
-            // 同一段里已经通知过：静默。
-            (Some(outage), Some(segment)) if segment == outage.segment => return,
+        let (alerted_segment, alerted_recovered) = *alerted;
+        match (&outage, alerted_segment) {
+            // 同一段里已经通知过，且之后没有真恢复：静默。
+            (Some(outage), Some(segment))
+                if segment == outage.segment && recovered == alerted_recovered =>
+            {
+                return;
+            }
             (Some(outage), _) => {
-                *alerted = Some(outage.segment);
+                *alerted = (Some(outage.segment), recovered);
                 format!(
                     "【模型告警】{}。\n\n这类错误通常是账户余额不足（HTTP 402），充值后会自动恢复，不需要重启。",
                     outage.summary()
                 )
             }
-            (None, Some(_)) => {
-                *alerted = None;
+            // 上次报过不可用，且此后真的成功过一次：这才叫恢复。
+            (None, Some(_)) if recovered > alerted_recovered => {
+                *alerted = (None, recovered);
                 "【模型恢复】外部对话模型已恢复：一次成功的调用已经接上，之前被挡下的回合会陆续重跑。"
                     .to_owned()
             }
-            (None, None) => return,
+            // 其余一律静默：包括「本来就没坏」与「reload 把状态清零」。
+            _ => return,
         }
     };
     // 取主人 QQ 可能是一条网络查询，只有真要发消息时才查。

@@ -25,6 +25,7 @@
 //! 出现过终态失败，就一直说到下一次成功为止——这正是运维需要的那句话。
 
 use chrono::{DateTime, Local};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tracing::info;
@@ -84,10 +85,13 @@ pub(crate) struct ProviderOutage {
     pub(crate) last_at: DateTime<Local>,
     /// 这一段里被熔断挡下、**根本没有出网**的调用次数。
     pub(crate) suppressed: u64,
-    /// 故障段序号：每进入一段新的不可用就加一，一次成功不归零。
+    /// 故障段序号：进程内单调递增，每进入一段新的不可用加一。
     ///
     /// 给需要「这一段已经通知过人了」的消费方用（余额告警）：它们按 60 秒的节奏
     /// 轮询，没有段号就只能靠时间去猜，而时间猜法在冷却抖动时会重复发消息。
+    ///
+    /// **不随 [`reset_state`] 归零**：reload 只是重置观察基线，不是恢复；归零会让
+    /// 下一段故障的编号与上一段重复，按段去重的告警就会沉默。
     pub(crate) segment: u64,
 }
 
@@ -129,8 +133,6 @@ struct State {
     probing_until: Option<Instant>,
     suppressed: u64,
     last_suppressed_log: Option<Instant>,
-    /// 故障段序号；见 [`ProviderOutage::segment`]。
-    segment: u64,
 }
 
 impl Default for State {
@@ -146,12 +148,18 @@ impl Default for State {
             probing_until: None,
             suppressed: 0,
             last_suppressed_log: None,
-            segment: 0,
         }
     }
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+/// 故障段号的单调计数器。
+///
+/// 与 `State` 分开：`reset_state()` 会清零 `State`（换号 / 改配置），但段号**不能
+/// 回退**——回退会让 reload 之后的下一段故障撞上上一段的编号，而告警正是按段号
+/// 去重的，撞号的结果是"新故障被当成通知过的旧故障"而沉默。
+static OUTAGE_SEGMENT: AtomicU64 = AtomicU64::new(0);
 
 fn lock() -> MutexGuard<'static, State> {
     STATE
@@ -204,8 +212,22 @@ pub(crate) fn record_call_success() {
     state.suppressed = 0;
     drop(state);
     if recovered {
+        RECOVERED_SEQ.fetch_add(1, Ordering::AcqRel);
         info!("模型供应商已恢复：此前连续失败 {failures} 次，现在一次成功调用已接上");
     }
+}
+
+/// 真·恢复次数：每次「从不可用转回可用」（一次成功调用）加一。
+///
+/// 与 [`State`] 分开是刻意的：[`reset_state`] 会清零整个 `State`（换号 / 改配置
+/// 后重置观察基线），那**不是**恢复，只是重新开始观察。恢复信号如果住在 `State`
+/// 里，一次 `POST /api/config/reload` 就会让看门狗误报「已恢复」——2026-11-28 在
+/// 余额仍然耗尽的情况下真的发生过一次。独立计数器只由真实成功推进。
+static RECOVERED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 当前的真·恢复次数；消费方用「是否比上次看到的大」判断恢复。
+pub(crate) fn recovered_seq() -> u64 {
+    RECOVERED_SEQ.load(Ordering::Acquire)
 }
 
 /// 记一次**终态**失败（HTTP 401/402/403 这类重试也不会变的上游拒绝）。
@@ -236,7 +258,7 @@ pub(crate) fn record_terminal_failure(status: u16, detail: &str) -> bool {
     // 刚跨过门槛的那一下才是"新的一段"：告警按段去重，段号只在这里推进，
     // 后续同一段的失败不会让它变，于是消费方不会重复通知。
     if state.streak == OUTAGE_STREAK {
-        state.segment = state.segment.saturating_add(1);
+        OUTAGE_SEGMENT.fetch_add(1, Ordering::AcqRel);
     }
     let cooldown_secs = state.cooldown.as_secs();
     state.open_until = Some(now + state.cooldown);
@@ -328,7 +350,7 @@ pub(crate) fn outage() -> Option<ProviderOutage> {
         since: state.since.unwrap_or_else(Local::now),
         last_at: state.last_at.unwrap_or_else(Local::now),
         suppressed: state.suppressed,
-        segment: state.segment,
+        segment: OUTAGE_SEGMENT.load(Ordering::Acquire),
     })
 }
 
@@ -444,7 +466,7 @@ mod tests {
 
     /// 段号是告警去重的唯一依据：同一段只该让上层通知一次，断开后重新进入要换号。
     ///
-    /// **变异对照**：把 `record_terminal_failure` 里的 `segment += 1` 去掉 ⇒ 第二段
+    /// **变异对照**：把 `record_terminal_failure` 里的段号自增去掉 ⇒ 第二段
     /// 断言红（第二段仍报 1）；把它挪到"每次失败都加"⇒ 第一段不重复那句红。
     #[test]
     fn the_segment_number_changes_only_when_a_new_outage_begins() {
@@ -453,7 +475,7 @@ mod tests {
             record_terminal_failure(402, "余额不足");
         }
         let first = outage().expect("第一段").segment;
-        assert_eq!(first, 1, "第一次进入不可用就是第 1 段");
+        assert!(first >= 1, "进入不可用就必须有段号（{first}）");
         // 同一段里继续失败、被挡下的调用都不该换段：换了上层就会重复通知。
         for _ in 0..2 {
             record_terminal_failure(402, "余额不足");
@@ -472,6 +494,59 @@ mod tests {
             outage().expect("第二段").segment,
             first + 1,
             "恢复后再次不可用是新的一段，必须换号才能再通知一次"
+        );
+    }
+
+    /// reload 不是恢复：`reset_state` 清零 streak 后 `outage()` 会变回 `None`，
+    /// 但供应商并没有好，恢复信号不能因此推进。
+    ///
+    /// 2026-11-28 真实发生过：余额仍然耗尽时执行了一次 `POST /api/config/reload`，
+    /// 看门狗当场给主人发了「模型已恢复」——而下一分钟就又是 402。
+    ///
+    /// **变异对照**：把 `recovered_seq` 改回读 `outage().is_none()` ⇒ 这条红。
+    #[test]
+    fn a_config_reload_is_not_a_recovery() {
+        let _guard = reset();
+        let before = recovered_seq();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        // 等价于 config::install() 里的 health::reset_state()
+        super::reset_state_unlocked();
+        assert!(outage().is_none(), "reload 之后观察基线清零");
+        assert_eq!(
+            recovered_seq(),
+            before,
+            "reload 只是重新开始观察，不是供应商恢复"
+        );
+
+        // 真的成功一次才推进恢复信号。
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        record_call_success();
+        assert_eq!(recovered_seq(), before + 1, "只有真实成功才能推进恢复计数");
+    }
+
+    /// 段号跨 reload 必须继续单调：撞号会让下一段故障被「按段去重」当成旧故障而沉默。
+    ///
+    /// **变异对照**：把段号放回 `State`（随 `reset_state` 归零）⇒ 这条红。
+    #[test]
+    fn segment_number_keeps_climbing_across_a_reload() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        let first = outage().expect("第一段").segment;
+        super::reset_state_unlocked();
+        assert!(outage().is_none());
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        assert_eq!(
+            outage().expect("第二段").segment,
+            first + 1,
+            "reload 之后的下一段必须是新号，否则新故障会被当成已通知过的旧段"
         );
     }
 
