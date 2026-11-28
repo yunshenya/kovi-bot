@@ -11,9 +11,9 @@ use surf::deep_memory::{
     DistillOutput, DistillWindow, ValidatedDistill, distill_system_prompt, distill_user_prompt,
     submit_tool_spec, validate,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
-use crate::host::llm::{complete_chat_vision, with_purpose};
+use crate::host::llm::{complete_chat_vision, is_model_error_response, with_purpose};
 
 const DISTILL_PURPOSE: &str = "surf_memory_distill";
 const DISTILL_MAX_TOKENS: u32 = 2048;
@@ -79,6 +79,19 @@ pub(crate) async fn extract(window: &DistillWindow) -> Option<DistillExtract> {
                     );
                 }
             }
+        } else if is_model_error_response(&payload.content) {
+            // 这次调用**本身**失败了（供应商终态拒绝如 402/401/403，或被熔断挡下），
+            // 与「模型回话了但没按约定调工具」是两件事：
+            //   - 后者是模型行为问题，值得提醒一次再看；
+            //   - 前者重试同一个终态错误也不会变，而且上游（provider_health）已经
+            //     按故障段报过一次了，这里再报就是把那条结论淹掉。
+            // 混在一起记会让 402 余额耗尽看起来像「模型不听话」：2026-11-26 那次
+            // 就是这样被记了一千六百多条假警告，排查方向直接跑偏。
+            debug!(
+                "surf 深记忆蒸馏未发起：模型调用失败（第 {} 次），本轮放弃",
+                attempt + 1
+            );
+            return None;
         } else if !payload.content.trim().is_empty() {
             warn!(
                 "surf 深记忆第 {} 次没有调用 submit_memory，改走提醒重试",
@@ -95,4 +108,118 @@ pub(crate) async fn extract(window: &DistillWindow) -> Option<DistillExtract> {
         window.scope_key
     );
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use surf::deep_memory::WindowMessage;
+
+    use super::{DistillWindow, extract};
+    use crate::host::llm::wire::MODEL_FAILURE_RESPONSE_PREFIX;
+    use crate::model::llm_mock::{MockPayload, with_mock_payload_model};
+
+    struct Restore(crate::config::ModelConfig);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = crate::config::install(self.0.clone());
+        }
+    }
+
+    fn window() -> DistillWindow {
+        DistillWindow {
+            scope_key: "group:1".to_owned(),
+            messages: (0..3)
+                .map(|index| WindowMessage {
+                    seq: i64::from(index) + 1,
+                    message_id: format!("m{index}"),
+                    sender: "甲".to_owned(),
+                    user_id: "10001".to_owned(),
+                    text: "随便聊一句".to_owned(),
+                    is_self: false,
+                    at: 1_700_000_000_000.0 + f64::from(index),
+                })
+                .collect(),
+            existing: Vec::new(),
+        }
+    }
+
+    fn install_test_config() {
+        let source = "[server_config]\nmodel_name = \"deepseek-flash\"\nrequires_auth = false\nenabled = true\nwire_api = \"chat_completions\"\n";
+        let config = crate::config::validate_candidate(source).expect("候选配置应合法");
+        crate::config::install(config).expect("应安装测试配置");
+    }
+
+    /// 终态失败（402 余额不足 / 熔断挡下）时只调一次模型，绝不把同一个终态错误再试一遍。
+    ///
+    /// 变异验证：把 `is_model_error_response` 那个分支拿掉，终态信封的正文非空，旧写法
+    /// 会把它当成"模型没调工具"再提醒一次 —— 模型因此被调两次，这条就红。
+    /// 402 期间每条蒸馏请求都这样白跑一遍，正是生产日志里一千六百多条假警告的来源。
+    #[test]
+    fn terminal_failure_is_not_retried_as_a_missing_tool_call() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let outcome = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async move {
+                install_test_config();
+                with_mock_payload_model(
+                    "deep memory terminal failure",
+                    move |_| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        MockPayload {
+                            content: format!(
+                                "{MODEL_FAILURE_RESPONSE_PREFIX}模型请求返回 HTTP 402 Payment Required: insufficient_balance_error"
+                            ),
+                            tool_calls: Vec::new(),
+                        }
+                    },
+                    async { extract(&window()).await },
+                )
+                .await
+            });
+        assert!(outcome.is_none(), "调用失败的一轮应当放弃，不产出蒸馏结果");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "终态失败不该再重试第二次：同一个 402 重试一次也还是 402"
+        );
+    }
+
+    /// 对照组：模型正常回话、只是没按约定调工具时，仍要提醒一次再看（原有行为不能丢）。
+    #[test]
+    fn plain_text_reply_still_gets_one_reminder() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let outcome = kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async move {
+                install_test_config();
+                with_mock_payload_model(
+                    "deep memory plain text",
+                    move |_| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        MockPayload {
+                            content: "我先看看这些消息，暂时没有值得记的。".to_owned(),
+                            tool_calls: Vec::new(),
+                        }
+                    },
+                    async { extract(&window()).await },
+                )
+                .await
+            });
+        assert!(outcome.is_none(), "两次都没调工具应当放弃这一轮");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "模型没遵守工具约定时才值得再提醒一次"
+        );
+    }
 }
