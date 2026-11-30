@@ -90,6 +90,47 @@ fn apply_rollout(host: &mut surf::inbound::Host) {
     host.cfg.plan_limits = crate::config::get().plans_limits();
 }
 
+/// 后台改完访问黑名单后，把新名单应用到当前会话的结果。
+///
+/// 后台不能把"写进库"当成"已生效"，也不能让一次拉黑等完一整个模型回合，
+/// 所以这里把三种结局分开报给接口。
+pub(crate) enum AccessReload {
+    /// 已应用到现在这个会话。
+    Applied,
+    /// 当前没有打开的会话：下一次 `Session::open` 会自己读库。
+    Idle,
+    /// 会话正忙（agent 回合占着锁）：已排队，回合结束后自动应用。
+    Scheduled,
+}
+
+/// 黑名单在后台被改过之后，把新名单应用到现在这个会话上。
+///
+/// 会话锁在整轮 agent（含模型调用）期间是被占住的，所以最多等 2 秒：
+/// 等不到就排一个后台任务补上，而不是把后台请求挂在那里。
+/// 返回 `Err` 表示库读失败——接口要如实告诉运维"这次没热加载上"。
+pub(crate) async fn reload_access() -> Result<AccessReload, String> {
+    const WAIT: Duration = Duration::from_secs(2);
+    let Ok(mut slot) = kovi::tokio::time::timeout(WAIT, session_slot().lock()).await else {
+        kovi::tokio::spawn(async {
+            let mut slot = session_slot().lock().await;
+            if let Some(session) = slot.as_mut()
+                && let Err(error) = session.reload_access().await
+            {
+                warn!("surf: 排队补读访问黑名单失败，仍按旧名单运行: {error}");
+            }
+        });
+        return Ok(AccessReload::Scheduled);
+    };
+    let Some(session) = slot.as_mut() else {
+        return Ok(AccessReload::Idle);
+    };
+    session
+        .reload_access()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(AccessReload::Applied)
+}
+
 fn segments(original: &serde_json::Value) -> Val {
     Val::from_json(original.get("message").unwrap_or(&serde_json::Value::Null))
 }

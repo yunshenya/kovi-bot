@@ -43,105 +43,101 @@ mod surf_entry;
 mod surf_memory;
 pub(crate) mod yunxi;
 
-/// kovi 的插件访问控制会在事件进入插件**之前**按 `kovi.plugin.toml` 的名单过滤；
-/// 群/好友白名单的真正来源是数据库（`kovi_bot_authorized_*` 与 surf 的
-/// `surf_access_list`）。legacy 引擎退役时，把「启动时把这些名单写回 kovi 运行时
-/// 访问控制」那一步一并删掉了，而配置文件里 `groups = []`——于是 2026-11-04 00:09
-/// 之后所有群消息在到达插件前就被 kovi 挡掉（11-03 还有 576 条 `[surf] group:`，
-/// 11-04 只剩 4 条）。这里在注册 handler 之前补回来。
+/// kovi 的插件访问控制会在事件进入插件**之前**过滤：名单里的群/好友根本到不了
+/// surf 层。2026-11-30 起这套名单是**黑名单**——空名单 = 全部放行，只有在
+/// `surf_block_list` 里登记过的才被挡。
 ///
-/// `Changes` 是整份替换，所以静态名单、DB 名单、surf 名单与主/副管理员必须一起
-/// 写回；少写任何一类，那一类消息就会被挡在门外。
-async fn sync_plugin_access_lists(bot: &kovi::RuntimeBot) {
+/// 名单只有一个来源：数据库的 `surf_block_list`。`kovi.plugin.toml` 里的
+/// `[model.access_list]` 是白名单时代的遗留，运行时不再读它（把旧白名单当黑名单
+/// 读，会把现在能说话的群全部禁掉）。`list_mode` 也必须在这里显式改成 BlackList：
+/// 文件里若还是 WhiteList，空名单会把所有人挡在门外。
+///
+/// 主/副管理员永远不参与黑名单：那是唯一的运维通道，被自己拉黑就再也叫不应了。
+pub(crate) async fn sync_plugin_block_list(bot: &kovi::RuntimeBot) {
     let plugin = PluginBuilder::get_plugin_name();
-    let mut groups = std::collections::BTreeSet::new();
-    let mut friends = std::collections::BTreeSet::new();
-    if let Ok(infos) = bot.get_plugin_info()
-        && let Some(info) = infos.into_iter().find(|info| info.name == plugin)
-    {
-        groups.extend(info.access_list.groups);
-        friends.extend(info.access_list.friends);
+    let mut rows = Vec::new();
+    match crate::yunxi::database::pool_ref() {
+        Some(pool) => {
+            // 表与 SQL 都归 surf：这里只消费它的存储层，不再自己拼一份 SELECT。
+            rows = surf::pg::session::block_entries(pool).await.map_or_else(
+                |error| {
+                    // 读不到就按空名单（全放行）处理：黑名单的失败方向不该是"谁都别说话"。
+                    warn!("[access] 读取访问黑名单失败，按空名单继续（全部放行）: {error}");
+                    Vec::new()
+                },
+                |entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| (entry.kind, entry.target_id))
+                        .collect()
+                },
+            );
+        }
+        None => warn!("[access] 数据库连接池未就绪，访问黑名单按空处理（全部放行）"),
     }
+
+    let (groups, friends) = classify_block_rows(rows);
+
+    let mut protected = std::collections::BTreeSet::new();
     match bot.get_main_admin() {
         Ok(owner) => {
-            friends.insert(owner);
+            protected.insert(owner);
         }
         Err(error) => warn!("[access] 读取 Kovi 主管理员失败: {error}"),
     }
     match bot.get_deputy_admins() {
-        Ok(admins) => friends.extend(admins),
+        Ok(admins) => protected.extend(admins),
         Err(error) => warn!("[access] 读取 Kovi 副管理员失败: {error}"),
     }
-
-    let mut db_groups = Vec::new();
-    let mut db_friends = Vec::new();
-    let mut surf_rows = Vec::new();
-    match crate::yunxi::database::pool_ref() {
-        Some(pool) => {
-            db_groups = sqlx_core::query_scalar::query_scalar(
-                "SELECT group_id FROM kovi_bot_authorized_groups",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap_or_else(|error| {
-                warn!("[access] 读取群授权表失败: {error}");
-                Vec::new()
-            });
-            db_friends = sqlx_core::query_scalar::query_scalar(
-                "SELECT user_id FROM kovi_bot_authorized_friends",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap_or_else(|error| {
-                warn!("[access] 读取私聊授权表失败: {error}");
-                Vec::new()
-            });
-            surf_rows = sqlx_core::query_as::query_as::<_, (String, i64)>(
-                "SELECT kind, target_id FROM surf_access_list",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap_or_else(|error| {
-                warn!("[access] 读取 surf 白名单失败: {error}");
-                Vec::new()
-            });
-        }
-        None => warn!("[access] 数据库连接池未就绪，kovi 访问名单只用静态配置"),
+    let friend_total = friends.len();
+    let friends = without_protected(friends, &protected);
+    if friends.len() != friend_total {
+        warn!(
+            "[access] 黑名单里包含 {} 个主/副管理员，已忽略：那会把运维通道锁死",
+            friend_total - friends.len()
+        );
     }
-    let (groups, friends) = merged_access_lists(groups, friends, db_groups, db_friends, surf_rows);
+
     let group_count = groups.len();
     let friend_count = friends.len();
+    if let Err(error) = bot.set_plugin_access_control_mode(
+        plugin.clone(),
+        kovi::bot::runtimebot::kovi_api::AccessControlMode::BlackList,
+    ) {
+        warn!("[access] 把 Kovi 名单模式设为黑名单失败: {error}");
+    }
     if let Err(error) = bot.set_plugin_access_control_list(
         plugin.clone(),
         true,
-        kovi::bot::runtimebot::kovi_api::SetAccessControlList::Changes(groups),
+        kovi::bot::runtimebot::kovi_api::SetAccessControlList::Changes(
+            groups.into_iter().collect(),
+        ),
     ) {
-        warn!("[access] 应用 Kovi 群白名单失败: {error}");
+        warn!("[access] 应用 Kovi 群黑名单失败: {error}");
     }
     if let Err(error) = bot.set_plugin_access_control_list(
         plugin,
         false,
         kovi::bot::runtimebot::kovi_api::SetAccessControlList::Changes(friends),
     ) {
-        warn!("[access] 应用 Kovi 好友白名单失败: {error}");
+        warn!("[access] 应用 Kovi 好友黑名单失败: {error}");
     }
-    info!("[access] Kovi 访问名单已同步: 群 {group_count} 个、好友 {friend_count} 个");
+    info!(
+        "[access] Kovi 访问黑名单已同步: 群 {group_count} 个、好友 {friend_count} 个（空名单=全部放行）"
+    );
 }
 
-/// 静态配置 ∪ 数据库 ∪ surf 白名单。`Changes` 会整份替换，所以这里必须并全；
-/// 主人的 QQ 由调用方先放进 `configured_friends`，否则私聊也会被挡。
-fn merged_access_lists(
-    configured_groups: std::collections::BTreeSet<i64>,
-    configured_friends: std::collections::BTreeSet<i64>,
-    db_groups: Vec<i64>,
-    db_friends: Vec<i64>,
-    surf_rows: Vec<(String, i64)>,
-) -> (Vec<i64>, Vec<i64>) {
-    let mut groups = configured_groups;
-    let mut friends = configured_friends;
-    groups.extend(db_groups);
-    friends.extend(db_friends);
-    for (kind, id) in surf_rows {
+/// 把 `surf_block_list` 的行按 kind 分类。未知 kind 直接丢：表上有 CHECK，
+/// 走到这里说明库被手工改过，猜一个方向比丢掉更危险。
+fn classify_block_rows(
+    rows: Vec<(String, i64)>,
+) -> (
+    std::collections::BTreeSet<i64>,
+    std::collections::BTreeSet<i64>,
+) {
+    let mut groups = std::collections::BTreeSet::new();
+    let mut friends = std::collections::BTreeSet::new();
+    for (kind, id) in rows {
         match kind.as_str() {
             "group" => {
                 groups.insert(id);
@@ -152,31 +148,47 @@ fn merged_access_lists(
             _ => {}
         }
     }
-    (groups.into_iter().collect(), friends.into_iter().collect())
+    (groups, friends)
+}
+
+/// 主/副管理员不进好友黑名单。群号与 QQ 号是两套编号空间，不在这里做交集。
+fn without_protected(
+    friends: std::collections::BTreeSet<i64>,
+    protected: &std::collections::BTreeSet<i64>,
+) -> Vec<i64> {
+    friends
+        .into_iter()
+        .filter(|id| !protected.contains(id))
+        .collect()
 }
 
 #[cfg(test)]
-mod access_list_tests {
-    use super::merged_access_lists;
+mod access_block_tests {
+    use super::{classify_block_rows, without_protected};
     use std::collections::BTreeSet;
 
-    /// `Changes` 是整份替换：静态、DB、surf 三类来源少并一类，那一类消息就会被
-    /// kovi 挡在插件外。变异：去掉 `friends.extend(db_friends)` 或 surf 循环即红。
+    /// 分类漏掉一种 kind，那一类在 kovi 层就漏挡。
+    /// 变异：删掉 `"friend"` 分支 → 本条红。
     #[test]
-    fn merged_access_lists_keeps_static_db_and_surf_entries() {
-        let (groups, friends) = merged_access_lists(
-            BTreeSet::from([1]),
-            BTreeSet::from([7]),
-            vec![2],
-            vec![8],
-            vec![
-                ("group".to_string(), 3),
-                ("friend".to_string(), 9),
-                ("group".to_string(), 1),
-            ],
-        );
-        assert_eq!(groups, vec![1, 2, 3]);
-        assert_eq!(friends, vec![7, 8, 9]);
+    fn block_rows_split_into_groups_and_friends() {
+        let (groups, friends) = classify_block_rows(vec![
+            ("group".into(), 42),
+            ("friend".into(), 7),
+            ("group".into(), 43),
+            ("group".into(), 42),
+            ("mystery".into(), 9),
+        ]);
+        assert_eq!(groups, BTreeSet::from([42, 43]));
+        assert_eq!(friends, BTreeSet::from([7]));
+    }
+
+    /// 管理员豁免：漏掉它，写错一条名单就把唯一的运维通道锁死。
+    /// 变异：去掉 `filter` → 本条红。
+    #[test]
+    fn protected_admins_stay_out_of_the_friend_block_list() {
+        let friends = BTreeSet::from([7, 8, 9]);
+        let protected = BTreeSet::from([7, 8]);
+        assert_eq!(without_protected(friends, &protected), vec![9]);
     }
 }
 
@@ -305,6 +317,15 @@ async fn main() {
         panic!("Yunxi identity mapping 表初始化失败，拒绝写入 readiness: {error}");
     }
 
+    // surf 自己的表（含访问黑名单 `surf_block_list`）平时是第一次会话打开时迁移的；
+    // 但下面同步 kovi 名单要读黑名单，所以启动时先把它建好。失败不 panic：
+    // 首次会话打开时会再试一遍，那一次失败会自己报出来。
+    if let Some(pool) = yunxi::database::pool_ref()
+        && let Err(error) = surf::pg::migrate(pool).await
+    {
+        warn!("[surf] 启动时迁移 surf 表失败，首次会话会再试: {error}");
+    }
+
     // 社交引擎只剩 surf。stage 仍是独立的一道门：off 时 surf 不接手会话。
     let stage = crate::config::get().surf_rollout().stage().as_str();
     info!("社交引擎: surf，灰度 stage={stage}（off 不接手）");
@@ -330,7 +351,7 @@ async fn main() {
     // 注册聊天功能宏，定义消息处理函数映射。
     let bot = PluginBuilder::get_runtime_bot();
     // 名单必须在 handler 注册前同步：kovi 在事件进入插件之前就按这份名单过滤。
-    sync_plugin_access_lists(&bot).await;
+    sync_plugin_block_list(&bot).await;
     let group_bot = Arc::clone(&bot);
     let private_bot = Arc::clone(&bot);
     PluginBuilder::on_group_msg(move |event| {

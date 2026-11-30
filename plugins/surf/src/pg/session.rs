@@ -13,6 +13,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use sqlx_core::query::query;
 use sqlx_core::query_as::query_as;
 use sqlx_core::query_scalar::query_scalar;
+use sqlx_core::row::Row;
 use sqlx_core::types::Json;
 use sqlx_postgres::PgPool;
 
@@ -555,31 +556,6 @@ impl Session {
         self.memory.flush().await
     }
 
-    /// 把一个群 / 一个好友写进黑名单，并立刻应用到当前会话。
-    /// `kind` 只接受 `group` / `friend`（表上有 CHECK）。
-    pub async fn block(&mut self, kind: &str, id: i64, note: &str) -> Result<(), sqlx_core::Error> {
-        query(
-            "INSERT INTO surf_block_list (kind, target_id, note) VALUES ($1, $2, $3)
-             ON CONFLICT (kind, target_id) DO UPDATE SET note = EXCLUDED.note",
-        )
-        .bind(kind)
-        .bind(id)
-        .bind(note)
-        .execute(&self.pool)
-        .await?;
-        self.reload_access().await
-    }
-
-    /// 从黑名单里删掉一条，并立刻应用到当前会话。
-    pub async fn unblock(&mut self, kind: &str, id: i64) -> Result<(), sqlx_core::Error> {
-        query("DELETE FROM surf_block_list WHERE kind = $1 AND target_id = $2")
-            .bind(kind)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        self.reload_access().await
-    }
-
     pub async fn insert_memory_record(
         &mut self,
         record: &Val,
@@ -984,13 +960,72 @@ async fn save_mode(pool: &PgPool, cfg: &HostCfg) -> Result<(), sqlx_core::Error>
     Ok(())
 }
 
+/// 黑名单里的一条。对外只读视图，给后台列表与 `HostCfg` 装载共用。
+#[derive(Debug, Clone)]
+pub struct BlockEntry {
+    pub kind: String,
+    pub target_id: i64,
+    pub note: String,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+/// 读整张黑名单（按 kind、号码排序）。
+pub async fn block_entries(pool: &PgPool) -> Result<Vec<BlockEntry>, sqlx_core::Error> {
+    let rows = query(
+        "SELECT kind, target_id, note, created_at FROM surf_block_list ORDER BY kind, target_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| BlockEntry {
+            kind: row.try_get("kind").unwrap_or_default(),
+            target_id: row.try_get("target_id").unwrap_or(0),
+            note: row.try_get("note").unwrap_or_default(),
+            created_at: row.try_get("created_at").ok(),
+        })
+        .collect())
+}
+
+/// 写一条黑名单（幂等：同一条只更新备注，保留原 `created_at`）。
+/// `kind` 只接受 `group` / `friend`（表上的 CHECK 兜底）。
+pub async fn insert_block(
+    pool: &PgPool,
+    kind: &str,
+    target_id: i64,
+    note: &str,
+) -> Result<(), sqlx_core::Error> {
+    query(
+        "INSERT INTO surf_block_list (kind, target_id, note) VALUES ($1, $2, $3)
+         ON CONFLICT (kind, target_id) DO UPDATE SET note = EXCLUDED.note",
+    )
+    .bind(kind)
+    .bind(target_id)
+    .bind(note)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 删一条黑名单，返回这一条是否真的存在（后台据此区分 404 与成功）。
+pub async fn delete_block(
+    pool: &PgPool,
+    kind: &str,
+    target_id: i64,
+) -> Result<bool, sqlx_core::Error> {
+    let affected = query("DELETE FROM surf_block_list WHERE kind = $1 AND target_id = $2")
+        .bind(kind)
+        .bind(target_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(affected > 0)
+}
+
 async fn load_blocks(pool: &PgPool, cfg: &mut HostCfg) -> Result<(), sqlx_core::Error> {
-    let rows: Vec<(String, i64)> = query_as("SELECT kind, target_id FROM surf_block_list")
-        .fetch_all(pool)
-        .await?;
-    for (kind, id) in rows {
-        let id = id.to_string();
-        match kind.as_str() {
+    for entry in block_entries(pool).await? {
+        let id = entry.target_id.to_string();
+        match entry.kind.as_str() {
             "group" => cfg.deny_groups.push(id),
             // 表上的 CHECK 只允许 friend / group；未知值不猜，按"没这条"处理。
             "friend" => cfg.deny_private.push(id),
