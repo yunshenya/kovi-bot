@@ -148,6 +148,13 @@ async fn drain_texts<Q: QqPort>(
         // 气泡里不能留换行：模型写空行时 QQ 会渲染成一大段空白，看起来像消息断了。
         // surfcore 的 `singleLineForQQ` 就是干这个的，移植时函数搬过来了、发送路径却没接上。
         let clean = tools::redact(host, &single_line_for_qq(&Val::str(text)));
+        if index == 0 {
+            // 私聊先点亮"对方正在输入…"：接下来这段停顿本来就是压着不发，
+            // 正好让状态亮在那儿。群聊没有这个状态（协议端写死了一对一）。
+            if let Some(user_id) = private_user(key) {
+                qq.show_typing(user_id).await;
+            }
+        }
         if index == 0 && !host.cfg.instant_outbound {
             let delay = crate::typing::delay_ms(&clean, host.rng_mut());
             sleep_gap(host, delay).await;
@@ -883,6 +890,11 @@ fn nonempty(value: &Val) -> Option<String> {
     }
 }
 
+/// `private:<QQ>` → QQ；群聊与畸形 key 返回 `None`（那些没有输入状态）。
+fn private_user(key: &str) -> Option<i64> {
+    key.strip_prefix("private:").and_then(|id| id.parse().ok())
+}
+
 fn split_key(key: &str) -> (&str, String) {
     match key.split_once(':') {
         Some((kind, id)) => (kind, id.to_string()),
@@ -895,4 +907,97 @@ fn array(value: &Val) -> Vec<Val> {
         .as_array()
         .map(|items| items.to_vec())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DrainEffect, drain_latest};
+    use crate::inbound::{Host, HostCfg};
+    use crate::js::Val;
+    use crate::persona::RolePack;
+    use crate::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
+    use crate::rng::SeqRng;
+    use crate::rollout::RolloutStage;
+
+    /// 只记录"发生了什么"，不连 QQ：用来钉住输入状态与发送的先后。
+    #[derive(Default)]
+    struct RecordingPort {
+        events: Vec<String>,
+    }
+
+    impl QqPort for RecordingPort {
+        fn query<'a>(&'a mut self, _query: QqQuery) -> BoxFuture<'a, QqAnswer> {
+            Box::pin(async { QqAnswer::Missing })
+        }
+
+        fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
+            let text = match item {
+                Outbound::Text { text, .. } => text.clone(),
+                _ => String::new(),
+            };
+            self.events.push(format!("send:{text}"));
+            Box::pin(async {
+                DeliverResult::Sent {
+                    message_id: Some(1),
+                }
+            })
+        }
+
+        fn show_typing<'a>(&'a mut self, user_id: i64) -> BoxFuture<'a, ()> {
+            self.events.push(format!("typing:{user_id}"));
+            Box::pin(async {})
+        }
+    }
+
+    fn host_with_held(key: &str, text: &str) -> Host {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.owner_qq = "10001".into();
+        cfg.rollout = RolloutStage::Full;
+        // 不为测试真的睡 900ms；这里要验的是"顺序与目标"。
+        cfg.instant_outbound = true;
+        let mut host = Host::new(pack.clone(), cfg, Box::new(SeqRng::new(vec![0.5; 8])));
+        let mut conversation = crate::social::new_conversation(&pack);
+        conversation.set(
+            "heldOutbound",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("kind", "send")
+                    .with("status", "held")
+                    .with("key", key)
+                    .with("at", 0.0)
+                    .with("messages", Val::Arr(vec![Val::str(text)])),
+            ]),
+        );
+        host.conversations.insert(key.to_string(), conversation);
+        host
+    }
+
+    /// 私聊的第一条气泡之前要先亮"对方正在输入…"，再发消息。
+    /// 变异：删掉 `show_typing` 调用 → 本条红；把它移到 `deliver` 之后 → 顺序断言红。
+    #[tokio::test]
+    async fn private_first_bubble_shows_typing_before_sending() {
+        let mut host = host_with_held("private:20002", "在吗");
+        let mut port = RecordingPort::default();
+        let effect = drain_latest(&mut host, &mut port, "private:20002", 1_000.0).await;
+        assert!(
+            matches!(effect, DrainEffect::Sent { count, .. } if count == 1.0),
+            "{effect:?}"
+        );
+        assert_eq!(port.events, ["typing:20002", "send:在吗"]);
+    }
+
+    /// 群聊没有输入状态这个协议能力，不能发一个假状态出去。
+    /// 变异：`private_user` 去掉 `private:` 前缀判断（群号也当私聊）→ 本条红。
+    #[tokio::test]
+    async fn group_bubbles_never_send_a_private_typing_state() {
+        let mut host = host_with_held("group:42", "在吗");
+        let mut port = RecordingPort::default();
+        let effect = drain_latest(&mut host, &mut port, "group:42", 1_000.0).await;
+        assert!(
+            matches!(effect, DrainEffect::Sent { count, .. } if count == 1.0),
+            "{effect:?}"
+        );
+        assert_eq!(port.events, ["send:在吗"]);
+    }
 }

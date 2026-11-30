@@ -153,6 +153,15 @@ pub trait QqPort: Send {
         Box::pin(async { DeliverResult::Unsupported })
     }
 
+    /// 私聊里点亮 QQ 原生的"对方正在输入…"。
+    ///
+    /// 纯装饰：端口不支持（测试端口、没有 OneBot 的环境）时什么都不做；
+    /// 失败也不影响后面的发送。群聊没有这个状态——NapCat 的 `set_input_status`
+    /// 实现写死了一对一（`KCHATTYPEC2C`），别对它抱希望。
+    fn show_typing<'a>(&'a mut self, _user_id: i64) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Spend later [`QqQuery::Image`] fetches from the on-demand tool pool
     /// instead of the wake-preload pool. Default is a no-op (test ports and
     /// ports without a split budget ignore it).

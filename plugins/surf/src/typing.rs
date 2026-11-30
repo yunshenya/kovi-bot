@@ -4,6 +4,9 @@
 //! 不是固定延迟：中文按字、英文按字符估算，再加一点抖动。只作用于本轮第一条
 //! 文本；图片/表情不延迟，分条之间的间隔仍由 `send::compute_gaps_v2` 负责。
 //!
+//! 这段停顿同时是私聊"对方正在输入…"的窗口：`outbound::drain_texts` 在睡之前先让
+//! 端口调一次 NapCat 的 `set_input_status`（群聊没有这个状态，协议端写死了一对一）。
+//!
 //! 纯函数：随机数由调用方传入，测试可以用固定序列。
 
 use crate::rng::Rng;
@@ -14,8 +17,11 @@ pub const CHINESE_MS: f64 = 120.0;
 pub const OTHER_MS: f64 = 60.0;
 /// 单条消息最多模拟多久；再长就像“正在输入”卡住了。
 pub const MAX_MS: f64 = 3000.0;
-/// 最短延迟：让“秒回”也有一点点间隙。
-pub const MIN_MS: f64 = 120.0;
+/// 最短延迟：短回复（“666”“诶”）也得停一下。
+///
+/// 120ms 是"技术上不秒回"，人眼看起来仍然是立刻弹出来；这里回到旧配速的默认
+/// 下限 900ms——那几秒正好让私聊的"对方正在输入…"亮得起来。
+pub const MIN_MS: f64 = 900.0;
 
 /// 估算一条文本的打字延迟（毫秒）。
 #[must_use]
@@ -55,11 +61,21 @@ mod tests {
         assert_eq!(delay_ms("   ", &mut rng()), 0.0);
     }
 
+    /// 比较要取**超过下限**的长度：短句都会落到 MIN_MS，比不出快慢。
     #[test]
     fn chinese_is_slower_than_ascii() {
-        let chinese = delay_ms("你好世界", &mut rng());
-        let ascii = delay_ms("abcd", &mut rng());
-        assert!(chinese > ascii);
+        let chinese = delay_ms("你好世界你好世界你好世界", &mut rng());
+        let ascii = delay_ms("abcdefghijklmnopqrst", &mut rng());
+        assert!(chinese > ascii, "chinese={chinese} ascii={ascii}");
+    }
+
+    /// 短回复也要停到 MIN_MS：这一格是"打字太快"的直接判据。
+    /// 变异：把 MIN_MS 改回 120 → 三条字符只算 153~207ms，本条红。
+    #[test]
+    fn short_replies_still_wait_for_the_floor() {
+        assert_eq!(MIN_MS, 900.0);
+        assert_eq!(delay_ms("666", &mut rng()), MIN_MS);
+        assert_eq!(delay_ms("诶", &mut rng()), MIN_MS);
     }
 
     #[test]

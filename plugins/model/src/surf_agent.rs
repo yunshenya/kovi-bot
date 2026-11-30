@@ -716,6 +716,18 @@ impl QqPort for KoviPort {
         Box::pin(async move { deliver_onebot(&bot, &item).await })
     }
 
+    fn show_typing<'a>(&'a mut self, user_id: i64) -> BoxFuture<'a, ()> {
+        let bot = Arc::clone(&self.bot);
+        Box::pin(async move {
+            // 纯装饰：失败只影响"正在输入"亮不亮，不影响发送本身。
+            if let Err(error) =
+                raw_api(&bot, "set_input_status", input_status_params(user_id)).await
+            {
+                kovi::log::debug!("[surf] set_input_status 失败（不影响发送）: {error}");
+            }
+        })
+    }
+
     fn deliver_voice<'a>(
         &'a mut self,
         key: &'a str,
@@ -745,6 +757,18 @@ impl QqPort for KoviPort {
             }
         })
     }
+}
+
+/// NapCat `set_input_status` 的参数。
+///
+/// 协议契约（2026-09-26 真机核过，2026-11-30 回归）：`user_id` 必须是**字符串**，
+/// 写成数字协议端不认；`event_type = 1` 点亮"对方正在输入…"，客户端几秒后自己淡掉。
+/// 我们**不发**"停止"（漏一次就会把对方卡在"正在输入"上，NapCat issue #763）。
+fn input_status_params(user_id: i64) -> Value {
+    json!({
+        "user_id": user_id.to_string(),
+        "event_type": 1,
+    })
 }
 
 fn member_ids(data: &Value) -> QqAnswer {
@@ -1786,5 +1810,14 @@ mod tests {
         let arguments = wire_arguments(&call);
         assert_eq!(arguments, Value::Object(Map::new()));
         assert!(arguments.get(surf::tools::BAD_ARGUMENTS_KEY).is_none());
+    }
+
+    /// 输入状态的参数契约：user_id 必须是字符串、点亮值是 1。
+    /// 变异：把 `user_id.to_string()` 改成数字 → 本条红（旧账：数字会被协议端丢掉）。
+    #[test]
+    fn typing_params_use_a_string_user_id() {
+        let params = super::input_status_params(20002);
+        assert_eq!(params["user_id"], serde_json::json!("20002"));
+        assert_eq!(params["event_type"], serde_json::json!(1));
     }
 }
