@@ -866,11 +866,41 @@ fn is_pure_parenthetical(text: &str) -> bool {
     !inner.trim().is_empty()
 }
 
+/// 正文**开头**如果直接是一个内部工具名（`qq_close_conversation 收尾，…`），
+/// 说明模型把"调用工具"写成了"说话"。发出去等于把内部工具暴露给用户。
+///
+/// 只认开头整词：正文中间提到 `qq_xxx` 不动（哪怕她真在解释工具），不替她删正常台词。
+/// 2026-11-30 线上真实发过一条 `qq_close_conversation 收尾，这段已经聊完了。`
+fn leaked_tool_name(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix("qq_")?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let after = rest[end..].chars().next();
+    if after.is_some_and(|c| {
+        !matches!(
+            c,
+            ' ' | '\t' | '（' | '(' | '：' | ':' | '，' | ',' | '。' | '.'
+        )
+    }) {
+        return None;
+    }
+    Some(&trimmed[.."qq_".len() + end])
+}
+
 /// 去掉“晚安（这段已经收尾了，不硬续）”这类附加在正文末尾的舞台说明；
 /// 纯括号说明返回空串。普通的“晚安（笑）”保持不动。
 fn sanitize_reply_text(text: &str) -> String {
     let trimmed = text.trim();
     if is_pure_parenthetical(trimmed) {
+        return String::new();
+    }
+    if let Some(tool) = leaked_tool_name(trimmed) {
+        tracing::warn!("[surf] 模型把工具名写进了正文（{tool}），这条不发送");
         return String::new();
     }
     let mut out = trimmed;
@@ -1825,6 +1855,27 @@ mod tests {
             "晚安"
         );
         assert_eq!(sanitize_reply_text("晚安（笑）"), "晚安（笑）");
+    }
+
+    /// 模型偶尔把工具名当台词写出来（2026-11-30 线上真的发过
+    /// "qq_close_conversation 收尾，这段已经聊完了。"）。工具名不能出现在用户眼前。
+    /// 变异：删掉 `leaked_tool_name` 检查 → 前四条红。
+    #[test]
+    fn leaked_tool_names_are_not_spoken() {
+        assert_eq!(
+            sanitize_reply_text("qq_close_conversation 收尾，这段已经聊完了。"),
+            ""
+        );
+        assert_eq!(sanitize_reply_text("qq_close_conversation"), "");
+        assert_eq!(sanitize_reply_text("qq_send_message（两条）"), "");
+        assert_eq!(sanitize_reply_text("  qq_wait_for_messages：等我一下"), "");
+        // 不在开头的不动：她真在解释工具时保留原话。
+        assert_eq!(
+            sanitize_reply_text("群里有人问 qq_close_conversation 是干嘛的"),
+            "群里有人问 qq_close_conversation 是干嘛的"
+        );
+        // `qq` 开头但不是工具名（没有下划线）不误伤。
+        assert_eq!(sanitize_reply_text("qq空间见"), "qq空间见");
     }
 
     /// provider 报了 usage 就照实记账，不能标成估算。
