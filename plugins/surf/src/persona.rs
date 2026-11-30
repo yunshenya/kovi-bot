@@ -208,6 +208,41 @@ mod tests {
         );
     }
 
+    /// 私聊和群聊都不能自称 AI；家在成都新都。2026-11-30 用户点名要的设定。
+    /// 预设（固定 system）与人格卡（主动回合）各有一份，删掉任一处都会掉设定。
+    /// 变异：删掉预设或人格卡里的「不要提自己是 AI」/「成都新都」⇒ 本条红。
+    #[test]
+    fn persona_hides_ai_identity_and_sets_home_in_xindu() {
+        let pack = RolePack::yunxi();
+        assert!(pack.core.contains("成都新都"), "{}", pack.core);
+        assert!(pack.core.contains("不要提自己是 AI"), "{}", pack.core);
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("成都新都"),
+            "preset lost the home setting"
+        );
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("不要提自己是 AI"),
+            "preset lost the no-AI rule"
+        );
+        assert!(
+            !QQ_CHAT_V2_PRESET.contains("大方玩梗承认"),
+            "preset still licenses admitting AI"
+        );
+        for scene in ["qq-group", "qq-private"] {
+            let composed = pack.compose(scene, "", ROLE_INJECT_MAX_CHARS_DEFAULT);
+            assert!(
+                composed.text.contains("成都新都"),
+                "{scene}: {}",
+                composed.text
+            );
+            assert!(
+                composed.text.contains("不要提自己是 AI"),
+                "{scene}: {}",
+                composed.text
+            );
+        }
+    }
+
     /// 人格卡写的是「不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人」，预设的
     /// 【反 AI 味：拒绝有求必应】段不能反着给毒舌发许可证——具体行为指令会
     /// 压过抽象人设，线上就是这么变毒的（2026-11-10 群里有人直接问
