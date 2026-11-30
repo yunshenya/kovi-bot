@@ -26,8 +26,6 @@ fn host(mode: &str) -> Host {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.owner_qq = "10001".into();
-    cfg.allow_groups = vec!["42".into()];
-    cfg.allow_private = vec!["10001".into()];
     cfg.self_user_id = "90000".into();
     cfg.rollout = RolloutStage::Full;
     cfg.current_mode = mode.into();
@@ -845,7 +843,6 @@ async fn postgres_persists_a_successful_drain() {
         .await
         .expect("open");
     session.host.cfg.rollout = RolloutStage::Full;
-    session.allow("group", 42).await.expect("allow");
     session.host.cfg.owner_qq = "10001".into();
     session.host.cfg.self_user_id = "90000".into();
     session.host.cfg.deliver_outbound = true;

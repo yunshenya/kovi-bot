@@ -14,7 +14,7 @@ use sqlx_core::query::query;
 use sqlx_core::query_as::query_as;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::types::Json;
-use sqlx_postgres::{PgPool, Postgres};
+use sqlx_postgres::PgPool;
 
 use super::stamps;
 use crate::agent::{self, AgentOptions, Completer, LoopOutcome, ParkedLoop};
@@ -74,7 +74,7 @@ impl Session {
         memory.flush().await?;
         let mut cfg = HostCfg::from_pack(&pack);
         load_mode(&pool, &mut cfg).await?;
-        load_access(&pool, &mut cfg).await?;
+        load_blocks(&pool, &mut cfg).await?;
         cfg.daily_cost_cny = daily_qq_cost(&pool).await?;
         let mut host = Host::new(pack, cfg, rng);
         let deep = crate::pg::memory_deep::load(&pool, &character).await?;
@@ -538,11 +538,11 @@ impl Session {
         Ok(decision)
     }
 
-    /// Re-read allow lists (surf_access_list and, when present, kovi's tables).
+    /// Re-read the block list (`surf_block_list`) onto this session.
     pub async fn reload_access(&mut self) -> Result<(), sqlx_core::Error> {
-        self.host.cfg.allow_groups.clear();
-        self.host.cfg.allow_private.clear();
-        load_access(&self.pool, &mut self.host.cfg).await
+        self.host.cfg.deny_groups.clear();
+        self.host.cfg.deny_private.clear();
+        load_blocks(&self.pool, &mut self.host.cfg).await
     }
 
     /// Fold `surf_memory_records` into the card again and refresh the prompt block.
@@ -555,15 +555,28 @@ impl Session {
         self.memory.flush().await
     }
 
-    pub async fn allow(&mut self, kind: &str, id: i64) -> Result<(), sqlx_core::Error> {
+    /// 把一个群 / 一个好友写进黑名单，并立刻应用到当前会话。
+    /// `kind` 只接受 `group` / `friend`（表上有 CHECK）。
+    pub async fn block(&mut self, kind: &str, id: i64, note: &str) -> Result<(), sqlx_core::Error> {
         query(
-            "INSERT INTO surf_access_list (kind, target_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
+            "INSERT INTO surf_block_list (kind, target_id, note) VALUES ($1, $2, $3)
+             ON CONFLICT (kind, target_id) DO UPDATE SET note = EXCLUDED.note",
         )
         .bind(kind)
         .bind(id)
+        .bind(note)
         .execute(&self.pool)
         .await?;
+        self.reload_access().await
+    }
+
+    /// 从黑名单里删掉一条，并立刻应用到当前会话。
+    pub async fn unblock(&mut self, kind: &str, id: i64) -> Result<(), sqlx_core::Error> {
+        query("DELETE FROM surf_block_list WHERE kind = $1 AND target_id = $2")
+            .bind(kind)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         self.reload_access().await
     }
 
@@ -971,40 +984,17 @@ async fn save_mode(pool: &PgPool, cfg: &HostCfg) -> Result<(), sqlx_core::Error>
     Ok(())
 }
 
-async fn load_access(pool: &PgPool, cfg: &mut HostCfg) -> Result<(), sqlx_core::Error> {
-    let rows: Vec<(String, i64)> = query_as("SELECT kind, target_id FROM surf_access_list")
+async fn load_blocks(pool: &PgPool, cfg: &mut HostCfg) -> Result<(), sqlx_core::Error> {
+    let rows: Vec<(String, i64)> = query_as("SELECT kind, target_id FROM surf_block_list")
         .fetch_all(pool)
         .await?;
     for (kind, id) in rows {
         let id = id.to_string();
-        if kind == "group" {
-            cfg.allow_groups.push(id);
-        } else if kind == "friend" {
-            cfg.allow_private.push(id);
-        }
-    }
-    if let Ok(extra) =
-        query_scalar::<Postgres, i64>("SELECT group_id FROM kovi_bot_authorized_groups")
-            .fetch_all(pool)
-            .await
-    {
-        for id in extra {
-            let id = id.to_string();
-            if !cfg.allow_groups.contains(&id) {
-                cfg.allow_groups.push(id);
-            }
-        }
-    }
-    if let Ok(extra) =
-        query_scalar::<Postgres, i64>("SELECT user_id FROM kovi_bot_authorized_friends")
-            .fetch_all(pool)
-            .await
-    {
-        for id in extra {
-            let id = id.to_string();
-            if !cfg.allow_private.contains(&id) {
-                cfg.allow_private.push(id);
-            }
+        match kind.as_str() {
+            "group" => cfg.deny_groups.push(id),
+            // 表上的 CHECK 只允许 friend / group；未知值不猜，按"没这条"处理。
+            "friend" => cfg.deny_private.push(id),
+            _ => {}
         }
     }
     Ok(())

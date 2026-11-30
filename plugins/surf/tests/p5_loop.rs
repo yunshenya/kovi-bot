@@ -21,8 +21,6 @@ fn host(mode: &str) -> Host {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.owner_qq = "10001".into();
-    cfg.allow_groups = vec!["42".into()];
-    cfg.allow_private = vec!["10001".into()];
     cfg.self_user_id = "90000".into();
     cfg.rollout = RolloutStage::Full;
     cfg.current_mode = mode.into();
@@ -284,7 +282,9 @@ async fn closed_agent_runs_the_same_loop_for_the_owner_only() {
     let dropped = host.handle_message(&outsider, &mut store, now);
     assert!(matches!(
         dropped.decision,
-        Decision::Drop { reason: "unauth" }
+        Decision::Drop {
+            reason: "closed-agent"
+        }
     ));
     assert!(
         host.audits
@@ -358,7 +358,6 @@ async fn postgres_persists_the_loop() {
         .await
         .expect("open");
     session.host.cfg.rollout = RolloutStage::Full;
-    session.allow("group", 42).await.expect("allow");
     session.host.cfg.owner_qq = "10001".into();
     session.host.cfg.self_user_id = "90000".into();
     let now = 1_793_000_000_000.0;

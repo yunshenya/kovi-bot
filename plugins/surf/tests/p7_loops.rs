@@ -37,8 +37,6 @@ fn host() -> Host {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.owner_qq = "10001".into();
-    cfg.allow_private = vec!["10001".into()];
-    cfg.allow_groups = vec!["42".into()];
     cfg.self_user_id = "90000".into();
     cfg.rollout = RolloutStage::Full;
     cfg.background = true;
@@ -298,10 +296,12 @@ async fn due_reminder_fires_and_a_disallowed_one_is_cancelled() {
     // 后台循环先载入会话，提醒才会发；没载入时提醒会挂起而不是新建空白状态。
     host.conversations
         .insert("private:10001".into(), new_conversation(&host.pack));
+    // 黑名单命中的会话不能发提醒；空名单里 group:99 是能说话的。
+    host.cfg.deny_groups = vec!["99".into()];
     host.plans = vec![
         reminder_plan("later", "private:10001", "还没到", now + 60_000.0),
         reminder_plan("due", "private:10001", "记得面试", now - 1_000.0),
-        reminder_plan("nope", "group:99", "不在白名单", now - 1_000.0),
+        reminder_plan("nope", "group:99", "在黑名单里", now - 1_000.0),
     ];
     let mut port = MapPort {
         deliver: true,
@@ -776,7 +776,6 @@ async fn postgres_records_a_fired_reminder_and_a_purpose_skip() {
     )
     .await
     .expect("open");
-    session.allow("friend", 10001).await.expect("allow");
     session.host.cfg.owner_qq = "10001".into();
     session.host.cfg.rollout = RolloutStage::Full;
     session.host.cfg.background = true;

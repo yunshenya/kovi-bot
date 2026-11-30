@@ -19,7 +19,6 @@ fn host() -> Host {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.owner_qq = "10001".into();
-    cfg.allow_private = vec!["10001".into()];
     cfg.self_user_id = "90000".into();
     cfg.rollout = RolloutStage::Full;
     cfg.deliver_outbound = true;
@@ -178,7 +177,6 @@ async fn a_turn_that_already_sent_through_a_tool_does_not_send_its_text_again() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_to_another_group_does_not_swallow_the_reply_to_the_owner() {
     let mut host = host();
-    host.cfg.allow_groups = vec!["42".into()];
     host.group_speakers
         .insert("group:42".into(), vec!["南竹".into()]);
     let (key, prompt, now) = wake(&mut host, "去南竹那个群发一句：在吗");

@@ -75,12 +75,12 @@ fn is_spam_command(text: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct HostCfg {
     pub owner_qq: String,
-    pub allow_private: Vec<String>,
-    pub allow_groups: Vec<String>,
+    /// 私聊黑名单（QQ 号）。空 = 所有私聊都放行。
     pub deny_private: Vec<String>,
+    /// 群黑名单（群号）。空 = 所有群都放行。
     pub deny_groups: Vec<String>,
+    /// 群历史补读时要跳过的人（不是会话级黑名单，别和上面两个混用）。
     pub deny_users: Vec<String>,
-    pub allow_all_when_empty: bool,
     pub self_display_name: String,
     pub self_user_id: String,
     pub character_id: String,
@@ -146,12 +146,9 @@ impl HostCfg {
     pub fn from_pack(pack: &RolePack) -> Self {
         Self {
             owner_qq: String::new(),
-            allow_private: Vec::new(),
-            allow_groups: Vec::new(),
             deny_private: Vec::new(),
             deny_groups: Vec::new(),
             deny_users: Vec::new(),
-            allow_all_when_empty: false,
             self_display_name: pack.name.clone(),
             self_user_id: String::new(),
             character_id: pack.id.clone(),
@@ -796,9 +793,10 @@ impl Host {
             Admit::Stage => {
                 return report(&key, Decision::Drop { reason: "rollout" }, None, None);
             }
-            Admit::List => {
+            Admit::Blocked => {
+                let closed_agent = self.cfg.current_mode == "closed-agent";
                 if self.cfg.rollout == RolloutStage::Full
-                    && self.cfg.current_mode == "closed-agent"
+                    && closed_agent
                     && self.audit_once("closed-agent-deny", &key, now, 60_000.0)
                 {
                     self.audits.push((
@@ -816,7 +814,12 @@ impl Host {
                         ),
                     ));
                 }
-                return report(&key, Decision::Drop { reason: "unauth" }, None, None);
+                let reason = if closed_agent {
+                    "closed-agent"
+                } else {
+                    "blocked"
+                };
+                return report(&key, Decision::Drop { reason }, None, None);
             }
         }
         let plain = msg.plain.trim();
@@ -2298,6 +2301,8 @@ impl Host {
         report(key, Decision::Ingest, None, None)
     }
 
+    /// 这道门现在只回答"这个会话在不在黑名单里"：名单为空就是全放行。
+    /// 灰度 stage 仍然在它之前生效（stage 决定谁能进 surf，黑名单只做排除）。
     fn admit(&self, key: &str) -> Admit {
         match self.cfg.rollout {
             RolloutStage::Off => Admit::Stage,
@@ -2310,26 +2315,26 @@ impl Host {
             }
             RolloutStage::Group => {
                 if self.owner_private(key) {
-                    if self.explicitly_denied(key) {
-                        Admit::List
-                    } else {
-                        Admit::In
-                    }
+                    Admit::In
                 } else if self.pilot_key(key) {
-                    if self.listed(key) {
-                        Admit::In
+                    if self.blocked(key) {
+                        Admit::Blocked
                     } else {
-                        Admit::List
+                        Admit::In
                     }
                 } else {
                     Admit::Stage
                 }
             }
             RolloutStage::Full => {
-                if self.mode_allow_list(key) {
+                // 主人自己的私聊永远放行：它是唯一的运维通道，不该被黑名单挡住
+                //（游戏事件注入走的也是这个 key）。closed-agent 仍然只放主人私聊。
+                if self.owner_private(key) {
                     Admit::In
+                } else if self.cfg.current_mode == "closed-agent" || self.blocked(key) {
+                    Admit::Blocked
                 } else {
-                    Admit::List
+                    Admit::In
                 }
             }
         }
@@ -2349,7 +2354,11 @@ impl Host {
         }
     }
 
-    fn explicitly_denied(&self, key: &str) -> bool {
+    /// 黑名单命中：这个会话在不在这套名单里。名单为空 = 全放行。
+    ///
+    /// 认不出形状的 key（没有 `kind:id`、或未知 kind）一律按命中处理——
+    /// 宁可少说一句，也不要让一个拼错的 key 绕过名单。
+    fn blocked(&self, key: &str) -> bool {
         let Some((kind, id)) = key.split_once(':') else {
             return true;
         };
@@ -2359,37 +2368,6 @@ impl Host {
             _ => return true,
         };
         deny.iter().any(|item| item == id)
-    }
-
-    /// Pre-P8 allow-list. Closed-agent still admits only the owner private chat.
-    fn mode_allow_list(&self, key: &str) -> bool {
-        if self.cfg.current_mode == "closed-agent" {
-            return self.owner_private(key);
-        }
-        // 主人自己的私聊永远放行：它是 owner 通道，不该被群/私聊白名单挡住。
-        // 游戏事件注入走的正是这个 key。
-        if self.owner_private(key) {
-            return true;
-        }
-        self.listed(key)
-    }
-
-    fn listed(&self, key: &str) -> bool {
-        let Some((kind, id)) = key.split_once(':') else {
-            return false;
-        };
-        let (deny, allow) = match kind {
-            "group" => (&self.cfg.deny_groups, &self.cfg.allow_groups),
-            "private" => (&self.cfg.deny_private, &self.cfg.allow_private),
-            _ => return false,
-        };
-        if deny.iter().any(|item| item == id) {
-            return false;
-        }
-        if !allow.is_empty() {
-            return allow.iter().any(|item| item == id);
-        }
-        self.cfg.allow_all_when_empty
     }
 
     fn audit_once(&mut self, scope: &str, key: &str, now: f64, window: f64) -> bool {
@@ -2437,8 +2415,8 @@ enum Admit {
     In,
     /// The rollout stage does not include this key.
     Stage,
-    /// Stage would allow it, but the mode or access list does not.
-    List,
+    /// Stage would allow it, but the block list (or closed-agent) says no.
+    Blocked,
 }
 
 fn stamp_last_at_self(st: &mut Val) {
@@ -2507,18 +2485,20 @@ mod tests {
         assert!(h.schedule("private:10001", "private", 6000.0).is_some());
     }
 
-    /// 主人私聊在 full 阶段也必须放行：它不在 allow_private 里时，
-    /// 游戏事件注入走的 `private:<owner>` 会被 mc 工具的 key 门禁拒掉。
-    /// 变异：删掉 mode_allow_list 里的 owner_private 分支，第一条断言红。
+    /// 黑名单是"排除法"：空名单全放行，命中的才挡；主人私聊连黑名单也不认——
+    /// 游戏事件注入走的 `private:<owner>` 不能被自己写错的一条名单锁死。
+    /// 变异：把 `admit` 里的 owner_private 分支去掉，第一条断言红。
     #[test]
-    fn owner_private_is_admitted_even_when_not_listed() {
+    fn owner_private_is_admitted_even_when_blocked() {
         let mut h = host(vec![0.0; 64]);
         h.cfg.current_mode = "reserved2".into();
-        h.cfg.allow_private = vec!["20002".into()];
-        h.cfg.allow_all_when_empty = false;
+        h.cfg.deny_private = vec!["10001".into(), "20002".into()];
         assert!(h.key_allowed("private:10001"), "owner 私聊应放行");
-        assert!(h.key_allowed("private:20002"), "白名单里的私聊应放行");
-        assert!(!h.key_allowed("private:30003"), "不在白名单的私聊应拒绝");
+        assert!(!h.key_allowed("private:20002"), "拉黑的私聊应拒绝");
+        assert!(h.key_allowed("private:30003"), "不在黑名单的私聊应放行");
+        assert!(h.key_allowed("group:42"), "不在黑名单的群应放行");
+        h.cfg.deny_groups = vec!["42".into()];
+        assert!(!h.key_allowed("group:42"), "拉黑的群应拒绝");
     }
 
     #[test]
@@ -2966,8 +2946,6 @@ mod tests {
     fn host(rng: Vec<f64>) -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
-        cfg.allow_groups = vec!["42".into()];
-        cfg.allow_private = vec!["10001".into()];
         cfg.owner_qq = "10001".into();
         cfg.rollout = RolloutStage::Full;
         cfg.admin = Val::obj()

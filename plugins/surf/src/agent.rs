@@ -1246,8 +1246,6 @@ mod tests {
     fn host() -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
-        cfg.allow_groups = vec!["20002".into()];
-        cfg.allow_private = vec!["10001".into()];
         cfg.owner_qq = "10001".into();
         cfg.rollout = RolloutStage::Full;
         cfg.self_user_id = "1".into();

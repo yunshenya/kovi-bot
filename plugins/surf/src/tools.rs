@@ -2789,7 +2789,7 @@ fn auth(host: &Host, args: &Val, send: bool) -> Result<String, ToolOutcome> {
         return Err(ToolOutcome::err("key 格式应为 group:群号 或 private:QQ号"));
     }
     if !host.key_allowed(&key) {
-        return Err(ToolOutcome::err("目标不在当前模式允许范围内"));
+        return Err(ToolOutcome::err("目标在访问黑名单里，或当前模式不允许"));
     }
     let token = args.get("token").to_string_or_empty();
     if token.is_empty() {
@@ -3598,7 +3598,7 @@ async fn relay_group_message<Q: QqPort>(
     };
     if !host.key_allowed(&target) {
         return ToolOutcome::err(format!(
-            "{target} 不在允许群里（不在允许）：先把它加进允许群，或让群里有人叫醒我再发"
+            "{target} 在访问黑名单里：先把它从黑名单删掉，再让我往这个群发"
         ));
     }
     let text = args.get("message").to_string_or_empty().trim().to_string();
@@ -7076,12 +7076,10 @@ async fn legacy_read<Q: QqPort>(
             let Ok(group_id) = gid.parse::<i64>() else {
                 return ToolOutcome::err("群号格式不对");
             };
-            // closed-agent 的会话闸只放行主人私聊，但这条只读工具的错误文案是
-            // 「只读白名单」。按 allow/deny groups 判断，主人才能在封闭模式下补读已授权的群。
-            let allowed = host.cfg.allow_groups.iter().any(|group| group == &gid)
-                || (host.cfg.allow_groups.is_empty() && host.cfg.allow_all_when_empty);
-            if host.cfg.deny_groups.iter().any(|group| group == &gid) || !allowed {
-                return ToolOutcome::err(format!("拒绝：群 {gid} 不在只读白名单中"));
+            // closed-agent 的会话闸只放行主人私聊，但这条只读工具在封闭模式下
+            // 仍要让主人补读群历史：只认黑名单，不认"只读白名单"。
+            if host.cfg.deny_groups.iter().any(|group| group == &gid) {
+                return ToolOutcome::err(format!("拒绝：群 {gid} 在访问黑名单里，不能读它的历史"));
             }
             let count = limit_of(args, 20.0, 100.0) as u32;
             match qq.query(QqQuery::GroupHistory { group_id, count }).await {
@@ -7642,7 +7640,6 @@ mod tests {
     fn host() -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
-        cfg.allow_groups = vec!["42".into()];
         cfg.rollout = RolloutStage::Full;
         cfg.deliver_outbound = true;
         cfg.instant_outbound = true;
@@ -7704,7 +7701,6 @@ mod tests {
         );
 
         let mut private = host;
-        private.cfg.allow_private = vec!["10001".into()];
         let mut conv = crate::social::new_conversation(&private.pack);
         conv.set("agentToken", Val::str("t"));
         conv.set("tokenTurnSent", Val::Num(3.0));
@@ -8518,7 +8514,6 @@ mod tests {
     #[test]
     fn close_clears_deferred_wakes_after_the_ending_is_acknowledged() {
         let mut host = host();
-        host.cfg.allow_private = vec!["10001".into()];
         let now = 1_793_000_000_000.0;
         let mut conv = crate::social::new_conversation(&host.pack);
         conv.set("agentToken", Val::str("t"));
@@ -9055,10 +9050,7 @@ mod tests {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
         cfg.owner_qq = "7".into();
-        // The owner and one other friend are allowed to talk to the bot; only
-        // `private:7` may relay.
-        cfg.allow_private = vec!["7".into(), "8".into()];
-        cfg.allow_groups = vec!["42".into()];
+        // 访问黑名单为空 = 所有人都能跟她说话；只有 `private:7` 能代发。
         cfg.rollout = RolloutStage::Full;
         cfg.deliver_outbound = true;
         cfg.instant_outbound = true;
@@ -9365,8 +9357,9 @@ mod tests {
 
     /// 变异：把 `key_allowed` 检查改成无条件放行，这条会红。
     #[tokio::test]
-    async fn relay_refuses_a_group_outside_the_allow_list() {
+    async fn relay_refuses_a_blocked_group() {
         let mut host = owner_host();
+        host.cfg.deny_groups = vec!["99".into()];
         let mut port = MapPort {
             deliver: true,
             ..Default::default()
@@ -9384,7 +9377,9 @@ mod tests {
             out.value
                 .get("error")
                 .to_string_or_empty()
-                .contains("不在允许")
+                .contains("黑名单"),
+            "{:?}",
+            out.value
         );
         assert!(port.sent.is_empty());
     }
@@ -9460,7 +9455,6 @@ mod tests {
     #[tokio::test]
     async fn relay_refuses_an_ambiguous_member_name() {
         let mut host = owner_host();
-        host.cfg.allow_groups = vec!["42".into(), "43".into()];
         seed_group_speaker(&mut host, "group:42", "南竹");
         seed_group_speaker(&mut host, "group:43", "南竹");
         let mut port = MapPort {
@@ -9946,8 +9940,7 @@ mod tests {
     #[tokio::test]
     async fn screenshot_is_refused_in_group_chat() {
         let mut host = host();
-        // host() 的配置允许 group:42；用群 key 调截图必须被挡在 provider 之前。
-        host.cfg.allow_groups = vec!["42".into()];
+        // 群:42 不在黑名单里（会话本身是放行的）；用群 key 调截图仍必须被挡在 provider 之前。
         let mut conv = crate::social::new_conversation(&RolePack::yunxi());
         conv.set("agentToken", Val::str("t"));
         host.conversations.insert("group:42".into(), conv);

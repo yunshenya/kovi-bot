@@ -18,8 +18,6 @@ fn host() -> Host {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.owner_qq = "10001".into();
-    cfg.allow_groups = vec!["42".into()];
-    cfg.allow_private = vec!["10001".into()];
     cfg.self_user_id = "90000".into();
     cfg.rollout = RolloutStage::Full;
     cfg.current_mode = "reserved2".into();

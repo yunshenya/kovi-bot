@@ -27,8 +27,6 @@ fn opened(stage: RolloutStage) -> Host {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
     cfg.owner_qq = "10001".into();
-    cfg.allow_private = vec!["10001".into()];
-    cfg.allow_groups = vec!["42".into()];
     cfg.self_user_id = "90000".into();
     cfg.rollout = stage;
     cfg.background = true;
@@ -151,7 +149,7 @@ fn owner_stage_admits_only_the_owner_private_chat() {
 }
 
 #[test]
-fn group_stage_admits_the_pilot_only_when_it_is_on_the_access_list() {
+fn group_stage_admits_the_pilot_unless_it_is_blocked() {
     let mut host = opened(RolloutStage::Group);
     let pilot = decision(&mut host, &message(Kind::Group, 42, 10002, "芸汐在吗"));
     assert!(matches!(pilot, Decision::Wake { .. }), "{pilot:?}");
@@ -162,30 +160,53 @@ fn group_stage_admits_the_pilot_only_when_it_is_on_the_access_list() {
     let owner = decision(&mut host, &message(Kind::Private, 10001, 10001, "在吗"));
     assert!(matches!(owner, Decision::Wake { .. }), "{owner:?}");
 
-    let mut unlisted = opened(RolloutStage::Group);
-    unlisted.cfg.allow_groups.clear();
+    // 灰度只开 pilot_group；但黑名单同样能把它关掉。
+    let mut blocked = opened(RolloutStage::Group);
+    blocked.cfg.deny_groups = vec!["42".into()];
     assert_eq!(
-        decision(&mut unlisted, &message(Kind::Group, 42, 10002, "芸汐在吗")),
-        Decision::Drop { reason: "unauth" }
+        decision(&mut blocked, &message(Kind::Group, 42, 10002, "芸汐在吗")),
+        Decision::Drop { reason: "blocked" }
     );
-    assert!(unlisted.conversations.is_empty());
+    assert!(blocked.conversations.is_empty());
 }
 
+/// 黑名单是排除法：**空名单 = 所有人都能说话**。这条是整套机制的分水岭，
+/// 把 `blocked` 改回"不在 allow 里就拒"（白名单语义）这条必红。
+/// 变异：让 `blocked` 在名单为空时返回 true，第一条断言变 `blocked`。
 #[test]
-fn full_stage_uses_the_allow_list_and_still_honors_closed_agent() {
+fn full_stage_admits_everyone_not_blocked_and_still_honors_closed_agent() {
     let mut host = opened(RolloutStage::Full);
-    let listed = decision(&mut host, &message(Kind::Group, 42, 10002, "芸汐在吗"));
-    assert!(matches!(listed, Decision::Wake { .. }), "{listed:?}");
+    let any_group = decision(&mut host, &message(Kind::Group, 7, 10002, "芸汐在吗"));
+    assert!(matches!(any_group, Decision::Wake { .. }), "{any_group:?}");
+    let stranger = decision(&mut host, &message(Kind::Private, 30003, 30003, "你好"));
+    assert!(matches!(stranger, Decision::Wake { .. }), "{stranger:?}");
+
+    // 命中的群与私聊各自被挡；群黑名单不该误伤同一个号的私聊，反之亦然。
+    host.cfg.deny_groups = vec!["7".into()];
     assert_eq!(
         decision(&mut host, &message(Kind::Group, 7, 10002, "芸汐在吗")),
-        Decision::Drop { reason: "unauth" }
+        Decision::Drop { reason: "blocked" }
+    );
+    host.cfg.deny_private = vec!["30003".into()];
+    assert_eq!(
+        decision(&mut host, &message(Kind::Private, 30003, 30003, "你好")),
+        Decision::Drop { reason: "blocked" }
+    );
+    assert!(
+        matches!(
+            decision(&mut host, &message(Kind::Private, 30004, 30004, "你好")),
+            Decision::Wake { .. }
+        ),
+        "没被拉黑的私聊仍要放行"
     );
 
     let mut closed = opened(RolloutStage::Full);
     closed.cfg.current_mode = "closed-agent".into();
     assert_eq!(
         decision(&mut closed, &message(Kind::Group, 42, 10002, "芸汐在吗")),
-        Decision::Drop { reason: "unauth" }
+        Decision::Drop {
+            reason: "closed-agent"
+        }
     );
     let owner = decision(&mut closed, &message(Kind::Private, 10001, 10001, "在吗"));
     assert!(matches!(owner, Decision::Wake { .. }), "{owner:?}");

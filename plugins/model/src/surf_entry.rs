@@ -2851,7 +2851,7 @@ mod tests {
     #[test]
     fn workshop_notice_is_a_watch_plan_carrying_key_token_and_job() {
         // 2026-11-04 线上：提示里只有 token、没有 key，模型猜的 key 被
-        // `key_allowed` 拒成「目标不在当前模式允许范围内」，于是回头问主人要 QQ 号。
+        // `key_allowed` 拒成「目标在访问黑名单里，或当前模式不允许」，于是回头问主人要 QQ 号。
         let plan = surf::plan::build_watch(
             "private:3052405886",
             "job-9",

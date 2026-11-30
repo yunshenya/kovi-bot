@@ -721,8 +721,9 @@ fn record_relayed(host: &mut Host, key: &str, text: &str, message_id: Option<i64
 }
 
 fn counts_as_channel_failure(error: &str) -> bool {
-    const SKIP: [&str; 8] = [
+    const SKIP: [&str; 9] = [
         "白名单",
+        "黑名单",
         "不在允许",
         "审计",
         "会话令牌",

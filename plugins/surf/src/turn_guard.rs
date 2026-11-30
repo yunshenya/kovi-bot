@@ -30,7 +30,7 @@ pub const TICK_MAX_OUTPUT_TOKENS: u32 = 200;
 /// surfcore `src/turn-guard.js:20`.
 static EXPECTED_REJECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     js::regex(
-        "(收尾失败|不能收尾|还没到收尾|请先|不在允许|未授权|白名单|审计|令牌|参数|不能为空|格式|频率|限流|已禁用|未开启|没有配|not allowed|permission|invalid)",
+        "(收尾失败|不能收尾|还没到收尾|请先|不在允许|未授权|白名单|黑名单|审计|令牌|参数|不能为空|格式|频率|限流|已禁用|未开启|没有配|not allowed|permission|invalid)",
         "i",
     )
 });

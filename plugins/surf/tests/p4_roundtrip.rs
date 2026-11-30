@@ -34,7 +34,6 @@ fn msg() -> InboundMessage {
 fn exporter_matches_the_social_v2_save_shape() {
     let pack = RolePack::yunxi();
     let mut cfg = HostCfg::from_pack(&pack);
-    cfg.allow_groups = vec!["42".into()];
     cfg.rollout = RolloutStage::Full;
     cfg.self_user_id = "90000".into();
     cfg.self_display_name = pack.name.clone();
@@ -122,7 +121,6 @@ async fn postgres_turn_reloads_and_exports() {
     .await
     .expect("open");
     session.host.cfg.rollout = RolloutStage::Full;
-    session.allow("group", 42).await.expect("allow");
     let now = 1_793_000_000_000.0;
     let record = Val::obj()
         .with("id", "mem_a")
@@ -262,7 +260,6 @@ async fn a_restart_does_not_overwrite_the_stored_private_conversation() {
     .await
     .expect("open");
     before.host.cfg.owner_qq = "10001".into();
-    before.host.cfg.allow_private = vec!["10001".into()];
     let mut stored = new_conversation(&before.host.pack);
     stored.set("lastIncomingAt", Val::Num(slept_at));
     stored.set(
@@ -290,7 +287,6 @@ async fn a_restart_does_not_overwrite_the_stored_private_conversation() {
     .await
     .expect("open");
     restarted.host.cfg.owner_qq = "10001".into();
-    restarted.host.cfg.allow_private = vec!["10001".into()];
     assert!(!restarted.host.conversations.contains_key(key));
 
     restarted.hydrate_background_conversations(now).await;
