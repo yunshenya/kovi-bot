@@ -32,7 +32,8 @@ test -e .env || cp .env.example .env
 ```
 
 - `kovi.conf.toml`：所有者 QQ（`[config] main_admin`）与 OneBot Token（`[server]`）。
-- `kovi.plugin.toml`：允许的好友与群；空白名单会拒绝所有消息。
+- `kovi.plugin.toml`：访问控制开关；名单模式由插件启动时强制为**黑名单**。真正的名单在
+  数据库 `surf_block_list`（后台「访问」页维护），空名单 = 全部放行。
 - `bot.conf.toml`：模型地址与模型名、`[surf] stage`（**`off` 时不回复任何人**）。
 
 ```bash

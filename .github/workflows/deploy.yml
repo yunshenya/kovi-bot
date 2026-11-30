@@ -1,7 +1,7 @@
 name: Deploy production
 
 # 仓库策略：禁止用 Actions 发布到生产。旧实现会按模板整份重生成生产配置，
-# 可能收窄好友/群白名单；发布一律走 scripts/deploy-local.sh。
+# 人格、提示词、访问名单都会被模板值覆盖；发布一律走 scripts/deploy-local.sh。
 # 这里只保留禁用提示，手动 dispatch 会在守卫处失败；旧实现可查 git 历史。
 on:
   workflow_dispatch:
@@ -23,5 +23,5 @@ jobs:
     steps:
       - name: 禁止用 Actions 发布（仓库策略）
         run: |
-          echo "::error::Actions 发布已按仓库策略禁用：它会整份重生成生产配置（含访问白名单），可能把现有好友与群挡在门外。请改用 scripts/deploy-local.sh。"
+          echo "::error::Actions 发布已按仓库策略禁用：它会整份重生成生产配置（人格、提示词、访问名单都会被模板覆盖）。请改用 scripts/deploy-local.sh。"
           exit 1

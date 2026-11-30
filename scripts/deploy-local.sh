@@ -11,7 +11,7 @@
 #     release 复制继承，本机不需要保存生产密钥；
 #   - KOVI_DEPLOY_REVISION 在服务端就地改写，readiness 文件因此仍能校验新版本。
 # 需要改配置时直接改服务器上的 current（**不要用 GitHub Actions**：那条路会按模板整份
-# 重生成配置并写入访问白名单，仓库里 KOVI_ALLOWED_FRIENDS/GROUPS 未配置时会收窄名单）。
+# 重生成配置，包括访问名单；与本地发布通道的实际配置不一致）。
 #
 # 首次使用：
 #   1) ssh-copy-id -p 22 ubuntu@<服务器>          # 装一次本机公钥，之后免密

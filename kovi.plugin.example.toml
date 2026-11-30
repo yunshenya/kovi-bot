@@ -1,8 +1,10 @@
 [model]
 enable_on_startup = true
-# 默认拒绝所有未列入白名单的好友和群。上线前显式填写访问范围。
+# 黑名单：名单里的好友和群进不来；空名单 = 全部放行。
+# 运行时插件会强制把模式改成 BlackList，并用数据库 surf_block_list 整份替换下面两张表，
+# 所以这里的 access_list 只是框架的初始值、不再生效；名单请在后台「访问」页维护。
 access_control = true
-list_mode = "WhiteList"
+list_mode = "BlackList"
 
 [model.access_list]
 friends = []

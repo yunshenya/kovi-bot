@@ -33,10 +33,10 @@ ignore_spam_commands = true # 群友的 #短指令 不唤醒/不回复（默认�
 |---|---|---|
 | `off` | 没有 | 无人接手：消息只记录，不回复 |
 | `owner` | 仅 `private:<主管理员 QQ>` | 不回复 |
-| `group` | 主人私聊，加上 `pilot_group` 这一个群 | 不回复。这个群还必须在访问名单里，否则 surf 拒掉 |
-| `full` | 全部入站交给 surf，再由 allow-list 决定 | 不在名单里的会话被 surf 丢掉 |
+| `group` | 主人私聊，加上 `pilot_group` 这一个群 | 不回复。pilot 群若在黑名单里，surf 同样拒掉 |
+| `full` | 全部入站交给 surf，再由黑名单排除 | 被拉黑的会话被 surf 丢掉 |
 
-`stage = "group"` 之前先把该群写入访问名单（`surf_access_list`，或 kovi 已有的群白名单，surf 启动时会读）。顺序反了的话，这个群会安静：日志是 `[surf] group:<id> drop (unauth)`。
+访问名单是**黑名单**（`surf_block_list`，后台「访问」页维护）：空名单 = 所有人都能说话，只有拉黑的群/私聊被挡。`stage = "group"` 时，pilot 群如果同时在黑名单里，照样会安静：日志是 `[surf] group:<id> drop (blocked)`。
 
 ## 四个独立开关
 

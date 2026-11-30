@@ -1,8 +1,8 @@
 # 社交引擎：surf 已全量接手；legacy 引擎与它的后台链已整体退役。
 engine = "surf"
 
-# 全量：所有入站交给 surf，再由访问名单决定回不回。名单优先读 surf_access_list，
-# 空时回落到 kovi_bot_authorized_groups / kovi_bot_authorized_friends。
+# 全量：所有入站交给 surf，再由访问黑名单排除。名单只读 surf_block_list（后台「访问」页维护），
+# 空名单 = 所有人都能跟她说话；拉黑的群/私聊在进入插件前就被挡掉。
 [surf]
 stage = "full"
 # 鱼群保护会把名字以“鱼”结尾的人当成同类 bot。下面两位是群里的真人成员：

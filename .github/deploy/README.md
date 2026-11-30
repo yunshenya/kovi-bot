@@ -4,7 +4,7 @@
 直连服务器上传，再完成解包、原子切换、readiness 校验与失败回滚。
 
 **禁止使用 GitHub Actions 发布到生产。** `Deploy production` 只保留手动触发后的禁用提示，
-不会构建、上传或生成生产配置。旧实现会按模板整份重写配置，可能收窄现有好友与群白名单；
+不会构建、上传或生成生产配置。旧实现会按模板整份重写配置；
 修改 GitHub Secrets 也不会应用到当前本地发布通道。
 
 ## 1. 创建专用应用账号
@@ -49,17 +49,18 @@ PostgreSQL、Redis 和 NapCat 应仅监听回环地址或受控私网，生产�
   [`bot.conf.example.toml`](../../bot.conf.example.toml)。配置时保留现有人格和提示词，
   不要用模板整份覆盖服务器配置。
 - `kovi.conf.toml`：所有者 QQ 和 OneBot 连接参数；Token 必须与 NapCat 一致。
-- `kovi.plugin.toml`：好友与群的访问白名单。修改时保留既有授权，空白名单会拒绝消息。
+- `kovi.plugin.toml`：是否启用访问控制与名单模式（运行时强制 BlackList）。真正的黑名单在
+  数据库 `surf_block_list`，由后台「访问」页维护；这个文件里的 `access_list` 不生效。
 - `.env`：数据库、Redis 和模型 API 密钥等环境变量。模型配置的 `api_key_env` 必须指向
   对应密钥变量；生产模型 ID 应是服务端实际提供的值。
 - `runtime/bot.conf.override.toml`：部署专属覆盖，不随 release 重写。服务器上的已有配置和
   环境变量由下一次本地发布继承，不从 Actions Secrets 或 Variables 重新生成。
 
-运行中的授权群名单由管理员命令维护，保存在 PostgreSQL 的 `kovi_bot_authorized_groups` 表；
-首次初始化从静态群列表迁移，之后以数据库内容为准。动态副管理员保存在
-`kovi_bot_authorized_admins` 表，配置中的 `admins` 在首次初始化时迁移。
+访问黑名单保存在 PostgreSQL 的 `surf_block_list` 表，由后台「访问」页维护（空名单 = 全部放行）。
+`kovi_bot_authorized_groups` / `kovi_bot_authorized_friends` 是白名单时代的遗留表，运行时不再读取。
+动态副管理员仍保存在 `kovi_bot_authorized_admins` 表。
 
-修改模型地址、Token 或白名单时，应备份并修改服务器当前配置或 runtime 覆盖，再按需重载或
+修改模型地址、Token 或访问黑名单时，应备份并修改服务器当前配置或 runtime 覆盖，再按需重载或
 重启服务；不要切回 Actions 发布。发布前核对配置 schema，移除已删除的键，避免后台保存因未知键拒收。
 
 ## 模型服务
