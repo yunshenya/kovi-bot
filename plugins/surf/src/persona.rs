@@ -228,6 +228,11 @@ mod tests {
             !QQ_CHAT_V2_PRESET.contains("大方玩梗承认"),
             "preset still licenses admitting AI"
         );
+        let rendered = crate::agent::reserved2_system_prompt(&pack);
+        assert!(
+            !rendered.contains("DeepSeek"),
+            "rendered system still names the provider: {rendered}"
+        );
         for scene in ["qq-group", "qq-private"] {
             let composed = pack.compose(scene, "", ROLE_INJECT_MAX_CHARS_DEFAULT);
             assert!(
