@@ -23,6 +23,42 @@ fn text(value: &str, max: usize) -> String {
     flat.chars().take(max).collect()
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// 从 QQ 昵称里取出一个**能当面叫出口**的短名。
+///
+/// 昵称是用户自己写的展示名，往往带颜文字、括号注解和 emoji：线上主人的昵称是
+/// 「云深不知处(˵¯͒〰¯͒˵)」。原先提示词直接命令「称呼「云深不知处(˵¯͒〰¯͒˵)」」，
+/// 她就照念，把颜文字一起说了出来（2026-11-30 主人当场指出来）。**认出是谁**与
+/// **怎么叫他**是两件事，得分开：识别仍用完整昵称，称呼只用这个短名。
+///
+/// 规则是确定性的，不猜语义：
+/// 1. 去掉成对括号连同里面的内容（中英文/方头括号）；
+/// 2. 只保留文字与数字，丢掉 emoji、符号、标点；
+/// 3. 含汉字且超过 3 个字时取前 2 个字（「云深不知处」→「云深」）；纯 ASCII
+///    昵称原样保留（截到 12），别把英文名砍成两个字母。
+fn callable_name(full: &str) -> String {
+    let mut bare = String::new();
+    let mut depth = 0usize;
+    for ch in full.chars() {
+        match ch {
+            '(' | '（' | '[' | '【' | '〔' | '{' => depth += 1,
+            ')' | '）' | ']' | '】' | '〕' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => bare.push(ch),
+            _ => {}
+        }
+    }
+    let clean: String = bare.chars().filter(|c| c.is_alphanumeric()).collect();
+    let count = clean.chars().count();
+    if clean.chars().any(is_cjk) && count > 3 {
+        clean.chars().take(2).collect()
+    } else {
+        clean.chars().take(12).collect()
+    }
+}
+
 /// `normalizeAdmin` — surfcore `src/admin-identity.js:38`.
 pub fn normalize_admin(input: &Val) -> Val {
     let qq_raw = {
@@ -153,11 +189,19 @@ pub fn admin_prompt_block(admin: &Val, compact: bool) -> String {
         return String::new();
     }
     let name = display_name(&a);
-    let address = if !name.is_empty() {
-        format!("称呼「{name}」；「主人」「管理员」只是身份标记，不要当名字或拼进称呼")
-    } else {
+    // 称呼用短名；完整昵称仍留在 `identity_of` 里给人认（群里显示的就是全名）。
+    let call = callable_name(&name);
+    let address = if call.is_empty() {
         "直接称呼「你」；「主人」「管理员」只是身份标记，不要当名字，也不要把身份词和名字拼在一起"
             .into()
+    } else if call == name {
+        format!("称呼「{call}」；「主人」「管理员」只是身份标记，不要当名字或拼进称呼")
+    } else {
+        format!(
+            "称呼「{call}」——这是从昵称「{name}」里取的短名：不要照搬整个昵称，\
+             也不要念括号里的符号、颜文字或 emoji；「主人」「管理员」只是身份标记，\
+             不要当名字或拼进称呼"
+        )
     };
     let who = identity_of(&a, &name);
     if !a.get("gentle").is_true() {
@@ -182,7 +226,7 @@ pub fn admin_prompt_block(admin: &Val, compact: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_prompt_block, owner_tag};
+    use super::{admin_prompt_block, callable_name, owner_tag};
     use crate::js::Val;
 
     fn admin(name: &str) -> Val {
@@ -214,6 +258,36 @@ mod tests {
         let block = admin_prompt_block(&admin(""), true);
         assert!(!block.contains("两边是同一个人"), "{block}");
         assert!(block.contains("QQ 3052405886"), "{block}");
+    }
+
+    /// 昵称里的颜文字不该被念出来。
+    ///
+    /// 线上 2026-11-30：主人的昵称是「云深不知处(˵¯͒〰¯͒˵)」，提示词原样命令
+    /// 「称呼「云深不知处(˵¯͒〰¯͒˵)」」，她就把颜文字一起念了出来，主人当场纠正
+    /// 「怎么直接把颜文字一起加上了」。
+    ///
+    /// **变异对照**：把 `address` 里的 `call` 改回 `name` ⇒ 本条红。
+    #[test]
+    fn the_owner_is_addressed_by_a_short_name_not_the_raw_nickname() {
+        let raw = "云深不知处(˵¯͒〰¯͒˵)";
+        let block = admin_prompt_block(&admin(raw), true);
+        assert!(block.contains("称呼「云深」"), "{block}");
+        assert!(
+            !block.contains(&format!("称呼「{raw}」")),
+            "不能把完整昵称当称呼念：{block}"
+        );
+        // 认出是谁仍然靠完整昵称（群里显示的就是它）。
+        assert!(block.contains(&format!("「{raw}」")), "{block}");
+    }
+
+    #[test]
+    fn callable_name_strips_decorations_and_shortens() {
+        assert_eq!(callable_name("云深不知处(˵¯͒〰¯͒˵)"), "云深");
+        assert_eq!(callable_name("云深"), "云深");
+        assert_eq!(callable_name("小明"), "小明");
+        assert_eq!(callable_name("Alice"), "Alice");
+        assert_eq!(callable_name("(￣▽￣)"), "");
+        assert_eq!(callable_name("云深【管理】😀"), "云深");
     }
 
     /// 消息行标记只给主人本人叫「主人」；`admins` 里的第二管理员是「管理员」。
