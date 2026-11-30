@@ -12,7 +12,7 @@
 use kovi::PluginBuilder;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use tracing::{error, info, warn};
@@ -43,6 +43,21 @@ mod surf_entry;
 mod surf_memory;
 pub(crate) mod yunxi;
 
+/// 插件名只在插件初始化线程拿得到：`PluginBuilder` 用的是线程局部存储，换一个线程
+/// 调用会直接 panic（`assert_right_place!`）。后台线程改访问名单后也要重刷 kovi 名单，
+/// 所以启动时把名字存一份——这是 2026-11-30 发布后真实踩到的：后台把 POST /api/access
+/// 打进来，worker 线程一取名字就 panic，连接直接断，而名单已经写进库了。
+static PLUGIN_NAME: OnceLock<String> = OnceLock::new();
+
+fn remember_plugin_name(name: String) {
+    // 只记第一次；测试或重复初始化不该把名字改来改去。
+    let _ = PLUGIN_NAME.set(name);
+}
+
+pub(crate) fn plugin_name() -> String {
+    PLUGIN_NAME.get().cloned().unwrap_or_default()
+}
+
 /// kovi 的插件访问控制会在事件进入插件**之前**过滤：名单里的群/好友根本到不了
 /// surf 层。2026-11-30 起这套名单是**黑名单**——空名单 = 全部放行，只有在
 /// `surf_block_list` 里登记过的才被挡。
@@ -54,7 +69,7 @@ pub(crate) mod yunxi;
 ///
 /// 主/副管理员永远不参与黑名单：那是唯一的运维通道，被自己拉黑就再也叫不应了。
 pub(crate) async fn sync_plugin_block_list(bot: &kovi::RuntimeBot) {
-    let plugin = PluginBuilder::get_plugin_name();
+    let plugin = plugin_name();
     let mut rows = Vec::new();
     match crate::yunxi::database::pool_ref() {
         Some(pool) => {
@@ -164,7 +179,7 @@ fn without_protected(
 
 #[cfg(test)]
 mod access_block_tests {
-    use super::{classify_block_rows, without_protected};
+    use super::{classify_block_rows, plugin_name, remember_plugin_name, without_protected};
     use std::collections::BTreeSet;
 
     /// 分类漏掉一种 kind，那一类在 kovi 层就漏挡。
@@ -189,6 +204,22 @@ mod access_block_tests {
         let friends = BTreeSet::from([7, 8, 9]);
         let protected = BTreeSet::from([7, 8]);
         assert_eq!(without_protected(friends, &protected), vec![9]);
+    }
+
+    /// 后台线程改名单时要读插件名。直接调 `PluginBuilder::get_plugin_name()` 会在
+    /// 非初始化线程 panic（线程局部不在），后台请求就会断连而名单已写库。
+    /// 变异：把 `plugin_name` 改回 `PluginBuilder::get_plugin_name()` → 子线程 panic，
+    /// `join` 返回 Err，本条红。
+    #[test]
+    fn plugin_name_is_readable_off_the_init_thread() {
+        remember_plugin_name("kovi-bot-model-test".into());
+        let name = std::thread::spawn(plugin_name)
+            .join()
+            .expect("子线程读插件名不应 panic");
+        assert_eq!(name, "kovi-bot-model-test");
+        // 再记一次不覆盖已有值：重复初始化不该让名字漂移。
+        remember_plugin_name("另一个名字".into());
+        assert_eq!(plugin_name(), "kovi-bot-model-test");
     }
 }
 
@@ -349,6 +380,8 @@ async fn main() {
     }
 
     // 注册聊天功能宏，定义消息处理函数映射。
+    // 插件名先存下来：后台线程（管理后台）之后要重刷名单时不能再走线程局部。
+    remember_plugin_name(PluginBuilder::get_plugin_name());
     let bot = PluginBuilder::get_runtime_bot();
     // 名单必须在 handler 注册前同步：kovi 在事件进入插件之前就按这份名单过滤。
     sync_plugin_block_list(&bot).await;
