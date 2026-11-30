@@ -234,7 +234,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
           SURF_REQUIRE_DB: "1"
-        run: cargo test -p surf --locked --test store_contract --test p4_roundtrip --test deep_memory_store --test spark_runtime_store
+        run: cargo test -p surf --locked --test store_contract --test p4_roundtrip --test deep_memory_store --test spark_runtime_store --test access_block_store
 
       # **每条 `#[ignore]` 必须有门禁，或者有写下来的理由**（2026-09-26）。
       #
