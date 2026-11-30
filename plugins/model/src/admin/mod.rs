@@ -13,6 +13,7 @@
 //!
 //! 前端是无构建的静态资源（`include_str!` 内嵌），因此发布仍然只有一个二进制。
 
+mod access_api;
 mod assets;
 mod auth;
 mod config_api;
@@ -339,6 +340,7 @@ async fn index(
             Some("config") => "/#/config",
             Some("memory") => "/#/memory",
             Some("system") => "/#/system",
+            Some("access") => "/#/access",
             _ => "/",
         };
         let secure = auth::is_secure_request(&headers);
@@ -480,7 +482,7 @@ async fn mc_tick(
 struct IndexQuery {
     #[serde(default)]
     token: Option<String>,
-    /// 可选落地页（白名单：overview / config / memory），便于做深链接书签。
+    /// 可选落地页（白名单：config / memory / system / access），便于做深链接书签。
     #[serde(default)]
     page: Option<String>,
 }
@@ -494,6 +496,11 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/mc/event", post(mc_event))
         .route("/api/mc/tick", post(mc_tick))
         .route("/api/surf/state", get(surf_api::state))
+        .route("/api/access", get(access_api::list).post(access_api::add))
+        .route(
+            "/api/access/{kind}/{id}",
+            axum::routing::delete(access_api::remove),
+        )
         .route("/api/corpus/export", get(corpus_api::export))
         .route("/api/system", get(status_api::system))
         .route("/api/config/files", get(config_api::list_files))

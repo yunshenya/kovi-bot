@@ -1,6 +1,6 @@
 /* 芸汐管理后台 —— 无构建前端
  *
- * 结构：登录 → 概览 / 配置 / 记忆 / 标注 / 系统。
+ * 结构：登录 → 概览 / 配置 / 访问 / 记忆 / 模型 / 表情包 / 系统。
  * 约定：
  *   - 一律用 DOM API 构造节点（记忆正文来自模型输出，绝不能当 HTML 插入）；
  *   - 所有写操作都先经服务端校验，失败时展示服务端返回的原因；
@@ -271,6 +271,7 @@
   const PAGES = {
     overview: { title: '概览', subtitle: '进程、存储、模型与调度器的现状', render: renderOverview },
     config: { title: '配置', subtitle: '全部参数；保存前会校验，保存时保留注释', render: renderConfigPage },
+    access: { title: '访问', subtitle: '黑名单：这里列出的群和人不接她的话', render: renderAccessPage },
     memory: { title: '记忆', subtitle: '长期记忆、情节、人物与未完结线索', render: renderMemoryPage },
     model: { title: '模型', subtitle: '换服务商 / 换模型 / 填密钥 / 测连通性', render: renderModelPage },
     stickers: { title: '表情包', subtitle: '她能发出去的素材：上传、查看、删除', render: renderStickerPage },
@@ -1365,7 +1366,7 @@
       agent_tasks: '跨群问答任务', agent_runs: 'Agent Run', world_sensors: '世界传感器',
       world_model: 'World Model', gag_ledger: '梗账本', vision: '图片理解', qq_call: '语音通话',
       qq_voice: '语音消息', douyin_spark: '抖音火花', executive: 'Executive', model: '模型路由', admin: '管理后台',
-      config: '框架', server: 'OneBot 连接', access_list: '访问白名单', plugin: '插件',
+      config: '框架', server: 'OneBot 连接', access_list: '访问名单（黑名单）', plugin: '插件',
     };
     return names[key] || key;
   }
@@ -4451,6 +4452,145 @@
           await renderStickerPage();
         },
       }));
+  }
+
+  // ───────────────────────────── 访问 ─────────────────────────────
+  //
+  // 黑名单是排除法：空名单 = 所有人都能跟她说话，只有列在这里的群/私聊不接。
+  // 名单的唯一来源是数据库；服务端写完后会同时刷新 surf 与 kovi 两层，并如实
+  // 返回"是否真的热加载上"——所以这里不能把 200 当成必然已生效。
+
+  async function renderAccessPage() {
+    const page = $('#page-access');
+    clear(page);
+    page.append(h('div', { class: 'loading', text: '读取访问黑名单…' }));
+    let data;
+    try {
+      data = await api('/api/access');
+    } catch (problem) {
+      clear(page);
+      page.append(h('div', { class: 'empty', text: problem.message }));
+      return;
+    }
+    if (currentPage !== 'access') return;
+
+    const entries = data.entries || [];
+    clear(page);
+    page.append(renderAccessIntro(entries));
+    page.append(renderAccessForm());
+    page.append(renderAccessGroup('群', 'group', entries.filter((entry) => entry.kind === 'group')));
+    page.append(renderAccessGroup('私聊', 'friend', entries.filter((entry) => entry.kind === 'friend')));
+  }
+
+  function renderAccessIntro(entries) {
+    const pill = h('span', {
+      class: `pill ${entries.length ? 'warn' : 'ok'}`,
+      text: entries.length ? `已拉黑 ${entries.length} 个` : '全部放行',
+    });
+    return h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h3', {}, '访问黑名单 ', pill),
+        h('div', { class: 'hint', text: '空名单 = 所有人都能跟她说话' })),
+      h('div', { class: 'hint', text: '列在这里的群/私聊，消息在进入插件之前就被挡掉：她不会看到，也不会回。主人与管理员不能被拉黑（服务端会拒绝）。改动立即生效，不需要重启。' }));
+  }
+
+  function renderAccessForm() {
+    const kind = h('select', { class: 'select' },
+      h('option', { value: 'group', text: '群' }),
+      h('option', { value: 'friend', text: '私聊' }));
+    const target = h('input', {
+      class: 'input mono',
+      type: 'text',
+      inputmode: 'numeric',
+      autocomplete: 'off',
+      maxlength: '20',
+      placeholder: '群号 / QQ 号',
+    });
+    const note = h('input', {
+      class: 'input',
+      type: 'text',
+      autocomplete: 'off',
+      maxlength: '200',
+      placeholder: '备注（谁、为什么）',
+    });
+    const submit = h('button', {
+      class: 'btn primary',
+      text: '加入黑名单',
+      onclick: async () => {
+        const raw = target.value.trim();
+        if (!/^\d+$/.test(raw)) { toast('号码只能是数字', 'bad'); target.focus(); return; }
+        const id = Number(raw);
+        if (!Number.isSafeInteger(id) || id <= 0) { toast('号码不合法', 'bad'); target.focus(); return; }
+        const label = kind.value === 'group' ? '群' : 'QQ';
+        if (!window.confirm(`把${label} ${id} 加入黑名单？之后她不会再看/回这个${kind.value === 'group' ? '群' : '人的私聊'}。`)) return;
+        submit.disabled = true;
+        const original = submit.textContent;
+        submit.textContent = '保存中…';
+        try {
+          const result = await api('/api/access', {
+            method: 'POST',
+            body: { kind: kind.value, target_id: id, note: note.value.trim() },
+          });
+          if (result && result.warning) toast(result.warning, 'warn', 7000);
+          else toast('已加入黑名单', 'ok');
+          target.value = '';
+          note.value = '';
+          await renderAccessPage();
+        } catch (problem) {
+          toast(problem.message, 'bad', 7000);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = original;
+        }
+      },
+    });
+    return h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h3', { text: '拉黑一个群 / 一个人' }),
+        h('div', { class: 'hint', text: '重复添加只更新备注，不会报错' })),
+      h('div', { class: 'access-form' }, kind, target, note, submit));
+  }
+
+  function renderAccessGroup(title, kind, entries) {
+    const card = h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h3', { text: title }),
+        h('div', { class: 'hint', text: entries.length ? `${entries.length} 个` : '空' })));
+    if (!entries.length) {
+      card.append(h('div', { class: 'hint', text: kind === 'group'
+        ? '没有拉黑任何群：所有群都能跟她说话。'
+        : '没有拉黑任何私聊：谁都能私聊她。' }));
+      return card;
+    }
+    const rows = h('div', { class: 'access-rows' });
+    for (const entry of entries) {
+      rows.append(h('div', { class: 'access-row' },
+        h('span', { class: 'access-id mono', text: String(entry.target_id) }),
+        h('span', {
+          class: 'access-note',
+          text: entry.note || '未填写原因',
+          title: entry.note || '',
+        }),
+        h('span', { class: 'access-time', text: fmtTime(entry.created_at) }),
+        h('button', {
+          class: 'btn danger small',
+          text: '解除',
+          onclick: async () => {
+            const label = entry.kind === 'group' ? '群' : 'QQ';
+            if (!window.confirm(`把${label} ${entry.target_id} 移出黑名单？`)) return;
+            try {
+              const result = await api(`/api/access/${encodeURIComponent(entry.kind)}/${encodeURIComponent(entry.target_id)}`, { method: 'DELETE' });
+              if (result && result.warning) toast(result.warning, 'warn', 7000);
+              else toast('已解除', 'ok');
+            } catch (problem) {
+              toast(problem.message, 'bad', 7000);
+            }
+            await renderAccessPage();
+          },
+        })));
+    }
+    card.append(rows);
+    return card;
   }
 
   // ───────────────────────────── 系统 ─────────────────────────────

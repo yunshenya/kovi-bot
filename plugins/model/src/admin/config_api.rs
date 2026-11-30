@@ -118,7 +118,7 @@ const FILES: &[ManagedFile] = &[
     ManagedFile {
         name: "kovi.plugin.toml",
         title: "插件访问控制",
-        description: "好友与群白名单、是否启用访问控制。仅在插件启动时读取。",
+        description: "是否启用访问控制与名单模式。真正的黑名单在后台「访问」页（数据库 surf_block_list）；这里的 access_list 不生效。",
         typed: false,
         restart_required: true,
         view: "sparse",
