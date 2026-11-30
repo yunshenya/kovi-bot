@@ -208,14 +208,21 @@ mod tests {
         );
     }
 
-    /// 私聊和群聊都不能自称 AI；家在成都新都。2026-11-30 用户点名要的设定。
+    /// 私聊和群聊都不能自称 AI；19 岁大一女生；家在成都新都。2026-11-30 用户点名要的设定。
     /// 预设（固定 system）与人格卡（主动回合）各有一份，删掉任一处都会掉设定。
-    /// 变异：删掉预设或人格卡里的「不要提自己是 AI」/「成都新都」⇒ 本条红。
+    /// 变异：删掉预设或人格卡里的「不要提自己是 AI」/「19 岁」/「成都新都」⇒ 本条红。
     #[test]
-    fn persona_hides_ai_identity_and_sets_home_in_xindu() {
+    fn persona_keeps_a_human_identity_with_home_and_age() {
         let pack = RolePack::yunxi();
+        assert!(pack.core.contains("19 岁"), "{}", pack.core);
+        assert!(pack.core.contains("大一"), "{}", pack.core);
         assert!(pack.core.contains("成都新都"), "{}", pack.core);
         assert!(pack.core.contains("不要提自己是 AI"), "{}", pack.core);
+        assert!(QQ_CHAT_V2_PRESET.contains("19 岁"), "preset lost the age");
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("大一"),
+            "preset lost the freshman identity"
+        );
         assert!(
             QQ_CHAT_V2_PRESET.contains("成都新都"),
             "preset lost the home setting"
@@ -230,11 +237,20 @@ mod tests {
         );
         let rendered = crate::agent::reserved2_system_prompt(&pack);
         assert!(
+            rendered.contains("19 岁"),
+            "rendered system lost the age: {rendered}"
+        );
+        assert!(
             !rendered.contains("DeepSeek"),
             "rendered system still names the provider: {rendered}"
         );
         for scene in ["qq-group", "qq-private"] {
             let composed = pack.compose(scene, "", ROLE_INJECT_MAX_CHARS_DEFAULT);
+            assert!(
+                composed.text.contains("19 岁"),
+                "{scene}: {}",
+                composed.text
+            );
             assert!(
                 composed.text.contains("成都新都"),
                 "{scene}: {}",
