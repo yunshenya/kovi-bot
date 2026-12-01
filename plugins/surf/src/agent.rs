@@ -1343,6 +1343,23 @@ mod tests {
         assert!(!prompt.contains("prefix:"));
     }
 
+    /// 潜水/不接话是**动作**，不是台词。2026-12-01 用户点名：
+    /// 「群里正热闹，我插不上话，就先安静看着吧。」这种句子不许发到群里。
+    ///
+    /// 旧提示词在两处写着「插不上就安静看」，且禁令把正文说成群友看不到的
+    /// 东西——模型于是把「我要安静了」写进正文，而这一轮没有工具调用，
+    /// 正文就是她说的话，会照发。变异：把这两句改回「插不上就安静看」⇒ 红。
+    #[test]
+    fn system_prompt_forbids_narrating_its_own_silence() {
+        let prompt = reserved2_system_prompt(&RolePack::yunxi());
+        assert!(prompt.contains("插不上就不发"), "{prompt}");
+        assert!(!prompt.contains("插不上就安静看"), "{prompt}");
+        assert!(!prompt.contains("插不上再安静看"), "{prompt}");
+        assert!(prompt.contains("不要用一句台词广播自己的决定"), "{prompt}");
+        // 正文与投递语义必须说真话：没调工具的一轮，正文就是台词。
+        assert!(!prompt.contains("群友只会在你调用发送工具后看到消息"), "{prompt}");
+    }
+
     /// 图片预载卡住时不能拖住整轮，更不能把这一轮整个吞掉：超过预算就丢图、
     /// 照常用文本回复。2026-11-12 09:44 群 784469488：一条 @ 被十分钟前的
     /// 两张旧图拖到 4s，整轮被判 stale，直呼没有回。
