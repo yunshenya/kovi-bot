@@ -1111,18 +1111,34 @@ impl Host {
             .unwrap()
             .get("wakeTimes")
             .clone();
+        let bypass = token_guard::Bypass {
+            gap: direct,
+            day: direct_day,
+            cost: self.cost_bypass(key),
+        };
         let budget = token_guard::evaluate_wake_budget_split(
             key,
             &times,
             now,
             &self.cfg.token_guard,
             &Val::Num(self.cfg.daily_cost_cny),
-            direct,
-            direct_day,
+            bypass,
             DEFAULT_TZ,
         );
         if budget.blocked {
-            let detail = budget.error.clone().unwrap_or_else(|| "token guard".into());
+            let detail = if budget.reason == Some("cost") {
+                // surfcore 的原文写「近 24 小时花费」，但实现是按自然日累计
+                // （`daily_qq_cost` 只叠加今天零点以后的账本行），额度到零点
+                // 才重置；原文会让人以为等一会儿就滚回来了。日志按实际语义
+                // 改写，guard 里保留原文以维持 parity fixture。
+                format!(
+                    "Token 防爆破：今天已花费 ¥{} ≥ ¥{}（额度每天零点重置），暂停唤醒",
+                    js::to_fixed(budget.cost.unwrap_or(0.0), 2),
+                    js::to_fixed(budget.max_cost.unwrap_or(0.0), 2)
+                )
+            } else {
+                budget.error.clone().unwrap_or_else(|| "token guard".into())
+            };
             // 日额度不是「等一会儿就恢复」的限流：它到明天零点才重置。拿
             // 600 秒去重试只会把一条过期的软唤醒留到几小时后（2026-11-09
             // 线上：18:26 的概率唤醒被 27/20 拦下，之后每 10 分钟重试一次，
@@ -1793,6 +1809,17 @@ impl Host {
             &Val::Undefined,
         )
         .large
+    }
+
+    /// 主人私聊不走「今日花费」那道闸。
+    ///
+    /// 2026-12-01：主人在私聊里要一条语音，18:22 被 ¥8/日 拦在唤醒之前，
+    /// 他以为语音功能坏了。每日次数与最小间隔仍按原位走，只有花费这一道
+    /// 对主人放开——钱是他的，不能因为当天花到顶就对主人装死。他人私聊与
+    /// 群聊照旧按预算停。
+    pub(crate) fn cost_bypass(&self, key: &str) -> bool {
+        let owner = self.cfg.owner_qq.trim();
+        !owner.is_empty() && key.strip_prefix("private:") == Some(owner)
     }
 
     fn direct_wake(&self, key: &str, reason: &str, large: bool, bypass: bool) -> bool {

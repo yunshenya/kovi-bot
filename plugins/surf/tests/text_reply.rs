@@ -454,3 +454,64 @@ async fn a_real_sticker_is_recorded_as_a_neutral_marker() {
         "猫耳害羞趴趴"
     );
 }
+
+/// 主人私聊不受「今日花费」闸约束：2026-12-01 18:22 主人在私聊要一句语音，
+/// 被 ¥8/日 的成本闸拦在唤醒之前，他以为语音坏了。
+///
+/// 这条同时盯住两处：唤醒判定（`Host::cost_bypass`）和一轮之内的
+/// `TURN_BUDGET_EXHAUSTED`——只放开前者，她会在第一轮后被腰斩，仍然没回。
+/// 变异：去掉任一处的 bypass ⇒ 这里拿不到回复。
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_private_still_replies_when_daily_cost_is_exhausted() {
+    let mut host = host();
+    host.cfg.daily_cost_cny = 99.0;
+    let (key, prompt, now) = wake(&mut host, "发一句语音");
+    let mut port = MapPort {
+        deliver: true,
+        ..MapPort::default()
+    };
+    let mut completer = Scripted {
+        turns: vec![text_only("嗯，我说一句。")],
+    };
+    let report = run(
+        &mut host,
+        &mut surf::store::memory::InMemoryMemoryCardStore::new(),
+        &key,
+        &prompt,
+        &mut completer,
+        &mut port,
+        now,
+        AgentOptions::default(),
+    )
+    .await
+    .expect_done();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(sent_texts(&port), ["嗯，我说一句。"]);
+}
+
+/// 花费豁免只给主人：陌生人私聊照样停在成本闸上，别把预算的口子开到所有人。
+#[tokio::test(flavor = "multi_thread")]
+async fn stranger_private_is_still_stopped_by_the_cost_cap() {
+    let mut host = host();
+    host.cfg.daily_cost_cny = 99.0;
+    let mut msg = message("在吗");
+    msg.conversation_id = 20002;
+    msg.user_id = 20002;
+    msg.is_owner = false;
+    let mut store = InMemoryMemoryCardStore::new();
+    let now = 1_793_000_000_000.0;
+    let _ = host.handle_message(&msg, &mut store, now);
+    let fired = host.pump(now + 8_000.0);
+    assert_eq!(fired.len(), 1);
+    assert!(
+        matches!(
+            fired[0].decision,
+            Decision::Blocked {
+                gate: "tokenGuard",
+                ..
+            }
+        ),
+        "{:?}",
+        fired[0].decision
+    );
+}

@@ -172,15 +172,31 @@ pub struct WakeBudget {
     pub error: Option<String>,
 }
 
+/// 三道闸各自的豁免，分开传。
+///
+/// 最小间隔 / 每日次数 / 今日花费是三件不同的事：一处放开不等于三处都放开
+/// （2026-11-09 线上就是软唤醒借 `direct` 穿过了每日上限）。`cost` 单独存在，
+/// 是因为它只该给主人私聊开——钱是主人的，不能因为当天花到顶就对自己的主人
+/// 装死；群聊与他人私聊仍按预算停。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bypass {
+    /// 跳过 `minWakeGapMs`（硬直呼：@ / 叫名字 / 拍一拍）。
+    pub gap: bool,
+    /// 跳过每日唤醒次数。
+    pub day: bool,
+    /// 跳过今日花费上限。
+    pub cost: bool,
+}
+
 /// `evaluateWakeBudget` — surfcore `src/token-guard.js:45`.
 ///
 /// `wake_times` is the raw stored list (coerced with `Number`), `cost` the
-/// rolling 24h spend (`null` → `Number(null) = 0`), `direct` must be a hard
-/// direct wake (see [`crate::wake_policy`]).
+/// cost already spent today (`null` → `Number(null) = 0`), `direct` must be a
+/// hard direct wake (see [`crate::wake_policy`]).
 ///
 /// surfcore 只有一个 `direct`。宿主层把「主人只是在场」也算进 direct 之后，
 /// 同一条布尔就会让一条软唤醒借道绕过每日上限；这里保留 surfcore 形状给
-/// parity，调用方要区分两种豁免时用 [`evaluate_wake_budget_split`]。
+/// parity，调用方要区分几种豁免时用 [`evaluate_wake_budget_split`]。
 pub fn evaluate_wake_budget(
     key: &str,
     wake_times: &Val,
@@ -190,11 +206,16 @@ pub fn evaluate_wake_budget(
     direct: bool,
     tz: Tz,
 ) -> WakeBudget {
-    evaluate_wake_budget_split(key, wake_times, now, guard, cost, direct, direct, tz)
+    let bypass = Bypass {
+        gap: direct,
+        day: direct,
+        ..Bypass::default()
+    };
+    evaluate_wake_budget_split(key, wake_times, now, guard, cost, bypass, tz)
 }
 
-/// 与 [`evaluate_wake_budget`] 相同，但把两种豁免分开：
-/// `direct_gap` 只放开最小间隔，`direct_day` 才放开每日上限。
+/// 与 [`evaluate_wake_budget`] 相同，但每道闸的豁免分开：
+/// `gap` 只放开最小间隔，`day` 才放开每日上限，`cost` 才放开今日花费。
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_wake_budget_split(
     key: &str,
@@ -202,8 +223,7 @@ pub fn evaluate_wake_budget_split(
     now: f64,
     guard: &TokenGuard,
     cost: &Val,
-    direct_gap: bool,
-    direct_day: bool,
+    bypass: Bypass,
     tz: Tz,
 ) -> WakeBudget {
     if !guard.enabled {
@@ -228,7 +248,7 @@ pub fn evaluate_wake_budget_split(
     .max(0.0);
     let day_start = local_day_start(now, tz);
     let day_count = times.iter().filter(|t| **t >= day_start).count() as f64;
-    let bypass_day = direct_day && guard.direct_bypass_day;
+    let bypass_day = bypass.day && guard.direct_bypass_day;
     if max_day > 0.0 && day_count >= max_day && !bypass_day {
         return WakeBudget {
             blocked: true,
@@ -247,7 +267,7 @@ pub fn evaluate_wake_budget_split(
     let gap = js::round(num(guard.min_wake_gap_ms, 0.0)).max(0.0);
     let last = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let last = if times.is_empty() { 0.0 } else { last };
-    let bypass_gap = direct_gap && guard.direct_bypass_gap;
+    let bypass_gap = bypass.gap && guard.direct_bypass_gap;
     if !bypass_gap && gap > 0.0 && last != 0.0 && now - last < gap {
         return WakeBudget {
             blocked: true,
@@ -262,7 +282,7 @@ pub fn evaluate_wake_budget_split(
     }
     let max_cost = num(guard.max_daily_cost_cny, 0.0).max(0.0);
     let cost_n = cost.to_number();
-    if max_cost > 0.0 && cost_n.is_finite() && cost_n >= max_cost {
+    if !bypass.cost && max_cost > 0.0 && cost_n.is_finite() && cost_n >= max_cost {
         return WakeBudget {
             blocked: true,
             reason: Some("cost"),
@@ -358,16 +378,11 @@ mod tests {
                 .collect(),
         );
         let g = TokenGuard::default();
-        let blocked = evaluate_wake_budget_split(
-            "group:1",
-            &times,
-            NOW,
-            &g,
-            &Val::Null,
-            true,
-            false,
-            DEFAULT_TZ,
-        );
+        let gap_only = Bypass {
+            gap: true,
+            ..Bypass::default()
+        };
+        let blocked = evaluate_wake_budget_split("group:1", &times, NOW, &g, &Val::Null, gap_only, DEFAULT_TZ);
         assert_eq!(blocked.reason, Some("day"));
         let allowed = evaluate_wake_budget_split(
             "group:1",
@@ -375,36 +390,79 @@ mod tests {
             NOW,
             &g,
             &Val::Null,
-            true,
-            true,
+            Bypass {
+                gap: true,
+                day: true,
+                ..Bypass::default()
+            },
             DEFAULT_TZ,
         );
         assert!(!allowed.blocked);
 
-        // 单条最近的唤醒：gap 只看 direct_gap，与 direct_day 无关。
+        // 单条最近的唤醒：gap 只看 `bypass.gap`，与 `bypass.day` 无关。
         let recent = Val::Arr(vec![Val::Num(NOW - 30_000.0)]);
-        let gap_ok = evaluate_wake_budget_split(
-            "group:1",
-            &recent,
-            NOW,
-            &g,
-            &Val::Null,
-            true,
-            false,
-            DEFAULT_TZ,
-        );
+        let gap_ok = evaluate_wake_budget_split("group:1", &recent, NOW, &g, &Val::Null, gap_only, DEFAULT_TZ);
         assert!(!gap_ok.blocked);
-        let gap_blocked = evaluate_wake_budget_split(
-            "group:1",
-            &recent,
+        let day_only = Bypass {
+            day: true,
+            ..Bypass::default()
+        };
+        let gap_blocked =
+            evaluate_wake_budget_split("group:1", &recent, NOW, &g, &Val::Null, day_only, DEFAULT_TZ);
+        assert_eq!(gap_blocked.reason, Some("gap"));
+    }
+
+    /// 花费上限是第三道闸，自己一个开关：主人私聊要能穿过去，而且穿它
+    /// **不会**顺带放开每日次数。变异：去掉 cost 段的 `!bypass.cost` ⇒ 第一条红。
+    #[test]
+    fn cost_bypass_is_its_own_switch() {
+        let g = TokenGuard::default();
+        let over = Val::Num(DEFAULT_MAX_DAILY_COST_CNY);
+        let none = evaluate_wake_budget_split(
+            "private:10001",
+            &Val::Arr(vec![]),
             NOW,
             &g,
-            &Val::Null,
-            false,
-            true,
+            &over,
+            Bypass::default(),
             DEFAULT_TZ,
         );
-        assert_eq!(gap_blocked.reason, Some("gap"));
+        assert_eq!(none.reason, Some("cost"));
+        assert_eq!(none.cost, Some(DEFAULT_MAX_DAILY_COST_CNY));
+
+        let owner = evaluate_wake_budget_split(
+            "private:10001",
+            &Val::Arr(vec![]),
+            NOW,
+            &g,
+            &over,
+            Bypass {
+                cost: true,
+                ..Bypass::default()
+            },
+            DEFAULT_TZ,
+        );
+        assert!(!owner.blocked, "{owner:?}");
+
+        // 花费豁免不放开每日次数：清醒次数到顶之后，主人私聊照样停。
+        let times: Val = Val::Arr(
+            (0..20)
+                .map(|i| Val::Num(NOW - i as f64 * 1_000.0))
+                .collect(),
+        );
+        let day_blocked = evaluate_wake_budget_split(
+            "private:10001",
+            &times,
+            NOW,
+            &g,
+            &over,
+            Bypass {
+                cost: true,
+                ..Bypass::default()
+            },
+            DEFAULT_TZ,
+        );
+        assert_eq!(day_blocked.reason, Some("day"));
     }
 
     #[test]

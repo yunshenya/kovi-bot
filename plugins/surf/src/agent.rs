@@ -683,7 +683,10 @@ pub async fn absorb_completion<Q: QqPort>(
         live.state.step_no,
     );
     let max_cost = host.cfg.token_guard.max_daily_cost_cny;
+    // 主人私聊不受花费闸约束（见 `Host::cost_bypass`）：唤醒放行了却在
+    // 第一轮之后被这里腰斩，等于还是没回他。
     if host.cfg.token_guard.enabled
+        && !host.cost_bypass(&live.state.key)
         && max_cost > 0.0
         && host.cfg.daily_cost_cny >= max_cost
         && let Some(reason) = live
