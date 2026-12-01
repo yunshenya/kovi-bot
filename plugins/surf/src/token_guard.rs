@@ -382,7 +382,15 @@ mod tests {
             gap: true,
             ..Bypass::default()
         };
-        let blocked = evaluate_wake_budget_split("group:1", &times, NOW, &g, &Val::Null, gap_only, DEFAULT_TZ);
+        let blocked = evaluate_wake_budget_split(
+            "group:1",
+            &times,
+            NOW,
+            &g,
+            &Val::Null,
+            gap_only,
+            DEFAULT_TZ,
+        );
         assert_eq!(blocked.reason, Some("day"));
         let allowed = evaluate_wake_budget_split(
             "group:1",
@@ -401,14 +409,29 @@ mod tests {
 
         // 单条最近的唤醒：gap 只看 `bypass.gap`，与 `bypass.day` 无关。
         let recent = Val::Arr(vec![Val::Num(NOW - 30_000.0)]);
-        let gap_ok = evaluate_wake_budget_split("group:1", &recent, NOW, &g, &Val::Null, gap_only, DEFAULT_TZ);
+        let gap_ok = evaluate_wake_budget_split(
+            "group:1",
+            &recent,
+            NOW,
+            &g,
+            &Val::Null,
+            gap_only,
+            DEFAULT_TZ,
+        );
         assert!(!gap_ok.blocked);
         let day_only = Bypass {
             day: true,
             ..Bypass::default()
         };
-        let gap_blocked =
-            evaluate_wake_budget_split("group:1", &recent, NOW, &g, &Val::Null, day_only, DEFAULT_TZ);
+        let gap_blocked = evaluate_wake_budget_split(
+            "group:1",
+            &recent,
+            NOW,
+            &g,
+            &Val::Null,
+            day_only,
+            DEFAULT_TZ,
+        );
         assert_eq!(gap_blocked.reason, Some("gap"));
     }
 
