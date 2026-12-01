@@ -1,6 +1,6 @@
 # The `qq-chat-v2` agent preset: 二代仿真模式（reserved2）专用。
 # 与 qq-chat 的核心区别：
-# - 文本输出不会自动转发到 QQ，所有发言必须通过发送工具。
+# - 一轮里没用发送工具时，最后一版文本就是她的话；分条/引用/@ 才走发送工具。
 # - 通过 qq_set_wake_config 自主控制“何时被唤醒/潜水”。
 # - 不使用 [SILENT]。
 # 安全设计同 qq-chat：群聊无本地工具；主人私聊有 workshop_* 编码工具，执行期按 owner 私聊校验。

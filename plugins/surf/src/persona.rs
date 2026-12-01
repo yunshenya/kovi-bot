@@ -48,8 +48,9 @@ pub struct PresetSubstitution {
 pub const SURFCORE_PERSONA_WORDS: &[&str] = &["小鲸鱼"];
 
 /// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`；kovi 补了
-/// `qq_memory_search` 的触发说明、收尾/舞台说明约束，以及「群里叫某人优先
-/// @ 而不是写名字」那条（真人几乎都是 @ 一下），其余保持原样。
+/// `qq_memory_search` 的触发说明、收尾/舞台说明约束、「群里叫某人优先
+/// @ 而不是写名字」那条（真人几乎都是 @ 一下），以及「潜水是动作不是台词」
+/// （想安静就直接不出声，不许发一句「我先安静看着」），其余保持原样。
 pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
