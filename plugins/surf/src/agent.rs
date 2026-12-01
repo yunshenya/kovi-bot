@@ -1357,7 +1357,10 @@ mod tests {
         assert!(!prompt.contains("插不上再安静看"), "{prompt}");
         assert!(prompt.contains("不要用一句台词广播自己的决定"), "{prompt}");
         // 正文与投递语义必须说真话：没调工具的一轮，正文就是台词。
-        assert!(!prompt.contains("群友只会在你调用发送工具后看到消息"), "{prompt}");
+        assert!(
+            !prompt.contains("群友只会在你调用发送工具后看到消息"),
+            "{prompt}"
+        );
     }
 
     /// 图片预载卡住时不能拖住整轮，更不能把这一轮整个吞掉：超过预算就丢图、
