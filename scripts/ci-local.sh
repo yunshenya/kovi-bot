@@ -31,6 +31,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 DB_NAME="${KOVI_LOCAL_CI_DB:-kovi_local_ci}"
 DB_URL="postgresql://kovi_test:integration-test@127.0.0.1:5432/${DB_NAME}"
+# 记忆引用自检要**建一个一次性库**，所以它要的不是 DB_URL（kovi_test 只在自己的库里
+# 有权限，建不了库），而是一条能 `CREATE DATABASE` 的管理连接。默认按「与系统用户同名
+# 的角色 + 本机 TCP」回落：Homebrew 的本地实例对 127.0.0.1 是 trust，直接可用。
+# 别的机器上（系统用户没有同名 PG 角色，或 pg_hba 要密码）设 KOVI_LOCAL_CI_ADMIN_URL。
+ADMIN_DB_URL="${KOVI_LOCAL_CI_ADMIN_URL:-postgresql://$(whoami)@127.0.0.1:5432/postgres}"
 keep_db=0
 [ "${1:-}" = "--keep-db" ] && keep_db=1
 fail=""
@@ -71,10 +76,10 @@ step "3.5 记忆引用对拍自检（夹具）"
 # 这条路径在真机上要等"有注入键 + 有语料回复"的轮次攒够才跑得到，而"写好了但没跑过"
 # 已经害过两次（§9.130/§9.131 里那两个 bug 就是这么藏的）。夹具让它在**每次本地全套**
 # 里都跑，判据是夹具设计时就定好的数（观测 2 / 对照 0 / 标签 2 行）。
-# `env -u DATABASE_URL`：本地这套脚本后面会把 DATABASE_URL 指向那个干净库的角色，
-# 而**那个角色没有建库权限**（CI 里给的是镜像的超级用户，本机不是）。
-# 自检要建一个一次性库，所以这里显式去掉它、用本机默认角色。
-run "记忆引用对拍自检" env -u DATABASE_URL bash scripts/verify-memory-citation.sh --self-test
+# 自检要建一个一次性库，所以这里**显式**把管理连接传进去：不再用 `env -u DATABASE_URL`
+# 让自检回落到它自己的默认值——那个默认值在「系统用户没有同名 PG 角色」的主机上会直接
+# 失败（报错里只有一条连不上的 URL，看不出该换哪条）。要换就设 KOVI_LOCAL_CI_ADMIN_URL。
+run "记忆引用对拍自检" env DATABASE_URL="$ADMIN_DB_URL" bash scripts/verify-memory-citation.sh --self-test
 step "4 未接线公开面";    run wired ./scripts/ci-check-wired.sh
 step "5 门禁用例名";      run gate-names ./scripts/ci-check-gate-names.sh
 step "6 workspace 测试";  run tests cargo test --workspace --all-targets --locked
