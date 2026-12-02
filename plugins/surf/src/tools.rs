@@ -998,7 +998,7 @@ fn schema_of(name: &str) -> Schema {
             ));
             props.push(("mode", "string", "plan=只分析；apply=改+测试；默认 apply"));
             (
-                "把编码任务交给独立的编码 agent（它不是芸汐本人，只是工具）。后台执行，返回 jobId；用 workshop_job 反复查，改完用 workshop_diff 审阅。",
+                "把编码任务交给独立的编码 agent（它不是芸汐本人，只是工具）。后台执行，返回 jobId；完成/失败会自动唤醒你，不用原地反复查；要中途看进展再用 workshop_job（它会自己等一会儿）。改完用 workshop_diff 审阅。",
                 &["key", "token", "task"],
                 props,
             )
@@ -1009,7 +1009,7 @@ fn schema_of(name: &str) -> Schema {
             props.push(("background", "boolean", "true 时后台跑并返回 jobId"));
             props.push(("timeoutSec", "integer", "前台超时 1-300 秒，默认 120"));
             (
-                "操作她自己的 Ubuntu 电脑（非编码时用）：执行命令、看系统、装工具、启动其他程序。可 sudo；长命令用 background=true + workshop_job。",
+                "操作她自己的 Ubuntu 电脑（非编码时用）：执行命令、看系统、装工具、启动其他程序。可 sudo；长命令用 background=true，完成会自动唤醒你。",
                 &["key", "token", "command"],
                 props,
             )
@@ -1021,7 +1021,7 @@ fn schema_of(name: &str) -> Schema {
                 "workshop_agent / computer_run / workshop_deploy 返回的 jobId",
             ));
             (
-                "查询后台命令/部署的 running/done/failed 和最近输出；running 时不要重复启动。",
+                "查询后台命令/部署的 running/done/failed 和最近输出。任务完成/失败会自动唤醒你，**不要连续轮询**：本工具自己会等最多 30 秒（完成就提前返回），running 时先做别的或结束这一轮，等唤醒即可。",
                 required,
                 props,
             )
@@ -2693,7 +2693,7 @@ async fn dispatch<Q: QqPort>(
         "workshop_fs" => workshop_fs(host, &args),
         "workshop_agent" => workshop_agent(host, &args),
         "computer_run" => computer_run(host, &args),
-        "workshop_job" => workshop_job(host, &args),
+        "workshop_job" => workshop_job(host, &args).await,
         "workshop_diff" => workshop_diff(host, &args),
         "workshop_deploy" => workshop_deploy(host, &args),
         "compress" | "decompress" | "search_context" | "acp_status" | "acp_cache" => {
@@ -5915,15 +5915,55 @@ fn computer_run(host: &Host, args: &Val) -> ToolOutcome {
     workshop_reply_watch(payload, &key, "computer")
 }
 
-fn workshop_job(host: &Host, args: &Val) -> ToolOutcome {
+/// `workshop_job` 的等待窗口。
+///
+/// 模型看到 `running` 就会一秒一问，而每一次查询都要把整段上下文重新发一遍
+/// （线上主人私聊 120k token）：2026-12-01 一个回合因此跑了 194 步、¥1.3+，
+/// 其中绝大部分是同一份 12 万 token 的重复请求。工具自己等一会儿——任务完成
+/// 立刻返回，还在跑就等满窗口——把「每秒一问」压成「半分钟一问」。
+const WORKSHOP_JOB_WAIT: Duration = Duration::from_secs(30);
+const WORKSHOP_JOB_POLL: Duration = Duration::from_millis(500);
+
+/// 只有还在跑（或排队）的 job 值得继续等；`done` / `failed` / 未知状态立即返回。
+fn job_needs_waiting(status: &Value) -> bool {
+    matches!(
+        status.get("status").and_then(Value::as_str),
+        Some("running" | "queued" | "pending")
+    )
+}
+
+/// 阻塞式查询：先查一次，running 就每 500ms 再看一次，最多等
+/// [`WORKSHOP_JOB_WAIT`]；完成或超时都返回**最新**状态。
+fn wait_for_workshop_job(job_id: &str) -> Result<Value, String> {
+    let mut latest = crate::workshop_chat::call(serde_json::json!({"op": "job", "jobId": job_id}))?;
+    if !job_needs_waiting(&latest) {
+        return Ok(latest);
+    }
+    let deadline = Instant::now() + WORKSHOP_JOB_WAIT;
+    while Instant::now() < deadline {
+        std::thread::sleep(WORKSHOP_JOB_POLL);
+        latest = crate::workshop_chat::call(serde_json::json!({"op": "job", "jobId": job_id}))?;
+        if !job_needs_waiting(&latest) {
+            return Ok(latest);
+        }
+    }
+    Ok(latest)
+}
+
+async fn workshop_job(host: &Host, args: &Val) -> ToolOutcome {
     if let Err(error) = owner_workshop_key(host, args) {
         return error;
     }
-    let job_id = args.get("jobId").to_string_or_empty();
-    workshop_reply(serde_json::json!({
-        "op": "job",
-        "jobId": job_id.trim(),
-    }))
+    let job_id = args.get("jobId").to_string_or_empty().trim().to_string();
+    if job_id.is_empty() {
+        return ToolOutcome::err("jobId 不能为空：用 workshop_agent / computer_run 返回的那个");
+    }
+    // 阻塞查询放到 blocking 线程池：工具本身是同步的，而这里要等最多 30 秒。
+    match tokio::task::spawn_blocking(move || wait_for_workshop_job(&job_id)).await {
+        Ok(Ok(value)) => ToolOutcome::ok(Val::from_json(&value)),
+        Ok(Err(error)) => ToolOutcome::err(error),
+        Err(error) => ToolOutcome::err(format!("等待后台任务失败: {error}")),
+    }
 }
 
 fn workshop_diff(host: &Host, args: &Val) -> ToolOutcome {
@@ -7379,7 +7419,7 @@ pub fn redact_args(host: &Host, args: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{WaitSettle, ask_user, settle_wait};
+    use super::{WaitSettle, ask_user, job_needs_waiting, settle_wait};
     use crate::allowlist::RELAY_TOOL;
     use crate::inbound::{Host, HostCfg};
     use crate::js::Val;
@@ -8394,6 +8434,18 @@ mod tests {
             assert!(names.iter().any(|listed| listed == name), "{name} 未注册");
             assert!(crate::allowlist::is_allowed(name), "{name} 未放行");
         }
+    }
+
+    /// 只有 running/排队 才值得让工具等；结束态必须立刻返回，否则一次查询会
+    /// 白白堵满 30 秒。
+    /// 变异：把 `job_needs_waiting` 改成恒 `false` ⇒ 本条红（running 不再等）。
+    #[test]
+    fn only_a_running_job_keeps_the_poll_waiting() {
+        assert!(job_needs_waiting(&serde_json::json!({"status": "running"})));
+        assert!(job_needs_waiting(&serde_json::json!({"status": "queued"})));
+        assert!(!job_needs_waiting(&serde_json::json!({"status": "done"})));
+        assert!(!job_needs_waiting(&serde_json::json!({"status": "failed"})));
+        assert!(!job_needs_waiting(&serde_json::json!({})));
     }
 
     #[test]
