@@ -1167,13 +1167,13 @@ impl Host {
         if budget.blocked {
             let detail = if budget.reason == Some("cost") {
                 // surfcore 的原文写「近 24 小时花费」，但实现是按自然日累计
-                // （`daily_qq_cost` 只叠加今天零点以后的账本行），额度到零点
-                // 才重置；原文会让人以为等一会儿就滚回来了。日志按实际语义
-                // 改写，guard 里保留原文以维持 parity fixture。
-                format!(
-                    "Token 防爆破：今天已花费 ¥{} ≥ ¥{}（额度每天零点重置），暂停唤醒",
-                    js::to_fixed(budget.cost.unwrap_or(0.0), 2),
-                    js::to_fixed(budget.max_cost.unwrap_or(0.0), 2)
+                // （`daily_qq_cost` 只叠加今天零点以后的账本行，额度到零点
+                // 才重置）；原文会让人以为等一会儿就滚回来了。日志用
+                // [`token_guard::cost_gate_detail`] 的实际语义版本，guard 里
+                // 保留原文以维持 parity fixture。
+                token_guard::cost_gate_detail(
+                    budget.cost.unwrap_or(0.0),
+                    budget.max_cost.unwrap_or(0.0),
                 )
             } else {
                 budget.error.clone().unwrap_or_else(|| "token guard".into())

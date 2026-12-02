@@ -204,10 +204,18 @@ pub fn scan_purpose(
         DEFAULT_TZ,
     );
     if budget.blocked {
-        let reason = format!(
-            "budget: {}",
+        // 花费闸用自然日语义文案（guard 的 `error` 是 surfcore 的「近 24 小时」
+        // 原文，只留给 parity fixture；目的回合的 skip reason 会进后台状态，
+        // 不能继续传播那句误导话）。
+        let detail = if budget.reason == Some("cost") {
+            token_guard::cost_gate_detail(
+                budget.cost.unwrap_or(0.0),
+                budget.max_cost.unwrap_or(0.0),
+            )
+        } else {
             budget.error.unwrap_or_else(|| "token guard".into())
-        );
+        };
+        let reason = format!("budget: {detail}");
         return mark_skip(host, now, &reason, now + 30.0 * MINUTE);
     }
     if friend_ok == Some(false) {

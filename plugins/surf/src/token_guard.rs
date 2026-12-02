@@ -40,6 +40,20 @@ pub const DEFAULT_GROUP_MAX_OUTBOUND_PER_TURN: f64 = 1.0;
 /// `DEFAULT_TOKEN_GUARD.maxDailyCostCNY` — surfcore `src/token-guard.js:18`.
 pub const DEFAULT_MAX_DAILY_COST_CNY: f64 = 8.0;
 
+/// 花费闸的用户可见文案。
+///
+/// 口径是**自然日**（`daily_qq_cost` 只累计今天零点以后的账本行，额度到零点
+/// 重置），不是滚动 24 小时。surfcore 的原文（[`WakeBudget::error`]）仍保留
+/// 「近 24 小时」以维持 parity fixture；日志与 skip reason 一律用这里的版本。
+#[must_use]
+pub fn cost_gate_detail(cost: f64, max_cost: f64) -> String {
+    format!(
+        "Token 防爆破：今天已花费 ¥{} ≥ ¥{}（额度每天零点重置），暂停唤醒",
+        js::to_fixed(cost, 2),
+        js::to_fixed(max_cost, 2)
+    )
+}
+
 /// 群聊单轮上限。独立于 [`TokenGuard::enabled`]：这是会话体验的硬上限，
 /// 不是成本预算，关掉 token guard 也不该让群里重新刷屏。
 #[must_use]
@@ -345,6 +359,18 @@ mod tests {
     use super::*;
 
     const NOW: f64 = 1_793_000_000_000.0;
+
+    /// 用户可见的花费闸文案是自然日语义；surfcore 的「近 24 小时」只留在
+    /// `WakeBudget.error` 里做 parity fixture。
+    #[test]
+    fn cost_gate_detail_speaks_of_today_not_a_rolling_window() {
+        let text = cost_gate_detail(8.0097, 8.0);
+        assert_eq!(
+            text,
+            "Token 防爆破：今天已花费 ¥8.01 ≥ ¥8.00（额度每天零点重置），暂停唤醒"
+        );
+        assert!(!text.contains("24 小时"), "{text}");
+    }
 
     #[test]
     fn day_start_is_shanghai_midnight() {
