@@ -47,6 +47,25 @@ pub fn reserved2_system_prompt(pack: &RolePack) -> String {
     }
 }
 
+/// Fixed-preset sections that only make sense in a group. Private sessions
+/// share the same agent preset, but a one-to-one chat does not need
+/// 「群聊不是客服队列」 or 「主动开话题」: keeping them makes her read the
+/// private chat as a room to manage. The rest of the protocol stays intact.
+const GROUP_ONLY_PRESET_SECTIONS: [&str; 2] =
+    ["【群聊不是客服队列】", "【主动开话题（冷场/没人说话时）】"];
+
+fn drop_group_only_sections(prompt: &str) -> String {
+    prompt
+        .lines()
+        .filter(|line| {
+            !GROUP_ONLY_PRESET_SECTIONS
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn fold_prefix(preset: &str) -> String {
     let mut lines = preset.lines();
     let start = lines.position(|line| line.trim() == "prefix: >-");
@@ -456,6 +475,11 @@ async fn begin_run_with_budget<Q: QqPort>(
         runtime.push_str(&chat.notes.join("\n\n"));
     }
     let system_prompt = reserved2_system_prompt(&host.pack);
+    let system_prompt = if key.starts_with("private:") {
+        drop_group_only_sections(&system_prompt)
+    } else {
+        system_prompt
+    };
     let mut messages = vec![system_message(&system_prompt)];
     for turn in &chat.history {
         messages.push(ChatMessage {
@@ -1347,6 +1371,9 @@ mod tests {
         assert!(prompt.contains("qq_send_message"));
         assert!(prompt.contains("workshop_open"));
         assert!(!prompt.contains("prefix:"));
+        // 群聊段落仍在基础预设里；私聊会话在 begin_run 里单独剔除。
+        assert!(prompt.contains("【群聊不是客服队列】"), "{prompt}");
+        assert!(prompt.contains("【主动开话题"), "{prompt}");
     }
 
     /// 潜水/不接话是**动作**，不是台词。2026-12-01 用户点名：
@@ -1735,6 +1762,21 @@ mod tests {
         assert_eq!(roles.len(), 5, "{roles:?}");
         assert_eq!(roles[0].0, "system");
         assert!(roles[0].1.contains("你说的就是你的文本"), "{}", roles[0].1);
+        assert!(
+            !roles[0].1.contains("【群聊不是客服队列】"),
+            "private prompt still carries the group-queue section: {}",
+            roles[0].1
+        );
+        assert!(
+            !roles[0].1.contains("【主动开话题"),
+            "private prompt still carries the group topic-starter section: {}",
+            roles[0].1
+        );
+        assert!(
+            roles[0].1.contains("【反 AI 味"),
+            "only the two group sections should be dropped: {}",
+            roles[0].1
+        );
         assert_eq!(roles[1], ("user", "[甲] 你在吗"));
         assert_eq!(roles[2], ("assistant", "我在\n刚忙完"));
         assert_eq!(roles[3], ("user", "[甲] 问你个事"));
