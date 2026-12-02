@@ -14,8 +14,9 @@ use crate::allowlist::{self, RELAY_TOOL, REMINDER_TOOL};
 use crate::closure::{assess_conversation_closure, close_gate, make_closure_record};
 use crate::constants::{
     BURST_MAX_MESSAGES, MAX_MESSAGE_CHARS, MAX_SEND_PER_HOUR, MAX_SEND_PER_MINUTE,
-    PRE_SLEEP_WAIT_MS, RECOMMENDED_SLEEP_MAX_MS, RECOMMENDED_SLEEP_MIN_MS, SLEEP_MIN_MS,
-    WAIT_DEFAULT_MS, WAIT_DEFAULT_QUIET_MS, WAIT_MAX_MS, WAIT_MIN_MS, WAIT_MIN_QUIET_AFTER_NEW_MS,
+    PRE_SLEEP_WAIT_MS, RECOMMENDED_SLEEP_MAX_MS, RECOMMENDED_SLEEP_MIN_MS, SEND_GAP_MAX_MS,
+    SEND_GAP_MIN_MS, SLEEP_MIN_MS, WAIT_DEFAULT_MS, WAIT_DEFAULT_QUIET_MS, WAIT_MAX_MS,
+    WAIT_MIN_MS, WAIT_MIN_QUIET_AFTER_NEW_MS,
 };
 use crate::inbound::Host;
 use crate::js::{self, Val};
@@ -473,7 +474,7 @@ fn schema_of(name: &str) -> Schema {
                 "要在游戏里说的话（最多 200 字；换行会被替换，§ 颜色码会被丢弃）",
             ));
             (
-                "让芸汐以玩家身份在 Minecraft 里说一句话。只在主人私聊可用；群友想让她带话请让主人转达。",
+                "让芸汐以玩家身份在 Minecraft 里说一句话。需主人在场（私聊或群里主人发话）；群友想让她带话请让主人转达。",
                 &["key", "token", "text"],
                 props,
             )
@@ -483,7 +484,7 @@ fn schema_of(name: &str) -> Schema {
             props.push(("y", "number", "目标 Y 坐标"));
             props.push(("z", "number", "目标 Z 坐标"));
             (
-                "让芸汐走到指定坐标（自动寻路）。只在主人私聊可用；途中可能被地形或怪物打断。",
+                "让芸汐走到指定坐标（自动寻路）。需主人在场（私聊或群里主人发话）；途中可能被地形或怪物打断。",
                 &["key", "token", "x", "y", "z"],
                 props,
             )
@@ -491,7 +492,7 @@ fn schema_of(name: &str) -> Schema {
         crate::mc::MC_FOLLOW_TOOL => {
             props.push(("player", "string", "要跟随的玩家用户名（区分大小写）"));
             (
-                "让芸汐跟随一名在线玩家，保持 1–8 格距离。只在主人私聊可用。",
+                "让芸汐跟随一名在线玩家，保持 1–8 格距离。需主人在场（私聊或群里主人发话）。",
                 &["key", "token", "player"],
                 props,
             )
@@ -504,13 +505,13 @@ fn schema_of(name: &str) -> Schema {
             ));
             props.push(("count", "integer", "采集数量，1–64，默认 1"));
             (
-                "让芸汐采集附近的指定方块（背包里要有合适的工具）。只在主人私聊可用。",
+                "让芸汐采集附近的指定方块（背包里要有合适的工具）。需主人在场（私聊或群里主人发话）。",
                 &["key", "token", "block"],
                 props,
             )
         }
         crate::mc::MC_STOP_TOOL => (
-            "立刻停止芸汐当前的移动或采集动作。只在主人私聊可用。",
+            "立刻停止芸汐当前的移动或采集动作。需主人在场（私聊或群里主人发话）。",
             &["key", "token"],
             vec![
                 ("key", "string", "会话 key，格式 group:群号 或 private:QQ号"),
@@ -642,7 +643,7 @@ fn schema_of(name: &str) -> Schema {
             props.push(("z", "number", "目标坐标 z"));
             (
                 "把她传送到玩家身边或指定坐标（服务器已给她 /tp 权限）。给 player 或给 x/y/z，二选一；\
-                 只在主人私聊可用。",
+                 需主人在场（私聊或群里主人发话）。",
                 KEY_TOKEN,
                 props,
             )
@@ -972,7 +973,7 @@ fn schema_of(name: &str) -> Schema {
                 "'self' 或 KOVI_WORKSHOP_ROOTS 下的项目路径；默认 self",
             ));
             (
-                "打开一个编码会话（仅主人私聊）。self 是 kovi-bot 的工作副本；其他项目给服务器路径。返回 sessionId、目录和 git 状态。",
+                "打开一个编码会话（需主人在场：私聊，或群里主人发话的那一轮）。self 是 kovi-bot 的工作副本；其他项目给服务器路径。返回 sessionId、目录和 git 状态。",
                 &["key", "token"],
                 props,
             )
@@ -1194,8 +1195,8 @@ async fn dial_call_tool<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolO
 
 /// `mc_bot_*` 的统一入口：会话鉴权 → 写操作的主人门禁 → 宿主的 sidecar。
 ///
-/// 只读的 `mc_bot_status` 在所有允许会话可用；其余工具只在主人私聊可用，
-/// 和 `qq_relay_group_message` 用同一条判据（`Host::owner_private`）。
+/// 只读的 `mc_bot_status` 在所有允许会话可用；其余工具要求「这一轮主人在场」
+/// （`Host::owner_present`：私聊主人，或群里主人发话的那一轮）。
 /// 把 sidecar 画好的俯视图发到当前会话。
 ///
 /// sidecar 只返回 base64 与元信息；真正的投递走 `Outbound::Image`（和表情、
@@ -2130,13 +2131,14 @@ async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val)
         Err(err) => return err,
     };
     // 截图也归到"只有主人能用"：它把**她身边的世界**发到当前会话。
-    // 若放行群聊，任何群都可以问一句"你在干嘛"就拿到她周围的地形图。
+    // 判据是「这一轮主人在场」（`Host::owner_present`）：私聊主人，或群里由
+    // 主人发话触发的那一轮；普通群友的群聊仍然拿不到她周围的地形图。
     let owner_only = crate::mc::is_write_tool(name)
         || name == crate::mc::MC_SCREENSHOT_TOOL
         || name == crate::mc::MC_TP_TOOL;
-    if owner_only && !host.owner_private(&key) {
+    if owner_only && !host.owner_present(&key) {
         return ToolOutcome::err(format!(
-            "{name} 只能在主管理员的私聊会话里用；群聊里请让主人转达"
+            "{name} 只有主人在场时能用（私聊，或群里主人发话的那一轮）"
         ));
     }
     let Some(provider) = crate::mc::provider() else {
@@ -3466,7 +3468,7 @@ async fn send_messages<Q: QqPort>(
         }),
         args.get("gapMs"),
         args.get("gaps"),
-        &Val::Undefined,
+        &send_pace_cfg(),
         host.rng_mut(),
     );
     extra.set(
@@ -5725,11 +5727,21 @@ fn slang_submit(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     ToolOutcome::ok(Val::obj().with("ok", true).with("status", "candidate"))
 }
 
+/// 分条间隔配置：`compute_gaps_v2` 的 surfcore 默认是 1–3s，主人 2026-12-02
+/// 反馈“打字太快”，发送工具统一改成 2–5s（`clamp_gap_v2` 的下限也随之上移）。
+fn send_pace_cfg() -> Val {
+    Val::obj()
+        .with("burstIntervalMinMs", SEND_GAP_MIN_MS)
+        .with("burstIntervalMaxMs", SEND_GAP_MAX_MS)
+        .with("maxGapMs", crate::constants::MAX_GAP_MS)
+}
+
 fn owner_workshop_key(host: &Host, args: &Val) -> Result<String, ToolOutcome> {
     let key = auth(host, args, false)?;
-    let owner = host.cfg.owner_qq.trim();
-    if owner.is_empty() || key != format!("private:{owner}") {
-        return Err(ToolOutcome::err("workshop 工具只在主人私聊可用"));
+    if !host.owner_present(&key) {
+        return Err(ToolOutcome::err(
+            "workshop / 电脑工具只有主人能用：私聊，或群里主人发话的那一轮",
+        ));
     }
     Ok(key)
 }
@@ -7678,12 +7690,16 @@ mod tests {
     }
 
     fn host() -> Host {
+        host_with_rng(vec![0.5])
+    }
+
+    fn host_with_rng(values: Vec<f64>) -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
         cfg.rollout = RolloutStage::Full;
         cfg.deliver_outbound = true;
         cfg.instant_outbound = true;
-        let mut host = Host::new(pack.clone(), cfg, Box::new(SeqRng::new(vec![0.5])));
+        let mut host = Host::new(pack.clone(), cfg, Box::new(SeqRng::new(values)));
         let mut conv = crate::social::new_conversation(&pack);
         conv.set("agentToken", Val::str("t"));
         host.conversations.insert("group:42".into(), conv);
@@ -9985,14 +10001,88 @@ mod tests {
         assert!(super::closest_name("qq_send_video_call", crate::mc::MC_TOOLS).is_none());
     }
 
-    /// 截图只能在主人私聊里用：群聊问一句「你在干嘛」不该拿到她身边的地形图。
+    /// 分条间隔按 2–5s：主人 2026-12-02 反馈「打字太快」。
+    /// 变异：把 `send_pace_cfg` 的上下限改回 1000/3000 ⇒ 本条红。
+    #[test]
+    fn message_gaps_are_two_to_five_seconds() {
+        let list = Val::Arr(vec![Val::str("一"), Val::str("二"), Val::str("三")]);
+        let mut rng = SeqRng::new(vec![0.0, 1.0]);
+        let delays = super::compute_gaps_v2(
+            &list,
+            &Val::str("auto"),
+            &Val::Undefined,
+            &Val::Undefined,
+            &super::send_pace_cfg(),
+            &mut rng,
+        );
+        assert_eq!(delays[0], 2000.0);
+        // `rand_int` 是闭区间（surfcore parity），上界最多溢出 1ms。
+        assert!(
+            (2000.0..=5001.0).contains(&delays[1]),
+            "分条间隔应在 2–5s：{delays:?}"
+        );
+    }
+
+    /// 发送工具必须把 2–5s 的分条间隔写进待发队列（不是只改了 `send_pace_cfg`
+    /// 而调用点还在用 surfcore 默认值）。
+    /// 变异：把调用点的 `&send_pace_cfg()` 改回 `&Val::Undefined` ⇒ 本条红。
+    #[tokio::test]
+    async fn qq_send_message_uses_the_slower_gap_pace() {
+        // 两条间隔各抽一次随机数：0.0 → 下限，0.999 → 接近上限。
+        let mut host = host_with_rng(vec![0.0, 0.999]);
+        let mut conv = crate::social::new_conversation(&RolePack::yunxi());
+        conv.set("agentToken", Val::str("t"));
+        host.conversations.insert("private:10001".into(), conv);
+        let mut store = crate::store::memory::InMemoryMemoryCardStore::new();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let out = super::invoke_with_store(
+            &mut host,
+            &mut store,
+            &mut port,
+            "qq_send_message",
+            &serde_json::json!({
+                "key": "private:10001",
+                "token": "t",
+                "messages": ["一", "二", "三"],
+            }),
+            1_793_000_000_000.0,
+            super::TurnMode::Chat,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        let held = host
+            .conversations
+            .get("private:10001")
+            .unwrap()
+            .get("heldOutbound");
+        let item = &held.as_array().unwrap()[0];
+        let delays: Vec<f64> = item
+            .get("delays")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Val::to_number)
+            .collect();
+        assert_eq!(delays.len(), 2, "{delays:?}");
+        assert_eq!(delays[0], 2000.0);
+        assert!(
+            (2000.0..=5001.0).contains(&delays[1]),
+            "分条间隔应在 2–5s：{delays:?}"
+        );
+    }
+
+    /// 截图在「这一轮没有主人在场」的群聊里不能用：群友问一句「你在干嘛」
+    /// 不该拿到她身边的地形图。
     ///
     /// Mutation: 把 `owner_only` 里的 `|| name == MC_SCREENSHOT_TOOL` 去掉 →
     /// 群聊下发不出去/发出去了 → 这条 red。
     #[tokio::test]
-    async fn screenshot_is_refused_in_group_chat() {
+    async fn screenshot_is_refused_in_group_chat_without_the_owner() {
         let mut host = host();
-        // 群:42 不在黑名单里（会话本身是放行的）；用群 key 调截图仍必须被挡在 provider 之前。
+        // 群:42 不在黑名单里（会话本身是放行的）；没有 wakeOwner 时仍必须被挡在 provider 之前。
         let mut conv = crate::social::new_conversation(&RolePack::yunxi());
         conv.set("agentToken", Val::str("t"));
         host.conversations.insert("group:42".into(), conv);
@@ -10014,10 +10104,43 @@ mod tests {
         let text = format!("{:?}", out.value);
         assert!(out.is_error, "{text}");
         assert!(
-            text.contains("主管理员的私聊") && text.contains("群聊"),
-            "应说明只有主人能用、群聊不行：{text}"
+            text.contains("只有主人在场") && text.contains("私聊"),
+            "应说明需要主人在场：{text}"
         );
         assert!(port.sent.is_empty(), "群聊里一张都不该发");
+    }
+
+    /// 主人在群里发话触发的那一轮，截图放行：越过权限门，只差 provider。
+    ///
+    /// Mutation: `owner_present` 的群聊分支恒 false（或改回 `owner_private`）⇒ red。
+    #[tokio::test]
+    async fn screenshot_is_allowed_in_a_group_when_the_owner_asked() {
+        let mut host = host();
+        let mut conv = crate::social::new_conversation(&RolePack::yunxi());
+        conv.set("agentToken", Val::str("t"));
+        conv.set("wakeOwner", Val::Bool(true));
+        host.conversations.insert("group:42".into(), conv);
+        let mut store = crate::store::memory::InMemoryMemoryCardStore::new();
+        let mut port = MapPort {
+            deliver: true,
+            ..MapPort::default()
+        };
+        let out = super::invoke_with_store(
+            &mut host,
+            &mut store,
+            &mut port,
+            crate::mc::MC_SCREENSHOT_TOOL,
+            &serde_json::json!({"key": "group:42", "token": "t"}),
+            1_793_000_000_000.0,
+            super::TurnMode::Chat,
+        )
+        .await;
+        let text = format!("{:?}", out.value);
+        assert!(out.is_error, "{text}");
+        assert!(
+            !text.contains("只有主人在场"),
+            "主人发话的群聊不该再被权限门挡住：{text}"
+        );
     }
 
     /// 截图必须真的投递出去，并且 base64 不进模型上下文。

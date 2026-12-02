@@ -78,6 +78,11 @@ pub const MAX_GAP_MS: f64 = 10000.0;
 pub const GAP_BASE_MS: f64 = 800.0;
 /// `socialV2.send.gapPerCharMs` — surfcore `src/bridge.js:965`.
 pub const GAP_PER_CHAR_MS: f64 = 20.0;
+/// 分条间隔的产品口径（**不是** surfcore 原值）：2026-12-02 主人反馈「打字太快」，
+/// auto 档从 1–3s 放到 2–5s。`compute_gaps_v2` 的 surfcore 默认值保持原样，
+/// 由发送工具显式传这份配置。
+pub const SEND_GAP_MIN_MS: f64 = 2_000.0;
+pub const SEND_GAP_MAX_MS: f64 = 5_000.0;
 /// Consecutive OneBot failures before auto-wakes pause. surfcore
 /// `SEND_CHANNEL_SUSPEND_MS` — `src/bridge.js:3770`.
 pub const SEND_CHANNEL_SUSPEND_MS: f64 = 30.0 * 60.0 * 1000.0;

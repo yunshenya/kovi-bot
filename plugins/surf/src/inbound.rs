@@ -1381,6 +1381,16 @@ impl Host {
     }
 
     fn assemble(&mut self, key: &str, reason: &str, now: f64) -> String {
+        // 「这一轮主人是否在场」：工坊 / 电脑 / Minecraft 这类只有主人能用的
+        // 工具按它放行，群里由主人发话触发的那一轮同样算在场。快照在唤醒时做，
+        // 回合中途新来的群友消息不会把权限收走。
+        let owner_in_unread = self.conversations.get(key).is_some_and(|st| {
+            st.get("unread")
+                .as_array()
+                .is_some_and(|items| items.iter().any(|m| m.get("isOwner").is_true()))
+        });
+        self.conv_mut(key)
+            .set("wakeOwner", Val::Bool(owner_in_unread));
         let fish = self.fish_eval(key, self.bypass_live(key, now), false, now);
         let fish_line = wake_prompt::fish_prompt_line(&fish, self.bypass_live(key, now), now);
         let direct_unread = self
@@ -2413,6 +2423,19 @@ impl Host {
         !owner.is_empty() && key == format!("private:{owner}")
     }
 
+    /// 这一轮里主人是否在场：主人私聊，或群里由主人发话触发的那一轮。
+    ///
+    /// 「只有主人能用」的工具（工坊 / 电脑 / Minecraft 写操作）按它放行——
+    /// 主人在群里发话时不存在权限问题；快照由 [`Host::assemble`] 在唤醒时写。
+    pub(crate) fn owner_present(&self, key: &str) -> bool {
+        self.owner_private(key)
+            || (key.starts_with("group:")
+                && self
+                    .conversations
+                    .get(key)
+                    .is_some_and(|st| st.get("wakeOwner").is_true()))
+    }
+
     fn pilot_key(&self, key: &str) -> bool {
         match self.cfg.pilot_group {
             Some(id) if id > 0 => key == format!("group:{id}"),
@@ -2549,6 +2572,61 @@ mod tests {
         assert_eq!(got.get("unread").as_array().map(|a| a.len()), Some(1));
         // A fresh session no longer defers new wakes behind the dead loop.
         assert!(h.schedule("private:10001", "private", 6000.0).is_some());
+    }
+
+    /// 唤醒时把「主人是否在场」快照进会话：群聊里主人发话的那一轮为真，
+    /// 只有群友的一轮为假。工坊 / 电脑 / Minecraft 工具按它放行。
+    ///
+    /// 变异：删掉 `assemble` 里写 `wakeOwner` 的那段 ⇒ 第一条 assert 红。
+    #[test]
+    fn assemble_snapshots_whether_the_owner_is_present() {
+        let mut h = host(vec![0.9; 8]);
+        let now = 1_793_000_000_000.0;
+        {
+            let st = h.conv_mut("group:42");
+            st.set(
+                "unread",
+                Val::Arr(vec![
+                    Val::obj().with("isSelf", false).with("isOwner", false),
+                    Val::obj().with("isSelf", false).with("isOwner", true),
+                ]),
+            );
+        }
+        let _ = h.assemble("group:42", "question", now);
+        assert!(
+            h.conversations
+                .get("group:42")
+                .unwrap()
+                .get("wakeOwner")
+                .is_true()
+        );
+        assert!(h.owner_present("group:42"));
+        {
+            let st = h.conv_mut("group:42");
+            st.set(
+                "unread",
+                Val::Arr(vec![
+                    Val::obj().with("isSelf", false).with("isOwner", false),
+                ]),
+            );
+        }
+        let _ = h.assemble("group:42", "question", now + 1_000.0);
+        assert!(
+            !h.conversations
+                .get("group:42")
+                .unwrap()
+                .get("wakeOwner")
+                .is_true()
+        );
+        assert!(!h.owner_present("group:42"));
+    }
+
+    /// 主人私聊永远算「主人在场」，与群聊快照无关。
+    #[test]
+    fn owner_private_is_always_owner_present() {
+        let h = host(vec![0.9; 8]);
+        assert!(h.owner_present("private:10001"));
+        assert!(!h.owner_present("private:20002"));
     }
 
     /// 黑名单是"排除法"：空名单全放行，命中的才挡；主人私聊连黑名单也不认——

@@ -12,16 +12,16 @@
 use crate::rng::Rng;
 
 /// 中文字符的基准输入时间。
-pub const CHINESE_MS: f64 = 120.0;
+pub const CHINESE_MS: f64 = 300.0;
 /// 其他可见字符的基准输入时间。
-pub const OTHER_MS: f64 = 60.0;
+pub const OTHER_MS: f64 = 130.0;
 /// 单条消息最多模拟多久；再长就像“正在输入”卡住了。
-pub const MAX_MS: f64 = 3000.0;
+pub const MAX_MS: f64 = 8000.0;
 /// 最短延迟：短回复（“666”“诶”）也得停一下。
 ///
-/// 120ms 是"技术上不秒回"，人眼看起来仍然是立刻弹出来；这里回到旧配速的默认
-/// 下限 900ms——那几秒正好让私聊的"对方正在输入…"亮得起来。
-pub const MIN_MS: f64 = 900.0;
+/// 2026-12-02 主人反馈“群聊和私聊打字都太快”，下限从 900ms 抬到 2s；整句按
+/// 300ms/字估算，最长 8s——那几秒正好让私聊的“对方正在输入…”亮得起来。
+pub const MIN_MS: f64 = 2000.0;
 
 /// 估算一条文本的打字延迟（毫秒）。
 #[must_use]
@@ -70,10 +70,10 @@ mod tests {
     }
 
     /// 短回复也要停到 MIN_MS：这一格是"打字太快"的直接判据。
-    /// 变异：把 MIN_MS 改回 120 → 三条字符只算 153~207ms，本条红。
+    /// 变异：把 MIN_MS 改回 900 → 三条字符只算 900ms，本条红。
     #[test]
     fn short_replies_still_wait_for_the_floor() {
-        assert_eq!(MIN_MS, 900.0);
+        assert_eq!(MIN_MS, 2000.0);
         assert_eq!(delay_ms("666", &mut rng()), MIN_MS);
         assert_eq!(delay_ms("诶", &mut rng()), MIN_MS);
     }
@@ -81,8 +81,8 @@ mod tests {
     #[test]
     fn long_text_is_capped() {
         let text = "好".repeat(500);
-        assert_eq!(MAX_MS, 3000.0);
-        assert_eq!(delay_ms(&text, &mut rng()), 3000.0);
+        assert_eq!(MAX_MS, 8000.0);
+        assert_eq!(delay_ms(&text, &mut rng()), 8000.0);
     }
 
     #[test]
