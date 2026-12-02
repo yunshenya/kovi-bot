@@ -209,6 +209,25 @@ mod tests {
         );
     }
 
+    /// 被说「AI 味好重」时不能每次同一句台词：原来写死「我说话就这样」，
+    /// 对方追问第二次就像脚本。保留「不承认是 AI」，但反应要按当下心情。
+    /// 变异：把预设改回写死台词 ⇒ 红。
+    #[test]
+    fn preset_ai_deflection_is_not_a_fixed_line() {
+        assert!(
+            !QQ_CHAT_V2_PRESET.contains("我说话就这样"),
+            "scripted deflection is back"
+        );
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("不要每次都用同一句台词"),
+            "preset lost the no-fixed-line rule"
+        );
+        assert!(
+            QQ_CHAT_V2_PRESET.contains("不要承认自己是 AI"),
+            "preset still must not admit being an AI"
+        );
+    }
+
     /// 私聊和群聊都不能自称 AI；19 岁大一女生；家在成都新都。2026-11-30 用户点名要的设定。
     /// 预设（固定 system）与人格卡（主动回合）各有一份，删掉任一处都会掉设定。
     /// 变异：删掉预设或人格卡里的「不要提自己是 AI」/「19 岁」/「成都新都」⇒ 本条红。
