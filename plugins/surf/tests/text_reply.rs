@@ -515,3 +515,34 @@ async fn stranger_private_is_still_stopped_by_the_cost_cap() {
         fired[0].decision
     );
 }
+
+/// 跨天之后昨天累计的 ¥99 不能继续拦今天：闸门必须读滚动后的值。
+///
+/// 变异：把 `Host::fire` 里的 `self.cfg.daily_cost(now)` 改回直接读
+/// `self.cfg.daily_cost_cny` ⇒ 本条红（2026-12-01 的 ¥8.01 就是这种读法）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_cost_day_does_not_block_today() {
+    let mut host = host();
+    host.cfg.daily_cost_cny = 99.0;
+    host.cfg.cost_day = Some("1970-01-01".to_string());
+    let mut msg = message("在吗");
+    msg.conversation_id = 20002;
+    msg.user_id = 20002;
+    msg.is_owner = false;
+    let mut store = InMemoryMemoryCardStore::new();
+    let now = 1_793_000_000_000.0;
+    let _ = host.handle_message(&msg, &mut store, now);
+    let fired = host.pump(now + 8_000.0);
+    assert_eq!(fired.len(), 1);
+    assert!(
+        !matches!(
+            fired[0].decision,
+            Decision::Blocked {
+                gate: "tokenGuard",
+                ..
+            }
+        ),
+        "{:?}",
+        fired[0].decision
+    );
+}

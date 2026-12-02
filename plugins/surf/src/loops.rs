@@ -193,12 +193,13 @@ pub fn scan_purpose(
         .get(&key)
         .map(|st| st.get("wakeTimes").clone())
         .unwrap_or_else(|| Val::Arr(vec![]));
+    let daily_cost = host.cfg.daily_cost(now);
     let budget = token_guard::evaluate_wake_budget(
         &key,
         &times,
         now,
         &host.cfg.token_guard,
-        &Val::Num(host.cfg.daily_cost_cny),
+        &Val::Num(daily_cost),
         false,
         DEFAULT_TZ,
     );

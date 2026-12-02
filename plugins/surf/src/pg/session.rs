@@ -76,7 +76,10 @@ impl Session {
         let mut cfg = HostCfg::from_pack(&pack);
         load_mode(&pool, &mut cfg).await?;
         load_blocks(&pool, &mut cfg).await?;
-        cfg.daily_cost_cny = daily_qq_cost(&pool).await?;
+        // 账本按自然日汇总；把日键一起绑上，之后每次读闸都会先跨天滚动
+        // （`HostCfg::daily_cost`），进程跨零点长跑不会把昨天的花费带进今天。
+        let daily_cost = daily_qq_cost(&pool, now).await?;
+        cfg.seed_daily_cost(now, daily_cost);
         let mut host = Host::new(pack, cfg, rng);
         let deep = crate::pg::memory_deep::load(&pool, &character).await?;
         host.facts = deep.facts;
@@ -199,7 +202,7 @@ impl Session {
     pub fn distill_due(&mut self, now: f64) -> Vec<crate::deep_memory::DistillWindow> {
         let mut out = Vec::new();
         let budget = self.host.cfg.token_guard.max_daily_cost_cny;
-        if budget > 0.0 && self.host.cfg.daily_cost_cny >= budget {
+        if budget > 0.0 && self.host.cfg.daily_cost(now) >= budget {
             return out;
         }
         let keys: Vec<String> = self.host.conversations.keys().cloned().collect();
@@ -1101,8 +1104,8 @@ async fn load_initial_prompts(
     Ok(rows.into_iter().collect())
 }
 
-async fn daily_qq_cost(pool: &PgPool) -> Result<f64, sqlx_core::Error> {
-    let start = crate::token_guard::local_day_start(now_fallback(), crate::token_guard::DEFAULT_TZ);
+async fn daily_qq_cost(pool: &PgPool, now: f64) -> Result<f64, sqlx_core::Error> {
+    let start = crate::token_guard::local_day_start(now, crate::token_guard::DEFAULT_TZ);
     let at = ms_to_dt(start).unwrap_or_else(Utc::now);
     let cost: f64 = query_scalar(
         "SELECT COALESCE(SUM(cny), 0)::float8 FROM surf_token_ledger WHERE bucket = 'qq' AND at >= $1",

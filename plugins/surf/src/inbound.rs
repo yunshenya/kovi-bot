@@ -88,6 +88,10 @@ pub struct HostCfg {
     pub fish: FishGuardConfig,
     pub token_guard: TokenGuard,
     pub daily_cost_cny: f64,
+    /// `daily_cost_cny` 记的是哪一天（`export::today_key` 口径）。`None` 表示
+    /// 还没绑定日期（测试里直接赋值、或刚构造的配置），首次读到时绑定当天、
+    /// **不清零**。
+    pub cost_day: Option<String>,
     pub member_count: f64,
     pub slang_enabled: bool,
     /// `reserved2` (default) or `closed-agent`.
@@ -156,6 +160,7 @@ impl HostCfg {
             fish: fish_guard::normalize_qq_fish_guard(&Val::Undefined),
             token_guard: TokenGuard::default(),
             daily_cost_cny: 0.0,
+            cost_day: None,
             member_count: 0.0,
             slang_enabled: true,
             current_mode: "reserved2".into(),
@@ -197,6 +202,39 @@ impl HostCfg {
         self.aliases = rollout.aliases().clone();
         self.fish.exempt_names = rollout.fish_exempt_names().to_vec();
         self.fish.exempt_ids = rollout.fish_exempt_ids().to_vec();
+    }
+
+    /// 跨到新的自然日就把「今天已花费」清零，并返回当天累计值。
+    ///
+    /// 每一次读/写 `daily_cost_cny` 之前都必须先走这里：账本是按自然日汇总的，
+    /// 而进程经常跨零点长跑，只在启动时载入一次会把前一天的花费原样带进今天
+    /// （2026-12-01 线上：11-30 全天 ¥2.23 被带进 12-01，17:30 就撞了 ¥8 的日闸，
+    /// 而当天真实花费当时只有 ¥5.78）。
+    pub fn daily_cost(&mut self, now: f64) -> f64 {
+        let today = crate::export::today_key(now);
+        if self
+            .cost_day
+            .as_deref()
+            .is_some_and(|day| day != today.as_str())
+        {
+            self.daily_cost_cny = 0.0;
+        }
+        self.cost_day = Some(today);
+        self.daily_cost_cny
+    }
+
+    /// 记一笔花费：先跨天清零，再累加。
+    pub fn charge_daily_cost(&mut self, now: f64, cny: f64) {
+        self.daily_cost(now);
+        if cny.is_finite() {
+            self.daily_cost_cny += cny;
+        }
+    }
+
+    /// 从账本载入「今天已花费」：以账本为准，并把日键绑到当天（不清零）。
+    pub fn seed_daily_cost(&mut self, now: f64, cost: f64) {
+        self.cost_day = Some(crate::export::today_key(now));
+        self.daily_cost_cny = if cost.is_finite() { cost } else { 0.0 };
     }
 }
 
@@ -1116,12 +1154,13 @@ impl Host {
             day: direct_day,
             cost: self.cost_bypass(key),
         };
+        let daily_cost = self.cfg.daily_cost(now);
         let budget = token_guard::evaluate_wake_budget_split(
             key,
             &times,
             now,
             &self.cfg.token_guard,
-            &Val::Num(self.cfg.daily_cost_cny),
+            &Val::Num(daily_cost),
             bypass,
             DEFAULT_TZ,
         );
@@ -2968,6 +3007,45 @@ mod tests {
         cfg.apply_rollout(&rollout);
         assert_eq!(cfg.fish.exempt_names, vec!["韭菜胖头鱼".to_string()]);
         assert_eq!(cfg.fish.exempt_ids, vec!["2936381527".to_string()]);
+    }
+
+    /// `daily_cost_cny` 必须按自然日滚动：账本按天汇总，而进程常常跨零点长跑。
+    /// 变异：删掉 `HostCfg::daily_cost` 里的跨天清零 ⇒ 本条红（2026-12-01 线上
+    /// 11-30 的 ¥2.23 被带进 12-01，17:30 就撞了 ¥8 日闸）。
+    #[test]
+    fn daily_cost_resets_when_the_local_day_rolls_over() {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        let before_midnight = shanghai_ms(2026, 12, 1, 23, 0);
+        let after_midnight = shanghai_ms(2026, 12, 2, 0, 10);
+        cfg.seed_daily_cost(before_midnight, 2.2330);
+        cfg.charge_daily_cost(before_midnight, 5.7767);
+        assert!((cfg.daily_cost(before_midnight) - 8.0097).abs() < 1e-9);
+        assert_eq!(cfg.daily_cost(after_midnight), 0.0);
+        cfg.charge_daily_cost(after_midnight, 0.5);
+        assert!((cfg.daily_cost(after_midnight) - 0.5).abs() < 1e-9);
+    }
+
+    /// 测试/夹具会直接给 `daily_cost_cny` 赋值；这种没有日键的值第一次读到时
+    /// 按当天绑定但**不清零**，否则所有「预置超预算」的用例都会静默失效。
+    #[test]
+    fn an_unbound_daily_cost_is_adopted_without_clearing() {
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.daily_cost_cny = 99.0;
+        let day = shanghai_ms(2026, 12, 1, 9, 0);
+        assert!((cfg.daily_cost(day) - 99.0).abs() < 1e-9);
+        // 绑定之后，跨天照常清零。
+        assert_eq!(cfg.daily_cost(shanghai_ms(2026, 12, 2, 0, 10)), 0.0);
+    }
+
+    fn shanghai_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> f64 {
+        use chrono::TimeZone;
+        crate::token_guard::DEFAULT_TZ
+            .with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .single()
+            .expect("上海时区没有歧义")
+            .timestamp_millis() as f64
     }
 
     fn host(rng: Vec<f64>) -> Host {

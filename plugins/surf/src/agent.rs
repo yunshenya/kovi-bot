@@ -683,12 +683,15 @@ pub async fn absorb_completion<Q: QqPort>(
         live.state.step_no,
     );
     let max_cost = host.cfg.token_guard.max_daily_cost_cny;
+    // 先按自然日滚动一次：进程跨零点长跑时，`daily_cost_cny` 里可能还留着
+    // 昨天的累计（见 `HostCfg::daily_cost`）。
+    let daily_cost = host.cfg.daily_cost(now);
     // 主人私聊不受花费闸约束（见 `Host::cost_bypass`）：唤醒放行了却在
     // 第一轮之后被这里腰斩，等于还是没回他。
     if host.cfg.token_guard.enabled
         && !host.cost_bypass(&live.state.key)
         && max_cost > 0.0
-        && host.cfg.daily_cost_cny >= max_cost
+        && daily_cost >= max_cost
         && let Some(reason) = live
             .state
             .guard
@@ -1144,7 +1147,7 @@ fn record_usage(
         completion.model.as_str()
     };
     let (cny, unknown_model) = pricing::price_usage(buckets, model, now);
-    host.cfg.daily_cost_cny += cny;
+    host.cfg.charge_daily_cost(now, cny);
     host.ledger_seq += 1.0;
     let packed = Val::obj()
         .with("cacheMiss", buckets.cache_miss)

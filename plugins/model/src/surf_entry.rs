@@ -2092,17 +2092,18 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             continue;
         };
         if let Some(usage) = extracted.usage {
+            let at = now_ms();
             let buckets = surf::pricing::UsageBuckets::from_provider(
                 usage.prompt_tokens,
                 usage.completion_tokens,
                 usage.cached_tokens,
             );
-            let (cny, _) = surf::pricing::price_usage(buckets, &extracted.model, now_ms());
-            session.host.cfg.daily_cost_cny += cny;
+            let (cny, _) = surf::pricing::price_usage(buckets, &extracted.model, at);
+            session.host.cfg.charge_daily_cost(at, cny);
             session.host.ledger_seq += 1.0;
             let line = Val::obj()
                 .with("seq", session.host.ledger_seq)
-                .with("t", now_ms())
+                .with("t", at)
                 .with("key", window.scope_key.as_str())
                 .with("model", extracted.model.as_str())
                 .with(
