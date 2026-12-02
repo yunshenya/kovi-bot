@@ -6,6 +6,8 @@
 //! stay empty: kovi has no B站 bridge (spec Q1). The self-card fallback is
 //! included, which is what surfcore does when `biliBridge` is off.
 
+use chrono::{Datelike, Timelike};
+
 use crate::admin_identity::admin_prompt_block;
 use crate::closure::{self, assess_conversation_closure};
 use crate::constants::PRE_SLEEP_WAIT_MS;
@@ -567,6 +569,54 @@ fn sticker_habit_hint() -> String {
     .join("\n")
 }
 
+/// 私聊的说话方式。群聊那套（逐条点评、潜水、@ 人）在一对一里只会让她
+/// 像客服或像在汇报工作，所以只在 `private:` 会话注入，并且明说群聊规则不适用。
+const PRIVATE_STYLE: &str = "【私聊语域】私聊是两个人的来回，不是写回信，也不是客服回访。\n\
+- 多数时候一到两句短话，常常不加句号；想到哪说到哪，不用凑成完整一段。\n\
+- 对方没明显难过时，不要安慰、道歉、打气、总结；真难受才轻轻接一下。\n\
+- 可以只回「嗯」「哈哈」「？」「确实」，也可以只发一个表情；不用每轮都完整接住。\n\
+- 不要为了显得热情追问；聊完了就停，不用陪对方把话聊下去。\n\
+- 对方只回「哈哈」「嗯」「好」或一个表情时，不用再接一句，直接收尾；对方发链接、表情包但没问你时也一样。\n\
+- 自己刚说过的话不要换个说法再说一遍。\n\
+- 被问「你是不是 AI」时按当时心情自然反应：反问、嫌烦、开玩笑都行；不要每次都用同一套自嘲。\n\
+- 群聊的规则（逐条点评、潜水、@ 人、别当解说）不适用于私聊。\n\
+- 像这样接：对方「今天好累」→「咋了」/「又加班？」；对方「我没事」→「嗯，那我不问了」。不要「辛苦啦，要注意休息呀」，也不要「我懂你的感受，先别急，慢慢来，我一直都在」。\n\n";
+
+/// 私聊的作息：只调语气，不替她决定回不回。夜里被吵醒就短回一句，
+/// 上课时间别写长段。时间按 Asia/Shanghai 算。
+fn private_rhythm_line(key: &str, now: f64) -> String {
+    if !key.starts_with("private:") {
+        return String::new();
+    }
+    let Some(dt) = chrono::DateTime::from_timestamp_millis(now as i64)
+        .map(|dt| dt.with_timezone(&chrono_tz::Asia::Shanghai))
+    else {
+        return String::new();
+    };
+    let hour = dt.hour();
+    let minute = dt.minute();
+    let school_day = dt.weekday().num_days_from_monday() < 5;
+    let (label, hint) = if hour < 7 {
+        (
+            "凌晨",
+            "你已经睡了，是被消息吵醒的：只回一句就够，别展开；可以说「明天再说」，或者让对方早点睡。",
+        )
+    } else if hour < 9 {
+        ("早上", "刚醒，或者在去学校的路上：话少一点，别开长话题。")
+    } else if school_day && (9..12).contains(&hour) {
+        ("上午", "你在上课：回得短一点，别长篇。")
+    } else if school_day && (14..17).contains(&hour) {
+        ("下午", "你在上课：回得短一点。")
+    } else if hour >= 23 || (hour == 22 && minute >= 30) {
+        ("深夜", "快睡了：话少一点，别开长话题。")
+    } else if hour >= 17 {
+        ("晚上", "放学后：正常聊，但别每条都写成长段。")
+    } else {
+        ("白天", "正常聊，短一点。")
+    };
+    format!("【作息】现在是{label}。{hint}\n\n")
+}
+
 pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     let role_line = if input.role_name.is_empty() {
         String::new()
@@ -617,6 +667,9 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     } else {
         format!("{}\n\n", input.style.trim())
     };
+    let group = input.key.starts_with("group:");
+    let private_style = if group { "" } else { PRIVATE_STYLE };
+    let rhythm = private_rhythm_line(input.key, input.now);
     let token = format!(
         "【会话令牌】{}（调用二代状态工具时请在参数中带上此令牌）\n\n",
         st.get("agentToken").to_js_string()
@@ -626,7 +679,11 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     let spark = spark_prompt_line(crate::spark::provider().is_some());
     let schedules = input.schedules_line;
     let plans = input.plans_line;
-    let proactive = "【别当解说】最像机器人、也最招人烦的说话方式，是给群里每一条消息都配一句点评（「X 那句…」「Y 这波…」）。别人聊自己的事时不用逐条反应：挑一条你真有话说的接一句就够了，一次醒来只说一条，别把一句话拆成几条、也别把每个人的话都回一遍。默认是潜水——有具体想说的才开口，没话就安静收尾（qq_close_conversation）：结束不是终止，下次再自然接。被 @／叫名字／被引用时要回应，其余时候不欠谁一句。\n\n";
+    let proactive = if group {
+        "【别当解说】最像机器人、也最招人烦的说话方式，是给群里每一条消息都配一句点评（「X 那句…」「Y 这波…」）。别人聊自己的事时不用逐条反应：挑一条你真有话说的接一句就够了，一次醒来只说一条，别把一句话拆成几条、也别把每个人的话都回一遍。默认是潜水——有具体想说的才开口，没话就安静收尾（qq_close_conversation）：结束不是终止，下次再自然接。被 @／叫名字／被引用时要回应，其余时候不欠谁一句。\n\n"
+    } else {
+        ""
+    };
     let closure = closure_line(input.key, st, input.now);
     let sticker = if input.stickers.is_empty() {
         String::new()
@@ -686,7 +743,8 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         format!("{memory}\n\n")
     };
     let part = format_participation(st, input.now, input.direct_unread);
-    let part_line = if part.is_empty() {
+    // 参与度统计的是「群友发言」，私聊里没有这个口径，注进去只会让她像在汇报。
+    let part_line = if part.is_empty() || !group {
         String::new()
     } else {
         format!("{part}\n\n")
@@ -696,7 +754,6 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     } else {
         format!("{}\n\n", input.fish_line)
     };
-    let group = input.key.starts_with("group:");
     let cap = js::max(
         1.0,
         if group {
@@ -726,7 +783,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         js::round(pre / 60_000.0)
     );
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{proactive}{spark}{schedules}{plans}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{private_style}{rhythm}{proactive}{spark}{schedules}{plans}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -1117,5 +1174,68 @@ mod tests {
         assert!(prompt.contains("没人回时不要再补"), "{prompt}");
         assert!(prompt.contains("也不要再发任何消息"), "{prompt}");
         assert!(prompt.contains("直接 qq_close_conversation"), "{prompt}");
+    }
+
+    fn shanghai_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> f64 {
+        chrono::TimeZone::with_ymd_and_hms(&chrono_tz::Asia::Shanghai, y, mo, d, h, mi, 0)
+            .single()
+            .expect("valid Shanghai time")
+            .timestamp_millis() as f64
+    }
+
+    /// 私聊是两个人的来回，不能套群聊那套（逐条点评/潜水/参与度）。
+    /// 变异：把 `private_style` 改回 `""`，或恢复 `part_line` 的无条件注入 ⇒ 红。
+    #[test]
+    fn private_prompt_uses_short_chat_register_and_drops_group_blocks() {
+        let pack = RolePack::yunxi();
+        let mut state = social::new_conversation(&pack);
+        let now = shanghai_ms(2026, 12, 2, 20, 0);
+        state.set(
+            "recentMessages",
+            participation_state(12, 0, 20.0 * 60_000.0, 6.0 * 60_000.0, now)
+                .get("recentMessages")
+                .clone(),
+        );
+        let admin = Val::obj();
+
+        let mut private_input = input("private:10001", "甲甲", &admin);
+        private_input.now = now;
+        let private = build_wake_prompt(&state, &private_input);
+        assert!(private.contains("【私聊语域】"), "{private}");
+        assert!(private.contains("一到两句短话"), "{private}");
+        assert!(private.contains("不要每次都用同一套自嘲"), "{private}");
+        assert!(private.contains("不用再接一句"), "{private}");
+        assert!(!private.contains("【别当解说】"), "{private}");
+        assert!(!private.contains("【参与度参考】"), "{private}");
+
+        let mut group_input = input("group:10001", "甲甲", &admin);
+        group_input.now = now;
+        let group = build_wake_prompt(&state, &group_input);
+        assert!(!group.contains("【私聊语域】"), "{group}");
+        assert!(group.contains("【别当解说】"), "{group}");
+        assert!(group.contains("【参与度参考】"), "{group}");
+    }
+
+    /// 私聊按上海时间给作息：凌晨被吵醒只短回一句，上课时间别写长段；
+    /// 群聊不注入这段。变异：删掉 `private_rhythm_line` 的调用 ⇒ 红。
+    #[test]
+    fn private_prompt_follows_the_school_day_rhythm() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+
+        let mut night = input("private:10001", "甲甲", &admin);
+        night.now = shanghai_ms(2026, 12, 2, 3, 0);
+        let prompt = build_wake_prompt(&state, &night);
+        assert!(prompt.contains("【作息】现在是凌晨"), "{prompt}");
+        assert!(prompt.contains("明天再说"), "{prompt}");
+
+        let mut class = input("private:10001", "甲甲", &admin);
+        class.now = shanghai_ms(2026, 12, 2, 10, 0);
+        let prompt = build_wake_prompt(&state, &class);
+        assert!(prompt.contains("你在上课"), "{prompt}");
+
+        let group = build_wake_prompt(&state, &input("group:10001", "甲甲", &admin));
+        assert!(!group.contains("【作息】"), "{group}");
     }
 }
