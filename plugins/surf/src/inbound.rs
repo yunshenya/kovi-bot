@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use chrono::Timelike;
 use fancy_regex::Regex;
 
 use crate::admin_identity::owner_tag;
@@ -43,6 +44,25 @@ use crate::wake_trigger::{AddressMatcher, follow_up_reads_as_addressed, wake_pri
 
 const ROLE_RE: &str =
     "进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演";
+
+/// 非主人私聊的睡觉时段（23:30–07:00，Asia/Shanghai）。命中时返回
+/// 应该是被叫醒的时刻（当天或次日的 07:00）；不在时段内返回 `None`。
+///
+/// 夜里发来的消息照常落未读，只是不立刻唤醒：`pump` 到点后把积压的消息
+/// 一起交给她，由她早上补回。主人私聊不在这条规则里。
+fn quiet_hours_end(now: f64) -> Option<f64> {
+    let dt = chrono::DateTime::from_timestamp_millis(now as i64)?
+        .with_timezone(&chrono_tz::Asia::Shanghai);
+    let minutes = dt.hour() * 60 + dt.minute();
+    let until_morning = if minutes >= 23 * 60 + 30 {
+        (24 * 60 - minutes) + 7 * 60
+    } else if minutes < 7 * 60 {
+        7 * 60 - minutes
+    } else {
+        return None;
+    };
+    Some(now + f64::from(until_morning) * 60_000.0)
+}
 
 /// surfcore `command-spam.js`：`#` + ASCII 命令词，可带一段尾随文本。
 ///
@@ -592,6 +612,19 @@ impl Host {
         now: f64,
     ) -> TurnReport {
         let key = msg.key();
+        // 非主人私聊的睡觉时段：消息照常落未读，但不立刻叫醒她。
+        // 主人私聊豁免（要能在夜里查到机器/处理事情）。
+        if msg.kind == Kind::Private
+            && !msg.is_owner
+            && let Some(due) = quiet_hours_end(now)
+        {
+            self.conversations
+                .get_mut(&key)
+                .unwrap()
+                .set("bootstrapSent", Val::Bool(true));
+            let wait = self.defer_wake(&key, "quietHours", due, now);
+            return report(&key, Decision::Ingest, wait, None);
+        }
         let bootstrap_pending = !self
             .conversations
             .get(&key)
@@ -1616,6 +1649,20 @@ impl Host {
             let debounce_due = st.get("debounce").get("deadline").to_number();
             st.set("pendingWakeDueAt", Val::Num(debounce_due.max(now)));
         }
+    }
+
+    /// 把一次唤醒推迟到指定时刻（目前只有夜里私聊用）。已经有一个更早的
+    /// 待唤醒时保留它，不把到点的唤醒往后推；没有就排到 `due_at`。
+    fn defer_wake(&mut self, key: &str, reason: &str, due_at: f64, now: f64) -> Option<f64> {
+        let st = self.conversations.get_mut(key)?;
+        let existing_due = st.get("pendingWakeDueAt").to_number();
+        let existing_reason = st.get("pendingWakeReason").to_string_or_empty();
+        if existing_due > now && existing_due <= due_at && !existing_reason.is_empty() {
+            return Some((existing_due - now).max(0.0));
+        }
+        st.set("pendingWakeReason", Val::str(reason));
+        st.set("pendingWakeDueAt", Val::Num(due_at));
+        Some((due_at - now).max(0.0))
     }
 
     fn schedule(&mut self, key: &str, reason: &str, now: f64) -> Option<f64> {
@@ -2866,6 +2913,100 @@ mod tests {
         );
         let wait = report.batch_wait_ms.expect("batch wait");
         assert!(wait <= 1_100.0, "wait={wait}");
+    }
+
+    /// 非主人私聊在睡觉时段（23:30–07:00）不立刻叫醒她：消息落未读，
+    /// 排到 07:00 再把夜里积压的一起给她；主人私聊和白天都不受影响。
+    ///
+    /// 变异：删掉 `choose_wake` 里的 quiet 分支 ⇒ 本条红。
+    #[test]
+    fn a_non_owner_private_message_at_night_waits_for_morning() {
+        let mut h = host(vec![0.9; 64]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let night = shanghai_ms(2026, 12, 2, 23, 45);
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("private:10002".into(), conv);
+        let report = h.handle_message(
+            &msg(Kind::Private, 10002, "乙", "睡了吗"),
+            &mut store,
+            night,
+        );
+        assert!(
+            matches!(report.decision, Decision::Ingest),
+            "{:?}",
+            report.decision
+        );
+        let st = h.conversations.get("private:10002").unwrap();
+        let due = st.get("pendingWakeDueAt").to_number();
+        assert!(
+            (due - shanghai_ms(2026, 12, 3, 7, 0)).abs() < 1.0,
+            "due={due}"
+        );
+        assert_eq!(
+            st.get("pendingWakeReason").to_string_or_empty(),
+            "quietHours"
+        );
+
+        let reports = h.pump(shanghai_ms(2026, 12, 3, 7, 0));
+        let wake = reports
+            .iter()
+            .find(|report| matches!(report.decision, Decision::Wake { .. }))
+            .expect("07:00 应把夜里的私聊叫醒");
+        let prompt = wake.prompt.as_deref().unwrap_or("");
+        assert!(prompt.contains("早上补回"), "{prompt}");
+
+        // 主人私聊夜里照常回。
+        let mut h = host(vec![0.9; 64]);
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("private:10001".into(), conv);
+        let report = h.handle_message(&msg(Kind::Private, 10001, "甲", "在吗"), &mut store, night);
+        assert!(
+            matches!(report.decision, Decision::Wake { .. }),
+            "{:?}",
+            report.decision
+        );
+
+        // 白天普通私聊照常。
+        let mut h = host(vec![0.9; 64]);
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("private:10002".into(), conv);
+        let day = shanghai_ms(2026, 12, 2, 10, 0);
+        let report = h.handle_message(&msg(Kind::Private, 10002, "乙", "在吗"), &mut store, day);
+        assert!(
+            matches!(report.decision, Decision::Wake { .. }),
+            "{:?}",
+            report.decision
+        );
+
+        // 凌晨 6:30 也要等到当天 07:00，不是立刻回。
+        let mut h = host(vec![0.9; 64]);
+        let mut conv = social::new_conversation(&h.pack);
+        conv.set("bootstrapSent", Val::Bool(true));
+        h.conversations.insert("private:10002".into(), conv);
+        let early = shanghai_ms(2026, 12, 3, 6, 30);
+        let report = h.handle_message(
+            &msg(Kind::Private, 10002, "乙", "醒了吗"),
+            &mut store,
+            early,
+        );
+        assert!(
+            matches!(report.decision, Decision::Ingest),
+            "{:?}",
+            report.decision
+        );
+        let due = h
+            .conversations
+            .get("private:10002")
+            .unwrap()
+            .get("pendingWakeDueAt")
+            .to_number();
+        assert!(
+            (due - shanghai_ms(2026, 12, 3, 7, 0)).abs() < 1.0,
+            "due={due}"
+        );
     }
 
     /// 已经到点的 pending wake 不能被下一条消息推到 8 秒后。
