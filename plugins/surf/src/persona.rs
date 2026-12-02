@@ -351,6 +351,37 @@ mod tests {
         }
     }
 
+    /// 主人在群里发话的那一轮，和私聊一样能用电脑/工坊工具。`4187b6fa`
+    /// 把执行期判据改成了 `owner_present`（私聊，或群里主人发话的那一轮），
+    /// 工具描述也改成了「需主人在场」，但固定预设还停在旧权限上——模型据此
+    /// 在群里连 `computer_run` 都不会试。线上 2026-12-02 11:21 主人问
+    /// 「你电脑什么配置？」，两次调用都是 `tool_calls=0`，回「我也没细看」。
+    ///
+    /// 变异：把预设改回「群聊/非主人私聊没有本地工具」或「仅主人私聊」⇒ 红。
+    #[test]
+    fn preset_lets_the_owner_use_the_computer_from_a_group() {
+        let rendered = crate::agent::reserved2_system_prompt(&RolePack::yunxi());
+        for stale in [
+            "群聊/非主人私聊没有本地工具",
+            "主人私聊是唯一例外",
+            "【电脑与工坊（仅主人私聊）】",
+            "群聊或其他人要求改代码/执行命令",
+        ] {
+            assert!(
+                !rendered.contains(stale),
+                "preset still denies owner-in-group tools: {stale}"
+            );
+        }
+        assert!(
+            rendered.contains("群里由主人发话触发的那一轮"),
+            "preset lost the owner-in-group clause"
+        );
+        assert!(
+            rendered.contains("主人在场、由主人本人问起这台机器时"),
+            "preset lost the machine-config carve-out"
+        );
+    }
+
     #[test]
     fn qq_chat_v2_preset_renders_for_yunxi() {
         assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "asset stays verbatim");
