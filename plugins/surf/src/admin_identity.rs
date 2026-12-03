@@ -194,14 +194,19 @@ pub fn admin_prompt_block(admin: &Val, compact: bool) -> String {
     let address = if call.is_empty() {
         "直接称呼「你」；「主人」「管理员」只是身份标记，不要当名字，也不要把身份词和名字拼在一起"
             .into()
-    } else if call == name {
-        format!("称呼「{call}」；「主人」「管理员」只是身份标记，不要当名字或拼进称呼")
     } else {
-        format!(
-            "称呼「{call}」——这是从昵称「{name}」里取的短名：不要照搬整个昵称，\
-             也不要念括号里的符号、颜文字或 emoji；「主人」「管理员」只是身份标记，\
-             不要当名字或拼进称呼"
-        )
+        let private = if call == name {
+            format!("称呼「{call}」；「主人」「管理员」只是身份标记，不要当名字或拼进称呼")
+        } else {
+            format!(
+                "称呼「{call}」——这是从昵称「{name}」里取的短名：不要照搬整个昵称，\
+                 也不要念括号里的符号、颜文字或 emoji；「主人」「管理员」只是身份标记，\
+                 不要当名字或拼进称呼"
+            )
+        };
+        // 群里只 @（2026-12-03）：群里念名字/昵称像念通讯录，也跟群场景那句
+        // 「群里不用名字或昵称称呼人」冲突。短名只在私聊里用。
+        format!("私聊里{private}；群里要叫他就 @，不写名字也不写昵称")
     };
     let who = identity_of(&a, &name);
     if !a.get("gentle").is_true() {
@@ -248,6 +253,25 @@ mod tests {
         assert!(block.contains("「云深不知处」"), "{block}");
         assert!(block.contains("QQ 3052405886"), "{block}");
         assert!(block.contains("[主人·…]"), "{block}");
+    }
+
+    /// 群里只 @：管理员短名只用在私聊称呼里。
+    ///
+    /// 2026-12-03 用户收紧「群里只 @、不叫名字也不叫昵称」。这一段原来无条件说
+    /// 「称呼「云深」」，群里就会把短名念出来，和群场景那句直接冲突。
+    ///
+    /// 变异：把「私聊里」去掉、或删掉「群里要叫他就 @」⇒ 两条断言都红。
+    #[test]
+    fn the_admin_short_name_is_only_used_in_private_chat() {
+        let block = admin_prompt_block(&admin("云深不知处"), true);
+        assert!(
+            block.contains("私聊里称呼「云深」"),
+            "私聊里才用短名：{block}"
+        );
+        assert!(
+            block.contains("群里要叫他就 @"),
+            "群里要 @，不写名字也不写昵称：{block}"
+        );
     }
 
     /// 只配了 QQ 一个账号时，不该说「两边是同一个人」（原来那句在只有一个

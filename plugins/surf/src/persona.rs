@@ -341,22 +341,39 @@ mod tests {
         assert!(p.text.contains("不要当成礼物收下"), "{}", p.text);
     }
 
-    /// 群里叫某人要用 @（atUserId），不要写名字——真人几乎都是 @ 一下，名字只
-    /// 偶尔用。2026-11-14 用户点名要这条：群里称呼别念名字，@ 更像真人。
-    /// 变异：把场景里「要叫谁就用 @」或预设里「群里叫某人时优先 @」删掉 ⇒ 红。
+    /// 群里称呼人**只用 @**：不叫名字、不叫昵称，@ 了正文里也不重复。
+    ///
+    /// 2026-11-14 先要过「别念名字」；2026-12-03 收紧成「只 @」——旧文案留着
+    /// 「名字只偶尔用」与「直接叫名字只留给熟人日常闲聊」两个口子，模型就会照样在
+    /// 正文里把昵称叫出来。
+    ///
+    /// 变异：把场景或预设改回旧文案（含「名字只偶尔用」「只留给熟人日常闲聊」）
+    /// ⇒ 前两条与第四条断言红。
     #[test]
-    fn group_scene_prefers_at_over_names() {
+    fn group_scene_addresses_people_only_by_at_mention() {
         let pack = RolePack::yunxi();
         let p = pack.compose("qq-group", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
-        assert!(p.text.contains("要叫谁就用 @"), "{}", p.text);
+        assert!(p.text.contains("只用 @"), "{}", p.text);
         assert!(p.text.contains("atUserId"), "{}", p.text);
+        for lenient in ["名字只偶尔用", "只留给熟人日常闲聊", "优先 @"] {
+            assert!(
+                !p.text.contains(lenient),
+                "群聊场景还留着按名字/昵称称呼的口子: {lenient}"
+            );
+        }
         assert!(
-            QQ_CHAT_V2_PRESET.contains("群聊里叫某人时优先 @"),
-            "preset lost the @-over-names rule"
+            QQ_CHAT_V2_PRESET.contains("只 @、不叫名字也不叫昵称"),
+            "预设丢了「只 @」这条"
         );
-        // 私聊不适用：那里没有群成员可 @。
+        for lenient in ["名字只偶尔用", "只留给熟人日常闲聊"] {
+            assert!(
+                !QQ_CHAT_V2_PRESET.contains(lenient),
+                "预设还留着按名字/昵称称呼的口子: {lenient}"
+            );
+        }
+        // 私聊不适用：一对一里没有群成员可 @。
         let private = pack.compose("qq-private", "", ROLE_INJECT_MAX_CHARS_DEFAULT);
-        assert!(!private.text.contains("要叫谁就用 @"), "{}", private.text);
+        assert!(!private.text.contains("只用 @"), "{}", private.text);
     }
 
     #[test]
