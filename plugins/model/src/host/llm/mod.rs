@@ -6,6 +6,7 @@
 
 pub(crate) mod health;
 
+pub(crate) mod failover;
 pub(crate) mod gateway;
 pub(crate) mod output;
 pub(crate) mod payload;

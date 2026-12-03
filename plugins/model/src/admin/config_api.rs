@@ -411,6 +411,36 @@ pub(crate) async fn apply_changes(
     name: &str,
     changes: BTreeMap<String, Value>,
 ) -> Result<Value, ApiError> {
+    let (mut value, sections) = apply_changes_detached(name, changes).await?;
+    if !sections.is_empty() {
+        state.note_pending_restart(&sections);
+    }
+    // 响应里报的是**整个进程**待重启的分区（含之前保存、还没重启的那些）。
+    // 只在这份响应本来就有这个字段时才补——"没有实际改动"那支保持原样，
+    // 别让一次空改动多出一个字段。
+    if value.get("pending_restart").is_some()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "pending_restart".to_string(),
+            json!(state.pending_restart()),
+        );
+    }
+    Ok(value)
+}
+
+/// [`apply_changes`] 的**不依赖后台状态**版本。
+///
+/// 为什么要有它：熔断后自动切档案的是后台任务，手里没有 `AdminState`。而写盘、
+/// 校验、热重载、备份这四步必须与"人在后台点应用"完全同一条路径——否则自动切换
+/// 会绕过校验（或者自己再实现一遍，两份口径迟早分叉）。
+///
+/// 返回 `(响应, 本次改动命中的「需重启才生效」分区)`：分区由调用方处置，HTTP 入口
+/// 记进待重启清单，后台任务只打一行日志。
+pub(crate) async fn apply_changes_detached(
+    name: &str,
+    changes: BTreeMap<String, Value>,
+) -> Result<(Value, Vec<String>), ApiError> {
     let file = managed_file(name)?;
     let path = config_path(name)?;
     let _write_guard = CONFIG_WRITE_LOCK.lock().await;
@@ -427,13 +457,16 @@ pub(crate) async fn apply_changes(
     let validated = validate_candidate(file, &candidate)?;
 
     if applied.is_empty() {
-        return Ok(json!({
-            "ok": true,
-            "changed": [],
-            "skipped": skipped,
-            "reloaded": false,
-            "message": "没有实际改动",
-        }));
+        return Ok((
+            json!({
+                "ok": true,
+                "changed": [],
+                "skipped": skipped,
+                "reloaded": false,
+                "message": "没有实际改动",
+            }),
+            Vec::new(),
+        ));
     }
 
     let backup = backup(&path)?;
@@ -444,9 +477,11 @@ pub(crate) async fn apply_changes(
         config::install(config).map_err(ApiError::internal)?;
         reloaded = true;
     }
-    if file.typed {
-        state.note_pending_restart(&restart_sections_hit(&applied));
-    }
+    let restart_sections = if file.typed {
+        restart_sections_hit(&applied)
+    } else {
+        Vec::new()
+    };
 
     // 覆盖配置返回稀疏视图（文件里写了什么），主配置返回生效值。
     let (values, masked) = if file.typed && file.view == "effective" {
@@ -472,18 +507,21 @@ pub(crate) async fn apply_changes(
     // 只有这里漏了。
     let raw = mask_raw_secrets(&candidate, &masked_secret_paths(file, &candidate));
 
-    Ok(json!({
-        "ok": true,
-        "changed": applied,
-        "skipped": skipped,
-        "reloaded": reloaded,
-        "restart_required": file.restart_required,
-        "pending_restart": state.pending_restart(),
-        "backup": backup.map(|path| file_name(&path)),
-        "raw": raw,
-        "values": values,
-        "masked": masked,
-    }))
+    Ok((
+        json!({
+            "ok": true,
+            "changed": applied,
+            "skipped": skipped,
+            "reloaded": reloaded,
+            "restart_required": file.restart_required,
+            "pending_restart": restart_sections,
+            "backup": backup.map(|path| file_name(&path)),
+            "raw": raw,
+            "values": values,
+            "masked": masked,
+        }),
+        restart_sections,
+    ))
 }
 
 /// `POST /api/config/reload`：按磁盘内容重新加载内存配置。

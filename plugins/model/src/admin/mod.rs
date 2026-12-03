@@ -19,7 +19,7 @@ mod auth;
 mod config_api;
 mod corpus_api;
 mod memory_api;
-mod model_api;
+pub(crate) mod model_api;
 pub(crate) mod model_profiles;
 mod oauth_api;
 mod status_api;
@@ -173,6 +173,12 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
+    /// 给人看的那句话。后台之外的调用方（自动切换）只需要这一句：状态码与附加字段
+    /// 是 HTTP 的事，它没有响应要组装。
+    pub(crate) fn message(&self) -> &str {
+        self.message.as_str()
+    }
+
     /// 无附加字段的错误。
     fn plain(status: StatusCode, message: impl Into<String>) -> Self {
         Self {

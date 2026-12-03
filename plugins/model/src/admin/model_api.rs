@@ -13,16 +13,15 @@
 //!   也会被抹掉再返回。
 
 use super::ApiError;
+use super::config_api;
 use super::model_profiles::{self, ModelProfile};
-use super::{AdminState, config_api};
 use crate::config::{self, ApiKeySource, ServerConfig};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 
 /// 模型设置写进这里（运行时覆盖配置），而不是发布目录里的主配置：
 /// 它跨发布保留，而且会被收紧到 0600。
@@ -207,16 +206,31 @@ fn applied_id_for(request: &ModelRequest, saved: Option<String>) -> Option<Strin
 }
 
 /// `POST /api/model/apply`：把一套设置写进配置并立刻生效。
-pub(crate) async fn apply(
-    State(state): State<Arc<AdminState>>,
-    Json(request): Json<ModelRequest>,
-) -> Result<Json<Value>, ApiError> {
+pub(crate) async fn apply(Json(request): Json<ModelRequest>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(apply_request(request).await?))
+}
+
+/// 应用一套设置：写盘 → 校验 → 热重载 → 记「正在用哪套」。
+///
+/// **不依赖后台状态**（`AdminState`）：熔断后自动切档案的是后台任务，手里没有它。
+/// 两条入口共用这一个实现，落下的就是同一条写盘与校验路径——自动切换不会绕过校验，
+/// 也不会自己再写一份"差不多"的落盘逻辑。
+pub(crate) async fn apply_request(request: ModelRequest) -> Result<Value, ApiError> {
     let profile = settings_from_request(&request)?;
     if profile.model_name.trim().is_empty() {
         return Err(ApiError::bad_request("模型名不能为空"));
     }
     let changes = profile.changes();
-    let outcome = config_api::apply_changes(&state, TARGET_CONFIG, changes).await?;
+    let (outcome, restart_sections) =
+        config_api::apply_changes_detached(TARGET_CONFIG, changes).await?;
+    // `server_config` 今天不在"需重启分区"里；真有那么一天，自动切换路径必须留痕，
+    // 否则"切过去了却没生效"会变成一条查不出来的静默故障。
+    if !restart_sections.is_empty() {
+        warn!(
+            "模型设置已写入，但这些分区要重启才生效: {}",
+            restart_sections.join(", ")
+        );
+    }
 
     // 存档案是可选的第二步：先让设置生效，再记下来，顺序反了会留下"档案里有、配置里没有"。
     let saved = match request
@@ -259,13 +273,25 @@ pub(crate) async fn apply(
             .map(|items| items.len())
             .unwrap_or(0)
     );
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "changed": outcome.get("changed").cloned().unwrap_or(Value::Null),
         "skipped": outcome.get("skipped").cloned().unwrap_or(Value::Null),
         "profile_id": saved,
         "model": model_state()?,
-    })))
+    }))
+}
+
+/// 应用一套**已保存**的档案（熔断后的自动切换走这里）。
+///
+/// 与后台点"应用"落到同一个 [`apply_request`]：同一个写盘、同一次校验、同一次热重载，
+/// 也照样把「正在用哪套」记进档案文件。
+pub(crate) async fn apply_saved_profile(id: &str) -> Result<(), ApiError> {
+    let request = ModelRequest {
+        profile_id: Some(id.to_string()),
+        ..ModelRequest::default()
+    };
+    apply_request(request).await.map(|_| ())
 }
 
 /// `DELETE /api/model/profiles/{id}`
@@ -328,7 +354,11 @@ fn endpoint_of(profile: &ModelProfile) -> String {
 }
 
 /// 一条 "ping"：非流式、只要 HTTP 2xx 就算通。返回一句给人看的成功描述。
-async fn probe(profile: &ModelProfile, api_key: Option<&str>) -> Result<String, String> {
+///
+/// `pub(crate)`：后台的"测试连接"与熔断后的自动切换共用它，免得自动切换另写一份
+/// 探针（两份探针迟早在协议细节上分叉：`responses` 与 `chat_completions` 的报文
+/// 并不一样）。
+pub(crate) async fn probe(profile: &ModelProfile, api_key: Option<&str>) -> Result<String, String> {
     if profile.url.trim().is_empty() {
         return Err("地址是空的：填一个 base_url 或完整的 completions 地址。".to_string());
     }

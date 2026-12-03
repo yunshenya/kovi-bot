@@ -1831,6 +1831,14 @@ static ALERTED_OUTAGE: StdMutex<(Option<u64>, u64)> = StdMutex::new((None, 0));
 /// 时间口径会在同一个故障里重复发消息。
 async fn notify_provider_outage(bot: &RuntimeBot) {
     let outage = crate::model::provider_health::outage();
+    // 进入新的一段故障时，先试着换到一套体检能过的档案（判定与写配置都在
+    // `host::llm::failover` 里）。切换会触发 config::install → health::reset_state，
+    // 所以必须**先**把这一段的快照读下来：消息里说的是"切换之前那套为什么坏了"。
+    let outcome = if outage.is_some() {
+        crate::host::llm::failover::attempt().await
+    } else {
+        crate::host::llm::failover::Outcome::NotNeeded
+    };
     // 恢复只能由「真的成功过一次」推进，不能由「当前看起来可用」推断：
     // config reload 会把 streak 清零，那一刻 outage() 也是 None，但它不是恢复。
     let recovered = crate::model::provider_health::recovered_seq();
@@ -1841,17 +1849,20 @@ async fn notify_provider_outage(bot: &RuntimeBot) {
         let (alerted_segment, alerted_recovered) = *alerted;
         match (&outage, alerted_segment) {
             // 同一段里已经通知过，且之后没有真恢复：静默。
+            //
+            // 唯一的例外是"切换发生在告警之后"（上一次心跳读档案失败，这一次才切成功）：
+            // 按段去重会把这次切换咽掉，而换模型不能静默发生。
             (Some(outage), Some(segment))
                 if segment == outage.segment && recovered == alerted_recovered =>
             {
-                return;
+                match crate::host::llm::failover::switch_notice(&outcome) {
+                    Some(notice) => notice,
+                    None => return,
+                }
             }
             (Some(outage), _) => {
                 *alerted = (Some(outage.segment), recovered);
-                format!(
-                    "【模型告警】{}。\n\n这类错误通常是账户余额不足（HTTP 402），充值后会自动恢复，不需要重启。",
-                    outage.summary()
-                )
+                crate::host::llm::failover::outage_message(outage, &outcome)
             }
             // 上次报过不可用，且此后真的成功过一次：这才叫恢复。
             (None, Some(_)) if recovered > alerted_recovered => {

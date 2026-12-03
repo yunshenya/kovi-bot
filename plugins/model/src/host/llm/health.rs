@@ -70,6 +70,21 @@ pub(crate) fn is_provider_rejection(status: u16) -> bool {
     matches!(status, 401..=403)
 }
 
+/// 给主人的**一句处置建议**：按状态码分开，不写一句通用的兜底话。
+///
+/// 为什么必须分开：2026-12-03 生产上撞到的是 `401 API key is disabled`（上游把
+/// 那把密钥停用了），而当时告警给的是"通常是账户余额不足（HTTP 402），充值后会自动
+/// 恢复"——**照它做就是把钱充进一个根本不缺钱的账户**，真正要做的换密钥反而没提。
+/// 一句错建议比没有建议更贵：它会把排查引到另一条路上。
+pub(crate) fn advice_for(status: u16) -> &'static str {
+    match status {
+        402 => "余额不足（HTTP 402）：充值后会自动恢复，不需要重启。",
+        401 => "401 是上游拒收这把密钥（被停用、过期或没有权限），充值不会解决它。",
+        403 => "403 是上游拒绝了这次访问（密钥无权限、被封禁或区域限制），充值通常也不会解决它。",
+        _ => "",
+    }
+}
+
 /// 供应商不可用的快照。字段都是给人读的：状态码、上游原文、时间、次数。
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderOutage {
@@ -622,6 +637,38 @@ mod tests {
         assert!(
             summary.contains("挡下 5 次"),
             "汇总里要带挡下的次数：{summary}"
+        );
+    }
+
+    /// 告警里的处置建议必须跟着状态码走。
+    ///
+    /// **变异对照**：把 `advice_for` 改回"一句通用的余额不足" ⇒ 第一条用例红；
+    /// 把 402/401 两支对调 ⇒ 两条都红。
+    #[test]
+    fn advice_follows_the_status_code_instead_of_assuming_a_balance_problem() {
+        let unauthorized = advice_for(401);
+        assert!(
+            unauthorized.contains("密钥"),
+            "401 说的是密钥被拒，建议必须指向密钥：{unauthorized}"
+        );
+        assert!(
+            !unauthorized.contains("余额"),
+            "401 不是余额问题——写成余额会让人去充一个不缺钱的账户：{unauthorized}"
+        );
+        let payment = advice_for(402);
+        assert!(payment.contains("余额"), "402 才是余额问题：{payment}");
+        assert!(
+            !payment.contains("密钥"),
+            "402 不该把排查引到密钥上：{payment}"
+        );
+        let forbidden = advice_for(403);
+        assert!(
+            forbidden.contains("403"),
+            "403 的建议要说明自己是 403：{forbidden}"
+        );
+        assert!(
+            !forbidden.contains("余额"),
+            "403 通常也不是余额问题：{forbidden}"
         );
     }
 }
