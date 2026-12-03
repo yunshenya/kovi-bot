@@ -201,6 +201,14 @@ mod tests {
         assert!(!p.text.is_empty());
     }
 
+    /// 判断归属不是台词：2026-12-03 线上发过
+    /// 「这句是鸦鸦跟月月说的，没叫我，我就不插了。」
+    /// 变异：删掉场景文件里这句话 ⇒ 红。
+    #[test]
+    fn group_scene_forbids_narrating_conversation_ownership() {
+        assert!(YUNXI_QQ_GROUP.contains("不要报告这句话是冲谁说的"));
+    }
+
     #[test]
     fn preset_does_not_cap_sticker_frequency() {
         assert!(

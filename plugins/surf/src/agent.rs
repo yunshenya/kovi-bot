@@ -922,11 +922,69 @@ fn leaked_tool_name(text: &str) -> Option<&str> {
     Some(&trimmed[.."qq_".len() + end])
 }
 
+/// 「这句话不是冲我来的，我就在旁边看着」这类自我交代。
+///
+/// 群友本来就看得到谁在跟谁说话，不需要她复述一遍再声明自己退出。这种旁白
+/// 一旦落进正文，而这一轮又没调发送工具，宿主会把正文当成台词发出去。
+/// 2026-12-03 线上真实发过：「这句是鸦鸦跟月月说的，没叫我，我就不插了。」
+///
+/// 判据宁可漏、不可误伤：只有同时出现「排除自己」与「退出」两种标记，或
+/// 「转述别人在聊」+「退出」且整句没有第二人称时，才当成旁白。
+fn is_withdrawal_narration(text: &str) -> bool {
+    // 真的台词会在旁边夹别的内容；超过这个长度的不再当旁白，交给正文原样发。
+    if text.chars().count() > 40 {
+        return false;
+    }
+    const NOT_FOR_ME: &[&str] = &[
+        "没叫我",
+        "没点我",
+        "没提我",
+        "没喊我",
+        "没问我",
+        "不是叫我",
+        "不是对我",
+        "不是跟我",
+        "不是冲我",
+        "没@我",
+        "没艾特我",
+    ];
+    const WITHDRAW: &[&str] = &[
+        "不插",
+        "不掺和",
+        "不参与",
+        "不接",
+        "不出声",
+        "不吭声",
+        "不说话",
+        "不发言",
+        "不搭腔",
+        "不搭话",
+        "潜水",
+        "安静",
+    ];
+    if !WITHDRAW.iter().any(|marker| text.contains(marker)) {
+        return false;
+    }
+    if NOT_FOR_ME.iter().any(|marker| text.contains(marker)) {
+        return true;
+    }
+    // 「鸦鸦和月月在聊，我就不插了」：转述别人在聊，且没有对着谁说话。
+    ["说的", "在聊", "聊天"]
+        .iter()
+        .any(|marker| text.contains(marker))
+        && !text.contains('你')
+        && !text.contains('您')
+}
+
 /// 去掉“晚安（这段已经收尾了，不硬续）”这类附加在正文末尾的舞台说明；
 /// 纯括号说明返回空串。普通的“晚安（笑）”保持不动。
 fn sanitize_reply_text(text: &str) -> String {
     let trimmed = text.trim();
     if is_pure_parenthetical(trimmed) {
+        return String::new();
+    }
+    if is_withdrawal_narration(trimmed) {
+        tracing::warn!("[surf] 模型把「我不插话」的自我交代写进了正文，这条不发送");
         return String::new();
     }
     if let Some(tool) = leaked_tool_name(trimmed) {
@@ -1389,6 +1447,12 @@ mod tests {
         assert!(!prompt.contains("插不上就安静看"), "{prompt}");
         assert!(!prompt.contains("插不上再安静看"), "{prompt}");
         assert!(prompt.contains("不要用一句台词广播自己的决定"), "{prompt}");
+        // 判断归属同样不是台词：2026-12-03 线上发过
+        // 「这句是鸦鸦跟月月说的，没叫我，我就不插了。」
+        assert!(
+            prompt.contains("不要写“这句是某某跟某某说的，没叫我，我就不插了”"),
+            "{prompt}"
+        );
         // 正文与投递语义必须说真话：没调工具的一轮，正文就是台词。
         assert!(
             !prompt.contains("群友只会在你调用发送工具后看到消息"),
@@ -1927,6 +1991,50 @@ mod tests {
         );
     }
 
+    /// 群聊里「不是冲我来的」这种自我交代也不许当台词发出去。
+    /// 2026-12-03 线上真实发过；那一轮没有工具调用，正文被照发了。
+    #[tokio::test]
+    async fn a_withdrawal_narration_is_not_sent_as_a_text_reply() {
+        let mut host = host();
+        host.cfg.deliver_outbound = true;
+        let mut store = InMemoryMemoryCardStore::new();
+        let _ = host.handle_message(&group_msg("鸦鸦：月月你看这个"), &mut store, 1_000.0);
+        let mut port = crate::qq_port::MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let live = begin_run(
+            &mut host,
+            "group:20002",
+            "wake",
+            &mut port,
+            2_000.0,
+            AgentOptions::default(),
+        )
+        .await;
+        let done = absorb_completion(
+            &mut host,
+            &mut InMemoryMemoryCardStore::new(),
+            &mut port,
+            live,
+            Ok(Completion {
+                content: "这句是鸦鸦跟月月说的，没叫我，我就不插了。".into(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                model: "deepseek-flash".into(),
+            }),
+            2_100.0,
+        )
+        .await;
+        assert!(matches!(done, TurnPrep::Done(_)));
+        assert!(
+            port.sent.is_empty(),
+            "自我交代不应进入发送队列: {:?}",
+            port.sent
+        );
+    }
+
     #[test]
     fn stage_directions_are_not_spoken() {
         assert_eq!(sanitize_reply_text("（这段已经收尾了，不硬续）"), "");
@@ -1938,6 +2046,46 @@ mod tests {
             "晚安"
         );
         assert_eq!(sanitize_reply_text("晚安（笑）"), "晚安（笑）");
+    }
+
+    /// 判断归属是内心活动，不是台词。2026-12-03 线上真实发过
+    /// 「这句是鸦鸦跟月月说的，没叫我，我就不插了。」——那一轮没调工具，
+    /// 正文被当成台词照发了。
+    ///
+    /// 变异：删掉 `is_withdrawal_narration` 检查 → 前四条红。
+    #[test]
+    fn withdrawal_narration_is_not_spoken() {
+        assert_eq!(
+            sanitize_reply_text("这句是鸦鸦跟月月说的，没叫我，我就不插了。"),
+            ""
+        );
+        assert_eq!(sanitize_reply_text("这句不是对我说的，我不参与。"), "");
+        assert_eq!(sanitize_reply_text("不是冲我来的，我继续潜水。"), "");
+        assert_eq!(sanitize_reply_text("鸦鸦和月月在聊，我就不插了。"), "");
+        // 正常台词不误伤：第二人称、别的话题、只是提到“没叫我”。
+        assert_eq!(
+            sanitize_reply_text("我妈今天没叫我，我睡过头了。"),
+            "我妈今天没叫我，我睡过头了。"
+        );
+        assert_eq!(
+            sanitize_reply_text("你没叫我，我就自己来了。"),
+            "你没叫我，我就自己来了。"
+        );
+        assert_eq!(
+            sanitize_reply_text("不是对我说的，但我还是想说一句。"),
+            "不是对我说的，但我还是想说一句。"
+        );
+        assert_eq!(
+            sanitize_reply_text("你们聊，我不插了。"),
+            "你们聊，我不插了。"
+        );
+        // 夹了真正想说的话（超过长度阈值）时整条保留，不替她删台词。
+        assert_eq!(
+            sanitize_reply_text(
+                "这句是鸦鸦跟月月说的，没叫我，我就不插了，不过刚才那个梗我笑了半天，真的好好笑，下次我也要玩。"
+            ),
+            "这句是鸦鸦跟月月说的，没叫我，我就不插了，不过刚才那个梗我笑了半天，真的好好笑，下次我也要玩。"
+        );
     }
 
     /// 模型偶尔把工具名当台词写出来（2026-11-30 线上真的发过
