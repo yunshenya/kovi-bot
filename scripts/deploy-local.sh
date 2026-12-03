@@ -540,11 +540,16 @@ if ! test -d "$release"; then
   if test -s "$staging/bot.conf.example.toml"; then
     example_keys="$(mktemp)"
     config_keys="$(mktemp)"
+    # 排序必须与 `comm` 用**同一套字节序**：`comm` 按 C 序比较，而 `sort` 默认跟随
+    # LANG（en_US.UTF-8 下 `_` 的权重与字节序不同，于是 `allow_non_loopback` 与
+    # `allowed_callers` 这类键在两边的先后正好相反）。不一致时 comm 以 1 退出，
+    # 而这整块只是"提示"——在 set -e + pipefail 下却会把整次发布挡死
+    # （2026-12-03 就是这么发的：解包完成、comm 一响、发布中止）。
     { grep -oE '^[a-z_][a-z0-9_]*[[:space:]]*=' "$staging/bot.conf.example.toml" || true; } |
-      tr -d ' =' | sort -u >"$example_keys"
+      tr -d ' =' | LC_ALL=C sort -u >"$example_keys"
     { grep -oE '^[a-z_][a-z0-9_]*[[:space:]]*=' "$staging/bot.conf.toml" || true; } |
-      tr -d ' =' | sort -u >"$config_keys"
-    missing_keys="$(comm -23 "$example_keys" "$config_keys" | tr '\n' ' ')"
+      tr -d ' =' | LC_ALL=C sort -u >"$config_keys"
+    missing_keys="$(LC_ALL=C comm -23 "$example_keys" "$config_keys" | tr '\n' ' ' || true)"
     rm -f -- "$example_keys" "$config_keys" "$staging/bot.conf.example.toml"
     if test -n "$missing_keys"; then
       echo "[deploy] 提示: 继承的配置缺少模板里的键（最多列 12 个）: $(echo "$missing_keys" | cut -d' ' -f1-12)" >&2
