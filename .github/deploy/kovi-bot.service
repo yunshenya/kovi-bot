@@ -52,7 +52,11 @@ ProtectControlGroups=true
 ProtectClock=true
 RestrictSUIDSGID=true
 RestrictRealtime=true
-RestrictNamespaces=true
+# 不设 RestrictNamespaces：网页抓取的浏览器兜底要跑无头 Chrome，Chrome 的
+# 命名空间沙箱需要 unshare(CLONE_NEWUSER/NEWPID/NEWNET)。设 true 时 Chrome
+# 在 --headless 下直接 SIGABRT（Failed to move to new namespace: EPERM），
+# 浏览器兜底恒失败。其余加固（NoNewPrivileges 等）保持不变：它仍然挡住
+# setuid 沙箱，Chrome 走的正是命名空间沙箱。
 LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
