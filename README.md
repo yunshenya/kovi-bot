@@ -106,6 +106,11 @@ GitHub Actions 发布已禁用，手动触发也只返回禁用提示。
 `runtime/bot.conf.override.toml`（不随发布重写）。配置 schema 变更时，**同批**清掉旧 release
 配置里已删除的键，否则后台保存会以未知键拒收（启动只告警）。
 
+网页抓取的浏览器兜底是**可选**运行时依赖：宿主机装了 Chrome/Chromium（常见路径或
+`KOVI_BROWSER_BIN`）就会用，没装也不影响启动——只是 SPA 与反爬站点只能拿到标题/说明。
+应急开关：`KOVI_BROWSER_NO_SANDBOX=1`（容器里 Chrome 起不来时）、`KOVI_BROWSER_UA=...`
+（站点只认特定 UA 时）。
+
 ## 管理后台
 
 随进程启动的 Web 控制面，默认只监听回环地址的 `6098`（NapCat WebUI 占 6099）：
@@ -176,7 +181,10 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 - `qq_get_user_info`：按 QQ 号查昵称/群名片，并判定「是不是主人」（主人 QQ 来自 `kovi.conf.toml`
   的 `main_admin`）；省略 `userId` 就查主人自己。群聊里会先问群名片，所以返回的就是群里看到的那个名字；
 - `web_search` / `web_fetch`：宿主注入的联网搜索与抓取（公网 HTTP/HTTPS，抓取侧做 SSRF
-  校验并把连接钉在校验过的地址上）；`mcp__web-search-safe__*` 的旧拼写会映射到这两个名字；
+  校验并把连接钉在校验过的地址上）。HTML 正文不足 2000 字时，`web_fetch` 会用本机无头
+  Chrome 再渲染一次（渲染结果更长，或源码没有正文根而渲染后有了，才采用）；浏览器同样只经进程内正向代理访问公网，
+  只放行 80/443，见 `plugins/model/src/host/browser.rs`。`mcp__web-search-safe__*` 的旧拼写
+  会映射到这两个名字；
 - `mc_bot_*`：Minecraft 具身后端（Node + mineflayer sidecar，默认关闭，见 `[minecraft]`）。
   `mc_bot_status` 在任何允许会话可用；`mc_bot_chat` / `mc_bot_goto` / `mc_bot_follow` /
   `mc_bot_mine` / `mc_bot_stop` / `mc_bot_goal` **只在主人私聊可用**，每次调用带 25 秒硬超时，

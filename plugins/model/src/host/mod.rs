@@ -8,6 +8,7 @@
 //!
 //! 现在多数条目还是转发；每搬走一块，转发就少一条。
 
+pub(crate) mod browser;
 pub(crate) mod douyin_spark;
 pub(crate) mod llm;
 pub(crate) mod mc;

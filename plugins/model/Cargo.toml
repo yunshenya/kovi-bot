@@ -34,7 +34,7 @@ unicode-properties = "0.1.4"
 yunxi-core.workspace = true
 axum = "0.8"
 toml_edit = "0.22"
-tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-thread"] }
 tracing.workspace = true
 
 [dev-dependencies]

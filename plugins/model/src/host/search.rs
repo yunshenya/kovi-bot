@@ -6,13 +6,14 @@
 //! HTML。全部来源都失败时返回可读错误，绝不在"没搜到"与"搜不了"之间含糊。
 
 use anyhow::{Result, anyhow};
-use scraper::{Html, Node, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::Value;
 use std::sync::LazyLock;
 use std::time::Duration;
 use surf::search::{SearchFuture, WebProvider};
 
-const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// 一次抓取最多下载多少字节。微信公众号文章动辄 3~4 MB，2 MB 会把整页判成"太大"。
+const MAX_DOWNLOAD_BYTES: usize = 5 * 1024 * 1024;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6);
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; kovi-bot/1.0)";
 
@@ -24,8 +25,14 @@ const NON_CONTENT_TAGS: [&str; 6] = ["script", "style", "noscript", "template", 
 /// 只是其中一张卡片，取 `main` 才拿得到整页内容。
 const CONTENT_ROOT_TAGS: [&str; 2] = ["main", "article"];
 
-/// 选中的正文根不足这么多字就退回整个 body：那多半是卡片摘要，不是正文。
+/// 正文根至少要有这么多"会进正文"的字才算正文根；不足就退回整个 body。
 const MIN_CONTENT_ROOT_CHARS: usize = 200;
+
+/// HTML 里抽出的正文少于这么多字，就再让浏览器渲染一遍（见 [`prefer_rendered`]）。
+///
+/// 2026-12-04 实测：`yunshen.life` 首页的 HTML 清理空白后只剩两百来字站名/导航，
+/// 真正的文章列表与正文全靠脚本渲染；只按"空串"判断就永远用不到浏览器。
+const MIN_RICH_TEXT_CHARS: usize = 2_000;
 
 /// 一次抓取最多跟随几跳重定向。
 const MAX_REDIRECT_HOPS: usize = 3;
@@ -275,7 +282,7 @@ async fn fetch_following_redirects(
         let client = pinned_client(&url).await?;
         let response = send_get(&client, &url).await?;
         if !response.status().is_redirection() {
-            return read_page(response, max_chars).await;
+            return read_page(response, &url, max_chars).await;
         }
         if hops >= MAX_REDIRECT_HOPS {
             return Err(anyhow!("网页跳转超过 {MAX_REDIRECT_HOPS} 次"));
@@ -309,9 +316,22 @@ async fn send_get(client: &reqwest::Client, url: &url::Url) -> Result<reqwest::R
     }
 }
 
-async fn read_page(response: reqwest::Response, max_chars: usize) -> Result<String> {
-    if !response.status().is_success() {
-        return Err(anyhow!("网页读取返回 HTTP {}", response.status()));
+async fn read_page(
+    response: reqwest::Response,
+    url: &url::Url,
+    max_chars: usize,
+) -> Result<String> {
+    let status = response.status();
+    if !status.is_success() {
+        // 403/429/451 常常只是反爬拦了脚本 UA；真实浏览器有时能过，给它一次机会。
+        // 404/5xx 就不折腾浏览器了，那多半不是"渲染一下就能看"的问题。
+        if matches!(status.as_u16(), 403 | 429 | 451)
+            && let Ok(rendered) = render_with_browser(url, max_chars).await
+            && !rendered.text.trim().is_empty()
+        {
+            return Ok(rendered.text);
+        }
+        return Err(anyhow!("网页读取返回 HTTP {status}"));
     }
     let content_type = response
         .headers()
@@ -327,37 +347,194 @@ async fn read_page(response: reqwest::Response, max_chars: usize) -> Result<Stri
     }
     let body = read_bounded(response).await?;
     let body = String::from_utf8_lossy(&body);
-    let text = if content_type.contains("html") || body.contains("<html") {
-        html_to_text(&body, max_chars)
+    if content_type.contains("html") || body.contains("<html") {
+        Ok(page_text(&body, url, max_chars).await)
     } else {
-        truncate_chars(&clean_text(&body), max_chars)
-    };
-    Ok(text)
+        Ok(truncate_chars(&clean_text(&body), max_chars))
+    }
+}
+
+/// HTML 正文过短时先用浏览器渲染一次；仍然读不到就给模型一句可读的结论。
+async fn page_text(html: &str, url: &url::Url, max_chars: usize) -> String {
+    page_text_with(html, url, max_chars, render_with_browser).await
+}
+
+type RenderFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Extracted>> + Send + 'a>>;
+
+/// 一次正文抽取的结果：文本，以及是否命中了 `<main>` / `<article>` 正文根。
+struct Extracted {
+    text: String,
+    content_root: bool,
+}
+
+/// 浏览器兜底：渲染出 DOM 后仍用同一把尺子抽正文。
+fn render_with_browser<'a>(url: &'a url::Url, max_chars: usize) -> RenderFuture<'a> {
+    Box::pin(async move {
+        let dom = crate::host::browser::render_dom(url).await?;
+        let extracted = extract_page(&dom, max_chars);
+        let host = url.host_str().unwrap_or("未知主机");
+        tracing::info!(
+            "[surf] {host} 浏览器渲染完成：DOM {} 字节，抽出 {} 字，正文根={}",
+            dom.len(),
+            extracted.text.chars().count(),
+            extracted.content_root
+        );
+        Ok(extracted)
+    })
+}
+
+/// 抽正文与"兜底"拆开，测试才能把渲染端换成假实现。
+async fn page_text_with<F>(html: &str, url: &url::Url, max_chars: usize, render: F) -> String
+where
+    F: for<'a> FnOnce(&'a url::Url, usize) -> RenderFuture<'a>,
+{
+    let shell = extract_page(html, max_chars);
+    if shell.text.chars().count() >= MIN_RICH_TEXT_CHARS {
+        return shell.text;
+    }
+    match render(url, max_chars).await {
+        Ok(rendered) if prefer_rendered(&shell, &rendered) => rendered.text,
+        Ok(_) => text_or_note(html, shell.text, max_chars),
+        Err(error) => {
+            // 只记主机名：URL 的查询串里可能带令牌。
+            let host = url.host_str().unwrap_or("未知主机");
+            tracing::info!("[surf] {host} 走浏览器兜底没成功: {error}");
+            text_or_note(html, shell.text, max_chars)
+        }
+    }
+}
+
+/// 渲染结果不一定更好（比如浏览器被反爬拦了、只拿到一张错误页）：
+///
+/// - 文本更长，通常说明脚本把正文补出来了；
+/// - 或者源码里根本没有正文根、而渲染后有了，且渲染内容够长——有些站点的
+///   导航/页脚比正文还长，只比长度会把真正的正文丢掉。
+fn prefer_rendered(shell: &Extracted, rendered: &Extracted) -> bool {
+    let rendered_chars = rendered.text.chars().count();
+    if rendered_chars == 0 {
+        return false;
+    }
+    rendered_chars > shell.text.chars().count()
+        || (rendered.content_root
+            && !shell.content_root
+            && rendered_chars >= MIN_CONTENT_ROOT_CHARS)
+}
+
+fn text_or_note(html: &str, text: String, max_chars: usize) -> String {
+    if !text.trim().is_empty() {
+        return text;
+    }
+    truncate_chars(&empty_page_note(html), max_chars)
+}
+
+/// 一页抽不出正文时，至少把标题与描述交回去，并说清楚"空"不是页面真的没东西。
+fn empty_page_note(html: &str) -> String {
+    let document = Html::parse_document(html);
+    let mut note = String::from(
+        "（这个页面没有可读正文：内容可能由脚本渲染、需要登录，或站点在拦截自动抓取。",
+    );
+    if let Some(title) = first_text(&document, "title") {
+        note.push_str(&format!("页面标题：{title}。"));
+    }
+    if let Some(description) = first_attr(&document, "meta[name=description]", "content") {
+        note.push_str(&format!("页面描述：{description}。"));
+    }
+    note.push('）');
+    note
+}
+
+fn first_text(document: &Html, selector: &str) -> Option<String> {
+    let selector = Selector::parse(selector).ok()?;
+    let element = document.select(&selector).next()?;
+    let text = clean_text(&element.text().collect::<Vec<_>>().join(" "));
+    (!text.is_empty()).then_some(text)
+}
+
+fn first_attr(document: &Html, selector: &str, attribute: &str) -> Option<String> {
+    let selector = Selector::parse(selector).ok()?;
+    let element = document.select(&selector).next()?;
+    let value = clean_text(element.value().attr(attribute)?);
+    (!value.is_empty()).then_some(value)
 }
 
 /// 把 HTML 抽成可读正文。
 ///
-/// 两条规则缺一不可，都是为了别让"页面框架"占满 `max_chars` 窗口：
-/// 1. `<script>` / `<style>` 等标签里的文本不算正文；
-/// 2. 有 `<article>` / `<main>` 时只取它们的子树，导航栏和页脚不进正文。
+/// 三条规则缺一不可，都是为了别让"页面框架"占满 `max_chars` 窗口：
+/// 1. `<script>` / `<style>` / `<noscript>` 等标签里的文本不算正文；
+/// 2. 有 `<article>` / `<main>` 时只取它们的子树，导航栏和页脚不进正文；
+/// 3. 正文根里抽不出字时退回整页——宁可多带一点导航，也不要返回空串。
 ///
 /// 2026-11-19 的线上症状：抓 GitHub 仓库页只返回导航与内嵌 JSON，README 落在
 /// 4000 字窗口之外，模型据此判断"页面是空的"。
+/// 2026-12-03 的线上症状：`yunshen.life` 首页的 `<main>` 里只有一个 `<noscript>`
+/// 兜底（文章列表），选根时按 `element.text()` 数出 407 字、过了 200 字门限，
+/// 抽正文时又把 `noscript` 整段剔除，于是返回空串；`main` 外的站名与导航也
+/// 因为"有正文根"被一起丢掉。选根与抽取必须用同一把尺子。
+#[cfg(test)]
 fn html_to_text(html: &str, max_chars: usize) -> String {
-    let document = Html::parse_document(html);
-    let content_root = CONTENT_ROOT_TAGS
-        .iter()
-        .filter_map(|tag| Selector::parse(tag).ok())
-        .filter_map(|selector| document.select(&selector).next())
-        .find(|element| {
-            element
-                .text()
-                .map(|text| text.chars().count())
-                .sum::<usize>()
-                >= MIN_CONTENT_ROOT_CHARS
-        })
-        .map(|element| element.id());
+    extract_page(html, max_chars).text
+}
 
+fn extract_page(html: &str, max_chars: usize) -> Extracted {
+    let document = Html::parse_document(html);
+    if let Some(root) = content_root(&document) {
+        let text = extract_text(&document, Some(root));
+        if !text.trim().is_empty() {
+            return Extracted {
+                text: truncate_chars(&text, max_chars),
+                content_root: true,
+            };
+        }
+    }
+    Extracted {
+        text: truncate_chars(&extract_text(&document, None), max_chars),
+        content_root: false,
+    }
+}
+
+/// 找正文根：只数"会进正文"的文字。
+fn content_root(document: &Html) -> Option<ElementRef<'_>> {
+    for tag in CONTENT_ROOT_TAGS {
+        let Ok(selector) = Selector::parse(tag) else {
+            continue;
+        };
+        if let Some(element) = document
+            .select(&selector)
+            .find(|element| visible_text_len(*element) >= MIN_CONTENT_ROOT_CHARS)
+        {
+            return Some(element);
+        }
+    }
+    None
+}
+
+fn visible_text_len(element: ElementRef<'_>) -> usize {
+    let stop = element.id();
+    element
+        .descendants()
+        .filter(|node| {
+            let mut cursor = Some(*node);
+            while let Some(current) = cursor {
+                if let Node::Element(element) = current.value()
+                    && NON_CONTENT_TAGS.contains(&element.name())
+                {
+                    return false;
+                }
+                if current.id() == stop {
+                    return true;
+                }
+                cursor = current.parent();
+            }
+            true
+        })
+        .filter_map(|node| node.value().as_text())
+        .map(|text| text.chars().count())
+        .sum()
+}
+
+fn extract_text(document: &Html, root: Option<ElementRef<'_>>) -> String {
+    let root_id = root.map(|element| element.id());
     let mut text = String::new();
     for node in document.tree.nodes() {
         let Node::Text(value) = node.value() else {
@@ -375,17 +552,17 @@ fn html_to_text(html: &str, max_chars: usize) -> String {
                     break;
                 }
                 in_body |= name == "body";
-                in_content |= content_root.is_some_and(|id| current.id() == id);
+                in_content |= root_id.is_some_and(|id| current.id() == id);
             }
             cursor = current.parent();
         }
-        if hidden || !in_body || (content_root.is_some() && !in_content) {
+        if hidden || !in_body || (root_id.is_some() && !in_content) {
             continue;
         }
         text.push_str(value);
         text.push(' ');
     }
-    truncate_chars(&clean_text(&text), max_chars)
+    clean_text(&text)
 }
 
 fn validate_public_url(raw_url: &str) -> Result<url::Url> {
@@ -479,12 +656,12 @@ async fn read_bounded(mut response: reqwest::Response) -> Result<Vec<u8>> {
         .content_length()
         .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
     {
-        return Err(anyhow!("搜索响应超过大小上限"));
+        return Err(anyhow!("响应超过大小上限"));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
-            return Err(anyhow!("搜索响应超过大小上限"));
+            return Err(anyhow!("响应超过大小上限"));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -510,7 +687,8 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_brave_results, format_duckduckgo_results, html_to_text, normalize_duckduckgo_url,
+        Extracted, RenderFuture, empty_page_note, format_brave_results, format_duckduckgo_results,
+        html_to_text, normalize_duckduckgo_url,
     };
     use serde_json::json;
     use std::io::{Read, Write};
@@ -793,6 +971,128 @@ mod tests {
             assert!(text.contains("正文在这里"), "{root}: {text}");
             assert!(!text.contains("导航"), "{root}: {text}");
         }
+    }
+
+    /// `<main>` 里只有 `<noscript>` 时，不能把整页判成空。
+    ///
+    /// 现场：2026-12-03 主人发 `https://yunshen.life`，首页的 `main#app` 正常
+    /// 渲染时没有文字，只有一个 noscript 文章列表（407 字）。选正文根时按
+    /// `element.text()` 数出 407 字、过了 200 字门限，抽正文时又把 noscript
+    /// 整段剔除，于是她收到空串，回了一句"打开是空的"。
+    ///
+    /// 变异：把 `html_to_text` 里"正文根抽空就退回整页"那段删掉，本用例变红。
+    /// 只把 `visible_text_len` 换回 `element.text()` 不会红——退回整页兜住了；
+    /// 两层都保留，是为了别让 `main` 外的站名/导航也被丢掉。
+    #[test]
+    fn main_with_only_noscript_falls_back_to_body() {
+        let articles = "文章".repeat(150);
+        let html = format!(
+            r#"<html><head><title>云深不知处</title></head><body>
+            <header><nav>云深不知处 首页 归档 关于</nav></header>
+            <main id="app"><noscript><section><h2>最近文章</h2><ul><li>{articles}</li></ul></section></noscript></main>
+            </body></html>"#
+        );
+        let text = html_to_text(&html, 4_000);
+        assert!(text.contains("云深不知处"), "{text}");
+        assert!(!text.contains("最近文章"), "noscript 不是正文: {text}");
+    }
+
+    /// 空壳页至少把标题与描述交回去，并说明"空"的原因。
+    #[test]
+    fn empty_page_note_carries_title_and_description() {
+        let html = r#"<html><head><title>示例标题</title>
+            <meta name="description" content="页面描述文字"></head>
+            <body><div id="app"></div><script>var x = 1;</script></body></html>"#;
+        let note = empty_page_note(html);
+        assert!(note.contains("没有可读正文"), "{note}");
+        assert!(note.contains("示例标题"), "{note}");
+        assert!(note.contains("页面描述文字"), "{note}");
+    }
+
+    fn render_stub<'a>(_url: &'a url::Url, _max_chars: usize) -> RenderFuture<'a> {
+        Box::pin(std::future::ready(Ok(Extracted {
+            text: "浏览器渲染出来的正文".repeat(20),
+            content_root: true,
+        })))
+    }
+
+    fn render_failure<'a>(_url: &'a url::Url, _max_chars: usize) -> RenderFuture<'a> {
+        Box::pin(std::future::ready(Err(anyhow::anyhow!("没有浏览器"))))
+    }
+
+    /// 源码里抽不出正文时交给浏览器；渲染结果要顶替空串。
+    #[tokio::test]
+    async fn short_html_is_rendered_by_browser() {
+        let url = url::Url::parse("https://example.com/").expect("url");
+        let html = r#"<html><body><div id="app"></div></body></html>"#;
+        let text = super::page_text_with(html, &url, 4_000, render_stub).await;
+        assert!(text.contains("浏览器渲染出来的正文"), "{text}");
+    }
+
+    /// 正文够长时不该启动浏览器（那是白花 1~3 秒和一份内存）。
+    #[tokio::test]
+    async fn long_html_does_not_launch_the_browser() {
+        let url = url::Url::parse("https://example.com/").expect("url");
+        let body = "正文".repeat(1_200);
+        let html = format!("<html><body><main><p>{body}</p></main></body></html>");
+        let text = super::page_text_with(html.as_str(), &url, 4_000, render_panic).await;
+        assert!(text.contains("正文正文"), "{text}");
+    }
+
+    fn render_panic<'a>(_url: &'a url::Url, _max_chars: usize) -> RenderFuture<'a> {
+        Box::pin(async { panic!("正文够长时不该启动浏览器") })
+    }
+
+    fn render_short<'a>(_url: &'a url::Url, _max_chars: usize) -> RenderFuture<'a> {
+        Box::pin(std::future::ready(Ok(Extracted {
+            text: "短".to_string(),
+            content_root: false,
+        })))
+    }
+
+    /// 渲染结果比源码正文还短时（比如只拿到错误页），保留源码正文。
+    #[tokio::test]
+    async fn shorter_rendered_text_does_not_replace_html() {
+        let url = url::Url::parse("https://example.com/").expect("url");
+        let body = "源码正文".repeat(80);
+        let html = format!("<html><body><main><p>{body}</p></main></body></html>");
+        let text = super::page_text_with(html.as_str(), &url, 4_000, render_short).await;
+        assert!(text.contains("源码正文"), "{text}");
+        assert!(!text.trim().eq("短"), "{text}");
+    }
+
+    fn render_root<'a>(_url: &'a url::Url, _max_chars: usize) -> RenderFuture<'a> {
+        Box::pin(std::future::ready(Ok(Extracted {
+            text: "渲染后的正文".repeat(40),
+            content_root: true,
+        })))
+    }
+
+    /// 源码只剩导航、渲染后有了正文根时，即使渲染文本更短也要用渲染结果。
+    ///
+    /// 构造用例：源码正文只有 320 字导航，渲染后有 240 字正文根内容——长度更短，
+    /// 但那是正文。真实页面里导航比正文长的站点不少，`yunshen.life` 只是另一种
+    /// （渲染结果更长）的形态。
+    ///
+    /// 变异：把 `prefer_rendered` 里 `rendered.content_root && !shell.content_root`
+    /// 那一段删掉，本用例变红（渲染文本更短，只靠"更长才采用"会留下导航）。
+    #[tokio::test]
+    async fn rendered_content_root_beats_longer_navigation_shell() {
+        let url = url::Url::parse("https://example.com/").expect("url");
+        let nav = "导航".repeat(160);
+        let html = format!("<html><body><div>{nav}</div></body></html>");
+        let text = super::page_text_with(html.as_str(), &url, 2_000, render_root).await;
+        assert!(text.contains("渲染后的正文"), "{text}");
+    }
+
+    /// 浏览器也救不回来时，返回标题/描述说明，而不是空串。
+    #[tokio::test]
+    async fn empty_page_without_browser_returns_note() {
+        let url = url::Url::parse("https://example.com/").expect("url");
+        let html = r#"<html><head><title>打不开的页面</title></head><body></body></html>"#;
+        let text = super::page_text_with(html, &url, 4_000, render_failure).await;
+        assert!(text.contains("没有可读正文"), "{text}");
+        assert!(text.contains("打不开的页面"), "{text}");
     }
 
     /// 没有正文根时退回整个 body，且不把 `<head>` 里的标题当成正文。
