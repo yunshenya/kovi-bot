@@ -1,6 +1,6 @@
 # 公开威胁情报查询（threat_lookup）
 
-> **状态：** 运维 · 2026-12-05 · 已落地：`threat_lookup` 工具、四个来源的宿主实现与配置段
+> **状态：** 运维 · 2026-12-05 · 已落地：`threat_lookup` 工具、三个来源的宿主实现与配置段
 
 ## 这是什么
 
@@ -27,7 +27,11 @@ IP 去掉冗余写法），**只有通过校验的值才会进上游 URL**。域
 | ThreatFox（abuse.ch） | IP / 域名 / 哈希 | `ABUSECH_AUTH_KEY` | 同上 |
 | MalwareBazaar（abuse.ch） | 仅 SHA-256 | `ABUSECH_AUTH_KEY` | 同上 |
 | NVD | CVE | 可选 `NVD_API_KEY` | 无 key 5 次/30 秒，有 key 50 次/30 秒 |
-| CISA KEV | CVE | 无 | 公开 JSON，整份约 1.5 MB，进程内缓存 6 小时 |
+
+CVE 的 KEV 收录信息**不单独下载**：NVD 的响应里本来就带 `cisaExploitAdd`、
+`cisaActionDue`、`cisaRequiredAction`、`cisaVulnerabilityName` 这几个字段，
+有它们就等于「CISA 已知被利用」。早先的实现另外去拉 CISA 的整份 JSON，但那个
+地址在部分网络（包括本项目的生产机）会直接返回 403，所以改成只读 NVD。
 
 MD5 / SHA-1 查询会跳过 MalwareBazaar（它的 `get_info` 只认 SHA-256），
 结果里如实写 `skipped`，不是"没查到"。
@@ -84,7 +88,7 @@ request_timeout_ms = 8000           # 夹在 1000–30000
   进仓库的文件。
 - 环境变量名可改；留空表示该来源未配置。
 - `enabled = true` 但一个 key 都没读到也能启动：IP/域名/哈希会全是 `skipped`，
-  CVE 查询照常可用（NVD + KEV 不需要 key）。启动日志会写一行警告。
+  CVE 查询照常可用（NVD 不需要 key）。启动日志会写一行警告。
 
 改完这部分配置**需要重启进程**：查询后端在插件启动时安装，环境变量也在那一刻
 读取。管理后台保存 `[threat_intel]` 时会提示「需要重启才生效」；`POST
@@ -95,13 +99,12 @@ request_timeout_ms = 8000           # 夹在 1000–30000
 - **进程级滑动窗口**：每分钟最多 6 次查询，超出直接返回"查询太频繁"。
   取 6 是因为它同时低于 VirusTotal 免费档（4/分钟，会让 VT 自己返回 429）与
   NVD 无 key 配额（5/30 秒）——真正卡住之前就由这一层拒绝。
-- **CVE 查询是串行的**：NVD 一次 + KEV 一次。KEV 整份列表缓存 6 小时，
-  期间同一进程内的 CVE 查询不再下载它。
 - 不缓存查询结果，也不落盘：每次查询都会真的打上游。
+- CVE 查询只打 NVD 一次（KEV 标记随响应返回），不会额外请求 CISA。
 
 ## 隐私
 
-查询会把**指标本身**发给第三方（VirusTotal、abuse.ch、NIST、CISA）。指标常常
+查询会把**指标本身**发给第三方（VirusTotal、abuse.ch、NIST）。指标常常
 来自群聊内容，所以：
 
 - 只查对方给出的、或上下文里真的出现过的 IP / 域名 / 哈希 / CVE；
@@ -117,7 +120,6 @@ request_timeout_ms = 8000           # 夹在 1000–30000
 | 所有来源都是 `skipped` | 没配 key，或环境变量为空 | 在部署目录的 `.env` 里配 `VT_API_KEY` / `ABUSECH_AUTH_KEY`，重启 |
 | `virustotal` 返回 `HTTP 429` | 免费档配额用尽 | 等一分钟；或升级 VT 配额 |
 | `nvd` 返回 `HTTP 403` / `429` | 无 key 配额太小 | 配 `NVD_API_KEY` |
-| `cisa_kev` 返回 `HTTP 5xx` | CISA 站点抖动 | 重试；NVD 的结果不受影响 |
 | 工具说「威胁情报查询未开启」 | `[threat_intel].enabled = false`，或启动时没读到配置 | 打开开关并重启 |
 | 工具说「查询太频繁」 | 一分钟内超过 6 次 | 等一分钟 |
 
@@ -125,5 +127,5 @@ request_timeout_ms = 8000           # 夹在 1000–30000
 
 - 契约与分类：`plugins/surf/src/threat_intel.rs`
 - 工具注册与 schema：`plugins/surf/src/tools.rs`（`threat_lookup`）
-- 宿主实现（HTTP、限流、KEV 缓存）：`plugins/model/src/host/threat_intel.rs`
+- 宿主实现（HTTP、限流、结果压缩）：`plugins/model/src/host/threat_intel.rs`
 - 配置：`plugins/model/src/config/threat_intel.rs`

@@ -153,7 +153,7 @@ session_ttl_secs = 43200
 allow_non_loopback = false
 
 # 公开威胁情报查询（threat_lookup）：IP/域名/哈希查 VirusTotal + abuse.ch，
-# CVE 查 NVD + CISA KEV。凭据只从环境变量读（VT_API_KEY / ABUSECH_AUTH_KEY /
+# CVE 查 NVD（带 CISA KEV 收录标记）。凭据只从环境变量读（VT_API_KEY / ABUSECH_AUTH_KEY /
 # NVD_API_KEY），没配的来源会返回 skipped，不会假装查过。
 # 想停用就改成 false 并重启进程（reload 不会重装已装好的后端）。
 [threat_intel]

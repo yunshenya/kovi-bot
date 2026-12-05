@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 宿主侧的公开威胁情报查询（surf `threat_lookup` 的执行端）。
 //!
-//! 聚合四个公开来源：
+//! 聚合三个公开来源：
 //! - VirusTotal（要 `VT_API_KEY`，免费档 4 次/分钟）
 //! - abuse.ch URLhaus / ThreatFox / MalwareBazaar（要 `ABUSECH_AUTH_KEY`）
-//! - NVD（可无 key，无 key 时配额更低）
-//! - CISA KEV（公开 JSON，无 key，进程内缓存 6 小时）
+//! - NVD（可无 key，无 key 时配额更低；它的响应里自带 CISA KEV 的收录字段）
 //!
 //! 设计口径：
 //! - **每个来源单独报状态**。`skipped`（没配凭据）和 `no_record`（查了没命中）
@@ -14,7 +13,7 @@
 //!   不会把路径穿越 / 查询参数带进上游 URL。
 //! - 不落盘、不写缓存（KEV 那份公开列表除外）；日志里只有指标和来源状态。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,13 +27,6 @@ const URLHAUS_HOST: &str = "https://urlhaus-api.abuse.ch/v1/host/";
 const THREATFOX_QUERY: &str = "https://threatfox-api.abuse.ch/api/v1/";
 const MALWAREBAZAAR_QUERY: &str = "https://mb-api.abuse.ch/api/v1/";
 const NVD_CVE: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
-const CISA_KEV: &str =
-    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
-
-/// KEV 缓存表：CVE → 条目。
-type KevTable = Arc<HashMap<String, Value>>;
-/// `(抓取时刻, 表)`。放在 Mutex 里，跨请求复用同一份列表。
-type KevCache = Mutex<Option<(Instant, KevTable)>>;
 
 /// 进程级限流：一分钟内最多查几次。VirusTotal 免费档是 4 次/分钟，
 /// NVD 无 key 是 5 次/30 秒，这里取一个都不会顶穿的保守值。
@@ -42,8 +34,6 @@ const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
 const LOOKUPS_PER_WINDOW: usize = 6;
 /// 工具结果进模型上下文的硬上限。超过就把每个来源的明细丢掉，只留状态。
 const MAX_RESULT_CHARS: usize = 6_000;
-/// CISA KEV 整份列表约 1.5 MB；一天查不了几次，缓存 6 小时足够。
-const KEV_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 漏洞描述进上下文的长度上限。
 const MAX_DESCRIPTION_CHARS: usize = 700;
 /// `required_action` 的长度上限。
@@ -91,7 +81,6 @@ pub(crate) fn install() {
         abusech_env: cfg.abusech_key_env().to_string(),
         nvd_key,
         throttle: Mutex::new(Throttle::new(LOOKUPS_PER_WINDOW, LOOKUP_WINDOW)),
-        kev: Mutex::new(None),
     }));
     if installed {
         tracing::info!(
@@ -127,7 +116,6 @@ struct HostIntel {
     abusech_env: String,
     nvd_key: Option<String>,
     throttle: Mutex<Throttle>,
-    kev: KevCache,
 }
 
 impl ThreatIntelProvider for HostIntel {
@@ -158,10 +146,8 @@ impl HostIntel {
                 self.threatfox(indicator).await,
                 self.malwarebazaar(indicator).await,
             ],
-            IndicatorKind::Cve => vec![
-                self.nvd(indicator.value()).await,
-                self.kev(indicator.value()).await,
-            ],
+            // KEV 收录信息在 NVD 的响应里，不用另外下载 CISA 的整份 JSON。
+            IndicatorKind::Cve => vec![self.nvd(indicator.value()).await],
         };
         let count = |status: &str| {
             sources
@@ -471,87 +457,11 @@ impl HostIntel {
         let Some(entry) = body.pointer("/vulnerabilities/0/cve") else {
             return error_source("nvd", "响应缺少 vulnerabilities[0].cve");
         };
-        // NVD 只提供事实，不给"恶意/干净"的结论：汇总 verdict 由 KEV 决定。
-        ok_source("nvd", "unknown", compact_nvd(entry))
+        // NVD 的响应里就带 CISA KEV 的收录字段（cisaExploitAdd 等）：
+        // 命中即 exploited，否则 unknown（没有"这个 CVE 安全"这种结论）。
+        let (verdict, data) = compact_nvd(entry);
+        ok_source("nvd", verdict, data)
     }
-
-    async fn kev(&self, cve: &str) -> Value {
-        match self.kev_table().await {
-            Ok(table) => match table.get(cve) {
-                Some(entry) => ok_source(
-                    "cisa_kev",
-                    "exploited",
-                    json!({"listed": true, "entry": entry}),
-                ),
-                None => ok_source(
-                    "cisa_kev",
-                    "no_record",
-                    json!({"listed": false, "note": "CISA KEV 里没有这个 CVE"}),
-                ),
-            },
-            Err(error) => error_source("cisa_kev", error),
-        }
-    }
-
-    async fn kev_table(&self) -> Result<KevTable, String> {
-        let mut cache = self.kev.lock().await;
-        if let Some((fetched_at, table)) = cache.as_ref()
-            && fetched_at.elapsed() < KEV_TTL
-        {
-            return Ok(Arc::clone(table));
-        }
-        let table = Arc::new(self.fetch_kev().await?);
-        *cache = Some((Instant::now(), Arc::clone(&table)));
-        Ok(table)
-    }
-
-    async fn fetch_kev(&self) -> Result<HashMap<String, Value>, String> {
-        let response = self
-            .client
-            .get(CISA_KEV)
-            .send()
-            .await
-            .map_err(|error| format!("请求 CISA KEV 失败：{error}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("CISA KEV 返回 HTTP {status}"));
-        }
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| format!("CISA KEV 响应不是 JSON：{error}"))?;
-        parse_kev(&body)
-    }
-}
-
-/// KEV 列表 → `CVE → 条目`。缺 `cveID` 的条目跳过，不猜。
-fn parse_kev(body: &Value) -> Result<HashMap<String, Value>, String> {
-    let entries = body
-        .get("vulnerabilities")
-        .and_then(Value::as_array)
-        .ok_or("CISA KEV 响应缺少 vulnerabilities")?;
-    let mut table = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        let Some(cve) = entry.get("cveID").and_then(Value::as_str) else {
-            continue;
-        };
-        let cve = cve.trim().to_ascii_uppercase();
-        if cve.is_empty() {
-            continue;
-        }
-        table.insert(
-            cve,
-            json!({
-                "vendor": text(entry.get("vendorProject"), 80),
-                "product": text(entry.get("product"), 80),
-                "date_added": text(entry.get("dateAdded"), 40),
-                "due_date": text(entry.get("dueDate"), 40),
-                "required_action": text(entry.get("requiredAction"), MAX_ACTION_CHARS),
-                "ransomware": text(entry.get("knownRansomwareCampaignUse"), 20),
-            }),
-        );
-    }
-    Ok(table)
 }
 
 /// VirusTotal 的结论：有引擎报恶才算 malicious，只有可疑算 suspicious，
@@ -648,8 +558,12 @@ fn compact_virustotal(kind: IndicatorKind, attributes: &Value) -> (&'static str,
     (verdict, Value::Object(data))
 }
 
-/// NVD 的 CVE 记录 → 模型真正会看的字段。
-fn compact_nvd(cve: &Value) -> Value {
+/// NVD 的 CVE 记录 → `(verdict, 模型真正会看的字段)`。
+///
+/// KEV 收录信息就在 NVD 响应里（`cisaExploitAdd` / `cisaActionDue` /
+/// `cisaRequiredAction` / `cisaVulnerabilityName`），不需要另外去下载 CISA 的
+/// 整份 JSON——那个源在部分网络里会直接返回 403。
+fn compact_nvd(cve: &Value) -> (&'static str, Value) {
     let mut data = Map::new();
     for (key, name) in [
         ("id", "id"),
@@ -714,7 +628,33 @@ fn compact_nvd(cve: &Value) -> Value {
     if !references.is_empty() {
         data.insert("references".to_string(), json!(references));
     }
-    Value::Object(data)
+    let kev = kev_fields(cve);
+    let verdict = if kev.is_some() {
+        "exploited"
+    } else {
+        "unknown"
+    };
+    if let Some(kev) = kev {
+        data.insert("kev".to_string(), kev);
+    }
+    (verdict, Value::Object(data))
+}
+
+/// KEV 收录字段；四个字段全空时返回 `None`（没被收录）。
+fn kev_fields(cve: &Value) -> Option<Value> {
+    let date_added = text(cve.get("cisaExploitAdd"), 40);
+    let due_date = text(cve.get("cisaActionDue"), 40);
+    let required_action = text(cve.get("cisaRequiredAction"), MAX_ACTION_CHARS);
+    let name = text(cve.get("cisaVulnerabilityName"), 120);
+    if date_added.is_none() && due_date.is_none() && required_action.is_none() && name.is_none() {
+        return None;
+    }
+    Some(json!({
+        "date_added": date_added,
+        "due_date": due_date,
+        "required_action": required_action,
+        "name": name,
+    }))
 }
 
 /// 取第一个可用的 CVSS 分数：v3.1 → v3.0 → v2。
@@ -746,7 +686,7 @@ fn cvss(metrics: Option<&Value>) -> Option<(f64, Option<String>, Option<String>)
     None
 }
 
-/// 汇总结论。`exploited` 只由 KEV 给出；`no_flags` 只表示查到的来源都没标记。
+/// 汇总结论。`exploited` 只由 NVD 响应里的 KEV 收录标记给出；`no_flags` 只表示查到的来源都没标记。
 fn aggregate_verdict(sources: &[Value]) -> &'static str {
     let verdicts: Vec<&str> = sources
         .iter()
@@ -979,13 +919,28 @@ mod tests {
                 {"url": "https://example.com/b"},
                 {"url": "https://example.com/c"},
                 {"url": "https://example.com/d"}
-            ]
+            ],
+            // 真实 NVD 响应里 KEV 收录信息就在这些 cisa* 字段上。
+            "cisaExploitAdd": "2024-04-12",
+            "cisaActionDue": "2024-04-19",
+            "cisaRequiredAction": "Apply mitigations per vendor instructions.",
+            "cisaVulnerabilityName": "Palo Alto Networks PAN-OS Command Injection Vulnerability"
         })
     }
 
+    /// 变异：把 `kev.is_some()` 改成 `kev.is_none()` ⇒ verdict 变 unknown，本条红。
     #[test]
     fn nvd_compaction_prefers_english_and_v31_score() {
-        let data = compact_nvd(&nvd_fixture());
+        let (verdict, data) = compact_nvd(&nvd_fixture());
+        assert_eq!(verdict, "exploited", "NVD 带 cisaExploitAdd 就是 KEV 收录");
+        assert_eq!(
+            data.pointer("/kev/date_added").and_then(Value::as_str),
+            Some("2024-04-12")
+        );
+        assert_eq!(
+            data.pointer("/kev/due_date").and_then(Value::as_str),
+            Some("2024-04-19")
+        );
         assert_eq!(
             data.get("id").and_then(Value::as_str),
             Some("CVE-2024-3400")
@@ -1027,41 +982,33 @@ mod tests {
                 }]
             }
         });
-        let data = compact_nvd(&cve);
+        let (verdict, data) = compact_nvd(&cve);
+        assert_eq!(verdict, "unknown", "没有 cisa* 字段就是没收录，不是安全");
+        assert!(data.get("kev").is_none());
         assert_eq!(data.get("cvss_score").and_then(Value::as_f64), Some(7.5));
         assert_eq!(data.get("severity").and_then(Value::as_str), Some("HIGH"));
     }
 
+    /// 只有部分 cisa* 字段时仍然算收录（NVD 偶尔会缺一个）。
     #[test]
-    fn kev_parse_indexes_by_uppercase_cve_and_skips_malformed_rows() {
-        let body = json!({"vulnerabilities": [
-            {
-                "cveID": "cve-2024-3400",
-                "vendorProject": "Palo Alto Networks",
-                "product": "PAN-OS",
-                "dateAdded": "2024-04-12",
-                "dueDate": "2024-04-19",
-                "requiredAction": "Apply mitigations.",
-                "knownRansomwareCampaignUse": "Unknown"
-            },
-            {"vendorProject": "no cve id"}
-        ]});
-        let table = parse_kev(&body).unwrap();
-        assert_eq!(table.len(), 1, "缺 cveID 的条目要跳过");
-        let entry = table.get("CVE-2024-3400").expect("键必须转大写");
+    fn any_kev_field_marks_the_cve_as_exploited() {
+        let mut cve = nvd_fixture();
+        let object = cve.as_object_mut().unwrap();
+        for key in [
+            "cisaExploitAdd",
+            "cisaActionDue",
+            "cisaRequiredAction",
+            "cisaVulnerabilityName",
+        ] {
+            object.remove(key);
+        }
+        object.insert("cisaActionDue".to_string(), json!("2024-04-19"));
+        let (verdict, data) = compact_nvd(&cve);
+        assert_eq!(verdict, "exploited");
         assert_eq!(
-            entry.get("vendor").and_then(Value::as_str),
-            Some("Palo Alto Networks")
-        );
-        assert_eq!(
-            entry.get("due_date").and_then(Value::as_str),
+            data.pointer("/kev/due_date").and_then(Value::as_str),
             Some("2024-04-19")
         );
-    }
-
-    #[test]
-    fn missing_kev_list_is_an_error_not_an_empty_table() {
-        assert!(parse_kev(&json!({"error": "unavailable"})).is_err());
     }
 
     /// 变异：把 `malicious` 的判断挪到 `exploited` 之后 ⇒ 第一条仍绿，但
@@ -1082,7 +1029,7 @@ mod tests {
         assert_eq!(aggregate_verdict(std::slice::from_ref(&skipped)), "unknown");
         assert_eq!(
             aggregate_verdict(&[
-                ok_source("cisa_kev", "exploited", json!({})),
+                ok_source("nvd", "exploited", json!({})),
                 ok_source("nvd", "unknown", json!({}))
             ]),
             "exploited"
