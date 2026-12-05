@@ -388,3 +388,24 @@ catch_up_minutes = 120
 retry_minutes = 45
 # 是否让模型按人格写当天那句话；关掉就只用模板池。
 model_text = true
+
+# ── 公开威胁情报查询（threat_lookup）────────────────────────────────────
+# 让她能判断「这个 IP / 域名 / 文件哈希 / CVE 有没有问题」。只读，不改任何东西。
+#
+# 来源：VirusTotal（IP/域名/哈希）、abuse.ch 的 URLhaus / ThreatFox /
+# MalwareBazaar（IP/域名/哈希）、NVD + CISA KEV（CVE）。NVD 与 KEV 不需要 key；
+# VirusTotal 与 abuse.ch 要凭据，凭据**只从环境变量读**——bot.conf.toml 是提交进
+# 仓库的文件，不要往里写 key。
+#
+# 隐私：查询会把指标本身发给上述服务，而指标常常来自群聊内容；启用前确认这些
+# 服务的地区、保留与训练政策（见 docs/privacy.md 与 docs/threat-intel.md）。
+#
+# 默认关闭：关闭时工具仍在工具表里，调用会明确回「未开启」，不会假装查过。
+[threat_intel]
+enabled = false
+# API key 的环境变量名；留空 = 该来源视为未配置（结果里 status=skipped）。
+virustotal_key_env = "VT_API_KEY"
+abusech_key_env = "ABUSECH_AUTH_KEY"
+nvd_key_env = "NVD_API_KEY"
+# 单次上游请求超时（毫秒），夹在 1000–30000 之间。
+request_timeout_ms = 8000

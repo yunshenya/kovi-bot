@@ -13,5 +13,6 @@ pub(crate) mod douyin_spark;
 pub(crate) mod llm;
 pub(crate) mod mc;
 pub(crate) mod search;
+pub(crate) mod threat_intel;
 pub(crate) mod transport;
 pub(crate) mod vision;

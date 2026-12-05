@@ -69,7 +69,7 @@ const SECRET_KEY_HINTS: &[&str] = &[
 ///
 /// 目前是 `admin`（监听地址/端口/Token 在启动时绑定）与 `model.intrinsic`
 /// （surf 的端口在建立会话时读取）。其余分区都在用到的当刻 `config::get()`。
-const RESTART_SECTIONS: &[&str] = &["admin", "model.intrinsic"];
+const RESTART_SECTIONS: &[&str] = &["admin", "model.intrinsic", "threat_intel"];
 /// 备份保留份数。
 const MAX_BACKUPS: usize = 20;
 /// 单次写入的文本上限，避免把配置文件换成别的东西。

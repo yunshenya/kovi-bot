@@ -57,6 +57,7 @@ pub mod social;
 pub mod spark;
 pub mod sticker;
 pub mod store;
+pub mod threat_intel;
 pub mod token_guard;
 pub mod tools;
 pub mod turn_guard;

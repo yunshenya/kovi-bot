@@ -79,6 +79,7 @@ pub const DEFAULT_DISABLED: &[&str] = &["qq_set_sticker_remark"];
 pub const SAFE_EXACT: &[&str] = &[
     crate::search::WEB_SEARCH_TOOL,
     crate::search::WEB_FETCH_TOOL,
+    crate::threat_intel::THREAT_LOOKUP_TOOL,
     "ask_user_question",
     "todo_write",
     "workshop_open",
@@ -168,6 +169,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == crate::plan::PLAN_TOOL
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
+        || name == crate::threat_intel::THREAT_LOOKUP_TOOL
         || crate::mc::is_mc_tool(name)
     {
         return true;
@@ -228,6 +230,13 @@ mod tests {
         assert!(!is_qq_tool(USER_INFO_TOOL));
         assert!(is_allowed(USER_INFO_TOOL));
         assert!(offered_in_schema(USER_INFO_TOOL));
+    }
+
+    #[test]
+    fn threat_lookup_is_allowed_and_offered() {
+        assert!(!is_qq_tool(crate::threat_intel::THREAT_LOOKUP_TOOL));
+        assert!(is_allowed(crate::threat_intel::THREAT_LOOKUP_TOOL));
+        assert!(offered_in_schema(crate::threat_intel::THREAT_LOOKUP_TOOL));
     }
 
     #[test]

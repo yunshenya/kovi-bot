@@ -31,6 +31,7 @@ mod qq_call;
 mod qq_sticker;
 mod qq_voice;
 mod server;
+mod threat_intel;
 mod traffic;
 
 pub use admin::AdminConfig;
@@ -43,6 +44,7 @@ pub use qq_call::QqCallConfig;
 pub use qq_sticker::QqStickerConfig;
 pub use qq_voice::QqVoiceConfig;
 pub use server::ApiKeySource;
+pub use threat_intel::ThreatIntelConfig;
 
 /// 全局配置实例
 ///
@@ -105,6 +107,8 @@ pub struct ModelConfig {
     admin: AdminConfig,
     /// 她自己排的事：每日预算与安静时段（安排本身在她的表里）。
     plans: PlansConfig,
+    /// 公开安全情报查询（默认关闭；凭据只从环境变量读）。
+    threat_intel: ThreatIntelConfig,
 }
 
 impl ModelConfig {
@@ -211,6 +215,11 @@ impl ModelConfig {
     /// 她自己那份安排的闸门（每日预算 / 安静时段）。
     pub fn plans_limits(&self) -> surf::plan::Limits {
         self.plans.limits()
+    }
+
+    /// 公开安全情报查询（`threat_lookup`）。
+    pub fn threat_intel(&self) -> &ThreatIntelConfig {
+        &self.threat_intel
     }
 
     fn create_default_config_file(config_path: &Path) -> anyhow::Result<()> {

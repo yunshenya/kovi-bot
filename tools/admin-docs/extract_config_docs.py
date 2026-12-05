@@ -45,6 +45,7 @@ STRUCT_TO_SECTION = {
     "IntrinsicConfig": "model.intrinsic",
     "ModelFallbackConfig": "model.fallback",
     "TurnGateConfig": "model.turn_gate",
+    "ThreatIntelConfig": "threat_intel",
 }
 
 # 这些字段是密钥或等价物：界面上默认打码，留空写入表示"不改"。
