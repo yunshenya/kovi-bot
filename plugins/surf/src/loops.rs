@@ -176,19 +176,31 @@ pub fn scan_purpose(
         .map(outreach::gate)
         .unwrap_or_default();
     if gate.blocked {
-        // 已经排过静默期就只报状态，不每分钟重写一遍 `nextFireAt`。
         let next = host.purpose_state.get("nextFireAt").to_number();
+        let already =
+            host.purpose_state.get("lastSkip").get("reason").as_str() == Some("owner-silent");
+        if !already {
+            // 第一次进入静默：把原因写进 `lastSkip`（后台状态会显示它），
+            // 否则要等旧的 `nextFireAt` 到点才看得见。
+            tracing::info!(
+                "[surf] private:{} 连续 {} 条主动私聊没人接，进入静默（主人开口后恢复）",
+                owner,
+                gate.streak as i64
+            );
+            let retry = if next.is_finite() && next > now {
+                next
+            } else {
+                now + outreach::DORMANT_RETRY_MS
+            };
+            return mark_skip(host, now, "owner-silent", retry);
+        }
+        // 已经排过静默期就只报状态，不每分钟重写一遍 `nextFireAt`。
         if next.is_finite() && next > now {
             return PurposeScan::Skip {
                 reason: "owner-silent".into(),
                 next_fire_at: next,
             };
         }
-        tracing::info!(
-            "[surf] private:{} 连续 {} 条主动私聊没人接，进入静默（主人开口后恢复）",
-            owner,
-            gate.streak as i64
-        );
         return mark_skip(host, now, "owner-silent", now + outreach::DORMANT_RETRY_MS);
     }
     let idle = owner_idle(host, &key, now);

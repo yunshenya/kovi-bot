@@ -298,6 +298,11 @@ fn purpose_goes_silent_after_three_unanswered_outreach() {
         } => {
             assert_eq!(reason, "owner-silent");
             assert!(next_fire_at >= now + 6.0 * 60.0 * 60_000.0 - 1.0);
+            assert_eq!(
+                host.purpose_state.get("lastSkip").get("reason").as_str(),
+                Some("owner-silent"),
+                "后台状态要能看出为什么没发"
+            );
         }
         other => panic!("expected owner-silent, got {other:?}"),
     }
