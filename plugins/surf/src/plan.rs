@@ -634,8 +634,8 @@ pub fn wake_prompt(plan: &Val, token: &str) -> String {
             "【会话】{key}\n【会话令牌】{token}\n\n【自查时间】这个点没人叫你，是你自己留给自己的。\n\
              先 plans list 看看手上已经排了什么；再想想接下来有没有想给自己做的事——\n\
              想做的就 plans add 排上（必须有真能跑的 verify，做完要跑得过），每天最多新排 {MAX_SELF_PLANS_PER_DAY} 条。\n\
-             排完用 qq_send_message 给主人一句话，说你给自己排了什么；\n\
-             没有想做的就直接结束，不要调 qq_send_message，也不要为了凑数硬排。"
+             排完就结束，不要为了汇报去调 qq_send_message——你给自己排的事不用向他报备；\n\
+             没有想做的就直接结束，也不要为了凑数硬排。"
         );
     }
     if is_watch(plan) {
@@ -1229,14 +1229,17 @@ mod tests {
         assert_eq!(plans[index].get("attempts").to_number(), 0.0);
     }
 
+    /// 自查只该给自己排事，不该按点向主人汇报。
+    /// 变异：把「排完用 qq_send_message 给主人一句话」加回去 ⇒ 第二条断言红。
     #[test]
-    fn the_checkin_prompt_asks_her_to_plan_or_stay_quiet() {
+    fn the_checkin_prompt_plans_without_reporting_to_the_owner() {
         let mut plans = Vec::new();
         seed_checkins(&mut plans, "private:123", at(9, 0));
         let prompt = wake_prompt(&plans[0], "tok");
         assert!(prompt.contains("自查"), "{prompt}");
         assert!(prompt.contains("plans add"), "{prompt}");
-        assert!(prompt.contains("不要调 qq_send_message"), "{prompt}");
+        assert!(prompt.contains("不用向他报备"), "{prompt}");
+        assert!(!prompt.contains("给主人一句话"), "{prompt}");
     }
 
     #[test]

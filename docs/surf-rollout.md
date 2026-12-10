@@ -61,3 +61,20 @@ WHERE send_failure_streak > 0;
 ```
 
 进程日志里的 `surf:` 警告（落库失败、补历史失败、配置戳冲突）和上面的表一起看。`CONFIG_STALE` 表示配置文件比内存新，保存被拒，聊天不会因此被盖写。
+
+## 主动私聊的静默退避
+
+主动找主人有三个来源：08:00 早安（`greetings_enabled`）、10:30 / 15:30 / 20:30 的自查（只排事，不再向主人汇报）、purpose 引擎。三套共用主人私聊会话里的 `outreachUnanswered` 计数：
+
+- 每真的发出一条主动私聊 `+1`；主人发来任何消息清零（历史补读不算，`append_picked` 不碰 `lastIncomingAt`）。
+- `1` 条没回：purpose 下一次间隔 ×2；`2` 条：×4；`>= 3` 条：purpose 与早安全部停下，每 6 小时重扫一次（不叫醒模型），直到主人开口。
+- 主人自己设的提醒（`surf_reminders`）、群里 @ 她、私聊找她都不受影响。
+
+常量在 `plugins/surf/src/outreach.rs`（`MAX_UNANSWERED` / `DORMANT_RETRY_MS`）。查当前状态：
+
+```sql
+SELECT key, runtime->>'outreachUnanswered' AS unanswered,
+       runtime->>'lastOutreachAt' AS last_sent
+FROM surf_conversations
+WHERE key = 'private:<主人QQ>';
+```

@@ -320,6 +320,9 @@ pub fn append_message(
     }
     st.set("lastUnreadSeq", Val::Num(seq));
     st.set("lastIncomingAt", Val::Num(now));
+    // 主人开口就把「主动私聊没人接」的退避清零。历史补读不走这里
+    // （`append_picked` 不碰 lastIncomingAt），旧消息不会冒充新回应。
+    crate::outreach::note_owner_reply(st, now);
     st.set("preSleepWaitSatisfiedAt", Val::Num(0.0));
     st.set("preSleepWaitObservedAt", Val::Num(0.0));
     st.set("preSleepWaitAccumMs", Val::Num(0.0));

@@ -17,6 +17,7 @@ use crate::inbound::Host;
 use crate::js::Val;
 use crate::memory_card::maintain_memory_card;
 use crate::memory_fold::flat_memory_paths;
+use crate::outreach;
 use crate::purpose_engine::{self, default_purpose_config};
 use crate::qq_port::QqPort;
 use crate::rollout::RolloutStage;
@@ -162,8 +163,34 @@ pub fn scan_purpose(
     // 后台唤醒绝不能凭空造一个会话：`flush_conversation` 会把空白 runtime
     // upsert 覆盖库里的历史（2026-11-06：08:00 的早安就这样清掉了前一晚的
     // 私聊）。适配器在本轮扫描前已经把私聊载入内存；这里缺就是没载成功。
-    let config = purpose_config(host);
+    let config = purpose_config(host, &key);
     prepare_state(host, now, &config);
+    // 老会话第一次跑这个版本：把历史里没人接的主动消息补成计数。
+    if let Some(st) = host.conversations.get_mut(&key) {
+        outreach::ensure_bootstrapped(st, now);
+    }
+    // 连着几条没人接就先收声：软性主动私聊不跟主人的沉默对抗。
+    let gate = host
+        .conversations
+        .get(&key)
+        .map(outreach::gate)
+        .unwrap_or_default();
+    if gate.blocked {
+        // 已经排过静默期就只报状态，不每分钟重写一遍 `nextFireAt`。
+        let next = host.purpose_state.get("nextFireAt").to_number();
+        if next.is_finite() && next > now {
+            return PurposeScan::Skip {
+                reason: "owner-silent".into(),
+                next_fire_at: next,
+            };
+        }
+        tracing::info!(
+            "[surf] private:{} 连续 {} 条主动私聊没人接，进入静默（主人开口后恢复）",
+            owner,
+            gate.streak as i64
+        );
+        return mark_skip(host, now, "owner-silent", now + outreach::DORMANT_RETRY_MS);
+    }
     let idle = owner_idle(host, &key, now);
     let busy = host
         .conversations
@@ -233,11 +260,21 @@ pub fn scan_purpose(
     }
 }
 
-fn purpose_config(host: &Host) -> Val {
-    purpose_engine::normalize_purpose_config(
+fn purpose_config(host: &Host, key: &str) -> Val {
+    let mut config = purpose_engine::normalize_purpose_config(
         &Val::obj().with("enabled", host.cfg.purpose_enabled),
         &Val::obj().with("ownerQQ", host.cfg.owner_qq.as_str()),
-    )
+    );
+    // 静默退避直接进 config：`plan_next_fire` 用它放大间隔，提示词用它说明
+    // 「他已经连着几条没回」。默认（没有会话状态）保持 1 倍、不再多说。
+    let gate = host
+        .conversations
+        .get(key)
+        .map(outreach::gate)
+        .unwrap_or_default();
+    config.set("gapMultiplier", Val::Num(gate.gap_multiplier));
+    config.set("unanswered", Val::Num(gate.streak));
+    config
 }
 
 fn prepare_state(host: &mut Host, now: f64, config: &Val) {
@@ -543,8 +580,12 @@ fn owner_idle(host: &Host, key: &str, now: f64) -> f64 {
         return now;
     };
     let last_in = finite_positive(st.get("lastIncomingAt"));
-    let last_ai = finite_positive(st.get("lastAiReplyAt"));
-    now - last_in.max(last_ai)
+    if last_in <= 0.0 {
+        // 从来没说过话的人，不能按「他刚刚还在」处理；他自己发的消息才算
+        // 活跃，她那边的回复不算。
+        return f64::INFINITY;
+    }
+    now - last_in
 }
 
 fn finite_positive(value: &Val) -> f64 {
@@ -567,8 +608,9 @@ pub fn settle_purpose(host: &mut Host, now: f64, end: PurposeEnd) -> Option<Stri
     }
     let run = std::mem::replace(&mut host.purpose_run, Val::Null);
     let key = run.get("key").to_string_or_empty();
+    let run_at = run.get("at").to_number();
     let planned = run.get("planned").clone();
-    let texts = sent_since(host, &key, run.get("at").to_number());
+    let texts = sent_since(host, &key, run_at);
     let (outcome, memo_text) = match &end {
         PurposeEnd::DeliveryFailed => {
             let count = host.purpose_state.get("countToday").to_number();
@@ -591,10 +633,24 @@ pub fn settle_purpose(host: &mut Host, now: f64, end: PurposeEnd) -> Option<Stri
             }
         }
     };
+    // 这一轮真的发出去了，才记一条「主动私聊」。他要是在这一轮里开口了，
+    // 那是她在接话，不是没人理的主动开口。
+    if outcome == "sent" {
+        let replied = host
+            .conversations
+            .get(&key)
+            .map(|st| finite_positive(st.get("lastIncomingAt")))
+            .unwrap_or(0.0);
+        if replied < run_at
+            && let Some(st) = host.conversations.get_mut(&key)
+        {
+            outreach::note_sent(st, now);
+        }
+    }
     let memo =
         purpose_engine::parse_purpose_memo(&Val::str(memo_text.as_str())).unwrap_or_else(Val::obj);
     let text = texts.first().cloned().unwrap_or_default();
-    let config = purpose_config(host);
+    let config = purpose_config(host, &key);
     let mut state = std::mem::take(&mut host.purpose_state);
     purpose_engine::apply_purpose_outcome(
         &mut state,
@@ -629,7 +685,7 @@ fn settle_overdue_run(host: &mut Host, now: f64) -> bool {
     true
 }
 
-fn sent_since(host: &Host, key: &str, since: f64) -> Vec<String> {
+pub fn sent_since(host: &Host, key: &str, since: f64) -> Vec<String> {
     let Some(st) = host.conversations.get(key) else {
         return Vec::new();
     };
@@ -643,6 +699,30 @@ fn sent_since(host: &Host, key: &str, since: f64) -> Vec<String> {
         .map(|message| message.get("text").to_string_or_empty())
         .filter(|text| !text.is_empty())
         .collect()
+}
+
+/// 主动回合（早安 / 自查 / 排程）结束后记一次「她主动发了消息」。
+///
+/// 只在主人私聊里记；这一轮里主人刚说过话就不算——那是回应，不是没人理的
+/// 主动开口。返回是否真的记上，调用方据此决定要不要把会话状态落库。
+pub fn note_outreach_after_turn(host: &mut Host, key: &str, since: f64, now: f64) -> bool {
+    if !host.owner_private(key) {
+        return false;
+    }
+    let Some(st) = host.conversations.get(key) else {
+        return false;
+    };
+    let replied = finite_positive(st.get("lastIncomingAt"));
+    if replied > 0.0 && replied + 500.0 >= since {
+        return false;
+    }
+    if sent_since(host, key, since).is_empty() {
+        return false;
+    }
+    if let Some(st) = host.conversations.get_mut(key) {
+        outreach::note_sent(st, now);
+    }
+    true
 }
 
 /// 到点发一条提醒（`plans` 里系 `kind=reminder` 的条目）。不叫醒模型，直接走
@@ -1062,6 +1142,13 @@ pub fn plan_greeting(host: &mut Host, now: f64) -> Option<GreetingDelivery> {
     let uin = key.strip_prefix("private:").unwrap_or("").to_string();
     if !host.key_allowed(&key) {
         return None;
+    }
+    // 连着几条主动私聊没人接就先收声，别拿早安去追沉默。
+    if let Some(st) = host.conversations.get_mut(&key) {
+        outreach::ensure_bootstrapped(st, now);
+        if outreach::gate(st).blocked {
+            return None;
+        }
     }
     if host.schedules.prune(now) {
         host.schedules_dirty = true;

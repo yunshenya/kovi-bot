@@ -846,7 +846,17 @@ pub fn plan_next_fire(
         js::or_num(config.get("gapMinMs").to_number(), 150.0 * MINUTE),
     );
     let max = js::max(min, js::or_num(config.get("gapMaxMs").to_number(), min));
-    let gap = js::round(min + rng.random() * (max - min));
+    // 连着几条没人接就拉长下一次的间隔（1 / 2 / 4 倍）。调用方把倍率放进
+    // config；surfcore 夹具没有这个键，按 1 倍走。
+    let growth = {
+        let raw = config.get("gapMultiplier").to_number();
+        if raw.is_finite() {
+            raw.clamp(1.0, 4.0)
+        } else {
+            1.0
+        }
+    };
+    let gap = js::round((min + rng.random() * (max - min)) * growth).min(24.0 * HOUR);
     let mut at;
     if config.get("dailyMax").to_number() > 0.0 && count_today >= config.get("dailyMax").to_number()
     {
@@ -5102,6 +5112,17 @@ pub fn build_purpose_prompt(opts: &Val) -> String {
         lines.push(String::new());
     }
 
+    // 已经连着几条没人接时，这一条要说清楚；否则模型会把「他可能没看到」
+    // 当成继续发同款问候的理由。
+    let unanswered = config.get("unanswered").to_number();
+    if unanswered.is_finite() && unanswered >= 1.0 {
+        lines.push(format!(
+            "【他已经连着 {} 次没回你】这次只说一件具体的事，不要提问、不要用问句收尾，说完就停；不要写成「到点问候」。",
+            js::num_to_string(unanswered.floor())
+        ));
+        lines.push(String::new());
+    }
+
     lines.push("【现在做】".into());
     lines.push("1) 先在心里选定一个目的：它得是你此刻真的想弄明白 / 想做的事，不是「到点该发消息了」。可以从上面的方向里挑，也可以改写成更像你的说法。".into());
     lines.push(format!(
@@ -5163,7 +5184,7 @@ pub fn build_purpose_prompt(opts: &Val) -> String {
 ///
 /// 2026-11-06 08:31 的「你今天起这么早」就是缺了这道约束：那一轮她没有收到
 /// 任何用户消息，只凭自己 08:00 的早安在猜。
-pub const PURPOSE_NO_ASSUMPTION: &str = "你也不知道他现在醒没醒、在不在线：没有新消息、他也没回你时，不要假设他已经看到 / 在听 / 醒着；问候就写「醒了再看」「方便了回我」，不要问「你今天起这么早」这种需要他已经在场才成立的话。";
+pub const PURPOSE_NO_ASSUMPTION: &str = "你也不知道他现在醒没醒、在不在线：没有新消息、他也没回你时，不要假设他已经看到 / 在听 / 醒着，也不要问「你今天起这么早」这种需要他已经在场才成立的话。说完你要说的事就停，不要在句尾再补一句等他回应的客套话。";
 
 /// 主动回合也常冒出「我记下了 / 收到 / 确实」这类只表态、不接话的口头禅。
 /// 与 surfcore 夹具隔离，同样只在生产包装里追加。
@@ -5676,6 +5697,48 @@ mod tests {
         let mut r = SeqRng::new(vec![0.0]);
         let daily = plan_next_fire(local(14, 0), &c, local(13, 0), 4.0, &mut r);
         assert!(daily > local(14, 0) + 16.0 * HOUR);
+    }
+
+    /// 连着两条没人接之后，间隔按退避倍率放大。变异：把 `growth` 写死成
+    /// 1.0（或忽略 `gapMultiplier`）⇒ 第二条断言红。
+    #[test]
+    fn unanswered_outreach_widens_the_next_gap() {
+        let base = default_cfg();
+        let mut r = SeqRng::new(vec![0.0]);
+        let plain = plan_next_fire(local(10, 0), &base, local(8, 0), 0.0, &mut r);
+        assert_eq!(plain, local(8, 0) + 150.0 * MINUTE);
+
+        let mut grown = base.clone();
+        grown.setv("gapMultiplier", 4.0);
+        let mut r = SeqRng::new(vec![0.0]);
+        let stretched = plan_next_fire(local(10, 0), &grown, local(8, 0), 0.0, &mut r);
+        assert_eq!(stretched, local(8, 0) + 600.0 * MINUTE);
+    }
+
+    /// 已经连着几条没回时，提示词要她这次别提问、别写到点问候。
+    /// 变异：删掉 `unanswered` 那段 ⇒ 第一条断言红。
+    #[test]
+    fn prompt_marks_an_unanswered_streak() {
+        let mut config = default_cfg();
+        config.setv("unanswered", 2.0);
+        let prompt = build_purpose_prompt(
+            &Val::obj()
+                .with("now", local(14, 0))
+                .with("config", config)
+                .with("mode", "reserved2")
+                .with("ownerUin", "10001"),
+        );
+        assert!(prompt.contains("【他已经连着 2 次没回你】"), "{prompt}");
+        assert!(prompt.contains("不要提问"), "{prompt}");
+
+        let quiet = build_purpose_prompt(
+            &Val::obj()
+                .with("now", local(14, 0))
+                .with("config", default_cfg())
+                .with("mode", "reserved2")
+                .with("ownerUin", "10001"),
+        );
+        assert!(!quiet.contains("他已经连着"), "{quiet}");
     }
 
     #[test]

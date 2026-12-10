@@ -1952,6 +1952,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         delivery
     };
     if let Some((key, prompt)) = purpose {
+        let settle_key = key.clone();
         let turn = DriveTurn {
             key,
             prompt,
@@ -1969,6 +1970,11 @@ async fn background_once(bot: Arc<RuntimeBot>) {
                 None => PurposeEnd::DeliveryFailed,
             };
             loops::settle_purpose(&mut session.host, now_ms(), end);
+            // `settle_purpose` 会在这条会话上记「未回应计数」；回合本身的
+            // flush 已经发生在落账之前，这里补一次。
+            if let Err(error) = session.flush_conversation(&settle_key).await {
+                warn!("surf: 目的会话落库失败: {error}");
+            }
             if let Err(error) = session.save_background().await {
                 warn!("surf: 目的回执落库失败: {error}");
             }
@@ -2036,6 +2042,8 @@ async fn background_once(bot: Arc<RuntimeBot>) {
     };
     if let Some((key, plan_id, prompt)) = plan_wake {
         info!("[plans] waking {key} for {plan_id}");
+        let plan_key = key.clone();
+        let started_at = now_ms();
         let turn = DriveTurn {
             key,
             prompt,
@@ -2050,6 +2058,22 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         let started = started_rx.await.unwrap_or(false);
         if started {
             finish_plan_turn(&plan_id).await;
+            // 自查回合不该再向主人汇报；万一模型还是发了，也算一次主动私聊，
+            // 走同一条退避。
+            {
+                let mut slot = session_slot().lock().await;
+                if let Some(session) = slot.as_mut()
+                    && loops::note_outreach_after_turn(
+                        &mut session.host,
+                        &plan_key,
+                        started_at,
+                        now_ms(),
+                    )
+                    && let Err(error) = session.flush_conversation(&plan_key).await
+                {
+                    warn!("surf: 安排会话落库失败: {error}");
+                }
+            }
         } else {
             let mut slot = session_slot().lock().await;
             if let Some(session) = slot.as_mut()
@@ -2217,6 +2241,8 @@ async fn background_once(bot: Arc<RuntimeBot>) {
     };
     drive_idle_wakes(Arc::clone(&bot)).await;
     if let Some(greeting) = greeting {
+        let greeting_key = greeting.key.clone();
+        let started_at = now_ms();
         let turn = DriveTurn {
             key: greeting.key,
             prompt: greeting.prompt,
@@ -2228,6 +2254,15 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         if let Some(session) = slot.as_mut() {
             if report.is_some() {
                 loops::note_greeting_sent(&mut session.host, now_ms());
+                if loops::note_outreach_after_turn(
+                    &mut session.host,
+                    &greeting_key,
+                    started_at,
+                    now_ms(),
+                ) && let Err(error) = session.flush_conversation(&greeting_key).await
+                {
+                    warn!("surf: 问候会话落库失败: {error}");
+                }
             } else {
                 loops::note_greeting_retry(&mut session.host);
             }
@@ -2495,11 +2530,13 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
         });
     });
     info!("surf: {report}");
-    if matches!(&outcome, SparkRound::LoginExpired) {
+    match spark_delivery(&outcome) {
         // 掉登录时别只报「要重新扫码」：直接把码发过去，主人扫一下就好。
-        offer_spark_login(bot).await;
-    } else {
-        deliver_spark_report(bot, &report).await;
+        SparkDelivery::LoginQr => offer_spark_login(bot).await,
+        SparkDelivery::OwnerReport => deliver_spark_report(bot, &report).await,
+        // 配置里没有目标不是主人此刻需要处理的事；每天 22:20 重复报一遍
+        // 只会变成又一条机械消息。进程日志里留着就够了。
+        SparkDelivery::Silent => {}
     }
     persist_spark_state().await;
 }
@@ -2710,6 +2747,25 @@ async fn run_spark_round(
     }
 }
 
+/// 这一轮续火花要不要给主人发消息。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SparkDelivery {
+    /// 登录态失效：发二维码。
+    LoginQr,
+    /// 真发了 / 真失败了：发一条报告。
+    OwnerReport,
+    /// 没有可发送的目标：只写日志。
+    Silent,
+}
+
+fn spark_delivery(outcome: &SparkRound) -> SparkDelivery {
+    match outcome {
+        SparkRound::LoginExpired => SparkDelivery::LoginQr,
+        SparkRound::NothingToSend => SparkDelivery::Silent,
+        SparkRound::Failed(_) | SparkRound::Sent(_) => SparkDelivery::OwnerReport,
+    }
+}
+
 /// 给主人看的一句话。成功时报数量，失败时报原因，找不到的人单独列一行。
 fn spark_report(outcome: &SparkRound, missing: &[String]) -> String {
     let mut text = match outcome {
@@ -2886,6 +2942,24 @@ mod tests {
         assert!(
             unset.contains("说话的不是主人"),
             "没配主人名字时不能默认放行"
+        );
+    }
+
+    /// 配置为空时不再每天私聊主人报「没有可发送的目标」。
+    /// 变异：把 `NothingToSend` 改回 `OwnerReport` ⇒ 第一条断言红。
+    #[test]
+    fn an_empty_spark_config_does_not_message_the_owner() {
+        assert_eq!(
+            super::spark_delivery(&super::SparkRound::NothingToSend),
+            super::SparkDelivery::Silent
+        );
+        assert_eq!(
+            super::spark_delivery(&super::SparkRound::LoginExpired),
+            super::SparkDelivery::LoginQr
+        );
+        assert_eq!(
+            super::spark_delivery(&super::SparkRound::Failed("boom".into())),
+            super::SparkDelivery::OwnerReport
         );
     }
 

@@ -257,13 +257,174 @@ async fn purpose_fire_drains_then_the_gap_skips() {
         "held send was not drained: {:?}",
         port.sent
     );
+    // 这一条没人接：计数 +1，下一次间隔按 2 倍拉长。
+    let streak = host
+        .conversations
+        .get(&key)
+        .unwrap()
+        .get("outreachUnanswered")
+        .to_number();
+    assert_eq!(streak, 1.0);
     let next = host.purpose_state.get("nextFireAt").to_number();
-    assert!(next >= now + 150.0 * 60_000.0 - 1.0);
+    assert!(
+        next >= now + 300.0 * 60_000.0 - 1.0,
+        "the unanswered gap should double, got {}",
+        next - now
+    );
     let again = loops::scan_purpose(&mut host, &Val::Arr(vec![]), now + 60_000.0, Some(true));
     match again {
         PurposeScan::Skip { reason, .. } => assert_eq!(reason, "waiting"),
         other => panic!("gap should hold the next outreach, got {other:?}"),
     }
+}
+
+/// 连着三条主动私聊没人接，就不再主动开口；主人一开口才恢复。
+/// 变异：去掉 `scan_purpose` 里的 `gate.blocked` 分支 ⇒ 第一条断言红。
+#[test]
+fn purpose_goes_silent_after_three_unanswered_outreach() {
+    let now = at(24, 14, 0);
+    let mut host = host();
+    host.purpose_state = due_state(now);
+    seed_owner_chat(&mut host, now);
+    host.conversations
+        .get_mut("private:10001")
+        .unwrap()
+        .set("outreachUnanswered", Val::Num(3.0));
+    let scan = loops::scan_purpose(&mut host, &Val::Arr(vec![]), now, Some(true));
+    match scan {
+        PurposeScan::Skip {
+            reason,
+            next_fire_at,
+        } => {
+            assert_eq!(reason, "owner-silent");
+            assert!(next_fire_at >= now + 6.0 * 60.0 * 60_000.0 - 1.0);
+        }
+        other => panic!("expected owner-silent, got {other:?}"),
+    }
+
+    // 还没到上限时照常；不能把退避做成「一条没回就永久静音」。
+    host.conversations
+        .get_mut("private:10001")
+        .unwrap()
+        .set("outreachUnanswered", Val::Num(2.0));
+    host.purpose_state = due_state(now);
+    let scan = loops::scan_purpose(&mut host, &Val::Arr(vec![]), now, Some(true));
+    assert!(
+        matches!(scan, PurposeScan::Deliver { .. }),
+        "two unanswered messages should still allow one more, got {scan:?}"
+    );
+
+    // 主人开口：计数清零，恢复。
+    surf::outreach::note_owner_reply(host.conversations.get_mut("private:10001").unwrap(), now);
+    host.purpose_run = Val::Null;
+    let later = now + 3.0 * 60_000.0;
+    host.purpose_state = due_state(later);
+    let scan = loops::scan_purpose(&mut host, &Val::Arr(vec![]), later, Some(true));
+    assert!(
+        matches!(scan, PurposeScan::Deliver { .. }),
+        "an owner reply should clear the backoff, got {scan:?}"
+    );
+}
+
+/// 升级当晚就该生效：主人已经六天没回时，不要求她再发三条才收声。
+/// 变异：去掉 `scan_purpose` 里的 `ensure_bootstrapped` ⇒ 这条会 Deliver，红。
+#[test]
+fn a_long_silence_is_bootstrapped_into_dormancy() {
+    let now = at(24, 14, 0);
+    let day = 24.0 * 60.0 * 60_000.0;
+    let mut host = host();
+    host.purpose_state = due_state(now);
+    seed_owner_chat(&mut host, now);
+    let st = host.conversations.get_mut("private:10001").unwrap();
+    st.set("lastIncomingAt", Val::Num(now - 6.0 * day));
+    st.set(
+        "recentMessages",
+        Val::Arr(vec![
+            Val::obj()
+                .with("isSelf", true)
+                .with("text", "云深，早上好。")
+                .with("time", now - 2.0 * day),
+            Val::obj()
+                .with("isSelf", true)
+                .with("text", "给自己排了一件事。")
+                .with("time", now - day),
+            Val::obj()
+                .with("isSelf", true)
+                .with("text", "云深，晚上好。")
+                .with("time", now - 3.0 * 60.0 * 60_000.0),
+        ]),
+    );
+    let scan = loops::scan_purpose(&mut host, &Val::Arr(vec![]), now, Some(true));
+    match scan {
+        PurposeScan::Skip { reason, .. } => assert_eq!(reason, "owner-silent"),
+        other => panic!("six days of silence should already be dormant, got {other:?}"),
+    }
+}
+
+/// 主动回合结束后只在这条会话上记一次；他把话接走了就不算「没人理」。
+/// 变异：把 `note_outreach_after_turn` 里的 lastIncomingAt 判断去掉 ⇒ 第二条断言红。
+#[test]
+fn an_outreach_turn_counts_only_after_silence() {
+    let now = at(24, 14, 0);
+    let day = 24.0 * 60.0 * 60_000.0;
+    let mut host = host();
+    seed_owner_chat(&mut host, now);
+    let key = "private:10001";
+    let st = host.conversations.get_mut(key).unwrap();
+    st.set("lastIncomingAt", Val::Num(now - day));
+    st.set(
+        "recentMessages",
+        Val::Arr(vec![
+            Val::obj()
+                .with("isSelf", true)
+                .with("text", "云深，下午好。")
+                .with("time", now),
+        ]),
+    );
+    assert!(loops::note_outreach_after_turn(
+        &mut host,
+        key,
+        now - 1_000.0,
+        now
+    ));
+    let streak = host
+        .conversations
+        .get(key)
+        .unwrap()
+        .get("outreachUnanswered")
+        .to_number();
+    assert_eq!(streak, 1.0);
+
+    // 这一轮里主人刚说过话：那是接话，不算主动开口。
+    let st = host.conversations.get_mut(key).unwrap();
+    st.set("lastIncomingAt", Val::Num(now + 1.0));
+    assert!(!loops::note_outreach_after_turn(
+        &mut host,
+        key,
+        now - 1_000.0,
+        now + 2.0
+    ));
+}
+
+/// 早安也走同一个闸门，不能拿定时问候去追沉默。
+/// 变异：删掉 `plan_greeting` 里的 `gate.blocked` 检查 ⇒ 第一条断言红。
+#[test]
+fn greeting_stays_off_after_three_unanswered_outreach() {
+    let now = at(24, 9, 0);
+    let mut host = host();
+    host.cfg.greetings_enabled = true;
+    seed_owner_chat(&mut host, now);
+    host.conversations
+        .get_mut("private:10001")
+        .unwrap()
+        .set("outreachUnanswered", Val::Num(3.0));
+    assert!(loops::plan_greeting(&mut host, now).is_none());
+
+    host.conversations
+        .get_mut("private:10001")
+        .unwrap()
+        .set("outreachUnanswered", Val::Num(2.0));
+    assert!(loops::plan_greeting(&mut host, now).is_some());
 }
 
 fn reminder_plan(id: &str, key: &str, text: &str, due: f64) -> Val {
