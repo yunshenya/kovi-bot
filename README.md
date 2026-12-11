@@ -193,7 +193,10 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
   她只会采集和探索，复杂目标需要先拆成能做的第一步；游戏内聊天由 sidecar 转发到主人私聊会话
   （同一份记忆与人格），回复走 `mc_bot_chat`；每步自主决策同样走这颗脑子：sidecar 按状态变化
   `POST /api/mc/tick` 递一张情境卡，由她调一个 `mc_bot_*` 动作（见 `deploy/mc-agent/README.md`）；
-- `ask_user_question`（发到当前会话并等待回答）、`todo_write`、`qq_set_reminder`。
+- `ask_user_question`（发到当前会话并等待回答）、`todo_write`、`qq_set_reminder`；
+- `blog_*` / `qzone_*`：把内容发到主人的博客与 QQ 空间（说说、文章草稿、摘抄、
+  图片）。只在主人私聊可用，默认关闭；权限、配置与上线步骤见
+  [`docs/blog-authoring.md`](docs/blog-authoring.md)。
 
 没有本地命令执行、文件读写或通用 MCP 客户端。工具结果进入下一轮对话，发送类工具统一走宿主
 的发送闸门与审计。

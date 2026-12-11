@@ -16,7 +16,9 @@ use kovi::tokio::sync::{Mutex, oneshot};
 use kovi::{Message, RuntimeBot};
 use serde_json::{Map, Value, json};
 use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, ProviderUsage, ToolCall};
-use surf::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
+use surf::qq_port::{
+    BoxFuture, DeliverResult, ImageBytes, Outbound, QqAnswer, QqPort, QqQuery, QzoneResult,
+};
 
 use crate::host::llm::{
     ModelPayload, NativeToolCall, assistant_tool_calls_wire, complete_chat_vision,
@@ -675,6 +677,22 @@ impl QqPort for KoviPort {
                 },
             }
         })
+    }
+
+    fn post_qzone<'a>(
+        &'a mut self,
+        content: &'a str,
+        images: Vec<ImageBytes>,
+    ) -> BoxFuture<'a, QzoneResult> {
+        let bot = Arc::clone(&self.bot);
+        let content = content.to_string();
+        Box::pin(async move { crate::host::qzone::post(&bot, content, images).await })
+    }
+
+    fn delete_qzone<'a>(&'a mut self, tid: &'a str) -> BoxFuture<'a, QzoneResult> {
+        let bot = Arc::clone(&self.bot);
+        let tid = tid.to_string();
+        Box::pin(async move { crate::host::qzone::delete(&bot, tid).await })
     }
 
     fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer> {

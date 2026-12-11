@@ -409,3 +409,46 @@ abusech_key_env = "ABUSECH_AUTH_KEY"
 nvd_key_env = "NVD_API_KEY"
 # 单次上游请求超时（毫秒），夹在 1000–30000 之间。
 request_timeout_ms = 8000
+
+# ===== 创作：博客（yunshen.life）=====
+#
+# 让芸汐把内容发布到主人的博客。四类内容各走各的通道：
+#   * 说说：POST /api/moments，发布即上线（主人拍板：说说允许免确认直发）；
+#   * 文章：POST /api/articles，服务端强制 status=draft——她只起草，主人在博客
+#     编辑器里改完再提交，发布权不在她手里；
+#   * 摘抄：POST /api/quotes/submit，进站内待审队列，主人在后台通过；
+#   * 图片：POST /api/upload，宿主侧先压到 5 MB 以内再传。
+#
+# 凭据：在博客 `/connect` 页生成「创作令牌」（scope=writer，只能发内容、不能改删、
+# 不能看管理接口），把令牌写进下面 token_env 指向的**环境变量**。
+# 绝不写进 bot.conf.toml——那是提交进仓库的文件。
+#
+# 工具只在主人私聊可用；组聊与其他会话一律拒绝。
+# 默认关闭：关闭时工具仍在工具表里，调用会明确回「没开启」，不会假装发过。
+[blog]
+enabled = false
+# 站点根地址（不要带末尾斜杠）。只接受 http(s)。
+base_url = "https://yunshen.life"
+# 创作令牌所在的环境变量名。
+token_env = "YUNSHEN_BLOG_WRITER_TOKEN"
+# 单次 HTTP 超时（毫秒），夹在 1000–60000 之间。
+request_timeout_ms = 15000
+# 一条内容最多几张图（博客说说上限是 9）。
+max_images = 9
+# 每日额度；0 = 不许发这一类。上限夹到 20，防止抄错配置变成刷屏。
+max_moments_per_day = 5
+max_articles_per_day = 2
+max_quotes_per_day = 5
+
+# ===== 创作：QQ 空间说说 =====
+#
+# 走 NapCat 的扩展接口 `send_qzone_msg`（图片以 base64 传给 NapCat，由它上传相册）。
+# 老版本 NapCat 没有这个接口时，工具会明确说「不支持」，不会假装发过。
+# 默认关闭。
+[qzone]
+enabled = false
+# 查看权限：1 所有人 / 4 好友 / 16 部分好友 / 64 仅自己 / 128 部分好友不可见。
+# 机器人侧只支持 1、4、64（16/128 需要 target_uins 名单，这里没有可填的地方）。
+ugc_right = 1
+# 每天最多发几条；0 = 不许发。
+max_per_day = 3

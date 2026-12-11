@@ -23,7 +23,7 @@ use crate::js::{self, Val};
 use crate::memory_card::iso;
 use crate::model_view::compact_model_message;
 use crate::pacing;
-use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery};
+use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery, QzoneResult};
 use crate::send::{compute_gaps_v2, strip_history_markers};
 use crate::sensitive::is_sensitive;
 use crate::slang::{self, normalize_slang_entry};
@@ -203,6 +203,12 @@ pub fn tool_specs() -> Vec<Value> {
     for name in crate::spark::SPARK_TOOLS {
         specs.push(spec(name));
     }
+    for name in crate::blog::BLOG_TOOLS {
+        specs.push(spec(name));
+    }
+    for name in crate::blog::QZONE_TOOLS {
+        specs.push(spec(name));
+    }
     specs
 }
 
@@ -232,7 +238,142 @@ fn spec(name: &str) -> Value {
 type Prop = (&'static str, &'static str, &'static str);
 type Schema = (&'static str, &'static [&'static str], Vec<Prop>);
 
+/// 创作工具（`blog_*` / `qzone_*`）的参数表。
+///
+/// 放在这里而不是 `blog.rs`：`Schema` / `Prop` 是本模块的私有类型，工具说明
+/// 留在模型真正读到的地方；`blog.rs` 只管参数校验与宿主边界。
+fn authoring_schema(name: &str) -> Option<Schema> {
+    let schema = match name {
+        crate::blog::POST_MOMENT_TOOL => (
+            "发一条说说（发在主人的博客 /moments）。只在和主人的私聊里可用。\
+             主人说「发条说说 / 记录一下 / 发个动态」，或你想把此刻记下来时调用。\
+             图片要先调 blog_upload_image 换成 /uploads/ 地址再放进 images；纯图说说正文可以空着。\
+             正文最多 1000 字，写短一点，像你平时说话。",
+            &["key", "token", "content"][..],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                (
+                    "content",
+                    "string",
+                    "说说正文，最多 1000 字；纯图说说可留空串",
+                ),
+                (
+                    "images",
+                    "array",
+                    "可选：先由 blog_upload_image 得到的 /uploads/ 地址数组，最多 9 张",
+                ),
+                (
+                    "mood",
+                    "string",
+                    "可选：happy/calm/excited/tired/sad/love/thinking/speechless",
+                ),
+                ("place", "string", "可选：地点，最多 64 字；不要编造定位"),
+                ("clientId", "string", "可选：幂等键；不填由系统生成"),
+            ],
+        ),
+        crate::blog::UPLOAD_IMAGE_TOOL => (
+            "把当前会话里的一条图片消息传到主人的博客，返回站内地址（/uploads/...）。\
+             只在和主人的私聊里可用。之后可以把地址放进 blog_post_moment 的 images，\
+             或作为文章正文的插图。只接受当前会话里已有的图片消息；拿不到图片数据会明确失败。",
+            &["key", "token", "messageId"][..],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                (
+                    "messageId",
+                    "string",
+                    "当前会话里要上传的图片消息 id（也接受 seq）",
+                ),
+            ],
+        ),
+        crate::blog::CREATE_ARTICLE_TOOL => (
+            "在主人的博客上建一篇文章草稿。主人说「写篇文章 / 写篇关于…」时用。\
+             草稿会交给主人，他在博客编辑器里改完再决定发不发——发布不归你管。\
+             正文用 Markdown，400–800 字最自然；写得像你本人：具体、短句、少形容词，\
+             不要「在这个快节奏的时代」「总而言之」这类腔调；不写别人的隐私，不虚构没发生的事。",
+            &["key", "token", "title", "content"][..],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                ("title", "string", "文章标题，最多 200 字"),
+                ("content", "string", "正文 Markdown；不要带 HTML"),
+                (
+                    "summary",
+                    "string",
+                    "可选：摘要，最多 500 字；不填由博客自动生成",
+                ),
+                ("category", "string", "可选：分类，最多 64 字"),
+                (
+                    "tags",
+                    "array",
+                    "可选：标签数组，最多 10 个，每个最多 32 字",
+                ),
+            ],
+        ),
+        crate::blog::SUBMIT_QUOTE_TOOL => (
+            "把一句你读到的、想留在摘抄页的话投给主人的博客，等主人审核。\
+             有出处就填 source（书名/帖子）、author、sourceUrl（http(s) 链接）；\
+             不确定出处就留空或写「出处未详」，绝对不要编作者和书名。\
+             note 是你自己想说的话（一句话就够）。",
+            &["key", "token", "content"][..],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                ("content", "string", "摘抄正文，最多 2000 字"),
+                ("kind", "string", "可选：摘抄/句子/书籍/影视/B站/贴吧/语录"),
+                (
+                    "source",
+                    "string",
+                    "可选：出处（书名、帖子标题），最多 300 字",
+                ),
+                (
+                    "sourceUrl",
+                    "string",
+                    "可选：出处链接，必须 http(s)；不确定就别填",
+                ),
+                (
+                    "author",
+                    "string",
+                    "可选：原作者，最多 128 字；不确定就别填",
+                ),
+                ("note", "string", "可选：你自己的话，最多 500 字"),
+            ],
+        ),
+        crate::blog::QZONE_POST_TOOL => (
+            "发一条 QQ 空间说说。主人说「发空间 / 发条说说」或你想把此刻发到空间时用。\
+             图片给 imageMessageIds：当前会话里图片消息 id 的数组（最多 9 张）。\
+             正文最多 1000 字。",
+            &["key", "token", "content"][..],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                ("content", "string", "说说正文，最多 1000 字"),
+                (
+                    "imageMessageIds",
+                    "array",
+                    "可选：当前会话里图片消息 id 数组，最多 9 个",
+                ),
+            ],
+        ),
+        crate::blog::QZONE_DELETE_TOOL => (
+            "删掉一条发错的 QQ 空间说说，按发说说时返回的 tid。只在和主人的私聊里可用。",
+            &["key", "token", "tid"][..],
+            vec![
+                ("key", "string", "会话 key，格式 private:QQ号"),
+                ("token", "string", "会话令牌（见唤醒提示中的【会话令牌】）"),
+                ("tid", "string", "要删的说说 tid"),
+            ],
+        ),
+        _ => return None,
+    };
+    Some(schema)
+}
+
 fn schema_of(name: &str) -> Schema {
+    if let Some(schema) = authoring_schema(name) {
+        return schema;
+    }
     if name == CALL_HANGUP_TOOL {
         return (
             "挂断当前 QQ 语音电话。对方说“挂了吧/你挂/挂电话”时调用；调用后通话结束，不要再解释。",
@@ -2705,6 +2846,12 @@ async fn dispatch<Q: QqPort>(
         crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         crate::threat_intel::THREAT_LOOKUP_TOOL => threat_lookup_tool(&args).await,
+        crate::blog::POST_MOMENT_TOOL => blog_post_moment(host, &args).await,
+        crate::blog::UPLOAD_IMAGE_TOOL => blog_upload_image(host, qq, &args).await,
+        crate::blog::CREATE_ARTICLE_TOOL => blog_create_article(host, &args).await,
+        crate::blog::SUBMIT_QUOTE_TOOL => blog_submit_quote(host, &args).await,
+        crate::blog::QZONE_POST_TOOL => qzone_post_moment(host, qq, &args).await,
+        crate::blog::QZONE_DELETE_TOOL => qzone_delete_moment(host, qq, &args).await,
         "ask_user_question" => ask_user(host, qq, &args, now).await,
         "todo_write" => todo_write(host, &args),
         "workshop_open" => workshop_open(host, &args),
@@ -3180,6 +3327,235 @@ fn silent_block(host: &Host) -> Option<ToolOutcome> {
         Some(ToolOutcome::err("二代 AI 已暂停，不能发送"))
     } else {
         None
+    }
+}
+
+/// 创作工具的会话闸门：先过发送鉴权（key + token），再要求**主人私聊**。
+///
+/// 为什么比发送类工具还严：内容一发布就离开会话、进公开页面，删改要走
+/// 博客后台或 QQ 空间，群聊里被诱导一次就是对外事故。
+fn authoring_key(host: &Host, args: &Val) -> Result<String, ToolOutcome> {
+    let key = auth(host, args, true)?;
+    if !host.owner_private(&key) {
+        return Err(ToolOutcome::err(
+            "创作和发布只在和主人的私聊里可用；群聊和其他会话都不行。",
+        ));
+    }
+    if let Some(block) = silent_block(host) {
+        return Err(block);
+    }
+    Ok(key)
+}
+
+fn blog_provider() -> Result<&'static std::sync::Arc<dyn crate::blog::BlogProvider>, ToolOutcome> {
+    crate::blog::provider().ok_or_else(|| ToolOutcome::err(crate::blog::DISABLED_ERROR))
+}
+
+async fn blog_post_moment(host: &Host, args: &Val) -> ToolOutcome {
+    if let Err(error) = authoring_key(host, args) {
+        return error;
+    }
+    let provider = match blog_provider() {
+        Ok(provider) => provider,
+        Err(error) => return error,
+    };
+    let draft = match crate::blog::normalize_moment(args) {
+        Ok(draft) => draft,
+        Err(error) => return ToolOutcome::err(format!("说说没发出去：{error}")),
+    };
+    match provider.post_moment(&draft).await {
+        Ok(receipt) => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("id", receipt.id)
+                .with("url", receipt.url)
+                .with("message", "已发到博客说说。"),
+        ),
+        Err(error) => ToolOutcome::err(format!("说说没发出去：{error}")),
+    }
+}
+
+async fn blog_upload_image<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    let key = match authoring_key(host, args) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
+    let provider = match blog_provider() {
+        Ok(provider) => provider,
+        Err(error) => return error,
+    };
+    let raw = args.get("messageId").to_string_or_empty();
+    let raw = if raw.trim().is_empty() {
+        args.get("seq").to_string_or_empty()
+    } else {
+        raw
+    };
+    let message_ref = raw.trim().to_string();
+    if message_ref.is_empty() {
+        return ToolOutcome::err("要告诉我是哪条图片消息（messageId）");
+    }
+    qq.prefer_tool_image_budget();
+    let image = match image_bytes_for_message(host, qq, &key, &message_ref).await {
+        Ok(image) => image,
+        Err(error) => return ToolOutcome::err(error),
+    };
+    match provider.upload_image(&image).await {
+        Ok(url) => ToolOutcome::ok(Val::obj().with("ok", true).with("url", url)),
+        Err(error) => ToolOutcome::err(format!("图片没传上去：{error}")),
+    }
+}
+
+async fn blog_create_article(host: &Host, args: &Val) -> ToolOutcome {
+    if let Err(error) = authoring_key(host, args) {
+        return error;
+    }
+    let provider = match blog_provider() {
+        Ok(provider) => provider,
+        Err(error) => return error,
+    };
+    let draft = match crate::blog::normalize_article(args) {
+        Ok(draft) => draft,
+        Err(error) => return ToolOutcome::err(format!("文章草稿没建起来：{error}")),
+    };
+    match provider.create_article(&draft).await {
+        Ok(receipt) => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("id", receipt.id)
+                .with("url", receipt.url)
+                .with(
+                    "message",
+                    "文章草稿建好了，交给主人审阅；发布由主人在博客里决定。",
+                ),
+        ),
+        Err(error) => ToolOutcome::err(format!("文章草稿没建起来：{error}")),
+    }
+}
+
+async fn blog_submit_quote(host: &Host, args: &Val) -> ToolOutcome {
+    if let Err(error) = authoring_key(host, args) {
+        return error;
+    }
+    let provider = match blog_provider() {
+        Ok(provider) => provider,
+        Err(error) => return error,
+    };
+    let draft = match crate::blog::normalize_quote(args) {
+        Ok(draft) => draft,
+        Err(error) => return ToolOutcome::err(format!("摘抄没投出去：{error}")),
+    };
+    match provider.submit_quote(&draft).await {
+        Ok(receipt) => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("id", receipt.id)
+                .with("url", receipt.url)
+                .with("message", "摘抄投好了，等主人审核通过。"),
+        ),
+        Err(error) => ToolOutcome::err(format!("摘抄没投出去：{error}")),
+    }
+}
+
+async fn qzone_post_moment<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    let key = match authoring_key(host, args) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
+    let content = match crate::blog::normalize_qzone_content(args) {
+        Ok(content) => content,
+        Err(error) => return ToolOutcome::err(format!("QQ 空间没发出去：{error}")),
+    };
+    let ids = match crate::blog::normalize_qzone_image_ids(args) {
+        Ok(ids) => ids,
+        Err(error) => return ToolOutcome::err(format!("QQ 空间没发出去：{error}")),
+    };
+    let mut images = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        qq.prefer_tool_image_budget();
+        match image_bytes_for_message(host, qq, &key, id).await {
+            Ok(image) => images.push(image),
+            Err(error) => {
+                return ToolOutcome::err(format!("第 {} 张图取不到：{error}", index + 1));
+            }
+        }
+    }
+    match qq.post_qzone(&content, images).await {
+        QzoneResult::Sent { tid } => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("tid", tid)
+                .with("message", "已发到 QQ 空间。"),
+        ),
+        QzoneResult::Unsupported => ToolOutcome::err(
+            "QQ 空间没开启（[qzone] enabled = false），或当前 NapCat 版本不支持 send_qzone_msg。\
+             这轮不要重试，如实告诉主人没发出去。",
+        ),
+        QzoneResult::Failed { error } => ToolOutcome::err(format!("QQ 空间没发出去：{error}")),
+    }
+}
+
+async fn qzone_delete_moment<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolOutcome {
+    if let Err(error) = authoring_key(host, args) {
+        return error;
+    }
+    let tid = args.get("tid").to_string_or_empty().trim().to_string();
+    if tid.is_empty() {
+        return ToolOutcome::err("要删哪条？给我发说说时返回的 tid");
+    }
+    match qq.delete_qzone(&tid).await {
+        QzoneResult::Sent { tid } => ToolOutcome::ok(
+            Val::obj()
+                .with("ok", true)
+                .with("tid", tid)
+                .with("message", "已从 QQ 空间删除。"),
+        ),
+        QzoneResult::Unsupported => ToolOutcome::err(
+            "QQ 空间没开启（[qzone] enabled = false），或当前 NapCat 版本不支持 delete_qzone_msg。",
+        ),
+        QzoneResult::Failed { error } => ToolOutcome::err(format!("删除失败：{error}")),
+    }
+}
+
+/// 从当前会话的一条图片消息里取字节。
+///
+/// 和 `qq_send_image` 的区别：那条优先按 URL 投递、拿不到字节也能发出去；
+/// 这里**必须**拿到字节（要上传/要拼 base64），所以取不到就明确失败。
+async fn image_bytes_for_message<Q: QqPort>(
+    host: &Host,
+    qq: &mut Q,
+    key: &str,
+    message_ref: &str,
+) -> Result<ImageBytes, String> {
+    let media = media_for_id(host, qq, key, message_ref).await;
+    let mut file = String::new();
+    let mut url = String::new();
+    for item in media {
+        let kind = item.get("kind").to_string_or_empty();
+        if !kind.is_empty() && kind != "image" && kind != "sticker" {
+            continue;
+        }
+        let item_file = item.get("file").to_string_or_empty();
+        let item_url = item.get("url").to_string_or_empty();
+        if item_file.trim().is_empty() && item_url.trim().is_empty() {
+            continue;
+        }
+        file = item_file.trim().to_string();
+        url = item_url.trim().to_string();
+        break;
+    }
+    if file.is_empty() && url.is_empty() {
+        return Err("这条消息里没有图片；请确认 messageId 是当前会话里的图片消息".into());
+    }
+    match qq
+        .query(QqQuery::Image {
+            file: (!file.is_empty()).then_some(file),
+            url: (!url.is_empty()).then_some(url),
+        })
+        .await
+    {
+        QqAnswer::Image { mime, base64 } => Ok(ImageBytes { mime, base64 }),
+        QqAnswer::Error(error) => Err(format!("取不到图片数据：{error}")),
+        _ => Err("取不到图片数据（链接可能已过期）".into()),
     }
 }
 
@@ -9195,6 +9571,91 @@ mod tests {
                 .contains("不是"),
             "{:?}",
             outcome.value
+        );
+    }
+
+    /// 创作工具必须出现在模型看到的工具清单里；漏一个，模型就调不到。
+    #[test]
+    fn authoring_tools_are_offered_to_the_model() {
+        let specs = super::tool_specs();
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| {
+                spec.get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(|name| name.as_str())
+            })
+            .collect();
+        for name in crate::blog::BLOG_TOOLS
+            .iter()
+            .chain(crate::blog::QZONE_TOOLS.iter())
+        {
+            assert!(names.contains(name), "{name} 没出现在 tool_specs 里");
+        }
+    }
+
+    /// 变异：把 `authoring_key` 里的 `owner_private` 门槛去掉 ⇒ 这条红。
+    /// 创作会直接发到公开页面，群聊里被诱导一次就是对外事故。
+    #[tokio::test]
+    async fn authoring_tools_are_refused_outside_the_owner_private_chat() {
+        let mut host = owner_host();
+        let mut stranger = crate::social::new_conversation(&host.pack.clone());
+        stranger.set("agentToken", Val::str("stranger-token"));
+        host.conversations.insert("private:8".into(), stranger);
+        let mut port = MapPort::default();
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            crate::blog::POST_MOMENT_TOOL,
+            &serde_json::json!({
+                "key": "private:8",
+                "token": "stranger-token",
+                "content": "今天成都下雨了"
+            }),
+            0.0,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        // 断言到**闸门本身的那句话**，而不是泛泛的「主人」：没装后端时的错误里
+        // 也有「如实告诉主人」，只匹配「主人」会让这条测试在变异下也绿。
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("只在和主人的私聊里可用"),
+            "{:?}",
+            out.value
+        );
+    }
+
+    /// 群聊里同样拒绝：token 对也不行。
+    #[tokio::test]
+    async fn authoring_tools_are_refused_in_groups() {
+        let mut host = owner_host();
+        let mut group = crate::social::new_conversation(&host.pack.clone());
+        group.set("agentToken", Val::str("group-token"));
+        host.conversations.insert("group:42".into(), group);
+        let mut port = MapPort::default();
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            crate::blog::QZONE_POST_TOOL,
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "group-token",
+                "content": "今天下雨"
+            }),
+            0.0,
+        )
+        .await;
+        assert!(out.is_error, "{:?}", out.value);
+        assert!(
+            out.value
+                .get("error")
+                .to_string_or_empty()
+                .contains("只在和主人的私聊里可用"),
+            "{:?}",
+            out.value
         );
     }
 

@@ -150,6 +150,7 @@ pub fn is_allowed(name: &str) -> bool {
         || name == crate::plan::PLAN_TOOL
         || crate::mc::is_mc_tool(name)
         || crate::spark::is_spark_tool(name)
+        || crate::blog::is_authoring_tool(name)
 }
 
 pub fn offered_in_schema(name: &str) -> bool {
@@ -170,6 +171,7 @@ pub fn offered_in_schema(name: &str) -> bool {
         || name == crate::search::WEB_SEARCH_TOOL
         || name == crate::search::WEB_FETCH_TOOL
         || name == crate::threat_intel::THREAT_LOOKUP_TOOL
+        || crate::blog::is_authoring_tool(name)
         || crate::mc::is_mc_tool(name)
     {
         return true;
@@ -237,6 +239,23 @@ mod tests {
         assert!(!is_qq_tool(crate::threat_intel::THREAT_LOOKUP_TOOL));
         assert!(is_allowed(crate::threat_intel::THREAT_LOOKUP_TOOL));
         assert!(offered_in_schema(crate::threat_intel::THREAT_LOOKUP_TOOL));
+    }
+
+    #[test]
+    fn authoring_tools_are_allowed_and_offered() {
+        // 漏一个名字，模型就调不到；漏 allowlist 那一行则 schema 里有、执行时
+        // 被 fail-closed 拒掉，症状更隐蔽。两组名字都盯一遍。
+        for name in crate::blog::BLOG_TOOLS
+            .iter()
+            .chain(crate::blog::QZONE_TOOLS.iter())
+        {
+            assert!(is_allowed(name), "{name} 必须在白名单里");
+            assert!(offered_in_schema(name), "{name} 必须出现在 schema 里");
+            assert!(
+                !is_qq_tool(name),
+                "{name} 是 kovi 扩展，不是 surfcore 的 40 个 qq_*"
+            );
+        }
     }
 
     #[test]

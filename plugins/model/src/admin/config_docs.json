@@ -28,6 +28,35 @@
       "doc": "登录 Token 所在的环境变量名。为空时回退到 token 字段。",
       "hint": "登录 Token 所在的环境变量名（推荐放在 .env 里）。"
     },
+    "blog.base_url": {
+      "doc": "站点根地址，例如 `https://yunshen.life`（不要带末尾斜杠）。",
+      "hint": "站点根地址（不要带末尾斜杠）。只接受 http(s)。"
+    },
+    "blog.enabled": {
+      "doc": "是否安装博客后端。关闭时 `blog_*` 工具仍在 schema 里，调用会明确报「没开启」。"
+    },
+    "blog.max_articles_per_day": {
+      "doc": "每天最多建几篇草稿。"
+    },
+    "blog.max_images": {
+      "doc": "一条内容最多几张图（与博客说说九宫格上限一致）。",
+      "hint": "一条内容最多几张图（博客说说上限是 9）。"
+    },
+    "blog.max_moments_per_day": {
+      "doc": "每天最多发几条说说。",
+      "hint": "每日额度；0 = 不许发这一类。上限夹到 20，防止抄错配置变成刷屏。"
+    },
+    "blog.max_quotes_per_day": {
+      "doc": "每天最多投几条摘抄。"
+    },
+    "blog.request_timeout_ms": {
+      "doc": "单次 HTTP 超时。",
+      "hint": "单次 HTTP 超时（毫秒），夹在 1000–60000 之间。"
+    },
+    "blog.token_env": {
+      "doc": "创作令牌所在的环境变量名。令牌值不写进配置文件。",
+      "hint": "创作令牌所在的环境变量名。"
+    },
     "identity.owner_person_id": {
       "doc": "Canonical Yunxi owner. External platform identities are only a host routing detail and are used as a fallback while this remains unset."
     },
@@ -180,6 +209,17 @@
       "doc": "目录重扫间隔（秒）。把新表情丢进目录后最多等这么久就能用，不必重启。",
       "hint": "目录重扫间隔（秒）：把新表情丢进目录后最多等这么久就能用。"
     },
+    "qzone.enabled": {
+      "doc": "是否允许发 QQ 空间说说。"
+    },
+    "qzone.max_per_day": {
+      "doc": "每天最多发几条。",
+      "hint": "每天最多发几条；0 = 不许发。"
+    },
+    "qzone.ugc_right": {
+      "doc": "查看权限：1 所有人 / 4 好友 / 16 部分好友 / 64 仅自己 / 128 部分好友不可见。 机器人侧只支持 1、4、64（16/128 需要 `target_uins`，这里没有名单可填）。",
+      "hint": "查看权限：1 所有人 / 4 好友 / 16 部分好友 / 64 仅自己 / 128 部分好友不可见。 机器人侧只支持 1、4、64（16/128 需要 target_uins 名单，这里没有可填的地方）。"
+    },
     "server_config.actor_authorization": {
       "doc": "可选的自定义请求头 x-openai-actor-authorization",
       "secret": true
@@ -309,11 +349,13 @@
   ],
   "sections": {
     "admin": "管理后台配置结构体 默认只监听回环地址并要求 Token 登录：后台能改全部配置、能读全部记忆， 等同于机器人本身的控制面，因此默认不接受远程连接。确实需要跨主机访问 时应显式打开 `allow_non_loopback`，并且只暴露在受控私网 / VPN / 反向代理 之后。",
+    "blog": "`[blog]`：主人的博客（yunshen.life）创作后端。",
     "douyin_spark": "── 抖音续火花（浏览器 sidecar）────────────────────────────────────────── 每天晚上替给主人和几个熟人各发一条私信，把抖音的「火花」续上。 依赖机器人同一台机器上运行的 douyin-spark-agent（Python + Playwright）， 它只监听回环地址，用 token 做认证。默认关闭：sidecar 没跑时打开，只会 让每天的续火花任务在日志里报连接失败，不影响 QQ 这边。 权限：`dy_spark_status` 与 `dy_spark_send` 都只在主人私聊可用——发送会以 主人自己的抖音账号发出，不能让群里任何人触发。",
     "minecraft": "── Minecraft 具身后端（mineflayer sidecar）────────────────────────────── 让芸汐以真实玩家身份进服：查看状态、说话、移动、采集。 依赖机器人同一台机器上运行的 mc-agent（Node + mineflayer），它只监听回环 地址，用 token 做认证。默认关闭：sidecar 没跑时打开，只会让每次工具调用 返回连接错误。 权限：`mc_bot_status`（只读）在所有允许会话可用；其余工具（说话、移动、 采集、停止）只在主人私聊可用。",
     "model.intrinsic": "保留旧本地模型配置的往返兼容；图片额度仍供现用外部模型链路使用。",
     "qq_call": "自带 Web 管理后台：一个页面看全部参数、在线改配置，并按 Hindsight 的方式 浏览长期记忆、情节、人物与未完结线索。登录必须带 Token。 生产部署里 current/ 是只读发布目录，网页上的改动会写到运行时目录的 bot.conf.override.toml（可写、跨发布保留），由它覆盖这里的同名参数。",
     "qq_sticker": "芸汐发表情包用的自有素材库配置。 素材只来自这里配的目录——她不会把聊天里别人的表情存下来再发出去。目录里的 每个图片文件就是一张可用表情包，文件名（去掉扩展名）就是它的标签，例如 `无语又想笑.gif` 的标签是 `无语又想笑`；`开心-1.png`、`开心-2.png` 这类 带编号的名字会归到同一个标签 `开心` 下。 默认关闭。打开后她才能在回复里带表情包；关掉时提示词里根本不会出现这个 出口，模型不知道自己有一个当下用不了的能力。",
+    "qzone": "`[qzone]`：QQ 空间说说（NapCat `send_qzone_msg`）。",
     "server_config": "服务器配置结构体 包含连接AI模型服务器所需的配置信息",
     "threat_intel": "`threat_lookup` 的宿主配置。"
   }

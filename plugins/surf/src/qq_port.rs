@@ -106,6 +106,34 @@ pub enum DeliverResult {
     Failed { error: String },
 }
 
+/// QQ 空间一条操作的结果。
+///
+/// 和 [`DeliverResult`] 分开：说说的回执是 `tid`（字符串）而不是消息号；
+/// 而且它跟会话消息队列无关——不走发送闸门、不占会话的发送额度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QzoneResult {
+    /// 端口不支持（没开 `[qzone]`，或 NapCat 版本没有这个扩展接口）。
+    Unsupported,
+    Sent {
+        tid: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl QzoneResult {
+    pub fn sent(tid: impl Into<String>) -> Self {
+        Self::Sent { tid: tid.into() }
+    }
+
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self::Failed {
+            error: error.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum QqAnswer {
     /// The adapter has no answer (timeout, unsupported action, empty).
@@ -160,6 +188,24 @@ pub trait QqPort: Send {
     /// 实现写死了一对一（`KCHATTYPEC2C`），别对它抱希望。
     fn show_typing<'a>(&'a mut self, _user_id: i64) -> BoxFuture<'a, ()> {
         Box::pin(async {})
+    }
+
+    /// 发一条 QQ 空间说说。
+    ///
+    /// 图片用 [`ImageBytes`] 传字节；端口负责加 `base64://` 前缀——NapCat 的
+    /// `send_qzone_msg` 认这个 scheme，会自己上传到空间相册并拼 richval。
+    /// 默认端口没有这个能力，返回 [`QzoneResult::Unsupported`]。
+    fn post_qzone<'a>(
+        &'a mut self,
+        _content: &'a str,
+        _images: Vec<ImageBytes>,
+    ) -> BoxFuture<'a, QzoneResult> {
+        Box::pin(async { QzoneResult::Unsupported })
+    }
+
+    /// 删一条 QQ 空间说说（按 `tid`）。默认端口不支持。
+    fn delete_qzone<'a>(&'a mut self, _tid: &'a str) -> BoxFuture<'a, QzoneResult> {
+        Box::pin(async { QzoneResult::Unsupported })
     }
 
     /// Spend later [`QqQuery::Image`] fetches from the on-demand tool pool

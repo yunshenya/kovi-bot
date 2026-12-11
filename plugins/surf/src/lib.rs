@@ -13,6 +13,7 @@
 pub mod admin_identity;
 pub mod agent;
 pub mod allowlist;
+pub mod blog;
 pub mod chat_turns;
 pub mod closure;
 pub mod config_stamps;

@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use tracing::info;
 
 mod admin;
+mod blog;
 mod cognitive_model;
 mod douyin_spark;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
@@ -35,6 +36,7 @@ mod threat_intel;
 mod traffic;
 
 pub use admin::AdminConfig;
+pub use blog::{BlogConfig, QzoneConfig};
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use douyin_spark::DouyinSparkConfig;
 pub use identity::IdentityConfig;
@@ -109,6 +111,10 @@ pub struct ModelConfig {
     plans: PlansConfig,
     /// 公开安全情报查询（默认关闭；凭据只从环境变量读）。
     threat_intel: ThreatIntelConfig,
+    /// 博客创作（工具 `blog_*`）。默认关闭；令牌只从环境变量读。
+    blog: BlogConfig,
+    /// QQ 空间说说（工具 `qzone_*`）。默认关闭；走 NapCat 的 `send_qzone_msg`。
+    qzone: QzoneConfig,
 }
 
 impl ModelConfig {
@@ -220,6 +226,16 @@ impl ModelConfig {
     /// 公开安全情报查询（`threat_lookup`）。
     pub fn threat_intel(&self) -> &ThreatIntelConfig {
         &self.threat_intel
+    }
+
+    /// 博客创作（`blog_*`）。
+    pub fn blog(&self) -> &BlogConfig {
+        &self.blog
+    }
+
+    /// QQ 空间说说（`qzone_*`）。
+    pub fn qzone(&self) -> &QzoneConfig {
+        &self.qzone
     }
 
     fn create_default_config_file(config_path: &Path) -> anyhow::Result<()> {
