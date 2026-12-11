@@ -19,6 +19,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::PgPool;
 use std::fmt::Write as _;
 use uuid::Uuid;
@@ -139,7 +140,7 @@ pub(super) async fn append(
     }
     // 语句要先落成一个变量：`query(&String)` 借的是这个 `String` 的命。
     let sql = insert_statement(event.records.len());
-    let mut statement = query(&sql)
+    let mut statement = query(AssertSqlSafe(sql))
         .bind(event.occurred_at)
         .bind(event.scope_kind.clone())
         .bind(event.scope_id)

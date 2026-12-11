@@ -112,15 +112,15 @@ turn_reclaim_secs = 0
 turn_deadline_secs = 1
 max_input_chars = 0
 "#;
-        let config: TrafficConfig = toml_edit::de::from_str(source).unwrap();
+        let config: TrafficConfig = kovi::toml::from_str(source).unwrap();
         assert!(
             config.validate().is_ok(),
             "退役机制的旧范围校验不能阻止现有配置加载"
         );
 
-        let serialized = toml_edit::ser::to_string(&config).unwrap();
-        let restored: serde_json::Value = toml_edit::de::from_str(&serialized).unwrap();
-        let original: serde_json::Value = toml_edit::de::from_str(source).unwrap();
+        let serialized = kovi::toml::to_string(&config).unwrap();
+        let restored: serde_json::Value = kovi::toml::from_str(&serialized).unwrap();
+        let original: serde_json::Value = kovi::toml::from_str(source).unwrap();
         for (field, expected) in original.as_object().unwrap() {
             assert_eq!(
                 restored.get(field),
@@ -148,7 +148,7 @@ max_input_chars = 0
         for (field, accepted, rejected) in cases {
             for value in accepted {
                 let config: TrafficConfig =
-                    toml_edit::de::from_str(&format!("{field} = {value}")).unwrap();
+                    kovi::toml::from_str(&format!("{field} = {value}")).unwrap();
                 assert!(
                     config.validate().is_ok(),
                     "有效边界 {field}={value} 必须接受"
@@ -156,7 +156,7 @@ max_input_chars = 0
             }
             for value in rejected {
                 let config: TrafficConfig =
-                    toml_edit::de::from_str(&format!("{field} = {value}")).unwrap();
+                    kovi::toml::from_str(&format!("{field} = {value}")).unwrap();
                 assert!(
                     config.validate().is_err(),
                     "无效模型资源边界 {field}={value} 必须拒绝"

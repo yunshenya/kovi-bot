@@ -851,7 +851,7 @@ pub fn replace_first(re: &fancy_regex::Regex, s: &str, replacement: &str) -> Str
 pub fn replace_all_with(
     re: &fancy_regex::Regex,
     s: &str,
-    mut f: impl FnMut(&fancy_regex::Captures) -> String,
+    mut f: impl FnMut(&fancy_regex::Captures<'_, str>) -> String,
 ) -> String {
     let mut out = String::new();
     let mut last = 0;

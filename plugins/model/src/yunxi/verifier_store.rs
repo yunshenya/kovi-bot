@@ -25,6 +25,7 @@
 
 use chrono::DateTime;
 use sqlx_core::query::query;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::PgPool;
 use yunxi_core::verifier::{Verdict, VerifierKind, VerifierSpec};
 
@@ -87,7 +88,7 @@ pub(super) const INDEXES: [&str; 2] = [
 
 /// 建表（幂等）。
 pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
-    query(&ddl()).execute(pool).await?;
+    query(AssertSqlSafe(ddl())).execute(pool).await?;
     // 老库补列与约束：`CREATE TABLE IF NOT EXISTS` 不会改动已存在的表。
     for statement in COLUMN_MIGRATIONS {
         query(statement).execute(pool).await?;
@@ -135,11 +136,11 @@ pub(super) async fn append_run(
                 reason: verdict.reason().map(str::to_owned),
             });
         }
-        let outcome = query(&format!(
+        let outcome = query(AssertSqlSafe(format!(
             "INSERT INTO {TABLE} (
                 occurred_at, run_id, verifier, kind, verdict, cause, reason, checks
              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
-        ))
+        )))
         .bind(occurred_at)
         .bind(run_id)
         .bind(spec.name().to_owned())

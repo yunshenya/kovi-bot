@@ -364,10 +364,13 @@ pub fn unknown_keys_in_source(source: &str) -> Vec<String> {
         return Vec::new();
     };
     // 类型/取值不合法也由调用方报，这里不重复判。
-    let Ok(config) = toml_edit::de::from_str::<ModelConfig>(source) else {
+    let Ok(config) = toml::from_str::<ModelConfig>(source) else {
         return Vec::new();
     };
-    let Ok(round_trip) = toml_edit::ser::to_document(&config) else {
+    let Some(round_trip) = toml::to_string(&config)
+        .ok()
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+    else {
         return Vec::new();
     };
     let mut present = HashSet::new();

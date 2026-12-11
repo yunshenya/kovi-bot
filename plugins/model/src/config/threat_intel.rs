@@ -95,7 +95,7 @@ mod tests {
     /// 否则升级后老配置会直接加载失败。
     #[test]
     fn missing_section_deserializes_to_default() {
-        let config: ThreatIntelConfig = toml_edit::de::from_str("").unwrap();
+        let config: ThreatIntelConfig = kovi::toml::from_str("").unwrap();
         assert_eq!(config, ThreatIntelConfig::default());
     }
 }
