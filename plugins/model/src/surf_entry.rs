@@ -627,6 +627,14 @@ async fn drive_chain(
                 crate::config::get().server_config().supports_vision();
             let mut port = KoviPort::new(Arc::clone(&bot));
             let now = now_ms();
+            // 游戏事件 / tick 进来时，主人私聊可能还没被后台 tick 载入（重启后头几秒，
+            // 或库里那行缺 wakeConfig、水合主动跳过）。对着空内存跑回合，`begin_run`
+            // 什么也不做、令牌鉴权放行后工具里的 `conversations.get(..).unwrap()`
+            // 会 panic；所以先载入，载不进来就跳过这一轮。
+            if !session.ensure_conversation_loaded(&key, now).await {
+                warn!("[surf] {key} 会话载入失败，跳过这一轮（库里那行保持原样）");
+                return first;
+            }
             let busy = session.host.conversations.get(&key).is_some_and(|st| {
                 st.get("agentBusy").is_true() || st.get("pendingWait").is_object()
             });
@@ -1028,9 +1036,11 @@ pub(crate) async fn run_call_turn(
             session.host.cfg.instant_outbound = true;
             session.host.cfg.attach_inbound_images = false;
             let now = now_ms();
-            if !session.host.conversations.contains_key(&key) {
-                let conversation = surf::social::new_conversation(&session.host.pack);
-                session.host.conversations.insert(key.clone(), conversation);
+            // 不能直接新建空白会话：重启后这个私聊可能还没载入，空白状态一落库
+            // 就把库里的历史盖掉（与 2026-11-06 早安那次同形）。库里没有才新建。
+            if !session.ensure_conversation_loaded(&key, now).await {
+                warn!("[qq_call] {key} 会话载入失败，跳过这一轮电话回合");
+                return None;
             }
             let is_owner = session.host.cfg.owner_qq.trim() == peer.to_string();
             let (recent, unread) = surf::social::limits();

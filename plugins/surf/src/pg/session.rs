@@ -645,8 +645,19 @@ impl Session {
         Ok(outcome)
     }
 
+    /// 回合落库：**只写、不删**。
+    ///
+    /// [`Self::flush_key`] 把"内存里没有这个会话"当成 `/reset`，会删掉库里那一行
+    /// 和初始提示词——那是入站 `/reset` 的语义，由 [`Self::handle`] 自己落库。回合这边
+    /// 遇到"内存里没有"只可能是两种情况：会话从没载入过（重启后游戏事件抢在后台
+    /// 水合之前进来，2026-12-11 评审发现），或者回合中途被入站 `/reset` 清掉、库里
+    /// 已经删过。两种都不该在这里再删一次。
     pub async fn flush_agent(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
-        self.flush_key(key).await?;
+        if self.host.conversations.contains_key(key) {
+            self.flush_key(key).await?;
+        } else {
+            tracing::warn!("surf: 回合落库时会话 {key} 不在内存里，跳过会话写入（不删除库里的行）");
+        }
         self.flush_side().await?;
         if self.host.slang_dirty {
             save_slang(&self.pool, &self.host.slang_entries).await?;

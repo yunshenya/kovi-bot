@@ -237,6 +237,72 @@ async fn postgres_turn_reloads_and_exports() {
     db.drop_schema().await;
 }
 
+/// 2026-12-11 评审：重启后、后台水合之前，游戏事件对主人私聊跑了一个回合；
+/// 会话不在内存里，回合落库走 `flush_key` 的 `/reset` 分支，把库里那一行和
+/// 初始提示词一起删了。回合落库只能写、不能删。
+///
+/// 变异：把 `flush_agent` 的 `contains_key` 判断去掉（无条件 `flush_key`）⇒ 两条断言都红。
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_flush_never_deletes_a_conversation_it_has_not_loaded() {
+    let Some(db) = common::test_db("p4_agent_flush").await else {
+        return;
+    };
+    let now = 1_793_000_000_000.0;
+    let key = "private:10001";
+
+    let mut before = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.9])),
+    )
+    .await
+    .expect("open");
+    before.host.cfg.owner_qq = "10001".into();
+    let mut stored = new_conversation(&before.host.pack);
+    stored.set("lastIncomingAt", Val::Num(now - 60_000.0));
+    before.host.conversations.insert(key.into(), stored);
+    before.flush_conversation(key).await.expect("seed");
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(
+        "INSERT INTO surf_initial_prompts (key, text) VALUES ($1, $2)",
+    )
+    .bind(key)
+    .bind("主人私聊的初始提示词")
+    .execute(&db.pool)
+    .await
+    .expect("seed initial prompt");
+    drop(before);
+
+    // 重启：会话表是空的，游戏事件回合结束就落库。
+    let mut restarted = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.9])),
+    )
+    .await
+    .expect("open");
+    restarted.host.cfg.owner_qq = "10001".into();
+    assert!(!restarted.host.conversations.contains_key(key));
+    restarted.flush_agent(key).await.expect("agent flush");
+
+    let conversations: i64 = sqlx_core::query_scalar::query_scalar(
+        "SELECT count(*) FROM surf_conversations WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count conversations");
+    assert_eq!(conversations, 1, "回合落库不得删掉没载入的会话");
+    let prompts: i64 = sqlx_core::query_scalar::query_scalar(
+        "SELECT count(*) FROM surf_initial_prompts WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count prompts");
+    assert_eq!(prompts, 1, "回合落库不得删掉没载入会话的初始提示词");
+    db.drop_schema().await;
+}
+
 /// 2026-11-06 线上：重启后 08:00 的早安在 host 里新建了空白私聊，回合结束
 /// 一 flush，`surf_conversations.runtime` 里前一晚的记录就被覆盖了。
 /// 后台 tick 必须先载入再规划。

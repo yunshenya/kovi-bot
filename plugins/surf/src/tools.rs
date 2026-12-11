@@ -2964,13 +2964,15 @@ fn auth(host: &Host, args: &Val, send: bool) -> Result<String, ToolOutcome> {
             "agent token 无效"
         }));
     }
+    // 会话必须在内存里：下游二十多处工具直接 `conversations.get(&key).unwrap()`。
+    // 事件令牌分支以前在这一步之前就放行，主人私聊没载入时会一路 panic 到工具里。
+    let Some(st) = host.conversations.get(&key) else {
+        return Err(ToolOutcome::err("agent token 无效"));
+    };
     // 游戏事件注入：进程内事件令牌 + owner 私聊 + engine live。
     if host.owner_private(&key) && token == crate::mc::event_token() && host.engine_live() {
         return Ok(key);
     }
-    let Some(st) = host.conversations.get(&key) else {
-        return Err(ToolOutcome::err("agent token 无效"));
-    };
     if st.get("agentToken").to_string_or_empty() != token {
         return Err(ToolOutcome::err("agent token 无效"));
     }
@@ -9672,6 +9674,30 @@ mod tests {
         owner.set("agentToken", Val::str("owner-token"));
         host.conversations.insert("private:7".into(), owner);
         host
+    }
+
+    /// 事件令牌只在主人私聊**已经在内存里**时放行。2026-12-11 评审：这一支以前
+    /// 排在"会话是否存在"之前，主人私聊没载入时直接 `Ok(key)`，下游工具里
+    /// `conversations.get(&key).unwrap()` 就会 panic。
+    ///
+    /// 变异：把事件令牌分支挪回"会话是否存在"之前 ⇒ 第二段返回 `Ok` ⇒ 红。
+    #[test]
+    fn event_token_needs_the_owner_conversation_in_memory() {
+        let mut host = owner_host();
+        let args = Val::obj()
+            .with("key", "private:7")
+            .with("token", crate::mc::event_token());
+        assert_eq!(
+            super::auth(&host, &args, false).ok().as_deref(),
+            Some("private:7"),
+            "会话在内存里时，事件令牌照常放行"
+        );
+        host.conversations.remove("private:7");
+        let denied = super::auth(&host, &args, false);
+        assert!(
+            denied.is_err(),
+            "会话不在内存里时事件令牌不得放行，否则下游 unwrap 会 panic"
+        );
     }
 
     fn happy_sticker() -> Val {
