@@ -141,20 +141,26 @@ fn format_time(time: SystemTime) -> String {
 /// HTTP 服务，没有一个共同的 owner 可以传；而这一份本来就是**诊断读数**（丢了不影响
 /// 任何行为），所以不值得为它引入共享句柄或落库。
 pub(crate) struct SystemMonitor {
-    system: std::sync::Mutex<sysinfo::System>,
+    /// `None`：本平台起不了 sysinfo（0.40 起 `System::new_all` 会报错），读数照"暂时不可用"回。
+    system: std::sync::Mutex<Option<sysinfo::System>>,
 }
 
 impl SystemMonitor {
     pub(crate) fn new() -> Self {
-        let mut system = sysinfo::System::new_all();
-        system.refresh_all();
+        let system = sysinfo::System::new_all().ok().map(|mut system| {
+            system.refresh_all();
+            system
+        });
         Self {
             system: std::sync::Mutex::new(system),
         }
     }
 
     fn snapshot(&self) -> Value {
-        let Ok(mut system) = self.system.lock() else {
+        let Ok(mut guard) = self.system.lock() else {
+            return json!({ "error": "系统信息暂时不可用" });
+        };
+        let Some(system) = guard.as_mut() else {
             return json!({ "error": "系统信息暂时不可用" });
         };
         system.refresh_cpu_all();
@@ -171,16 +177,16 @@ impl SystemMonitor {
 
         json!({
             "host": {
-                "os": sysinfo::System::long_os_version().unwrap_or_else(|| "未知".to_string()),
-                "kernel": sysinfo::System::kernel_version().unwrap_or_else(|| "未知".to_string()),
+                "os": sysinfo::System::long_os_version().unwrap_or_else(|_| "未知".to_string()),
+                "kernel": sysinfo::System::kernel_version().unwrap_or_else(|_| "未知".to_string()),
                 "arch": sysinfo::System::cpu_arch(),
-                "hostname": sysinfo::System::host_name().unwrap_or_else(|| "未知".to_string()),
-                "uptime_secs": sysinfo::System::uptime(),
+                "hostname": sysinfo::System::host_name().unwrap_or_else(|_| "未知".to_string()),
+                "uptime_secs": sysinfo::System::uptime().unwrap_or_default(),
             },
             "cpu": {
                 "brand": cpu.map(|cpu| cpu.brand().trim().to_string()).unwrap_or_default(),
                 "cores": system.cpus().len(),
-                "physical_cores": sysinfo::System::physical_core_count(),
+                "physical_cores": sysinfo::System::physical_core_count().ok(),
                 "frequency_mhz": cpu.map(sysinfo::Cpu::frequency).unwrap_or_default(),
                 "usage_percent": f64::from(system.global_cpu_usage()),
                 "process_percent": process.map(|process| f64::from(process.cpu_usage())),
@@ -210,8 +216,8 @@ impl SystemMonitor {
         // 分档去重：同一个文件系统的两种视角会撞在一起，真不同的盘不会。
         let mut seen: std::collections::BTreeSet<(u64, i64)> = std::collections::BTreeSet::new();
         let disks: Vec<Value> = disks
-            .list()
             .iter()
+            .flat_map(|disks| disks.iter())
             // 只报真实挂载点，跳过容器/临时文件系统那一堆噪音。
             .filter(|disk| {
                 let mount = disk.mount_point().to_string_lossy();
@@ -246,13 +252,13 @@ impl SystemMonitor {
 
         let networks = sysinfo::Networks::new_with_refreshed_list();
         let received: u64 = networks
-            .list()
-            .values()
+            .iter()
+            .flat_map(|networks| networks.values())
             .map(sysinfo::NetworkData::total_received)
             .sum();
         let transmitted: u64 = networks
-            .list()
-            .values()
+            .iter()
+            .flat_map(|networks| networks.values())
             .map(sysinfo::NetworkData::total_transmitted)
             .sum();
 

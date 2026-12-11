@@ -11,6 +11,11 @@ updates:
     groups:
       rust-dependencies:
         patterns: ["*"]
+    ignore:
+      # kovi 0.13 是框架重写（OneBot 拆进单独的 kovi-onebot 驱动、ID 不再是 i64），
+      # 要单独迁移；在那之前别让它把整组依赖 PR 拖红（2026-12-06 起就是这样）。
+      - dependency-name: kovi
+        versions: [">= 0.13"]
 
   - package-ecosystem: github-actions
     directory: /

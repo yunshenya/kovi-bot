@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_core::types::Json;
 use sqlx_postgres::PgPool;
 
@@ -40,8 +41,11 @@ fn known_status(status: &str) -> bool {
 }
 
 pub async fn load(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
+    // Only the compile-time `COLUMNS` constant is spliced in; no runtime input.
     let sql = format!("SELECT {COLUMNS} FROM surf_plans ORDER BY updated_at DESC LIMIT 1000");
-    let rows = sqlx_core::query::query(&sql).fetch_all(pool).await?;
+    let rows = sqlx_core::query::query(AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await?;
     let mut plans = Vec::with_capacity(rows.len());
     for row in rows {
         let status: String = row.try_get("status")?;

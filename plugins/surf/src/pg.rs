@@ -17,6 +17,7 @@ pub mod stamps;
 use std::borrow::Cow;
 
 use sqlx_core::migrate::{Migration, MigrationType, Migrator};
+use sqlx_core::sql_str::SqlSafeStr;
 use sqlx_postgres::{PgPool, PgPoolOptions};
 
 pub use memory::PgMemoryCardStore;
@@ -81,26 +82,25 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
 ];
 
 /// The sqlx migrator for surf's own tables.
+///
+/// sqlx's defaults are what production has always run with: bookkeeping in
+/// `_sqlx_migrations`, advisory lock held, missing migrations are an error,
+/// each migration in its own transaction. A test pins them.
 pub fn migrator() -> Migrator {
-    Migrator {
-        migrations: Cow::Owned(
-            MIGRATIONS
-                .iter()
-                .map(|(version, description, sql)| {
-                    Migration::new(
-                        *version,
-                        Cow::Borrowed(*description),
-                        MigrationType::Simple,
-                        Cow::Borrowed(*sql),
-                        false,
-                    )
-                })
-                .collect(),
-        ),
-        ignore_missing: false,
-        locking: true,
-        no_tx: false,
-    }
+    Migrator::with_migrations(
+        MIGRATIONS
+            .iter()
+            .map(|(version, description, sql)| {
+                Migration::new(
+                    *version,
+                    Cow::Borrowed(*description),
+                    MigrationType::Simple,
+                    sql.into_sql_str(),
+                    false,
+                )
+            })
+            .collect(),
+    )
 }
 
 /// Apply all pending surf migrations.
@@ -116,6 +116,42 @@ pub async fn connect(url: &str) -> Result<PgPool, sqlx_core::Error> {
 #[cfg(test)]
 mod tests {
     use super::MIGRATIONS;
+    use sqlx_core::migrate::MigrationType;
+
+    /// The live database's `_sqlx_migrations` was written by sqlx 0.8. sqlx 0.9
+    /// changed how a `Migrator` is built, so pin what that bookkeeping relies on:
+    /// same table, advisory lock held, one transaction per migration, missing
+    /// migrations rejected, and the SHA-384 checksums already stored there.
+    /// If any of these moves, `migrate()` would re-run or refuse the applied
+    /// migrations on the live database.
+    #[test]
+    fn migrator_matches_the_bookkeeping_already_in_production() {
+        let migrator = super::migrator();
+        assert_eq!(migrator.table_name, "_sqlx_migrations");
+        assert!(migrator.create_schemas.is_empty());
+        assert!(migrator.locking);
+        assert!(!migrator.ignore_missing);
+        assert!(!migrator.no_tx);
+
+        let versions: Vec<i64> = migrator.iter().map(|m| m.version).collect();
+        let expected: Vec<i64> = MIGRATIONS.iter().map(|(v, _, _)| *v).collect();
+        assert_eq!(versions, expected);
+        assert!(
+            migrator
+                .iter()
+                .all(|m| !m.no_tx && m.migration_type == MigrationType::Simple)
+        );
+
+        // `shasum -a 384 migrations/20261103000001_surf_initial.sql`: what the
+        // live `_sqlx_migrations.checksum` holds for the first migration.
+        let first = migrator.iter().next().expect("first migration");
+        let hex: String = first.checksum.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "90fb0ea543a065f799711b7741196497806308d395a7c4b2b152f893513161cd\
+             6558d058714c10dfdc0fbbf26cc9dfed"
+        );
+    }
 
     #[test]
     fn every_migration_file_is_embedded_in_order() {

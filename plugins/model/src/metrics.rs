@@ -16,6 +16,7 @@ use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use serde_json::{Value, json};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::PgPool;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -189,7 +190,7 @@ pub(crate) fn approx_tokens(text: &str) -> u64 {
 /// 建表（幂等）。
 pub(crate) async fn ensure_schema() -> anyhow::Result<()> {
     let pool = pool()?;
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {TABLE} (
              day DATE NOT NULL,
              metric TEXT NOT NULL CHECK (octet_length(metric) BETWEEN 1 AND 64),
@@ -197,7 +198,7 @@ pub(crate) async fn ensure_schema() -> anyhow::Result<()> {
              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
              PRIMARY KEY (day, metric)
          )"
-    ))
+    )))
     .execute(pool)
     .await?;
     Ok(())
@@ -228,11 +229,11 @@ pub(crate) async fn flush() {
     };
 
     for (day, metric, amount) in pending {
-        let result = query(&format!(
+        let result = query(AssertSqlSafe(format!(
             "INSERT INTO {TABLE} (day, metric, amount) VALUES ($1, $2, $3)
              ON CONFLICT (day, metric) DO UPDATE
              SET amount = {TABLE}.amount + EXCLUDED.amount, updated_at = NOW()"
-        ))
+        )))
         .bind(day)
         .bind(metric)
         .bind(amount)
@@ -249,7 +250,7 @@ pub(crate) async fn flush() {
 
     // 顺手清理过期历史；一天最多删一次，代价可以忽略。
     let cutoff = business_day() - ChronoDuration::days(RETENTION_DAYS);
-    let _ = query(&format!("DELETE FROM {TABLE} WHERE day < $1"))
+    let _ = query(AssertSqlSafe(format!("DELETE FROM {TABLE} WHERE day < $1")))
         .bind(cutoff)
         .execute(pool)
         .await;
@@ -293,9 +294,9 @@ pub(crate) async fn weekly_cards() -> Value {
     let mut last_week: HashMap<&'static str, i64> = HashMap::new();
 
     if let Ok(pool) = pool()
-        && let Ok(rows) = query(&format!(
+        && let Ok(rows) = query(AssertSqlSafe(format!(
             "SELECT metric, day, amount FROM {TABLE} WHERE day >= $1"
-        ))
+        )))
         .bind(prev_start)
         .fetch_all(pool)
         .await

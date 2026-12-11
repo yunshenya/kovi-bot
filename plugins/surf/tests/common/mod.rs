@@ -8,6 +8,7 @@
 //! `SURF_REQUIRE_DB=1` so a missing URL fails instead of silently skipping.
 #![allow(dead_code)]
 
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -49,10 +50,12 @@ pub async fn test_db(tag: &str) -> Option<TestDb> {
         .connect_with(base.clone())
         .await
         .expect("connect test database");
-    sqlx_core::query::query::<sqlx_postgres::Postgres>(&format!("CREATE SCHEMA {schema}"))
-        .execute(&admin)
-        .await
-        .expect("create schema");
+    sqlx_core::query::query::<sqlx_postgres::Postgres>(AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema}"
+    )))
+    .execute(&admin)
+    .await
+    .expect("create schema");
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect_with(base.options([("search_path", schema.as_str())]))
@@ -68,10 +71,10 @@ pub async fn test_db(tag: &str) -> Option<TestDb> {
 impl TestDb {
     pub async fn drop_schema(self) {
         self.pool.close().await;
-        sqlx_core::query::query::<sqlx_postgres::Postgres>(&format!(
+        sqlx_core::query::query::<sqlx_postgres::Postgres>(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema
-        ))
+        )))
         .execute(&self.admin)
         .await
         .expect("drop schema");

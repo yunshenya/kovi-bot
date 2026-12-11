@@ -27,19 +27,21 @@ fn format_uptime(seconds: u64) -> String {
 
 /// 采一次快照。`System::new_all()` 会刷新整机信息，所以一次采样尽量把要用的都取走。
 pub fn system_snapshot() -> SystemSnapshot {
-    let mut system = System::new_all();
-    system.refresh_all(); // 刷新数据
+    let mut system = System::new_all().ok();
+    if let Some(system) = system.as_mut() {
+        system.refresh_all(); // 刷新数据
+    }
 
     let mut process_uptime_secs = None;
     let mut process_memory = String::from("芸汐进程内存: 获取失败");
     if let Ok(pid) = sysinfo::get_current_pid()
-        && let Some(process) = system.process(pid)
+        && let Some(process) = system.as_ref().and_then(|system| system.process(pid))
     {
         process_uptime_secs = Some(process.run_time());
         process_memory = format!("芸汐进程内存: {} MB", (process.memory() / 1024) / 1024);
     }
     SystemSnapshot {
-        host_uptime: format_uptime(System::uptime()),
+        host_uptime: format_uptime(System::uptime().unwrap_or_default()),
         process_uptime_secs,
         process_memory,
     }

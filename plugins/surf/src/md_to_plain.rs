@@ -41,7 +41,7 @@ re!(PIPE_HEAD, r"^\s*\|", "gm");
 re!(PIPE_TAIL, r"\|\s*$", "gm");
 re!(BLANK_RUN, r"\n{3,}", "g");
 
-fn group<'a>(c: &'a fancy_regex::Captures, i: usize) -> &'a str {
+fn group<'a>(c: &'a fancy_regex::Captures<'_, str>, i: usize) -> &'a str {
     c.get(i).map_or("", |m| m.as_str())
 }
 

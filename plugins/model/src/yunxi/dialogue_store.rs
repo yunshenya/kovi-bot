@@ -37,6 +37,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::PgPool;
 
 /// 表名。手工排查与擦除都要用它，集中一处。
@@ -94,7 +95,7 @@ pub(super) const INDEXES: [&str; 2] = [
 
 /// 建表（幂等）。随其它认知存储一起在启动时初始化。
 pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
-    query(&ddl()).execute(pool).await?;
+    query(AssertSqlSafe(ddl())).execute(pool).await?;
     for statement in INDEXES {
         query(statement).execute(pool).await?;
     }
@@ -129,13 +130,13 @@ pub(crate) async fn recent_for_export(
     limit: usize,
 ) -> Result<Vec<DialogueSample>, sqlx_core::error::Error> {
     use sqlx_core::row::Row;
-    let rows = query(&format!(
+    let rows = query(AssertSqlSafe(format!(
         "SELECT occurred_at, scope_id, turn_id, purpose, policy_version, context, reply
          FROM {TABLE}
          WHERE purpose = $2
          ORDER BY occurred_at DESC
          LIMIT $1"
-    ))
+    )))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .bind(CORE_TURN_PURPOSE)
     .fetch_all(pool)
