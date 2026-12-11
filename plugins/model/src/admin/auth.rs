@@ -375,15 +375,38 @@ pub(crate) async fn session(State(state): State<Arc<AdminState>>) -> Response {
 /// 保护所有 `/api/*` 数据接口。
 ///
 /// 浏览器走会话 Cookie，脚本可以直接带 `Authorization: Bearer <token>`。
+/// Bearer 也是一次"验证 Token"，与登录、Token 链接共用同一份失败计数：
+/// 以前这里不记账也不看账，Token 配得短时可以绕开登录页全速爆破。
+/// `/api/mc/*` 也挂在这层后面，`x-mc-token` 要先过这道门才轮得到比对。
 pub(crate) async fn require_session(
     State(state): State<Arc<AdminState>>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if let Some(bearer) = bearer_token(request.headers().get(AUTHORIZATION))
-        && state.token_matches(&bearer)
-    {
-        return Ok(next.run(request).await);
+    // 生产路由由 `into_make_service_with_connect_info` 装上来源地址；测试直接
+    // `axum::serve(listener, app)` 时没有，那就不记账（不至于让请求失败）。
+    let ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if let Some(bearer) = bearer_token(request.headers().get(AUTHORIZATION)) {
+        if let Some(ip) = ip {
+            let retry_after = state.guard.retry_after(ip);
+            if retry_after > 0 {
+                return Err(ApiError::too_many_requests(format!(
+                    "Token 校验失败次数过多，请 {retry_after} 秒后再试"
+                )));
+            }
+        }
+        if state.token_matches(&bearer) {
+            if let Some(ip) = ip {
+                state.guard.record_success(ip);
+            }
+            return Ok(next.run(request).await);
+        }
+        if let Some(ip) = ip {
+            state.guard.record_failure(ip);
+        }
     }
     if let Some(session) = cookie_value(request.headers().get(COOKIE), SESSION_COOKIE)
         && state.sessions.touch(&session)
@@ -480,6 +503,47 @@ mod tests {
                 .is_err(),
             "锁住之后即使 Token 正确也不放行"
         );
+    }
+
+    /// Bearer 也是一次 Token 验证：失败计入同一份限速，锁住之后连正确的 Token
+    /// 也进不去。
+    ///
+    /// 变异：去掉 `require_session` 里 Bearer 分支的 `retry_after` 判断 ⇒ 最后一次
+    /// 返回 200 ⇒ 本条红。
+    #[tokio::test]
+    async fn bearer_guesses_count_towards_the_login_lockout() {
+        use std::sync::Arc;
+        let state = Arc::new(AdminState::for_test("s3cret-token"));
+        let app = super::super::router(Arc::clone(&state))
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = kovi::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应能监听回环端口");
+        let address = listener.local_addr().expect("应能读到端口");
+        let server = kovi::tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/api/session");
+        for _ in 0..FAILURES_BEFORE_LOCKOUT {
+            let status = client
+                .get(&url)
+                .bearer_auth("wrong")
+                .send()
+                .await
+                .expect("请求应能发出")
+                .status();
+            assert_eq!(status.as_u16(), 401);
+        }
+        let status = client
+            .get(&url)
+            .bearer_auth("s3cret-token")
+            .send()
+            .await
+            .expect("请求应能发出")
+            .status();
+        server.abort();
+        assert_eq!(status.as_u16(), 429, "锁住之后即使 Token 正确也不放行");
     }
 
     #[test]

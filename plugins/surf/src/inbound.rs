@@ -1651,6 +1651,28 @@ impl Host {
         }
     }
 
+    /// 把一次已经 `fire` 过、却没能交出去跑的唤醒放回暂存队列。
+    ///
+    /// 宿主链式回合收尾时 `pump` 出了别的会话的唤醒，但那个会话已经有回合在跑
+    /// （拿不到驱动槽）。`fire` 已经清掉了 `pendingWakeReason`，直接丢掉就要等
+    /// 下一条新消息才会再叫醒；放进 `pendingWakeReasons`，那一轮结束时的
+    /// [`Self::release_deferred_wakes`] 会把它重新排上。
+    pub fn requeue_wake(&mut self, key: &str, reason: &str) {
+        let Some(st) = self.conversations.get_mut(key) else {
+            return;
+        };
+        let mut reasons = st
+            .get("pendingWakeReasons")
+            .as_array()
+            .map(|items| items.to_vec())
+            .unwrap_or_default();
+        reasons.push(Val::str(reason));
+        if reasons.len() > 20 {
+            reasons = reasons.split_off(reasons.len() - 20);
+        }
+        st.set("pendingWakeReasons", Val::Arr(reasons));
+    }
+
     /// 把一次唤醒推迟到指定时刻（目前只有夜里私聊用）。已经有一个更早的
     /// 待唤醒时保留它，不把到点的唤醒往后推；没有就排到 `due_at`。
     fn defer_wake(&mut self, key: &str, reason: &str, due_at: f64, now: f64) -> Option<f64> {
@@ -3278,6 +3300,40 @@ mod tests {
             .with("gentle", true);
         cfg.self_user_id = "90000".into();
         Host::new(pack, cfg, Box::new(SeqRng::new(rng)))
+    }
+
+    /// 宿主链式回合收尾时拿不到驱动槽的唤醒：放回暂存队列，等那个会话的回合
+    /// 结束后由 `release_deferred_wakes` 重新排上。
+    ///
+    /// 变异：把 `requeue_wake` 改成什么都不做 ⇒ 最后两条断言红。
+    #[test]
+    fn a_requeued_wake_is_released_once_the_busy_turn_ends() {
+        let mut host = host(vec![0.5]);
+        let now = 1_793_000_000_000.0;
+        let pack = host.pack.clone();
+        let mut st = crate::social::new_conversation(&pack);
+        st.set("agentBusy", Val::Bool(true));
+        host.conversations.insert("group:42".into(), st);
+        host.requeue_wake("group:42", "atMention");
+        host.release_deferred_wakes(now);
+        assert_eq!(
+            host.conversations["group:42"]
+                .get("pendingWakeReason")
+                .to_string_or_empty(),
+            "",
+            "回合还在跑时不放出来"
+        );
+        host.conversations
+            .get_mut("group:42")
+            .unwrap()
+            .set("agentBusy", Val::Bool(false));
+        host.release_deferred_wakes(now);
+        let st = &host.conversations["group:42"];
+        assert_eq!(
+            st.get("pendingWakeReason").to_string_or_empty(),
+            "atMention"
+        );
+        assert!(st.get("pendingWakeDueAt").to_number() >= now);
     }
 
     fn msg(kind: Kind, uid: i64, name: &str, text: &str) -> InboundMessage {

@@ -148,10 +148,11 @@ async fn authoring_tools_publish_through_the_host_seam() {
     let mut host = owner_host();
     let mut port = QzonePort {
         inner: surf::qq_port::MapPort {
-            // 消息 123 里有一张图；file id 对应 MapPort.images 的字节。
+            // 消息 123 是主人私聊里的一张图；file id 对应 MapPort.images 的字节。
+            // `user_id` 要带上：取图前会核对这条消息属于当前会话。
             messages: [(
                 123_i64,
-                json!({"message": [{"type": "image", "data": {"file": "f-1", "url": ""}}]}),
+                json!({"user_id": 7, "message": [{"type": "image", "data": {"file": "f-1", "url": ""}}]}),
             )]
             .into_iter()
             .collect(),

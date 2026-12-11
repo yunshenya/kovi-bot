@@ -220,6 +220,7 @@ async fn quoted_image_is_loaded_with_get_msg_and_a_face_is_not() {
         77,
         serde_json::json!({
             "message_id": 77,
+            "group_id": 42,
             "message": [
                 {"type": "image", "data": {"file": "quoted-img", "url": ""}},
                 {"type": "mface", "data": {"file": "mall-sticker", "url": ""}}
@@ -264,6 +265,7 @@ async fn qq_get_message_images_supplies_bytes_for_a_later_completion() {
     port.messages.insert(
         9,
         serde_json::json!({
+            "group_id": 42,
             "message": [{"type": "image", "data": {"file": "later-img", "url": ""}}]
         }),
     );
@@ -326,6 +328,7 @@ async fn message_images_tool_result_carries_no_base64() {
     port.messages.insert(
         9,
         serde_json::json!({
+            "group_id": 42,
             "message": [{"type": "image", "data": {"file": "later-img", "url": ""}}]
         }),
     );

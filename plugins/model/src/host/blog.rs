@@ -35,7 +35,7 @@ pub(crate) fn install() {
     }
     let Some(base_url) = normalize_base_url(blog.base_url()) else {
         kovi::log::warn!(
-            "[blog] base_url 不合法（{}），创作工具保持关闭",
+            "[blog] base_url 不合法（{}）：要 https://（只有本机回环可以用 http://，令牌在 Bearer 头里），创作工具保持关闭",
             blog.base_url()
         );
         return;
@@ -69,6 +69,7 @@ pub(crate) fn install() {
             moments: blog.max_moments_per_day(),
             articles: blog.max_articles_per_day(),
             quotes: blog.max_quotes_per_day(),
+            uploads: upload_limit(blog.max_moments_per_day(), blog.max_images()),
         },
         quota: Mutex::new(Quota::default()),
     };
@@ -85,6 +86,13 @@ struct DailyLimits {
     moments: u32,
     articles: u32,
     quotes: u32,
+    /// 上传图片：没有单独的配置项，按"每天最多几条说说 × 每条最多几张图"算，
+    /// 正常发说说永远用不完，但一次跑偏的回合也传不上去成百张。
+    uploads: u32,
+}
+
+fn upload_limit(moments: u32, max_images: usize) -> u32 {
+    moments.saturating_mul(u32::try_from(max_images).unwrap_or(u32::MAX))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +100,7 @@ enum ContentKind {
     Moment,
     Article,
     Quote,
+    Upload,
 }
 
 impl ContentKind {
@@ -100,6 +109,7 @@ impl ContentKind {
             Self::Moment => "说说",
             Self::Article => "文章草稿",
             Self::Quote => "摘抄",
+            Self::Upload => "图片上传",
         }
     }
 }
@@ -110,6 +120,7 @@ struct Quota {
     moments: u32,
     articles: u32,
     quotes: u32,
+    uploads: u32,
 }
 
 impl Quota {
@@ -125,6 +136,7 @@ impl Quota {
             ContentKind::Moment => self.moments,
             ContentKind::Article => self.articles,
             ContentKind::Quote => self.quotes,
+            ContentKind::Upload => self.uploads,
         };
         if used >= max {
             return Err(format!(
@@ -140,6 +152,7 @@ impl Quota {
             ContentKind::Moment => self.moments = self.moments.saturating_add(1),
             ContentKind::Article => self.articles = self.articles.saturating_add(1),
             ContentKind::Quote => self.quotes = self.quotes.saturating_add(1),
+            ContentKind::Upload => self.uploads = self.uploads.saturating_add(1),
         }
     }
 }
@@ -171,6 +184,7 @@ impl HostBlog {
             ContentKind::Moment => self.limits.moments,
             ContentKind::Article => self.limits.articles,
             ContentKind::Quote => self.limits.quotes,
+            ContentKind::Upload => self.limits.uploads,
         }
     }
 
@@ -235,6 +249,7 @@ impl BlogProvider for HostBlog {
 
     fn upload_image<'a>(&'a self, image: &'a ImageBytes) -> BlogFuture<'a, String> {
         Box::pin(async move {
+            self.ensure_quota(ContentKind::Upload)?;
             let (mime, bytes) = prepare_image(&image.mime, &image.base64)?;
             let boundary = format!(
                 "yunxi-{}-{}",
@@ -268,6 +283,7 @@ impl BlogProvider for HostBlog {
             if !url.starts_with("/uploads/") {
                 return Err(format!("博客返回的图片地址不合法：{url}"));
             }
+            self.record_success(ContentKind::Upload);
             Ok(url)
         })
     }
@@ -332,7 +348,8 @@ impl BlogProvider for HostBlog {
 
 static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 规整站点根地址：去掉末尾斜杠，只接受 http(s)。
+/// 规整站点根地址：去掉末尾斜杠。只接受 https；明文 http 只给本机回环
+/// （本地联调），因为创作令牌放在 `Authorization: Bearer` 头里。
 fn normalize_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
@@ -345,7 +362,26 @@ fn normalize_base_url(raw: &str) -> Option<String> {
     if rest.is_empty() || rest.starts_with('/') {
         return None;
     }
+    if trimmed.starts_with("http://") && !is_loopback_authority(rest) {
+        return None;
+    }
     Some(trimmed.to_string())
+}
+
+/// `rest` 是去掉 scheme 之后的部分（`host[:port][/path]`）。
+fn is_loopback_authority(rest: &str) -> bool {
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 async fn read_json(response: reqwest::Response) -> Result<Value, String> {
@@ -617,6 +653,53 @@ mod tests {
         assert_eq!(id_string(Some(&json!(12))), "12");
         assert_eq!(id_string(Some(&json!("34"))), "34");
         assert_eq!(id_string(None), "");
+    }
+
+    /// 令牌放在 Bearer 头里：公网地址只收 https，明文 http 只给本机回环。
+    ///
+    /// 变异：去掉 `normalize_base_url` 里的 `is_loopback_authority` 那道判断 ⇒
+    /// `http://yunshen.life` 被接受 ⇒ 本条红。
+    #[test]
+    fn plain_http_is_only_accepted_for_loopback() {
+        assert!(normalize_base_url("http://yunshen.life").is_none());
+        assert!(normalize_base_url("http://127.0.0.1.example.com").is_none());
+        assert!(normalize_base_url("http://user@127.0.0.1@evil.example").is_none());
+        assert_eq!(
+            normalize_base_url("http://localhost:8080/").as_deref(),
+            Some("http://localhost:8080")
+        );
+        assert_eq!(
+            normalize_base_url("http://[::1]:8080").as_deref(),
+            Some("http://[::1]:8080")
+        );
+    }
+
+    /// 上传图片也有每日额度，而且在压缩、连博客之前就拦下。
+    ///
+    /// 变异：去掉 `upload_image` 开头的 `ensure_quota(ContentKind::Upload)` ⇒
+    /// 走到解码/联网那一步，报的不是额度 ⇒ 本条红。
+    #[tokio::test]
+    async fn image_upload_stops_at_its_daily_quota() {
+        assert_eq!(upload_limit(10, 9), 90);
+        let host = HostBlog {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:9".into(),
+            token: "t".into(),
+            max_images: 9,
+            limits: DailyLimits {
+                moments: 0,
+                articles: 0,
+                quotes: 0,
+                uploads: upload_limit(0, 9),
+            },
+            quota: Mutex::new(Quota::default()),
+        };
+        let image = ImageBytes {
+            mime: "image/png".into(),
+            base64: b64(b"not really a png"),
+        };
+        let error = host.upload_image(&image).await.unwrap_err();
+        assert!(error.contains("额度用完了"), "{error}");
     }
 
     /// 变异：把额度判断改成 `>` 或去掉 ⇒ 这条红。

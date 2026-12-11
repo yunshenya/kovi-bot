@@ -323,10 +323,33 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         drop(slot);
         // 「wake prompt ready」由 `drive_prompt` 统一打一次：批窗口与直呼两条
         // 路径都会走到那里，先前在这里再打一行，每次唤醒会出现两条一模一样的。
-        for (key, prompt) in prompts {
-            drive_prompt(Arc::clone(&bot), key, prompt).await;
-        }
+        spawn_drives(&bot, prompts);
     });
+}
+
+/// 把一批已经 `fire` 过的唤醒交出去跑：不同会话各起一个任务并行，同一会话的
+/// 几份按原顺序在同一个任务里接着跑（驱动槽保证同一会话不会并发）。
+///
+/// `pump` 返回前已经对这些会话 `fire` 过（清掉 `pendingWakeReason`、记了
+/// `wakeTimes`），所以这里丢掉哪一份，那次唤醒就没了；而逐个 `.await` 会让后面
+/// 的会话等前面整条链跑完——可能挂在 `qq_wait_for_messages` 上十分钟，等到
+/// 轮到它时 prompt 早就过时了。
+fn spawn_drives(bot: &Arc<RuntimeBot>, prompts: Vec<(String, String)>) {
+    let mut by_key: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, prompt) in prompts {
+        match by_key.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, queued)) => queued.push(prompt),
+            None => by_key.push((key, vec![prompt])),
+        }
+    }
+    for (key, queued) in by_key {
+        let bot = Arc::clone(bot);
+        kovi::tokio::spawn(async move {
+            for prompt in queued {
+                drive_prompt(Arc::clone(&bot), key.clone(), prompt).await;
+            }
+        });
+    }
 }
 
 /// 一次唤醒/注入的回合请求。三个字段以前是三个裸参数，加上 tick 之后
@@ -778,7 +801,7 @@ async fn drive_chain(
         // **无论是不是链式唤醒**都必须把它翻译成 `pendingWakeReason`。后台的
         // 主动开口/问候回合走 `chain=false`，以前在这里直接 break，于是那段时间
         // 收到的消息要等下一条消息才会被处理。
-        let next = {
+        let (next, others) = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
                 return first;
@@ -786,27 +809,49 @@ async fn drive_chain(
             session.host.release_deferred_wakes(now_ms());
             if chain {
                 match session.pump(now_ms()).await {
-                    Ok(reports) => reports
-                        .into_iter()
-                        .find_map(|report| report.prompt.map(|prompt| (report.key, prompt))),
+                    Ok(reports) => {
+                        // `pump` 已经对每个到点会话都 `fire` 过：只接第一份、其余
+                        // 扔掉，那几个会话的唤醒就没了（要等下一条新消息）。
+                        let mut fired = reports.into_iter().filter_map(|report| {
+                            let reason = match &report.decision {
+                                Decision::Wake { reason } => reason.clone(),
+                                _ => String::new(),
+                            };
+                            report.prompt.map(|prompt| (report.key, prompt, reason))
+                        });
+                        let next = fired.next();
+                        let others = fired
+                            .map(|(key, prompt, _)| (key, prompt))
+                            .collect::<Vec<_>>();
+                        (next, others)
+                    }
                     Err(error) => {
                         warn!("surf: 忙碌期间暂存唤醒失败: {error}");
-                        None
+                        (None, Vec::new())
                     }
                 }
             } else {
                 // 非链式回合不在这里继续起下一轮；`background_once` 会在本 tick
                 // 末尾统一 `drive_idle_wakes`，把已释放的唤醒交给同一条链路。
-                None
+                (None, Vec::new())
             }
         };
+        spawn_drives(&bot, others);
         if !chain {
             break;
         }
         match next {
-            Some((next_key, next_prompt)) => {
+            Some((next_key, next_prompt, reason)) => {
                 if !slot.switch(&next_key) {
-                    info!("[surf] {next_key} drive skipped: already in flight");
+                    // 那个会话已经有回合在跑。唤醒已经被 `fire` 消费了，放回它的
+                    // 暂存队列，等那一轮收尾时 `release_deferred_wakes` 再排上。
+                    info!("[surf] {next_key} drive skipped: already in flight, wake requeued");
+                    if !reason.is_empty() {
+                        let mut slot = session_slot().lock().await;
+                        if let Some(session) = slot.as_mut() {
+                            session.host.requeue_wake(&next_key, &reason);
+                        }
+                    }
                     break;
                 }
                 key = next_key;
@@ -2865,15 +2910,9 @@ async fn drive_idle_wakes(bot: Arc<RuntimeBot>) {
             }
         }
     };
-    for (key, prompt) in prompts {
-        let turn = DriveTurn {
-            key,
-            prompt,
-            chain: true,
-            tick: false,
-        };
-        drive_chain(Arc::clone(&bot), turn, None).await;
-    }
+    // 交出去就返回：`background_once` 在这之后还要跑问候、目的扫描与提醒，
+    // 不能被某一条长链堵住。
+    spawn_drives(&bot, prompts);
 }
 
 fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
@@ -2899,15 +2938,7 @@ fn spawn_due_wakes(bot: Arc<RuntimeBot>, wait_ms: f64) {
                 }
             }
         };
-        for (key, prompt) in prompts {
-            let turn = DriveTurn {
-                key,
-                prompt,
-                chain: true,
-                tick: false,
-            };
-            drive_chain(Arc::clone(&bot), turn, None).await;
-        }
+        spawn_drives(&bot, prompts);
     });
 }
 

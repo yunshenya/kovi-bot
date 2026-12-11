@@ -92,8 +92,8 @@ pub struct MomentDraft {
     pub images: Vec<String>,
     pub mood: String,
     pub place: String,
-    /// 幂等键：模型没给就由这里生成。博客按 `(user_id, client_id)` 去重，
-    /// 补发/重试不会发两条。
+    /// 幂等键：模型没给就按内容与当天日期派生（同一天同一份说说得到同一个键）。
+    /// 博客按 `(user_id, client_id)` 去重，超时后原样重试不会发两条。
     pub client_id: String,
 }
 
@@ -185,8 +185,9 @@ fn too_long(value: &str, max: usize, what: &str) -> Option<String> {
 
 /// 校验并归一化一条说说。
 ///
-/// 纯图说说（正文为空、有图）合法；正文和图片都空时报错。
-pub fn normalize_moment(args: &Val) -> Result<MomentDraft, String> {
+/// 纯图说说（正文为空、有图）合法；正文和图片都空时报错。`now` 只用来给
+/// 缺省的幂等键定日期。
+pub fn normalize_moment(args: &Val, now: f64) -> Result<MomentDraft, String> {
     let content = required_text(args, "content");
     if let Some(error) = too_long(&content, MAX_MOMENT_CHARS, "说说正文") {
         return Err(error);
@@ -218,7 +219,10 @@ pub fn normalize_moment(args: &Val) -> Result<MomentDraft, String> {
     if content.is_empty() && images.is_empty() {
         return Err("说点什么，或者配一张图吧".into());
     }
-    let client_id = normalize_client_id(&required_text(args, "clientId"))?;
+    let client_id = match required_text(args, "clientId") {
+        raw if raw.is_empty() => derived_client_id(&content, &images, &mood, &place, now),
+        raw => normalize_client_id(&raw)?,
+    };
     Ok(MomentDraft {
         content,
         images,
@@ -229,11 +233,7 @@ pub fn normalize_moment(args: &Val) -> Result<MomentDraft, String> {
 }
 
 /// 幂等键：只收 ASCII 字母数字与 `-` `_`，最长 64（博客侧同一口径）。
-/// 没给就生成一个：这条路径本来就不需要模型操心重放，生成了反而更安全。
 fn normalize_client_id(raw: &str) -> Result<String, String> {
-    if raw.is_empty() {
-        return Ok(uuid::Uuid::new_v4().simple().to_string());
-    }
     if raw.len() > 64
         || !raw
             .bytes()
@@ -242,6 +242,28 @@ fn normalize_client_id(raw: &str) -> Result<String, String> {
         return Err("clientId 格式不合法（只收字母数字与 - _，最长 64）".into());
     }
     Ok(raw.to_string())
+}
+
+/// 模型没给 clientId 时的幂等键：内容 + 北京时间当天日期的 UUID v5。
+///
+/// 以前每次都生成随机 UUID：请求在博客落库之后、响应回来之前超时，工具报
+/// "没发出去"，模型原样重试就拿到另一个键，博客上多出一条重复说说。
+/// 带上日期是为了隔天再发同样的话不会被当成重放吞掉。
+fn derived_client_id(
+    content: &str,
+    images: &[String],
+    mood: &str,
+    place: &str,
+    now: f64,
+) -> String {
+    let day = crate::export::today_key(now);
+    let material = format!(
+        "moment\n{day}\n{content}\n{}\n{mood}\n{place}",
+        images.join("\n")
+    );
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, material.as_bytes())
+        .simple()
+        .to_string()
 }
 
 /// 校验并归一化一篇待创建的文章草稿。
@@ -365,6 +387,13 @@ mod tests {
         Val::from_json(&value)
     }
 
+    const NOW: f64 = 1_793_000_000_000.0;
+
+    /// 测试里大多不关心日期：固定一个 `now`。
+    fn normalize_moment(args: &Val) -> Result<MomentDraft, String> {
+        super::normalize_moment(args, NOW)
+    }
+
     #[test]
     fn moment_accepts_text_only_and_fills_client_id() {
         let draft = normalize_moment(&val(json!({"content": "  今天成都下雨了  "}))).unwrap();
@@ -416,6 +445,32 @@ mod tests {
         let error = normalize_moment(&val(json!({"content": "x", "mood": "开心"}))).unwrap_err();
         assert!(error.contains("心情不在可选范围"), "{error}");
         assert!(normalize_moment(&val(json!({"content": "x", "mood": "calm"}))).is_ok());
+    }
+
+    /// 没给 clientId 时，同一天同一份说说得到同一个幂等键（超时重试不会发两条），
+    /// 隔天或内容不同就换一个。
+    ///
+    /// 变异：把 `derived_client_id` 换回随机 `Uuid::new_v4()` ⇒ 第一条断言红。
+    #[test]
+    fn default_client_id_is_stable_for_a_retry() {
+        let args = val(json!({"content": "今天成都下雨了", "mood": "calm"}));
+        let first = super::normalize_moment(&args, NOW).unwrap().client_id;
+        let retry = super::normalize_moment(&args, NOW + 60_000.0)
+            .unwrap()
+            .client_id;
+        assert_eq!(first, retry, "同一天原样重试必须拿到同一个幂等键");
+        let next_day = super::normalize_moment(&args, NOW + 24.0 * 60.0 * 60_000.0)
+            .unwrap()
+            .client_id;
+        assert_ne!(first, next_day, "隔天再发同样的话不该被当成重放");
+        let other = normalize_moment(&val(json!({"content": "今天成都放晴了", "mood": "calm"})))
+            .unwrap()
+            .client_id;
+        assert_ne!(first, other);
+        assert!(
+            normalize_client_id(&first).is_ok(),
+            "派生的键也要过博客的格式口径"
+        );
     }
 
     /// 变异：把幂等键的 ASCII 校验删掉 ⇒ 这条红。

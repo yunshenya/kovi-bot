@@ -1737,6 +1737,12 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             Ok(row) => row,
             Err(error) => return ToolOutcome::err(error),
         };
+        // 提醒不占上面那 50 条，按会话另算。
+        if crate::plan::is_reminder(&row)
+            && let Some(error) = crate::plan::reminder_cap_error(&host.plans, &key)
+        {
+            return ToolOutcome::err(error);
+        }
         // 每天新排的任务有上限：给自己留的事不能变成刷屏式排期。
         if crate::plan::self_plans_created_today(&host.plans, now)
             >= crate::plan::MAX_SELF_PLANS_PER_DAY
@@ -2846,7 +2852,7 @@ async fn dispatch<Q: QqPort>(
         crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         crate::threat_intel::THREAT_LOOKUP_TOOL => threat_lookup_tool(&args).await,
-        crate::blog::POST_MOMENT_TOOL => blog_post_moment(host, &args).await,
+        crate::blog::POST_MOMENT_TOOL => blog_post_moment(host, &args, now).await,
         crate::blog::UPLOAD_IMAGE_TOOL => blog_upload_image(host, qq, &args).await,
         crate::blog::CREATE_ARTICLE_TOOL => blog_create_article(host, &args).await,
         crate::blog::SUBMIT_QUOTE_TOOL => blog_submit_quote(host, &args).await,
@@ -3353,7 +3359,7 @@ fn blog_provider() -> Result<&'static std::sync::Arc<dyn crate::blog::BlogProvid
     crate::blog::provider().ok_or_else(|| ToolOutcome::err(crate::blog::DISABLED_ERROR))
 }
 
-async fn blog_post_moment(host: &Host, args: &Val) -> ToolOutcome {
+async fn blog_post_moment(host: &Host, args: &Val, now: f64) -> ToolOutcome {
     if let Err(error) = authoring_key(host, args) {
         return error;
     }
@@ -3361,7 +3367,7 @@ async fn blog_post_moment(host: &Host, args: &Val) -> ToolOutcome {
         Ok(provider) => provider,
         Err(error) => return error,
     };
-    let draft = match crate::blog::normalize_moment(args) {
+    let draft = match crate::blog::normalize_moment(args, now) {
         Ok(draft) => draft,
         Err(error) => return ToolOutcome::err(format!("说说没发出去：{error}")),
     };
@@ -7371,7 +7377,12 @@ async fn media_for_id<Q: QqPort>(host: &Host, qq: &mut Q, key: &str, id: &str) -
         && let Ok(mid) = id.parse::<i64>()
         && let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await
     {
-        media = image_media_from_message(&Val::from_json(&data));
+        // `get_msg` 按全局消息号查，别的群、别人私聊里的消息也能查到；
+        // 与 `get_detail`、引用解析同一道门：不属于当前会话就当没有。
+        let data = Val::from_json(&data);
+        if message_in_conversation(&data, key) {
+            media = image_media_from_message(&data);
+        }
     }
     media
 }
@@ -7588,6 +7599,9 @@ fn set_reminder(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         Ok(row) => row,
         Err(error) => return ToolOutcome::err(error),
     };
+    if let Some(error) = crate::plan::reminder_cap_error(&host.plans, &key) {
+        return ToolOutcome::err(error);
+    }
     let id = row.get("id").to_string_or_empty();
     host.plans.push(row);
     host.plans_dirty = true;
@@ -9316,6 +9330,7 @@ mod tests {
         port.messages.insert(
             1208296042,
             serde_json::json!({
+                "group_id": 42,
                 "message": [{
                     "type": "image",
                     "data": {"file": "abc", "url": "https://example.com/collected.png"}
@@ -9384,7 +9399,8 @@ mod tests {
         let mut port = MapPort::default();
         port.messages.insert(
             1208296043,
-            serde_json::json!({"message": [{"type": "text", "data": {"text": "没有图"}}]}),
+            serde_json::json!({
+                "group_id": 42,"message": [{"type": "text", "data": {"text": "没有图"}}]}),
         );
         let before = host.stickers.len();
         let outcome = super::invoke(
@@ -9418,6 +9434,7 @@ mod tests {
         port.messages.insert(
             1208296044,
             serde_json::json!({
+                "group_id": 42,
                 "message": [{
                     "type": "image",
                     "data": {"file": "expiring", "url": "https://example.com/will-expire.png"}
@@ -9465,6 +9482,7 @@ mod tests {
         port.messages.insert(
             1208296045,
             serde_json::json!({
+                "group_id": 42,
                 "message": [{
                     "type": "image",
                     "data": {"file": "gone", "url": "https://example.com/expired-400.png"}
@@ -9697,6 +9715,99 @@ mod tests {
         assert!(
             denied.is_err(),
             "会话不在内存里时事件令牌不得放行，否则下游 unwrap 会 panic"
+        );
+    }
+
+    /// `get_msg` 按全局消息号能查到别的群的消息：取图前必须确认它属于当前会话。
+    ///
+    /// 变异：去掉 `media_for_id` 里的 `message_in_conversation` 判断 ⇒ 群 99
+    /// 的图被收进群 42 的表情库 ⇒ 本条红。
+    #[tokio::test]
+    async fn images_from_another_conversation_are_not_fetched() {
+        let mut host = host();
+        let mut port = MapPort::default();
+        port.messages.insert(
+            1208296046,
+            serde_json::json!({
+                "group_id": 99,
+                "message": [{
+                    "type": "image",
+                    "data": {"file": "other", "url": "https://example.com/other.png"}
+                }]
+            }),
+        );
+        port.images
+            .insert("other".into(), ("image/png".into(), "b3RoZXI=".into()));
+        let before = host.stickers.len();
+        let outcome = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_collect_sticker",
+            &serde_json::json!({
+                "key": "group:42",
+                "token": "t",
+                "messageId": "1208296046",
+                "remark": "别的群",
+                "emotion": "agree",
+                "content": "别的群里的一张图",
+                "keywords": "图"
+            }),
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(host.stickers.len(), before, "别的群的图不能被收进来");
+    }
+
+    /// 提醒按会话限条数，而且不占主人 `qq_plan` 的 50 条。
+    ///
+    /// 变异：去掉 `set_reminder` 里的 `reminder_cap_error` ⇒ 第一段红；
+    /// 把 `active_count` 改回连提醒一起算 ⇒ 第二段红。
+    #[test]
+    fn reminders_are_capped_per_conversation_and_leave_the_plan_quota_alone() {
+        let mut host = owner_host();
+        let now = 1_793_000_000_000.0;
+        let mut group = crate::social::new_conversation(&host.pack);
+        group.set("agentToken", Val::str("t"));
+        host.conversations.insert("group:42".into(), group);
+        let remind = |host: &mut Host, n: usize| {
+            super::set_reminder(
+                host,
+                &Val::obj()
+                    .with("key", "group:42")
+                    .with("token", "t")
+                    .with("message", format!("第 {n} 件事"))
+                    .with("delayMs", 60_000.0),
+                now,
+            )
+        };
+        for n in 0..crate::plan::MAX_ACTIVE_REMINDERS_PER_KEY {
+            let out = remind(&mut host, n);
+            assert!(!out.is_error, "{:?}", out.value);
+        }
+        let over = remind(&mut host, 99);
+        assert!(over.is_error, "超过每会话上限必须拒绝：{:?}", over.value);
+
+        // 表里再塞满群提醒（上限之前留下的旧数据），主人照样能给自己排事。
+        while host.plans.len() < crate::plan::MAX_ACTIVE {
+            host.plans.push(
+                crate::plan::build_reminder("group:42", "旧提醒", now + 60_000.0, now)
+                    .expect("reminder"),
+            );
+        }
+        let added = super::plans_tool(
+            &mut host,
+            &Val::from_json(&serde_json::json!({
+                "key": "private:7", "token": "owner-token", "action": "add",
+                "title": "跑一遍 plan 用例", "goal": "确认没弄坏既有调度",
+                "dueInMinutes": 30, "verify": "cargo test -p surf plan"
+            })),
+            now,
+        );
+        assert!(
+            !added.is_error,
+            "群里的提醒不该占掉主人的安排名额：{:?}",
+            added.value
         );
     }
 

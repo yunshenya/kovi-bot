@@ -568,9 +568,35 @@ pub fn is_active(plan: &Val) -> bool {
     )
 }
 
-/// 当前挂着的安排条数（给上限用）。
+/// 当前挂着的安排条数（给 `qq_plan` 的上限用）。提醒按会话另算（见
+/// [`reminder_cap_error`]）：`qq_set_reminder` 在任何会话都能用，算进来的话
+/// 一个群设满提醒，主人就没法给自己排事了。
 pub fn active_count(plans: &[Val]) -> usize {
-    plans.iter().filter(|plan| is_active(plan)).count()
+    plans
+        .iter()
+        .filter(|plan| is_active(plan) && !is_reminder(plan))
+        .count()
+}
+
+/// 每个会话最多同时挂几条提醒。
+pub const MAX_ACTIVE_REMINDERS_PER_KEY: usize = 20;
+
+/// 某个会话里还挂着的提醒条数（给 [`MAX_ACTIVE_REMINDERS_PER_KEY`] 用）。
+fn active_reminders_for(plans: &[Val], key: &str) -> usize {
+    plans
+        .iter()
+        .filter(|plan| is_active(plan) && is_reminder(plan))
+        .filter(|plan| plan.get("key").as_str() == Some(key))
+        .count()
+}
+
+/// 提醒挂满时的拒绝文案；没满返回 `None`。
+pub fn reminder_cap_error(plans: &[Val], key: &str) -> Option<String> {
+    (active_reminders_for(plans, key) >= MAX_ACTIVE_REMINDERS_PER_KEY).then(|| {
+        format!(
+            "这个会话里挂着的提醒已经有 {MAX_ACTIVE_REMINDERS_PER_KEY} 条了，等到点或取消一些再设"
+        )
+    })
 }
 
 /// 今天的预算里已经用掉几次。`startedAt` 只在真正被叫醒时写，所以重试
