@@ -23,7 +23,7 @@ chrono-tz = "0.10.4"
 # fights the already-set `log` logger and panics on startup.
 tracing = { version = "0.1", features = ["log"] }
 image = { version = "0.25.8", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-redis = { version = "1.6", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
+redis = { version = "1.6", default-features = false, features = ["tokio-comp", "connection-manager"] }
 sqlx-core = { version = "=0.9.1", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json", "chrono"] }
 sqlx-postgres = { version = "=0.9.1", default-features = false, features = ["json", "chrono", "uuid"] }
 scraper = "0.29.0"

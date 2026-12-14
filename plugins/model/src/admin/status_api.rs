@@ -67,8 +67,8 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
             // 而上面那个 `has_key` 一直是 true，概览页因此整两天看不出异常。
             // 这一格给的是**观测到的**可用性（网关那边连续终态失败、且此后没有一次
             // 成功），与 `[HEALTH]` / `#health` 读的是同一份状态，不另探一次网络。
-            "available": crate::model::provider_health::outage().is_none(),
-            "unavailable_reason": crate::model::provider_health::outage().map(|o| o.summary()),
+            "available": crate::host::llm::health::outage().is_none(),
+            "unavailable_reason": crate::host::llm::health::outage().map(|o| o.summary()),
             "api_key_source": match config.server_config().api_key_source() {
                 crate::config::ApiKeySource::Config => "config",
                 crate::config::ApiKeySource::Environment(_) => "environment",

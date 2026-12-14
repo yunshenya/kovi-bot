@@ -10,11 +10,7 @@
 //! lock so another conversation can still ingest. P7's background passes live
 //! in this module too.
 //! `[surf] stage = "off"` returns before the session lock and never drains a
-//! surf send. `[surf] stage = "off"` does the same. Other stages are explicit
-//! config; nothing here promotes a session. See `docs/surf-rollout.md`.
-//!
-//! OneBot reads (`get_msg`, `get_group_info`, `get_group_member_list`) use the
-//! same `RuntimeBot` the legacy path already holds.
+//! surf send. Other stages are explicit config. See `docs/surf-rollout.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -1379,9 +1375,7 @@ fn clear_waiter(key: &str) {
     }
 }
 
-/// Quote segments often carry only a message id. Resolve the sender through
-/// the same `get_msg` the legacy ingress uses, and only then decide the
-/// message is aimed at us.
+/// Resolve the sender with `get_msg` when a quote carries only a message id.
 async fn quote_is_self(bot: &RuntimeBot, segments: &Val, self_id: i64) -> bool {
     if quote_targets_self(segments, self_id) {
         return true;
@@ -2004,10 +1998,10 @@ static ALERTED_OUTAGE: StdMutex<(Option<u64>, u64)> = StdMutex::new((None, 0));
 /// 但两次都是隔了一两天才被发现的——没人盯日志，也没人刷面板。故障通知只有落到
 /// 会看的地方（主人私聊）才算数，多打一行日志只会多淹一行。
 ///
-/// 去重靠 [`crate::model::provider_health`] 的故障段号，不靠时间：熔断冷却会抖动，
+/// 去重靠 [`crate::host::llm::health`] 的故障段号，不靠时间：熔断冷却会抖动，
 /// 时间口径会在同一个故障里重复发消息。
 async fn notify_provider_outage(bot: &RuntimeBot) {
-    let outage = crate::model::provider_health::outage();
+    let outage = crate::host::llm::health::outage();
     // 进入新的一段故障时，先试着换到一套体检能过的档案（判定与写配置都在
     // `host::llm::failover` 里）。切换会触发 config::install → health::reset_state，
     // 所以必须**先**把这一段的快照读下来：消息里说的是"切换之前那套为什么坏了"。
@@ -2018,7 +2012,7 @@ async fn notify_provider_outage(bot: &RuntimeBot) {
     };
     // 恢复只能由「真的成功过一次」推进，不能由「当前看起来可用」推断：
     // config reload 会把 streak 清零，那一刻 outage() 也是 None，但它不是恢复。
-    let recovered = crate::model::provider_health::recovered_seq();
+    let recovered = crate::host::llm::health::recovered_seq();
     let message = {
         let mut alerted = ALERTED_OUTAGE
             .lock()
@@ -2317,7 +2311,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
     // 被闸挡下，挑了只是把同样的失败再算一遍——2026-11-26 余额耗尽那次，每小时
     // 88 轮"蒸馏"全是这么刷出来的，而且每一轮还会打三条"模型没调工具"的假警告。
     // 恢复后 distill_due 会把积压的窗口照常挑出来，一条都不会漏。
-    let windows = if crate::model::provider_health::outage().is_some() {
+    let windows = if crate::host::llm::health::outage().is_some() {
         Vec::new()
     } else {
         let mut slot = session_slot().lock().await;

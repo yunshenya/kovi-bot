@@ -3,7 +3,7 @@
 //!
 //! `ModelPayload` / `ModelUsage` / `ModelCallFailure` 只描述"这次调用得到了什么、
 //! 失败属于哪一类"，不参与任何回合决策；`model_error` 把失败渲染成上游认识的
-//! 失败信封。它们与 `provider_health` 一起构成 LLM 通路里可搬的部分。
+//! 失败信封。它们与 `host::llm::health` 一起构成 LLM 通路里可搬的部分。
 
 use kovi::serde_json::Value;
 use tracing::error;
@@ -79,7 +79,7 @@ impl ModelPayload {
 ///
 /// **为什么非分不可**：`[ERROR]` 那行是构造错误载荷时顺手打出来的
 /// （[`model_error`]），而"上游明确拒绝"这件事**已经由供应商层统一报过**
-/// ——[`super::provider_health`] 进入不可用时报一次、之后按窗口汇总。若每个调用点
+/// ——[`super::health`] 进入不可用时报一次、之后按窗口汇总。若每个调用点
 /// 再各打一行，那条结论就被重新淹掉：2026-09-23 起那三天 1,219 行 `[ERROR]`，
 /// 大头正是"同一句话被每个调用点各说一遍"。
 ///

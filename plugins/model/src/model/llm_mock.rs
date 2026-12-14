@@ -1,35 +1,9 @@
-//! 测试专用的模型替身（Hindsight 的 MockLLM 对应物）。
-//!
-//! 为什么需要它：这条会话里查出的四条"管道在、但静默不干活"，全都发生在**接缝**上——
-//! belief 协议没进提示词、深度反思从未触发、群聊缺一整类命令分支、立场闸门槛太高。
-//! 单元测试结构上测不到它们，因为**每一条都跨过了模型调用**，而模型调用是全局函数，
-//! 没有替身就只能靠真机。
-//!
-//! Hindsight 的经验写得很直白：他们给用户可见的能力配"黑盒故事"，真跑一遍管道，
-//! 因为"~500 个测试文件结构上覆盖不到的就是接缝——consolidation 把它脚下的证据擦掉、
-//! 或者一次 transfer 丢掉了 evidence"。
-//!
-//! 用法（测试里）：
-//! ```ignore
-//! with_mock_model("returns a stance", |_| r#"[{"kind":"form","proposition":"我认为慢一点更好"}]"#.to_string(),
-//!     || async { runtime.form_stances(&input).await }).await;
-//! ```
-//!
-//! 替身是**进程级**的，而测试并行跑，所以 [`with_mock_model`] 持一把全局锁把
-//! "装替身 → 跑管道 → 拆替身"串起来；用了它的测试之间自动互斥。
+//! Surf 端到端测试共用的进程级模型替身。纯文本响应使用空的工具调用列表。
 
 use serde_json::Value;
 use std::sync::{LazyLock, Mutex};
 
-type Responder = Box<dyn Fn(&Value) -> String + Send + Sync + 'static>;
-
-static RESPONDER: LazyLock<Mutex<Option<Responder>>> = LazyLock::new(|| Mutex::new(None));
-
 /// 替身返回的一次完整载荷：正文 + provider 出的原生工具调用。
-///
-/// 只回正文的 [`with_mock_model`] 测不了"模型通过 `reply_action` 提交动作"这类接缝：
-/// 工具调用是 provider 通道里的结构化数据，不在正文里。这个替身让测试能造出与真实
-/// provider 同形的载荷（`NativeToolCall` 就是要序列化回 API 的那个形状）。
 pub(crate) struct MockPayload {
     pub(crate) content: String,
     pub(crate) tool_calls: Vec<crate::host::llm::wire::NativeToolCall>,
@@ -40,12 +14,11 @@ type PayloadResponder = Box<dyn Fn(&Value) -> MockPayload + Send + Sync + 'stati
 static PAYLOAD_RESPONDER: LazyLock<Mutex<Option<PayloadResponder>>> =
     LazyLock::new(|| Mutex::new(None));
 
-/// 测试之间串行化用。持锁期间其它 `with_mock_model` 会等。
+/// 使用替身的测试互斥，避免覆盖另一个测试的响应。
 static SERIAL: LazyLock<kovi::tokio::sync::Mutex<()>> =
     LazyLock::new(|| kovi::tokio::sync::Mutex::new(()));
 
-/// 装一个"带原生工具调用"的替身并跑 `body`；与 [`with_mock_model`] 共用同一把串行锁，
-/// 两种替身不会同时在场。
+/// 在 `body` 运行期间使用指定的模型响应。
 pub(crate) async fn with_mock_payload_model<F, T>(
     label: &str,
     responder: impl Fn(&Value) -> MockPayload + Send + Sync + 'static,
@@ -77,27 +50,15 @@ where
 
 /// 当前是否装了替身。用于"替身在场时不必要求 API 密钥"——请求根本不出网。
 pub(crate) fn is_installed() -> bool {
-    RESPONDER
+    PAYLOAD_RESPONDER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .is_some()
-        || PAYLOAD_RESPONDER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
 }
 
 /// 取一次"带工具调用"的替身载荷；没装就返回 `None`。
 pub(crate) fn take_payload_response(request_body: &Value) -> Option<MockPayload> {
     let slot = PAYLOAD_RESPONDER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    slot.as_ref().map(|responder| responder(request_body))
-}
-
-/// 取一次替身回复；没装替身就返回 `None`，调用方走真实 HTTP。
-pub(crate) fn take_response(request_body: &Value) -> Option<String> {
-    let slot = RESPONDER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     slot.as_ref().map(|responder| responder(request_body))

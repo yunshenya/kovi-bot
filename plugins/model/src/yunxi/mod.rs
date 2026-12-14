@@ -79,11 +79,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
     }
     initialize_owner_route().await;
     if MEMORY_STORE.get().is_none() {
-        let identities = IDENTITY_STORE
-            .get()
-            .cloned()
-            .context("Yunxi identity store 尚未初始化")?;
-        let store = Arc::new(PostgresMemoryStore::new(identities, pool.clone()));
+        let store = Arc::new(PostgresMemoryStore::new(pool.clone()));
         store.initialize_schema().await?;
         let _ = MEMORY_STORE.set(store);
     }

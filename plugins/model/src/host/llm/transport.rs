@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 一次模型请求的收发：重试、熔断、SSE 解析与用量提取。
-//!
-//! 整段从 `model::utils` 搬来，行为不变。仍引用的宿主件：
-//! `host::llm::health`（供应商健康）、`model::llm_trace::current_purpose`
-//! （用量归属）、`model::llm_mock`（测试替身，仅 `cfg(test)`），以及
-//! `model::utils` 里尚未搬走的几个小件（截断、事故文本、HTTP 客户端与四个常量）。
-//! 后两组是下一轮要拆掉的最后一层。
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -86,15 +80,6 @@ pub(crate) async fn round_trip_model_request(
             usage: None,
         });
     }
-    #[cfg(test)]
-    if let Some(content) = crate::model::llm_mock::take_response(request_body) {
-        return Ok(ModelPayload {
-            content,
-            tool_calls: Vec::new(),
-            finish_reason: Some("stop".to_string()),
-            usage: None,
-        });
-    }
 
     // **供应商级熔断闸**：上游已经明确拒收（鉴权/计费类终态错误）时不再出网。
     //
@@ -151,9 +136,7 @@ pub(crate) async fn round_trip_model_request(
                             payload.content.chars().count(),
                             payload.tool_calls.len(),
                             payload.finish_reason.as_deref().unwrap_or("none"),
-                            // **"主动回忆率"的两格**（第 4 步的验收数）：分母 = 这次请求
-                            // 声明了哪些工具（含不含 `memory.search`）；分子 = 这次响应真的
-                            // 调了哪些。此前只有 `tool_calls=N`，两件事都数不出来。
+                            // 记录本轮是否提供了记忆检索工具，以及模型实际调用的工具。
                             offered_memory_search(request_body),
                             called_tool_names(&payload.tool_calls),
                         );

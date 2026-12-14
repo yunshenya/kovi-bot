@@ -15,7 +15,6 @@ use uuid::Uuid;
 pub(crate) enum DurableOwner {
     Person(Uuid),
     Conversation(Uuid),
-    Global,
 }
 
 impl DurableOwner {
@@ -23,7 +22,6 @@ impl DurableOwner {
         match self {
             Self::Person(id) => format!("yunxi-owner:person:{id}"),
             Self::Conversation(id) => format!("yunxi-owner:conversation:{id}"),
-            Self::Global => "yunxi-owner:global".to_string(),
         }
     }
 }
@@ -85,6 +83,5 @@ pub(crate) async fn lock_and_owner_exists(
             .fetch_one(&mut **transaction)
             .await
         }
-        DurableOwner::Global => Ok(true),
     }
 }

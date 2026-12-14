@@ -1,25 +1,20 @@
-//! PostgreSQL 实现的记忆存储（Core 的 `MemoryStore` 端口）。
-//!
-//! 它曾经是一个"兼容适配器"：一头写 Core 的表、一头往 legacy 的 `kovi_bot_memories`
-//! 投一份副本，并用 `MemoryManager` 的进程内锁串行化两边的清理。legacy 库退役后
-//! 那些都拆掉了——**这里现在是唯一一份记忆存储**，作用域、向量、保留期全在 Core。
+//! 管理后台使用的 Core 记忆归档，负责初始化历史表、统计容量和检索记忆。
+//! 当前聊天的记忆卡由 surf 管理。
 
 use super::embedding::{EmbeddingClient, cosine, vector_from_bytes};
-use super::identity_store::PostgresIdentityStore;
-use super::owner_lock::{self, DurableOwner};
+use super::owner_lock;
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
 use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
-use std::sync::Arc;
 use uuid::Uuid;
 use yunxi_core::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
-    MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStore, MemoryStoreError,
-    MemoryStoreFuture, MindSource, RetrievalPolicy, SEMANTIC_RETRIEVAL_POLICY, discovery_terms,
-    latest_by_fact_key, lexical_terms, query_is_uninformative, select_memories,
+    MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStoreError, MindSource,
+    RetrievalPolicy, SEMANTIC_RETRIEVAL_POLICY, discovery_terms, latest_by_fact_key, lexical_terms,
+    query_is_uninformative, select_memories,
 };
 
 /// 建表语句：**白名单与边界全部由 Core 拼出来**。
@@ -28,9 +23,7 @@ use yunxi_core::{
 /// 建表语句会安静地落后，症状是"新类别第一次写入被 CHECK 拒掉"——编译、clippy、单测都不报。
 /// 现在拼写与数目都插值自 Core 的穷举表，文本层面不可能漂开。
 ///
-/// 老库的约束只随建表生成一次（`CREATE TABLE IF NOT EXISTS`），所以库上**已有**的约束
-/// 由 `every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema` 逐条比对：
-/// 加了新类别而没写迁移，那条用例会在真库上变红。
+/// `CREATE TABLE IF NOT EXISTS` 不会改动归档库中已有的约束。
 fn core_memory_table_ddl() -> String {
     let kinds = MemoryKind::ALL
         .iter()
@@ -73,23 +66,15 @@ const EMBEDDING_TABLE: &str = "yunxi_memory_embeddings";
 
 #[derive(Clone)]
 pub(crate) struct PostgresMemoryStore {
-    #[allow(dead_code)]
-    identities: Arc<PostgresIdentityStore>,
     pool: PgPool,
 }
 
 impl PostgresMemoryStore {
-    pub(crate) fn new(identities: Arc<PostgresIdentityStore>, pool: PgPool) -> Self {
-        Self { identities, pool }
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self { pool }
     }
 
-    /// 召回时用的嵌入客户端：生产按配置，测试可注入。
-    fn recall_embedding_client(&self) -> Option<EmbeddingClient> {
-        EmbeddingClient::from_config()
-    }
-
-    /// Additive Core memory table. Legacy rows remain untouched during the
-    /// migration; the table is ready for dual-read/dual-write rollout.
+    /// 按原有格式初始化归档、向量与召回账本。
     pub(crate) async fn initialize_schema(&self) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin().await?;
         super::schema::lock(&mut transaction).await?;
@@ -191,122 +176,6 @@ impl PostgresMemoryStore {
         Ok(())
     }
 
-    /// Apply the same retention (and runaway-guard) policy to the canonical
-    /// Core table that the legacy MemoryManager already applies to its cache.
-    ///
-    /// 去留由保留期决定：原始记忆是事实来源，让它自然老去，而不是数到第 N 条就删
-    /// （那是"按一个数字遗忘"）。`max_entries` 退化为失控保护——正常永远不该触发，
-    /// 触发了就打日志。Cleanup is quiet when nothing changed; the maintenance loop
-    /// reports only actual removals.
-    /// **把这一段时间的衰减落到 `importance` 上**（算式在 Core）。
-    ///
-    /// 宿主在这里只做 I/O：读出这一批需要重算的行、调
-    /// [`yunxi_core::decayed_strength`] 算、写回。以前这条算式是 SQL 里的一份
-    /// 副本（`EXP(-ln2 × Δt / half_life)`），与 Core 那份是两个 owner——漂开之后
-    /// "读出来的强度"和"库里落的强度"会走两条曲线，而这件事在界面上看起来只是
-    /// "她忘得有点快"。
-    ///
-    /// 只碰**低于保护线**的那些：保护线以上是"永远不该忘"，Core 的
-    /// `decayed_strength` 对它们原样返回，这里就不必读进来。
-    /// 一批：读出最老的那些、按 Core 的算式算、写回。返回（读了几行，写了几行）。
-    /// 强化一条已有记忆：先把这一段时间的衰减落下来，再抬一档。
-    ///
-    /// 两步的顺序有讲究：**先衰减、再强化**。反过来的话，一条放了半年的记忆
-    /// 会在被抬起来之后立刻按全部年龄掉一次，强化等于白做。
-    ///
-    /// **算式在 Core，不在这里。** 这条以前把 `decayed_strength` 与
-    /// `reinforced_strength` 各在 SQL 里重写了一遍（连同"保护线以上不衰减"
-    /// 那条判据）——两份实现就是两条会分叉的曲线，而分叉的表现只是"她有时忘得
-    /// 比该忘的快一点"。现在这里只做三件事：读出这一行、调 Core 的两个函数、
-    /// 写回。
-    ///
-    /// 三个时刻的语义见 [`yunxi_core::decayed_strength`] 与 `MemoryStore::reinforce`
-    /// 的文档：衰减一律按 `strength_updated_at` 算（缺失时回退 `created_at`），
-    /// 绝不用 `occurred_at` 顶替。
-    ///
-    /// 作用域一起进 WHERE：`id` 是全局唯一的，但带上作用域能让"抬错人的记忆"
-    /// 在 SQL 层面就不可能——那是 `MemoryStore` 端口的契约。
-    ///
-    /// # 代价（实测）
-    ///
-    /// "读一行 → Core 算 → 写回"比原来那条 SQL 多一次往返与一个事务。2026-09-17
-    /// 在本机 PostgreSQL 18 上用 200 次强化实测（同一张表、同一批 fixture）：
-    ///
-    /// | 实现 | p50 | 平均 |
-    /// |---|---|---|
-    /// | 单条 SQL（算式在 SQL 里那份） | 222–248 µs | 243–290 µs |
-    /// | 现在（读—算—写） | 347–351 µs | 376–414 µs |
-    ///
-    /// 即每次强化约 **+110 µs**。这条路只在"已经升格过的痕迹又出现"时走，而且
-    /// 与它换来的东西（算式只有一个 owner）相比，这点开销在一次模型调用（数百
-    /// 毫秒）面前可以忽略。真要省这一次往返，唯一的办法是把 `decayed_strength`
-    /// 再写进 SQL——那正是这条改动要消掉的第二份算式。
-    pub(crate) async fn reinforce(
-        &self,
-        scope: MemoryScope,
-        id: MemoryId,
-        gain: u8,
-    ) -> Result<bool, MemoryStoreError> {
-        let (scope_kind, scope_id) = super::schema::scope_parts(scope);
-        let now = Utc::now();
-        let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
-        let row = query(
-            "SELECT importance, COALESCE(strength_updated_at, created_at) AS baseline
-             FROM yunxi_memories
-             WHERE id = $1 AND scope_kind = $2
-               AND scope_id IS NOT DISTINCT FROM $3
-             FOR UPDATE",
-        )
-        .bind(id.into_uuid())
-        .bind(scope_kind)
-        .bind(scope_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
-        let Some(row) = row else {
-            // 作用域对不上（或这条已经被删）：端口契约要求如实返回"没抬到"。
-            transaction
-                .commit()
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            return Ok(false);
-        };
-        let importance = u8::try_from(
-            row.try_get::<i16, _>("importance")
-                .map_err(MemoryStoreError::storage)?
-                .clamp(0, i16::from(yunxi_core::MAX_MEMORY_IMPORTANCE)),
-        )
-        .unwrap_or(0);
-        let baseline: DateTime<Utc> = row.try_get("baseline").map_err(MemoryStoreError::storage)?;
-        let elapsed = now
-            .signed_duration_since(baseline)
-            .to_std()
-            .unwrap_or_default();
-        let decayed =
-            yunxi_core::decayed_strength(importance, elapsed, yunxi_core::TraceTuning::default());
-        let raised = yunxi_core::reinforced_strength(decayed, gain);
-        query(
-            "UPDATE yunxi_memories
-             SET importance = $2, strength_updated_at = $3
-             WHERE id = $1",
-        )
-        .bind(id.into_uuid())
-        .bind(i16::from(raised))
-        .bind(now)
-        .execute(&mut *transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
-        transaction
-            .commit()
-            .await
-            .map_err(MemoryStoreError::storage)?;
-        Ok(true)
-    }
-
-    /// **记忆总数**（Core 的表）。
-    ///
-    /// 健康检查用它做"超过配置上限了吗"的判据。legacy 那套数的是内存快照，
-    /// 而真相在库里。
     /// 记忆库占用的磁盘字节（表 + 索引 + TOAST）。
     ///
     /// 算上向量表：它按 `(记忆, 模型)` 存，换一次模型就多一整份，是这张库最容易
@@ -327,47 +196,108 @@ impl PostgresMemoryStore {
         }
     }
 
-    /// 回填缺失的记忆向量：一次最多 `embedding_backfill_batch` 条。
-    ///
-    /// 为什么必须有：向量是语义检索上线**之后**才有的，既有记忆一条都没有向量。
-    /// 不回填的话，语义那一路只能看见新记忆——那等于"回忆起什么取决于她记下它的
-    /// 时间"，是最难发现的一类静默偏差。迁移进 Core 的 3600 多条历史记忆尤其如此。
-    ///
-    /// 三条"什么也没做"的路径都留痕：真机上排查"回填为什么停在某个数字"时，
-    /// 静默早返回只能靠猜。
-    /// 写入记忆向量。同一 `(记忆, 模型)` 冲突就更新——换了模型重算时走这条路。
-    async fn write_core_memory(
+    /// 供后台真值探针检索归档。保留召回账本与统计，不再提供写入、删除或强化记忆的接口。
+    pub(super) async fn recall(
         &self,
-        transaction: &mut Transaction<'_, Postgres>,
-        id: MemoryId,
-        draft: &MemoryDraft,
-    ) -> Result<(), MemoryStoreError> {
-        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(draft.scope());
-        let tags = serde_json::to_value(draft.tags()).map_err(|error| {
-            MemoryStoreError::InvalidRequest {
-                reason: error.to_string(),
+        query: &MemoryQuery,
+    ) -> Result<Vec<Memory>, MemoryStoreError> {
+        let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
+        owner_lock::lock_memory_read(&mut transaction)
+            .await
+            .map_err(MemoryStoreError::storage)?;
+        // 仅按词面检索时跳过嵌入服务。
+        let embedding = if query.lexical_only() {
+            None
+        } else {
+            EmbeddingClient::from_config()
+        };
+        let policy = crate::config::get()
+            .memory()
+            .retrieval_policy()
+            .with_result_limit(query.limit());
+        let semantic_path = uses_semantic_retrieval(query, &policy);
+        if semantic_path && query_is_uninformative(query.text(), &policy) && embedding.is_none() {
+            transaction
+                .commit()
+                .await
+                .map_err(MemoryStoreError::storage)?;
+            let trace = format!(
+                "policy={SEMANTIC_RETRIEVAL_POLICY} q_chars={} uninf=1 cand=0 inj=0 reason=short_query_no_embed",
+                query.text().chars().filter(|c| !c.is_whitespace()).count()
+            );
+            kovi::log::info!("memory retrieval {trace}");
+            return Ok(Vec::new());
+        }
+        let backfill_to = if semantic_path { 0 } else { query.limit() };
+        let RecalledCandidates {
+            mut memories,
+            semantic_scores,
+        } = self
+            .read_core_memories(
+                &mut transaction,
+                query,
+                embedding.as_ref(),
+                backfill_to,
+                !semantic_path,
+            )
+            .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(MemoryStoreError::storage)?;
+        let pool_size = u16::try_from(memories.len()).unwrap_or(u16::MAX);
+        if semantic_path {
+            let decision = select_memories(
+                &memories,
+                query.text(),
+                Utc::now(),
+                query
+                    .scope()
+                    .person_id()
+                    .or_else(|| query.speakers().first().copied()),
+                &semantic_scores,
+                &policy,
+            );
+            let selected = decision.injected_memories();
+            let trace = decision.format_trace();
+            kovi::log::info!("memory retrieval {trace}");
+            record_recall(&selected);
+            if crate::config::get().memory().recall_log_enabled() {
+                let event = recall_event_from_decision(
+                    query,
+                    &decision,
+                    pool_size,
+                    Utc::now(),
+                    policy.recall_ledger_top_n,
+                    policy.recall_ledger_max_rows,
+                );
+                if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
+                    kovi::log::warn!(
+                        "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
+                        event.scope_kind,
+                        event.pool_size,
+                    );
+                }
             }
-        })?;
-        query(
-            "INSERT INTO yunxi_memories
-                (id, scope_kind, scope_id, kind, content, importance, tags, subject, source, occurred_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(id.into_uuid())
-        .bind(scope_kind)
-        .bind(scope_id)
-        .bind(draft.kind().as_str())
-        .bind(draft.content())
-        .bind(i16::from(draft.importance()))
-        .bind(tags)
-        .bind(draft.subject())
-        .bind(draft.source().map(MindSource::as_str))
-        .bind(draft.occurred_at())
-        .execute(&mut **transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
-        Ok(())
+            return Ok(selected);
+        }
+        memories = latest_by_fact_key(&memories);
+        rank_memories(&mut memories, query.text(), &semantic_scores);
+        memories.truncate(query.limit());
+        record_recall(&memories);
+        // **best-effort**：记账失败只 WARN，绝不让召回整条链路失败。
+        // 记的是"排名用的那几个分量"本身（见 `recall_records`），不是事后重算的一份。
+        if crate::config::get().memory().recall_log_enabled() {
+            let event = recall_event(query, &memories, &semantic_scores, pool_size, Utc::now());
+            if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
+                kovi::log::warn!(
+                    "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
+                    event.scope_kind,
+                    event.pool_size,
+                );
+            }
+        }
+        Ok(memories)
     }
 
     /// 读 Core 的候选记忆：词面那一路 + **语义那一路**。
@@ -732,209 +662,7 @@ fn core_memory_from_row(
     })
 }
 
-impl MemoryStore for PostgresMemoryStore {
-    fn remember<'a>(&'a self, draft: &'a MemoryDraft) -> MemoryStoreFuture<'a, Memory> {
-        Box::pin(async move {
-            draft
-                .validate()
-                .map_err(|error| MemoryStoreError::InvalidRequest {
-                    reason: error.to_string(),
-                })?;
-            let id = MemoryId::new();
-            let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
-            owner_lock::lock_memory_maintenance(&mut transaction)
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            let owner = memory_owner(draft.scope());
-            if !owner_lock::lock_and_owner_exists(&mut transaction, owner)
-                .await
-                .map_err(MemoryStoreError::storage)?
-            {
-                return Err(MemoryStoreError::InvalidRequest {
-                    reason: format!("memory owner {owner:?} does not exist"),
-                });
-            }
-            // **只写 Core 这一份，而且现在只有这一份。** 这里曾经还会往 legacy 的
-            // `kovi_bot_memories` 投一份兼容副本（2026-09-16 拆掉），随后那张表与
-            // `MemoryManager` 一起退役。
-            self.write_core_memory(&mut transaction, id, draft).await?;
-            transaction
-                .commit()
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            let memory = Memory::from_draft(id, draft, Utc::now()).map_err(|error| {
-                MemoryStoreError::InvalidRequest {
-                    reason: error.to_string(),
-                }
-            })?;
-            crate::metrics::record(
-                crate::metrics::Metric::MemorySavedTokens,
-                crate::metrics::approx_tokens(memory.content()),
-            );
-            Ok(memory)
-        })
-    }
-
-    fn recall<'a>(&'a self, query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
-        Box::pin(async move {
-            let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
-            owner_lock::lock_memory_read(&mut transaction)
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            // 嵌入没启用时返回 None，召回退回纯词面——**这是降级而不是失败**：
-            // 新的外部依赖不该能让每轮对话的记忆召回整条挂掉。
-            // Agenda refresh asks for lexical_only so this shared lock is not
-            // held across the embedding HTTP round-trip (5-connection pool).
-            let embedding = if query.lexical_only() {
-                None
-            } else {
-                self.recall_embedding_client()
-            };
-            let policy = crate::config::get()
-                .memory()
-                .retrieval_policy()
-                .with_result_limit(query.limit());
-            let semantic_path = uses_semantic_retrieval(query, &policy);
-            if semantic_path && query_is_uninformative(query.text(), &policy) && embedding.is_none()
-            {
-                transaction
-                    .commit()
-                    .await
-                    .map_err(MemoryStoreError::storage)?;
-                let trace = format!(
-                    "policy={SEMANTIC_RETRIEVAL_POLICY} q_chars={} uninf=1 cand=0 inj=0 reason=short_query_no_embed",
-                    query.text().chars().filter(|c| !c.is_whitespace()).count()
-                );
-                kovi::log::info!("memory retrieval {trace}");
-                return Ok(Vec::new());
-            }
-            // **只读 Core 这一份。** 这里曾经还会把 legacy 表的行合并进来（读侧兼容）；
-            // 那份兼容读已经拆掉，legacy 表随之退役。
-            let backfill_to = if semantic_path { 0 } else { query.limit() };
-            let RecalledCandidates {
-                mut memories,
-                semantic_scores,
-            } = self
-                .read_core_memories(
-                    &mut transaction,
-                    query,
-                    embedding.as_ref(),
-                    backfill_to,
-                    !semantic_path,
-                )
-                .await?;
-            transaction
-                .commit()
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            let pool_size = u16::try_from(memories.len()).unwrap_or(u16::MAX);
-            if semantic_path {
-                let decision = select_memories(
-                    &memories,
-                    query.text(),
-                    Utc::now(),
-                    query
-                        .scope()
-                        .person_id()
-                        .or_else(|| query.speakers().first().copied()),
-                    &semantic_scores,
-                    &policy,
-                );
-                let selected = decision.injected_memories();
-                let trace = decision.format_trace();
-                kovi::log::info!("memory retrieval {trace}");
-                record_recall(&selected);
-                if crate::config::get().memory().recall_log_enabled() {
-                    let event = recall_event_from_decision(
-                        query,
-                        &decision,
-                        pool_size,
-                        Utc::now(),
-                        policy.recall_ledger_top_n,
-                        policy.recall_ledger_max_rows,
-                    );
-                    if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
-                        kovi::log::warn!(
-                            "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
-                            event.scope_kind,
-                            event.pool_size,
-                        );
-                    }
-                }
-                return Ok(selected);
-            }
-            memories = latest_by_fact_key(&memories);
-            rank_memories(&mut memories, query.text(), &semantic_scores);
-            memories.truncate(query.limit());
-            record_recall(&memories);
-            // **best-effort**：记账失败只 WARN，绝不让召回整条链路失败。
-            // 记的是"排名用的那几个分量"本身（见 `recall_records`），不是事后重算的一份。
-            if crate::config::get().memory().recall_log_enabled() {
-                let event = recall_event(query, &memories, &semantic_scores, pool_size, Utc::now());
-                if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
-                    kovi::log::warn!(
-                        "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
-                        event.scope_kind,
-                        event.pool_size,
-                    );
-                }
-            }
-            Ok(memories)
-        })
-    }
-
-    fn forget(&self, scope: MemoryScope, id: MemoryId) -> MemoryStoreFuture<'_, bool> {
-        Box::pin(async move {
-            let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
-            let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
-            owner_lock::lock_memory_maintenance(&mut transaction)
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            // **只删 Core 那一行。** 以前还要把 legacy 表里的双胞胎一并删掉
-            // （读侧兼容的镜像）；legacy 库已退役，而且带着 subject/context 谓词的
-            // 那套删除在归档之后只会对着空表白跑。
-            let deleted = query(
-                "DELETE FROM yunxi_memories WHERE id = $1 AND scope_kind = $2
-                 AND scope_id IS NOT DISTINCT FROM $3",
-            )
-            .bind(id.into_uuid())
-            .bind(scope_kind)
-            .bind(scope_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(MemoryStoreError::storage)?
-            .rows_affected()
-                > 0;
-            transaction
-                .commit()
-                .await
-                .map_err(MemoryStoreError::storage)?;
-            Ok(deleted)
-        })
-    }
-
-    /// 见 [`PostgresMemoryStore::reinforce`]：先衰减、再强化，
-    /// 并带上作用域，让"抬错人的记忆"在 SQL 层面就不可能。
-    fn reinforce(
-        &self,
-        scope: MemoryScope,
-        id: MemoryId,
-        gain: u8,
-    ) -> yunxi_core::platform::ports::MemoryStoreFuture<'_, bool> {
-        Box::pin(async move { PostgresMemoryStore::reinforce(self, scope, id, gain).await })
-    }
-}
-
-const fn memory_owner(scope: MemoryScope) -> DurableOwner {
-    match scope {
-        MemoryScope::Person(id) => DurableOwner::Person(id.into_uuid()),
-        MemoryScope::Conversation(id) => DurableOwner::Conversation(id.into_uuid()),
-        MemoryScope::Global => DurableOwner::Global,
-    }
-}
-
-/// Keep database and legacy reads bounded while leaving enough candidates for
-/// the merged ranking to recover older, high-value memories.
+/// Keep reads bounded while leaving enough candidates for ranking.
 fn memory_candidate_limit(limit: usize) -> usize {
     limit.saturating_mul(4).clamp(1, 128)
 }

@@ -5,8 +5,9 @@
 //! 免得各写一条检索、各自证明自己能用。
 
 use crate::yunxi::identity_store::PostgresIdentityStore;
+use crate::yunxi::memory_store::PostgresMemoryStore;
 use anyhow::{Context, Result};
-use yunxi_core::{IdentityStore, Memory, MemoryKind, MemoryQuery, MemoryScope, MemoryStore};
+use yunxi_core::{IdentityStore, Memory, MemoryKind, MemoryQuery, MemoryScope};
 
 /// 能寻址到的两类对象。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub enum PeerTarget {
 #[derive(Clone)]
 pub struct PeerContext {
     identities: std::sync::Arc<PostgresIdentityStore>,
-    store: std::sync::Arc<dyn MemoryStore>,
+    store: std::sync::Arc<PostgresMemoryStore>,
 }
 
 impl PeerContext {

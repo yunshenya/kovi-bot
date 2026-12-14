@@ -3,8 +3,7 @@
 //! 基于 Kovi 框架的 QQ 聊天机器人宿主：记忆存储、管理与运维后台，以及
 //! surf 引擎的入站适配。
 //!
-//! legacy 社交引擎（Core 回合、主动链路、语音/唱歌/通话、提醒、agent run/task、
-//! 世界模型、情绪系统等）已于 2026-11 整体退役，仓库里只保留 surf 一条链路。
+//! surf 是唯一的社交引擎。旧 Core 数据存储按需启用，供历史查询与离线导出使用。
 
 // surf 的回合状态机嵌得较深，抬一点 rustc 的布局查询上限（编译期常量，不影响运行）。
 #![recursion_limit = "256"]
@@ -23,8 +22,8 @@ pub mod config;
 pub(crate) mod host;
 // 自带 Web 管理后台（配置 + 记忆，Token 登录）
 mod admin;
-// 按日累计的用量记账（管理后台的用量卡要"对比上周"，必须有历史）
 mod image_security;
+// 旧后台用量卡的按日统计。
 mod metrics;
 mod model;
 mod public_ip;
@@ -332,15 +331,7 @@ async fn prepare_surf_storage<F: Future<Output = anyhow::Result<()>>>(
     initialize().await
 }
 
-/// 插件主入口函数
-///
-/// 初始化所有必要的组件并注册消息处理函数：
-/// - 注册群聊和私聊消息处理函数
-/// - 启动记忆管理器
-/// - 初始化情绪系统
-/// - 启动后台定期任务（自然情绪变化）
-///
-/// 主动聊天功能在插件初始化时启动。
+/// 初始化宿主工具和存储，恢复 Surf 会话并注册消息处理与后台任务。
 #[kovi::plugin]
 async fn main() {
     // Same logging prelude the tracing_init regression test boots.
