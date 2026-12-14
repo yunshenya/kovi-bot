@@ -3620,6 +3620,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunxi-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "yunxi-core"
 version = "0.1.0"
 dependencies = [
