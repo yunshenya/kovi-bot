@@ -173,8 +173,8 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 依赖仓库外的 NapCat AV 桥；声线可换（ZipVoice 克隆 / Matcha / VITS），机器人只按
 响应头里的采样率播放。
 
-`qq_voice` 让她把一句话用 QQ 语音条发出来（工具 `qq_send_voice`）：共用一个 TTS
-与声线，音频写进「机器人能写、NapCat 能读」的共享暂存目录后以 `record` 段发送。
+`qq_voice` 支持收发 QQ 语音条。收到的新语音经 NapCat 和本机 ASR 转写后，按原发送者
+进入当前会话。模型根据上下文决定回复内容，调用 `qq_send_voice` 时由 TTS 合成语音。
 配置、数据流、延迟实测与排查见 [`docs/qq-call.md`](docs/qq-call.md)。
 
 ## 工具

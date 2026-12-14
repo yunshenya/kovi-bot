@@ -565,7 +565,7 @@ impl KoviPort {
 /// 桥接仍在线却漏掉回包时，它们会无限等待。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
-type OneBotQueue = kovi::tokio::sync::mpsc::Sender<kovi::types::ApiAndOneshot>;
+pub(crate) type OneBotQueue = kovi::tokio::sync::mpsc::Sender<kovi::types::ApiAndOneshot>;
 
 async fn read_onebot(
     queue: &OneBotQueue,
@@ -805,7 +805,11 @@ pub(crate) async fn raw_api(
     request_onebot(&bot.api_tx, action, params).await
 }
 
-async fn request_onebot(queue: &OneBotQueue, action: &str, params: Value) -> Result<Value, String> {
+pub(crate) async fn request_onebot(
+    queue: &OneBotQueue,
+    action: &str,
+    params: Value,
+) -> Result<Value, String> {
     let (response_tx, response_rx) = oneshot::channel();
     let request = SendApi::new(action, params);
     match kovi::tokio::time::timeout(

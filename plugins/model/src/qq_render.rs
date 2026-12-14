@@ -14,6 +14,20 @@ use std::collections::HashMap;
 
 use surf::js::Val;
 
+/// Kovi 已把数组消息和 CQ 字符串统一为消息段。只保留段类型和原始 data。
+pub(crate) fn segments(message: &kovi::Message) -> Val {
+    Val::Arr(
+        message
+            .iter()
+            .map(|segment| {
+                Val::obj()
+                    .with("type", segment.type_.as_str())
+                    .with("data", Val::from_json(&segment.data))
+            })
+            .collect(),
+    )
+}
+
 /// 这条消息 @ 了谁（不含 `@all`），按出现顺序去重；解析昵称用。
 pub fn at_targets(segs: &Val) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -108,7 +122,17 @@ pub fn render_segments(segs: &Val, at_names: &HashMap<String, String>) -> String
                 }
             }
             "image" => out.push_str("[图片]"),
-            "record" => out.push_str("[语音]"),
+            "record" | "voice" => {
+                // 转写正文保留原位置和开头，点名与主人指令使用同一份 plain。
+                // 来源标记由会话层在展示给模型时添加。
+                if seg.get("transcribed").is_true()
+                    && let Some(text) = seg.get("transcript").as_str()
+                {
+                    out.push_str(text);
+                } else {
+                    out.push_str("[语音]");
+                }
+            }
             "video" => out.push_str("[视频]"),
             "file" => {
                 let name = data.get("name").to_js_string();
@@ -138,6 +162,38 @@ pub fn render_segments(segs: &Val, at_names: &HashMap<String, String>) -> String
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cq_and_array_messages_expose_the_same_record() {
+        use kovi::bot::{BotInformation, Host, Server};
+        use kovi::event::{Event, InternalEvent, MsgEvent};
+        let info = BotInformation {
+            main_admin: 1,
+            deputy_admins: Default::default(),
+            server: Server::new(Host::Domain("localhost".into()), 0, String::new(), false),
+        };
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let record = json!([{"type":"record","data":{"file":"clip.amr"}}]);
+        let cq = "[CQ:record,file=clip.amr]";
+        for message in [json!(cq), record.clone()] {
+            let raw = json!({
+                "time":1,"self_id":2,"user_id":1,"post_type":"message",
+                "message_type":"private","sub_type":"friend","sender":{"user_id":1},
+                "message_id":5,"font":0,"message":message,"raw_message":cq
+            });
+            let event =
+                MsgEvent::de(&InternalEvent::OneBotEvent(raw.to_string()), &info, &tx).unwrap();
+            let mut segments = segments(&event.message);
+            assert!(crate::qq_record::prepare(&mut segments));
+            assert_eq!(
+                segments.as_array().unwrap()[0]
+                    .get("data")
+                    .get("file")
+                    .as_str(),
+                Some("clip.amr")
+            );
+        }
+    }
 
     fn segs(value: serde_json::Value) -> Val {
         Val::from_json(&value)

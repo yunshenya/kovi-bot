@@ -37,7 +37,7 @@ use surf::runtime::{Decision, InboundMessage, Kind, SurfRuntime, describe};
 
 use crate::host::llm::{complete_chat_vision, with_purpose};
 use crate::qq_call::BridgeClient;
-use crate::qq_render::{at_targets, render_segments};
+use crate::qq_render::{at_targets, render_segments, segments};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
 use surf::tools::TurnMode;
@@ -137,10 +137,6 @@ pub(crate) async fn reload_access() -> Result<AccessReload, String> {
     Ok(AccessReload::Applied)
 }
 
-fn segments(original: &serde_json::Value) -> Val {
-    Val::from_json(original.get("message").unwrap_or(&serde_json::Value::Null))
-}
-
 fn quote_targets_self(segments: &Val, self_id: i64) -> bool {
     let sid = self_id.to_string();
     segments.as_array().is_some_and(|segs| {
@@ -190,15 +186,83 @@ fn fallback_decide(m: &InboundMessage) {
     log_decision(&m.key(), &d);
 }
 
-async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
+/// Kovi 并发分发事件。语音独占当前会话的入站顺序，避免后发文字越过它；
+/// 纯文字之间仍可并行查询名片，其他会话也不必等待这次识别。
+fn inbound_order(key: String) -> Arc<tokio::sync::RwLock<()>> {
+    type Entries = HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>;
+    static ORDERS: OnceLock<StdMutex<Entries>> = OnceLock::new();
+    let mut entries = ORDERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(order) = entries.get(&key).and_then(std::sync::Weak::upgrade) {
+        return order;
+    }
+    entries.retain(|_, order| order.strong_count() != 0);
+    let order = Arc::new(tokio::sync::RwLock::new(()));
+    entries.insert(key, Arc::downgrade(&order));
+    order
+}
+
+async fn ingest_in_order(key: String, voice: bool, ingest: impl Future<Output = ()>) {
+    let order = inbound_order(key);
+    if voice {
+        let _guard = order.write().await;
+        ingest.await;
+    } else {
+        let _guard = order.read().await;
+        ingest.await;
+    }
+}
+
+async fn dispatch(bot: &Arc<RuntimeBot>, mut msg: InboundMessage) {
     if !surf_tick_open() {
         return;
     }
-    let Some(pool) = crate::yunxi::database::pool() else {
-        warn!("surf: DATABASE_URL 未就绪，本条只在内存里做决定");
+    let voice = crate::qq_record::prepare(&mut msg.segments);
+    ingest_in_order(msg.key(), voice, ingest(bot, msg, voice)).await;
+}
+
+async fn ingest(bot: &Arc<RuntimeBot>, mut msg: InboundMessage, voice: bool) {
+    let ready = match crate::yunxi::database::pool() {
+        Some(pool) => match initialize_session(pool).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("surf: 打开 Postgres 会话失败，本条只在内存里做决定: {error}");
+                false
+            }
+        },
+        None => {
+            warn!("surf: DATABASE_URL 未就绪，本条只在内存里做决定");
+            false
+        }
+    };
+    let owner_qq = bot.get_main_admin().ok().map(|id| id.to_string());
+    if voice && ready {
+        let config = {
+            let mut slot = session_slot().lock().await;
+            let Some(session) = slot.as_mut() else { return };
+            apply_rollout(&mut session.host);
+            apply_owner_identity(&mut session.host.cfg, owner_qq.as_deref(), None, None);
+            let config = crate::config::get();
+            (config.qq_voice().transcribe_incoming() && session.host.accepts_voice(&msg))
+                .then(|| config.qq_call().clone())
+        };
+        if let Some(config) = config {
+            crate::qq_record::transcribe(&bot.api_tx, &config, &mut msg.segments).await;
+        }
+    }
+    let group_id = (msg.kind == Kind::Group).then_some(msg.conversation_id);
+    let rendered = rendered_incoming(bot, &msg.segments, group_id).await;
+    if !rendered.is_empty() {
+        msg.plain = rendered;
+    }
+    msg.quote_target_is_self = quote_is_self(bot, &msg.segments, msg.self_id).await;
+    let msg = &msg;
+    if !ready {
         fallback_decide(msg);
         return;
-    };
+    }
     // OneBot group-info is network I/O — fetch before taking the session lock
     // so a slow NapCat call cannot stall every other conversation's ingest.
     let member_count = if msg.kind == Kind::Group {
@@ -224,7 +288,6 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     } else {
         None
     };
-    let owner_qq = bot.get_main_admin().ok().map(|id| id.to_string());
     // 「主人是谁」也要一条网络查询：同样先拿再上锁，别让一条慢查询卡住所有会话。
     let owner_name = match owner_qq.as_deref() {
         Some(owner) => {
@@ -238,16 +301,11 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         None => None,
     };
 
-    if let Err(error) = initialize_session(pool).await {
-        warn!("surf: 打开 Postgres 会话失败，本条只在内存里做决定: {error}");
-        fallback_decide(msg);
-        return;
-    }
     let mut slot = session_slot().lock().await;
     if !surf_tick_open() {
         return;
     }
-    let session = slot.as_mut().expect("session");
+    let Some(session) = slot.as_mut() else { return };
     apply_rollout(&mut session.host);
     session.host.cfg.deliver_outbound = true;
     session.host.cfg.self_user_id = msg.self_id.to_string();
@@ -1616,13 +1674,6 @@ pub(crate) async fn on_group_message(
     bot: &std::sync::Arc<RuntimeBot>,
     event: &kovi::event::GroupMsgEvent,
 ) {
-    let segs = segments(&event.original_json);
-    let rendered = rendered_incoming(bot, &segs, Some(event.group_id)).await;
-    let rendered = if rendered.is_empty() {
-        event.borrow_text().unwrap_or_default().to_string()
-    } else {
-        rendered
-    };
     // 群名片偶尔是 QQ 存坏的结构（`{"msg":"<U+2067> {"`）；拿它当昵称会让 sender、
     // 记忆、@ 渲染全部变成乱码，所以先过一遍可用性判据，坏值退回昵称。
     let display_name = event
@@ -1645,13 +1696,13 @@ pub(crate) async fn on_group_message(
         self_id: event.self_id,
         message_id: i64::from(event.message_id),
         display_name,
-        plain: rendered,
-        segments: segs.clone(),
+        plain: event.borrow_text().unwrap_or_default().to_string(),
+        segments: segments(&event.message),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
-        quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
+        quote_target_is_self: false,
         sender_blocked: false,
     };
-    dispatch(bot, &msg).await;
+    dispatch(bot, msg).await;
 }
 
 /// 私聊事件。
@@ -1659,13 +1710,6 @@ pub(crate) async fn on_private_message(
     bot: &std::sync::Arc<RuntimeBot>,
     event: &kovi::event::PrivateMsgEvent,
 ) {
-    let segs = segments(&event.original_json);
-    let rendered = rendered_incoming(bot, &segs, None).await;
-    let rendered = if rendered.is_empty() {
-        event.borrow_text().unwrap_or_default().to_string()
-    } else {
-        rendered
-    };
     let msg = InboundMessage {
         kind: Kind::Private,
         conversation_id: event.user_id,
@@ -1678,13 +1722,13 @@ pub(crate) async fn on_private_message(
             .as_deref()
             .and_then(crate::qq_render::usable_member_name)
             .unwrap_or_else(|| event.user_id.to_string()),
-        plain: rendered,
-        segments: segs.clone(),
+        plain: event.borrow_text().unwrap_or_default().to_string(),
+        segments: segments(&event.message),
         is_owner: crate::model::utils::is_bot_admin(bot, event.user_id),
-        quote_target_is_self: quote_is_self(bot, &segs, event.self_id).await,
+        quote_target_is_self: false,
         sender_blocked: false,
     };
-    dispatch(bot, &msg).await;
+    dispatch(bot, msg).await;
 }
 
 /// 60s background passes. The task is started with the other plugin loops.
@@ -3098,6 +3142,27 @@ fn json_user_id(data: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn pending_voice_holds_back_only_its_own_conversation() {
+        use super::ingest_in_order;
+        let (resume, waiting) = tokio::sync::oneshot::channel();
+        let key = "private:731";
+        let mut voice = std::pin::pin!(ingest_in_order(key.into(), true, async {
+            waiting.await.unwrap()
+        }));
+        let mut text = std::pin::pin!(ingest_in_order(key.into(), false, async {}));
+        tokio::select! {
+            biased;
+            _ = &mut voice => panic!("转写尚未结束"),
+            _ = &mut text => panic!("同一会话的后发文字越过了语音"),
+            _ = ingest_in_order("group:731".into(), false, async {}) => {}
+            _ = tokio::task::yield_now() => panic!("语音阻塞了其他会话"),
+        }
+        resume.send(()).unwrap();
+        voice.await;
+        text.await;
+    }
 
     #[test]
     fn game_event_prompt_tells_owner_from_stranger() {

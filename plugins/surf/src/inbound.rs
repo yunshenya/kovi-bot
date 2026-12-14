@@ -494,6 +494,21 @@ impl Host {
         matches!(self.admit(key), Admit::In)
     }
 
+    fn sender_rejection(&self, msg: &InboundMessage) -> Option<&'static str> {
+        if msg.sender_blocked || self.cfg.deny_users.contains(&msg.user_id.to_string()) {
+            Some("senderBlocked")
+        } else if msg.user_id == msg.self_id {
+            Some("self")
+        } else {
+            None
+        }
+    }
+
+    /// 取语音前先查发送者和会话权限。识别期间名单可能变化，正式入站仍会重查。
+    pub fn accepts_voice(&self, msg: &InboundMessage) -> bool {
+        self.sender_rejection(msg).is_none() && self.key_allowed(&msg.key())
+    }
+
     pub(crate) fn conv_mut(&mut self, key: &str) -> &mut Val {
         self.conversations
             .entry(key.to_string())
@@ -574,9 +589,8 @@ impl Host {
         } else {
             Shape::Text
         };
-        let at_bot = msg.kind == Kind::Private
-            || msg.quote_target_is_self
-            || pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string());
+        let at_self = pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string());
+        let at_bot = msg.kind == Kind::Private || msg.quote_target_is_self || at_self;
         let mut debounce_state = DebounceState::from_val(st.get("debounce"));
         // 已到期但没有排队的唤醒 = 这一批当时没人触发；它已经结束，下一条
         // 消息应当开新批，而不是沿用旧的 8 秒上限。若有 pending wake，说明
@@ -605,8 +619,14 @@ impl Host {
         st.set("debounce", debounce_state.to_val());
         st.set("debounceDeadline", Val::Num(observation.deadline));
         st.set("debounceReason", Val::str(observation.reason.as_str()));
-        if pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string()) {
-            stamp_last_at_self(st);
+        let transcribed = msg.segments.as_array().is_some_and(|segments| {
+            segments.iter().any(|seg| {
+                matches!(seg.get("type").as_str(), Some("record" | "voice"))
+                    && seg.get("transcribed").is_true()
+            })
+        });
+        if at_self || transcribed {
+            stamp_last_inbound(st, at_self, transcribed.then_some(plain));
         }
         note_group_speaker(self, key, &msg.display_name);
     }
@@ -849,24 +869,8 @@ impl Host {
         now: f64,
     ) -> TurnReport {
         let key = msg.key();
-        let deny_hit = msg.sender_blocked
-            || self
-                .cfg
-                .deny_users
-                .iter()
-                .any(|u| u == &msg.user_id.to_string());
-        if deny_hit {
-            return report(
-                &key,
-                Decision::Drop {
-                    reason: "senderBlocked",
-                },
-                None,
-                None,
-            );
-        }
-        if msg.user_id == msg.self_id {
-            return report(&key, Decision::Drop { reason: "self" }, None, None);
+        if let Some(reason) = self.sender_rejection(msg) {
+            return report(&key, Decision::Drop { reason }, None, None);
         }
         match self.admit(&key) {
             Admit::In => {}
@@ -2598,13 +2602,30 @@ pub(crate) fn latest_owner_message(st: &Val) -> bool {
         })
 }
 
-fn stamp_last_at_self(st: &mut Val) {
-    for field in ["unread", "recentMessages"] {
-        let mut items = social::array_of(st.get(field));
-        if let Some(last) = items.last_mut() {
-            last.set("atSelf", Val::Bool(true));
+fn stamp_last_inbound(st: &mut Val, at_self: bool, transcript: Option<&str>) {
+    let Val::Obj(fields) = st else { return };
+    // 普通消息只留 200 字。语音的结尾可能才是问题，保留更长的正文。
+    // 来源标记留到模型展示时再加，不改变叫名、命令与授权判定。
+    let transcript = transcript.map(|text| {
+        Val::str(
+            text.chars()
+                .take(crate::chat_turns::VOICE_TRANSCRIPT_CHARS)
+                .collect::<String>(),
+        )
+    });
+    for (field, value) in fields {
+        if matches!(field.as_str(), "unread" | "recentMessages")
+            && let Val::Arr(items) = value
+            && let Some(last) = items.last_mut()
+        {
+            if at_self {
+                last.set("atSelf", Val::Bool(true));
+            }
+            if let Some(plain) = &transcript {
+                last.set("plain", plain.clone());
+                last.set("voiceTranscribed", Val::Bool(true));
+            }
         }
-        st.set(field, Val::Arr(items));
     }
 }
 
@@ -3420,6 +3441,110 @@ mod tests {
             quote_target_is_self: false,
             sender_blocked: false,
         }
+    }
+
+    #[test]
+    fn voice_fetch_checks_sender_and_conversation_before_recognition() {
+        let mut h = host(vec![]);
+        let mut message = msg(Kind::Group, 10002, "乙", "[语音]");
+        assert!(h.accepts_voice(&message));
+        message.sender_blocked = true;
+        assert!(!h.accepts_voice(&message));
+        message.sender_blocked = false;
+        h.cfg.deny_users.push("10002".into());
+        assert!(!h.accepts_voice(&message));
+        let report = h.handle_message(&message, &mut InMemoryMemoryCardStore::new(), 1.);
+        assert!(matches!(
+            report.decision,
+            Decision::Drop {
+                reason: "senderBlocked"
+            }
+        ));
+        h.cfg.deny_users.clear();
+        assert!(!h.accepts_voice(&msg(Kind::Private, 90000, "我", "[语音]")));
+        h.cfg.deny_groups.push("42".into());
+        assert!(!h.accepts_voice(&message));
+        h.cfg.rollout = RolloutStage::Off;
+        assert!(!h.accepts_voice(&msg(Kind::Private, 10001, "甲", "[语音]")));
+    }
+
+    #[test]
+    fn voice_transcripts_keep_sender_permissions_and_conversation_context() {
+        let mut h = host(vec![0.9; 16]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = shanghai_ms(2026, 12, 3, 10, 0);
+        let key = "private:10001";
+        h.handle_message(
+            &msg(Kind::Private, 10001, "甲", "刚才说的海边"),
+            &mut store,
+            now,
+        );
+        let text = format!("帮我发空间：{}\n还有海鸥", "落日".repeat(120));
+        let mut message = msg(Kind::Private, 10001, "甲", &text);
+        message.segments = Val::Arr(vec![
+            Val::obj().with("type", "record").with("transcribed", true),
+        ]);
+        h.handle_message(&message, &mut store, now + 1.);
+        assert_eq!(
+            crate::turn_policy::publication(&h, key),
+            Some(crate::blog::QZONE_POST_TOOL)
+        );
+        let mut st = social::export_conversation(&h.conversations[key]);
+        let chat =
+            crate::chat_turns::build(&mut st, now + 2., "private", "芸汐", &Default::default());
+        assert_eq!(chat.current.len(), 1);
+        assert_eq!(
+            chat.current[0].content,
+            format!(
+                "[主人·甲] 刚才说的海边\n[主人·甲] [语音转写] 帮我发空间：{} 还有海鸥",
+                "落日".repeat(120)
+            )
+        );
+        st.set("unread", Val::Arr(vec![]));
+        let chat =
+            crate::chat_turns::build(&mut st, now + 3., "private", "芸汐", &Default::default());
+        assert!(
+            chat.history[0]
+                .content
+                .contains("[主人·甲] [语音转写] 帮我发空间")
+        );
+        assert!(chat.history[0].content.ends_with('…'));
+
+        let mut group = msg(Kind::Group, 10002, "乙", "芸汐，帮我发空间：今天的海");
+        group.segments = Val::Arr(vec![
+            Val::obj().with("type", "voice").with("transcribed", true),
+        ]);
+        h.conv_mut("group:42").set("bootstrapSent", Val::Bool(true));
+        let report = h.handle_message(&group, &mut store, now);
+        assert!(matches!(report.decision, Decision::Wake { reason } if reason == "nameMention"));
+        assert_eq!(crate::turn_policy::publication(&h, "group:42"), None);
+        let st = h.conversations.get_mut("group:42").unwrap();
+        let chat = crate::chat_turns::build(st, now, "nameMention", "芸汐", &Default::default());
+        assert_eq!(
+            chat.current[0].content,
+            "[乙] [语音转写] 芸汐，帮我发空间：今天的海"
+        );
+    }
+
+    #[test]
+    fn unrecognized_audio_and_plain_text_are_not_transcripts() {
+        let mut h = host(vec![0.9; 8]);
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = shanghai_ms(2026, 12, 3, 10, 0);
+        let mut message = msg(Kind::Private, 10001, "甲", "[语音]");
+        message.segments = Val::Arr(vec![Val::obj().with("type", "record")]);
+        h.handle_message(&message, &mut store, now);
+        message.plain = "文字".repeat(150);
+        message.segments = Val::Arr(vec![
+            Val::obj().with("type", "text").with("transcribed", true),
+        ]);
+        h.handle_message(&message, &mut store, now + 1.);
+        let st = h.conversations.get_mut("private:10001").unwrap();
+        let chat = crate::chat_turns::build(st, now + 2., "private", "芸汐", &Default::default());
+        assert_eq!(
+            chat.current[0].content,
+            format!("[主人·甲] [语音]\n[主人·甲] {}", "文字".repeat(100))
+        );
     }
 
     fn pending_ask(owner_only: bool, now: f64) -> Val {

@@ -32,6 +32,8 @@ mod public_ip;
 mod qq_call;
 // 以 QQ 语音消息的形式说话（qq_send_voice 的宿主实现）。
 mod qq_voice;
+// 收到的 QQ 语音条经 NapCat 转 WAV，再交给本机 ASR。
+mod qq_record;
 // 入站消息段 → 人眼看到的文本（@昵称、[图片]、[表情12]）。
 mod qq_render;
 mod redis_store;

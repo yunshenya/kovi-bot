@@ -296,6 +296,9 @@ idle_prompt_max = 2
 
 [qq_voice]
 # 以 QQ 语音消息的形式说话（qq_send_voice）。默认关闭。
+# 收到的新语音条默认跟随 enabled。单独开启转写时取消下一行注释。
+# 使用 qq_call.asr_url 和 qq_call.asr_timeout_secs，无需打开语音电话。
+# transcribe_incoming = true
 # 本地后端：http://127.0.0.1:6120/v1/tts（秒级）
 # Seed-Audio 云端后端：http://127.0.0.1:6130/v1/tts（10~60 秒，只在消息里用）
 enabled = false

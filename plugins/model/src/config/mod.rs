@@ -157,6 +157,9 @@ impl ModelConfig {
         self.qq_sticker.validate()?;
         self.qq_call.validate()?;
         self.qq_voice.validate()?;
+        if self.qq_voice.transcribe_incoming() && !self.qq_call.enabled() {
+            self.qq_call.validate_asr()?;
+        }
         self.model.validate()?;
         self.admin.validate()?;
         self.douyin_spark.validate()?;

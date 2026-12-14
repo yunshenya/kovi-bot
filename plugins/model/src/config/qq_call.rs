@@ -243,12 +243,21 @@ impl QqCallConfig {
         self.allowed_callers.contains(&caller)
     }
 
+    pub(crate) fn validate_asr(&self) -> anyhow::Result<()> {
+        require_loopback("qq_call.asr_url", &self.asr_url)?;
+        anyhow::ensure!(
+            self.asr_timeout_secs > 0,
+            "qq_call.asr_timeout_secs 必须大于零"
+        );
+        Ok(())
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
         }
         require_loopback("qq_call.bridge_url", &self.bridge_url)?;
-        require_loopback("qq_call.asr_url", &self.asr_url)?;
+        self.validate_asr()?;
         if !self.asr_preview_url.trim().is_empty() {
             require_loopback("qq_call.asr_preview_url", &self.asr_preview_url)?;
         }

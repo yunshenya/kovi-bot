@@ -1,7 +1,6 @@
 //! 本机语音服务客户端（ASR + TTS）。
 //!
-//! 通话链路与"发语音消息"共用这一份客户端：两者都只依赖同一个只监听回环的
-//! 本机语音服务。
+//! 通话和 QQ 语音条的收发共用本机语音服务。
 //!
 //! 识别与合成都在服务器上的一个常驻本地服务里完成，机器人只按 HTTP 调用它。
 //! 这样做的原因：中文流式 ASR/TTS 的实际实现是 ONNX 运行时加模型文件，
@@ -10,7 +9,7 @@
 //!
 //! 约定的最小协议（服务端实现见 `tools/speech-service`）：
 //!
-//! - `POST <asr_url>`：请求体是 16 kHz 单声道 S16LE 的 WAV，返回
+//! - `POST <asr_url>`：请求体是带采样率的单声道 S16LE WAV，返回
 //!   `{"text": "..."}`；
 //! - `POST <tts_url>`：请求体是 `{"text": "..."}`，响应体是单声道 S16LE
 //!   裸 PCM，采样率由响应头 `X-Sample-Rate` 给出，边合成边下发。
@@ -71,7 +70,10 @@ impl SpeechClient {
     }
 
     pub(crate) fn new(config: &QqCallConfig) -> anyhow::Result<Self> {
+        config.validate_asr()?;
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(config.tts_timeout_secs().max(1)))
             .build()
             .map_err(|error| anyhow::anyhow!("无法创建语音服务 HTTP 客户端: {error}"))?;

@@ -26,6 +26,8 @@ pub const HISTORY_TURNS: usize = 12;
 pub const HISTORY_WINDOW_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// Per-line cap so one long paste cannot crowd out the rest of the window.
 pub const HISTORY_LINE_CHARS: usize = 200;
+/// 本轮允许展示一整条识别结果，进入历史后恢复普通消息的行长上限。
+pub(crate) const VOICE_TRANSCRIPT_CHARS: usize = 2_000;
 /// Newest unread messages rendered as the current user turn.
 pub const CURRENT_MESSAGES: usize = 12;
 /// Cap for the whole current block (the snapshot used `wakeMaxChars` for this).
@@ -134,7 +136,7 @@ pub fn build(
             push_turn(
                 &mut turns,
                 TurnRole::User,
-                render_incoming(&message, self_name),
+                render_incoming(&message, self_name, HISTORY_LINE_CHARS),
             );
         }
     }
@@ -234,7 +236,7 @@ fn current_block(
         if shown.len() >= CURRENT_MESSAGES {
             break;
         }
-        let line = render_incoming(message, self_name);
+        let line = render_incoming(message, self_name, VOICE_TRANSCRIPT_CHARS);
         let cost = line.chars().count() + 1;
         if !shown.is_empty() && chars + cost > CURRENT_MAX_CHARS {
             break;
@@ -245,7 +247,7 @@ fn current_block(
     shown.reverse();
     let mut turns = Vec::new();
     for message in &shown {
-        let line = render_incoming(message, self_name);
+        let line = render_incoming(message, self_name, VOICE_TRANSCRIPT_CHARS);
         let message_id = message_key(message);
         if !message_id.is_empty() && image_message_ids.contains(&message_id) {
             // Keep the image message separate from neighbouring text so the
@@ -297,7 +299,7 @@ fn backlog_note(backlog: &[Val]) -> String {
 
 /// `- 13:25 [发送者] 正文摘要`。
 fn backlog_line(message: &Val) -> String {
-    let text = text_of(message);
+    let text = incoming_text(message, BACKLOG_DIGEST_LINE_CHARS);
     let body = join_body(&text, &media_markers(message, &text));
     let body = clip(&one_line(&body), BACKLOG_DIGEST_LINE_CHARS);
     format!("- {}[{}] {body}", clock_label(message), sender_of(message))
@@ -370,8 +372,8 @@ fn render_self(message: &Val) -> String {
 }
 
 /// `[sender] [引用 谁：“原文”] 内容[图片]`.
-fn render_incoming(message: &Val, self_name: &str) -> String {
-    let text = text_of(message);
+fn render_incoming(message: &Val, self_name: &str, voice_limit: usize) -> String {
+    let text = incoming_text(message, voice_limit);
     let body = join_body(&text, &media_markers(message, &text));
     let quote = quote_prefix(message, self_name);
     let sender = sender_of(message);
@@ -380,6 +382,15 @@ fn render_incoming(message: &Val, self_name: &str) -> String {
     } else {
         format!("[{sender}] {quote}{body}")
     }
+}
+
+fn incoming_text(message: &Val, voice_limit: usize) -> String {
+    if message.get("voiceTranscribed").is_true()
+        && let Some(text) = message.get("plain").as_str()
+    {
+        return format!("[语音转写] {}", clip(&one_line(text), voice_limit));
+    }
+    text_of(message)
 }
 
 fn join_body(text: &str, markers: &str) -> String {

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// 芸汐主动发语音消息的配置。
+/// QQ 语音条的收发配置。
 ///
 /// 复用车机上的本机 TTS（只监听回环），把模型决定用语音说出来的话合成成音频，
 /// 再交给 NapCat 以 QQ 语音消息发出。默认关闭。
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub struct QqVoiceConfig {
     /// 是否允许芸汐发语音消息。
     enabled: bool,
+    /// 转写允许会话里的新语音。旧配置跟随语音条开关，也可独立启用。
+    transcribe_incoming: Option<bool>,
     /// 本机语音服务的合成接口；必须是回环地址。
     tts_url: String,
     /// 单次合成超时秒数。
@@ -38,6 +40,10 @@ pub struct QqVoiceConfig {
 impl QqVoiceConfig {
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn transcribe_incoming(&self) -> bool {
+        self.transcribe_incoming.unwrap_or(self.enabled)
     }
 
     pub fn tts_url(&self) -> &str {
@@ -132,6 +138,7 @@ impl Default for QqVoiceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            transcribe_incoming: None,
             tts_url: "http://127.0.0.1:6120/v1/tts".to_string(),
             tts_timeout_secs: 20,
             sample_rate: 24_000,
