@@ -13,7 +13,7 @@
 //!
 //! 1. **同一时刻每个名字只有一个生效版本**（原子切换：切上去的那一个变 Active，别的变 Retired）；
 //! 2. **回滚 = 切回上一个生效过的版本**（所以每次切换都要在历史上留下"之前是谁"）；
-//! 3. **切不了的情况要说清是哪一种**：没这个版本 / 它已经生效 / 没有可回滚的上一版。
+//! 3. **切不了的情况要说清是哪一种**：没有该版本 / 版本有歧义 / 已经生效 / 没有可回滚的上一版。
 //!
 //! 审计就长在数据结构里：[`AssetRegistry::history`] 是一串 [`AssetSwitch`]，只追加、不删改。
 
@@ -104,6 +104,11 @@ pub enum AssetError {
     BadDigest {
         sha256: String,
     },
+    /// 按名称和版本定位时，登记的类别冲突或旧数据里有多个候选。
+    ConflictingVersion {
+        name: String,
+        version: String,
+    },
     /// 这个名字下没登记过这个版本。
     UnknownVersion {
         name: String,
@@ -127,6 +132,9 @@ impl std::fmt::Display for AssetError {
             Self::EmptyVersion => write!(formatter, "版本号不能为空"),
             Self::BadDigest { sha256 } => {
                 write!(formatter, "内容指纹必须是 64 位 hex，收到 `{sha256}…`")
+            }
+            Self::ConflictingVersion { name, version } => {
+                write!(formatter, "资产 `{name}` 的版本 `{version}` 登记冲突")
             }
             Self::UnknownVersion { name, version } => {
                 write!(formatter, "`{name}` 下没有登记过版本 `{version}`")
@@ -178,17 +186,28 @@ impl AssetRegistry {
         }
     }
 
-    /// 登记一个版本（重复登记同一份内容不是错，重复登记同一个版本号而指纹不同才是）。
-    pub fn register(&mut self, version: AssetVersion) -> Result<(), AssetError> {
-        if let Some(existing) = self
+    fn lookup(&self, name: &str, version: &str) -> Result<Option<&AssetVersion>, AssetError> {
+        let mut matches = self
             .versions
             .iter()
-            .find(|v| v.name == version.name && v.version == version.version)
-        {
-            if existing.sha256 != version.sha256 {
-                // 同一个版本号换了内容：那会让"回滚到 v3"变成一句没有意义的话。
-                return Err(AssetError::BadDigest {
-                    sha256: format!("{} != {}", &existing.sha256[..8], &version.sha256[..8]),
+            .filter(|v| v.name == name && v.version == version);
+        let target = matches.next();
+        if matches.next().is_some() {
+            return Err(AssetError::ConflictingVersion {
+                name: name.to_owned(),
+                version: version.to_owned(),
+            });
+        }
+        Ok(target)
+    }
+
+    /// 切换接口以名称和版本定位，只有类别与指纹也相同才能重复登记。
+    pub fn register(&mut self, version: AssetVersion) -> Result<(), AssetError> {
+        if let Some(existing) = self.lookup(&version.name, &version.version)? {
+            if existing != &version {
+                return Err(AssetError::ConflictingVersion {
+                    name: version.name,
+                    version: version.version,
                 });
             }
             return Ok(());
@@ -263,11 +282,7 @@ impl AssetRegistry {
         at: DateTime<Utc>,
         rollback: bool,
     ) -> Result<AssetSwitch, AssetError> {
-        let Some(target) = self
-            .versions
-            .iter()
-            .find(|v| v.name == name && v.version == version)
-        else {
+        let Some(kind) = self.lookup(name, version)?.map(|target| target.kind) else {
             return Err(AssetError::UnknownVersion {
                 name: name.to_owned(),
                 version: version.to_owned(),
@@ -280,13 +295,12 @@ impl AssetRegistry {
                 version: version.to_owned(),
             });
         }
-        self.active.retain(|(existing, _)| existing != &target.name);
-        self.active
-            .push((target.name.clone(), target.version.clone()));
+        self.active.retain(|(existing, _)| existing != name);
+        self.active.push((name.to_owned(), version.to_owned()));
         let entry = AssetSwitch {
-            kind: target.kind,
-            name: target.name.clone(),
-            to_version: target.version.clone(),
+            kind,
+            name: name.to_owned(),
+            to_version: version.to_owned(),
             from_version: previous,
             rollback,
             at,
@@ -310,6 +324,38 @@ mod tests {
             format!("{version:0>64}").replace('v', "a"),
         )
         .expect("用例夹具")
+    }
+
+    #[test]
+    fn identity_requires_the_same_kind_and_digest_and_an_unambiguous_target() {
+        let mut registry = AssetRegistry::new();
+        let v = version("v1");
+        registry.register(v.clone()).unwrap();
+        registry.register(v.clone()).unwrap();
+        let different_kind = AssetVersion {
+            kind: AssetKind::Weights,
+            ..v.clone()
+        };
+        assert!(registry.register(different_kind.clone()).is_err());
+        assert!(
+            registry
+                .register(AssetVersion {
+                    sha256: "b".repeat(64),
+                    ..v.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            registry
+                .activate(&v.name, &v.version, "owner", Utc::now())
+                .is_ok()
+        );
+        let mut legacy = AssetRegistry::restore(vec![v.clone(), different_kind], vec![], vec![]);
+        assert!(matches!(
+            legacy.activate(&v.name, &v.version, "owner", Utc::now()),
+            Err(AssetError::ConflictingVersion { .. })
+        ));
+        assert!(legacy.history().is_empty());
     }
 
     /// **同名只有一个生效**，而切换留下"从谁到谁"的审计。

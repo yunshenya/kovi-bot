@@ -1,16 +1,7 @@
 //! 带版本资产的持久化（计划 §7.4）。
 //!
-//! # 一条规则交给数据库，而不是交给代码
-//!
-//! "**同一时刻每个名字只有一个生效版本**"这条，用**部分唯一索引**钉在表上：
-//!
-//! ```sql
-//! CREATE UNIQUE INDEX … ON yunxi_asset_versions (kind, name) WHERE active;
-//! ```
-//!
-//! 为什么不写在应用层：切换是"先取消旧的、再置上新的"两步，两步之间一定有窗口；
-//! 两个人（或一次重试）撞上那个窗口，就会出现**两个生效版本**——而"哪个在生效"
-//! 正是这张表唯一要回答的问题。索引把这件事变成"写不进去"，而不是"但愿没撞上"。
+//! 旧表的唯一约束包含 kind，切换接口却只接受名称与版本。所有写入先按名称取得
+//! 事务锁，确保并发登记、切换与回滚都基于同一个最新状态。历史歧义保留给人处理。
 //!
 //! # 审计是另一张表，只追加
 //!
@@ -18,10 +9,12 @@
 //! 是同一件事的两种形态：内存里那本账给纯逻辑用，这张表给"事后查"用。
 
 use chrono::{DateTime, Utc};
+use sqlx_core::executor::Executor;
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
-use sqlx_postgres::{PgPool, PgRow};
+use sqlx_core::transaction::Transaction;
+use sqlx_postgres::{PgConnection, PgPool, PgRow, Postgres};
 use yunxi_core::asset::{AssetError, AssetKind, AssetRegistry, AssetSwitch, AssetVersion};
 
 pub(crate) const VERSIONS_TABLE: &str = "yunxi_asset_versions";
@@ -86,12 +79,28 @@ pub(crate) async fn initialize_schema(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 登记一个版本（已存在同 (kind,name,version) 时不动它——内容不同则由唯一约束与调用方把关）。
+async fn lock_asset<'a>(pool: &'a PgPool, name: &str) -> anyhow::Result<Transaction<'a, Postgres>> {
+    let mut tx = pool.begin().await?;
+    query("SELECT pg_advisory_xact_lock(hashtext('yunxi-asset'), hashtext($1))")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// 与 Core 共用重复登记判据，类别与指纹均一致时才幂等。
 pub(crate) async fn register(pool: &PgPool, version: &AssetVersion) -> anyhow::Result<()> {
+    let mut tx = lock_asset(pool, &version.name).await?;
+    let existing = versions(&mut *tx, &version.name).await?;
+    let registered = existing.iter().any(|item| item.version == version.version);
+    AssetRegistry::restore(existing, vec![], vec![]).register(version.clone())?;
+    if registered {
+        tx.commit().await?;
+        return Ok(());
+    }
     query(&format!(
         "INSERT INTO {VERSIONS_TABLE} (id, kind, name, version, sha256, active, created_at)
-         VALUES ($1, $2, $3, $4, $5, FALSE, $6)
-         ON CONFLICT (kind, name, version) DO NOTHING"
+         VALUES ($1, $2, $3, $4, $5, FALSE, $6)"
     ))
     .bind(uuid::Uuid::new_v4())
     .bind(kind_str(version.kind))
@@ -99,29 +108,40 @@ pub(crate) async fn register(pool: &PgPool, version: &AssetVersion) -> anyhow::R
     .bind(&version.version)
     .bind(&version.sha256)
     .bind(Utc::now())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
 /// 当前生效的版本（没有就是 `None`）。
-pub(crate) async fn active(pool: &PgPool, name: &str) -> anyhow::Result<Option<String>> {
-    let found: Option<String> = query_scalar(&format!(
-        "SELECT version FROM {VERSIONS_TABLE} WHERE name = $1 AND active LIMIT 1"
+pub(crate) async fn active<'a>(
+    db: impl Executor<'a, Database = Postgres>,
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut found: Vec<String> = query_scalar(&format!(
+        "SELECT version FROM {VERSIONS_TABLE} WHERE name = $1 AND active LIMIT 2"
     ))
     .bind(name)
-    .fetch_optional(pool)
+    .fetch_all(db)
     .await?;
-    Ok(found)
+    anyhow::ensure!(
+        found.len() <= 1,
+        "资产 {name} 有多个生效版本，需核对历史登记"
+    );
+    Ok(found.pop())
 }
 
 /// 一个名字下登记过的所有版本。
-pub(crate) async fn versions(pool: &PgPool, name: &str) -> anyhow::Result<Vec<AssetVersion>> {
+pub(crate) async fn versions<'a>(
+    db: impl Executor<'a, Database = Postgres>,
+    name: &str,
+) -> anyhow::Result<Vec<AssetVersion>> {
     let rows: Vec<PgRow> = query(&format!(
         "SELECT kind, name, version, sha256 FROM {VERSIONS_TABLE} WHERE name = $1 ORDER BY created_at ASC"
     ))
     .bind(name)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -138,10 +158,10 @@ pub(crate) async fn versions(pool: &PgPool, name: &str) -> anyhow::Result<Vec<As
 }
 
 /// 把一个名字下的全部状态读进 [`AssetRegistry`]（版本 / 当前生效 / 历史）。
-async fn load(pool: &PgPool, name: &str) -> anyhow::Result<AssetRegistry> {
-    let versions = versions(pool, name).await?;
-    let active = active(pool, name).await?;
-    let history = switches_for(pool, name).await?;
+async fn load(conn: &mut PgConnection, name: &str) -> anyhow::Result<AssetRegistry> {
+    let versions = versions(&mut *conn, name).await?;
+    let active = active(&mut *conn, name).await?;
+    let history = switches_for(conn, name).await?;
     Ok(AssetRegistry::restore(
         versions,
         active.map(|v| (name.to_owned(), v)).into_iter().collect(),
@@ -153,7 +173,7 @@ async fn load(pool: &PgPool, name: &str) -> anyhow::Result<AssetRegistry> {
 ///
 /// # 规则只在一处
 ///
-/// 判定（同名只有一个生效、回滚是撤销最近一次、三种切不动各是什么）**全部由
+/// 判定（同名只有一个生效、回滚是撤销最近一次、拒绝原因）**全部由
 /// [`AssetRegistry`] 给出**——存储层只做三件事：读进、落盘、记审计。
 /// 另写一份"先取消旧的再置新的"，两处迟早漂开，而漂开的那天"哪个在生效"就有两种答案。
 ///（数据库那条**部分唯一索引**仍在：它是最后的保险。）
@@ -164,36 +184,40 @@ pub(crate) async fn switch(
     actor: &str,
     rollback: bool,
 ) -> anyhow::Result<AssetSwitch> {
-    let mut registry = load(pool, name).await?;
+    let mut tx = lock_asset(pool, name).await?;
+    let mut registry = load(&mut tx, name).await?;
     let now = Utc::now();
-    // **点名 `AssetError`**：门禁按"有没有别的模块引用这个名字"记账，光用 `?` 转掉不算
-    // （§9.170 那条）。而这里点名也确实更清楚：切不动的原因就是它那三种。
     let moved: Result<AssetSwitch, AssetError> = if rollback {
         registry.rollback(name, actor, now)
     } else {
         registry.activate(name, to_version, actor, now)
     };
     let entry = moved?;
-    persist(pool, &entry).await?;
+    persist(&mut tx, &entry).await?;
+    tx.commit().await?;
     Ok(entry)
 }
 
 /// 落盘一次切换：一个事务里"取消旧的 + 置上新的 + 记一行审计"。
-async fn persist(pool: &PgPool, entry: &AssetSwitch) -> anyhow::Result<()> {
-    let mut transaction = pool.begin().await?;
+async fn persist(conn: &mut PgConnection, entry: &AssetSwitch) -> anyhow::Result<()> {
     query(&format!(
         "UPDATE {VERSIONS_TABLE} SET active = FALSE WHERE name = $1 AND active"
     ))
     .bind(&entry.name)
-    .execute(&mut *transaction)
+    .execute(&mut *conn)
     .await?;
-    query(&format!(
-        "UPDATE {VERSIONS_TABLE} SET active = TRUE WHERE name = $1 AND version = $2"
+    let activated = query(&format!(
+        "UPDATE {VERSIONS_TABLE} SET active = TRUE WHERE name = $1 AND version = $2 AND kind = $3"
     ))
     .bind(&entry.name)
     .bind(&entry.to_version)
-    .execute(&mut *transaction)
+    .bind(kind_str(entry.kind))
+    .execute(&mut *conn)
     .await?;
+    anyhow::ensure!(
+        activated.rows_affected() == 1,
+        "切换必须恰好激活一个资产版本"
+    );
     query(&format!(
         "INSERT INTO {SWITCHES_TABLE}
            (id, kind, name, to_version, from_version, rollback, actor, occurred_at)
@@ -207,20 +231,19 @@ async fn persist(pool: &PgPool, entry: &AssetSwitch) -> anyhow::Result<()> {
     .bind(entry.rollback)
     .bind(&entry.actor)
     .bind(entry.at)
-    .execute(&mut *transaction)
+    .execute(&mut *conn)
     .await?;
-    transaction.commit().await?;
     Ok(())
 }
 
 /// 某个名字下的切换历史（**正序**——`AssetRegistry::restore` 要正序）。
-async fn switches_for(pool: &PgPool, name: &str) -> anyhow::Result<Vec<AssetSwitch>> {
+async fn switches_for(conn: &mut PgConnection, name: &str) -> anyhow::Result<Vec<AssetSwitch>> {
     let rows: Vec<PgRow> = query(&format!(
         "SELECT kind, name, to_version, from_version, rollback, actor, occurred_at
            FROM {SWITCHES_TABLE} WHERE name = $1 ORDER BY occurred_at ASC, id ASC"
     ))
     .bind(name)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     rows_to_switches(rows)
 }
@@ -267,6 +290,110 @@ fn rows_to_switches(rows: Vec<PgRow>) -> anyhow::Result<Vec<AssetSwitch>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    async fn asset_identity_and_activation_are_atomic() -> anyhow::Result<()> {
+        use sqlx_postgres::{PgConnectOptions, PgPoolOptions};
+        let options = std::env::var("DATABASE_URL")?.parse::<PgConnectOptions>()?;
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        let schema = format!("assets_{}", uuid::Uuid::new_v4().simple());
+        query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await?;
+        initialize_schema(&pool).await?;
+        let name = "example";
+        let v1 = AssetVersion::new(AssetKind::Weights, name, "v1", "a".repeat(64))?;
+        let alternate = AssetVersion {
+            kind: AssetKind::Adapter,
+            ..v1.clone()
+        };
+        let (left, right) = tokio::join!(register(&pool, &v1), register(&pool, &alternate));
+        let first = match (left, right) {
+            (Ok(()), Err(error)) if error.is::<AssetError>() => v1,
+            (Err(error), Ok(())) if error.is::<AssetError>() => alternate,
+            result => panic!("同名同版本只能登记一种资产: {result:?}"),
+        };
+        register(&pool, &first).await?;
+        assert!(
+            register(
+                &pool,
+                &AssetVersion {
+                    sha256: "b".repeat(64),
+                    ..first.clone()
+                }
+            )
+            .await
+            .unwrap_err()
+            .is::<AssetError>()
+        );
+        assert_eq!(versions(&pool, name).await?, std::slice::from_ref(&first));
+        switch(&pool, name, "v1", "test", false).await?;
+        for version in ["v2", "v3"] {
+            register(
+                &pool,
+                &AssetVersion {
+                    version: version.into(),
+                    ..first.clone()
+                },
+            )
+            .await?;
+        }
+        let (left, right) = tokio::join!(
+            switch(&pool, name, "v2", "test", false),
+            switch(&pool, name, "v3", "test", false)
+        );
+        let (left, right) = (left?, right?);
+        let (before, after) = if left.from_version.as_deref() == Some("v1") {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        assert_eq!(before.from_version.as_deref(), Some("v1"));
+        assert_eq!(after.from_version.as_ref(), Some(&before.to_version));
+        assert_eq!(active(&pool, name).await?, Some(after.to_version));
+        let mut missing = rollback(&pool, name, "test").await?;
+        assert_eq!(missing.to_version, before.to_version);
+        // 若目标已消失，不能提交取消旧版本的更新，也不能追加审计。
+        missing.to_version = "absent".into();
+        let mut transaction = lock_asset(&pool, name).await?;
+        assert!(persist(&mut transaction, &missing).await.is_err());
+        transaction.rollback().await?;
+
+        // 模拟存量数据存在两个同名同版本的目标，禁止挑第一条或改动旧状态。
+        query(&format!(
+            "INSERT INTO {VERSIONS_TABLE} (id, kind, name, version, sha256, created_at)
+            VALUES ($1, 'reranker', $2, 'v1', $3, NOW())"
+        ))
+        .bind(uuid::Uuid::new_v4())
+        .bind(name)
+        .bind(&first.sha256)
+        .execute(&pool)
+        .await?;
+        let err = switch(&pool, name, "v1", "test", false).await.unwrap_err();
+        assert!(err.is::<AssetError>());
+        assert_eq!(active(&pool, name).await?, Some(before.to_version));
+        query(&format!(
+            "UPDATE {VERSIONS_TABLE} SET active = TRUE WHERE kind = 'reranker'"
+        ))
+        .execute(&pool)
+        .await?;
+        assert!(active(&pool, name).await.is_err());
+        assert!(rollback(&pool, name, "test").await.is_err());
+        assert_eq!(recent_switches(&pool, 10).await?.len(), 4);
+        pool.close().await;
+        query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
 
     /// 拼写必须与 `AssetKind` 的 serde 名一致——两个方向都要对得上。
     ///

@@ -208,6 +208,14 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures -- --ignored --exact
 
+      - name: Run asset identity and activation integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::asset_store::tests::asset_identity_and_activation_are_atomic
+          cargo test -p model --lib --locked
+          yunxi::asset_store::tests::asset_identity_and_activation_are_atomic -- --ignored --exact
+
       # 记忆引用对拍的自检（夹具）。这条路径在真机上要等"有注入键 + 有语料回复"的轮次
       # 攒够才跑得到，而"写好了但没跑过"已经害过两次（§9.130/§9.131 那两个 bug 就是这么藏的）。
       #

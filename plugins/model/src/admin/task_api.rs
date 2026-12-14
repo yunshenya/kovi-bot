@@ -354,7 +354,13 @@ pub(crate) async fn asset_register(
     .map_err(|error| ApiError::bad_request(format!("资产文件没通过校验：{error}")))?;
     crate::yunxi::asset_store::register(pool, &version)
         .await
-        .map_err(|error| ApiError::internal_explained(format!("登记失败：{error}")))?;
+        .map_err(|error| {
+            if error.is::<yunxi_core::asset::AssetError>() {
+                ApiError::bad_request(format!("登记失败：{error}"))
+            } else {
+                ApiError::internal_explained(format!("登记失败：{error}"))
+            }
+        })?;
     Ok(Json(json!({
         "registered": true,
         "name": version.name,
