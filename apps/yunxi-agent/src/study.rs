@@ -16,17 +16,28 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<Value> {
     let mut seed = 42;
     let mut blocks = 120;
     let mut export = None;
+    let mut off = None;
+    let mut candidate = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(HELP)?;
         match flag.as_str() {
             "--seed" => seed = value.parse()?,
             "--blocks" => blocks = value.parse()?,
+            "--candidate-sha256" if mode == "shadow" && candidate.is_none() => {
+                candidate = Some(value)
+            }
+            "--off" if mode == "shadow" && off.is_none() => off = Some(value),
             "--export" if export.is_none() => export = Some(value),
             _ => return Err(HELP.into()),
         }
     }
-    if !(1..=256).contains(&blocks) || mode != "data" {
+    if !(1..=256).contains(&blocks) {
         return Err(HELP.into());
+    }
+    match mode.as_str() {
+        "shadow" => return crate::shadow::run(seed, blocks, export, off, candidate),
+        "data" => (),
+        _ => return Err(HELP.into()),
     }
     let name = export.ok_or(HELP)?;
     let mut batch = Export::default();

@@ -1,0 +1,424 @@
+{
+  "audit": {
+    "blocks": 120,
+    "seed": 42,
+    "sha256": "90b82dae78ee9fd9f74674c6f6afb80241347e5b723caa8822338ecbffd43959",
+    "support": {
+      "T02": {
+        "calibration": {
+          "counts": {
+            "censored": 310,
+            "negative": 3060,
+            "observed_0": 4920,
+            "observed_1": 3461,
+            "observed_2": 2576,
+            "observed_3": 1965,
+            "observed_4": 1445,
+            "observed_5": 686,
+            "observed_6": 556,
+            "observed_7": 423,
+            "queued": 719,
+            "same": 1671
+          },
+          "families": {
+            "large_burst": 1631,
+            "large_quiet": 1417,
+            "small_burst": 1441,
+            "small_quiet": 1271
+          },
+          "groups": 240,
+          "rows": 5760
+        },
+        "shift": {
+          "counts": {
+            "censored": 445,
+            "negative": 6288,
+            "observed_0": 7368,
+            "observed_1": 5352,
+            "observed_2": 4042,
+            "observed_3": 3131,
+            "observed_4": 2352,
+            "observed_5": 1116,
+            "observed_6": 943,
+            "observed_7": 709,
+            "queued": 1116,
+            "same": 791
+          },
+          "families": {
+            "large_burst": 2188,
+            "large_quiet": 2228,
+            "small_burst": 2256,
+            "small_quiet": 1968
+          },
+          "groups": 360,
+          "rows": 8640
+        },
+        "test": {
+          "counts": {
+            "censored": 454,
+            "negative": 4712,
+            "observed_0": 7499,
+            "observed_1": 5284,
+            "observed_2": 3956,
+            "observed_3": 3015,
+            "observed_4": 2230,
+            "observed_5": 1103,
+            "observed_6": 920,
+            "observed_7": 725,
+            "queued": 975,
+            "same": 2499
+          },
+          "families": {
+            "large_burst": 2129,
+            "large_quiet": 2287,
+            "small_burst": 2118,
+            "small_quiet": 2106
+          },
+          "groups": 360,
+          "rows": 8640
+        },
+        "train": {
+          "counts": {
+            "censored": 1822,
+            "negative": 18817,
+            "observed_0": 29971,
+            "observed_1": 21387,
+            "observed_2": 16015,
+            "observed_3": 12408,
+            "observed_4": 9386,
+            "observed_5": 4656,
+            "observed_6": 3931,
+            "observed_7": 2954,
+            "queued": 3988,
+            "same": 9933
+          },
+          "families": {
+            "large_burst": 8185,
+            "large_quiet": 8159,
+            "small_burst": 8917,
+            "small_quiet": 9299
+          },
+          "groups": 1440,
+          "rows": 34560
+        },
+        "validation": {
+          "counts": {
+            "censored": 460,
+            "negative": 4628,
+            "observed_0": 7451,
+            "observed_1": 5253,
+            "observed_2": 3885,
+            "observed_3": 3006,
+            "observed_4": 2227,
+            "observed_5": 1087,
+            "observed_6": 932,
+            "observed_7": 701,
+            "queued": 1036,
+            "same": 2516
+          },
+          "families": {
+            "large_burst": 2299,
+            "large_quiet": 2093,
+            "small_burst": 2156,
+            "small_quiet": 2092
+          },
+          "groups": 360,
+          "rows": 8640
+        }
+      },
+      "T21": {
+        "calibration": {
+          "counts": {
+            "Aborted": 166,
+            "Fail": 810,
+            "Fault": 190,
+            "Pass": 1351,
+            "Switched": 186,
+            "Unknown": 177
+          },
+          "families": {
+            "alerts": 954,
+            "energy": 996,
+            "total": 930
+          },
+          "groups": 960,
+          "rows": 2880
+        },
+        "shift": {
+          "counts": {
+            "Aborted": 397,
+            "Fail": 1716,
+            "Fault": 405,
+            "Pass": 1010,
+            "Switched": 412,
+            "Unknown": 380
+          },
+          "families": {
+            "indexed": 4320
+          },
+          "groups": 1440,
+          "rows": 4320
+        },
+        "test": {
+          "counts": {
+            "Aborted": 278,
+            "Fail": 1281,
+            "Fault": 287,
+            "Pass": 1925,
+            "Switched": 274,
+            "Unknown": 275
+          },
+          "families": {
+            "alerts": 1524,
+            "energy": 1338,
+            "total": 1458
+          },
+          "groups": 1440,
+          "rows": 4320
+        },
+        "train": {
+          "counts": {
+            "Aborted": 1096,
+            "Fail": 4841,
+            "Fault": 1196,
+            "Pass": 7939,
+            "Switched": 1132,
+            "Unknown": 1076
+          },
+          "families": {
+            "alerts": 5697,
+            "energy": 5712,
+            "total": 5871
+          },
+          "groups": 5760,
+          "rows": 17280
+        },
+        "validation": {
+          "counts": {
+            "Aborted": 282,
+            "Fail": 1226,
+            "Fault": 262,
+            "Pass": 1943,
+            "Switched": 292,
+            "Unknown": 315
+          },
+          "families": {
+            "alerts": 1446,
+            "energy": 1455,
+            "total": 1419
+          },
+          "groups": 1440,
+          "rows": 4320
+        }
+      },
+      "T27": {
+        "calibration": {
+          "counts": {
+            "benefit": 362,
+            "harm": 251,
+            "no_net_gain": 827
+          },
+          "families": {
+            "all": 352,
+            "any": 343,
+            "exactly_one": 360,
+            "parity": 385
+          },
+          "groups": 1440,
+          "rows": 1440
+        },
+        "shift": {
+          "counts": {
+            "benefit": 543,
+            "harm": 485,
+            "no_net_gain": 1132
+          },
+          "families": {
+            "exactly_two": 1073,
+            "strict_majority": 1087
+          },
+          "groups": 2160,
+          "rows": 2160
+        },
+        "test": {
+          "counts": {
+            "benefit": 521,
+            "harm": 343,
+            "no_net_gain": 1296
+          },
+          "families": {
+            "all": 566,
+            "any": 503,
+            "exactly_one": 540,
+            "parity": 551
+          },
+          "groups": 2160,
+          "rows": 2160
+        },
+        "train": {
+          "counts": {
+            "benefit": 2080,
+            "harm": 1463,
+            "no_net_gain": 5097
+          },
+          "families": {
+            "all": 2200,
+            "any": 2182,
+            "exactly_one": 2109,
+            "parity": 2149
+          },
+          "groups": 8640,
+          "rows": 8640
+        },
+        "validation": {
+          "counts": {
+            "benefit": 529,
+            "harm": 359,
+            "no_net_gain": 1272
+          },
+          "families": {
+            "all": 564,
+            "any": 547,
+            "exactly_one": 529,
+            "parity": 520
+          },
+          "groups": 2160,
+          "rows": 2160
+        }
+      }
+    }
+  },
+  "batch_size": 128,
+  "clip": 1.0,
+  "dtype": "float64",
+  "learning_rate": 0.001,
+  "max_epochs": 30,
+  "models_sha256": "80105421c2b621089ad27fc6df643029b31ad7bd71ae5cc7752ac9e5fb5ffafb",
+  "numpy": "1.26.4",
+  "optimizer": "AdamW",
+  "patience": 4,
+  "predictions_sha256": "cfbbac380bded7d680c0f5f387765c896489528a1ed112765465f769ab1e32a2",
+  "torch": "2.14.0",
+  "training": {
+    "T02": {
+      "runs": {
+        "17": {
+          "best_epoch": 12,
+          "offset": 0.0,
+          "seed": 17,
+          "temperature": 1.0,
+          "trained_epochs": 16,
+          "validation_loss": 0.6627556008721002
+        },
+        "43": {
+          "best_epoch": 13,
+          "offset": 0.0,
+          "seed": 43,
+          "temperature": 1.025,
+          "trained_epochs": 17,
+          "validation_loss": 0.6632633495437543
+        },
+        "97": {
+          "best_epoch": 11,
+          "offset": 0.0,
+          "seed": 97,
+          "temperature": 1.0,
+          "trained_epochs": 15,
+          "validation_loss": 0.663428390626699
+        },
+        "linear": {
+          "best_epoch": 18,
+          "offset": 0.0,
+          "seed": 17,
+          "temperature": 1.0,
+          "trained_epochs": 22,
+          "validation_loss": 0.6655507300492265
+        },
+        "no_wake": {
+          "best_epoch": 12,
+          "offset": 0.0,
+          "seed": 17,
+          "temperature": 1.0,
+          "trained_epochs": 16,
+          "validation_loss": 0.6624536956957235
+        }
+      },
+      "selected": "17"
+    },
+    "T21": {
+      "runs": {
+        "17": {
+          "best_epoch": 15,
+          "offset": 0.0,
+          "seed": 17,
+          "temperature": 1.15,
+          "trained_epochs": 19,
+          "validation_loss": 0.43002650055759883
+        },
+        "43": {
+          "best_epoch": 18,
+          "offset": 0.0,
+          "seed": 43,
+          "temperature": 1.2,
+          "trained_epochs": 22,
+          "validation_loss": 0.4295472965983559
+        },
+        "97": {
+          "best_epoch": 27,
+          "offset": 0.0,
+          "seed": 97,
+          "temperature": 1.2,
+          "trained_epochs": 30,
+          "validation_loss": 0.42757115893712344
+        },
+        "linear": {
+          "best_epoch": 30,
+          "offset": 0.0,
+          "seed": 17,
+          "temperature": 1.075,
+          "trained_epochs": 30,
+          "validation_loss": 0.4803603385373232
+        }
+      },
+      "selected": "97"
+    },
+    "T27": {
+      "runs": {
+        "17": {
+          "best_epoch": 22,
+          "offset": -0.0029370704503230835,
+          "seed": 17,
+          "temperature": 1.0,
+          "trained_epochs": 26,
+          "validation_loss": 0.019221362587877044
+        },
+        "43": {
+          "best_epoch": 14,
+          "offset": -0.006345992837240095,
+          "seed": 43,
+          "temperature": 1.0,
+          "trained_epochs": 18,
+          "validation_loss": 0.019344254145572365
+        },
+        "97": {
+          "best_epoch": 26,
+          "offset": -0.0033415559649211416,
+          "seed": 97,
+          "temperature": 1.0,
+          "trained_epochs": 30,
+          "validation_loss": 0.019491361005865095
+        },
+        "linear": {
+          "best_epoch": 17,
+          "offset": -0.0009784411189470213,
+          "seed": 17,
+          "temperature": 1.0,
+          "trained_epochs": 21,
+          "validation_loss": 0.021541797505071427
+        }
+      },
+      "selected": "17"
+    }
+  },
+  "weight_decay": 0.0001
+}

@@ -1,6 +1,8 @@
 mod controls;
 mod episode;
 mod evaluate;
+mod inference;
+mod shadow;
 mod store;
 mod study;
 
@@ -22,6 +24,7 @@ yunxi-agent lab --inspect SLOT | --cancel SLOT
 yunxi-agent lab --evaluate [--seed N] [--trials N] [--export NAME]
 yunxi-agent study schema
 yunxi-agent study data [--seed N] [--blocks 1..256] --export NAME
+yunxi-agent study shadow [--seed N] [--blocks 1..256] [--off T02|T21|T27|all] [--export NAME] [--candidate-sha256 HEX < models.json]
 SLOT / NAME: ASCII letters, digits, '_' and '-' under target/yunxi-lab.
 Live commands on stdin: status, pause, resume, cancel, quit.";
 
