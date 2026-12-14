@@ -181,11 +181,8 @@ pub struct NewStyle {
 /// 模型的一次完整输出。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DistillOutput {
-    #[serde(default)]
     pub facts: Vec<NewFact>,
-    #[serde(default)]
     pub styles: Vec<NewStyle>,
-    #[serde(default)]
     pub summary: String,
 }
 

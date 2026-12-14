@@ -5,7 +5,7 @@
 //! 与 `surf::pg::memory_deep`。模型不返回合法工具调用就放弃这一轮，不做文本
 //! 猜测——半解析出来的事实比没有事实更糟。
 
-use kovi::serde_json::{Value, json};
+use kovi::serde_json::json;
 use surf::agent::ProviderUsage;
 use surf::deep_memory::{
     DistillOutput, DistillWindow, ValidatedDistill, distill_system_prompt, distill_user_prompt,
@@ -13,7 +13,7 @@ use surf::deep_memory::{
 };
 use tracing::{debug, warn};
 
-use crate::host::llm::{complete_chat_vision, is_model_error_response, with_purpose};
+use crate::host::llm::{complete_chat_strict, is_model_error_response, with_purpose};
 
 const DISTILL_PURPOSE: &str = "surf_memory_distill";
 const DISTILL_MAX_TOKENS: u32 = 2048;
@@ -35,7 +35,7 @@ pub(crate) async fn extract(window: &DistillWindow) -> Option<DistillExtract> {
     for attempt in 0..2 {
         let payload = with_purpose(
             DISTILL_PURPOSE,
-            complete_chat_vision(
+            complete_chat_strict(
                 messages.clone(),
                 std::slice::from_ref(&tool),
                 Some(DISTILL_MAX_TOKENS),
@@ -47,8 +47,8 @@ pub(crate) async fn extract(window: &DistillWindow) -> Option<DistillExtract> {
             .iter()
             .find(|call| call.name == "submit_memory" || call.name.ends_with("submit_memory"))
         {
-            let value = Value::Object(call.arguments.clone());
-            match serde_json::from_value::<DistillOutput>(value) {
+            // 直接按业务结构解析原文。即使上游提供了修补后的对象，也不能推进检查点。
+            match serde_json::from_str::<DistillOutput>(&call.raw_arguments) {
                 Ok(output) => {
                     let validated = validate(&output, window);
                     if !validated.rejected.is_empty() {
@@ -151,6 +151,39 @@ mod tests {
         let source = "[server_config]\nmodel_name = \"deepseek-flash\"\nrequires_auth = false\nenabled = true\nwire_api = \"chat_completions\"\n";
         let config = crate::config::validate_candidate(source).expect("候选配置应合法");
         crate::config::install(config).expect("应安装测试配置");
+    }
+
+    #[test]
+    fn incomplete_memory_submissions_never_produce_a_checkpoint() {
+        let _lock = crate::config::config_test_lock();
+        let _restore = Restore(crate::config::get());
+        let runtime = kovi::tokio::runtime::Runtime::new().unwrap();
+        install_test_config();
+        for (raw, valid) in [
+            ("{}", false),
+            (r#"{"styles":[],"summary":""}"#, false),
+            (r#"{"facts":[],"summary":""}"#, false),
+            (r#"{"facts":[],"styles":[]}"#, false),
+            (r#"{"facts":[],"styles":[],"summary":"""#, false),
+            (r#"{"facts":[],"styles":[],"summary":""}"#, true),
+        ] {
+            let result = runtime.block_on(with_mock_payload_model(
+                "memory submission",
+                move |_| MockPayload {
+                    content: String::new(),
+                    tool_calls: vec![crate::host::llm::wire::NativeToolCall {
+                        name: "submit_memory".into(),
+                        id: "submit".into(),
+                        // 模拟传输层补全过的对象，原文仍然可能不完整。
+                        arguments: serde_json::from_str(raw)
+                            .unwrap_or_else(|_| serde_json::from_str(&format!("{raw}}}")).unwrap()),
+                        raw_arguments: raw.into(),
+                    }],
+                },
+                async { extract(&window()).await },
+            ));
+            assert_eq!(result.is_some(), valid, "{raw}");
+        }
     }
 
     /// 终态失败（402 余额不足 / 熔断挡下）时只调一次模型，绝不把同一个终态错误再试一遍。

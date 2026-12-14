@@ -59,7 +59,7 @@ SECRET_FIELDS = {
 
 # 枚举字段的合法取值，用于把输入框渲染成下拉框。值来自各结构体的 validate()。
 ENUM_FIELDS = {
-    "server_config.wire_api": ["chat_completions", "responses"],
+    "server_config.wire_api": ["chat_completions"],
     "server_config.thinking_mode": ["auto", "disabled"],
     "vision.provider": ["disabled", "intrinsic", "auto", "builtin", "mcp"],
     "model.turn_gate.mode": ["disabled", "shadow", "active"],

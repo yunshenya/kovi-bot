@@ -16,6 +16,10 @@ use super::ApiError;
 use super::config_api;
 use super::model_profiles::{self, ModelProfile};
 use crate::config::{self, ApiKeySource, ServerConfig};
+use crate::host::llm::{
+    gateway::chat_request_body,
+    transport::{ResponseMode, read_model_payload},
+};
 use axum::Json;
 use axum::extract::Path;
 use serde::Deserialize;
@@ -102,6 +106,7 @@ fn profiles_json(server: &ServerConfig) -> Result<Value, ApiError> {
                 "url": profile.url,
                 "model_name": profile.model_name,
                 "wire_api": profile.wire_api,
+                "protocol_supported": ServerConfig::validate_chat_target(&profile.wire_api, &profile.url).is_ok(),
                 "thinking_mode": profile.thinking_mode,
                 "supports_vision": profile.supports_vision,
                 "requires_auth": profile.requires_auth,
@@ -216,13 +221,24 @@ pub(crate) async fn apply(Json(request): Json<ModelRequest>) -> Result<Json<Valu
 /// 两条入口共用这一个实现，落下的就是同一条写盘与校验路径——自动切换不会绕过校验，
 /// 也不会自己再写一份"差不多"的落盘逻辑。
 pub(crate) async fn apply_request(request: ModelRequest) -> Result<Value, ApiError> {
+    let guard = config_api::CONFIG_WRITE_LOCK.lock().await;
     let profile = settings_from_request(&request)?;
+    apply_profile_locked(&guard, request, profile)
+}
+
+fn apply_profile_locked(
+    guard: &tokio::sync::MutexGuard<'_, ()>,
+    request: ModelRequest,
+    profile: ModelProfile,
+) -> Result<Value, ApiError> {
+    ServerConfig::validate_chat_target(&profile.wire_api, &profile.url)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     if profile.model_name.trim().is_empty() {
         return Err(ApiError::bad_request("模型名不能为空"));
     }
     let changes = profile.changes();
     let (outcome, restart_sections) =
-        config_api::apply_changes_detached(TARGET_CONFIG, changes).await?;
+        config_api::apply_changes_locked(guard, TARGET_CONFIG, changes)?;
     // `server_config` 今天不在"需重启分区"里；真有那么一天，自动切换路径必须留痕，
     // 否则"切过去了却没生效"会变成一条查不出来的静默故障。
     if !restart_sections.is_empty() {
@@ -282,16 +298,49 @@ pub(crate) async fn apply_request(request: ModelRequest) -> Result<Value, ApiErr
     }))
 }
 
-/// 应用一套**已保存**的档案（熔断后的自动切换走这里）。
-///
-/// 与后台点"应用"落到同一个 [`apply_request`]：同一个写盘、同一次校验、同一次热重载，
-/// 也照样把「正在用哪套」记进档案文件。
-pub(crate) async fn apply_saved_profile(id: &str) -> Result<(), ApiError> {
-    let request = ModelRequest {
-        profile_id: Some(id.to_string()),
-        ..ModelRequest::default()
-    };
-    apply_request(request).await.map(|_| ())
+/// 体检在锁外执行。取得写锁后若故障已恢复、管理员换了配置或改了档案，
+/// 这次体检就已经过期，返回 false 且不写任何文件。
+pub(crate) async fn apply_saved_profile(
+    probed: &ModelProfile,
+    server: &ServerConfig,
+    segment: u64,
+) -> Result<bool, ApiError> {
+    apply_if_current(
+        probed,
+        server,
+        segment,
+        || {
+            let saved = model_profiles::find(&probed.id)?;
+            let live = config::get().server_config().clone();
+            let outage = crate::host::llm::health::outage().map(|outage| outage.segment);
+            Ok((saved, live, outage))
+        },
+        |guard| {
+            let request = ModelRequest {
+                profile_id: Some(probed.id.clone()),
+                ..ModelRequest::default()
+            };
+            // 写入实际探测过的快照，避免再按 ID 读取一份不同的内容。
+            apply_profile_locked(guard, request, probed.clone()).map(|_| ())
+        },
+    )
+    .await
+}
+
+async fn apply_if_current(
+    probed: &ModelProfile,
+    server: &ServerConfig,
+    segment: u64,
+    snapshot: impl FnOnce() -> Result<(Option<ModelProfile>, ServerConfig, Option<u64>), ApiError>,
+    apply: impl FnOnce(&tokio::sync::MutexGuard<'_, ()>) -> Result<(), ApiError>,
+) -> Result<bool, ApiError> {
+    let guard = config_api::CONFIG_WRITE_LOCK.lock().await;
+    let (saved, live, outage) = snapshot()?;
+    if outage != Some(segment) || &live != server || saved.as_ref() != Some(probed) {
+        return Ok(false);
+    }
+    apply(&guard)?;
+    Ok(true)
 }
 
 /// `DELETE /api/model/profiles/{id}`
@@ -299,6 +348,7 @@ pub(crate) async fn apply_saved_profile(id: &str) -> Result<(), ApiError> {
 /// **正在用的那套不能删**：拦在这里而不是只靠前端把按钮灰掉，接口自己就是那道闸。
 /// 返回 409，正文里写清怎么才能删（先切走，或先关掉外部模型）。
 pub(crate) async fn remove_profile(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let _guard = config_api::CONFIG_WRITE_LOCK.lock().await;
     // 读一次当前配置：判定"正在用"的依据必须是这一刻生效的那份。
     let live = config::get();
     model_profiles::remove(&id, live.server_config())?;
@@ -340,52 +390,30 @@ pub(crate) async fn test(Json(request): Json<ModelRequest>) -> Result<Json<Value
 }
 
 fn endpoint_of(profile: &ModelProfile) -> String {
-    let base = profile.url.trim_end_matches('/');
-    let suffix = if profile.wire_api == "responses" {
-        "/responses"
-    } else {
-        "/chat/completions"
-    };
-    if base.ends_with(suffix) {
-        base.to_string()
-    } else {
-        format!("{base}{suffix}")
-    }
+    ServerConfig::endpoint_for(&profile.url, &profile.wire_api)
 }
 
-/// 一条 "ping"：非流式、只要 HTTP 2xx 就算通。返回一句给人看的成功描述。
-///
-/// `pub(crate)`：后台的"测试连接"与熔断后的自动切换共用它，免得自动切换另写一份
-/// 探针（两份探针迟早在协议细节上分叉：`responses` 与 `chat_completions` 的报文
-/// 并不一样）。
+/// 后台与自动切换共用。只解析无副作用的探针工具，永不执行，且不改变当前模型的熔断状态。
 pub(crate) async fn probe(profile: &ModelProfile, api_key: Option<&str>) -> Result<String, String> {
-    if profile.url.trim().is_empty() {
-        return Err("地址是空的：填一个 base_url 或完整的 completions 地址。".to_string());
-    }
-    let mut body = if profile.wire_api == "responses" {
-        json!({
-            "model": profile.model_name,
-            "instructions": "只回一个词。",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
-            "stream": false,
-            "max_output_tokens": 32,
-        })
-    } else {
-        json!({
-            "model": profile.model_name,
-            "messages": [{"role": "user", "content": "ping"}],
-            "stream": false,
-            "temperature": 0.0,
-            "max_tokens": 16,
-        })
-    };
-    if profile.thinking_mode == "disabled" {
-        if profile.wire_api == "responses" {
-            body["reasoning"] = json!({"effort": "none"});
-        } else {
-            body["thinking"] = json!({"type": "disabled"});
-        }
-    }
+    ServerConfig::validate_chat_target(&profile.wire_api, &profile.url)
+        .map_err(|error| error.to_string())?;
+    let body = chat_request_body(
+        &profile.model_name,
+        &[json!({"role": "user", "content": "请只调用一次 confirm_ready 工具，将 ok 设为 true。"})],
+        &[json!({"type": "function", "function": {
+            "name": "confirm_ready",
+            "description": "确认模型的工具调用可用",
+            "parameters": {
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"]
+            }
+        }})],
+        128,
+        &profile.wire_api,
+        &profile.thinking_mode,
+        config::get().server_config().stream_include_usage(),
+    );
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
@@ -407,11 +435,33 @@ pub(crate) async fn probe(profile: &ModelProfile, api_key: Option<&str>) -> Resu
         .await
         .map_err(|error| format!("请求没发出去或超时: {error}"))?;
     let status = response.status();
-    if status.is_success() {
-        return Ok(format!("端点返回 {status}，模型可用"));
+    if !status.is_success() {
+        let detail = read_error_detail(response, api_key).await;
+        return Err(format!("端点返回 {status}：{detail}"));
     }
-    let detail = read_error_detail(response, api_key).await;
-    Err(format!("端点返回 {status}：{detail}"))
+    if !crate::host::llm::transport::is_event_stream(&response) {
+        return Err(format!("端点返回 {status}，但没有提供 SSE 流式响应"));
+    }
+    let payload = read_model_payload(
+        response,
+        64 * 1024,
+        Duration::from_secs(PROBE_TIMEOUT_SECS),
+        ResponseMode::Strict,
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "端点返回 {status}，响应解析失败：{}",
+            scrub_secret(&error, api_key)
+        )
+    })?;
+    if !matches!(payload.tool_calls.as_slice(), [call]
+        if call.name == "confirm_ready" && !call.id.trim().is_empty()
+            && call.arguments.get("ok") == Some(&Value::Bool(true)))
+    {
+        return Err(format!("端点返回 {status}，但没有返回有效的原生工具调用"));
+    }
+    Ok(format!("端点返回 {status}，流式工具调用通过"))
 }
 
 /// 读一小段错误正文，尽量取出 provider 的 message；出现的密钥一律抹掉。
@@ -464,45 +514,69 @@ mod tests {
             .block_on(future)
     }
 
-    /// 假模型端点：只回一个最小 JSON，状态码可指定。记录收到的 Authorization 头，
+    /// 假模型端点：根据请求与模型名返回工具流、普通文本或错误。记录收到的 Authorization 头，
     /// 用来验证"填了 key 就真的带上去了、没填就不带"。
     async fn spawn_stub_model(status: u16, seen: StdArc<std::sync::Mutex<Vec<String>>>) -> String {
-        use kovi::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+        };
         let listener = kovi::tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stub model");
         let port = listener.local_addr().expect("stub model address").port();
-        kovi::tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut buffer = vec![0_u8; 8192];
-                let read = socket.read(&mut buffer).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-                let authorization = request
-                    .lines()
-                    .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if let Ok(mut seen) = seen.lock() {
-                    seen.push(authorization);
+        let app = axum::Router::new().fallback(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(auth.to_string());
+                if status != 200 {
+                    return (
+                        StatusCode::from_u16(status).unwrap(),
+                        Json(json!({"error":{"message":"invalid api key"}})),
+                    )
+                        .into_response();
                 }
-                let body = if status == 200 {
-                    r#"{"choices":[{"message":{"content":"pong"}}]}"#.to_string()
+                if body["model"] == "non-stream" || body["stream"] != true {
+                    return Json(json!({"choices":[{"message":{"content":"pong"}}]}))
+                        .into_response();
+                }
+                let model = body["model"].as_str().unwrap_or_default();
+                let delta = if model == "text-only"
+                    || body["tools"][0]["function"]["name"] != "confirm_ready"
+                    || body["tool_choice"] != "auto"
+                {
+                    json!({"content":"pong"})
                 } else {
-                    r#"{"error":{"message":"invalid api key"}}"#.to_string()
+                    let arguments = if model == "incomplete-arguments" {
+                        r#"{"ok":true"#
+                    } else {
+                        r#"{"ok":true}"#
+                    };
+                    json!({"tool_calls":[{"index":0,"id":"probe","function":{
+                        "name":"confirm_ready","arguments":arguments
+                    }}]})
                 };
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.flush().await;
-            }
-        });
+                let event = json!({"choices":[{"delta":delta}]});
+                let mut stream = format!("data: {event}\n\n");
+                let extra = match model {
+                    "stream-error" => Some(json!({"error":{"message":"failed"}})),
+                    "length" => Some(json!({"choices":[{"finish_reason":"length"}]})),
+                    _ => None,
+                };
+                if let Some(extra) = extra {
+                    stream.push_str(&format!("data: {extra}\n\n"));
+                }
+                if model != "no-done" {
+                    let finish = json!({"choices":[{"finish_reason":"tool_calls"}]});
+                    stream.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
+                }
+                ([("content-type", "text/event-stream")], stream).into_response()
+            },
+        );
+        kovi::tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://127.0.0.1:{port}/v1/chat/completions")
     }
 
@@ -718,7 +792,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 探针：2xx 算通，4xx 要把 provider 的原因带回来，且两种情况下都不泄露密钥。
+    /// 探针检查流式工具调用，4xx 要把 provider 的原因带回来，且两种情况下都不泄露密钥。
     #[test]
     fn probe_reports_success_and_provider_errors() {
         let seen = StdArc::new(std::sync::Mutex::new(Vec::new()));
@@ -737,7 +811,7 @@ mod tests {
                 api_key: String::new(),
             };
             let ok = probe(&profile, Some("sk-secret-value")).await;
-            assert!(ok.is_ok(), "2xx 应当算通: {ok:?}");
+            assert!(ok.is_ok(), "流式工具调用应当通过: {ok:?}");
             assert!(
                 seen.lock()
                     .expect("seen")
@@ -748,6 +822,38 @@ mod tests {
                 "填了密钥就必须真的带上 Authorization 头"
             );
 
+            for model in ["non-stream", "text-only"] {
+                let candidate = ModelProfile {
+                    model_name: model.into(),
+                    ..profile.clone()
+                };
+                let failure = probe(&candidate, Some("test"))
+                    .await
+                    .expect_err("仅 HTTP 200 不能通过体检");
+                assert!(failure.contains("200"), "{failure}");
+            }
+            let unsupported = ModelProfile {
+                wire_api: "responses".into(),
+                ..profile.clone()
+            };
+            assert!(
+                probe(&unsupported, Some("test"))
+                    .await
+                    .unwrap_err()
+                    .contains("chat_completions")
+            );
+            // 编辑旧档案只切换协议，不能把完整 /responses URL 当成服务商前缀。
+            let wrong_path = ModelProfile {
+                url: profile.url.replace("/chat/completions", "/responses/"),
+                ..profile.clone()
+            };
+            assert!(
+                probe(&wrong_path, Some("test"))
+                    .await
+                    .unwrap_err()
+                    .contains("/responses")
+            );
+            assert_eq!(seen.lock().unwrap().len(), 3, "不支持的协议和地址不能出网");
             let failing = spawn_stub_model(401, StdArc::clone(&seen)).await;
             let profile = ModelProfile {
                 url: failing,
@@ -757,6 +863,107 @@ mod tests {
             let detail = failure.expect_err("401 必须算没通");
             assert!(detail.contains("invalid api key"), "{detail}");
             assert!(!detail.contains("sk-secret-value"), "错误详情不能带上密钥");
+        });
+    }
+
+    #[tokio::test]
+    async fn stale_failover_cannot_overwrite_a_new_model_selection() {
+        let probed: ModelProfile = kovi::toml::from_str(
+            "id = 'candidate'\nlabel = '备用'\nurl = 'https://example.org'\nmodel_name = 'm'",
+        )
+        .unwrap();
+        let edited = ModelProfile {
+            api_key: "changed".into(),
+            ..probed.clone()
+        };
+        let server = ServerConfig::default();
+        let switched = model_profiles::test_server(true, "https://manual.example", "manual");
+        let saved = Some(probed.clone());
+        for (profile, live, outage, expected) in [
+            (saved.clone(), server.clone(), None, false),
+            (saved.clone(), server.clone(), Some(8), false),
+            (saved.clone(), switched, Some(7), false),
+            (Some(edited), server.clone(), Some(7), false),
+            (None, server.clone(), Some(7), false),
+            (saved, server.clone(), Some(7), true),
+        ] {
+            let read = std::cell::Cell::new(false);
+            let wrote = std::cell::Cell::new(false);
+            // 管理员先拿着写锁。自动切换必须等写锁释放后再读取三份状态。
+            let admin = config_api::CONFIG_WRITE_LOCK.lock().await;
+            let attempt = apply_if_current(
+                &probed,
+                &server,
+                7,
+                || {
+                    read.set(true);
+                    Ok((profile, live, outage))
+                },
+                |_| {
+                    assert!(config_api::CONFIG_WRITE_LOCK.try_lock().is_err());
+                    wrote.set(true);
+                    Ok(())
+                },
+            );
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                _ = &mut attempt => panic!("写锁尚未释放"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(!read.get());
+            drop(admin);
+            assert_eq!(attempt.await.unwrap(), expected);
+            assert!(read.get());
+            assert_eq!(wrote.get(), expected);
+        }
+    }
+
+    #[test]
+    fn probe_requires_a_complete_unrepaired_tool_stream() {
+        block_on(async {
+            let url = spawn_stub_model(200, StdArc::default()).await;
+            for (model, expected) in [
+                ("no-done", "终态"),
+                ("stream-error", "error"),
+                ("length", "finish_reason"),
+                ("incomplete-arguments", "JSON 对象"),
+            ] {
+                let profile = ModelProfile {
+                    id: "probe".into(),
+                    label: "probe".into(),
+                    url: url.clone(),
+                    model_name: model.into(),
+                    wire_api: "chat_completions".into(),
+                    thinking_mode: "disabled".into(),
+                    supports_vision: false,
+                    requires_auth: false,
+                    max_output_tokens: 128,
+                    api_key: String::new(),
+                };
+                let failure = probe(&profile, None).await.expect_err(model);
+                assert!(failure.contains(expected), "{model}: {failure}");
+
+                // 同一端点在普通对话中仍可使用已收齐的工具调用、修补缺失的右花括号。
+                let response = reqwest::Client::new()
+                    .post(&url)
+                    .json(&json!({
+                        "model": model, "stream": true, "tool_choice": "auto",
+                        "tools": [{"function":{"name":"confirm_ready"}}],
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                let payload = read_model_payload(
+                    response,
+                    64 * 1024,
+                    Duration::from_secs(1),
+                    ResponseMode::Chat,
+                )
+                .await
+                .expect(model);
+                assert_eq!(payload.tool_calls[0].arguments["ok"], true, "{model}");
+            }
         });
     }
 
@@ -825,7 +1032,7 @@ mod tests {
                 .expect("应能请求");
             assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
-            // 测试连接：打到假端点，2xx 算通，并且必须真的带上密钥。
+            // 测试连接：打到假端点，验证流式工具调用，并且必须真的带上密钥。
             let endpoint = spawn_stub_model(200, StdArc::clone(&seen)).await;
             let ok: Value = client
                 .post(format!("{base}/api/model/test"))

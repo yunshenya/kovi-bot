@@ -203,16 +203,17 @@ impl HostBlog {
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let request = self
-            .client
-            .post(self.url(path))
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", self.token),
-            )
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(body);
+        self.send(self.client.post(self.url(path)).json(body)).await
+    }
+
+    /// 后端只安装一次。每次写入都在请求发出前复核开关，图片压缩期间的关闭也能生效。
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
+        if !crate::config::get().blog().enabled() {
+            return Err("博客创作已关闭，本次未发送".into());
+        }
         let response = request
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
             .map_err(|error| format!("连不上博客（{}）：{error}", self.base_url))?;
@@ -258,22 +259,15 @@ impl BlogProvider for HostBlog {
             );
             let filename = format!("image.{}", ext_for_mime(&mime));
             let body = multipart_body(&boundary, "file", &filename, &mime, &bytes);
-            let response = self
+            let request = self
                 .client
                 .post(self.url("/api/upload"))
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    format!("Bearer {}", self.token),
-                )
                 .header(
                     reqwest::header::CONTENT_TYPE,
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .body(body)
-                .send()
-                .await
-                .map_err(|error| format!("连不上博客（{}）：{error}", self.base_url))?;
-            let value = read_json(response).await?;
+                .body(body);
+            let value = self.send(request).await?;
             let url = value
                 .get("url")
                 .and_then(Value::as_str)
@@ -653,6 +647,64 @@ mod tests {
         assert_eq!(id_string(Some(&json!(12))), "12");
         assert_eq!(id_string(Some(&json!("34"))), "34");
         assert_eq!(id_string(None), "");
+    }
+
+    #[test]
+    fn disabling_blog_stops_existing_client_writes() {
+        use crate::config;
+        use std::sync::Arc;
+
+        struct Restore(config::ModelConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                config::install(self.0.clone()).expect("还原配置");
+            }
+        }
+        let _guard = config::config_test_lock();
+        let _restore = Restore(config::get());
+        config::install(kovi::toml::from_str("[blog]\nenabled = true").unwrap()).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let calls = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&calls);
+            let app = axum::Router::new().fallback(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({"item": {"id": 7}, "url": "/uploads/test.png"}))
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = HostBlog {
+                client: reqwest::Client::new(),
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "test".into(),
+                max_images: 1,
+                limits: DailyLimits {
+                    moments: 2,
+                    articles: 1,
+                    quotes: 1,
+                    uploads: 1,
+                },
+                quota: Mutex::default(),
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let draft = MomentDraft {
+                content: "测试".into(),
+                images: Vec::new(),
+                mood: String::new(),
+                place: String::new(),
+                client_id: "test".into(),
+            };
+            assert_eq!(host.post_moment(&draft).await.unwrap().id, "7");
+            config::install(config::ModelConfig::default()).unwrap();
+            let image = ImageBytes {
+                mime: "image/png".into(),
+                base64: b64(&png_bytes(8, 8)),
+            };
+            let moment = host.post_moment(&draft).await;
+            let upload = host.upload_image(&image).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(moment.unwrap_err().contains("已关闭"));
+            assert!(upload.unwrap_err().contains("已关闭"));
+            server.abort();
+        });
     }
 
     /// 令牌放在 Bearer 头里：公网地址只收 https，明文 http 只给本机回环。

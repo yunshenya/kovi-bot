@@ -44,7 +44,7 @@ const MASK: &str = "********";
 /// `ensure_current` 只防**跨进程**改文件；同进程两个保存（配置页 + 模型页、
 /// 两个标签页）仍会各自读到同一份旧文本，后写的覆盖先写的。锁覆盖整个
 /// 读-改-写；配置保存本来就是低频人工动作，串行的代价可以忽略。
-static CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 临时文件名序号：固定用 `.tmp.<pid>` 时，同进程的并发写会互相截断。
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -67,9 +67,8 @@ const SECRET_KEY_HINTS: &[&str] = &[
 ];
 /// 这些分区在启动时被一次性读进常驻结构，改完必须重启才生效。
 ///
-/// 目前是 `admin`（监听地址/端口/Token 在启动时绑定）与 `model.intrinsic`
-/// （surf 的端口在建立会话时读取）。其余分区都在用到的当刻 `config::get()`。
-const RESTART_SECTIONS: &[&str] = &["admin", "model.intrinsic", "threat_intel"];
+/// 博客客户端也在启动时安装，只有关闭开关能即时阻断写入。
+const RESTART_SECTIONS: &[&str] = &["admin", "model.intrinsic", "threat_intel", "blog"];
 /// 备份保留份数。
 const MAX_BACKUPS: usize = 20;
 /// 单次写入的文本上限，避免把配置文件换成别的东西。
@@ -329,7 +328,13 @@ pub(crate) async fn write_raw(
     let candidate_text =
         restore_masked_secrets(&body.raw, &current, &masked_secret_paths(file, &current));
 
-    let validated = validate_candidate(file, &candidate_text)?;
+    let validated = validate_candidate(
+        file,
+        &candidate_text,
+        &current,
+        None,
+        &config::override_file_path(),
+    )?;
 
     let backup = backup(&path)?;
     write_config_file(&path, &candidate_text)?;
@@ -441,9 +446,18 @@ pub(crate) async fn apply_changes_detached(
     name: &str,
     changes: BTreeMap<String, Value>,
 ) -> Result<(Value, Vec<String>), ApiError> {
+    let guard = CONFIG_WRITE_LOCK.lock().await;
+    apply_changes_locked(&guard, name, changes)
+}
+
+/// 模型切换还要在同一写锁内核对探针快照、更新档案，不在此处重复加锁。
+pub(super) fn apply_changes_locked(
+    _guard: &tokio::sync::MutexGuard<'_, ()>,
+    name: &str,
+    changes: BTreeMap<String, Value>,
+) -> Result<(Value, Vec<String>), ApiError> {
     let file = managed_file(name)?;
     let path = config_path(name)?;
-    let _write_guard = CONFIG_WRITE_LOCK.lock().await;
     if changes.is_empty() {
         return Err(ApiError::bad_request("没有要修改的字段"));
     }
@@ -454,7 +468,13 @@ pub(crate) async fn apply_changes_detached(
         return Err(ApiError::bad_request("配置文本过大"));
     }
 
-    let validated = validate_candidate(file, &candidate)?;
+    let validated = validate_candidate(
+        file,
+        &candidate,
+        &raw,
+        Some(&changes),
+        &config::override_file_path(),
+    )?;
 
     if applied.is_empty() {
         return Ok((
@@ -477,11 +497,18 @@ pub(crate) async fn apply_changes_detached(
         config::install(config).map_err(ApiError::internal)?;
         reloaded = true;
     }
-    let restart_sections = if file.typed {
+    let mut restart_sections = if file.typed {
         restart_sections_hit(&applied)
     } else {
         Vec::new()
     };
+    if changes.get("blog.enabled") == Some(&Value::Bool(false))
+        && !applied
+            .iter()
+            .any(|key| key.starts_with("blog.") && key != "blog.enabled")
+    {
+        restart_sections.retain(|section| section != "blog");
+    }
 
     // 覆盖配置返回稀疏视图（文件里写了什么），主配置返回生效值。
     let (values, masked) = if file.typed && file.view == "effective" {
@@ -525,14 +552,20 @@ pub(crate) async fn apply_changes_detached(
 }
 
 /// `POST /api/config/reload`：按磁盘内容重新加载内存配置。
-pub(crate) async fn reload() -> Result<Json<Value>, ApiError> {
+pub(crate) async fn reload(State(state): State<Arc<AdminState>>) -> Result<Json<Value>, ApiError> {
+    let _write_guard = CONFIG_WRITE_LOCK.lock().await;
+    let previous = config::get();
     let config =
         config::reload_from_disk().map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    if config.blog().enabled() && config.blog() != previous.blog() {
+        state.note_pending_restart(&["blog".to_owned()]);
+    }
     let (values, masked) = mask_typed(serde_json::to_value(&config).unwrap_or(Value::Null));
     Ok(Json(json!({
         "ok": true,
         "values": values,
         "masked": masked,
+        "pending_restart": state.pending_restart(),
     })))
 }
 
@@ -572,7 +605,13 @@ pub(crate) async fn restore_backup(
     let raw = fs::read_to_string(&backup_path)
         .map_err(|error| ApiError::internal(format!("无法读取备份: {error}")))?;
 
-    let validated = validate_candidate(file, &raw)?;
+    let validated = validate_candidate(
+        file,
+        &raw,
+        &read_config_text(&target, file)?,
+        None,
+        &config::override_file_path(),
+    )?;
 
     let backup = backup(&target)?;
     write_config_file(&target, &raw)?;
@@ -635,8 +674,37 @@ fn read_config_text(path: &Path, _file: &ManagedFile) -> Result<String, ApiError
 fn validate_candidate(
     file: &ManagedFile,
     source: &str,
+    previous: &str,
+    changes: Option<&BTreeMap<String, Value>>,
+    override_path: &Path,
 ) -> Result<Option<config::ModelConfig>, ApiError> {
-    validate_candidate_with_override(file, source, &config::override_file_path())
+    let validated = validate_candidate_with_override(file, source, override_path)?;
+    if file.name == MAIN_CONFIG
+        && validated
+            .as_ref()
+            .is_some_and(|config| config.blog().enabled())
+    {
+        // 表单展示的是生效值。主文件即使原来就写着 false，用户仍可能明确要求关闭。
+        // 原文保存和恢复备份只看开关是否发生变化，避免阻塞无关设置。
+        let enabled = |text: &str| {
+            parse_toml_value(text)
+                .ok()?
+                .pointer("/blog/enabled")?
+                .as_bool()
+        };
+        let requested_off = changes.is_some_and(|changes| {
+            changes.get("blog.enabled") == Some(&Value::Bool(false))
+                || changes.get("blog").and_then(|value| value.get("enabled"))
+                    == Some(&Value::Bool(false))
+        });
+        let next = enabled(source);
+        if requested_off || (next != Some(true) && next != enabled(previous)) {
+            return Err(ApiError::bad_request(format!(
+                "博客仍由运行时覆盖配置启用。请在 {OVERRIDE_CONFIG} 中将 blog.enabled 改为 false，本次未保存。"
+            )));
+        }
+    }
+    Ok(validated)
 }
 
 /// [`validate_candidate`] 的实现，覆盖文件路径由调用方给出（便于测试）。
@@ -1344,6 +1412,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn disabling_blog_cannot_be_hidden_by_a_runtime_override() {
+        let path = std::env::temp_dir().join(format!("kovi-blog-{}.toml", uuid::Uuid::new_v4()));
+        let file = managed_file(MAIN_CONFIG).unwrap();
+        let on = "[blog]\nenabled = true\n";
+        let off = "[blog]\nenabled = false\n";
+        std::fs::write(&path, on).unwrap();
+        let changes = BTreeMap::from([("blog.enabled".to_string(), Value::Bool(false))]);
+        for (previous, patch) in [(off, Some(&changes)), (on, None)] {
+            let error = validate_candidate(file, off, previous, patch, &path).unwrap_err();
+            assert!(error.message().contains(OVERRIDE_CONFIG));
+            assert!(error.message().contains("blog.enabled"));
+        }
+        // 有覆盖时仍能保存不相关的设置，实际生效值仍按覆盖文件。
+        let unrelated = format!("{off}\n[memory]\nretention_days = 7\n");
+        let merged = validate_candidate(file, &unrelated, off, None, &path)
+            .unwrap()
+            .unwrap();
+        assert!(merged.blog().enabled());
+        std::fs::remove_file(&path).unwrap();
+        let merged = validate_candidate(file, off, on, Some(&changes), &path)
+            .unwrap()
+            .unwrap();
+        assert!(!merged.blog().enabled());
+    }
+
     /// 写主配置时必须把磁盘上的运行时覆盖一并算进去。
     ///
     /// 单独校验主配置的后果不只是误判跨段规则：`write_raw`/`patch`/`restore_backup`
@@ -1644,6 +1738,7 @@ mod tests {
 
     #[test]
     fn restart_sections_are_detected_from_changed_paths() {
+        assert_eq!(restart_sections_hit(&["blog.base_url".into()]), ["blog"]);
         assert_eq!(
             restart_sections_hit(&["model.intrinsic.enabled".to_string()]),
             vec!["model.intrinsic".to_string()]

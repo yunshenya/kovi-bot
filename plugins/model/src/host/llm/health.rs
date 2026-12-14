@@ -319,7 +319,7 @@ pub(crate) fn breaker_error() -> Option<String> {
         if now < probing_until {
             return Some(suppress(&mut state, now, probing_until));
         }
-        state.probing_until = None;
+        state.probing_until = Some(now + PROBE_WINDOW);
     }
     None
 }
@@ -592,6 +592,11 @@ mod tests {
             breaker_error().is_none(),
             "探活自己卡住时要在窗口过后再放一条，否则闸永久关死"
         );
+        assert!(breaker_error().is_some(), "第二个窗口也只能放行一条");
+        lock().probing_until = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!((0..4).filter(|_| breaker_error().is_none()).count(), 1);
+        record_call_success();
+        assert!((0..4).all(|_| breaker_error().is_none()));
     }
 
     /// **终态集合必须收窄到鉴权/计费类**（变异：把 `is_provider_rejection` 改成

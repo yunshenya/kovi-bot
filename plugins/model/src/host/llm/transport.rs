@@ -22,6 +22,44 @@ use crate::model::utils::{
     called_tool_names, complete_truncated_json_object, offered_memory_search,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseMode {
+    /// 普通对话允许沿用已经收到的正文、补齐缺失的 JSON 结束符。
+    Chat,
+    /// 端点体检和持久化检查点只能依据完整的成功响应。
+    Strict,
+}
+
+impl ResponseMode {
+    /// 每帧都要检查。错误可能跟在有效工具参数后面，下一帧又可能有正常的结束原因。
+    fn check_frame(self, value: &Value) -> Result<(), String> {
+        if self == Self::Chat {
+            return Ok(());
+        }
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err("模型响应包含 error".into());
+        }
+        if let Some(reason) = value.pointer("/choices/0/finish_reason")
+            && !reason.is_null()
+            && !matches!(reason.as_str(), Some("stop" | "tool_calls"))
+        {
+            return Err("模型响应的 finish_reason 表示未正常完成".into());
+        }
+        Ok(())
+    }
+
+    /// 在截断与修补之前校验模型给出的原始 JSON，防止残片被当成成功结果。
+    fn check_arguments(self, raw: &str) -> Result<(), String> {
+        if self == Self::Strict
+            && (raw.len() > MAX_NATIVE_TOOL_ARGUMENTS_BYTES
+                || serde_json::from_str::<Map<String, Value>>(raw).is_err())
+        {
+            return Err("模型工具参数超限或不是完整的 JSON 对象".into());
+        }
+        Ok(())
+    }
+}
+
 /// 发送一次模型请求并读取结构化响应（正文 + 原生工具调用），按重试
 /// 策略与日志约定处理失败。所有走网关的模型调用（普通对话与原生
 /// tool-calling 轮次）共用这条管线，保证超时、计费与审计口径一致。
@@ -35,6 +73,7 @@ pub(crate) async fn round_trip_model_request(
     configured_retries: u8,
     max_response_bytes: usize,
     queue_wait_ms: u128,
+    mode: ResponseMode,
 ) -> Result<ModelPayload, ModelCallFailure> {
     // 测试替身：装了就用它，不走网络。放在最前面，连重试逻辑一起跳过——
     // seam 测试要的是"管道跑通没有"，不是重试策略。
@@ -95,6 +134,7 @@ pub(crate) async fn round_trip_model_request(
                     response,
                     max_response_bytes,
                     stream_idle_timeout(Duration::from_secs(request_timeout_secs)),
+                    mode,
                 )
                 .await
                 {
@@ -338,12 +378,8 @@ pub(crate) fn finalize_native_tool_calls(deltas: &[NativeToolCallDelta]) -> Vec<
         .collect()
 }
 
-pub(crate) async fn read_model_payload(
-    mut response: reqwest::Response,
-    max_response_bytes: usize,
-    stream_idle_timeout: Duration,
-) -> Result<ModelPayload, String> {
-    let is_event_stream = response
+pub(crate) fn is_event_stream(response: &reqwest::Response) -> bool {
+    response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -351,7 +387,16 @@ pub(crate) async fn read_model_payload(
             value.split(';').next().is_some_and(|media_type| {
                 media_type.trim().eq_ignore_ascii_case("text/event-stream")
             })
-        });
+        })
+}
+
+pub(crate) async fn read_model_payload(
+    mut response: reqwest::Response,
+    max_response_bytes: usize,
+    stream_idle_timeout: Duration,
+    mode: ResponseMode,
+) -> Result<ModelPayload, String> {
+    let is_event_stream = is_event_stream(&response);
     let body_limit = if is_event_stream {
         max_response_bytes
             .saturating_mul(8)
@@ -411,6 +456,7 @@ pub(crate) async fn read_model_payload(
                 &mut tool_deltas,
                 &mut finish_reason,
                 &mut stream_usage,
+                mode,
             )? {
                 stream_completed = true;
                 break 'stream;
@@ -424,6 +470,7 @@ pub(crate) async fn read_model_payload(
             &mut tool_deltas,
             &mut finish_reason,
             &mut stream_usage,
+            mode,
         )?;
     }
 
@@ -431,8 +478,14 @@ pub(crate) async fn read_model_payload(
         if streamed_content.len() > max_response_bytes {
             return Err(format!("模型正文超过 {} 字节上限", max_response_bytes));
         }
+        if mode == ResponseMode::Strict && !stream_completed {
+            return Err("模型流式响应缺少终态事件".into());
+        }
         if is_event_stream && !stream_completed {
             warn!("模型流式响应在终态事件前结束，使用已接收的完整正文");
+        }
+        for delta in &tool_deltas {
+            mode.check_arguments(&delta.arguments)?;
         }
         return finalize_model_payload(ModelPayload {
             content: streamed_content,
@@ -450,8 +503,12 @@ pub(crate) async fn read_model_payload(
         String::from_utf8(raw_body).map_err(|error| format!("模型响应不是有效 UTF-8: {error}"))?;
     let value: Value =
         serde_json::from_str(&body).map_err(|error| format!("模型响应解析失败: {error}"))?;
+    mode.check_frame(&value)?;
     let content = extract_response_content(&value).unwrap_or_default();
     let tool_calls = extract_message_tool_calls(&value);
+    for call in &tool_calls {
+        mode.check_arguments(&call.raw_arguments)?;
+    }
     if content.trim().is_empty() && tool_calls.is_empty() {
         return Err("模型响应中缺少可读内容".to_string());
     }
@@ -535,7 +592,11 @@ pub(crate) fn parse_stream_line(
     tool_deltas: &mut Vec<NativeToolCallDelta>,
     finish_reason: &mut Option<String>,
     usage: &mut Option<ModelUsage>,
+    mode: ResponseMode,
 ) -> Result<bool, String> {
+    if mode == ResponseMode::Strict && std::str::from_utf8(line).is_err() {
+        return Err("模型流式响应不是有效 UTF-8".into());
+    }
     let line = String::from_utf8_lossy(line);
     let line = line.trim().trim_end_matches('\r');
     let Some(data) = line.strip_prefix("data:").map(str::trim) else {
@@ -548,8 +609,12 @@ pub(crate) fn parse_stream_line(
         return Ok(true);
     }
     let Ok(value) = serde_json::from_str::<Value>(data) else {
+        if mode == ResponseMode::Strict {
+            return Err("模型流式响应含有无效 JSON 事件".into());
+        }
         return Ok(false);
     };
+    mode.check_frame(&value)?;
 
     // 用量上报与正文无关：Chat Completions 把 `usage` 放在最后一个 chunk，
     // Responses 把它嵌在 `response.completed` 的响应体里。两处都收，

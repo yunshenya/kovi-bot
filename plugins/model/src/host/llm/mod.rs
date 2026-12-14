@@ -20,6 +20,6 @@ pub(crate) use wire::{
     NativeToolCall, assistant_tool_calls_wire, is_model_error_response, tool_result_wire,
 };
 
-pub(crate) use gateway::complete_chat_vision;
+pub(crate) use gateway::{complete_chat_strict, complete_chat_vision};
 pub(crate) use payload::ModelPayload;
 pub(crate) use trace::with_purpose;

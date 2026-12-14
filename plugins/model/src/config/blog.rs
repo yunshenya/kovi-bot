@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct BlogConfig {
-    /// 是否安装博客后端。关闭时 `blog_*` 工具仍在 schema 里，调用会明确报「没开启」。
+    /// 关闭后立即停止新的博客写入。首次开启或修改地址、令牌来源、超时与额度后需重启。
     enabled: bool,
     /// 站点根地址，例如 `https://yunshen.life`（不要带末尾斜杠）。
     base_url: String,

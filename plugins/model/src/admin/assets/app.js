@@ -1235,12 +1235,15 @@
           title: '丢弃未保存的改动，按磁盘上的内容重读',
           onclick: async () => {
             try {
-              await api('/api/config/reload', { method: 'POST' });
+              const result = await api('/api/config/reload', { method: 'POST' });
               config.dirty.clear();
               // 备份目录可能也被动过，列表跟着重拉一次。
               config.staleFiles = true;
               await loadConfigFile(config.name);
-              toast('已按磁盘内容重新加载配置');
+              const pending = result.pending_restart || [];
+              toast(pending.length ? `已重新加载配置，重启后生效的分区有 ${pending.join('、')}` : '已按磁盘内容重新加载配置',
+                pending.length ? 'warn' : 'ok');
+              await refreshHealth();
               await renderConfigPage();
             } catch (problem) { toast(problem.message, 'bad'); }
           },
@@ -1576,10 +1579,11 @@
       config.staleFiles = true;
       await loadConfigFile(config.name);
       await renderConfigPage();
-      const restart = (result.changed || []).some((key) => restartRequiredFor(key));
+      const restart = (result.changed || []).some((key) => restartRequiredFor(key)
+        && !(key === 'blog.enabled' && changes[key] === false));
       toast(
         `已保存 ${(result.changed || []).length} 项${result.skipped.length ? `，跳过 ${result.skipped.length} 项密钥` : ''}`
-        + (restart ? '；其中部分分区需要重启才生效' : '，已热加载'),
+        + (restart ? '，其中部分分区需要重启才生效' : '，已热加载'),
         restart ? 'warn' : 'ok');
       await refreshHealth();
     } catch (problem) {
@@ -1759,7 +1763,9 @@
             closeModal();
             await loadConfigFile(config.name);
             await renderConfigPage();
-            toast(`已保存${result.reloaded ? '并热加载' : ''}${result.backup ? `，备份 ${result.backup}` : ''}`, 'ok');
+            const pending = result.pending_restart || [];
+            toast(`已保存${result.reloaded ? '并热加载' : ''}${result.backup ? `，备份 ${result.backup}` : ''}`
+              + (pending.length ? `，需重启的分区有 ${pending.join('、')}` : ''), pending.length ? 'warn' : 'ok');
           } catch (problem) {
             toast(`保存失败：${problem.message}`, 'bad', 10000);
           } finally {
@@ -3949,12 +3955,14 @@
    */
   function profileCard(profile) {
     const isActive = Boolean(profile.active);
+    const unsupported = profile.protocol_supported === false;
     const switchTo = () => switchModelProfile(profile);
     const color = entityColor(profile.label);
     return h('div', {
       class: `provider-card${isActive ? ' active' : ''}`,
-      title: isActive ? '正在使用这一套' : `点一下切到「${profile.label}」`,
-      onclick: () => { if (!isActive) switchTo(); },
+      title: unsupported ? '编辑档案并改用有效的 Chat Completions 地址后才能切换'
+        : (isActive ? '正在使用这一套' : `点一下切到「${profile.label}」`),
+      onclick: () => { if (!isActive && !unsupported) switchTo(); },
     },
       h('span', {
         class: 'provider-avatar',
@@ -3972,8 +3980,8 @@
         })),
       h('div', { class: 'provider-actions' },
         isActive ? null : h('button', {
-          class: 'btn small', text: '切换',
-          title: '立刻切到这一套（写进运行时覆盖配置，不需要重启）',
+          class: 'btn small', text: unsupported ? '检查协议和地址' : '切换', disabled: unsupported,
+          title: unsupported ? '请先编辑档案，改用有效的 Chat Completions 地址' : '立刻切到这一套（写进运行时覆盖配置，不需要重启）',
           onclick: (event) => { event.stopPropagation(); switchTo(); },
         }),
         h('button', {
@@ -4165,8 +4173,7 @@
       ...[['disabled', '关闭（推荐：省下的预算留给正文）'], ['auto', '交给服务商默认']]
         .map(([value, text]) => h('option', { value, selected: source.thinking_mode === value, text })));
     const wireSelect = h('select', { class: 'select' },
-      ...[['chat_completions', 'Chat Completions（绝大多数）'], ['responses', 'Responses（OpenAI 新协议）']]
-        .map(([value, text]) => h('option', { value, selected: source.wire_api === value, text })));
+      h('option', { value: 'chat_completions', text: 'Chat Completions（流式工具调用）' }));
     const tokensInput = h('input', {
       class: 'input mono', type: 'number', min: '128',
       // 档案里 0 表示"沿用当前配置"，别在编辑时把它变成具体的 1200：
@@ -4195,6 +4202,8 @@
     });
 
     const formBody = () => ({
+      // 编辑时测试和保存都沿用该档案的密钥，保存时原地更新。
+      ...(profile ? { profile_id: profile.id } : {}),
       url: urlInput.value.trim(),
       model_name: modelInput.value.trim(),
       wire_api: wireSelect.value,
@@ -4207,7 +4216,7 @@
 
     const testButton = h('button', {
       class: 'btn', text: '测试连接',
-      title: '用表单里的值真发一次最小请求（不会保存）',
+      title: '测试流式响应和原生工具调用，不保存配置',
       onclick: async (event) => {
         const button = event.target;
         button.disabled = true;
@@ -4231,8 +4240,6 @@
         const label = labelInput.value.trim();
         if (!payload.model_name) { toast('先填模型名', 'bad'); modelInput.focus(); return; }
         if (!label) { toast('给这套档案起个名字——列表里显示的就是它', 'bad'); labelInput.focus(); return; }
-        // 编辑态必须带上 profile_id：它决定"就地更新"而不是"再存一套同名的新档案"。
-        if (profile) payload.profile_id = profile.id;
         payload.save_as = label;
         try {
           const outcome = await api('/api/model/apply', { method: 'POST', body: payload });

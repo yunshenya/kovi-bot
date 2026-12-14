@@ -33,7 +33,7 @@
       "hint": "站点根地址（不要带末尾斜杠）。只接受 http(s)。"
     },
     "blog.enabled": {
-      "doc": "是否安装博客后端。关闭时 `blog_*` 工具仍在 schema 里，调用会明确报「没开启」。"
+      "doc": "关闭后立即停止新的博客写入。首次开启或修改地址、令牌来源、超时与额度后需重启。"
     },
     "blog.max_articles_per_day": {
       "doc": "每天最多建几篇草稿。"
@@ -273,11 +273,10 @@
       "doc": "AI模型服务器API地址"
     },
     "server_config.wire_api": {
-      "doc": "API 协议：chat_completions 或 responses",
+      "doc": "对话网关仅支持带原生工具调用的 chat_completions。",
       "hint": "必须用 chat_completions：原生 function-calling（结构化回复动作、注册表工具）只在这条 协议上有实现——填 responses 时宿主发不出 tools，工具轮与结构化回复回合会以模型错误结束。",
       "options": [
-        "chat_completions",
-        "responses"
+        "chat_completions"
       ]
     },
     "threat_intel.abusech_key_env": {

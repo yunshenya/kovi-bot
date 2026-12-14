@@ -54,7 +54,7 @@ pub struct ServerConfig {
     url: String,
     /// 使用的模型名称
     model_name: String,
-    /// API 协议：chat_completions 或 responses
+    /// 对话网关仅支持带原生工具调用的 chat_completions。
     wire_api: String,
     /// 当前主模型是否可以直接接收图片
     supports_vision: bool,
@@ -250,8 +250,12 @@ impl ServerConfig {
     }
 
     pub fn endpoint(&self) -> String {
-        let base_url = self.url.trim_end_matches('/');
-        let suffix = if self.wire_api == "responses" {
+        Self::endpoint_for(&self.url, &self.wire_api)
+    }
+
+    pub(crate) fn endpoint_for(url: &str, wire_api: &str) -> String {
+        let base_url = url.trim().trim_end_matches('/');
+        let suffix = if wire_api == "responses" {
             "/responses"
         } else {
             "/chat/completions"
@@ -261,6 +265,21 @@ impl ServerConfig {
         } else {
             format!("{base_url}{suffix}")
         }
+    }
+
+    /// 保存、探针、自动切换与实际发送共用同一份协议能力。
+    pub(crate) fn validate_chat_protocol(wire_api: &str) -> Result<(), &'static str> {
+        match wire_api {
+            "chat_completions" => Ok(()),
+            _ => {
+                Err("server_config.wire_api 仅支持 chat_completions，请选择支持原生工具调用的端点")
+            }
+        }
+    }
+
+    pub(crate) fn validate_chat_target(wire_api: &str, url: &str) -> anyhow::Result<()> {
+        Self::validate_chat_protocol(wire_api).map_err(anyhow::Error::msg)?;
+        validate_model_url(url)
     }
 
     pub fn max_output_tokens(&self) -> u32 {
@@ -277,10 +296,9 @@ impl ServerConfig {
 
     /// 验证服务器配置
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !matches!(self.wire_api.as_str(), "responses" | "chat_completions") {
-            return Err(anyhow::anyhow!(
-                "server.wire_api 只支持 responses 或 chat_completions"
-            ));
+        // 已关闭的旧配置可保留 responses，但重新启用前必须改为可执行的协议。
+        if self.enabled || self.wire_api != "responses" {
+            Self::validate_chat_protocol(&self.wire_api).map_err(anyhow::Error::msg)?;
         }
         if !matches!(self.thinking_mode.as_str(), "auto" | "disabled") {
             return Err(anyhow::anyhow!(
@@ -324,6 +342,11 @@ impl ServerConfig {
 
 fn validate_model_url(raw_url: &str) -> anyhow::Result<()> {
     let url = Url::parse(raw_url).map_err(|_| anyhow::anyhow!("服务器URL格式无效"))?;
+    if url.path().trim_end_matches('/').ends_with("/responses") {
+        anyhow::bail!(
+            "Chat Completions 不能使用 /responses 地址，请改填服务商的基础地址或完整的 /chat/completions 地址"
+        );
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(anyhow::anyhow!("服务器URL不能携带用户名或密码"));
     }
@@ -398,6 +421,15 @@ mod tests {
             ..ServerConfig::default()
         };
         assert_eq!(config.endpoint(), "https://example.com/v1/responses");
+        assert!(config.validate().is_err());
+        assert!(
+            ServerConfig {
+                enabled: false,
+                ..config
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     /// **OAuth 登录换回来的凭据排在环境变量之前。**

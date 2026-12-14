@@ -137,7 +137,13 @@ pub(crate) async fn attempt() -> Outcome {
             tried: recently_failed(Instant::now()),
         };
     }
-    let executed = execute(candidates, probe_profile, apply_profile).await;
+    let Some(executed) = execute(candidates, probe_profile, |profile| {
+        apply_profile(profile, server.clone(), outage.segment)
+    })
+    .await
+    else {
+        return Outcome::NotNeeded;
+    };
     for item in &executed.tried {
         remember_failure(item);
     }
@@ -173,10 +179,12 @@ fn candidates(file: &ProfilesFile, server: &ServerConfig, now: Instant) -> Vec<M
 
 /// 这套档案自己够不够格去体检。
 ///
-/// 只检查"它自己缺东西"这一类**确定**的问题：模型名或地址为空、要鉴权却没有密钥。
+/// 只检查本地能判定的问题：协议不支持、模型名或地址为空、要鉴权却没有密钥。
 /// 网络通不通不在这里判断——那是体检的事。
 fn usable(profile: &ModelProfile) -> bool {
-    if profile.model_name.trim().is_empty() || profile.url.trim().is_empty() {
+    if ServerConfig::validate_chat_target(&profile.wire_api, &profile.url).is_err()
+        || profile.model_name.trim().is_empty()
+    {
         return false;
     }
     !profile.requires_auth || !profile.api_key.trim().is_empty()
@@ -248,33 +256,35 @@ fn remember_failure(tried: &Tried) {
 ///
 /// 返回"切到了哪套"（没切成是 `None`）、试过的那批原因，以及"体检通过但应用失败"
 /// 这种流程错误（它不是端点的问题，不该被写成"这套不通"）。
-async fn execute<P, A>(plan: Vec<ModelProfile>, probe: P, apply: A) -> Executed
+/// 若探针在等待期间过期，返回 None，既不切换也不登记过期的失败记录。
+async fn execute<P, A>(plan: Vec<ModelProfile>, probe: P, apply: A) -> Option<Executed>
 where
     P: Fn(ModelProfile) -> BoxFuture<'static, Result<String, String>>,
-    A: Fn(ModelProfile) -> BoxFuture<'static, Result<(), String>>,
+    A: Fn(ModelProfile) -> BoxFuture<'static, Result<bool, String>>,
 {
     let mut tried = Vec::new();
     for profile in plan {
         match probe(profile.clone()).await {
             Ok(_) => match apply(profile.clone()).await {
-                Ok(()) => {
-                    return Executed {
+                Ok(false) => return None,
+                Ok(true) => {
+                    return Some(Executed {
                         switched: Some(profile),
                         tried,
                         error: None,
-                    };
+                    });
                 }
                 Err(error) => {
                     // 体检通过说明端点本身是好的；写配置失败是另一回事，
                     // 继续试下一套只会把同样的写盘错误再撞一遍。
-                    return Executed {
+                    return Some(Executed {
                         switched: None,
                         tried,
                         error: Some(format!(
                             "「{}」体检通过，但应用失败：{}",
                             profile.label, error
                         )),
-                    };
+                    });
                 }
             },
             Err(error) => tried.push(Tried {
@@ -284,11 +294,11 @@ where
             }),
         }
     }
-    Executed {
+    Some(Executed {
         switched: None,
         tried,
         error: None,
-    }
+    })
 }
 
 /// [`execute`] 的完整回执。
@@ -316,9 +326,13 @@ fn probe_profile(profile: ModelProfile) -> BoxFuture<'static, Result<String, Str
 }
 
 /// 把档案应用进 `[server_config]`（与后台点"应用"同一个实现）。
-fn apply_profile(profile: ModelProfile) -> BoxFuture<'static, Result<(), String>> {
+fn apply_profile(
+    profile: ModelProfile,
+    server: ServerConfig,
+    segment: u64,
+) -> BoxFuture<'static, Result<bool, String>> {
     Box::pin(async move {
-        model_api::apply_saved_profile(&profile.id)
+        model_api::apply_saved_profile(&profile, &server, segment)
             .await
             .map_err(|error| error.message().to_string())
     })
@@ -459,6 +473,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unsupported_profiles_never_consume_failover_slots() {
+        let _guard = reset();
+        let old = profile_toml("old", "旧协议", "https://old.example", "m", "test")
+            .replace("chat_completions", "responses");
+        let chat = profile_toml("chat", "可用", "https://chat.example", "m", "test");
+        let path = profiles_file("protocol", &format!("{old}{chat}"));
+        let file = model_profiles::load_at(&path).unwrap();
+        let plan = candidates(&file, &ServerConfig::default(), Instant::now());
+        let executed = kovi::tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(execute(
+                plan,
+                |_| Box::pin(async { Ok("HTTP 200".into()) }),
+                |_| Box::pin(async { Ok(true) }),
+            ))
+            .unwrap();
+        assert_eq!(executed.switched.unwrap().id, "chat");
+    }
+
     /// 体检失败过的档案要跳过，过了 TTL 再回到候选里。
     ///
     /// **变异对照**：去掉 `blocked_ids` 那道过滤 ⇒ TTL 内的那套仍会被选上，第一条红。
@@ -532,8 +566,9 @@ mod tests {
                         }
                     })
                 },
-                |_| Box::pin(async { Ok(()) }),
-            ));
+                |_| Box::pin(async { Ok(true) }),
+            ))
+            .unwrap();
 
         assert_eq!(
             executed.switched.map(|profile| profile.id),
@@ -559,7 +594,8 @@ mod tests {
                 vec![sample_profile("a", "第一套")],
                 |_| Box::pin(async { Ok("端点返回 200 OK".to_string()) }),
                 |_| Box::pin(async { Err("配置文本过大".to_string()) }),
-            ));
+            ))
+            .unwrap();
         let error = executed.error.expect("应用失败要报出来");
         assert!(error.contains("体检通过"), "{error}");
         assert!(error.contains("配置文本过大"), "{error}");
