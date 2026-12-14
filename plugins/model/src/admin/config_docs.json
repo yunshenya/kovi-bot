@@ -185,14 +185,17 @@
     "memory.sticker_ttl_days": {
       "doc": "表情包素材的保留天数（有消费点，见 `sticker_ttl_days()`）。 这里曾经还有 `profile_ttl_days` / `summary_ttl_days`：两个键**全仓没有任何消费点**， 却被模板写成\"画像/摘要保留天数\"，让人以为它们会被清理（审计 A12）。删掉之后， 旧配置里残留的键会被往返判据报成未知键（启动只 WARN、后台保存会拒收），所以 删键的同一批里也把 `bot.conf.toml` / `bot.conf.example.toml` 里的键清掉了。"
     },
-    "model.fallback.max_model_attempts": {
-      "hint": "文字回合是否回退到本地 MiniMind。默认 false：线上实测（2026-09-14 01:42） 主模型输出被判不可用后，本地兜底在群里发出一个 `1`——文字兜底换来的那句 通常不如不说。**视觉不受此开关影响**：看图本来就是本地模型的能力，关掉它 等于让她瞎；要连视觉一起关，用上面的 strong_to_intrinsic。"
+    "model.intrinsic.max_image_bytes": {
+      "hint": "单张图片的字节上限（1 字节到 64 MiB）。"
     },
-    "model.intrinsic.asset_dir": {
-      "hint": "见 [executive].shadow_mode：两者取或。"
+    "model.intrinsic.max_image_pixels": {
+      "hint": "单张图片的像素上限（1 到 6400 万）。"
+    },
+    "model.intrinsic.max_images_per_turn": {
+      "hint": "单轮图片数上限（1 到 4）。"
     },
     "qq_sticker.dir": {
-      "doc": "素材目录。相对路径以运行时目录为基准（与 `admin.annotation_dir` 一致）。",
+      "doc": "素材目录。相对路径以运行时目录为基准。",
       "hint": "素材目录。相对路径以运行时目录为基准； 生产部署建议写绝对路径，例如 \"/home/ubuntu/yunxi-stickers\"。 目录不存在会自动补建：部署完直接把图丢进去就行，不必先 mkdir。 也可以在管理后台的「表情包」页直接上传/删除——写的就是这个目录，两边是同一批文件。"
     },
     "qq_sticker.enabled": {
@@ -234,7 +237,7 @@
       "hint": "主模型密钥从哪来：填了下面的 api_key 就直接用它，否则读这个环境变量。"
     },
     "server_config.enabled": {
-      "doc": "是否启用外部强模型。关闭后 Core/Intrinsic 仍可独立运行。"
+      "doc": "是否启用外部对话模型。关闭后不再请求对话端点，也不会启动本地推理。"
     },
     "server_config.max_output_tokens": {
       "doc": "单次回复允许模型生成的最大 token 数"
@@ -351,8 +354,9 @@
     "blog": "`[blog]`：主人的博客（yunshen.life）创作后端。",
     "douyin_spark": "── 抖音续火花（浏览器 sidecar）────────────────────────────────────────── 每天晚上替给主人和几个熟人各发一条私信，把抖音的「火花」续上。 依赖机器人同一台机器上运行的 douyin-spark-agent（Python + Playwright）， 它只监听回环地址，用 token 做认证。默认关闭：sidecar 没跑时打开，只会 让每天的续火花任务在日志里报连接失败，不影响 QQ 这边。 权限：`dy_spark_status` 与 `dy_spark_send` 都只在主人私聊可用——发送会以 主人自己的抖音账号发出，不能让群里任何人触发。",
     "minecraft": "── Minecraft 具身后端（mineflayer sidecar）────────────────────────────── 让芸汐以真实玩家身份进服：查看状态、说话、移动、采集。 依赖机器人同一台机器上运行的 mc-agent（Node + mineflayer），它只监听回环 地址，用 token 做认证。默认关闭：sidecar 没跑时打开，只会让每次工具调用 返回连接错误。 权限：`mc_bot_status`（只读）在所有允许会话可用；其余工具（说话、移动、 采集、停止）只在主人私聊可用。",
-    "model.intrinsic": "保留旧本地模型配置的往返兼容；图片额度仍供现用外部模型链路使用。",
-    "qq_call": "自带 Web 管理后台：一个页面看全部参数、在线改配置，并按 Hindsight 的方式 浏览长期记忆、情节、人物与未完结线索。登录必须带 Token。 生产部署里 current/ 是只读发布目录，网页上的改动会写到运行时目录的 bot.conf.override.toml（可写、跨发布保留），由它覆盖这里的同名参数。",
+    "model.fallback": "保留旧配置的取值和校验。Surf 不会回退到内置模型。",
+    "model.intrinsic": "图片额度仍用于外部模型。其余字段仅为兼容旧配置保留，不会加载本地权重。",
+    "qq_call": "QQ 实时通话需要 NapCat AV 桥和本机语音服务，默认关闭。",
     "qq_sticker": "芸汐发表情包用的自有素材库配置。 素材只来自这里配的目录——她不会把聊天里别人的表情存下来再发出去。目录里的 每个图片文件就是一张可用表情包，文件名（去掉扩展名）就是它的标签，例如 `无语又想笑.gif` 的标签是 `无语又想笑`；`开心-1.png`、`开心-2.png` 这类 带编号的名字会归到同一个标签 `开心` 下。 默认关闭。打开后她才能在回复里带表情包；关掉时提示词里根本不会出现这个 出口，模型不知道自己有一个当下用不了的能力。",
     "qzone": "`[qzone]`：QQ 空间说说（NapCat `send_qzone_msg`）。",
     "server_config": "服务器配置结构体 包含连接AI模型服务器所需的配置信息",

@@ -181,25 +181,25 @@ retrieval_freshness_half_life_days = 30
 # 同一 fact key 只留最新一条：档案的 subject，或偏好/事实上的标签 fact_key:<键>。
 retrieval_fact_freshness_half_life_days = 3650
 
+# 内置推理已退役。外部模型仍使用下方三个图片限额，其他键为旧配置保留。
 [model.intrinsic]
 enabled = true
-# 见 [executive].shadow_mode：两者取或。
 asset_dir = "models/yunxi-intrinsic/minimind-3o"
 max_parallel = 1
 max_context_tokens = 2048
 max_new_tokens = 256
+# 单轮图片数上限（1 到 4）。
 max_images_per_turn = 1
+# 单张图片的字节上限（1 字节到 64 MiB）。
 max_image_bytes = 8388608
+# 单张图片的像素上限（1 到 6400 万）。
 max_image_pixels = 4000000
 queue_timeout_ms = 15000
 startup_self_test = true
 
+# 仅为兼容旧配置保留。对话模型不会回退到本地权重。
 [model.fallback]
 strong_to_intrinsic = true
-# 文字回合是否回退到本地 MiniMind。默认 false：线上实测（2026-09-14 01:42）
-# 主模型输出被判不可用后，本地兜底在群里发出一个 `1`——文字兜底换来的那句
-# 通常不如不说。**视觉不受此开关影响**：看图本来就是本地模型的能力，关掉它
-# 等于让她瞎；要连视觉一起关，用上面的 strong_to_intrinsic。
 max_model_attempts = 2
 
 [qq_sticker]
@@ -225,11 +225,7 @@ rescan_secs = 30
 # 把标记写出来。她真写了一个相册里没有的标签时，宿主不再把她的回复丢掉重写——交付层
 # 去掉那张图、正文照发，只留一行日志。
 
-# 自带 Web 管理后台：一个页面看全部参数、在线改配置，并按 Hindsight 的方式
-# 浏览长期记忆、情节、人物与未完结线索。登录必须带 Token。
-#
-# 生产部署里 current/ 是只读发布目录，网页上的改动会写到运行时目录的
-# bot.conf.override.toml（可写、跨发布保留），由它覆盖这里的同名参数。
+# QQ 实时通话需要 NapCat AV 桥和本机语音服务，默认关闭。
 [qq_call]
 # QQ 实时语音通话。默认关闭：它依赖仓库之外的两样东西——
 #   1. NapCat AV 桥（来电信令 + 隔离的 PulseAudio 设备）；
@@ -320,6 +316,8 @@ napcat_staging_dir = "/app/qq-call/voice-stage"
 # 保留多少个音频文件，超出按时间清理最旧的。
 keep_files = 32
 
+# 管理后台需要 Token 登录。运行时目录中的 bot.conf.override.toml
+# 可跨发布保留，覆盖这里的同名参数。
 [admin]
 enabled = true
 # 默认只监听本机：后台能改全部配置、能读全部记忆，等同于机器人自身的控制面。

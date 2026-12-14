@@ -162,6 +162,10 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 附到模型请求上；模型也可以调用 `qq_get_message_images` 按需取图。图片下载有来源校验与大小
 /像素上限，失败时按工具错误返回，不会把"看不到"说成看到了。
 
+`[model.intrinsic]` 中的 `max_images_per_turn`、`max_image_bytes`、`max_image_pixels` 仍控制
+Surf 的图片上限，即使 `enabled = false` 也生效。其余内置模型字段和 `[model.fallback]`
+仅用于兼容旧配置，不会启动本地推理或触发回退。
+
 ## 表情包
 
 表情由 surf 的表情库维护：入库时编号、打情绪语义标签，唤醒提示里带清单；模型用
@@ -219,7 +223,8 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 按群/私聊作用域隔离，唤醒时把摘要注入提示；`qq_memory_*` 工具可以查、增、删。管理后台的
 记忆页读的是 legacy `yunxi_*` 历史归档（2026-11-03 退役后不再写入）。当前记忆卡、
 花费与投递失败在概览页的「surf 运行态」（`GET /api/surf/state`）；`GET /api/corpus/export`
-导出的是历史语料，新语料不再产生。
+导出的是历史语料，新语料不再产生。需要初始化历史表时设置 `KOVI_LEGACY_STORES=1`。
+此开关不会恢复归档数据，恢复步骤见[旧存储下线记录](docs/legacy-yunxi-retirement.md)。
 
 ## 测试与 CI
 

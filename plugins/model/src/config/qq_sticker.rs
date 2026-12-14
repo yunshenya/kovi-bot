@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub struct QqStickerConfig {
     /// 是否允许芸汐发表情包。
     enabled: bool,
-    /// 素材目录。相对路径以运行时目录为基准（与 `admin.annotation_dir` 一致）。
+    /// 素材目录。相对路径以运行时目录为基准。
     dir: String,
     /// 最多收录多少个素材文件；超出部分按路径排序截断。
     max_files: usize,

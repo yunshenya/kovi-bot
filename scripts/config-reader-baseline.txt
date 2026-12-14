@@ -14,3 +14,7 @@ turn_stall_secs (plugins/model/src/config/traffic.rs)
 window_drain_sweep_secs (plugins/model/src/config/traffic.rs)
 window_secs (plugins/model/src/config/traffic.rs)
 window_stall_secs (plugins/model/src/config/traffic.rs)
+# 旧 TOML 已有的两个布尔开关。内置推理退出后只由 serde 原样读写，
+# 保留它们以便管理后台仍能保存旧文件，图片限额继续由 Surf 读取。
+startup_self_test (plugins/model/src/config/cognitive_model.rs)
+strong_to_intrinsic (plugins/model/src/config/cognitive_model.rs)

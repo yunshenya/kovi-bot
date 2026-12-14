@@ -23,7 +23,6 @@ mod admin;
 mod blog;
 mod cognitive_model;
 mod douyin_spark;
-/// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
 mod identity;
 mod memory;
 mod minecraft;
@@ -89,9 +88,8 @@ pub struct ModelConfig {
     server_config: ServerConfig,
     /// 长期记忆与短期上下文配置
     memory: MemoryConfig,
-    /// 入站流量、排队和模型响应资源上限。
+    /// 模型请求队列、响应上限和旧流量配置兼容字段。
     traffic: TrafficConfig,
-    /// 图片理解 Provider 路由配置。
     /// 芸汐发表情包的自有素材库配置（默认关闭）。
     qq_sticker: QqStickerConfig,
     /// QQ 实时语音通话（默认关闭；依赖仓库外的桥与本机语音服务）。
@@ -102,7 +100,7 @@ pub struct ModelConfig {
     minecraft: MinecraftConfig,
     /// 抖音续火花（默认关闭；依赖同机跑的浏览器 sidecar）。
     douyin_spark: DouyinSparkConfig,
-    /// Intrinsic model and bounded fallback configuration.
+    /// 图片额度和旧本地模型兼容字段。
     #[serde(rename = "model")]
     model: CognitiveModelConfig,
     /// 自带 Web 管理后台（配置 + 记忆）。
@@ -149,8 +147,6 @@ impl ModelConfig {
         self.surf.validate()?;
         // 验证服务器配置
         self.server_config.validate()?;
-
-        // 验证提示配置
 
         self.memory.validate()?;
         self.traffic.validate()?;

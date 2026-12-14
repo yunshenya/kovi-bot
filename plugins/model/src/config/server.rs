@@ -48,7 +48,7 @@ impl ApiKeySource {
 #[derive(Deserialize, Debug, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// 是否启用外部强模型。关闭后 Core/Intrinsic 仍可独立运行。
+    /// 是否启用外部对话模型。关闭后不再请求对话端点，也不会启动本地推理。
     enabled: bool,
     /// AI模型服务器API地址
     url: String,
@@ -313,7 +313,7 @@ impl ServerConfig {
         }
 
         if !self.enabled {
-            info!("外部强模型已禁用，使用本地 Core/Intrinsic 能力");
+            info!("外部对话模型已禁用");
             return Ok(());
         }
 

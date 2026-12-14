@@ -119,8 +119,7 @@ impl ProfilesFile {
 
 /// 当前生效端点的身份：`(地址, 模型名)`，地址已归一化。
 ///
-/// 外部模型没启用、或配置里的模型名是空的，就没有任何端点在跑，返回 `None`——
-/// 那时"她只用本地能力"（Core / Intrinsic），列表里谁也不该被标成「正在用」。
+/// 外部模型未启用或模型名为空时返回 `None`，列表里没有「正在用」的端点。
 fn live_identity(server: &ServerConfig) -> Option<(&str, &str)> {
     if !server.enabled() {
         return None;
@@ -193,7 +192,7 @@ impl ModelProfile {
                 json!(self.api_key.trim()),
             );
         }
-        // 应用一套端点就等于要用它：否则"切过去了却还在用本地模型"是纯粹的困惑。
+        // 应用档案时同步启用端点。
         changes.insert("server_config.enabled".to_string(), json!(true));
         changes
     }
@@ -483,7 +482,7 @@ mod tests {
             "没有模型名的档案不该冒充当前那套"
         );
 
-        // 外部模型关掉（或配置里模型名是空的）时她只用本地能力，谁也不在跑。
+        // 外部模型关掉或模型名为空时没有活跃档案。
         assert!(!candidate.matches_endpoint(&test_server(
             false,
             "https://api.deepseek.com/v1",

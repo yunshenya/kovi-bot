@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use yunxi_core::{IntrinsicRuntimeConfig, ModelFallbackPolicy, ModelMediaLimits};
+use yunxi_core::ModelMediaLimits;
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
@@ -9,7 +9,7 @@ pub struct CognitiveModelConfig {
     fallback: ModelFallbackConfig,
 }
 
-/// 保留旧本地模型配置的往返兼容；图片额度仍供现用外部模型链路使用。
+/// 图片额度仍用于外部模型。其余字段仅为兼容旧配置保留，不会加载本地权重。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct IntrinsicConfig {
@@ -25,6 +25,7 @@ pub struct IntrinsicConfig {
     startup_self_test: bool,
 }
 
+/// 保留旧配置的取值和校验。Surf 不会回退到内置模型。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct ModelFallbackConfig {
@@ -34,15 +35,16 @@ pub struct ModelFallbackConfig {
 
 impl Default for IntrinsicConfig {
     fn default() -> Self {
+        let media = ModelMediaLimits::default();
         Self {
             enabled: true,
             asset_dir: "models/yunxi-intrinsic/minimind-3o".to_owned(),
             max_parallel: 1,
             max_context_tokens: 2_048,
             max_new_tokens: 256,
-            max_images_per_turn: 1,
-            max_image_bytes: 8 * 1_024 * 1_024,
-            max_image_pixels: 4_000_000,
+            max_images_per_turn: media.max_images_per_turn,
+            max_image_bytes: media.max_bytes,
+            max_image_pixels: media.max_pixels,
             queue_timeout_ms: 15_000,
             startup_self_test: true,
         }
@@ -69,11 +71,6 @@ impl CognitiveModelConfig {
     pub const fn intrinsic(&self) -> &IntrinsicConfig {
         &self.intrinsic
     }
-
-    #[must_use]
-    pub const fn fallback(&self) -> &ModelFallbackConfig {
-        &self.fallback
-    }
 }
 
 impl IntrinsicConfig {
@@ -90,7 +87,25 @@ impl IntrinsicConfig {
                 && !self.asset_dir.chars().any(char::is_control),
             "model.intrinsic.asset_dir 必须是安全相对路径"
         );
-        self.runtime_config().validate().map_err(anyhow::Error::msg)
+        ensure!(
+            (1..=8).contains(&self.max_parallel),
+            "max_parallel must be within 1..=8"
+        );
+        ensure!(
+            (1..=32_768).contains(&self.max_context_tokens),
+            "max_context_tokens must be within 1..=32768"
+        );
+        ensure!(
+            (1..=4_096).contains(&self.max_new_tokens),
+            "max_new_tokens must be within 1..=4096"
+        );
+        ensure!(
+            self.queue_timeout_ms > 0,
+            "queue_timeout_ms must be greater than zero"
+        );
+        self.media_limits()
+            .validate()
+            .map_err(|_| anyhow::anyhow!("invalid media limits"))
     }
 
     #[must_use]
@@ -104,19 +119,11 @@ impl IntrinsicConfig {
     }
 
     #[must_use]
-    pub const fn runtime_config(&self) -> IntrinsicRuntimeConfig {
-        IntrinsicRuntimeConfig {
-            enabled: self.enabled,
-            max_parallel: self.max_parallel,
-            max_context_tokens: self.max_context_tokens,
-            max_new_tokens: self.max_new_tokens,
-            queue_timeout_ms: self.queue_timeout_ms,
-            media: ModelMediaLimits {
-                max_bytes: self.max_image_bytes,
-                max_pixels: self.max_image_pixels,
-                max_images_per_turn: self.max_images_per_turn,
-            },
-            startup_self_test: self.startup_self_test,
+    pub const fn media_limits(&self) -> ModelMediaLimits {
+        ModelMediaLimits {
+            max_bytes: self.max_image_bytes,
+            max_pixels: self.max_image_pixels,
+            max_images_per_turn: self.max_images_per_turn,
         }
     }
 }
@@ -129,25 +136,62 @@ impl ModelFallbackConfig {
         );
         Ok(())
     }
-
-    /// 旧回退策略的兼容表示；现用 Surf 模型链路不消费该策略。
-    #[must_use]
-    pub const fn policy(&self) -> ModelFallbackPolicy {
-        ModelFallbackPolicy {
-            strong_to_intrinsic: self.strong_to_intrinsic,
-            max_model_attempts: self.max_model_attempts,
-        }
-    }
-
-    #[must_use]
-    pub const fn strong_to_intrinsic(&self) -> bool {
-        self.strong_to_intrinsic
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ModelFallbackConfig;
+    use super::{CognitiveModelConfig, ModelFallbackConfig, ModelMediaLimits};
+
+    #[test]
+    fn archived_model_settings_round_trip_with_live_image_limits() {
+        let source = r#"
+[model.intrinsic]
+enabled = false
+max_images_per_turn = 3
+max_image_bytes = 7654321
+max_image_pixels = 2345678
+startup_self_test = false
+[model.fallback]
+strong_to_intrinsic = false
+max_model_attempts = 1
+"#;
+        let config: crate::config::ModelConfig = kovi::toml::from_str(source).unwrap();
+        config.model().validate().unwrap();
+        assert_eq!(
+            config.model().intrinsic().media_limits(),
+            ModelMediaLimits {
+                max_images_per_turn: 3,
+                max_bytes: 7_654_321,
+                max_pixels: 2_345_678,
+            }
+        );
+        let serialized = kovi::toml::to_string(config.model()).unwrap();
+        let restored: kovi::toml::Value = kovi::toml::from_str(&serialized).unwrap();
+        let original: kovi::toml::Table = kovi::toml::from_str(source).unwrap();
+        for (section, entries) in original["model"].as_table().unwrap() {
+            for (key, expected) in entries.as_table().unwrap() {
+                assert_eq!(&restored[section][key], expected);
+            }
+        }
+        assert!(crate::config::unknown_keys_in_source(source).is_empty());
+    }
+
+    #[test]
+    fn archived_model_limits_still_reject_invalid_values() {
+        for (key, value) in [
+            ("max_parallel", 9),
+            ("max_context_tokens", 32_769),
+            ("max_new_tokens", 4_097),
+            ("queue_timeout_ms", 0),
+            ("max_images_per_turn", 5),
+            ("max_image_pixels", 0),
+            ("max_image_bytes", 0),
+        ] {
+            let source = format!("[intrinsic]\n{key} = {value}");
+            let config: CognitiveModelConfig = kovi::toml::from_str(&source).unwrap();
+            assert!(config.validate().is_err(), "{source}");
+        }
+    }
 
     #[test]
     fn legacy_fallback_defaults_remain_valid() {

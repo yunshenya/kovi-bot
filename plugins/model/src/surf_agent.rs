@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Surf's model client and OneBot read port.
 //!
-//! The loop calls `params_model_with_native_tools`, the same tool-calling
-//! request the legacy path uses, so the configured model (production:
-//! deepseek-flash / deepseek-v4-flash) and the existing OneBot connection stay
-//! in place. Sends go through the same `MessageTransport` / `api_tx` channel.
+//! The loop passes messages and native tool specs to the host LLM gateway.
+//! Sends go through the host's `MessageTransport` / `api_tx` channel.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -539,11 +537,7 @@ pub(crate) struct KoviPort {
 
 impl KoviPort {
     pub(crate) fn new(bot: Arc<RuntimeBot>) -> Self {
-        let media = crate::config::get()
-            .model()
-            .intrinsic()
-            .runtime_config()
-            .media;
+        let media = crate::config::get().model().intrinsic().media_limits();
         let n = media.max_images_per_turn.clamp(1, 5);
         Self {
             bot,
@@ -695,11 +689,7 @@ impl QqPort for KoviPort {
                     QqAnswer::Error(surf::qq_port::IMAGE_BUDGET_ERROR.into())
                 });
             }
-            let limits = crate::config::get()
-                .model()
-                .intrinsic()
-                .runtime_config()
-                .media;
+            let limits = crate::config::get().model().intrinsic().media_limits();
             *left = left.saturating_sub(1);
             return Box::pin(async move {
                 fetch_image_bytes(&bot, file, url, limits.max_bytes, limits.max_pixels).await
@@ -950,11 +940,7 @@ async fn deliver_onebot(bot: &RuntimeBot, item: &Outbound) -> DeliverResult {
                     error: "key 格式应为 group:群号 或 private:QQ号".into(),
                 };
             };
-            let limits = crate::config::get()
-                .model()
-                .intrinsic()
-                .runtime_config()
-                .media;
+            let limits = crate::config::get().model().intrinsic().media_limits();
             let Some(payload) = sticker_base64(
                 bot,
                 image_base64,
@@ -990,11 +976,7 @@ async fn deliver_onebot(bot: &RuntimeBot, item: &Outbound) -> DeliverResult {
                     error: "key 格式应为 group:群号 或 private:QQ号".into(),
                 };
             };
-            let limits = crate::config::get()
-                .model()
-                .intrinsic()
-                .runtime_config()
-                .media;
+            let limits = crate::config::get().model().intrinsic().media_limits();
             let Some(payload) = sticker_base64(
                 bot,
                 image_base64,

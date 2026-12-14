@@ -39,12 +39,10 @@ STRUCT_TO_SECTION = {
     "ServerConfig": "server_config",
     "MemoryConfig": "memory",
     "TrafficConfig": "traffic",
-    "VisionConfig": "vision",
     "QqStickerConfig": "qq_sticker",
     "CognitiveModelConfig": "model",
     "IntrinsicConfig": "model.intrinsic",
     "ModelFallbackConfig": "model.fallback",
-    "TurnGateConfig": "model.turn_gate",
     "ThreatIntelConfig": "threat_intel",
     "BlogConfig": "blog",
     "QzoneConfig": "qzone",
@@ -61,9 +59,6 @@ SECRET_FIELDS = {
 ENUM_FIELDS = {
     "server_config.wire_api": ["chat_completions"],
     "server_config.thinking_mode": ["auto", "disabled"],
-    "vision.provider": ["disabled", "intrinsic", "auto", "builtin", "mcp"],
-    "model.turn_gate.mode": ["disabled", "shadow", "active"],
-    "model.turn_gate.response_mode": ["disabled", "shadow", "active"],
 }
 
 STRUCT_RE = re.compile(r"^pub struct ([A-Za-z0-9_]+)\b.*\{\s*$")

@@ -1,9 +1,7 @@
 //! Platform-neutral model ports, capability snapshots, and configuration contracts.
 
 mod backend;
-mod fallback;
 mod health;
-pub mod intrinsic;
 mod media;
 mod tier;
 
@@ -13,9 +11,7 @@ pub use backend::{
     ModelBackend, ModelBackendError, ModelBackendFuture, ModelExecution, ModelResponse,
     ModelResponseFuture,
 };
-pub use fallback::ModelFallbackPolicy;
 pub use health::ModelHealth;
-pub use intrinsic::IntrinsicRuntimeConfig;
 pub use media::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_PIXELS, DEFAULT_MAX_IMAGES_PER_TURN,
     ModelMediaError, ModelMediaLimits,
