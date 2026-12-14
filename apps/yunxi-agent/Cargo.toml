@@ -1,0 +1,15 @@
+[package]
+name = "yunxi-agent"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+yunxi-contracts = { path = "../../crates/yunxi-contracts" }
+yunxi-runtime = { path = "../../crates/yunxi-runtime" }
+yunxi-lab = { path = "../../crates/yunxi-lab" }

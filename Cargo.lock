@@ -3606,6 +3606,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunxi-agent"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "yunxi-contracts",
+ "yunxi-lab",
+ "yunxi-runtime",
+]
+
+[[package]]
 name = "yunxi-cli"
 version = "0.1.0"
 dependencies = [
@@ -3637,6 +3650,22 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "yunxi-lab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "yunxi-contracts",
+]
+
+[[package]]
+name = "yunxi-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "yunxi-contracts",
 ]
 
 [[package]]

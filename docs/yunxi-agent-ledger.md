@@ -29,3 +29,39 @@
 ### 当前约束
 
 只使用合成设备和数据。时间分事件发生、可见、决策截点和回执结算，原始记录的业务时间使用 Unix 分钟与显式偏移。模拟观测、实验读数、独立封存验收逐级区分。独立通过才允许存入有条件的配方。模拟成功无权生成生产凭据。相同世界的分支同组切分，不用后来结果反填决策输入。
+
+## P1–P3 · 首个接通的合成运行时
+
+P0 提交 `6ad97aee` 已验证，含本地 CI、临时 PostgreSQL、独立 Redis 与日志初始化。P1 的程序入口装配 P2 的世界和 P3 的策略。三部分一同交付，避免引入只供测试调用的执行端口。
+
+| 组件 | 已接线的内容 | 验证范围 |
+|---|---|---|
+| [yunxi-contracts](../crates/yunxi-contracts/src/lib.rs) | 版本 1，事件水位、发生与可见时刻、冻结目标、计划版本、动作、尝试、证据与经验 | 使用虚拟 tick，根 ID、动作 ID 只在所属世界及分支内解释。实验室身份是单本地写者、模拟用户与模拟设备，未实现跨账户绑定 |
+| [yunxi-agent](../apps/yunxi-agent/src/main.rs) | Tokio 时钟、状态控制、单槽锁、摘要和版本、临时文件同步与原子发布、JSONL | 空目录和清空环境变量的独立进程在第 9 步暂停，重启后与连续执行对拍。只适用于可信本机目录，无生产文件读取或执行授权 |
+| [yunxi-lab](../crates/yunxi-lab/src/lib.rs) | 同一快照分叉、用户撤权、设备断线与版本变化、动作登记、延迟和丢失回执 | 生成器提供原始源记录和两个观测视图。探测器接受自造记录。验收器单独生成期望表，按提交序号取样，探测次数不改变首验样本 |
+| [yunxi-runtime](../crates/yunxi-runtime/src/lib.rs) | 独立来源合并、候选搜索、立项、探测、重规划、独立验收、配方和撤销 | 只依赖 serde 和 contracts。无 Case、种子、封存样本或世界句柄。每轮一个研究目标，最多 12 个动作成本单位，目标 24 tick，单次回执 6 tick |
+| [实验对照](../apps/yunxi-agent/src/evaluate.rs) | 目标触发、练习、保留、移除、撤回一个根、可见情境变化、隐藏规则反转 | 另有独立的 E2、E3、E5 统计诊断。它们没有接管发现策略。E4 只测配方，E6/E7 只覆盖选择性休息和习惯失效 |
+
+程序枚举发生或接收时间、UTC 或来源偏移、是否按 ID 合并、是否转换数值状态的 16 个组合。对同一对观测视图，三个独立批次支持相同的解释对才立项。以可分开的预测对数和样本行数选择探测。纯优化分支还比较扫描与索引的等价结果和行访问数。这个表示空间预先给定，规则本身未训练。验收只承诺合成汇总正确，不赋予写入源系统的权限。
+
+### 本地执行
+
+```bash
+cargo run -p yunxi-agent --locked -- lab --scenario discovery
+cargo run -p yunxi-agent --locked -- lab --scenario recovery
+cargo run -p yunxi-agent --locked -- lab --scenario transfer
+cargo run -p yunxi-agent --locked -- lab --scenario reversal
+cargo run -p yunxi-agent --locked -- lab --evaluate --seed 42 --trials 64 --export study42
+```
+
+导出和检查点分别位于当前目录的 `target/yunxi-lab/<槽名>.jsonl` 与 `.json`。新建与导出拒绝重名，重跑请选择新槽名。检查点与构建目录同寿命。批量评估按 pair_seed 分组，身份键由 pair_seed、branch、case、seed 和序号组成。同组各路线不跨集合。只将决策前可见的 inputs 当输入，分支名、场景、后验和整轮末态只用于评估。每个独立验收结论只标记相应提交，其他动作的 verified 为 null。
+
+```bash
+cargo run -p yunxi-agent --locked -- lab --state build42 --steps 9
+cargo run -p yunxi-agent --locked -- lab --inspect build42
+cargo run -p yunxi-agent --locked -- lab --resume build42
+cargo run -p yunxi-agent --locked -- lab --scenario transfer --seed 77 --from build42
+cargo run -p yunxi-agent --locked -- lab --state watch42 --live
+```
+
+最后一条按 250 毫秒推进一个虚拟 tick，终端支持 status、pause、resume、cancel、quit。无事时等待控制输入，标准输入关闭后跑完可执行工作即退出。离线取消用 `lab --cancel 槽名`。取消禁止再派发，保留未结记录。默认 discovery 是一次性内存运行。recovery 自动建槽并在首个动作后关闭重开，指定槽名时可自己分步中断。transfer、shift、reversal 缺省用另一种子完成一次练习，--from 则直接使用指定已通过快照里的经验。

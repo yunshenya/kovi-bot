@@ -69,11 +69,16 @@ jobs:
       - name: Verify Yunxi platform dependency boundaries
         shell: bash
         run: |
-          # Core and CLI must stay free of platform and database dependencies.
-          for package in yunxi-core yunxi-cli; do
+          # Standalone Yunxi packages must stay free of platform and database dependencies.
+          for package in yunxi-core yunxi-cli yunxi-agent yunxi-contracts yunxi-runtime yunxi-lab; do
             forbidden="$({
               cargo tree -p "$package" --locked --edges normal --prefix none --format '{p}' |
-                awk '{ name = tolower($1); if (name ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/) print }'
+                awk -v package="$package" '{
+                  name = tolower($1)
+                  if (name ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/ ||
+                      (package == "yunxi-runtime" && name == "yunxi-lab") ||
+                      (package == "yunxi-lab" && name == "yunxi-runtime")) print
+                }'
             })"
             if [[ -n "$forbidden" ]]; then
               echo "$package contains forbidden platform or storage dependencies:"

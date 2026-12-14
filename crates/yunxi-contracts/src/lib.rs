@@ -122,12 +122,25 @@ pub struct Evidence {
     pub available_at: u64,
 }
 
+/// Only public observations and pre-action costs. Never include hidden case labels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Features {
+    pub independent_batches: usize,
+    pub disagreeing_batches: usize,
+    pub records: usize,
+    pub replayed_records: usize,
+    pub total_work: usize,
+    pub available_skills: usize,
+    pub capabilities: Vec<Capability>,
+}
+
 /// Fixed before dispatch. Results are appended separately, never used to reconstruct this prefix.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub id: u64,
     pub cutoff_at: u64,
     pub remaining: u32,
+    pub inputs: Features,
     pub candidates: Vec<Recipe>,
     pub reason: String,
     pub action: Option<Action>,

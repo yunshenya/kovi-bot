@@ -11,7 +11,16 @@ model = { version = "0.1.0", path = "plugins/model" }
 toml.workspace = true
 
 [workspace]
-members = ["crates/yunxi-contracts", "apps/yunxi-cli", "crates/yunxi-core", "plugins/model", "plugins/surf"]
+members = [
+    "apps/yunxi-agent",
+    "apps/yunxi-cli",
+    "crates/yunxi-contracts",
+    "crates/yunxi-core",
+    "crates/yunxi-lab",
+    "crates/yunxi-runtime",
+    "plugins/model",
+    "plugins/surf",
+]
 
 [workspace.dependencies]
 kovi = { version = "0.12.7", default-features = false, features = ["logger", "plugin-access-control"] }
