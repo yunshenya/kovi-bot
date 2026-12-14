@@ -11,6 +11,7 @@
 //! and a second try could duplicate a message that already landed.
 
 use std::time::Duration;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::constants::{CONTEXT_RECENT_LIMIT, SEND_CHANNEL_SUSPEND_MS};
 use crate::inbound::Host;
@@ -133,32 +134,24 @@ async fn drain_texts<Q: QqPort>(
     }
     let reply = nonempty(item.get("replyToMessageId"));
     let at = nonempty(item.get("atUserId"));
-    let delays: Vec<f64> = item
+    // delays[0] 是第二条前的间隔，首条只需等待自己的打字时间。
+    let gaps = item
         .get("delays")
         .as_array()
-        .map(|items| items.iter().map(Val::to_number).collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .iter()
+        .map(Val::to_number);
+    let mut gaps = std::iter::once(0.0).chain(gaps);
+    let user_id = private_user(key);
     let mut sent_ids = Vec::new();
     let mut failed = Vec::new();
     let mut first_error = None;
     for (index, text) in messages.iter().enumerate() {
-        if index > 0 {
-            sleep_gap(host, delays.get(index - 1).copied().unwrap_or(0.0)).await;
-        }
         // 气泡里不能留换行：模型写空行时 QQ 会渲染成一大段空白，看起来像消息断了。
         // surfcore 的 `singleLineForQQ` 就是干这个的，移植时函数搬过来了、发送路径却没接上。
         let clean = tools::redact(host, &single_line_for_qq(&Val::str(text)));
-        if index == 0 {
-            // 私聊先点亮"对方正在输入…"：接下来这段停顿本来就是压着不发，
-            // 正好让状态亮在那儿。群聊没有这个状态（协议端写死了一对一）。
-            if let Some(user_id) = private_user(key) {
-                qq.show_typing(user_id).await;
-            }
-        }
-        if index == 0 && !host.cfg.instant_outbound {
-            let delay = crate::typing::delay_ms(&clean, host.rng_mut());
-            sleep_gap(host, delay).await;
-        }
+        let gap = gaps.next().filter(|ms| ms.is_finite()).unwrap_or_default();
+        pace_text(host, qq, user_id, &clean, gap).await;
         let receipt = qq
             .deliver(&Outbound::Text {
                 key: key.to_string(),
@@ -319,7 +312,7 @@ async fn send_sticker_once<Q: QqPort>(
     }
     if !host.cfg.instant_outbound {
         let pause = 800.0 + host.rng_mut().random() * 1200.0;
-        sleep_gap(host, pause).await;
+        tokio::time::sleep(Duration::from_millis(pause as u64)).await;
     }
     let receipt = qq
         .deliver(&Outbound::Sticker {
@@ -874,11 +867,29 @@ fn audit(
     host.audits.push(("sends", row));
 }
 
-async fn sleep_gap(host: &Host, ms: f64) {
-    if host.cfg.instant_outbound || !ms.is_finite() || ms <= 0.0 {
+async fn pace_text<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    user_id: Option<i64>,
+    text: &str,
+    gap_ms: f64,
+) {
+    if host.cfg.instant_outbound {
+        if let Some(id) = user_id {
+            qq.show_typing(id).await;
+        }
         return;
     }
-    tokio::time::sleep(Duration::from_millis(ms.min(60_000.0) as u64)).await;
+    let typing_ms = crate::typing::delay_ms(text, host.rng_mut());
+    let delay = typing_ms.max(gap_ms).min(60_000.0);
+    // 输入状态和正文共用一个截止时间。即使 OneBot 不回包，也不能拖延正文。
+    let deadline = Instant::now() + Duration::from_millis(delay as u64);
+    if let Some(id) = user_id
+        && timeout_at(deadline, qq.show_typing(id)).await.is_err()
+    {
+        tracing::debug!("[surf] 输入状态请求超时，继续发送正文");
+    }
+    sleep_until(deadline).await;
 }
 
 fn nonempty(value: &Val) -> Option<String> {
@@ -919,11 +930,14 @@ mod tests {
     use crate::qq_port::{BoxFuture, DeliverResult, Outbound, QqAnswer, QqPort, QqQuery};
     use crate::rng::SeqRng;
     use crate::rollout::RolloutStage;
+    use tokio::time::{Duration, Instant};
 
     /// 只记录"发生了什么"，不连 QQ：用来钉住输入状态与发送的先后。
     #[derive(Default)]
     struct RecordingPort {
         events: Vec<String>,
+        times: Vec<Instant>,
+        typing_latency: Duration,
     }
 
     impl QqPort for RecordingPort {
@@ -937,6 +951,7 @@ mod tests {
                 _ => String::new(),
             };
             self.events.push(format!("send:{text}"));
+            self.times.push(Instant::now());
             Box::pin(async {
                 DeliverResult::Sent {
                     message_id: Some(1),
@@ -946,17 +961,26 @@ mod tests {
 
         fn show_typing<'a>(&'a mut self, user_id: i64) -> BoxFuture<'a, ()> {
             self.events.push(format!("typing:{user_id}"));
-            Box::pin(async {})
+            self.times.push(Instant::now());
+            let latency = self.typing_latency;
+            Box::pin(async move {
+                if !latency.is_zero() {
+                    tokio::time::sleep(latency).await;
+                }
+            })
         }
     }
 
     fn host_with_held(key: &str, text: &str) -> Host {
+        host_with_batch(key, &[text], &[])
+    }
+
+    fn host_with_batch(key: &str, texts: &[&str], gaps: &[f64]) -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
         cfg.owner_qq = "10001".into();
         cfg.rollout = RolloutStage::Full;
-        // 不为测试真的睡 900ms；这里要验的是"顺序与目标"。
-        cfg.instant_outbound = true;
+        cfg.instant_outbound = false;
         let mut host = Host::new(pack.clone(), cfg, Box::new(SeqRng::new(vec![0.5; 8])));
         let mut conversation = crate::social::new_conversation(&pack);
         conversation.set(
@@ -967,7 +991,14 @@ mod tests {
                     .with("status", "held")
                     .with("key", key)
                     .with("at", 0.0)
-                    .with("messages", Val::Arr(vec![Val::str(text)])),
+                    .with(
+                        "messages",
+                        Val::Arr(texts.iter().map(|s| Val::str(*s)).collect()),
+                    )
+                    .with(
+                        "delays",
+                        Val::Arr(gaps.iter().copied().map(Val::Num).collect()),
+                    ),
             ]),
         );
         host.conversations.insert(key.to_string(), conversation);
@@ -976,7 +1007,7 @@ mod tests {
 
     /// 私聊的第一条气泡之前要先亮"对方正在输入…"，再发消息。
     /// 变异：删掉 `show_typing` 调用 → 本条红；把它移到 `deliver` 之后 → 顺序断言红。
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn private_first_bubble_shows_typing_before_sending() {
         let mut host = host_with_held("private:20002", "在吗");
         let mut port = RecordingPort::default();
@@ -988,9 +1019,54 @@ mod tests {
         assert_eq!(port.events, ["typing:20002", "send:在吗"]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn private_burst_times_each_bubble_from_its_own_typing_event() {
+        let key = "private:20002";
+        let mut host = host_with_batch(key, &["嗯", "一二三四五六七八九十", "好"], &[2000., 5000.]);
+        let mut port = RecordingPort {
+            typing_latency: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let effect = drain_latest(&mut host, &mut port, key, 1_000.).await;
+        assert!(matches!(effect, DrainEffect::Sent { count: 3.0, .. }));
+        assert_eq!(
+            port.events,
+            [
+                "typing:20002",
+                "send:嗯",
+                "typing:20002",
+                "send:一二三四五六七八九十",
+                "typing:20002",
+                "send:好",
+            ]
+        );
+        // 固定随机数 0.5 让十个字恰好耗时 3 秒。第三条保留 5 秒间隔。
+        for (time, secs) in port.times.iter().zip([0, 2, 2, 5, 5, 10]) {
+            let elapsed = time.duration_since(start);
+            assert!(
+                elapsed.abs_diff(Duration::from_secs(secs)) <= Duration::from_millis(5),
+                "{elapsed:?} / {secs}s"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_typing_cannot_delay_or_suppress_delivery() {
+        let mut host = host_with_held("private:20002", "在吗");
+        let mut port = RecordingPort {
+            typing_latency: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        drain_latest(&mut host, &mut port, "private:20002", 1_000.).await;
+        assert_eq!(port.events, ["typing:20002", "send:在吗"]);
+        assert!(start.elapsed().abs_diff(Duration::from_secs(2)) <= Duration::from_millis(2));
+    }
+
     /// 群聊没有输入状态这个协议能力，不能发一个假状态出去。
     /// 变异：`private_user` 去掉 `private:` 前缀判断（群号也当私聊）→ 本条红。
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn group_bubbles_never_send_a_private_typing_state() {
         let mut host = host_with_held("group:42", "在吗");
         let mut port = RecordingPort::default();

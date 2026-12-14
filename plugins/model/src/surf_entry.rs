@@ -250,7 +250,6 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     let session = slot.as_mut().expect("session");
     apply_rollout(&mut session.host);
     session.host.cfg.deliver_outbound = true;
-    session.host.cfg.instant_outbound = false;
     session.host.cfg.self_user_id = msg.self_id.to_string();
     session.host.cfg.self_display_name = RolePack::yunxi().name;
     assign_member_count(&mut session.host.cfg, member_count);
@@ -649,7 +648,6 @@ async fn drive_chain(
                 return first;
             };
             session.host.cfg.deliver_outbound = true;
-            session.host.cfg.instant_outbound = false;
             session.host.cfg.attach_inbound_images =
                 crate::config::get().server_config().supports_vision();
             let mut port = KoviPort::new(Arc::clone(&bot));
@@ -939,14 +937,9 @@ async fn flush_prep_terminal(
 // 电话回合
 // ---------------------------------------------------------------------------
 
-/// 电话回合的输出端口：把她说的话收起来，不碰 OneBot。
-///
-/// 电话里没有「发出去的消息」，但 surf 的回复路径是 `qq_send_message` 工具 →
-/// `QqPort::deliver`。这里把这个出口换成内存收集，既复用了同一套回合逻辑，
-/// 又不会让电话里的句子同时出现在 QQ 聊天窗口里。
+/// 电话回合只允许挂断。正文由 TurnMode::Call 直接交给语音端，不走 QQ 发送队列。
 #[derive(Default)]
 struct CallPort {
-    texts: Vec<String>,
     bridge: Option<Arc<BridgeClient>>,
 }
 
@@ -972,28 +965,6 @@ impl QqPort for CallPort {
     ) -> surf::qq_port::BoxFuture<'a, surf::qq_port::QqAnswer> {
         // 电话里没有可以查询的 QQ 消息；工具看到 Missing 会按「没有」处理。
         Box::pin(async { surf::qq_port::QqAnswer::Missing })
-    }
-
-    fn deliver<'a>(
-        &'a mut self,
-        item: &'a surf::qq_port::Outbound,
-    ) -> surf::qq_port::BoxFuture<'a, surf::qq_port::DeliverResult> {
-        match item {
-            surf::qq_port::Outbound::Text { text, .. } => {
-                self.texts.push(text.clone());
-                Box::pin(async {
-                    surf::qq_port::DeliverResult::Sent {
-                        message_id: Some(1),
-                    }
-                })
-            }
-            // 电话里不该发表情包/图片/戳一戳；当作这个端口不支持，让回合继续。
-            surf::qq_port::Outbound::Sticker { .. }
-            | surf::qq_port::Outbound::Image { .. }
-            | surf::qq_port::Outbound::Poke { .. } => {
-                Box::pin(async { surf::qq_port::DeliverResult::Unsupported })
-            }
-        }
     }
 }
 
@@ -1103,6 +1074,25 @@ pub(crate) async fn run_call_turn(
     utterance: &str,
     bridge: &Arc<BridgeClient>,
 ) -> Option<String> {
+    drive_call_turn(
+        peer,
+        name,
+        utterance,
+        CallPort {
+            bridge: Some(Arc::clone(bridge)),
+        },
+        GatewayCompleter::new(),
+    )
+    .await
+}
+
+async fn drive_call_turn(
+    peer: i64,
+    name: &str,
+    utterance: &str,
+    mut port: CallPort,
+    mut completer: impl Completer,
+) -> Option<String> {
     let config = crate::config::get();
     let call = config.qq_call();
     let key = format!("private:{peer}");
@@ -1124,18 +1114,12 @@ pub(crate) async fn run_call_turn(
         );
         return None;
     };
-    let mut port = CallPort {
-        texts: Vec::new(),
-        bridge: Some(Arc::clone(bridge)),
-    };
     let timeout = Duration::from_secs(call.reply_timeout_secs().max(1));
     let started = Instant::now();
     let outcome = kovi::tokio::time::timeout(timeout, async {
         let mut prep = {
             let mut guard = session_slot().lock().await;
             let session = guard.as_mut()?;
-            session.host.cfg.deliver_outbound = true;
-            session.host.cfg.instant_outbound = true;
             session.host.cfg.attach_inbound_images = false;
             let now = now_ms();
             // 不能直接新建空白会话：重启后这个私聊可能还没载入，空白状态一落库
@@ -1216,7 +1200,6 @@ pub(crate) async fn run_call_turn(
                     return None;
                 }
                 surf::agent::TurnPrep::NeedCompletion { request, live } => {
-                    let mut completer = GatewayCompleter::new();
                     let completion = completer.complete(&request).await;
                     prep = {
                         let mut guard = session_slot().lock().await;
@@ -1242,12 +1225,6 @@ pub(crate) async fn run_call_turn(
     let _ = &slot;
     match outcome {
         Ok(Some(text)) => {
-            let spoken = port.texts.concat();
-            let text = if spoken.trim().is_empty() {
-                text
-            } else {
-                spoken
-            };
             let text = text.trim().to_owned();
             if text.is_empty() {
                 None
@@ -1873,6 +1850,8 @@ pub(crate) async fn initialize_session(pool: sqlx_postgres::PgPool) -> anyhow::R
             .map_or(1, |elapsed| elapsed.as_nanos() as u64);
         let mut session =
             Session::open(pool, RolePack::yunxi(), Box::new(SplitMix64::new(seed))).await?;
+        // 真实 QQ 的节奏只在初始化时设置。模型请求期间会释放锁，不能按回合改共享开关。
+        session.host.cfg.instant_outbound = false;
         let runtime = surf::pg::spark::load(session.pool()).await?;
         session.save_plans().await?;
         surf::spark::replace_runtime(runtime);
@@ -1900,7 +1879,6 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
     let session = slot.as_mut().expect("session");
     apply_rollout(&mut session.host);
     session.host.cfg.deliver_outbound = true;
-    session.host.cfg.instant_outbound = false;
     session.host.cfg.background = surf_tick_open();
     apply_owner_identity(&mut session.host.cfg, owner_qq.as_deref(), None, owner_name);
     true
@@ -3360,6 +3338,27 @@ mod tests {
             let TurnPrep::NeedQuery { query, live } = prep else {
                 panic!("未让出群成员查询")
             };
+            if !reset {
+                // 群 A 让出锁后，另一会话可以跑完一轮电话。恢复群 A 时仍应按字数等待。
+                let model = agent::Scripted {
+                    turns: vec![Completion {
+                        content: "听得到".into(),
+                        tool_calls: vec![],
+                        finish_reason: Some("stop".into()),
+                        usage: None,
+                        model: "test".into(),
+                    }],
+                };
+                let reply =
+                    super::drive_call_turn(10002, "乙", "能听到吗", Default::default(), model)
+                        .await;
+                assert_eq!(reply.as_deref(), Some("听得到"));
+                let slot = super::session_slot().lock().await;
+                assert!(
+                    !slot.as_ref().unwrap().host.cfg.instant_outbound,
+                    "电话改变了普通 QQ 的发送节奏"
+                );
+            }
             let resume = super::resume_after_query(key, &token, &mut port, query, *live);
             let ingest = async {
                 // 桥接层一直持有回包通道。检查群 B 在 A 的超时之前就能取到锁。
