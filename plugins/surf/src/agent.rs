@@ -18,7 +18,7 @@ use crate::inbound::Host;
 use crate::journal::{self, ledger_line};
 use crate::js::Val;
 use crate::memory_card::iso;
-use crate::persona::RolePack;
+use crate::persona::{QQ_CHAT_V2_PRESET, RolePack};
 use crate::pricing::{self, UsageBuckets};
 use crate::qq_port::{BoxFuture, ImageBytes, QqPort, QqQuery};
 use crate::social::default_wake_config;
@@ -27,24 +27,24 @@ use crate::tools::{self, ToolOutcome, TurnMode};
 use crate::turn_guard::{self, TurnGuard, TurnGuardConfig};
 use crate::turn_policy::{self, Access, Speech};
 
-const PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
-
-/// Fixed system message: the bundled preset rendered for this role pack.
-///
-/// The asset is surfcore's verbatim template written for 小鲸鱼, and the
-/// template's own persona words are not the live one. Rendering applies the
-/// pack's `presetSubstitutions` first, so what the model reads matches the
-/// wake prompt ("芸汐") instead of the baseline the asset was copied from.
+/// Apply the role pack's persona substitutions and keep one line per
+/// section so private chats can drop group-only instructions as a unit.
 pub fn reserved2_system_prompt(pack: &RolePack) -> String {
-    match pack.render_preset(PRESET) {
-        Ok(rendered) => fold_prefix(&rendered),
-        Err(error) => {
-            // A pack without a usable substitution table must not lose the
-            // whole protocol; keep the template but say so loudly.
+    let rendered = pack
+        .render_preset(QQ_CHAT_V2_PRESET)
+        .unwrap_or_else(|error| {
             tracing::warn!("[surf] 角色包无法渲染 preset，固定 system 使用原文: {error}");
-            fold_prefix(PRESET)
-        }
-    }
+            QQ_CHAT_V2_PRESET.to_owned()
+        });
+    rendered
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .split(|line| line.is_empty())
+        .filter(|section| !section.is_empty())
+        .map(|section| section.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Fixed-preset sections that only make sense in a group. Private sessions
@@ -62,38 +62,6 @@ fn drop_group_only_sections(prompt: &str) -> String {
                 .iter()
                 .any(|prefix| line.starts_with(prefix))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn fold_prefix(preset: &str) -> String {
-    let mut lines = preset.lines();
-    let start = lines.position(|line| line.trim() == "prefix: >-");
-    if start.is_none() {
-        return String::new();
-    }
-    let mut paragraphs: Vec<String> = vec![String::new()];
-    for line in lines {
-        if line.starts_with("- id:") || line.starts_with("# ──") {
-            break;
-        }
-        if !line.starts_with(' ') && !line.trim().is_empty() {
-            break;
-        }
-        if line.trim().is_empty() {
-            paragraphs.push(String::new());
-            continue;
-        }
-        let text = line.trim();
-        let slot = paragraphs.last_mut().unwrap();
-        if !slot.is_empty() {
-            slot.push(' ');
-        }
-        slot.push_str(text);
-    }
-    paragraphs
-        .into_iter()
-        .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1653,11 +1621,10 @@ mod tests {
         }
     }
 
-    /// The fixed system must speak as the live persona. The asset is
-    /// surfcore's verbatim 小鲸鱼 template, so rendering (not the raw asset) is
-    /// what keeps the identity consistent with the wake prompt.
+    /// The fixed system must speak as the live persona. Rendering replaces
+    /// the template's 小鲸鱼 identity with the one from the wake prompt.
     ///
-    /// Mutation: return `fold_prefix(PRESET)` (skip `render_preset`) → red.
+    /// Mutation: skip `render_preset` → red.
     #[test]
     fn system_prompt_renders_the_role_pack_persona() {
         let prompt = reserved2_system_prompt(&RolePack::yunxi());

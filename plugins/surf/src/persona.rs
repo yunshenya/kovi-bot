@@ -33,9 +33,8 @@ pub struct WakeVocabulary {
     pub ai_mention_pattern: String,
 }
 
-/// One literal persona substitution applied to a verbatim preset
-/// (`character.json` → `presetSubstitutions`). The preset asset itself stays
-/// byte-identical to surfcore; only the rendered system prompt differs.
+/// One literal persona substitution applied to the bundled prompt template
+/// (`character.json` → `presetSubstitutions`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PresetSubstitution {
@@ -47,11 +46,9 @@ pub struct PresetSubstitution {
 /// into a rendered preset for another persona.
 pub const SURFCORE_PERSONA_WORDS: &[&str] = &["小鲸鱼"];
 
-/// surfcore `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`；kovi 补了
-/// `qq_memory_search` 的触发说明、收尾/舞台说明约束、「群里叫某人优先
-/// @ 而不是写名字」那条（真人几乎都是 @ 一下），以及「潜水是动作不是台词」
-/// （想安静就直接不出声，不许发一句「我先安静看着」），其余保持原样。
-pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
+/// QQ system prompt adapted from surfcore's qq-chat-v2 preset. A blank
+/// line separates sections that can be filtered by conversation type.
+pub const QQ_CHAT_V2_PRESET: &str = include_str!("../assets/presets/qq-chat-v2.txt");
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -148,7 +145,7 @@ impl RolePack {
         )
     }
 
-    /// Render a verbatim surfcore preset for this persona: apply every
+    /// Render a prompt template for this persona: apply every
     /// `presetSubstitutions` entry (each `from` must occur at least once, so a
     /// drifted baseline fails loudly) and reject any leftover
     /// [`SURFCORE_PERSONA_WORDS`]. Mechanism text is never touched.
@@ -428,7 +425,7 @@ mod tests {
 
     #[test]
     fn qq_chat_v2_preset_renders_for_yunxi() {
-        assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "asset stays verbatim");
+        assert!(QQ_CHAT_V2_PRESET.contains("小鲸鱼"), "template persona");
         let pack = RolePack::yunxi();
         let out = pack.render_preset(QQ_CHAT_V2_PRESET).unwrap();
         assert!(!out.contains("小鲸鱼"));

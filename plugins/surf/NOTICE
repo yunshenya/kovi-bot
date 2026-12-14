@@ -1,5 +1,5 @@
 plugins/surf is a port of surfcore (baseline commit
-59ec306). Files under assets/presets/ are copied verbatim from
+59ec306). The prompt under assets/presets/ is adapted from
 surfcore/dsh/agent-presets/, and the Rust modules under src/ are translations of
 surfcore/src/*.js (including `src/config-stamps.js` and the social-v2
 `size:mtimeMs` fingerprint). surfcore is distributed under the MIT license below; that

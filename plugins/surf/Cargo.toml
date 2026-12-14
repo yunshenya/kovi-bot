@@ -14,11 +14,11 @@ chrono.workspace = true
 chrono-tz.workspace = true
 sqlx-core = { workspace = true, features = ["migrate"] }
 sqlx-postgres = { workspace = true, features = ["migrate"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio.workspace = true
 anyhow = "1.0.98"
 uuid.workspace = true
-toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+toml.workspace = true
