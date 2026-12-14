@@ -96,6 +96,7 @@ fn record_id(r: &Val) -> String {
     r.get("id").to_js_string()
 }
 
+#[cfg(test)]
 pub(crate) fn find_record<'a>(card: &'a Val, id: &str) -> Option<&'a Val> {
     records(card).iter().find(|r| record_id(r) == id)
 }
@@ -893,25 +894,102 @@ fn make_record(input: &Val, now: f64) -> Option<Val> {
     )
 }
 
+/// Normalized fields are strings. Keep the JS coercion for imported cards.
+fn js_text(value: &Val) -> std::borrow::Cow<'_, str> {
+    match value {
+        Val::Str(s) => s.as_str().into(),
+        _ => value.to_js_string().into(),
+    }
+}
+
 /// `findDuplicate` — surfcore `src/memory-card.js:1216`.
 fn find_duplicate_index(card: &Val, record: &Val, now: f64) -> Option<usize> {
-    let source_id = record.get("sourceId").to_js_string();
+    let source_id = js_text(record.get("sourceId"));
     if !source_id.is_empty() {
-        if let Some(i) = records(card).iter().position(|item| {
-            let sid = item.get("sourceId").to_js_string();
-            !sid.is_empty() && sid == source_id
-        }) {
+        if let Some(i) = records(card)
+            .iter()
+            .position(|item| js_text(item.get("sourceId")) == source_id)
+        {
             return Some(i);
         }
     }
+    let source = js_text(record.get("source"));
+    let speaker = js_text(record.get("speaker"));
+    let text = js_text(record.get("text"));
     let window_ms = 2.0 * DAY_MS;
     let created = time_of(record.get("createdAt"), now);
     records(card).iter().position(|item| {
-        item.get("source").to_js_string() == record.get("source").to_js_string()
-            && item.get("speaker").to_js_string() == record.get("speaker").to_js_string()
-            && item.get("text").to_js_string() == record.get("text").to_js_string()
+        js_text(item.get("source")) == source
+            && js_text(item.get("speaker")) == speaker
+            && js_text(item.get("text")) == text
             && (time_of(item.get("createdAt"), created) - created).abs() <= window_ms
     })
+}
+
+fn trim_record_limit(card: &mut Val, limit: f64) {
+    let rows = records(card);
+    let candidates: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            !r.get("pinned").truthy()
+                && !r.get("isInitial").truthy()
+                && !as_array(r.get("tags"))
+                    .iter()
+                    .any(|t| js_text(t) == "owner")
+        })
+        .map(|r| (r, r.get("importance").to_number()))
+        .collect();
+
+    // Usually only the incoming record crosses the cap. min_by keeps the
+    // first tie, just like the stable sort. Only parse dates for equal scores.
+    if candidates.len() <= 1
+        || ((rows.len() - 1) as f64 <= limit && candidates.iter().all(|(_, score)| !score.is_nan()))
+    {
+        let Some((row, _)) = candidates.into_iter().min_by(|(a, x), (b, y)| {
+            cmp_num(*x, *y).then_with(|| {
+                cmp_num(
+                    time_of(a.get("createdAt"), 0.0),
+                    time_of(b.get("createdAt"), 0.0),
+                )
+            })
+        }) else {
+            return;
+        };
+        let victim = record_id(row);
+        records_mut(card).retain(|item| js_text(item.get("id")) != victim);
+        stats_inc(card, "forgotten", 1.0);
+        return;
+    }
+
+    // Imported cards may exceed the cap by many rows. Preserve stable order
+    // and the old per-candidate counter even when one ID removes several rows.
+    let mut ranked: Vec<_> = candidates
+        .into_iter()
+        .map(|(r, score)| (r, score, time_of(r.get("createdAt"), 0.0)))
+        .collect();
+    ranked.sort_by(|(_, a, ta), (_, b, tb)| cmp_num(*a, *b).then(cmp_num(*ta, *tb)));
+    let mut counts = std::collections::HashMap::new();
+    for row in rows {
+        *counts.entry(js_text(row.get("id"))).or_insert(0usize) += 1;
+    }
+    let mut remaining = rows.len();
+    let mut victims = std::collections::HashSet::new();
+    let mut forgotten = 0;
+    for (row, _, _) in ranked {
+        if remaining as f64 <= limit {
+            break;
+        }
+        let id = js_text(row.get("id"));
+        if let Some(count) = counts.remove(&id) {
+            remaining -= count;
+            victims.insert(id.into_owned());
+        }
+        forgotten += 1;
+    }
+    records_mut(card).retain(|item| !victims.contains(js_text(item.get("id")).as_ref()));
+    for _ in 0..forgotten {
+        stats_inc(card, "forgotten", 1.0);
+    }
 }
 
 /// Result of an internal add (record is a clone; mutate the card by id).
@@ -933,7 +1011,6 @@ pub(crate) fn add_memory_record_inner(
             record: Val::Null,
         };
     };
-    let rid = record_id(&record);
     if let Some(i) = find_duplicate_index(card, &record, now) {
         let dup = {
             let r = &mut records_mut(card)[i];
@@ -952,40 +1029,17 @@ pub(crate) fn add_memory_record_inner(
     stats_inc(card, "ingested", 1.0);
     *field_mut(card, "updatedAt") = Val::str(iso(now));
     if records(card).len() as f64 > cfg.max_records {
-        let mut removable: Vec<Val> = records(card)
-            .iter()
-            .filter(|item| {
-                // 和主人的记忆永远不参与淘汰：卡片自己的规则就写着「和主人的
-                // 记忆最重要」，不该因为它分低就被群聊挤出去。
-                !item.get("pinned").truthy()
-                    && !item.get("isInitial").truthy()
-                    && !as_array(item.get("tags"))
-                        .iter()
-                        .any(|t| t.to_js_string() == "owner")
-            })
-            .cloned()
-            .collect();
-        removable.sort_by(|a, b| {
-            cmp_num(
-                a.get("importance").to_number(),
-                b.get("importance").to_number(),
-            )
-            .then(cmp_num(
-                time_of(a.get("createdAt"), 0.0),
-                time_of(b.get("createdAt"), 0.0),
-            ))
-        });
-        let mut front = 0usize;
-        while records(card).len() as f64 > cfg.max_records && front < removable.len() {
-            let victim = record_id(&removable[front]);
-            front += 1;
-            records_mut(card).retain(|item| record_id(item) != victim);
-            stats_inc(card, "forgotten", 1.0);
-        }
+        trim_record_limit(card, cfg.max_records);
     }
+    // The appended row is last unless its entire ID was evicted. Reuse the
+    // owned value in both cases, preserving the first match on ID collisions.
+    let rid = js_text(record.get("id"));
+    let earlier = records(card)
+        .split_last()
+        .and_then(|(_, prefix)| prefix.iter().find(|r| js_text(r.get("id")) == rid));
     AddOutcome {
         added: true,
-        record: find_record(card, &rid).cloned().unwrap_or(record),
+        record: earlier.cloned().unwrap_or(record),
     }
 }
 
@@ -1053,31 +1107,35 @@ pub fn touch_memories(card: &mut Val, text: &Val, now: f64) -> f64 {
     if unique.is_empty() {
         return 0.0;
     }
-    let mut touched = 0.0;
-    let ids: Vec<String> = records(card).iter().map(record_id).collect();
-    for rid in ids {
-        if touched >= 5.0 {
-            break;
+    // The original ID lookup always targets the first row, including each
+    // later occurrence of a duplicate ID. Remember misses as well as hits.
+    let rows = records(card);
+    let mut first = std::collections::HashMap::with_capacity(rows.len());
+    let mut hits = Vec::with_capacity(5);
+    for (index, row) in rows.iter().enumerate() {
+        let hit = first.entry(js_text(row.get("id"))).or_insert_with(|| {
+            let title = js_text(row.get("title"));
+            let body = js_text(row.get("text"));
+            // Tokens cannot contain the space that separates title and text.
+            unique
+                .iter()
+                .any(|t| title.contains(t.as_str()) || body.contains(t.as_str()))
+                .then_some(index)
+        });
+        if let Some(i) = *hit {
+            hits.push(i);
+            if hits.len() == 5 {
+                break;
+            }
         }
-        let Some(r) = find_record(card, &rid) else {
-            continue;
-        };
-        let body = format!(
-            "{} {}",
-            r.get("title").to_js_string(),
-            r.get("text").to_js_string()
-        );
-        let hits = unique.iter().filter(|t| body.contains(t.as_str())).count();
-        if hits == 0 {
-            continue;
-        }
-        let r = find_record_mut(card, &rid).unwrap();
+    }
+    for &i in &hits {
+        let r = &mut records_mut(card)[i];
         *field_mut(r, "lastSeenAt") = Val::str(iso(now));
         let recall = r.get("recallCount").to_number();
         *field_mut(r, "recallCount") = Val::Num(js::min(999.0, js::or_num(recall, 0.0) + 1.0));
-        touched += 1.0;
     }
-    touched
+    hits.len() as f64
 }
 
 fn parse_line(raw: &str) -> Option<Val> {
@@ -1699,6 +1757,113 @@ mod tests {
             "和主人的记忆不该被上限挤掉：{texts:?}"
         );
         assert!(records(&card).len() <= 100, "{}", texts.len());
+    }
+
+    #[test]
+    fn touch_uses_first_id_for_hits_and_misses_and_stops_after_five() {
+        let row = |id: &str, text: &str| Val::obj().with("id", id).with("text", text);
+        let mut card = create_empty_card(NOW).with(
+            "records",
+            Val::Arr(vec![
+                row("miss", "no"),
+                row("miss", "orange"),
+                row("7", "no").with("title", "orange"),
+                row("ignored", "no").with("id", 7.0),
+                row("a", "orange"),
+                row("b", "orange"),
+                row("c", "orange"),
+                row("d", "orange"),
+            ]),
+        );
+        assert_eq!(touch_memories(&mut card, &Val::str("orange"), NOW), 5.0);
+        let counts: Vec<_> = records(&card)
+            .iter()
+            .map(|row| js::or_num(row.get("recallCount").to_number(), 0.0))
+            .collect();
+        assert_eq!(counts, [0., 0., 2., 0., 1., 1., 1., 0.]);
+    }
+
+    #[test]
+    fn duplicate_prefers_source_id_then_inclusive_two_day_window() {
+        let input = Val::obj()
+            .with("sourceId", "42")
+            .with("source", "qq")
+            .with("speaker", "7")
+            .with("text", "hello")
+            .with("createdAt", NOW);
+        let card = create_empty_card(NOW).with(
+            "records",
+            Val::Arr(vec![
+                input
+                    .clone()
+                    .with("sourceId", "")
+                    .with("createdAt", NOW - 2.0 * DAY_MS - 1.0),
+                input
+                    .clone()
+                    .with("sourceId", "")
+                    .with("speaker", 7.0)
+                    .with("createdAt", NOW - 2.0 * DAY_MS),
+                Val::obj().with("sourceId", 42.0),
+            ]),
+        );
+        assert_eq!(find_duplicate_index(&card, &input, NOW), Some(2));
+        assert_eq!(
+            find_duplicate_index(&card, &input.with("sourceId", ""), NOW),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn cap_keeps_protected_rows_and_evicts_the_first_oldest_tie() {
+        let row = |id: &str, at: f64| {
+            Val::obj()
+                .with("id", id)
+                .with("importance", 1.0)
+                .with("createdAt", at)
+        };
+        let mut card = create_empty_card(NOW).with(
+            "records",
+            Val::Arr(vec![
+                row("pin", 1.0).with("pinned", true),
+                row("initial", 1.0).with("isInitial", true),
+                row("owner", 1.0).with("tags", Val::Arr(vec![Val::str("owner")])),
+                row("newer", 3.0),
+                row("oldest", 2.0),
+                row("tie", 2.0),
+            ]),
+        );
+        let mut config = default_memory_card_config();
+        config.max_records = 6.0;
+        let input = Val::obj().with("text", "new record").with("speaker", "one");
+        let added = add_memory_record_inner(&mut card, &input, &config, NOW);
+        assert!(added.added);
+        assert_eq!(records(&card).len(), 6);
+        assert!(find_record(&card, "oldest").is_none());
+        // Same ID, different speaker: the second insert still returns the first row.
+        let second =
+            add_memory_record_inner(&mut card, &input.with("speaker", "two"), &config, NOW);
+        assert!(second.added);
+        assert_eq!(second.record.get("speaker").as_str(), Some("one"));
+        assert!(find_record(&card, "tie").is_none());
+    }
+
+    #[test]
+    fn batch_cap_counts_candidates_and_removes_whole_id_groups() {
+        let row = |id: &str, score: f64| Val::obj().with("id", id).with("importance", score);
+        let mut card = create_empty_card(NOW).with(
+            "records",
+            Val::Arr(vec![row("a", 1.), row("a", 1.), row("c", 3.), row("b", 2.)]),
+        );
+        let mut config = default_memory_card_config();
+        config.max_records = 2.0;
+        let input = Val::obj()
+            .with("text", "new record")
+            .with("manualImportance", 50.);
+        let added = add_memory_record_inner(&mut card, &input, &config, NOW);
+        assert!(added.added);
+        assert_eq!(records(&card).len(), 2);
+        assert_eq!(record_id(&records(&card)[0]), "c");
+        assert_eq!(card.get("stats").get("forgotten").to_number(), 3.0);
     }
 
     fn by_text(card: &Val, t: &str) -> Val {
