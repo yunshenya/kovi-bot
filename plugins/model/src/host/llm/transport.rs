@@ -331,7 +331,51 @@ pub(crate) struct NativeToolCallDelta {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) arguments: String,
+    // 仅当所有非空帧都是同一累计快照的前缀时，指向其中实际收到的最长帧。
+    snapshot: Option<std::ops::Range<usize>>,
     pub(crate) saw_delta: bool,
+}
+
+impl NativeToolCallDelta {
+    fn push_arguments(&mut self, part: &str) {
+        if part.is_empty() {
+            return;
+        }
+        // JSON 内层对象的开头、甚至字符串里的单个 "{" 都可能与首帧相同。
+        // 先保留所有原始字节。不能在分片到达时按前缀去重。
+        let start = self.arguments.len();
+        let incoming = start..start + part.len();
+        self.snapshot = if start == 0 {
+            Some(incoming)
+        } else {
+            self.snapshot.take().and_then(|range| {
+                let longest = &self.arguments[range.clone()];
+                if part.starts_with(longest) {
+                    Some(incoming)
+                } else {
+                    longest.starts_with(part).then_some(range)
+                }
+            })
+        };
+        self.arguments.push_str(part);
+    }
+
+    fn resolve_snapshot(&mut self) {
+        let Some(range) = self.snapshot.take() else {
+            return;
+        };
+        if range.len() == self.arguments.len() || range.len() > MAX_NATIVE_TOOL_ARGUMENTS_BYTES {
+            return;
+        }
+        // 兼容逐次发送完整前缀的网关。只在原样拼接无效时使用真实完整帧，
+        // 不猜测缺失的字节，也不让半截参数绕过后续严格校验。
+        let snapshot = &self.arguments[range];
+        if serde_json::from_str::<Map<String, Value>>(&self.arguments).is_err()
+            && serde_json::from_str::<Map<String, Value>>(snapshot).is_ok()
+        {
+            self.arguments = snapshot.to_owned();
+        }
+    }
 }
 
 pub(crate) const MAX_NATIVE_TOOL_ARGUMENTS_BYTES: usize = 64 * 1024;
@@ -484,7 +528,8 @@ pub(crate) async fn read_model_payload(
         if is_event_stream && !stream_completed {
             warn!("模型流式响应在终态事件前结束，使用已接收的完整正文");
         }
-        for delta in &tool_deltas {
+        for delta in &mut tool_deltas {
+            delta.resolve_snapshot();
             mode.check_arguments(&delta.arguments)?;
         }
         return finalize_model_payload(ModelPayload {
@@ -701,7 +746,7 @@ pub(crate) fn accumulate_stream_tool_calls(
                 delta.name = name.to_string();
             }
             if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str) {
-                append_stream_delta(&mut delta.arguments, arguments);
+                delta.push_arguments(arguments);
             }
         }
     }
@@ -743,7 +788,7 @@ pub(crate) fn accumulate_stream_tool_calls(
             .expect("matched above");
         delta.saw_delta = true;
         delta.id = id.to_string();
-        append_stream_delta(&mut delta.arguments, arguments);
+        delta.push_arguments(arguments);
     }
 }
 
@@ -832,4 +877,86 @@ pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
         .collect::<String>();
     truncated.push('…');
     truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn streamed_arguments(parts: &[&str], mode: ResponseMode) -> Result<String, String> {
+        let mut stream = String::new();
+        for part in parts {
+            let event = json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0, "id":"submit", "function":{"name":"submit_memory", "arguments":part}
+            }]}}]});
+            stream.push_str(&format!("data: {event}\n\n"));
+        }
+        stream.push_str(
+            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        );
+        let response = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(stream)
+            .unwrap();
+        let payload =
+            read_model_payload(response.into(), 1024 * 1024, Duration::from_secs(1), mode).await?;
+        assert_eq!(payload.tool_calls.len(), 1);
+        Ok(payload.tool_calls[0].raw_arguments.clone())
+    }
+
+    #[tokio::test]
+    async fn tool_deltas_preserve_nested_objects_and_literal_braces() {
+        let raw = r#"{"facts":[{"evidence":[{"seq":1}]}],"styles":[],"summary":"甲{乙"}"#;
+        for (i, _) in raw.match_indices('{').skip(1) {
+            for n in [1, 2] {
+                if !raw.is_char_boundary(i + n) {
+                    continue;
+                }
+                let parts = [&raw[..i], &raw[i..i + n], &raw[i + n..]];
+                for mode in [ResponseMode::Strict, ResponseMode::Chat] {
+                    assert_eq!(streamed_arguments(&parts, mode).await.unwrap(), raw);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cumulative_arguments_require_a_complete_compatible_frame() {
+        let raw = r#"{"ok":true}"#;
+        let partial = &raw[..raw.len() - 1];
+        for mode in [ResponseMode::Strict, ResponseMode::Chat] {
+            let frames = ["", "{", partial, raw, raw, "{", ""];
+            assert_eq!(streamed_arguments(&frames, mode).await.unwrap(), raw);
+        }
+        for parts in [
+            vec!["{", partial],
+            vec!["{", "bad", raw],
+            vec![raw, "garbage"],
+        ] {
+            assert!(
+                streamed_arguments(&parts, ResponseMode::Strict)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn response_argument_deltas_preserve_each_call_independently() {
+        let mut calls = Vec::new();
+        for (id, part) in [
+            ("a", r#"{"x":"a"#),
+            ("b", "{"),
+            ("a", "{"),
+            ("b", "}"),
+            ("a", "b\"}"),
+        ] {
+            let event =
+                json!({"type":"response.function_call_arguments.delta","item_id":id,"delta":part});
+            accumulate_stream_tool_calls(&event, &mut calls);
+        }
+        assert_eq!(calls[0].arguments, r#"{"x":"a{b"}"#);
+        assert_eq!(calls[1].arguments, "{}");
+    }
 }
