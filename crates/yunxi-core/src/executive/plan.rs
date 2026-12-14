@@ -323,7 +323,7 @@ pub struct PlannerInput {
     /// （"这个我不太确定"）。在这之前这些数字只活在日志里。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_reliability: Vec<crate::ConfidenceRecord>,
-    /// 宿主那一侧（世界模型）的置信度读数。
+    /// 宿主提供的外部知识置信度读数。
     ///
     /// 与 [`Self::tool_reliability`] 并列而不是合并：**两套状态各自留着**，
     /// 一个是"她叫的工具准不准"，一个是"她对世界的判断准不准"。

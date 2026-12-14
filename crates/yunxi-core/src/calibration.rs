@@ -1,17 +1,8 @@
 //! 预测 → 结果 → 预测误差 → 校准 → 未来的预测。
 //!
-//! # 这个模块统一的是**机制**，不是数据模型
-//!
-//! 芸汐手里有两套互不相同的预测状态，它们**都应该留着**：
-//!
-//! - **工具/动作层面的预测**：`ExecutiveController` 里那条
-//!   `ToolCompleted { operation }` 预期（"我叫了这个工具，它应该会回话"）；
-//! - **对外部世界的预测**：`world_model` 里的 `Prediction`（"这个世界接下来
-//!   会怎样"）。
-//!
-//! 两边的数据结构、生命周期、持久化方式都不一样，硬合成一个类型只会得到一个
-//! 什么都不是的东西。但它们**从结果里学东西的方式是同一种**——比较、产生误差、
-//! 按误差调整置信度、用置信度影响下一次选择。这个模块就是那同一种方式。
+//! [`crate::ExecutiveController`] 结算工具调用等预期后，Core 根据结果修订
+//! 工具和领域的置信度，供后续规划使用。宿主可以通过 [`CalibrationSource`]
+//! 另行提供外部知识的置信度读数。
 //!
 //! ```text
 //! Prediction → Outcome → PredictionError → Calibration → FuturePrediction
@@ -698,7 +689,7 @@ impl CalibrationLedger {
     }
 }
 
-/// 宿主那一侧（世界模型）的一条置信度读数。
+/// 宿主提供的一条外部知识置信度读数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldConfidence {
     subject: String,
@@ -733,18 +724,8 @@ impl WorldConfidence {
     }
 }
 
-/// 宿主注入的"世界那一边的置信度"。
-///
-/// # 为什么方向是有讲究的
-///
-/// 两条路的**所有者不同**，所以接口只能是单向的读：
-///
-/// - **工具/领域**的置信度由 Core 自己记账——它直接看得见每一次工具预期的
-///   结算，不需要问任何人；
-/// - **世界知识**的置信度归宿主的世界模型所有（那是 `Prediction` 的家，
-///   有自己的持久化与校准记录），Core 不复制它，只在需要时读一眼。
-///
-/// 所以不是"把两套状态并成一套"，而是"两套状态各自留着，中间架一条窄接口"。
+/// 宿主可选的外部知识置信度来源。Core 只读取快照，工具和领域的
+/// 校准记录仍由 [`CalibrationLedger`] 单独维护。
 pub trait CalibrationSource: Send + Sync {
     /// 此刻世界那一边的置信度读数，有界。
     fn world_confidence(&self) -> Vec<WorldConfidence>;

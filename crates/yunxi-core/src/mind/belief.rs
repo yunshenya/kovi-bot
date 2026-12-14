@@ -647,26 +647,7 @@ pub enum BeliefOperation {
 /// 有理由，可以整体校准，不再散落在调用点里。数值不追求心理学精确，只要求次序
 /// 说得通：当事人说的最硬，工具与经历次之，模型推断最软，而种子是身份地基。
 ///
-/// # 哪些条目真的有生产者（2026-09 核对，改表前先看这一段）
-///
-/// 这张表曾经有四个条目在生产路径上从没被读过——"值写好了、没人用"。现在逐个有主：
-///
-/// | 来源 | 生产路径 |
-/// |---|---|
-/// | `Seed` | `seeded_beliefs()`：启动时补齐的人设基础看法 |
-/// | `Conversation` | `observe_event` 的 `MessageReceived` → `ReflectionEvent.evidence_source`；会话回写成的记忆被引用时 |
-/// | `Experience` | **情节升格成的记忆**（`promoted_memory`，来源 `MindSource::Experience`）被反思引用为证据时 |
-/// | `Reflection` | `observe_event` 的 `MessageCollisionDetected`；来源未知的记忆（历史行） |
-/// | `Inference` | `[[INTERACTION_CUES]]` 的 mind 候选提案 |
-/// | `ToolResult` | **还没有**（见下） |
-///
-/// `ToolResult` 不是漏了，是没有诚实的落点：工具结果归 world model，全仓库不存在
-/// "工具结果 → belief 证据"这条路，今天也没有任何写入点会把记忆标成
-/// `MindSource::ToolResult`。要接只能凭空造一条设计上不存在的通路。
-///
-/// 记忆这一路的档次口径在 [`evidence_tier_of_memory_source`]（含"来源未知"必须落到
-/// 最保守那一档的理由）。
-/// 一条**记忆**的来源 → 它被引用为证据时算哪一档。
+/// 这里将记忆的来源映射到对应的证据档次。
 ///
 /// 记忆与看法是两套类型（`memory::Memory` 带的是 `MindSource`），所以中间要有一处
 /// 明确的口径，而不是在两个调用点各写一份 match。

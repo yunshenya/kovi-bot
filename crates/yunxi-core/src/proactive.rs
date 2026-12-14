@@ -843,7 +843,7 @@ fn initiative_signals(
     open_loop_summary: Option<&str>,
 ) -> Result<InitiativeSignals, ProactiveValidationError> {
     // 落点是**公开场合**（一段会话）时，公开性由落点本身决定，不需要宿主声明；
-    // 她在那儿自不自在则只有宿主知道（世界模型里"打扰这个场合要付多少代价"）。
+    // 舒适度由宿主在主动候选中提供。
     let public_audience = matches!(target, crate::SpeakTarget::Conversation(_));
     let comfort = candidate
         .venue_comfort()

@@ -16,9 +16,9 @@
 #   scripts/ci-assert-tests-ran.sh <测试名> <要执行的命令...>
 # 例：
 #   scripts/ci-assert-tests-ran.sh \
-#     yunxi::world_model_gating_tests::disabled_world_model_records_nothing \
+#     image_security::tests::rejects_non_public_or_ambiguous_image_urls \
 #     cargo test -p model --lib --locked \
-#     yunxi::world_model_gating_tests::disabled_world_model_records_nothing -- --ignored --exact
+#     image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
 set -uo pipefail
 
 if [ "$#" -lt 2 ]; then

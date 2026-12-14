@@ -77,7 +77,7 @@
 //! **什么时候变成这样**（[`ConfidenceRevision::at`]）。
 //!
 //! 共用的只有证据词汇与修订规则（[`confidence`] 模块），**容器各归各的领域**：
-//! `WorldProposition`（该域已删除，见文件顶部历史归档横幅） 装命题、[`RelationState`] 装五个维度、
+//! [`RelationState`] 装五个维度、
 //! [`executive::Expectation`] 装一个待兑现的模式、[`CalibrationLedger`]
 //! 装一个作用域的历史命中率。不搞 `Belief<T>`——那只会让每个字段都要解释一遍
 //! "它在这个泛型里算什么"。
@@ -116,9 +116,6 @@ pub mod state;
 pub mod task_entry;
 pub mod thought;
 pub mod verifier;
-pub mod world_model;
-
-pub use world_model::*;
 
 pub use crate::action::types::{
     ActAction, ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError,
@@ -172,7 +169,7 @@ pub use crate::motivation::open_loop::{
     MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
     OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
     OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError, activate_open_loops,
-    open_loop_draft_for_goal, world_loop_draft,
+    open_loop_draft_for_goal,
 };
 pub use crate::perception::event::{
     ActionFailedEvent, ActionRejectedEvent, ActionSucceededEvent, Attachment, AttachmentKind,
@@ -260,9 +257,9 @@ pub use executive::{
     ExecutivePersistenceError, ExecutivePolicy, ExecutivePolicyError, ExecutiveReasonTag,
     ExecutiveRuntime, ExecutiveScope, ExecutiveSnapshot, ExecutiveStore, ExecutiveStoreFuture,
     Expectation, ExpectationId, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationStore, ExpectationSubject, ExpressionPolicy, ExpressionRequest, ExpressionVerdict,
-    ExpressionVetoReason, MAX_REASON_TAGS, MAX_SNAPSHOT_ITEMS, OutgoingSource, ResolvedExpectation,
-    SnapshotExpectation,
+    ExpectationStore, ExpectationSubject, ExpectedEventPattern, ExpressionPolicy,
+    ExpressionRequest, ExpressionVerdict, ExpressionVetoReason, MAX_REASON_TAGS,
+    MAX_SNAPSHOT_ITEMS, ResolvedExpectation, SnapshotExpectation, TOOL_BATCH_OPERATION,
 };
 pub use expression::{
     CognitiveParameters, ExpressionAssessment, ExpressionAuthority, ExpressionBrief,
@@ -299,7 +296,7 @@ pub use memory::{
     format_memory_for_recall, is_recent_own_outgoing, latest_by_fact_key, ledger_records_for_eval,
     legacy_select_memories, noted_during_tag, profile_lines, query_information,
     query_is_uninformative, remember_standing_requirement, retain_memories_for_turn,
-    select_memories, speaker_from_tags, speaker_tag, world_fact_draft,
+    select_memories, speaker_from_tags, speaker_tag,
 };
 pub use memory_trace::{
     ConsolidationEvidence, ConsolidationGroup, ConsolidationRejection, ConsolidationSource,
@@ -318,7 +315,6 @@ pub use neuro_advisor::{TurnAdvice, TurnDecisionAdvisor};
 pub use prediction::{
     ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,
     ObservedReality, PredictionCorrelation, PredictionDomain, PredictionError,
-    ToolExpectationEvidence, tool_expectation_evidence,
 };
 pub use proactive::{
     CheckInTuning, MotiveCriterion, ProactiveCandidate, ProactiveContext, ProactiveMotive,

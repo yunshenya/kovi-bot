@@ -1676,7 +1676,8 @@ impl BehavioralIndex {
         }
     }
 
-    pub fn expire(&mut self, now: DateTime<Utc>) {
+    #[cfg(test)]
+    fn expire(&mut self, now: DateTime<Utc>) {
         for item in self.items.values_mut() {
             if item.status.is_active() && item.expires_at.is_some_and(|expires| expires <= now) {
                 item.lift(LiftedReason::Expired, now);

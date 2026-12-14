@@ -19,22 +19,8 @@
 //! 事）或 [`crate::Goal`]（我希望达到什么）。四者界线见 crate 文档的
 //! 「四种"未来 / 过去"的东西，不要混」一节。
 //!
-//! ## 本模块的 `PredictionError` 是**认知层唯一**的那一个
-//!
-//! 这个 crate 里有两本"预测 — 现实"的账，给它们各自一个名字与 owner：
-//!
-//! - **本模块的 [`PredictionError`]**：她**自己登记的预期**与现实之间的差。
-//!   比较的两侧是一条 [`crate::Expectation`] 与一条到来的事件（见
-//!   [`PredictionError::from_resolved`]）。它服务的是情绪、注意、关系、记忆与
-//!   校准，是认知层**唯一**的预测误差 owner——要影响她的状态，只能从它出发。
-//! - **[`crate::WorldModelPredictionError`]**：世界模型给它自己的预测打的校准
-//!   记录（"我猜工具会成功，结果失败了"），比较的两侧是 `OutcomeKind`。它只拥有
-//!   世界模型 domain 内部的语义：不产生情绪、不改关系、不进她的表达判定。
-//!
-//! 两者**不共享可变状态**，也不是同一个概念的两种写法：一本关于"她的期待"，
-//! 一本关于"世界的规律"。世界那本要进来只能经**显式转换**
-//! （[`crate::ToolExpectationEvidence`] 是现成的一例，方向是 Core → 世界模型），
-//! 不许有第二个模块声称自己是全局预测误差 owner。
+//! [`PredictionError::from_resolved`] 比较已结算的预期和实际事件，
+//! 计算影响情绪、注意、关系、记忆与校准的误差。
 //!
 //! 边界：本模块是纯计算 + 一个有界账本，不碰任何 store、不认识宿主、不调度。
 //! 落库与调度由 `runtime` 负责（它只按这里给出的结论行事）；把一条误差变成状态
@@ -374,53 +360,12 @@ pub struct PredictionError {
     pub correlation: PredictionCorrelation,
     /// 她是被什么打中的：一串稳定的、可落盘的结局标签（给人看的）。
     pub outcome_label: String,
-    /// 同一条误差的**可路由**形态。
-    ///
-    /// `outcome_label` 是一句话，宿主拿它去路由只能靠匹配字符串；这个字段是
-    /// 给机器看的。最要紧的一条路由见 [`ToolExpectationEvidence`]。
+    /// 用于路由的结构化预期主体，保留工具名或宿主事件类型。
     pub subject: crate::ExpectationSubject,
     /// 到账时间。
     pub observed_at: DateTime<Utc>,
 }
 
-/// 一条"工具没有按预期收场"的证据，专门给世界模型吃。
-///
-/// # 为什么需要它
-///
-/// runtime 与世界模型在**预测同一件事**：每次工具调用，runtime 自动登记一条
-/// `ToolCompleted { operation }` 预期（confidence 1.0、60 秒窗口），同时宿主的
-/// 世界模型也 `record_prediction(...)` 猜同一个工具的结果。两边各记各的账，
-/// 任何一边错了另一边都不知道——这就是用户图里
-/// `World Model → Prediction → Prediction Error` 那一段断掉的地方。
-///
-/// 这个类型是那条通道的 Core 侧端点：runtime 已经在
-/// [`crate::PlannerInput::prediction_errors`] 里给出了误差，宿主只要挑出
-/// [`crate::ExpectationSubject::Tool`] 的那些、折成这个形状，就能喂给世界模型的校准。
-/// **两套状态都留着**（一个关于世界规律、一个关于她的期待），只是不再互不相识。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolExpectationEvidence {
-    /// 哪个工具。
-    pub operation: String,
-    /// 它没有按预期收场的方式。
-    pub outcome: ExpectationOutcome,
-    /// 这一次差了多少（`0..=1`）——世界模型要的校准强度就是它。
-    pub magnitude: f32,
-    pub observed_at: DateTime<Utc>,
-}
-
-/// 从一条预期误差里取出世界模型要的那一份；不是工具类的返回 `None`。
-#[must_use]
-pub fn tool_expectation_evidence(error: &PredictionError) -> Option<ToolExpectationEvidence> {
-    let crate::ExpectationSubject::Tool { operation } = &error.subject else {
-        return None;
-    };
-    Some(ToolExpectationEvidence {
-        operation: operation.clone(),
-        outcome: error.outcome,
-        magnitude: error.magnitude,
-        observed_at: error.observed_at,
-    })
-}
 impl PredictionError {
     /// 从一条已结算的预期折出误差。`Pending` 与 `Cancelled` 折不出东西。
     ///
@@ -1243,70 +1188,35 @@ mod tests {
         assert!(ledger.tracked_scopes() <= 3, "{}", ledger.tracked_scopes());
     }
 
-    /// **"工具没有按预期收场"必须能被机器认出来、并且只认工具那一类。**
-    ///
-    /// 这是世界模型那条通道的 Core 侧端点：runtime 已经在 `prediction_errors`
-    /// 里给出了误差，宿主只要挑出工具类的喂给世界模型。没有这个字段，宿主只能
-    /// 去匹配中文字符串。
     #[test]
-    fn only_tool_misses_are_routed_to_the_world_model() {
+    fn expired_expectations_preserve_tool_names_and_host_event_kinds() {
         let now = Utc::now();
-        let tuning = ExpectationTuning::default();
-
-        let tool_miss = |operation: &str, status: ExpectationStatus| {
-            let mut expectation = Expectation::new(
-                ActionId::new(),
-                ExpectedEventPattern::ToolCompleted {
-                    operation: operation.to_owned(),
-                },
-                0.9,
-                Some(now - chrono::Duration::minutes(1)),
-            );
-            expectation.status = status;
+        let expired = |pattern| {
             fold(
-                &ResolvedExpectation {
-                    expectation,
-                    status,
-                    scope: ExecutiveScope::Global,
-                },
+                &resolved_with(pattern, ExpectationStatus::Expired),
                 now,
-                tuning,
+                ExpectationTuning::default(),
             )
-            .expect("一次工具落空是一条误差")
+            .expect("逾期是一条误差")
         };
 
-        let overdue = tool_miss("web.search", ExpectationStatus::Expired);
-        let evidence = tool_expectation_evidence(&overdue).expect("工具类误差必须可路由");
-        assert_eq!(evidence.operation, "web.search");
-        assert_eq!(evidence.outcome, ExpectationOutcome::Overdue);
-        assert!(evidence.magnitude > 0.0);
-
-        // 别的类别的预期**不会**被误喂给世界模型。
-        let mut host_expectation = Expectation::new(
-            ActionId::new(),
-            ExpectedEventPattern::HostEvent {
-                kind: "build.failed".to_owned(),
-            },
-            0.9,
-            Some(now - chrono::Duration::minutes(1)),
-        );
-        host_expectation.status = ExpectationStatus::Expired;
-        let host_miss = fold(
-            &ResolvedExpectation {
-                expectation: host_expectation,
-                status: ExpectationStatus::Expired,
-                scope: ExecutiveScope::Global,
-            },
-            now,
-            tuning,
-        )
-        .expect("逾期是一条误差");
-        assert!(
-            tool_expectation_evidence(&host_miss).is_none(),
-            "宿主事件不是工具结果，不该进世界模型的校准"
-        );
+        let tool = expired(ExpectedEventPattern::ToolCompleted {
+            operation: "web.search".to_owned(),
+        });
         assert_eq!(
-            host_miss.subject,
+            tool.subject,
+            crate::ExpectationSubject::Tool {
+                operation: "web.search".to_owned()
+            }
+        );
+        assert_eq!(tool.outcome, ExpectationOutcome::Overdue);
+        assert!(tool.magnitude > 0.0);
+
+        let host = expired(ExpectedEventPattern::HostEvent {
+            kind: "build.failed".to_owned(),
+        });
+        assert_eq!(
+            host.subject,
             crate::ExpectationSubject::HostEvent {
                 kind: "build.failed".to_owned()
             }

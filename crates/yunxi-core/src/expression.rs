@@ -1221,9 +1221,7 @@ mod tests {
 
     /// **判断力差该让她收敛，不该让她闭嘴、也不该让她照旧。**
     ///
-    /// 这是"世界模型 → 她自己"那条通道的落点：世界模型的校准准确度进到这里，
-    /// 改变的是**她开口的期望价值**——而它是有下界的，一个总猜错的人更需要问
-    /// 一句，不是更不需要。
+    /// 依据校准账本得出的自我评估会降低开口的期望价值，折扣有下界。
     #[test]
     fn poor_calibration_makes_her_hold_back_without_silencing_her() {
         let event = message_event(crate::ConversationKind::Direct, false, false, "在吗");

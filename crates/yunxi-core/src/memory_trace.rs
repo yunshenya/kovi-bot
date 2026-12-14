@@ -582,11 +582,7 @@ pub struct ConsolidationGroup {
 
 /// 反思节拍上"这一片该写什么长期记忆"的计划。
 ///
-/// **名字里带 `Memory` 是必要的**：宿主的反思节拍上已经有一个 `Consolidation`
-/// （固化情节那套，见 `mind_runtime.rs`），两者同处一个作用域时会撞名。这与
-/// `prediction::PredictionError` 让开 `world_model::PredictionError` 是同一条
-/// 规矩：**Core 的类型名要能被 `use` 进宿主而不与宿主自己的概念冲突**，改名的是
-/// 新来的那个。
+/// 这里处理记忆痕迹的归纳，情节固化由 [`crate::mind::Consolidation`] 负责。
 ///
 /// 分成两支的**唯一理由是省一次模型调用**：
 ///

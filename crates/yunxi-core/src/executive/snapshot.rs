@@ -1,8 +1,8 @@
 //! Bounded, serializable Executive state exposed to planners.
 
+use super::Expectation;
 use super::decision_record::DecisionRecord;
 use crate::model::CognitiveCapabilitySnapshot;
-use crate::world_model::expectation::Expectation;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

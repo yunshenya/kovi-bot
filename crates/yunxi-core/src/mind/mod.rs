@@ -134,11 +134,6 @@ pub use crate::memory::consolidation::{
     OpenQuestionOperation, OpenQuestionUpdateProposal, PreferenceOperation,
     PreferenceUpdateProposal, storage_validation_config,
 };
-pub use crate::memory::promotion::{
-    EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
-    SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
-    promote_episodes_into, promoted_memory,
-};
 pub use agenda::{
     AgendaItem, AgendaItemId, AgendaItemKind, AgendaSource, AgendaStatus, AgendaSubject,
     InnerAgenda, InnerAgendaLimits,

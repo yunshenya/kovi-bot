@@ -211,10 +211,8 @@ fn batched_tool_outcome(output: &str, expected: &str) -> Option<ToolOutcome> {
 
 /// 一条预期"是关于什么的"的**可判定形态**。
 ///
-/// [`crate::PredictionError`] 上那个 `outcome_label` 是给人看的一句话；
-/// 宿主需要的是能拿去**路由**的东西。最要紧的一条路由是："这个工具没有按预期
-/// 收场"——世界模型的校准记录正等着它（见 [`crate::ToolExpectationEvidence`]）。
-/// 没有这个字段，宿主只能去匹配中文字符串，那是第二个真相。
+/// [`crate::PredictionError`] 用它区分工具、消息和宿主事件，
+/// 这样路由预期误差时就无需解析展示文本 `outcome_label`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ExpectationSubject {

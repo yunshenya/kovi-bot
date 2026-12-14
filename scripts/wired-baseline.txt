@@ -5,38 +5,20 @@
 #   MessageContent 的 Deserialize 在同文件调用它，装入附件后执行 validate；
 #   本地模型 context 删除后失去跨文件引用，属于本守卫排除定义文件造成的误报。
 # - fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
-#   2026-09-18 第 7 项：单条观察的入口。宿主的批量路径走
-#   with_consolidated_limitations_and_beliefs（同一次修订、同一实现），
-#   所以它当前只有测试在用。留着是因为它承载"新建或修订"这条契约的文档；
-#   若长期无人从生产路径调用，应按门禁的第二条出路撤成私有。
+#   单条观察入口与批量修订共享实现，目前只有领域测试使用。
 # - fn max_follow_up_turns @ crates/yunxi-core/src/conversation.rs
 #   只在 conversation.rs 自己的生命周期里调用（跨文件引用计数是 0）。
 #   公开是为了让跟话上限可读。可见性留在 core 里，这里只把这条记下来。
-# - fn process_next_with_planner 已从基线删掉：plugins/model 的 core_model.rs 会调用它。
-# 2026-11-03：legacy 社交引擎退役（Core 回合 bridge/core_model、主动链路、
-# 语音/唱歌/QQ 通话、提醒、agent run/task、世界模型、情绪系统等宿主模块整体删除）。
-# 下列 crates/yunxi-core 的公开项原先由这些宿主适配器引用；宿主删除后暂时没有
-# 消费者，但 Core 仍是独立领域层（自带用例覆盖这些入口），因此本轮不把它们降级
-# 为私有，只在此记账。后续若确认某条在 Core 内也无用，再单独删除。
-# 2026-11-04：TurnGate / 后台标注页删除后，`fn accuracy`（world_model 预测）与
-# `fn into_string`（identity）失去了最后的调用点；Core 内仍自带用例覆盖，
-# 先记账，确认领域层也不需要时再删。
+# 旧的 Core 回合宿主和后台标注页退役后，部分领域接口失去了跨文件调用方。
+# 部分条目只在定义文件内被使用，移除时逐条核实生产和测试调用。
 enum InconclusiveCause @ crates/yunxi-core/src/verifier.rs
-enum TimePrecision @ crates/yunxi-core/src/world_model/temporal.rs
-enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
-fn accuracy @ crates/yunxi-core/src/world_model/prediction.rs
 fn acknowledge_wake_request @ crates/yunxi-core/src/runtime/mod.rs
 fn activation_at @ crates/yunxi-core/src/memory_trace.rs
 fn activity_state @ crates/yunxi-core/src/runtime/mod.rs
-fn add_causal_proposal @ crates/yunxi-core/src/world_model/mod.rs
-fn add_causal_relation @ crates/yunxi-core/src/world_model/mod.rs
-fn add_situation @ crates/yunxi-core/src/world_model/mod.rs
-fn add_uncertainty @ crates/yunxi-core/src/world_model/mod.rs
 fn admit_at @ crates/yunxi-core/src/executive/arbiter.rs
 fn allow_all @ crates/yunxi-core/src/executive/arbiter.rs
 fn allowlist_covers @ crates/yunxi-core/src/verifier.rs
 fn apply_damped @ crates/yunxi-core/src/state/relation.rs
-fn apply_situation_transition @ crates/yunxi-core/src/world_model/mod.rs
 fn as_brief @ crates/yunxi-core/src/behavioral.rs
 fn as_feeling_brief @ crates/yunxi-core/src/behavioral.rs
 fn as_open_thread_brief @ crates/yunxi-core/src/behavioral.rs
@@ -46,10 +28,7 @@ fn batch_quality @ crates/yunxi-core/src/confidence.rs
 fn begin_conversation_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
 fn begin_conversation_data_erasures @ crates/yunxi-core/src/runtime/mod.rs
 fn begin_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
-fn calibration_accuracy @ crates/yunxi-core/src/world_model/mod.rs
 fn cancel_pending_continuation @ crates/yunxi-core/src/conversation.rs
-fn candidate_id @ crates/yunxi-core/src/world_model/simulation.rs
-fn cause_label @ crates/yunxi-core/src/world_model/snapshot.rs
 fn changes_baseline @ crates/yunxi-core/src/mind/decision.rs
 fn charge_tool @ crates/yunxi-core/src/state/tick.rs
 fn claim_autonomous_for_wake @ crates/yunxi-core/src/conversation.rs
@@ -61,26 +40,20 @@ fn dispatch_at @ crates/yunxi-core/src/executive/arbiter.rs
 fn drain_wake_requests @ crates/yunxi-core/src/runtime/mod.rs
 fn drop_conversation @ crates/yunxi-core/src/behavioral.rs
 fn drop_person @ crates/yunxi-core/src/behavioral.rs
-fn effect_label @ crates/yunxi-core/src/world_model/snapshot.rs
 fn encoded_draft @ crates/yunxi-core/src/memory/mod.rs
 fn end_conversation_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
 fn end_conversation_data_erasures @ crates/yunxi-core/src/runtime/mod.rs
 fn end_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
 fn expecting_event @ crates/yunxi-core/src/executive/plan.rs
 fn expecting_host_event @ crates/yunxi-core/src/executive/plan.rs
-fn expire_stale_situations @ crates/yunxi-core/src/world_model/mod.rs
-fn facet @ crates/yunxi-core/src/world_model/observation.rs
 fn feeling @ crates/yunxi-core/src/behavioral.rs
 fn for_scopes @ crates/yunxi-core/src/executive/arbiter.rs
 fn form_stands_alone @ crates/yunxi-core/src/perception/event.rs
 fn from_arguments @ crates/yunxi-core/src/memory/mod.rs
 fn from_items @ crates/yunxi-core/src/mind/agenda.rs
-fn from_probability @ crates/yunxi-core/src/world_model/prediction.rs
 fn from_result @ crates/yunxi-core/src/state/working_memory.rs
-fn goal_progress @ crates/yunxi-core/src/world_model/prediction.rs
 fn history_label @ crates/yunxi-core/src/perception/event.rs
 fn host_declared_history @ crates/yunxi-core/src/state/working.rs
-fn host_health_at @ crates/yunxi-core/src/world_model/environment.rs
 fn hydrate_working @ crates/yunxi-core/src/state/cognitive.rs
 fn install_calibration_source @ crates/yunxi-core/src/runtime/mod.rs
 fn install_mind_snapshot_provider @ crates/yunxi-core/src/runtime/mod.rs
@@ -93,20 +66,15 @@ fn is_active_now @ crates/yunxi-core/src/behavioral.rs
 fn is_ambient_group_message @ crates/yunxi-core/src/executive/plan.rs
 fn is_episode @ crates/yunxi-core/src/behavioral.rs
 fn is_feeling @ crates/yunxi-core/src/behavioral.rs
-fn is_instant @ crates/yunxi-core/src/world_model/temporal.rs
 fn is_open_thread @ crates/yunxi-core/src/behavioral.rs
 fn is_own_promise @ crates/yunxi-core/src/behavioral.rs
 fn is_snapshot_stale @ crates/yunxi-core/src/state/working.rs
-fn is_stale_against @ crates/yunxi-core/src/world_model/simulation.rs
 fn is_suppressed @ crates/yunxi-core/src/impulse.rs
-fn is_valid_at @ crates/yunxi-core/src/world_model/entity.rs
 fn lift_id @ crates/yunxi-core/src/behavioral.rs
 fn lift_matching @ crates/yunxi-core/src/behavioral.rs
 fn long_term_goals @ crates/yunxi-core/src/mind/self_model.rs
-fn matches_kind_and_links @ crates/yunxi-core/src/world_model/entity.rs
 fn max_follow_up_turns @ crates/yunxi-core/src/conversation.rs
 fn next_tick_at @ crates/yunxi-core/src/runtime/mod.rs
-fn nominal_probability @ crates/yunxi-core/src/world_model/prediction.rs
 fn not_run @ crates/yunxi-core/src/verifier.rs
 fn observe_ambient_group @ crates/yunxi-core/src/conversation.rs
 fn observe_expectations @ crates/yunxi-core/src/executive/mod.rs
@@ -114,13 +82,9 @@ fn observe_inbound_activity @ crates/yunxi-core/src/conversation.rs
 fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn observe_tool_outcome @ crates/yunxi-core/src/runtime/mod.rs
 fn open_thread @ crates/yunxi-core/src/behavioral.rs
-fn overlaps @ crates/yunxi-core/src/world_model/temporal.rs
 fn own_promise @ crates/yunxi-core/src/behavioral.rs
-fn person_has_floor @ crates/yunxi-core/src/world_model/social_scene.rs
 fn planner_input @ crates/yunxi-core/src/runtime/mod.rs
 fn planner_input_with_context @ crates/yunxi-core/src/runtime/mod.rs
-fn possible_outcomes @ crates/yunxi-core/src/world_model/prediction.rs
-fn predicted_outcomes @ crates/yunxi-core/src/world_model/simulation.rs
 fn proactive_with_metadata @ crates/yunxi-core/src/action/types.rs
 fn process_event_with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_event @ crates/yunxi-core/src/runtime/mod.rs
@@ -128,20 +92,14 @@ fn process_next_with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_planner_and_actions_with_event @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_planner_and_actions_with_event_and_guard @ crates/yunxi-core/src/runtime/mod.rs
 fn project_motive @ crates/yunxi-core/src/proactive.rs
-fn proposed_scope @ crates/yunxi-core/src/world_model/causal.rs
-fn push_timeline_entry @ crates/yunxi-core/src/world_model/mod.rs
 fn quiet_boundary @ crates/yunxi-core/src/behavioral.rs
 fn quiet_promise @ crates/yunxi-core/src/behavioral.rs
-fn recent_speaking_order @ crates/yunxi-core/src/world_model/social_scene.rs
 fn recent_transitions @ crates/yunxi-core/src/runtime/mod.rs
 fn record_decision @ crates/yunxi-core/src/executive/mod.rs
-fn record_prediction @ crates/yunxi-core/src/world_model/mod.rs
-fn record_prediction_error @ crates/yunxi-core/src/world_model/mod.rs
 fn reference_is_present @ crates/yunxi-core/src/mind/decision.rs
 fn reflection_worthiness @ crates/yunxi-core/src/mind/reflection.rs
 fn register_conversation_expectation @ crates/yunxi-core/src/runtime/mod.rs
 fn render_lines @ crates/yunxi-core/src/expression.rs
-fn restore_from_parts @ crates/yunxi-core/src/world_model/mod.rs
 fn restore_startup_snapshot @ crates/yunxi-core/src/executive/mod.rs
 fn revise_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn rings_peer @ crates/yunxi-core/src/action/types.rs
@@ -153,19 +111,11 @@ fn set_mind_snapshot_limits @ crates/yunxi-core/src/runtime/mod.rs
 fn set_mind_snapshot_timeout @ crates/yunxi-core/src/runtime/mod.rs
 fn snapshot_active @ crates/yunxi-core/src/behavioral.rs
 fn snapshot_open_threads @ crates/yunxi-core/src/behavioral.rs
-fn source_candidate @ crates/yunxi-core/src/world_model/prediction.rs
 fn source_events @ crates/yunxi-core/src/mind/episode.rs
 fn tick_log @ crates/yunxi-core/src/runtime/mod.rs
 fn to_confidence_evidence @ crates/yunxi-core/src/mind/self_model.rs
-fn tool_health_at @ crates/yunxi-core/src/world_model/environment.rs
-fn touch_social_scene @ crates/yunxi-core/src/world_model/mod.rs
-fn update_environment @ crates/yunxi-core/src/world_model/mod.rs
-fn update_social_scene @ crates/yunxi-core/src/world_model/mod.rs
 fn upsert_episode @ crates/yunxi-core/src/behavioral.rs
 fn upsert_feeling @ crates/yunxi-core/src/behavioral.rs
-fn utility @ crates/yunxi-core/src/world_model/prediction.rs
-fn validate_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
-fn validate_without_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
 fn weights_sum @ crates/yunxi-core/src/memory/mod.rs
 fn with_action_id @ crates/yunxi-core/src/action/types.rs
 fn with_action_metadata @ crates/yunxi-core/src/action/types.rs
@@ -185,19 +135,14 @@ fn with_file_name @ crates/yunxi-core/src/perception/event.rs
 fn with_identity @ crates/yunxi-core/src/platform/ports.rs
 fn with_learned_limitation @ crates/yunxi-core/src/mind/self_model.rs
 fn with_lexical_only @ crates/yunxi-core/src/memory/mod.rs
-fn with_limits @ crates/yunxi-core/src/world_model/snapshot.rs
 fn with_media_type @ crates/yunxi-core/src/perception/event.rs
 fn with_mind_influence_mode @ crates/yunxi-core/src/runtime/mod.rs
-fn with_open_loop @ crates/yunxi-core/src/world_model/snapshot.rs
 fn with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn with_reply_to @ crates/yunxi-core/src/perception/event.rs
 fn with_requested_message_count @ crates/yunxi-core/src/perception/event.rs
 fn with_self_belief @ crates/yunxi-core/src/mind/self_model.rs
-struct HostSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct ProbeTally @ crates/yunxi-core/src/verifier.rs
 struct SelfBelief @ crates/yunxi-core/src/mind/self_model.rs
-struct StatePropertySnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct TickLine @ crates/yunxi-core/src/state/tick.rs
-struct ToolSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct UnavailableMemoryTraceStore @ crates/yunxi-core/src/platform/ports.rs
 Utc::now() in runtime.rs production = 43

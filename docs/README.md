@@ -15,7 +15,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 
 | 想知道 | 读 | 为什么是它 |
 |---|---|---|
-| 她现在是什么样 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 认知循环的归属、每条边界与理由；契约以 `crates/yunxi-core/src` 为准 |
+| 旧版认知循环为何这样划分 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 迁移到 Core 时的设计取舍，保留供历史对照 |
 | 消息怎么进出、怎么排障 | [`surf-rollout.md`](surf-rollout.md) | 唯一引擎是 surf；灰度阶段、运行开关、发送失败排查 |
 | 管理后台怎么用 | [`admin-dashboard.md`](admin-dashboard.md) | 配置、记忆、任务与真值维护 |
 | 记忆检索是什么口径 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 语义相关 + 地板 + 预算的现状 |
@@ -44,7 +44,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
-| [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 现状 | Core 拥有什么、每条边界的理由 |
+| [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 设计快照 | 原 QQ 适配器与 Core 的边界 |
 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 现状 | 记忆召回的质量口径与实测 |
 | [`deep-memory.md`](deep-memory.md) | 现状 | 深记忆的事实、画像、表达卡与后台蒸馏 |
 | [`mc-brain.md`](mc-brain.md) | 现状 | Minecraft 里的单脑决策：sidecar 递情境卡，同一个 owner 会话决定一个动作 |

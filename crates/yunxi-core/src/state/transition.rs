@@ -1625,16 +1625,16 @@ mod tests {
 
     /// 一条预测误差（社交域：到点了没来）。
     fn a_missed_expectation(now: DateTime<Utc>) -> crate::PredictionError {
-        let mut expectation = crate::world_model::Expectation::new(
+        let mut expectation = crate::executive::Expectation::new(
             crate::ActionId::new(),
-            crate::world_model::ExpectedEventPattern::EventType(crate::EventType::MessageReceived),
+            crate::executive::ExpectedEventPattern::EventType(crate::EventType::MessageReceived),
             0.8,
             Some(now),
         );
-        expectation.status = crate::world_model::ExpectationStatus::Expired;
-        let resolved = crate::world_model::ResolvedExpectation {
+        expectation.status = crate::executive::ExpectationStatus::Expired;
+        let resolved = crate::executive::ResolvedExpectation {
             expectation,
-            status: crate::world_model::ExpectationStatus::Expired,
+            status: crate::executive::ExpectationStatus::Expired,
             scope: crate::ExecutiveScope::Global,
         };
         crate::PredictionError::from_resolved(

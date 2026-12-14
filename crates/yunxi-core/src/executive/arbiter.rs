@@ -1333,7 +1333,7 @@ impl ActionArbiter {
 
     /// Performs all stateless checks.  Cooldown, rate, and idempotency state
     /// are reserved by [`Self::admit_at`].
-    pub fn validate_at(
+    fn validate_at(
         &self,
         action: &ProposedAction,
         now: DateTime<Utc>,

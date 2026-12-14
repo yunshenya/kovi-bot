@@ -1,6 +1,9 @@
 # Core 拥有什么：认知循环的归属与每条边界的理由
 
-**状态：** 现状 · 2026-09-15 写、2026-09-20 复核模块位置 · 记录已经落地的边界与每条的理由；契约以 crates/yunxi-core/src 为准
+> **状态：** 设计快照 · 2026-09-15 写、2026-09-20 复核 · 保存旧版认知循环的迁移决策
+>
+> QQ 当前只运行 [Surf](surf-rollout.md)。下文的旧适配器和部分模块已经移除。
+> 执行器和 CLI 仍使用的事件预期类型见 [executive/expectation.rs](../crates/yunxi-core/src/executive/expectation.rs)。
 
 **与其它文档的关系：**
 

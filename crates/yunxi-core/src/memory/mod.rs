@@ -9,7 +9,6 @@ pub(crate) mod attribution;
 pub(crate) mod consolidation;
 pub(crate) mod decay;
 pub(crate) mod encoding;
-pub(crate) mod promotion;
 pub(crate) mod retrieval;
 
 pub use attribution::{
@@ -25,11 +24,6 @@ pub use consolidation::{
     PreferenceUpdateProposal, storage_validation_config,
 };
 pub use decay::{decayed_strength, reinforced_strength, reinforcement_gain};
-pub use promotion::{
-    EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
-    SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
-    promote_episodes_into, promoted_memory,
-};
 pub use retrieval::{
     DEFAULT_EVIDENCE_MIN, DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_FACT_FRESHNESS_HALF_LIFE_DAYS,
     DEFAULT_FRESHNESS_HALF_LIFE_DAYS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
@@ -1049,22 +1043,6 @@ where
     Ok(result)
 }
 
-/// Build a bounded, durable "world fact" memory draft. This is the
-/// platform-neutral way for any host (QQ, desktop, CLI) to teach the core a
-/// durable, retrievable fact about the owner's world (a project, a task, a
-/// build state, a recurring thing) that the core recalls and injects like any
-/// other memory, rather than only being derived from chat. Content is bounded
-/// and importance is clamped.
-pub fn world_fact_draft(
-    scope: MemoryScope,
-    summary: &str,
-    importance: u8,
-    occurred_at: DateTime<Utc>,
-) -> Result<MemoryDraft, MemoryValidationError> {
-    let draft = MemoryDraft::new(scope, MemoryKind::Fact, summary, occurred_at)?;
-    draft.with_importance(importance.clamp(0, MAX_MEMORY_IMPORTANCE))
-}
-
 /// 一条经历在决定"要不要记"时提供的证据。
 ///
 /// 每一项都在 `0..=1`，且都有明确的来源——**不是模型随手填的那个 `importance`**。
@@ -1530,12 +1508,6 @@ mod tests {
         let draft = MemoryDraft::new(scope, MemoryKind::Fact, "边界", Utc::now()).expect("草稿");
         assert!(draft.clone().with_importance(MAX_MEMORY_IMPORTANCE).is_ok());
         assert!(draft.with_importance(MAX_MEMORY_IMPORTANCE + 1).is_err());
-        assert_eq!(
-            world_fact_draft(scope, "边界", u8::MAX, Utc::now())
-                .expect("世界事实")
-                .importance(),
-            MAX_MEMORY_IMPORTANCE
-        );
     }
 
     /// 内存替身：够用来钉"长期要求怎么写、怎么覆盖"。
@@ -2052,23 +2024,6 @@ mod tests {
             Utc::now().to_rfc3339()
         );
         assert!(serde_json::from_str::<MemoryDraft>(&encoded).is_err());
-    }
-
-    #[test]
-    fn world_fact_draft_is_bounded_and_clamps_importance() {
-        let draft = world_fact_draft(
-            MemoryScope::Global,
-            "kovi-bot 构建在 main 上通过",
-            200,
-            Utc::now(),
-        )
-        .expect("world fact draft is valid");
-        assert_eq!(draft.kind(), MemoryKind::Fact);
-        assert_eq!(draft.importance(), 100);
-        assert_eq!(draft.scope(), MemoryScope::Global);
-        // An over-long summary is rejected at the boundary.
-        let too_long = "x".repeat(MAX_MEMORY_CONTENT_CHARS + 1);
-        assert!(world_fact_draft(MemoryScope::Global, &too_long, 80, Utc::now()).is_err());
     }
 
     #[test]

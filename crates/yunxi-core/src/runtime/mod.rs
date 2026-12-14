@@ -840,7 +840,7 @@ pub struct CognitiveRuntime {
     /// 分域置信度账本：**预测 → 结果 → 误差 → 校准 → 未来的预测**那条闭环。
     ///
     /// 工具/领域那一半由 runtime 自己记账（它直接看得见每一次工具预期的结算）；
-    /// 世界知识那一半归宿主的世界模型所有，只通过 [`crate::CalibrationSource`]
+    /// 外部知识的置信度由宿主维护，Core 只通过 [`crate::CalibrationSource`]
     /// 读进来，不复制。
     calibration: crate::CalibrationLedger,
     /// 账本有没有从持久层装回来过（见 [`Self::restore_calibration`]）。
@@ -848,7 +848,7 @@ pub struct CognitiveRuntime {
     /// 它是"只装一次"的闸门：账本自己不知道它是刚开机的还是已经跑了一整天，
     /// 而每次落库界面上重装一遍会把这一段时间新记的读数冲掉。
     calibration_restored: bool,
-    /// 宿主那一侧（世界模型）的置信度读数的来源。
+    /// 宿主提供的外部知识置信度来源。
     world_confidence: Option<InstalledCalibrationSource>,
     thought_tuning: crate::ThoughtTuning,
     /// Signals produced by offline cognition and claimed by the host through
@@ -1544,10 +1544,7 @@ impl CognitiveRuntime {
         }
     }
 
-    /// 宿主那一侧（世界模型）此刻的置信度读数。
-    ///
-    /// 读一眼、不复制：世界知识那本账归世界模型所有，Core 只是把它端到规划
-    /// 面前，让"她对世界的判断有多准"和"她叫的工具有多准"同时可被看见。
+    /// 为规划读取宿主当前的外部知识置信度。缺少来源时返回空列表。
     fn world_confidence_readings(&self) -> Vec<crate::WorldConfidence> {
         let Some(source) = self.world_confidence.as_ref() else {
             return Vec::new();
@@ -17138,8 +17135,7 @@ mod tests {
     /// **公开场合的风险用宿主给的读数**，而不是没人给就按"公开=最危险"算。
     ///
     /// 同一个理由、同一段会话，只改"她在那儿自不自在"这一个读数：自在 = 公开暴露
-    /// 那一项为 0，不自在 = 顶到 1，冲动必须跟着动。这条读数在真实宿主里来自世界模型
-    /// 的"打扰这个场合要付多少代价"（反过面就是自在程度）。
+    /// 那一项为 0，不自在 = 顶到 1，冲动必须跟着动。
     #[tokio::test]
     async fn public_venue_risk_reads_the_hosts_comfort_reading() {
         let conversation_id = ConversationId::new();
