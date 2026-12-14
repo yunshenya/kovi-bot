@@ -157,9 +157,9 @@ else
     # 98 → 2（2026-11-03）：legacy 引擎退役时删掉了它那 96 条 `surf_*` 之外的
     # 存储门禁（执行层/心智/提醒/agents），只剩 sticker_api 与 release_gate 两条
     # 仍带 `#[ignore]` 的真库用例。
-    # 新增资产版本切换的真库门禁。
-    if [ "$db_total" -lt 3 ]; then
-      echo "[FAIL] 只抽出 $db_total 条真库门禁（下限 3）：解析坏了，这一段不跑——跑了也是假绿"
+    # 资产版本切换、surf 跨群并发与启动恢复同样依赖真库。
+    if [ "$db_total" -lt 5 ]; then
+      echo "[FAIL] 只抽出 $db_total 条真库门禁（下限 5）：解析坏了，这一段不跑——跑了也是假绿"
       fail="$fail db-names-floor"
     else
       db_pass=0; db_fail=0

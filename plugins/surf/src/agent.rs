@@ -21,7 +21,7 @@ use crate::js::Val;
 use crate::memory_card::iso;
 use crate::persona::RolePack;
 use crate::pricing::{self, UsageBuckets};
-use crate::qq_port::{BoxFuture, ImageBytes, QqPort};
+use crate::qq_port::{BoxFuture, ImageBytes, QqPort, QqQuery};
 use crate::social::default_wake_config;
 use crate::store::memory::MemoryCardStore;
 use crate::tools::{self, ToolOutcome};
@@ -238,12 +238,24 @@ pub struct LiveLoop {
     state: Drive,
 }
 
+impl LiveLoop {
+    /// 由调度器在启动本轮后绑定，挂起再恢复时仍随 Drive 传递。
+    pub fn bind_plan(&mut self, run: uuid::Uuid) {
+        self.state.plan_run = Some(run);
+    }
+}
+
 /// Next action after preparing tools / applying a completion. [`NeedCompletion`]
 /// carries no host borrow — callers drop the session lock before calling the
 /// completer, then feed the result to [`absorb_completion`].
 pub enum TurnPrep {
     NeedCompletion {
         request: CompletionRequest,
+        live: Box<LiveLoop>,
+    },
+    /// 释放会话锁，执行查询并放进同一端口的 `ToolReads`，再交给 `prep_turn`。
+    NeedQuery {
+        query: QqQuery,
         live: Box<LiveLoop>,
     },
     Parked(ParkedLoop),
@@ -261,6 +273,7 @@ struct Drive {
     closed: bool,
     step_no: f64,
     pending_tools: Vec<ToolCall>,
+    plan_run: Option<uuid::Uuid>,
     parked_call: Option<ToolCall>,
     stopped: Option<String>,
     halt: bool,
@@ -317,7 +330,8 @@ pub async fn run<C: Completer, Q: QqPort>(
     options: AgentOptions,
 ) -> LoopOutcome {
     let live = begin_run(host, key, prompt, qq, now, options).await;
-    drive(host, store, completer, qq, live.state, now).await
+    let prep = prep_turn(host, store, qq, live, now).await;
+    drive(host, store, completer, qq, prep, now).await
 }
 
 pub async fn resume<C: Completer, Q: QqPort>(
@@ -328,17 +342,8 @@ pub async fn resume<C: Completer, Q: QqPort>(
     qq: &mut Q,
     now: f64,
 ) -> LoopOutcome {
-    let mut prep = resume_prep(host, store, parked, qq, now).await;
-    loop {
-        match prep {
-            TurnPrep::Done(report) => return LoopOutcome::Done(report),
-            TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
-            TurnPrep::NeedCompletion { request, live } => {
-                let completion = completer.complete(&request).await;
-                prep = absorb_completion(host, store, qq, *live, completion, now).await;
-            }
-        }
-    }
+    let prep = resume_prep(host, store, parked, qq, now).await;
+    drive(host, store, completer, qq, prep, now).await
 }
 
 /// Mark the conversation busy and build the initial live loop. Does not call
@@ -557,6 +562,7 @@ async fn begin_run_with_budget<Q: QqPort>(
             closed: false,
             step_no: 0.0,
             pending_tools: Vec::new(),
+            plan_run: None,
             parked_call: None,
             stopped: None,
             halt: false,
@@ -591,6 +597,7 @@ fn stale_loop(
             closed: false,
             step_no: 0.0,
             pending_tools: Vec::new(),
+            plan_run: None,
             parked_call: None,
             stopped: Some("wake-stale".into()),
             halt: true,
@@ -623,12 +630,21 @@ pub async fn prep_turn<Q: QqPort>(
     mut live: LiveLoop,
     now: f64,
 ) -> TurnPrep {
-    if let Some(until) = drain_pending(host, store, qq, &mut live.state, now).await {
-        return TurnPrep::Parked(ParkedLoop {
-            key: live.state.key.clone(),
-            resume_at: until,
-            state: Box::new(live.state),
-        });
+    match drain_pending(host, store, qq, &mut live.state, now).await {
+        Drain::Query(query) => {
+            return TurnPrep::NeedQuery {
+                query,
+                live: Box::new(live),
+            };
+        }
+        Drain::Wait(until) => {
+            return TurnPrep::Parked(ParkedLoop {
+                key: live.state.key.clone(),
+                resume_at: until,
+                state: Box::new(live.state),
+            });
+        }
+        Drain::Done => {}
     }
     // `qq_close_conversation` / `qq_mark_read` 已经给这一轮收尾了：再要一次
     // completion 只会得到一句被 `closed` 丢掉的话（线上 22:25:49、19:23:39
@@ -815,14 +831,20 @@ async fn drive<C: Completer, Q: QqPort>(
     store: &mut dyn MemoryCardStore,
     completer: &mut C,
     qq: &mut Q,
-    state: Drive,
+    mut prep: TurnPrep,
     now: f64,
 ) -> LoopOutcome {
-    let mut prep = prep_turn(host, store, qq, LiveLoop { state }, now).await;
     loop {
         match prep {
             TurnPrep::Done(report) => return LoopOutcome::Done(report),
             TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
+            TurnPrep::NeedQuery { query, live } => {
+                let answer = qq.query(query.clone()).await;
+                qq.tool_reads()
+                    .expect("挂起的查询需要原端口")
+                    .insert(query, answer);
+                prep = prep_turn(host, store, qq, *live, now).await;
+            }
             TurnPrep::NeedCompletion { request, live } => {
                 let completion = completer.complete(&request).await;
                 prep = absorb_completion(host, store, qq, *live, completion, now).await;
@@ -831,35 +853,52 @@ async fn drive<C: Completer, Q: QqPort>(
     }
 }
 
+enum Drain {
+    Query(QqQuery),
+    Wait(f64),
+    Done,
+}
+
 async fn drain_pending<Q: QqPort>(
     host: &mut Host,
     store: &mut dyn MemoryCardStore,
     qq: &mut Q,
     state: &mut Drive,
     now: f64,
-) -> Option<f64> {
-    while !state.pending_tools.is_empty() {
-        let call = state.pending_tools.remove(0);
-        log_call(host, &state.key, &state.session_id, &call, now);
+) -> Drain {
+    while let Some(call) = state.pending_tools.first() {
+        if qq.tool_reads().is_none_or(|reads| reads.is_empty()) {
+            log_call(host, &state.key, &state.session_id, call, now);
+        }
         let mode = if state.tick_mode {
             tools::TurnMode::Tick
         } else if state.call_mode {
             tools::TurnMode::Call
+        } else if let Some(run) = state.plan_run {
+            tools::TurnMode::Plan(run)
         } else {
             tools::TurnMode::Chat
         };
         let outcome =
             tools::invoke_with_store(host, store, qq, &call.name, &call.arguments, now, mode).await;
+        if let Some(query) = outcome.pending_query {
+            // 保留队首，下一次重走权限和只读准备。还没执行的工具不计结果。
+            return Drain::Query(*query);
+        }
+        if let Some(reads) = qq.tool_reads() {
+            reads.clear();
+        }
+        let call = state.pending_tools.remove(0);
         if let Some(until) = outcome.defer_until {
             state.parked_call = Some(call);
-            return Some(until);
+            return Drain::Wait(until);
         }
         account_tool(host, state, &call, &outcome, now);
         if state.halt {
-            return None;
+            return Drain::Done;
         }
     }
-    None
+    Drain::Done
 }
 
 const META_NOTE_MARKERS: &[&str] = &[
@@ -1653,6 +1692,112 @@ mod tests {
                 .is_true(),
             "abandoning the wake must release the session"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_queries_resume_one_tool_at_a_time_before_sending() {
+        use crate::qq_port::{QqAnswer, ToolReads};
+        use serde_json::json;
+
+        struct Deferred(ToolReads);
+        impl QqPort for Deferred {
+            fn query(&mut self, query: QqQuery) -> BoxFuture<'_, QqAnswer> {
+                panic!("工具应把查询交给宿主：{query:?}");
+            }
+
+            fn tool_reads(&mut self) -> Option<&mut ToolReads> {
+                Some(&mut self.0)
+            }
+        }
+
+        let mut host = host();
+        let key = "private:10001";
+        host.cfg.deliver_outbound = false;
+        let mut conversation = crate::social::new_conversation(&host.pack);
+        conversation.set("agentToken", Val::str("token"));
+        host.conversations.insert(key.into(), conversation);
+        let mut port = Deferred(ToolReads::default());
+        let mut store = InMemoryMemoryCardStore::new();
+        let now = 1_793_000_000_000.0;
+        let live = begin_run(
+            &mut host,
+            key,
+            "wake",
+            &mut port,
+            now,
+            AgentOptions::default(),
+        )
+        .await;
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "qq_send_image".into(),
+            arguments: json!({"key":key, "token":"token", "messageId":"42"}),
+        };
+        let completion = Completion {
+            content: String::new(),
+            tool_calls: vec![call("a"), call("b")],
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+            model: "test".into(),
+        };
+        let mut prep =
+            absorb_completion(&mut host, &mut store, &mut port, live, Ok(completion), now).await;
+        let get_msg = QqQuery::GetMsg { message_id: 42 };
+        let message = QqAnswer::Json(json!({
+            "user_id": 10001, "message":[{"type":"image","data":{"file":"photo"}}]
+        }));
+        // 同一个工具先取消息再取图，后一条工具必须重新查询同一个消息号。
+        for (expected, answer, held) in [
+            (get_msg.clone(), message.clone(), 0),
+            (
+                QqQuery::Image {
+                    file: Some("photo".into()),
+                    url: None,
+                },
+                QqAnswer::Image {
+                    mime: "image/png".into(),
+                    base64: "YQ==".into(),
+                },
+                0,
+            ),
+            (get_msg, message, 1),
+        ] {
+            let TurnPrep::NeedQuery { query, live } = prep else {
+                panic!("未向宿主请求 {expected:?}");
+            };
+            assert_eq!(query, expected);
+            assert_eq!(live.state.held, held);
+            if held == 1 {
+                // 等待第二个工具的查询时令牌失效，不能使用旧凭据继续发送。
+                host.conversations
+                    .get_mut(key)
+                    .unwrap()
+                    .set("agentToken", Val::str("new"));
+            }
+            port.0.insert(query, answer);
+            prep = prep_turn(&mut host, &mut store, &mut port, *live, now).await;
+        }
+        let TurnPrep::NeedCompletion { request, live } = prep else {
+            panic!("两个工具应已返回");
+        };
+        assert_eq!(live.state.held, 1);
+        let results: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].tool_call_id, "a");
+        assert_eq!(results[1].tool_call_id, "b");
+        assert!(results[1].content.contains("agent token 无效"));
+        let events: Vec<_> = host
+            .audits
+            .iter()
+            .filter(|(kind, _)| *kind == "tool-calls")
+            .map(|(_, event)| event.get("type").to_string_or_empty())
+            .collect();
+        assert_eq!(events, ["call", "result", "call", "result"]);
+        assert!(port.0.is_empty());
     }
 
     #[tokio::test]

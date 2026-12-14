@@ -306,6 +306,30 @@ pub fn boot_plugin_logging() {
     initialize_tracing();
 }
 
+// 启用 surf 时必须能恢复完整会话，表能建好还不足以说明存量数据可读。
+// off 仍需尝试迁移黑名单表，但不让暂时用不到的会话存储阻断启动。
+async fn prepare_surf_storage<F: Future<Output = anyhow::Result<()>>>(
+    enabled: bool,
+    retry_delay: std::time::Duration,
+    mut initialize: impl FnMut() -> F,
+) -> anyhow::Result<()> {
+    const MAX_ATTEMPTS: u32 = 3;
+    for attempt in 1..MAX_ATTEMPTS {
+        match initialize().await {
+            Ok(()) => return Ok(()),
+            Err(error) if !enabled => {
+                warn!("[surf] stage=off，启动时迁移黑名单表失败: {error:#}");
+                return Ok(());
+            }
+            Err(error) => {
+                warn!("[surf] 第 {attempt}/{MAX_ATTEMPTS} 次恢复会话失败，将重试: {error:#}");
+                kovi::tokio::time::sleep(retry_delay * attempt).await;
+            }
+        }
+    }
+    initialize().await
+}
+
 /// 插件主入口函数
 ///
 /// 初始化所有必要的组件并注册消息处理函数：
@@ -350,18 +374,21 @@ async fn main() {
         panic!("Yunxi identity mapping 表初始化失败，拒绝写入 readiness: {error}");
     }
 
-    // surf 自己的表（含访问黑名单 `surf_block_list`）平时是第一次会话打开时迁移的；
-    // 但下面同步 kovi 名单要读黑名单，所以启动时先把它建好。失败不 panic：
-    // 首次会话打开时会再试一遍，那一次失败会自己报出来。
-    if let Some(pool) = yunxi::database::pool_ref()
-        && let Err(error) = surf::pg::migrate(pool).await
-    {
-        warn!("[surf] 启动时迁移 surf 表失败，首次会话会再试: {error}");
-    }
-
-    // 社交引擎只剩 surf。stage 仍是独立的一道门：off 时 surf 不接手会话。
-    let stage = crate::config::get().surf_rollout().stage().as_str();
+    let rollout = crate::config::get().surf_rollout().clone();
+    let stage = rollout.stage().as_str();
     info!("社交引擎: surf，灰度 stage={stage}（off 不接手）");
+    let pool = yunxi::database::pool_ref().expect("PostgreSQL 初始化后缺少连接池");
+    let enabled = rollout.tick_open();
+    prepare_surf_storage(enabled, std::time::Duration::from_secs(1), || async {
+        if enabled {
+            surf_entry::initialize_session(pool.clone()).await
+        } else {
+            surf::pg::migrate(pool).await?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("surf 会话初始化失败，拒绝写入 readiness: {error:#}"));
 
     // 表情包素材库目录：缺了就补建（幂等），部署完可以直接把素材丢进去，不必先
     // 手工 mkdir。建不出来**不 panic**——发表情包是可选能力，目录不可用只让她少一个
@@ -486,4 +513,45 @@ fn write_ready_marker_at(path: &Path, revision: &str) -> std::io::Result<()> {
     let temp_path = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&temp_path, format!("{revision}\n"))?;
     std::fs::rename(temp_path, path)
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::{prepare_surf_storage, write_ready_marker_at};
+    use std::{future::ready, time::Duration};
+
+    #[tokio::test]
+    async fn enabled_surf_requires_session_recovery_before_readiness() {
+        let path = std::env::temp_dir().join(format!("kovi-ready-{}", uuid::Uuid::new_v4()));
+        let mut attempts = 0;
+        let mut fail = || {
+            attempts += 1;
+            ready(Err(anyhow::anyhow!("会话恢复失败")))
+        };
+        prepare_surf_storage(false, Duration::ZERO, &mut fail)
+            .await
+            .unwrap();
+        let result = prepare_surf_storage(true, Duration::ZERO, fail)
+            .await
+            .and_then(|()| Ok(write_ready_marker_at(&path, "failed")?));
+        assert!(!path.exists());
+        assert_eq!(result.unwrap_err().to_string(), "会话恢复失败");
+        assert_eq!(attempts, 1 + 3);
+
+        let mut attempts = 0;
+        prepare_surf_storage(true, Duration::ZERO, || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                Err(anyhow::anyhow!("暂时不可用"))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        write_ready_marker_at(&path, "recovered").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "recovered\n");
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -208,6 +208,22 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures -- --ignored --exact
 
+      - name: Verify concurrent group ingest during stalled OneBot queries
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh surf_entry::tests::stalled_member_query_allows_other_groups_and_rejects_stale_turns
+          cargo test -p model --lib --locked
+          surf_entry::tests::stalled_member_query_allows_other_groups_and_rejects_stale_turns -- --ignored --exact
+
+      - name: Recover plans and spark state on session startup
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh surf_entry::tests::startup_recovers_spark_and_pending_plan_work_once
+          cargo test -p model --lib --locked
+          surf_entry::tests::startup_recovers_spark_and_pending_plan_work_once -- --ignored --exact
+
       - name: Run asset identity and activation integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test

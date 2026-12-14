@@ -73,6 +73,8 @@ pub struct ToolOutcome {
     /// When set, the agent loop parks and does not show `value` to the model
     /// until [`settle_wait`] runs at this clock time (or a new inbound wakes it).
     pub defer_until: Option<f64>,
+    /// 当前工具还没执行完。交还驱动去锁外查询，此时不写工具回执。
+    pub(crate) pending_query: Option<Box<QqQuery>>,
     /// 工具已经取到的图片字节，**不进** `value`。
     ///
     /// `value` 会被原样序列化成 `role: "tool"` 消息发给模型，而图片 base64
@@ -110,6 +112,7 @@ impl ToolOutcome {
             closed_turn,
             settle_turn: false,
             defer_until: None,
+            pending_query: None,
             images: Vec::new(),
         }
     }
@@ -119,6 +122,28 @@ impl ToolOutcome {
         self.images = images;
         self
     }
+}
+
+/// 只可在工具的只读准备阶段调用。恢复时会重新检查参数和权限，
+/// 所有状态变更、发送、上传都必须在最后一次读取完成之后。
+async fn tool_query<Q: QqPort>(qq: &mut Q, query: QqQuery) -> Result<QqAnswer, ToolOutcome> {
+    let Some(reads) = qq.tool_reads() else {
+        return Ok(qq.query(query).await);
+    };
+    reads.get(&query).ok_or_else(|| ToolOutcome {
+        pending_query: Some(Box::new(query)),
+        ..ToolOutcome::ok(Val::Null)
+    })
+}
+
+/// 为直接返回 ToolOutcome 的工具传播挂起状态。返回 Result 的辅助函数用 `?`。
+macro_rules! tool_read {
+    ($result:expr) => {
+        match $result {
+            Ok(answer) => answer,
+            Err(outcome) => return outcome,
+        }
+    };
 }
 
 /// 电话模式唯一暴露的工具：挂断当前通话。
@@ -159,6 +184,8 @@ pub fn tick_allows(name: &str) -> bool {
 pub enum TurnMode {
     /// 普通 QQ 聊天回合。
     Chat,
+    /// 调度器绑定的执行标识，不由工具参数提供。
+    Plan(uuid::Uuid),
     /// 电话回合：只给挂断。
     Call,
     /// 游戏内自主决策回合：只给 `mc_bot_*` 动作。
@@ -1716,7 +1743,7 @@ fn schedule_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
 ///
 /// 与 `scheduled_tasks` 的分工：那张表改的是「每天固定跑的后台任务」，这张表是
 /// 「额外冒出来的一件事」。两条路最终都走 `background_once` 的 60s tick。
-fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
+fn plans_tool(host: &mut Host, args: &Val, now: f64, mode: TurnMode) -> ToolOutcome {
     let key = match auth(host, args, true) {
         Ok(key) => key,
         Err(err) => return err,
@@ -1797,26 +1824,29 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         return ToolOutcome::err("自查时段不是待办：不用改它，到点会自己叫你；要改就改具体任务");
     }
     let message = match action.as_str() {
-        "done" => {
-            let result = args.get("result").to_string_or_empty();
-            let repeat = host.plans.get(index).is_some_and(|plan| {
-                plan.get("repeatKind").as_str() == Some(crate::plan::REPEAT_DAILY)
-            });
-            if let Some(plan) = host.plans.get_mut(index) {
-                crate::plan::done(plan, now, &result);
+        "done" | "fail" => {
+            let TurnMode::Plan(run) = mode else {
+                return ToolOutcome::err("只能在任务的执行回合中提交回执");
+            };
+            let plan = &mut host.plans[index];
+            if plan.get("key").as_str() != Some(&key) {
+                return ToolOutcome::err("这条安排不属于当前会话");
             }
-            if repeat {
-                "这条做完了；验证通过后会自动滚到下一次。".to_string()
+            let accepted = if action == "done" {
+                crate::plan::done(plan, run, now, &args.get("result").to_string_or_empty())
             } else {
-                "这条做完了。".to_string()
+                crate::plan::fail(plan, run, now, &args.get("error").to_string_or_empty())
+            };
+            if !accepted {
+                return ToolOutcome::err("这条安排不属于当前执行回合，或已提交过回执");
             }
-        }
-        "fail" => {
-            let error = args.get("error").to_string_or_empty();
-            if let Some(plan) = host.plans.get_mut(index) {
-                crate::plan::fail(plan, now, &error);
+            if action == "fail" {
+                "记下了：这条做不成（不会再自动重试；要重来用 reschedule）。".to_string()
+            } else if crate::plan::is_watch(plan) {
+                "通知已处理。".to_string()
+            } else {
+                "已提交回执，验证通过后才算完成。".to_string()
             }
-            "记下了：这条做不成（不会再自动重试；要重来用 reschedule）。".to_string()
         }
         "reschedule" => {
             let due = match crate::plan::parse_due(args, now) {
@@ -1829,14 +1859,14 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             format!("改到 {} 了。", crate::schedule::stamp(due))
         }
         "pause" => {
-            if let Some(plan) = host.plans.get_mut(index) {
-                crate::plan::pause(plan, now);
+            if !crate::plan::pause(&mut host.plans[index], now) {
+                return ToolOutcome::err("只能暂停尚未执行的排队任务");
             }
             "这条先暂停了；要恢复用 resume。".to_string()
         }
         "resume" => {
-            if let Some(plan) = host.plans.get_mut(index) {
-                crate::plan::resume(plan, now);
+            if !crate::plan::resume(&mut host.plans[index], now) {
+                return ToolOutcome::err("只能恢复已暂停的任务");
             }
             "这条恢复排队了。".to_string()
         }
@@ -2784,7 +2814,7 @@ async fn dispatch<Q: QqPort>(
                 ));
             }
         }
-        TurnMode::Chat => {}
+        TurnMode::Chat | TurnMode::Plan(_) => {}
     }
     if let Some(detail) = args.get(BAD_ARGUMENTS_KEY).and_then(Value::as_str) {
         return ToolOutcome::err(format!(
@@ -2848,7 +2878,7 @@ async fn dispatch<Q: QqPort>(
         "qq_report_feedback" => feedback(host, &args, now),
         "qq_set_reminder" => set_reminder(host, &args, now),
         crate::schedule::SCHEDULE_TOOL => schedule_tool(host, &args, now),
-        crate::plan::PLAN_TOOL => plans_tool(host, &args, now),
+        crate::plan::PLAN_TOOL => plans_tool(host, &args, now, mode),
         crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
         crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
         crate::threat_intel::THREAT_LOOKUP_TOOL => threat_lookup_tool(&args).await,
@@ -3403,10 +3433,7 @@ async fn blog_upload_image<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> To
         return ToolOutcome::err("要告诉我是哪条图片消息（messageId）");
     }
     qq.prefer_tool_image_budget();
-    let image = match image_bytes_for_message(host, qq, &key, &message_ref).await {
-        Ok(image) => image,
-        Err(error) => return ToolOutcome::err(error),
-    };
+    let image = tool_read!(image_bytes_for_message(host, qq, &key, &message_ref, "").await);
     match provider.upload_image(&image).await {
         Ok(url) => ToolOutcome::ok(Val::obj().with("ok", true).with("url", url)),
         Err(error) => ToolOutcome::err(format!("图片没传上去：{error}")),
@@ -3480,12 +3507,10 @@ async fn qzone_post_moment<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> To
     let mut images = Vec::with_capacity(ids.len());
     for (index, id) in ids.iter().enumerate() {
         qq.prefer_tool_image_budget();
-        match image_bytes_for_message(host, qq, &key, id).await {
-            Ok(image) => images.push(image),
-            Err(error) => {
-                return ToolOutcome::err(format!("第 {} 张图取不到：{error}", index + 1));
-            }
-        }
+        let prefix = format!("第 {} 张图取不到：", index + 1);
+        images.push(tool_read!(
+            image_bytes_for_message(host, qq, &key, id, &prefix).await
+        ));
     }
     match qq.post_qzone(&content, images).await {
         QzoneResult::Sent { tid } => ToolOutcome::ok(
@@ -3533,8 +3558,9 @@ async fn image_bytes_for_message<Q: QqPort>(
     qq: &mut Q,
     key: &str,
     message_ref: &str,
-) -> Result<ImageBytes, String> {
-    let media = media_for_id(host, qq, key, message_ref).await;
+    error_prefix: &str,
+) -> Result<ImageBytes, ToolOutcome> {
+    let media = tool_media_for_id(host, qq, key, message_ref).await?;
     let mut file = String::new();
     let mut url = String::new();
     for item in media {
@@ -3552,18 +3578,26 @@ async fn image_bytes_for_message<Q: QqPort>(
         break;
     }
     if file.is_empty() && url.is_empty() {
-        return Err("这条消息里没有图片；请确认 messageId 是当前会话里的图片消息".into());
+        return Err(ToolOutcome::err(format!(
+            "{error_prefix}这条消息里没有图片；请确认 messageId 是当前会话里的图片消息"
+        )));
     }
-    match qq
-        .query(QqQuery::Image {
+    match tool_query(
+        qq,
+        QqQuery::Image {
             file: (!file.is_empty()).then_some(file),
             url: (!url.is_empty()).then_some(url),
-        })
-        .await
+        },
+    )
+    .await?
     {
         QqAnswer::Image { mime, base64 } => Ok(ImageBytes { mime, base64 }),
-        QqAnswer::Error(error) => Err(format!("取不到图片数据：{error}")),
-        _ => Err("取不到图片数据（链接可能已过期）".into()),
+        QqAnswer::Error(error) => Err(ToolOutcome::err(format!(
+            "{error_prefix}取不到图片数据：{error}"
+        ))),
+        _ => Err(ToolOutcome::err(format!(
+            "{error_prefix}取不到图片数据（链接可能已过期）"
+        ))),
     }
 }
 
@@ -3604,7 +3638,7 @@ async fn resolve_reply<Q: QqPort>(
             "无法解析被引用消息，请确认 message id 正确且属于当前会话（可用 qq_get_message_detail 查看）",
         ));
     };
-    let answer = qq.query(QqQuery::GetMsg { message_id: id }).await;
+    let answer = tool_query(qq, QqQuery::GetMsg { message_id: id }).await?;
     if let QqAnswer::Json(data) = answer {
         let data = Val::from_json(&data);
         if message_in_conversation(&data, key) {
@@ -4122,7 +4156,7 @@ async fn resolve_group_target<Q: QqPort>(
         }
     }
     if hits.is_empty()
-        && let QqAnswer::Json(data) = qq.query(QqQuery::GroupList).await
+        && let QqAnswer::Json(data) = tool_query(qq, QqQuery::GroupList).await?
     {
         let groups = Val::from_json(&data);
         for group in groups.as_array().unwrap_or(&[]) {
@@ -4188,7 +4222,7 @@ async fn send_poke<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64)
     }
     if kind == "group" {
         let uid: i64 = target.parse().unwrap_or(0);
-        match qq.query(QqQuery::GroupMembers { group_id: id }).await {
+        match tool_read!(tool_query(qq, QqQuery::GroupMembers { group_id: id }).await) {
             QqAnswer::MemberIds(ids) if ids.contains(&uid) => {}
             QqAnswer::MemberIds(_) => {
                 return ToolOutcome::err(format!("QQ {target} 不是群 {id} 的成员，已拒绝拍一拍"));
@@ -4358,7 +4392,7 @@ async fn send_image<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64
     if message_ref.is_empty() {
         return ToolOutcome::err("key 和 messageId/seq 不能为空");
     }
-    let media = media_for_id(host, qq, &key, &message_ref).await;
+    let media = tool_read!(tool_media_for_id(host, qq, &key, &message_ref).await);
     let mut image_url = String::new();
     let mut image_file = String::new();
     for item in media {
@@ -4383,13 +4417,16 @@ async fn send_image<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64
     // QQ 的图片链接带时效；先按链接投递，取不到链接时才回落到 file 拿字节。
     let mut image_base64 = String::new();
     if image_url.trim().is_empty() {
-        if let QqAnswer::Image { base64: bytes, .. } = qq
-            .query(QqQuery::Image {
-                file: Some(image_file.clone()),
-                url: None,
-            })
+        if let QqAnswer::Image { base64: bytes, .. } = tool_read!(
+            tool_query(
+                qq,
+                QqQuery::Image {
+                    file: Some(image_file.clone()),
+                    url: None,
+                }
+            )
             .await
-        {
+        ) {
             image_base64 = bytes;
         }
         if image_base64.trim().is_empty() {
@@ -4453,7 +4490,7 @@ async fn collect_sticker<Q: QqPort>(
             "表情收藏频率超限：这个会话每分钟 {minute} 条 / 每小时 {hour} 条，已到上限。"
         ));
     }
-    let media = media_for_id(host, qq, &key, &message_ref).await;
+    let media = tool_read!(tool_media_for_id(host, qq, &key, &message_ref).await);
     let mut file = String::new();
     let mut url = String::new();
     let mut base64 = String::new();
@@ -4483,13 +4520,16 @@ async fn collect_sticker<Q: QqPort>(
     // 所以这里无论有没有地址都先把字节抓下来；抓不到就不收，绝不留一条以后必然
     // 发不出去的记录。
     if base64.trim().is_empty() {
-        if let QqAnswer::Image { base64: bytes, .. } = qq
-            .query(QqQuery::Image {
-                file: (!file.trim().is_empty()).then(|| file.clone()),
-                url: (!url.trim().is_empty()).then(|| url.clone()),
-            })
+        if let QqAnswer::Image { base64: bytes, .. } = tool_read!(
+            tool_query(
+                qq,
+                QqQuery::Image {
+                    file: (!file.trim().is_empty()).then(|| file.clone()),
+                    url: (!url.trim().is_empty()).then(|| url.clone()),
+                }
+            )
             .await
-        {
+        ) {
             base64 = bytes;
         }
         if base64.trim().is_empty() {
@@ -4669,6 +4709,7 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         closed_turn: true,
         settle_turn: false,
         defer_until: None,
+        pending_query: None,
         images: Vec::new(),
     }
 }
@@ -5085,6 +5126,7 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         closed_turn: true,
         settle_turn: true,
         defer_until: None,
+        pending_query: None,
         images: Vec::new(),
     }
 }
@@ -5182,6 +5224,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             closed_turn: true,
             settle_turn: false,
             defer_until: None,
+            pending_query: None,
             images: Vec::new(),
         };
     }
@@ -5251,6 +5294,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         closed_turn: true,
         settle_turn: false,
         defer_until: None,
+        pending_query: None,
         images: Vec::new(),
     }
 }
@@ -6530,7 +6574,7 @@ async fn get_detail<Q: QqPort>(host: &Host, qq: &mut Q, args: &Val) -> ToolOutco
     let Ok(mid) = id.parse::<i64>() else {
         return ToolOutcome::err(format!("获取消息详情失败：找不到 {id}"));
     };
-    match qq.query(QqQuery::GetMsg { message_id: mid }).await {
+    match tool_read!(tool_query(qq, QqQuery::GetMsg { message_id: mid }).await) {
         QqAnswer::Json(data) => {
             let data = Val::from_json(&data);
             if !message_in_conversation(&data, &key) {
@@ -7225,7 +7269,7 @@ async fn user_info<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> ToolOu
         return ToolOutcome::err("QQ 号超出范围");
     };
     let group_id = parse_key(&key).and_then(|(kind, id)| (kind == "group").then_some(id));
-    match qq.query(QqQuery::UserProfile { user_id, group_id }).await {
+    match tool_read!(tool_query(qq, QqQuery::UserProfile { user_id, group_id }).await) {
         QqAnswer::Json(data) => {
             let view = Val::from_json(&data);
             let nickname = view.get("nickname").to_string_or_empty();
@@ -7292,7 +7336,7 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
                 ),
         );
     }
-    let media = media_for_id(host, qq, &key, &id).await;
+    let media = tool_read!(tool_media_for_id(host, qq, &key, &id).await);
     if media.is_empty() {
         return ToolOutcome::err(format!("消息 {id} 没有可返回的图片/表情：未找到"));
     }
@@ -7306,7 +7350,7 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
             images.push(item.clone());
             continue;
         }
-        match qq.query(QqQuery::Image { file, url }).await {
+        match tool_read!(tool_query(qq, QqQuery::Image { file, url }).await) {
             QqAnswer::Image { mime, base64 } => {
                 // 字节只走侧通道：base64 一旦留在 value 里，就会作为正文进
                 // 模型上下文（见 `ToolOutcome::images` 的注释）。
@@ -7364,27 +7408,51 @@ async fn message_images<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> T
     ToolOutcome::ok(value).with_images(fetched)
 }
 
-async fn media_for_id<Q: QqPort>(host: &Host, qq: &mut Q, key: &str, id: &str) -> Vec<Val> {
-    let st = host
+fn local_media(host: &Host, key: &str, id: &str) -> Result<Vec<Val>, QqQuery> {
+    let media = host
         .conversations
         .get(key)
-        .cloned()
-        .unwrap_or_else(Val::obj);
-    let mut media = find_message(&st, id)
+        .and_then(|st| find_message(st, id))
         .map(|msg| array(msg.get("media")))
         .unwrap_or_default();
     if media.is_empty()
-        && let Ok(mid) = id.parse::<i64>()
-        && let QqAnswer::Json(data) = qq.query(QqQuery::GetMsg { message_id: mid }).await
+        && let Ok(message_id) = id.parse::<i64>()
     {
+        return Err(QqQuery::GetMsg { message_id });
+    }
+    Ok(media)
+}
+
+fn media_from_answer(key: &str, answer: QqAnswer) -> Vec<Val> {
+    if let QqAnswer::Json(data) = answer {
         // `get_msg` 按全局消息号查，别的群、别人私聊里的消息也能查到；
         // 与 `get_detail`、引用解析同一道门：不属于当前会话就当没有。
         let data = Val::from_json(&data);
         if message_in_conversation(&data, key) {
-            media = image_media_from_message(&data);
+            return image_media_from_message(&data);
         }
     }
-    media
+    Vec::new()
+}
+
+/// 唤醒预载使用自己的预算，直接查询。
+async fn media_for_id<Q: QqPort>(host: &Host, qq: &mut Q, key: &str, id: &str) -> Vec<Val> {
+    match local_media(host, key, id) {
+        Ok(media) => media,
+        Err(query) => media_from_answer(key, qq.query(query).await),
+    }
+}
+
+async fn tool_media_for_id<Q: QqPort>(
+    host: &Host,
+    qq: &mut Q,
+    key: &str,
+    id: &str,
+) -> Result<Vec<Val>, ToolOutcome> {
+    match local_media(host, key, id) {
+        Ok(media) => Ok(media),
+        Err(query) => Ok(media_from_answer(key, tool_query(qq, query).await?)),
+    }
 }
 
 fn nonempty_owned(value: &Val) -> Option<String> {
@@ -7434,7 +7502,7 @@ async fn forward_msg<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val) -> Tool
     if id.is_empty() || !seen {
         return ToolOutcome::err("拒绝：只能查看本会话收到过的合并转发");
     }
-    match qq.query(QqQuery::Forward { id: id.clone() }).await {
+    match tool_read!(tool_query(qq, QqQuery::Forward { id: id.clone() }).await) {
         QqAnswer::Json(data) => {
             let view = crate::forward_view::format_forward(&Val::from_json(&data));
             remember_forward_ids(host, &key, &view);
@@ -7482,12 +7550,12 @@ async fn legacy_read<Q: QqPort>(
         );
     }
     match name {
-        "qq_status" => match qq.query(QqQuery::LoginInfo).await {
+        "qq_status" => match tool_read!(tool_query(qq, QqQuery::LoginInfo).await) {
             QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
             QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
             _ => ToolOutcome::err("查询失败：OneBot 未返回"),
         },
-        "qq_list_groups" => match qq.query(QqQuery::GroupList).await {
+        "qq_list_groups" => match tool_read!(tool_query(qq, QqQuery::GroupList).await) {
             QqAnswer::Json(data) => {
                 let groups = Val::from_json(&data);
                 let kept: Vec<Val> = groups
@@ -7512,7 +7580,7 @@ async fn legacy_read<Q: QqPort>(
             if !host.key_allowed(&format!("group:{group_id}")) {
                 return ToolOutcome::err(format!("拒绝：群 {gid} 不在只读白名单中"));
             }
-            match qq.query(QqQuery::GroupMembers { group_id }).await {
+            match tool_read!(tool_query(qq, QqQuery::GroupMembers { group_id }).await) {
                 QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
                 QqAnswer::MemberIds(ids) => ToolOutcome::ok(
                     Val::obj().with(
@@ -7539,7 +7607,7 @@ async fn legacy_read<Q: QqPort>(
                 return ToolOutcome::err(format!("拒绝：群 {gid} 在访问黑名单里，不能读它的历史"));
             }
             let count = limit_of(args, 20.0, 100.0) as u32;
-            match qq.query(QqQuery::GroupHistory { group_id, count }).await {
+            match tool_read!(tool_query(qq, QqQuery::GroupHistory { group_id, count }).await) {
                 QqAnswer::Json(data) => ToolOutcome::ok(Val::from_json(&data).with("ok", true)),
                 QqAnswer::Error(error) => ToolOutcome::err(format!("查询失败：{error}")),
                 QqAnswer::Missing => ToolOutcome::err(
@@ -9720,7 +9788,7 @@ mod tests {
 
     /// `get_msg` 按全局消息号能查到别的群的消息：取图前必须确认它属于当前会话。
     ///
-    /// 变异：去掉 `media_for_id` 里的 `message_in_conversation` 判断 ⇒ 群 99
+    /// 变异：去掉 `media_from_answer` 里的 `message_in_conversation` 判断 ⇒ 群 99
     /// 的图被收进群 42 的表情库 ⇒ 本条红。
     #[tokio::test]
     async fn images_from_another_conversation_are_not_fetched() {
@@ -9803,6 +9871,7 @@ mod tests {
                 "dueInMinutes": 30, "verify": "cargo test -p surf plan"
             })),
             now,
+            super::TurnMode::Chat,
         );
         assert!(
             !added.is_error,
@@ -11414,7 +11483,7 @@ mod call_mode_tests {
             "工具必须进 schema，否则她根本看不到它"
         );
         let call = |host: &mut Host, value: serde_json::Value| {
-            plans_tool(host, &Val::from_json(&value), now)
+            plans_tool(host, &Val::from_json(&value), now, TurnMode::Chat)
         };
         // 群聊里不能排自己的事：到点叫醒她的回合在主人私聊。
         let refused = call(
@@ -11466,8 +11535,86 @@ mod call_mode_tests {
                 "planId": id, "result": "跑过了"
             }),
         );
-        assert!(!done.is_error, "{:?}", done.value);
-        assert_eq!(host.plans[0].get("status").as_str(), Some("done"));
+        assert!(done.is_error, "未启动的任务拒绝提前完成");
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "planned");
+        let run = crate::plan::mark_running(&mut host.plans[0], now);
+        let receipt = Val::from_json(&serde_json::json!({
+            "key":"private:7","token":"owner-token","action":"done","planId":id,"result":"跑过了"
+        }));
+        for mode in [TurnMode::Chat, TurnMode::Plan(uuid::Uuid::new_v4())] {
+            assert!(plans_tool(&mut host, &receipt, now, mode).is_error);
+        }
+        assert!(!plans_tool(&mut host, &receipt, now, TurnMode::Plan(run)).is_error);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "verifying");
+        assert!(plans_tool(&mut host, &receipt, now, TurnMode::Plan(run)).is_error);
+    }
+
+    #[test]
+    fn plans_tool_accepts_failure_only_once_from_the_matching_run_and_chat() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        let mut row = crate::plan::build_watch("private:7", "job", "build", "done", now);
+        let run = crate::plan::mark_running(&mut row, now);
+        let receipt = Val::obj()
+            .with("key", "private:7")
+            .with("token", "owner-token")
+            .with("planId", row.get("id").clone())
+            .with("action", "fail")
+            .with("error", "无法处理");
+        host.plans.push(row.clone());
+        for mode in [TurnMode::Chat, TurnMode::Plan(uuid::Uuid::new_v4())] {
+            assert!(plans_tool(&mut host, &receipt, now, mode).is_error);
+            assert_eq!(host.plans[0], row);
+        }
+        host.plans[0].set("key", Val::str("private:8"));
+        assert!(plans_tool(&mut host, &receipt, now, TurnMode::Plan(run)).is_error);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "running");
+        host.plans[0] = row;
+        assert!(!plans_tool(&mut host, &receipt, now, TurnMode::Plan(run)).is_error);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "failed");
+        assert_eq!(host.plans[0].get("lastError").as_str(), Some("无法处理"));
+        assert!(plans_tool(&mut host, &receipt, now, TurnMode::Plan(run)).is_error);
+    }
+
+    #[test]
+    fn plans_tool_cannot_requeue_a_verifying_task_with_pause_and_resume() {
+        let mut host = super::tests::owner_host();
+        let now = 1_793_000_000_000.0;
+        let row = crate::plan::build_row(
+            &Val::obj()
+                .with("title", "任务")
+                .with("goal", "执行一次")
+                .with("dueInMinutes", 1.)
+                .with("verify", "true"),
+            "private:7",
+            now,
+        )
+        .unwrap();
+        let args = Val::obj()
+            .with("key", "private:7")
+            .with("token", "owner-token")
+            .with("planId", row.get("id").clone());
+        host.plans.push(row);
+        let call = |host: &mut Host, action: &str, mode| {
+            plans_tool(host, &args.clone().with("action", action), now, mode)
+        };
+        assert!(call(&mut host, "resume", TurnMode::Chat).is_error);
+        assert!(!call(&mut host, "pause", TurnMode::Chat).is_error);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "paused");
+        assert!(call(&mut host, "pause", TurnMode::Chat).is_error);
+        assert!(!call(&mut host, "resume", TurnMode::Chat).is_error);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "planned");
+        let run = crate::plan::mark_running(&mut host.plans[0], now);
+        assert!(call(&mut host, "pause", TurnMode::Chat).is_error);
+        assert!(!call(&mut host, "done", TurnMode::Plan(run)).is_error);
+        let submitted = host.plans[0].clone();
+        assert!(call(&mut host, "fail", TurnMode::Plan(run)).is_error);
+        assert!(call(&mut host, "pause", TurnMode::Chat).is_error);
+        assert!(call(&mut host, "resume", TurnMode::Chat).is_error);
+        assert_eq!(host.plans[0], submitted);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "verifying");
+        assert!(!call(&mut host, "cancel", TurnMode::Chat).is_error);
+        assert_eq!(crate::plan::status_of(&host.plans[0]), "cancelled");
     }
 
     #[test]
@@ -11475,7 +11622,7 @@ mod call_mode_tests {
         let mut host = super::tests::owner_host();
         let now = 1_793_000_000_000.0;
         let call = |host: &mut Host, value: serde_json::Value| {
-            plans_tool(host, &Val::from_json(&value), now)
+            plans_tool(host, &Val::from_json(&value), now, TurnMode::Chat)
         };
         let added = call(
             &mut host,
@@ -11540,6 +11687,7 @@ mod call_mode_tests {
                 "planId": "routine-morning_greeting", "dueInMinutes": 30
             })),
             now,
+            TurnMode::Chat,
         );
         assert!(outcome.is_error, "{:?}", outcome.value);
         assert_eq!(
@@ -11559,7 +11707,7 @@ mod call_mode_tests {
                 "key": "private:7", "token": "owner-token", "action": "add",
                 "title": title, "goal": "g", "dueInMinutes": 30, "verify": "true"
             });
-            plans_tool(host, &Val::from_json(&value), now)
+            plans_tool(host, &Val::from_json(&value), now, TurnMode::Chat)
         };
         assert!(!add(&mut host, "一").is_error);
         assert!(!add(&mut host, "二").is_error);
@@ -11579,7 +11727,7 @@ mod call_mode_tests {
             "key": "private:7", "token": "owner-token", "action": "reschedule",
             "planId": "checkin-1030", "dueInMinutes": 30
         });
-        let outcome = plans_tool(&mut host, &Val::from_json(&value), now);
+        let outcome = plans_tool(&mut host, &Val::from_json(&value), now, TurnMode::Chat);
         assert!(outcome.is_error, "{:?}", outcome.value);
         let listed = plans_tool(
             &mut host,
@@ -11587,6 +11735,7 @@ mod call_mode_tests {
                 "key": "private:7", "token": "owner-token", "action": "list"
             })),
             now,
+            TurnMode::Chat,
         );
         assert_eq!(
             listed.value.get("plans").as_array().map(|rows| rows.len()),

@@ -84,6 +84,11 @@ fn surf_tick_open() -> bool {
     crate::config::get().engine() == crate::config::Engine::Surf && current_rollout().tick_open()
 }
 
+fn assign_member_count(cfg: &mut surf::inbound::HostCfg, count: Option<f64>) {
+    // cfg 属于进程，人数只属于当前消息。查询失败回到未知值。
+    cfg.member_count = count.unwrap_or_default();
+}
+
 fn apply_rollout(host: &mut surf::inbound::Host) {
     let rollout = crate::config::get().surf_rollout().clone();
     host.cfg.apply_rollout(&rollout);
@@ -232,20 +237,12 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
         None => None,
     };
 
-    let mut slot = session_slot().lock().await;
-    if slot.is_none() {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
-        match Session::open(pool, RolePack::yunxi(), Box::new(SplitMix64::new(seed))).await {
-            Ok(session) => *slot = Some(session),
-            Err(error) => {
-                warn!("surf: 打开 Postgres 会话失败，本条只在内存里做决定: {error}");
-                fallback_decide(msg);
-                return;
-            }
-        }
+    if let Err(error) = initialize_session(pool).await {
+        warn!("surf: 打开 Postgres 会话失败，本条只在内存里做决定: {error}");
+        fallback_decide(msg);
+        return;
     }
+    let mut slot = session_slot().lock().await;
     if !surf_tick_open() {
         return;
     }
@@ -255,9 +252,7 @@ async fn dispatch(bot: &std::sync::Arc<RuntimeBot>, msg: &InboundMessage) {
     session.host.cfg.instant_outbound = false;
     session.host.cfg.self_user_id = msg.self_id.to_string();
     session.host.cfg.self_display_name = RolePack::yunxi().name;
-    if let Some(count) = member_count {
-        session.host.cfg.member_count = count;
-    }
+    assign_member_count(&mut session.host.cfg, member_count);
     apply_owner_identity(
         &mut session.host.cfg,
         owner_qq.as_deref(),
@@ -361,6 +356,7 @@ struct DriveTurn {
     chain: bool,
     /// 游戏内自主决策回合（只给 `mc_bot_*` 动作、最多一个动作、不发 QQ）。
     tick: bool,
+    plan_run: Option<uuid::Uuid>,
 }
 
 /// 普通唤醒回合。返回这一轮有没有真的跑完（没抢到会话、tick 已关都算 false）。
@@ -371,6 +367,7 @@ pub(crate) async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: Stri
             key,
             prompt,
             chain: true,
+            plan_run: None,
             tick: false,
         },
         None,
@@ -534,6 +531,7 @@ pub(crate) async fn inject_tick(bot: Arc<RuntimeBot>, card: &str) -> TickDeliver
             key,
             prompt,
             chain: true,
+            plan_run: None,
             tick: true,
         };
         let _ = drive_chain(bot, turn, Some(tx)).await;
@@ -596,6 +594,13 @@ impl Drop for DriveSlot {
     }
 }
 
+const CHAIN_ROUNDS: usize = 4;
+
+fn hand_off_wakes(host: &mut surf::inbound::Host, chain: bool, round: usize, now: f64) -> bool {
+    host.release_deferred_wakes(now);
+    chain && round == CHAIN_ROUNDS
+}
+
 /// One wake, including a parked `qq_wait_for_messages`. `turn.chain` follows
 /// wakes that arrived while the agent held the session. Purpose outreach passes
 /// `false` so its receipt is settled before the next wake starts.
@@ -603,8 +608,7 @@ impl Drop for DriveSlot {
 /// `started` 在**抢到会话之后、模型调用之前**收到 `true`：tick 只需要知道
 /// 「这一轮有没有被接住」，不该等一次挖矿的几十秒。
 ///
-/// The session mutex is held only around host mutations and tool I/O. LLM
-/// completions run with the lock released so another conversation can ingest.
+/// 模型请求与工具的 OneBot 查询均在锁外等待。
 async fn drive_chain(
     bot: Arc<RuntimeBot>,
     turn: DriveTurn,
@@ -615,6 +619,7 @@ async fn drive_chain(
         mut prompt,
         chain,
         tick,
+        mut plan_run,
     } = turn;
     // 只有这一轮是游戏内决策；链上来的后续回合都是普通 QQ 唤醒。
     let mut turn_is_tick = tick;
@@ -635,11 +640,11 @@ async fn drive_chain(
         let _ = started.send(true);
     }
     let mut first = None;
-    for _ in 0..4 {
+    for round in 1..=CHAIN_ROUNDS {
         if !surf_tick_open() {
             return first;
         }
-        let mut prep = {
+        let (mut prep, token) = {
             let mut slot = session_slot().lock().await;
             let Some(session) = slot.as_mut() else {
                 return first;
@@ -695,17 +700,29 @@ async fn drive_chain(
             } else {
                 surf::agent::AgentOptions::default()
             };
-            let live =
+            let mut live =
                 surf::agent::begin_run(&mut session.host, &key, &prompt, &mut port, now, options)
                     .await;
+            if let Some(run) = plan_run.take() {
+                live.bind_plan(run);
+            }
             let (host, memory) = session.host_and_memory();
             let prep = surf::agent::prep_turn(host, memory, &mut port, live, now).await;
             if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
                 warn!("surf: agent 循环落库失败: {error}");
                 return first;
             }
-            prep
+            let token = session
+                .host
+                .conversations
+                .get(&key)?
+                .get("agentToken")
+                .as_str()?
+                .to_owned();
+            (prep, token)
         };
+        // 工具读请求可能多次让出会话。保留该批次端口，图片额度与已读结果都不能重置。
+        let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
         let finished = loop {
             match prep {
                 surf::agent::TurnPrep::Done(report) => {
@@ -717,6 +734,14 @@ async fn drive_chain(
                         report.stopped.clone().unwrap_or_else(|| "none".into())
                     );
                     break report;
+                }
+                surf::agent::TurnPrep::NeedQuery { query, live } => {
+                    let Some(next) =
+                        resume_after_query(&key, &token, &mut port, query, *live).await
+                    else {
+                        return first;
+                    };
+                    prep = next;
                 }
                 surf::agent::TurnPrep::Parked(park) => {
                     let waiter = arm_waiter(&park.key);
@@ -747,7 +772,7 @@ async fn drive_chain(
                         session.host.cfg.attach_inbound_images =
                             crate::config::get().server_config().supports_vision();
                         // On-demand tool fetches must not share the wake preload budget.
-                        let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
+                        port = KoviPort::new(Arc::clone(&bot)).for_tools();
                         let now = now_ms();
                         let (host, memory) = session.host_and_memory();
                         let prep =
@@ -774,7 +799,7 @@ async fn drive_chain(
                         session.host.cfg.attach_inbound_images =
                             crate::config::get().server_config().supports_vision();
                         // Tool image fetches get their own max_images_per_turn pool.
-                        let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
+                        port = KoviPort::new(Arc::clone(&bot)).for_tools();
                         let now = now_ms();
                         let (host, memory) = session.host_and_memory();
                         let prep = surf::agent::absorb_completion(
@@ -802,11 +827,18 @@ async fn drive_chain(
         // 主动开口/问候回合走 `chain=false`，以前在这里直接 break，于是那段时间
         // 收到的消息要等下一条消息才会被处理。
         let (next, others) = {
-            let mut slot = session_slot().lock().await;
-            let Some(session) = slot.as_mut() else {
+            let mut guard = session_slot().lock().await;
+            let Some(session) = guard.as_mut() else {
                 return first;
             };
-            session.host.release_deferred_wakes(now_ms());
+            if hand_off_wakes(&mut session.host, chain, round, now_ms()) {
+                // 达到上限只重新排期。先释放驱动槽，再由独立任务 pump，
+                // 这样同一会话的下一轮也有执行者。
+                drop(slot);
+                drop(guard);
+                spawn_due_wakes(Arc::clone(&bot), 0.0);
+                return first;
+            }
             if chain {
                 match session.pump(now_ms()).await {
                     Ok(reports) => {
@@ -863,6 +895,38 @@ async fn drive_chain(
     first
 }
 
+/// 不持有会话引用时等待 OneBot。重置、停用和撤销访问都能让迟到的结果失效。
+async fn resume_after_query<Q: QqPort>(
+    key: &str,
+    token: &str,
+    port: &mut Q,
+    query: qq_port::QqQuery,
+    live: surf::agent::LiveLoop,
+) -> Option<surf::agent::TurnPrep> {
+    let answer = port.query(query.clone()).await;
+    let mut slot = session_slot().lock().await;
+    let session = slot.as_mut()?;
+    if !surf_tick_open() {
+        return None;
+    }
+    apply_rollout(&mut session.host);
+    let state = session.host.conversations.get(key)?;
+    if !state.get("agentBusy").is_true()
+        || state.get("agentToken").as_str() != Some(token)
+        || !session.host.key_allowed(key)
+    {
+        return None;
+    }
+    port.tool_reads()?.insert(query, answer);
+    let (host, memory) = session.host_and_memory();
+    let prep = surf::agent::prep_turn(host, memory, port, live, now_ms()).await;
+    if let Err(error) = flush_prep_terminal(session, key, &prep).await {
+        warn!("surf: 查询后续落库失败: {error}");
+        return None;
+    }
+    Some(prep)
+}
+
 async fn flush_prep_terminal(
     session: &mut Session,
     key: &str,
@@ -871,7 +935,7 @@ async fn flush_prep_terminal(
     match prep {
         surf::agent::TurnPrep::Done(report) => session.flush_agent(&report.key).await,
         surf::agent::TurnPrep::Parked(park) => session.flush_agent(&park.key).await,
-        surf::agent::TurnPrep::NeedCompletion { .. } => {
+        surf::agent::TurnPrep::NeedQuery { .. } | surf::agent::TurnPrep::NeedCompletion { .. } => {
             // Persist agentBusy so a crash mid-completion still restores cleanly (#118).
             session.flush_agent(key).await
         }
@@ -1136,6 +1200,11 @@ pub(crate) async fn run_call_turn(
                         report.stopped.clone().unwrap_or_else(|| "none".into())
                     );
                     return Some(report.text);
+                }
+                // CallPort 没有开启工具查询缓存，通话只允许挂断。
+                surf::agent::TurnPrep::NeedQuery { .. } => {
+                    warn!("[qq_call] 电话回合意外请求 QQ 查询，停止本轮");
+                    return None;
                 }
                 surf::agent::TurnPrep::Parked(park) => {
                     // 电话里没有「等消息」这回事：把挂起的回合结束掉，别让通话静默。
@@ -1802,8 +1871,23 @@ async fn workshop_watch_once() {
     }
 }
 
-/// 工坊通知的唤醒提示。`key` 与 `token` 必须都给：工具鉴权两样都要，
-/// 少一个模型就只能猜，而猜出来的 key 会被 `key_allowed` 拒掉。
+/// 启动、首条入站和后台共用。全部状态恢复成功后才发布会话。
+pub(crate) async fn initialize_session(pool: sqlx_postgres::PgPool) -> anyhow::Result<()> {
+    let mut slot = session_slot().lock().await;
+    if slot.is_none() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+        let mut session =
+            Session::open(pool, RolePack::yunxi(), Box::new(SplitMix64::new(seed))).await?;
+        let runtime = surf::pg::spark::load(session.pool()).await?;
+        session.save_plans().await?;
+        surf::spark::replace_runtime(runtime);
+        *slot = Some(session);
+    }
+    Ok(())
+}
+
 async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
     let Some(pool) = crate::yunxi::database::pool() else {
         return false;
@@ -1815,26 +1899,11 @@ async fn ensure_session(bot: &Arc<RuntimeBot>) -> bool {
         Some(owner) => owner_display_name(bot, owner, None).await,
         None => None,
     };
-    let mut slot = session_slot().lock().await;
-    if slot.is_none() {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |elapsed| elapsed.as_nanos() as u64);
-        match Session::open(pool, RolePack::yunxi(), Box::new(SplitMix64::new(seed))).await {
-            Ok(session) => {
-                // 续火花的运行状态存在 PG 里：重启后芸汐仍然知道今天发没发。
-                match surf::pg::spark::load(session.pool()).await {
-                    Ok(runtime) => surf::spark::replace_runtime(runtime),
-                    Err(error) => warn!("surf: 续火花状态读取失败，按空状态继续: {error}"),
-                }
-                *slot = Some(session)
-            }
-            Err(error) => {
-                warn!("surf: 后台循环打不开 Postgres 会话: {error}");
-                return false;
-            }
-        }
+    if let Err(error) = initialize_session(pool).await {
+        warn!("surf: 后台循环打不开 Postgres 会话: {error}");
+        return false;
     }
+    let mut slot = session_slot().lock().await;
     let session = slot.as_mut().expect("session");
     apply_rollout(&mut session.host);
     session.host.cfg.deliver_outbound = true;
@@ -1963,9 +2032,9 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         }
     }
     if session_self_id().await.is_empty()
-        && let Ok(info) = bot.get_login_info().await
-        && info.status == "ok"
-        && let Some(id) = json_user_id(&info.data)
+        && let Ok(info) =
+            crate::surf_agent::raw_api(&bot, "get_login_info", serde_json::json!({})).await
+        && let Some(id) = json_user_id(&info)
     {
         let mut slot = session_slot().lock().await;
         if let Some(session) = slot.as_mut()
@@ -2012,6 +2081,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             key,
             prompt,
             chain: false,
+            plan_run: None,
             tick: false,
         };
         let report = drive_chain(Arc::clone(&bot), turn, None).await;
@@ -2056,6 +2126,16 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             Some(ReminderEffect::Fired { .. } | ReminderEffect::Cancelled { .. }) => {}
         }
     }
+    // 上一进程可能已经收到了完成回执。只补验证，绝不再启动一次执行回合。
+    notify_interrupted_plans(&bot).await;
+    let pending = {
+        let slot = session_slot().lock().await;
+        slot.as_ref()
+            .and_then(|s| pending_verification(&s.host.plans))
+    };
+    if let Some((id, run)) = pending {
+        finish_plan_turn(&id, run).await;
+    }
     // —— 她自己排的事（`surf_plans`）：到点标记 running、放锁叫醒、回来落账。
     // 验证命令在她的 Ubuntu 上跑（workshopd），所以那一步也在锁外。
     let plan_wake = {
@@ -2080,22 +2160,24 @@ async fn background_once(bot: Arc<RuntimeBot>) {
                     // 会话还没从库里载入：这条留着下一拍再叫，别新建空白状态。
                     None
                 } else {
-                    surf::plan::mark_running(&mut session.host.plans[index], now);
+                    let run = surf::plan::mark_running(&mut session.host.plans[index], now);
                     session.host.plans_dirty = true;
                     let plan_id = session.host.plans[index].get("id").to_string_or_empty();
                     let prompt = surf::plan::wake_prompt(&session.host.plans[index], &token);
-                    if let Err(error) = session.flush_conversation(&key).await {
-                        warn!("surf: 安排会话落库失败: {error}");
+                    match session.save_plans().await {
+                        Ok(()) => Some((key, plan_id, prompt, run)),
+                        Err(error) => {
+                            warn!("surf: 安排未能持久化，暂不执行: {error}");
+                            surf::plan::settle_not_started(&mut session.host.plans[index], now);
+                            session.host.plans_dirty = true;
+                            None
+                        }
                     }
-                    if let Err(error) = session.save_background().await {
-                        warn!("surf: 安排状态落库失败: {error}");
-                    }
-                    Some((key, plan_id, prompt))
                 }
             }
         }
     };
-    if let Some((key, plan_id, prompt)) = plan_wake {
+    if let Some((key, plan_id, prompt, run)) = plan_wake {
         info!("[plans] waking {key} for {plan_id}");
         let plan_key = key.clone();
         let started_at = now_ms();
@@ -2103,6 +2185,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             key,
             prompt,
             chain: false,
+            plan_run: Some(run),
             tick: false,
         };
         // `drive_chain` 拿不到回合（会话正忙 / tick 关掉）时返回 None 且不会
@@ -2112,7 +2195,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         let _ = drive_chain(Arc::clone(&bot), turn, Some(started_tx)).await;
         let started = started_rx.await.unwrap_or(false);
         if started {
-            finish_plan_turn(&plan_id).await;
+            finish_plan_turn(&plan_id, run).await;
             // 自查回合不该再向主人汇报；万一模型还是发了，也算一次主动私聊，
             // 走同一条退避。
             {
@@ -2133,10 +2216,12 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             let mut slot = session_slot().lock().await;
             if let Some(session) = slot.as_mut()
                 && let Some(index) = surf::plan::find(&session.host.plans, &plan_id)
+                && surf::plan::status_of(&session.host.plans[index]) == surf::plan::STATUS_RUNNING
+                && surf::plan::run_id(&session.host.plans[index]) == Some(run)
             {
                 surf::plan::settle_not_started(&mut session.host.plans[index], now_ms());
                 session.host.plans_dirty = true;
-                if let Err(error) = session.save_background().await {
+                if let Err(error) = session.save_plans().await {
                     warn!("surf: 安排退回落库失败: {error}");
                 }
             }
@@ -2302,6 +2387,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             key: greeting.key,
             prompt: greeting.prompt,
             chain: false,
+            plan_run: None,
             tick: false,
         };
         let report = drive_chain(Arc::clone(&bot), turn, None).await;
@@ -2347,13 +2433,92 @@ enum SparkRound {
     Failed(String),
 }
 
-/// 到点就跑一轮：查登录态 → 让模型（或模板）逐目标写一句 → 发给 sidecar。
-///
-/// 不在会话锁里做 HTTP：浏览器开关标签页是分钟级的，占着锁会把整个群的
-/// 入站堵住。报告在往返结束之后单独投递。
-/// 一个 `plans` 回合结束后的落账：没回执 → 重试；说做完了 → 跑验证命令，
-/// 退出码 0 才算完。验证在她的 Ubuntu 上跑，所以必须在锁外执行。
-async fn finish_plan_turn(plan_id: &str) {
+fn pending_verification(plans: &[Val]) -> Option<(String, uuid::Uuid)> {
+    plans
+        .iter()
+        .filter(|plan| surf::plan::status_of(plan) == surf::plan::STATUS_VERIFYING)
+        .find_map(|plan| {
+            Some((
+                plan.get("id").to_string_or_empty(),
+                surf::plan::run_id(plan)?,
+            ))
+        })
+}
+
+fn needs_interruption_notice(plan: &Val) -> bool {
+    surf::plan::status_of(plan) == surf::plan::STATUS_BLOCKED
+        && plan.get("payload").get("interruptedNotice").is_true()
+}
+
+/// 已停下的任务只通知主人。发送失败保留标记，成功后才确认本批记录。
+async fn notify_interrupted_plans(bot: &RuntimeBot) {
+    let Ok(admin) = bot.get_main_admin() else {
+        return;
+    };
+    if !surf_tick_open() {
+        return;
+    }
+    deliver_interruption_notice(async |message| {
+        crate::surf_agent::raw_api(
+            bot,
+            "send_private_msg",
+            serde_json::json!({"user_id":admin,"message":[{"type":"text","data":{"text":message}}]}),
+        )
+        .await
+        .map(|_| ())
+    })
+    .await;
+}
+
+async fn deliver_interruption_notice(send: impl AsyncFnOnce(String) -> Result<(), String>) {
+    let notices = {
+        let slot = session_slot().lock().await;
+        let Some(session) = slot.as_ref() else { return };
+        session
+            .host
+            .plans
+            .iter()
+            .filter(|plan| needs_interruption_notice(plan))
+            .map(|plan| {
+                (
+                    plan.get("id").to_string_or_empty(),
+                    plan.get("title").to_string_or_empty(),
+                )
+            })
+            .take(8)
+            .collect::<Vec<_>>()
+    };
+    if notices.is_empty() {
+        return;
+    }
+    let mut message = String::from(
+        "以下任务的执行结果待核对，已停止自动重试。请先确认实际执行结果，再决定是否重新安排。",
+    );
+    for (id, title) in &notices {
+        message.push_str(&format!("\n• {title}（{id}）"));
+    }
+    if let Err(error) = send(message).await {
+        warn!("[plans] 待核对通知发送失败: {error}");
+        return;
+    }
+    let mut slot = session_slot().lock().await;
+    let Some(session) = slot.as_mut() else { return };
+    for (id, _) in notices {
+        if let Some(index) = surf::plan::find(&session.host.plans, &id) {
+            let plan = &mut session.host.plans[index];
+            let mut payload = plan.get("payload").clone();
+            payload.remove("interruptedNotice");
+            plan.set("payload", payload);
+            session.host.plans_dirty = true;
+        }
+    }
+    if let Err(error) = session.save_plans().await {
+        warn!("[plans] 待核对通知回执写入失败: {error}");
+    }
+}
+
+/// 处理执行回执。验证在锁外运行，只能结算原执行实例。
+async fn finish_plan_turn(plan_id: &str, run: uuid::Uuid) {
     let pending_verify = {
         let mut slot = session_slot().lock().await;
         let Some(session) = slot.as_mut() else {
@@ -2363,9 +2528,12 @@ async fn finish_plan_turn(plan_id: &str) {
         let Some(index) = surf::plan::find(&session.host.plans, plan_id) else {
             return;
         };
+        if surf::plan::run_id(&session.host.plans[index]) != Some(run) {
+            return;
+        }
         let status = surf::plan::status_of(&session.host.plans[index]).to_string();
         let mut verify_for_run = None;
-        if status == surf::plan::STATUS_DONE {
+        if status == surf::plan::STATUS_VERIFYING {
             let verify = session.host.plans[index]
                 .get("verify")
                 .to_string_or_empty()
@@ -2392,62 +2560,48 @@ async fn finish_plan_turn(plan_id: &str) {
             }
         }
         if session.host.plans_dirty
-            && let Err(error) = session.save_background().await
+            && let Err(error) = session.save_plans().await
         {
             warn!("surf: 安排落账失败: {error}");
+            return;
         }
         verify_for_run
     };
     let Some((command, session_id)) = pending_verify else {
         return;
     };
-    let (session_id, result) = match surf::plan::run_verify(command, session_id, 300).await {
-        Ok(value) => value,
-        Err(error) => {
-            warn!("[plans] {plan_id} 验证跑不了: {error}");
-            let mut slot = session_slot().lock().await;
-            let Some(session) = slot.as_mut() else {
-                return;
-            };
-            if let Some(index) = surf::plan::find(&session.host.plans, plan_id) {
-                surf::plan::settle_verify(
-                    &mut session.host.plans[index],
-                    now_ms(),
-                    false,
-                    &format!("验证跑不了：{error}"),
-                );
-                session.host.plans_dirty = true;
-            }
-            if let Err(error) = session.save_background().await {
-                warn!("surf: 验证结果落库失败: {error}");
-            }
-            return;
-        }
-    };
+    let verification = surf::plan::run_verify(command, session_id, 300).await;
     let mut slot = session_slot().lock().await;
-    let Some(session) = slot.as_mut() else {
+    let Some(session) = slot.as_mut() else { return };
+    let Some(index) = surf::plan::find(&session.host.plans, plan_id) else {
         return;
     };
-    session.host.plan_verify_session = session_id;
-    if let Some(index) = surf::plan::find(&session.host.plans, plan_id) {
-        let outcome = surf::plan::settle_verify(
-            &mut session.host.plans[index],
-            now_ms(),
-            result.ok,
-            &result.output,
-        );
-        session.host.plans_dirty = true;
-        info!(
-            "[plans] {plan_id} 验证{}（exit={}）：{outcome:?}",
-            if result.ok { "通过" } else { "没通过" },
-            result.exit_code
-        );
+    let plan = &mut session.host.plans[index];
+    if surf::plan::status_of(plan) != surf::plan::STATUS_VERIFYING
+        || surf::plan::run_id(plan) != Some(run)
+    {
+        // 这期间可能已经被取消或重新安排。
+        return;
     }
-    if let Err(error) = session.save_background().await {
+    let (ok, output) = match verification {
+        Ok((session_id, result)) => {
+            session.host.plan_verify_session = session_id;
+            (result.ok, result.output)
+        }
+        Err(error) => {
+            warn!("[plans] {plan_id} 验证跑不了: {error}");
+            (false, format!("验证跑不了：{error}"))
+        }
+    };
+    let outcome = surf::plan::settle_verify(plan, now_ms(), ok, &output);
+    session.host.plans_dirty = true;
+    info!("[plans] {plan_id} 验证结果 {outcome:?}");
+    if let Err(error) = session.save_plans().await {
         warn!("surf: 验证结果落库失败: {error}");
     }
 }
 
+/// 续火花的模型和浏览器请求都在会话锁外完成。
 async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
     let cfg = crate::config::get().douyin_spark().clone();
     if !cfg.enabled() {
@@ -2527,22 +2681,14 @@ async fn maybe_run_spark(bot: Arc<RuntimeBot>) {
             Vec::new(),
         )
     });
-    let succeeded = matches!(&outcome, SparkRound::Sent(report) if report.failed() == 0);
-    let failure = match &outcome {
-        SparkRound::Sent(_) => None,
-        SparkRound::LoginExpired => Some(surf::spark::RoundFailure::LoginExpired),
-        SparkRound::NothingToSend => Some(surf::spark::RoundFailure::NothingToSend),
-        SparkRound::Failed(_) => Some(surf::spark::RoundFailure::Transient),
-    };
+    let failure = spark_failure(&outcome);
+    let succeeded = failure.is_none();
     let retrying = plan.mode == surf::spark::SparkMode::Retry;
     with_spark_state(|state| {
         state.running = false;
-        if succeeded {
+        let Some(failure) = failure else {
             state.sent_date = date.clone();
             state.retry_at = 0.0;
-            return;
-        }
-        let Some(failure) = failure else {
             return;
         };
         match surf::spark::after_failure(
@@ -2813,6 +2959,16 @@ enum SparkDelivery {
     Silent,
 }
 
+fn spark_failure(outcome: &SparkRound) -> Option<surf::spark::RoundFailure> {
+    use surf::spark::RoundFailure;
+    match outcome {
+        SparkRound::Sent(report) if report.failed() == 0 && !report.results.is_empty() => None,
+        SparkRound::Sent(_) | SparkRound::Failed(_) => Some(RoundFailure::Transient),
+        SparkRound::LoginExpired => Some(RoundFailure::LoginExpired),
+        SparkRound::NothingToSend => Some(RoundFailure::NothingToSend),
+    }
+}
+
 fn spark_delivery(outcome: &SparkRound) -> SparkDelivery {
     match outcome {
         SparkRound::LoginExpired => SparkDelivery::LoginQr,
@@ -3006,6 +3162,339 @@ mod tests {
 
     use super::DriveSlot;
     use surf::js::Val;
+
+    async fn with_session_schema(
+        test: impl AsyncFnOnce(sqlx_postgres::PgPool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use sqlx_core::query::query;
+        use sqlx_postgres::{PgConnectOptions, PgPoolOptions};
+        static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = EXCLUSIVE.lock().await;
+        let options = std::env::var("DATABASE_URL")?.parse::<PgConnectOptions>()?;
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        let schema = format!("startup_{}", uuid::Uuid::new_v4().simple());
+        query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await?;
+        surf::pg::migrate(&pool).await?;
+        let result = test(pool.clone()).await;
+        super::session_slot().lock().await.take();
+        surf::spark::replace_runtime(Default::default());
+        pool.close().await;
+        query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await?;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    async fn startup_recovers_spark_and_pending_plan_work_once() -> anyhow::Result<()> {
+        with_session_schema(check_startup).await
+    }
+
+    async fn check_startup(pool: sqlx_postgres::PgPool) -> anyhow::Result<()> {
+        use surf::{pg, plan, spark};
+        pg::spark::store(
+            &pool,
+            &spark::SparkRuntime {
+                sent_date: "2026-12-01".into(),
+                retry_at: 1234.,
+                login_offered_at: 5678.,
+                running: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let now = super::now_ms();
+        let mut plans = plan::checkin_rows("private:7", now);
+        plan::mark_running(&mut plans[0], now);
+        for id in ["interrupted", "submitted"] {
+            let mut row = plan::build_row(
+                &Val::obj()
+                    .with("title", id)
+                    .with("goal", id)
+                    .with("dueInMinutes", 1.0)
+                    .with("verify", "true"),
+                "private:7",
+                now,
+            )
+            .expect("task");
+            row.set("id", Val::str(id));
+            let run = plan::mark_running(&mut row, now);
+            if id == "submitted" {
+                assert!(plan::done(&mut row, run, now, "ok"));
+            }
+            plans.push(row);
+        }
+        pg::plan::store(&pool, &plans).await?;
+        super::initialize_session(pool.clone()).await?;
+        let state = spark::runtime_snapshot();
+        assert_eq!(state.sent_date, "2026-12-01");
+        assert_eq!(
+            (state.retry_at, state.login_offered_at, state.running),
+            (1234., 5678., false)
+        );
+        spark::with_runtime(|s| s.retry_at = 8765.);
+        super::initialize_session(pool.clone()).await?;
+        assert_eq!(
+            spark::runtime_snapshot().retry_at,
+            8765.,
+            "第二个入口不覆盖进程状态"
+        );
+        let rows = pg::plan::load(&pool).await?;
+        let row = |id| &rows[plan::find(&rows, id).unwrap()];
+        assert_eq!(plan::status_of(row("checkin-1030")), plan::STATUS_PLANNED);
+        assert!(row("checkin-1030").get("dueAt").to_number() > now);
+        assert_eq!(plan::status_of(row("interrupted")), plan::STATUS_BLOCKED);
+        assert!(super::needs_interruption_notice(row("interrupted")));
+        assert!(!super::needs_interruption_notice(row("submitted")));
+        assert_eq!(
+            super::pending_verification(&rows),
+            Some(("submitted".into(), plan::run_id(row("submitted")).unwrap()))
+        );
+        assert!(plan::next_task(&rows, now, &plan::Limits::default()).is_none());
+        super::deliver_interruption_notice(async |message| {
+            assert!(message.contains("interrupted") && !message.contains("submitted"));
+            assert!(super::session_slot().try_lock().is_ok(), "不能持锁等通知");
+            Err("离线".into())
+        })
+        .await;
+        let mut delivered = 0;
+        super::deliver_interruption_notice(async |_| {
+            delivered += 1;
+            Ok(())
+        })
+        .await;
+        assert_eq!(delivered, 1);
+        super::session_slot().lock().await.take();
+        super::initialize_session(pool.clone()).await?;
+        super::deliver_interruption_notice(async |_| panic!("成功确认的通知不应重发")).await;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn stalled_member_query_allows_other_groups_and_rejects_stale_turns() -> anyhow::Result<()> {
+        let _guard = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let cfg = crate::config::validate_candidate("[surf]\nstage = \"full\"\n")?;
+        crate::config::install(cfg)?;
+        let result =
+            tokio::runtime::Runtime::new()?.block_on(with_session_schema(check_tool_query));
+        crate::config::install(previous)?;
+        result
+    }
+
+    async fn check_tool_query(pool: sqlx_postgres::PgPool) -> anyhow::Result<()> {
+        use surf::agent::{self, Completion, ToolCall, TurnPrep};
+        use surf::qq_port::{BoxFuture, QqAnswer, QqPort, QqQuery, ToolReads};
+        use tokio::{sync::mpsc, time::Duration};
+
+        struct SilentPort {
+            queue: mpsc::Sender<kovi::types::ApiAndOneshot>,
+            reads: ToolReads,
+        }
+        impl QqPort for SilentPort {
+            fn tool_reads(&mut self) -> Option<&mut ToolReads> {
+                Some(&mut self.reads)
+            }
+
+            fn query(&mut self, query: QqQuery) -> BoxFuture<'_, QqAnswer> {
+                Box::pin(crate::surf_agent::query_onebot(
+                    &self.queue,
+                    query,
+                    Duration::from_millis(200),
+                ))
+            }
+        }
+
+        super::initialize_session(pool).await?;
+        let key = "group:42";
+        for reset in [false, true] {
+            let (queue, mut receiver) = mpsc::channel(1);
+            let mut port = SilentPort {
+                queue,
+                reads: ToolReads::default(),
+            };
+            let (token, prep) = {
+                let mut slot = super::session_slot().lock().await;
+                let session = slot.as_mut().unwrap();
+                let (host, memory) = session.host_and_memory();
+                super::apply_rollout(host);
+                let state = surf::social::new_conversation(&host.pack);
+                let token = state.get("agentToken").to_string_or_empty();
+                host.conversations.insert(key.into(), state);
+                let now = super::now_ms();
+                let live =
+                    agent::begin_run(host, key, "wake", &mut port, now, Default::default()).await;
+                let call = ToolCall {
+                    name: "qq_send_poke".into(),
+                    id: "poke".into(),
+                    arguments: serde_json::json!({"key":key,"token":token,"targetUserId":"9"}),
+                };
+                let completion = Completion {
+                    content: String::new(),
+                    tool_calls: vec![call],
+                    finish_reason: None,
+                    usage: None,
+                    model: "test".into(),
+                };
+                let prep =
+                    agent::absorb_completion(host, memory, &mut port, live, Ok(completion), now)
+                        .await;
+                (token, prep)
+            };
+            let TurnPrep::NeedQuery { query, live } = prep else {
+                panic!("未让出群成员查询")
+            };
+            let resume = super::resume_after_query(key, &token, &mut port, query, *live);
+            let ingest = async {
+                // 桥接层一直持有回包通道。检查群 B 在 A 的超时之前就能取到锁。
+                let (request, reply) = receiver.recv().await.unwrap();
+                assert_eq!(request.action, "get_group_member_list");
+                let mut slot = super::session_slot().try_lock().expect("群 A 不应阻塞群 B");
+                let session = slot.as_mut().unwrap();
+                if reset {
+                    session
+                        .host
+                        .conversations
+                        .get_mut(key)
+                        .unwrap()
+                        .set("agentToken", Val::str("new-token"));
+                }
+                let inbound = super::InboundMessage {
+                    kind: super::Kind::Group,
+                    conversation_id: 43,
+                    user_id: 7,
+                    self_id: 100,
+                    message_id: if reset { 2 } else { 1 },
+                    display_name: "甲".into(),
+                    plain: "群 B".into(),
+                    segments: Val::Arr(vec![]),
+                    is_owner: false,
+                    quote_target_is_self: false,
+                    sender_blocked: false,
+                };
+                session.handle(&inbound, super::now_ms()).await.unwrap();
+                assert!(session.host.conversations.contains_key("group:43"));
+                reply.unwrap()
+            };
+            let (prep, reply) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(resume, ingest)
+            })
+            .await?;
+            assert!(reply.is_closed());
+            if reset {
+                assert!(prep.is_none(), "重置前的查询结果不应交还模型");
+            } else {
+                let Some(TurnPrep::NeedCompletion { request, .. }) = prep else {
+                    panic!("工具超时后应把错误带回模型");
+                };
+                assert!(request.messages.last().unwrap().content.contains("超时"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn final_chain_round_hands_off_the_fifth_wake() {
+        use surf::inbound::{Host, HostCfg};
+        let pack = super::RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.owner_qq = "10001".into();
+        cfg.rollout = surf::rollout::RolloutStage::Full;
+        let key = "private:10001";
+        let other = "group:54231";
+        let mut host = Host::new(pack, cfg, Box::new(super::SplitMix64::new(17)));
+        for id in [key, other] {
+            host.conversations
+                .insert(id.into(), surf::social::new_conversation(&host.pack));
+        }
+        let mut now = 1_793_000_000_000.0;
+        let mut slot = DriveSlot::acquire(key).unwrap();
+        // 起始回合在私聊。接着切群、回到私聊、同会话再接一次。
+        for (round, id) in [(1, other), (2, key), (3, key)] {
+            host.requeue_wake(id, "atMention");
+            assert!(!super::hand_off_wakes(&mut host, true, round, now));
+            let reports = host.pump(now);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].key, id);
+            assert!(reports[0].prompt.is_some(), "{:?}", reports[0].decision);
+            assert!(slot.switch(id));
+            now += 180_000.0;
+        }
+
+        // 第四轮同时收到私聊和群消息。由下一条链消费，原驱动槽也可重新取得。
+        for id in [key, other] {
+            host.requeue_wake(id, "atMention");
+        }
+        assert!(super::hand_off_wakes(&mut host, true, 4, now));
+        drop(slot);
+        let _next = DriveSlot::acquire(key).unwrap();
+        let reports = host.pump(now);
+        assert_eq!(reports.len(), 2);
+        for id in [key, other] {
+            assert!(reports.iter().any(|r| r.key == id && r.prompt.is_some()));
+        }
+        assert!(host.pump(now).is_empty());
+        assert!(!super::hand_off_wakes(
+            &mut host,
+            false,
+            super::CHAIN_ROUNDS,
+            now
+        ));
+    }
+
+    #[test]
+    fn a_missing_count_does_not_inherit_another_groups_size() {
+        let mut cfg = surf::inbound::HostCfg::from_pack(&super::RolePack::yunxi());
+        super::assign_member_count(&mut cfg, Some(300.));
+        assert_eq!(cfg.member_count, 300.);
+        super::assign_member_count(&mut cfg, None);
+        assert_eq!(cfg.member_count, 0.);
+    }
+
+    #[test]
+    fn failed_spark_targets_retry_once_even_when_http_succeeded() {
+        use surf::spark::{
+            AfterFailure, RoundFailure, SparkSendReport, SparkTargetResult, after_failure,
+        };
+        let outcome = |oks: &[bool]| {
+            super::SparkRound::Sent(SparkSendReport {
+                results: oks
+                    .iter()
+                    .map(|ok| SparkTargetResult {
+                        ok: *ok,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(super::spark_failure(&outcome(&[true])), None);
+        for group in [&[false][..], &[false, true], &[]] {
+            let failure = super::spark_failure(&outcome(group)).unwrap();
+            assert_eq!(failure, RoundFailure::Transient);
+            let now = 1_793_000_000_000.0;
+            let retry = now + 600_000.;
+            assert_eq!(
+                after_failure(failure, false, now, 600_000., 0.),
+                AfterFailure::RetryAt(retry)
+            );
+            assert!(matches!(
+                after_failure(failure, true, retry, 600_000., retry),
+                AfterFailure::Done { .. }
+            ));
+        }
+    }
 
     #[test]
     fn drive_slot_blocks_the_same_conversation_until_dropped() {

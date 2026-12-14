@@ -102,6 +102,7 @@ impl Session {
         }
         host.group_speakers = load_group_speakers(&pool).await?;
         host.plans = super::plan::load(&pool).await?;
+        host.plans_dirty = crate::plan::recover_interrupted(&mut host.plans, now);
         host.greeting_sent_date = load_greeting_date(&pool).await?;
         host.schedules = crate::schedule::book_from_rows(&host.plans);
         // 自查窗口是宿主投的固定骨架：缺了就补，已有的保留原状态。

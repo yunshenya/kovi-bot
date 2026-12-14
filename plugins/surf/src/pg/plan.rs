@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 她自己的一份安排（`surf_plans`）。
 //!
-//! 行数很少（上限 [`crate::plan::MAX_ACTIVE`] 条在跑，其余是历史），一次全量读
-//! 比按状态拼查询简单；`updated_at` 倒序截断到 1000 行，旧历史留在库里不加载。
+//! 所有未结束的安排和日程覆盖都要恢复。只有终态历史限制为最近 1000 条。
 //!
 //! 读坏一行只告警、跳过：一条脏数据不该让整个后台 tick 起不来。
 
@@ -31,6 +30,7 @@ fn known_status(status: &str) -> bool {
         status,
         plan::STATUS_PLANNED
             | plan::STATUS_RUNNING
+            | plan::STATUS_VERIFYING
             | plan::STATUS_DONE
             | plan::STATUS_FAILED
             | plan::STATUS_BLOCKED
@@ -40,8 +40,24 @@ fn known_status(status: &str) -> bool {
 }
 
 pub async fn load(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
-    let sql = format!("SELECT {COLUMNS} FROM surf_plans ORDER BY updated_at DESC LIMIT 1000");
-    let rows = sqlx_core::query::query(&sql).fetch_all(pool).await?;
+    let sql = format!(
+        "SELECT {COLUMNS} FROM surf_plans WHERE kind = $1 OR status <> ALL($2)
+         UNION ALL
+         (SELECT {COLUMNS} FROM surf_plans WHERE kind <> $1 AND status = ANY($2)
+          ORDER BY updated_at DESC, id LIMIT 1000)
+         ORDER BY updated_at DESC, id"
+    );
+    let rows = sqlx_core::query::query(&sql)
+        .bind(plan::KIND_ROUTINE)
+        .bind(
+            &[
+                plan::STATUS_DONE,
+                plan::STATUS_CANCELLED,
+                plan::STATUS_FAILED,
+            ][..],
+        )
+        .fetch_all(pool)
+        .await?;
     let mut plans = Vec::with_capacity(rows.len());
     for row in rows {
         let status: String = row.try_get("status")?;
@@ -90,6 +106,8 @@ pub async fn load(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
 }
 
 pub async fn store(pool: &PgPool, plans: &[Val]) -> Result<(), sqlx_core::Error> {
+    // 调度器只在整批落库后才执行。后面的行写失败时，不能单独留下 running。
+    let mut tx = pool.begin().await?;
     for plan in plans {
         let id = plan.get("id").to_string_or_empty();
         if id.is_empty() {
@@ -142,10 +160,10 @@ pub async fn store(pool: &PgPool, plans: &[Val]) -> Result<(), sqlx_core::Error>
         .bind(updated)
         .bind(started)
         .bind(finished)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
 #[cfg(test)]

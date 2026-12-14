@@ -8,6 +8,7 @@ mod common;
 use surf::persona::RolePack;
 use surf::pg;
 use surf::pg::session::Session;
+use surf::plan;
 use surf::rng::SeqRng;
 use surf::schedule::{GREETING_TASK, SPARK_TASK, ScheduleBook};
 
@@ -19,6 +20,141 @@ async fn open(pool: &sqlx_postgres::PgPool) -> Session {
     )
     .await
     .expect("open")
+}
+
+#[tokio::test]
+async fn plan_batch_rolls_back_a_running_claim_on_later_failure() {
+    let Some(db) = common::test_db("plan_tx").await else {
+        return;
+    };
+    pg::migrate(&db.pool).await.unwrap();
+    let now = 1_793_000_000_000.0;
+    let mut rows = plan::checkin_rows("private:7", now);
+    pg::plan::store(&db.pool, &rows).await.unwrap();
+    sqlx_core::query::query(
+        "ALTER TABLE surf_plans ADD CONSTRAINT plan_test_fault
+         CHECK (id <> 'checkin-1530' OR status <> 'running')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let run = plan::mark_running(&mut rows[0], now);
+    plan::mark_running(&mut rows[1], now);
+    let error = pg::plan::store(&db.pool, &rows).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().constraint(),
+        Some("plan_test_fault")
+    );
+    let saved = pg::plan::load(&db.pool).await.unwrap();
+    let first = &saved[plan::find(&saved, "checkin-1030").unwrap()];
+    assert_eq!(plan::status_of(first), plan::STATUS_PLANNED);
+    assert_eq!(plan::run_id(first), None);
+    assert_eq!(first.get("attempts").to_number(), 0.);
+
+    sqlx_core::query::query("ALTER TABLE surf_plans DROP CONSTRAINT plan_test_fault")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    pg::plan::store(&db.pool, &rows).await.unwrap();
+    let saved = pg::plan::load(&db.pool).await.unwrap();
+    assert_eq!(
+        plan::run_id(&saved[plan::find(&saved, "checkin-1030").unwrap()]),
+        Some(run)
+    );
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn broken_verifications_require_review_without_replaying_or_blocking_valid_receipts() {
+    let Some(db) = common::test_db("broken_verify").await else {
+        return;
+    };
+    pg::migrate(&db.pool).await.unwrap();
+    let run = uuid::Uuid::new_v4();
+    sqlx_core::query::query(
+        "INSERT INTO surf_plans (id,key,title,goal,due_at,status,verify,payload)
+         SELECT id,'private:7',id,id,now(),status,verify,payload FROM (VALUES
+           ('bad-json', 'running', 'true', 'null'::jsonb),
+           ('missing-id', 'verifying', 'true', '[]'::jsonb),
+           ('bad-id', 'verifying', 'true', jsonb_build_object('runId', 'bad')),
+           ('blank', 'verifying', '  ', jsonb_build_object('runId', $1::text)),
+           ('valid', 'verifying', 'true', jsonb_build_object('runId', $2::text)),
+           ('legacy', 'done', '', '{}'::jsonb)
+         ) AS cases(id,status,verify,payload)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(run.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut session = open(&db.pool).await;
+    assert!(session.host.plans_dirty);
+    session.save_background().await.unwrap();
+    drop(session);
+    let saved = pg::plan::load(&db.pool).await.unwrap();
+    let row = |id| &saved[plan::find(&saved, id).unwrap()];
+    for id in ["bad-json", "missing-id", "bad-id", "blank"] {
+        assert_eq!(plan::status_of(row(id)), plan::STATUS_BLOCKED, "{id}");
+        assert!(
+            row(id).get("payload").get("interruptedNotice").is_true(),
+            "{id}"
+        );
+        assert!(
+            row(id)
+                .get("lastError")
+                .to_string_or_empty()
+                .contains("核对")
+        );
+    }
+    assert_eq!(plan::status_of(row("legacy")), plan::STATUS_DONE);
+    assert_eq!(plan::status_of(row("valid")), plan::STATUS_VERIFYING);
+    assert_eq!(plan::run_id(row("valid")), Some(run));
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn finished_history_cannot_hide_a_live_reminder() {
+    let Some(db) = common::test_db("history_limit").await else {
+        return;
+    };
+    let now = 1_793_000_000_000.0;
+    let mut s = open(&db.pool).await;
+    let reminder = surf::plan::build_reminder("private:7", "记得看书", now + 60_000., now).unwrap();
+    s.host.cfg.owner_qq = "7".into();
+    let paused = now + 86_400_000.;
+    s.host.schedules.set_pause_until(GREETING_TASK, paused);
+    s.host.schedules_dirty = true;
+    s.host.plans.push(reminder);
+    s.host.plans_dirty = true;
+    s.save_background().await.unwrap();
+    drop(s);
+    for count in [999_i32, 1000, 1001] {
+        sqlx_core::query::query(
+            "INSERT INTO surf_plans (id,key,kind,title,goal,due_at,status,updated_at)
+             SELECT 'finished-'||i, 'private:7', 'reminder', 'finished', 'finished',
+                    due_at, 'done', (SELECT max(updated_at) FROM surf_plans) + INTERVAL '1 day'
+             FROM surf_plans CROSS JOIN generate_series($1,$2) i
+             WHERE kind='reminder' AND status='planned'",
+        )
+        .bind(if count == 999 { 1 } else { count })
+        .bind(count)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let s = open(&db.pool).await;
+        let i = plan::next_reminder(&s.host.plans, now + 61_000.).expect("旧提醒仍在");
+        assert_eq!(s.host.plans[i].get("goal").as_str(), Some("记得看书"));
+        assert_eq!(s.host.schedules.paused_until(GREETING_TASK), paused);
+        assert_eq!(
+            s.host
+                .plans
+                .iter()
+                .filter(|row| plan::status_of(row) == plan::STATUS_DONE)
+                .count(),
+            (count as usize).min(1000)
+        );
+    }
+    db.drop_schema().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

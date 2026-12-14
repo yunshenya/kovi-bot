@@ -23,7 +23,7 @@ pub struct ImageBytes {
 /// is spent. Wake attachment stops; it does not keep asking.
 pub const IMAGE_BUDGET_ERROR: &str = "超过当前模型的单轮图片张数上限，其余图片只保留元数据";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum QqQuery {
     GetMsg {
         message_id: i64,
@@ -150,8 +150,37 @@ pub enum QqAnswer {
     Error(String),
 }
 
+/// 一条工具调用的读结果。恢复时重新校验会话令牌，已完成的查询（含失败）不重复出网。
+#[derive(Default)]
+pub struct ToolReads {
+    answers: HashMap<QqQuery, QqAnswer>,
+}
+
+impl ToolReads {
+    pub fn insert(&mut self, query: QqQuery, answer: QqAnswer) {
+        self.answers.insert(query, answer);
+    }
+
+    pub(crate) fn get(&self, query: &QqQuery) -> Option<QqAnswer> {
+        self.answers.get(query).cloned()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.answers.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.answers.clear();
+    }
+}
+
 pub trait QqPort: Send {
     fn query<'a>(&'a mut self, query: QqQuery) -> BoxFuture<'a, QqAnswer>;
+
+    /// 提供缓存的端口由宿主在会话锁外执行工具查询，其余端口直接查询。
+    fn tool_reads(&mut self) -> Option<&mut ToolReads> {
+        None
+    }
 
     /// Send one queued item. The default does not touch OneBot.
     fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {

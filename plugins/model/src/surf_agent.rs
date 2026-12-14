@@ -533,6 +533,7 @@ pub(crate) struct KoviPort {
     /// Kept separate so a full wake preload cannot starve the current message.
     tool_images_left: usize,
     spend_tool_budget: bool,
+    tool_reads: Option<surf::qq_port::ToolReads>,
 }
 
 impl KoviPort {
@@ -548,123 +549,108 @@ impl KoviPort {
             wake_images_left: n,
             tool_images_left: n,
             spend_tool_budget: false,
+            tool_reads: None,
         }
     }
 
     /// Switch subsequent image fetches onto the on-demand tool budget.
     pub(crate) fn for_tools(mut self) -> Self {
         self.spend_tool_budget = true;
+        self.tool_reads = Some(Default::default());
         self
     }
 }
 
-/// 单个 QQ 资料查询的等待上限。kovi 的 OneBot 调用没有超时，卡住会把整轮
-/// 对话挂在这里；查不到资料远没有「这轮没回」严重。
-const USER_PROFILE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 工具读请求的总预算，涵盖入队和回包。不要直接 await Kovi 的 get_*：
+/// 桥接仍在线却漏掉回包时，它们会无限等待。
+const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 先问群名片（群里看到的就是它），失败再退回昵称。
-async fn user_profile(bot: &RuntimeBot, user_id: i64, group_id: Option<i64>) -> QqAnswer {
-    if let Some(group_id) = group_id {
-        match kovi::tokio::time::timeout(
-            USER_PROFILE_TIMEOUT,
-            bot.get_group_member_info(group_id, user_id, false),
-        )
+type OneBotQueue = kovi::tokio::sync::mpsc::Sender<kovi::types::ApiAndOneshot>;
+
+async fn read_onebot(
+    queue: &OneBotQueue,
+    action: &str,
+    params: Value,
+    budget: Duration,
+) -> Result<Value, String> {
+    kovi::tokio::time::timeout(budget, request_onebot(queue, action, params))
         .await
-        {
-            Ok(Ok(response)) if response.status == "ok" => return QqAnswer::Json(response.data),
-            // 不在这个群 / 没有权限：不是错误，退回昵称。
-            Ok(_) | Err(_) => {}
-        }
-    }
-    match kovi::tokio::time::timeout(USER_PROFILE_TIMEOUT, bot.get_stranger_info(user_id, false))
-        .await
-    {
-        Ok(Ok(response)) if response.status == "ok" => QqAnswer::Json(response.data),
-        Ok(Ok(response)) => {
-            QqAnswer::Error(format!("get_stranger_info status={}", response.status))
-        }
-        Ok(Err(error)) => QqAnswer::Error(format!("get_stranger_info retcode={}", error.retcode)),
-        Err(_) => QqAnswer::Error("查询 QQ 资料超时".into()),
-    }
+        .map_err(|_| format!("{action} 查询超时"))?
 }
 
-async fn query_onebot(bot: &RuntimeBot, query: QqQuery) -> QqAnswer {
-    match query {
+pub(super) async fn query_onebot(
+    queue: &OneBotQueue,
+    query: QqQuery,
+    budget: Duration,
+) -> QqAnswer {
+    let started = kovi::tokio::time::Instant::now();
+    let (action, params) = match query {
         QqQuery::GetMsg { message_id } => {
             let Ok(id) = i32::try_from(message_id) else {
                 return QqAnswer::Error("message_id 超出 OneBot 的 i32".into());
             };
-            match bot.get_msg(id).await {
-                Ok(response) if response.status == "ok" => QqAnswer::Json(response.data),
-                Ok(response) => QqAnswer::Error(format!("get_msg status={}", response.status)),
-                Err(error) => QqAnswer::Error(format!("get_msg retcode={}", error.retcode)),
-            }
+            ("get_msg", json!({"message_id": id}))
         }
-        QqQuery::GroupMemberCount { group_id } => match bot.get_group_info(group_id, false).await {
-            Ok(response) if response.status == "ok" => {
-                let count =
-                    surf::qq_port::member_count_of(&surf::js::Val::from_json(&response.data));
-                match count {
-                    Some(n) => QqAnswer::Count(n as u64),
-                    None => QqAnswer::Json(response.data),
-                }
-            }
-            Ok(response) => QqAnswer::Error(format!("get_group_info status={}", response.status)),
-            Err(error) => QqAnswer::Error(format!("get_group_info retcode={}", error.retcode)),
-        },
-        QqQuery::GroupMembers { group_id } => match bot.get_group_member_list(group_id).await {
-            Ok(response) if response.status == "ok" => member_ids(&response.data),
-            Ok(response) => {
-                QqAnswer::Error(format!("get_group_member_list status={}", response.status))
-            }
-            Err(error) => {
-                QqAnswer::Error(format!("get_group_member_list retcode={}", error.retcode))
-            }
-        },
-        QqQuery::GroupList => match bot.get_group_list().await {
-            Ok(response) if response.status == "ok" => QqAnswer::Json(response.data),
-            Ok(response) => QqAnswer::Error(format!("get_group_list status={}", response.status)),
-            Err(error) => QqAnswer::Error(format!("get_group_list retcode={}", error.retcode)),
-        },
-        QqQuery::LoginInfo => match bot.get_login_info().await {
-            Ok(response) if response.status == "ok" => QqAnswer::Json(response.data),
-            Ok(response) => QqAnswer::Error(format!("get_login_info status={}", response.status)),
-            Err(error) => QqAnswer::Error(format!("get_login_info retcode={}", error.retcode)),
-        },
-        QqQuery::Forward { id } => match raw_api(bot, "get_forward_msg", json!({"id": id})).await {
-            Ok(data) => QqAnswer::Json(data),
-            Err(error) => QqAnswer::Error(error),
-        },
-        QqQuery::GroupHistory { group_id, count } => {
-            match raw_api(
-                bot,
-                "get_group_msg_history",
-                json!({"group_id": group_id, "count": count}),
-            )
-            .await
+        QqQuery::GroupMemberCount { group_id } => (
+            "get_group_info",
+            json!({"group_id": group_id, "no_cache": false}),
+        ),
+        QqQuery::GroupMembers { group_id } => {
+            ("get_group_member_list", json!({"group_id": group_id}))
+        }
+        QqQuery::GroupList => ("get_group_list", json!({})),
+        QqQuery::LoginInfo => ("get_login_info", json!({})),
+        QqQuery::Forward { ref id } => ("get_forward_msg", json!({"id": id})),
+        QqQuery::GroupHistory { group_id, count } => (
+            "get_group_msg_history",
+            json!({"group_id": group_id, "count": count}),
+        ),
+        QqQuery::FriendHistory { user_id, count } => (
+            "get_friend_msg_history",
+            json!({"user_id": user_id, "count": count}),
+        ),
+        QqQuery::UserProfile { user_id, group_id } => {
+            // 群名片优先，至少留一半预算给昵称回退。两次尝试共用一次查询的时限。
+            if let Some(group_id) = group_id
+                && let Ok(data) = read_onebot(
+                    queue,
+                    "get_group_member_info",
+                    json!({"group_id": group_id, "user_id": user_id, "no_cache": false}),
+                    budget / 2,
+                )
+                .await
             {
-                Ok(data) => QqAnswer::Json(data),
-                Err(error) => QqAnswer::Error(error),
+                return QqAnswer::Json(data);
             }
-        }
-        QqQuery::FriendHistory { user_id, count } => {
-            match raw_api(
-                bot,
-                "get_friend_msg_history",
-                json!({"user_id": user_id, "count": count}),
+            (
+                "get_stranger_info",
+                json!({"user_id": user_id, "no_cache": false}),
             )
-            .await
-            {
-                Ok(data) => QqAnswer::Json(data),
-                Err(error) => QqAnswer::Error(error),
+        }
+        QqQuery::Image { .. } => return QqAnswer::Error("图片查询必须走带额度的端口".into()),
+    };
+    let remaining = budget.saturating_sub(started.elapsed());
+    let data = match read_onebot(queue, action, params, remaining).await {
+        Ok(data) => data,
+        Err(error) => return QqAnswer::Error(error),
+    };
+    match query {
+        QqQuery::GroupMemberCount { .. } => {
+            match surf::qq_port::member_count_of(&surf::js::Val::from_json(&data)) {
+                Some(n) => QqAnswer::Count(n as u64),
+                None => QqAnswer::Json(data),
             }
         }
-        QqQuery::UserProfile { user_id, group_id } => user_profile(bot, user_id, group_id).await,
-        QqQuery::Image { .. } => QqAnswer::Error("图片查询必须走带额度的端口".into()),
+        QqQuery::GroupMembers { .. } => member_ids(&data),
+        _ => QqAnswer::Json(data),
     }
 }
 
 impl QqPort for KoviPort {
+    fn tool_reads(&mut self) -> Option<&mut surf::qq_port::ToolReads> {
+        self.tool_reads.as_mut()
+    }
+
     fn dial_call<'a>(&'a mut self, target: i64) -> BoxFuture<'a, DeliverResult> {
         Box::pin(async move {
             let Some(bridge) = crate::qq_call::bridge() else {
@@ -718,7 +704,7 @@ impl QqPort for KoviPort {
                 fetch_image_bytes(&bot, file, url, limits.max_bytes, limits.max_pixels).await
             });
         }
-        Box::pin(async move { query_onebot(&bot, query).await })
+        Box::pin(async move { query_onebot(&bot.api_tx, query, QUERY_TIMEOUT).await })
     }
 
     fn prefer_tool_image_budget(&mut self) {
@@ -816,11 +802,15 @@ pub(crate) async fn raw_api(
     action: &str,
     params: Value,
 ) -> Result<Value, String> {
+    request_onebot(&bot.api_tx, action, params).await
+}
+
+async fn request_onebot(queue: &OneBotQueue, action: &str, params: Value) -> Result<Value, String> {
     let (response_tx, response_rx) = oneshot::channel();
     let request = SendApi::new(action, params);
     match kovi::tokio::time::timeout(
         Duration::from_secs(5),
-        bot.api_tx.send((request, Some(response_tx))),
+        queue.send((request, Some(response_tx))),
     )
     .await
     {
@@ -1057,14 +1047,20 @@ async fn fetch_image_bytes(
         .as_deref()
         .filter(|file| crate::image_security::is_safe_onebot_image_file(file))
     {
-        match bot.get_image(file).await {
+        match read_onebot(
+            &bot.api_tx,
+            "get_image",
+            json!({"file":file}),
+            QUERY_TIMEOUT,
+        )
+        .await
+        {
             Ok(response) => {
-                if let Some(found) = response.data.get("url").and_then(Value::as_str) {
+                if let Some(found) = response.get("url").and_then(Value::as_str) {
                     resolved = Some(found.to_string());
                 } else if let Some(encoded) = response
-                    .data
                     .get("base64")
-                    .or_else(|| response.data.get("file"))
+                    .or_else(|| response.get("file"))
                     .and_then(Value::as_str)
                     .filter(|value| !value.starts_with("http"))
                 {
@@ -1075,7 +1071,7 @@ async fn fetch_image_bytes(
             }
             Err(error) => {
                 if resolved.is_none() {
-                    return QqAnswer::Error(format!("get_image retcode={}", error.retcode));
+                    return QqAnswer::Error(error);
                 }
             }
         }
@@ -1189,6 +1185,33 @@ mod tests {
 
     /// Same 1x1 PNG the surf wake test feeds the OneBot port.
     const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="; // pragma: allowlist secret (1x1 PNG test fixture)
+
+    #[tokio::test]
+    async fn onebot_read_bounds_enqueue_and_a_missing_reply() {
+        use super::{QqQuery, query_onebot};
+        use kovi::tokio::{
+            sync::mpsc,
+            time::{Duration, timeout},
+        };
+
+        // 留着接收端、一直不消费：首次调用会卡在回包，第二次会卡在入队。
+        let (tx, mut rx) = mpsc::channel(1);
+        for _ in 0..2 {
+            let query = QqQuery::GroupMembers { group_id: 42 };
+            let result = timeout(
+                Duration::from_secs(1),
+                query_onebot(&tx, query, Duration::from_millis(10)),
+            )
+            .await
+            .expect("查询必须在预算内结束");
+            assert!(matches!(result, QqAnswer::Error(error)
+                if error.contains("get_group_member_list") && error.contains("超时")));
+        }
+        let (request, reply) = rx.try_recv().expect("首条请求进队");
+        assert_eq!(request.action, "get_group_member_list");
+        assert!(reply.unwrap().is_closed());
+        assert!(rx.try_recv().is_err());
+    }
 
     struct Restore(crate::config::ModelConfig);
 

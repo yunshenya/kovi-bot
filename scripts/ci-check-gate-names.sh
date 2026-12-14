@@ -141,7 +141,7 @@ while IFS= read -r name; do
   # 范围守卫：门禁都在 model crate 里。出现别的包的名字时不要猜，直接报错——
   # 那是"脚本该扩展了"，不是"门禁写错了"。
   case "$name" in
-    admin::*|agent_runs::*|agent_runtime::*|agent_tasks::*|health_check::*|image_security::*|memories::*|memory::*|model::*|mood_system::*|proactive_chat::*|qq_call::*|redis_store::*|reminders::*|sticker_library::*|sticker_memory::*|topic_generator::*|yunxi::*|redis_health_is_ready_through_the_black_box_api|plugin_tracing_init_survives_an_existing_log_logger) ;;
+    admin::*|agent_runs::*|agent_runtime::*|agent_tasks::*|health_check::*|image_security::*|memories::*|memory::*|model::*|mood_system::*|proactive_chat::*|qq_call::*|redis_store::*|reminders::*|sticker_library::*|sticker_memory::*|surf_entry::*|topic_generator::*|yunxi::*|redis_health_is_ready_through_the_black_box_api|plugin_tracing_init_survives_an_existing_log_logger) ;;
     *)
       echo "错误: 门禁 \"$name\" 不在本脚本已知的 model crate 命名空间里。" >&2
       echo "      若它确实属于 model：把前缀加进上面的 case；若属于别的 crate：脚本要扩展。" >&2
@@ -162,8 +162,11 @@ while IFS= read -r name; do
   cache_key="$(printf '%s' "${target_opts[*]}" | tr ' ' '_')"
   cache_file="$LIST_CACHE/${cache_key}.txt"
   if [ ! -f "$cache_file" ]; then
-    cargo test -p model "${target_opts[@]}" --locked -- --list 2>/dev/null \
-      | sed -n 's/: test$//p' >"$cache_file" || true
+    if ! cargo test -p model "${target_opts[@]}" --locked -- --list >"$cache_file.raw"; then
+      echo "错误: 无法列出 model ${target_opts[*]} 的测试。" >&2
+      exit 1
+    fi
+    sed -n 's/: test$//p' "$cache_file.raw" >"$cache_file"
   fi
 
   if grep -Fxq "$name" "$cache_file"; then

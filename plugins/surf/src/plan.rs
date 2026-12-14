@@ -13,7 +13,7 @@
 //!
 //! 状态机：
 //! ```text
-//! planned --到点--> running --plans done--> done
+//! planned --到点--> running --plans done--> verifying --验证通过--> done
 //!    ^                  |--plans fail--> failed
 //!    |                  `--回合结束没有回执--> planned（attempts+1，10 分钟后重试）
 //!    `-- attempts >= 3 --> blocked
@@ -52,6 +52,7 @@ pub const MAX_SELF_PLANS_PER_DAY: u32 = 2;
 
 pub const STATUS_PLANNED: &str = "planned";
 pub const STATUS_RUNNING: &str = "running";
+pub const STATUS_VERIFYING: &str = "verifying";
 pub const STATUS_DONE: &str = "done";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_BLOCKED: &str = "blocked";
@@ -564,7 +565,7 @@ pub fn status_of(plan: &Val) -> &str {
 pub fn is_active(plan: &Val) -> bool {
     matches!(
         status_of(plan),
-        STATUS_PLANNED | STATUS_RUNNING | STATUS_PAUSED | STATUS_BLOCKED
+        STATUS_PLANNED | STATUS_RUNNING | STATUS_VERIFYING | STATUS_PAUSED | STATUS_BLOCKED
     )
 }
 
@@ -642,18 +643,71 @@ pub fn next_task(plans: &[Val], now: f64, limits: &Limits) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// 标记这一轮开始跑：`attempts` 在这里加一，重试次数按「真正跑过几次」算。
-pub fn mark_running(plan: &mut Val, now: f64) {
+fn payload_object(plan: &Val) -> Val {
+    let payload = plan.get("payload");
+    if payload.is_object() {
+        payload.clone()
+    } else {
+        Val::obj()
+    }
+}
+
+fn block_for_review(plan: &mut Val, now: f64, reason: &str) {
+    plan.set("status", Val::str(STATUS_BLOCKED));
+    plan.set("updatedAt", Val::Num(now));
+    plan.set("lastError", Val::str(reason));
+    let payload = payload_object(plan).with("interruptedNotice", true);
+    plan.set("payload", payload);
+}
+
+/// 启动时没有仍存活的旧驱动。自查滚到下一次，普通任务等待主人核对。
+/// 保留可续跑验证的回执。缺执行标识或命令的坏行不能挡住后续验证。
+pub(crate) fn recover_interrupted(plans: &mut [Val], now: f64) -> bool {
+    let mut changed = false;
+    for plan in plans {
+        match status_of(plan) {
+            STATUS_RUNNING if is_checkin(plan) => settle_checkin(plan, now),
+            STATUS_RUNNING => block_for_review(
+                plan,
+                now,
+                "执行期间进程中断，结果待主人核对，已停止自动重试",
+            ),
+            STATUS_VERIFYING
+                if run_id(plan).is_none()
+                    || plan.get("verify").to_string_or_empty().trim().is_empty() =>
+            {
+                block_for_review(plan, now, "验证回执缺少执行标识或验证命令，结果待主人核对")
+            }
+            _ => continue,
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// 执行标识由宿主生成，验证期间保留，不从模型参数中读取。
+pub fn run_id(plan: &Val) -> Option<uuid::Uuid> {
+    plan.get("payload").get("runId").as_str()?.parse().ok()
+}
+
+/// 标记这一轮开始跑，重试次数按真正跑过几次算。
+pub fn mark_running(plan: &mut Val, now: f64) -> uuid::Uuid {
+    let run = uuid::Uuid::new_v4();
+    let mut payload = payload_object(plan);
+    payload.remove("interruptedNotice");
+    plan.set("payload", payload.with("runId", run.to_string()));
     let attempts = plan.get("attempts").to_number() + 1.0;
     plan.set("status", Val::str(STATUS_RUNNING));
     plan.set("attempts", Val::Num(attempts));
     plan.set("startedAt", Val::Num(now));
     plan.set("updatedAt", Val::Num(now));
+    run
 }
 
 /// 到点叫醒她时用的提示词。
 pub fn wake_prompt(plan: &Val, token: &str) -> String {
     let key = plan.get("key").to_string_or_empty();
+    let id = plan.get("id").to_string_or_empty();
     let title = plan.get("title").to_string_or_empty();
     if is_checkin(plan) {
         return format!(
@@ -667,7 +721,7 @@ pub fn wake_prompt(plan: &Val, token: &str) -> String {
     if is_watch(plan) {
         let goal = plan.get("goal").to_string_or_empty();
         return format!(
-            "【会话】{key}\n【会话令牌】{token}\n\n【工坊通知】{title}\n{goal}\n\
+            "【会话】{key}\n【会话令牌】{token}\n【planId】{id}\n\n【工坊通知】{title}\n{goal}\n\
              处理完调 plans done（result 写一句你怎么处理的）；不打算处理也调 plans done，别让它挂着。"
         );
     }
@@ -693,7 +747,7 @@ pub fn wake_prompt(plan: &Val, token: &str) -> String {
     };
     format!(
         "【会话】{key}\n【会话令牌】{token}\n\n\
-         【你自己的安排】{title}\n\
+         【你自己的安排】{title}\n【planId】{id}\n\
          到点了。这是你自己排的事，不是主人的命令：能做就做，做不了就说清卡在哪，别硬撑。\n\
          要做什么：{goal}\n\
          {done_line}\
@@ -795,19 +849,34 @@ pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcom
     }
 }
 
-/// 她自己回执「做完了」。每日重复的安排等她验证通过后再滚到下一次
-/// （见 [`settle_verify`]）；这里只记结果。
-pub fn done(plan: &mut Val, now: f64, result: &str) {
+fn can_submit_receipt(plan: &Val, run: uuid::Uuid) -> bool {
+    status_of(plan) == STATUS_RUNNING && run_id(plan) == Some(run)
+}
+
+/// 只有本次执行才能提交回执。普通任务由后台验证后再写终态。
+pub fn done(plan: &mut Val, run: uuid::Uuid, now: f64, result: &str) -> bool {
+    if !can_submit_receipt(plan, run) {
+        return false;
+    }
     let result = tail_chars(result.trim(), 400);
     plan.set("lastResult", Val::str(result.as_str()));
     plan.set("lastError", Val::str(""));
-    plan.set("finishedAt", Val::Num(now));
     plan.set("updatedAt", Val::Num(now));
-    plan.set("status", Val::str(STATUS_DONE));
+    if is_watch(plan) {
+        plan.set("finishedAt", Val::Num(now));
+        plan.set("status", Val::str(STATUS_DONE));
+    } else {
+        plan.set("finishedAt", Val::Num(0.0));
+        plan.set("status", Val::str(STATUS_VERIFYING));
+    }
+    true
 }
 
 /// 她自己回执「做不成」。这是终态：她判断过做不了，不自动重试。
-pub fn fail(plan: &mut Val, now: f64, error: &str) {
+pub fn fail(plan: &mut Val, run: uuid::Uuid, now: f64, error: &str) -> bool {
+    if !can_submit_receipt(plan, run) {
+        return false;
+    }
     let error = tail_chars(error.trim(), 400);
     plan.set("status", Val::str(STATUS_FAILED));
     plan.set(
@@ -820,6 +889,7 @@ pub fn fail(plan: &mut Val, now: f64, error: &str) {
     );
     plan.set("finishedAt", Val::Num(now));
     plan.set("updatedAt", Val::Num(now));
+    true
 }
 
 /// 改期：清掉上一轮的错误，重新排队。
@@ -831,16 +901,22 @@ pub fn reschedule(plan: &mut Val, now: f64, due: f64) {
     plan.set("updatedAt", Val::Num(now));
 }
 
-pub fn pause(plan: &mut Val, now: f64) {
+pub fn pause(plan: &mut Val, now: f64) -> bool {
+    if status_of(plan) != STATUS_PLANNED {
+        return false;
+    }
     plan.set("status", Val::str(STATUS_PAUSED));
     plan.set("updatedAt", Val::Num(now));
+    true
 }
 
-pub fn resume(plan: &mut Val, now: f64) {
-    if status_of(plan) == STATUS_PAUSED {
-        plan.set("status", Val::str(STATUS_PLANNED));
-        plan.set("updatedAt", Val::Num(now));
+pub fn resume(plan: &mut Val, now: f64) -> bool {
+    if status_of(plan) != STATUS_PAUSED {
+        return false;
     }
+    plan.set("status", Val::str(STATUS_PLANNED));
+    plan.set("updatedAt", Val::Num(now));
+    true
 }
 
 pub fn cancel(plan: &mut Val, now: f64) {
@@ -1084,8 +1160,9 @@ mod tests {
         plan.set("repeatKind", Val::str(REPEAT_DAILY));
         plan.set("repeatHhmm", Val::str("18:00"));
         // 回执「做完了」但验证还没跑：不能提前滚走，否则验证失败就没法重做这一天。
-        done(&mut plan, now + 60_000.0, "ok");
-        assert_eq!(status_of(&plan), STATUS_DONE);
+        let run = mark_running(&mut plan, now);
+        assert!(done(&mut plan, run, now + 60_000.0, "ok"));
+        assert_eq!(status_of(&plan), STATUS_VERIFYING);
         assert_eq!(plan.get("dueAt").to_number(), now);
         // 验证通过后才滚到第二天同一时刻。
         let outcome = settle_verify(&mut plan, now + 120_000.0, true, "ok");
