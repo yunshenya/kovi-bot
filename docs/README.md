@@ -81,6 +81,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
+| [芸汐独立自主智能体总体架构设计](yunxi-autonomous-agent-architecture.md) | 设计快照 | 从 Surf 迁至独立常驻程序，覆盖目标规划、能力组合、跨端提醒、神经网络、分阶段交接与回退，尚未实施 |
 | [`surf-neural-architecture.md`](surf-neural-architecture.md) | 设计快照 | Surf 的 20 项预测任务、训练数据、验证与接入方案。首轮聚焦续句和群聊插话，尚未实施 |
 | [`jarvis-roadmap.md`](jarvis-roadmap.md) | 设计快照 | 个人贾维斯的长期设想；阶段 1 由 world model rollout 覆盖，其余未有后续落地 |
 
