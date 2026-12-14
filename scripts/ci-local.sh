@@ -89,6 +89,7 @@ step "5 门禁用例名";      run gate-names ./scripts/ci-check-gate-names.sh
 step "6 workspace 测试";  run tests cargo test --workspace --all-targets --locked
 step "6.1 抖音契约";     run douyin python3 -B -m unittest discover -s tools/douyin-spark-agent -p 'test_*.py' -v
 step "6.2 发布重试";     run deploy-retry python3 -B scripts/test-deploy-retry.py
+step "6.3 芸汐合成实验"; run yunxi-lab python3 -B scripts/ci-yunxi-lab.py
 step "7 SSRF";            run ssrf ./scripts/ci-assert-tests-ran.sh image_security::tests::rejects_non_public_or_ambiguous_image_urls cargo test -p model --lib --locked image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
 step "8 并发/黑盒";       run boundary cargo test -p model --features integration-tests --test boundary_integration --locked
 step "9.5 忽略用例接线";  run ignored-wired python3 scripts/ci-check-ignored-tests.py

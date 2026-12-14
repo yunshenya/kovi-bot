@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Run the synthetic producer and its independent readers in an empty directory."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+EVALUATION = ROOT / "training" / "evaluation"
+
+
+def run(*args, cwd=ROOT):
+    return subprocess.run(args, cwd=cwd, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def main():
+    run(sys.executable, "-B", EVALUATION / "t02.py", "--self-test")
+    run("cargo", "build", "-p", "yunxi-agent", "--locked")
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"))
+    agent = Path(metadata["target_directory"]) / "debug" / "yunxi-agent"
+    with tempfile.TemporaryDirectory() as work:
+        report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",
+                                "--export", "study", cwd=work))
+        audit = json.loads(run(sys.executable, "-B", EVALUATION / "yunxi_lab.py", "study", cwd=work))
+        if any(row["expected_behavior"]["failures"] for row in report["scenario_checks"]):
+            raise SystemExit("unexpected scenario behavior")
+        paired = report["E4_E7"]
+        if (audit["pairs"] != 4 or audit["T27_cost_only"]["net_one_reuse"] != paired["net_one_reuse"]
+                or paired["both_pass_and_retained_cheaper"]["hits"] != 4
+                or paired["revocation_matches_removal"]["hits"] != 4
+                or paired["recover_after_wrong_reuse"]["hits"] != 4):
+            raise SystemExit("inconsistent transfer, reversal or learning cost")
+        print(json.dumps(audit, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
