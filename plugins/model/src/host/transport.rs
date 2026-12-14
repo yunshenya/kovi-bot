@@ -100,14 +100,19 @@ async fn request_api_response(
 ///    被禁言时仍反复尝试发送——正是本模块头注释说它要治的现象。
 /// 2. **剩下的那一支比的是 `response.status != "ok"`（大小写敏感）**。
 ///    平台回 `OK`/`Ok` 时它成立，于是一次**成功**的发送给整群压上 60 秒退避，
-///    随后非管理员的消息被静默跳过。`Ok` 那一支现在直接记成功——不需要再比字符串，
-///    "大小写不敏感"这条判据在 kovi 那边已经判过一次了。
+///    随后非管理员的消息被静默跳过。状态大小写由 kovi 判断，这里还要核对返回码。
 async fn send_msg_with_backoff_bookkeeping(
     api_tx: &mpsc::Sender<ApiAndOneshot>,
     destination: MessageDestination,
     params: Value,
 ) -> Result<ApiReturn, MessageTransportError> {
-    let outcome = request_api_response(api_tx, SendApi::new("send_msg", params)).await;
+    let outcome = match request_api_response(api_tx, SendApi::new("send_msg", params)).await {
+        // kovi 只按 status 区分 Ok / Err。矛盾回执不能清除退避或作为撤回凭据。
+        Ok(response) if response.retcode != 0 => {
+            Err(MessageTransportError::Indeterminate(response))
+        }
+        other => other,
+    };
     match &outcome {
         Ok(_) => {
             if let MessageDestination::Group(group_id) = destination {
@@ -386,6 +391,35 @@ mod tests {
                 );
                 assert!(api_rx.try_recv().is_err(), "超时请求不得在之后悄悄入队");
             });
+    }
+
+    #[tokio::test]
+    async fn conflicting_send_receipt_never_confirms_an_id_or_clears_backoff() {
+        let group = 9_400_002;
+        let (tx, mut rx) = mpsc::channel::<ApiAndOneshot>(1);
+        crate::model::send_guard::record_rejection(group).await;
+        let respond = async {
+            let (request, response) = rx.recv().await.unwrap();
+            assert_eq!(request.action, "send_msg");
+            response
+                .unwrap()
+                .send(Ok(kovi::ApiReturn {
+                    status: "ok".into(),
+                    retcode: 1,
+                    data: json!({"message_id": 4242}),
+                    echo: String::new(),
+                }))
+                .unwrap();
+        };
+        let send =
+            send_msg_with_backoff_bookkeeping(&tx, MessageDestination::Group(group), json!({}));
+        let (outcome, ()) = tokio::join!(send, respond);
+        assert!(matches!(
+            outcome,
+            Err(MessageTransportError::Indeterminate(_))
+        ));
+        assert!(crate::model::send_guard::is_send_rejected(group).await);
+        crate::model::send_guard::clear(group).await;
     }
 
     /// **群发送退避的记账接线**——本模块出过两次错的那一格。
