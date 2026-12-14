@@ -455,6 +455,7 @@ make_service_read_only() {
   esac
   find "$target" -type d -exec chmod 0750 {} +
   find "$target" -type f -exec chmod 0640 {} +
+  chmod 0600 "$target/.env"
   chmod 0550 "$target/kovi-bot"
   test -z "$(find "$target" ! -type l \( -perm -0020 -o -perm -0002 \) -print -quit)"
 }
