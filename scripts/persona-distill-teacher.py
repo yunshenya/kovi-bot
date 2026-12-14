@@ -3,7 +3,7 @@
 
 ```text
 persona-distill-teacher.py --candidates 候选.jsonl --out 示范.jsonl \
-    --persona-file bot.conf.toml --api-key-env BOT_API_TOKEN
+    --persona-file legacy.toml --api-key-env BOT_API_TOKEN
 ```
 
 # 它在这条链路的哪个位置
@@ -19,8 +19,8 @@ persona-distill-teacher.py --candidates 候选.jsonl --out 示范.jsonl \
 
 # 教师的提示词用哪一份人格
 
-**用她今天真实在用的那一份**（`bot.conf.toml` 的 `prompt.persona`）。
-理由：蒸馏要的是"**她今天会怎么说**"，而今天她的身份就是这份配置。
+传入与历史语料对应的旧版 TOML，包含 `prompt.persona` 和 `prompt.system_prompt`。
+当前 Surf 配置已移除这两个键。通过 persona-pipeline.sh 调用时可以用 PERSONA_FILE 指定文件。
 计划 §6 说的那个 ≤80 token 的**身份锚点**是**学生运行时**的输入，
 不是教师的提示词——两者别混。这一点写在这里，免得下一个人以为教师该用短锚点。
 
@@ -50,9 +50,8 @@ import urllib.request
 
 
 def read_prompt_key(path: pathlib.Path, key: str) -> str:
-    """从 `bot.conf.toml` 的 `[prompt]` 段里取一个单行 TOML 字符串。
+    """读取历史配置中的单行提示词。
 
-    只认单行写法——这个仓库里这几个键都是单行。
     取不到就报错，**不许拿一个空提示词去生成示范**（那训出来的东西会是谁都像、
     又谁都不像，而事后从数据上看不出来）。
     """
@@ -64,7 +63,7 @@ def read_prompt_key(path: pathlib.Path, key: str) -> str:
 
 
 def teacher_system_prompt(path: pathlib.Path) -> str:
-    """教师看到的 system = **人格 + 场景差异**，与生产下发的口径一致。
+    """沿用历史群聊的提示词组合方式，把人格与场景要求一起交给教师。
 
     # 为什么必须带上 `system_prompt`（踩过一次）
 

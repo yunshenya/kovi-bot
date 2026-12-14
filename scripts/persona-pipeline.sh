@@ -4,12 +4,14 @@
 #
 #   scripts/persona-pipeline.sh export      # 拉语料（只读生产）
 #   scripts/persona-pipeline.sh mine        # 挖真实上下文候选
-#   scripts/persona-pipeline.sh demos       # 教师补回复（**花钱**）
+#   PERSONA_FILE=legacy.toml scripts/persona-pipeline.sh demos  # 教师补回复（**花钱**）
 #   scripts/persona-pipeline.sh split       # 按上下文分组切 train/valid/test
 #   scripts/persona-pipeline.sh train  <底模> [适配器名]
 #   scripts/persona-pipeline.sh eval   <底模> [适配器名]
 #   scripts/persona-pipeline.sh consolidate <底模>   # §7.5 两轮巩固探针（本机、不花钱）
-#   scripts/persona-pipeline.sh all     <底模> [适配器名]   # 全跑（含花钱那步）
+#   PERSONA_FILE=legacy.toml scripts/persona-pipeline.sh all <底模> [适配器名]  # 含付费调用
+#
+# demos 和 all 需要旧版 [prompt] 的 persona 和 system_prompt。当前 Surf 配置没有这两项。
 #
 # # 为什么要有这个脚本
 #
@@ -94,7 +96,7 @@ cmd_demos() {
     "$ROOT/scripts/persona-distill-teacher.py" \
         --candidates "$DATA/candidates-fresh.jsonl" \
         --out "$DATA/demos-fresh.jsonl" \
-        --persona-file "$ROOT/bot.conf.toml" \
+        --persona-file "${PERSONA_FILE:-$ROOT/bot.conf.toml}" \
         --samples-per-candidate "$SAMPLES"
     cat "$DATA/demos-scaled.jsonl" "$DATA/demos-fresh.jsonl" 2>/dev/null > "$DATA/demos-all.jsonl" || true
     [ -s "$DATA/demos-all.jsonl" ] || cp "$DATA/demos-fresh.jsonl" "$DATA/demos-all.jsonl"
