@@ -488,15 +488,22 @@ impl Host {
     /// Allow-list check for a `group:<id>` / `private:<id>` key, after the
     /// rollout stage. Stage `full` keeps the pre-P8 rules, including
     /// closed-agent.
-    pub(crate) fn key_allowed(&self, key: &str) -> bool {
+    pub fn key_allowed(&self, key: &str) -> bool {
         matches!(self.admit(key), Admit::In)
     }
 
-    fn conv_mut(&mut self, key: &str) -> &mut Val {
-        let pack = self.pack.clone();
+    pub(crate) fn conv_mut(&mut self, key: &str) -> &mut Val {
         self.conversations
             .entry(key.to_string())
-            .or_insert_with(|| new_conversation(&pack))
+            .or_insert_with(|| {
+                let mut st = new_conversation(&self.pack);
+                // 重置后仍沿用该作用域的序号，避免新消息落在已处理区间。
+                if let Some(&seq) = self.distill_through.get(key) {
+                    st.set("lastUnreadSeq", Val::Num(seq as f64));
+                    st.set("lastReadThroughSeq", Val::Num(seq as f64));
+                }
+                st
+            })
     }
 
     /// Store one inbound turn, including image locators and the quoted
@@ -1083,6 +1090,9 @@ impl Host {
         let keys: Vec<String> = self.conversations.keys().cloned().collect();
         let mut out = Vec::new();
         for key in keys {
+            if !self.key_allowed(&key) {
+                continue;
+            }
             let due = self
                 .conversations
                 .get(&key)
@@ -1585,6 +1595,17 @@ impl Host {
     /// behind the dead loop is re-armed. Returns whether stale state was reset.
     pub fn restore_conversation(&mut self, key: &str, mut st: Val, now: f64) -> bool {
         pacing::clear_process_timers(&mut st);
+        // 早期快照可能缺少令牌。仅补齐缺失值，已签发的令牌保持有效。
+        if st
+            .get("agentToken")
+            .as_str()
+            .is_none_or(|token| token.trim().is_empty())
+        {
+            st.set(
+                "agentToken",
+                Val::str(uuid::Uuid::new_v4().simple().to_string()),
+            );
+        }
         let dropped = prune_stale_held_outbound(&mut st, now);
         if dropped > 0 {
             // 这里是从 Postgres 装回会话时（重启后第一次说话，或 /reset 之后的
@@ -2723,6 +2744,13 @@ mod tests {
         assert!(!h.restore_conversation("private:10001", st, 5000.0));
         let got = h.conversations.get("private:10001").unwrap();
         assert!(got.get("pendingWakeReason").to_string_or_empty().is_empty());
+        let token = got.get("agentToken").to_string_or_empty();
+        assert!(!token.is_empty());
+        h.restore_conversation("private:10001", got.clone(), 6000.0);
+        assert_eq!(
+            h.conversations["private:10001"].get("agentToken").as_str(),
+            Some(token.as_str())
+        );
     }
 
     /// 群里配的 probability 就按配的那个值抽：模型把概率压到 0.05，就按 0.05
@@ -3300,6 +3328,22 @@ mod tests {
             .with("gentle", true);
         cfg.self_user_id = "90000".into();
         Host::new(pack, cfg, Box::new(SeqRng::new(rng)))
+    }
+
+    #[test]
+    fn loaded_wake_is_not_consumed_after_blocking() {
+        let mut h = host(vec![0.5; 16]);
+        let now = 1_793_000_000_000.0;
+        let key = "private:20002";
+        let st = h.conv_mut(key);
+        st.set("pendingWakeReason", Val::str("private"));
+        st.set("pendingWakeDueAt", Val::Num(now));
+        h.cfg.deny_private.push("20002".into());
+        assert!(h.pump(now).is_empty());
+        assert_eq!(
+            h.conversations[key].get("pendingWakeReason").as_str(),
+            Some("private")
+        );
     }
 
     /// 宿主链式回合收尾时拿不到驱动槽的唤醒：放回暂存队列，等那个会话的回合

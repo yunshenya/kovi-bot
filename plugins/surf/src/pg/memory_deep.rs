@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use sqlx_core::executor::Executor;
 use sqlx_core::query::query;
 use sqlx_core::query_as::query_as;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::types::Json;
-use sqlx_postgres::PgPool;
+use sqlx_postgres::{PgPool, Postgres};
 
 use crate::deep_memory::{
     Evidence, FactKind, MemoryFact, StyleCard, SubjectKind, dedupe_key, timestamp,
@@ -150,7 +151,7 @@ fn evidence_json(fact: &MemoryFact) -> serde_json::Value {
 
 /// 新事实插入。返回数据库里真正的 id：遇到同作用域同正文的旧行时沿用旧 id。
 pub async fn insert_fact(
-    pool: &PgPool,
+    executor: impl Executor<'_, Database = Postgres>,
     character: &str,
     fact: &MemoryFact,
 ) -> Result<String, sqlx_core::Error> {
@@ -184,13 +185,13 @@ pub async fn insert_fact(
         &fact.text,
         &format!("{}:{}", fact.subject_kind.as_str(), fact.subject_id),
     ))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 
 /// 已有事实强化。
 pub async fn update_fact(
-    pool: &PgPool,
+    executor: impl Executor<'_, Database = Postgres>,
     character: &str,
     fact: &MemoryFact,
 ) -> Result<bool, sqlx_core::Error> {
@@ -209,14 +210,14 @@ pub async fn update_fact(
     .bind(Json(evidence_json(fact)))
     .bind(timestamp(fact.last_seen_at))
     .bind(i32::try_from(fact.mentions).unwrap_or(1))
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
 }
 
 /// 表达卡插入或强化。返回数据库里真正的 id。
 pub async fn upsert_style(
-    pool: &PgPool,
+    executor: impl Executor<'_, Database = Postgres>,
     character: &str,
     card: &StyleCard,
 ) -> Result<String, sqlx_core::Error> {
@@ -244,30 +245,45 @@ pub async fn upsert_style(
         &format!("{}|{}", card.situation, card.style),
         "group",
     ))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 
-/// 蒸馏进度：只有成功写入后才推进。
+/// 序号下界只增不减。重置后旧消息的序号不再复用。
 pub async fn save_checkpoint(
-    pool: &PgPool,
+    executor: impl Executor<'_, Database = Postgres>,
     character: &str,
     scope_key: &str,
     through_seq: i64,
 ) -> Result<(), sqlx_core::Error> {
-    query(
+    advance_checkpoint(executor, character, scope_key, through_seq, through_seq).await?;
+    Ok(())
+}
+
+/// 与事实和表达卡放在同一事务中。用窗口起点检查重叠，避免并发或重放时
+/// 同一批证据被强化两次。返回 false 时不能继续处理这个窗口。
+pub(super) async fn advance_checkpoint(
+    executor: impl Executor<'_, Database = Postgres>,
+    character: &str,
+    scope_key: &str,
+    first_seq: i64,
+    through_seq: i64,
+) -> Result<bool, sqlx_core::Error> {
+    let change = query(
         "INSERT INTO surf_distill_checkpoints (character_id, scope_key, through_seq, updated_at)
          VALUES ($1, $2, $3, NOW())
          ON CONFLICT (character_id, scope_key) DO UPDATE SET
              through_seq = EXCLUDED.through_seq,
-             updated_at = NOW()",
+             updated_at = NOW()
+         WHERE surf_distill_checkpoints.through_seq < $4",
     )
     .bind(character)
     .bind(scope_key)
     .bind(through_seq)
-    .execute(pool)
+    .bind(first_seq)
+    .execute(executor)
     .await?;
-    Ok(())
+    Ok(change.rows_affected() == 1)
 }
 
 /// 后台每分钟跑一次：某会话最近一小时是否已经蒸馏过。

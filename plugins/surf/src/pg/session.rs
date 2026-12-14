@@ -31,13 +31,16 @@ use crate::qq_port::QqPort;
 use crate::rng::Rng;
 use crate::runtime::InboundMessage;
 use crate::slang::normalize_slang_entry;
-use crate::social::{export_conversation, new_conversation};
+use crate::social::export_conversation;
 use crate::sticker::ensure_sticker_index;
 
 pub struct Session {
     pub host: Host,
     pool: PgPool,
     memory: PgMemoryCardStore,
+    wake_cursor: String,
+    audit_id: Option<i64>,
+    ledger_id: Option<i64>,
 }
 
 impl Session {
@@ -112,7 +115,23 @@ impl Session {
         {
             host.plans_dirty = true;
         }
-        Ok(Self { host, pool, memory })
+        Ok(Self {
+            host,
+            pool,
+            memory,
+            wake_cursor: String::new(),
+            audit_id: None,
+            ledger_id: None,
+        })
+    }
+
+    /// 确认任务状态时只提交任务，不让无关的后台写入影响是否开始执行。
+    pub async fn save_plans(&mut self) -> Result<(), sqlx_core::Error> {
+        if self.host.plans_dirty {
+            super::plan::store(&self.pool, &self.host.plans).await?;
+            self.host.plans_dirty = false;
+        }
+        Ok(())
     }
 
     /// Persist purpose state, reminder receipts, greeting date, and slang rows
@@ -129,10 +148,7 @@ impl Session {
             .await?;
             self.host.purpose_dirty = false;
         }
-        if self.host.plans_dirty {
-            super::plan::store(&self.pool, &self.host.plans).await?;
-            self.host.plans_dirty = false;
-        }
+        self.save_plans().await?;
         if self.host.greeting_dirty {
             save_greeting(
                 &self.pool,
@@ -269,8 +285,39 @@ impl Session {
         output: &crate::deep_memory::ValidatedDistill,
         now: f64,
     ) -> Result<(), sqlx_core::Error> {
-        let pool = self.pool.clone();
+        let Some(first) = window.messages.iter().map(|msg| msg.seq).min() else {
+            return Ok(());
+        };
+        let through = window.max_seq();
         let character = self.host.cfg.character_id.clone();
+        let mut tx = self.pool.begin().await?;
+        if !super::memory_deep::advance_checkpoint(
+            &mut *tx,
+            &character,
+            &window.scope_key,
+            first,
+            through,
+        )
+        .await?
+        {
+            tx.rollback().await?;
+            // 可能上次提交成功但连接中断、回执丢失。此时也要同步内存，
+            // 否则下一轮仍会选到同一窗口。
+            if self
+                .host
+                .distill_through
+                .get(&window.scope_key)
+                .copied()
+                .unwrap_or(0)
+                < first
+            {
+                let deep = super::memory_deep::load(&self.pool, &character).await?;
+                self.host.facts = deep.facts;
+                self.host.style_cards = deep.styles;
+                self.host.distill_through = deep.checkpoints;
+            }
+            return Ok(());
+        }
         let mut facts = self
             .host
             .facts
@@ -284,15 +331,15 @@ impl Session {
                 crate::deep_memory::FactAction::Insert(id) => {
                     let mut fact =
                         crate::deep_memory::MemoryFact::from_new(new, id, &window.scope_key, now);
-                    fact.id = crate::pg::memory_deep::insert_fact(&pool, &character, &fact).await?;
+                    fact.id = super::memory_deep::insert_fact(&mut *tx, &character, &fact).await?;
                     facts.push(fact);
                 }
                 crate::deep_memory::FactAction::Reinforce { index, .. } => {
                     if let Some(fact) = facts.get_mut(index) {
                         crate::deep_memory::reinforce(fact, new, now);
-                        if !crate::pg::memory_deep::update_fact(&pool, &character, fact).await? {
-                            fact.id = crate::pg::memory_deep::insert_fact(&pool, &character, fact)
-                                .await?;
+                        if !super::memory_deep::update_fact(&mut *tx, &character, fact).await? {
+                            fact.id =
+                                super::memory_deep::insert_fact(&mut *tx, &character, fact).await?;
                         }
                     }
                 }
@@ -307,7 +354,6 @@ impl Session {
             });
             facts.truncate(4000);
         }
-        self.host.facts.insert(window.scope_key.clone(), facts);
 
         // 表达卡只从群里学、只在群里用；私聊的措辞不搬到群聊。
         let mut cards = self.host.style_cards.clone();
@@ -336,7 +382,7 @@ impl Session {
                         card.evidence.push(evidence.clone());
                     }
                 }
-                card.id = crate::pg::memory_deep::upsert_style(&pool, &character, card).await?;
+                card.id = super::memory_deep::upsert_style(&mut *tx, &character, card).await?;
             } else {
                 let card = crate::deep_memory::StyleCard {
                     id: uuid::Uuid::new_v4().simple().to_string(),
@@ -348,7 +394,7 @@ impl Session {
                     last_seen_at: now,
                 };
                 let mut card = card;
-                card.id = crate::pg::memory_deep::upsert_style(&pool, &character, &card).await?;
+                card.id = super::memory_deep::upsert_style(&mut *tx, &character, &card).await?;
                 cards.push(card);
             }
         }
@@ -361,11 +407,9 @@ impl Session {
             });
             cards.truncate(500);
         }
+        tx.commit().await?;
+        self.host.facts.insert(window.scope_key.clone(), facts);
         self.host.style_cards = cards;
-
-        let through = window.max_seq();
-        crate::pg::memory_deep::save_checkpoint(&pool, &character, &window.scope_key, through)
-            .await?;
         self.host
             .distill_through
             .insert(window.scope_key.clone(), through);
@@ -435,27 +479,12 @@ impl Session {
         if self.host.conversations.contains_key(key) {
             return true;
         }
-        let row: Result<Option<(Json<serde_json::Value>,)>, sqlx_core::Error> =
-            query_as("SELECT runtime FROM surf_conversations WHERE key = $1")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await;
-        match row {
+        match load_conversation(&self.pool, key).await {
             Ok(None) => {
-                let pack = self.host.pack.clone();
-                self.host
-                    .conversations
-                    .insert(key.to_string(), new_conversation(&pack));
+                self.host.conv_mut(key);
                 true
             }
-            Ok(Some((Json(value),))) => {
-                let st = Val::from_json(&value);
-                if !st.get("wakeConfig").is_object() {
-                    tracing::warn!(
-                        "surf: 会话 {key} 的 runtime 缺少 wakeConfig，保持原样、不写入空白状态"
-                    );
-                    return false;
-                }
+            Ok(Some(st)) => {
                 self.host.restore_conversation(key, st, now);
                 true
             }
@@ -472,6 +501,9 @@ impl Session {
     /// there would overwrite the stored history on the first flush. Due
     /// reminders are hydrated too: they can point at any conversation.
     pub async fn hydrate_background_conversations(&mut self, now: f64) {
+        if let Err(error) = self.restore_due_wakes(now).await {
+            tracing::warn!("surf: 载入到期唤醒失败，下一轮重试: {error}");
+        }
         let mut keys: Vec<String> = Vec::new();
         if let Some(key) = loops::owner_key(&self.host) {
             keys.push(key);
@@ -500,6 +532,45 @@ impl Session {
         }
     }
 
+    /// 重启丢失进程内的定时器。按键分页取回到期快照，已加载、损坏或被
+    /// 屏蔽的行不会长期挡住下一页。内存中有更新时不再用库里的旧值覆盖。
+    async fn restore_due_wakes(&mut self, now: f64) -> Result<(), sqlx_core::Error> {
+        const PAGE: i64 = 64;
+        let rows: Vec<(String, Json<serde_json::Value>)> = query_as(
+            "SELECT key, runtime FROM surf_conversations
+             WHERE key > $1 AND (
+                (COALESCE(runtime->>'pendingWakeReason', '') <> ''
+                 AND runtime->'pendingWakeDueAt' > '0'::jsonb
+                 AND runtime->'pendingWakeDueAt' <= $2::jsonb)
+                OR (COALESCE(runtime->>'rateRetryReason', '') <> ''
+                    AND runtime->'rateRetryDueAt' > '0'::jsonb
+                    AND runtime->'rateRetryDueAt' <= $2::jsonb))
+             ORDER BY key LIMIT $3",
+        )
+        .bind(&self.wake_cursor)
+        .bind(Json(now))
+        .bind(PAGE)
+        .fetch_all(&self.pool)
+        .await?;
+        self.wake_cursor = if rows.len() == PAGE as usize {
+            rows.last().expect("full page").0.clone()
+        } else {
+            String::new()
+        };
+        for (key, Json(value)) in rows {
+            if !self.host.key_allowed(&key) || self.host.conversations.contains_key(&key) {
+                continue;
+            }
+            match decode_conversation(&key, &value) {
+                Ok(st) => {
+                    self.host.restore_conversation(&key, st, now);
+                }
+                Err(error) => tracing::warn!("surf: 到期唤醒跳过损坏的会话 {key}: {error}"),
+            }
+        }
+        Ok(())
+    }
+
     pub async fn maintain_memory(&mut self, now: f64) -> Result<bool, sqlx_core::Error> {
         let ran = crate::loops::maintain_memory_if_due(&mut self.host, &mut self.memory, now);
         if ran {
@@ -519,8 +590,20 @@ impl Session {
         {
             self.host.restore_conversation(&key, st, now);
         }
+        let previous_seq = self
+            .host
+            .conversations
+            .get(&key)
+            .map(|st| st.get("lastUnreadSeq").to_number() as i64);
         let report = self.host.handle_message(msg, &mut self.memory, now);
-        self.flush_key(&key).await?;
+        // 只有入站命令实际移除了已加载的会话，才把删除传播到库里。
+        if let Some(seq) = previous_seq
+            && !self.host.conversations.contains_key(&key)
+        {
+            self.reset_conversation(&key, seq).await?;
+        } else {
+            self.flush_key(&key).await?;
+        }
         self.memory.flush().await?;
         self.flush_side().await?;
         Ok(report)
@@ -647,8 +730,7 @@ impl Session {
 
     /// 回合落库：**只写、不删**。
     ///
-    /// [`Self::flush_key`] 把"内存里没有这个会话"当成 `/reset`，会删掉库里那一行
-    /// 和初始提示词——那是入站 `/reset` 的语义，由 [`Self::handle`] 自己落库。回合这边
+    /// 只有入站 `/reset` 会删除会话和初始提示词，由 [`Self::handle`] 自己落库。回合这边
     /// 遇到"内存里没有"只可能是两种情况：会话从没载入过（重启后游戏事件抢在后台
     /// 水合之前进来，2026-12-11 评审发现），或者回合中途被入站 `/reset` 清掉、库里
     /// 已经删过。两种都不该在这里再删一次。
@@ -669,10 +751,7 @@ impl Session {
         }
         // 回合里改过 routine 覆盖（`scheduled_tasks`）就先投影再落盘。
         self.save_schedules().await?;
-        if self.host.plans_dirty {
-            super::plan::store(&self.pool, &self.host.plans).await?;
-            self.host.plans_dirty = false;
-        }
+        self.save_plans().await?;
         upsert_session(&self.pool, key).await?;
         Ok(())
     }
@@ -703,23 +782,33 @@ impl Session {
         }
     }
 
+    /// 旧窗口可能仍在模型端。重置与序号下界原子提交，保留提取过的事实；
+    /// 新消息从下界之后开始，旧窗口的结果会被检查点拦下。
+    async fn reset_conversation(&mut self, key: &str, seq: i64) -> Result<(), sqlx_core::Error> {
+        let mut tx = self.pool.begin().await?;
+        let through = seq.max(self.host.distill_through.get(key).copied().unwrap_or(0));
+        super::memory_deep::save_checkpoint(&mut *tx, &self.host.cfg.character_id, key, through)
+            .await?;
+        query("DELETE FROM surf_conversations WHERE key = $1")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM surf_initial_prompts WHERE key = $1")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.host.initial_prompts.remove(key);
+        self.host.distill_through.insert(key.to_owned(), through);
+        self.host.distill_at.remove(key);
+        Ok(())
+    }
+
     async fn flush_key(&mut self, key: &str) -> Result<(), sqlx_core::Error> {
-        match self.host.conversations.get(key) {
-            Some(st) => save_conversation(&self.pool, key, st).await?,
-            None => {
-                query("DELETE FROM surf_conversations WHERE key = $1")
-                    .bind(key)
-                    .execute(&self.pool)
-                    .await?;
-                // `/reset` 只从内存里删会话；初始提示词也必须一起清，否则下一次
-                // 开场会把旧身份/旧上下文重新注入回来。
-                query("DELETE FROM surf_initial_prompts WHERE key = $1")
-                    .bind(key)
-                    .execute(&self.pool)
-                    .await?;
-                self.host.initial_prompts.remove(key);
-            }
-        }
+        let Some(st) = self.host.conversations.get(key) else {
+            return Ok(());
+        };
+        save_conversation(&self.pool, key, st).await?;
         if let Some(text) = self.host.initial_prompts.get(key) {
             query(
                 "INSERT INTO surf_initial_prompts (key, text) VALUES ($1, $2)
@@ -734,21 +823,88 @@ impl Session {
     }
 
     async fn flush_side(&mut self) -> Result<(), sqlx_core::Error> {
-        let audits = std::mem::take(&mut self.host.audits);
-        for (stream, payload) in audits {
-            let at = ms_to_dt(parse_at(payload.get("at"))).unwrap_or_else(Utc::now);
-            query("INSERT INTO surf_audit_events (stream, at, payload) VALUES ($1, $2, $3)")
-                .bind(stream)
-                .bind(at)
-                .bind(Json(payload.to_json()))
-                .execute(&self.pool)
-                .await?;
-        }
-        let ledger = std::mem::take(&mut self.host.ledger);
-        for line in ledger {
-            insert_ledger(&self.pool, &line).await?;
-        }
+        flush_queue(&self.pool, &mut self.host.audits, &mut self.audit_id).await?;
+        flush_queue(&self.pool, &mut self.host.ledger, &mut self.ledger_id).await?;
         save_mode(&self.pool, &self.host.cfg).await?;
+        Ok(())
+    }
+}
+
+trait QueuedEvent: Sync {
+    const TABLE: &'static str;
+    fn insert(
+        &self,
+        pool: &PgPool,
+        id: i64,
+    ) -> impl Future<Output = Result<(), sqlx_core::Error>> + Send;
+}
+
+impl QueuedEvent for Val {
+    const TABLE: &'static str = "surf_token_ledger";
+
+    async fn insert(&self, pool: &PgPool, id: i64) -> Result<(), sqlx_core::Error> {
+        insert_ledger(pool, id, self).await
+    }
+}
+
+/// 队首在提交前保留原位。用表自身的序列预留主键，即使提交回执丢失，
+/// 再次写入仍使用同一个 id。永久无效的单行报错隔离，不反复堵塞队尾。
+async fn flush_queue<T: QueuedEvent>(
+    pool: &PgPool,
+    queue: &mut Vec<T>,
+    pending_id: &mut Option<i64>,
+) -> Result<(), sqlx_core::Error> {
+    while let Some(entry) = queue.first() {
+        let id = match *pending_id {
+            Some(id) => id,
+            None => {
+                let id = query_scalar("SELECT nextval(pg_get_serial_sequence($1, 'id'))")
+                    .bind(T::TABLE)
+                    .fetch_one(pool)
+                    .await?;
+                *pending_id = Some(id);
+                id
+            }
+        };
+        let result = entry.insert(pool, id).await;
+        if let Err(error) = &result {
+            let db = error.as_database_error();
+            let code = db.and_then(|db| db.code());
+            let invalid_stream =
+                db.and_then(|db| db.constraint()) == Some("surf_audit_events_stream_check");
+            if !matches!(code.as_deref(), Some("22P05" | "22021" | "22003")) && !invalid_stream {
+                return result;
+            }
+            tracing::error!(
+                table = T::TABLE,
+                id,
+                ?code,
+                "surf: 隔离无法写入的单条事件，保留后续队列"
+            );
+        }
+        queue.remove(0);
+        *pending_id = None;
+        result?;
+    }
+    Ok(())
+}
+
+impl QueuedEvent for (&str, Val) {
+    const TABLE: &'static str = "surf_audit_events";
+
+    async fn insert(&self, pool: &PgPool, id: i64) -> Result<(), sqlx_core::Error> {
+        let (stream, payload) = self;
+        let at = ms_to_dt(parse_at(payload.get("at"))).unwrap_or_else(Utc::now);
+        query(
+            "INSERT INTO surf_audit_events (id, stream, at, payload) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(stream)
+        .bind(at)
+        .bind(Json(payload.to_json()))
+        .execute(pool)
+        .await?;
         Ok(())
     }
 }
@@ -850,10 +1006,20 @@ async fn load_conversation(pool: &PgPool, key: &str) -> Result<Option<Val>, sqlx
             .bind(key)
             .fetch_optional(pool)
             .await?;
-    Ok(row.and_then(|(Json(v),)| {
-        let val = Val::from_json(&v);
-        val.get("wakeConfig").is_object().then_some(val)
-    }))
+    row.map(|(Json(v),)| decode_conversation(key, &v))
+        .transpose()
+}
+
+fn decode_conversation(key: &str, value: &serde_json::Value) -> Result<Val, sqlx_core::Error> {
+    if !value
+        .get("wakeConfig")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(sqlx_core::Error::Decode(
+            format!("会话 {key} 的 runtime 缺少有效的 wakeConfig，保留原快照").into(),
+        ));
+    }
+    Ok(Val::from_json(value))
 }
 
 async fn save_conversation(pool: &PgPool, key: &str, st: &Val) -> Result<(), sqlx_core::Error> {
@@ -1140,7 +1306,7 @@ fn ledger_tokens(line: &Val) -> f64 {
     }
 }
 
-async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error> {
+async fn insert_ledger(pool: &PgPool, id: i64, line: &Val) -> Result<(), sqlx_core::Error> {
     let bucket = if line.get("key").to_string_or_empty().starts_with("group:")
         || line.get("key").to_string_or_empty().starts_with("private:")
     {
@@ -1151,9 +1317,11 @@ async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error
     let cny = line.get("cny").to_number();
     let cny = if cny.is_finite() { cny } else { 0.0 };
     let at = ms_to_dt(line.get("t").to_number()).unwrap_or_else(Utc::now);
-    query(
-        "INSERT INTO surf_token_ledger (at, bucket, model, input_tokens, output_tokens, cny, payload)
-         VALUES ($1, $2, $3, $4, $5, $6::float8, $7)",
+    let mut tx = pool.begin().await?;
+    let inserted = query(
+        "INSERT INTO surf_token_ledger (at, bucket, model, input_tokens, output_tokens, cny, payload, id)
+         VALUES ($1, $2, $3, $4, $5, $6::float8, $7, $8)
+         ON CONFLICT (id) DO NOTHING",
     )
     .bind(at)
     .bind(bucket)
@@ -1162,8 +1330,12 @@ async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error
     .bind(line.get("b").get("output").to_number() as i64)
     .bind(cny)
     .bind(Json(line.to_json()))
-    .execute(pool)
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return tx.commit().await;
+    }
     let day = export::today_key(line.get("t").to_number());
     let pair = Json(serde_json::json!({ "cost": cny, "tokens": ledger_tokens(line) }));
     query(
@@ -1177,9 +1349,9 @@ async fn insert_ledger(pool: &PgPool, line: &Val) -> Result<(), sqlx_core::Error
     .bind(&day)
     .bind(bucket)
     .bind(pair)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// `token-usage.jsonl` from the ledger.
