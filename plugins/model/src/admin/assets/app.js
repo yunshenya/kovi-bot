@@ -48,8 +48,7 @@
     return svg;
   }
 
-  /** 当前是不是窄屏（手机）。与 app.css 里 760px 那一档断点保持同一个数——
-   *  有些取舍（标注页把统计收起来、队列放到详情下面）靠 CSS 表达不了。 */
+  /** 配置页的窄屏断点与 app.css 保持一致。 */
   const NARROW_QUERY = '(max-width: 760px)';
   const narrowLayout = () => window.matchMedia(NARROW_QUERY).matches;
 
@@ -269,7 +268,7 @@
   // ───────────────────────────── 页面切换 ─────────────────────────────
 
   const PAGES = {
-    overview: { title: '概览', subtitle: '进程、存储、模型与调度器的现状', render: renderOverview },
+    overview: { title: '概览', subtitle: '进程、存储、surf 会话与模型状态', render: renderOverview },
     config: { title: '配置', subtitle: '全部参数；保存前会校验，保存时保留注释', render: renderConfigPage },
     access: { title: '访问', subtitle: '黑名单：这里列出的群和人不接她的话', render: renderAccessPage },
     memory: { title: '记忆', subtitle: '长期记忆、情节、人物与未完结线索', render: renderMemoryPage },
@@ -312,8 +311,6 @@
   async function goto(page) {
     const epoch = ++renderEpoch;
     if (page !== 'system') stopSystemRefresh();
-    // 概览页的自动刷新同理：离开就停，不在看不见的页面上白刷 /api/status。
-    if (page !== 'overview') stopOverviewRefresh();
     // 「等授权」是"停在这一页等"的事：切走就停下轮询（面板上那颗「取消」走的是同一个
     // 出口）。回来时状态照旧从 `/api/oauth/providers` 读，不需要把定时器留着。
     if (page !== 'model') stopOAuthWait();
@@ -383,8 +380,7 @@
     hashInitialized = true;
   }
 
-  // 跨越窄屏断点（转屏、拖窗口）时重画当前页：标注页的工具栏在窄屏下是折叠的、
-  // 队列也换了顺序，这些取舍在渲染时就定死了，光靠 CSS 变不回来。
+  // 转屏或调整窗口宽度后重算配置工具栏高度。
   window.matchMedia(NARROW_QUERY).addEventListener('change', () => {
     if (currentPage === 'config') syncToolbarHeight();
   });
@@ -437,40 +433,15 @@
 
   // ───────────────────────────── 概览 ─────────────────────────────
   //
-  // 三块，回答三个问题：她还在正常跑吗（运行状态）→ 她记得多少东西（记忆规模）
-  // → 她现在能用哪几种方式说话（模型与能力）。
-  //
-  // 排版上有一条硬规矩：**能一眼比较的数才配当大数字卡**。状态（"正常"）、路径
-  // （配置文件在哪）、来源说明这些当大数字只会占地方还读不出来，一律走行式排版；
-  // 记忆那几张卡的角标也换成一句人话（"共 4196 条：记忆 639 · 旧版 2901…"），
-  // 塞在卡片小字里折成三行没人看。
+  // 数字卡展示可比较的读数，状态、路径和来源说明逐行显示。
 
   let overviewCache = null;
 
-  function stat(label, value, extra, small) {
+  function stat(label, value, extra) {
     return h('div', { class: 'stat' },
       h('div', { class: 'label', text: label }),
-      h('div', { class: `value${small ? ' small' : ''}`, text: value }),
+      h('div', { class: 'value', text: value }),
       extra ? h('div', { class: 'extra', text: extra }) : null);
-  }
-
-  /** 可点进某一页的 stat：运维看到数字后的下一个动作几乎总是"去看细节"。 */
-  function statLink(label, value, extra, page) {
-    const node = stat(label, value, extra);
-    const open = () => goto(page);
-    node.classList.add('clickable');
-    node.title = `打开${PAGES[page] ? PAGES[page].title : page}页`;
-    // 一个可点的 div 对键盘和读屏都是隐形的：补上角色、焦点与 Enter/Space。
-    node.setAttribute('role', 'button');
-    node.setAttribute('tabindex', '0');
-    node.addEventListener('click', open);
-    node.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        open();
-      }
-    });
-    return node;
   }
 
   /** `/api/status` 的 process 是一句给人看的话（"芸汐进程内存: 728 MB"）：剥掉标签。 */
@@ -483,7 +454,7 @@
   /** 服务那一行：状态点 + 结论 + 细节。比一张写着"正常"的大数字卡好读。
    *
    *  `tone` 只在出错时有意义，而且必须由调用方指定：PostgreSQL 挂了是"坏了"
-   *  （记忆读写全废，红），Redis 挂了只是"退化了"（回退进程内状态，琥珀）——
+   *  （记忆读写全废，红），Redis 为可选服务（琥珀）——
    *  两个都用红会让人以为整机出事。 */
   function serviceLine(ok, statusText, detail, tone = 'danger') {
     const level = ok ? 'ok' : tone;
@@ -493,251 +464,14 @@
       detail ? h('span', { class: 'muted', text: detail }) : null);
   }
 
-  /** 一个能力开关。开着是绿的、关掉的压暗，一眼扫出她现在能用哪几种方式说话。 */
-  function capChip(label, on, detail) {
-    return h('span', { class: `cap-chip ${on ? 'on' : 'off'}`, title: detail ? `${label}：${detail}` : label },
-      h('span', { class: 'cap-dot' }),
-      h('span', { class: 'cap-label', text: label }),
-      detail ? h('span', { class: 'cap-detail', text: detail }) : null);
-  }
-
-  function capabilityChips(scheduler) {
-    const vision = String(scheduler.vision_provider || '');
-    const stickerCount = Number(scheduler.sticker_files) || 0;
-    const stickerOn = Boolean(scheduler.sticker_enabled);
-    // 表情包是唯一一个"开关开着但还缺素材"的能力：库里是空的时候给个直接的入口。
-    const sticker = [capChip('表情包', stickerOn, stickerOn ? (stickerCount ? `${stickerCount} 张` : '素材库为空') : '')];
-    if (stickerOn && !stickerCount) {
-      sticker.push(h('button', {
-        class: 'link-toggle', type: 'button', text: '去上传', onclick: () => goto('stickers'),
-      }));
+  function stickerStatus(scheduler) {
+    if (!scheduler.sticker_enabled) return '未启用';
+    if (!scheduler.sticker_files) {
+      return h('span', { class: 'service-line' }, '素材库为空',
+        h('button', { class: 'link-toggle', type: 'button', text: '去上传', onclick: () => goto('stickers') }));
     }
-    return [
-      capChip('主动消息', Boolean(scheduler.proactive_enabled)),
-      capChip('群聊接话', Boolean(scheduler.group_interjection_enabled)),
-      capChip('工具', Boolean(scheduler.tools_enabled)),
-      capChip('实时通话', Boolean(scheduler.qq_call_enabled)),
-      capChip('语音消息', Boolean(scheduler.voice_enabled)),
-      capChip('唱歌', Boolean(scheduler.sing_enabled)),
-      capChip('图片理解', Boolean(vision) && vision !== 'disabled', vision === 'disabled' ? '' : vision),
-      ...sticker,
-    ];
-  }
-
-  // ───────────────────────────── 等待房间 ─────────────────────────────
-  //
-  // 概览页的「等待房间」：她有没有卡住，一眼就能看出来。
-  //
-  // 为什么单独做这一块：2026-09-15 那次群 641996763 静了十个多小时，journal 里只有
-  // "排队 N 次、排空 0 次"，没有任何一行能指出卡在哪一步——最后是重启才恢复的。
-  // 后端为此记了每个会话的队列深度、排空活性与"当前回合走到哪一步"，这里把它摊开。
-  //
-  // 两条硬约定：
-  //   1. **空闲时就一行字**（"空闲：没有排队，也没有在途回合"）。卡片长期占一大块
-  //      版面却什么都不说，会让人开始无视它，等真出事时也不看。
-  //   2. 消息正文只显示后端截好的 48 字摘要，且跟着"谁在等"一起展示——后台本来
-  //      就能读全部记忆与配置，这里不搬运全文。
-
-  /** 等待时长：秒级给秒，超过一分钟给"分+秒"，再长给"时+分"。戳在标题里给精确秒数。 */
-  function formatWait(seconds) {
-    if (seconds === null || seconds === undefined) return '—';
-    const total = Math.max(0, Math.round(Number(seconds) || 0));
-    if (total < 60) return `${total} 秒`;
-    if (total < 3600) {
-      // 整分钟不补"0 秒"：阈值默认就是 180/600 秒这种整数，写成"10 分 0 秒"太啰嗦。
-      const seconds = total % 60;
-      return seconds === 0 ? `${total / 60} 分` : `${Math.floor(total / 60)} 分 ${seconds} 秒`;
-    }
-    const minutes = Math.floor((total % 3600) / 60);
-    return minutes === 0
-      ? `${Math.floor(total / 3600)} 时`
-      : `${Math.floor(total / 3600)} 时 ${minutes} 分`;
-  }
-
-  /** "排队 3 · 最老 12 秒"这一行，也用于顶部提醒。 */
-  function waitingRoomSummary(info) {
-    const stuck = Number(info.stuck || 0);
-    const scopes = info.scopes || [];
-    const queued = scopes.reduce((sum, item) => sum + Number(item.queued || 0), 0);
-    if (stuck > 0) {
-      const worst = scopes.find((item) => item.stuck) || {};
-      return `${stuck} 个会话疑似卡住${worst.subject_id ? `（${worst.kind === 'group' ? '群' : ''}${worst.subject_id}）` : ''}`;
-    }
-    if (!scopes.length) return '空闲：没有排队，也没有在途回合';
-    if (queued > 0) return `${scopes.length} 个会话有在途活动 · 排队共 ${queued} 条`;
-    return `${scopes.length} 个会话正在生成回复`;
-  }
-
-  function waitingRoomCard(info) {
-    const scopes = info.scopes || [];
-    const stuck = Number(info.stuck || 0);
-    const idle = scopes.length === 0;
-    const auto = Boolean(info.auto_reclaim_enabled);
-    // 单轮硬上限（0 = 关闭）。它和"自动回收"是两件事：那个管"多久没动静算死"，
-    // 这个管"一轮最多活多久"——每一步都还在慢慢动的长回合只有它能兜住。
-    const deadline = Number(info.turn_deadline_secs || 0);
-    return h('div', { class: `card wait-card${stuck > 0 ? ' stalled' : ''}` },
-      h('div', { class: 'card-head' },
-        h('h3', { text: '等待房间' }),
-        // 一键切换"影子档 ↔ 自动回收"。放在这里而不是只留在「配置」页：看到
-        // "疑似卡住"的地方就是这张卡片，切档也该在这里，不该让人去 249 个字段里找。
-        h('button', {
-          class: `btn ghost small${auto ? ' wait-toggle-on' : ''}`,
-          text: auto ? '关闭自动回收' : '开启自动回收',
-          title: auto
-            ? '关掉之后只记账、只打 [STALL] 日志，卡住了需要人来点「回收这一轮」'
-            : '开启后：静默超过阈值且没有推进的回合会被自动判死（队列里的原文会补答）。'
-              + '先确认 [STALL] 日志里 would_reclaim=true 没有误报再开。',
-          onclick: (event) => toggleAutoReclaim(!auto, event.currentTarget),
-        }),
-        h('span', {
-          class: `pill ${stuck > 0 ? 'bad' : (idle ? '' : 'ok')}`,
-          title: `静默超过 ${formatWait(info.stalled_after_secs)} 判为疑似卡住`,
-        }, h('span', { class: 'pill-text', text: stuck > 0 ? `${stuck} 个疑似卡住` : (idle ? '空闲' : '在跑') }))),
-      h('div', { class: 'wait-body' },
-        idle
-          ? h('div', { class: 'empty', text: waitingRoomSummary(info) })
-          : h('div', { class: 'wait-list' }, scopes.map(waitingRoomRow))),
-      h('div', { class: 'hint wait-foot' },
-        `静默超过 ${formatWait(info.stalled_after_secs)} 判为疑似卡住；空闲会话不列出。`
-        + (deadline > 0
-          ? `单轮上限 ${formatWait(deadline)}：活过这个时长的回合会被直接判死。`
-          : '单轮上限未开启（traffic.turn_deadline_secs = 0）。')
-        + (auto
-          ? `自动回收已开启（超过 ${formatWait(info.reclaim_after_secs)} 的卡死回合会被自动判死）。`
-          : `自动回收未开启：目前只记账、只打 [STALL] 日志，卡住了需要人来点「回收这一轮」。`)));
-  }
-
-  /** 影子档 ↔ 自动回收：改一个配置键，立刻生效。
-   *
-   *  走的是「配置」页同一个接口（`/api/config/patch`），只是把入口挪到看得到症状的
-   *  地方；`traffic` 不在 `restart_sections` 里，看门狗每一轮都用 `config::get()`
-   *  现取，所以**不用重启进程**，下一个扫描周期就按新档位跑。
-   *
-   *  开启要二次确认：它是唯一会主动丢掉"已生成未发出"回复的开关。  */
-  async function toggleAutoReclaim(enabled, button) {
-    if (enabled) {
-      const ok = window.confirm(
-        '开启自动回收？\n\n'
-        + '· 静默超过阈值、确认没有推进的回合会被自动判死\n'
-        + '· 那一轮已生成但没发出去的回复会被丢弃（不补发）\n'
-        + '· 队列里排着的消息不受影响，会按顺序补答\n'
-        + '· 立刻生效，不需要重启进程\n\n'
-        + '建议先确认 [STALL] 日志里 would_reclaim=true 没有误报。');
-      if (!ok) return;
-    }
-    button.disabled = true;
-    try {
-      // 首选运行时覆盖配置（生产上它落在可写目录，且发布新版本不会把它冲掉）；
-      // 开发机上那个文件可能还不存在，写不进去就退回主配置——两种部署都能切成。
-      const changes = { 'traffic.turn_reclaim_enabled': enabled };
-      try {
-        await api('/api/config/patch', {
-          method: 'POST',
-          body: { file: 'bot.conf.override.toml', changes },
-        });
-      } catch (overrideProblem) {
-        try {
-          await api('/api/config/patch', {
-            method: 'POST',
-            body: { file: 'bot.conf.toml', changes },
-          });
-        } catch (mainProblem) {
-          throw new Error(`覆盖配置与主配置都写不进去（${overrideProblem.message} / ${mainProblem.message}）`);
-        }
-      }
-      toast(enabled
-        ? '自动回收已开启：卡死的回合会被自动判死，队列里的消息会补答'
-        : '自动回收已关闭：只记账、只打 [STALL] 日志', enabled ? 'warn' : 'ok', 8000);
-      await fetchStatus(0);
-      updateWaitingRoomCard((statusCache.value && statusCache.value.waiting_room) || {});
-    } catch (problem) {
-      toast(`切换失败：${problem.message}`, 'bad', 9000);
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  /** 回收一个卡死的回合：人判断、机器执行。
-   *
-   *  为什么要有按钮：等待房间能看出卡住、日志能证明卡在哪一步，但真出事时最终
-   *  往往是重启进程——那会清掉**所有**会话的排队。这个按钮只动一个会话，而且只动
-   *  "回合"不动"消息"（队列里的原文会按顺序补答）。
-   *
-   *  先 `confirm` 说清代价再发请求：它确实会丢掉那一轮已经生成的回复，这个决定
-   *  不该由一次误点做出。  */
-  async function reclaimTurn(item, button) {
-    const label = item.kind === 'group' ? '群' : '会话';
-    const ok = window.confirm(
-      `回收 ${label} ${item.subject_id} 卡住的回合？\n\n`
-      + `· 这一轮已经生成但没发出去的回复会被丢弃（不会补发）\n`
-      + `· 队列里排着的消息保持不动，会按顺序补答\n`
-      + `· 只影响这一个会话，其他会话不受影响`);
-    if (!ok) return;
-    button.disabled = true;
-    try {
-      const result = await api('/api/waiting-room/reclaim', {
-        method: 'POST',
-        body: { kind: item.kind, subject_id: item.subject_id, generation: item.reply && item.reply.generation },
-      });
-      toast(result.detail || '已回收', 'ok', 8000);
-      // 立刻重拉：这个会话应当马上从"疑似卡住"变成在跑或空闲。
-      await fetchStatus(0);
-      updateWaitingRoomCard((statusCache.value && statusCache.value.waiting_room) || {});
-    } catch (problem) {
-      toast(`回收失败：${problem.message}`, 'bad', 9000);
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  /** 一行一个会话。字段与 `/api/status` 的 waiting_room 一一对应，不在这里二次推断。 */
-  function waitingRoomRow(item) {
-    const replied = item.reply || {};
-    const ticket = item.ticket || {};
-    const label = item.kind === 'group' ? '群' : (item.kind === 'private' ? '私聊' : (item.kind === 'call' ? '通话' : '任务'));
-    const stepText = item.turn_step ? `停在 ${item.turn_step}` : '';
-    // 详情放在 title 里：卡片要能一眼扫过，但出事时又必须查得到数字。
-    const detail = [
-      `静默 ${item.drain_last_progress_secs ?? '—'} 秒`,
-      `回合已 ${item.turn_waiting_secs ?? '—'} 秒`,
-      `当前步骤 ${stepText || '—'}`,
-      ticket.generation !== undefined ? `票据代数 ${ticket.generation}` : null,
-      `已生成未发出的回复 ${replied.prepared_outgoing ?? 0} 条`,
-      `待定入站 ${replied.pending_incoming ?? 0} · 活跃预留 ${replied.active_incoming ?? 0}`,
-    ].filter(Boolean).join(' · ');
-
-    return h('div', { class: `wait-row${item.stuck ? ' bad' : ''}`, title: detail },
-      h('div', { class: 'wait-who' },
-        h('span', { class: 'wait-kind', text: label }),
-        h('span', { class: 'wait-id mono', text: String(item.subject_id) }),
-        item.stuck ? null : h('span', { class: 'wait-state', text: item.drain_active ? '在跑' : '排队' })),
-      h('div', { class: 'wait-metrics' },
-        h('span', { class: 'wait-metric' },
-          h('span', { class: 'wait-metric-label', text: '排队' }),
-          h('span', { class: 'wait-metric-value mono', text: String(item.queued ?? 0) })),
-        h('span', { class: 'wait-metric' },
-          h('span', { class: 'wait-metric-label', text: '最老' }),
-          h('span', { class: 'wait-metric-value mono', text: formatWait(item.oldest_queued_secs) })),
-        h('span', { class: 'wait-metric' },
-          h('span', { class: 'wait-metric-label', text: '静默' }),
-          h('span', { class: 'wait-metric-value mono', text: formatWait(item.drain_last_progress_secs) })),
-        stepText ? h('span', { class: 'wait-step mono', text: stepText, title: `这一步已停 ${item.turn_step_secs ?? '—'} 秒` }) : null),
-      // 卡住的行才给按钮：正常在跑的会话不该出现"强行取消"的入口。
-      item.stuck
-        ? h('div', { class: 'wait-actions' },
-            h('button', {
-              class: 'btn ghost small',
-              text: '回收这一轮',
-              title: '判死卡住的回合，让这个会话立刻能重新接话；队列里的消息保持不动',
-              onclick: (event) => reclaimTurn(item, event.currentTarget),
-            }))
-        : null,
-      h('div', { class: 'wait-why' },
-        h('span', { text: item.stuck_reason || item.summary || '' }),
-        !item.stuck && item.oldest_sender
-          ? h('span', { class: 'wait-waiting', text: ` · ${item.oldest_sender}：${item.oldest_preview || ''}` })
-          : null));
+    const detail = `${scheduler.sticker_files} 张 · ${scheduler.sticker_labels} 个标签`;
+    return serviceLine(scheduler.sticker_ready, scheduler.sticker_ready ? '可用' : '未就绪', detail, 'warn');
   }
 
   async function renderOverview() {
@@ -745,7 +479,7 @@
     clear(page);
     page.append(h('div', { class: 'loading', text: '读取状态…' }));
 
-    // 记忆条目与状态并行取：这两件事互不依赖，串起来只是让首屏白等第二次往返。
+    // surf 和宿主状态并行读取。
     // 失败不抛给外层——下面显示一行"暂时读不到"就够了，不该把整页带走。
     const surfPromise = api('/api/surf/state').catch((problem) => ({ error: problem.message }));
 
@@ -760,81 +494,10 @@
     }
     clear(page);
 
-    // 要人动手的事排在最前面：库连不上、模型没密钥、有改动等重启——这些都不该
-    // 埋在卡片里让人自己找。外面套一层，自动刷新时只动这一层。
-    const notices = h('div', { class: 'overview-notices' });
-    for (const note of overviewNotices(status)) notices.append(note);
-    if (notices.childElementCount) page.append(notices);
-
+    page.append(...overviewNotices(status));
     page.append(runtimeCard(status));
-    page.append(waitingRoomCard(status.waiting_room || {}));
     page.append(surfCard(await surfPromise));
     page.append(modelCard(status.model || {}, status.scheduler || {}));
-
-    startOverviewRefresh();
-  }
-
-  /** 概览页的自动刷新：等待房间是"正在发生的事"，不刷就等于摆设。
-   *
-   *  为什么是 15 秒：后端每 30 秒扫一次等待房间（`traffic.window_drain_sweep_secs`
-   *  默认 30），比它更快只会白拉；而"卡住"的判定阈值是分钟级，晚十几秒发现不影响
-   *  处置。系统页每 5 秒是整块重绘（会打断阅读），这里**只换卡片**，别的卡片不动。
-   *
-   *  两个必须处理的边角：
-   *  1. 离开概览页时若还有在途请求，必须丢弃它的结果——否则它会把新鲜的
-   *     `overviewCache` 覆盖成旧的（"切走再切回来，数据反而变旧"）。
-   *  2. 同一时刻只允许一个刷新在途，慢请求不会叠成一串。 */
-  let overviewTimer = null;
-  let overviewInFlight = null;
-
-  function stopOverviewRefresh() {
-    if (overviewTimer !== null) {
-      clearInterval(overviewTimer);
-      overviewTimer = null;
-    }
-    // 让在途请求的返回值作废：它回来时会发现自己的票已经不是当前那张。
-    if (overviewInFlight !== null) overviewInFlight = null;
-  }
-
-  function startOverviewRefresh() {
-    stopOverviewRefresh();
-    overviewTimer = setInterval(async () => {
-      if (currentPage !== 'overview') {
-        stopOverviewRefresh();
-        return;
-      }
-      // 标签页在后台时不刷：没人看，白占 CPU 与网络。
-      if (document.hidden || overviewInFlight !== null) return;
-      const ticket = Date.now();
-      overviewInFlight = ticket;
-      try {
-        // 走 fetchStatus：它顺带刷新缓存，用户手点"刷新"或切走再切回时可以直接复用。
-        const fresh = await fetchStatus(0);
-        if (overviewInFlight !== ticket) return;
-        overviewInFlight = null;
-        updateWaitingRoomCard(fresh.waiting_room || {});
-      } catch (_) {
-        /* 自动刷新失败不打扰用户，下一轮再试 */
-        if (overviewInFlight === ticket) overviewInFlight = null;
-      }
-    }, 15000);
-  }
-
-  /** 原地替换那两张与等待房间有关的卡片。
-   *
-   *  找不到位置（用户正在别的页、页面还没画完）就什么都不做——**绝不整页重绘**：
-   *  那会把人正在看的记录列表与滚动位置一起冲掉。 */
-  function updateWaitingRoomCard(info) {
-    if (currentPage !== 'overview') return;
-    const page = $('#page-overview');
-    const live = page.querySelector('.wait-card');
-    if (live) live.replaceWith(waitingRoomCard(info));
-    const notices = page.querySelector('.overview-notices');
-    if (!notices) return;
-    for (const node of notices.querySelectorAll('[data-stall-notice]')) node.remove();
-    const stallNotice = overviewNotices({ waiting_room: info })
-      .find((node) => node.dataset.stallNotice !== undefined);
-    if (stallNotice) notices.prepend(stallNotice);
   }
 
   /** 需要动手的几件事，按"严重到不严重"排。没有就什么都不返回。 */
@@ -852,17 +515,16 @@
         database.detail || '记忆的读写会全部失败，先确认数据库与 DATABASE_URL。'));
     }
     if (!redis.ok) {
-      // Redis 掉了不影响她说话，只影响可重建的运行态，所以是提醒不是告警。
       notes.push(h('div', { class: 'restart-note' },
         icon('info'),
         h('strong', { text: 'Redis 不可用：' }),
-        redis.detail || '撤回候选、等待图片与点名限流会退回进程内状态，重启后丢失。'));
+        redis.detail || '请检查 Redis 服务和 REDIS_URL。'));
     }
     if (model.enabled !== false && model.has_key === false) {
       notes.push(h('div', { class: 'restart-note' },
         icon('info'),
-        h('strong', { text: '模型没有可用密钥：' }),
-        '外部模型调不通，她只能退回本地能力；去「模型」页填一把，或检查环境变量 ',
+        h('strong', { text: '模型未配置密钥。' }),
+        '如果服务商要求鉴权，请在「模型」页填写密钥或检查环境变量 ',
         h('code', { text: model.api_key_env || '（未配置 api_key_env）' }), '。'));
     }
     if (pending.length) {
@@ -871,25 +533,6 @@
         `有 ${pending.length} 个分区的改动已保存，但要重启进程才生效：`,
         h('strong', { text: pending.join('、') }),
         '（按你的部署方式重启服务，例如 systemctl restart kovi-bot）。'));
-    }
-    // 卡住的会话排在最前：它意味着"群里有人说话、她一个字都没回"，是这几条里
-    // 唯一正在伤害用户的那条。判定口径与阈值由后端统一给，前端不自己算。
-    const room = status.waiting_room || {};
-    const stuckScopes = (room.scopes || []).filter((scope) => scope.stuck);
-    if (stuckScopes.length) {
-      const worst = stuckScopes[0];
-      const where = `${worst.kind === 'group' ? '群' : '会话'} ${worst.subject_id}`;
-      const note = h('div', { class: 'restart-note bad' },
-        icon('alert'),
-        h('strong', { text: `疑似卡住 ${stuckScopes.length} 个会话：` }),
-        `${where} 已静默 ${formatWait(worst.drain_last_progress_secs)}`,
-        worst.turn_step ? `，停在 ${worst.turn_step}` : '',
-        '——等待房间那一栏有完整数字；急着重启进程即可清空排队（',
-        h('code', { text: 'systemctl restart kovi-bot' }),
-        '）。');
-      // 打上标记：自动刷新时按它替换，不会误删"模型没密钥"那几条。
-      note.dataset.stallNotice = '1';
-      notes.unshift(note);
     }
     return notes;
   }
@@ -924,22 +567,6 @@
         })),
         h('dt', { text: '管理后台' }),
         h('dd', { text: `${admin.sessions ?? 0} 个会话 · 已运行 ${formatDuration(admin.uptime_secs)}` })));
-  }
-
-  /** 记忆规模：五张能互相比较的数字卡，底下补一行"总数由哪几档构成"。 */
-  function memoryCard(counts) {
-    return h('div', { class: 'card' },
-      h('div', { class: 'card-head' },
-        h('h3', { text: '记忆规模' }),
-        h('span', { class: 'hint', text: '全部由 PostgreSQL 持久化' })),
-      h('div', { class: 'stat-grid cols-5' },
-        statLink('长期记忆', String(counts.memories ?? '—'), 'Memory v2 长期条目', 'memory'),
-        statLink('情节', String(counts.episodes ?? '—'), 'Mind Episode', 'memory'),
-        statLink('人物', String(counts.people ?? '—'), 'canonical Person', 'memory'),
-        statLink('目标', String(counts.goals ?? '—'), 'Mind Agenda', 'memory'),
-        statLink('未完结线索', String(counts.open_loops ?? '—'), 'Open Loop', 'memory')),
-      h('div', { class: 'card-foot' },
-        h('span', { class: 'hint', text: memoryBreakdown(counts) })));
   }
 
   /** 她自己的一份安排（`surf_plans`）在概览里的短标签。 */
@@ -1010,7 +637,7 @@
       body);
   }
 
-  /** 模型与能力：四行现状 + 一排能力开关。 */
+  /** 概览仅显示 /api/status 返回的模型信息和表情包状态。 */
   function modelCard(model, scheduler) {
     return h('div', { class: 'card' },
       h('div', { class: 'card-head' },
@@ -1023,36 +650,8 @@
         h('dd', {}, h('span', { class: 'mono ellipsis', title: model.endpoint || '', text: model.endpoint || '—' })),
         h('dt', { text: '模型密钥' }),
         h('dd', { class: model.has_key ? 'ok-text' : 'warn-text', text: model.key_source_text || '未知' }),
-        h('dt', { text: '本地能力' }),
-        h('dd', {
-          text: `Intrinsic ${model.intrinsic_enabled ? '启用' : '关闭'}`,
-        })),
-      h('div', { class: 'cap-block' },
-        h('div', { class: 'cap-title', text: '表达能力' }),
-        h('div', { class: 'cap-grid' }, ...capabilityChips(scheduler))));
-  }
-
-  /** 记忆总量的构成：`total` 里含旧版记忆，只写"639 / 共 4196"容易被读成矛盾。 */
-  function memoryBreakdown(counts) {
-    const byKind = counts.by_kind || {};
-    // `memory` 必须排第一：它就是那张卡片的数字本身，落到"其它"里会让人找不到。
-    const names = [
-      ['memory', '记忆'], ['legacy_memory', '旧版'], ['episode', '情节'],
-      ['user_profile', '用户档案'], ['agenda', '议程'], ['group_profile', '群档案'],
-      ['summary', '摘要'],
-    ];
-    const shown = names
-      .filter(([key]) => (byKind[key] || 0) > 0)
-      .slice(0, 4);
-    const parts = shown.map(([key, label]) => `${label} ${byKind[key]}`);
-    // 只排除**真正列出来**的那几档：把"有名字但没列出来"的也算进"其它"，
-    // 各档加起来才等于 total（否则总和对不上，一眼就看出这行在糊弄人）。
-    const rest = Object.entries(byKind)
-      .filter(([key, value]) => value > 0 && !shown.some(([known]) => known === key))
-      .reduce((sum, [, value]) => sum + value, 0);
-    if (rest > 0) parts.push(`其它 ${rest}`);
-    const total = counts.total ?? '—';
-    return parts.length ? `共 ${total} 条：${parts.join(' · ')}` : `共 ${total} 条记录`;
+        h('dt', { text: '表情包' }),
+        h('dd', {}, stickerStatus(scheduler))));
   }
 
   // ───────────────────────────── 配置 ─────────────────────────────
@@ -1363,12 +962,8 @@
 
   function sectionTitle(key) {
     const names = {
-      identity: '身份', prompt: '人设提示词', server_config: '模型服务', proactive: '主动消息',
-      group_interjection: '群聊接话', memory: '记忆', mind: 'Mind v2', message_batch: '消息合并',
-      mood: '情绪', topic: '话题', traffic: '流量与资源上限', tools: '工具', reminders: '提醒',
-      agent_tasks: '跨群问答任务', agent_runs: 'Agent Run', world_sensors: '世界传感器',
-      world_model: 'World Model', gag_ledger: '梗账本', vision: '图片理解', qq_call: '语音通话',
-      qq_voice: '语音消息', douyin_spark: '抖音火花', executive: 'Executive', model: '模型路由', admin: '管理后台',
+      identity: '身份', server_config: '模型服务', memory: '记忆', traffic: '流量与资源上限',
+      qq_call: '语音通话', qq_voice: '语音消息', douyin_spark: '抖音火花', model: '模型路由', admin: '管理后台',
       config: '框架', server: 'OneBot 连接', access_list: '访问名单（黑名单）', plugin: '插件',
     };
     return names[key] || key;
@@ -1955,7 +1550,7 @@
     }
     wrap.append(h('div', { class: 'card-head' },
       h('h3', { text: '本周' }),
-      h('span', { class: 'hint', text: `${usage.period_start} → ${usage.period_end} · legacy 计数器（退役后已无写入）；当前花费见概览「surf 运行态」` })),
+      h('span', { class: 'hint', text: `${usage.period_start} → ${usage.period_end} · 历史用量，当前花费见概览「surf 运行态」` })),
       cards);
     return wrap;
   }
@@ -1978,14 +1573,6 @@
     return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
   }
 
-  function shortTime(value) {
-    if (!value) return '';
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return '';
-    return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} `
-      + `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-  }
-
   async function renderMemoryPage() {
     const page = $('#page-memory');
     clear(page);
@@ -1993,7 +1580,7 @@
     page.append(h('div', { class: 'tabs' },
       tabButton('records', '记忆'), tabButton('people', '人物')));
     page.append(h('div', { class: 'hint' },
-      '这里是 legacy yunxi_* 表的历史归档（2026-11-03 退役后不再写入）。',
+      '这里显示 yunxi_* 历史归档。当前聊天使用 surf 记忆卡。',
       h('button', { class: 'btn ghost small', text: '看当前 surf 运行态', onclick: () => goto('overview') })));
 
     if (memory.tab === 'records') await renderRecordsTab(page);
@@ -3420,13 +3007,13 @@
           })),
         h('div', { class: 'hint', text: current.enabled
           ? '她在用这一套回话；想换就点下面「模型档案」里的卡片'
-          : '关掉时她只用本地能力（Core / Intrinsic），配置照旧保留' })),
+          : '已保留配置，重新启用后才能调用对话模型' })),
       h('div', { class: 'model-facts' },
         modelFact('模型', current.model_name || '—'),
         modelFact('地址', current.endpoint || '—'),
         modelFact('协议', current.wire_api === 'responses' ? 'Responses' : 'Chat Completions'),
         modelFact('思考', current.thinking_mode === 'disabled' ? '关闭（省输出预算）' : '交给服务商默认'),
-        modelFact('视觉', current.supports_vision ? '主模型直接读图' : '交给独立视觉模型'),
+        modelFact('视觉', current.supports_vision ? '主模型直接读图' : '未启用读图'),
         h('div', { class: 'model-fact' },
           h('span', { class: 'model-fact-label', text: 'API Key' }),
           h('span', {
@@ -4075,8 +3662,6 @@
       h('div', { class: 'provider-main' },
         h('div', { class: 'provider-head' },
           h('span', { class: 'provider-label', text: '当前生效的配置' }),
-          // 关掉外部模型时她只用本地能力，这张卡就不是"正在用"了：
-          // 标成「正在用」会和上面那行"外部模型已禁用"自相矛盾。
           current.enabled
             ? h('span', { class: 'badge kind', text: '正在用' })
             : h('span', { class: 'badge warn', text: '未启用' }),
@@ -4817,7 +4402,6 @@
 
   // ───────────────────────────── 弹窗 ─────────────────────────────
 
-  let modalFooter = null;
   /** 关掉弹窗后把焦点还回去：键盘用户不该被丢在 body 上。 */
   let modalReturnFocus = null;
 
