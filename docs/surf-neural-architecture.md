@@ -355,7 +355,7 @@ sequenceDiagram
 | 现有材料 | 可利用的部分 | 限制与补采 |
 |---|---|---|
 | `surf_conversations.runtime`、[S/social.rs](../plugins/surf/src/social.rs) | 当前状态、时间、序号、同人关系、是否历史补读、媒体标记 | 覆盖式快照。常规入列的近期和未读上限为 100 和 30，导出上限另为 200 和 100，文本有截断。混有会话令牌等内容，禁止整行导出。须新增决策前事件 |
-| `agent::record_turn` 的 `modelTurns` | 工具名称、模型完成原因的有限统计 | 仅内存最近 40 条，含原文，`social::export_conversation` 没有持久化该字段。`session_id` 由会话 key 派生，多轮复用，不能当轮次主键。模型产出与用户看到的内容不同 |
+| `agent::record_turn` 的 `modelTurns` | 工具名称、模型完成原因的有限统计 | 最近 40 条，含原文。[会话保存](../plugins/surf/src/pg/session.rs)的 `save_conversation` 会把完整状态写入 `runtime`，成功刷库后该字段可持久化。`session_id` 由会话 key 派生，多轮复用，不能当轮次主键。模型产出与用户看到的内容不同 |
 | `surf_audit_events` 的 `tool-calls / sends / gate-events` | 工具与投递故障分布，部分停止原因 | 缺可靠的完整关联键。不得按时间最近强行拼接。参数、错误正文、详情均不进入训练行。现有 [stream 约束](../plugins/surf/migrations/20261103000003_surf_audit_sends.sql)不能接收任意学习事件 |
 | `surf_token_ledger / surf_token_daily` | 真实与估算用量、时间和成本基线 | 日汇总不能反推每个动作收益，估算值不充当提供商实报。须新增请求级关联 |
 | `surf_memory_facts / surf_style_cards / surf_distill_checkpoints` | 同域证据、新近度、事实与表达卡、处理水位 | 当前值可能含后来强化。必须保存决策时版本或当时提取的有限特征，不能用今天的 `mentions` 给过去打分 |
