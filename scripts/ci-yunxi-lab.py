@@ -19,6 +19,7 @@ def main():
     run("cargo", "build", "-p", "yunxi-agent", "--locked")
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"))
     agent = Path(metadata["target_directory"]) / "debug" / "yunxi-agent"
+    run(sys.executable, "-B", ROOT / "training/study/data.py", agent, "--smoke")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",
                                 "--export", "study", cwd=work))

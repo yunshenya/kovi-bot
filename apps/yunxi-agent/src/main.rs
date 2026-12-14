@@ -2,6 +2,7 @@ mod controls;
 mod episode;
 mod evaluate;
 mod store;
+mod study;
 
 use episode::{Episode, practice};
 use serde_json::{Value, json};
@@ -19,6 +20,8 @@ const HELP:&str="yunxi-agent lab [--scenario discovery|recovery|transfer|shift|r
 yunxi-agent lab --resume SLOT [--steps N | --live] [--export NAME]
 yunxi-agent lab --inspect SLOT | --cancel SLOT
 yunxi-agent lab --evaluate [--seed N] [--trials N] [--export NAME]
+yunxi-agent study schema
+yunxi-agent study data [--seed N] [--blocks 1..256] --export NAME
 SLOT / NAME: ASCII letters, digits, '_' and '-' under target/yunxi-lab.
 Live commands on stdin: status, pause, resume, cancel, quit.";
 
@@ -210,9 +213,11 @@ async fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&run(Options::parse()?).await?)?
-    );
+    let value = if env::args().nth(1).as_deref() == Some("study") {
+        study::run(env::args().skip(2))?
+    } else {
+        run(Options::parse()?).await?
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }

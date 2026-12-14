@@ -1,6 +1,7 @@
 //! Synthetic device, user policy and event clock. No I/O or production adapters.
 mod generator;
 mod judge;
+pub mod study;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
