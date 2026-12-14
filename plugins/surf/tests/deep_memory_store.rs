@@ -135,10 +135,10 @@ async fn distill_window_and_apply_write_facts_and_checkpoint() {
     conv.set("recentMessages", Val::Arr(recent));
     session.host.conversations.insert("group:42".into(), conv);
 
-    session.host.cfg.daily_cost_cny = 100.0;
+    session.host.cfg.seed_daily_cost(now, 100.0);
     session.host.cfg.token_guard.max_daily_cost_cny = 1.0;
     assert!(session.distill_due(now).is_empty());
-    session.host.cfg.daily_cost_cny = 0.0;
+    session.host.cfg.seed_daily_cost(now, 0.0);
     session.host.cfg.token_guard.max_daily_cost_cny = 50.0;
 
     let windows = session.distill_due(now);

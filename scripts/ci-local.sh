@@ -30,6 +30,10 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 DB_NAME="${KOVI_LOCAL_CI_DB:-kovi_local_ci}"
+if [[ ! "$DB_NAME" =~ ^[a-zA-Z_][a-zA-Z_0-9]{0,62}$ ]]; then
+  echo "[FAIL] KOVI_LOCAL_CI_DB 必须是简单的 PostgreSQL 库名" >&2
+  exit 1
+fi
 DB_URL="postgresql://kovi_test:integration-test@127.0.0.1:5432/${DB_NAME}"
 # 记忆引用自检要**建一个一次性库**，所以它要的不是 DB_URL（kovi_test 只在自己的库里
 # 有权限，建不了库），而是一条能 `CREATE DATABASE` 的管理连接。默认按「与系统用户同名
@@ -83,6 +87,8 @@ run "记忆引用对拍自检" env DATABASE_URL="$ADMIN_DB_URL" bash scripts/ver
 step "4 未接线公开面";    run wired ./scripts/ci-check-wired.sh
 step "5 门禁用例名";      run gate-names ./scripts/ci-check-gate-names.sh
 step "6 workspace 测试";  run tests cargo test --workspace --all-targets --locked
+step "6.1 抖音契约";     run douyin python3 -B -m unittest discover -s tools/douyin-spark-agent -p 'test_*.py' -v
+step "6.2 发布重试";     run deploy-retry python3 -B scripts/test-deploy-retry.py
 step "7 SSRF";            run ssrf ./scripts/ci-assert-tests-ran.sh image_security::tests::rejects_non_public_or_ambiguous_image_urls cargo test -p model --lib --locked image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
 step "8 并发/黑盒";       run boundary cargo test -p model --features integration-tests --test boundary_integration --locked
 step "9.5 忽略用例接线";  run ignored-wired python3 scripts/ci-check-ignored-tests.py
@@ -118,16 +124,19 @@ run deny cargo deny --all-features check
 
 step "13 真库门禁（干净库：${DB_NAME}）"
 if ! command -v createdb >/dev/null 2>&1; then
-  echo "[SKIP] 没有 createdb（本机没装 PostgreSQL 客户端）——这一段是 CI 独有的门禁，缺了它本机就只是子集"
+  echo "[FAIL] 没有 createdb，无法执行 PostgreSQL 门禁"
+  fail="$fail fresh-db"
 else
-  dropdb --if-exists "$DB_NAME" >/dev/null 2>&1 || true
-  if ! createdb "$DB_NAME" >/dev/null 2>&1; then
-    echo "[FAIL] 建不出干净库 $DB_NAME —— 真库门禁整段跳过等于没跑"
+  # 不删除已有的库（可能是 --keep-db 留下的，或其他进程正在使用）。
+  if ! createdb -h 127.0.0.1 -O kovi_test "$DB_NAME"; then
+    echo "[FAIL] 建不出干净库 $DB_NAME，若库名冲突请另设 KOVI_LOCAL_CI_DB"
     fail="$fail fresh-db"
   else
-    psql -h 127.0.0.1 -d "$DB_NAME" -At -c \
-      "grant all on database $DB_NAME to kovi_test; grant all on schema public to kovi_test;" >/dev/null 2>&1 || true
+    if [ "$keep_db" -eq 0 ]; then
+      trap 'dropdb -h 127.0.0.1 "$DB_NAME" || exit 1' EXIT
+    fi
     export DATABASE_URL="$DB_URL"
+    run surf-postgres env SURF_TEST_DATABASE_URL="$DB_URL" ./scripts/ci-surf-postgres.sh
     # 先编一次，免得几十条用例各等一次编译（条数见下面那份名单，不在这里写死）。
     cargo test -p model --lib --locked --no-run >/tmp/ci-local-build.out 2>&1 || {
       echo "[FAIL] 真库门禁用例编不过"; tail -20 /tmp/ci-local-build.out; fail="$fail db-build"; }
@@ -166,7 +175,6 @@ else
       done <"$db_names"
       echo "[真库] 通过 $db_pass / 失败 $db_fail / 名单 $db_total 条（从 workflow 抽）"
       [ "$db_fail" -gt 0 ] && fail="$fail real-db-tests"
-      if [ "$keep_db" -eq 0 ]; then dropdb --if-exists "$DB_NAME" >/dev/null 2>&1 || true; fi
     fi
     rm -f "$db_names"
   fi

@@ -103,6 +103,9 @@ jobs:
       - name: Run douyin-spark-agent contract tests
         run: python3 -m unittest discover -s tools/douyin-spark-agent -p 'test_*.py' -v
 
+      - name: Test local deployment retries without a server
+        run: python3 scripts/test-deploy-retry.py
+
   integration:
     name: Integration and release
     # Pull requests and manual runs. A push to main skips this job.
@@ -233,8 +236,7 @@ jobs:
       - name: Run surf Postgres store tests
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-          SURF_REQUIRE_DB: "1"
-        run: cargo test -p surf --locked --test store_contract --test p4_roundtrip --test deep_memory_store --test spark_runtime_store --test access_block_store
+        run: ./scripts/ci-surf-postgres.sh
 
       # **每条 `#[ignore]` 必须有门禁，或者有写下来的理由**（2026-09-26）。
       #
