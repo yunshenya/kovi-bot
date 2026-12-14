@@ -1,0 +1,22 @@
+{
+  "comparisons": {
+    "fresh_shift": {
+      "max_abs_error": 4.440892098500626e-16,
+      "outputs": 207360
+    },
+    "fresh_test": {
+      "max_abs_error": 4.440892098500626e-16,
+      "outputs": 207360
+    },
+    "shift": {
+      "max_abs_error": 4.440892098500626e-16,
+      "outputs": 207360
+    },
+    "test": {
+      "max_abs_error": 4.440892098500626e-16,
+      "outputs": 207360
+    }
+  },
+  "model_sha256": "b2f65a881ec11ce431e88bdc6ae2af5ea80d5424671af6d538d75ed76525efdd",
+  "tolerance": 1e-07
+}

@@ -23,6 +23,7 @@ def main():
     trainer = ROOT / ".venv-training/bin/python"
     if trainer.is_file():
         run(trainer, "-B", ROOT / "training/study/test_heads.py", "-v")
+        run(trainer, "-B", ROOT / "training/study/test_temporal.py", "-v")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",
                                 "--export", "study", cwd=work))
