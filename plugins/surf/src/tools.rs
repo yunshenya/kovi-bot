@@ -24,7 +24,7 @@ use crate::memory_card::iso;
 use crate::model_view::compact_model_message;
 use crate::pacing;
 use crate::qq_port::{IMAGE_BUDGET_ERROR, ImageBytes, QqAnswer, QqPort, QqQuery, QzoneResult};
-use crate::send::{compute_gaps_v2, strip_history_markers};
+use crate::send::{compute_gaps_v2, strip_history_markers, strip_silence_narration};
 use crate::sensitive::is_sensitive;
 use crate::slang::{self, normalize_slang_entry};
 use crate::store::memory::MemoryCardStore;
@@ -3837,6 +3837,18 @@ async fn maybe_auto_send_sticker<Q: QqPort>(
     }
 }
 
+fn skipped_narration(key: &str) -> ToolOutcome {
+    ToolOutcome::ok(
+        Val::obj()
+            .with("ok", true)
+            .with("key", key)
+            .with("held", false)
+            .with("sent", 0.0)
+            .with("queued", 0.0)
+            .with("note", "已保持沉默，未发送旁白，无需重发。"),
+    )
+}
+
 async fn send_messages<Q: QqPort>(
     host: &mut Host,
     qq: &mut Q,
@@ -3862,7 +3874,7 @@ async fn send_messages<Q: QqPort>(
     // 正文里混进来的历史标记（`[表情包:…]` / `[图片]` / `[引用 …]`）不是台词：剥掉再发。
     // 一条不剩说明模型只写了标记、没有真要说的内容（2026-11-05 09:44 那次泄漏就是
     // 这样被当成正文发进群的），报错让它改用 qq_send_sticker，而不是发一条假标记。
-    let messages: Vec<String> = messages
+    let mut messages: Vec<String> = messages
         .into_iter()
         .map(|message| strip_history_markers(&message))
         .filter(|message| !message.is_empty())
@@ -3871,6 +3883,14 @@ async fn send_messages<Q: QqPort>(
         return ToolOutcome::err(
             "正文里只有 [表情包:…] 这类历史标记，没有真正要说的话；发表情请单独调用 qq_send_sticker",
         );
+    }
+    // 正文兜底和显式发送都经过这里。排队前逐条处理，旁白不占额度。
+    messages.retain_mut(|message| {
+        message.truncate(strip_silence_narration(message).len());
+        !message.is_empty()
+    });
+    if messages.is_empty() {
+        return skipped_narration(&key);
     }
     if key.starts_with("private:") && !args.get("atUserId").to_string_or_empty().trim().is_empty() {
         return ToolOutcome::err("私聊不需要 @");
@@ -4277,6 +4297,10 @@ async fn send_voice<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64
     }
     if is_sensitive(text) {
         return ToolOutcome::err("消息含敏感信息，已阻止发送");
+    }
+    let text = strip_silence_narration(text);
+    if text.is_empty() {
+        return skipped_narration(&key);
     }
     let mut extra = Val::obj();
     let reply = args.get("replyToMessageId").to_string_or_empty();
@@ -9940,6 +9964,59 @@ mod tests {
                 .get("autoStickerTurnSent")
                 .is_true(),
             "补过之后同一轮不该再补"
+        );
+    }
+
+    #[tokio::test]
+    async fn silence_narration_does_not_consume_send_quota() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let now = 1_793_000_000_000.0;
+        let key = "private:7";
+        let note = "没有新消息，也没有自然想接的话题，就先安静着。";
+        host.conversations
+            .get_mut(key)
+            .unwrap()
+            .set("tokenTurnSent", Val::Num(0.0));
+        for (name, field) in [("qq_send_message", "messages"), ("qq_send_voice", "text")] {
+            let args = serde_json::json!({"key": key, "token": "owner-token", (field): note});
+            let out = super::invoke(&mut host, &mut port, name, &args, now).await;
+            assert!(!out.is_error && !out.sent_held, "{name} {:?}", out.value);
+            assert_eq!(out.value.get("sent").to_number(), 0.0, "{name}");
+            assert!(port.sent.is_empty(), "{name} {:?}", port.sent);
+            assert_eq!(
+                host.conversations[key].get("tokenTurnSent").to_number(),
+                0.0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn burst_skips_silence_narration_but_keeps_dialogue() {
+        let mut host = owner_host();
+        let mut port = MapPort {
+            deliver: true,
+            ..Default::default()
+        };
+        let args = serde_json::json!({
+            "key": "private:7", "token": "owner-token",
+            "messages": ["[图片]没新消息，我就先不说话了。", "晚安（没有新消息，就先安静着。）"]
+        });
+        let out = super::invoke(
+            &mut host,
+            &mut port,
+            "qq_send_burst",
+            &args,
+            1_793_000_000_000.0,
+        )
+        .await;
+        assert!(!out.is_error, "{:?}", out.value);
+        assert_eq!(out.value.get("sent").to_number(), 1.0);
+        assert!(
+            matches!(&port.sent[..], [crate::qq_port::Outbound::Text { text, .. }] if text == "晚安")
         );
     }
 

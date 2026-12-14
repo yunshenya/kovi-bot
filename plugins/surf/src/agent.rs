@@ -2094,6 +2094,64 @@ mod tests {
         assert!(line.get("cny").to_number() > 0.0, "{line:?}");
     }
 
+    /// 没有未读时仍能自然开口，但不能把沉默的决定当成台词。
+    #[tokio::test]
+    async fn proactive_wake_keeps_silence_narration_out_of_qq() {
+        let now = 1_793_000_000_000.0;
+        for key in ["private:10001", "group:20002"] {
+            for (content, should_send) in [
+                ("没有新消息，也没有自然想接的话题，就先安静着。", false),
+                ("本轮没有新消息，先保持沉默。", false),
+                ("（没有新消息，就先安静着）。", false),
+                ("没有新消息，就先安静着～", false),
+                (
+                    "暂时没新消息，也没什么能接上的话题，我就先不打扰了。",
+                    false,
+                ),
+                ("刚才那首歌叫什么？", true),
+                ("没有新消息。", true),
+                ("没有新消息，群里好安静。", true),
+                ("没有新消息，你先安静一会儿。", true),
+                ("没有新消息，我就先安静地看书了。", true),
+                ("“没有新消息，就先安静着。”是原话吗？", true),
+                ("没有新消息，就先安静着吗？", true),
+            ] {
+                let mut host = host();
+                host.cfg.deliver_outbound = true;
+                let st = conversation(&host, vec![], vec![], "proactiveCheck", now);
+                host.conversations.insert(key.into(), st);
+                let mut port = MapPort {
+                    deliver: true,
+                    ..Default::default()
+                };
+                let mut model = Scripted {
+                    turns: vec![Completion {
+                        content: content.into(),
+                        ..empty_completion()
+                    }],
+                };
+                run(
+                    &mut host,
+                    &mut InMemoryMemoryCardStore::new(),
+                    key,
+                    "唤醒上下文",
+                    &mut model,
+                    &mut port,
+                    now,
+                    AgentOptions::default(),
+                )
+                .await
+                .expect_done();
+                assert_eq!(port.sent.len(), usize::from(should_send), "{key} {content}");
+                if should_send {
+                    assert!(
+                        matches!(&port.sent[0], crate::qq_port::Outbound::Text { text, .. } if text == content)
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_stage_direction_is_not_sent_as_a_text_reply() {
         let mut host = host();

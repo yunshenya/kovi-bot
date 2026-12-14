@@ -48,6 +48,40 @@ pub fn strip_history_markers(s: &str) -> String {
     js::trim(&stripped).to_string()
 }
 
+/// 只去掉整句或末尾括号中的沉默旁白，返回原文的前缀。
+/// 先说明没有新消息，再明确决定不发言，避免吞掉「群里好安静」等普通感叹。
+pub(crate) fn strip_silence_narration(text: &str) -> &str {
+    static SILENCE: LazyLock<Regex> = LazyLock::new(|| {
+        js::regex(
+            concat!(
+                r"^(?:本轮|这轮|目前|现在|暂时)?(?:没有?|无)新消息[，,。；;\s]*",
+                r"(?:也?没有?(?:什么)?(?:自然|合适|适合)?(?:想|能|可以)?(?:接上?|聊|续)?的话题[，,。；;\s]*)?",
+                r"(?:那|所以)?我?就?(?:先|继续)?",
+                r"(?:安静(?:待着|着)?|保持沉默|不说话|不出声|不发言|不回复|不接话|不打扰)[了吧]?$",
+            ),
+            "",
+        )
+    });
+    // 句末标点可能在括号内或括号外。保留问号，未命中时返回未经裁剪的原文。
+    fn trim_ending(text: &str) -> &str {
+        text.trim_end_matches(['。', '.', '…', '～', '~', '！', '!'])
+            .trim_end()
+    }
+    let body = trim_ending(text);
+    if js::test(&SILENCE, body) {
+        return "";
+    }
+    // 正常台词后面附带的括号旁白，只删括号部分。
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        if let Some((line, note)) = body.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            && js::test(&SILENCE, trim_ending(note.trim()))
+        {
+            return line.trim_end();
+        }
+    }
+    text
+}
+
 fn u16s(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
