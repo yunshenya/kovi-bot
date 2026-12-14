@@ -22,6 +22,7 @@
 //! 提前返回。
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use sqlx_core::query::query;
 use sqlx_core::query_as::query_as;
@@ -30,7 +31,7 @@ use sqlx_postgres::{PgPool, Postgres};
 
 use crate::js;
 use crate::store::memory::{
-    ArchiveSection, ArchiveTotals, ArchivedLine, FILE_FULL_JSONL, FILE_FULL_STATS,
+    ArchiveSection, ArchiveTotals, ArchivedLine, FILE_FULL_JSONL, FILE_FULL_STATS, FILE_INBOX,
     InMemoryMemoryCardStore, MemoryCardStore,
 };
 
@@ -45,7 +46,7 @@ const ARCHIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const MIGRATION_BATCH: usize = 2_000;
 
 /// 归档文件的运行态：累计量、尾部窗口起点、尚未落库的行。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ArchiveState {
     totals: ArchiveTotals,
     /// 已落库的字节数/行数；`pending` 落在它们之后。
@@ -71,9 +72,20 @@ impl ArchiveState {
     }
 }
 
+/// 活存储只与从它创建的工作副本共享基线。任一侧被重新加载，就有新的身份。
+enum Revision {
+    Live(Arc<()>),
+    Maintenance(Arc<()>),
+}
+
+fn is_inbox(file: &str) -> bool {
+    file == FILE_INBOX || file.strip_suffix(".1") == Some(FILE_INBOX)
+}
+
 pub struct PgMemoryCardStore {
     pool: PgPool,
     character_id: String,
+    revision: Revision,
     cache: InMemoryMemoryCardStore,
     dirty: BTreeSet<String>,
     archive: ArchiveState,
@@ -90,22 +102,27 @@ impl PgMemoryCardStore {
         Self::migrate_legacy_archive(&pool, character_id).await?;
         Self::repair_archive_ids(&pool, character_id).await?;
 
-        let rows: Vec<(String, String)> = query_as::<Postgres, (String, String)>(
-            "SELECT file, content FROM surf_memory_files WHERE character_id = $1",
+        let rows: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = query_as(
+            "SELECT file, content, updated_at FROM surf_memory_files WHERE character_id = $1",
         )
         .bind(character_id)
         .fetch_all(&pool)
         .await?;
         let mut cache = InMemoryMemoryCardStore::new();
         let mut marker = false;
-        for (file, content) in rows {
+        let mut inbox_files = Vec::new();
+        for (file, content, updated) in rows {
             if file == FILE_FULL_JSONL {
                 // 只剩存在标记；归档本体在 surf_memory_archive。
                 marker = true;
                 continue;
             }
             cache.write(&file, &content);
+            if is_inbox(&file) {
+                inbox_files.push((file, updated.timestamp_millis()));
+            }
         }
+        crate::memory_card::seed_inbox_cursors(&mut cache, &inbox_files);
 
         let (mut archive, tail) = Self::load_archive(&pool, character_id).await?;
         archive.present = archive.present || marker;
@@ -117,6 +134,7 @@ impl PgMemoryCardStore {
         Ok(Self {
             pool,
             character_id: character_id.to_string(),
+            revision: Revision::Live(Arc::new(())),
             cache,
             dirty: BTreeSet::new(),
             archive,
@@ -408,6 +426,57 @@ impl PgMemoryCardStore {
         self.dirty.iter().map(String::as_str)
     }
 
+    fn mark_dirty(&mut self, file: &str) {
+        if !is_inbox(file)
+            && let Revision::Live(token) = &mut self.revision
+        {
+            // 有正在计算的副本时分离基线，即使本次改动随后已落库也不能接受旧结果。
+            Arc::make_mut(token);
+        }
+        self.dirty.insert(file.to_string());
+    }
+
+    /// 锁外只做同步计算。未落库的文件和归档行仍由原存储负责，不能复制后重复提交。
+    pub(super) fn maintenance_snapshot(&self) -> Option<Self> {
+        let Revision::Live(token) = &self.revision else {
+            return None;
+        };
+        if !self.dirty.is_empty() || !self.archive.pending.is_empty() || self.archive.cleared {
+            return None;
+        }
+        Some(Self {
+            pool: self.pool.clone(),
+            character_id: self.character_id.clone(),
+            revision: Revision::Maintenance(Arc::clone(token)),
+            cache: self.cache.clone(),
+            dirty: BTreeSet::new(),
+            archive: self.archive.clone(),
+            archived_ids: self.archived_ids.clone(),
+        })
+    }
+
+    /// 回到会话锁内、工作副本 flush 之前检查。副本只允许读取 inbox。
+    pub(super) fn accepts_maintenance(&self, snapshot: &Self) -> bool {
+        matches!((&self.revision, &snapshot.revision),
+            (Revision::Live(current), Revision::Maintenance(base)) if Arc::ptr_eq(current, base))
+            && !snapshot.dirty.iter().any(|file| is_inbox(file))
+    }
+
+    /// 验证、flush 和采用必须在同一次持锁期间完成。保留活存储的 inbox 及其脏标记。
+    pub(super) fn adopt_maintenance(&mut self, mut snapshot: Self) {
+        debug_assert!(self.accepts_maintenance(&snapshot) && snapshot.dirty.is_empty());
+        for file in [FILE_INBOX, &format!("{FILE_INBOX}.1")] {
+            match self.cache.text(file) {
+                Some(text) => snapshot.cache.write(file, text),
+                None => snapshot.cache.remove(file),
+            }
+        }
+        self.cache = snapshot.cache;
+        self.archive = snapshot.archive;
+        self.archived_ids = snapshot.archived_ids;
+        self.revision = Revision::Live(Arc::new(()));
+    }
+
     /// Persist every changed file (upsert) or removed file (delete) atomically.
     ///
     /// 归档只写新增的行；小文件照旧整份 upsert。
@@ -492,13 +561,16 @@ impl PgMemoryCardStore {
             }
         }
         tx.commit().await?;
+        self.mark_flushed();
+        Ok(())
+    }
 
+    fn mark_flushed(&mut self) {
         self.archive.flushed_bytes = self.archive.totals.bytes;
         self.archive.flushed_records = self.archive.totals.records;
         self.archive.pending.clear();
         self.archive.cleared = false;
         self.dirty.clear();
-        Ok(())
     }
 
     /// 把缓存裁到窗口大小：只从行边界切，保证缓存始终是完整行的后缀。
@@ -622,7 +694,7 @@ impl MemoryCardStore for PgMemoryCardStore {
             self.archive.reset();
             self.archive.present = true;
             self.cache.write(file, "");
-            self.dirty.insert(file.to_string());
+            self.mark_dirty(file);
             if !text.is_empty() {
                 let lines = parse_archived_text(text);
                 self.append_archive(file, &lines);
@@ -630,7 +702,7 @@ impl MemoryCardStore for PgMemoryCardStore {
             return;
         }
         self.cache.write(file, text);
-        self.dirty.insert(file.to_string());
+        self.mark_dirty(file);
     }
 
     fn append(&mut self, file: &str, text: &str) {
@@ -640,7 +712,7 @@ impl MemoryCardStore for PgMemoryCardStore {
             return;
         }
         self.cache.append(file, text);
-        self.dirty.insert(file.to_string());
+        self.mark_dirty(file);
     }
 
     fn append_archive(&mut self, file: &str, lines: &[ArchivedLine]) {
@@ -674,7 +746,7 @@ impl MemoryCardStore for PgMemoryCardStore {
         self.archive.pending.extend(lines.iter().cloned());
         self.archive.present = true;
         self.trim_window();
-        self.dirty.insert(file.to_string());
+        self.mark_dirty(file);
     }
 
     fn archive_totals(&self, file: &str) -> Option<ArchiveTotals> {
@@ -704,11 +776,11 @@ impl MemoryCardStore for PgMemoryCardStore {
             self.archive.cleared = true;
             self.archive.present = false;
             self.cache.remove(file);
-            self.dirty.insert(file.to_string());
+            self.mark_dirty(file);
             return;
         }
         self.cache.remove(file);
-        self.dirty.insert(file.to_string());
+        self.mark_dirty(file);
     }
 
     fn rename(&mut self, from: &str, to: &str) {
@@ -716,8 +788,8 @@ impl MemoryCardStore for PgMemoryCardStore {
         // `memory-card-full.json` 与 inbox 会被 rename，这里不特殊处理它。
         if self.cache.exists(from) {
             self.cache.rename(from, to);
-            self.dirty.insert(from.to_string());
-            self.dirty.insert(to.to_string());
+            self.mark_dirty(from);
+            self.mark_dirty(to);
         }
     }
 
@@ -751,6 +823,7 @@ mod tests {
         PgMemoryCardStore {
             pool,
             character_id: "xiaojingyu".to_string(),
+            revision: Revision::Live(Arc::new(())),
             cache: InMemoryMemoryCardStore::new(),
             dirty: BTreeSet::new(),
             archive: ArchiveState::default(),
@@ -765,6 +838,64 @@ mod tests {
             section,
             record_id: id.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn maintenance_rejects_dirty_foreign_and_superseded_work() {
+        let mut live = store();
+        let mut work = live.maintenance_snapshot().unwrap();
+        assert!(!store().accepts_maintenance(&work), "同一角色的另一份会话");
+        assert!(work.maintenance_snapshot().is_none());
+        work.write(FILE_FULL_STATS, "updated");
+        assert!(live.accepts_maintenance(&work));
+        live.write(FILE_FULL_STATS, "reloaded");
+        assert!(live.maintenance_snapshot().is_none());
+        live.mark_flushed();
+        assert!(!live.accepts_maintenance(&work), "落库不能复活过期快照");
+
+        let mut work = live.maintenance_snapshot().unwrap();
+        work.append(FILE_INBOX, "stale");
+        assert!(!live.accepts_maintenance(&work), "禁止旧副本写入收件箱");
+        live.archive
+            .pending
+            .push(line("a", "待写", ArchiveSection::Qq));
+        assert!(live.maintenance_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn adoption_preserves_rotated_inbox_and_pending_writes() {
+        let mut live = store();
+        let previous = format!("{FILE_INBOX}.1");
+        live.write(&previous, "old");
+        live.write(FILE_INBOX, "before");
+        live.mark_flushed();
+        let sibling = live.maintenance_snapshot().unwrap();
+        let mut work = live.maintenance_snapshot().unwrap();
+        work.write(FILE_FULL_STATS, "computed");
+        work.append_archive(FILE_FULL_JSONL, &[line("a", "归档", ArchiveSection::Qq)]);
+
+        live.append(FILE_INBOX, "+during");
+        live.remove(&previous);
+        live.rename(FILE_INBOX, &previous);
+        live.append(FILE_INBOX, "after");
+        assert!(live.accepts_maintenance(&work));
+        work.mark_flushed();
+        live.adopt_maintenance(work);
+        assert_eq!(live.read(&previous).as_deref(), Some("before+during"));
+        assert_eq!(live.read(FILE_INBOX).as_deref(), Some("after"));
+        assert_eq!(live.dirty, BTreeSet::from([FILE_INBOX.into(), previous]));
+        assert_eq!(live.read(FILE_FULL_STATS).as_deref(), Some("computed"));
+        assert!(live.archived_ids().contains("a"));
+        assert_eq!(live.archive.flushed_records, 1);
+        live.mark_flushed();
+        assert!(!live.accepts_maintenance(&sibling));
+
+        let work = live.maintenance_snapshot().unwrap();
+        live.remove(FILE_INBOX);
+        live.mark_flushed();
+        live.adopt_maintenance(work);
+        assert!(!live.exists(FILE_INBOX), "不能复活已删除的收件箱");
+        assert!(live.dirty.is_empty());
     }
 
     #[tokio::test]

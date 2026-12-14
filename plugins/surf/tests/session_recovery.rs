@@ -47,6 +47,132 @@ fn msg(id: i64, plain: &str) -> InboundMessage {
     }
 }
 
+async fn maintenance(s: &mut Session, now: f64) -> surf::pg::session::MemoryMaintenance {
+    s.start_memory_maintenance(now)
+        .await
+        .unwrap()
+        .unwrap()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn upgrade_resumes_only_inboxes_already_persisted_before_maintenance() {
+    let Some(db) = common::test_db("inbox_seed").await else {
+        return;
+    };
+    drop(open(&db).await);
+    let mut card = surf::memory_card::create_empty_card(NOW);
+    card.set("lastMaintenanceAt", card.get("createdAt").clone());
+    query("UPDATE surf_memory_files SET content = $1 WHERE file='memory-card.json'")
+        .bind(card.to_json_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // 两条消息自己的时间都早于这轮。只凭消息时间会漏掉延迟写入的那条。
+    for (suffix, offset, text) in [
+        (".1", -60., "已经处理过的旧消息"),
+        ("", 60., "延迟写入的主人消息"),
+    ] {
+        let line = Val::obj()
+            .with("at", NOW - 120_000.)
+            .with("text", text)
+            .with("isOwner", true)
+            .with("senderId", "10001")
+            .with("sender", "甲");
+        query(
+            "INSERT INTO surf_memory_files (character_id,file,content,updated_at)
+               VALUES ('yunxi',$1,$2,to_timestamp($3))",
+        )
+        .bind(format!("memory-inbox.jsonl{suffix}"))
+        .bind(format!("{}\n", line.to_json_string()))
+        .bind(NOW / 1000. + offset)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let mut s = open(&db).await;
+    let result = maintenance(&mut s, NOW + 120_000.).await;
+    assert!(s.finish_memory_maintenance(result).await.unwrap());
+    let records = s.memory_records(NOW + 120_000.);
+    let rows = records.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("text").as_str(), Some("延迟写入的主人消息"));
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn maintenance_keeps_concurrent_inbound_and_rejects_stale_card() {
+    let Some(db) = common::test_db("maintenance").await else {
+        return;
+    };
+    let mut s = open(&db).await;
+    s.handle(&msg(1, "第一条主人消息"), NOW).await.unwrap();
+    let job = s.start_memory_maintenance(NOW + 1.).await.unwrap().unwrap();
+    s.handle(&msg(2, "第二条主人消息"), NOW + 2.).await.unwrap();
+    assert!(
+        s.finish_memory_maintenance(job.await.unwrap())
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.memory_records(NOW).as_array().unwrap().len(), 1);
+    assert!(
+        s.start_memory_maintenance(NOW + 3.)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let next = NOW + 650_000.;
+    let stale = maintenance(&mut s, next).await;
+    s.reload_memory(next).await.unwrap();
+    assert!(!s.finish_memory_maintenance(stale).await.unwrap());
+    let result = maintenance(&mut s, next).await;
+    assert!(s.finish_memory_maintenance(result).await.unwrap());
+    let stored = open(&db).await.memory_records(next);
+    let rows = stored.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].get("text").as_str(), Some("第二条主人消息"));
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn failed_maintenance_does_not_publish_a_prompt_or_advance_progress() {
+    let Some(db) = common::test_db("maintenance_tx").await else {
+        return;
+    };
+    let mut s = open(&db).await;
+    s.handle(&msg(1, "本次写入失败后再试"), NOW).await.unwrap();
+    let prompt = s.host.memory_prompt.clone();
+    let result = maintenance(&mut s, NOW).await;
+    query(
+        "ALTER TABLE surf_memory_files ADD CONSTRAINT block_card
+           CHECK (file <> 'memory-card.json') NOT VALID",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let error = s.finish_memory_maintenance(result).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    assert_eq!(s.host.memory_prompt, prompt);
+    assert_eq!(s.host.last_memory_maintain_at, 0.);
+    assert!(s.memory_records(NOW).as_array().unwrap().is_empty());
+    query("ALTER TABLE surf_memory_files DROP CONSTRAINT block_card")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let retry = maintenance(&mut s, NOW + 1.).await;
+    assert!(s.finish_memory_maintenance(retry).await.unwrap());
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM surf_memory_archive")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    db.drop_schema().await;
+}
+
 #[tokio::test]
 async fn malformed_runtime_is_not_a_missing_row() {
     let Some(db) = common::test_db("malformed").await else {

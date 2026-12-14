@@ -2227,17 +2227,38 @@ async fn background_once(bot: Arc<RuntimeBot>) {
             }
         }
     }
-    {
+    let maintenance = {
         let mut slot = session_slot().lock().await;
-        if let Some(session) = slot.as_mut() {
-            session.host.cfg.background = true;
-            let _ = loops::slang_pass(&mut session.host, &[], now_ms());
-            if let Err(error) = session.maintain_memory(now_ms()).await {
-                warn!("surf: 记忆卡维护失败: {error}");
+        let Some(session) = slot.as_mut() else { return };
+        session.host.cfg.background = true;
+        let _ = loops::slang_pass(&mut session.host, &[], now_ms());
+        if let Err(error) = session.save_background().await {
+            warn!("surf: 后台状态落库失败: {error}");
+        }
+        match session.start_memory_maintenance(now_ms()).await {
+            Ok(job) => job,
+            Err(error) => {
+                warn!("surf: 记忆卡维护准备失败: {error}");
+                None
             }
-            if let Err(error) = session.save_background().await {
-                warn!("surf: 后台状态落库失败: {error}");
+        }
+    };
+    // 大卡片的评分和归档不能占着 Tokio worker 或会话锁。仍由单个后台循环
+    // 等待这轮完成，避免叠加多份昂贵计算。
+    if let Some(job) = maintenance {
+        match job.await {
+            Ok(result) if surf_tick_open() => {
+                let mut slot = session_slot().lock().await;
+                if let Some(session) = slot.as_mut() {
+                    match session.finish_memory_maintenance(result).await {
+                        Ok(true) => {}
+                        Ok(false) => debug!("surf: 记忆卡已更新，下一轮重新维护"),
+                        Err(error) => warn!("surf: 记忆卡维护落库失败: {error}"),
+                    }
+                }
             }
+            Ok(_) => return,
+            Err(error) => warn!("surf: 记忆卡维护线程失败: {error}"),
         }
     }
     // 深记忆蒸馏：先在锁内挑窗口，再放锁调模型，最后回锁写库。模型调用绝不

@@ -43,6 +43,13 @@ pub struct Session {
     ledger_id: Option<i64>,
 }
 
+/// 工作线程只能产生候选结果，提交和发布都由持有当前会话的调用者执行。
+pub struct MemoryMaintenance {
+    memory: PgMemoryCardStore,
+    prompt: String,
+    started_at: f64,
+}
+
 impl Session {
     /// 同时借出 `host` 与记忆归档。
     ///
@@ -572,12 +579,42 @@ impl Session {
         Ok(())
     }
 
-    pub async fn maintain_memory(&mut self, now: f64) -> Result<bool, sqlx_core::Error> {
-        let ran = crate::loops::maintain_memory_if_due(&mut self.host, &mut self.memory, now);
-        if ran {
-            self.memory.flush().await?;
+    /// 只在到期时创建副本。调用者必须先释放会话锁再等待工作线程。
+    pub async fn start_memory_maintenance(
+        &mut self,
+        now: f64,
+    ) -> Result<Option<tokio::task::JoinHandle<MemoryMaintenance>>, sqlx_core::Error> {
+        if !loops::memory_maintenance_due(&self.host, now) {
+            return Ok(None);
         }
-        Ok(ran)
+        self.memory.flush().await?;
+        let Some(mut memory) = self.memory.maintenance_snapshot() else {
+            return Ok(None);
+        };
+        Ok(Some(tokio::task::spawn_blocking(move || {
+            let prompt = loops::run_memory_maintenance(&mut memory, now);
+            MemoryMaintenance {
+                memory,
+                prompt,
+                started_at: now,
+            }
+        })))
+    }
+
+    /// 并发写卡或更换会话会使结果失效。下次 tick 重新尝试，不推进维护时间。
+    pub async fn finish_memory_maintenance(
+        &mut self,
+        mut result: MemoryMaintenance,
+    ) -> Result<bool, sqlx_core::Error> {
+        if !self.memory.accepts_maintenance(&result.memory)
+            || !loops::memory_maintenance_due(&self.host, result.started_at)
+        {
+            return Ok(false);
+        }
+        result.memory.flush().await?;
+        self.memory.adopt_maintenance(result.memory);
+        loops::publish_memory_maintenance(&mut self.host, result.prompt, result.started_at);
+        Ok(true)
     }
 
     pub async fn handle(

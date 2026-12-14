@@ -22,7 +22,7 @@ use crate::purpose_engine::{self, default_purpose_config};
 use crate::qq_port::QqPort;
 use crate::rollout::RolloutStage;
 use crate::slang::{self, ResearchSlang};
-use crate::store::memory::{FILE_INBOX, MemoryCardStore};
+use crate::store::memory::MemoryCardStore;
 use crate::token_guard::{self, DEFAULT_TZ};
 use crate::tools;
 
@@ -934,47 +934,42 @@ fn write_candidates(
 /// Merge the memory inbox when the 10-minute mark has passed. Daily decay is
 /// inside `maintain_memory_card` (04:00, Shanghai). Returns whether it ran.
 pub fn maintain_memory_if_due(host: &mut Host, store: &mut dyn MemoryCardStore, now: f64) -> bool {
-    if !background(host) || !host.cfg.memory_maintain {
+    if !memory_maintenance_due(host, now) {
         return false;
     }
-    if host.last_memory_maintain_at > 0.0
-        && now - host.last_memory_maintain_at < MEMORY_MAINTAIN_INTERVAL_MS
-    {
-        return false;
-    }
+    let prompt = run_memory_maintenance(store, now);
+    publish_memory_maintenance(host, prompt, now);
+    true
+}
+
+pub(crate) fn memory_maintenance_due(host: &Host, now: f64) -> bool {
+    background(host)
+        && host.cfg.memory_maintain
+        && (host.last_memory_maintain_at <= 0.0
+            || now - host.last_memory_maintain_at >= MEMORY_MAINTAIN_INTERVAL_MS)
+}
+
+pub(crate) fn run_memory_maintenance(store: &mut dyn MemoryCardStore, now: f64) -> String {
     let paths = flat_memory_paths();
-    let inbox = inbox_lines(store);
     let result = maintain_memory_card(
         store,
         &paths,
         &Val::Undefined,
         &Val::Arr(vec![]),
-        &inbox,
+        None,
         now,
         false,
         Some(&paths),
         &Val::Undefined,
     );
-    let prompt = result.get("promptQq").to_string_or_empty();
+    result.get("promptQq").to_string_or_empty()
+}
+
+pub(crate) fn publish_memory_maintenance(host: &mut Host, prompt: String, now: f64) {
     if !prompt.is_empty() {
         host.memory_prompt = prompt;
     }
     host.last_memory_maintain_at = now;
-    true
-}
-
-fn inbox_lines(store: &dyn MemoryCardStore) -> Val {
-    let mut lines = Vec::new();
-    for name in [FILE_INBOX, &format!("{FILE_INBOX}.1")] {
-        if let Some(text) = store.read(name) {
-            for line in text.lines() {
-                if !line.trim().is_empty() {
-                    lines.push(Val::str(line));
-                }
-            }
-        }
-    }
-    Val::Arr(lines)
 }
 
 /// Sessions that still need a history page. The watermark is taken before the

@@ -900,14 +900,96 @@ pub fn append_memory_inbox_event(
     true
 }
 
+/// 只记录已处理的完整前缀。文件轮转、被替换或截短后不能拿旧偏移直接切。
+fn inbox_cursor(text: &str) -> Val {
+    Val::obj()
+        .with("bytes", text.len() as f64)
+        .with("digest", sha1_hex(text))
+}
+
+/// 旧版每次持锁遍历两份 inbox，但只保留 3000 个去重键。首次升级只接续
+/// 在上轮开始前已整份落库的文件。还要核对宿主在入站锁内打的时间戳，
+/// 避免数据库时钟落后时跳过新消息。时间无法确认的文件仍走正常摄入。
+pub(crate) fn seed_inbox_cursors(store: &mut dyn MemoryCardStore, files: &[(String, i64)]) {
+    use crate::store::memory::FILE_CARD;
+    let Some(raw) = store.read(FILE_CARD) else {
+        return;
+    };
+    let Ok(mut card) = serde_json::from_str::<Val>(&raw) else {
+        return;
+    };
+    let meta = card.get("meta");
+    if !meta.is_object() || !meta.get("inboxCursors").is_undefined() {
+        return;
+    }
+    let last = time_of(card.get("lastMaintenanceAt"), 0.0);
+    let cursors: Vec<_> = files
+        .iter()
+        .filter(|(_, updated)| (*updated as f64) < last)
+        .filter_map(|(name, _)| store.read(name))
+        .filter(|text| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| {
+                    serde_json::from_str::<Val>(line)
+                        .is_ok_and(|event| time_of(event.get("at"), f64::INFINITY) < last)
+                })
+        })
+        .map(|text| inbox_cursor(&text))
+        .collect();
+    if !cursors.is_empty() {
+        super::card::meta_set(&mut card, "inboxCursors", Val::Arr(cursors));
+        store.write(FILE_CARD, &card.to_json_string());
+    }
+}
+
+/// 按内容而非文件名同时匹配当前文件和 .1。只保存这两份的进度，卡片和
+/// 游标由同一事务写回。正常追加时不再解析、评分或触碰以前的任何消息。
+fn unread_inbox(store: &dyn MemoryCardStore, paths: &Val, card: &mut Val) -> Val {
+    let cursors = as_array(card.get("meta").get("inboxCursors"));
+    let mut next = Vec::new();
+    let mut lines = Vec::new();
+    let inbox = path(paths, "inbox");
+    for name in [&inbox, &format!("{inbox}.1")] {
+        let Some(text) = store.read(name) else {
+            continue;
+        };
+        let start = cursors
+            .iter()
+            .filter_map(|cursor| {
+                let bytes = cursor.get("bytes").to_number() as usize;
+                let prefix = text.get(..bytes)?;
+                if !prefix.ends_with('\n')
+                    && bytes != text.len()
+                    && !text[bytes..].starts_with('\n')
+                {
+                    return None;
+                }
+                (cursor.get("digest").as_str()? == sha1_hex(prefix)).then_some(bytes)
+            })
+            .max()
+            .unwrap_or(0);
+        lines.extend(
+            text[start..]
+                .lines()
+                .filter(|s| !s.trim().is_empty())
+                .map(Val::str),
+        );
+        next.push(inbox_cursor(&text));
+    }
+    super::card::meta_set(card, "inboxCursors", Val::Arr(next));
+    Val::Arr(lines)
+}
+
 /// `maintainMemoryCard({ ... })` — surfcore `src/memory-card.js:1945`.
+/// 传入明确的行时保留离线调用语义。生产维护传 None，从存储读取增量。
 #[allow(clippy::too_many_arguments)]
-pub fn maintain_memory_card(
+pub fn maintain_memory_card<'a>(
     store: &mut dyn MemoryCardStore,
     paths: &Val,
     config: &Val,
     bili_entries: &Val,
-    inbox_lines: &Val,
+    inbox_lines: impl Into<Option<&'a Val>>,
     now: f64,
     force_decay: bool,
     full_paths: Option<&Val>,
@@ -923,7 +1005,15 @@ pub fn maintain_memory_card(
     if bili.get("added").to_number() > 0.0 {
         changed = true;
     }
-    let qq = ingest_inbox_lines(&mut card, inbox_lines, &cfg_val, now);
+    let delta;
+    let lines = match inbox_lines.into() {
+        Some(lines) => lines,
+        None => {
+            delta = unread_inbox(store, paths, &mut card);
+            &delta
+        }
+    };
+    let qq = ingest_inbox_lines(&mut card, lines, &cfg_val, now);
     if qq.get("added").to_number() > 0.0 {
         changed = true;
     }
@@ -1080,6 +1170,53 @@ mod tests {
 
     fn inbox_line(json: &str) -> Val {
         Val::str(json)
+    }
+
+    #[test]
+    fn legacy_cursor_rejects_events_newer_than_the_database_clock() {
+        use crate::store::memory::{FILE_CARD, FILE_INBOX};
+        let mut store = InMemoryMemoryCardStore::new();
+        let card = create_empty_card(NOW).with("lastMaintenanceAt", iso(NOW));
+        store.write(FILE_CARD, &card.to_json_string());
+        let line = Val::obj().with("at", iso(NOW + 1.)).with("text", "新消息");
+        store.write(FILE_INBOX, &line.to_json_string());
+        seed_inbox_cursors(&mut store, &[(FILE_INBOX.to_string(), NOW as i64 - 1000)]);
+        let paths = crate::memory_fold::flat_memory_paths();
+        let mut card = load_memory_card(&store, &paths, NOW).unwrap();
+        assert_eq!(
+            unread_inbox(&store, &paths, &mut card),
+            Val::Arr(vec![Val::str(line.to_json_string())])
+        );
+    }
+
+    #[test]
+    fn cursor_tracks_both_inboxes_across_append_rotation_and_replacement() {
+        use crate::store::memory::FILE_INBOX;
+        let paths = crate::memory_fold::flat_memory_paths();
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut card = create_empty_card(NOW);
+        let rotated = format!("{FILE_INBOX}.1");
+        store.write(FILE_INBOX, &"旧消息\n".repeat(3001));
+        store.write(&rotated, "更早的消息\n");
+        assert_eq!(
+            as_array(&unread_inbox(&store, &paths, &mut card)).len(),
+            3002
+        );
+        // 即使 inboxSeen 为空，归一化后的卡片仍能从上轮读取位置继续。
+        let mut card = normalize_card(&card, NOW);
+        assert!(as_array(&unread_inbox(&store, &paths, &mut card)).is_empty());
+        store.append(FILE_INBOX, "刚追加\n");
+        store.rename(FILE_INBOX, &rotated);
+        store.write(FILE_INBOX, "新文件\n");
+        assert_eq!(
+            unread_inbox(&store, &paths, &mut card),
+            Val::Arr(vec![Val::str("新文件"), Val::str("刚追加")])
+        );
+        store.write(FILE_INBOX, "同长度\n");
+        assert_eq!(
+            unread_inbox(&store, &paths, &mut card),
+            Val::Arr(vec![Val::str("同长度")])
+        );
     }
 
     #[test]
