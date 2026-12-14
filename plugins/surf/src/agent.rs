@@ -246,6 +246,11 @@ pub enum TurnPrep {
         query: QqQuery,
         live: Box<LiveLoop>,
     },
+    /// 已投递错句，等待撤回和补正期间释放宿主会话锁。
+    CorrectTypo {
+        pending: Box<crate::outbound::Correction>,
+        live: Box<LiveLoop>,
+    },
     Parked(ParkedLoop),
     Done(AgentReport),
 }
@@ -721,6 +726,12 @@ pub async fn prep_turn<Q: QqPort>(
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
     match drain_pending(host, store, qq, &mut live.state, now).await {
+        Drain::Correction(pending) => {
+            return TurnPrep::CorrectTypo {
+                pending,
+                live: Box::new(live),
+            };
+        }
         Drain::Query(query) => {
             return TurnPrep::NeedQuery {
                 query,
@@ -830,9 +841,19 @@ pub async fn absorb_completion<Q: QqPort>(
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
         let text = &completion.content;
-        if live.state.speech == Speech::Direct && !live.state.sent && live.state.held == 0 {
-            let sent = send_text_reply(host, store, qq, &live.state.key, text, now).await;
-            live.state.sent = live.state.sent || sent;
+        if live.state.speech == Speech::Direct
+            && !live.state.sent
+            && live.state.held == 0
+            && let Some(outcome) =
+                send_text_reply(host, store, qq, &live.state.key, text, now).await
+        {
+            if let Some(pending) = outcome.correction {
+                return TurnPrep::CorrectTypo {
+                    pending,
+                    live: Box::new(live),
+                };
+            }
+            live.state.sent = !outcome.is_error && outcome.value.get("sent").to_number() > 0.0;
         }
         if live.state.sent || (live.state.speech == Speech::Aside && live.state.wake_user.is_some())
         {
@@ -901,6 +922,10 @@ async fn drive<C: Completer, Q: QqPort>(
         match prep {
             TurnPrep::Done(report) => return LoopOutcome::Done(report),
             TurnPrep::Parked(park) => return LoopOutcome::Parked(park),
+            TurnPrep::CorrectTypo { pending, live } => {
+                let result = pending.recall(qq).await;
+                prep = resume_correction(host, store, qq, *live, result, now).await;
+            }
             TurnPrep::NeedQuery { query, live } => {
                 let answer = qq.query(query.clone()).await;
                 qq.tool_reads()
@@ -918,6 +943,7 @@ async fn drive<C: Completer, Q: QqPort>(
 
 enum Drain {
     Query(QqQuery),
+    Correction(Box<crate::outbound::Correction>),
     Wait(f64),
     Done,
 }
@@ -976,6 +1002,9 @@ async fn drain_pending<Q: QqPort>(
             // 保留队首，下一次重走权限和只读准备。还没执行的工具不计结果。
             return Drain::Query(*query);
         }
+        if let Some(pending) = outcome.correction {
+            return Drain::Correction(pending);
+        }
         if let Some(reads) = qq.tool_reads() {
             reads.clear();
         }
@@ -990,6 +1019,34 @@ async fn drain_pending<Q: QqPort>(
         }
     }
     Drain::Done
+}
+
+/// 撤回已有结果。补正后只结算一次，不再重走队首的发送调用。
+pub async fn resume_correction<Q: QqPort>(
+    host: &mut Host,
+    store: &mut dyn MemoryCardStore,
+    qq: &mut Q,
+    mut live: LiveLoop,
+    result: crate::outbound::CorrectionResult,
+    now: f64,
+) -> TurnPrep {
+    let outcome = result.finish(host, qq, now).await;
+    if let Some(reads) = qq.tool_reads() {
+        reads.clear();
+    }
+    if live.state.pending_tools.is_empty() {
+        live.state.sent = outcome.value.get("sent").to_number() > 0.0;
+        if live.state.sent {
+            tools::ack_shown(host, &live.state.key, now);
+        }
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    let call = live.state.pending_tools.remove(0);
+    account_tool(host, &mut live.state, &call, &outcome, now);
+    if live.state.halt {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    prep_turn(host, store, qq, live, now).await
 }
 
 const META_NOTE_MARKERS: &[&str] = &[
@@ -1153,10 +1210,10 @@ async fn send_text_reply<Q: QqPort>(
     key: &str,
     text: &str,
     now: f64,
-) -> bool {
+) -> Option<ToolOutcome> {
     let text = sanitize_reply_text(text);
     if text.is_empty() {
-        return false;
+        return None;
     }
     let token = host
         .conversations
@@ -1164,7 +1221,7 @@ async fn send_text_reply<Q: QqPort>(
         .map(|st| st.get("agentToken").to_string_or_empty())
         .unwrap_or_default();
     if token.is_empty() {
-        return false;
+        return None;
     }
     let args = serde_json::json!({"key": key, "token": token, "messages": text});
     let outcome = tools::invoke_with_store(
@@ -1177,7 +1234,7 @@ async fn send_text_reply<Q: QqPort>(
         tools::TurnMode::Chat,
     )
     .await;
-    !outcome.is_error && outcome.value.get("sent").to_number() > 0.0
+    Some(outcome)
 }
 
 fn account_tool(

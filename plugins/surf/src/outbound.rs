@@ -22,6 +22,9 @@ use crate::qq_port::{DeliverResult, Outbound, QqPort};
 use crate::send::{single_line_for_qq, strip_history_markers};
 use crate::tools;
 
+mod correction;
+pub use correction::{Correction, CorrectionResult};
+
 #[derive(Clone, Debug)]
 pub enum DrainEffect {
     /// The port does not send. The held item is unchanged.
@@ -538,11 +541,25 @@ fn commit_text(
     stamp: f64,
     extra: Option<Val>,
 ) {
+    if let Some(st) = host.conversations.get_mut(key) {
+        move_reservation(st, reply_at);
+    }
+    record_visible_text(host, key, text, message_id, reply_at, stamp, extra);
+}
+
+fn record_visible_text(
+    host: &mut Host,
+    key: &str,
+    text: &str,
+    message_id: Option<i64>,
+    reply_at: f64,
+    stamp: f64,
+    extra: Option<Val>,
+) {
     {
         let Some(st) = host.conversations.get_mut(key) else {
             return;
         };
-        move_reservation(st, reply_at);
         crate::social_state::on_sent(st, reply_at);
         let shown = truncate_text(&Val::str(text), &Val::Num(200.0));
         let mut msg = Val::obj()
@@ -738,6 +755,10 @@ fn counts_as_channel_failure(error: &str) -> bool {
 
 fn move_reservation(st: &mut Val, now: f64) {
     rollback_reservation(st, now);
+    record_send_time(st, now);
+}
+
+fn record_send_time(st: &mut Val, now: f64) {
     let mut times = array(st.get("sendTimes"));
     times.push(Val::Num(now));
     if times.len() > 500 {

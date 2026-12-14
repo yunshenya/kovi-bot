@@ -792,6 +792,36 @@ async fn drive_chain(
                     };
                     prep = next;
                 }
+                surf::agent::TurnPrep::CorrectTypo { pending, live } => {
+                    // 只在锁外等待和撤回。补正沿用普通发送的锁顺序，避免校验后会话被重置。
+                    let result = pending.recall(&mut port).await;
+                    let mut slot = session_slot().lock().await;
+                    let session = slot.as_mut()?;
+                    if !surf_tick_open() {
+                        return first;
+                    }
+                    apply_rollout(&mut session.host);
+                    let state = session.host.conversations.get(&key)?;
+                    if state.get("agentToken").as_str() != Some(token.as_str())
+                        || !state.get("agentBusy").is_true()
+                    {
+                        return first;
+                    }
+                    let (host, memory) = session.host_and_memory();
+                    prep = surf::agent::resume_correction(
+                        host,
+                        memory,
+                        &mut port,
+                        *live,
+                        result,
+                        now_ms(),
+                    )
+                    .await;
+                    if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                        warn!("surf: 错字更正落库失败: {error}");
+                        return first;
+                    }
+                }
                 surf::agent::TurnPrep::Parked(park) => {
                     let waiter = arm_waiter(&park.key);
                     let notified = waiter.notified();
@@ -984,6 +1014,13 @@ async fn flush_prep_terminal(
     match prep {
         surf::agent::TurnPrep::Done(report) => session.flush_agent(&report.key).await,
         surf::agent::TurnPrep::Parked(park) => session.flush_agent(&park.key).await,
+        surf::agent::TurnPrep::CorrectTypo { .. } => {
+            // 错句已发。中途落库失败也要用手里的回执完成更正，随后再保存本轮状态。
+            if let Err(error) = session.flush_agent(key).await {
+                warn!("surf: 错字更正前落库失败，继续处理已发送的消息: {error}");
+            }
+            Ok(())
+        }
         surf::agent::TurnPrep::NeedQuery { .. } | surf::agent::TurnPrep::NeedCompletion { .. } => {
             // Persist agentBusy so a crash mid-completion still restores cleanly (#118).
             session.flush_agent(key).await
@@ -1237,8 +1274,9 @@ async fn drive_call_turn(
                     return Some(report.text);
                 }
                 // CallPort 没有开启工具查询缓存，通话只允许挂断。
-                surf::agent::TurnPrep::NeedQuery { .. } => {
-                    warn!("[qq_call] 电话回合意外请求 QQ 查询，停止本轮");
+                surf::agent::TurnPrep::NeedQuery { .. }
+                | surf::agent::TurnPrep::CorrectTypo { .. } => {
+                    warn!("[qq_call] 电话回合意外请求 QQ 操作，停止本轮");
                     return None;
                 }
                 surf::agent::TurnPrep::Parked(park) => {

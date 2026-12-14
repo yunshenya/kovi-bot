@@ -67,6 +67,7 @@ pub mod tools;
 pub mod turn_guard;
 mod turn_policy;
 pub mod typing;
+mod typo;
 pub mod v2_wait;
 pub mod wake_policy;
 pub mod wake_prompt;

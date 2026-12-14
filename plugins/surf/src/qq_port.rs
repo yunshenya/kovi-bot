@@ -106,6 +106,14 @@ pub enum DeliverResult {
     Failed { error: String },
 }
 
+/// 仅用于群聊错字更正。只有确认撤回后才能补发原文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecallOutcome {
+    Recalled,
+    Rejected,
+    Unknown,
+}
+
 /// QQ 空间一条操作的结果。
 ///
 /// 和 [`DeliverResult`] 分开：说说的回执是 `tid`（字符串）而不是消息号；
@@ -186,6 +194,16 @@ pub trait QqPort: Send {
     fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
         let _ = item;
         Box::pin(async { DeliverResult::Unsupported })
+    }
+
+    /// 端口未明确支持撤回时，直接发送正确文本。
+    fn supports_typo_recall(&self) -> bool {
+        false
+    }
+
+    /// 只接受本次错字投递的消息号，不能从模型参数或历史消息中取号。
+    fn recall_typo<'a>(&'a mut self, _message_id: i32) -> BoxFuture<'a, RecallOutcome> {
+        Box::pin(async { RecallOutcome::Unknown })
     }
 
     /// 挂断当前语音电话。默认端口不在通话中，返回 `Unsupported`。

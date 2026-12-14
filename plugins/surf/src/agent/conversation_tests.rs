@@ -3,7 +3,7 @@
 
 use super::tests::{conversation, empty_completion, host, line, private_msg};
 use super::*;
-use crate::qq_port::{MapPort, Outbound};
+use crate::qq_port::{DeliverResult, MapPort, Outbound, QqAnswer, RecallOutcome, ToolReads};
 use crate::store::memory::InMemoryMemoryCardStore;
 use serde_json::json;
 
@@ -98,39 +98,31 @@ async fn an_aside_requires_an_explicit_send_even_for_useful_text() {
     }
 }
 
+async fn first_turn(
+    host: &mut Host,
+    store: &mut InMemoryMemoryCardStore,
+    qq: &mut impl QqPort,
+) -> LiveLoop {
+    let live = begin_run(host, GROUP, "唤醒", qq, NOW, AgentOptions::default()).await;
+    let TurnPrep::NeedCompletion { live, .. } = prep_turn(host, store, qq, live, NOW).await else {
+        panic!("应先请求模型");
+    };
+    *live
+}
+
 #[tokio::test]
 async fn an_unseen_message_cancels_a_pending_aside_without_losing_the_new_message() {
     let mut host = room(false, "probability");
     let mut qq = port();
     let mut store = InMemoryMemoryCardStore::new();
-    let live = begin_run(
-        &mut host,
-        GROUP,
-        "唤醒",
-        &mut qq,
-        NOW,
-        AgentOptions::default(),
-    )
-    .await;
-    let TurnPrep::NeedCompletion { live, .. } =
-        prep_turn(&mut host, &mut store, &mut qq, live, NOW).await
-    else {
-        panic!("应先请求模型");
-    };
+    let live = first_turn(&mut host, &mut store, &mut qq).await;
     let answer = send(&host, DETAIL);
-    let st = host.conversations.get_mut(GROUP).unwrap();
-    let next = line("乙", "改去爬山了", false, "", NOW + 100.0).with("seq", 2.0);
-    for field in ["recentMessages", "unread"] {
-        let mut items = st.get(field).as_array().unwrap().to_vec();
-        items.push(next.clone());
-        st.set(field, Val::Arr(items));
-    }
-    st.set("lastUnreadSeq", Val::Num(2.0));
+    another_message(&mut host);
     let result = absorb_completion(
         &mut host,
         &mut store,
         &mut qq,
-        *live,
+        live,
         Ok(answer),
         NOW + 200.0,
     )
@@ -141,6 +133,119 @@ async fn an_unseen_message_cancels_a_pending_aside_without_losing_the_new_messag
     assert!(!st.get("agentBusy").is_true());
     let last = st.get("unread").as_array().unwrap().last().unwrap();
     assert_eq!(last.get("seq").to_number(), 2.0);
+}
+
+fn another_message(host: &mut Host) {
+    let st = host.conversations.get_mut(GROUP).unwrap();
+    let next = line("乙", "改去爬山了", false, "", NOW + 100.0).with("seq", 2.0);
+    for field in ["recentMessages", "unread"] {
+        let mut items = st.get(field).as_array().unwrap().to_vec();
+        items.push(next.clone());
+        st.set(field, Val::Arr(items));
+    }
+    st.set("lastUnreadSeq", Val::Num(2.0));
+}
+
+#[derive(Default)]
+struct RecallPort {
+    reads: ToolReads,
+    events: Vec<String>,
+}
+
+impl QqPort for RecallPort {
+    fn query<'a>(&'a mut self, _: QqQuery) -> BoxFuture<'a, QqAnswer> {
+        Box::pin(async { QqAnswer::Missing })
+    }
+
+    fn tool_reads(&mut self) -> Option<&mut ToolReads> {
+        Some(&mut self.reads)
+    }
+
+    fn supports_typo_recall(&self) -> bool {
+        true
+    }
+
+    fn deliver<'a>(&'a mut self, item: &'a Outbound) -> BoxFuture<'a, DeliverResult> {
+        let Outbound::Text { key, text, .. } = item else {
+            panic!("只应发文字")
+        };
+        assert_eq!(key, GROUP);
+        self.events.push(text.clone());
+        let message_id = Some(self.events.len() as i64);
+        Box::pin(async move { DeliverResult::Sent { message_id } })
+    }
+
+    fn recall_typo<'a>(&'a mut self, id: i32) -> BoxFuture<'a, RecallOutcome> {
+        self.events.push(format!("撤回{id}"));
+        Box::pin(async { RecallOutcome::Recalled })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn typo_resumes_both_text_paths_once_without_reading_later_messages() {
+    const TEXT: &str = "我刚才还在想呢";
+    const WRONG: &str = "我刚才还再想呢";
+    for explicit in [false, true] {
+        let base = room(true, "atMention");
+        let mut host = Host::new(
+            base.pack,
+            base.cfg,
+            Box::new(crate::rng::SeqRng::new(vec![0.01; 16])),
+        );
+        host.conversations = base.conversations;
+        let mut store = InMemoryMemoryCardStore::new();
+        let mut qq = RecallPort::default();
+        let run = first_turn(&mut host, &mut store, &mut qq).await;
+        let answer = if explicit {
+            send(&host, TEXT)
+        } else {
+            prose(TEXT)
+        };
+        let TurnPrep::CorrectTypo { pending, live } =
+            absorb_completion(&mut host, &mut store, &mut qq, run, Ok(answer), NOW).await
+        else {
+            panic!("应交还宿主等待撤回，explicit={explicit}")
+        };
+        assert_eq!(qq.events, [WRONG]);
+        let recent = host.conversations[GROUP].get("recentMessages");
+        assert_eq!(recent.as_array().unwrap().len(), 1);
+        another_message(&mut host);
+        let result = pending.recall(&mut qq).await;
+        let now = NOW + 4_000.;
+        let mut prep = resume_correction(&mut host, &mut store, &mut qq, *live, result, now).await;
+        if explicit {
+            let TurnPrep::NeedCompletion { request, live } = prep else {
+                panic!("应反馈工具回执")
+            };
+            let mut replies = request.messages.iter().filter(|m| m.tool_call_id == "send");
+            let receipt: serde_json::Value =
+                serde_json::from_str(&replies.next().unwrap().content).unwrap();
+            assert_eq!(receipt["messageIds"], json!(["3"]));
+            assert!(replies.next().is_none());
+            prep = absorb_completion(
+                &mut host,
+                &mut store,
+                &mut qq,
+                *live,
+                Ok(empty_completion()),
+                now,
+            )
+            .await;
+        }
+        assert!(
+            matches!(prep, TurnPrep::Done(report) if report.held == 0 && report.stopped.is_none())
+        );
+        assert_eq!(qq.events, [WRONG, "撤回1", TEXT]);
+        let st = &host.conversations[GROUP];
+        let recent = st.get("recentMessages").as_array().unwrap();
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[2].get("plain").as_str(), Some(TEXT));
+        assert_eq!(recent[2].get("messageId").as_str(), Some("3"));
+        assert_eq!(st.get("lastReadThroughSeq").to_number(), 1.);
+        let unread = st.get("unread").as_array().unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].get("seq").to_number(), 2.);
+    }
 }
 
 #[tokio::test]

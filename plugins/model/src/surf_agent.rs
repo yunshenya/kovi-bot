@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use surf::agent::{ChatMessage, Completer, Completion, CompletionRequest, ProviderUsage, ToolCall};
 use surf::qq_port::{
     BoxFuture, DeliverResult, ImageBytes, Outbound, QqAnswer, QqPort, QqQuery, QzoneResult,
+    RecallOutcome,
 };
 
 use crate::host::llm::{
@@ -720,6 +721,18 @@ impl QqPort for KoviPort {
         Box::pin(async move { deliver_onebot(&bot, &item).await })
     }
 
+    fn supports_typo_recall(&self) -> bool {
+        crate::config::get().surf_rollout().tick_open()
+    }
+
+    fn recall_typo<'a>(&'a mut self, message_id: i32) -> BoxFuture<'a, RecallOutcome> {
+        Box::pin(request_typo_recall(
+            &self.bot.api_tx,
+            self.supports_typo_recall(),
+            message_id,
+        ))
+    }
+
     fn show_typing<'a>(&'a mut self, user_id: i64) -> BoxFuture<'a, ()> {
         let queue = &self.bot.api_tx;
         Box::pin(async move {
@@ -760,6 +773,21 @@ impl QqPort for KoviPort {
                 }
             }
         })
+    }
+}
+
+/// Kovi 的 delete_msg 不等待回执，错字更正必须等到 NapCat 明确确认。
+async fn request_typo_recall(queue: &OneBotQueue, enabled: bool, message_id: i32) -> RecallOutcome {
+    if !enabled || message_id <= 0 {
+        return RecallOutcome::Rejected;
+    }
+    let params = json!({"message_id": message_id});
+    match request_onebot_reply(queue, "delete_msg", params).await {
+        Ok(Ok(reply)) if reply.status == "ok" && reply.retcode == 0 && reply.data.is_null() => {
+            RecallOutcome::Recalled
+        }
+        Ok(Err(reply)) if reply.status == "failed" => RecallOutcome::Rejected,
+        _ => RecallOutcome::Unknown,
     }
 }
 
@@ -1885,6 +1913,63 @@ mod tests {
         let arguments = wire_arguments(&call);
         assert_eq!(arguments, Value::Object(Map::new()));
         assert!(arguments.get(surf::tools::BAD_ARGUMENTS_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn typo_recall_requires_an_enabled_port_and_positive_id() {
+        use surf::qq_port::{NoQq, QqPort, RecallOutcome};
+
+        assert!(!NoQq.supports_typo_recall());
+        assert_eq!(NoQq.recall_typo(42).await, RecallOutcome::Unknown);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        for (enabled, id) in [(false, 42), (true, 0), (true, -1)] {
+            tokio::select! {
+                result = super::request_typo_recall(&tx, enabled, id) => {
+                    assert_eq!(result, RecallOutcome::Rejected);
+                }
+                _ = rx.recv() => panic!("没有撤回权限或回执号时不应入队"),
+            }
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn typo_recall_only_confirms_a_successful_delete_receipt() {
+        use serde_json::{Value, json};
+        use surf::qq_port::RecallOutcome::{Recalled, Rejected, Unknown};
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+        for (status, retcode, data, expected) in [
+            ("ok", 0, Value::Null, Recalled),
+            ("failed", 100, Value::Null, Rejected),
+            ("async", 1, Value::Null, Unknown),
+            ("ok", 1, Value::Null, Unknown),
+            ("ok", 0, json!({"result": 7}), Unknown),
+            ("OK", 0, Value::Null, Unknown),
+        ] {
+            let respond = async {
+                let (request, reply) = rx.recv().await.unwrap();
+                assert_eq!(request.action, "delete_msg");
+                assert_eq!(request.params, json!({"message_id": 42}));
+                let receipt = kovi::ApiReturn {
+                    status: status.into(),
+                    retcode,
+                    data,
+                    echo: String::new(),
+                };
+                let result = if status.eq_ignore_ascii_case("ok") {
+                    Ok(receipt)
+                } else {
+                    Err(receipt)
+                };
+                reply.unwrap().send(result).unwrap();
+            };
+            let (outcome, ()) = tokio::join!(super::request_typo_recall(&tx, true, 42), respond);
+            assert_eq!(outcome, expected);
+            assert!(rx.is_empty());
+        }
+        drop(rx);
+        assert_eq!(super::request_typo_recall(&tx, true, 42).await, Unknown);
     }
 
     /// 输入状态的参数契约：user_id 必须是字符串、点亮值是 1。

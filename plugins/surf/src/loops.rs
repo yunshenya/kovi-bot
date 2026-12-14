@@ -1194,6 +1194,10 @@ fn existing_ids(host: &Host, key: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut ids = Vec::new();
+    // 网关可能在撤回前取到一份历史快照，不能把已撤回的错字补回上下文。
+    if let Some(id) = st.get("lastTypoId").as_str().filter(|id| !id.is_empty()) {
+        ids.push(id.to_owned());
+    }
     for field in ["recentMessages", "unread"] {
         if let Some(items) = st.get(field).as_array() {
             for message in items {

@@ -398,6 +398,8 @@ pub fn export_conversation(st: &Val) -> Val {
         .with("bootstrapSent", st.get("bootstrapSent").is_true())
         .with("wakeTimes", tail(st.get("wakeTimes"), 200))
         .with("sendTimes", tail(st.get("sendTimes"), 500))
+        .with("lastTypoAt", num(st.get("lastTypoAt")))
+        .with("lastTypoId", st.get("lastTypoId").to_string_or_empty())
         .with(
             "stickerCollectTimes",
             tail(st.get("stickerCollectTimes"), 500),

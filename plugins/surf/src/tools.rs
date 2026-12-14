@@ -75,6 +75,8 @@ pub struct ToolOutcome {
     pub defer_until: Option<f64>,
     /// 当前工具还没执行完。交还驱动去锁外查询，此时不写工具回执。
     pub(crate) pending_query: Option<Box<QqQuery>>,
+    /// 首次发送已有回执，只能继续处理这一次更正，不能重放发送工具。
+    pub(crate) correction: Option<Box<crate::outbound::Correction>>,
     /// 工具已经取到的图片字节，**不进** `value`。
     ///
     /// `value` 会被原样序列化成 `role: "tool"` 消息发给模型，而图片 base64
@@ -113,6 +115,7 @@ impl ToolOutcome {
             settle_turn: false,
             defer_until: None,
             pending_query: None,
+            correction: None,
             images: Vec::new(),
         }
     }
@@ -2854,10 +2857,12 @@ async fn dispatch<Q: QqPort>(
         // 会「schema 里有、执行时落进 other 分支」，报成看不懂的「工具未启用」。
         mc if crate::mc::is_mc_tool(mc) => mc_tool(host, qq, name, &args).await,
         spark if crate::spark::is_spark_tool(spark) => spark_tool(host, qq, name, &args, now).await,
-        "qq_send_message" | "qq_send_burst" => send_messages(host, qq, name, &args, now).await,
-        "qq_reply" => send_reply(host, qq, &args, now).await,
+        "qq_send_message" | "qq_send_burst" => {
+            send_messages(host, qq, name, &args, now, mode).await
+        }
+        "qq_reply" => send_reply(host, qq, &args, now, mode).await,
         "qq_send_group_message" | "qq_send_private_message" => {
-            send_addressed(host, qq, name, &args, now).await
+            send_addressed(host, qq, name, &args, now, mode).await
         }
         RELAY_TOOL => relay_group_message(host, qq, &args, now).await,
         "qq_send_poke" => send_poke(host, qq, &args, now).await,
@@ -3924,6 +3929,7 @@ async fn send_messages<Q: QqPort>(
     name: &str,
     args: &Val,
     now: f64,
+    mode: TurnMode,
 ) -> ToolOutcome {
     let key = match auth(host, args, true) {
         Ok(key) => key,
@@ -3940,6 +3946,13 @@ async fn send_messages<Q: QqPort>(
     if let Err(err) = check_texts(&messages) {
         return err;
     }
+    let single_chat = mode == TurnMode::Chat
+        && matches!(name, "qq_send_message" | "qq_send_group_message")
+        && key.starts_with("group:")
+        && messages.len() == 1
+        && !messages[0].contains('[')
+        && reply.trim().is_empty()
+        && args.get("atUserId").to_string_or_empty().trim().is_empty();
     // 正文里混进来的历史标记（`[表情包:…]` / `[图片]` / `[引用 …]`）不是台词：剥掉再发。
     // 一条不剩说明模型只写了标记、没有真要说的内容（2026-11-05 09:44 那次泄漏就是
     // 这样被当成正文发进群的），报错让它改用 qq_send_sticker，而不是发一条假标记。
@@ -4010,6 +4023,17 @@ async fn send_messages<Q: QqPort>(
         now,
         !host.cfg.deliver_outbound,
     );
+    // 仅普通会话的文字有这个分支。提醒、代发、后台行动不在这里抽取。
+    // hold 已预留一次发送，另一次真实发送也须有分钟和小时额度。
+    if single_chat
+        && outcome.sent_held
+        && host.cfg.deliver_outbound
+        && qq.supports_typo_recall()
+        && let Some((wrong, word)) = chat_slip(host, &key, &messages[0], now)
+    {
+        return crate::outbound::Correction::start(host, qq, &key, &messages[0], wrong, word, now)
+            .await;
+    }
     let outcome = finish_held(host, qq, &key, queued, outcome, now).await;
     if !outcome.is_error && outcome.value.get("sent").to_number() > 0.0 {
         let sent_text = messages.join(" ");
@@ -4018,7 +4042,39 @@ async fn send_messages<Q: QqPort>(
     outcome
 }
 
-async fn send_reply<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64) -> ToolOutcome {
+fn chat_slip(host: &mut Host, key: &str, text: &str, now: f64) -> Option<(String, &'static str)> {
+    const DAY: f64 = 86_400_000.0;
+    let st = host.conversations.get(key)?;
+    let last = st.get("lastTypoAt").to_number();
+    if !now.is_finite() || now <= 0.0 || (last > 0.0 && now - last < DAY) {
+        return None;
+    }
+    let (wrong, word) = crate::typo::slip(text)?;
+    let unread = st.get("unread").as_array()?;
+    if unread.is_empty()
+        || unread
+            .iter()
+            .rev()
+            .take(4)
+            .any(|msg| serious_context(&text_of(msg)))
+        || serious_context(text)
+        || is_sensitive(&wrong)
+        || redact(host, text) != text
+        || redact(host, &wrong) != wrong
+        || rate_block(host, key, 1.0, now).is_some()
+    {
+        return None;
+    }
+    (host.rng_mut().random() < 0.02).then_some((wrong, word))
+}
+
+async fn send_reply<Q: QqPort>(
+    host: &mut Host,
+    qq: &mut Q,
+    args: &Val,
+    now: f64,
+    mode: TurnMode,
+) -> ToolOutcome {
     let mut owned = args.clone();
     if owned.get("messages").is_nullish() {
         owned.set(
@@ -4026,7 +4082,7 @@ async fn send_reply<Q: QqPort>(host: &mut Host, qq: &mut Q, args: &Val, now: f64
             Val::str(args.get("message").to_string_or_empty()),
         );
     }
-    send_messages(host, qq, "qq_reply", &owned, now).await
+    send_messages(host, qq, "qq_reply", &owned, now, mode).await
 }
 
 async fn send_addressed<Q: QqPort>(
@@ -4035,6 +4091,7 @@ async fn send_addressed<Q: QqPort>(
     name: &str,
     args: &Val,
     now: f64,
+    mode: TurnMode,
 ) -> ToolOutcome {
     let mut owned = args.clone();
     if owned.get("messages").is_nullish() {
@@ -4077,7 +4134,7 @@ async fn send_addressed<Q: QqPort>(
             );
         }
     }
-    send_messages(host, qq, name, &owned, now).await
+    send_messages(host, qq, name, &owned, now, mode).await
 }
 
 /// `qq_relay_group_message` — the owner asks the bot, from their private chat,
@@ -4803,6 +4860,7 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         settle_turn: false,
         defer_until: None,
         pending_query: None,
+        correction: None,
         images: Vec::new(),
     }
 }
@@ -5220,6 +5278,7 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         settle_turn: true,
         defer_until: None,
         pending_query: None,
+        correction: None,
         images: Vec::new(),
     }
 }
@@ -5318,6 +5377,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             settle_turn: false,
             defer_until: None,
             pending_query: None,
+            correction: None,
             images: Vec::new(),
         };
     }
@@ -5385,6 +5445,7 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         settle_turn: false,
         defer_until: None,
         pending_query: None,
+        correction: None,
         images: Vec::new(),
     }
 }
@@ -10130,8 +10191,15 @@ pub(crate) mod tests {
             .with("key", key)
             .with("token", "owner-token")
             .with("messages", Val::str("哈哈哈"));
-        let outcome =
-            super::send_messages(&mut host, &mut port, "qq_send_message", &args, now).await;
+        let outcome = super::send_messages(
+            &mut host,
+            &mut port,
+            "qq_send_message",
+            &args,
+            now,
+            super::TurnMode::Chat,
+        )
+        .await;
         assert!(!outcome.is_error, "{:?}", outcome.value);
         let kinds: Vec<&str> = port
             .sent
