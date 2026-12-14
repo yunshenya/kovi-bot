@@ -100,6 +100,8 @@ x86_64-unknown-linux-gnu`）。脚本在上传前会校验 Linux x86-64 二进�
 
 - 发布包包含 `kovi-bot`、`REVISION` 和仅用于缺键提示的 `bot.conf.example.toml`；
   服务端提示检查后删除模板，不用它生成生产配置。
+- `--no-build` 复用已编译的二进制，每次重新打包。默认退出时清理本次临时包，
+  `--dry-run` 或 `--keep-archive` 会在 `target/kovi-release-<revision>.tar.gz` 保留该版本最近一次打包的内容。
 - `.env`、`bot.conf.toml`、`kovi.conf.toml` 和 `kovi.plugin.toml` 从上一版 release 继承，
   服务端只就地改写 `KOVI_DEPLOY_REVISION`，开发机不需要保存生产密钥。
 - 工作区有未提交的已跟踪改动时 revision 记为 `<sha>-dirty.<时间戳>`，这些改动会进二进制；
@@ -111,7 +113,9 @@ x86_64-unknown-linux-gnu`）。脚本在上传前会校验 Linux x86-64 二进�
 
 PR 和 `main` 推送运行 `CI`；生产发布仍需显式执行本地发布脚本。
 
-每次本地发布创建 `releases/<revision>`，再原子切换 `current` 软链接。进程完成数据库初始化
+服务端用 `flock` 串行化切换，并核验上传包的 SHA-256。每次发布创建独立的
+`releases/<revision>.<attempt>` 目录，同一版本重发也会重新解包、继承当前配置，
+再原子切换 `current` 软链接。进程完成数据库初始化
 和事件注册后会将当前 revision 写入 readiness 文件；发布只有同时看到 systemd active 和
 匹配的 revision 才判定成功。失败时整体切回上一版 release，恢复其二进制、配置和环境变量。
 上传临时包会清理，成功后最多保留最近五个 release（当前版与回滚目标不会被误删）。

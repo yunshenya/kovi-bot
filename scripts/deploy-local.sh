@@ -6,7 +6,7 @@
 # 跨境走一趟，慢且不稳定。现在 GitHub Actions 只跑 CI，发布走这条本地通道；真正的
 # 切换、readiness 校验和失败回滚仍然是服务端那套逻辑，发布语义没有变。
 #
-# 发布包只包含 kovi-bot 二进制与 REVISION 两个文件：
+# 发布包包含 kovi-bot 二进制、REVISION 和仅用于提示缺键的配置模板：
 #   - .env / kovi.conf.toml / kovi.plugin.toml / bot.conf.toml 由服务端从上一版
 #     release 复制继承，本机不需要保存生产密钥；
 #   - KOVI_DEPLOY_REVISION 在服务端就地改写，readiness 文件因此仍能校验新版本。
@@ -49,8 +49,8 @@ usage() {
   --require-clean      工作区有未提交改动时拒绝发布
   --install-service    同步 systemd 单元与 sudoers（需要交互输入服务器 sudo 密码）
   --password-auth      不用公钥，改为交互输入服务器密码（只需输一次，连接复用）
-  --dry-run            只编译、打包、校验，不上传不切换
-  --keep-archive       保留本地打包出的 tar.gz（默认删除）
+  --dry-run            只编译、打包、校验，保留本地包，不上传不切换
+  --keep-archive       保留本地打包出的 tar.gz（同一 revision 只保留最新包）
   -h, --help           显示本帮助
 
 发布流程:
@@ -185,7 +185,7 @@ if command -v shasum >/dev/null 2>&1; then
 elif command -v sha256sum >/dev/null 2>&1; then
   sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 else
-  sha256_of() { printf 'unavailable'; }
+  die "缺少 shasum 或 sha256sum，无法校验发布包"
 fi
 
 info "目标: $host_user@$host_name:$port  发布目录 $REMOTE_APP_DIR"
@@ -313,9 +313,12 @@ info "产物: $file_desc"
 # ---------------------------------------------------------------- 打包
 step "打包 release"
 
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/kovi-deploy.XXXXXX")"
+work_dir="$(mktemp -d "$repo_root/target/.kovi-deploy.XXXXXXXXXXXX")"
+# revision 标记源码，attempt 区分同一份源码的多次打包和发布。
+attempt="${work_dir##*.}"
+[[ "$attempt" =~ ^[a-zA-Z0-9]{12}$ ]] || die "发布尝试编号无效"
 staging_dir="$work_dir/release"
-archive="$repo_root/target/kovi-release-$revision.tar.gz"
+archive="$work_dir/kovi-release-$revision.tar.gz"
 
 install -d -m 700 "$staging_dir"
 install -m 0755 "$binary" "$staging_dir/kovi-bot"
@@ -337,16 +340,24 @@ archive_mb="$(awk -v b="$archive_bytes" 'BEGIN { printf "%.1f", b / 1048576 }')"
 archive_sha="$(sha256_of "$archive")"
 info "包大小 $archive_mb MiB  sha256 $archive_sha"
 
+if [ "$dry_run" = 1 ] || [ "$keep_archive" = 1 ]; then
+  # 上传始终使用本次私有路径。保留包用原有文件名，原子替换不影响并发上传。
+  kept_archive="$repo_root/target/${archive##*/}"
+  ln "$archive" "$work_dir/keep"
+  mv -f "$work_dir/keep" "$kept_archive"
+  info "本地包保留在 $kept_archive"
+fi
+
 if [ "$dry_run" = 1 ]; then
   step "dry-run 结束"
-  info "已跳过上传与切换；包留在 $archive"
+  info "已跳过上传与切换"
   exit 0
 fi
 
 # ---------------------------------------------------------------- 可选：同步服务文件
 if [ "$install_service_flag" = 1 ]; then
   step "同步 systemd 单元与 sudo 规则（需要 sudo 密码）"
-  remote_tmp="/tmp/kovi-bot-deploy-$revision"
+  remote_tmp="/tmp/kovi-bot-deploy-$revision.$attempt"
   ssh "${ssh_opts[@]}" -p "$port" "$host" "install -d -m 700 '$remote_tmp'"
   scp "${ssh_opts[@]}" -P "$port" \
     .github/deploy/kovi-bot.service .github/deploy/kovi-bot.sudoers \
@@ -396,7 +407,7 @@ REMOTE
 
 upload_start="$(date +%s)"
 scp "${ssh_opts[@]}" -P "$port" "$archive" \
-  "$host:$REMOTE_APP_DIR/incoming/$revision.tar.gz"
+  "$host:$REMOTE_APP_DIR/incoming/$revision.$attempt.tar.gz"
 upload_seconds=$(( $(date +%s) - upload_start ))
 [ "$upload_seconds" -gt 0 ] || upload_seconds=1
 info "上传耗时 ${upload_seconds} 秒（$(awk -v b="$archive_bytes" -v s="$upload_seconds" \
@@ -406,11 +417,15 @@ info "上传耗时 ${upload_seconds} 秒（$(awk -v b="$archive_bytes" -v s="$up
 step "服务端原子切换并等待 readiness"
 
 ssh "${ssh_opts[@]}" -p "$port" "$host" bash -s -- \
-  "$REMOTE_APP_DIR" "$revision" "$host_user" <<'REMOTE'
+  "$REMOTE_APP_DIR" "$revision" "$host_user" "$attempt" "$archive_sha" <<'REMOTE'
 set -euo pipefail
 app_dir="$1"
 revision="$2"
 deploy_user="$3"
+attempt="$4"
+archive_sha="$5"
+[[ "$attempt" =~ ^[a-zA-Z0-9]{12}$ ]]
+[[ "$archive_sha" =~ ^[0-9a-f]{64}$ ]]
 test "$app_dir" = "/home/ubuntu/kovi-bot"
 case "$revision" in
   [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
@@ -425,11 +440,25 @@ case "$revision" in
 esac
 test "$(id -un)" = "$deploy_user"
 
-archive="$app_dir/incoming/$revision.tar.gz"
+archive="$app_dir/incoming/$revision.$attempt.tar.gz"
 releases_dir="$app_dir/releases"
-release="$releases_dir/$revision"
-staging="$releases_dir/$revision.tmp"
+release="$releases_dir/$revision.$attempt"
+staging="$release.tmp"
 ready_file="$app_dir/runtime/ready"
+# 只清理本次新建的暂存目录。已有的 release 即使源码相同也可能是回滚目标。
+mkdir -m 0750 "$staging"
+cleanup_upload() {
+  rm -f -- "$archive"
+  if test -d "$staging"; then
+    find "$staging" -depth -delete
+  fi
+}
+trap cleanup_upload EXIT
+
+# 在读取 current 前串行化切换，直到就绪或回滚完成。
+exec 9>"$app_dir/runtime/deploy.lock"
+flock -n 9 || { echo "另一轮发布正在切换，请稍后重试" >&2; exit 1; }
+test ! -e "$release" && test ! -L "$release" || { echo "发布尝试编号冲突" >&2; exit 1; }
 previous=""
 if test -L "$app_dir/current"; then
   previous="$(readlink -f "$app_dir/current")"
@@ -438,14 +467,6 @@ if test -L "$app_dir/current"; then
     *) previous="" ;;
   esac
 fi
-
-cleanup_upload() {
-  rm -f -- "$archive"
-  if test -d "$staging"; then
-    find "$staging" -depth -delete
-  fi
-}
-trap cleanup_upload EXIT
 
 make_service_read_only() {
   target="$1"
@@ -480,12 +501,9 @@ ensure_model_link() {
   fi
 }
 
-if ! test -d "$release"; then
+prepare_release() {
   test -f "$archive" || { echo "缺少上传包: $archive" >&2; exit 1; }
-  if test -d "$staging"; then
-    find "$staging" -depth -delete
-  fi
-  install -d -m 750 "$staging"
+  printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum --check -
   tar --no-same-owner -xzf "$archive" -C "$staging"
   test -x "$staging/kovi-bot"
   host_arch="$(uname -m)"
@@ -537,7 +555,7 @@ if ! test -d "$release"; then
     exit 1
   }
 
-  # 继承来的配置可能缺少这次代码新加的键：只提示，不擅自覆盖（改配置要走 Actions 或手工）。
+  # 继承来的配置可能缺少这次代码新加的键：只提示，不擅自覆盖。
   if test -s "$staging/bot.conf.example.toml"; then
     example_keys="$(mktemp)"
     config_keys="$(mktemp)"
@@ -559,10 +577,11 @@ if ! test -d "$release"; then
   fi
 
   make_service_read_only "$staging"
-  mv "$staging" "$release"
+  mv -T "$staging" "$release"
   echo "[deploy] 解包完成，配置继承自 $(basename "$inherit_from")"
-fi
+}
 
+prepare_release
 ensure_model_link "$release"
 if test -n "$previous" && test -d "$previous"; then
   ensure_model_link "$previous"
@@ -626,12 +645,6 @@ REMOTE
 
 # ---------------------------------------------------------------- 结果
 step "发布完成"
-
-if [ "$keep_archive" = 1 ]; then
-  info "本地包保留在 $archive"
-else
-  rm -f "$archive"
-fi
 
 ssh "${ssh_opts[@]}" -p "$port" "$host" \
   "systemctl --no-pager --full -n 0 status kovi-bot.service; \
