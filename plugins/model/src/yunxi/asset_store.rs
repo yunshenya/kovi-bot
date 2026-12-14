@@ -13,6 +13,7 @@ use sqlx_core::executor::Executor;
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgConnection, PgPool, PgRow, Postgres};
 use yunxi_core::asset::{AssetError, AssetKind, AssetRegistry, AssetSwitch, AssetVersion};
@@ -41,7 +42,7 @@ fn kind_from_str(raw: &str) -> Option<AssetKind> {
 }
 
 pub(crate) async fn initialize_schema(pool: &PgPool) -> anyhow::Result<()> {
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {VERSIONS_TABLE} (
             id         UUID PRIMARY KEY,
             kind       TEXT NOT NULL,
@@ -52,17 +53,17 @@ pub(crate) async fn initialize_schema(pool: &PgPool) -> anyhow::Result<()> {
             created_at TIMESTAMPTZ NOT NULL,
             UNIQUE (kind, name, version)
         )"
-    ))
+    )))
     .execute(pool)
     .await?;
     // **一条规则交给数据库**：同一 (kind, name) 下，active 的行至多一条。
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "CREATE UNIQUE INDEX IF NOT EXISTS {VERSIONS_TABLE}_one_active
            ON {VERSIONS_TABLE} (kind, name) WHERE active"
-    ))
+    )))
     .execute(pool)
     .await?;
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {SWITCHES_TABLE} (
             id           UUID PRIMARY KEY,
             kind         TEXT NOT NULL,
@@ -73,7 +74,7 @@ pub(crate) async fn initialize_schema(pool: &PgPool) -> anyhow::Result<()> {
             actor        TEXT NOT NULL,
             occurred_at  TIMESTAMPTZ NOT NULL
         )"
-    ))
+    )))
     .execute(pool)
     .await?;
     Ok(())
@@ -98,10 +99,10 @@ pub(crate) async fn register(pool: &PgPool, version: &AssetVersion) -> anyhow::R
         tx.commit().await?;
         return Ok(());
     }
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "INSERT INTO {VERSIONS_TABLE} (id, kind, name, version, sha256, active, created_at)
          VALUES ($1, $2, $3, $4, $5, FALSE, $6)"
-    ))
+    )))
     .bind(uuid::Uuid::new_v4())
     .bind(kind_str(version.kind))
     .bind(&version.name)
@@ -119,9 +120,9 @@ pub(crate) async fn active<'a>(
     db: impl Executor<'a, Database = Postgres>,
     name: &str,
 ) -> anyhow::Result<Option<String>> {
-    let mut found: Vec<String> = query_scalar(&format!(
+    let mut found: Vec<String> = query_scalar(AssertSqlSafe(format!(
         "SELECT version FROM {VERSIONS_TABLE} WHERE name = $1 AND active LIMIT 2"
-    ))
+    )))
     .bind(name)
     .fetch_all(db)
     .await?;
@@ -137,9 +138,9 @@ pub(crate) async fn versions<'a>(
     db: impl Executor<'a, Database = Postgres>,
     name: &str,
 ) -> anyhow::Result<Vec<AssetVersion>> {
-    let rows: Vec<PgRow> = query(&format!(
+    let rows: Vec<PgRow> = query(AssertSqlSafe(format!(
         "SELECT kind, name, version, sha256 FROM {VERSIONS_TABLE} WHERE name = $1 ORDER BY created_at ASC"
-    ))
+    )))
     .bind(name)
     .fetch_all(db)
     .await?;
@@ -200,15 +201,15 @@ pub(crate) async fn switch(
 
 /// 落盘一次切换：一个事务里"取消旧的 + 置上新的 + 记一行审计"。
 async fn persist(conn: &mut PgConnection, entry: &AssetSwitch) -> anyhow::Result<()> {
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "UPDATE {VERSIONS_TABLE} SET active = FALSE WHERE name = $1 AND active"
-    ))
+    )))
     .bind(&entry.name)
     .execute(&mut *conn)
     .await?;
-    let activated = query(&format!(
+    let activated = query(AssertSqlSafe(format!(
         "UPDATE {VERSIONS_TABLE} SET active = TRUE WHERE name = $1 AND version = $2 AND kind = $3"
-    ))
+    )))
     .bind(&entry.name)
     .bind(&entry.to_version)
     .bind(kind_str(entry.kind))
@@ -218,11 +219,11 @@ async fn persist(conn: &mut PgConnection, entry: &AssetSwitch) -> anyhow::Result
         activated.rows_affected() == 1,
         "切换必须恰好激活一个资产版本"
     );
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "INSERT INTO {SWITCHES_TABLE}
            (id, kind, name, to_version, from_version, rollback, actor, occurred_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
-    ))
+    )))
     .bind(uuid::Uuid::new_v4())
     .bind(kind_str(entry.kind))
     .bind(&entry.name)
@@ -238,10 +239,10 @@ async fn persist(conn: &mut PgConnection, entry: &AssetSwitch) -> anyhow::Result
 
 /// 某个名字下的切换历史（**正序**——`AssetRegistry::restore` 要正序）。
 async fn switches_for(conn: &mut PgConnection, name: &str) -> anyhow::Result<Vec<AssetSwitch>> {
-    let rows: Vec<PgRow> = query(&format!(
+    let rows: Vec<PgRow> = query(AssertSqlSafe(format!(
         "SELECT kind, name, to_version, from_version, rollback, actor, occurred_at
            FROM {SWITCHES_TABLE} WHERE name = $1 ORDER BY occurred_at ASC, id ASC"
-    ))
+    )))
     .bind(name)
     .fetch_all(conn)
     .await?;
@@ -259,10 +260,10 @@ pub(crate) async fn rollback(
 
 /// 审计：最近若干次切换（只读）。
 pub(crate) async fn recent_switches(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<AssetSwitch>> {
-    let rows: Vec<PgRow> = query(&format!(
+    let rows: Vec<PgRow> = query(AssertSqlSafe(format!(
         "SELECT kind, name, to_version, from_version, rollback, actor, occurred_at
            FROM {SWITCHES_TABLE} ORDER BY occurred_at DESC, id DESC LIMIT $1"
-    ))
+    )))
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -301,7 +302,7 @@ mod tests {
             .connect_with(options.clone())
             .await?;
         let schema = format!("assets_{}", uuid::Uuid::new_v4().simple());
-        query(&format!("CREATE SCHEMA {schema}"))
+        query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
         let pool = PgPoolOptions::new()
@@ -368,10 +369,10 @@ mod tests {
         transaction.rollback().await?;
 
         // 模拟存量数据存在两个同名同版本的目标，禁止挑第一条或改动旧状态。
-        query(&format!(
+        query(AssertSqlSafe(format!(
             "INSERT INTO {VERSIONS_TABLE} (id, kind, name, version, sha256, created_at)
             VALUES ($1, 'reranker', $2, 'v1', $3, NOW())"
-        ))
+        )))
         .bind(uuid::Uuid::new_v4())
         .bind(name)
         .bind(&first.sha256)
@@ -380,16 +381,16 @@ mod tests {
         let err = switch(&pool, name, "v1", "test", false).await.unwrap_err();
         assert!(err.is::<AssetError>());
         assert_eq!(active(&pool, name).await?, Some(before.to_version));
-        query(&format!(
+        query(AssertSqlSafe(format!(
             "UPDATE {VERSIONS_TABLE} SET active = TRUE WHERE kind = 'reranker'"
-        ))
+        )))
         .execute(&pool)
         .await?;
         assert!(active(&pool, name).await.is_err());
         assert!(rollback(&pool, name, "test").await.is_err());
         assert_eq!(recent_switches(&pool, 10).await?.len(), 4);
         pool.close().await;
-        query(&format!("DROP SCHEMA {schema} CASCADE"))
+        query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         Ok(())

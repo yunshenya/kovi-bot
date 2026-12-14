@@ -10,6 +10,7 @@ use super::owner_lock::{self, DurableOwner};
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
 use std::sync::Arc;
@@ -92,7 +93,7 @@ impl PostgresMemoryStore {
     pub(crate) async fn initialize_schema(&self) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin().await?;
         super::schema::lock(&mut transaction).await?;
-        query(&core_memory_table_ddl())
+        query(AssertSqlSafe(core_memory_table_ddl()))
             .execute(&mut *transaction)
             .await?;
         // 附加式迁移（2026-09-17）：`subject` 是一类长期要求的稳定键。老库走
@@ -116,7 +117,7 @@ impl PostgresMemoryStore {
             query(statement).execute(&mut *transaction).await?;
         }
         // 约束用 pg_constraint 判存在再建（`ADD CONSTRAINT IF NOT EXISTS` Postgres 没有）。
-        query(&format!(
+        query(AssertSqlSafe(format!(
             r#"
             DO $$
             BEGIN
@@ -137,7 +138,7 @@ impl PostgresMemoryStore {
             END $$;
             "#,
             max_subject = MAX_MEMORY_SUBJECT_BYTES,
-        ))
+        )))
         .execute(&mut *transaction)
         .await?;
         query(
@@ -155,7 +156,7 @@ impl PostgresMemoryStore {
         // Core 的语义检索表：`kovi_bot_memory_embeddings` 是 legacy 库的一部分，
         // 随 `MemoryManager` 一起退役，所以向量必须有 Core 自己的一份，
         // 否则退役完召回就只剩词面（2026-09-16 用户口径 3）。
-        query(&format!(
+        query(AssertSqlSafe(format!(
             r#"CREATE TABLE IF NOT EXISTS {EMBEDDING_TABLE} (
                 memory_id UUID NOT NULL REFERENCES yunxi_memories(id) ON DELETE CASCADE,
                 model TEXT NOT NULL,
@@ -164,20 +165,20 @@ impl PostgresMemoryStore {
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (memory_id, model)
             )"#
-        ))
+        )))
         .execute(&mut *transaction)
         .await?;
         // 语义那一路按"当前模型 + 作用域内最近的 N 条"取向量：模型上的索引让
         // 换模型后旧向量不参与扫描，也保证回填只找缺当前模型向量的记忆。
-        query(&format!(
+        query(AssertSqlSafe(format!(
             "CREATE INDEX IF NOT EXISTS yunxi_memory_embeddings_model_idx
              ON {EMBEDDING_TABLE} (model, memory_id)"
-        ))
+        )))
         .execute(&mut *transaction)
         .await?;
         // 召回账本（P0）：**必须在记忆表之后建**——它按 `memory_id` 外键级联删除，
         // 删除屏障由库保证。理由与字段含义见 `memory_recall_log` 的模块文档。
-        query(&super::memory_recall_log::ddl())
+        query(AssertSqlSafe(super::memory_recall_log::ddl()))
             .execute(&mut *transaction)
             .await?;
         for statement in super::memory_recall_log::COLUMN_MIGRATIONS {
@@ -592,7 +593,7 @@ impl PostgresMemoryStore {
         // 候选集必须有界：余弦要先把向量读进进程（512 维 f32 约 2KB/条），
         // 而 `max_entries` 默认允许 5 万条。取最近的一批，量级与 legacy 那套一致。
         let candidates = i64::try_from(limit.saturating_mul(50).clamp(500, 2_000)).unwrap_or(2_000);
-        let rows = query(&format!(
+        let rows = query(AssertSqlSafe(format!(
             r#"
             SELECT embedding.memory_id, embedding.vector
             FROM {EMBEDDING_TABLE} AS embedding
@@ -604,7 +605,7 @@ impl PostgresMemoryStore {
             ORDER BY memory.occurred_at DESC, memory.id DESC
             LIMIT $5
             "#
-        ))
+        )))
         .bind(scope_kind)
         .bind(scope_id)
         .bind(minimum_importance)

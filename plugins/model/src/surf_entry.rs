@@ -3167,6 +3167,7 @@ mod tests {
         test: impl AsyncFnOnce(sqlx_postgres::PgPool) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         use sqlx_core::query::query;
+        use sqlx_core::sql_str::AssertSqlSafe;
         use sqlx_postgres::{PgConnectOptions, PgPoolOptions};
         static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = EXCLUSIVE.lock().await;
@@ -3176,7 +3177,7 @@ mod tests {
             .connect_with(options.clone())
             .await?;
         let schema = format!("startup_{}", uuid::Uuid::new_v4().simple());
-        query(&format!("CREATE SCHEMA {schema}"))
+        query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
         let pool = PgPoolOptions::new()
@@ -3188,7 +3189,7 @@ mod tests {
         super::session_slot().lock().await.take();
         surf::spark::replace_runtime(Default::default());
         pool.close().await;
-        query(&format!("DROP SCHEMA {schema} CASCADE"))
+        query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         result

@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_core::types::Json;
 use sqlx_postgres::PgPool;
 
@@ -40,6 +41,7 @@ fn known_status(status: &str) -> bool {
 }
 
 pub async fn load(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
+    // 只拼接编译期列名，其余参数均通过 bind 传递。
     let sql = format!(
         "SELECT {COLUMNS} FROM surf_plans WHERE kind = $1 OR status <> ALL($2)
          UNION ALL
@@ -47,7 +49,7 @@ pub async fn load(pool: &PgPool) -> Result<Vec<Val>, sqlx_core::Error> {
           ORDER BY updated_at DESC, id LIMIT 1000)
          ORDER BY updated_at DESC, id"
     );
-    let rows = sqlx_core::query::query(&sql)
+    let rows = sqlx_core::query::query(AssertSqlSafe(sql))
         .bind(plan::KIND_ROUTINE)
         .bind(
             &[

@@ -229,6 +229,7 @@ pub(crate) async fn evaluate(pool: &PgPool, window_hours: i64) -> anyhow::Result
 mod tests {
     use super::super::verifier_store;
     use super::*;
+    use sqlx_core::sql_str::AssertSqlSafe;
     use sqlx_postgres::PgPoolOptions;
 
     /// 夹具：一条 `fail`。名字用来在 summary 里点名。
@@ -403,12 +404,12 @@ mod tests {
                     cause: Option<&str>,
                     occurred_at: DateTime<Utc>,
                 ) {
-                    query(&format!(
+                    query(AssertSqlSafe(format!(
                         "INSERT INTO {} (
                             occurred_at, run_id, verifier, kind, verdict, cause, reason, checks
                          ) VALUES ($1,$2,$3,'invariant',$4,$5,$6,'c')",
                         verifier_store::TABLE
-                    ))
+                    )))
                     .bind(occurred_at)
                     .bind(run_id)
                     .bind(verifier)
@@ -473,14 +474,14 @@ mod tests {
                 assert!(summary.contains("另有 3 条判不了"), "两栏要分开说：{summary}");
 
                 // 3. 计数不被明细上限截断：一次塞 25 条失败（上面那条之外）。
-                query(&format!(
+                query(AssertSqlSafe(format!(
                     "INSERT INTO {table} (
                         occurred_at, run_id, verifier, kind, verdict, reason, checks
                      )
                      SELECT $1 - (n * INTERVAL '1 second'), $2, $3, 'invariant', 'fail', '批量夹具', 'c'
                        FROM generate_series(1, 25) AS n",
                     table = verifier_store::TABLE
-                ))
+                )))
                 .bind(now)
                 .bind(run_id)
                 .bind("probe.burst_of_failures")

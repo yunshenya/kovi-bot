@@ -6,6 +6,7 @@
 use super::{memory_recall_log, verifier_store};
 use chrono::{DateTime, Utc};
 use sqlx_core::query_scalar::query_scalar;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::PgPool;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -48,12 +49,12 @@ pub(super) async fn verdicts(
 }
 
 async fn orphan_memory_recalls(pool: &PgPool) -> Result<i64, sqlx_core::error::Error> {
-    query_scalar::<_, i64>(&format!(
+    query_scalar::<_, i64>(AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {recalls} r \
          LEFT JOIN yunxi_memories m ON m.id = r.memory_id \
          WHERE m.id IS NULL",
         recalls = memory_recall_log::TABLE,
-    ))
+    )))
     .fetch_one(pool)
     .await
 }

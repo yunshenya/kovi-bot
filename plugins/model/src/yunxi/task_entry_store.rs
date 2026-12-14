@@ -15,6 +15,7 @@
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::{PgPool, PgRow};
 use yunxi_core::task_entry::{TaskEntry, TaskEntryDraft, TaskEntryError, TaskStatus};
 use yunxi_core::verifier::VerifierRegistry;
@@ -45,10 +46,10 @@ pub(crate) async fn insert(
 ) -> Result<TaskEntry, TaskEntryError> {
     let entry = draft.admit(registry)?;
     let payload = serde_json::to_value(&entry).map_err(|_| TaskEntryError::EmptyIntent)?;
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "INSERT INTO {TABLE} (id, entry, status, verifier, registered_at)
          VALUES ($1, $2, $3, $4, $5)"
-    ))
+    )))
     .bind(entry.id().as_uuid())
     .bind(payload)
     .bind(status_str(entry.status()))
@@ -82,16 +83,18 @@ pub(crate) async fn initialize_schema(pool: &PgPool) -> anyhow::Result<()> {
                 CHECK (status IN ({allowed}))
         )"
     );
-    query(&statement).execute(pool).await?;
+    query(AssertSqlSafe(statement)).execute(pool).await?;
     Ok(())
 }
 
 /// 按 id 取一条（`start` 端点要先把条目读出来，再改状态）。
 pub(crate) async fn get(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<TaskEntry>> {
-    let row = query(&format!("SELECT entry FROM {TABLE} WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    let row = query(AssertSqlSafe(format!(
+        "SELECT entry FROM {TABLE} WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     match row {
         Some(row) => {
             let payload: serde_json::Value = row.try_get("entry")?;
@@ -106,9 +109,9 @@ pub(crate) async fn get(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<
 /// 名字是 `save` 而不是 `update_status`：它写的是整个 `entry`（含 `history`），
 /// 叫成"只改状态"会让调用方以为历史不会跟着走。
 pub(crate) async fn save(pool: &PgPool, entry: &TaskEntry) -> anyhow::Result<()> {
-    query(&format!(
+    query(AssertSqlSafe(format!(
         "UPDATE {TABLE} SET status = $2, entry = $3 WHERE id = $1"
-    ))
+    )))
     .bind(entry.id().as_uuid())
     .bind(status_str(entry.status()))
     .bind(serde_json::to_value(entry)?)
@@ -119,9 +122,9 @@ pub(crate) async fn save(pool: &PgPool, entry: &TaskEntry) -> anyhow::Result<()>
 
 /// 全部条目，按登记时间从早到晚（顺序稳定，便于对拍）。
 pub(crate) async fn list(pool: &PgPool) -> anyhow::Result<Vec<TaskEntry>> {
-    let rows: Vec<PgRow> = query(&format!(
+    let rows: Vec<PgRow> = query(AssertSqlSafe(format!(
         "SELECT entry FROM {TABLE} ORDER BY registered_at ASC, id ASC"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     let mut entries = Vec::with_capacity(rows.len());
@@ -134,9 +137,9 @@ pub(crate) async fn list(pool: &PgPool) -> anyhow::Result<Vec<TaskEntry>> {
 
 /// 有几条**在跑**的条目——第 5 步验收的分母就是它。
 pub(crate) async fn count_running(pool: &PgPool) -> anyhow::Result<i64> {
-    let count: i64 = query_scalar(&format!(
+    let count: i64 = query_scalar(AssertSqlSafe(format!(
         "SELECT count(*) FROM {TABLE} WHERE status = 'running'"
-    ))
+    )))
     .fetch_one(pool)
     .await?;
     Ok(count)

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
 use sqlx_postgres::{PgPool, PgRow};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::warn;
@@ -233,9 +234,9 @@ fn clamp_limit(limit: Option<i64>) -> i64 {
 ///
 /// 统计卡片的场景里"这一项查不出来"和"这一项真的是 0"必须分得开：整条路径报错会让
 /// 运维看不到其它可用的数字，静默当 0 又会被读成"库里真的没有"。
-async fn count_rows_detail(pool: &PgPool, table: &str) -> Result<i64, String> {
+async fn count_rows_detail(pool: &PgPool, table: &'static str) -> Result<i64, String> {
     let sql = format!("SELECT count(*) AS n FROM {table}");
-    query(&sql)
+    query(AssertSqlSafe(sql))
         .fetch_one(pool)
         .await
         .map_err(|error| format!("统计 {table} 失败: {error}"))?
@@ -451,7 +452,7 @@ pub(crate) async fn record(
         "SELECT row_to_json(t) AS row FROM {} t WHERE {}::text = $1",
         meta.table, meta.id_expr
     );
-    let row = query(&sql)
+    let row = query(AssertSqlSafe(sql))
         .bind(&id)
         .fetch_optional(pool)
         .await
@@ -503,7 +504,7 @@ pub(crate) async fn people(Query(params): Query<PeopleQuery>) -> Result<Json<Val
     let offset = params.offset.unwrap_or(0).max(0);
     let query_text = params.q.unwrap_or_default().trim().to_string();
 
-    let rows = query(&people_sql(&existing))
+    let rows = query(AssertSqlSafe(people_sql(&existing)))
         .bind(&query_text)
         .bind(limit)
         .bind(offset)
@@ -778,7 +779,7 @@ pub(crate) async fn person(UrlPath(id): UrlPath<String>) -> Result<Json<Value>, 
         );
         // scope_id 在各子查询里已是 text：按文本绑定，否则 Postgres 会因为
         // `text = uuid` 直接报 operator 不存在。
-        let rows = query(&sql)
+        let rows = query(AssertSqlSafe(sql))
             .bind(person_id.to_string())
             .fetch_all(pool)
             .await;
@@ -1170,7 +1171,7 @@ pub(crate) async fn tags() -> Result<Json<Value>, ApiError> {
             table = kind.table,
             tags = kind.tags_expr,
         );
-        let Ok(rows) = query(&sql).fetch_all(pool).await else {
+        let Ok(rows) = query(AssertSqlSafe(sql)).fetch_all(pool).await else {
             continue;
         };
         for row in rows {
@@ -1210,7 +1211,7 @@ pub(crate) async fn stats() -> Result<Json<Value>, ApiError> {
             continue;
         }
         let total_sql = format!("SELECT count(*) AS n FROM {}", kind.table);
-        let row = match query(&total_sql).fetch_one(pool).await {
+        let row = match query(AssertSqlSafe(total_sql)).fetch_one(pool).await {
             Ok(row) => row,
             Err(error) => {
                 let reason = format!("统计 {} 失败: {error}", kind.table);
@@ -1233,7 +1234,7 @@ pub(crate) async fn stats() -> Result<Json<Value>, ApiError> {
             mentioned = kind.mentioned_expr,
             table = kind.table,
         );
-        match query(&window_sql).fetch_one(pool).await {
+        match query(AssertSqlSafe(window_sql)).fetch_one(pool).await {
             Ok(row) => {
                 let this_week: i64 = row.try_get("this_week").unwrap_or_default();
                 let last_week: i64 = row.try_get("last_week").unwrap_or_default();
@@ -1297,7 +1298,7 @@ pub(crate) async fn stats() -> Result<Json<Value>, ApiError> {
 async fn count_or_unavailable(
     pool: &PgPool,
     existing: &BTreeSet<String>,
-    table: &str,
+    table: &'static str,
     label: &str,
     partial_errors: &mut Vec<String>,
 ) -> Value {
@@ -1368,7 +1369,7 @@ async fn fetch_kind(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Value>, ApiError> {
-    let rows = query(&fetch_kind_sql(kind))
+    let rows = query(AssertSqlSafe(fetch_kind_sql(kind)))
         .bind(query_text)
         .bind(limit.max(1))
         .bind(offset.max(0))
@@ -1384,7 +1385,7 @@ async fn count_kind(pool: &PgPool, kind: &RecordKind, query_text: &str) -> Resul
         table = kind.table,
         search = kind.search_expr,
     );
-    query(&sql)
+    query(AssertSqlSafe(sql))
         .bind(query_text)
         .fetch_one(pool)
         .await
@@ -1695,13 +1696,13 @@ async fn resolve_scope_label(pool: &PgPool, scope_kind: &str, scope_id: Option<&
 }
 
 /// 取一行并转成 JSON；表不存在或没有记录都返回 null。
-async fn fetch_optional_json(pool: &PgPool, sql: &str, id: Uuid) -> Option<Value> {
+async fn fetch_optional_json(pool: &PgPool, sql: &'static str, id: Uuid) -> Option<Value> {
     let row = query(sql).bind(id).fetch_optional(pool).await.ok()??;
     row.try_get::<Value, _>("row").ok()
 }
 
 /// 同上，但语句不带参数（单例表）。
-async fn fetch_singleton_json(pool: &PgPool, sql: &str) -> Option<Value> {
+async fn fetch_singleton_json(pool: &PgPool, sql: &'static str) -> Option<Value> {
     let row = query(sql).fetch_optional(pool).await.ok()??;
     row.try_get::<Value, _>("row").ok()
 }
