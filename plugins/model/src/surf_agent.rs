@@ -721,14 +721,14 @@ impl QqPort for KoviPort {
     }
 
     fn show_typing<'a>(&'a mut self, user_id: i64) -> BoxFuture<'a, ()> {
-        let bot = Arc::clone(&self.bot);
+        let queue = &self.bot.api_tx;
         Box::pin(async move {
-            // 纯装饰：失败只影响"正在输入"亮不亮，不影响发送本身。
-            if let Err(error) =
-                raw_api(&bot, "set_input_status", input_status_params(user_id)).await
-            {
-                kovi::log::debug!("[surf] set_input_status 失败（不影响发送）: {error}");
-            }
+            let start = kovi::tokio::time::Instant::now();
+            let receipt = request_typing(queue, user_id).await;
+            kovi::log::info!(
+                "[surf] set_input_status {receipt} elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
         })
     }
 
@@ -775,6 +775,25 @@ fn input_status_params(user_id: i64) -> Value {
     })
 }
 
+/// 只记录固定分类和两层数字码。NapCat 受理不代表对方客户端已经展示。
+async fn request_typing(queue: &OneBotQueue, user_id: i64) -> String {
+    let reply = request_onebot_reply(queue, "set_input_status", input_status_params(user_id)).await;
+    let (accepted, response) = match reply {
+        Ok(Ok(response)) => (true, response),
+        Ok(Err(response)) => (false, response),
+        Err(_) => return "outcome=unknown retcode=- result=-".into(),
+    };
+    let retcode = response.retcode;
+    let result = response.data.get("result").and_then(Value::as_i64);
+    let outcome = match (accepted, retcode, result) {
+        (true, 0, Some(0)) => "ok",
+        (true, 0, None) => "unknown",
+        _ => "failed",
+    };
+    let result = result.map_or_else(|| "-".into(), |code| code.to_string());
+    format!("outcome={outcome} retcode={retcode} result={result}")
+}
+
 fn member_ids(data: &Value) -> QqAnswer {
     let Some(items) = data.as_array() else {
         return QqAnswer::Json(data.clone());
@@ -810,6 +829,21 @@ pub(crate) async fn request_onebot(
     action: &str,
     params: Value,
 ) -> Result<Value, String> {
+    match request_onebot_reply(queue, action, params).await? {
+        Ok(response) => Ok(response.data),
+        Err(rejected) => Err(format!(
+            "{action} status={} retcode={}",
+            rejected.status, rejected.retcode
+        )),
+    }
+}
+
+/// 外层错误表示传输失败，内层保留 Kovi 按 status 区分的成功或拒绝回执。
+async fn request_onebot_reply(
+    queue: &OneBotQueue,
+    action: &str,
+    params: Value,
+) -> Result<Result<kovi::ApiReturn, kovi::ApiReturn>, String> {
     let (response_tx, response_rx) = oneshot::channel();
     let request = SendApi::new(action, params);
     match kovi::tokio::time::timeout(
@@ -822,11 +856,7 @@ pub(crate) async fn request_onebot(
         _ => return Err(format!("{action} 请求队列不可用")),
     }
     match kovi::tokio::time::timeout(Duration::from_secs(15), response_rx).await {
-        Ok(Ok(Ok(response))) => Ok(response.data),
-        Ok(Ok(Err(rejected))) => Err(format!(
-            "{action} status={} retcode={}",
-            rejected.status, rejected.retcode
-        )),
+        Ok(Ok(reply)) => Ok(reply),
         Ok(Err(_)) => Err(format!("{action} 响应通道关闭")),
         Err(_) => Err(format!("{action} 超时")),
     }
@@ -1864,5 +1894,48 @@ mod tests {
         let params = super::input_status_params(20002);
         assert_eq!(params["user_id"], serde_json::json!("20002"));
         assert_eq!(params["event_type"], serde_json::json!(1));
+    }
+
+    #[tokio::test]
+    async fn typing_receipts_distinguish_both_codes_without_logging_payloads() {
+        use serde_json::json;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+        for (ok, retcode, result, expected) in [
+            (true, 0, json!(0), "outcome=ok retcode=0 result=0"),
+            (true, 0, json!(7), "outcome=failed retcode=0 result=7"),
+            (true, 4, json!(0), "outcome=failed retcode=4 result=0"),
+            (false, 0, json!(0), "outcome=failed retcode=0 result=0"),
+            (false, 8, json!(-1), "outcome=failed retcode=8 result=-1"),
+            (
+                true,
+                0,
+                json!("私密内容"),
+                "outcome=unknown retcode=0 result=-",
+            ),
+        ] {
+            let respond = async {
+                let (request, reply) = rx.recv().await.unwrap();
+                assert_eq!(request.action, "set_input_status");
+                assert_eq!(request.params, super::input_status_params(20002));
+                let response = kovi::ApiReturn {
+                    status: if ok { "ok" } else { "私密错误" }.into(),
+                    retcode,
+                    data: json!({"result":result, "message":"私密正文","user_id":"20002"}),
+                    echo: "私密回显".into(),
+                };
+                reply
+                    .unwrap()
+                    .send(if ok { Ok(response) } else { Err(response) })
+                    .unwrap();
+            };
+            let (receipt, ()) = tokio::join!(super::request_typing(&tx, 20002), respond);
+            assert_eq!(receipt, expected);
+        }
+        drop(rx);
+        assert_eq!(
+            super::request_typing(&tx, 20002).await,
+            "outcome=unknown retcode=- result=-"
+        );
     }
 }

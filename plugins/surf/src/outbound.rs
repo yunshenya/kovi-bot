@@ -882,14 +882,28 @@ async fn pace_text<Q: QqPort>(
     }
     let typing_ms = crate::typing::delay_ms(text, host.rng_mut());
     let delay = typing_ms.max(gap_ms).min(60_000.0);
-    // 输入状态和正文共用一个截止时间。即使 OneBot 不回包，也不能拖延正文。
     let deadline = Instant::now() + Duration::from_millis(delay as u64);
-    if let Some(id) = user_id
-        && timeout_at(deadline, qq.show_typing(id)).await.is_err()
-    {
-        tracing::debug!("[surf] 输入状态请求超时，继续发送正文");
+    let Some(id) = user_id else {
+        sleep_until(deadline).await;
+        return;
+    };
+    // 手机 QQ 的提示会自行淡出。按本次请求开始的时间计算下次刷新，
+    // 不累计接口耗时、不追补错过的刷新，也不在正文发送后留下后台任务。
+    const REFRESH: Duration = Duration::from_secs(3);
+    loop {
+        let started = Instant::now();
+        if started >= deadline {
+            break;
+        }
+        let next = (started + REFRESH).min(deadline);
+        if timeout_at(next, qq.show_typing(id)).await.is_err() {
+            tracing::info!(
+                "[surf] set_input_status outcome=timeout elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        }
+        sleep_until(next).await;
     }
-    sleep_until(deadline).await;
 }
 
 fn nonempty(value: &Val) -> Option<String> {
@@ -1038,11 +1052,12 @@ mod tests {
                 "typing:20002",
                 "send:一二三四五六七八九十",
                 "typing:20002",
+                "typing:20002",
                 "send:好",
             ]
         );
-        // 固定随机数 0.5 让十个字恰好耗时 3 秒。第三条保留 5 秒间隔。
-        for (time, secs) in port.times.iter().zip([0, 2, 2, 5, 5, 10]) {
+        // 第二条恰好 3 秒，到点直接发。第三条保留 5 秒间隔，中途刷新一次。
+        for (time, secs) in port.times.iter().zip([0, 2, 2, 5, 5, 8, 10]) {
             let elapsed = time.duration_since(start);
             assert!(
                 elapsed.abs_diff(Duration::from_secs(secs)) <= Duration::from_millis(5),
@@ -1062,6 +1077,57 @@ mod tests {
         drain_latest(&mut host, &mut port, "private:20002", 1_000.).await;
         assert_eq!(port.events, ["typing:20002", "send:在吗"]);
         assert!(start.elapsed().abs_diff(Duration::from_secs(2)) <= Duration::from_millis(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_typing_refresh_keeps_the_original_deadline() {
+        let key = "private:20002";
+        let text = "很".repeat(32);
+        let mut host = host_with_held(key, &text);
+        let mut port = RecordingPort {
+            typing_latency: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        drain_latest(&mut host, &mut port, key, 1_000.).await;
+        assert_eq!(
+            port.events,
+            [
+                "typing:20002",
+                "typing:20002",
+                "typing:20002",
+                &format!("send:{text}")
+            ]
+        );
+        for (time, secs) in port.times.iter().zip([0, 3, 6, 8]) {
+            assert!(
+                time.duration_since(start)
+                    .abs_diff(Duration::from_secs(secs))
+                    <= Duration::from_millis(5)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_wakeup_does_not_refresh_after_the_deadline() {
+        let key = "private:20002";
+        let mut host = host_with_held(key, "一二三四五六七八九十十一十二");
+        let mut port = RecordingPort::default();
+        {
+            let mut drain = std::pin::pin!(drain_latest(&mut host, &mut port, key, 1_000.));
+            tokio::select! {
+                biased;
+                _ = &mut drain => panic!("应先等待打字"),
+                _ = tokio::task::yield_now() => {}
+            }
+            // 任务恢复调度时已过发送时间，不能补发过期的输入状态。
+            tokio::time::advance(Duration::from_secs(6)).await;
+            drain.await;
+        }
+        assert_eq!(
+            port.events,
+            ["typing:20002", "send:一二三四五六七八九十十一十二"]
+        );
     }
 
     /// 群聊没有输入状态这个协议能力，不能发一个假状态出去。
