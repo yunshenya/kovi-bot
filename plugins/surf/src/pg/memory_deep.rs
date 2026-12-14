@@ -106,30 +106,7 @@ pub async fn load(pool: &PgPool, character: &str) -> Result<DeepMemory, sqlx_cor
             });
     }
 
-    let style_rows: Vec<StyleRow> = query_as(
-        "SELECT id, scope_key, situation, style, evidence, mentions, last_seen_at
-           FROM surf_style_cards
-          WHERE character_id = $1
-          ORDER BY last_seen_at DESC
-          LIMIT 500",
-    )
-    .bind(character)
-    .fetch_all(pool)
-    .await?;
-    let styles = style_rows
-        .into_iter()
-        .map(
-            |(id, scope_key, situation, style, evidence, mentions, last_seen_at)| StyleCard {
-                id,
-                scope_key,
-                situation,
-                style,
-                evidence: serde_json::from_value(evidence.0).unwrap_or_default(),
-                mentions: u32::try_from(mentions).unwrap_or(1).max(1),
-                last_seen_at: last_seen_at.timestamp_millis() as f64,
-            },
-        )
-        .collect();
+    let styles = load_styles(pool, character, None).await?;
 
     let checkpoint_rows: Vec<(String, i64)> = query_as(
         "SELECT scope_key, through_seq FROM surf_distill_checkpoints WHERE character_id = $1",
@@ -143,6 +120,49 @@ pub async fn load(pool: &PgPool, character: &str) -> Result<DeepMemory, sqlx_cor
         styles,
         checkpoints: checkpoint_rows.into_iter().collect(),
     })
+}
+
+/// 老版本按「情境 + 短语」分行。读取时只合并同群同说法，保留原有行和 id。
+pub(super) async fn load_styles(
+    executor: impl Executor<'_, Database = Postgres>,
+    character: &str,
+    scope: Option<&str>,
+) -> Result<Vec<StyleCard>, sqlx_core::Error> {
+    let rows: Vec<StyleRow> = query_as(
+        "SELECT id, scope_key, situation, style, evidence, mentions, last_seen_at
+           FROM surf_style_cards
+          WHERE character_id = $1 AND ($2::text IS NULL OR scope_key = $2)
+          ORDER BY last_seen_at DESC, id
+          LIMIT CASE WHEN $2::text IS NULL THEN 500 END",
+    )
+    .bind(character)
+    .bind(scope)
+    .fetch_all(executor)
+    .await?;
+    let mut cards = Vec::<StyleCard>::new();
+    let mut indices = HashMap::<_, usize>::new();
+    for (id, scope_key, situation, style, evidence, _, last_seen_at) in rows {
+        let key = (scope_key.clone(), dedupe_key(&style, "style"));
+        let index = *indices.entry(key).or_insert_with(|| {
+            cards.push(StyleCard {
+                id,
+                scope_key,
+                situation: situation.clone(),
+                style: style.clone(),
+                evidence: Vec::new(),
+                mentions: 1,
+                last_seen_at: last_seen_at.timestamp_millis() as f64,
+            });
+            cards.len() - 1
+        });
+        let source = crate::deep_memory::NewStyle {
+            situation,
+            style,
+            evidence: serde_json::from_value(evidence.0).unwrap_or_default(),
+        };
+        cards[index].reinforce(&source, last_seen_at.timestamp_millis() as f64);
+    }
+    Ok(cards)
 }
 
 fn evidence_json(fact: &MemoryFact) -> serde_json::Value {
@@ -224,10 +244,13 @@ pub async fn upsert_style(
     query_scalar(
         "INSERT INTO surf_style_cards
             (character_id, id, scope_key, situation, style, evidence, mentions, last_seen_at, dedupe_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+             COALESCE((SELECT dedupe_key FROM surf_style_cards
+                       WHERE character_id = $1 AND id = $2 AND scope_key = $3), $9))
          ON CONFLICT (character_id, scope_key, dedupe_key) DO UPDATE SET
+             situation = EXCLUDED.situation,
              evidence = EXCLUDED.evidence,
-             mentions = surf_style_cards.mentions + 1,
+             mentions = EXCLUDED.mentions,
              last_seen_at = EXCLUDED.last_seen_at
          RETURNING id",
     )
@@ -241,10 +264,7 @@ pub async fn upsert_style(
     ))
     .bind(i32::try_from(card.mentions).unwrap_or(1))
     .bind(timestamp(card.last_seen_at))
-    .bind(dedupe_key(
-        &format!("{}|{}", card.situation, card.style),
-        "group",
-    ))
+    .bind(dedupe_key(&card.style, "style"))
     .fetch_one(executor)
     .await
 }

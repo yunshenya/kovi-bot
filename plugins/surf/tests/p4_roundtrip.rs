@@ -148,6 +148,21 @@ async fn postgres_turn_reloads_and_exports() {
         session.host.memory_prompt
     );
 
+    // 旧私聊记录没有会话归属，留在后台总卡；群唤醒仅能读到自己的记录。
+    let local = Val::obj()
+        .with("id", "mem_group_42")
+        .with("source", "qq-group")
+        .with("scope", "qq")
+        .with("conversationKey", "group:42")
+        .with("text", "乙说周六在群里讨论面包")
+        .with("importance", 80.0)
+        .with("clarity", "vivid")
+        .with("pinned", true);
+    session
+        .insert_memory_record(&local, now)
+        .await
+        .expect("group record");
+    assert!(session.host.memory_prompt.contains("主人甲说芸汐记得喝水"));
     let report = session.handle(&msg(), now).await.expect("handle");
     assert!(
         matches!(report.decision, Decision::Wake { .. }),
@@ -158,10 +173,8 @@ async fn postgres_turn_reloads_and_exports() {
     assert_eq!(fired.len(), 1);
     let prompt = fired[0].prompt.clone().unwrap();
     assert!(prompt.contains("【引导唤醒】"), "{prompt}");
-    assert!(
-        prompt.contains("主人甲说芸汐记得喝水"),
-        "memory card block in the wake prompt"
-    );
+    assert!(prompt.contains("乙说周六在群里讨论面包"));
+    assert!(!prompt.contains("主人甲说芸汐记得喝水"));
     assert!(prompt.contains("【会话令牌】"), "{prompt}");
 
     let docs = session.documents();

@@ -46,7 +46,7 @@ pub struct Session {
 /// 工作线程只能产生候选结果，提交和发布都由持有当前会话的调用者执行。
 pub struct MemoryMaintenance {
     memory: PgMemoryCardStore,
-    prompt: String,
+    prompt: memory_fold::MemoryPrompts,
     started_at: f64,
 }
 
@@ -81,7 +81,7 @@ impl Session {
         // 归档标记只活在卡片里，卡片被截断就丢；折叠前按归档表补回来，
         // 否则每次启动都会把整张卡重新归档一遍。
         memory.stamp_archived(&mut records, &crate::memory_card::iso(now));
-        let prompt = memory_fold::merge_records_into_store(&mut memory, &records, now);
+        let prompt = memory_fold::merge_with_prompts(&mut memory, &records, now);
         memory.flush().await?;
         let mut cfg = HostCfg::from_pack(&pack);
         load_mode(&pool, &mut cfg).await?;
@@ -95,7 +95,8 @@ impl Session {
         host.facts = deep.facts;
         host.style_cards = deep.styles;
         host.distill_through = deep.checkpoints;
-        host.memory_prompt = prompt;
+        host.memory_prompt = prompt.global;
+        host.memory_prompts = prompt.by_scope;
         host.slang_entries = load_slang(&pool).await?;
         host.stickers = load_stickers(&pool).await?;
         let (indexed, changed) = ensure_sticker_index(&host.stickers);
@@ -365,46 +366,47 @@ impl Session {
 
         // 表达卡只从群里学、只在群里用；私聊的措辞不搬到群聊。
         let mut cards = self.host.style_cards.clone();
-        for new in output
-            .styles
-            .iter()
-            .filter(|_| window.scope_key.starts_with("group:"))
-        {
-            let key = crate::deep_memory::dedupe_key(
-                &format!("{}|{}", new.situation, new.style),
-                "group",
-            );
-            if let Some(card) = cards.iter_mut().find(|card| {
-                card.scope_key == window.scope_key
-                    && crate::deep_memory::dedupe_key(
-                        &format!("{}|{}", card.situation, card.style),
-                        "group",
-                    ) == key
-            }) {
-                card.mentions = card.mentions.saturating_add(1);
-                card.last_seen_at = now;
-                for evidence in &new.evidence {
-                    if card.evidence.len() < 8
-                        && !card.evidence.iter().any(|item| item.seq == evidence.seq)
-                    {
-                        card.evidence.push(evidence.clone());
-                    }
+        let styles = if window.scope_key.starts_with("group:") {
+            crate::deep_memory::observed_styles(window, &output.styles, &cards)
+        } else {
+            Vec::new()
+        };
+        if !styles.is_empty() {
+            // 已在本事务拿到会话检查点锁，按库内最新证据累计，不能用另一个会话的旧缓存覆盖。
+            let mut group =
+                super::memory_deep::load_styles(&mut *tx, &character, Some(&window.scope_key))
+                    .await?;
+            let mut changed = HashSet::new();
+            for new in &styles {
+                let key = crate::deep_memory::dedupe_key(&new.style, "style");
+                let index = group
+                    .iter()
+                    .position(|card| crate::deep_memory::dedupe_key(&card.style, "style") == key)
+                    .unwrap_or_else(|| {
+                        group.push(crate::deep_memory::StyleCard {
+                            id: uuid::Uuid::new_v4().simple().to_string(),
+                            scope_key: window.scope_key.clone(),
+                            situation: new.situation.clone(),
+                            style: new.style.clone(),
+                            evidence: Vec::new(),
+                            mentions: 1,
+                            last_seen_at: now,
+                        });
+                        group.len() - 1
+                    });
+                let card = &mut group[index];
+                let before = card.evidence.len();
+                card.reinforce(new, now);
+                if card.evidence.len() > before {
+                    changed.insert(index);
                 }
-                card.id = super::memory_deep::upsert_style(&mut *tx, &character, card).await?;
-            } else {
-                let card = crate::deep_memory::StyleCard {
-                    id: uuid::Uuid::new_v4().simple().to_string(),
-                    scope_key: window.scope_key.clone(),
-                    situation: new.situation.clone(),
-                    style: new.style.clone(),
-                    evidence: new.evidence.clone(),
-                    mentions: 1,
-                    last_seen_at: now,
-                };
-                let mut card = card;
-                card.id = super::memory_deep::upsert_style(&mut *tx, &character, &card).await?;
-                cards.push(card);
             }
+            for index in changed {
+                let card = &mut group[index];
+                card.id = super::memory_deep::upsert_style(&mut *tx, &character, card).await?;
+            }
+            cards.retain(|card| card.scope_key != window.scope_key);
+            cards.extend(group);
         }
         if cards.len() > 500 {
             cards.sort_by(|left, right| {
@@ -675,9 +677,11 @@ impl Session {
         let mut records = load_records(&self.pool, &self.host.cfg.character_id).await?;
         self.memory
             .stamp_archived(&mut records, &crate::memory_card::iso(now));
-        self.host.memory_prompt =
-            memory_fold::merge_records_into_store(&mut self.memory, &records, now);
-        self.memory.flush().await
+        let prompt = memory_fold::merge_with_prompts(&mut self.memory, &records, now);
+        self.memory.flush().await?;
+        self.host.memory_prompt = prompt.global;
+        self.host.memory_prompts = prompt.by_scope;
+        Ok(())
     }
 
     pub async fn insert_memory_record(

@@ -3,9 +3,8 @@
 //! one runtime system message (the wake context plus system notices), the
 //! recent turns as `assistant` / `user`, and the new messages as trailing user
 //! turns (image messages keep their own turn) — or a system message when the
-//! wake was proactive. The model
-//! answers only by calling tools; text is kept on the conversation and is not
-//! sent. The completer is the caller's tool-calling client (production: the
+//! wake was proactive. Only direct replies can fall back to plain text.
+//! The completer is the caller's tool-calling client (production: the
 //! same gateway the legacy path uses). Tests pass a scripted completer.
 
 use std::collections::{HashMap, HashSet};
@@ -24,8 +23,9 @@ use crate::pricing::{self, UsageBuckets};
 use crate::qq_port::{BoxFuture, ImageBytes, QqPort, QqQuery};
 use crate::social::default_wake_config;
 use crate::store::memory::MemoryCardStore;
-use crate::tools::{self, ToolOutcome};
+use crate::tools::{self, ToolOutcome, TurnMode};
 use crate::turn_guard::{self, TurnGuard, TurnGuardConfig};
+use crate::turn_policy::{self, Access, Speech};
 
 const PRESET: &str = include_str!("../assets/presets/qq-chat-v2/agent.cordis.yml");
 
@@ -179,12 +179,8 @@ impl Completer for Scripted {
 pub struct AgentOptions {
     pub max_steps: f64,
     pub max_repeated_errors: f64,
-    /// 电话模式：只暴露挂断工具，避免聊天工具混进通话。
-    pub call_mode: bool,
-    /// 游戏内自主决策回合（tick）：只暴露 `mc_bot_*` 动作工具，最多执行一个
-    /// 动作，输出压到 [`turn_guard::TICK_MAX_OUTPUT_TOKENS`]，文本不进 QQ。
-    /// 这一轮不跟人说话（`qq_*` 一律不执行），也不计入 no-action 次数。
-    pub tick_mode: bool,
+    /// 来源由调度器绑定，不能让同一个回合同时获得聊天、电话和游戏权限。
+    pub mode: TurnMode,
 }
 
 impl Default for AgentOptions {
@@ -192,8 +188,7 @@ impl Default for AgentOptions {
         Self {
             max_steps: turn_guard::DEFAULT_MAX_STEPS,
             max_repeated_errors: turn_guard::DEFAULT_MAX_REPEATED_ERRORS,
-            call_mode: false,
-            tick_mode: false,
+            mode: TurnMode::Chat,
         }
     }
 }
@@ -238,13 +233,6 @@ pub struct LiveLoop {
     state: Drive,
 }
 
-impl LiveLoop {
-    /// 由调度器在启动本轮后绑定，挂起再恢复时仍随 Drive 传递。
-    pub fn bind_plan(&mut self, run: uuid::Uuid) {
-        self.state.plan_run = Some(run);
-    }
-}
-
 /// Next action after preparing tools / applying a completion. [`NeedCompletion`]
 /// carries no host borrow — callers drop the session lock before calling the
 /// completer, then feed the result to [`absorb_completion`].
@@ -273,20 +261,18 @@ struct Drive {
     closed: bool,
     step_no: f64,
     pending_tools: Vec<ToolCall>,
-    plan_run: Option<uuid::Uuid>,
+    mode: TurnMode,
+    speech: Speech,
+    publication: Option<&'static str>,
+    through: i64,
     parked_call: Option<ToolCall>,
     stopped: Option<String>,
     halt: bool,
-    /// Whether anything was actually delivered to QQ in this turn. Drives the
-    /// "text is the reply" contract: a text-only completion is sent unless the
-    /// turn already spoke through a tool.
+    /// Only a direct reply can fall back to plain text, at most once.
     sent: bool,
     /// Index of the wake's current user turn. Images fetched mid-turn belong
     /// on that message, not on a history turn or a reminder.
     wake_user: Option<usize>,
-    call_mode: bool,
-    /// 游戏内自主决策回合。见 [`AgentOptions::tick_mode`]。
-    tick_mode: bool,
     /// The wake was abandoned before the model ran because preparing it took
     /// too long; `finish_drive` must not count it as a no-action turn.
     stale: bool,
@@ -361,7 +347,7 @@ pub async fn resume<C: Completer, Q: QqPort>(
 ///
 /// The wake context is last on purpose: it has to be the most recent thing
 /// the model reads, or it treats the chat tail as an ordinary conversation and
-/// answers in text (which is never sent).
+/// answers in text, which only reaches QQ for a direct reply.
 ///
 /// A wake with no new messages ends with a `system` trigger instead of a
 /// fabricated user turn.
@@ -385,10 +371,16 @@ async fn begin_run_with_budget<Q: QqPort>(
     options: AgentOptions,
     budget: WakeBudget,
 ) -> LiveLoop {
+    let mode = options.mode;
+    let game = matches!(mode, TurnMode::Game { .. } | TurnMode::Tick);
     let session_id = format!("surf:{key}");
     if let Some(st) = host.conversations.get_mut(key) {
         if st.get("agentSessionId").to_string_or_empty().is_empty() {
             st.set("agentSessionId", Val::str(session_id.as_str()));
+        }
+        // 组装唤醒到真正拿锁之间，新来的群友可能已经接过话头。
+        if key.starts_with("group:") && !crate::inbound::latest_owner_message(st) {
+            st.set("wakeOwner", Val::Bool(false));
         }
         st.set("agentBusy", Val::Bool(true));
         // 每一轮重新计出站条数，自动补表情只在第一条文字之后触发一次。
@@ -407,12 +399,12 @@ async fn begin_run_with_budget<Q: QqPort>(
     let started = Instant::now();
     // tick 回合没有人在等她回话：不解析引用、不预载图片。这两步都是网络
     // I/O，而「这轮太旧了」那道软放弃对她毫无意义——晚两秒决定挖不挖树没有代价。
-    if !options.tick_mode {
+    if !game {
         let _ =
             tokio::time::timeout(budget.quote, tools::enrich_quoted_summaries(host, qq, key)).await;
     }
     let mut images_dropped = false;
-    let wake_images = if host.cfg.attach_inbound_images && !options.tick_mode {
+    let wake_images = if host.cfg.attach_inbound_images && !game {
         // 图片只是锦上添花：拉不下来就得丢图继续，不能把整轮判死。
         // 2026-11-12 09:44 群 784469488：一条 @ 被十分钟前的两张旧图拖到
         // 4s 预算用尽，整轮算 stale，直呼再也没有回。
@@ -444,7 +436,7 @@ async fn begin_run_with_budget<Q: QqPort>(
     if images_dropped {
         tracing::warn!("[surf] {key} 图片预载没在预算内取全，本轮按无图继续");
     }
-    if !options.tick_mode && started.elapsed() >= budget.stale_after {
+    if !game && started.elapsed() >= budget.stale_after {
         if let Some(st) = host.conversations.get_mut(key) {
             st.set("wakeAttachedImageMessageIds", Val::Arr(vec![]));
         }
@@ -452,7 +444,7 @@ async fn begin_run_with_budget<Q: QqPort>(
             "[surf] {key} 唤醒准备耗时 {:?}，放弃本轮等新消息",
             started.elapsed()
         );
-        return stale_loop(key, session_id, guard, options.call_mode, options.tick_mode);
+        return stale_loop(key, session_id, guard, mode);
     }
     let image_message_ids: HashSet<String> = wake_images
         .iter()
@@ -462,7 +454,9 @@ async fn begin_run_with_budget<Q: QqPort>(
     let self_name = host.cfg.self_display_name.clone();
     // `build` records the shown unread as seen, which is the read watermark
     // `qq_mark_read` later submits.
+    // 游戏借用 QQ 的会话锁和令牌，绝不把主人私聊、图片或经历放进游戏上下文。
     let chat = match host.conversations.get_mut(key) {
+        _ if game => chat_turns::WakeChat::default(),
         Some(st) => {
             let reason = st.get("lastWakeReason").to_string_or_empty();
             chat_turns::build(st, now, &reason, &self_name, &image_message_ids)
@@ -472,7 +466,18 @@ async fn begin_run_with_budget<Q: QqPort>(
             ..chat_turns::WakeChat::default()
         },
     };
+    let speech = Speech::from_chat(host, key, &chat);
     let mut runtime = prompt.to_string();
+    if !game
+        && mode != TurnMode::Call
+        && let Some(st) = host.conversations.get(key)
+    {
+        let experiences = crate::experiences::prompt(st, key, &host.plans, now);
+        if !experiences.is_empty() {
+            runtime.push_str("\n\n");
+            runtime.push_str(&experiences);
+        }
+    }
     if !chat.notes.is_empty() {
         if !runtime.is_empty() {
             runtime.push_str("\n\n");
@@ -547,7 +552,7 @@ async fn begin_run_with_budget<Q: QqPort>(
     messages.push(system_message(&runtime));
     // 「本轮没有新消息，你可以接着说」是 QQ 闲聊的引导语；tick 回合已经在卡里
     // 说明了这是游戏内决策，再叠一句会让她以为该回 QQ。
-    if chat.current.is_empty() && !options.tick_mode {
+    if chat.current.is_empty() && mode == TurnMode::Chat {
         messages.push(system_message(&chat.tick));
     }
     LiveLoop {
@@ -562,14 +567,15 @@ async fn begin_run_with_budget<Q: QqPort>(
             closed: false,
             step_no: 0.0,
             pending_tools: Vec::new(),
-            plan_run: None,
+            mode,
+            speech,
+            through: chat.read_through,
+            publication: turn_policy::publication(host, key),
             parked_call: None,
             stopped: None,
             halt: false,
             sent: false,
             wake_user,
-            call_mode: options.call_mode,
-            tick_mode: options.tick_mode,
             stale: false,
         },
     }
@@ -578,13 +584,7 @@ async fn begin_run_with_budget<Q: QqPort>(
 /// A wake that gave up during preparation. It still needs a `LiveLoop` so the
 /// caller's `prep_turn` can run `finish_drive` (clear agentBusy, release the
 /// guard) without asking the model anything.
-fn stale_loop(
-    key: &str,
-    session_id: String,
-    guard: TurnGuard,
-    call_mode: bool,
-    tick_mode: bool,
-) -> LiveLoop {
+fn stale_loop(key: &str, session_id: String, guard: TurnGuard, mode: TurnMode) -> LiveLoop {
     LiveLoop {
         state: Drive {
             key: key.to_string(),
@@ -597,16 +597,99 @@ fn stale_loop(
             closed: false,
             step_no: 0.0,
             pending_tools: Vec::new(),
-            plan_run: None,
+            mode,
+            speech: Speech::Aside,
+            through: 0,
+            publication: None,
             parked_call: None,
             stopped: Some("wake-stale".into()),
             halt: true,
             sent: false,
             wake_user: None,
-            call_mode,
-            tick_mode,
             stale: true,
         },
+    }
+}
+
+impl Drive {
+    fn can_publish(&self, name: &str) -> bool {
+        use crate::blog::*;
+        if !matches!(
+            name,
+            POST_MOMENT_TOOL
+                | UPLOAD_IMAGE_TOOL
+                | QZONE_POST_TOOL
+                | QZONE_DELETE_TOOL
+                | crate::allowlist::RELAY_TOOL
+        ) {
+            return true;
+        }
+        self.mode == TurnMode::Chat
+            && self.speech == Speech::Direct
+            && (self.publication == Some(name)
+                || (name == UPLOAD_IMAGE_TOOL && self.publication == Some(POST_MOMENT_TOOL)))
+    }
+
+    fn tool_mode(&self) -> TurnMode {
+        // 主人私聊的定时醒来不能借聊天权限安排命令或代发。
+        if self.mode == TurnMode::Chat
+            && self.speech != Speech::Direct
+            && self.key.starts_with("private:")
+        {
+            TurnMode::Background
+        } else {
+            self.mode
+        }
+    }
+
+    fn specs(&self, host: &Host) -> Vec<Value> {
+        match self.mode {
+            TurnMode::Tick => return tools::tick_tool_specs(),
+            TurnMode::Call => return tools::call_tool_specs(),
+            _ => {}
+        }
+        let access = Access::of(host, self.tool_mode());
+        let mut specs = tools::tool_specs();
+        specs.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_some_and(|name| access.allows(name) && self.can_publish(name))
+        });
+        if access.autonomous()
+            && let Some(spec) = specs
+                .iter_mut()
+                .find(|s| s["function"]["name"] == crate::plan::PLAN_TOOL)
+        {
+            let function = &mut spec["function"];
+            function["description"] =
+                Value::from("自查只可 list 或 add 一次性探索和游戏。执行活动只可 done 或 fail。");
+            function["parameters"]["properties"]["verify"]["description"] = Value::from(format!(
+                "add 只填目标工具名，禁止命令：{}",
+                crate::plan::ACTIVITY_TOOLS.join("、")
+            ));
+        }
+        specs
+    }
+
+    fn over_budget(&mut self, host: &mut Host, now: f64) -> bool {
+        let limit = host.cfg.token_guard.max_daily_cost_cny;
+        // 私聊的预算豁免只给正在等答复的主人，后台与游戏不能借用。
+        let bypass = host.cost_bypass(&self.key)
+            && (self.mode == TurnMode::Call
+                || (self.mode == TurnMode::Chat && self.speech == Speech::Direct));
+        if host.cfg.token_guard.enabled
+            && !bypass
+            && limit > 0.0
+            && host.cfg.daily_cost(now) >= limit
+            && let Some(reason) = self
+                .guard
+                .note_budget_exhausted(&self.session_id, Val::obj())
+        {
+            self.stopped = Some(reason.reason);
+            record_gate(host, &self.key, now, "TURN_BUDGET_EXHAUSTED");
+            return true;
+        }
+        false
     }
 }
 
@@ -630,6 +713,13 @@ pub async fn prep_turn<Q: QqPort>(
     mut live: LiveLoop,
     now: f64,
 ) -> TurnPrep {
+    if live.state.mode == TurnMode::Chat && live.state.speech == Speech::EmptyCheck {
+        live.state.closed = true;
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    if !live.state.halt && live.state.over_budget(host, now) {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
     match drain_pending(host, store, qq, &mut live.state, now).await {
         Drain::Query(query) => {
             return TurnPrep::NeedQuery {
@@ -655,21 +745,13 @@ pub async fn prep_turn<Q: QqPort>(
     // tick 回合只做一件事：模型给出一个动作，工具跑完就收工，不再回头问它
     // 「还要不要做别的」。这是需求里「一次只允许一个工具调用」的硬保证——
     // 提示词说的可以被忽略，这里不能。
-    if live.state.tick_mode && live.state.steps >= 1 {
+    if live.state.mode == TurnMode::Tick && live.state.steps >= 1 {
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
     let request = CompletionRequest {
         messages: live.state.messages.clone(),
-        tools: if live.state.tick_mode {
-            tools::tick_tool_specs()
-        } else if live.state.call_mode {
-            tools::call_tool_specs()
-        } else {
-            tools::tool_specs()
-        },
-        max_output_tokens: live
-            .state
-            .tick_mode
+        tools: live.state.specs(host),
+        max_output_tokens: (live.state.mode == TurnMode::Tick)
             .then_some(turn_guard::TICK_MAX_OUTPUT_TOKENS),
     };
     TurnPrep::NeedCompletion {
@@ -700,7 +782,7 @@ pub async fn absorb_completion<Q: QqPort>(
     };
     // tick 回合只做一个动作。模型有时一次给好几个调用；被丢掉的那些不会有
     // tool 结果，留在 assistant 消息里就是协议错误，所以从源头只留第一个。
-    if live.state.tick_mode && completion.tool_calls.len() > 1 {
+    if live.state.mode == TurnMode::Tick && completion.tool_calls.len() > 1 {
         let kept = completion.tool_calls[0].name.clone();
         let dropped = completion.tool_calls.len() - 1;
         tracing::info!(
@@ -722,23 +804,7 @@ pub async fn absorb_completion<Q: QqPort>(
         now,
         live.state.step_no,
     );
-    let max_cost = host.cfg.token_guard.max_daily_cost_cny;
-    // 先按自然日滚动一次：进程跨零点长跑时，`daily_cost_cny` 里可能还留着
-    // 昨天的累计（见 `HostCfg::daily_cost`）。
-    let daily_cost = host.cfg.daily_cost(now);
-    // 主人私聊不受花费闸约束（见 `Host::cost_bypass`）：唤醒放行了却在
-    // 第一轮之后被这里腰斩，等于还是没回他。
-    if host.cfg.token_guard.enabled
-        && !host.cost_bypass(&live.state.key)
-        && max_cost > 0.0
-        && daily_cost >= max_cost
-        && let Some(reason) = live
-            .state
-            .guard
-            .note_budget_exhausted(&live.state.session_id.clone(), Val::obj())
-    {
-        live.state.stopped = Some(reason.reason);
-        record_gate(host, &live.state.key, now, "TURN_BUDGET_EXHAUSTED");
+    if live.state.over_budget(host, now) {
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
     record_turn(
@@ -759,21 +825,18 @@ pub async fn absorb_completion<Q: QqPort>(
         if live.state.closed {
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
-        // tick 回合的正文是她的思考，不是台词：说与不说只由 `mc_bot_chat` 决定
-        // （需求 §九.1）。这里既不发给 QQ、也不 ack 未读——这轮没跟人说话。
-        if live.state.tick_mode {
+        // 后台正文给调度器和电话等原调用方。即使恰有未读也不能代发或代为已读。
+        if live.state.mode != TurnMode::Chat {
             return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
         }
-        // 文本就是她说的话：本轮还没发过、文本非空，就按正常发送路径发出去。
-        // 但模型有时会把“（这段已经收尾了，不硬续）”这种舞台说明写进正文；
-        // 它不是台词，不能发给用户。
-        let text = sanitize_reply_text(&completion.content);
-        if !live.state.sent && !text.is_empty() {
-            let sent = send_text_reply(host, store, qq, &live.state.key, &text, now).await;
+        let text = &completion.content;
+        if live.state.speech == Speech::Direct && !live.state.sent && live.state.held == 0 {
+            let sent = send_text_reply(host, store, qq, &live.state.key, text, now).await;
             live.state.sent = live.state.sent || sent;
         }
-        if live.state.sent {
-            // 回了就等于看过：把本轮展示过的未读确认掉，下一轮不会重复回答。
+        if live.state.sent || (live.state.speech == Speech::Aside && live.state.wake_user.is_some())
+        {
+            // 只确认本轮已展示的消息，避免下次唤醒再接已经放下的旧话。
             tools::ack_shown(host, &live.state.key, now);
         }
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
@@ -870,17 +933,45 @@ async fn drain_pending<Q: QqPort>(
         if qq.tool_reads().is_none_or(|reads| reads.is_empty()) {
             log_call(host, &state.key, &state.session_id, call, now);
         }
-        let mode = if state.tick_mode {
-            tools::TurnMode::Tick
-        } else if state.call_mode {
-            tools::TurnMode::Call
-        } else if let Some(run) = state.plan_run {
-            tools::TurnMode::Plan(run)
+        let name = crate::allowlist::canonical_name(&call.name);
+        let changed = host
+            .conversations
+            .get(&state.key)
+            .is_some_and(|st| st.get("lastUnreadSeq").to_number() > state.through as f64);
+        if changed {
+            state.publication = None;
+        }
+        if changed
+            && state.speech == Speech::Aside
+            && state.key.starts_with("group:")
+            && (name.starts_with("qq_send_") || name == "qq_reply")
+        {
+            // 模型思考时群聊已向前走。没看过的新消息交给下一轮，别把旧回答插进去。
+            state.closed = true;
+            state.halt = true;
+            return Drain::Done;
+        }
+        let outcome = if call
+            .arguments
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| key != state.key)
+        {
+            ToolOutcome::err("工具只可使用当前会话的 key")
+        } else if !state.can_publish(name) {
+            ToolOutcome::err("需要主人在当前私聊明确指定发布操作和平台")
         } else {
-            tools::TurnMode::Chat
+            tools::invoke_with_store(
+                host,
+                store,
+                qq,
+                &call.name,
+                &call.arguments,
+                now,
+                state.tool_mode(),
+            )
+            .await
         };
-        let outcome =
-            tools::invoke_with_store(host, store, qq, &call.name, &call.arguments, now, mode).await;
         if let Some(query) = outcome.pending_query {
             // 保留队首，下一次重走权限和只读准备。还没执行的工具不计结果。
             return Drain::Query(*query);
@@ -1096,6 +1187,60 @@ fn account_tool(
     outcome: &ToolOutcome,
     now: f64,
 ) {
+    let name = crate::allowlist::canonical_name(&call.name);
+    if state.publication == Some(name) {
+        state.publication = None;
+    }
+    if !matches!(state.mode, TurnMode::Game { .. })
+        && let Some(st) = host.conversations.get_mut(&state.key)
+    {
+        crate::experiences::record_tool(st, name, outcome, now);
+        if !outcome.is_error
+            && matches!(
+                name,
+                "qq_wait_for_messages" | "qq_get_unread_messages" | "qq_get_context_snapshot"
+            )
+        {
+            // 一轮里等到的新 @ 也要能答。只看这一批实际读到的消息，
+            // 新消息可以收回先前的权限，不能在半途授予代发或主人权限。
+            let through = tools::read_through(st);
+            if through > state.through {
+                state.publication = None;
+                let mut directed = false;
+                let mut other_sender = false;
+                for msg in st.get("unread").as_array().unwrap_or_default() {
+                    let seq = msg.get("seq").to_number();
+                    if !(seq > state.through as f64 && seq <= through as f64)
+                        || msg.get("history").is_true()
+                        || msg.get("isSelf").is_true()
+                    {
+                        continue;
+                    }
+                    other_sender |= !msg.get("isOwner").is_true();
+                    directed |= crate::pacing::stored_addresses(
+                        msg,
+                        &host.matcher,
+                        &host.cfg.self_user_id,
+                        &host.pack.name,
+                    );
+                }
+                if state.key.starts_with("group:") {
+                    if other_sender {
+                        st.set("wakeOwner", Val::Bool(false));
+                    }
+                    if directed {
+                        state.speech = Speech::Direct;
+                    }
+                }
+                state.through = through;
+            }
+        }
+    }
+    if let TurnMode::Plan(run) = state.mode
+        && crate::plan::note_activity(&mut host.plans, &state.key, run, name, outcome, now)
+    {
+        host.plans_dirty = true;
+    }
     if outcome.sent_held {
         state.held += 1;
     }
@@ -1173,7 +1318,7 @@ fn absorb_tool_images(
 fn finish_drive(host: &mut Host, mut state: Drive, now: f64) -> LoopOutcome {
     // tick 回合不是「她被叫醒却没动静」：不挖树、不走路都是合法决定，
     // 不能让它在 QQ 的 no-action 计数里积累成「她一直不理人」。
-    if !state.stale && !state.tick_mode {
+    if !state.stale && state.mode == TurnMode::Chat {
         finish_no_action(host, &state.key, now, state.closed);
     }
     if let Some(st) = host.conversations.get_mut(&state.key) {
@@ -1390,6 +1535,12 @@ fn record_gate(host: &mut Host, key: &str, now: f64, code: &str) {
 }
 
 #[cfg(test)]
+mod activity_tests;
+#[cfg(test)]
+mod conversation_tests;
+#[cfg(test)]
+mod delivery_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::inbound::{Host, HostCfg};
@@ -1400,7 +1551,7 @@ mod tests {
     use crate::runtime::{Decision, InboundMessage, Kind};
     use crate::store::memory::InMemoryMemoryCardStore;
 
-    fn host() -> Host {
+    pub(super) fn host() -> Host {
         let pack = RolePack::yunxi();
         let mut cfg = HostCfg::from_pack(&pack);
         cfg.owner_qq = "10001".into();
@@ -1413,7 +1564,7 @@ mod tests {
         Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.9, 0.9, 0.9])))
     }
 
-    fn private_msg(text: &str) -> InboundMessage {
+    pub(super) fn private_msg(text: &str) -> InboundMessage {
         InboundMessage {
             kind: Kind::Private,
             conversation_id: 10001,
@@ -1463,8 +1614,8 @@ mod tests {
     #[test]
     fn system_prompt_carries_the_tool_protocol() {
         let prompt = reserved2_system_prompt(&RolePack::yunxi());
-        // 契约变了：文本就是她说的话，不再要求全部走工具。
-        assert!(prompt.contains("你说的就是你的文本"), "{prompt}");
+        // 普通发言和后台回执明确分流。
+        assert!(prompt.contains("发言优先用发送工具"), "{prompt}");
         assert!(prompt.contains("qq_send_message"));
         assert!(prompt.contains("workshop_open"));
         assert!(!prompt.contains("prefix:"));
@@ -1492,7 +1643,7 @@ mod tests {
             prompt.contains("不要写“这句是某某跟某某说的，没叫我，我就不插了”"),
             "{prompt}"
         );
-        // 正文与投递语义必须说真话：没调工具的一轮，正文就是台词。
+        // 被直接问到时仍有纯文本兜底。
         assert!(
             !prompt.contains("群友只会在你调用发送工具后看到消息"),
             "{prompt}"
@@ -1870,7 +2021,7 @@ mod tests {
         );
     }
 
-    fn line(sender: &str, text: &str, is_self: bool, origin: &str, at: f64) -> Val {
+    pub(super) fn line(sender: &str, text: &str, is_self: bool, origin: &str, at: f64) -> Val {
         Val::obj()
             .with("sender", sender)
             .with("plain", text)
@@ -1881,7 +2032,7 @@ mod tests {
             .with("time", at)
     }
 
-    fn conversation(
+    pub(super) fn conversation(
         host: &Host,
         recent: Vec<Val>,
         unread: Vec<Val>,
@@ -1970,7 +2121,7 @@ mod tests {
             .collect();
         assert_eq!(roles.len(), 5, "{roles:?}");
         assert_eq!(roles[0].0, "system");
-        assert!(roles[0].1.contains("你说的就是你的文本"), "{}", roles[0].1);
+        assert!(roles[0].1.contains("发言优先用发送工具"), "{}", roles[0].1);
         assert!(
             !roles[0].1.contains("【群聊不是客服队列】"),
             "private prompt still carries the group-queue section: {}",
@@ -2094,9 +2245,9 @@ mod tests {
         assert!(line.get("cny").to_number() > 0.0, "{line:?}");
     }
 
-    /// 没有未读时仍能自然开口，但不能把沉默的决定当成台词。
+    /// 直接来信下仍有正文兜底，但不能把沉默的决定当成台词。
     #[tokio::test]
-    async fn proactive_wake_keeps_silence_narration_out_of_qq() {
+    async fn direct_wake_keeps_silence_narration_out_of_qq() {
         let now = 1_793_000_000_000.0;
         for key in ["private:10001", "group:20002"] {
             for (content, should_send) in [
@@ -2118,7 +2269,10 @@ mod tests {
             ] {
                 let mut host = host();
                 host.cfg.deliver_outbound = true;
-                let st = conversation(&host, vec![], vec![], "proactiveCheck", now);
+                let msg = line("甲", "芸汐在吗", false, "", now)
+                    .with("atSelf", true)
+                    .with("seq", 1.0);
+                let st = conversation(&host, vec![msg.clone()], vec![msg], "atMention", now);
                 host.conversations.insert(key.into(), st);
                 let mut port = MapPort {
                     deliver: true,
@@ -2348,12 +2502,12 @@ mod tests {
 
     fn tick_options() -> AgentOptions {
         AgentOptions {
-            tick_mode: true,
+            mode: TurnMode::Tick,
             ..AgentOptions::default()
         }
     }
 
-    fn empty_completion() -> Completion {
+    pub(super) fn empty_completion() -> Completion {
         Completion {
             content: String::new(),
             tool_calls: Vec::new(),
@@ -2540,7 +2694,7 @@ mod tests {
 
     /// tick 回合不推进 QQ 的 no-action 计数（对照组证明这个计数器还在动）。
     ///
-    /// Mutation: `finish_drive` 去掉 `!state.tick_mode` → tick 也 +1 → red。
+    /// Mutation: `finish_drive` 去掉 `state.mode == TurnMode::Chat` → tick 也 +1 → red。
     #[tokio::test]
     async fn tick_turn_does_not_count_as_an_ignored_wake() {
         let mut host = host();

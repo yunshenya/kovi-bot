@@ -32,6 +32,20 @@ pub use store_io::*;
 
 use sha1::sha1_hex;
 
+/// 空串只代表明确共享。没有来源的老记录保留在档案里，不能凭空推定可对外复述。
+pub(crate) fn conversation_scope(record: &Val) -> Option<&str> {
+    if record.get("sensitive").truthy() {
+        return None;
+    }
+    match record.get("conversationKey").as_str() {
+        Some(key) if !key.is_empty() => Some(key),
+        _ if !record.get("private").truthy() && record.get("scope").as_str() == Some("shared") => {
+            Some("")
+        }
+        _ => None,
+    }
+}
+
 /// `MEMORY_CARD_VERSION` — surfcore `src/memory-card.js:33`.
 pub const MEMORY_CARD_VERSION: f64 = 1.0;
 /// `DAY_MS` — surfcore `src/memory-card.js:34`.

@@ -3,7 +3,10 @@
 
 mod common;
 
-use surf::deep_memory::{Evidence, NewFact, NewStyle, StyleCard, ValidatedDistill};
+use surf::deep_memory::{
+    DistillOutput, DistillWindow, Evidence, NewFact, NewStyle, StyleCard, ValidatedDistill,
+    WindowMessage, validate,
+};
 use surf::js::Val;
 use surf::persona::RolePack;
 use surf::pg::session::Session;
@@ -24,6 +27,100 @@ fn fact() -> NewFact {
             quote: "我对花生过敏".into(),
         }],
     }
+}
+
+#[tokio::test]
+async fn group_style_merges_scenes_and_counts_distinct_messages_across_restarts() {
+    let Some(db) = common::test_db("style_sources").await else {
+        return;
+    };
+    let mut session = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.5])),
+    )
+    .await
+    .unwrap();
+    let key = "group:42";
+    let window = |seq, id: &str, is_self| DistillWindow {
+        scope_key: key.into(),
+        messages: vec![WindowMessage {
+            seq,
+            message_id: id.into(),
+            is_self,
+            sender: "甲".into(),
+            user_id: "10001".into(),
+            text: "我嘞个豆！".into(),
+            at: 1000.0,
+        }],
+        existing: vec![],
+    };
+    let proposal = |w: &DistillWindow, situation: &str| {
+        validate(
+            &DistillOutput {
+                styles: vec![NewStyle {
+                    situation: situation.into(),
+                    style: "我嘞个豆".into(),
+                    evidence: vec![Evidence {
+                        seq: w.max_seq(),
+                        message_id: "伪造".into(),
+                        quote: "我嘞个豆".into(),
+                    }],
+                }],
+                ..Default::default()
+            },
+            w,
+        )
+    };
+    let first = window(1, "m1", false);
+    session
+        .apply_distill(&first, &proposal(&first, "惊叹"), 1000.0)
+        .await
+        .unwrap();
+    assert_eq!(session.host.style_cards[0].mentions, 1);
+    // 模拟旧键，既不能凭空产生第二行，也不能因主键冲突卡住蒸馏。
+    sqlx_core::query::query("UPDATE surf_style_cards SET dedupe_key = 'group|惊叹我嘞个豆' WHERE scope_key = 'group:42'")
+        .execute(&db.pool).await.unwrap();
+    let id = session.host.style_cards[0].id.clone();
+    drop(session);
+    let mut session = Session::open(
+        db.pool.clone(),
+        RolePack::yunxi(),
+        Box::new(SeqRng::new(vec![0.5])),
+    )
+    .await
+    .unwrap();
+    let dup = window(2, "m1", false);
+    session
+        .apply_distill(&dup, &proposal(&dup, "调侃"), 2000.0)
+        .await
+        .unwrap();
+    session
+        .apply_distill(&window(3, "m3", true), &Default::default(), 3000.0)
+        .await
+        .unwrap();
+    assert_eq!(session.host.style_cards.len(), 1);
+    assert_eq!(session.host.style_cards[0].mentions, 1);
+    assert!(!session.host.style_cards[0].confirmed());
+    let second = window(4, "m4", false);
+    session
+        .apply_distill(&second, &proposal(&second, "吐槽"), 4000.0)
+        .await
+        .unwrap();
+    let loaded = memory_deep::load(&db.pool, "yunxi").await.unwrap();
+    assert_eq!(loaded.styles.len(), 1);
+    let card = &loaded.styles[0];
+    assert_eq!(card.id, id);
+    assert_eq!(card.mentions, 2);
+    assert!(card.confirmed() && card.situation.contains("吐槽"));
+    session
+        .apply_distill(&window(5, "m5", false), &Default::default(), 5000.0)
+        .await
+        .unwrap();
+    let loaded = memory_deep::load(&db.pool, "yunxi").await.unwrap();
+    assert_eq!(loaded.styles[0].mentions, 3);
+    assert_eq!(loaded.styles, session.host.style_cards);
+    db.drop_schema().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

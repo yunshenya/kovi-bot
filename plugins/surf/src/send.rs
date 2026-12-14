@@ -51,6 +51,14 @@ pub fn strip_history_markers(s: &str) -> String {
 /// 只去掉整句或末尾括号中的沉默旁白，返回原文的前缀。
 /// 先说明没有新消息，再明确决定不发言，避免吞掉「群里好安静」等普通感叹。
 pub(crate) fn strip_silence_narration(text: &str) -> &str {
+    // 自主回合的结构化回执可能被误塞给发送工具。只识别独占行头的协议字段，
+    // 避免吞掉引用、解释这些字样的正常聊天。
+    if text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("【目的】") || line.starts_with("【状态】")
+    }) {
+        return "";
+    }
     static SILENCE: LazyLock<Regex> = LazyLock::new(|| {
         js::regex(
             concat!(

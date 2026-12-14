@@ -8,8 +8,7 @@
 //! 2026-11-25 与主人确认的三条口径：
 //! - 她能自己新建安排，不必主人先开口；
 //! - 全权自主：没有人工审批，只受每日预算与安静时段（[`Limits`]）限制；
-//! - 可执行判据优先：`task` 必须带 `verify`，跑不过就是没做完——长任务最常见的
-//!   失败是「活没干完就说做完了」，所以不信自述，只信命令退出码。
+//! - 普通任务用命令验证。自主探索和游戏只认本轮指定工具的成功回执，不执行命令。
 //!
 //! 状态机：
 //! ```text
@@ -369,6 +368,82 @@ pub fn is_checkin(plan: &Val) -> bool {
     plan.get("kind").as_str() == Some(KIND_CHECKIN)
 }
 
+/// 不能拿 source=self 判断权限：主人交代的普通任务也用这个来源。
+pub fn is_autonomous(plan: &Val) -> bool {
+    is_checkin(plan) || plan.get("payload").get("autonomous").is_true()
+}
+
+/// 即使旧快照的数据不完整或状态不一致，自主活动也不能进入命令执行通道。
+pub fn verification_command(plan: &Val) -> Option<&str> {
+    if is_autonomous(plan) || status_of(plan) != STATUS_VERIFYING {
+        return None;
+    }
+    plan.get("verify")
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) const ACTIVITY_TOOLS: &[&str] = &[
+    crate::search::WEB_SEARCH_TOOL,
+    crate::search::WEB_FETCH_TOOL,
+    crate::mc::MC_FISH_TOOL,
+    crate::mc::MC_PLANT_TOOL,
+    crate::mc::MC_MINE_TOOL,
+    crate::mc::MC_CRAFT_TOOL,
+    crate::mc::MC_PLACE_TOOL,
+];
+
+/// 只从宿主识别的自主回合进入。即使传入了其它字段，持久化时也不写入命令。
+pub(crate) fn build_activity(args: &Val, key: &str, now: f64) -> Result<Val, String> {
+    let mut row = build_row(args, key, now)?;
+    let tool = row.get("verify").to_string_or_empty();
+    if row.get("kind").as_str() != Some(KIND_TASK)
+        || row.get("repeatKind").as_str() != Some(REPEAT_NONE)
+        || !ACTIVITY_TOOLS.contains(&tool.as_str())
+    {
+        return Err(format!(
+            "自主活动只允许一次性探索或游戏，verify 选一个工具名：{}",
+            ACTIVITY_TOOLS.join("、")
+        ));
+    }
+    row.set("verify", Val::str(""));
+    row.set(
+        "payload",
+        Val::obj()
+            .with("autonomous", true)
+            .with("activityTool", tool),
+    );
+    Ok(row)
+}
+
+/// 只收当前会话本次运行的指定工具回执。旧一轮的成功不能替新一轮作证。
+pub(crate) fn note_activity(
+    plans: &mut [Val],
+    key: &str,
+    run: uuid::Uuid,
+    name: &str,
+    outcome: &crate::tools::ToolOutcome,
+    now: f64,
+) -> bool {
+    let tool = crate::allowlist::canonical_name(name);
+    if !ACTIVITY_TOOLS.contains(&tool) || !crate::experiences::confirmed(tool, outcome) {
+        return false;
+    }
+    let Some(plan) = plans.iter_mut().find(|p| {
+        p.get("key").as_str() == Some(key)
+            && is_autonomous(p)
+            && !is_checkin(p)
+            && can_submit_receipt(p, run)
+            && p.get("payload").get("activityTool").as_str() == Some(tool)
+    }) else {
+        return false;
+    };
+    let payload = payload_object(plan).with("activityAt", now);
+    plan.set("payload", payload);
+    true
+}
+
 /// 三条每日自查行（`checkin-1030` / `checkin-1530` / `checkin-2030`）。
 /// 行本身是宿主投的固定骨架，`payload` 不用；醒来的提示词由 [`wake_prompt`] 给。
 pub fn checkin_rows(owner_key: &str, now: f64) -> Vec<Val> {
@@ -672,10 +747,7 @@ pub(crate) fn recover_interrupted(plans: &mut [Val], now: f64) -> bool {
                 now,
                 "执行期间进程中断，结果待主人核对，已停止自动重试",
             ),
-            STATUS_VERIFYING
-                if run_id(plan).is_none()
-                    || plan.get("verify").to_string_or_empty().trim().is_empty() =>
-            {
+            STATUS_VERIFYING if run_id(plan).is_none() || verification_command(plan).is_none() => {
                 block_for_review(plan, now, "验证回执缺少执行标识或验证命令，结果待主人核对")
             }
             _ => continue,
@@ -695,6 +767,7 @@ pub fn mark_running(plan: &mut Val, now: f64) -> uuid::Uuid {
     let run = uuid::Uuid::new_v4();
     let mut payload = payload_object(plan);
     payload.remove("interruptedNotice");
+    payload.remove("activityAt");
     plan.set("payload", payload.with("runId", run.to_string()));
     let attempts = plan.get("attempts").to_number() + 1.0;
     plan.set("status", Val::str(STATUS_RUNNING));
@@ -712,10 +785,21 @@ pub fn wake_prompt(plan: &Val, token: &str) -> String {
     if is_checkin(plan) {
         return format!(
             "【会话】{key}\n【会话令牌】{token}\n\n【自查时间】这个点没人叫你，是你自己留给自己的。\n\
-             先 plans list 看看手上已经排了什么；再想想接下来有没有想给自己做的事——\n\
-             想做的就 plans add 排上（必须有真能跑的 verify，做完要跑得过），每天最多新排 {MAX_SELF_PLANS_PER_DAY} 条。\n\
+             先 plans list 看已有安排，结合本会话近期经历和兴趣，挑一件不重复、能接着上次做的小事。\n\
+             只安排一次只读探索或游戏。用 plans add，verify 填预期工具名（{}），每天最多新排 {MAX_SELF_PLANS_PER_DAY} 条。\n\
+             不要设置命令、提醒或公开发布，不把聊天内容交给外部服务。\n\
              排完就结束，不要为了汇报去调 qq_send_message——你给自己排的事不用向他报备；\n\
-             没有想做的就直接结束，也不要为了凑数硬排。"
+             没有想做的就直接结束，也不要为了凑数硬排。",
+            ACTIVITY_TOOLS.join("、")
+        );
+    }
+    if is_autonomous(plan) {
+        let tool = plan.get("payload").get("activityTool").to_string_or_empty();
+        let goal = plan.get("goal").to_string_or_empty();
+        return format!(
+            "【会话】{key}\n【会话令牌】{token}\n【planId】{id}\n\n【自主活动】{title}\n{goal}\n\
+             只在原有权限内用 {tool} 完成这一步，工具有实际成果后调 plans done，否则调 plans fail。\
+             不发送、发布、执行命令，也不把聊天内容交给外部服务。"
         );
     }
     if is_watch(plan) {
@@ -771,6 +855,10 @@ pub enum Outcome {
 /// 回合结束了但状态还是 `running`：她没有回执。按「没做完」重试，连续
 /// `MAX_ATTEMPTS` 次进 `blocked`。
 pub fn settle_unfinished(plan: &mut Val, now: f64) -> Outcome {
+    // 游戏操作已经发生时，即使模型忘了收尾也不能重复执行。
+    if is_autonomous(plan) && finish_activity(plan, now) {
+        return Outcome::Done;
+    }
     let attempts = plan.get("attempts").to_number();
     plan.set(
         "lastError",
@@ -806,6 +894,12 @@ pub fn settle_not_started(plan: &mut Val, now: f64) {
 pub fn settle_verify(plan: &mut Val, now: f64, ok: bool, output: &str) -> Outcome {
     let tail = tail_chars(output.trim(), 400);
     if ok {
+        // 只由成功的验证留下可回忆的时间。每日重排、下次回执和重试不篡改
+        // 上一次已核实的经历，也不需要复制标题、命令或输出。
+        if verification_command(plan).is_some() && run_id(plan).is_some() {
+            let payload = payload_object(plan).with("lastVerifiedAt", now);
+            plan.set("payload", payload);
+        }
         plan.set("lastError", Val::str(""));
         plan.set(
             "lastResult",
@@ -853,10 +947,26 @@ fn can_submit_receipt(plan: &Val, run: uuid::Uuid) -> bool {
     status_of(plan) == STATUS_RUNNING && run_id(plan) == Some(run)
 }
 
+fn finish_activity(plan: &mut Val, now: f64) -> bool {
+    let at = plan.get("payload").get("activityAt").to_number();
+    if !at.is_finite() || at <= 0.0 || at < plan.get("startedAt").to_number() || at > now {
+        return false;
+    }
+    plan.set("lastResult", Val::str("活动工具已返回成功回执"));
+    plan.set("lastError", Val::str(""));
+    plan.set("status", Val::str(STATUS_DONE));
+    plan.set("finishedAt", Val::Num(at));
+    plan.set("updatedAt", Val::Num(now));
+    true
+}
+
 /// 只有本次执行才能提交回执。普通任务由后台验证后再写终态。
 pub fn done(plan: &mut Val, run: uuid::Uuid, now: f64, result: &str) -> bool {
     if !can_submit_receipt(plan, run) {
         return false;
+    }
+    if is_autonomous(plan) {
+        return finish_activity(plan, now);
     }
     let result = tail_chars(result.trim(), 400);
     plan.set("lastResult", Val::str(result.as_str()));
@@ -953,7 +1063,11 @@ pub fn view_row(plan: &Val) -> serde_json::Value {
         "dueAtMs": plan.get("dueAt").to_number(),
         "status": plan.get("status").to_string_or_empty(),
         "attempts": plan.get("attempts").to_number() as i64,
-        "verify": plan.get("verify").to_string_or_empty(),
+        "verify": if is_autonomous(plan) {
+            plan.get("payload").get("activityTool").to_string_or_empty()
+        } else {
+            plan.get("verify").to_string_or_empty()
+        },
         "doneWhen": plan.get("doneWhen").to_string_or_empty(),
         "repeat": plan.get("repeatKind").to_string_or_empty(),
         "lastResult": plan.get("lastResult").to_string_or_empty(),
@@ -1054,6 +1168,87 @@ mod tests {
             .with("updatedAt", due)
             .with("startedAt", started)
             .with("finishedAt", 0.0)
+    }
+
+    #[test]
+    fn autonomous_plans_cannot_schedule_publication_reminders_or_commands() {
+        let key = "private:7";
+        let now = at(9, 0);
+        for bad in [
+            args("true"),
+            args("blog_post_moment"),
+            args("mc_bot_chat"),
+            args("").with("kind", KIND_REMINDER),
+            args("web_fetch").with("repeatKind", REPEAT_DAILY),
+        ] {
+            assert!(build_activity(&bad, key, now).is_err());
+        }
+        let mut p = build_activity(&args("web_search"), key, now).unwrap();
+        assert!(is_autonomous(&p));
+        assert!(p.get("verify").as_str().unwrap().is_empty());
+        assert!(wake_prompt(&p, "tok").contains("只在原有权限内用 web_search"));
+        let checkin = &checkin_rows(key, now)[0];
+        assert!(is_autonomous(checkin));
+        assert!(wake_prompt(checkin, "tok").contains("本会话近期经历"));
+        mark_running(&mut p, now);
+        p.set("status", Val::str(STATUS_VERIFYING));
+        p.set("verify", Val::str("true"));
+        assert!(verification_command(&p).is_none());
+        assert!(recover_interrupted(std::slice::from_mut(&mut p), now));
+        assert_eq!(status_of(&p), STATUS_BLOCKED);
+        let mut normal = build_row(&args("true"), key, now).unwrap();
+        let run = mark_running(&mut normal, now);
+        assert!(done(&mut normal, run, now, "ok"));
+        assert_eq!(verification_command(&normal), Some("true"));
+    }
+
+    #[test]
+    fn activity_requires_current_scoped_tool_evidence_and_never_replays_success() {
+        let key = "private:7";
+        let now = at(9, 0);
+        let mut plans = [build_activity(&args("mc_bot_fish"), key, now).unwrap()];
+        let run = mark_running(&mut plans[0], now);
+        let tool = crate::mc::MC_FISH_TOOL;
+        let ok = crate::tools::ToolOutcome::from_parts(
+            Val::obj().with("fished", true).with("planted", "wheat"),
+            false,
+            false,
+            false,
+        );
+        let err = crate::tools::ToolOutcome::from_parts(Val::obj(), true, false, false);
+        assert!(!note_activity(&mut plans, "private:8", run, tool, &ok, now));
+        assert!(!note_activity(
+            &mut plans,
+            key,
+            uuid::Uuid::new_v4(),
+            tool,
+            &ok,
+            now
+        ));
+        assert!(!note_activity(
+            &mut plans,
+            key,
+            run,
+            crate::mc::MC_PLANT_TOOL,
+            &ok,
+            now
+        ));
+        assert!(!note_activity(&mut plans, key, run, tool, &err, now));
+        assert!(!done(&mut plans[0], run, now, "我做好了"));
+        assert!(note_activity(&mut plans, key, run, tool, &ok, now));
+        assert!(done(&mut plans[0], run, now, "模型自述"));
+        assert_eq!(status_of(&plans[0]), STATUS_DONE);
+        assert!(
+            !plans[0]
+                .get("lastResult")
+                .to_string_or_empty()
+                .contains("自述")
+        );
+        let next = mark_running(&mut plans[0], now);
+        assert!(!done(&mut plans[0], next, now, "复用回执"));
+        assert!(note_activity(&mut plans, key, next, tool, &ok, now));
+        assert_eq!(settle_unfinished(&mut plans[0], now), Outcome::Done);
+        assert_eq!(status_of(&plans[0]), STATUS_DONE);
     }
 
     #[test]

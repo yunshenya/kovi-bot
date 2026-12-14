@@ -271,6 +271,7 @@ pub struct Host {
     pub slang_entries: Vec<Val>,
     pub stickers: Vec<Val>,
     pub memory_prompt: String,
+    pub(crate) memory_prompts: HashMap<String, String>,
     /// 稳定事实按作用域缓存（`group:<id>` / `private:<id>`）。
     pub facts: HashMap<String, Vec<crate::deep_memory::MemoryFact>>,
     /// 群内表达卡，确认（出现过两次）后才注入。
@@ -439,6 +440,7 @@ impl Host {
             slang_entries: Vec::new(),
             stickers: Vec::new(),
             memory_prompt: String::new(),
+            memory_prompts: HashMap::new(),
             facts: HashMap::new(),
             style_cards: Vec::new(),
             distill_through: HashMap::new(),
@@ -1080,6 +1082,9 @@ impl Host {
         let addressed = msg.kind != Kind::Group
             || directed
             || pacing::segment_mentions_self(&msg.segments, &msg.self_id.to_string());
+        if !sender_is_fish {
+            crate::social_state::on_inbound(self.conv_mut(&key), msg.user_id, addressed, now);
+        }
         self.observe_pacing(&key, addressed);
         self.choose_wake(msg, plain, addressed, now)
     }
@@ -1424,37 +1429,23 @@ impl Host {
     }
 
     fn assemble(&mut self, key: &str, reason: &str, now: f64) -> String {
-        // 「这一轮主人是否在场」：工坊 / 电脑 / Minecraft 这类只有主人能用的
-        // 工具按它放行，群里由主人发话触发的那一轮同样算在场。快照在唤醒时做，
-        // 回合中途新来的群友消息不会把权限收走。
-        let owner_in_unread = self.conversations.get(key).is_some_and(|st| {
-            st.get("unread")
-                .as_array()
-                .is_some_and(|items| items.iter().any(|m| m.get("isOwner").is_true()))
-        });
-        self.conv_mut(key)
-            .set("wakeOwner", Val::Bool(owner_in_unread));
-        let fish = self.fish_eval(key, self.bypass_live(key, now), false, now);
-        let fish_line = wake_prompt::fish_prompt_line(&fish, self.bypass_live(key, now), now);
-        let direct_unread = self
+        // 群聊按最后一条未读的发言者授权。更早的主人发言不能替后来的群友
+        // 授权，补读历史和自己的消息也不能代表主人发出新指令。
+        let owner_spoke_last = self
             .conversations
             .get(key)
-            .map(|st| {
-                st.get("unread")
-                    .as_array()
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter(|m| {
-                        m.truthy()
-                            && self.matcher.is_directed_at_ai(&Val::str(
-                                m.get("plain").or(m.get("text")).to_string_or_empty(),
-                            ))
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
+            .is_some_and(latest_owner_message);
+        self.conv_mut(key)
+            .set("wakeOwner", Val::Bool(owner_spoke_last));
+        let fish = self.fish_eval(key, self.bypass_live(key, now), false, now);
+        let fish_line = wake_prompt::fish_prompt_line(&fish, self.bypass_live(key, now), now);
         let initial = self.initial_prompts.get(key).cloned().unwrap_or_default();
-        let memory = self.memory_prompt.clone();
+        let memory = self
+            .memory_prompts
+            .get(key)
+            .or_else(|| self.memory_prompts.get(""))
+            .cloned()
+            .unwrap_or_default();
         let stickers = self.stickers.clone();
         let slang_entries = self.slang_entries.clone();
         let enabled = self.cfg.slang_enabled;
@@ -1562,6 +1553,7 @@ impl Host {
         let input = PromptInput {
             key,
             reason,
+            matcher: &self.matcher,
             peer_alias,
             now,
             role_name: &self.cfg.role_name,
@@ -1575,7 +1567,6 @@ impl Host {
             initial_prompt: &initial,
             stickers: &stickers,
             fish_line: &fish_line,
-            direct_unread,
             schedules_line,
             plans_line: &plans_line,
         };
@@ -1810,11 +1801,11 @@ impl Host {
                 &send_times,
                 now,
                 crate::reply_budget::TARGET_SENDS_PER_HOUR,
-            );
-            if factor < 1.0 {
+            ) * crate::social_state::soft_factor(st, now);
+            if factor != 1.0 {
                 let base = triggers.get("probability").to_number();
                 if base.is_finite() && base > 0.0 {
-                    triggers.set("probability", Val::Num(base * factor));
+                    triggers.set("probability", Val::Num((base * factor).min(1.0)));
                 }
             }
             if pacing::interject_blocked(st, now, large) {
@@ -2598,6 +2589,15 @@ enum Admit {
     Blocked,
 }
 
+pub(crate) fn latest_owner_message(st: &Val) -> bool {
+    st.get("unread")
+        .as_array()
+        .and_then(|rows| rows.last())
+        .is_some_and(|m| {
+            m.get("isOwner").is_true() && !m.get("isSelf").is_true() && !m.get("history").is_true()
+        })
+}
+
 fn stamp_last_at_self(st: &mut Val) {
     for field in ["unread", "recentMessages"] {
         let mut items = social::array_of(st.get(field));
@@ -2709,6 +2709,32 @@ mod tests {
                 .is_true()
         );
         assert!(!h.owner_present("group:42"));
+    }
+
+    #[test]
+    fn a_group_member_cannot_borrow_an_earlier_owner_message() {
+        let mut h = host(vec![0.9; 8]);
+        let key = "group:42";
+        let owner = Val::obj()
+            .with("isOwner", true)
+            .with("plain", "芸汐，查看游戏状态");
+        let member = Val::obj()
+            .with("isOwner", false)
+            .with("plain", "芸汐，帮我操作电脑");
+        for (unread, allowed) in [
+            (
+                vec![owner.clone().with("plain", "刚吃完饭"), member.clone()],
+                false,
+            ),
+            (vec![member.clone(), owner.clone()], true),
+            (vec![], false),
+            (vec![member, owner.clone().with("history", true)], false),
+            (vec![owner.with("isSelf", true)], false),
+        ] {
+            h.conv_mut(key).set("unread", Val::Arr(unread));
+            h.assemble(key, "nameMention", 1_793_000_000_000.0);
+            assert_eq!(h.owner_present(key), allowed);
+        }
     }
 
     /// 主人私聊永远算「主人在场」，与群聊快照无关。
@@ -4454,7 +4480,8 @@ mod tests {
     #[test]
     fn bootstrap_then_batch_builds_prompt_and_persists_unread() {
         let mut h = host(vec![0.9, 0.9, 0.9]);
-        h.memory_prompt = "【记忆卡 · 测试】甲喝过水".into();
+        h.memory_prompts
+            .insert("group:42".into(), "【记忆卡 · 测试】甲喝过水".into());
         let mut store = InMemoryMemoryCardStore::new();
         let now = 1_793_000_000_000.0;
         let cold = h.handle_message(&msg(Kind::Group, 10002, "乙", "有什么用"), &mut store, now);

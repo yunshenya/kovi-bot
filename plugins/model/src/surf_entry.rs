@@ -40,6 +40,7 @@ use crate::qq_call::BridgeClient;
 use crate::qq_render::{at_targets, render_segments};
 use crate::surf_agent::{GatewayCompleter, KoviPort};
 use surf::agent::Completer;
+use surf::tools::TurnMode;
 
 use sqlx_core::Error as SqlxError;
 use sqlx_core::row::Row as _;
@@ -347,16 +348,11 @@ fn spawn_drives(bot: &Arc<RuntimeBot>, prompts: Vec<(String, String)>) {
     }
 }
 
-/// 一次唤醒/注入的回合请求。三个字段以前是三个裸参数，加上 tick 之后
-/// `bool` 就有两个了（`chain` 与 `tick`），调用点很容易传反。
+/// 第一轮的来源决定上下文、工具权限和是否接着处理积压的 QQ 唤醒。
 struct DriveTurn {
     key: String,
     prompt: String,
-    /// 回合结束后要不要接着处理忙碌期间积压的唤醒。
-    chain: bool,
-    /// 游戏内自主决策回合（只给 `mc_bot_*` 动作、最多一个动作、不发 QQ）。
-    tick: bool,
-    plan_run: Option<uuid::Uuid>,
+    mode: TurnMode,
 }
 
 /// 普通唤醒回合。返回这一轮有没有真的跑完（没抢到会话、tick 已关都算 false）。
@@ -366,9 +362,7 @@ pub(crate) async fn drive_prompt(bot: Arc<RuntimeBot>, key: String, prompt: Stri
         DriveTurn {
             key,
             prompt,
-            chain: true,
-            plan_run: None,
-            tick: false,
+            mode: TurnMode::Chat,
         },
         None,
     )
@@ -387,7 +381,7 @@ fn owner_key_token(bot: &RuntimeBot) -> Option<(String, String)> {
 
 /// 游戏内事件 → 主人私聊那颗脑子。
 ///
-/// 走同一份会话、同一份记忆、同一套人格；回复由模型用 `mc_bot_chat` 发回
+/// 共用会话锁和人格，不带入 QQ 私聊上下文；回复由模型用 `mc_bot_chat` 发回
 /// 游戏，而不是用 `qq_send_message` 转给主人。返回是否已投递（不代表模型
 /// 一定回了话）。
 pub(crate) async fn inject_game_event(bot: Arc<RuntimeBot>, from: &str, text: &str) -> bool {
@@ -396,16 +390,23 @@ pub(crate) async fn inject_game_event(bot: Arc<RuntimeBot>, from: &str, text: &s
     };
     let owner = crate::config::get().minecraft().owner_name().to_string();
     let prompt = game_event_prompt(from, text, &owner, &key, &token);
-    drive_prompt(bot, key, prompt).await
+    let mode = TurnMode::Game {
+        owner: game_owner(from, &owner),
+    };
+    drive_chain(bot, DriveTurn { key, prompt, mode }, None)
+        .await
+        .is_some()
+}
+
+fn game_owner(from: &str, owner: &str) -> bool {
+    !owner.trim().is_empty() && from.trim().eq_ignore_ascii_case(owner.trim())
 }
 
 /// 游戏聊天注入的提示词。主人和路人的差别写在这里——写死成「不是主人」会让
 /// 主人本人在游戏里说什么都不算数（实测：让她放一块木板，她回「只有主人能
 /// 让我动手」）。
 fn game_event_prompt(from: &str, text: &str, owner_name: &str, key: &str, token: &str) -> String {
-    let from_owner =
-        !owner_name.trim().is_empty() && from.trim().eq_ignore_ascii_case(owner_name.trim());
-    let who = if from_owner {
+    let who = if game_owner(from, owner_name) {
         format!(
             "说话的是主人本人（游戏名 {owner_name}）：你可以按他说的做动作——挖、放、跟随、\
              采集、合成、给东西、睡觉、钓鱼都行。"
@@ -508,7 +509,7 @@ fn tick_prompt(key: &str, token: &str, card: &str) -> String {
 
 /// 游戏内自主决策（tick）→ 主人私聊那颗脑子。
 ///
-/// 和 [`inject_game_event`] 同一份会话、同一份人格与记忆，区别只在回合口径：
+/// 和 [`inject_game_event`] 共用会话锁和人格，区别在回合口径：
 /// 只给 `mc_bot_*` 动作工具、最多执行一个动作、文本不进 QQ（见
 /// `surf::agent` 的 tick 模式）。
 ///
@@ -530,9 +531,7 @@ pub(crate) async fn inject_tick(bot: Arc<RuntimeBot>, card: &str) -> TickDeliver
         let turn = DriveTurn {
             key,
             prompt,
-            chain: true,
-            plan_run: None,
-            tick: true,
+            mode: TurnMode::Tick,
         };
         let _ = drive_chain(bot, turn, Some(tx)).await;
     });
@@ -601,7 +600,7 @@ fn hand_off_wakes(host: &mut surf::inbound::Host, chain: bool, round: usize, now
     chain && round == CHAIN_ROUNDS
 }
 
-/// One wake, including a parked `qq_wait_for_messages`. `turn.chain` follows
+/// One wake, including a parked `qq_wait_for_messages`. Chat and game turns follow
 /// wakes that arrived while the agent held the session. Purpose outreach passes
 /// `false` so its receipt is settled before the next wake starts.
 ///
@@ -617,12 +616,12 @@ async fn drive_chain(
     let DriveTurn {
         mut key,
         mut prompt,
-        chain,
-        tick,
-        mut plan_run,
+        mut mode,
     } = turn;
-    // 只有这一轮是游戏内决策；链上来的后续回合都是普通 QQ 唤醒。
-    let mut turn_is_tick = tick;
+    let chain = matches!(
+        mode,
+        TurnMode::Chat | TurnMode::Tick | TurnMode::Game { .. }
+    );
     if !surf_tick_open() {
         if let Some(started) = started {
             let _ = started.send(false);
@@ -687,25 +686,19 @@ async fn drive_chain(
             // tick 回合上限是「一个动作」，由 `surf::agent` 的 tick 模式保证，
             // 这里的 max_steps 只是同一轮的兜底。
             let owner = session.host.cfg.owner_qq.trim().to_string();
-            let options = if turn_is_tick {
-                surf::agent::AgentOptions {
-                    tick_mode: true,
-                    ..surf::agent::AgentOptions::default()
-                }
-            } else if !owner.is_empty() && key == format!("private:{owner}") {
-                surf::agent::AgentOptions {
-                    max_steps: 200.0,
-                    ..surf::agent::AgentOptions::default()
-                }
-            } else {
-                surf::agent::AgentOptions::default()
+            let mut options = surf::agent::AgentOptions {
+                mode,
+                ..Default::default()
             };
-            let mut live =
+            if matches!(mode, TurnMode::Chat | TurnMode::Plan(_))
+                && !owner.is_empty()
+                && key == format!("private:{owner}")
+            {
+                options.max_steps = 200.0;
+            }
+            let live =
                 surf::agent::begin_run(&mut session.host, &key, &prompt, &mut port, now, options)
                     .await;
-            if let Some(run) = plan_run.take() {
-                live.bind_plan(run);
-            }
             let (host, memory) = session.host_and_memory();
             let prep = surf::agent::prep_turn(host, memory, &mut port, live, now).await;
             if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
@@ -821,7 +814,7 @@ async fn drive_chain(
         // 这一轮已经结束。接下来链上来的回合是 tick 期间积压的 QQ 唤醒——
         // 那一轮必须能发 QQ、能查状态，否则主人的话永远等不到回复。
         // （旧写法把 `tick` 当成整个函数的常量，链式回合会一起被当成游戏回合。）
-        turn_is_tick = false;
+        mode = TurnMode::Chat;
         // 忙碌期间到达的消息被 `schedule` 压进 `pendingWakeReasons`；回合结束时
         // **无论是不是链式唤醒**都必须把它翻译成 `pendingWakeReason`。后台的
         // 主动开口/问候回合走 `chain=false`，以前在这里直接 break，于是那段时间
@@ -1177,7 +1170,7 @@ pub(crate) async fn run_call_turn(
             let options = surf::agent::AgentOptions {
                 // 电话回合只该说一句话；步数留够工具往返，但别让她在电话里跑长任务。
                 max_steps: 12.0,
-                call_mode: true,
+                mode: TurnMode::Call,
                 ..surf::agent::AgentOptions::default()
             };
             let live =
@@ -2080,9 +2073,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         let turn = DriveTurn {
             key,
             prompt,
-            chain: false,
-            plan_run: None,
-            tick: false,
+            mode: TurnMode::Background,
         };
         let report = drive_chain(Arc::clone(&bot), turn, None).await;
         let mut slot = session_slot().lock().await;
@@ -2184,9 +2175,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         let turn = DriveTurn {
             key,
             prompt,
-            chain: false,
-            plan_run: Some(run),
-            tick: false,
+            mode: TurnMode::Plan(run),
         };
         // `drive_chain` 拿不到回合（会话正忙 / tick 关掉）时返回 None 且不会
         // 回执；用 started 区分「没叫醒」和「叫醒了但没做完」——前者不该算
@@ -2407,9 +2396,7 @@ async fn background_once(bot: Arc<RuntimeBot>) {
         let turn = DriveTurn {
             key: greeting.key,
             prompt: greeting.prompt,
-            chain: false,
-            plan_run: None,
-            tick: false,
+            mode: TurnMode::Background,
         };
         let report = drive_chain(Arc::clone(&bot), turn, None).await;
         let mut slot = session_slot().lock().await;
@@ -2457,7 +2444,7 @@ enum SparkRound {
 fn pending_verification(plans: &[Val]) -> Option<(String, uuid::Uuid)> {
     plans
         .iter()
-        .filter(|plan| surf::plan::status_of(plan) == surf::plan::STATUS_VERIFYING)
+        .filter(|plan| surf::plan::verification_command(plan).is_some())
         .find_map(|plan| {
             Some((
                 plan.get("id").to_string_or_empty(),
@@ -2555,13 +2542,9 @@ async fn finish_plan_turn(plan_id: &str, run: uuid::Uuid) {
         let status = surf::plan::status_of(&session.host.plans[index]).to_string();
         let mut verify_for_run = None;
         if status == surf::plan::STATUS_VERIFYING {
-            let verify = session.host.plans[index]
-                .get("verify")
-                .to_string_or_empty()
-                .trim()
-                .to_string();
-            if !verify.is_empty() {
-                verify_for_run = Some((verify, session.host.plan_verify_session.clone()));
+            if let Some(verify) = surf::plan::verification_command(&session.host.plans[index]) {
+                verify_for_run =
+                    Some((verify.to_owned(), session.host.plan_verify_session.clone()));
             }
         } else if status == surf::plan::STATUS_RUNNING {
             if surf::plan::is_checkin(&session.host.plans[index]) {

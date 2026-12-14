@@ -153,7 +153,19 @@ pub fn stored_addresses(
         return true;
     }
     let plain = message.get("plain").or(message.get("text"));
-    matcher.is_direct_address(plain, &Val::str(self_id), "group", &nickname.to_lowercase())
+    let text = plain.as_str().unwrap_or_default();
+    let nickname = nickname.to_lowercase();
+    // “@乙 你觉得呢？”里的“你”指乙。引用别人的消息同理；若同时
+    // 明确点了她，保留上面的真实 @ / 引用以及正文直呼。
+    if message.get("replyMessageId").truthy() || text.contains('@') {
+        let at_id = !self_id.is_empty()
+            && text.split('@').skip(1).any(|tag| {
+                tag.strip_prefix(self_id)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+            });
+        return at_id || (!nickname.is_empty() && text.to_lowercase().contains(&nickname));
+    }
+    matcher.is_direct_address(plain, &Val::str(self_id), "group", &nickname)
 }
 
 pub fn addressed_since(
@@ -163,20 +175,14 @@ pub fn addressed_since(
     nickname: &str,
     since: f64,
 ) -> bool {
-    for field in ["unread", "recentMessages"] {
-        let Some(items) = st.get(field).as_array() else {
-            continue;
-        };
-        for message in items {
-            if since > 0.0 && message.get("time").to_number() <= since {
-                continue;
-            }
-            if stored_addresses(message, matcher, self_id, nickname) {
-                return true;
-            }
-        }
-    }
-    false
+    // 早已读过的 @ 不能让后续任意一次主动插话绕过收尾和冷场判断。
+    st.get("unread").as_array().is_some_and(|items| {
+        items.iter().any(|message| {
+            !message.get("history").is_true()
+                && (since <= 0.0 || message.get("time").to_number() > since)
+                && stored_addresses(message, matcher, self_id, nickname)
+        })
+    })
 }
 
 /// Arm or refresh the post-send reply check. Later sends in the same burst
@@ -333,10 +339,11 @@ pub fn poll_proactive(
     if incoming > 0.0 && now - incoming > PROACTIVE_STALE_MS {
         return false;
     }
-    let mut prob = PROACTIVE_PROBABILITY;
-    if live_thoughts(st, now) {
-        prob *= 1.4;
+    // 冷场本身不是话题。只在本会话还有没过期的具体念头时给主动机会。
+    if !live_thoughts(st, now) {
+        return false;
     }
+    let mut prob = PROACTIVE_PROBABILITY * crate::social_state::soft_factor(st, now);
     let replied = st.get("lastAiReplyAt").to_number();
     if replied > 0.0 && now - replied < PROACTIVE_RECENT_REPLY_MS {
         prob *= 0.5;
@@ -358,10 +365,11 @@ pub fn group_quiet(st: &Val, now: f64) -> bool {
 fn live_thoughts(st: &Val, now: f64) -> bool {
     st.get("pendingThoughts").as_array().is_some_and(|items| {
         items.iter().any(|thought| {
-            thought.truthy() && {
-                let expires = thought.get("expiresAt").to_number();
-                expires <= 0.0 || now < expires
-            }
+            thought
+                .get("text")
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && now < thought.get("expiresAt").to_number()
         })
     })
 }
@@ -532,7 +540,21 @@ mod tests {
             .with("bootstrapSent", true);
         assert!(!poll_proactive(&mut st, 0.0, None, false, false));
         assert!(st.get("proactiveNextCheckAt").to_number() >= PROACTIVE_CHECK_MIN_MS);
-        st.set("lastIncomingAt", Val::Num(0.0));
+        assert!(!poll_proactive(
+            &mut st,
+            PROACTIVE_CHECK_MIN_MS,
+            Some(0.0),
+            false,
+            false
+        ));
+        st.set(
+            "pendingThoughts",
+            Val::Arr(vec![
+                Val::obj()
+                    .with("text", "昨天的比赛今天出结果了")
+                    .with("expiresAt", PROACTIVE_CHECK_MIN_MS * 2.0),
+            ]),
+        );
         st.set("proactiveNextCheckAt", Val::Num(PROACTIVE_CHECK_MIN_MS));
         assert!(poll_proactive(
             &mut st,
@@ -559,6 +581,14 @@ mod tests {
     fn proactive_does_not_open_on_a_stale_thread() {
         let now = 3.0 * 3_600_000.0;
         let mut st = Val::obj()
+            .with(
+                "pendingThoughts",
+                Val::Arr(vec![
+                    Val::obj()
+                        .with("text", "有新结果了")
+                        .with("expiresAt", now + 60_000.0),
+                ]),
+            )
             .with("lastIncomingAt", now - PROACTIVE_STALE_MS - 1_000.0)
             .with("bootstrapSent", true)
             .with("proactiveNextCheckAt", now);
@@ -597,6 +627,10 @@ mod tests {
         let st = Val::obj()
             .with("agentBusy", true)
             .with("lastWakeReason", "history")
+            .with(
+                "recentMessages",
+                Val::Arr(vec![line("芸汐在吗", 1.0, false)]),
+            )
             .with("unread", Val::Arr(vec![line("有什么用", 10.0, false)]));
         assert!(unsolicited_send_block(&st, &matcher, "90000", "芸汐", 20.0).is_some());
         let st = Val::obj()

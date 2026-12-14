@@ -16,7 +16,7 @@ use crate::history::{self, HistoryConfig, HistorySummary};
 use crate::inbound::Host;
 use crate::js::Val;
 use crate::memory_card::maintain_memory_card;
-use crate::memory_fold::flat_memory_paths;
+use crate::memory_fold::{MemoryPrompts, flat_memory_paths};
 use crate::outreach;
 use crate::purpose_engine::{self, default_purpose_config};
 use crate::qq_port::QqPort;
@@ -284,6 +284,7 @@ fn purpose_config(host: &Host, key: &str) -> Val {
         .get(key)
         .map(outreach::gate)
         .unwrap_or_default();
+    config.set("conversationKey", Val::str(key));
     config.set("gapMultiplier", Val::Num(gate.gap_multiplier));
     config.set("unanswered", Val::Num(gate.streak));
     config
@@ -324,12 +325,30 @@ fn prepare_delivery(
         .unwrap_or(0.0);
     let persona_text = host.pack.core.clone();
     let persona = purpose_engine::analyze_persona(&Val::str(persona_text.as_str()));
+    // 只索引本会话的 ID，不在持锁时再复制一遍整张记忆卡。
+    let memory_ids: HashSet<&str> = memory_records
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| purpose_engine::local_memory(r, key))
+        .filter_map(|r| r.get("id").as_str())
+        .collect();
+    let (goals, mut other_goals) = split_purpose_rows(host.purpose_state.get("goals"), |g| {
+        matches!(g.get("owner").as_str(), Some("self" | "owner"))
+            && local_evidence(g.get("evidence"), key, &memory_ids)
+    });
+    let (observations, mut other_observations) =
+        split_purpose_rows(host.purpose_state.get("observations"), |o| {
+            local_evidence(o.get("seenIds"), key, &memory_ids)
+        });
+    let (pending, _) = scoped_memos(&host.purpose_state, "pending", key);
+    let (history, _) = scoped_memos(&host.purpose_state, "history", key);
     let packet = purpose_engine::collect_materials(
         now,
         config,
         &Val::str(owner),
         host.cfg.role_name.as_str(),
-        &purpose_conversations(host),
+        &purpose_conversations(host, key),
         &Val::Arr(vec![]),
         memory_records,
     );
@@ -340,7 +359,7 @@ fn prepare_delivery(
                 .iter()
                 .any(|item| matches!(item.get("kind").as_str(), Some("memory") | Some("thought")))
         });
-    let fresh = fresh_materials(&host.purpose_state, &materials);
+    let fresh = fresh_materials(&observations, &materials);
     let derived = purpose_engine::derive_drives(
         host.purpose_state.get("drives"),
         host.purpose_state.get("drivesAt").to_number(),
@@ -352,8 +371,8 @@ fn prepare_delivery(
     let drives = derived.get("drives").clone();
     let formed = purpose_engine::form_goal_hypotheses(
         &materials,
-        host.purpose_state.get("goals"),
-        host.purpose_state.get("observations"),
+        &goals,
+        &observations,
         &drives,
         now,
         last_master,
@@ -364,20 +383,18 @@ fn prepare_delivery(
     host.purpose_state.set("drives", drives.clone());
     host.purpose_state
         .set("drivesAt", derived.get("drivesAt").clone());
-    host.purpose_state.set("goals", formed.get("goals").clone());
+    // 隔离只影响本轮推理。旧记录留在原状态中，继续遵守原有的容量和过期规则。
+    other_goals.extend_from_slice(formed.get("goals").as_array().unwrap_or_default());
+    other_observations.extend_from_slice(formed.get("observations").as_array().unwrap_or_default());
+    host.purpose_state.set("goals", Val::Arr(other_goals));
     host.purpose_state
-        .set("observations", formed.get("observations").clone());
+        .set("observations", Val::Arr(other_observations));
     host.purpose_state.set(
         "lastMaterialCount",
         Val::Num(materials.as_array().map(|items| items.len()).unwrap_or(0) as f64),
     );
     let material_count = materials.as_array().map(|items| items.len()).unwrap_or(0);
-    let pending_len = host
-        .purpose_state
-        .get("pending")
-        .as_array()
-        .map(|items| items.len())
-        .unwrap_or(0);
+    let pending_len = pending.as_array().map(|items| items.len()).unwrap_or(0);
     let min_materials = config
         .get("minMaterials")
         .to_number()
@@ -402,12 +419,10 @@ fn prepare_delivery(
         host.cfg.role_name.as_str(),
         config,
         &drives,
-        host.purpose_state.get("history"),
+        &history,
         last_master,
     );
     let selection = {
-        let pending = host.purpose_state.get("pending").clone();
-        let history = host.purpose_state.get("history").clone();
         let goals = formed.get("goals").clone();
         purpose_engine::select_purpose(
             &Val::Arr(seeds),
@@ -460,8 +475,8 @@ fn prepare_delivery(
             .with("materials", materials)
             .with("candidates", selection.get("candidates").clone())
             .with("selected", planned.clone())
-            .with("pending", host.purpose_state.get("pending").clone())
-            .with("history", host.purpose_state.get("history").clone())
+            .with("pending", pending)
+            .with("history", history)
             .with("stats", packet.get("stats").clone())
             .with("drives", drives),
     );
@@ -511,9 +526,9 @@ fn note_purpose_wake(host: &mut Host, key: &str, now: f64, prompt: &str) {
     st.set("lastWakePromptReason", Val::str("purpose"));
 }
 
-fn fresh_materials(state: &Val, materials: &Val) -> Val {
+fn fresh_materials(observations: &Val, materials: &Val) -> Val {
     let mut seen = std::collections::HashSet::new();
-    if let Some(observations) = state.get("observations").as_array() {
+    if let Some(observations) = observations.as_array() {
         for observation in observations {
             if let Some(ids) = observation.get("seenIds").as_array() {
                 for id in ids {
@@ -535,22 +550,70 @@ fn fresh_materials(state: &Val, materials: &Val) -> Val {
     Val::Arr(fresh)
 }
 
-fn purpose_conversations(host: &Host) -> Val {
-    let mut list = Vec::new();
-    for (key, st) in &host.conversations {
-        list.push(
-            Val::obj()
-                .with("key", key.as_str())
-                .with("recentMessages", st.get("recentMessages").clone())
-                .with("unread", st.get("unread").clone())
-                .with("activeTopics", st.get("activeTopics").clone())
-                .with("pendingThoughts", st.get("pendingThoughts").clone())
-                .with("lastIncomingAt", st.get("lastIncomingAt").clone()),
-        );
-    }
-    Val::Arr(list)
+// 旧目标和观察还没有会话字段。所有证据都必须能追溯到这次私聊，
+// 包括 owner 在群里说过的话和由群消息衍生的 self 目标。
+fn local_evidence(evidence: &Val, key: &str, memory_ids: &HashSet<&str>) -> bool {
+    let ids = evidence.as_array().unwrap_or_default();
+    !ids.is_empty()
+        && ids.iter().all(|item| {
+            let Some(id) = item.as_str().or_else(|| item.get("id").as_str()) else {
+                return false;
+            };
+            if id == "persona" {
+                return true;
+            }
+            let Some((source, rest)) = id.split_once(':') else {
+                return false;
+            };
+            match source {
+                "qq" | "topic" | "thought" => {
+                    rest.strip_prefix(key).is_some_and(|s| s.starts_with(':'))
+                }
+                "mem" => !rest.is_empty() && memory_ids.contains(rest),
+                _ => false,
+            }
+        })
 }
 
+fn split_purpose_rows(rows: &Val, keep: impl Fn(&Val) -> bool) -> (Val, Vec<Val>) {
+    let (current, other) = rows
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .cloned()
+        .partition(keep);
+    (Val::Arr(current), other)
+}
+
+// 旧回执和待续可能综合了整轮（含群聊）素材，仅凭选中项的 sourceId 无法证明来源。
+fn scoped_memos(state: &Val, field: &str, key: &str) -> (Val, Vec<Val>) {
+    split_purpose_rows(state.get(field), |m| {
+        m.get("conversationKey").as_str() == Some(key)
+    })
+}
+
+fn purpose_conversations(host: &Host, key: &str) -> Val {
+    let Some(st) = host.conversations.get(key) else {
+        return Val::Arr(vec![]);
+    };
+    let messages: Vec<Val> = st
+        .get("recentMessages")
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m.get("isOwner").is_true() || m.get("isSelf").is_true())
+        .cloned()
+        .collect();
+    Val::Arr(vec![
+        Val::obj()
+            .with("key", key)
+            .with("recentMessages", messages)
+            .with("activeTopics", st.get("activeTopics").clone())
+            .with("pendingThoughts", st.get("pendingThoughts").clone()),
+    ])
+}
+
+// host.memory_prompt 是角色级卡片。materials 已单独提供本私聊的记忆。
 fn context_blocks(host: &Host) -> Vec<Val> {
     let mut blocks = Vec::new();
     if !host.cfg.role_name.is_empty() {
@@ -562,10 +625,6 @@ fn context_blocks(host: &Host) -> Vec<Val> {
             "【人格卡（你是这样的人）】\n{}",
             persona.trim()
         )));
-    }
-    if !host.memory_prompt.is_empty() {
-        let memory: String = host.memory_prompt.chars().take(2400).collect();
-        blocks.push(Val::str(format!("【记忆卡】\n{memory}")));
     }
     blocks
 }
@@ -664,6 +723,9 @@ pub fn settle_purpose(host: &mut Host, now: f64, end: PurposeEnd) -> Option<Stri
     let text = texts.first().cloned().unwrap_or_default();
     let config = purpose_config(host, &key);
     let mut state = std::mem::take(&mut host.purpose_state);
+    // 待续按文本相似度合并/结案，只允许触及本会话。
+    let (pending, mut other) = scoped_memos(&state, "pending", &key);
+    state.set("pending", pending);
     purpose_engine::apply_purpose_outcome(
         &mut state,
         now,
@@ -674,6 +736,9 @@ pub fn settle_purpose(host: &mut Host, now: f64, end: PurposeEnd) -> Option<Stri
         &planned,
         host.rng_mut(),
     );
+    other.extend_from_slice(state.get("pending").as_array().unwrap_or_default());
+    state.set("pending", Val::Arr(other));
+    purpose_engine::prune_purpose_state(&mut state, now, &config);
     host.purpose_state = state;
     host.purpose_dirty = true;
     Some(outcome.to_string())
@@ -949,7 +1014,7 @@ pub(crate) fn memory_maintenance_due(host: &Host, now: f64) -> bool {
             || now - host.last_memory_maintain_at >= MEMORY_MAINTAIN_INTERVAL_MS)
 }
 
-pub(crate) fn run_memory_maintenance(store: &mut dyn MemoryCardStore, now: f64) -> String {
+pub(crate) fn run_memory_maintenance(store: &mut dyn MemoryCardStore, now: f64) -> MemoryPrompts {
     let paths = flat_memory_paths();
     let result = maintain_memory_card(
         store,
@@ -962,13 +1027,16 @@ pub(crate) fn run_memory_maintenance(store: &mut dyn MemoryCardStore, now: f64) 
         Some(&paths),
         &Val::Undefined,
     );
-    result.get("promptQq").to_string_or_empty()
+    MemoryPrompts::from_card(
+        result.get("promptQq").to_string_or_empty(),
+        result.get("card"),
+        now,
+    )
 }
 
-pub(crate) fn publish_memory_maintenance(host: &mut Host, prompt: String, now: f64) {
-    if !prompt.is_empty() {
-        host.memory_prompt = prompt;
-    }
+pub(crate) fn publish_memory_maintenance(host: &mut Host, prompt: MemoryPrompts, now: f64) {
+    host.memory_prompt = prompt.global;
+    host.memory_prompts = prompt.by_scope;
     host.last_memory_maintain_at = now;
 }
 
@@ -1230,4 +1298,121 @@ pub fn note_greeting_sent(host: &mut Host, now: f64) {
 pub fn note_greeting_retry(host: &mut Host) {
     host.greeting_retry_delay_ms = greeting::GREETING_RETRY_MS;
     host.greeting_dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{inbound::HostCfg, persona::RolePack, rng::SeqRng};
+    use chrono::TimeZone;
+    use serde_json::json;
+
+    #[test]
+    fn purpose_only_uses_the_current_private_conversation() {
+        let now = DEFAULT_TZ
+            .with_ymd_and_hms(2026, 10, 24, 14, 0, 0)
+            .unwrap()
+            .timestamp_millis() as f64;
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.owner_qq = "10001".into();
+        cfg.rollout = RolloutStage::Full;
+        cfg.background = true;
+        let mut host = Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.0; 32])));
+        let key = "private:10001";
+        host.memory_prompt = "外部全局卡".into();
+        for (k, text) in [
+            (key, "面试情况怎么样了"),
+            ("group:1", "外部群聊"),
+            ("private:100011", "外部私信"),
+        ] {
+            host.conversations.insert(
+                k.into(),
+                Val::from_json(&json!({
+                    "lastIncomingAt": now-HOUR,
+                    "recentMessages": [{"isOwner": true,"text": text,"time": now-HOUR}],
+                    "activeTopics": [{"text": text,"lastMentionAt": now-HOUR}]
+                })),
+            );
+        }
+        let records = Val::from_json(&json!([
+            {"id":"m","conversationKey":key,"text":"一起学烘焙","pinned":true,"lastSeenAt":now},
+            {"conversationKey":"group:1","text":"外部群记忆","pinned":true,"lastSeenAt":now},
+            {"text":"外部无来源卡","pinned":true,"lastSeenAt":now},
+            {"conversationKey":key,"text":"外部敏感卡","pinned":true,"lastSeenAt":now,"sensitive":true}
+        ]));
+        let goals = json!([{
+            "id":"old", "owner":"self", "domain":"care", "intent":"外部旧目标", "object":"外部旧目标",
+            "confidence":0.99, "value":1, "urgency":1, "lastSeenAt":now,
+            "evidence":[{"id":"qq:private:10001:1:owner"},{"id":"qq:group:1:1:owner"}]
+        }]);
+        let pending = json!([
+            {"text":"外部未标记待续"},
+            {"text":"外部别人的待续","conversationKey":"private:100011"}
+        ]);
+        let history = json!([{"at":now-HOUR,"outcome":"sent","purpose":"外部旧记录"}]);
+        host.purpose_state = purpose_engine::create_purpose_state(now)
+            .with("nextFireAt", now - 1.0)
+            .with("countToday", 1.0)
+            .with("goals", Val::from_json(&goals))
+            .with("pending", Val::from_json(&pending))
+            .with("history", Val::from_json(&history));
+        let PurposeScan::Deliver { prompt, .. } =
+            scan_purpose(&mut host, &records, now, Some(true))
+        else {
+            panic!("expected purpose")
+        };
+        assert!(!prompt.contains("外部"), "{prompt}");
+        assert!(prompt.contains("面试情况怎么样了") && prompt.contains("一起学烘焙"));
+        assert_eq!(host.purpose_state.get("countToday").to_number(), 2.0);
+        assert!(
+            host.purpose_state
+                .get("goals")
+                .to_json_string()
+                .contains("外部旧目标")
+        );
+
+        settle_purpose(
+            &mut host,
+            now + 1.0,
+            PurposeEnd::Completed {
+                text: "【目的】问面试结果\n【状态】待续\n【待续】面试完一起庆祝".into(),
+            },
+        );
+        let state = purpose_engine::normalize_purpose_state(&host.purpose_state, now + 2.0);
+        let (pending, other) = scoped_memos(&state, "pending", key);
+        assert_eq!(other.len(), 2);
+        assert!(pending.to_json_string().contains("面试完一起庆祝"));
+        assert_eq!(
+            scoped_memos(&state, "history", key)
+                .0
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_purpose_evidence_requires_all_sources_to_be_local() {
+        let records = HashSet::from(["m"]);
+        let local = |ids| local_evidence(&Val::from_json(&ids), "private:12", &records);
+        assert!(local(json!([
+            "qq:private:12:1:owner",
+            "topic:private:12:话题",
+            "thought:private:12:想法",
+            "mem:m",
+            "persona"
+        ])));
+        assert!(local(json!([{"id":"qq:private:12:1:self"}])));
+        for other in [
+            "qq:private:123:1:owner",
+            "qq:group:12:1:owner",
+            "mem:other",
+            "unknown",
+        ] {
+            assert!(!local(json!([{"id":"mem:m"},{"id":other}])));
+        }
+        assert!(!local(json!([])));
+    }
 }

@@ -550,6 +550,7 @@ fn commit_text(
             return;
         };
         move_reservation(st, reply_at);
+        crate::social_state::on_sent(st, reply_at);
         let shown = truncate_text(&Val::str(text), &Val::Num(200.0));
         let mut msg = Val::obj()
             .with("sender", "我")

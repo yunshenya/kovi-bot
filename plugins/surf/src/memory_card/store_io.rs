@@ -484,6 +484,17 @@ pub fn tail_full_records(
     max_read_bytes: f64,
     now: f64,
 ) -> Val {
+    tail_matching(store, paths, limit, max_read_bytes, now, |_| true)
+}
+
+fn tail_matching(
+    store: &dyn MemoryCardStore,
+    paths: &Val,
+    limit: &Val,
+    max_read_bytes: f64,
+    now: f64,
+    visible: impl Fn(&Val) -> bool,
+) -> Val {
     let n = limit.to_number();
     let max = js::max(
         1.0,
@@ -502,10 +513,11 @@ pub fn tail_full_records(
         if out.len() >= max {
             break;
         }
-        if let Ok(parsed) = serde_json::from_str::<Val>(line) {
-            if let Some(record) = normalize_archived_record(&parsed, now) {
-                out.push(record);
-            }
+        if let Ok(parsed) = serde_json::from_str::<Val>(line)
+            && let Some(record) = normalize_archived_record(&parsed, now)
+            && visible(&record)
+        {
+            out.push(record);
         }
     }
     Val::Arr(out)
@@ -565,6 +577,19 @@ pub fn recall_full_memory(
     max_scan_bytes: f64,
     now: f64,
 ) -> Val {
+    recall_matching(store, paths, query, limit, max_scan_bytes, now, |_| true)
+}
+
+/// 先按会话和敏感性过滤，再排序和截断，避免其他群的结果挤掉本群的命中。
+pub(crate) fn recall_matching(
+    store: &dyn MemoryCardStore,
+    paths: &Val,
+    query: &Val,
+    limit: &Val,
+    max_scan_bytes: f64,
+    now: f64,
+    visible: impl Fn(&Val) -> bool,
+) -> Val {
     let q = js::trim(&query.to_string_or_empty()).to_string();
     let n = limit.to_number();
     let max = js::max(
@@ -572,12 +597,13 @@ pub fn recall_full_memory(
         js::min(200.0, if n.is_nan() || n == 0.0 { 30.0 } else { n }),
     ) as usize;
     if q.is_empty() {
-        let tail = tail_full_records(
+        let tail = tail_matching(
             store,
             paths,
             &Val::Num(max as f64),
             2.0 * 1024.0 * 1024.0,
             now,
+            visible,
         );
         let mut out = Vec::new();
         for mut r in as_array(&tail).to_vec() {
@@ -589,6 +615,9 @@ pub fn recall_full_memory(
     let tokens = text_tokens(&q, 20);
     let mut scored: Vec<Val> = Vec::new();
     for record in scan_full_records(store, paths, max_scan_bytes, 1024.0 * 1024.0, now) {
+        if !visible(&record) {
+            continue;
+        }
         let hay = format!(
             "{} {} {} {}",
             record.get("title").to_js_string(),

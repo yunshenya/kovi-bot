@@ -670,6 +670,7 @@ fn normalize_history_entry(raw: &Val) -> Option<Val> {
             .with("text", clip(raw.get("text"), 200))
             .with("planned", clip(raw.get("planned"), 120))
             .with("sourceId", clip(raw.get("sourceId"), 80))
+            .with("conversationKey", raw.get("conversationKey").clone())
             .with("goalId", s_slice(raw.get("goalId"), 24))
             .with(
                 "goalOwner",
@@ -718,6 +719,7 @@ fn normalize_pending_entry(raw: &Val, now: f64) -> Option<Val> {
             .with("emotion", s_slice(raw.get("emotion"), 20))
             .with("text", text)
             .with("source", s_slice(raw.get("source"), 20))
+            .with("conversationKey", raw.get("conversationKey").clone())
             .with("createdAt", js::or_num(n0(raw.get("createdAt")), now))
             .with("expiresAt", n0(raw.get("expiresAt")))
             .with("hits", clamp_int(raw.get("hits"), 0.0, 0.0, 99.0)),
@@ -1235,6 +1237,7 @@ pub fn apply_purpose_outcome(
         .with("text", state.get("lastText").clone())
         .with("planned", clip(planned.get("text"), 120))
         .with("sourceId", clip(planned.get("sourceId"), 80))
+        .with("conversationKey", config.get("conversationKey").clone())
         .with("goalId", goal_id)
         .with("goalOwner", {
             let g = goal.as_ref().map(|g| g.get("owner").to_string_or_empty());
@@ -1879,6 +1882,11 @@ fn message_at(msg: &Val) -> f64 {
     if at.is_finite() && at > 0.0 { at } else { 0.0 }
 }
 
+// 生产中的主动私聊只采用能追溯到本会话、且不含敏感内容的记忆。
+pub(crate) fn local_memory(record: &Val, key: &str) -> bool {
+    record.get("conversationKey").as_str() == Some(key) && !record.get("sensitive").truthy()
+}
+
 /// `collectMaterials` — surfcore `src/purpose-engine.js:497`.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_materials(
@@ -2202,8 +2210,9 @@ pub fn collect_materials(
     // ④ memory
     let memory_window_start = now - 30.0 * DAY;
     let mut memories: Vec<Val> = Vec::new();
+    let conversation_key = config.get("conversationKey").as_str();
     for record in arr(memory_records) {
-        if !record.is_object() {
+        if !record.is_object() || conversation_key.is_some_and(|key| !local_memory(record, key)) {
             continue;
         }
         let raw_at = {
@@ -5390,6 +5399,7 @@ pub fn add_pending_purpose(
         .with("action", js::slice16(action, 0, 20))
         .with("emotion", js::slice16(emotion, 0, 20))
         .with("source", "memo")
+        .with("conversationKey", config.get("conversationKey").clone())
         .with("createdAt", now)
         .with("expiresAt", now + ttl)
         .with("hits", 0.0);

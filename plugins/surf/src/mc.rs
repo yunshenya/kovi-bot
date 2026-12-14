@@ -220,7 +220,7 @@ pub fn sanitize_chat(text: &str) -> Option<String> {
         out.push(if c == '\n' || c == '\r' { ' ' } else { c });
     }
     let trimmed = out.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with('/') {
         return None;
     }
     Some(trimmed.chars().take(MAX_CHAT_CHARS).collect())
@@ -292,6 +292,7 @@ mod tests {
         assert_eq!(sanitize_chat("  hello  ").as_deref(), Some("hello"));
         // 只有格式码或空白时没有可发的内容。
         assert_eq!(sanitize_chat("§a§l"), None);
+        assert_eq!(sanitize_chat(" §a /help"), None);
         assert_eq!(sanitize_chat("   "), None);
     }
 

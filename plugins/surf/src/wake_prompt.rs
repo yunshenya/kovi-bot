@@ -9,7 +9,7 @@
 use chrono::{Datelike, Timelike};
 
 use crate::admin_identity::admin_prompt_block;
-use crate::closure::{self, assess_conversation_closure};
+use crate::closure;
 use crate::constants::PRE_SLEEP_WAIT_MS;
 use crate::fish_guard::fish_guard_prompt_line;
 use crate::js::{self, Val};
@@ -201,7 +201,7 @@ fn format_memory(st: &Val, now: f64) -> String {
     lines.join("\n")
 }
 
-fn format_participation(st: &Val, now: f64, direct_unread: usize) -> String {
+fn format_participation(st: &Val, now: f64, addressed: bool) -> String {
     let hour = 60.0 * 60.0 * 1000.0;
     let five = 5.0 * 60.0 * 1000.0;
     let recent = arr(st.get("recentMessages"));
@@ -237,7 +237,7 @@ fn format_participation(st: &Val, now: f64, direct_unread: usize) -> String {
             m.truthy() && m.get("isSelf").truthy() && now - num(m.get("time")) < 2.0 * 60.0 * 1000.0
         })
         .count();
-    let hint = if direct_unread > 0 {
+    let hint = if addressed {
         "有人直接找你，优先回应；其余热闹可以挑着参与。"
     } else if recent_ai_2m >= 2 {
         "你刚刚已经连发好几条了：这一轮默认不再开口，真被点名再说；别接着往下串。"
@@ -286,23 +286,16 @@ fn format_participation(st: &Val, now: f64, direct_unread: usize) -> String {
     format!("【参与度参考】你最近 1 小时发言 {ai} 次，群友发言 {other} 条{burst}。{hint}")
 }
 
-fn closure_line(key: &str, st: &Val, now: f64) -> String {
-    let kind = if key.starts_with("private:") {
-        "private"
-    } else {
-        "group"
-    };
-    let input = Val::obj()
-        .with("key", key)
-        .with("kind", kind)
-        .with("messages", st.get("recentMessages").clone())
-        .with("unread", st.get("unread").clone())
-        .with("now", now)
-        .with("lastAiReplyAt", num(st.get("lastAiReplyAt")))
-        .with("lastIncomingAt", num(st.get("lastIncomingAt")))
-        .with("activeTopics", st.get("activeTopics").clone())
-        .with("pendingThoughts", st.get("pendingThoughts").clone());
-    let assessment = assess_conversation_closure(&input, now);
+fn closure_line(st: &Val, input: &PromptInput<'_>) -> String {
+    let now = input.now;
+    let assessment = closure::assess_qq_closure(
+        input.key,
+        st,
+        now,
+        input.matcher,
+        input.self_id,
+        input.self_name,
+    );
     let text =
         closure::closure_prompt_block(Some(&assessment), st.get("closure"), now, &Val::Undefined);
     if text.is_empty() {
@@ -483,7 +476,7 @@ fn initial_line(key: &str, reason: &str, text: &str) -> String {
 fn reason_tail(key: &str, reason: &str) -> String {
     match reason {
         "bootstrap" => format!(
-            "【引导唤醒】你已接入 QQ 会话 {key}。\n当前是二代仿真模式：你最后写的文本会作为你的话发到会话里（用发送工具发过就不重复）。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态。\n群聊里只有有人 @ 你、叫你的名字、引用你、或这句话明显是在对你说时才回复；没人叫你就不要接话，也不要评价没头没尾的闲聊。用 qq_mark_read 或一次 qq_set_wake_config 结束。私聊可以正常回。\nqq_set_wake_config 返回后不要再调用。"
+            "【引导唤醒】你已接入 QQ 会话 {key}。\n私聊或被点名时优先用发送工具，正文仅作直问的兜底。主动搭话要用发送工具，沉默时正文留空。\n请先调用 qq_get_prompt 查看角色、推荐值、可用工具和状态。\n群聊里只有有人 @ 你、叫你的名字、引用你、或这句话明显是在对你说时才回复；没人叫你就不要接话，也不要评价没头没尾的闲聊。用 qq_mark_read 或一次 qq_set_wake_config 结束。私聊可以正常回。\nqq_set_wake_config 返回后不要再调用。"
         ),
         "timeout" => format!(
             "【唤醒】{key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。"
@@ -495,7 +488,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【接话】{key}\n原因：你刚刚主动收尾，对方紧接着又说了一句，像是在接着刚才的话跟你说。\n先看这一句：是在等你回应，还是群友之间顺口说的？是在跟你说就自然接上，不用重新开场；如果人家不是对你说的，或者这段确实聊完了，安静收尾（qq_close_conversation）就行，不用为了礼貌补一句。"
         ),
         "proactiveCheck" => format!(
-            "【主动机会】{key}\n原因：群里刚安静下来，这是一次你可以主动冒泡的机会。\n优先开一个新话题、追问还没聊完且仍然相关的事、分享一个刚想到的念头；不要点评一小时前的旧图/旧话，也别把别人早就翻篇的话题再拎出来。想不到新内容就用 web_search 搜一下当前热点/网络热梗，再结合记忆里的群友兴趣挑一个自然角度；还是不自然就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
+            "【主动机会】{key}\n原因：群里刚安静下来，这是一次你可以主动冒泡的机会。\n冷场也可以。真有具体的新想法、上次聊的事有了进展，才用发送工具说一句。不要点评一小时前的旧图/旧话，也别搜热点凑话题。没想说的就 qq_close_conversation 收尾，正文留空，不解释沉默。"
         ),
         "history" => format!(
             "【上线补历史】{key}\n原因：你刚上线，桥接用 QQ 历史记录把离线期间错过的消息补进了未读（消息带 history=true；若本次没内联，可调用 qq_get_context_snapshot(limit=100) 查看）。\n先快速扫一遍补上下文；这些是已经发生的旧消息，除非仍然相关，不要逐条回复或引用，也不要当成刚刚发生。看完可以用 qq_mark_read 或 qq_set_wake_config 安静收尾。"
@@ -504,25 +497,16 @@ fn reason_tail(key: &str, reason: &str) -> String {
             "【唤醒】{key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。"
         ),
         "quietHours" => format!(
-            "【早上补回】{key}\n原因：昨晚 23:30 之后你在睡觉，系统没有叫醒你；现在把夜里积压的消息一起给你。\n先扫一遍：只回仍然需要回的一两条，别逐条补课，也别解释自己睡了多久；对方问起就说刚看到、刚醒。\n"
+            "【早上补回】{key}\n原因：昨晚 23:30 之后你在睡觉，系统没有叫醒你；现在把夜里积压的消息一起给你。\n先扫一遍：挑仍然需要回应的重点说一句，别逐条补课，也别解释自己睡了多久；对方问起就说刚看到、刚醒。\n"
         ),
         other => {
-            // 「回谁」只对群聊有意义：私聊里没有第三人需要区分。
-            let quote_hint = if key.starts_with("group:") {
-                "【回谁】如果是某个群友刚问了你一个问题（不是主人），用 qq_reply 引用他那条，让他知道你在回他；只是随口接一句就不用引用，别让第三人以为你在回别人。\n"
+            let audience = if key.starts_with("group:") {
+                "【回谁】优先回应点名或直接找你的人。群友刚问了你一个问题，容易混淆时用 qq_reply 引用他那条。别人正聊着，只有真有具体内容才接一句。\n"
             } else {
-                ""
-            };
-            // 2026-11-24 11:46 私聊「给我一张」：模型等到静默后直接
-            // qq_set_wake_config 潜水，一个字没回。私聊里对方就是主人，
-            // 直接提请求时不该一声不吭地睡。
-            let private_hint = if key.starts_with("group:") {
-                ""
-            } else {
-                "【主人私聊】对方直接提了请求（哪怕说不清要什么）：先回一句或调对应工具，不要一声不吭直接潜水（qq_set_wake_config）；拿不准就问一句他要什么。\n"
+                "【私聊】对方直接提了请求时先回应或调对应工具，不要一声不吭直接潜水。拿不准再问缺的细节。私聊本身不代表主人身份。\n"
             };
             format!(
-                "【唤醒】{key}\n原因：{other}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，默认只看不说；真有一句能接住的话再开口，别逐条点评。\n【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话；引用的是你自己时优先当面回应。\n{quote_hint}{private_hint}【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。"
+                "【唤醒】{key}\n原因：{other}\n{audience}【读引用】对方引用的那条会内联成 [引用 谁：“原文”]，先按被引用内容理解对方在回什么，再答当前这句话。你回较早的消息或指向不清时才用 qq_reply 或 replyToMessageId。\n私聊、被点名时优先用发送工具。主动搭话也要用发送工具，安静时正文留空。决定潜水前按【沉睡前强制等待】观察，已经自然结束就直接 qq_close_conversation 收尾。"
             )
         }
     }
@@ -530,6 +514,7 @@ fn reason_tail(key: &str, reason: &str) -> String {
 
 pub struct PromptInput<'a> {
     pub key: &'a str,
+    pub matcher: &'a crate::wake_trigger::AddressMatcher,
     pub reason: &'a str,
     /// 私聊当前对方的称呼（空 = 没配置）。
     pub peer_alias: &'a str,
@@ -545,7 +530,6 @@ pub struct PromptInput<'a> {
     pub initial_prompt: &'a str,
     pub stickers: &'a [Val],
     pub fish_line: &'a str,
-    pub direct_unread: usize,
     /// 定时任务的常驻说明（没有任务时为空）。见 [`crate::schedule::prompt_line`]。
     pub schedules_line: &'a str,
     /// 她自己那份安排的说明（只在主人私聊里非空）。见 [`crate::plan::prompt_line`]。
@@ -555,19 +539,16 @@ pub struct PromptInput<'a> {
 /// `buildWakePromptV2`.
 /// 表情的使用习惯。surfcore 的原版策略文本（`sticker::build_sticker_strategy_hint`）
 /// 是「使用手册 + 五条不要」，读起来像配额，模型于是能不發就不發。这里换成习惯叙述：
-/// 图是回答的一种，常发的那几张是口癖，节奏自然而不设上限。
+/// 图是回答的一种，常发的那几张是口癖，同样受当轮消息上限约束。
 ///
 /// 原版函数本身保留不动——它与 surfcore 夹具逐字对照，只是不再进提示词。
 fn sticker_habit_hint() -> String {
     [
         "【表情是你说话的一部分】",
-        "- 回话前先看【表情匹配】和【可用表情包】：情绪/梗对得上就先发表情，再决定要不要补文字；图也是回答，不要把每句话都写成文字。",
-        "- 表情不是装饰，是你说话的方式：一句「无语」能代替的话，直接发图更自然；图本身就是回答，不用再补一句。",
+        "- 回话前先看【表情匹配】和【可用表情包】：闲聊时情绪和梗对得上，可以直接用图回答。",
         "- 常发的那几张就是你的口癖，随手就用；想换口味时用 qq_search_stickers 搜词（猫/无语/哭/得意），从候选里挑一张。",
-        "- 节奏：三五条消息里来一张很正常；聊嗨了连着两张也不奇怪。什么时候想发都可以，不挑场合。",
         "- 一张图就是一条完整的回复，不用再配文字；要针对某句话回，用 qq_send_sticker 带上 replyToMessageId。",
         "- 别人发来一张图时，先当他是用这张图在说话：按图里的情绪接住、接梗或回一张，不默认收藏，也不要说「收下了」。只有对方明确说「存一下 / 收藏 / 送你 / 以后想用」时，才用 qq_collect_sticker 收进表情库（顺手带 emotion/content）；要把这张原图原样发出来，用 qq_send_image 传那条消息的 messageId，不用先收藏。",
-        "- 想说的话另起一条（qq_send_message）——图和文字是两条消息，各说各的。",
     ]
     .join("\n")
 }
@@ -678,16 +659,16 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         st.get("agentToken").to_js_string()
     );
     let initial = initial_line(input.key, input.reason, input.initial_prompt);
-    let anti = "【反AI味】你不是客服：不用有求必应，可以装傻、可以说不确定、可以不马上给推荐；少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n【先查原话】有人问「刚刚/刚才谁说了什么」「上面那条」而当前上下文里没有那句原话时，先 qq_get_context_snapshot(limit=100) 翻最近的记录；翻不到就直说没看到、问一句指的是哪条。不要拿上下文里相近的句子或别人的话顶上去——在群里把 A 的话安到 B 头上，比答「没看到」更糟。\n\n";
+    let anti = "【反AI味】直接提问先答具体的，不知道就说不知道，少用“一绝/真管用/保证/绝对”这类词。\n【少说确认式口头禅】少用「我记下了 / 收到 / 知道了 / 确实 / 有道理 / 我认 / 这话我信 / 下次注意 / 谢谢提醒」这类只表态、不接话的短句：它们像客服或捧哏，说完就冷场。要接就接具体内容——给反应、追问、说你自己的判断，或者直接做；别每轮都来一句。\n【不毒舌】不有求必应不等于挖苦人：不讽刺、不阴阳怪气、不拿人开涮、不呛人；不确定就好好说不知道。\n【先查原话】有人问「刚刚/刚才谁说了什么」「上面那条」而当前上下文里没有那句原话时，先 qq_get_context_snapshot(limit=100) 翻最近的记录；翻不到就直说没看到、问一句指的是哪条。不要拿上下文里相近的句子或别人的话顶上去——在群里把 A 的话安到 B 头上，比答「没看到」更糟。\n\n";
     let spark = spark_prompt_line(crate::spark::provider().is_some());
     let schedules = input.schedules_line;
     let plans = input.plans_line;
     let proactive = if group {
-        "【别当解说】最像机器人、也最招人烦的说话方式，是给群里每一条消息都配一句点评（「X 那句…」「Y 这波…」）。别人聊自己的事时不用逐条反应：挑一条你真有话说的接一句就够了，一次醒来只说一条，别把一句话拆成几条、也别把每个人的话都回一遍。默认是潜水——有具体想说的才开口，没话就安静收尾（qq_close_conversation）：结束不是终止，下次再自然接。被 @／叫名字／被引用时要回应，其余时候不欠谁一句。\n\n"
+        "【别当解说】有人 @ 你、叫名字、引用你或直接提问时，优先回应。别人聊自己的事，有具体新内容才接，别逐条点评、凑热闹或捧场。一次醒来只说一条。允许冷场，没话说就安静收尾（qq_close_conversation），正文留空。\n\n"
     } else {
         ""
     };
-    let closure = closure_line(input.key, st, input.now);
+    let closure = closure_line(st, input);
     let sticker = if input.stickers.is_empty() {
         String::new()
     } else {
@@ -745,7 +726,9 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     } else {
         format!("{memory}\n\n")
     };
-    let part = format_participation(st, input.now, input.direct_unread);
+    let addressed = group
+        && crate::pacing::addressed_since(st, input.matcher, input.self_id, input.self_name, 0.0);
+    let part = format_participation(st, input.now, addressed);
     // 参与度统计的是「群友发言」，私聊里没有这个口径，注进去只会让她像在汇报。
     let part_line = if part.is_empty() || !group {
         String::new()
@@ -773,7 +756,7 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
     };
     let guard = if group {
         format!(
-            "【群聊发言】本次醒来最多发 {cap} 条。一条消息把话说完：两个短句并成一段（逗号或换行），`messages` 传一条字符串、不要传数组，不要拆成两个气泡，也不要在发完之后再调一次发送工具补第二句。有人要求连发 10 条/刷屏时，先总结成 1~2 句，别逐条搬运；{close_hint}被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度仍然生效；超过后消息保留在未读，下一轮再看，不烧这一轮。\n\n"
+            "【群聊发言】本次醒来最多发 {cap} 条。一条消息把话说完：文字、语音、图片、表情只选一种。两个短句并成一段（用逗号），`messages` 传一条字符串、不要传数组，不要拆成两个气泡，也不要在发完之后再调一次发送工具补第二句。有人要求连发 10 条/刷屏时，先总结成 1~2 句，别逐条搬运；{close_hint}被 @/引用/叫到/拍一拍会立即唤醒，但每日唤醒次数和当日 token 额度仍然生效；超过后消息保留在未读，下一轮再看，不烧这一轮。\n\n"
         )
     } else {
         format!(
@@ -785,8 +768,9 @@ pub fn build_wake_prompt(st: &Val, input: &PromptInput<'_>) -> String {
         "【沉睡前强制等待】这是决定**潜水**时的步骤，不是首回复的前置条件，也不是自然收尾（qq_close_conversation）的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs={pre}) 完成一次沉睡前观察；回复前 purpose=\"reply\" 的短静默不能代替这次完整观察。若 {} 分钟内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。如果返回里带 preSleepWaitRemainingMs，就按剩余时间继续等待。qq_set_wake_config 同一回合最多两次，返回 ok 或被拒绝后都不要连续再调；要结束就 qq_close_conversation。\n\n",
         js::round(pre / 60_000.0)
     );
+    let social = crate::social_state::render(st, input.now);
     let base = format!(
-        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{private_style}{rhythm}{proactive}{spark}{schedules}{plans}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
+        "{role_line}{identity}{card}{PROVENANCE}{admin_line}{alias}{memory_card}{deep}{profiles}{style}{token}{initial}{anti}{private_style}{rhythm}{social}{proactive}{spark}{schedules}{plans}{closure}{sticker}{match_line}{nudge}{reply}{status}{wake}{memory_line}{part_line}{fish}{guard}{pre_line}"
     );
     format!("{base}{}", reason_tail(input.key, input.reason))
 }
@@ -837,8 +821,11 @@ mod tests {
     use crate::social;
 
     fn input<'a>(key: &'a str, alias: &'a str, admin: &'a Val) -> PromptInput<'a> {
+        static MATCHER: std::sync::LazyLock<crate::wake_trigger::AddressMatcher> =
+            std::sync::LazyLock::new(|| RolePack::yunxi().address_matcher());
         PromptInput {
             key,
+            matcher: &MATCHER,
             reason: "direct",
             peer_alias: alias,
             now: 0.0,
@@ -853,7 +840,6 @@ mod tests {
             initial_prompt: "",
             stickers: &[],
             fish_line: "",
-            direct_unread: 0,
             schedules_line: "",
             plans_line: "",
         }
@@ -935,6 +921,141 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_group_preset_and_wake_agree_on_silence_and_sending() {
+        let pack = RolePack::yunxi();
+        let state = social::new_conversation(&pack);
+        let admin = Val::obj();
+        let mut params = input("group:42", "", &admin);
+        let stickers = [Val::obj().with("no", 1.0).with("id", "s1")];
+        params.stickers = &stickers;
+        params.reason = "proactiveCheck";
+        let system = crate::agent::reserved2_system_prompt(&pack);
+        let wake = build_wake_prompt(&state, &params);
+        assert!(system.contains("只有主人本轮私聊明确要求公开发布"));
+        assert!(system.contains("正文仅作直问的兜底"));
+        assert!(system.contains("没调用发送工具就不会发到 QQ"));
+        assert!(wake.contains("别搜热点凑话题"));
+        for prompt in [&system, &wake] {
+            assert!(prompt.contains("文字、语音、图片、表情只选一种"));
+            for stale in [
+                "不要习惯性潜水",
+                "搜一下当前热点",
+                "群聊一次醒来最多 3 条",
+                "想补一句再单独发文字",
+                "文字和表情是两条独立消息，可以都发",
+                "正文就是你说的话",
+            ] {
+                assert!(!prompt.contains(stale), "{stale}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wake_shows_recent_load_only_until_it_fades() {
+        let mut state = social::new_conversation(&RolePack::yunxi());
+        let admin = Val::obj();
+        let mut params = input("group:42", "", &admin);
+        params.now = 60_000.0;
+        for _ in 0..4 {
+            crate::social_state::on_sent(&mut state, params.now);
+        }
+        let prompt = build_wake_prompt(&state, &params);
+        assert!(prompt.contains("【互动节奏】刚说了不少"));
+        assert!(prompt.contains("有人问仍答清楚"));
+        params.now += 3_600_000.0;
+        assert!(!build_wake_prompt(&state, &params).contains("【互动节奏】"));
+    }
+
+    #[tokio::test]
+    async fn a_group_question_for_someone_else_does_not_force_a_reply() {
+        use crate::inbound::{Host, HostCfg};
+        use crate::qq_port::NoQq;
+        use crate::rng::SeqRng;
+        use crate::rollout::RolloutStage;
+
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.self_user_id = "90000".into();
+        cfg.rollout = RolloutStage::Full;
+        let mut host = Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.5])));
+        let now = 1_793_000_000_000.0;
+        let admin = Val::obj();
+        let group = "group:42";
+        let question = |text: &str| {
+            Val::obj()
+                .with("seq", 1.0)
+                .with("plain", text)
+                .with("time", now - 1.0)
+        };
+        for (key, msg, needs_reply) in [
+            (group, question("明天几点到？"), false),
+            (group, question("@乙 你觉得呢？"), false),
+            (group, question("@900001 你觉得呢？"), false),
+            (group, question("@90000 明天几点到？"), true),
+            (
+                group,
+                question("你觉得呢？").with("replyMessageId", "9"),
+                false,
+            ),
+            (group, question("谁能帮我查一下"), false),
+            (group, question("芸汐在吗？").with("history", true), false),
+            (group, question("明天几点到？").with("atSelf", true), true),
+            (
+                group,
+                question("帮我查一下").with("quoteTargetIsSelf", true),
+                true,
+            ),
+            (
+                group,
+                question("芸汐，明天几点到？").with("replyMessageId", "9"),
+                true,
+            ),
+            (group, question("你觉得呢？"), true),
+            ("private:7", question("明天几点到？"), true),
+        ] {
+            let mut st = social::new_conversation(&host.pack);
+            let mut rows = vec![msg.clone()];
+            if key == group && needs_reply {
+                // 群友接下来插一句，也不能让她忘了前面的点名。
+                rows.push(question("我还在路上").with("seq", 2.0).with("time", now));
+            }
+            st.set("lastUnreadSeq", Val::Num(rows.len() as f64));
+            st.set("recentMessages", Val::Arr(rows.clone()));
+            st.set("unread", Val::Arr(rows));
+            let mut params = input(key, "", &admin);
+            params.now = now;
+            let prompt = build_wake_prompt(&st, &params);
+            let chat =
+                crate::chat_turns::build(&mut st, now, "question", "芸汐", &Default::default());
+            let args = serde_json::json!({"key":key, "token":st.get("agentToken").as_str()});
+            host.conversations.insert(key.to_string(), st);
+            use crate::turn_policy::Speech;
+            let direct = Speech::from_chat(&host, key, &chat) == Speech::Direct;
+            let outcome =
+                crate::tools::invoke(&mut host, &mut NoQq, "qq_close_conversation", &args, now)
+                    .await;
+            let blocked = outcome
+                .value
+                .get("error")
+                .to_string_or_empty()
+                .contains("提问/求助");
+            assert_eq!(
+                (prompt.contains("有未答的提问/请求"), blocked, direct),
+                (needs_reply, needs_reply, needs_reply),
+                "{key} {msg:?}"
+            );
+            assert_eq!(outcome.closed_turn, !needs_reply);
+            if key == group {
+                assert_eq!(
+                    prompt.contains("有人直接找你，优先回应"),
+                    needs_reply,
+                    "{msg:?}"
+                );
+            }
+        }
+    }
+
     /// 主动冒泡不能翻旧账：21:14 那次在安静 70 分钟后点评一小时前的图。
     /// 变异：删掉「不要点评一小时前的旧图/旧话」⇒ 本条红。
     #[test]
@@ -981,19 +1102,19 @@ mod tests {
 
         // 群里很热闹（10 条以上、都在 5 分钟外所以不算「正热」）、她一小时内只说过一句。
         let quiet = participation_state(12, 1, 20.0 * minutes, 6.0 * minutes, now);
-        let hint = super::format_participation(&quiet, now, 0);
+        let hint = super::format_participation(&quiet, now, false);
         assert!(hint.contains("热闹不代表要你接"), "{hint}");
         assert!(!hint.contains("别潜水"), "{hint}");
 
         // 热闹但没叫她，她一小时内没开过口。
         let silent = participation_state(12, 0, 20.0 * minutes, 6.0 * minutes, now);
-        let hint = super::format_participation(&silent, now, 0);
+        let hint = super::format_participation(&silent, now, false);
         assert!(hint.contains("默认只看不说"), "{hint}");
         assert!(!hint.contains("可以插一句有趣的"), "{hint}");
 
         // 两分钟前刚连发过好几条：这一轮默认不再开口（群聊上限已经是 1 条）。
         let just_replied = participation_state(3, 2, 30_000.0, 1_000.0, now);
-        let hint = super::format_participation(&just_replied, now, 0);
+        let hint = super::format_participation(&just_replied, now, false);
         assert!(hint.contains("默认不再开口"), "{hint}");
         assert!(!hint.contains("别直接消失"), "{hint}");
     }

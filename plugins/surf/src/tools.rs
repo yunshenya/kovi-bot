@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::allowlist::{self, RELAY_TOOL, REMINDER_TOOL};
-use crate::closure::{assess_conversation_closure, close_gate, make_closure_record};
+use crate::closure::{assess_qq_closure, close_gate, make_closure_record};
 use crate::constants::{
     BURST_MAX_MESSAGES, MAX_MESSAGE_CHARS, MAX_SEND_PER_HOUR, MAX_SEND_PER_MINUTE,
     PRE_SLEEP_WAIT_MS, RECOMMENDED_SLEEP_MAX_MS, RECOMMENDED_SLEEP_MIN_MS, SEND_GAP_MAX_MS,
@@ -90,7 +90,7 @@ impl ToolOutcome {
         Self::from_parts(value, false, false, false)
     }
 
-    fn err(message: impl Into<String>) -> Self {
+    pub(crate) fn err(message: impl Into<String>) -> Self {
         Self::from_parts(
             Val::obj().with("ok", false).with("error", message.into()),
             true,
@@ -177,13 +177,17 @@ pub fn tick_allows(name: &str) -> bool {
     crate::mc::MC_WRITE_TOOLS.contains(&name)
 }
 
-/// 一轮里"能用哪些工具"的口径。三种模式互斥，用一个枚举而不是叠 bool：
+/// 一轮里"能用哪些工具"的口径。各模式互斥，用一个枚举而不是叠 bool：
 /// 叠成 `call_mode: bool, tick_mode: bool` 之后，迟早会出现两个都为真的
 /// 调用点，而那时没有任何编译错误提示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnMode {
     /// 普通 QQ 聊天回合。
     Chat,
+    /// 无人触发的主动联系、问候。
+    Background,
+    /// 游戏事件只能在游戏里回应。
+    Game { owner: bool },
     /// 调度器绑定的执行标识，不由工具参数提供。
     Plan(uuid::Uuid),
     /// 电话回合：只给挂断。
@@ -273,7 +277,7 @@ fn authoring_schema(name: &str) -> Option<Schema> {
     let schema = match name {
         crate::blog::POST_MOMENT_TOOL => (
             "发一条说说（发在主人的博客 /moments）。只在和主人的私聊里可用。\
-             主人说「发条说说 / 记录一下 / 发个动态」，或你想把此刻记下来时调用。\
+             只有主人在本轮明确要求发到博客时才能调用。\
              图片要先调 blog_upload_image 换成 /uploads/ 地址再放进 images；纯图说说正文可以空着。\
              正文最多 1000 字，写短一点，像你平时说话。",
             &["key", "token", "content"][..],
@@ -368,7 +372,7 @@ fn authoring_schema(name: &str) -> Option<Schema> {
             ],
         ),
         crate::blog::QZONE_POST_TOOL => (
-            "发一条 QQ 空间说说。主人说「发空间 / 发条说说」或你想把此刻发到空间时用。\
+            "发一条 QQ 空间说说。只有主人在本轮明确要求发空间说说时才能调用。\
              图片给 imageMessageIds：当前会话里图片消息 id 的数组（最多 9 张）。\
              正文最多 1000 字。",
             &["key", "token", "content"][..],
@@ -1753,6 +1757,10 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64, mode: TurnMode) -> ToolOutc
     }
     let action = args.get("action").to_string_or_empty();
     let action = action.trim().to_string();
+    let access = crate::turn_policy::Access::of(host, mode);
+    if !access.plan_action(&action) {
+        return ToolOutcome::err("当前回合不能修改这项安排");
+    }
     if action == "add" {
         if crate::plan::active_count(&host.plans) >= crate::plan::MAX_ACTIVE {
             return ToolOutcome::err(format!(
@@ -1760,7 +1768,12 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64, mode: TurnMode) -> ToolOutc
                 crate::plan::MAX_ACTIVE
             ));
         }
-        let row = match crate::plan::build_row(args, &key, now) {
+        let build = if access.autonomous() {
+            crate::plan::build_activity
+        } else {
+            crate::plan::build_row
+        };
+        let row = match build(args, &key, now) {
             Ok(row) => row,
             Err(error) => return ToolOutcome::err(error),
         };
@@ -1838,10 +1851,15 @@ fn plans_tool(host: &mut Host, args: &Val, now: f64, mode: TurnMode) -> ToolOutc
                 crate::plan::fail(plan, run, now, &args.get("error").to_string_or_empty())
             };
             if !accepted {
+                if crate::plan::is_autonomous(plan) && action == "done" {
+                    return ToolOutcome::err("本次活动还没有指定工具的成功回执，不能标为完成");
+                }
                 return ToolOutcome::err("这条安排不属于当前执行回合，或已提交过回执");
             }
             if action == "fail" {
                 "记下了：这条做不成（不会再自动重试；要重来用 reschedule）。".to_string()
+            } else if crate::plan::is_autonomous(plan) {
+                "本次活动已由工具结果确认完成。".to_string()
             } else if crate::plan::is_watch(plan) {
                 "通知已处理。".to_string()
             } else {
@@ -2396,7 +2414,7 @@ fn mc_payload(name: &str, args: &Val) -> Result<serde_json::Value, String> {
     match name {
         crate::mc::MC_CHAT_TOOL => {
             let text = sanitize_chat(&args.get("text").to_string_or_empty())
-                .ok_or_else(|| "text 不能为空（去掉颜色码和空白后没有内容）".to_string())?;
+                .ok_or_else(|| "游戏聊天不能为空或以 / 开始".to_string())?;
             Ok(serde_json::json!({ "text": text }))
         }
         crate::mc::MC_GOTO_TOOL => {
@@ -2814,7 +2832,11 @@ async fn dispatch<Q: QqPort>(
                 ));
             }
         }
-        TurnMode::Chat | TurnMode::Plan(_) => {}
+        _ => {
+            if !crate::turn_policy::Access::of(host, mode).allows(name) {
+                return ToolOutcome::err("当前回合没有这项权限，请按本轮安排收尾");
+            }
+        }
     }
     if let Some(detail) = args.get(BAD_ARGUMENTS_KEY).and_then(Value::as_str) {
         return ToolOutcome::err(format!(
@@ -3053,6 +3075,35 @@ fn parse_messages(raw: &Val) -> Vec<String> {
     }
 }
 
+fn empty_aside(text: &str, st: &Val) -> bool {
+    fn core(text: &str) -> &str {
+        text.trim()
+            .trim_end_matches(['。', '.', '！', '!', '～', '~', '…'])
+            .trim()
+    }
+    let line = core(text);
+    matches!(
+        line,
+        "确实"
+            | "确实如此"
+            | "哈哈"
+            | "哈哈哈"
+            | "有道理"
+            | "我也是"
+            | "收到"
+            | "好的"
+            | "我记下了"
+            | "你说得对"
+            | "说得对"
+            | "我也觉得"
+    ) || st
+        .get("unread")
+        .as_array()
+        .and_then(|items| items.last())
+        .and_then(|message| message.get("plain").as_str())
+        .is_some_and(|last| core(last) == line)
+}
+
 fn hold(
     host: &mut Host,
     key: &str,
@@ -3074,6 +3125,24 @@ fn hold(
         )
     {
         return ToolOutcome::err(block);
+    }
+    if key.starts_with("group:")
+        && matches!(kind, "send" | "voice")
+        && let Some(st) = host.conversations.get(key)
+        && st.get("agentBusy").is_true()
+        && messages.iter().any(|line| empty_aside(line, st))
+        && !pacing::addressed_since(
+            st,
+            &host.matcher,
+            &host.cfg.self_user_id,
+            &host.pack.name,
+            0.0,
+        )
+    {
+        ack_shown(host, key, now);
+        let mut skipped = skipped_narration(key);
+        skipped.settle_turn = true;
+        return skipped;
     }
     if let Some(block) = fish_block(host, key, now) {
         return ToolOutcome::err(block);
@@ -3740,7 +3809,7 @@ async fn maybe_auto_send_sticker<Q: QqPort>(
     sent_text: &str,
     now: f64,
 ) {
-    if !host.cfg.deliver_outbound || host.cfg.paused {
+    if key.starts_with("group:") || !host.cfg.deliver_outbound || host.cfg.paused {
         return;
     }
     let Some(st) = host.conversations.get(key) else {
@@ -4894,7 +4963,7 @@ pub(crate) fn ack_shown(host: &mut Host, key: &str, now: f64) -> bool {
     removed > 0.0 || read_through(st) >= through
 }
 
-fn read_through(st: &Val) -> i64 {
+pub(crate) fn read_through(st: &Val) -> i64 {
     let seen: HashSet<i64> = st
         .get("modelSeenSeqs")
         .as_array()
@@ -5257,17 +5326,14 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
     } else {
         "group"
     };
-    let input = Val::obj()
-        .with("key", key.as_str())
-        .with("kind", kind)
-        .with("messages", st.get("recentMessages").clone())
-        .with("unread", st.get("unread").clone())
-        .with("now", now)
-        .with("lastAiReplyAt", st.get("lastAiReplyAt").to_number())
-        .with("lastIncomingAt", st.get("lastIncomingAt").to_number())
-        .with("activeTopics", st.get("activeTopics").clone())
-        .with("pendingThoughts", st.get("pendingThoughts").clone());
-    let assessment = assess_conversation_closure(&input, now);
+    let assessment = assess_qq_closure(
+        &key,
+        &st,
+        now,
+        &host.matcher,
+        &host.cfg.self_user_id,
+        &host.cfg.self_display_name,
+    );
     let gate = close_gate(Some(&assessment), &Val::Undefined);
     if gate.blocked {
         return ToolOutcome::err(gate.error.unwrap_or("不能收尾"));
@@ -5965,22 +6031,20 @@ fn memory_search(
         // 那里有记录表的历史，至少让"查了但真没有"和"没得查"区分开。
         if let Some(store) = store {
             let paths = crate::memory_fold::flat_memory_paths();
-            let found = crate::memory_card::recall_full_memory(
+            let found = crate::memory_card::recall_matching(
                 store,
                 &paths,
                 &Val::str(query.as_str()),
                 &Val::Num(limit as f64),
                 ARCHIVE_SCAN_BYTES,
                 now,
+                |record| {
+                    crate::memory_card::conversation_scope(record)
+                        .is_some_and(|scope| scope.is_empty() || scope == key)
+                },
             );
             if let Some(list) = found.as_array() {
                 for record in list {
-                    // 记录带着会话归属时只在当前会话内召回：群里查记忆不该翻出
-                    // 私聊的内容。老记录没有归属（空串），跟卡片摘要一样全局可见。
-                    let owner = record.get("conversationKey").to_string_or_empty();
-                    if !owner.is_empty() && owner != key {
-                        continue;
-                    }
                     rows.push(
                         Val::obj()
                             .with("text", record.get("text").to_js_string())
@@ -6089,6 +6153,18 @@ fn memory_clear(host: &mut Host, args: &Val, _now: f64) -> ToolOutcome {
     }
     if category.is_empty() || category == "memberImpression" {
         st.set("memberImpressions", Val::obj());
+        crate::social_state::reset(st);
+    }
+    if category.is_empty() {
+        st.remove("activityReceipts");
+        for plan in &mut host.plans {
+            if plan.get("key").as_str() == Some(&key) && plan.get("payload").has("lastVerifiedAt") {
+                let mut payload = plan.get("payload").clone();
+                payload.remove("lastVerifiedAt");
+                plan.set("payload", payload);
+                host.plans_dirty = true;
+            }
+        }
     }
     ToolOutcome::ok(Val::obj().with("ok", true).with("key", key))
 }
@@ -7998,7 +8074,7 @@ pub fn redact_args(host: &Host, args: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{WaitSettle, ask_user, job_needs_waiting, settle_wait};
     use crate::allowlist::RELAY_TOOL;
     use crate::inbound::{Host, HostCfg};
@@ -8497,7 +8573,7 @@ mod tests {
         }
     }
 
-    fn install_fake() {
+    pub(crate) fn install_fake() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             assert!(crate::search::install(std::sync::Arc::new(FakeWeb)));
@@ -8678,7 +8754,9 @@ mod tests {
             "{\"id\":\"m1\",\"text\":\"主人对花生过敏\",\"platform\":\"qq\"}\n\
              {\"id\":\"m2\",\"text\":\"周末去看海\",\"platform\":\"qq\"}\n\
              {\"id\":\"m3\",\"text\":\"别的群说花生涨价了\",\"platform\":\"qq\",\"conversationKey\":\"group:99\"}\n\
-             {\"id\":\"m4\",\"text\":\"本群说花生好吃\",\"platform\":\"qq\",\"conversationKey\":\"group:42\"}\n",
+             {\"id\":\"m4\",\"text\":\"本群说花生好吃\",\"platform\":\"qq\",\"conversationKey\":\"group:42\"}\n\
+             {\"id\":\"m5\",\"text\":\"共享花生菜谱\",\"scope\":\"shared\"}\n\
+             {\"id\":\"m6\",\"text\":\"花生敏感记录\",\"sensitive\":true,\"conversationKey\":\"group:42\"}\n",
         );
         let outcome = super::memory_search(
             &mut host,
@@ -8697,8 +8775,25 @@ mod tests {
             .collect();
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(
-            texts.iter().any(|t| t.contains("主人对花生过敏")),
+            texts.iter().any(|t| t.contains("共享花生菜谱")),
             "{texts:?}"
+        );
+        // 无关键词也先按会话过滤，最后一条敏感信息不能占用唯一名额。
+        let latest = super::memory_search(
+            &mut host,
+            Some(&mut store),
+            &Val::obj()
+                .with("key", "group:42")
+                .with("token", "t")
+                .with("query", "")
+                .with("limit", 1.0),
+            2_000.0,
+        );
+        assert_eq!(
+            latest.value.get("hits").as_array().unwrap()[0]
+                .get("text")
+                .as_str(),
+            Some("共享花生菜谱")
         );
         assert!(
             texts.iter().any(|t| t.contains("本群说花生好吃")),

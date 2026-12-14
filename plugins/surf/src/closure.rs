@@ -313,6 +313,39 @@ fn r2(n: f64) -> f64 {
     js::round(n * 100.0) / 100.0
 }
 
+/// 群里只用她自己的发言和直接给她的来信判断是否欠答。群友之间的问句
+/// 仍出现在聊天上下文里，但不会让收尾工具要求先插话；后来的闲聊也不能
+/// 挤掉同一批里正在等答复的点名。提示和工具必须使用同一份判断。
+pub(crate) fn assess_qq_closure(
+    key: &str,
+    st: &Val,
+    now: f64,
+    matcher: &crate::wake_trigger::AddressMatcher,
+    self_id: &str,
+    name: &str,
+) -> Assessment {
+    let group = key.starts_with("group:");
+    let messages = |field: &str| {
+        let rows = st.get(field);
+        if !group {
+            return rows.clone();
+        }
+        let relevant = rows.as_array().unwrap_or_default().iter().filter(|msg| {
+            msg.get("isSelf").is_true()
+                || (!msg.get("history").is_true()
+                    && crate::pacing::stored_addresses(msg, matcher, self_id, name))
+        });
+        Val::Arr(relevant.cloned().collect())
+    };
+    let input = Val::obj()
+        .with("kind", if group { "group" } else { "private" })
+        .with("messages", messages("recentMessages"))
+        .with("unread", messages("unread"))
+        .with("activeTopics", st.get("activeTopics").clone())
+        .with("pendingThoughts", st.get("pendingThoughts").clone());
+    assess_conversation_closure(&input, now)
+}
+
 /// `assessConversationClosure` — surfcore `src/conversation-closure.js:155`.
 /// `input` carries `kind`, `messages`, `unread`, `now`, `activeTopics`,
 /// `pendingThoughts`, `config` (all loosely shaped, as persisted).

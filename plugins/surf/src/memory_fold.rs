@@ -8,7 +8,7 @@
 //! stay inbox until the 10-minute maintenance pass (P7); this fold does not
 //! re-score text.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::js::Val;
 use crate::memory_card::{
@@ -68,12 +68,46 @@ pub fn fold_records(existing: &Val, rows: &[Val], now: f64) -> Val {
 /// (the string `readPromptBlock(..., 'qq')` would return, without the
 /// trailing newline the file stores).
 pub fn merge_records_into_store(store: &mut dyn MemoryCardStore, rows: &[Val], now: f64) -> String {
+    merge_with_prompts(store, rows, now).global
+}
+
+pub(crate) fn merge_with_prompts(
+    store: &mut dyn MemoryCardStore,
+    rows: &[Val],
+    now: f64,
+) -> MemoryPrompts {
     let paths = flat_memory_paths();
     let existing =
         crate::memory_card::load_memory_card_for_write(store, &paths, now).unwrap_or_else(Val::obj);
     let card = fold_records(&existing, rows, now);
     let rendered = save_memory_card_outputs(store, &paths, &card, &Val::Undefined, now);
-    rendered.get("promptQq").to_js_string()
+    MemoryPrompts::from_card(rendered.get("promptQq").to_js_string(), &card, now)
+}
+
+/// 只有后台导出可以读取 global。唤醒按会话取卡，无本地记录时只回落到明确共享的记录。
+pub(crate) struct MemoryPrompts {
+    pub global: String,
+    pub by_scope: HashMap<String, String>,
+}
+
+impl MemoryPrompts {
+    pub fn from_card(global: String, card: &Val, now: f64) -> Self {
+        // 在折叠或维护时遍历一次；每个分桶单独排重要性、推断昵称和裁剪。
+        let mut buckets: HashMap<&str, Vec<Val>> = HashMap::new();
+        for record in card.get("records").as_array().unwrap_or_default() {
+            if let Some(scope) = crate::memory_card::conversation_scope(record) {
+                buckets.entry(scope).or_default().push(record.clone());
+            }
+        }
+        let by_scope = buckets
+            .into_iter()
+            .filter_map(|(scope, rows)| {
+                let block = prompt_qq(&Val::obj().with("records", rows), now);
+                (!block.is_empty()).then(|| (scope.to_owned(), block))
+            })
+            .collect();
+        Self { global, by_scope }
+    }
 }
 
 /// QQ prompt for an already-normalised card, same options the fixture uses.
@@ -235,5 +269,72 @@ mod tests {
         assert_eq!(again, block);
         let card2 = load_memory_card(&store, &flat_memory_paths(), now).unwrap();
         assert_eq!(card2.get("records").as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wakes_use_normalized_local_cards_and_only_explicit_public_fallback() {
+        use crate::inbound::{Host, HostCfg};
+        use crate::persona::RolePack;
+        use crate::rng::SeqRng;
+        use crate::rollout::RolloutStage;
+        let now = 1_793_000_000_000.0;
+        let mut store = InMemoryMemoryCardStore::new();
+        let row = |id: &str, key: &str| {
+            Val::obj()
+                .with("id", id)
+                .with("text", id)
+                .with("pinned", true)
+                .with("conversationKey", key)
+        };
+        let records = [
+            row("本群烘焙", "group:42"),
+            row("私人面试", "private:10001").with("scope", "shared"),
+            row("公开郊游", "").with("scope", "shared"),
+            row("无来源笔记", ""),
+            row("私人笔记", "")
+                .with("scope", "shared")
+                .with("private", true),
+            row("敏感记录", "")
+                .with("scope", "shared")
+                .with("sensitive", true),
+        ];
+        let prompts = merge_with_prompts(&mut store, &records, now);
+        assert!(prompts.global.contains("私人面试") && prompts.global.contains("本群烘焙"));
+        assert!(prompts.by_scope["group:42"].contains("本群烘焙"));
+        assert_eq!(
+            load_memory_card(&store, &flat_memory_paths(), now)
+                .unwrap()
+                .get("records")
+                .as_array()
+                .unwrap()
+                .len(),
+            records.len()
+        );
+        let pack = RolePack::yunxi();
+        let mut cfg = HostCfg::from_pack(&pack);
+        cfg.owner_qq = "10001".into();
+        cfg.rollout = RolloutStage::Full;
+        cfg.background = true;
+        cfg.token_guard.enabled = false;
+        let mut host = Host::new(pack, cfg, Box::new(SeqRng::new(vec![0.0; 32])));
+        assert!(crate::loops::maintain_memory_if_due(
+            &mut host, &mut store, now
+        ));
+        assert!(host.memory_prompt.contains("私人面试"));
+        for (key, keep, reject) in [
+            ("group:42", "本群烘焙", "私人面试"),
+            ("private:10001", "私人面试", "本群烘焙"),
+            ("group:420", "公开郊游", "私人面试"),
+        ] {
+            let st = host.conv_mut(key);
+            st.set("pendingWakeReason", Val::str("atMention"));
+            st.set("pendingWakeDueAt", Val::Num(now));
+            let fired = host.pump(now);
+            let prompt = fired[0].prompt.as_ref().unwrap();
+            assert!(prompt.contains(keep), "{key} 缺少 {keep}");
+            for secret in [reject, "无来源笔记", "敏感记录", "私人笔记"] {
+                assert!(!prompt.contains(secret), "{key} 不应看见 {secret}");
+            }
+        }
     }
 }
