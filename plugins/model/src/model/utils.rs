@@ -27,13 +27,12 @@ pub(crate) fn is_bot_admin(bot: &RuntimeBot, user_id: i64) -> bool {
 
 #[must_use]
 pub(crate) fn offered_memory_search(body: &Value) -> bool {
-    // **比的是 wire 形式**（`memory_search`，下划线）：provider 不收带点的函数名。
-    // 声明处与这里必须用同一个拼写，否则分母永远匹配不上、读数恒定 0。
     body.get("tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| {
             tools.iter().any(|tool| {
-                tool.pointer("/function/name").and_then(Value::as_str) == Some("memory_search")
+                tool.pointer("/function/name").and_then(Value::as_str)
+                    == Some(surf::allowlist::MEMORY_SEARCH_TOOL)
             })
         })
 }
@@ -101,4 +100,18 @@ pub(crate) fn complete_truncated_json_object(raw: &str, max_chars: usize) -> Opt
         });
     }
     (completed.chars().count() <= max_chars).then_some(completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offered_memory_search;
+    use serde_json::json;
+
+    #[test]
+    fn memory_tool_metric_matches_surf_tool_specs() {
+        let chat = json!({"tools": surf::tools::tool_specs()});
+        let call = json!({"tools": surf::tools::call_tool_specs()});
+        assert!(offered_memory_search(&chat));
+        assert!(!offered_memory_search(&call));
+    }
 }
