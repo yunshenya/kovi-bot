@@ -821,7 +821,11 @@ where
                 Err(CliError::State(error)),
             );
         }
-        let result = match self.run_event(event).await {
+        let result = match self
+            .run_event(event)
+            .await
+            .and_then(CliTurnObserver::into_response)
+        {
             Ok((report, response)) => {
                 if response_is_delivered(&response) {
                     self.record_reactive_outbound(occurred_at, &report)
@@ -905,91 +909,49 @@ where
                 ..Default::default()
             }),
         );
-        let host_result = match self.run_event(event).await {
-            Ok((report, response)) => {
-                // Core classified the turn: it decided whether the claim may be
-                // retried and, if not, what continuation this turn earned. A
-                // silent turn is a valid decision to pause, so a missing
-                // directive never becomes an implicit Continue.
-                match report.autonomous {
-                    Some(AutonomousTurnDisposition::Retry) => {
-                        self.release_autonomous_claim_for_retry(occurred_at)?;
-                        return Ok(Some(response));
-                    }
-                    Some(AutonomousTurnDisposition::Finish {
-                        delivered,
-                        directive,
-                    }) => {
-                        self.finish_autonomous_claim(occurred_at, delivered, directive)?;
-                    }
-                    None => {
-                        // The final turn was not an autonomous one, which can
-                        // only happen if the driver consumed something else
-                        // first. Treat it as an unproductive turn.
-                        self.finish_autonomous_claim(
-                            occurred_at,
-                            false,
-                            ConversationTurnDirective::Wait,
-                        )?;
-                    }
-                }
-                *self.autonomy_retry_after.lock().map_err(|_| {
-                    CliError::Runtime("CLI autonomy retry lock poisoned".to_owned())
-                })? = None;
-                Ok(response)
+        let cycle = self.run_event(event).await;
+        // A permanent port failure is still a completed claim. Rendering the
+        // final action as a CLI error must not discard Core's verdict.
+        let disposition = cycle.as_ref().ok().and_then(|observed| observed.autonomous);
+        let response = cycle
+            .and_then(CliTurnObserver::into_response)
+            .map(|(_, response)| response);
+        let settlement = match disposition {
+            Some(AutonomousTurnDisposition::Retry) => {
+                self.release_autonomous_claim_for_retry(occurred_at)
             }
-            Err(error) => {
-                self.release_autonomous_claim_for_retry(occurred_at)?;
-                Err(error)
+            Some(AutonomousTurnDisposition::Finish {
+                delivered,
+                directive,
+            }) => self.finish_autonomous_claim(occurred_at, delivered, directive),
+            None if response.is_err() => self.release_autonomous_claim_for_retry(occurred_at),
+            None => {
+                self.finish_autonomous_claim(occurred_at, false, ConversationTurnDirective::Wait)
             }
         };
-
-        finish_journal(journal.as_deref(), journal_sequence, host_result).map(Some)
+        finish_journal(
+            journal.as_deref(),
+            journal_sequence,
+            settlement.and(response),
+        )
+        .map(Some)
     }
 
     /// Submits one event to Core and drives the resulting cycle.
     ///
-    /// Returns what Core decided for the final turn along with the host
-    /// response. Core owns the loop: it plans, dispatches through this host's
+    /// Keeps the autonomous decision and the last turn for the host to render.
+    /// Core owns the loop: it plans, dispatches through this host's
     /// channel adapter, and feeds action results back as follow-up events, so a
     /// plan that asks for a tool carries its result back to the model instead of
     /// ending the cycle.
-    async fn run_event(&self, event: WorldEvent) -> Result<(TurnReport, HostResponse), CliError> {
+    async fn run_event(&self, event: WorldEvent) -> Result<CliTurnObserver, CliError> {
         let mut core_host = self.core_host.lock().await;
         let mut observer = CliTurnObserver::default();
         core_host
             .process_event_observed(event, &mut observer)
             .await
             .map_err(|error| CliError::Runtime(format!("core event submission failed: {error}")))?;
-        if let Some(error) = observer.planner_error {
-            return Err(CliError::Runtime(format!("planner error: {error}")));
-        }
-        // A cycle may span several rounds, and an autonomous tick's own round is
-        // not necessarily the last one — a tool follow-up can come after it.
-        // Core's verdict for the tick lives on that round's report, so keep it
-        // instead of reporting whatever round happened to finish last.
-        let autonomous_report = observer
-            .turns
-            .iter()
-            .find(|report| report.autonomous_tick)
-            .cloned();
-        let Some(mut report) = observer.turns.pop() else {
-            return Err(CliError::Runtime(
-                "runtime rejected the CLI event".to_owned(),
-            ));
-        };
-        if let Some(autonomous) = autonomous_report {
-            report.autonomous = autonomous.autonomous;
-            report.autonomous_tick = true;
-        }
-        let Some(plan) = report.plan() else {
-            return Err(CliError::Runtime(
-                "runtime rejected the CLI event".to_owned(),
-            ));
-        };
-        let actions = report.actions().unwrap_or_default();
-        let response = response_from_actions(plan, actions.to_vec())?;
-        Ok((report, response))
+        Ok(observer)
     }
 
     fn record_reactive_outbound(
@@ -1023,7 +985,13 @@ where
             .map_err(|_| CliError::Runtime("autonomy lifecycle lock poisoned".to_owned()))?;
         lifecycle
             .finish_autonomous_claim(occurred_at, delivered, directive, self.autonomy_policy)
-            .map_err(CliError::Autonomy)
+            .map_err(CliError::Autonomy)?;
+        drop(lifecycle);
+        *self
+            .autonomy_retry_after
+            .lock()
+            .map_err(|_| CliError::Runtime("CLI autonomy retry lock poisoned".to_owned()))? = None;
+        Ok(())
     }
 
     fn release_autonomous_claim_for_retry(
@@ -1170,10 +1138,27 @@ where
 /// failure that the old single-step call returned directly.
 #[derive(Debug, Default)]
 struct CliTurnObserver {
-    turns: Vec<TurnReport>,
+    last: Option<TurnReport>,
+    // A tool follow-up may replace the last report, but the first tick
+    // owns the lifecycle decision for this cycle.
+    autonomous: Option<AutonomousTurnDisposition>,
     /// The driver reports planner errors by reference and `PlannerError` is not
     /// `Clone`, so the message is captured rather than the value.
     planner_error: Option<String>,
+}
+
+impl CliTurnObserver {
+    fn into_response(self) -> Result<(TurnReport, HostResponse), CliError> {
+        if let Some(error) = self.planner_error {
+            return Err(CliError::Runtime(format!("planner error: {error}")));
+        }
+        let rejected = || CliError::Runtime("runtime rejected the CLI event".to_owned());
+        let report = self.last.ok_or_else(rejected)?;
+        let plan = report.plan().ok_or_else(rejected)?;
+        let actions = report.actions().unwrap_or_default();
+        let response = response_from_actions(plan, actions.to_vec())?;
+        Ok((report, response))
+    }
 }
 
 impl CognitiveTurnObserver for CliTurnObserver {
@@ -1186,7 +1171,8 @@ impl CognitiveTurnObserver for CliTurnObserver {
         // whole call's failure once a later round has succeeded: the earlier
         // round's delivery already happened.
         self.planner_error = None;
-        self.turns.push(report.clone());
+        self.autonomous = self.autonomous.or(report.autonomous);
+        self.last = Some(report.clone());
         Box::pin(async {})
     }
 

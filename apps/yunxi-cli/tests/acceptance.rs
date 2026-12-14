@@ -261,6 +261,95 @@ fn an_explicit_continue_schedules_the_autonomous_turn() {
 }
 
 #[test]
+fn autonomous_failures_obey_core_and_close_each_journal_entry() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Permanent,
+        Transient,
+        Deferred,
+    }
+    struct FailAfterReply(FakeEnvironment, Fault);
+    impl ActionPort for FailAfterReply {
+        fn execute_expression<'a>(
+            &'a self,
+            action: &'a yunxi_core::SpeakAction,
+        ) -> yunxi_core::ExpressionPortFuture<'a> {
+            if self.0.deliveries().is_empty() {
+                return self.0.execute_expression(action);
+            }
+            Box::pin(async move {
+                match self.1 {
+                    Fault::Deferred => Ok(yunxi_core::PortAnswer::Deferred {
+                        reason: "try later".into(),
+                    }),
+                    fault => Err(yunxi_core::ActionPortError::new(
+                        "port failure",
+                        matches!(fault, Fault::Transient),
+                    )),
+                }
+            })
+        }
+    }
+    for fault in [Fault::Permanent, Fault::Transient, Fault::Deferred] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(CliJournal::open(dir.path().join("journal")).unwrap());
+        let host = CliHost::new(
+            ContinueAfterReplyModel,
+            FailAfterReply(FakeEnvironment::default(), fault),
+            ConversationId::new(),
+        )
+        .with_journal(journal.clone());
+        let start = Utc::now();
+        host.process_line_at("hello", start).unwrap();
+        let tick = start + Duration::minutes(1);
+        let outcome = host.process_autonomous_tick_at(tick);
+        let records = journal.records().unwrap();
+        assert_eq!(records.len(), 4);
+        assert!(matches!(
+            records[2],
+            JournalRecord::TurnStarted { sequence: 2, .. }
+        ));
+        match fault {
+            Fault::Deferred => {
+                assert!(matches!(outcome, Ok(Some(HostResponse::Deferred { .. }))));
+                assert!(matches!(
+                    records[3],
+                    JournalRecord::TurnCompleted {
+                        sequence: 2,
+                        response: HostResponse::Deferred { .. },
+                        ..
+                    }
+                ));
+            }
+            Fault::Permanent | Fault::Transient => {
+                assert!(matches!(outcome, Err(CliError::Port(_))));
+                assert!(matches!(
+                    records[3],
+                    JournalRecord::TurnFailed { sequence: 2, .. }
+                ));
+            }
+        }
+        let lifecycle = host.lifecycle().unwrap();
+        assert!(!lifecycle.is_in_flight());
+        assert_eq!(
+            lifecycle.autonomous_turns(),
+            u64::from(matches!(fault, Fault::Permanent))
+        );
+        assert!(
+            host.process_autonomous_tick_at(tick + Duration::milliseconds(500))
+                .unwrap()
+                .is_none()
+        );
+        let next = host.process_autonomous_tick_at(tick + Duration::seconds(2));
+        match fault {
+            Fault::Permanent => assert!(matches!(next, Ok(None))),
+            Fault::Transient => assert!(matches!(next, Err(CliError::Port(_)))),
+            Fault::Deferred => assert!(matches!(next, Ok(Some(HostResponse::Deferred { .. })))),
+        }
+    }
+}
+
+#[test]
 fn a_silent_autonomous_turn_pauses_instead_of_hot_looping() {
     let start = Utc::now();
     let policy = AutonomyPolicy {
@@ -448,6 +537,36 @@ fn journal_rejects_oversized_input_before_core_runs() {
     assert!(error.to_string().contains("journal input"));
     assert!(host.environment().deliveries().is_empty());
     remove_journal(&path);
+}
+
+#[test]
+fn bare_state_filename_survives_restart_and_backup_recovery() {
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    for turn in ["first", "second", "third"] {
+        if turn == "third" {
+            std::fs::rename(&path, dir.path().join(".state.json.backup")).unwrap();
+        }
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_yunxi-cli"))
+            .current_dir(dir.path())
+            .env("YUNXI_CLI_STATE", "state.json")
+            .env("YUNXI_CLI_AUTONOMY", "0")
+            .env_remove("YUNXI_CLI_JOURNAL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(cli.stdin.take().unwrap(), "{turn}\n/quit").unwrap();
+        let result = cli.wait_with_output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains(&format!("Yunxi heard: {turn}")));
+    }
+    assert_eq!(
+        CliCoreState::open(&path).unwrap().stats().unwrap().memories,
+        3
+    );
 }
 
 #[test]

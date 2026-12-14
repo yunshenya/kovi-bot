@@ -891,11 +891,18 @@ impl OpenLoopStore for CliCoreState {
     }
 }
 
+fn snapshot_parent(path: &Path) -> &Path {
+    // Path::parent("state.json") returns Some(""), which cannot be opened for fsync.
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn read_snapshot(path: &Path) -> Result<Option<StateSnapshot>, CliStateError> {
     let backup = backup_path(path)?;
     if !path.exists() && backup.exists() {
         fs::rename(&backup, path)?;
-        sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        sync_parent_directory(snapshot_parent(path))?;
     }
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -919,7 +926,7 @@ fn read_snapshot(path: &Path) -> Result<Option<StateSnapshot>, CliStateError> {
     snapshot.validate()?;
     if backup.exists() {
         fs::remove_file(&backup)?;
-        sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        sync_parent_directory(snapshot_parent(path))?;
     }
     Ok(Some(snapshot))
 }
@@ -933,16 +940,12 @@ fn persist_snapshot(path: &Path, snapshot: &StateSnapshot) -> Result<(), CliStat
             maximum: MAX_CLI_STATE_BYTES,
         });
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = snapshot_parent(path);
+    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .ok_or_else(|| invalid_state("state path has no file name"))?
         .to_string_lossy();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut last_collision = None;
     for nonce in 0..16_u8 {
         let temporary = parent.join(format!(
@@ -1016,10 +1019,7 @@ fn backup_path(path: &Path) -> Result<PathBuf, CliStateError> {
         .file_name()
         .ok_or_else(|| invalid_state("state path has no file name"))?
         .to_string_lossy();
-    Ok(path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".{file_name}.backup")))
+    Ok(snapshot_parent(path).join(format!(".{file_name}.backup")))
 }
 
 fn sync_parent_directory(parent: &Path) -> io::Result<()> {
