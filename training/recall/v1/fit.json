@@ -1,0 +1,92 @@
+{
+  "audit": {
+    "blocks": 600,
+    "seed": 42,
+    "sha256": "71b94218809ee7aef934c273190cdc96ebe8e3e1c776284156e97a85c5fbd1c4",
+    "splits": {
+      "calibration": {
+        "families": {
+          "noisy": 400,
+          "reversal": 401,
+          "stable": 399
+        },
+        "link_age": [
+          420,
+          1300
+        ],
+        "worlds": 1200
+      },
+      "train": {
+        "families": {
+          "noisy": 2421,
+          "reversal": 2389,
+          "stable": 2390
+        },
+        "link_age": [
+          420,
+          1300
+        ],
+        "worlds": 7200
+      },
+      "validation": {
+        "families": {
+          "noisy": 588,
+          "reversal": 602,
+          "stable": 610
+        },
+        "link_age": [
+          420,
+          1300
+        ],
+        "worlds": 1800
+      }
+    }
+  },
+  "batch_size": 128,
+  "clip": 1.0,
+  "initial": "d7e82c0341108c631d8f0352c7a8de8621d0be140a53592b18404d8ef0441b62",
+  "lr": 0.003,
+  "max_epochs": 30,
+  "model": "53687e2584ed722bb36b922b36d9a960e5f1103da3ca7afbde03e28691c0905c",
+  "optimizer": "AdamW",
+  "parameters": 2136,
+  "patience": 4,
+  "runs": {
+    "17": {
+      "best_epoch": 27,
+      "epochs": 30,
+      "seed": 17,
+      "temperatures": {
+        "episode": 0.8,
+        "link": 1.0,
+        "state": 0.6
+      },
+      "validation_loss": 1.0585470780252766
+    },
+    "43": {
+      "best_epoch": 29,
+      "epochs": 30,
+      "seed": 43,
+      "temperatures": {
+        "episode": 0.8,
+        "link": 1.0,
+        "state": 0.6
+      },
+      "validation_loss": 1.0619584070234696
+    },
+    "97": {
+      "best_epoch": 30,
+      "epochs": 30,
+      "seed": 97,
+      "temperatures": {
+        "episode": 0.7,
+        "link": 1.0,
+        "state": 0.6
+      },
+      "validation_loss": 1.0563632246655354
+    }
+  },
+  "selected": 97,
+  "torch": "2.14.0",
+  "weight_decay": 0.0001
+}

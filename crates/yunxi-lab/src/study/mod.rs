@@ -2,6 +2,7 @@
 //! to message windows, candidate routes or paired counterfactual outcomes.
 mod arrivals;
 mod practice;
+pub mod recall;
 mod routes;
 
 use serde::{Deserialize, Serialize};
@@ -99,13 +100,7 @@ impl Task {
         (0..u64::from(blocks) * replicas * 23)
             .filter(move |i| !held_out_only || i % 23 >= 17)
             .map(move |i| {
-                let split = match i % 23 {
-                    0..=11 => "train",
-                    12..=14 => "validation",
-                    15..=16 => "calibration",
-                    17..=19 => "test",
-                    _ => "shift",
-                };
+                let split = partition(i);
                 let group = Draw(namespace.wrapping_add((i << 2) | self as u64)).next();
                 let shift = split == "shift";
                 let samples = match self {
@@ -121,6 +116,32 @@ impl Task {
                 }
             })
     }
+}
+
+fn partition(index: u64) -> &'static str {
+    match index % 23 {
+        0..=11 => "train",
+        12..=14 => "validation",
+        15..=16 => "calibration",
+        17..=19 => "test",
+        _ => "shift",
+    }
+}
+
+/// Reserve the high word for a separate replay population. Partition before
+/// drawing any measurements. No history can straddle the fitting boundary.
+pub fn recall_trials(
+    seed: u32,
+    blocks: u32,
+    held_out: bool,
+) -> impl Iterator<Item = (u64, &'static str, recall::World)> {
+    (0..23 * u64::from(blocks))
+        .filter(move |i| matches!(partition(*i), "test" | "shift") == held_out)
+        .map(move |i| {
+            let id = (u64::from(seed) << 32) | i;
+            let split = partition(i);
+            (id, split, recall::World::new(id, split == "shift"))
+        })
 }
 
 // SplitMix64; no process-global RNG is shared by training and evaluation.

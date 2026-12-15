@@ -1,0 +1,3395 @@
+{
+  "dataset": "71b94218809ee7aef934c273190cdc96ebe8e3e1c776284156e97a85c5fbd1c4",
+  "lower_bound_positive_in_all": {
+    "first": true,
+    "latest": true,
+    "no_state": false,
+    "rule": false,
+    "short": true,
+    "shuffled": true,
+    "two": true,
+    "untrained": true,
+    "wrong_episode": true,
+    "wrong_link": true
+  },
+  "model": "53687e2584ed722bb36b922b36d9a960e5f1103da3ca7afbde03e28691c0905c",
+  "populations": {
+    "42": {
+      "blocks": 600,
+      "seed": 42,
+      "sha256": "0c60443923c9499a7f6df2392e844556e5a7c6e4810dfa3d4200a94b3553c2fc",
+      "splits": {
+        "shift": {
+          "families": {
+            "rapid_switch": 925,
+            "stuck_sensor": 875
+          },
+          "link_age": [
+            2280,
+            3600
+          ],
+          "worlds": 1800
+        },
+        "test": {
+          "families": {
+            "noisy": 607,
+            "reversal": 611,
+            "stable": 582
+          },
+          "link_age": [
+            420,
+            1300
+          ],
+          "worlds": 1800
+        }
+      }
+    },
+    "1751": {
+      "blocks": 600,
+      "seed": 1751,
+      "sha256": "a6858e149218bf528dd79a8ff8f9d00feac6c6c3780b0f3fa34fa2413af93aea",
+      "splits": {
+        "shift": {
+          "families": {
+            "rapid_switch": 902,
+            "stuck_sensor": 898
+          },
+          "link_age": [
+            2280,
+            3600
+          ],
+          "worlds": 1800
+        },
+        "test": {
+          "families": {
+            "noisy": 605,
+            "reversal": 597,
+            "stable": 598
+          },
+          "link_age": [
+            420,
+            1300
+          ],
+          "worlds": 1800
+        }
+      }
+    }
+  },
+  "results": {
+    "1751_shift": {
+      "additional_evidence_success": {
+        "actions": {
+          "first": 2,
+          "full": 3,
+          "rule": 3,
+          "two": 3
+        },
+        "evidence": {
+          "action": 3,
+          "episode_root": 1219393406,
+          "link_root": 1219393287
+        },
+        "family": "stuck_sensor",
+        "labels": [
+          1,
+          2,
+          3
+        ],
+        "predictions": {
+          "action": 3,
+          "relay": 2,
+          "state": 1
+        },
+        "world": 7520487735362
+      },
+      "bootstrap": {
+        "draws": 1000,
+        "seed": 20261215,
+        "unit": "world"
+      },
+      "failure_examples": [
+        7520487735317,
+        7520487735318,
+        7520487735341,
+        7520487735364,
+        7520487735408
+      ],
+      "families": {
+        "rapid_switch": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.5732265446224256,
+              "completion": 0.5554323725055432,
+              "coverage": 0.9689578713968958,
+              "error": 0.41352549889135254
+            },
+            "full": {
+              "acted_accuracy": 0.7605473204104903,
+              "completion": 0.7394678492239468,
+              "coverage": 0.9722838137472284,
+              "error": 0.2328159645232816
+            },
+            "latest": {
+              "acted_accuracy": 0.5299334811529933,
+              "completion": 0.5299334811529933,
+              "coverage": 1.0,
+              "error": 0.4700665188470067
+            },
+            "learn_state": {
+              "acted_accuracy": 0.7638580931263859,
+              "completion": 0.7638580931263859,
+              "coverage": 1.0,
+              "error": 0.2361419068736142
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.767337807606264,
+              "completion": 0.7605321507760532,
+              "coverage": 0.991130820399113,
+              "error": 0.23059866962305986
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7361894024802705,
+              "completion": 0.7239467849223947,
+              "coverage": 0.983370288248337,
+              "error": 0.25942350332594233
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.7627494456762749,
+              "completion": 0.7627494456762749,
+              "coverage": 1.0,
+              "error": 0.23725055432372505
+            },
+            "short": {
+              "acted_accuracy": 0.2549889135254989,
+              "completion": 0.2549889135254989,
+              "coverage": 1.0,
+              "error": 0.7450110864745011
+            },
+            "shuffled": {
+              "acted_accuracy": 0.2776470588235294,
+              "completion": 0.2616407982261641,
+              "coverage": 0.9423503325942351,
+              "error": 0.6807095343680709
+            },
+            "two": {
+              "acted_accuracy": 0.6867612293144209,
+              "completion": 0.6441241685144125,
+              "coverage": 0.9379157427937915,
+              "error": 0.29379157427937913
+            },
+            "unrelated": {
+              "acted_accuracy": 0.7605473204104903,
+              "completion": 0.7394678492239468,
+              "coverage": 0.9722838137472284,
+              "error": 0.2328159645232816
+            },
+            "untrained": {
+              "acted_accuracy": 0.2818181818181818,
+              "completion": 0.06873614190687362,
+              "coverage": 0.24390243902439024,
+              "error": 0.17516629711751663
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.2449748743718593,
+              "completion": 0.21618625277161863,
+              "coverage": 0.8824833702882483,
+              "error": 0.6662971175166297
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.20157657657657657,
+              "completion": 0.1984478935698448,
+              "coverage": 0.9844789356984479,
+              "error": 0.7860310421286031
+            }
+          },
+          "worlds": 902
+        },
+        "stuck_sensor": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.5586206896551724,
+              "completion": 0.5412026726057907,
+              "coverage": 0.9688195991091314,
+              "error": 0.42761692650334077
+            },
+            "full": {
+              "acted_accuracy": 0.7227272727272728,
+              "completion": 0.7082405345211581,
+              "coverage": 0.9799554565701559,
+              "error": 0.2717149220489978
+            },
+            "latest": {
+              "acted_accuracy": 0.5256124721603563,
+              "completion": 0.5256124721603563,
+              "coverage": 1.0,
+              "error": 0.47438752783964366
+            },
+            "learn_state": {
+              "acted_accuracy": 0.7182628062360802,
+              "completion": 0.7182628062360802,
+              "coverage": 1.0,
+              "error": 0.2817371937639198
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.7268623024830699,
+              "completion": 0.7171492204899778,
+              "coverage": 0.9866369710467706,
+              "error": 0.26948775055679286
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7023675310033822,
+              "completion": 0.6937639198218263,
+              "coverage": 0.987750556792873,
+              "error": 0.29398663697104677
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.7628062360801782,
+              "completion": 0.7628062360801782,
+              "coverage": 1.0,
+              "error": 0.23719376391982183
+            },
+            "short": {
+              "acted_accuracy": 0.25501113585746105,
+              "completion": 0.25501113585746105,
+              "coverage": 1.0,
+              "error": 0.744988864142539
+            },
+            "shuffled": {
+              "acted_accuracy": 0.2549707602339181,
+              "completion": 0.24276169265033407,
+              "coverage": 0.9521158129175946,
+              "error": 0.7093541202672605
+            },
+            "two": {
+              "acted_accuracy": 0.6126340882002383,
+              "completion": 0.5723830734966593,
+              "coverage": 0.9342984409799554,
+              "error": 0.3619153674832962
+            },
+            "unrelated": {
+              "acted_accuracy": 0.7227272727272728,
+              "completion": 0.7082405345211581,
+              "coverage": 0.9799554565701559,
+              "error": 0.2717149220489978
+            },
+            "untrained": {
+              "acted_accuracy": 0.3511111111111111,
+              "completion": 0.08797327394209355,
+              "coverage": 0.2505567928730512,
+              "error": 0.16258351893095768
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.207663782447466,
+              "completion": 0.1870824053452116,
+              "coverage": 0.9008908685968819,
+              "error": 0.7138084632516704
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.19182746878547105,
+              "completion": 0.18819599109131402,
+              "coverage": 0.9810690423162584,
+              "error": 0.7928730512249443
+            }
+          },
+          "worlds": 898
+        }
+      },
+      "paired": {
+        "first": {
+          "ci95": [
+            0.15166666666666667,
+            0.19556944444444443
+          ],
+          "corrected_errors": 381,
+          "delta": 0.17555555555555555,
+          "harm_examples": [
+            7520487736006,
+            7520487736236,
+            7520487736467
+          ],
+          "lost": 88,
+          "new_errors": 79,
+          "rescued": 404
+        },
+        "latest": {
+          "ci95": [
+            0.17222222222222222,
+            0.22055555555555556
+          ],
+          "corrected_errors": 489,
+          "delta": 0.19611111111111112,
+          "harm_examples": [
+            7520487735730,
+            7520487735845,
+            7520487735960
+          ],
+          "lost": 136,
+          "new_errors": 122,
+          "rescued": 489
+        },
+        "learn_state": {
+          "ci95": [
+            -0.027777777777777776,
+            -0.0077777777777777776
+          ],
+          "corrected_errors": 23,
+          "delta": -0.017222222222222222,
+          "harm_examples": [
+            7520487735318,
+            7520487735616,
+            7520487736238
+          ],
+          "lost": 54,
+          "new_errors": 33,
+          "rescued": 23
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.02279166666666667,
+            -0.007222222222222222
+          ],
+          "corrected_errors": 13,
+          "delta": -0.015,
+          "harm_examples": [
+            7520487736238,
+            7520487736559,
+            7520487737616
+          ],
+          "lost": 40,
+          "new_errors": 28,
+          "rescued": 13
+        },
+        "no_episode": {
+          "ci95": [
+            0.7055555555555556,
+            0.7444583333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7238888888888889,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1303
+        },
+        "no_link": {
+          "ci95": [
+            0.7055555555555556,
+            0.7444583333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7238888888888889,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1303
+        },
+        "no_state": {
+          "ci95": [
+            -0.0016666666666666668,
+            0.0322361111111111
+          ],
+          "corrected_errors": 131,
+          "delta": 0.015,
+          "harm_examples": [
+            7520487735364,
+            7520487735730,
+            7520487735754
+          ],
+          "lost": 111,
+          "new_errors": 96,
+          "rescued": 138
+        },
+        "revoked_episode": {
+          "ci95": [
+            0.7055555555555556,
+            0.7444583333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7238888888888889,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1303
+        },
+        "revoked_link": {
+          "ci95": [
+            0.7055555555555556,
+            0.7444583333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7238888888888889,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1303
+        },
+        "rule": {
+          "ci95": [
+            -0.052222222222222225,
+            -0.025555555555555557
+          ],
+          "corrected_errors": 47,
+          "delta": -0.03888888888888889,
+          "harm_examples": [
+            7520487735318,
+            7520487735616,
+            7520487735730
+          ],
+          "lost": 117,
+          "new_errors": 90,
+          "rescued": 47
+        },
+        "short": {
+          "ci95": [
+            0.44166666666666665,
+            0.4961111111111111
+          ],
+          "corrected_errors": 971,
+          "delta": 0.4688888888888889,
+          "harm_examples": [
+            7520487735502,
+            7520487735616,
+            7520487735754
+          ],
+          "lost": 127,
+          "new_errors": 112,
+          "rescued": 971
+        },
+        "shuffled": {
+          "ci95": [
+            0.4438888888888889,
+            0.5005694444444444
+          ],
+          "corrected_errors": 900,
+          "delta": 0.4716666666666667,
+          "harm_examples": [
+            7520487735318,
+            7520487736353,
+            7520487736376
+          ],
+          "lost": 117,
+          "new_errors": 107,
+          "rescued": 966
+        },
+        "two": {
+          "ci95": [
+            0.09722222222222222,
+            0.135
+          ],
+          "corrected_errors": 212,
+          "delta": 0.11555555555555555,
+          "harm_examples": [
+            7520487735408,
+            7520487736238,
+            7520487736467
+          ],
+          "lost": 57,
+          "new_errors": 50,
+          "rescued": 265
+        },
+        "unrelated": {
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "corrected_errors": 0,
+          "delta": 0.0,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 0
+        },
+        "untrained": {
+          "ci95": [
+            0.6233333333333333,
+            0.6705555555555556
+          ],
+          "corrected_errors": 205,
+          "delta": 0.6455555555555555,
+          "harm_examples": [
+            7520487736765,
+            7520487736835,
+            7520487737225
+          ],
+          "lost": 33,
+          "new_errors": 31,
+          "rescued": 1195
+        },
+        "wrong_episode": {
+          "ci95": [
+            0.49666666666666665,
+            0.5494444444444444
+          ],
+          "corrected_errors": 870,
+          "delta": 0.5222222222222223,
+          "harm_examples": [
+            7520487735364,
+            7520487735408,
+            7520487735616
+          ],
+          "lost": 77,
+          "new_errors": 70,
+          "rescued": 1017
+        },
+        "wrong_link": {
+          "ci95": [
+            0.505,
+            0.5594444444444444
+          ],
+          "corrected_errors": 1061,
+          "delta": 0.5305555555555556,
+          "harm_examples": [
+            7520487735525,
+            7520487735593,
+            7520487736076
+          ],
+          "lost": 108,
+          "new_errors": 105,
+          "rescued": 1063
+        }
+      },
+      "parity": {
+        "max_absolute_error": 5.218048215738236e-15,
+        "runs": {
+          "17": {
+            "completion": 0.7327777777777778,
+            "coverage": 0.9811111111111112,
+            "raw_accuracy": 0.7383333333333333
+          },
+          "43": {
+            "completion": 0.7316666666666667,
+            "coverage": 0.9794444444444445,
+            "raw_accuracy": 0.7383333333333333
+          },
+          "97": {
+            "completion": 0.7238888888888889,
+            "coverage": 0.9761111111111112,
+            "raw_accuracy": 0.7338888888888889
+          },
+          "initial": {
+            "completion": 0.07833333333333334,
+            "coverage": 0.24722222222222223,
+            "raw_accuracy": 0.25055555555555553
+          }
+        },
+        "values": 144000
+      },
+      "policies": {
+        "first": {
+          "acted_accuracy": 0.5659403669724771,
+          "completion": 0.5483333333333333,
+          "coverage": 0.9688888888888889,
+          "error": 0.42055555555555557
+        },
+        "full": {
+          "acted_accuracy": 0.7416050085372795,
+          "completion": 0.7238888888888889,
+          "coverage": 0.9761111111111112,
+          "error": 0.25222222222222224
+        },
+        "latest": {
+          "acted_accuracy": 0.5277777777777778,
+          "completion": 0.5277777777777778,
+          "coverage": 1.0,
+          "error": 0.4722222222222222
+        },
+        "learn_state": {
+          "acted_accuracy": 0.7411111111111112,
+          "completion": 0.7411111111111112,
+          "coverage": 1.0,
+          "error": 0.2588888888888889
+        },
+        "learn_through_episode": {
+          "acted_accuracy": 0.7471910112359551,
+          "completion": 0.7388888888888889,
+          "coverage": 0.9888888888888889,
+          "error": 0.25
+        },
+        "no_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_state": {
+          "acted_accuracy": 0.7192784667418264,
+          "completion": 0.7088888888888889,
+          "coverage": 0.9855555555555555,
+          "error": 0.27666666666666667
+        },
+        "revoked_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "revoked_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "rule": {
+          "acted_accuracy": 0.7627777777777778,
+          "completion": 0.7627777777777778,
+          "coverage": 1.0,
+          "error": 0.23722222222222222
+        },
+        "short": {
+          "acted_accuracy": 0.255,
+          "completion": 0.255,
+          "coverage": 1.0,
+          "error": 0.745
+        },
+        "shuffled": {
+          "acted_accuracy": 0.26627565982404694,
+          "completion": 0.25222222222222224,
+          "coverage": 0.9472222222222222,
+          "error": 0.695
+        },
+        "two": {
+          "acted_accuracy": 0.6498516320474778,
+          "completion": 0.6083333333333333,
+          "coverage": 0.9361111111111111,
+          "error": 0.3277777777777778
+        },
+        "unrelated": {
+          "acted_accuracy": 0.7416050085372795,
+          "completion": 0.7238888888888889,
+          "coverage": 0.9761111111111112,
+          "error": 0.25222222222222224
+        },
+        "untrained": {
+          "acted_accuracy": 0.31685393258426964,
+          "completion": 0.07833333333333334,
+          "coverage": 0.24722222222222223,
+          "error": 0.1688888888888889
+        },
+        "wrong_episode": {
+          "acted_accuracy": 0.2261682242990654,
+          "completion": 0.20166666666666666,
+          "coverage": 0.8916666666666667,
+          "error": 0.69
+        },
+        "wrong_link": {
+          "acted_accuracy": 0.19672131147540983,
+          "completion": 0.19333333333333333,
+          "coverage": 0.9827777777777778,
+          "error": 0.7894444444444444
+        }
+      },
+      "predictions": {
+        "action": {
+          "accuracy": 0.7338888888888889,
+          "brier": 0.4252750678906289
+        },
+        "relay": {
+          "accuracy": 0.7905555555555556,
+          "brier": 0.3527405861154405
+        },
+        "state": {
+          "accuracy": 0.7694444444444445,
+          "brier": 0.3270271183192674
+        }
+      },
+      "removal": {
+        "all": {
+          "failures": 0
+        },
+        "episode": {
+          "failures": 0
+        },
+        "link": {
+          "failures": 0
+        }
+      },
+      "retrieval": {
+        "episode": {
+          "mrr": 0.8237400994067661,
+          "recall_at_1": 0.7638888888888888,
+          "recall_at_3": 0.8094444444444444
+        },
+        "link": {
+          "mrr": 0.8352590388007055,
+          "recall_at_1": 0.7877777777777778,
+          "recall_at_3": 0.81
+        }
+      },
+      "rule_wins": {
+        "actions": {
+          "first": 3,
+          "full": 3,
+          "rule": 0,
+          "two": 3
+        },
+        "evidence": {
+          "action": 3,
+          "episode_root": 3124349497,
+          "link_root": 3124349479
+        },
+        "family": "rapid_switch",
+        "labels": [
+          3,
+          0,
+          0
+        ],
+        "predictions": {
+          "action": 3,
+          "relay": 1,
+          "state": 3
+        },
+        "world": 7520487735318
+      },
+      "split": "shift",
+      "stages": {
+        "full": {
+          "ci95": [
+            -0.02279166666666667,
+            -0.007222222222222222
+          ],
+          "corrected_errors": 13,
+          "delta": -0.015,
+          "harm_examples": [
+            7520487736238,
+            7520487736559,
+            7520487737616
+          ],
+          "lost": 40,
+          "new_errors": 28,
+          "rescued": 13
+        },
+        "learn_state": {
+          "ci95": [
+            -0.03333333333333333,
+            -0.011111111111111112
+          ],
+          "corrected_errors": 32,
+          "delta": -0.021666666666666667,
+          "harm_examples": [
+            7520487735477,
+            7520487735730,
+            7520487736029
+          ],
+          "lost": 71,
+          "new_errors": 71,
+          "rescued": 32
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.009444444444444445,
+            0.0044444444444444444
+          ],
+          "corrected_errors": 18,
+          "delta": -0.0022222222222222222,
+          "harm_examples": [
+            7520487735318,
+            7520487735616,
+            7520487738007
+          ],
+          "lost": 22,
+          "new_errors": 13,
+          "rescued": 18
+        }
+      },
+      "unrelated_action_changes": 0,
+      "worlds": 1800
+    },
+    "1751_test": {
+      "additional_evidence_success": {
+        "actions": {
+          "first": 3,
+          "full": 0,
+          "rule": 0,
+          "two": 3
+        },
+        "evidence": {
+          "action": 0,
+          "episode_root": 1718998305,
+          "link_root": 1718998295
+        },
+        "family": "noisy",
+        "labels": [
+          1,
+          0,
+          0
+        ],
+        "predictions": {
+          "action": 0,
+          "relay": 0,
+          "state": 1
+        },
+        "world": 7520487735338
+      },
+      "bootstrap": {
+        "draws": 1000,
+        "seed": 20261215,
+        "unit": "world"
+      },
+      "failure_examples": [
+        7520487735313,
+        7520487735314,
+        7520487735336,
+        7520487735361,
+        7520487735451
+      ],
+      "families": {
+        "noisy": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.5982608695652174,
+              "completion": 0.5685950413223141,
+              "coverage": 0.9504132231404959,
+              "error": 0.38181818181818183
+            },
+            "full": {
+              "acted_accuracy": 0.7791095890410958,
+              "completion": 0.7520661157024794,
+              "coverage": 0.9652892561983472,
+              "error": 0.21322314049586777
+            },
+            "latest": {
+              "acted_accuracy": 0.512396694214876,
+              "completion": 0.512396694214876,
+              "coverage": 1.0,
+              "error": 0.48760330578512395
+            },
+            "learn_state": {
+              "acted_accuracy": 0.7801652892561983,
+              "completion": 0.7801652892561983,
+              "coverage": 1.0,
+              "error": 0.21983471074380165
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.7861952861952862,
+              "completion": 0.771900826446281,
+              "coverage": 0.9818181818181818,
+              "error": 0.20991735537190082
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.6502546689303905,
+              "completion": 0.6330578512396694,
+              "coverage": 0.9735537190082645,
+              "error": 0.34049586776859503
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.8115702479338843,
+              "completion": 0.8115702479338843,
+              "coverage": 1.0,
+              "error": 0.1884297520661157
+            },
+            "short": {
+              "acted_accuracy": 0.23636363636363636,
+              "completion": 0.23636363636363636,
+              "coverage": 1.0,
+              "error": 0.7636363636363637
+            },
+            "shuffled": {
+              "acted_accuracy": 0.26362038664323373,
+              "completion": 0.24793388429752067,
+              "coverage": 0.9404958677685951,
+              "error": 0.6925619834710743
+            },
+            "two": {
+              "acted_accuracy": 0.7074468085106383,
+              "completion": 0.6595041322314049,
+              "coverage": 0.9322314049586777,
+              "error": 0.2727272727272727
+            },
+            "unrelated": {
+              "acted_accuracy": 0.7804459691252144,
+              "completion": 0.7520661157024794,
+              "coverage": 0.9636363636363636,
+              "error": 0.2115702479338843
+            },
+            "untrained": {
+              "acted_accuracy": 0.34502923976608185,
+              "completion": 0.09752066115702479,
+              "coverage": 0.28264462809917357,
+              "error": 0.18512396694214875
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.24860853432282004,
+              "completion": 0.22148760330578512,
+              "coverage": 0.8909090909090909,
+              "error": 0.6694214876033058
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.23181049069373943,
+              "completion": 0.22644628099173553,
+              "coverage": 0.9768595041322314,
+              "error": 0.7504132231404959
+            }
+          },
+          "worlds": 605
+        },
+        "reversal": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.6517241379310345,
+              "completion": 0.6331658291457286,
+              "coverage": 0.9715242881072027,
+              "error": 0.33835845896147404
+            },
+            "full": {
+              "acted_accuracy": 0.8227194492254734,
+              "completion": 0.8006700167504187,
+              "coverage": 0.9731993299832495,
+              "error": 0.17252931323283083
+            },
+            "latest": {
+              "acted_accuracy": 0.5628140703517588,
+              "completion": 0.5628140703517588,
+              "coverage": 1.0,
+              "error": 0.4371859296482412
+            },
+            "learn_state": {
+              "acted_accuracy": 0.8140703517587939,
+              "completion": 0.8140703517587939,
+              "coverage": 1.0,
+              "error": 0.18592964824120603
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.8175675675675675,
+              "completion": 0.8107202680067002,
+              "coverage": 0.9916247906197655,
+              "error": 0.18090452261306533
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7329931972789115,
+              "completion": 0.7219430485762144,
+              "coverage": 0.9849246231155779,
+              "error": 0.2629815745393635
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.7889447236180904,
+              "completion": 0.7889447236180904,
+              "coverage": 1.0,
+              "error": 0.21105527638190955
+            },
+            "short": {
+              "acted_accuracy": 0.23283082077051925,
+              "completion": 0.23283082077051925,
+              "coverage": 1.0,
+              "error": 0.7671691792294807
+            },
+            "shuffled": {
+              "acted_accuracy": 0.2669039145907473,
+              "completion": 0.25125628140703515,
+              "coverage": 0.9413735343383585,
+              "error": 0.6901172529313233
+            },
+            "two": {
+              "acted_accuracy": 0.7039007092198581,
+              "completion": 0.6649916247906198,
+              "coverage": 0.9447236180904522,
+              "error": 0.2797319932998325
+            },
+            "unrelated": {
+              "acted_accuracy": 0.8227194492254734,
+              "completion": 0.8006700167504187,
+              "coverage": 0.9731993299832495,
+              "error": 0.17252931323283083
+            },
+            "untrained": {
+              "acted_accuracy": 0.2865853658536585,
+              "completion": 0.07872696817420435,
+              "coverage": 0.2747068676716918,
+              "error": 0.19597989949748743
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.259047619047619,
+              "completion": 0.22780569514237856,
+              "coverage": 0.8793969849246231,
+              "error": 0.6515912897822446
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.18537414965986396,
+              "completion": 0.18257956448911222,
+              "coverage": 0.9849246231155779,
+              "error": 0.8023450586264657
+            }
+          },
+          "worlds": 597
+        },
+        "stable": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.6060606060606061,
+              "completion": 0.6020066889632107,
+              "coverage": 0.9933110367892977,
+              "error": 0.391304347826087
+            },
+            "full": {
+              "acted_accuracy": 0.8663282571912013,
+              "completion": 0.8561872909698997,
+              "coverage": 0.9882943143812709,
+              "error": 0.13210702341137123
+            },
+            "latest": {
+              "acted_accuracy": 0.5735785953177257,
+              "completion": 0.5735785953177257,
+              "coverage": 1.0,
+              "error": 0.42642140468227424
+            },
+            "learn_state": {
+              "acted_accuracy": 0.8695652173913043,
+              "completion": 0.8695652173913043,
+              "coverage": 1.0,
+              "error": 0.13043478260869565
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.8645484949832776,
+              "completion": 0.8645484949832776,
+              "coverage": 1.0,
+              "error": 0.1354515050167224
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7636054421768708,
+              "completion": 0.7508361204013378,
+              "coverage": 0.9832775919732442,
+              "error": 0.23244147157190637
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.8896321070234113,
+              "completion": 0.8896321070234113,
+              "coverage": 1.0,
+              "error": 0.11036789297658862
+            },
+            "short": {
+              "acted_accuracy": 0.25418060200668896,
+              "completion": 0.25418060200668896,
+              "coverage": 1.0,
+              "error": 0.745819397993311
+            },
+            "shuffled": {
+              "acted_accuracy": 0.2530755711775044,
+              "completion": 0.2408026755852843,
+              "coverage": 0.9515050167224081,
+              "error": 0.7107023411371237
+            },
+            "two": {
+              "acted_accuracy": 0.7482142857142857,
+              "completion": 0.7006688963210702,
+              "coverage": 0.9364548494983278,
+              "error": 0.23578595317725753
+            },
+            "unrelated": {
+              "acted_accuracy": 0.8663282571912013,
+              "completion": 0.8561872909698997,
+              "coverage": 0.9882943143812709,
+              "error": 0.13210702341137123
+            },
+            "untrained": {
+              "acted_accuracy": 0.3096774193548387,
+              "completion": 0.0802675585284281,
+              "coverage": 0.2591973244147157,
+              "error": 0.17892976588628762
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.25287356321839083,
+              "completion": 0.22073578595317725,
+              "coverage": 0.8729096989966555,
+              "error": 0.6521739130434783
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.21140939597315436,
+              "completion": 0.21070234113712374,
+              "coverage": 0.9966555183946488,
+              "error": 0.7859531772575251
+            }
+          },
+          "worlds": 598
+        }
+      },
+      "paired": {
+        "first": {
+          "ci95": [
+            0.17777777777777778,
+            0.22444444444444445
+          ],
+          "corrected_errors": 428,
+          "delta": 0.20166666666666666,
+          "harm_examples": [
+            7520487735474,
+            7520487735590,
+            7520487735913
+          ],
+          "lost": 87,
+          "new_errors": 75,
+          "rescued": 450
+        },
+        "latest": {
+          "ci95": [
+            0.22666666666666666,
+            0.2794583333333333
+          ],
+          "corrected_errors": 559,
+          "delta": 0.25333333333333335,
+          "harm_examples": [
+            7520487735314,
+            7520487735590,
+            7520487735752
+          ],
+          "lost": 103,
+          "new_errors": 86,
+          "rescued": 559
+        },
+        "learn_state": {
+          "ci95": [
+            -0.028888888888888888,
+            -0.008333333333333333
+          ],
+          "corrected_errors": 28,
+          "delta": -0.018333333333333333,
+          "harm_examples": [
+            7520487735936,
+            7520487736142,
+            7520487736304
+          ],
+          "lost": 61,
+          "new_errors": 40,
+          "rescued": 28
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.020555555555555556,
+            -0.0038888888888888888
+          ],
+          "corrected_errors": 21,
+          "delta": -0.012777777777777779,
+          "harm_examples": [
+            7520487735936,
+            7520487736142,
+            7520487736304
+          ],
+          "lost": 44,
+          "new_errors": 28,
+          "rescued": 21
+        },
+        "no_episode": {
+          "ci95": [
+            0.7827777777777778,
+            0.8205555555555556
+          ],
+          "corrected_errors": 0,
+          "delta": 0.8027777777777778,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1445
+        },
+        "no_link": {
+          "ci95": [
+            0.7827777777777778,
+            0.8205555555555556
+          ],
+          "corrected_errors": 0,
+          "delta": 0.8027777777777778,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1445
+        },
+        "no_state": {
+          "ci95": [
+            0.08277777777777778,
+            0.11888888888888889
+          ],
+          "corrected_errors": 228,
+          "delta": 0.10111111111111111,
+          "harm_examples": [
+            7520487735798,
+            7520487735981,
+            7520487736074
+          ],
+          "lost": 57,
+          "new_errors": 48,
+          "rescued": 239
+        },
+        "revoked_episode": {
+          "ci95": [
+            0.7827777777777778,
+            0.8205555555555556
+          ],
+          "corrected_errors": 0,
+          "delta": 0.8027777777777778,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1445
+        },
+        "revoked_link": {
+          "ci95": [
+            0.7827777777777778,
+            0.8205555555555556
+          ],
+          "corrected_errors": 0,
+          "delta": 0.8027777777777778,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1445
+        },
+        "rule": {
+          "ci95": [
+            -0.04111111111111111,
+            -0.015
+          ],
+          "corrected_errors": 49,
+          "delta": -0.02722222222222222,
+          "harm_examples": [
+            7520487735798,
+            7520487735936,
+            7520487735981
+          ],
+          "lost": 98,
+          "new_errors": 76,
+          "rescued": 49
+        },
+        "short": {
+          "ci95": [
+            0.5361111111111111,
+            0.5877916666666666
+          ],
+          "corrected_errors": 1085,
+          "delta": 0.5616666666666666,
+          "harm_examples": [
+            7520487735361,
+            7520487735590,
+            7520487736142
+          ],
+          "lost": 74,
+          "new_errors": 63,
+          "rescued": 1085
+        },
+        "shuffled": {
+          "ci95": [
+            0.528875,
+            0.5816666666666667
+          ],
+          "corrected_errors": 1002,
+          "delta": 0.5561111111111111,
+          "harm_examples": [
+            7520487735476,
+            7520487735798,
+            7520487736097
+          ],
+          "lost": 79,
+          "new_errors": 71,
+          "rescued": 1080
+        },
+        "two": {
+          "ci95": [
+            0.1077638888888889,
+            0.14833333333333334
+          ],
+          "corrected_errors": 227,
+          "delta": 0.12777777777777777,
+          "harm_examples": [
+            7520487735474,
+            7520487735566,
+            7520487735568
+          ],
+          "lost": 63,
+          "new_errors": 55,
+          "rescued": 293
+        },
+        "unrelated": {
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "corrected_errors": 0,
+          "delta": 0.0,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 0
+        },
+        "untrained": {
+          "ci95": [
+            0.6955555555555556,
+            0.7383333333333333
+          ],
+          "corrected_errors": 247,
+          "delta": 0.7172222222222222,
+          "harm_examples": [
+            7520487735752,
+            7520487736074,
+            7520487736257
+          ],
+          "lost": 14,
+          "new_errors": 13,
+          "rescued": 1305
+        },
+        "wrong_episode": {
+          "ci95": [
+            0.5544444444444444,
+            0.6038888888888889
+          ],
+          "corrected_errors": 926,
+          "delta": 0.5794444444444444,
+          "harm_examples": [
+            7520487735568,
+            7520487736074,
+            7520487736511
+          ],
+          "lost": 50,
+          "new_errors": 44,
+          "rescued": 1093
+        },
+        "wrong_link": {
+          "ci95": [
+            0.5694444444444444,
+            0.62
+          ],
+          "corrected_errors": 1140,
+          "delta": 0.5961111111111111,
+          "harm_examples": [
+            7520487735590,
+            7520487736028,
+            7520487736074
+          ],
+          "lost": 71,
+          "new_errors": 66,
+          "rescued": 1144
+        }
+      },
+      "parity": {
+        "max_absolute_error": 4.6074255521944e-15,
+        "runs": {
+          "17": {
+            "completion": 0.7977777777777778,
+            "coverage": 0.9683333333333334,
+            "raw_accuracy": 0.8077777777777778
+          },
+          "43": {
+            "completion": 0.7988888888888889,
+            "coverage": 0.9772222222222222,
+            "raw_accuracy": 0.805
+          },
+          "97": {
+            "completion": 0.8027777777777778,
+            "coverage": 0.9755555555555555,
+            "raw_accuracy": 0.8088888888888889
+          },
+          "initial": {
+            "completion": 0.08555555555555555,
+            "coverage": 0.2722222222222222,
+            "raw_accuracy": 0.25
+          }
+        },
+        "values": 144000
+      },
+      "policies": {
+        "first": {
+          "acted_accuracy": 0.6186392224128073,
+          "completion": 0.6011111111111112,
+          "coverage": 0.9716666666666667,
+          "error": 0.3705555555555556
+        },
+        "full": {
+          "acted_accuracy": 0.8228929384965832,
+          "completion": 0.8027777777777778,
+          "coverage": 0.9755555555555555,
+          "error": 0.17277777777777778
+        },
+        "latest": {
+          "acted_accuracy": 0.5494444444444444,
+          "completion": 0.5494444444444444,
+          "coverage": 1.0,
+          "error": 0.45055555555555554
+        },
+        "learn_state": {
+          "acted_accuracy": 0.8211111111111111,
+          "completion": 0.8211111111111111,
+          "coverage": 1.0,
+          "error": 0.17888888888888888
+        },
+        "learn_through_episode": {
+          "acted_accuracy": 0.8228699551569507,
+          "completion": 0.8155555555555556,
+          "coverage": 0.9911111111111112,
+          "error": 0.17555555555555555
+        },
+        "no_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_state": {
+          "acted_accuracy": 0.7155807365439093,
+          "completion": 0.7016666666666667,
+          "coverage": 0.9805555555555555,
+          "error": 0.2788888888888889
+        },
+        "revoked_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "revoked_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "rule": {
+          "acted_accuracy": 0.83,
+          "completion": 0.83,
+          "coverage": 1.0,
+          "error": 0.17
+        },
+        "short": {
+          "acted_accuracy": 0.2411111111111111,
+          "completion": 0.2411111111111111,
+          "coverage": 1.0,
+          "error": 0.7588888888888888
+        },
+        "shuffled": {
+          "acted_accuracy": 0.2611764705882353,
+          "completion": 0.24666666666666667,
+          "coverage": 0.9444444444444444,
+          "error": 0.6977777777777778
+        },
+        "two": {
+          "acted_accuracy": 0.7197867298578199,
+          "completion": 0.675,
+          "coverage": 0.9377777777777778,
+          "error": 0.2627777777777778
+        },
+        "unrelated": {
+          "acted_accuracy": 0.8233618233618234,
+          "completion": 0.8027777777777778,
+          "coverage": 0.975,
+          "error": 0.17222222222222222
+        },
+        "untrained": {
+          "acted_accuracy": 0.3142857142857143,
+          "completion": 0.08555555555555555,
+          "coverage": 0.2722222222222222,
+          "error": 0.18666666666666668
+        },
+        "wrong_episode": {
+          "acted_accuracy": 0.25346784363177804,
+          "completion": 0.22333333333333333,
+          "coverage": 0.8811111111111111,
+          "error": 0.6577777777777778
+        },
+        "wrong_link": {
+          "acted_accuracy": 0.2095774647887324,
+          "completion": 0.20666666666666667,
+          "coverage": 0.9861111111111112,
+          "error": 0.7794444444444445
+        }
+      },
+      "predictions": {
+        "action": {
+          "accuracy": 0.8088888888888889,
+          "brier": 0.2938720150387986
+        },
+        "relay": {
+          "accuracy": 0.865,
+          "brier": 0.21193884596102286
+        },
+        "state": {
+          "accuracy": 0.8938888888888888,
+          "brier": 0.1730548422291107
+        }
+      },
+      "removal": {
+        "all": {
+          "failures": 0
+        },
+        "episode": {
+          "failures": 0
+        },
+        "link": {
+          "failures": 0
+        }
+      },
+      "retrieval": {
+        "episode": {
+          "mrr": 0.9207111992945326,
+          "recall_at_1": 0.8922222222222222,
+          "recall_at_3": 0.9183333333333333
+        },
+        "link": {
+          "mrr": 0.8942158289241623,
+          "recall_at_1": 0.86,
+          "recall_at_3": 0.8855555555555555
+        }
+      },
+      "rule_wins": {
+        "actions": {
+          "first": 0,
+          "full": 0,
+          "rule": 1,
+          "two": 0
+        },
+        "evidence": {
+          "action": 0,
+          "episode_root": 399178354,
+          "link_root": 399178356
+        },
+        "family": "noisy",
+        "labels": [
+          3,
+          1,
+          1
+        ],
+        "predictions": {
+          "action": 0,
+          "relay": 0,
+          "state": 1
+        },
+        "world": 7520487735798
+      },
+      "split": "test",
+      "stages": {
+        "full": {
+          "ci95": [
+            -0.020555555555555556,
+            -0.0038888888888888888
+          ],
+          "corrected_errors": 21,
+          "delta": -0.012777777777777779,
+          "harm_examples": [
+            7520487735936,
+            7520487736142,
+            7520487736304
+          ],
+          "lost": 44,
+          "new_errors": 28,
+          "rescued": 21
+        },
+        "learn_state": {
+          "ci95": [
+            -0.018333333333333333,
+            -0.0005555555555555556
+          ],
+          "corrected_errors": 29,
+          "delta": -0.008888888888888889,
+          "harm_examples": [
+            7520487735798,
+            7520487735981,
+            7520487736074
+          ],
+          "lost": 45,
+          "new_errors": 45,
+          "rescued": 29
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.011680555555555555,
+            0.0011111111111111111
+          ],
+          "corrected_errors": 13,
+          "delta": -0.005555555555555556,
+          "harm_examples": [
+            7520487737914,
+            7520487738534,
+            7520487738971
+          ],
+          "lost": 23,
+          "new_errors": 16,
+          "rescued": 13
+        }
+      },
+      "unrelated_action_changes": 1,
+      "worlds": 1800
+    },
+    "42_shift": {
+      "additional_evidence_success": {
+        "actions": {
+          "first": 0,
+          "full": 2,
+          "rule": 2,
+          "two": 2
+        },
+        "evidence": {
+          "action": 2,
+          "episode_root": 2552608833,
+          "link_root": 2552608808
+        },
+        "family": "stuck_sensor",
+        "labels": [
+          2,
+          0,
+          2
+        ],
+        "predictions": {
+          "action": 2,
+          "relay": 0,
+          "state": 2
+        },
+        "world": 180388626475
+      },
+      "bootstrap": {
+        "draws": 1000,
+        "seed": 20261215,
+        "unit": "world"
+      },
+      "failure_examples": [
+        180388626454,
+        180388626499,
+        180388626500,
+        180388626522,
+        180388626544
+      ],
+      "families": {
+        "rapid_switch": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.596629213483146,
+              "completion": 0.5740540540540541,
+              "coverage": 0.9621621621621622,
+              "error": 0.3881081081081081
+            },
+            "full": {
+              "acted_accuracy": 0.7818791946308725,
+              "completion": 0.7556756756756757,
+              "coverage": 0.9664864864864865,
+              "error": 0.21081081081081082
+            },
+            "latest": {
+              "acted_accuracy": 0.5697297297297297,
+              "completion": 0.5697297297297297,
+              "coverage": 1.0,
+              "error": 0.43027027027027026
+            },
+            "learn_state": {
+              "acted_accuracy": 0.7718918918918919,
+              "completion": 0.7718918918918919,
+              "coverage": 1.0,
+              "error": 0.2281081081081081
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.7841409691629956,
+              "completion": 0.7697297297297298,
+              "coverage": 0.9816216216216216,
+              "error": 0.2118918918918919
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7577092511013216,
+              "completion": 0.7437837837837837,
+              "coverage": 0.9816216216216216,
+              "error": 0.23783783783783785
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.7783783783783784,
+              "completion": 0.7783783783783784,
+              "coverage": 1.0,
+              "error": 0.22162162162162163
+            },
+            "short": {
+              "acted_accuracy": 0.2572972972972973,
+              "completion": 0.2572972972972973,
+              "coverage": 1.0,
+              "error": 0.7427027027027027
+            },
+            "shuffled": {
+              "acted_accuracy": 0.24054982817869416,
+              "completion": 0.22702702702702704,
+              "coverage": 0.9437837837837838,
+              "error": 0.7167567567567568
+            },
+            "two": {
+              "acted_accuracy": 0.6943127962085308,
+              "completion": 0.6335135135135135,
+              "coverage": 0.9124324324324324,
+              "error": 0.2789189189189189
+            },
+            "unrelated": {
+              "acted_accuracy": 0.7818791946308725,
+              "completion": 0.7556756756756757,
+              "coverage": 0.9664864864864865,
+              "error": 0.21081081081081082
+            },
+            "untrained": {
+              "acted_accuracy": 0.25333333333333335,
+              "completion": 0.061621621621621624,
+              "coverage": 0.24324324324324326,
+              "error": 0.18162162162162163
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.21071863580998781,
+              "completion": 0.18702702702702703,
+              "coverage": 0.8875675675675676,
+              "error": 0.7005405405405405
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.19333333333333333,
+              "completion": 0.1881081081081081,
+              "coverage": 0.972972972972973,
+              "error": 0.7848648648648648
+            }
+          },
+          "worlds": 925
+        },
+        "stuck_sensor": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.5273573923166472,
+              "completion": 0.5177142857142857,
+              "coverage": 0.9817142857142858,
+              "error": 0.464
+            },
+            "full": {
+              "acted_accuracy": 0.7228070175438597,
+              "completion": 0.7062857142857143,
+              "coverage": 0.9771428571428571,
+              "error": 0.27085714285714285
+            },
+            "latest": {
+              "acted_accuracy": 0.5142857142857142,
+              "completion": 0.5142857142857142,
+              "coverage": 1.0,
+              "error": 0.4857142857142857
+            },
+            "learn_state": {
+              "acted_accuracy": 0.728,
+              "completion": 0.728,
+              "coverage": 1.0,
+              "error": 0.272
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.7364787111622555,
+              "completion": 0.7314285714285714,
+              "coverage": 0.9931428571428571,
+              "error": 0.26171428571428573
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.6848203939745076,
+              "completion": 0.6754285714285714,
+              "coverage": 0.9862857142857143,
+              "error": 0.31085714285714283
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.76,
+              "completion": 0.76,
+              "coverage": 1.0,
+              "error": 0.24
+            },
+            "short": {
+              "acted_accuracy": 0.22742857142857142,
+              "completion": 0.22742857142857142,
+              "coverage": 1.0,
+              "error": 0.7725714285714286
+            },
+            "shuffled": {
+              "acted_accuracy": 0.24080664294187426,
+              "completion": 0.232,
+              "coverage": 0.9634285714285714,
+              "error": 0.7314285714285714
+            },
+            "two": {
+              "acted_accuracy": 0.6446886446886447,
+              "completion": 0.6034285714285714,
+              "coverage": 0.936,
+              "error": 0.3325714285714286
+            },
+            "unrelated": {
+              "acted_accuracy": 0.7228070175438597,
+              "completion": 0.7062857142857143,
+              "coverage": 0.9771428571428571,
+              "error": 0.27085714285714285
+            },
+            "untrained": {
+              "acted_accuracy": 0.3394495412844037,
+              "completion": 0.08457142857142858,
+              "coverage": 0.24914285714285714,
+              "error": 0.16457142857142856
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.23018867924528302,
+              "completion": 0.20914285714285713,
+              "coverage": 0.9085714285714286,
+              "error": 0.6994285714285714
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.18931475029036005,
+              "completion": 0.18628571428571428,
+              "coverage": 0.984,
+              "error": 0.7977142857142857
+            }
+          },
+          "worlds": 875
+        }
+      },
+      "paired": {
+        "first": {
+          "ci95": [
+            0.16443055555555555,
+            0.20612499999999997
+          ],
+          "corrected_errors": 384,
+          "delta": 0.185,
+          "harm_examples": [
+            180388626590,
+            180388626615,
+            180388626775
+          ],
+          "lost": 67,
+          "new_errors": 56,
+          "rescued": 400
+        },
+        "latest": {
+          "ci95": [
+            0.16444444444444445,
+            0.21334722222222222
+          ],
+          "corrected_errors": 481,
+          "delta": 0.18888888888888888,
+          "harm_examples": [
+            180388626499,
+            180388626500,
+            180388626615
+          ],
+          "lost": 141,
+          "new_errors": 126,
+          "rescued": 481
+        },
+        "learn_state": {
+          "ci95": [
+            -0.027777777777777776,
+            -0.010555555555555556
+          ],
+          "corrected_errors": 15,
+          "delta": -0.01888888888888889,
+          "harm_examples": [
+            180388626682,
+            180388626775,
+            180388627211
+          ],
+          "lost": 49,
+          "new_errors": 32,
+          "rescued": 15
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.02666666666666667,
+            -0.012222222222222223
+          ],
+          "corrected_errors": 8,
+          "delta": -0.019444444444444445,
+          "harm_examples": [
+            180388626499,
+            180388626682,
+            180388626775
+          ],
+          "lost": 43,
+          "new_errors": 29,
+          "rescued": 8
+        },
+        "no_episode": {
+          "ci95": [
+            0.7127777777777777,
+            0.7533333333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7316666666666667,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1317
+        },
+        "no_link": {
+          "ci95": [
+            0.7127777777777777,
+            0.7533333333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7316666666666667,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1317
+        },
+        "no_state": {
+          "ci95": [
+            0.0033194444444444456,
+            0.03777777777777778
+          ],
+          "corrected_errors": 149,
+          "delta": 0.021111111111111112,
+          "harm_examples": [
+            180388626500,
+            180388626636,
+            180388627074
+          ],
+          "lost": 115,
+          "new_errors": 98,
+          "rescued": 153
+        },
+        "revoked_episode": {
+          "ci95": [
+            0.7127777777777777,
+            0.7533333333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7316666666666667,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1317
+        },
+        "revoked_link": {
+          "ci95": [
+            0.7127777777777777,
+            0.7533333333333333
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7316666666666667,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1317
+        },
+        "rule": {
+          "ci95": [
+            -0.050569444444444445,
+            -0.02388888888888889
+          ],
+          "corrected_errors": 44,
+          "delta": -0.03777777777777778,
+          "harm_examples": [
+            180388626636,
+            180388626682,
+            180388626775
+          ],
+          "lost": 112,
+          "new_errors": 85,
+          "rescued": 44
+        },
+        "short": {
+          "ci95": [
+            0.45941666666666664,
+            0.5177916666666667
+          ],
+          "corrected_errors": 995,
+          "delta": 0.4888888888888889,
+          "harm_examples": [
+            180388626454,
+            180388626522,
+            180388626545
+          ],
+          "lost": 115,
+          "new_errors": 102,
+          "rescued": 995
+        },
+        "shuffled": {
+          "ci95": [
+            0.475,
+            0.53
+          ],
+          "corrected_errors": 934,
+          "delta": 0.5022222222222222,
+          "harm_examples": [
+            180388626522,
+            180388627051,
+            180388627234
+          ],
+          "lost": 91,
+          "new_errors": 81,
+          "rescued": 995
+        },
+        "two": {
+          "ci95": [
+            0.09555555555555556,
+            0.13111111111111112
+          ],
+          "corrected_errors": 188,
+          "delta": 0.11277777777777778,
+          "harm_examples": [
+            180388626545,
+            180388626775,
+            180388627581
+          ],
+          "lost": 47,
+          "new_errors": 38,
+          "rescued": 250
+        },
+        "unrelated": {
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "corrected_errors": 0,
+          "delta": 0.0,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 0
+        },
+        "untrained": {
+          "ci95": [
+            0.6355555555555555,
+            0.682236111111111
+          ],
+          "corrected_errors": 203,
+          "delta": 0.6588888888888889,
+          "harm_examples": [
+            180388626500,
+            180388627971,
+            180388628133
+          ],
+          "lost": 20,
+          "new_errors": 16,
+          "rescued": 1206
+        },
+        "wrong_episode": {
+          "ci95": [
+            0.5083333333333333,
+            0.5605555555555556
+          ],
+          "corrected_errors": 905,
+          "delta": 0.5338888888888889,
+          "harm_examples": [
+            180388626500,
+            180388627579,
+            180388627602
+          ],
+          "lost": 77,
+          "new_errors": 71,
+          "rescued": 1038
+        },
+        "wrong_link": {
+          "ci95": [
+            0.5183333333333333,
+            0.5727916666666667
+          ],
+          "corrected_errors": 1075,
+          "delta": 0.5444444444444444,
+          "harm_examples": [
+            180388626522,
+            180388626590,
+            180388626592
+          ],
+          "lost": 102,
+          "new_errors": 97,
+          "rescued": 1082
+        }
+      },
+      "parity": {
+        "max_absolute_error": 5.051514762044462e-15,
+        "runs": {
+          "17": {
+            "completion": 0.7366666666666667,
+            "coverage": 0.9683333333333334,
+            "raw_accuracy": 0.7483333333333333
+          },
+          "43": {
+            "completion": 0.7394444444444445,
+            "coverage": 0.9722222222222222,
+            "raw_accuracy": 0.7505555555555555
+          },
+          "97": {
+            "completion": 0.7316666666666667,
+            "coverage": 0.9716666666666667,
+            "raw_accuracy": 0.7433333333333333
+          },
+          "initial": {
+            "completion": 0.07277777777777777,
+            "coverage": 0.2461111111111111,
+            "raw_accuracy": 0.23722222222222222
+          }
+        },
+        "values": 144000
+      },
+      "policies": {
+        "first": {
+          "acted_accuracy": 0.5626072041166381,
+          "completion": 0.5466666666666666,
+          "coverage": 0.9716666666666667,
+          "error": 0.425
+        },
+        "full": {
+          "acted_accuracy": 0.7530017152658662,
+          "completion": 0.7316666666666667,
+          "coverage": 0.9716666666666667,
+          "error": 0.24
+        },
+        "latest": {
+          "acted_accuracy": 0.5427777777777778,
+          "completion": 0.5427777777777778,
+          "coverage": 1.0,
+          "error": 0.4572222222222222
+        },
+        "learn_state": {
+          "acted_accuracy": 0.7505555555555555,
+          "completion": 0.7505555555555555,
+          "coverage": 1.0,
+          "error": 0.24944444444444444
+        },
+        "learn_through_episode": {
+          "acted_accuracy": 0.7608328643781654,
+          "completion": 0.7511111111111111,
+          "coverage": 0.9872222222222222,
+          "error": 0.2361111111111111
+        },
+        "no_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_state": {
+          "acted_accuracy": 0.7221908526256352,
+          "completion": 0.7105555555555556,
+          "coverage": 0.9838888888888889,
+          "error": 0.2733333333333333
+        },
+        "revoked_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "revoked_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "rule": {
+          "acted_accuracy": 0.7694444444444445,
+          "completion": 0.7694444444444445,
+          "coverage": 1.0,
+          "error": 0.23055555555555557
+        },
+        "short": {
+          "acted_accuracy": 0.2427777777777778,
+          "completion": 0.2427777777777778,
+          "coverage": 1.0,
+          "error": 0.7572222222222222
+        },
+        "shuffled": {
+          "acted_accuracy": 0.2406759906759907,
+          "completion": 0.22944444444444445,
+          "coverage": 0.9533333333333334,
+          "error": 0.7238888888888889
+        },
+        "two": {
+          "acted_accuracy": 0.6698737221888154,
+          "completion": 0.6188888888888889,
+          "coverage": 0.9238888888888889,
+          "error": 0.305
+        },
+        "unrelated": {
+          "acted_accuracy": 0.7530017152658662,
+          "completion": 0.7316666666666667,
+          "coverage": 0.9716666666666667,
+          "error": 0.24
+        },
+        "untrained": {
+          "acted_accuracy": 0.29571106094808125,
+          "completion": 0.07277777777777777,
+          "coverage": 0.2461111111111111,
+          "error": 0.17333333333333334
+        },
+        "wrong_episode": {
+          "acted_accuracy": 0.2202970297029703,
+          "completion": 0.19777777777777777,
+          "coverage": 0.8977777777777778,
+          "error": 0.7
+        },
+        "wrong_link": {
+          "acted_accuracy": 0.19136854060193073,
+          "completion": 0.18722222222222223,
+          "coverage": 0.9783333333333334,
+          "error": 0.7911111111111111
+        }
+      },
+      "predictions": {
+        "action": {
+          "accuracy": 0.7433333333333333,
+          "brier": 0.4205200444069938
+        },
+        "relay": {
+          "accuracy": 0.7911111111111111,
+          "brier": 0.35541223930338556
+        },
+        "state": {
+          "accuracy": 0.7666666666666667,
+          "brier": 0.3403778736413573
+        }
+      },
+      "removal": {
+        "all": {
+          "failures": 0
+        },
+        "episode": {
+          "failures": 0
+        },
+        "link": {
+          "failures": 0
+        }
+      },
+      "retrieval": {
+        "episode": {
+          "mrr": 0.8231417548500882,
+          "recall_at_1": 0.7666666666666667,
+          "recall_at_3": 0.7922222222222223
+        },
+        "link": {
+          "mrr": 0.8359949294532627,
+          "recall_at_1": 0.7905555555555556,
+          "recall_at_3": 0.8077777777777778
+        }
+      },
+      "rule_wins": {
+        "actions": {
+          "first": 3,
+          "full": 3,
+          "rule": 1,
+          "two": 3
+        },
+        "evidence": {
+          "action": 3,
+          "episode_root": 1837429848,
+          "link_root": 1837429825
+        },
+        "family": "stuck_sensor",
+        "labels": [
+          2,
+          3,
+          1
+        ],
+        "predictions": {
+          "action": 3,
+          "relay": 0,
+          "state": 1
+        },
+        "world": 180388626636
+      },
+      "split": "shift",
+      "stages": {
+        "full": {
+          "ci95": [
+            -0.02666666666666667,
+            -0.012222222222222223
+          ],
+          "corrected_errors": 8,
+          "delta": -0.019444444444444445,
+          "harm_examples": [
+            180388626499,
+            180388626682,
+            180388626775
+          ],
+          "lost": 43,
+          "new_errors": 29,
+          "rescued": 8
+        },
+        "learn_state": {
+          "ci95": [
+            -0.029444444444444443,
+            -0.008333333333333333
+          ],
+          "corrected_errors": 30,
+          "delta": -0.01888888888888889,
+          "harm_examples": [
+            180388626636,
+            180388627165,
+            180388627397
+          ],
+          "lost": 64,
+          "new_errors": 64,
+          "rescued": 30
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.006111111111111111,
+            0.006666666666666667
+          ],
+          "corrected_errors": 19,
+          "delta": 0.0005555555555555556,
+          "harm_examples": [
+            180388627511,
+            180388628017,
+            180388628384
+          ],
+          "lost": 18,
+          "new_errors": 11,
+          "rescued": 19
+        }
+      },
+      "unrelated_action_changes": 0,
+      "worlds": 1800
+    },
+    "42_test": {
+      "additional_evidence_success": {
+        "actions": {
+          "first": 0,
+          "full": 1,
+          "rule": 1,
+          "two": 0
+        },
+        "evidence": {
+          "action": 1,
+          "episode_root": 1815376318,
+          "link_root": 1815376261
+        },
+        "family": "noisy",
+        "labels": [
+          3,
+          2,
+          1
+        ],
+        "predictions": {
+          "action": 1,
+          "relay": 2,
+          "state": 3
+        },
+        "world": 180388626449
+      },
+      "bootstrap": {
+        "draws": 1000,
+        "seed": 20261215,
+        "unit": "world"
+      },
+      "failure_examples": [
+        180388626472,
+        180388626495,
+        180388626518,
+        180388626519,
+        180388626542
+      ],
+      "families": {
+        "noisy": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.5779334500875657,
+              "completion": 0.5436573311367381,
+              "coverage": 0.9406919275123559,
+              "error": 0.3970345963756178
+            },
+            "full": {
+              "acted_accuracy": 0.753448275862069,
+              "completion": 0.7199341021416804,
+              "coverage": 0.9555189456342669,
+              "error": 0.2355848434925865
+            },
+            "latest": {
+              "acted_accuracy": 0.47611202635914335,
+              "completion": 0.47611202635914335,
+              "coverage": 1.0,
+              "error": 0.5238879736408567
+            },
+            "learn_state": {
+              "acted_accuracy": 0.742998352553542,
+              "completion": 0.742998352553542,
+              "coverage": 1.0,
+              "error": 0.257001647446458
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.7525252525252525,
+              "completion": 0.7364085667215815,
+              "coverage": 0.9785831960461285,
+              "error": 0.24217462932454695
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.6426174496644296,
+              "completion": 0.6309719934102141,
+              "coverage": 0.9818780889621087,
+              "error": 0.35090609555189456
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.7578253706754531,
+              "completion": 0.7578253706754531,
+              "coverage": 1.0,
+              "error": 0.24217462932454695
+            },
+            "short": {
+              "acted_accuracy": 0.24382207578253706,
+              "completion": 0.24382207578253706,
+              "coverage": 1.0,
+              "error": 0.7561779242174629
+            },
+            "shuffled": {
+              "acted_accuracy": 0.2538860103626943,
+              "completion": 0.24217462932454695,
+              "coverage": 0.9538714991762768,
+              "error": 0.7116968698517299
+            },
+            "two": {
+              "acted_accuracy": 0.6927175843694494,
+              "completion": 0.642504118616145,
+              "coverage": 0.9275123558484349,
+              "error": 0.28500823723228996
+            },
+            "unrelated": {
+              "acted_accuracy": 0.753448275862069,
+              "completion": 0.7199341021416804,
+              "coverage": 0.9555189456342669,
+              "error": 0.2355848434925865
+            },
+            "untrained": {
+              "acted_accuracy": 0.34806629834254144,
+              "completion": 0.10378912685337727,
+              "coverage": 0.2981878088962109,
+              "error": 0.19439868204283361
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.2517985611510791,
+              "completion": 0.23064250411861614,
+              "coverage": 0.9159802306425041,
+              "error": 0.685337726523888
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.18568994889267462,
+              "completion": 0.17957166392092258,
+              "coverage": 0.9670510708401977,
+              "error": 0.7874794069192751
+            }
+          },
+          "worlds": 607
+        },
+        "reversal": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.626890756302521,
+              "completion": 0.6104746317512275,
+              "coverage": 0.9738134206219312,
+              "error": 0.36333878887070375
+            },
+            "full": {
+              "acted_accuracy": 0.8438030560271647,
+              "completion": 0.8134206219312602,
+              "coverage": 0.9639934533551555,
+              "error": 0.15057283142389524
+            },
+            "latest": {
+              "acted_accuracy": 0.6153846153846154,
+              "completion": 0.6153846153846154,
+              "coverage": 1.0,
+              "error": 0.38461538461538464
+            },
+            "learn_state": {
+              "acted_accuracy": 0.8281505728314239,
+              "completion": 0.8281505728314239,
+              "coverage": 1.0,
+              "error": 0.1718494271685761
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.8413223140495868,
+              "completion": 0.8330605564648118,
+              "coverage": 0.9901800327332242,
+              "error": 0.15711947626841244
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7755443886097152,
+              "completion": 0.7577741407528642,
+              "coverage": 0.9770867430441899,
+              "error": 0.2193126022913257
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.8183306055646481,
+              "completion": 0.8183306055646481,
+              "coverage": 1.0,
+              "error": 0.18166939443535188
+            },
+            "short": {
+              "acted_accuracy": 0.22585924713584288,
+              "completion": 0.22585924713584288,
+              "coverage": 1.0,
+              "error": 0.7741407528641571
+            },
+            "shuffled": {
+              "acted_accuracy": 0.22959183673469388,
+              "completion": 0.220949263502455,
+              "coverage": 0.9623567921440261,
+              "error": 0.7414075286415712
+            },
+            "two": {
+              "acted_accuracy": 0.7322695035460993,
+              "completion": 0.6759410801963993,
+              "coverage": 0.9230769230769231,
+              "error": 0.24713584288052373
+            },
+            "unrelated": {
+              "acted_accuracy": 0.8438030560271647,
+              "completion": 0.8134206219312602,
+              "coverage": 0.9639934533551555,
+              "error": 0.15057283142389524
+            },
+            "untrained": {
+              "acted_accuracy": 0.32934131736526945,
+              "completion": 0.09001636661211129,
+              "coverage": 0.2733224222585925,
+              "error": 0.18330605564648117
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.24818840579710144,
+              "completion": 0.22422258592471359,
+              "coverage": 0.9034369885433715,
+              "error": 0.679214402618658
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.22,
+              "completion": 0.2160392798690671,
+              "coverage": 0.9819967266775778,
+              "error": 0.7659574468085106
+            }
+          },
+          "worlds": 611
+        },
+        "stable": {
+          "policies": {
+            "first": {
+              "acted_accuracy": 0.6117850953206239,
+              "completion": 0.6065292096219931,
+              "coverage": 0.9914089347079038,
+              "error": 0.3848797250859107
+            },
+            "full": {
+              "acted_accuracy": 0.875886524822695,
+              "completion": 0.8487972508591065,
+              "coverage": 0.9690721649484536,
+              "error": 0.12027491408934708
+            },
+            "latest": {
+              "acted_accuracy": 0.5790378006872853,
+              "completion": 0.5790378006872853,
+              "coverage": 1.0,
+              "error": 0.4209621993127148
+            },
+            "learn_state": {
+              "acted_accuracy": 0.865979381443299,
+              "completion": 0.865979381443299,
+              "coverage": 1.0,
+              "error": 0.13402061855670103
+            },
+            "learn_through_episode": {
+              "acted_accuracy": 0.8623063683304647,
+              "completion": 0.8608247422680413,
+              "coverage": 0.9982817869415808,
+              "error": 0.13745704467353953
+            },
+            "no_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "no_state": {
+              "acted_accuracy": 0.7716814159292036,
+              "completion": 0.7491408934707904,
+              "coverage": 0.9707903780068728,
+              "error": 0.22164948453608246
+            },
+            "revoked_episode": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "revoked_link": {
+              "acted_accuracy": null,
+              "completion": 0.0,
+              "coverage": 0.0,
+              "error": 0.0
+            },
+            "rule": {
+              "acted_accuracy": 0.8883161512027491,
+              "completion": 0.8883161512027491,
+              "coverage": 1.0,
+              "error": 0.11168384879725086
+            },
+            "short": {
+              "acted_accuracy": 0.23539518900343642,
+              "completion": 0.23539518900343642,
+              "coverage": 1.0,
+              "error": 0.7646048109965635
+            },
+            "shuffled": {
+              "acted_accuracy": 0.2618629173989455,
+              "completion": 0.25601374570446733,
+              "coverage": 0.9776632302405498,
+              "error": 0.7216494845360825
+            },
+            "two": {
+              "acted_accuracy": 0.7611940298507462,
+              "completion": 0.7010309278350515,
+              "coverage": 0.9209621993127147,
+              "error": 0.21993127147766323
+            },
+            "unrelated": {
+              "acted_accuracy": 0.875886524822695,
+              "completion": 0.8487972508591065,
+              "coverage": 0.9690721649484536,
+              "error": 0.12027491408934708
+            },
+            "untrained": {
+              "acted_accuracy": 0.3392857142857143,
+              "completion": 0.0979381443298969,
+              "coverage": 0.28865979381443296,
+              "error": 0.19072164948453607
+            },
+            "wrong_episode": {
+              "acted_accuracy": 0.24812030075187969,
+              "completion": 0.2268041237113402,
+              "coverage": 0.9140893470790378,
+              "error": 0.6872852233676976
+            },
+            "wrong_link": {
+              "acted_accuracy": 0.20761245674740483,
+              "completion": 0.20618556701030927,
+              "coverage": 0.993127147766323,
+              "error": 0.7869415807560137
+            }
+          },
+          "worlds": 582
+        }
+      },
+      "paired": {
+        "first": {
+          "ci95": [
+            0.18222222222222223,
+            0.23055555555555557
+          ],
+          "corrected_errors": 441,
+          "delta": 0.20666666666666667,
+          "harm_examples": [
+            180388626472,
+            180388627185,
+            180388627371
+          ],
+          "lost": 95,
+          "new_errors": 71,
+          "rescued": 467
+        },
+        "latest": {
+          "ci95": [
+            0.21165277777777777,
+            0.26166666666666666
+          ],
+          "corrected_errors": 534,
+          "delta": 0.23666666666666666,
+          "harm_examples": [
+            180388626658,
+            180388626725,
+            180388626771
+          ],
+          "lost": 108,
+          "new_errors": 85,
+          "rescued": 534
+        },
+        "learn_state": {
+          "ci95": [
+            -0.029444444444444443,
+            -0.008333333333333333
+          ],
+          "corrected_errors": 32,
+          "delta": -0.018333333333333333,
+          "harm_examples": [
+            180388626472,
+            180388627484,
+            180388628059
+          ],
+          "lost": 65,
+          "new_errors": 34,
+          "rescued": 32
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.025,
+            -0.007222222222222222
+          ],
+          "corrected_errors": 18,
+          "delta": -0.01611111111111111,
+          "harm_examples": [
+            180388626472,
+            180388627484,
+            180388627738
+          ],
+          "lost": 47,
+          "new_errors": 28,
+          "rescued": 18
+        },
+        "no_episode": {
+          "ci95": [
+            0.775,
+            0.8105694444444445
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7933333333333333,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1428
+        },
+        "no_link": {
+          "ci95": [
+            0.775,
+            0.8105694444444445
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7933333333333333,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1428
+        },
+        "no_state": {
+          "ci95": [
+            0.06333333333333334,
+            0.09833333333333333
+          ],
+          "corrected_errors": 198,
+          "delta": 0.0811111111111111,
+          "harm_examples": [
+            180388626704,
+            180388627484,
+            180388627738
+          ],
+          "lost": 59,
+          "new_errors": 45,
+          "rescued": 205
+        },
+        "revoked_episode": {
+          "ci95": [
+            0.775,
+            0.8105694444444445
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7933333333333333,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1428
+        },
+        "revoked_link": {
+          "ci95": [
+            0.775,
+            0.8105694444444445
+          ],
+          "corrected_errors": 0,
+          "delta": 0.7933333333333333,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 1428
+        },
+        "rule": {
+          "ci95": [
+            -0.04,
+            -0.014430555555555568
+          ],
+          "corrected_errors": 44,
+          "delta": -0.02722222222222222,
+          "harm_examples": [
+            180388626472,
+            180388626542,
+            180388626704
+          ],
+          "lost": 93,
+          "new_errors": 62,
+          "rescued": 44
+        },
+        "short": {
+          "ci95": [
+            0.5305555555555556,
+            0.5850138888888888
+          ],
+          "corrected_errors": 1081,
+          "delta": 0.5583333333333333,
+          "harm_examples": [
+            180388626472,
+            180388626518,
+            180388626542
+          ],
+          "lost": 76,
+          "new_errors": 65,
+          "rescued": 1081
+        },
+        "shuffled": {
+          "ci95": [
+            0.5283333333333333,
+            0.5788888888888889
+          ],
+          "corrected_errors": 1019,
+          "delta": 0.5538888888888889,
+          "harm_examples": [
+            180388626566,
+            180388626704,
+            180388627371
+          ],
+          "lost": 69,
+          "new_errors": 57,
+          "rescued": 1066
+        },
+        "two": {
+          "ci95": [
+            0.10222222222222223,
+            0.13777777777777778
+          ],
+          "corrected_errors": 199,
+          "delta": 0.12055555555555555,
+          "harm_examples": [
+            180388627371,
+            180388627509,
+            180388628335
+          ],
+          "lost": 52,
+          "new_errors": 40,
+          "rescued": 269
+        },
+        "unrelated": {
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "corrected_errors": 0,
+          "delta": 0.0,
+          "harm_examples": [],
+          "lost": 0,
+          "new_errors": 0,
+          "rescued": 0
+        },
+        "untrained": {
+          "ci95": [
+            0.6749861111111112,
+            0.7183472222222222
+          ],
+          "corrected_errors": 242,
+          "delta": 0.6961111111111111,
+          "harm_examples": [
+            180388626472,
+            180388627371,
+            180388628037
+          ],
+          "lost": 23,
+          "new_errors": 17,
+          "rescued": 1276
+        },
+        "wrong_episode": {
+          "ci95": [
+            0.5416527777777778,
+            0.5905694444444444
+          ],
+          "corrected_errors": 952,
+          "delta": 0.5661111111111111,
+          "harm_examples": [
+            180388626472,
+            180388626566,
+            180388627416
+          ],
+          "lost": 55,
+          "new_errors": 46,
+          "rescued": 1074
+        },
+        "wrong_link": {
+          "ci95": [
+            0.5661111111111111,
+            0.6177916666666666
+          ],
+          "corrected_errors": 1134,
+          "delta": 0.5927777777777777,
+          "harm_examples": [
+            180388626472,
+            180388626704,
+            180388627324
+          ],
+          "lost": 71,
+          "new_errors": 58,
+          "rescued": 1138
+        }
+      },
+      "parity": {
+        "max_absolute_error": 8.826273045769994e-15,
+        "runs": {
+          "17": {
+            "completion": 0.7961111111111111,
+            "coverage": 0.9616666666666667,
+            "raw_accuracy": 0.8083333333333333
+          },
+          "43": {
+            "completion": 0.7955555555555556,
+            "coverage": 0.9627777777777777,
+            "raw_accuracy": 0.8088888888888889
+          },
+          "97": {
+            "completion": 0.7933333333333333,
+            "coverage": 0.9627777777777777,
+            "raw_accuracy": 0.8055555555555556
+          },
+          "initial": {
+            "completion": 0.09722222222222222,
+            "coverage": 0.2866666666666667,
+            "raw_accuracy": 0.2633333333333333
+          }
+        },
+        "values": 144000
+      },
+      "policies": {
+        "first": {
+          "acted_accuracy": 0.6058519793459552,
+          "completion": 0.5866666666666667,
+          "coverage": 0.9683333333333334,
+          "error": 0.38166666666666665
+        },
+        "full": {
+          "acted_accuracy": 0.8240046162723601,
+          "completion": 0.7933333333333333,
+          "coverage": 0.9627777777777777,
+          "error": 0.16944444444444445
+        },
+        "latest": {
+          "acted_accuracy": 0.5566666666666666,
+          "completion": 0.5566666666666666,
+          "coverage": 1.0,
+          "error": 0.44333333333333336
+        },
+        "learn_state": {
+          "acted_accuracy": 0.8116666666666666,
+          "completion": 0.8116666666666666,
+          "coverage": 1.0,
+          "error": 0.18833333333333332
+        },
+        "learn_through_episode": {
+          "acted_accuracy": 0.8185393258426966,
+          "completion": 0.8094444444444444,
+          "coverage": 0.9888888888888889,
+          "error": 0.17944444444444443
+        },
+        "no_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "no_state": {
+          "acted_accuracy": 0.7292377701934016,
+          "completion": 0.7122222222222222,
+          "coverage": 0.9766666666666667,
+          "error": 0.2644444444444444
+        },
+        "revoked_episode": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "revoked_link": {
+          "acted_accuracy": null,
+          "completion": 0.0,
+          "coverage": 0.0,
+          "error": 0.0
+        },
+        "rule": {
+          "acted_accuracy": 0.8205555555555556,
+          "completion": 0.8205555555555556,
+          "coverage": 1.0,
+          "error": 0.17944444444444443
+        },
+        "short": {
+          "acted_accuracy": 0.235,
+          "completion": 0.235,
+          "coverage": 1.0,
+          "error": 0.765
+        },
+        "shuffled": {
+          "acted_accuracy": 0.24827188940092165,
+          "completion": 0.23944444444444443,
+          "coverage": 0.9644444444444444,
+          "error": 0.725
+        },
+        "two": {
+          "acted_accuracy": 0.7282020444978954,
+          "completion": 0.6727777777777778,
+          "coverage": 0.9238888888888889,
+          "error": 0.2511111111111111
+        },
+        "unrelated": {
+          "acted_accuracy": 0.8240046162723601,
+          "completion": 0.7933333333333333,
+          "coverage": 0.9627777777777777,
+          "error": 0.16944444444444445
+        },
+        "untrained": {
+          "acted_accuracy": 0.3391472868217054,
+          "completion": 0.09722222222222222,
+          "coverage": 0.2866666666666667,
+          "error": 0.18944444444444444
+        },
+        "wrong_episode": {
+          "acted_accuracy": 0.24939024390243902,
+          "completion": 0.22722222222222221,
+          "coverage": 0.9111111111111111,
+          "error": 0.6838888888888889
+        },
+        "wrong_link": {
+          "acted_accuracy": 0.20453257790368273,
+          "completion": 0.20055555555555554,
+          "coverage": 0.9805555555555555,
+          "error": 0.78
+        }
+      },
+      "predictions": {
+        "action": {
+          "accuracy": 0.8055555555555556,
+          "brier": 0.29828811123037346
+        },
+        "relay": {
+          "accuracy": 0.8561111111111112,
+          "brier": 0.22854441115436133
+        },
+        "state": {
+          "accuracy": 0.88,
+          "brier": 0.17917727710301237
+        }
+      },
+      "removal": {
+        "all": {
+          "failures": 0
+        },
+        "episode": {
+          "failures": 0
+        },
+        "link": {
+          "failures": 0
+        }
+      },
+      "retrieval": {
+        "episode": {
+          "mrr": 0.9099647266313933,
+          "recall_at_1": 0.8755555555555555,
+          "recall_at_3": 0.9172222222222223
+        },
+        "link": {
+          "mrr": 0.890080467372134,
+          "recall_at_1": 0.855,
+          "recall_at_3": 0.8816666666666667
+        }
+      },
+      "rule_wins": {
+        "actions": {
+          "first": 0,
+          "full": 1,
+          "rule": 0,
+          "two": 3
+        },
+        "evidence": {
+          "action": 1,
+          "episode_root": 1653793269,
+          "link_root": 1653793255
+        },
+        "family": "noisy",
+        "labels": [
+          0,
+          3,
+          0
+        ],
+        "predictions": {
+          "action": 1,
+          "relay": 1,
+          "state": 2
+        },
+        "world": 180388626472
+      },
+      "split": "test",
+      "stages": {
+        "full": {
+          "ci95": [
+            -0.025,
+            -0.007222222222222222
+          ],
+          "corrected_errors": 18,
+          "delta": -0.01611111111111111,
+          "harm_examples": [
+            180388626472,
+            180388627484,
+            180388627738
+          ],
+          "lost": 47,
+          "new_errors": 28,
+          "rescued": 18
+        },
+        "learn_state": {
+          "ci95": [
+            -0.018333333333333333,
+            1.3888888888876257e-05
+          ],
+          "corrected_errors": 26,
+          "delta": -0.008888888888888889,
+          "harm_examples": [
+            180388626542,
+            180388626704,
+            180388627622
+          ],
+          "lost": 42,
+          "new_errors": 42,
+          "rescued": 26
+        },
+        "learn_through_episode": {
+          "ci95": [
+            -0.009458333333333332,
+            0.005013888888888877
+          ],
+          "corrected_errors": 21,
+          "delta": -0.0022222222222222222,
+          "harm_examples": [
+            180388626635,
+            180388628059,
+            180388629164
+          ],
+          "lost": 25,
+          "new_errors": 15,
+          "rescued": 21
+        }
+      },
+      "unrelated_action_changes": 0,
+      "worlds": 1800
+    }
+  },
+  "selected": 97
+}
