@@ -21,19 +21,21 @@ def load(path):
     return model, meta
 
 
-def scores(x, model):
+def forward(head, inputs):
     def linear(layer, inputs):
         return [sum(a*b for a, b in zip(w, inputs, strict=True))+bias
                 for w, bias in zip(layer["weight"], layer["bias"], strict=True)]
 
-    def head(name, inputs):
-        hidden = list(map(math.tanh, linear(model[name]["hidden"], inputs)))
-        return linear(model[name]["output"], hidden)
+    hidden = list(map(math.tanh, linear(head["hidden"], inputs)))
+    return linear(head["output"], hidden)
 
-    logits = head("cause", x)
+
+def scores(x, model):
+    logits = forward(model["cause"], x)
     mass = [math.exp((v-max(logits))/model["temperature"]) for v in logits]
     posterior = [v/sum(mass) for v in mass]
-    return dict(posterior=posterior, gain=head("gain", x[:17]+posterior), blind=head("gain", x[:17]+[1/15]*15))
+    return dict(posterior=posterior, gain=forward(model["gain"], x[:17]+posterior),
+                blind=forward(model["gain"], x[:17]+[1/15]*15))
 
 
 def mask(path):

@@ -155,6 +155,37 @@ impl World {
         world
     }
 
+    /// Training only. Let some faults clear temporarily after the first
+    /// reading, without changing any targets or the device mapping.
+    pub fn practice(id: u64) -> Self {
+        let mut world = Self::diverse(id);
+        let family = match world.family {
+            "jam" => "fading",
+            "both" => "fading_swap",
+            "ring_jam" => "fading_ring",
+            _ => return world,
+        };
+        let mut recovery = Draw(id ^ 0xc13d_7840_95a2_ef67);
+        if !recovery.chance(0.5) {
+            return world;
+        }
+        world.family = family;
+        // Noise draws must not advance the recovery schedule.
+        let mut primary = Draw(recovery.next());
+        let incident = &world.frames[PAST];
+        for value in &mut world.repeats {
+            if recovery.chance(0.75) {
+                *value = reading(&mut primary, incident.target, incident.raw.quality);
+            }
+        }
+        for frame in &mut world.frames[PAST + 1..] {
+            if frame.stuck.is_some() && recovery.chance(0.75) {
+                frame.stuck = None;
+            }
+        }
+        world
+    }
+
     /// Evaluation stratum only. Attribution is scored by replaying actions.
     pub fn family(&self) -> &'static str {
         self.family
@@ -351,6 +382,91 @@ mod tests {
         for n in cycles.values() {
             near(*n, counts[0][1] + counts[1][1], 1. / 6.);
         }
+    }
+
+    #[test]
+    fn practice_preserves_first_evidence_targets_and_wiring_in_every_family() {
+        let mut counts = [[0; 2]; 3];
+        for id in 0..32768 {
+            let base = World::diverse(id);
+            let w = World::practice(id);
+            let changed = base.family != w.family;
+            let eligible = ["jam", "both", "ring_jam"];
+            if let Some(i) = eligible.iter().position(|&f| base.family == f) {
+                counts[i][0] += 1;
+                counts[i][1] += u32::from(changed);
+                if changed {
+                    assert_eq!(w.family, ["fading", "fading_swap", "fading_ring"][i]);
+                }
+            } else {
+                assert!(!changed);
+            }
+            assert_eq!(w.gap, base.gap);
+            if !changed {
+                assert_eq!(w.repeats, base.repeats);
+            }
+            for t in 0..STEPS {
+                assert_eq!(w.truth(t), base.truth(t));
+                let (a, b) = (&w.frames[t], &base.frames[t]);
+                assert_eq!(
+                    (a.raw, a.secondary, a.reread),
+                    (b.raw, b.secondary, b.reread)
+                );
+                if !changed || t <= PAST || a.stuck.is_some() {
+                    assert_eq!(a.stuck, b.stuck);
+                }
+            }
+        }
+        for [total, changed] in counts {
+            near(changed, total, 0.5);
+        }
+    }
+
+    #[test]
+    fn temporary_recoveries_are_independent_noisy_and_confined_to_faults() {
+        let mut repeats = [[0; 5]; 2];
+        let mut future = [[0; 2]; FUTURE];
+        let mut both_clear = 0;
+        for id in 0..32768 {
+            let w = World::practice(id);
+            if !matches!(w.family, "fading" | "fading_swap" | "fading_ring") {
+                continue;
+            }
+            let f = &w.frames[PAST];
+            let held = f.stuck.unwrap();
+            assert_ne!(held, f.target);
+            let [a, b] = w.repeats;
+            let counts = &mut repeats[usize::from(f.raw.quality == 0.9)];
+            counts[0] += 1;
+            counts[1] += u32::from(a == f.target);
+            counts[2] += u32::from(b == f.target);
+            counts[3] += u32::from(a == f.target && b == f.target);
+            counts[4] += u32::from(a == held);
+
+            let base = World::diverse(id);
+            for (i, counts) in future.iter_mut().enumerate() {
+                let t = PAST + 1 + i;
+                if base.frames[t].stuck.is_some() {
+                    counts[0] += 1;
+                    counts[1] += u32::from(w.frames[t].stuck.is_none());
+                }
+            }
+            // The original fault always lasts at least two further ticks.
+            both_clear +=
+                u32::from(w.frames[PAST + 1].stuck.is_none() && w.frames[PAST + 2].stuck.is_none());
+        }
+        for ([n, a, b, both, held], q) in repeats.into_iter().zip([0.65, 0.9]) {
+            let hit = 0.75 * q;
+            near(a, n, hit);
+            near(b, n, hit);
+            near(both, n, hit * hit);
+            // A restored but noisy measurement can still match the stuck value.
+            near(held, n, 0.25 + 0.75 * (1. - q) / 3.);
+        }
+        for [n, clear] in future {
+            near(clear, n, 0.75);
+        }
+        near(both_clear, future[0][0], 0.75 * 0.75);
     }
 
     #[test]

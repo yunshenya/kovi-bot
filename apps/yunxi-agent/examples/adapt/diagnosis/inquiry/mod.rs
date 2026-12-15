@@ -3,9 +3,11 @@
 //! The decision function gets a context and may request one reading at a time.
 mod evaluate;
 mod network;
+mod planning;
 mod policy;
 use super::{Incident, Model, PAST, Result, World, best, minimal, trials};
 pub(crate) use evaluate::evaluate;
+pub(crate) use planning::evaluate as plan;
 use serde::Serialize;
 use std::io::Write;
 
@@ -141,10 +143,25 @@ struct Row {
     record: Option<Record>,
 }
 
-pub(crate) fn generate(out: &mut impl Write, seed: u32, blocks: u32, diverse: bool) -> Result<()> {
+pub(crate) enum Practice {
+    Original,
+    Diverse,
+    Recovery,
+}
+
+pub(crate) fn generate(
+    out: &mut impl Write,
+    seed: u32,
+    blocks: u32,
+    practice: Practice,
+) -> Result<()> {
     let model = Model::load()?;
     for (world, split, w) in trials(seed, blocks, false) {
-        let w = if diverse { World::diverse(world) } else { w };
+        let w = match practice {
+            Practice::Original => w,
+            Practice::Diverse => World::diverse(world),
+            Practice::Recovery => World::practice(world),
+        };
         let event = Incident::begin(&w, &model);
         let passed = event.passed();
         let record = (!passed).then(|| record(&w, &model, &event, event.context(w.original())));

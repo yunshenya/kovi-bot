@@ -1,0 +1,171 @@
+{
+  "audit": [
+    {
+      "failures": {
+        "calibration": 1079,
+        "train": 6618,
+        "validation": 1659
+      },
+      "seed": 13031,
+      "sha256": "0c5400750aa55b7e593b822766fc2fde65ac647ef7e48a89b82fb6cd0f334248",
+      "worlds": {
+        "calibration": 2000,
+        "train": 12000,
+        "validation": 3000
+      }
+    },
+    {
+      "failures": {
+        "calibration": 1066,
+        "train": 6635,
+        "validation": 1640
+      },
+      "seed": 13037,
+      "sha256": "d067d101bac26f2907978e7e5a1d809791c46da27f522ff8bc0caaed4d799e5f",
+      "worlds": {
+        "calibration": 2000,
+        "train": 12000,
+        "validation": 3000
+      }
+    },
+    {
+      "failures": {
+        "calibration": 1104,
+        "train": 6618,
+        "validation": 1670
+      },
+      "seed": 13043,
+      "sha256": "bdd4f10dc81d9a1ac2334cffb8f552aea036f0aa5943de63630eab8e076b6d3a",
+      "worlds": {
+        "calibration": 2000,
+        "train": 12000,
+        "validation": 3000
+      }
+    }
+  ],
+  "calibration": {
+    "accepted": 685,
+    "correct": 549,
+    "worlds": 1066
+  },
+  "dataset": "93ed5d4161423038a88f76c62259cdfab40a0ff88f02eb075044593a2d0bfe99",
+  "gain": {
+    "runs": [
+      {
+        "epoch": 17,
+        "epochs": 24,
+        "seed": 17,
+        "validation": 0.4537560544390722
+      },
+      {
+        "epoch": 3,
+        "epochs": 10,
+        "seed": 43,
+        "validation": 0.45739922005522937
+      },
+      {
+        "epoch": 42,
+        "epochs": 48,
+        "seed": 97,
+        "validation": 0.45300411479583974
+      }
+    ],
+    "selected": {
+      "epoch": 42,
+      "epochs": 48,
+      "seed": 97,
+      "validation": 0.45300411479583974
+    }
+  },
+  "grid": {
+    "0": 0.2490778498609824,
+    "2": 0.24908248378127895,
+    "5": 0.24653614457831324,
+    "10": 0.2463785912882298,
+    "15": 0.24278035217794258,
+    "20": 0.24089666357738648,
+    "30": 0.23697636700648747,
+    "50": 0.22007414272474513
+  },
+  "model": "9c88b2bf8c2ef76ad92f8aa525a00ec8c9c6376f0418292bc3de9c1aa56a1e3c",
+  "option": {
+    "runs": [
+      {
+        "epoch": 8,
+        "epochs": 15,
+        "seed": 17,
+        "validation": 0.4494993863955932
+      },
+      {
+        "epoch": 8,
+        "epochs": 15,
+        "seed": 43,
+        "validation": 0.4500281711758239
+      },
+      {
+        "epoch": 6,
+        "epochs": 13,
+        "seed": 97,
+        "validation": 0.4503785352131343
+      }
+    ],
+    "selected": {
+      "epoch": 8,
+      "epochs": 15,
+      "seed": 17,
+      "validation": 0.4494993863955932
+    }
+  },
+  "prices": {
+    "cheap": [
+      1,
+      3,
+      2
+    ],
+    "costly": [
+      20,
+      65,
+      50
+    ],
+    "scarce": [
+      2,
+      45,
+      20
+    ],
+    "standard": [
+      4,
+      12,
+      10
+    ]
+  },
+  "source": "297e83c3177a5b2bceaacf731724a2751b16dd425edc19bc7e75781635fc0b97",
+  "torch": "2.14.0",
+  "trust": {
+    "runs": [
+      {
+        "epoch": 34,
+        "epochs": 41,
+        "seed": 17,
+        "validation": 0.5269513352018411
+      },
+      {
+        "epoch": 38,
+        "epochs": 45,
+        "seed": 43,
+        "validation": 0.5267814049435318
+      },
+      {
+        "epoch": 30,
+        "epochs": 37,
+        "seed": 97,
+        "validation": 0.5271688747590784
+      }
+    ],
+    "selected": {
+      "epoch": 38,
+      "epochs": 45,
+      "seed": 43,
+      "validation": 0.5267814049435318
+    }
+  }
+}

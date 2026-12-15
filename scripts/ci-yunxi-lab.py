@@ -25,7 +25,10 @@ def main():
     run(sys.executable, "-B", ROOT / "training/adapt/replay.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/diagnosis/replay.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/inquiry/replay.py", agent.parent / "examples" / "adapt")
+    for replay in ("plan_replay", "guard_replay"):
+        run(sys.executable, "-B", ROOT / f"training/inquiry/{replay}.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_audit.py", "-v")
+    run(sys.executable, "-B", ROOT / "training/inquiry/test_guard_train.py", "-v")
     trainer = ROOT / ".venv-training/bin/python"
     if trainer.is_file():
         run(trainer, "-B", ROOT / "training/study/test_heads.py", "-v")
@@ -38,6 +41,8 @@ def main():
         run(trainer, "-B", ROOT / "training/inquiry/test_train.py", "-v")
         run(trainer, "-B", ROOT / "training/inquiry/test_metrics.py", "-v")
         run(trainer, "-B", ROOT / "training/inquiry/test_evaluate.py", "-v")
+        for suite in ("test_plan_train", "test_calibration", "test_plan_evaluate"):
+            run(trainer, "-B", ROOT / f"training/inquiry/{suite}.py", "-v")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",
                                 "--export", "study", cwd=work))

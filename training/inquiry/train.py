@@ -62,20 +62,20 @@ def loss(model, x, y):
     return (model(x)-y).square()[available].mean()
 
 
-def fit(train, valid, seed):
+def fit(train, valid, seed, *, width=None, objective=loss):
     torch.manual_seed(seed)
     x, y = train
-    model = Head(15 if y.ndim == 1 else 3)
+    model = Head(width if width is not None else (15 if y.ndim == 1 else 3))
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=.001)
     best, chosen = float("inf"), 0
     for epoch in range(1, EPOCHS+1):
         for idx in torch.randperm(len(x)).split(BATCH):
             opt.zero_grad(set_to_none=True)
-            loss(model, x[idx], y[idx]).backward()
+            objective(model, x[idx], y[idx]).backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             opt.step()
         with torch.no_grad():
-            score = loss(model, *valid).item()
+            score = objective(model, *valid).item()
         if score < best:
             best, chosen, state = score, epoch, deepcopy(model.state_dict())
         if epoch-chosen >= PATIENCE:
@@ -85,9 +85,9 @@ def fit(train, valid, seed):
     return model.eval(), dict(seed=seed, epoch=chosen, epochs=epoch, validation=best)
 
 
-def select(parts, transform):
+def select(parts, transform, **kwargs):
     train, valid = (transform(parts[k]) for k in ("train", "validation"))
-    runs = [fit(train, valid, seed) for seed in RUNS]
+    runs = [fit(train, valid, seed, **kwargs) for seed in RUNS]
     model, selected = min(runs, key=lambda pair: pair[1]["validation"])
     print(selected, flush=True)
     return model, dict(selected=selected, runs=[s for _, s in runs])

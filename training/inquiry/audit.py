@@ -86,10 +86,20 @@ def verify(row):
               "unpaid evidence or feature drift")
 
 
-def population(exe, seed, held, blocks=BLOCKS, *, diverse=False):
+def population(exe, seed, held, blocks=BLOCKS, *, diverse=False, planning=False, practice=False, guarded=False):
+    check(not guarded or (planning and held), "guard only available for held-out plans")
+    check(not practice or (planning and not held), "practice cannot use held-out worlds")
     mode = "inquire-test" if held else "inquire-fit"
     families = REGULAR
-    if diverse:
+    if planning:
+        check(not diverse, "ambiguous population")
+        if held:
+            mode = "plan-guard-test" if guarded else "plan-test"
+        else:
+            mode = "plan-practice" if practice else "plan-fit"
+        if not held:
+            families = REGULAR | {"ring", "ring_jam", "fading", "fading_swap", "fading_ring"}
+    elif diverse:
         mode = "inquire-diverse-test" if held else "inquire-diverse-fit"
         if not held:
             families = REGULAR | {"ring", "ring_jam"}

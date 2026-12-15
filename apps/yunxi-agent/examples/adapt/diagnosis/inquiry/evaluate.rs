@@ -5,7 +5,7 @@ use super::{Context, Incident, Model, Result, Row, World, record, trials};
 use serde::Serialize;
 use std::io::Write;
 
-const PRICES: [[u16; 3]; 4] = [[4, 12, 10], [1, 3, 2], [20, 65, 50], [2, 45, 20]];
+pub(super) const PRICES: [[u16; 3]; 4] = [[4, 12, 10], [1, 3, 2], [20, 65, 50], [2, 45, 20]];
 
 fn load() -> Result<Network> {
     Network::decode(
@@ -59,16 +59,16 @@ fn execute(
     }
 }
 
+pub(super) fn diverse_net() -> Result<Network> {
+    Network::decode(
+        include_bytes!("../../../../../../training/inquiry/v2/model.json"),
+        include_str!("../../../../../../training/inquiry/v2/model.sha256"),
+    )
+}
+
 pub(crate) fn evaluate(out: &mut impl Write, seed: u32, blocks: u32, diverse: bool) -> Result<()> {
     let model = Model::load()?;
-    let net = if diverse {
-        Network::decode(
-            include_bytes!("../../../../../../training/inquiry/v2/model.json"),
-            include_str!("../../../../../../training/inquiry/v2/model.sha256"),
-        )?
-    } else {
-        load()?
-    };
+    let net = if diverse { diverse_net()? } else { load()? };
     for (world, split, w) in trials(seed, blocks, true) {
         let event = Incident::begin(&w, &model);
         let passed = event.passed();

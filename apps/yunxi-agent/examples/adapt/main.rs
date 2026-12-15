@@ -150,11 +150,24 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "plan-test" | "plan-practice" | "plan-guard-test" => diagnosis::inquiry::plan(
+            &mut out,
+            seed,
+            blocks,
+            mode == "plan-practice",
+            mode == "plan-guard-test",
+        )?,
         "inquire-test" | "inquire-diverse-test" => {
             diagnosis::inquiry::evaluate(&mut out, seed, blocks, mode == "inquire-diverse-test")?
         }
-        "inquire-fit" | "inquire-diverse-fit" => {
-            diagnosis::inquiry::generate(&mut out, seed, blocks, mode == "inquire-diverse-fit")?
+        "inquire-fit" | "inquire-diverse-fit" | "plan-fit" => {
+            use diagnosis::inquiry::Practice;
+            let practice = match mode.as_str() {
+                "plan-fit" => Practice::Recovery,
+                "inquire-diverse-fit" => Practice::Diverse,
+                _ => Practice::Original,
+            };
+            diagnosis::inquiry::generate(&mut out, seed, blocks, practice)?
         }
         "diagnose-fit" => diagnosis::generate(&mut out, seed, blocks)?,
         "diagnose-test" => diagnosis::evaluate(&mut out, seed, blocks)?,
@@ -174,7 +187,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test".into(),
             );
         }
     }

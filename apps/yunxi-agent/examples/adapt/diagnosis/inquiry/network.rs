@@ -9,17 +9,17 @@ use sha2::{Digest, Sha256};
     deny_unknown_fields,
     bound(deserialize = "Linear<32, O>: Deserialize<'de>")
 )]
-struct Head<const O: usize> {
+pub(super) struct Head<const O: usize> {
     hidden: Linear<32, 32>,
     output: Linear<32, O>,
 }
 
 impl<const O: usize> Head<O> {
-    fn eval(&self, x: &[f64; 32]) -> [f64; O] {
+    pub(super) fn eval(&self, x: &[f64; 32]) -> [f64; O] {
         self.output.eval(&self.hidden.eval(x).map(f64::tanh))
     }
 
-    fn finite(&self) -> bool {
+    pub(super) fn finite(&self) -> bool {
         self.hidden.finite() && self.output.finite()
     }
 }
@@ -36,7 +36,7 @@ pub(super) struct Network {
     cause: Head<15>,
 }
 
-fn checksum(raw: &[u8]) -> String {
+pub(super) fn checksum(raw: &[u8]) -> String {
     Sha256::digest(raw)
         .iter()
         .map(|b| format!("{b:02x}"))
