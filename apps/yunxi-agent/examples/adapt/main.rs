@@ -150,6 +150,7 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "blind-repeat" => diagnosis::inquiry::drift::blind::repeat(&mut out, seed, blocks)?,
         "blind-test" => diagnosis::inquiry::drift::blind::evaluate(&mut out, seed, blocks)?,
         "blind-fit" | "blind-receipts" => diagnosis::inquiry::drift::blind::generate(
             &mut out,
@@ -210,7 +211,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat".into(),
             );
         }
     }

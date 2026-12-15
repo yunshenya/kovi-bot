@@ -1,10 +1,12 @@
 """Standard-library replica of context retrieval and the hard spending limit."""
+from hashlib import sha256
+import json
 import math
 from pathlib import Path
 import sys
 
 from audit import PRICES, best, check
-from blind_data import CONDITIONS, FIT, POLICIES, ROOT, STATES, population
+from blind_data import CONDITIONS, EXTENDED, FIT, POLICIES, ROOT, STATES, population
 from drift_data import start, symbol, update
 from drift_replay import joined, verify_choice, verify_runs, weights
 from replay import forward, mask
@@ -46,14 +48,28 @@ def premium(budget, prices, left, cash):
     return budget["premium"][-1]
 
 
-def route(gain, bonus, reserve, prices, rate, cash):
+def repeat_rule(model_digest):
+    raw = (ROOT/"repeat.json").read_bytes()
+    config = json.loads(raw)
+    meta = json.loads((ROOT/"repeat_fit.json").read_text())
+    winner = max(meta["grid"], key=lambda row: row["net_cents"]-15*row["wasted"])
+    check(sha256(raw).hexdigest() == meta["model"] == (ROOT/"repeat.sha256").read_text().strip()
+          and config["format"] == "yunxi-repeat/1" and config["model"] == meta["source"] == model_digest
+          and config["dataset"] == meta["audit"]["sha256"] and meta["audit"]["seed"] == 40139
+          and meta["audit"]["streams"] == 160 and len(meta["grid"]) == 45
+          and winner == meta["selected"] and all(winner[k] == config[k] for k in ("fee", "scale")),
+          "inconsistent repeat rule")
+    return config, meta
+
+
+def route(gain, bonus, reserve, prices, rate, cash, fees=(0, 0, 0)):
     path = []
     for step in range(2):
         value = list(gain[mask(path)])
         for i, price in enumerate(prices):
             if not step:
                 value[i] += max(0., bonus[i])-reserve
-            value[i] -= price*(1+rate/100)/100
+            value[i] -= price*(1+rate/100)/100+fees[i]/100
             if price > cash or i in path:
                 value[i] = -math.inf
         i = best([0., *value])-1
@@ -64,8 +80,9 @@ def route(gain, bonus, reserve, prices, rate, cash):
     return path
 
 
-def verify_stream(rows, model, old):
-    wallet = [dict.fromkeys(POLICIES, cap) for _, cap in CONDITIONS.values()]
+def verify_stream(rows, model, old, rule=None):
+    policies = EXTENDED if rule else POLICIES
+    wallet = [dict.fromkeys(policies, cap) for _, cap in CONDITIONS.values()]
     past, error = [], 0.
     observer = model["observer"]
     state = start(old["observer"])
@@ -73,15 +90,27 @@ def verify_stream(rows, model, old):
         s = snapshot(observer["context"], inputs(past))
         error = max(error, compare(r["snapshot"], s))
         if not r["passed"]:
-            verify_runs(r, POLICIES, [p for p, _ in CONDITIONS.values()])
+            verify_runs(r, policies, [p for p, _ in CONDITIONS.values()])
             states = {name: s[name]+[a*a for a in s[name]] for name in STATES}
             r["states"] = dict(states, greedy=states["adaptive"], drift=state["belief"]+state["local"])
-            for run, account in zip(r["runs"], wallet, strict=True):
+            if rule:
+                r["states"].update(selective=states["adaptive"], scaled=states["adaptive"])
+            for index, (run, account) in enumerate(zip(r["runs"], wallet, strict=True)):
                 prices = run["prices"]
-                for name in POLICIES:
+                for name in policies:
                     c = run[name]
                     cash = account[name]
                     rate = 0 if name == "greedy" else premium(observer["budget"], prices, 179-len(past), cash)
+                    fees = [0, 0, 0]
+                    if name in ("selective", "scaled"):
+                        rate = rate*rule["scale"]//100
+                    if name == "selective":
+                        # Rebuild from completed paths, independent of the Rust cache.
+                        for prev in rows[max(0, len(past)-5):len(past)]:
+                            if not prev["passed"] and prev["x"][0][3:6] == r["x"][0][3:6]:
+                                for k in prev["runs"][index][name]["path"]:
+                                    fees[k] = rule["fee"]
+                    c["fees"] = fees
                     check(all(type(c[k]) is int for k in ("before", "after", "premium"))
                           and c["before"] == cash and c["premium"] == rate, "wrong account or pacing")
                     account[name] -= sum(prices[i] for i in c["path"])
@@ -98,7 +127,7 @@ def replay(r, name, net, layers):
         c = run[name]
         prices = run["prices"]
         bonus = forward(layers["option"], [v/100 for v in prices]+r["x"][0][3:]+h)
-        path = route(gain, bonus, net["reserve"], prices, c["premium"], c["before"])
+        path = route(gain, bonus, net["reserve"], prices, c["premium"], c["before"], c["fees"])
         logits = forward(layers["cause"], r["x"][mask(path)]+h)
         peak = max(logits)
         confidence = 1/sum(math.exp((v-peak)/net["temperature"]) for v in logits)
@@ -106,20 +135,22 @@ def replay(r, name, net, layers):
 
 
 def main(exe):
-    model, _ = weights(ROOT, FIT)
+    model, meta = weights(ROOT, FIT)
     old, _ = weights()
-    controls = [(net, names, {k: joined(net[k]) for k in ("gain", "option", "cause")})
-                for net, names in ((model, POLICIES[:-1]), (old, ("drift",)))]
+    rule, _ = repeat_rule(meta["model"])
     population(exe, 40103, 4)
     population(exe, 53, 4)
-    streams, _ = population(exe, 53, 4, held=True)
-    for rows in streams:
-        verify_stream(rows, model, old)
-        for r in rows:
-            if not r["passed"]:
-                for net, names, layers in controls:
-                    for name in names:
-                        replay(r, name, net, layers)
+    for extra, names in ((None, POLICIES), (rule, EXTENDED)):
+        controls = [(net, keys, {k: joined(net[k]) for k in ("gain", "option", "cause")})
+                    for net, keys in ((model, names[:-1]), (old, ("drift",)))]
+        streams, _ = population(exe, 53, 4, held=True, repeat=bool(extra))
+        for rows in streams:
+            verify_stream(rows, model, old, extra)
+            for r in rows:
+                if not r["passed"]:
+                    for net, keys, layers in controls:
+                        for name in keys:
+                            replay(r, name, net, layers)
 
 
 if __name__ == "__main__":

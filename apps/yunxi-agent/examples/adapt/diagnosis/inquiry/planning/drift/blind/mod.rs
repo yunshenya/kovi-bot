@@ -54,6 +54,8 @@ pub(crate) fn generate(out: &mut impl Write, seed: u32, streams: u32, compact: b
 
 mod budget;
 mod observer;
+mod repeat;
+use repeat::{Purchases, Rule};
 
 use super::{Adaptive, Choice, Context, Decision, History as Drift, PRICES, Policies, Prices};
 use budget::Budget;
@@ -85,6 +87,10 @@ struct Run {
     reset: Paid,
     greedy: Paid,
     drift: Paid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selective: Option<Paid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scaled: Option<Paid>,
 }
 
 #[derive(Serialize)]
@@ -98,14 +104,16 @@ struct Scored {
 
 struct Accounts {
     prices: Prices,
-    cash: [u16; 6],
+    cash: [u16; 8],
+    purchases: Purchases,
 }
 
 impl Accounts {
     fn new(prices: Prices, limit: u16) -> Self {
         Self {
             prices,
-            cash: [limit; 6],
+            cash: [limit; 8],
+            purchases: Purchases::default(),
         }
     }
 }
@@ -139,7 +147,7 @@ impl Study {
         })
     }
 
-    fn run(&self, accounts: &mut Accounts, failure: &Failure<'_>) -> Run {
+    fn run(&self, accounts: &mut Accounts, failure: &Failure<'_>, rule: Option<&Rule>) -> Run {
         let prices = accounts.prices;
         let c = failure.context;
         let w = failure.world;
@@ -155,12 +163,33 @@ impl Study {
                     .budget
                     .premium(prices, failure.future_devices, before)
             };
+            // The two extra controls share the same rate adjustment. Only
+            // the selective wallet uses its own earlier purchases.
+            let tick = 179 - failure.future_devices;
+            let mut surcharge = [0; 3];
+            let mut premium = premium;
+            if let Some(r) = rule.filter(|_| i >= 6) {
+                premium = (u32::from(premium) * u32::from(r.scale) / 100) as u16;
+                if i == 6 {
+                    let features = c.features([None; 3]);
+                    surcharge = accounts
+                        .purchases
+                        .recent(tick, &features)
+                        .map(|seen| if seen { r.fee } else { 0 });
+                }
+            }
+            let terms = budget::Terms { premium, surcharge };
             let (decision, prediction, confidence) = if i == 5 {
-                budget::decide(&self.old.net, c, failure.drift, prices, premium, cash, read)
+                budget::decide(&self.old.net, c, failure.drift, prices, terms, cash, read)
             } else {
                 let history = [a, b, d, a * a, b * b, d * d];
-                budget::decide(&self.net, c, history, prices, premium, cash, read)
+                budget::decide(&self.net, c, history, prices, terms, cash, read)
             };
+            if i == 6 {
+                accounts
+                    .purchases
+                    .record(tick, &c.features([None; 3]), &decision.path);
+            }
             let [obs, cross, test] = decision.evidence;
             let actions = failure.incident.continuation(
                 w,
@@ -190,11 +219,21 @@ impl Study {
             reset: choose(3, s.reset),
             greedy: choose(4, s.adaptive),
             drift: choose(5, s.reset),
+            selective: rule.map(|_| choose(6, s.adaptive)),
+            scaled: rule.map(|_| choose(7, s.adaptive)),
         }
     }
 }
 
 pub(crate) fn evaluate(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    study(out, seed, streams, None)
+}
+
+pub(crate) fn repeat(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    study(out, seed, streams, Some(Rule::load()?))
+}
+
+fn study(out: &mut impl Write, seed: u32, streams: u32, rule: Option<Rule>) -> Result<()> {
     let study = Study::load()?;
     let filter = &study.old.net.observer;
     for stream in 0..streams {
@@ -224,7 +263,9 @@ pub(crate) fn evaluate(out: &mut impl Write, seed: u32, streams: u32) -> Result<
                     drift,
                     future_devices: 179 - tick,
                 };
-                let runs = accounts.each_mut().map(|a| study.run(a, &failure));
+                let runs = accounts
+                    .each_mut()
+                    .map(|a| study.run(a, &failure, rule.as_ref()));
                 (Some(runs), Some(record(&w, &study.controller, &e, c)))
             };
             serde_json::to_writer(

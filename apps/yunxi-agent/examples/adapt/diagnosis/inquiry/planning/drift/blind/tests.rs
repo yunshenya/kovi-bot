@@ -128,3 +128,91 @@ fn every_stream_restarts_history_and_independent_wallets_before_the_first_receip
     assert!(rows.next().is_none());
     assert_eq!(distinct, [true; 5]);
 }
+
+#[test]
+fn repeat_penalty_changes_selection_without_billing_or_sharing_purchases() {
+    let study = Study::load().unwrap();
+    let rule = Rule::load().unwrap();
+    let mut output = vec![];
+    repeat(&mut output, 53, 2).unwrap();
+    let mut rows = serde_json::Deserializer::from_slice(&output).into_iter::<Value>();
+    let mut changed = false;
+    let mut paid_repeat = false;
+    for _ in 0..2 {
+        let mut wallets = [[600; 3], [1200; 3], [600; 3]];
+        let mut prior: [Vec<(u32, [bool; 3], usize)>; 3] = Default::default();
+        for tick in 0..180 {
+            let row = rows.next().unwrap().unwrap();
+            if row["passed"] == true {
+                continue;
+            }
+            let [a, b, c]: [f64; 3] =
+                serde_json::from_value(row["snapshot"]["adaptive"].clone()).unwrap();
+            let state = [a, b, c, a * a, b * b, c * c];
+            let x: [[f64; 32]; 7] = serde_json::from_value(row["x"].clone()).unwrap();
+            let key = std::array::from_fn(|i| x[0][i + 3] == 1.);
+            for (j, prices) in [PRICES[2], PRICES[2], PRICES[0]].into_iter().enumerate() {
+                let run = &row["runs"][j];
+                for (k, name) in ["adaptive", "scaled", "selective"].into_iter().enumerate() {
+                    let paid = &run[name];
+                    let account = &mut wallets[j][k];
+                    assert_eq!(paid["before"], *account);
+                    let rate = study
+                        .net
+                        .observer
+                        .budget
+                        .premium(prices, 179 - tick, *account);
+                    let rate =
+                        u32::from(rate) * if k == 0 { 100 } else { u32::from(rule.scale) } / 100;
+                    assert_eq!(paid["premium"], rate);
+                    let mut path = Vec::new();
+                    let mut mask = 0;
+                    for _ in 0..2 {
+                        let gains =
+                            study
+                                .net
+                                .values(&x[mask], &state, (mask == 0).then_some(prices));
+                        let mut best = 0.;
+                        let mut pick = None;
+                        for (i, price) in prices.into_iter().enumerate() {
+                            if mask & (1 << i) != 0 || price > *account {
+                                continue;
+                            }
+                            let recent = k == 2
+                                && prior[j].iter().any(|&(at, bits, channel)| {
+                                    channel == i && key == bits && (1..=5).contains(&(tick - at))
+                                });
+                            let fee = if recent {
+                                f64::from(rule.fee) / 100.
+                            } else {
+                                0.
+                            };
+                            let net =
+                                gains[i] - f64::from(price) * f64::from(100 + rate) / 10000. - fee;
+                            if net > best + 1e-12 {
+                                best = net;
+                                pick = Some((i, recent));
+                            }
+                        }
+                        let Some((i, recent)) = pick else { break };
+                        paid_repeat |= recent;
+                        *account -= prices[i];
+                        mask |= 1 << i;
+                        path.push(i);
+                        if k == 2 {
+                            prior[j].push((tick, key, i));
+                        }
+                    }
+                    assert_eq!(paid["path"], serialized(&path));
+                    assert_eq!(paid["after"], *account);
+                    assert_eq!(paid["actions"], row["branches"][mask]["actions"]);
+                    let (cause, confidence) = study.net.diagnosis(&x[mask], &state);
+                    assert_eq!(paid["prediction"], cause);
+                    assert!((paid["confidence"].as_f64().unwrap() - confidence).abs() < 1e-10);
+                }
+                changed |= run["scaled"]["path"] != run["selective"]["path"];
+            }
+        }
+    }
+    assert!(changed && paid_repeat);
+}

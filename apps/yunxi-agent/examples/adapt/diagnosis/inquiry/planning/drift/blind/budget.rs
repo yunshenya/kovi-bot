@@ -58,24 +58,32 @@ fn best(
     choice
 }
 
+pub(super) struct Terms {
+    pub(super) premium: u16,
+    pub(super) surcharge: [u16; 3],
+}
+
 pub(super) fn decide<O>(
     net: &Adaptive<O>,
     context: &Context,
     history: [f64; 6],
     prices: Prices,
-    premium: u16,
+    terms: Terms,
     cash: &mut u16,
     mut read: impl FnMut(usize) -> u8,
 ) -> (Decision, u8, f64) {
     let mut evidence = [None; 3];
     let mut path = Vec::new();
     for step in 0..2 {
-        let gains = net.values(
+        let mut gains = net.values(
             &context.features(evidence),
             &history,
             (step == 0).then_some(prices),
         );
-        let Some(channel) = best(gains, prices, premium, *cash, evidence) else {
+        for (v, fee) in gains.iter_mut().zip(terms.surcharge) {
+            *v -= f64::from(fee) / 100.;
+        }
+        let Some(channel) = best(gains, prices, terms.premium, *cash, evidence) else {
             break;
         };
         *cash -= prices[channel];
@@ -212,11 +220,21 @@ mod tests {
             let mut cash = initial;
             let mut reads = Vec::new();
             let readings = [3, cross, 0];
-            let (choice, prediction, confidence) =
-                decide(&net, &c, [0.; 6], PRICES[2], fee, &mut cash, |i| {
+            let (choice, prediction, confidence) = decide(
+                &net,
+                &c,
+                [0.; 6],
+                PRICES[2],
+                Terms {
+                    premium: fee,
+                    surcharge: [0; 3],
+                },
+                &mut cash,
+                |i| {
                     reads.push(i as u8);
                     readings[i]
-                });
+                },
+            );
             assert_eq!(reads, expected);
             assert_eq!(choice.path, expected);
             assert_eq!(cash, left);

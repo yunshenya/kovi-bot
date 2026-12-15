@@ -11,11 +11,13 @@ from return_data import FAMILIES
 ROOT = Path(__file__).resolve().parent / "blind"
 FIT = {40103: 320, 40109: 192, 40113: 160, 40119: 64, 40123: 96}
 TEST = (411071, 419083)
+RETEST = (431033, 439063)
 N = 128
 CONDITIONS = dict(costly=(PRICES["costly"], 600), larger=(PRICES["costly"], 1200),
                   standard=(PRICES["standard"], 600))
 STATES = ("adaptive", "local", "slow", "reset")
 POLICIES = (*STATES, "greedy", "drift")
+EXTENDED = ("selective", "scaled", *POLICIES)
 
 
 def segments(rows):
@@ -56,9 +58,12 @@ def validate(rows, seed, stream, held, compact):
         previous = b
 
 
-def population(exe, seed, count, *, held=False):
+def population(exe, seed, count, *, held=False, repeat=False):
     compact = not held and seed == 40103
     mode = "blind-test" if held else "blind-receipts" if compact else "blind-fit"
+    if repeat:
+        check(held, "repeat control only for evaluation")
+        mode = "blind-repeat"
     raw = subprocess.check_output([exe, mode, str(seed), str(count)])
     lines = raw.splitlines()
     check(len(lines) == count*180, "truncated sequence")

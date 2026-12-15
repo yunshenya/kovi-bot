@@ -47,7 +47,8 @@ def main():
                       "test_drift_filter", "test_drift_train", "test_drift_metrics",
                       "test_drift_review", "test_drift_recovery", "test_return_train",
                       "test_return_metrics", "test_confirm_train", "test_blind_train",
-                      "test_blind_metrics", "test_blind_budget", "test_blind_evaluate"):
+                      "test_blind_metrics", "test_blind_budget", "test_blind_evaluate",
+                      "test_blind_repeat_train"):
             run(trainer, "-B", ROOT / f"training/inquiry/{suite}.py", "-v")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",
