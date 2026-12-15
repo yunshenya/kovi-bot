@@ -1,0 +1,114 @@
+{
+  "audit": [
+    {
+      "failures": {
+        "calibration": 1027,
+        "train": 6157,
+        "validation": 1497
+      },
+      "seed": 1351,
+      "sha256": "92dd9b3f400f6f26b5c6462a6e751483f543c9cac4be6c5ac7334c2a4f1517ed",
+      "worlds": {
+        "calibration": 2000,
+        "train": 12000,
+        "validation": 3000
+      }
+    },
+    {
+      "failures": {
+        "calibration": 1050,
+        "train": 6096,
+        "validation": 1599
+      },
+      "seed": 2183,
+      "sha256": "b5230d3ca7be5848d4ea4a22923613b9fa91375fc909bb4a3c61cb1b6a87dd4a",
+      "worlds": {
+        "calibration": 2000,
+        "train": 12000,
+        "validation": 3000
+      }
+    }
+  ],
+  "batch": 256,
+  "calibration": {
+    "accepted": 781,
+    "correct": 670,
+    "worlds": 1050
+  },
+  "cause": {
+    "runs": [
+      {
+        "epoch": 14,
+        "epochs": 21,
+        "seed": 17,
+        "validation": 0.8907737277281733
+      },
+      {
+        "epoch": 8,
+        "epochs": 15,
+        "seed": 43,
+        "validation": 0.8938068768657956
+      },
+      {
+        "epoch": 23,
+        "epochs": 30,
+        "seed": 97,
+        "validation": 0.8912948426273871
+      }
+    ],
+    "selected": {
+      "epoch": 14,
+      "epochs": 21,
+      "seed": 17,
+      "validation": 0.8907737277281733
+    }
+  },
+  "clip": 1.0,
+  "dataset": "2d1ba359d40f9f5fbdba9fedb457f3514e6dbf8364ab1ff145d36b908fa33a8d",
+  "epochs": 48,
+  "gain": {
+    "runs": [
+      {
+        "epoch": 9,
+        "epochs": 16,
+        "seed": 17,
+        "validation": 0.45875752937582864
+      },
+      {
+        "epoch": 18,
+        "epochs": 25,
+        "seed": 43,
+        "validation": 0.45830482422744384
+      },
+      {
+        "epoch": 21,
+        "epochs": 28,
+        "seed": 97,
+        "validation": 0.45813118864595415
+      }
+    ],
+    "selected": {
+      "epoch": 21,
+      "epochs": 28,
+      "seed": 97,
+      "validation": 0.45813118864595415
+    }
+  },
+  "lr": 0.004,
+  "model": "b76824a6973482f66940934f5bca445a4cdff8a7444b3ef079d9bc66fda99c08",
+  "optimizer": "AdamW",
+  "patience": 7,
+  "temperature": 0.95,
+  "threshold": 0.5,
+  "torch": "2.14.0",
+  "train_hits": [
+    18168,
+    18371,
+    21101,
+    21099,
+    18432,
+    18655,
+    21559
+  ],
+  "weight_decay": 0.001
+}

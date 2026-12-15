@@ -142,9 +142,7 @@ fn evaluate(id: u64, split: &'static str, w: &World, model: &Model) -> Evaluatio
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mode = args
-        .next()
-        .ok_or("expected fit|test|diagnose-fit|diagnose-test")?;
+    let mode = args.next().ok_or("missing mode")?;
     let seed = args.next().ok_or("missing seed")?.parse()?;
     let blocks = args.next().ok_or("missing blocks")?.parse()?;
     if !(1..=1000).contains(&blocks) || args.next().is_some() {
@@ -152,6 +150,12 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "inquire-test" | "inquire-diverse-test" => {
+            diagnosis::inquiry::evaluate(&mut out, seed, blocks, mode == "inquire-diverse-test")?
+        }
+        "inquire-fit" | "inquire-diverse-fit" => {
+            diagnosis::inquiry::generate(&mut out, seed, blocks, mode == "inquire-diverse-fit")?
+        }
         "diagnose-fit" => diagnosis::generate(&mut out, seed, blocks)?,
         "diagnose-test" => diagnosis::evaluate(&mut out, seed, blocks)?,
         "fit" => {
@@ -168,7 +172,11 @@ fn main() -> Result<()> {
                 writeln!(out)?;
             }
         }
-        _ => return Err("expected fit|test|diagnose-fit|diagnose-test".into()),
+        _ => {
+            return Err(
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test".into(),
+            );
+        }
     }
     out.flush()?;
     Ok(())

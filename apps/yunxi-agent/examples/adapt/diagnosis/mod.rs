@@ -1,5 +1,6 @@
 //! Incident attribution by paired interventions on a frozen T25 controller.
 //! The diagnostic network consumes only the recorded, pre-treatment features.
+pub(super) mod inquiry;
 mod network;
 mod simulation;
 use super::policy::best;

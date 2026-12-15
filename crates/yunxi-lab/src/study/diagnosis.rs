@@ -133,6 +133,28 @@ impl World {
         }
     }
 
+    /// Training augmentation only. Keep every draw of the ordinary world
+    /// except the installed mapping in half of the two-way swap cases.
+    pub fn diverse(id: u64) -> Self {
+        let mut world = Self::new(id, false);
+        let family = match world.family {
+            "swap" => "ring",
+            "both" => "ring_jam",
+            _ => return world,
+        };
+        let mut rng = Draw(id ^ 0x7a4c_50db_0971_13ef);
+        if rng.chance(0.5) {
+            world.family = family;
+            world.current = world.original;
+            // Sattolo's algorithm draws one of the six four-cycles.
+            // Excluding i from the draw rules out fixed points and disjoint swaps.
+            for i in (1..world.current.len()).rev() {
+                world.current.swap(i, rng.index(i));
+            }
+        }
+        world
+    }
+
     /// Evaluation stratum only. Attribution is scored by replaying actions.
     pub fn family(&self) -> &'static str {
         self.family
@@ -276,6 +298,58 @@ mod tests {
             near(n, 384 * if shift { 3 } else { 20 }, rate);
             near(incident, n, 0.4);
             near(future, n * FUTURE as u32, if shift { 0.5 } else { 0.3 });
+        }
+    }
+
+    #[test]
+    fn diverse_alters_only_half_the_swaps_with_single_four_cycles() {
+        let mut counts = [[0; 2]; 2];
+        let mut cycles = BTreeMap::new();
+        for id in 0..16384 {
+            let ordinary = World::new(id, false);
+            let augmented = World::diverse(id);
+            assert_eq!(augmented.original, ordinary.original);
+            assert_eq!(augmented.gap, ordinary.gap);
+            assert_eq!(augmented.repeats, ordinary.repeats);
+            for (a, b) in augmented.frames.iter().zip(&ordinary.frames) {
+                assert_eq!(
+                    (a.target, a.raw, a.stuck, a.secondary, a.reread),
+                    (b.target, b.raw, b.stuck, b.secondary, b.reread)
+                );
+            }
+            for t in 0..PAST {
+                assert_eq!(augmented.truth(t), ordinary.truth(t));
+            }
+            let changed = augmented.current != ordinary.current;
+            if let Some(i) = ["swap", "both"].iter().position(|&f| ordinary.family == f) {
+                counts[i][0] += 1;
+                counts[i][1] += u32::from(changed);
+            }
+            if !changed {
+                assert_eq!(augmented.family, ordinary.family);
+                continue;
+            }
+            assert!(matches!(
+                (ordinary.family, augmented.family),
+                ("swap", "ring") | ("both", "ring_jam")
+            ));
+            // Four changed outputs alone would also admit two disjoint swaps.
+            let next = augmented
+                .current
+                .map(|r| ordinary.original.iter().position(|&old| r == old).unwrap());
+            let mut i = 0;
+            for step in 1..=4 {
+                i = next[i];
+                assert_eq!(i == 0, step == 4);
+            }
+            *cycles.entry(next).or_default() += 1;
+        }
+        for [total, changed] in counts {
+            near(changed, total, 0.5);
+        }
+        assert_eq!(cycles.len(), 6);
+        for n in cycles.values() {
+            near(*n, counts[0][1] + counts[1][1], 1. / 6.);
         }
     }
 

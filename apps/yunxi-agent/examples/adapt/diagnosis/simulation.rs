@@ -1,5 +1,6 @@
 //! Reuse the frozen primary estimator. Only the recorder can choose a repair
 //! mask for a counterfactual replay of the failed command.
+mod continuation;
 mod retry;
 use super::super::{
     belief::Belief,
@@ -143,6 +144,12 @@ pub(super) struct Branch {
 
 impl Incident {
     pub(super) fn new(w: &World, model: &Model) -> Self {
+        let mut incident = Self::begin(w, model);
+        incident.repeats = (!incident.passed()).then(|| w.repeats());
+        incident
+    }
+
+    pub(super) fn begin(w: &World, model: &Model) -> Self {
         let original = w.original();
         let mut prior = Controller::new(original);
         for t in 0..PAST {
@@ -167,7 +174,41 @@ impl Incident {
             proposal,
             predicted,
             outcome,
-            repeats: (!outcome.passed).then(|| w.repeats()),
+            repeats: None,
+        }
+    }
+
+    pub(super) fn context(&self, original: [u8; 4]) -> super::inquiry::Context {
+        assert!(self.repeats.is_none() && !self.passed());
+        let last = self.prior_log.last().expect("warm history");
+        let mut belief = self.prior.belief.clone();
+        belief.set_state(self.proposal.state);
+        belief.feedback(self.initial(), self.outcome);
+        let owner = original
+            .iter()
+            .position(|&r| r == self.outcome.relay)
+            .unwrap() as u8;
+        // Test the other command implicated by a swap. When the old mapping
+        // still agrees, test the command we would otherwise try next.
+        let test = if owner == self.initial() {
+            best(&belief.actions()) as u8
+        } else {
+            owner
+        };
+        super::inquiry::Context {
+            original,
+            test,
+            initial: self.initial(),
+            emitted: self.outcome.relay,
+            raw: self.signal.value,
+            quality: self.signal.quality,
+            confidence: self.proposal.confidence,
+            state: self.proposal.state,
+            expired: self.prior.history.is_empty(),
+            last: last.outcome.relay,
+            last_raw: last.signal.value,
+            last_pass: last.outcome.passed,
+            successes: self.prior_log.iter().filter(|e| e.outcome.passed).count() as u8,
         }
     }
 
