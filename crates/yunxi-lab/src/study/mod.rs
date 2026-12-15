@@ -1,5 +1,6 @@
 //! Independent synthetic experiments. Split whole worlds before expanding them
 //! to message windows, candidate routes or paired counterfactual outcomes.
+pub mod adaptation;
 mod arrivals;
 mod practice;
 pub mod recall;

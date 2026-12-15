@@ -1,0 +1,61 @@
+{
+  "audit": {
+    "blocks": 384,
+    "families": {
+      "calibration": {
+        "burst": 190,
+        "rewire": 209,
+        "stable": 189,
+        "switch": 180
+      },
+      "train": {
+        "burst": 1139,
+        "rewire": 1193,
+        "stable": 1146,
+        "switch": 1130
+      },
+      "validation": {
+        "burst": 319,
+        "rewire": 278,
+        "stable": 263,
+        "switch": 292
+      }
+    },
+    "seed": 314,
+    "sha256": "fae626f909d01eca9e59b902907288218b666958ecdedd77b7d14ea79650ced9"
+  },
+  "batch_size": 512,
+  "calibration_brier": 0.06744955779635464,
+  "clip": 1.0,
+  "lr": 0.004,
+  "max_epochs": 20,
+  "model": "924102f4e91700b2b7edbe8995b3ae8dadd49afeaff846c8e3cb1ef978f6f58a",
+  "optimizer": "AdamW",
+  "parameters": 369,
+  "patience": 4,
+  "runs": {
+    "17": {
+      "best_epoch": 20,
+      "epochs": 20,
+      "seed": 17,
+      "validation_nll": 0.15150104598237155
+    },
+    "43": {
+      "best_epoch": 8,
+      "epochs": 12,
+      "seed": 43,
+      "validation_nll": 0.15134814275562336
+    },
+    "97": {
+      "best_epoch": 19,
+      "epochs": 20,
+      "seed": 97,
+      "validation_nll": 0.15082664221426642
+    }
+  },
+  "selected": 97,
+  "temperature": 0.95,
+  "torch": "2.14.0",
+  "uncalibrated_brier": 0.06749305860745136,
+  "weight_decay": 0.0001
+}

@@ -17,16 +17,19 @@ def run(*args, cwd=ROOT):
 def main():
     run(sys.executable, "-B", EVALUATION / "t02.py", "--self-test")
     run("cargo", "build", "-p", "yunxi-agent", "--locked", "--bin", "yunxi-agent",
-        "--example", "recall_data", "--example", "recall")
+        "--example", "recall_data", "--example", "recall", "--example", "adapt")
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"))
     agent = Path(metadata["target_directory"]) / "debug" / "yunxi-agent"
     run(sys.executable, "-B", ROOT / "training/study/replay.py", agent)
     run(sys.executable, "-B", ROOT / "training/recall/replay.py", agent.parent / "examples")
+    run(sys.executable, "-B", ROOT / "training/adapt/replay.py", agent.parent / "examples" / "adapt")
     trainer = ROOT / ".venv-training/bin/python"
     if trainer.is_file():
         run(trainer, "-B", ROOT / "training/study/test_heads.py", "-v")
         run(trainer, "-B", ROOT / "training/study/test_temporal.py", "-v")
         run(trainer, "-B", ROOT / "training/recall/test_recall.py", "-v")
+        run(trainer, "-B", ROOT / "training/adapt/test_state.py", "-v")
+        run(trainer, "-B", ROOT / "training/adapt/test_metrics.py", "-v")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",
                                 "--export", "study", cwd=work))
