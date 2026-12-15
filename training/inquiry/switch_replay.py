@@ -58,7 +58,7 @@ def accounts_for(names):
 def verify_wallets(r, i, accounts, values, old, horizon, scale=None):
     verify_runs(r, values, [p for p, _ in CONDITIONS.values()])
     r["states"] = {name: p+[v*v for v in p] for name, p in values.items()}
-    for run, wallet in zip(r["runs"], accounts, strict=True):
+    for run, wallet, (_, limit) in zip(r["runs"], accounts, CONDITIONS.values(), strict=True):
         check(set(run) == {"prices", *values} and values.keys() == wallet.keys(), "unexpected switch trial")
         for name in values:
             c, prices, cash = run[name], run["prices"], wallet[name]
@@ -66,7 +66,7 @@ def verify_wallets(r, i, accounts, values, old, horizon, scale=None):
             rate = horizon_replay.reserve("tempo" if prior else "horizon",
                                           old["tempo"] if prior else horizon, prices, 179-i, cash)
             if scale is not None:
-                rate = rate*scale(name, prices)//100
+                rate = rate*scale(name, prices, limit, cash)//100
             check(all(type(c[k]) is int for k in ("premium", "before", "after"))
                   and c["premium"] == rate and c["before"] == cash, "wrong switch reserve or wallet")
             wallet[name] -= sum(prices[k] for k in c["path"])

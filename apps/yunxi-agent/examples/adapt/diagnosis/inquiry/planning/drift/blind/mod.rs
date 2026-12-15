@@ -90,6 +90,8 @@ mod speed;
 mod switch_trial;
 mod tempo;
 mod threshold;
+mod trust;
+mod trust_trial;
 use repeat::{Purchases, Rule};
 
 use super::{Adaptive, Choice, Context, Decision, History as Drift, PRICES, Policies, Prices};
@@ -145,6 +147,8 @@ struct Forecast {
     switch: Option<gate::Forecast>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revise: Option<revise::Forecast>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust: Option<trust::Forecast>,
 }
 
 #[derive(Serialize)]
@@ -158,6 +162,7 @@ enum Comparison {
     Switch(switch_trial::Run),
     Revise(revise_trial::Run),
     Calibration(revise_trial::Recheck),
+    Trust(trust_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -177,6 +182,7 @@ struct Wallet {
 
 struct Accounts {
     prices: Prices,
+    limit: u16,
     wallets: [Wallet; 8],
 }
 
@@ -188,6 +194,7 @@ impl Accounts {
         };
         Self {
             prices,
+            limit,
             wallets: [wallet; 8],
         }
     }
@@ -384,6 +391,7 @@ enum Trial<'a> {
     Recheck(&'a Schedule),
     Switch(&'a gate::Gate),
     Revise(&'a gate::Gate, &'a revise::Model, revise_trial::Mode),
+    Trust(&'a gate::Gate, &'a revise::Model, &'a trust::Model),
 }
 
 enum Design<'a> {
@@ -452,6 +460,20 @@ fn revision(out: &mut impl Write, seed: u32, streams: u32, mode: revise_trial::M
     )
 }
 
+pub(crate) fn trust(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    let revision = revise::Model::load()?;
+    trial(
+        out,
+        seed,
+        streams,
+        Trial::Trust(
+            &gate::Gate::load()?,
+            &revision,
+            &trust::Model::load(&revision)?,
+        ),
+    )
+}
+
 fn trial(out: &mut impl Write, seed: u32, streams: u32, trial: Trial<'_>) -> Result<()> {
     study(
         out,
@@ -468,19 +490,25 @@ fn trial(out: &mut impl Write, seed: u32, streams: u32, trial: Trial<'_>) -> Res
 fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> Result<()> {
     let study = Study::load()?;
     let filter = &study.old.net.observer;
-    let (recheck, gate, revision) = match design {
-        Design::Tempo(_, _, Some((_, Trial::Recheck(s)))) => (Some(s), None, None),
-        Design::Tempo(_, _, Some((_, Trial::Switch(g)))) => (None, Some(g), None),
-        Design::Tempo(_, _, Some((_, Trial::Revise(g, m, mode)))) => {
-            (None, Some(g), Some((m, mode)))
+    let trial = match design {
+        Design::Tempo(_, _, Some((_, trial))) => Some(trial),
+        _ => None,
+    };
+    let (recheck, gate, revision, trust_model) = match trial {
+        Some(Trial::Recheck(s)) => (Some(s), None, None, None),
+        Some(Trial::Switch(g)) => (None, Some(g), None, None),
+        Some(Trial::Revise(g, m, mode)) => (None, Some(g), Some((m, mode)), None),
+        Some(Trial::Trust(g, m, t)) => {
+            (None, Some(g), Some((m, revise_trial::Mode::Main)), Some(t))
         }
-        _ => (None, None, None),
+        _ => (None, None, None, None),
     };
     for stream in 0..streams {
         let mut history = History::default();
         let mut previous = Drift::new(filter);
         let mut switching = gate.map(|g| (g, g.initial()));
         let mut revising = revision.map(|(m, mode)| (m, m.initial(), mode));
+        let mut trusting = trust_model.map(|m| (m, m.initial()));
         let (rule, mut tracker, mut motion, mut lead) = match design {
             Design::Original => (None, None, None, None),
             Design::Repeat(r) => (Some(r), None, None, None),
@@ -526,6 +554,13 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                 }
                 _ => (None, None),
             };
+            let trust = match (&trusting, revise, horizon) {
+                (Some((m, state)), Some(prediction), Some((_, forecast))) => Some((
+                    *m,
+                    m.predict(state, prediction.adjusted, prediction.prior, forecast),
+                )),
+                _ => None,
+            };
             let (world, from_id, to_id, mix, w) = World::hidden(seed, stream, tick, true);
             let e = Incident::begin(&w, &study.controller);
             let (expected, emitted) = e.receipt();
@@ -552,7 +587,11 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                 reserve,
                                 forecast,
                             };
-                            if let Some(prediction) = revise {
+                            if let Some((prediction, (model, estimate))) = revise.zip(trust) {
+                                Comparison::Trust(
+                                    f.trust(&study, a, &failure, prediction, model, estimate),
+                                )
+                            } else if let Some(prediction) = revise {
                                 f.revise(&study, a, &failure, prediction)
                             } else if let Some(belief) = switch {
                                 Comparison::Switch(f.switch(&study, a, &failure, belief))
@@ -610,6 +649,7 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                         horizon: horizon.map(|(_, forecast)| forecast),
                         switch,
                         revise: revise.map(|p| p.adjusted),
+                        trust: trust.map(|(_, forecast)| forecast),
                     },
                     runs,
                 },
@@ -635,6 +675,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                 }
                 if let (Some((m, state, _)), Some(prediction)) = (&mut revising, revise) {
                     m.advance(state, prediction.adjusted, input);
+                }
+                if let (Some((m, state)), Some((_, estimate))) = (&mut trusting, trust) {
+                    m.advance(state, estimate, input);
                 }
                 o.speed.advance(state, input);
             }

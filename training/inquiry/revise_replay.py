@@ -50,15 +50,23 @@ def controls(old, horizon, names=NAMES):
         yield old, [("tempo", old["tempo"], "tempo")]
 
 
+def forecasts(rows, base, previous, old, horizon, gate, model):
+    state = rf.initial()
+    source = prior.forecasts(rows, base, previous, old, horizon, gate)
+    for r, (past, tempo, lead, belief, seen, gap) in zip(rows, source, strict=True):
+        output = rf.predict(model, state, tempo, lead, belief)
+        error = max(gap, compare(seen.pop("revise"), output))
+        yield past, tempo, lead, belief, output, seen, error
+        state = rf.advance(model, state, belief, symbol(r))
+
+
 def verify_stream(rows, base, previous, old, horizon, gate, model, *, recheck=False):
     accounts = prior.accounts_for(RECHECK if recheck else NAMES)
-    state, error = rf.initial(), 0.
-    source = prior.forecasts(rows, base, previous, old, horizon, gate)
-    for i, (past, tempo, lead, belief, seen, gap) in enumerate(source):
+    error = 0.
+    source = forecasts(rows, base, previous, old, horizon, gate, model)
+    for i, (past, tempo, lead, belief, output, seen, gap) in enumerate(source):
         r = rows[i]
-        output = rf.predict(model, state, tempo, lead, belief)
-        error = max(error, gap, compare(seen.pop("revise"), output), compare(seen, past))
-        state = rf.advance(model, state, belief, symbol(r))
+        error = max(error, gap, compare(seen, past))
         if r["passed"]:
             continue
         values = dict(fixed=output["p"], revise=output["p"], switch=belief["p"], horizon=lead["p"])
@@ -67,7 +75,7 @@ def verify_stream(rows, base, previous, old, horizon, gate, model, *, recheck=Fa
         else:
             values.update(blind=output["blind"], hard=output["hard"], instant=belief["instant"], tempo=tempo["p"])
 
-        def multiplier(name, prices):
+        def multiplier(name, prices, _limit, _cash):
             return rf.percent(model, values[name], prices) if name in ("revise", "raw_scaled") else 100
 
         prior.verify_wallets(r, i, accounts, values, old, horizon, multiplier)

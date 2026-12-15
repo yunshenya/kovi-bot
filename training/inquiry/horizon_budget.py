@@ -51,7 +51,8 @@ def table(offers, quote):
     return np.clip(np.floor(price+.5), 0, 4000).astype(int)
 
 
-def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAND, count=VALID, buckets=None):
+def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAND, count=VALID,
+             buckets=None, floors=None):
     """Replay every candidate in parallel, carrying each stream's cash through all 180 devices."""
     prices, limit = CONDITIONS[condition]
     unit = gcd(*prices)
@@ -60,6 +61,10 @@ def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAN
     if buckets is not None:
         check(pairs is not None and buckets.shape == (len(order),) and buckets.dtype.kind in "iu"
               and np.all((0 <= buckets) & (buckets < 2)), "invalid reserve buckets")
+    if floors is not None:
+        check(buckets is None and pairs is not None and len(floors) == len(pairs), "wrong pacing floor count")
+        floor = np.asarray(floors, dtype=int)[:, None]
+        empty = np.zeros((len(floors), 2), dtype=int)
     scales = np.array(pairs if pairs is not None else [(v, v) for v in SCALES])
     constants = () if pairs is not None else FLAT
     variants = len(scales)+len(constants)
@@ -77,6 +82,10 @@ def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAN
         cash = balance[:, ids]
         half = int(tick >= TICKS//2)
         multiplier = scales[:, half, None] if buckets is None else scales[:, buckets[rows]]
+        if floors is not None:
+            behind = cash*TICKS < limit*(TICKS-tick)
+            multiplier = np.where(behind, np.maximum(multiplier, floor), multiplier)
+            empty[:, half] += (cash < min(prices)).sum(axis=1)
         rates = reserve[TICKS-1-tick, cash[:len(scales)]//unit]*multiplier//100
         hurdle = np.concatenate((rates, flat[:, ids]))
         threshold = (100+hurdle[..., None])*costs[:3]/10000
@@ -104,7 +113,11 @@ def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAN
             [v.sum(1) for v in (net, delta[..., 1], spent, path != 0)], axis=1)
     check(np.all(balance >= 0) and np.array_equal(totals[:, :, 2].sum(1), (limit-balance).sum(1)),
           "invalid budget ledger")
-    return [{half: dict(zip(("net", "future", "spent", "paid"), values, strict=True))
+    columns = ("net", "future", "spent", "paid")
+    if floors is not None:
+        totals = np.concatenate([totals, empty[..., None]], axis=2)
+        columns = (*columns, "empty")
+    return [{half: dict(zip(columns, values, strict=True))
              for half, values in zip(("first", "late"), trial, strict=True)}
             for trial in totals.tolist()]
 

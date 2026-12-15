@@ -32,13 +32,13 @@ pub(super) struct Model {
     dataset: String,
     source: String,
     net: Box<Head<3>>,
-    emission: [[f64; 12]; 3],
+    pub(super) emission: [[f64; 12]; 3],
     temperature: f64,
     costly: [u16; 2],
     standard: [u16; 2],
 }
 
-fn softmax(logits: Triple, temperature: f64) -> Triple {
+pub(super) fn softmax(logits: Triple, temperature: f64) -> Triple {
     let peak = logits[gate::argmax(logits)];
     gate::normalize(logits.map(|v| ((v - peak) / temperature).exp()))
 }
@@ -143,16 +143,20 @@ impl Model {
     }
 
     pub(super) fn raw_percent(&self, f: Forecast, prices: Prices) -> u16 {
-        self.percent(Forecast { p: f.raw, ..f }, prices)
+        self.percent_for(f.raw, prices)
     }
 
     pub(super) fn percent(&self, f: Forecast, prices: Prices) -> u16 {
+        self.percent_for(f.p, prices)
+    }
+
+    pub(super) fn percent_for(&self, p: Triple, prices: Prices) -> u16 {
         let pair = if prices == PRICES[0] {
             self.standard
         } else {
             self.costly
         };
-        pair[usize::from(f.p[gate::argmax(f.p)] >= 0.8)]
+        pair[usize::from(p[gate::argmax(p)] >= 0.8)]
     }
 }
 

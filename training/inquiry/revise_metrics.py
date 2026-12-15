@@ -77,10 +77,10 @@ def calibration(p, truth, weights, names=TRACKERS):
     return dict(ticks=ticks, high_threshold=HIGH, log_floor=FLOOR, policies=policies, paired=paired)
 
 
-def recovery(streams, correct, weights, tracking):
+def recovery(streams, correct, weights, tracking, names=TRACKERS):
     """A censored change contributes its remaining length, including at stream end."""
     kinds = ("abrupt", "gradual")
-    counts = {k: np.zeros((len(streams), len(TRACKERS), len(COLUMNS)), dtype=int) for k in kinds}
+    counts = {k: np.zeros((len(streams), len(names), len(COLUMNS)), dtype=int) for k in kinds}
     sizes = {k: np.zeros(len(streams), dtype=int) for k in kinds}
     for i, rows in enumerate(streams):
         for phase in segments(rows)[1:]:
@@ -94,12 +94,12 @@ def recovery(streams, correct, weights, tracking):
                 counts[kind][i, j] += timing(tuple(hits))
     result = {}
     for k in kinds:
-        rates = paired_rates(TRACKERS, COLUMNS, counts[k], sizes[k], weights)
+        rates = paired_rates(names, COLUMNS, counts[k], sizes[k], weights)
         if rates:
             check(tracking[k]["changes"] == sizes[k].sum() and all(
                 rates["policies"][n]["third"] == tracking[k]["policies"][n]["delay"]
                 and rates["policies"][n]["no_streak_count"] == tracking[k]["policies"][n]["censored"]
-                for n in TRACKERS), "inconsistent recovery")
+                for n in names), "inconsistent recovery")
         result[k] = dict(changes=int(sizes[k].sum()), **rates) if rates else None
     return result
 
