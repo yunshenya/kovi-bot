@@ -25,11 +25,12 @@ def main():
     run(sys.executable, "-B", ROOT / "training/adapt/replay.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/diagnosis/replay.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/inquiry/replay.py", agent.parent / "examples" / "adapt")
-    for replay in ("plan_replay", "guard_replay", "drift_replay", "return_replay"):
+    for replay in ("plan_replay", "guard_replay", "drift_replay", "return_replay", "blind_replay"):
         run(sys.executable, "-B", ROOT / f"training/inquiry/{replay}.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_audit.py", "-v")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_guard_train.py", "-v")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_return_data.py", "-v")
+    run(sys.executable, "-B", ROOT / "training/inquiry/test_blind_data.py", "-v")
     trainer = ROOT / ".venv-training/bin/python"
     if trainer.is_file():
         run(trainer, "-B", ROOT / "training/study/test_heads.py", "-v")
@@ -45,7 +46,8 @@ def main():
         for suite in ("test_plan_train", "test_calibration", "test_plan_evaluate",
                       "test_drift_filter", "test_drift_train", "test_drift_metrics",
                       "test_drift_review", "test_drift_recovery", "test_return_train",
-                      "test_return_metrics", "test_confirm_train"):
+                      "test_return_metrics", "test_confirm_train", "test_blind_train",
+                      "test_blind_metrics", "test_blind_budget", "test_blind_evaluate"):
             run(trainer, "-B", ROOT / f"training/inquiry/{suite}.py", "-v")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",

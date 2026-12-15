@@ -38,8 +38,8 @@ def states(snapshot, prior):
     return dict(dynamic=b+local, reset=prior["belief"]+prior["local"], no_local=b+prior["local"])
 
 
-def verify_runs(r, policies):
-    for prices, run in zip(QUOTES.values(), r["runs"], strict=True):
+def verify_runs(r, policies, quotes=QUOTES.values()):
+    for prices, run in zip(quotes, r["runs"], strict=True):
         check(run["prices"] == prices, "quote mismatch")
         for name in policies:
             c = run[name]

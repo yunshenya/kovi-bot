@@ -259,15 +259,61 @@ impl World {
         } else {
             1.
         };
-        let base = namespace | (u64::from(stream * 180 + tick) << 14) | (u64::from(held) << 13);
+        let (id, world) = Self::sample_regime(seed, stream * 180 + tick, held, from, to, mix);
+        (id, sites[ROUTE[visit]], phase, from, to, mix, world)
+    }
+
+    /// Unannounced changes on a continuous stream. Only the recorder sees
+    /// the identifier, previous regime, destination and mixture probability.
+    pub fn hidden(seed: u32, stream: u32, tick: u32, held: bool) -> (u64, u8, u8, f64, Self) {
+        assert!(stream < 1_000 && tick < 180);
+        let kind = stream % 4;
+        let (shortest, longest) = match (kind, held) {
+            (0, _) => (180, 180),
+            (1, true) => (15, 32),
+            (2, true) => (8, 18),
+            (2, false) => (11, 21),
+            (3, true) => (18, 34),
+            _ => (22, 38),
+        };
+        // Separate clocks and destinations from device draws. Reconstruct
+        // the prefix so random access gives the same result as streaming.
+        let key = (u64::from(seed) << 32) | u64::from(stream);
+        let mut clock = Draw(key ^ 0xf32b_2427_0899_7ac5);
+        let mut rules = Draw(key ^ 0x162f_56a2_8deb_7fab);
+        let mut to = rules.index(3) as u8;
+        let mut from = to;
+        let mut elapsed = tick;
+        let mut gradual = false;
+        loop {
+            let length = shortest + clock.index(longest - shortest + 1);
+            if elapsed < length as u32 {
+                break;
+            }
+            elapsed -= length as u32;
+            from = to;
+            to = (from + 1 + rules.index(2) as u8) % 3;
+            gradual = kind == 3 && !gradual;
+        }
+        let mix = if gradual {
+            let last = if held { 15 } else { 11 };
+            f64::from(elapsed.min(last)) / f64::from(last)
+        } else {
+            1.
+        };
+        let (id, world) = Self::sample_regime(seed, stream * 180 + tick, held, from, to, mix);
+        (id, from, to, mix, world)
+    }
+
+    fn sample_regime(seed: u32, event: u32, held: bool, from: u8, to: u8, mix: f64) -> (u64, Self) {
+        let base = (u64::from(seed) << 32) | (u64::from(event) << 14) | (u64::from(held) << 13);
         let regime = if Draw(base ^ 0xedb4_af94_3d23_c296).chance(mix) {
             to
         } else {
             from
         };
         let kind = ["stable", "sensor", "mapping"][usize::from(regime)];
-        let (id, world) = Self::sample_device(base, kind, held);
-        (id, sites[ROUTE[visit]], phase, from, to, mix, world)
+        Self::sample_device(base, kind, held)
     }
 
     // Reserve disjoint candidate IDs for each event and each split.
@@ -411,6 +457,98 @@ mod tests {
 
     fn near(hit: u32, total: u32, rate: f64) {
         assert!((f64::from(hit) / f64::from(total) - rate).abs() < 0.04);
+    }
+
+    #[test]
+    fn hidden_changes_have_no_fixed_clock_or_destination() {
+        let seeds: BTreeSet<_> = (0..32).map(|s| World::hidden(s, 0, 0, false).2).collect();
+        assert_eq!(seeds.len(), 3);
+        let practice = [(180, 180), (22, 38), (11, 21), (22, 38)];
+        let transfer = [(180, 180), (15, 32), (8, 18), (18, 34)];
+        for (held, limits, last) in [(false, practice, 11), (true, transfer, 15)] {
+            for (kind, (min, max)) in limits.into_iter().enumerate() {
+                let mut lengths = BTreeSet::new();
+                let mut transitions = BTreeSet::new();
+                let mut initial = BTreeSet::new();
+                for stream in (872 + kind as u32..1_000).step_by(4) {
+                    let mut start = 0;
+                    let mut segment = 0;
+                    let mut current = (0, 0);
+                    for tick in 0..180 {
+                        let (id, from, to, mix, w) = World::hidden(u32::MAX, stream, tick, held);
+                        assert_eq!(id >> 32, u64::from(u32::MAX));
+                        assert_eq!(id as u32 >> 13, (stream * 180 + tick) * 2 + u32::from(held));
+                        assert!(to < 3);
+                        if tick == 0 {
+                            assert_eq!(from, to);
+                            initial.insert(to);
+                        } else if (from, to) != current {
+                            assert_eq!(from, current.1);
+                            assert_ne!(from, to);
+                            transitions.insert((from, to));
+                            lengths.insert(tick - start);
+                            start = tick;
+                            segment += 1;
+                        }
+                        current = (from, to);
+                        let ramp = kind == 3 && segment % 2 == 1;
+                        let expected = f64::from((tick - start).min(last)) / f64::from(last);
+                        assert_eq!(mix, if ramp { expected } else { 1. });
+                        if !held && mix == 1. && to == 2 {
+                            assert!(matches!(w.family, "ring" | "ring_jam" | "swap"));
+                            assert_eq!(w.truth(PAST), World::practice(id).truth(PAST));
+                        }
+                    }
+                    assert!(180 - start <= max);
+                    if kind == 0 {
+                        lengths.insert(180 - start);
+                    }
+                }
+                assert_eq!(initial.len(), 3);
+                assert_eq!(transitions.len(), if kind == 0 { 0 } else { 6 });
+                assert_eq!(lengths, (min..=max).collect());
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_devices_follow_the_mixture_even_through_short_final_segments() {
+        // In transfer a three-cycle identifies the mapping regime exactly.
+        // Check the *new* regime frequency, avoiding cancellation when
+        // mixing to and from a three-cycle with the same probability.
+        let mut bins = [[0.; 3]; 4];
+        let mut truncated = 0;
+        for stream in (3..515).step_by(4) {
+            for tick in 0..180 {
+                let (id, from, to, mix, w) = World::hidden(79, stream, tick, true);
+                let mapped = matches!(w.family, "cycle" | "combined");
+                if mix == 1. || mix == 0. {
+                    let regime = if mix == 1. { to } else { from };
+                    assert_eq!(mapped, regime == 2);
+                    if regime == 0 {
+                        assert!(matches!(w.family, "normal" | "jam" | "swap"));
+                    } else if regime == 1 {
+                        assert!(matches!(w.family, "normal" | "jam" | "both"));
+                    }
+                } else if from == 2 || to == 2 {
+                    let bin = &mut bins[(mix * 4.) as usize];
+                    bin[0] += 1.;
+                    bin[1] += mix;
+                    bin[2] += f64::from(mapped == (to == 2));
+                    truncated += usize::from(tick == 179);
+                } else {
+                    assert!(!mapped);
+                }
+                let source = World::new(id, mapped);
+                assert_eq!(w.family, source.family);
+                assert_eq!(w.truth(PAST), source.truth(PAST));
+                assert_eq!(w.repeats(), source.repeats());
+            }
+        }
+        assert!(truncated > 0);
+        for [n, expected, observed] in bins {
+            assert!(n > 500. && (observed - expected).abs() / n < 0.05);
+        }
     }
 
     #[test]

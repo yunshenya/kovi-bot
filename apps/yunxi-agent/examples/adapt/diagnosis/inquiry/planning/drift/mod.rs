@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Sequential synthetic encounters. Only the receipt from a completed encounter
 //! can change the prior used at the next device.
+pub(crate) mod blind;
 mod history;
 mod network;
 pub(crate) mod recall;
