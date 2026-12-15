@@ -59,7 +59,7 @@ def demand_curves(demand, prices, limit):
 
 
 @torch.no_grad()
-def predictions(model, scarcity, contexts, x):
+def predictions(model, scarcity, contexts, x, *, width=9):
     def ensemble(policy, width, inputs):
         outputs = [frozen(joined(h), width, inputs.shape[-1])(inputs) for h in policy["heads"]]
         return torch.stack(outputs).mean(0)
@@ -73,8 +73,8 @@ def predictions(model, scarcity, contexts, x):
     candidates = torch.tensor([[[features(c, [v]*3, 1 << i) for v in order]
                                 for i, order in enumerate(symbols(c))] for c in contexts])
     history = initial[:, None, None, 32:].expand(-1, 3, 4, -1)
-    futures = ensemble(scarcity, 9, torch.cat((candidates, history), -1))
-    return logits.softmax(-1).numpy(), ensemble(scarcity, 9, x), futures
+    futures = ensemble(scarcity, width, torch.cat((candidates, history), -1))
+    return logits.softmax(-1).numpy(), ensemble(scarcity, width, x), futures
 
 
 def plan(prices, cash, premium, after, option, prob, now, later, *, loss=None):

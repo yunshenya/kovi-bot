@@ -62,7 +62,7 @@ impl Curve {
     }
 }
 
-fn inputs(c: &Context, history: [f64; 8]) -> [f64; 16] {
+pub(super) fn inputs(c: &Context, history: [f64; 8]) -> [f64; 16] {
     let test = c.original[c.test as usize];
     let initial = c.original[c.initial as usize];
     let top = crate::policy::best(&c.state) as u8;
