@@ -27,11 +27,11 @@ def evaluate(exe, seed, models, joint, model, count=STREAMS):
     return dict(audit=audit, parity=parity, **summarize(streams))
 
 
-def validate(exe, models, joint, model, logs, info):
+def validate(exe, models, joint, model, logs, info, additional=()):
     from drift_replay import joined
     from revise_train import frozen
 
-    joint_evaluate.validate(exe, *logs, additional=(*FIT, *TEST))
+    joint_evaluate.validate(exe, *logs, additional=(*FIT, *TEST, *additional))
     heads = [frozen(joined(h), 9, 40) for h in model["heads"]]
     data = {}
     for audit in info["audit"]:

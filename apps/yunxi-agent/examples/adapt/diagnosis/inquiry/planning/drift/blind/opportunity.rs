@@ -83,7 +83,7 @@ pub(super) fn values(heads: &[Head<9, 8>; 3], x: &[f64; 32], h: &[f64; 8]) -> [f
     mean.map(|v| v / heads.len() as f64)
 }
 
-fn utility(values: [f64; 9], weight: f64) -> [f64; 3] {
+pub(super) fn utility(values: [f64; 9], weight: f64) -> [f64; 3] {
     std::array::from_fn(|i| {
         values[i] + weight * (values[i + 3] + 0.5 * values[i + 6].clamp(0., 1.))
     })

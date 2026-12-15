@@ -33,13 +33,13 @@ pub(super) struct Model {
     domain: String,
     dataset: String,
     source: String,
-    heads: Box<[Head<9, 8>; 3]>,
+    pub(super) heads: Box<[Head<9, 8>; 3]>,
     costly: Curve,
     standard: Curve,
     cutoffs: [[f64; 6]; POOLED + 1],
 }
 
-fn bucket(f: Forecast) -> usize {
+pub(super) fn bucket(f: Forecast) -> usize {
     let top = gate::argmax(f.p);
     let uncertain = f.p[top] < 0.75 || gate::argmax(f.mode) != 0;
     top + 3 * usize::from(uncertain)
@@ -109,6 +109,22 @@ impl Model {
                 .all(|row| row.is_sorted() && row.iter().all(|v| v.is_finite()))
     }
 
+    pub(super) fn terms(
+        &self,
+        forecast: Forecast,
+        prices: Prices,
+        left: u32,
+        cash: u16,
+        mode: Mode,
+    ) -> (f64, u16) {
+        let (curve, unit) = if prices == PRICES[0] {
+            (&self.standard, 2)
+        } else {
+            (&self.costly, 5)
+        };
+        curve.terms(mode, forecast, left, usize::from(cash / unit))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn acquire(
         &self,
@@ -120,12 +136,7 @@ impl Model {
         mode: Mode,
         read: impl FnMut(usize) -> u8,
     ) -> (Decision, u16) {
-        let (curve, unit) = if prices == PRICES[0] {
-            (&self.standard, 2)
-        } else {
-            (&self.costly, 5)
-        };
-        let terms = curve.terms(mode, forecast, left, usize::from(*cash / unit));
+        let terms = self.terms(forecast, prices, left, *cash, mode);
         opportunity::purchase(&self.heads, context, forecast, prices, cash, terms, read)
     }
 

@@ -83,6 +83,8 @@ mod joint_trial;
 mod lead;
 mod observer;
 mod opportunity;
+mod outlook;
+mod outlook_trial;
 mod pivot;
 mod pivot_trial;
 mod plastic;
@@ -185,6 +187,7 @@ enum Comparison {
     Joint(joint_trial::Run),
     Cost(joint_trial::Cost),
     Scarcity(scarcity_trial::Run),
+    Outlook(outlook_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -244,6 +247,7 @@ enum Inquiry<'a> {
     Slot(&'a joint::Pair, revert_trial::Quota<'a>),
     Scarcity(&'a scarcity::Model, scarcity::Mode),
     Fixed(&'a scarcity::Model, u16, bool),
+    Outlook(&'a outlook::Model, &'a scarcity::Model, outlook::Mode),
 }
 
 struct Study {
@@ -384,6 +388,9 @@ impl Study {
             Inquiry::Scarcity(m, mode) => {
                 m.acquire(context, forecast, prices, left, cash, mode, read)
             }
+            Inquiry::Outlook(m, base, mode) => {
+                m.acquire(context, forecast, prices, left, cash, (base, mode), read)
+            }
             Inquiry::Fixed(m, failures, pooled) => {
                 let (bid, cutoffs) = m.fixed(context, forecast, pooled);
                 revert_trial::Quota {
@@ -457,6 +464,7 @@ enum Experiment<'a> {
     Joint,
     Cost,
     Scarcity(&'a scarcity::Model),
+    Outlook(&'a outlook::Model, &'a scarcity::Model),
 }
 
 #[derive(Clone, Copy)]
@@ -614,6 +622,15 @@ pub(crate) fn scarcity(out: &mut impl Write, seed: u32, streams: u32) -> Result<
         seed,
         streams,
         Experiment::Scarcity(&scarcity::Model::load()?),
+    )
+}
+
+pub(crate) fn outlook(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    experiment(
+        out,
+        seed,
+        streams,
+        Experiment::Outlook(&outlook::Model::load()?, &scarcity::Model::load()?),
     )
 }
 
@@ -820,6 +837,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                     ),
                                     Experiment::Scarcity(model) => Comparison::Scarcity(
                                         f.scarcity(&study, a, &failure, next, model, failures),
+                                    ),
+                                    Experiment::Outlook(model, base) => Comparison::Outlook(
+                                        f.outlook(&study, a, &failure, next, model, base),
                                     ),
                                 }
                             } else if let Some(next) = revert {

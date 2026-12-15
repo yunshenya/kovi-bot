@@ -38,7 +38,7 @@ def validate_curve(curve, trials, width, quotes):
         for row in t) for t in tables), "invalid continuation rate")
 
 
-def valid_head(net):
+def valid_head(net, width=9):
     def vector(row, width):
         return len(row) == width and all(type(x) is float and math.isfinite(x) for x in row)
 
@@ -47,7 +47,7 @@ def valid_head(net):
                 and len(data["weight"]) == rows and all(vector(w, 32) for w in data["weight"]))
 
     return (set(net) == {"hidden", "output", "history"} and layer(net["hidden"], 32)
-            and layer(net["output"], 9) and len(net["history"]) == 32
+            and layer(net["output"], width) and len(net["history"]) == 32
             and all(vector(row, 8) for row in net["history"]))
 
 

@@ -150,6 +150,7 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "outlook-test" => diagnosis::inquiry::drift::blind::outlook(&mut out, seed, blocks)?,
         "scarcity-test" => diagnosis::inquiry::drift::blind::scarcity(&mut out, seed, blocks)?,
         "joint-test" | "joint-cost" => {
             diagnosis::inquiry::drift::blind::joint(&mut out, seed, blocks, mode == "joint-cost")?
