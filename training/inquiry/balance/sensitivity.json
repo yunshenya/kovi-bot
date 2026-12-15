@@ -1,0 +1,245 @@
+{
+  "model": "e8babfabf86f48194e290ee57a667119df257920422ac08e9ece8781aacfbd8d",
+  "populations": {
+    "511019": {
+      "audit": {
+        "events": 34560,
+        "failures": 19883,
+        "seed": 511019,
+        "sha256": "ac43a539a0bbc4a2e1787196251e524c6a0726f6a250d042deabf6232b3b9ad0",
+        "streams": 192
+      },
+      "conditions": {
+        "costly": {
+          "both": {
+            "changed": 80,
+            "different": 4,
+            "hurdle": 15261,
+            "reorder": 0,
+            "start": 0,
+            "stop": 76
+          },
+          "concentration_one": {
+            "changed": 61,
+            "different": 0,
+            "hurdle": 1308,
+            "reorder": 0,
+            "start": 0,
+            "stop": 61
+          },
+          "failures": 19883,
+          "gini_zero": {
+            "changed": 19,
+            "different": 4,
+            "hurdle": 15221,
+            "reorder": 0,
+            "start": 0,
+            "stop": 15
+          },
+          "no_reserve": {
+            "changed": 3235,
+            "different": 9,
+            "hurdle": 16855,
+            "reorder": 0,
+            "start": 3226,
+            "stop": 0
+          },
+          "purchased": 1303
+        },
+        "larger": {
+          "both": {
+            "changed": 226,
+            "different": 5,
+            "hurdle": 15277,
+            "reorder": 0,
+            "start": 0,
+            "stop": 221
+          },
+          "concentration_one": {
+            "changed": 187,
+            "different": 3,
+            "hurdle": 2532,
+            "reorder": 0,
+            "start": 0,
+            "stop": 184
+          },
+          "failures": 19883,
+          "gini_zero": {
+            "changed": 42,
+            "different": 6,
+            "hurdle": 15221,
+            "reorder": 0,
+            "start": 0,
+            "stop": 36
+          },
+          "no_reserve": {
+            "changed": 1798,
+            "different": 31,
+            "hurdle": 12844,
+            "reorder": 0,
+            "start": 1767,
+            "stop": 0
+          },
+          "purchased": 2628
+        },
+        "standard": {
+          "both": {
+            "changed": 315,
+            "different": 67,
+            "hurdle": 15277,
+            "reorder": 0,
+            "start": 0,
+            "stop": 248
+          },
+          "concentration_one": {
+            "changed": 0,
+            "different": 0,
+            "hurdle": 0,
+            "reorder": 0,
+            "start": 0,
+            "stop": 0
+          },
+          "failures": 19883,
+          "gini_zero": {
+            "changed": 315,
+            "different": 67,
+            "hurdle": 15277,
+            "reorder": 0,
+            "start": 0,
+            "stop": 248
+          },
+          "no_reserve": {
+            "changed": 8733,
+            "different": 395,
+            "hurdle": 18689,
+            "reorder": 0,
+            "start": 8338,
+            "stop": 0
+          },
+          "purchased": 9392
+        }
+      }
+    },
+    "521021": {
+      "audit": {
+        "events": 34560,
+        "failures": 19821,
+        "seed": 521021,
+        "sha256": "e4713e7e3f1665df031bbce621ed8c7813a42a98648b0e57968867a44b19822a",
+        "streams": 192
+      },
+      "conditions": {
+        "costly": {
+          "both": {
+            "changed": 104,
+            "different": 2,
+            "hurdle": 15223,
+            "reorder": 0,
+            "start": 0,
+            "stop": 102
+          },
+          "concentration_one": {
+            "changed": 91,
+            "different": 2,
+            "hurdle": 1290,
+            "reorder": 0,
+            "start": 0,
+            "stop": 89
+          },
+          "failures": 19821,
+          "gini_zero": {
+            "changed": 13,
+            "different": 2,
+            "hurdle": 15172,
+            "reorder": 0,
+            "start": 0,
+            "stop": 11
+          },
+          "no_reserve": {
+            "changed": 3170,
+            "different": 7,
+            "hurdle": 16720,
+            "reorder": 0,
+            "start": 3163,
+            "stop": 0
+          },
+          "purchased": 1310
+        },
+        "larger": {
+          "both": {
+            "changed": 271,
+            "different": 6,
+            "hurdle": 15237,
+            "reorder": 0,
+            "start": 0,
+            "stop": 265
+          },
+          "concentration_one": {
+            "changed": 239,
+            "different": 6,
+            "hurdle": 2503,
+            "reorder": 0,
+            "start": 0,
+            "stop": 233
+          },
+          "failures": 19821,
+          "gini_zero": {
+            "changed": 32,
+            "different": 5,
+            "hurdle": 15172,
+            "reorder": 0,
+            "start": 0,
+            "stop": 27
+          },
+          "no_reserve": {
+            "changed": 1736,
+            "different": 37,
+            "hurdle": 12724,
+            "reorder": 0,
+            "start": 1699,
+            "stop": 0
+          },
+          "purchased": 2644
+        },
+        "standard": {
+          "both": {
+            "changed": 261,
+            "different": 61,
+            "hurdle": 15181,
+            "reorder": 0,
+            "start": 0,
+            "stop": 200
+          },
+          "concentration_one": {
+            "changed": 0,
+            "different": 0,
+            "hurdle": 0,
+            "reorder": 0,
+            "start": 0,
+            "stop": 0
+          },
+          "failures": 19821,
+          "gini_zero": {
+            "changed": 261,
+            "different": 61,
+            "hurdle": 15181,
+            "reorder": 0,
+            "start": 0,
+            "stop": 200
+          },
+          "no_reserve": {
+            "changed": 8758,
+            "different": 418,
+            "hurdle": 18603,
+            "reorder": 0,
+            "start": 8340,
+            "stop": 0
+          },
+          "purchased": 9414
+        }
+      }
+    }
+  },
+  "report": "1b8d378b9799e58ca141ae51a124a134704b4d47d3e0bebcbb1d53203724acf0",
+  "scope": "single_device_fixed_history"
+}

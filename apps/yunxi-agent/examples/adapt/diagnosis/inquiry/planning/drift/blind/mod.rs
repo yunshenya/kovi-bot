@@ -52,15 +52,19 @@ pub(crate) fn generate(out: &mut impl Write, seed: u32, streams: u32, compact: b
     Ok(())
 }
 
+mod balance;
 mod budget;
 mod observer;
+mod plastic;
 mod repeat;
+mod threshold;
 use repeat::{Purchases, Rule};
 
 use super::{Adaptive, Choice, Context, Decision, History as Drift, PRICES, Policies, Prices};
-use budget::Budget;
+use budget::{Budget, Terms};
 use observer::{History, Observer, Snapshot};
 use serde::Deserialize;
+use threshold::Calibration;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,28 +98,60 @@ struct Run {
 }
 
 #[derive(Serialize)]
+struct Forecast {
+    #[serde(flatten)]
+    original: Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balanced: Option<[f64; 3]>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Comparison {
+    Earlier(Run),
+    Balanced(balance::Run),
+}
+
+#[derive(Serialize)]
 struct Scored {
     #[serde(flatten)]
     event: Event,
-    snapshot: Snapshot,
+    snapshot: Forecast,
     #[serde(skip_serializing_if = "Option::is_none")]
-    runs: Option<[Run; 3]>,
+    runs: Option<[Comparison; 3]>,
+}
+
+#[derive(Clone, Copy)]
+struct Wallet {
+    cash: u16,
+    purchases: Purchases,
 }
 
 struct Accounts {
     prices: Prices,
-    cash: [u16; 8],
-    purchases: Purchases,
+    wallets: [Wallet; 8],
 }
 
 impl Accounts {
     fn new(prices: Prices, limit: u16) -> Self {
+        let wallet = Wallet {
+            cash: limit,
+            purchases: Purchases::default(),
+        };
         Self {
             prices,
-            cash: [limit; 8],
-            purchases: Purchases::default(),
+            wallets: [wallet; 8],
         }
     }
+}
+
+enum Policy<'a> {
+    Standard,
+    Greedy,
+    Drift,
+    Scaled(&'a Rule),
+    Selective(&'a Rule),
+    Dynamic(&'a Calibration),
 }
 
 struct Study {
@@ -147,98 +183,127 @@ impl Study {
         })
     }
 
-    fn run(&self, accounts: &mut Accounts, failure: &Failure<'_>, rule: Option<&Rule>) -> Run {
+    fn choose(
+        &self,
+        accounts: &mut Accounts,
+        failure: &Failure<'_>,
+        index: usize,
+        prior: [f64; 3],
+        policy: Policy<'_>,
+    ) -> Paid {
         let prices = accounts.prices;
+        let wallet = &mut accounts.wallets[index];
+        let before = wallet.cash;
+        let left = failure.future_devices;
+        let tick = 179 - left;
         let c = failure.context;
+        let features = c.features([None; 3]);
+        let recent = wallet.purchases.recent(tick, &features);
+        let standard = || self.net.observer.budget.premium(prices, left, before);
+        let terms = match policy {
+            Policy::Dynamic(calibration) => calibration.terms(prior, prices, left, before, recent),
+            Policy::Scaled(rule) | Policy::Selective(rule) => Terms {
+                premium: (u32::from(standard()) * u32::from(rule.scale) / 100) as u16,
+                surcharge: if matches!(policy, Policy::Selective(_)) {
+                    recent.map(|seen| if seen { rule.fee } else { 0 })
+                } else {
+                    [0; 3]
+                },
+            },
+            _ => Terms {
+                premium: if matches!(policy, Policy::Greedy) {
+                    0
+                } else {
+                    standard()
+                },
+                surcharge: [0; 3],
+            },
+        };
+        let premium = terms.premium;
         let w = failure.world;
         let read = |i| c.read(w, i);
-        let mut choose = |i: usize, [a, b, d]: [f64; 3]| {
-            let cash = &mut accounts.cash[i];
-            let before = *cash;
-            let premium = if i == 4 {
-                0
-            } else {
-                self.net
-                    .observer
-                    .budget
-                    .premium(prices, failure.future_devices, before)
-            };
-            // The two extra controls share the same rate adjustment. Only
-            // the selective wallet uses its own earlier purchases.
-            let tick = 179 - failure.future_devices;
-            let mut surcharge = [0; 3];
-            let mut premium = premium;
-            if let Some(r) = rule.filter(|_| i >= 6) {
-                premium = (u32::from(premium) * u32::from(r.scale) / 100) as u16;
-                if i == 6 {
-                    let features = c.features([None; 3]);
-                    surcharge = accounts
-                        .purchases
-                        .recent(tick, &features)
-                        .map(|seen| if seen { r.fee } else { 0 });
-                }
-            }
-            let terms = budget::Terms { premium, surcharge };
-            let (decision, prediction, confidence) = if i == 5 {
-                budget::decide(&self.old.net, c, failure.drift, prices, terms, cash, read)
-            } else {
-                let history = [a, b, d, a * a, b * b, d * d];
-                budget::decide(&self.net, c, history, prices, terms, cash, read)
-            };
-            if i == 6 {
-                accounts
-                    .purchases
-                    .record(tick, &c.features([None; 3]), &decision.path);
-            }
-            let [obs, cross, test] = decision.evidence;
-            let actions = failure.incident.continuation(
-                w,
-                &self.controller,
-                obs,
-                cross,
-                test.map(|r| (c.test, r)),
-            );
-            Paid {
-                before,
-                after: *cash,
-                premium,
-                choice: Choice {
-                    decision,
-                    prediction,
-                    confidence,
-                    actions,
-                },
-            }
+        let cash = &mut wallet.cash;
+        let (decision, prediction, confidence) = if matches!(policy, Policy::Drift) {
+            budget::decide(&self.old.net, c, failure.drift, prices, terms, cash, read)
+        } else {
+            let [a, b, d] = prior;
+            let history = [a, b, d, a * a, b * b, d * d];
+            budget::decide(&self.net, c, history, prices, terms, cash, read)
         };
+        wallet.purchases.record(tick, &features, &decision.path);
+        let [obs, cross, test] = decision.evidence;
+        let actions = failure.incident.continuation(
+            w,
+            &self.controller,
+            obs,
+            cross,
+            test.map(|r| (c.test, r)),
+        );
+        Paid {
+            before,
+            after: *cash,
+            premium,
+            choice: Choice {
+                decision,
+                prediction,
+                confidence,
+                actions,
+            },
+        }
+    }
+
+    fn run(&self, accounts: &mut Accounts, failure: &Failure<'_>, rule: Option<&Rule>) -> Run {
+        let prices = accounts.prices;
         let s = failure.snapshot;
+        let mut choose = |i, p, policy| self.choose(accounts, failure, i, p, policy);
         Run {
             prices,
-            adaptive: choose(0, s.adaptive),
-            local: choose(1, s.local),
-            slow: choose(2, s.slow),
-            reset: choose(3, s.reset),
-            greedy: choose(4, s.adaptive),
-            drift: choose(5, s.reset),
-            selective: rule.map(|_| choose(6, s.adaptive)),
-            scaled: rule.map(|_| choose(7, s.adaptive)),
+            adaptive: choose(0, s.adaptive, Policy::Standard),
+            local: choose(1, s.local, Policy::Standard),
+            slow: choose(2, s.slow, Policy::Standard),
+            reset: choose(3, s.reset, Policy::Standard),
+            greedy: choose(4, s.adaptive, Policy::Greedy),
+            drift: choose(5, s.reset, Policy::Drift),
+            selective: rule.map(|r| choose(6, s.adaptive, Policy::Selective(r))),
+            scaled: rule.map(|r| choose(7, s.adaptive, Policy::Scaled(r))),
         }
     }
 }
 
+enum Design<'a> {
+    Original,
+    Repeat(&'a Rule),
+    Balance(&'a Rule, &'a Calibration),
+}
+
 pub(crate) fn evaluate(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
-    study(out, seed, streams, None)
+    study(out, seed, streams, Design::Original)
 }
 
 pub(crate) fn repeat(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
-    study(out, seed, streams, Some(Rule::load()?))
+    study(out, seed, streams, Design::Repeat(&Rule::load()?))
 }
 
-fn study(out: &mut impl Write, seed: u32, streams: u32, rule: Option<Rule>) -> Result<()> {
+pub(crate) fn balance(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    study(
+        out,
+        seed,
+        streams,
+        Design::Balance(&Rule::load()?, &Calibration::load()?),
+    )
+}
+
+fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> Result<()> {
     let study = Study::load()?;
     let filter = &study.old.net.observer;
     for stream in 0..streams {
         let mut history = History::default();
         let mut previous = Drift::new(filter);
+        let (rule, mut tracker) = match design {
+            Design::Original => (None, None),
+            Design::Repeat(r) => (Some(r), None),
+            Design::Balance(r, c) => (None, Some((c, r, c.plastic.initial()))),
+        };
         let mut accounts = [
             Accounts::new(PRICES[2], 600),
             Accounts::new(PRICES[2], 1200),
@@ -247,6 +312,13 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, rule: Option<Rule>) -> R
         for tick in 0..180 {
             let snapshot = history.snapshot(&study.net.observer.context);
             let drift = previous.snapshot(filter).features();
+            let frame = tracker
+                .as_ref()
+                .map(|(calibration, rule, state)| balance::Frame {
+                    calibration,
+                    rule,
+                    prior: calibration.plastic.predict(state),
+                });
             let (world, from_id, to_id, mix, w) = World::hidden(seed, stream, tick, true);
             let e = Incident::begin(&w, &study.controller);
             let (expected, emitted) = e.receipt();
@@ -263,9 +335,10 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, rule: Option<Rule>) -> R
                     drift,
                     future_devices: 179 - tick,
                 };
-                let runs = accounts
-                    .each_mut()
-                    .map(|a| study.run(a, &failure, rule.as_ref()));
+                let runs = accounts.each_mut().map(|a| match &frame {
+                    Some(f) => Comparison::Balanced(f.run(&study, a, &failure)),
+                    None => Comparison::Earlier(study.run(a, &failure, rule)),
+                });
                 (Some(runs), Some(record(&w, &study.controller, &e, c)))
             };
             serde_json::to_writer(
@@ -284,12 +357,19 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, rule: Option<Rule>) -> R
                         passed,
                         record,
                     },
-                    snapshot,
+                    snapshot: Forecast {
+                        original: snapshot,
+                        balanced: frame.map(|f| f.prior),
+                    },
                     runs,
                 },
             )?;
             writeln!(out)?;
-            history.advance(2 * usize::from(expected != emitted) + usize::from(passed));
+            let symbol = 2 * usize::from(expected != emitted) + usize::from(passed);
+            history.advance(symbol);
+            if let Some((c, _, state)) = &mut tracker {
+                c.plastic.advance(state, symbol);
+            }
             previous.advance(filter, passed, expected != emitted);
         }
     }

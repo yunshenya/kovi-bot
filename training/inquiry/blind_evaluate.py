@@ -21,12 +21,14 @@ from replay import mask
 from train import encode, setup
 
 COUNTS = ("spend", "probes", "repeats", "unhelpful", "empty", "late_probes")
+DETAILS = ("unhelpful_channels", "unhelpful_purchases")
 
 
-def resources(rows, index, name):
+def resources(rows, index, name, *, detailed=False):
     prices, limit = list(CONDITIONS.values())[index]
     last = {}
     spend = probes = repeats = unhelpful = empty = late = 0
+    channels = purchases = 0
     for r in rows:
         if r["passed"]:
             continue
@@ -35,41 +37,55 @@ def resources(rows, index, name):
         signature = tuple(r["x"][0][3:6])
         paid = mask(c["path"])
         outcomes = verify_outcomes(r)
+        hits = sum(outcomes[paid])
+        # Evaluate the whole purchase against stopping, even if a channel
+        # individually adds value given the other reading.
+        if detailed and paid:
+            cost = sum(prices[i] for i in c["path"])
+            purchases += 100*(hits-sum(outcomes[0])) <= cost
         for i in c["path"]:
             probes += 1
             spend += prices[i]
             late += r["tick"] >= 90
+            # Hold the remaining evidence fixed, never resample the world.
+            redundant = 100*(hits-sum(outcomes[paid ^ (1 << i)])) <= prices[i]
+            channels += redundant
             key = signature, i
             if key in last and r["tick"]-last[key] <= 5:
                 repeats += 1
-                # Hold the remaining evidence fixed, never resample the world.
-                extra = sum(outcomes[paid])-sum(outcomes[paid ^ (1 << i)])
-                unhelpful += 100*extra <= prices[i]
+                unhelpful += redundant
             last[key] = r["tick"]
     check(spend <= limit, "stream exceeded budget")
-    return [spend/100, probes, repeats, unhelpful, empty, late]
+    counts = [spend/100, probes, repeats, unhelpful, empty, late]
+    return counts+[channels, purchases] if detailed else counts
 
 
-def accounting(streams, index, names=POLICIES):
-    counts = np.array([[resources(rows, index, n) for n in names] for rows in streams])
+def accounting(streams, index, names=POLICIES, *, detailed=False):
+    columns = COUNTS+DETAILS if detailed else COUNTS
+    counts = np.array([[resources(rows, index, n, detailed=detailed) for n in names] for rows in streams])
     means = counts.mean(axis=0)
     weights = draws([s[0]["stream"] for s in streams])
     diff = counts[:, :1]-counts[:, 1:]
     sampled = (weights @ diff.reshape(len(streams), -1)).reshape(DRAWS, *diff.shape[1:])/len(streams)
     policies, paired = {}, {}
     for j, name in enumerate(names):
-        policies[name] = dict(zip(COUNTS, means[j].tolist(), strict=True), max_spend=float(counts[:, j, 0].max()))
+        policies[name] = dict(zip(columns, means[j].tolist(), strict=True), max_spend=float(counts[:, j, 0].max()))
         if j:
             paired[name] = {k: interval(means[0, i]-means[j, i], sampled[:, j-1, i])
-                            for i, k in enumerate(COUNTS)}
+                            for i, k in enumerate(columns)}
     return dict(policies=policies, paired=paired)
 
 
 @torch.no_grad()
 def parity(streams, model, old, policies, rule):
     error = max(verify_stream(s, model, old, rule) for s in streams)
+    return verify_networks(streams, ((model, policies[:-1]), (old, ("drift",))), error)
+
+
+@torch.no_grad()
+def verify_networks(streams, controls, error):
     total = 0
-    for net, names in ((model, policies[:-1]), (old, ("drift",))):
+    for net, names in controls:
         gain, option, cause = (head(net, key, n) for key, n in (("gain", 3), ("option", 3), ("cause", 15)))
         for offset in range(0, len(streams), 8):
             rows = [r for s in streams[offset:offset+8] for r in s if not r["passed"]]
@@ -101,17 +117,20 @@ def groups(streams):
     yield "early", [[r for g in segments(s)[1:] if g[0]["mix"] == 1. for r in g[:6]] for s in streams]
 
 
-def evaluate(exe, seed, model, old, rule):
-    names = EXTENDED if rule else POLICIES
-    streams, audit = population(exe, seed, N, held=True, repeat=bool(rule))
-    checks = parity(streams, model, old, names, rule)
-    tracking = summarize(streams)
+def outcomes(streams, names, *, detailed=False):
     results = {}
     for phase, rows in groups(streams):
         labeled = [[dict(r, phase=phase) for r in s] for s in rows]
         results[phase] = {n: actions(labeled, phase, i, names) for i, n in enumerate(CONDITIONS)}
-    accounts = {n: accounting(streams, i, names) for i, n in enumerate(CONDITIONS)}
-    return dict(audit=audit, parity=checks, tracking=tracking, groups=results, resources=accounts)
+    accounts = {n: accounting(streams, i, names, detailed=detailed) for i, n in enumerate(CONDITIONS)}
+    return dict(groups=results, resources=accounts)
+
+
+def evaluate(exe, seed, model, old, rule):
+    names = EXTENDED if rule else POLICIES
+    streams, audit = population(exe, seed, N, held=True, repeat=bool(rule))
+    checks = parity(streams, model, old, names, rule)
+    return dict(audit=audit, parity=checks, tracking=summarize(streams), **outcomes(streams, names))
 
 
 def main():

@@ -1,0 +1,1551 @@
+{
+  "audit": [
+    {
+      "events": 115200,
+      "failures": 68789,
+      "seed": 50101,
+      "sha256": "cd1d44bae897bf8e99431b9df76cef31cd99a6a0698308f5ded624369e9413b8",
+      "streams": 640
+    },
+    {
+      "events": 57600,
+      "failures": 34729,
+      "seed": 50111,
+      "sha256": "42de6816c912d17d4b2a999db4fd23de67644b56abd9fc3e3ff96f8caa92d500",
+      "streams": 320
+    },
+    {
+      "events": 34560,
+      "failures": 20622,
+      "seed": 50123,
+      "sha256": "765d0c4a97016d0b8c565d57e21aae161de1daa9bccd29f3ff9c45957e278336",
+      "streams": 192
+    }
+  ],
+  "calibration": {
+    "grid": {
+      "costly": [
+        {
+          "objective": 49660,
+          "repeat": 0,
+          "scale": 0,
+          "trials": {
+            "costly": {
+              "net": 19125,
+              "probes": 811,
+              "spend": 50375,
+              "waste": 373
+            },
+            "larger": {
+              "net": 35730,
+              "probes": 1498,
+              "spend": 94670,
+              "waste": 666
+            }
+          }
+        },
+        {
+          "objective": 52180,
+          "repeat": 10,
+          "scale": 0,
+          "trials": {
+            "costly": {
+              "net": 20095,
+              "probes": 807,
+              "spend": 50205,
+              "waste": 363
+            },
+            "larger": {
+              "net": 37145,
+              "probes": 1481,
+              "spend": 93655,
+              "waste": 649
+            }
+          }
+        },
+        {
+          "objective": 54000,
+          "repeat": 20,
+          "scale": 0,
+          "trials": {
+            "costly": {
+              "net": 21905,
+              "probes": 806,
+              "spend": 50095,
+              "waste": 356
+            },
+            "larger": {
+              "net": 37100,
+              "probes": 1473,
+              "spend": 93000,
+              "waste": 645
+            }
+          }
+        },
+        {
+          "objective": 54095,
+          "repeat": 35,
+          "scale": 0,
+          "trials": {
+            "costly": {
+              "net": 21760,
+              "probes": 805,
+              "spend": 49940,
+              "waste": 360
+            },
+            "larger": {
+              "net": 37295,
+              "probes": 1450,
+              "spend": 91505,
+              "waste": 632
+            }
+          }
+        },
+        {
+          "objective": 55260,
+          "repeat": 0,
+          "scale": 25,
+          "trials": {
+            "costly": {
+              "net": 22210,
+              "probes": 800,
+              "spend": 49390,
+              "waste": 354
+            },
+            "larger": {
+              "net": 38040,
+              "probes": 1478,
+              "spend": 93460,
+              "waste": 644
+            }
+          }
+        },
+        {
+          "objective": 58040,
+          "repeat": 10,
+          "scale": 25,
+          "trials": {
+            "costly": {
+              "net": 22180,
+              "probes": 796,
+              "spend": 49220,
+              "waste": 353
+            },
+            "larger": {
+              "net": 40720,
+              "probes": 1460,
+              "spend": 92380,
+              "waste": 619
+            }
+          }
+        },
+        {
+          "objective": 60400,
+          "repeat": 20,
+          "scale": 25,
+          "trials": {
+            "costly": {
+              "net": 24810,
+              "probes": 794,
+              "spend": 49090,
+              "waste": 340
+            },
+            "larger": {
+              "net": 40375,
+              "probes": 1446,
+              "spend": 91425,
+              "waste": 617
+            }
+          }
+        },
+        {
+          "objective": 63760,
+          "repeat": 35,
+          "scale": 25,
+          "trials": {
+            "costly": {
+              "net": 26930,
+              "probes": 792,
+              "spend": 48870,
+              "waste": 330
+            },
+            "larger": {
+              "net": 41475,
+              "probes": 1412,
+              "spend": 89125,
+              "waste": 599
+            }
+          }
+        },
+        {
+          "objective": 61130,
+          "repeat": 0,
+          "scale": 50,
+          "trials": {
+            "costly": {
+              "net": 24665,
+              "probes": 762,
+              "spend": 48135,
+              "waste": 317
+            },
+            "larger": {
+              "net": 41165,
+              "probes": 1453,
+              "spend": 91835,
+              "waste": 623
+            }
+          }
+        },
+        {
+          "objective": 65110,
+          "repeat": 10,
+          "scale": 50,
+          "trials": {
+            "costly": {
+              "net": 27365,
+              "probes": 756,
+              "spend": 47835,
+              "waste": 304
+            },
+            "larger": {
+              "net": 42305,
+              "probes": 1431,
+              "spend": 90495,
+              "waste": 608
+            }
+          }
+        },
+        {
+          "objective": 68855,
+          "repeat": 20,
+          "scale": 50,
+          "trials": {
+            "costly": {
+              "net": 28065,
+              "probes": 756,
+              "spend": 47835,
+              "waste": 303
+            },
+            "larger": {
+              "net": 45250,
+              "probes": 1418,
+              "spend": 89650,
+              "waste": 589
+            }
+          }
+        },
+        {
+          "objective": 69670,
+          "repeat": 35,
+          "scale": 50,
+          "trials": {
+            "costly": {
+              "net": 27605,
+              "probes": 753,
+              "spend": 47595,
+              "waste": 306
+            },
+            "larger": {
+              "net": 46425,
+              "probes": 1382,
+              "spend": 87175,
+              "waste": 566
+            }
+          }
+        },
+        {
+          "objective": 66235,
+          "repeat": 0,
+          "scale": 75,
+          "trials": {
+            "costly": {
+              "net": 29210,
+              "probes": 726,
+              "spend": 46290,
+              "waste": 280
+            },
+            "larger": {
+              "net": 41485,
+              "probes": 1425,
+              "spend": 90015,
+              "waste": 612
+            }
+          }
+        },
+        {
+          "objective": 67955,
+          "repeat": 10,
+          "scale": 75,
+          "trials": {
+            "costly": {
+              "net": 29100,
+              "probes": 721,
+              "spend": 46100,
+              "waste": 280
+            },
+            "larger": {
+              "net": 43235,
+              "probes": 1402,
+              "spend": 88565,
+              "waste": 596
+            }
+          }
+        },
+        {
+          "objective": 72060,
+          "repeat": 20,
+          "scale": 75,
+          "trials": {
+            "costly": {
+              "net": 30840,
+              "probes": 718,
+              "spend": 45860,
+              "waste": 275
+            },
+            "larger": {
+              "net": 45500,
+              "probes": 1387,
+              "spend": 87500,
+              "waste": 581
+            }
+          }
+        },
+        {
+          "objective": 68240,
+          "repeat": 35,
+          "scale": 75,
+          "trials": {
+            "costly": {
+              "net": 26665,
+              "probes": 706,
+              "spend": 45035,
+              "waste": 278
+            },
+            "larger": {
+              "net": 45770,
+              "probes": 1355,
+              "spend": 85330,
+              "waste": 561
+            }
+          }
+        },
+        {
+          "objective": 67310,
+          "repeat": 0,
+          "scale": 100,
+          "trials": {
+            "costly": {
+              "net": 29310,
+              "probes": 698,
+              "spend": 44290,
+              "waste": 261
+            },
+            "larger": {
+              "net": 42235,
+              "probes": 1397,
+              "spend": 88465,
+              "waste": 586
+            }
+          }
+        },
+        {
+          "objective": 67895,
+          "repeat": 10,
+          "scale": 100,
+          "trials": {
+            "costly": {
+              "net": 29470,
+              "probes": 682,
+              "spend": 43430,
+              "waste": 251
+            },
+            "larger": {
+              "net": 42530,
+              "probes": 1368,
+              "spend": 86670,
+              "waste": 570
+            }
+          }
+        },
+        {
+          "objective": 69630,
+          "repeat": 20,
+          "scale": 100,
+          "trials": {
+            "costly": {
+              "net": 29095,
+              "probes": 677,
+              "spend": 43105,
+              "waste": 252
+            },
+            "larger": {
+              "net": 44575,
+              "probes": 1348,
+              "spend": 85325,
+              "waste": 556
+            }
+          }
+        },
+        {
+          "objective": 66510,
+          "repeat": 35,
+          "scale": 100,
+          "trials": {
+            "costly": {
+              "net": 27530,
+              "probes": 665,
+              "spend": 42370,
+              "waste": 248
+            },
+            "larger": {
+              "net": 42980,
+              "probes": 1316,
+              "spend": 83020,
+              "waste": 552
+            }
+          }
+        },
+        {
+          "objective": 68735,
+          "repeat": 0,
+          "scale": 125,
+          "trials": {
+            "costly": {
+              "net": 29060,
+              "probes": 656,
+              "spend": 41740,
+              "waste": 243
+            },
+            "larger": {
+              "net": 43730,
+              "probes": 1374,
+              "spend": 86970,
+              "waste": 568
+            }
+          }
+        },
+        {
+          "objective": 70875,
+          "repeat": 10,
+          "scale": 125,
+          "trials": {
+            "costly": {
+              "net": 30655,
+              "probes": 647,
+              "spend": 41245,
+              "waste": 233
+            },
+            "larger": {
+              "net": 44155,
+              "probes": 1343,
+              "spend": 85045,
+              "waste": 554
+            }
+          }
+        },
+        {
+          "objective": 72765,
+          "repeat": 20,
+          "scale": 125,
+          "trials": {
+            "costly": {
+              "net": 30095,
+              "probes": 644,
+              "spend": 41005,
+              "waste": 236
+            },
+            "larger": {
+              "net": 46590,
+              "probes": 1330,
+              "spend": 84110,
+              "waste": 548
+            }
+          }
+        },
+        {
+          "objective": 69650,
+          "repeat": 35,
+          "scale": 125,
+          "trials": {
+            "costly": {
+              "net": 27465,
+              "probes": 626,
+              "spend": 39835,
+              "waste": 233
+            },
+            "larger": {
+              "net": 46000,
+              "probes": 1288,
+              "spend": 81200,
+              "waste": 530
+            }
+          }
+        },
+        {
+          "objective": 65800,
+          "repeat": 0,
+          "scale": 150,
+          "trials": {
+            "costly": {
+              "net": 25600,
+              "probes": 633,
+              "spend": 40200,
+              "waste": 238
+            },
+            "larger": {
+              "net": 44165,
+              "probes": 1349,
+              "spend": 85435,
+              "waste": 555
+            }
+          }
+        },
+        {
+          "objective": 65565,
+          "repeat": 10,
+          "scale": 150,
+          "trials": {
+            "costly": {
+              "net": 24020,
+              "probes": 619,
+              "spend": 39380,
+              "waste": 239
+            },
+            "larger": {
+              "net": 45420,
+              "probes": 1316,
+              "spend": 83380,
+              "waste": 536
+            }
+          }
+        },
+        {
+          "objective": 65255,
+          "repeat": 20,
+          "scale": 150,
+          "trials": {
+            "costly": {
+              "net": 24055,
+              "probes": 613,
+              "spend": 38945,
+              "waste": 238
+            },
+            "larger": {
+              "net": 45060,
+              "probes": 1299,
+              "spend": 82140,
+              "waste": 534
+            }
+          }
+        },
+        {
+          "objective": 64115,
+          "repeat": 35,
+          "scale": 150,
+          "trials": {
+            "costly": {
+              "net": 23000,
+              "probes": 600,
+              "spend": 38100,
+              "waste": 232
+            },
+            "larger": {
+              "net": 44825,
+              "probes": 1257,
+              "spend": 79275,
+              "waste": 510
+            }
+          }
+        },
+        {
+          "objective": 65490,
+          "repeat": 0,
+          "scale": 175,
+          "trials": {
+            "costly": {
+              "net": 24630,
+              "probes": 611,
+              "spend": 38770,
+              "waste": 232
+            },
+            "larger": {
+              "net": 44760,
+              "probes": 1333,
+              "spend": 84440,
+              "waste": 548
+            }
+          }
+        },
+        {
+          "objective": 64530,
+          "repeat": 10,
+          "scale": 175,
+          "trials": {
+            "costly": {
+              "net": 23725,
+              "probes": 595,
+              "spend": 37775,
+              "waste": 228
+            },
+            "larger": {
+              "net": 44575,
+              "probes": 1296,
+              "spend": 82125,
+              "waste": 526
+            }
+          }
+        },
+        {
+          "objective": 63280,
+          "repeat": 20,
+          "scale": 175,
+          "trials": {
+            "costly": {
+              "net": 23120,
+              "probes": 592,
+              "spend": 37580,
+              "waste": 234
+            },
+            "larger": {
+              "net": 43935,
+              "probes": 1278,
+              "spend": 80865,
+              "waste": 521
+            }
+          }
+        },
+        {
+          "objective": 61795,
+          "repeat": 35,
+          "scale": 175,
+          "trials": {
+            "costly": {
+              "net": 22315,
+              "probes": 582,
+              "spend": 36885,
+              "waste": 231
+            },
+            "larger": {
+              "net": 43135,
+              "probes": 1237,
+              "spend": 78065,
+              "waste": 500
+            }
+          }
+        },
+        {
+          "objective": 63155,
+          "repeat": 0,
+          "scale": 200,
+          "trials": {
+            "costly": {
+              "net": 20615,
+              "probes": 595,
+              "spend": 37685,
+              "waste": 233
+            },
+            "larger": {
+              "net": 46360,
+              "probes": 1314,
+              "spend": 83340,
+              "waste": 531
+            }
+          }
+        },
+        {
+          "objective": 63340,
+          "repeat": 10,
+          "scale": 200,
+          "trials": {
+            "costly": {
+              "net": 19805,
+              "probes": 583,
+              "spend": 36995,
+              "waste": 235
+            },
+            "larger": {
+              "net": 47240,
+              "probes": 1276,
+              "spend": 80960,
+              "waste": 506
+            }
+          }
+        },
+        {
+          "objective": 64645,
+          "repeat": 20,
+          "scale": 200,
+          "trials": {
+            "costly": {
+              "net": 19990,
+              "probes": 580,
+              "spend": 36710,
+              "waste": 234
+            },
+            "larger": {
+              "net": 48325,
+              "probes": 1259,
+              "spend": 79675,
+              "waste": 500
+            }
+          }
+        },
+        {
+          "objective": 59125,
+          "repeat": 35,
+          "scale": 200,
+          "trials": {
+            "costly": {
+              "net": 19570,
+              "probes": 568,
+              "spend": 35930,
+              "waste": 225
+            },
+            "larger": {
+              "net": 43140,
+              "probes": 1214,
+              "spend": 76660,
+              "waste": 492
+            }
+          }
+        }
+      ],
+      "standard": [
+        {
+          "objective": 213957,
+          "repeat": 0,
+          "scale": 0,
+          "trials": {
+            "standard": {
+              "net": 226982,
+              "probes": 5077,
+              "spend": 56018,
+              "waste": 2605
+            }
+          }
+        },
+        {
+          "objective": 217334,
+          "repeat": 10,
+          "scale": 0,
+          "trials": {
+            "standard": {
+              "net": 230354,
+              "probes": 5073,
+              "spend": 56046,
+              "waste": 2604
+            }
+          }
+        },
+        {
+          "objective": 222922,
+          "repeat": 20,
+          "scale": 0,
+          "trials": {
+            "standard": {
+              "net": 235872,
+              "probes": 5057,
+              "spend": 55928,
+              "waste": 2590
+            }
+          }
+        },
+        {
+          "objective": 219824,
+          "repeat": 35,
+          "scale": 0,
+          "trials": {
+            "standard": {
+              "net": 233784,
+              "probes": 5192,
+              "spend": 55916,
+              "waste": 2792
+            }
+          }
+        },
+        {
+          "objective": 221272,
+          "repeat": 0,
+          "scale": 25,
+          "trials": {
+            "standard": {
+              "net": 234032,
+              "probes": 5046,
+              "spend": 55868,
+              "waste": 2552
+            }
+          }
+        },
+        {
+          "objective": 229727,
+          "repeat": 10,
+          "scale": 25,
+          "trials": {
+            "standard": {
+              "net": 242442,
+              "probes": 5034,
+              "spend": 55858,
+              "waste": 2543
+            }
+          }
+        },
+        {
+          "objective": 227985,
+          "repeat": 20,
+          "scale": 25,
+          "trials": {
+            "standard": {
+              "net": 241140,
+              "probes": 5064,
+              "spend": 55760,
+              "waste": 2631
+            }
+          }
+        },
+        {
+          "objective": 226184,
+          "repeat": 35,
+          "scale": 25,
+          "trials": {
+            "standard": {
+              "net": 240134,
+              "probes": 5141,
+              "spend": 55666,
+              "waste": 2790
+            }
+          }
+        },
+        {
+          "objective": 249533,
+          "repeat": 0,
+          "scale": 50,
+          "trials": {
+            "standard": {
+              "net": 261738,
+              "probes": 4968,
+              "spend": 55662,
+              "waste": 2441
+            }
+          }
+        },
+        {
+          "objective": 251034,
+          "repeat": 10,
+          "scale": 50,
+          "trials": {
+            "standard": {
+              "net": 263394,
+              "probes": 4964,
+              "spend": 55606,
+              "waste": 2472
+            }
+          }
+        },
+        {
+          "objective": 252855,
+          "repeat": 20,
+          "scale": 50,
+          "trials": {
+            "standard": {
+              "net": 265470,
+              "probes": 4980,
+              "spend": 55430,
+              "waste": 2523
+            }
+          }
+        },
+        {
+          "objective": 251562,
+          "repeat": 35,
+          "scale": 50,
+          "trials": {
+            "standard": {
+              "net": 264362,
+              "probes": 4988,
+              "spend": 54938,
+              "waste": 2560
+            }
+          }
+        },
+        {
+          "objective": 263745,
+          "repeat": 0,
+          "scale": 75,
+          "trials": {
+            "standard": {
+              "net": 275540,
+              "probes": 4913,
+              "spend": 55160,
+              "waste": 2359
+            }
+          }
+        },
+        {
+          "objective": 263335,
+          "repeat": 10,
+          "scale": 75,
+          "trials": {
+            "standard": {
+              "net": 275180,
+              "probes": 4883,
+              "spend": 55020,
+              "waste": 2369
+            }
+          }
+        },
+        {
+          "objective": 266940,
+          "repeat": 20,
+          "scale": 75,
+          "trials": {
+            "standard": {
+              "net": 278920,
+              "probes": 4877,
+              "spend": 54580,
+              "waste": 2396
+            }
+          }
+        },
+        {
+          "objective": 254129,
+          "repeat": 35,
+          "scale": 75,
+          "trials": {
+            "standard": {
+              "net": 266414,
+              "probes": 4858,
+              "spend": 53486,
+              "waste": 2457
+            }
+          }
+        },
+        {
+          "objective": 266962,
+          "repeat": 0,
+          "scale": 100,
+          "trials": {
+            "standard": {
+              "net": 278582,
+              "probes": 4856,
+              "spend": 54518,
+              "waste": 2324
+            }
+          }
+        },
+        {
+          "objective": 265236,
+          "repeat": 10,
+          "scale": 100,
+          "trials": {
+            "standard": {
+              "net": 276906,
+              "probes": 4821,
+              "spend": 54294,
+              "waste": 2334
+            }
+          }
+        },
+        {
+          "objective": 263259,
+          "repeat": 20,
+          "scale": 100,
+          "trials": {
+            "standard": {
+              "net": 274934,
+              "probes": 4792,
+              "spend": 53566,
+              "waste": 2335
+            }
+          }
+        },
+        {
+          "objective": 255485,
+          "repeat": 35,
+          "scale": 100,
+          "trials": {
+            "standard": {
+              "net": 267370,
+              "probes": 4757,
+              "spend": 52330,
+              "waste": 2377
+            }
+          }
+        },
+        {
+          "objective": 263332,
+          "repeat": 0,
+          "scale": 125,
+          "trials": {
+            "standard": {
+              "net": 274942,
+              "probes": 4814,
+              "spend": 54058,
+              "waste": 2322
+            }
+          }
+        },
+        {
+          "objective": 259301,
+          "repeat": 10,
+          "scale": 125,
+          "trials": {
+            "standard": {
+              "net": 270976,
+              "probes": 4796,
+              "spend": 53724,
+              "waste": 2335
+            }
+          }
+        },
+        {
+          "objective": 256216,
+          "repeat": 20,
+          "scale": 125,
+          "trials": {
+            "standard": {
+              "net": 267826,
+              "probes": 4742,
+              "spend": 52874,
+              "waste": 2322
+            }
+          }
+        },
+        {
+          "objective": 246479,
+          "repeat": 35,
+          "scale": 125,
+          "trials": {
+            "standard": {
+              "net": 258274,
+              "probes": 4678,
+              "spend": 51226,
+              "waste": 2359
+            }
+          }
+        },
+        {
+          "objective": 258777,
+          "repeat": 0,
+          "scale": 150,
+          "trials": {
+            "standard": {
+              "net": 270402,
+              "probes": 4819,
+              "spend": 53698,
+              "waste": 2325
+            }
+          }
+        },
+        {
+          "objective": 257500,
+          "repeat": 10,
+          "scale": 150,
+          "trials": {
+            "standard": {
+              "net": 269170,
+              "probes": 4795,
+              "spend": 53430,
+              "waste": 2334
+            }
+          }
+        },
+        {
+          "objective": 252823,
+          "repeat": 20,
+          "scale": 150,
+          "trials": {
+            "standard": {
+              "net": 264368,
+              "probes": 4721,
+              "spend": 52432,
+              "waste": 2309
+            }
+          }
+        },
+        {
+          "objective": 239904,
+          "repeat": 35,
+          "scale": 150,
+          "trials": {
+            "standard": {
+              "net": 251784,
+              "probes": 4667,
+              "spend": 50616,
+              "waste": 2376
+            }
+          }
+        },
+        {
+          "objective": 253397,
+          "repeat": 0,
+          "scale": 175,
+          "trials": {
+            "standard": {
+              "net": 265132,
+              "probes": 4814,
+              "spend": 53468,
+              "waste": 2347
+            }
+          }
+        },
+        {
+          "objective": 250356,
+          "repeat": 10,
+          "scale": 175,
+          "trials": {
+            "standard": {
+              "net": 262046,
+              "probes": 4797,
+              "spend": 53154,
+              "waste": 2338
+            }
+          }
+        },
+        {
+          "objective": 251227,
+          "repeat": 20,
+          "scale": 175,
+          "trials": {
+            "standard": {
+              "net": 262742,
+              "probes": 4713,
+              "spend": 52058,
+              "waste": 2303
+            }
+          }
+        },
+        {
+          "objective": 235216,
+          "repeat": 35,
+          "scale": 175,
+          "trials": {
+            "standard": {
+              "net": 247086,
+              "probes": 4644,
+              "spend": 50214,
+              "waste": 2374
+            }
+          }
+        },
+        {
+          "objective": 249881,
+          "repeat": 0,
+          "scale": 200,
+          "trials": {
+            "standard": {
+              "net": 261536,
+              "probes": 4802,
+              "spend": 53164,
+              "waste": 2331
+            }
+          }
+        },
+        {
+          "objective": 247162,
+          "repeat": 10,
+          "scale": 200,
+          "trials": {
+            "standard": {
+              "net": 258842,
+              "probes": 4784,
+              "spend": 52858,
+              "waste": 2336
+            }
+          }
+        },
+        {
+          "objective": 241044,
+          "repeat": 20,
+          "scale": 200,
+          "trials": {
+            "standard": {
+              "net": 252654,
+              "probes": 4703,
+              "spend": 51746,
+              "waste": 2322
+            }
+          }
+        },
+        {
+          "objective": 228658,
+          "repeat": 35,
+          "scale": 200,
+          "trials": {
+            "standard": {
+              "net": 240598,
+              "probes": 4619,
+              "spend": 49702,
+              "waste": 2388
+            }
+          }
+        }
+      ]
+    },
+    "selected": {
+      "costly": {
+        "objective": 72765,
+        "repeat": 20,
+        "scale": 125,
+        "trials": {
+          "costly": {
+            "net": 30095,
+            "probes": 644,
+            "spend": 41005,
+            "waste": 236
+          },
+          "larger": {
+            "net": 46590,
+            "probes": 1330,
+            "spend": 84110,
+            "waste": 548
+          }
+        }
+      },
+      "standard": {
+        "objective": 266962,
+        "repeat": 0,
+        "scale": 100,
+        "trials": {
+          "standard": {
+            "net": 278582,
+            "probes": 4856,
+            "spend": 54518,
+            "waste": 2324
+          }
+        }
+      }
+    }
+  },
+  "correction": {
+    "runs": [
+      {
+        "epoch": 13,
+        "epochs": 20,
+        "seed": 17,
+        "validation": 0.6210800845972704
+      },
+      {
+        "epoch": 4,
+        "epochs": 11,
+        "seed": 43,
+        "validation": 0.6211319504553919
+      },
+      {
+        "epoch": 10,
+        "epochs": 17,
+        "seed": 97,
+        "validation": 0.6208318490461812
+      }
+    ],
+    "selected": {
+      "epoch": 10,
+      "epochs": 17,
+      "seed": 97,
+      "validation": 0.6208318490461812
+    }
+  },
+  "model": "e8babfabf86f48194e290ee57a667119df257920422ac08e9ece8781aacfbd8d",
+  "observer": {
+    "grid": [
+      {
+        "dwell": 3,
+        "hazard": 0.07,
+        "objective": 0.5455483420710613,
+        "regular": {
+          "brier": 0.2615415834741065,
+          "delay": 6.0,
+          "error": 0.19752604166666668,
+          "switch": 0.025837988826815643
+        },
+        "thinned": {
+          "brier": 0.2999888925021439,
+          "delay": 5.564406779661017,
+          "error": 0.231640625,
+          "switch": 0.032563025210084036
+        }
+      },
+      {
+        "dwell": 3,
+        "hazard": 0.1,
+        "objective": 0.5410635412728417,
+        "regular": {
+          "brier": 0.27120386891250187,
+          "delay": 5.721008403361345,
+          "error": 0.20434027777777777,
+          "switch": 0.02723463687150838
+        },
+        "thinned": {
+          "brier": 0.2987647773448105,
+          "delay": 5.293220338983051,
+          "error": 0.230859375,
+          "switch": 0.03230042016806723
+        }
+      },
+      {
+        "dwell": 3,
+        "hazard": 0.13,
+        "objective": 0.5458536126722757,
+        "regular": {
+          "brier": 0.2841972710963506,
+          "delay": 5.588235294117647,
+          "error": 0.21215277777777777,
+          "switch": 0.02723463687150838
+        },
+        "thinned": {
+          "brier": 0.3034301848609124,
+          "delay": 5.106779661016949,
+          "error": 0.231640625,
+          "switch": 0.035451680672268907
+        }
+      },
+      {
+        "dwell": 3,
+        "hazard": 0.16,
+        "objective": 0.5550419112216624,
+        "regular": {
+          "brier": 0.29776042793567925,
+          "delay": 5.482352941176471,
+          "error": 0.22756076388888888,
+          "switch": 0.02810754189944134
+        },
+        "thinned": {
+          "brier": 0.31085978315182955,
+          "delay": 4.96271186440678,
+          "error": 0.23971354166666667,
+          "switch": 0.035451680672268907
+        }
+      },
+      {
+        "dwell": 3,
+        "hazard": 0.19,
+        "objective": 0.5677692333329764,
+        "regular": {
+          "brier": 0.3109348718874707,
+          "delay": 5.507563025210084,
+          "error": 0.23537326388888888,
+          "switch": 0.028456703910614525
+        },
+        "thinned": {
+          "brier": 0.3195270873866124,
+          "delay": 4.937288135593221,
+          "error": 0.24596354166666667,
+          "switch": 0.035451680672268907
+        }
+      },
+      {
+        "dwell": 6,
+        "hazard": 0.07,
+        "objective": 0.5358797987439016,
+        "regular": {
+          "brier": 0.25614381347980664,
+          "delay": 5.882352941176471,
+          "error": 0.19383680555555555,
+          "switch": 0.02653631284916201
+        },
+        "thinned": {
+          "brier": 0.2940602521612219,
+          "delay": 5.494915254237288,
+          "error": 0.2267578125,
+          "switch": 0.03413865546218487
+        }
+      },
+      {
+        "dwell": 6,
+        "hazard": 0.1,
+        "objective": 0.5281927391668468,
+        "regular": {
+          "brier": 0.26466573185687753,
+          "delay": 5.628571428571429,
+          "error": 0.2007378472222222,
+          "switch": 0.028282122905027934
+        },
+        "thinned": {
+          "brier": 0.28972839979302817,
+          "delay": 5.125423728813559,
+          "error": 0.22298177083333334,
+          "switch": 0.037289915966386554
+        }
+      },
+      {
+        "dwell": 6,
+        "hazard": 0.13,
+        "objective": 0.5315975150693658,
+        "regular": {
+          "brier": 0.2769516439485882,
+          "delay": 5.46890756302521,
+          "error": 0.20989583333333334,
+          "switch": 0.028282122905027934
+        },
+        "thinned": {
+          "brier": 0.29185487565317314,
+          "delay": 4.994915254237288,
+          "error": 0.2224609375,
+          "switch": 0.03860294117647059
+        }
+      },
+      {
+        "dwell": 6,
+        "hazard": 0.16,
+        "objective": 0.5367474653098934,
+        "regular": {
+          "brier": 0.28996044794107206,
+          "delay": 5.272268907563025,
+          "error": 0.22473958333333333,
+          "switch": 0.029329608938547486
+        },
+        "thinned": {
+          "brier": 0.29721608738543187,
+          "delay": 4.808474576271187,
+          "error": 0.22897135416666667,
+          "switch": 0.03755252100840336
+        }
+      },
+      {
+        "dwell": 6,
+        "hazard": 0.19,
+        "objective": 0.5452019360055662,
+        "regular": {
+          "brier": 0.30255037579478583,
+          "delay": 5.233613445378151,
+          "error": 0.23463541666666668,
+          "switch": 0.02880586592178771
+        },
+        "thinned": {
+          "brier": 0.3040640668184658,
+          "delay": 4.694915254237288,
+          "error": 0.23404947916666666,
+          "switch": 0.034926470588235295
+        }
+      },
+      {
+        "dwell": 9,
+        "hazard": 0.07,
+        "objective": 0.5364770584853737,
+        "regular": {
+          "brier": 0.250092655863913,
+          "delay": 5.79327731092437,
+          "error": 0.18858506944444445,
+          "switch": 0.027932960893854747
+        },
+        "thinned": {
+          "brier": 0.3010786004253128,
+          "delay": 5.579661016949153,
+          "error": 0.2302734375,
+          "switch": 0.035451680672268907
+        }
+      },
+      {
+        "dwell": 9,
+        "hazard": 0.1,
+        "objective": 0.5264252583977553,
+        "regular": {
+          "brier": 0.2564044887109882,
+          "delay": 5.467226890756303,
+          "error": 0.19440104166666666,
+          "switch": 0.02880586592178771
+        },
+        "thinned": {
+          "brier": 0.29419021148292546,
+          "delay": 5.296610169491525,
+          "error": 0.22395833333333334,
+          "switch": 0.04096638655462185
+        }
+      },
+      {
+        "dwell": 9,
+        "hazard": 0.13,
+        "objective": 0.5269640346334312,
+        "regular": {
+          "brier": 0.26677170118102783,
+          "delay": 5.391596638655463,
+          "error": 0.20390625,
+          "switch": 0.027758379888268157
+        },
+        "thinned": {
+          "brier": 0.2938161339094483,
+          "delay": 5.0864406779661016,
+          "error": 0.222265625,
+          "switch": 0.0391281512605042
+        }
+      },
+      {
+        "dwell": 9,
+        "hazard": 0.16,
+        "objective": 0.5320282207872595,
+        "regular": {
+          "brier": 0.27802352373646877,
+          "delay": 5.220168067226891,
+          "error": 0.21675347222222222,
+          "switch": 0.02863128491620112
+        },
+        "thinned": {
+          "brier": 0.29702843897767184,
+          "delay": 4.996610169491525,
+          "error": 0.22760416666666666,
+          "switch": 0.0391281512605042
+        }
+      },
+      {
+        "dwell": 9,
+        "hazard": 0.19,
+        "objective": 0.5405373529957562,
+        "regular": {
+          "brier": 0.28907218299324366,
+          "delay": 5.235294117647059,
+          "error": 0.2259548611111111,
+          "switch": 0.030202513966480448
+        },
+        "thinned": {
+          "brier": 0.30208932876362743,
+          "delay": 4.915254237288136,
+          "error": 0.23131510416666667,
+          "switch": 0.03755252100840336
+        }
+      }
+    ],
+    "pure": 88338,
+    "selected": {
+      "dwell": 9,
+      "hazard": 0.1,
+      "objective": 0.5264252583977553,
+      "regular": {
+        "brier": 0.2564044887109882,
+        "delay": 5.467226890756303,
+        "error": 0.19440104166666666,
+        "switch": 0.02880586592178771
+      },
+      "thinned": {
+        "brier": 0.29419021148292546,
+        "delay": 5.296610169491525,
+        "error": 0.22395833333333334,
+        "switch": 0.04096638655462185
+      }
+    },
+    "training": 512,
+    "validation": 128
+  },
+  "prices": {
+    "cheap": [
+      1,
+      3,
+      2
+    ],
+    "costly": [
+      20,
+      65,
+      50
+    ],
+    "scarce": [
+      2,
+      45,
+      20
+    ],
+    "standard": [
+      4,
+      12,
+      10
+    ]
+  },
+  "source": "6c72a316c53312aa7c0d1abeba9d6342f5eba2e193fad81bc2010179517eb8ff",
+  "torch": "2.14.0"
+}

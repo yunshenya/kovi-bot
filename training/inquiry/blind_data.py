@@ -59,11 +59,15 @@ def validate(rows, seed, stream, held, compact):
 
 
 def population(exe, seed, count, *, held=False, repeat=False):
-    compact = not held and seed == 40103
+    compact = not held and seed in (40103, 50101)
     mode = "blind-test" if held else "blind-receipts" if compact else "blind-fit"
     if repeat:
         check(held, "repeat control only for evaluation")
         mode = "blind-repeat"
+    return read_population(exe, mode, seed, count, held, compact)
+
+
+def read_population(exe, mode, seed, count, held, compact):
     raw = subprocess.check_output([exe, mode, str(seed), str(count)])
     lines = raw.splitlines()
     check(len(lines) == count*180, "truncated sequence")
