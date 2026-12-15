@@ -88,14 +88,18 @@ def tracking(streams, ramp, weights):
             s = row["snapshot"]
             group.append(dict(row, snapshot=dict(s, tempo=s["tempo"]["p"], fixed=s["tempo"]["fixed"])))
         enriched.append(group)
-    result = forecasts(enriched, TRACKERS)
-    mistakes = np.zeros((len(streams), len(TRACKERS), 1), dtype=int)
+    return compare_forecasts(enriched, TRACKERS, ramp, weights)
+
+
+def compare_forecasts(enriched, names, ramp, weights):
+    result = forecasts(enriched, names)
+    mistakes = np.zeros((len(enriched), len(names), 1), dtype=int)
     for i, t in zip(*np.nonzero(ramp), strict=True):
         r = enriched[i][t]
         dominant = r["to_id"] if r["mix"] >= .5 else r["from_id"]
-        guesses = [r["snapshot"][k] for k in TRACKERS]
+        guesses = [r["snapshot"][k] for k in names]
         mistakes[i, :, 0] += np.argmax(guesses, axis=1) != dominant
-    result["ramp"] = paired_rates(TRACKERS, ("error",), mistakes, ramp.sum(1), weights)
+    result["ramp"] = paired_rates(names, ("error",), mistakes, ramp.sum(1), weights)
     if result["ramp"]:
         result["ramp"]["ticks"] = int(ramp.sum())
     return result
@@ -111,10 +115,10 @@ def minimum_price(hits, prices):
     return min(eligible, default=None)
 
 
-def opportunities(streams, weights):
+def opportunities(streams, weights, names=NAMES, conditions=CONDITIONS):
     # Compare with stopping before either purchase. A policy that drains its
     # account cannot improve the second measure by becoming unable to pay.
-    counts = np.zeros((2, len(streams), len(CONDITIONS), len(NAMES), 2), dtype=int)
+    counts = np.zeros((2, len(streams), len(conditions), len(names), 2), dtype=int)
     failures = np.zeros((2, len(streams)), dtype=int)
     for i, rows in enumerate(streams):
         for row in rows:
@@ -126,7 +130,7 @@ def opportunities(streams, weights):
             for q, run in enumerate(row["runs"]):
                 cost = minimum_price(hits, run["prices"])
                 if cost is not None:
-                    for j, name in enumerate(NAMES):
+                    for j, name in enumerate(names):
                         choice = run[name]
                         if not choice["path"]:
                             counts[half, i, q, j] += (choice["before"] >= cost, 1)
@@ -134,8 +138,8 @@ def opportunities(streams, weights):
     for phase, totals, den in (("all", counts.sum(0), failures.sum(0)),
                                ("first", counts[0], failures[0]), ("late", counts[1], failures[1])):
         result[phase] = {key: dict(failures=int(den.sum()),
-                                   **paired_rates(NAMES, MISSES, totals[:, q], den, weights))
-                         for q, key in enumerate(CONDITIONS)} if den.sum() else None
+                                   **paired_rates(names, MISSES, totals[:, q], den, weights))
+                         for q, key in enumerate(conditions)} if den.sum() else None
     return result
 
 

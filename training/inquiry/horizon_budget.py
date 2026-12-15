@@ -1,0 +1,138 @@
+"""Price future opportunities using an empirical finite-horizon Bellman recursion."""
+from math import gcd
+
+import numpy as np
+
+from audit import PRICES, check
+from blind_data import CONDITIONS
+
+WEIGHTS = (0, 25, 60, 100)
+SCALES = (25, 50, 75, 90, 100, 110, 125, 150, 175, 200, 250)
+FLAT = (0, 10, 20, 30, 40, 50, 65, 80, 100, 125, 150, 175, 200, 250, 300, 400, 500, 600, 800)
+DEMAND = 128
+VALID = 256
+TICKS = 180
+
+
+def continuation(offers, prices, events, limit, steps):
+    """Expected *additional* net utility in cents at each remaining time and balance.
+
+    Model future devices as independent draws of their best first offer. Passes
+    and non-positive offers are implicit zero draws. Sort once per channel to
+    integrate the positive part above a different threshold for every wallet.
+    """
+    unit = gcd(*prices)
+    check(0 < len(offers) <= events and offers.shape[1] == 3 and limit % unit == 0, "invalid offers")
+    margins = offers*100-np.asarray(prices)
+    winners = margins.argmax(axis=1)
+    groups = []
+    for i, price in enumerate(prices):
+        gains = np.sort(margins[(winners == i) & (margins[:, i] > 0), i])
+        groups.append((price//unit, gains, np.r_[0., gains.cumsum()]))
+    value = np.zeros((steps+1, limit//unit+1))
+    for previous, row in zip(value[:-1], value[1:], strict=True):
+        row[:] = previous
+        for cost, gains, sums in groups:
+            difference = previous[cost:]-previous[:-cost]
+            start = gains.searchsorted(difference, side="right")
+            row[cost:] += (sums[-1]-sums[start]-(len(gains)-start)*difference)/events
+    return value
+
+
+def table(offers, quote):
+    prices, limit = PRICES[quote], CONDITIONS["larger" if quote == "costly" else quote][1]
+    unit = gcd(*prices)
+    value = continuation(offers, prices, DEMAND*TICKS, limit, TICKS-1)
+    # One common rate per incident. Smooth the price of cash over the cost
+    # of the median channel to avoid jumps at wallet denomination boundaries.
+    b = np.arange(value.shape[1])
+    span = np.minimum(b, sorted(prices)[1]//unit)
+    price = (value-value[:, b-span])*100/(unit*np.maximum(span, 1))
+    return np.clip(np.floor(price+.5), 0, 4000).astype(int)
+
+
+def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAND, count=VALID):
+    """Replay every candidate in parallel, carrying each stream's cash through all 180 devices."""
+    prices, limit = CONDITIONS[condition]
+    unit = gcd(*prices)
+    costs = np.array([*prices, 0])
+    bits = np.array([1, 2, 4, 0])
+    scales = np.array(pairs if pairs is not None else [(v, v) for v in SCALES])
+    constants = () if pairs is not None else FLAT
+    variants = len(scales)+len(constants)
+    flat = np.broadcast_to(constants, (count, len(constants))).T.astype(int)
+    balance = np.full((variants, count), limit)
+    totals = np.zeros((variants, 2, 4), dtype=int)
+    streams = order[:, 0]-start
+    check(np.all((0 <= streams) & (streams < count)) and np.all((0 <= order[:, 1]) & (order[:, 1] < TICKS))
+          and len(np.unique(streams*TICKS+order[:, 1])) == len(order), "invalid calibration coordinates")
+    for tick in range(TICKS):
+        rows = np.flatnonzero(order[:, 1] == tick)
+        if not len(rows):
+            continue
+        ids = streams[rows]
+        cash = balance[:, ids]
+        half = int(tick >= TICKS//2)
+        rates = reserve[TICKS-1-tick, cash[:len(scales)]//unit]*scales[:, half, None]//100
+        hurdle = np.concatenate((rates, flat[:, ids]))
+        threshold = (100+hurdle[..., None])*costs[:3]/10000
+        path = np.zeros_like(cash)
+        prefix = np.zeros_like(cash)
+        for _ in range(2):
+            bids = scores[rows, prefix]-threshold
+            high = np.zeros_like(cash, dtype=float)
+            chosen = np.full_like(cash, 3)
+            for k in range(3):
+                take = ((cash >= costs[k]) & ((path & bits[k]) == 0)
+                        & (bids[..., k] > high+1e-12))
+                high[take] = bids[..., k][take]
+                chosen[take] = k
+            path |= bits[chosen]
+            cash -= costs[chosen]
+            # With no purchase there is no new information, so a repeated
+            # evaluation at the same prefix also stops.
+            prefix = (chosen+1) % 4
+        spent = balance[:, ids]-cash
+        balance[:, ids] = cash
+        delta = hits[rows, path]-hits[rows, 0]
+        net = 100*delta.sum(-1)-spent
+        totals[:, half] += np.stack(
+            [v.sum(1) for v in (net, delta[..., 1], spent, path != 0)], axis=1)
+    check(np.all(balance >= 0) and np.array_equal(totals[:, :, 2].sum(1), (limit-balance).sum(1)),
+          "invalid budget ledger")
+    return [{half: dict(zip(("net", "future", "spent", "paid"), values, strict=True))
+             for half, values in zip(("first", "late"), trial, strict=True)}
+            for trial in totals.tolist()]
+
+
+def objective(cases):
+    # The learning bonus ranks schedules on practice only. Evaluation uses
+    # realized five-step net and follow-up accuracy separately.
+    return sum(row["net"]+(100 if half == "late" else 50)*row["future"]
+               for case in cases.values() for half, row in case.items())
+
+
+def calibrate(values, hits, order):
+    from tempo_train import utility
+
+    demand = order[:, 0] < DEMAND
+    check(demand.any() and not demand.all(), "missing calibration split")
+    policies, log = {}, {}
+    for quote, conditions in (("costly", ("costly", "larger")), ("standard", ("standard",))):
+        trials, tables = [], {}
+        for weight in WEIGHTS:
+            scores = utility(values, weight).numpy()
+            tables[weight] = table(scores[demand, 0], quote)
+            results = {key: simulate(scores[~demand], hits[~demand], order[~demand], tables[weight], key)
+                       for key in conditions}
+            for i, rate in enumerate((*SCALES, *FLAT)):
+                cases = {key: records[i] for key, records in results.items()}
+                trials.append(dict(weight=weight, dynamic=i < len(SCALES), rate=rate,
+                                   score=objective(cases), cases=cases))
+        selected = max((r for r in trials if r["dynamic"]), key=lambda r: r["score"])
+        w = selected["weight"]
+        flat = max((r for r in trials if not r["dynamic"] and r["weight"] == w), key=lambda r: r["score"])
+        policies[quote] = dict(weight=w, scale=selected["rate"], flat=flat["rate"], table=tables[w].tolist())
+        log[quote] = dict(trials=trials, selected=selected, flat=flat)
+        print(quote, selected, flat, flush=True)
+    return policies, log

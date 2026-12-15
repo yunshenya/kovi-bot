@@ -49,8 +49,8 @@ def schedule(policy, prices):
     return policy["standard" if prices == PRICES["standard"] else "costly"]
 
 
-def history(r, name):
-    f = r["snapshot"]["tempo"]
+def history(r, name, observer="tempo"):
+    f = r["snapshot"][observer]
     p = r["states"][name][:3]
     return [*p, *f["mode"], f["rate"], 1-sum(a*a for a in p)]
 
@@ -72,20 +72,27 @@ def route(scores, prices, cash, rate, weight):
     return path
 
 
-def verify_stream(rows, base, previous, model):
-    accounts = [dict.fromkeys(NAMES, limit) for _, limit in CONDITIONS.values()]
+def forecasts(rows, base, previous, model):
     old, speed = previous["plastic"], model["speed"]
     prior, state = plastic.initial(old), tempo_filter.initial(speed)
-    past, error = [], 0.
-    for i, r in enumerate(rows):
+    past = []
+    for r in rows:
         s = snapshot(base["observer"]["context"], inputs(past))
         s["balanced"] = plastic.predict(old, prior)
         f = tempo_filter.predict(speed, state)
-        seen = dict(r["snapshot"])
-        error = max(error, compare(seen.pop("tempo"), f), compare(seen, s))
+        yield s, f
         past.append(symbol(r))
         prior = plastic.advance(old, prior, past[-1])
         state = tempo_filter.advance(speed, state, tempo_filter.symbol(r))
+
+
+def verify_stream(rows, base, previous, model):
+    accounts = [dict.fromkeys(NAMES, limit) for _, limit in CONDITIONS.values()]
+    error = 0.
+    for i, (s, f) in enumerate(forecasts(rows, base, previous, model)):
+        r = rows[i]
+        seen = dict(r["snapshot"])
+        error = max(error, compare(seen.pop("tempo"), f), compare(seen, s))
         if r["passed"]:
             continue
         verify_runs(r, NAMES, [p for p, _ in CONDITIONS.values()])
@@ -111,6 +118,21 @@ def verify_stream(rows, base, previous, model):
     return error
 
 
+def verify_head(r, name, base, diagnostic, heads, policy, observer):
+    h = history(r, name, observer)
+    scores = []
+    for m in (0, 1, 2, 4):
+        outputs = [forward(head, r["x"][m]+h) for head in heads]
+        scores.append([sum(v)/len(heads) for v in zip(*outputs, strict=True)])
+    for run in r["runs"]:
+        c, prices = run[name], run["prices"]
+        path = route(scores, prices, c["before"], c["premium"], schedule(policy, prices)["weight"])
+        logits = forward(diagnostic, r["x"][mask(path)]+r["states"][name])
+        peak = max(logits)
+        confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)
+        verify_choice(c, path, logits.index(peak)+1, confidence, base["threshold"])
+
+
 def main(exe):
     base, previous, model, _ = load()
     layers = {key: joined(base[key]) for key in ("gain", "option", "cause")}
@@ -125,18 +147,7 @@ def main(exe):
                 replay(r, name, base, layers)
             for name in NAMES[:3]:
                 policy = model["net_only" if name == "net_only" else "tempo"]
-                h = history(r, name)
-                scores = []
-                for m in (0, 1, 2, 4):
-                    outputs = [forward(head, r["x"][m]+h) for head in heads]
-                    scores.append([sum(v)/len(heads) for v in zip(*outputs, strict=True)])
-                for run in r["runs"]:
-                    c, prices = run[name], run["prices"]
-                    path = route(scores, prices, c["before"], c["premium"], schedule(policy, prices)["weight"])
-                    logits = forward(layers["cause"], r["x"][mask(path)]+r["states"][name])
-                    peak = max(logits)
-                    confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)
-                    verify_choice(c, path, logits.index(peak)+1, confidence, base["threshold"])
+                verify_head(r, name, base, layers["cause"], heads, policy, "tempo")
 
 
 if __name__ == "__main__":

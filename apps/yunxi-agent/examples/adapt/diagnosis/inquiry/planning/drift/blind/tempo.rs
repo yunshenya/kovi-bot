@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Compare update speed and opportunity pricing on identical anonymous devices.
-use super::{Accounts, Calibration, Failure, Opportunity, Paid, Policy, Prices, Study, speed};
+use super::{
+    Accounts, Calibration, Failure, Inquiry, Opportunity, Paid, Policy, Prices, Study, speed,
+};
 use serde::Serialize;
 
 pub(super) struct Frame<'a> {
@@ -24,34 +26,8 @@ pub(super) struct Run {
 impl Frame<'_> {
     pub(super) fn run(&self, study: &Study, accounts: &mut Accounts, failure: &Failure<'_>) -> Run {
         let prices = accounts.prices;
-        let context = failure.context;
-        let mut choose = |i: usize, forecast: speed::Forecast, net_only| {
-            let cash = &mut accounts.wallets[i].cash;
-            let before = *cash;
-            let (mut decision, premium) = self.opportunity.acquire(
-                context,
-                forecast,
-                prices,
-                failure.future_devices,
-                cash,
-                net_only,
-                |k| context.read(failure.world, k),
-            );
-            // Keep the frozen diagnostic and five-action controller common to all arms.
-            let [a, b, c] = forecast.p;
-            let features = context.features(decision.evidence);
-            let (prediction, confidence) = study
-                .net
-                .diagnosis(&features, &[a, b, c, a * a, b * b, c * c]);
-            let threshold = study.net.threshold;
-            decision.cause = (threshold < 1. && confidence >= threshold).then_some(prediction);
-            Paid {
-                before,
-                after: *cash,
-                premium,
-                choice: study.finish(failure, decision, prediction, confidence),
-            }
-        };
+        let mut choose =
+            |i, forecast, pricing| study.inquire(accounts, failure, i, forecast, pricing);
         let fixed = speed::Forecast {
             p: self.forecast.fixed,
             ..self.forecast
@@ -59,9 +35,9 @@ impl Frame<'_> {
         let old = || Policy::Dynamic(self.calibration);
         Run {
             prices,
-            tempo: choose(0, self.forecast, false),
-            fixed: choose(1, fixed, false),
-            net_only: choose(2, self.forecast, true),
+            tempo: choose(0, self.forecast, Inquiry::Tempo(self.opportunity)),
+            fixed: choose(1, fixed, Inquiry::Tempo(self.opportunity)),
+            net_only: choose(2, self.forecast, Inquiry::NetOnly(self.opportunity)),
             track: study.choose(accounts, failure, 3, self.forecast.p, old()),
             balanced: study.choose(accounts, failure, 4, self.prior, old()),
             greedy: study.choose(

@@ -76,10 +76,13 @@ pub(crate) fn generate(
 
 mod balance;
 mod budget;
+mod horizon;
+mod lead;
 mod observer;
 mod opportunity;
 mod plastic;
 mod repeat;
+mod reserve;
 mod speed;
 mod tempo;
 mod threshold;
@@ -89,6 +92,7 @@ use super::{Adaptive, Choice, Context, Decision, History as Drift, PRICES, Polic
 use budget::{Budget, Terms};
 use observer::{History, Observer, Snapshot};
 use opportunity::Opportunity;
+use reserve::{Reserve, Schedule};
 use serde::Deserialize;
 use threshold::Calibration;
 
@@ -131,6 +135,8 @@ struct Forecast {
     balanced: Option<[f64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tempo: Option<speed::Forecast>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon: Option<speed::Forecast>,
 }
 
 #[derive(Serialize)]
@@ -139,6 +145,8 @@ enum Comparison {
     Earlier(Run),
     Balanced(balance::Run),
     Tempo(tempo::Run),
+    Horizon(horizon::Run),
+    Recheck(horizon::Recheck),
 }
 
 #[derive(Serialize)]
@@ -147,7 +155,7 @@ struct Scored {
     event: Event,
     snapshot: Forecast,
     #[serde(skip_serializing_if = "Option::is_none")]
-    runs: Option<[Comparison; 3]>,
+    runs: Option<Vec<Comparison>>,
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +189,12 @@ enum Policy<'a> {
     Scaled(&'a Rule),
     Selective(&'a Rule),
     Dynamic(&'a Calibration),
+}
+
+enum Inquiry<'a> {
+    Tempo(&'a Opportunity),
+    NetOnly(&'a Opportunity),
+    Horizon(&'a Reserve, reserve::Pacing<'a>),
 }
 
 struct Study {
@@ -268,6 +282,50 @@ impl Study {
         }
     }
 
+    // Share the diagnostic and five-action controller across both experiments.
+    fn inquire(
+        &self,
+        accounts: &mut Accounts,
+        failure: &Failure<'_>,
+        i: usize,
+        forecast: speed::Forecast,
+        pricing: Inquiry<'_>,
+    ) -> Paid {
+        let prices = accounts.prices;
+        let cash = &mut accounts.wallets[i].cash;
+        let before = *cash;
+        let context = failure.context;
+        let left = failure.future_devices;
+        let read = |k| context.read(failure.world, k);
+        let (mut decision, premium) = match pricing {
+            Inquiry::Tempo(m) | Inquiry::NetOnly(m) => m.acquire(
+                context,
+                forecast,
+                prices,
+                left,
+                cash,
+                matches!(pricing, Inquiry::NetOnly(_)),
+                read,
+            ),
+            Inquiry::Horizon(m, pacing) => {
+                m.acquire(context, forecast, prices, left, cash, pacing, read)
+            }
+        };
+        let [a, b, c] = forecast.p;
+        let features = context.features(decision.evidence);
+        let (prediction, confidence) = self
+            .net
+            .diagnosis(&features, &[a, b, c, a * a, b * b, c * c]);
+        let threshold = self.net.threshold;
+        decision.cause = (threshold < 1. && confidence >= threshold).then_some(prediction);
+        Paid {
+            before,
+            after: *cash,
+            premium,
+            choice: self.finish(failure, decision, prediction, confidence),
+        }
+    }
+
     fn finish(
         &self,
         failure: &Failure<'_>,
@@ -309,11 +367,17 @@ impl Study {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Trial<'a> {
+    reserve: &'a Reserve,
+    recheck: Option<&'a Schedule>,
+}
+
 enum Design<'a> {
     Original,
     Repeat(&'a Rule),
     Balance(&'a Rule, &'a Calibration),
-    Tempo(&'a Calibration, &'a Opportunity),
+    Tempo(&'a Calibration, &'a Opportunity, Option<Trial<'a>>),
 }
 
 pub(crate) fn evaluate(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
@@ -338,31 +402,60 @@ pub(crate) fn tempo(out: &mut impl Write, seed: u32, streams: u32) -> Result<()>
         out,
         seed,
         streams,
-        Design::Tempo(&Calibration::load()?, &Opportunity::load()?),
+        Design::Tempo(&Calibration::load()?, &Opportunity::load()?, None),
+    )
+}
+
+pub(crate) fn horizon(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    trial(out, seed, streams, None)
+}
+
+pub(crate) fn recheck(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    trial(out, seed, streams, Some(&Schedule::load()?))
+}
+
+fn trial(out: &mut impl Write, seed: u32, streams: u32, recheck: Option<&Schedule>) -> Result<()> {
+    study(
+        out,
+        seed,
+        streams,
+        Design::Tempo(
+            &Calibration::load()?,
+            &Opportunity::load()?,
+            Some(Trial {
+                reserve: &Reserve::load()?,
+                recheck,
+            }),
+        ),
     )
 }
 
 fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> Result<()> {
     let study = Study::load()?;
     let filter = &study.old.net.observer;
+    let recheck = match design {
+        Design::Tempo(_, _, Some(t)) => t.recheck,
+        _ => None,
+    };
     for stream in 0..streams {
         let mut history = History::default();
         let mut previous = Drift::new(filter);
-        let (rule, mut tracker, mut motion) = match design {
-            Design::Original => (None, None, None),
-            Design::Repeat(r) => (Some(r), None, None),
-            Design::Balance(r, c) => (Some(r), Some((c, c.plastic.initial())), None),
-            Design::Tempo(c, o) => (
+        let (rule, mut tracker, mut motion, mut lead) = match design {
+            Design::Original => (None, None, None, None),
+            Design::Repeat(r) => (Some(r), None, None, None),
+            Design::Balance(r, c) => (Some(r), Some((c, c.plastic.initial())), None, None),
+            Design::Tempo(c, o, trial) => (
                 None,
                 Some((c, c.plastic.initial())),
                 Some((o, o.speed.initial())),
+                trial.map(|t| (t.reserve, t.reserve.lead.initial())),
             ),
         };
-        let mut accounts = [
-            Accounts::new(PRICES[2], 600),
-            Accounts::new(PRICES[2], 1200),
-            Accounts::new(PRICES[0], 600),
-        ];
+        let mut accounts = vec![Accounts::new(PRICES[2], 600)];
+        if recheck.is_none() {
+            accounts.push(Accounts::new(PRICES[2], 1200));
+            accounts.push(Accounts::new(PRICES[0], 600));
+        }
         for tick in 0..180 {
             let snapshot = history.snapshot(&study.net.observer.context);
             let drift = previous.snapshot(filter).features();
@@ -372,6 +465,10 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
             let tempo = motion
                 .as_ref()
                 .map(|(o, state)| (*o, o.speed.predict(state)));
+            let horizon = lead
+                .as_ref()
+                .zip(tempo)
+                .map(|((r, state), (_, prior))| (*r, r.lead.predict(state, prior)));
             let (world, from_id, to_id, mix, w) = World::hidden(seed, stream, tick, true);
             let e = Incident::begin(&w, &study.controller);
             let (expected, emitted) = e.receipt();
@@ -388,26 +485,42 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                     drift,
                     future_devices: 179 - tick,
                 };
-                let runs = accounts.each_mut().map(|a| match (balanced, tempo, rule) {
-                    (Some((calibration, prior)), Some((opportunity, forecast)), _) => {
-                        let f = tempo::Frame {
-                            calibration,
-                            prior,
-                            opportunity,
-                            forecast,
-                        };
-                        Comparison::Tempo(f.run(&study, a, &failure))
-                    }
-                    (Some((calibration, prior)), None, Some(rule)) => {
-                        let f = balance::Frame {
-                            calibration,
-                            rule,
-                            prior,
-                        };
-                        Comparison::Balanced(f.run(&study, a, &failure))
-                    }
-                    _ => Comparison::Earlier(study.run(a, &failure, rule)),
-                });
+                let runs = accounts
+                    .iter_mut()
+                    .map(|a| match (balanced, tempo, horizon, rule) {
+                        (_, Some((opportunity, prior)), Some((reserve, forecast)), _) => {
+                            let f = horizon::Frame {
+                                opportunity,
+                                prior,
+                                reserve,
+                                forecast,
+                            };
+                            if let Some(schedule) = recheck {
+                                Comparison::Recheck(f.recheck(&study, a, &failure, schedule))
+                            } else {
+                                Comparison::Horizon(f.run(&study, a, &failure))
+                            }
+                        }
+                        (Some((calibration, prior)), Some((opportunity, forecast)), None, _) => {
+                            let f = tempo::Frame {
+                                calibration,
+                                prior,
+                                opportunity,
+                                forecast,
+                            };
+                            Comparison::Tempo(f.run(&study, a, &failure))
+                        }
+                        (Some((calibration, prior)), None, None, Some(rule)) => {
+                            let f = balance::Frame {
+                                calibration,
+                                rule,
+                                prior,
+                            };
+                            Comparison::Balanced(f.run(&study, a, &failure))
+                        }
+                        _ => Comparison::Earlier(study.run(a, &failure, rule)),
+                    })
+                    .collect();
                 (Some(runs), Some(record(&w, &study.controller, &e, c)))
             };
             // A continuation must finish before any of its signals can be used.
@@ -433,6 +546,7 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                         original: snapshot,
                         balanced: balanced.map(|(_, prior)| prior),
                         tempo: tempo.map(|(_, forecast)| forecast),
+                        horizon: horizon.map(|(_, forecast)| forecast),
                     },
                     runs,
                 },
@@ -449,6 +563,10 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                     None => changed,
                     Some(n) => 2 + 5 * changed + usize::from(n),
                 };
+                // The update sees this receipt and the forecast made before it.
+                if let (Some((r, memory)), Some((_, prior))) = (&mut lead, tempo) {
+                    r.lead.advance(memory, prior, input);
+                }
                 o.speed.advance(state, input);
             }
             previous.advance(filter, passed, expected != emitted);

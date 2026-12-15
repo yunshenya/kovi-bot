@@ -22,7 +22,7 @@ from train import Head, PREFIX, encode, setup
 
 
 @torch.no_grad()
-def verify_new(streams, base, model, parity):
+def verify_heads(streams, base, model, parity, controls):
     diagnostic = head(base, "cause", 15)
     estimators = []
     for weights in model["heads"]:
@@ -33,13 +33,12 @@ def verify_new(streams, base, model, parity):
     for offset in range(0, len(streams), 8):
         rows = [r for s in streams[offset:offset+8] for r in s if not r["passed"]]
         x = encode(rows)
-        for name in NAMES[:3]:
-            policy = model["net_only" if name == "net_only" else "tempo"]
+        for name, policy, observer in controls:
             state = torch.tensor([r["states"][name] for r in rows])
             features = torch.cat((x, state[:, None].expand(-1, 7, -1)), -1)
             peaks, winners = (diagnostic(features)/base["temperature"]).softmax(-1).max(-1)
             peaks, winners = peaks.tolist(), winners.tolist()
-            h = torch.tensor([history(r, name) for r in rows])
+            h = torch.tensor([history(r, name, observer) for r in rows])
             inputs = torch.cat((x[:, PREFIX], h[:, None].expand(-1, len(PREFIX), -1)), -1)
             scores = torch.stack([net(inputs) for net in estimators]).mean(0).tolist()
             for i, r in enumerate(rows):
@@ -58,7 +57,8 @@ def evaluate(exe, seed, base, previous, model):
     streams, audit = population(exe, seed, STREAMS, held=True)
     error = max(verify_stream(s, base, previous, model) for s in streams)
     parity = verify_networks(streams, [(base, NAMES[3:])], error)
-    verify_new(streams, base, model, parity)
+    controls = [(n, model["net_only" if n == "net_only" else "tempo"], "tempo") for n in NAMES[:3]]
+    verify_heads(streams, base, model, parity, controls)
     check(parity["decisions"] == audit["failures"]*len(NAMES)*len(CONDITIONS), "missing decisions")
     return dict(audit=audit, parity=parity, **summarize(streams))
 

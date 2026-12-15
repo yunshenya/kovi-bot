@@ -1,0 +1,1656 @@
+{
+  "audit": {
+    "events": 69120,
+    "failures": 41075,
+    "seed": 70229,
+    "sha256": "58055978499133ad70cf759071320c3fcfc6b2d38666c2ff32ef2b9fa269cdf5",
+    "streams": 384
+  },
+  "failures": [
+    20656,
+    20419
+  ],
+  "model": "d988e5fd6c124e0c7e6b4a8ca90015a42a742dfc98f3ddd3cc437cd4ae133a0f",
+  "selected": {
+    "first": 85,
+    "late": 70,
+    "ledger": {
+      "first": {
+        "future": 729,
+        "net": 83745,
+        "paid": 1207,
+        "spent": 78455
+      },
+      "late": {
+        "future": 957,
+        "net": 74270,
+        "paid": 1989,
+        "spent": 122430
+      }
+    },
+    "minimum": 5.818890395042603,
+    "total": 11.799594641087953
+  },
+  "trials": [
+    {
+      "first": 40,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 480,
+          "net": 26735,
+          "paid": 1078,
+          "spent": 63965
+        }
+      },
+      "minimum": 2.4846956266222637,
+      "total": 10.438074790061458
+    },
+    {
+      "first": 40,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 446,
+          "net": 26055,
+          "paid": 1035,
+          "spent": 61545
+        }
+      },
+      "minimum": 2.368137518977423,
+      "total": 10.321516682416618
+    },
+    {
+      "first": 40,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 474,
+          "net": 30620,
+          "paid": 995,
+          "spent": 59080
+        }
+      },
+      "minimum": 2.660267398011656,
+      "total": 10.61364656145085
+    },
+    {
+      "first": 40,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 454,
+          "net": 28290,
+          "paid": 952,
+          "spent": 56210
+        }
+      },
+      "minimum": 2.4971839952984967,
+      "total": 10.45056315873769
+    },
+    {
+      "first": 40,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 411,
+          "net": 23945,
+          "paid": 892,
+          "spent": 52355
+        }
+      },
+      "minimum": 2.179097899015623,
+      "total": 10.132477062454818
+    },
+    {
+      "first": 40,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 389,
+          "net": 21400,
+          "paid": 865,
+          "spent": 50600
+        }
+      },
+      "minimum": 2.000587687937705,
+      "total": 9.953966851376899
+    },
+    {
+      "first": 40,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 377,
+          "net": 19300,
+          "paid": 828,
+          "spent": 48300
+        }
+      },
+      "minimum": 1.8683579019540624,
+      "total": 9.821737065393258
+    },
+    {
+      "first": 40,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 377,
+          "net": 20150,
+          "paid": 795,
+          "spent": 46050
+        }
+      },
+      "minimum": 1.9099857975415055,
+      "total": 9.8633649609807
+    },
+    {
+      "first": 40,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 1111,
+          "net": 108735,
+          "paid": 2285,
+          "spent": 148465
+        },
+        "late": {
+          "future": 357,
+          "net": 17890,
+          "paid": 760,
+          "spent": 43910
+        }
+      },
+      "minimum": 1.750330574464959,
+      "total": 9.703709737904154
+    },
+    {
+      "first": 55,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 599,
+          "net": 35850,
+          "paid": 1349,
+          "spent": 81250
+        }
+      },
+      "minimum": 3.222488858416181,
+      "total": 11.29883471434182
+    },
+    {
+      "first": 55,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 568,
+          "net": 36915,
+          "paid": 1298,
+          "spent": 78385
+        }
+      },
+      "minimum": 3.198736470933934,
+      "total": 11.275082326859573
+    },
+    {
+      "first": 55,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 590,
+          "net": 40835,
+          "paid": 1255,
+          "spent": 75665
+        }
+      },
+      "minimum": 3.444585924873892,
+      "total": 11.520931780799533
+    },
+    {
+      "first": 55,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 582,
+          "net": 40015,
+          "paid": 1196,
+          "spent": 71785
+        }
+      },
+      "minimum": 3.384837651207209,
+      "total": 11.461183507132848
+    },
+    {
+      "first": 55,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 545,
+          "net": 36940,
+          "paid": 1122,
+          "spent": 66960
+        }
+      },
+      "minimum": 3.143640726774083,
+      "total": 11.219986582699722
+    },
+    {
+      "first": 55,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 527,
+          "net": 35705,
+          "paid": 1092,
+          "spent": 64995
+        }
+      },
+      "minimum": 3.039081247857388,
+      "total": 11.115427103783027
+    },
+    {
+      "first": 55,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 488,
+          "net": 29815,
+          "paid": 1044,
+          "spent": 61785
+        }
+      },
+      "minimum": 2.6551251285567363,
+      "total": 10.731470984482376
+    },
+    {
+      "first": 55,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 468,
+          "net": 27100,
+          "paid": 999,
+          "spent": 58800
+        }
+      },
+      "minimum": 2.4731867378422057,
+      "total": 10.549532593767845
+    },
+    {
+      "first": 55,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 1070,
+          "net": 113325,
+          "paid": 1995,
+          "spent": 129675
+        },
+        "late": {
+          "future": 444,
+          "net": 25240,
+          "paid": 953,
+          "spent": 55960
+        }
+      },
+      "minimum": 2.323326313727411,
+      "total": 10.399672169653051
+    },
+    {
+      "first": 70,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 775,
+          "net": 49925,
+          "paid": 1741,
+          "spent": 106175
+        }
+      },
+      "minimum": 4.342768989666487,
+      "total": 11.309751948613041
+    },
+    {
+      "first": 70,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 752,
+          "net": 54580,
+          "paid": 1685,
+          "spent": 103120
+        }
+      },
+      "minimum": 4.514422841471179,
+      "total": 11.481405800417733
+    },
+    {
+      "first": 70,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 803,
+          "net": 60995,
+          "paid": 1630,
+          "spent": 99605
+        }
+      },
+      "minimum": 4.953474704931681,
+      "total": 11.920457663878235
+    },
+    {
+      "first": 70,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 762,
+          "net": 57765,
+          "paid": 1556,
+          "spent": 94735
+        }
+      },
+      "minimum": 4.694892012341446,
+      "total": 11.661874971288
+    },
+    {
+      "first": 70,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 716,
+          "net": 52725,
+          "paid": 1475,
+          "spent": 89275
+        }
+      },
+      "minimum": 4.335422890445174,
+      "total": 11.302405849391727
+    },
+    {
+      "first": 70,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 706,
+          "net": 51770,
+          "paid": 1437,
+          "spent": 86730
+        }
+      },
+      "minimum": 4.264165727998432,
+      "total": 11.231148686944985
+    },
+    {
+      "first": 70,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 663,
+          "net": 44410,
+          "paid": 1375,
+          "spent": 82490
+        }
+      },
+      "minimum": 3.798423037367158,
+      "total": 10.76540599631371
+    },
+    {
+      "first": 70,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 631,
+          "net": 39955,
+          "paid": 1323,
+          "spent": 78945
+        }
+      },
+      "minimum": 3.5018854988001373,
+      "total": 10.46886845774669
+    },
+    {
+      "first": 70,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 892,
+          "net": 99310,
+          "paid": 1586,
+          "spent": 103090
+        },
+        "late": {
+          "future": 614,
+          "net": 38920,
+          "paid": 1254,
+          "spent": 74580
+        }
+      },
+      "minimum": 3.409569518585631,
+      "total": 10.376552477532185
+    },
+    {
+      "first": 85,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 946,
+          "net": 63785,
+          "paid": 2122,
+          "spent": 130115
+        }
+      },
+      "minimum": 5.440276213330721,
+      "total": 11.259166608373324
+    },
+    {
+      "first": 85,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 929,
+          "net": 69495,
+          "paid": 2055,
+          "spent": 126705
+        }
+      },
+      "minimum": 5.678289828101279,
+      "total": 11.497180223143882
+    },
+    {
+      "first": 85,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 957,
+          "net": 74270,
+          "paid": 1989,
+          "spent": 122430
+        }
+      },
+      "minimum": 5.818890395042603,
+      "total": 11.799594641087953
+    },
+    {
+      "first": 85,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 914,
+          "net": 70955,
+          "paid": 1910,
+          "spent": 117145
+        }
+      },
+      "minimum": 5.713061364415496,
+      "total": 11.5319517594581
+    },
+    {
+      "first": 85,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 858,
+          "net": 65380,
+          "paid": 1820,
+          "spent": 111220
+        }
+      },
+      "minimum": 5.30290415789216,
+      "total": 11.121794552934762
+    },
+    {
+      "first": 85,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 848,
+          "net": 63740,
+          "paid": 1775,
+          "spent": 108160
+        }
+      },
+      "minimum": 5.1980998090014205,
+      "total": 11.016990204044024
+    },
+    {
+      "first": 85,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 821,
+          "net": 58795,
+          "paid": 1704,
+          "spent": 103305
+        }
+      },
+      "minimum": 4.889808511680298,
+      "total": 10.708698906722901
+    },
+    {
+      "first": 85,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 799,
+          "net": 55405,
+          "paid": 1640,
+          "spent": 98995
+        }
+      },
+      "minimum": 4.6699152749889805,
+      "total": 10.488805670031583
+    },
+    {
+      "first": 85,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 729,
+          "net": 83745,
+          "paid": 1207,
+          "spent": 78455
+        },
+        "late": {
+          "future": 787,
+          "net": 54410,
+          "paid": 1565,
+          "spent": 94090
+        }
+      },
+      "minimum": 4.5918017532690145,
+      "total": 10.410692148311618
+    },
+    {
+      "first": 100,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 1162,
+          "net": 78955,
+          "paid": 2530,
+          "spent": 155345
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 10.747035970830163
+    },
+    {
+      "first": 100,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 1100,
+          "net": 81810,
+          "paid": 2453,
+          "spent": 151690
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 10.735037342102018
+    },
+    {
+      "first": 100,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 1167,
+          "net": 91255,
+          "paid": 2384,
+          "spent": 147145
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 11.361659605680057
+    },
+    {
+      "first": 100,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 1088,
+          "net": 85095,
+          "paid": 2297,
+          "spent": 141505
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 10.86653251816353
+    },
+    {
+      "first": 100,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 1069,
+          "net": 84010,
+          "paid": 2203,
+          "spent": 135290
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 10.76687043872771
+    },
+    {
+      "first": 100,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 1019,
+          "net": 80145,
+          "paid": 2163,
+          "spent": 132555
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 10.455150961769974
+    },
+    {
+      "first": 100,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 995,
+          "net": 74515,
+          "paid": 2082,
+          "spent": 127185
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 10.120658577226166
+    },
+    {
+      "first": 100,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 958,
+          "net": 69070,
+          "paid": 2016,
+          "spent": 122730
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 9.763393285096289
+    },
+    {
+      "first": 100,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 492,
+          "net": 58745,
+          "paid": 807,
+          "spent": 52455
+        },
+        "late": {
+          "future": 961,
+          "net": 69550,
+          "paid": 1939,
+          "spent": 117650
+        }
+      },
+      "minimum": 4.034905112316034,
+      "total": 9.794246901825804
+    },
+    {
+      "first": 110,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1265,
+          "net": 85240,
+          "paid": 2744,
+          "spent": 168160
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 10.393275522459774
+    },
+    {
+      "first": 110,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1206,
+          "net": 88915,
+          "paid": 2659,
+          "spent": 164585
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 10.428781668696121
+    },
+    {
+      "first": 110,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1240,
+          "net": 97370,
+          "paid": 2584,
+          "spent": 159830
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 10.926112585979045
+    },
+    {
+      "first": 110,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1177,
+          "net": 92080,
+          "paid": 2499,
+          "spent": 154320
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 10.51277206979314
+    },
+    {
+      "first": 110,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1158,
+          "net": 91715,
+          "paid": 2405,
+          "spent": 147985
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 10.448371266619624
+    },
+    {
+      "first": 110,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1128,
+          "net": 88630,
+          "paid": 2366,
+          "spent": 145270
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 10.223825500421476
+    },
+    {
+      "first": 110,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1091,
+          "net": 82755,
+          "paid": 2283,
+          "spent": 139845
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 9.845501390523832
+    },
+    {
+      "first": 110,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1053,
+          "net": 77900,
+          "paid": 2213,
+          "spent": 135100
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 9.514682055590681
+    },
+    {
+      "first": 110,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 372,
+          "net": 45870,
+          "paid": 602,
+          "spent": 39130
+        },
+        "late": {
+          "future": 1055,
+          "net": 77915,
+          "paid": 2135,
+          "spent": 129985
+        }
+      },
+      "minimum": 3.1211270333075136,
+      "total": 9.520314064993688
+    },
+    {
+      "first": 125,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1414,
+          "net": 93070,
+          "paid": 3050,
+          "spent": 186430
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.66043046367979
+    },
+    {
+      "first": 125,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1335,
+          "net": 95400,
+          "paid": 2956,
+          "spent": 182600
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.581092592089604
+    },
+    {
+      "first": 125,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1334,
+          "net": 101405,
+          "paid": 2871,
+          "spent": 177495
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.872732731175748
+    },
+    {
+      "first": 125,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1314,
+          "net": 102290,
+          "paid": 2779,
+          "spent": 171710
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.867100721772742
+    },
+    {
+      "first": 125,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1308,
+          "net": 101695,
+          "paid": 2696,
+          "spent": 166105
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.823268996418905
+    },
+    {
+      "first": 125,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1263,
+          "net": 99655,
+          "paid": 2653,
+          "spent": 163145
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.613170558689339
+    },
+    {
+      "first": 125,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1232,
+          "net": 94165,
+          "paid": 2562,
+          "spent": 157335
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.268393635235693
+    },
+    {
+      "first": 125,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1201,
+          "net": 90975,
+          "paid": 2500,
+          "spent": 153125
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 9.036256899842186
+    },
+    {
+      "first": 125,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 199,
+          "net": 23925,
+          "paid": 315,
+          "spent": 20475
+        },
+        "late": {
+          "future": 1176,
+          "net": 87690,
+          "paid": 2419,
+          "spent": 147710
+        }
+      },
+      "minimum": 1.639959333849729,
+      "total": 8.814159833384476
+    },
+    {
+      "first": 140,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1495,
+          "net": 94890,
+          "paid": 3230,
+          "spent": 196810
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 9.133616566111916
+    },
+    {
+      "first": 140,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1376,
+          "net": 97060,
+          "paid": 3114,
+          "spent": 192240
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 8.948494865734816
+    },
+    {
+      "first": 140,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1403,
+          "net": 106885,
+          "paid": 3033,
+          "spent": 187515
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 9.49577925772267
+    },
+    {
+      "first": 140,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1385,
+          "net": 106475,
+          "paid": 2944,
+          "spent": 181925
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 9.4316233245232
+    },
+    {
+      "first": 140,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1371,
+          "net": 106340,
+          "paid": 2858,
+          "spent": 176260
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 9.390730038857887
+    },
+    {
+      "first": 140,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1341,
+          "net": 105340,
+          "paid": 2807,
+          "spent": 172960
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 9.268295051835997
+    },
+    {
+      "first": 140,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1315,
+          "net": 101400,
+          "paid": 2717,
+          "spent": 167200
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 9.011671319038111
+    },
+    {
+      "first": 140,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1275,
+          "net": 97825,
+          "paid": 2653,
+          "spent": 162875
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 8.738641297979294
+    },
+    {
+      "first": 140,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 96,
+          "net": 12255,
+          "paid": 153,
+          "spent": 9945
+        },
+        "late": {
+          "future": 1251,
+          "net": 94600,
+          "paid": 2577,
+          "spent": 157800
+        }
+      },
+      "minimum": 0.8256680867544539,
+      "total": 8.521931370950545
+    },
+    {
+      "first": 160,
+      "late": 40,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1553,
+          "net": 98685,
+          "paid": 3358,
+          "spent": 204515
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 8.808660513254294
+    },
+    {
+      "first": 160,
+      "late": 55,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1444,
+          "net": 101785,
+          "paid": 3238,
+          "spent": 199715
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 8.693571625453716
+    },
+    {
+      "first": 160,
+      "late": 70,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1458,
+          "net": 110815,
+          "paid": 3159,
+          "spent": 195285
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 9.170088594942918
+    },
+    {
+      "first": 160,
+      "late": 85,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1443,
+          "net": 110120,
+          "paid": 3068,
+          "spent": 189580
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 9.099321172444265
+    },
+    {
+      "first": 160,
+      "late": 100,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1439,
+          "net": 111725,
+          "paid": 2982,
+          "spent": 183975
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 9.168129635150567
+    },
+    {
+      "first": 160,
+      "late": 110,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1383,
+          "net": 108470,
+          "paid": 2927,
+          "spent": 180430
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 8.871592096583546
+    },
+    {
+      "first": 160,
+      "late": 125,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1374,
+          "net": 105600,
+          "paid": 2841,
+          "spent": 174900
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 8.708998433818476
+    },
+    {
+      "first": 160,
+      "late": 140,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1343,
+          "net": 103465,
+          "paid": 2775,
+          "spent": 170535
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 8.528529262948208
+    },
+    {
+      "first": 160,
+      "late": 160,
+      "ledger": {
+        "first": {
+          "future": 21,
+          "net": 2520,
+          "paid": 32,
+          "spent": 2080
+        },
+        "late": {
+          "future": 1323,
+          "net": 101675,
+          "paid": 2696,
+          "spent": 165325
+        }
+      },
+      "minimum": 0.1728311386522076,
+      "total": 8.391891817431777
+    }
+  ]
+}

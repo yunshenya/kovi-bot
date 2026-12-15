@@ -115,42 +115,54 @@ impl Opportunity {
         left: u32,
         cash: &mut u16,
         net_only: bool,
-        mut read: impl FnMut(usize) -> u8,
+        read: impl FnMut(usize) -> u8,
     ) -> (Decision, u16) {
         let pricing = if net_only {
             &self.net_only
         } else {
             &self.tempo
         };
-        let (weight, premium) = pricing.terms(prices, left, *cash);
-        let h = history(forecast);
-        let mut evidence = [None; 3];
-        let mut path = vec![];
-        for _ in 0..2 {
-            let x = context.features(evidence);
-            let mut mean = [0.; 9];
-            for head in self.heads.iter() {
-                for (sum, value) in mean.iter_mut().zip(head.eval(&x, &h)) {
-                    *sum += value;
-                }
-            }
-            let bids = utility(mean.map(|v| v / self.heads.len() as f64), weight);
-            let Some(k) = budget::best(bids, prices, premium, *cash, evidence) else {
-                break;
-            };
-            *cash -= prices[k];
-            evidence[k] = Some(read(k));
-            path.push(k as u8);
-        }
-        (
-            Decision {
-                path,
-                evidence,
-                cause: None,
-            },
-            premium,
-        )
+        let terms = pricing.terms(prices, left, *cash);
+        purchase(&self.heads, context, forecast, prices, cash, terms, read)
     }
+}
+
+pub(super) fn purchase(
+    heads: &[Head<9, 8>; 3],
+    context: &Context,
+    forecast: Forecast,
+    prices: Prices,
+    cash: &mut u16,
+    (weight, premium): (f64, u16),
+    mut read: impl FnMut(usize) -> u8,
+) -> (Decision, u16) {
+    let h = history(forecast);
+    let mut evidence = [None; 3];
+    let mut path = vec![];
+    for _ in 0..2 {
+        let x = context.features(evidence);
+        let mut mean = [0.; 9];
+        for head in heads.iter() {
+            for (sum, value) in mean.iter_mut().zip(head.eval(&x, &h)) {
+                *sum += value;
+            }
+        }
+        let bids = utility(mean.map(|v| v / heads.len() as f64), weight);
+        let Some(k) = budget::best(bids, prices, premium, *cash, evidence) else {
+            break;
+        };
+        *cash -= prices[k];
+        evidence[k] = Some(read(k));
+        path.push(k as u8);
+    }
+    (
+        Decision {
+            path,
+            evidence,
+            cause: None,
+        },
+        premium,
+    )
 }
 
 #[cfg(test)]

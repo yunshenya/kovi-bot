@@ -23,7 +23,10 @@ BITS = (1, 2, 4)
 
 
 def tensors(streams, observer):
-    forecasts = predict_all(streams, observer)
+    return examples(streams, predict_all(streams, observer))
+
+
+def examples(streams, forecasts):
     failed = [(r, s) for stream, states in zip(streams, forecasts, strict=True)
               for r, s in zip(stream, states, strict=True) if not r["passed"]]
     rows, states = zip(*failed, strict=True)
