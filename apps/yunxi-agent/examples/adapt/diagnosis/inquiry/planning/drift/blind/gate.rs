@@ -138,17 +138,17 @@ impl Gate {
     }
 }
 
-fn argmax(v: Triple) -> usize {
+pub(super) fn argmax(v: Triple) -> usize {
     (1..3).fold(0, |a, b| if v[b] > v[a] { b } else { a })
 }
 
-fn normalize(v: Triple) -> Triple {
+pub(super) fn normalize(v: Triple) -> Triple {
     let sum = v.iter().sum::<f64>();
     v.map(|x| x / sum)
 }
 
 // Both controls preserve the instantaneous odds between non-selected regimes.
-fn prefer(mut instant: Triple, target: usize) -> Triple {
+pub(super) fn prefer(mut instant: Triple, target: usize) -> Triple {
     let top = argmax(instant);
     if target == top {
         return instant;

@@ -44,6 +44,7 @@ impl Schedule {
 pub(super) enum Pacing<'a> {
     Even(&'a Schedule),
     Dynamic,
+    Calibrated(u16),
     Off,
     Flat,
 }
@@ -103,6 +104,11 @@ impl Curve {
             Pacing::Off => 0,
             Pacing::Flat => self.flat,
             Pacing::Dynamic => dynamic(self.scale),
+            // Apply the percentage to the integer premium the control would
+            // have paid at this balance, after its original truncation.
+            Pacing::Calibrated(percent) => {
+                (u32::from(dynamic(self.scale)) * u32::from(percent) / 100) as u16
+            }
             Pacing::Even(plan) => dynamic(if left >= 90 { plan.first } else { plan.late }),
         };
         (f64::from(self.weight) / 100., rate)
@@ -238,6 +244,17 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn calibration_scales_the_integer_premium_after_rounding() {
+        let model = Reserve::load().unwrap();
+        let price = |left, cash, pct| model.terms(PRICES[2], left, cash, Pacing::Calibrated(pct));
+        // The control quotes 147. Scaling the unrounded curve would give 103.
+        assert_eq!(price(179, 600, 70), (0.25, 102));
+        assert_eq!(price(179, 600, 150), (0.25, 220));
+        assert_eq!(price(179, 1200, 100), (0.25, 86));
+        assert_eq!(price(0, 600, 150), (0.25, 0));
     }
 
     #[test]

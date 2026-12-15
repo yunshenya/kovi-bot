@@ -51,12 +51,15 @@ def table(offers, quote):
     return np.clip(np.floor(price+.5), 0, 4000).astype(int)
 
 
-def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAND, count=VALID):
+def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAND, count=VALID, buckets=None):
     """Replay every candidate in parallel, carrying each stream's cash through all 180 devices."""
     prices, limit = CONDITIONS[condition]
     unit = gcd(*prices)
     costs = np.array([*prices, 0])
     bits = np.array([1, 2, 4, 0])
+    if buckets is not None:
+        check(pairs is not None and buckets.shape == (len(order),) and buckets.dtype.kind in "iu"
+              and np.all((0 <= buckets) & (buckets < 2)), "invalid reserve buckets")
     scales = np.array(pairs if pairs is not None else [(v, v) for v in SCALES])
     constants = () if pairs is not None else FLAT
     variants = len(scales)+len(constants)
@@ -73,7 +76,8 @@ def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAN
         ids = streams[rows]
         cash = balance[:, ids]
         half = int(tick >= TICKS//2)
-        rates = reserve[TICKS-1-tick, cash[:len(scales)]//unit]*scales[:, half, None]//100
+        multiplier = scales[:, half, None] if buckets is None else scales[:, buckets[rows]]
+        rates = reserve[TICKS-1-tick, cash[:len(scales)]//unit]*multiplier//100
         hurdle = np.concatenate((rates, flat[:, ids]))
         threshold = (100+hurdle[..., None])*costs[:3]/10000
         path = np.zeros_like(cash)

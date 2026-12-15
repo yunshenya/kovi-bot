@@ -39,50 +39,70 @@ def controls(old, horizon):
     yield old, [(n, old["tempo"], "tempo") for n in ("tempo", "transfer")]
 
 
-def verify_stream(rows, base, previous, old, horizon, model):
-    accounts = [dict.fromkeys(NAMES, limit) for _, limit in CONDITIONS.values()]
+def forecasts(rows, base, previous, old, horizon, model):
     state = gate.initial()
-    error = 0.
     source = horizon_replay.forecasts(rows, base, previous, old, horizon)
-    for i, (past, tempo, lead) in enumerate(source):
-        r = rows[i]
+    for r, (past, tempo, lead) in zip(rows, source, strict=True):
         result = gate.predict(model, state, tempo, lead)
         seen = dict(r["snapshot"])
-        error = max(error, compare(seen.pop("switch"), result), compare(seen.pop("horizon"), lead),
-                    compare(seen.pop("tempo"), tempo), compare(seen, past))
+        error = max(compare(seen.pop("switch"), result), compare(seen.pop("horizon"), lead),
+                    compare(seen.pop("tempo"), tempo))
+        yield past, tempo, lead, result, seen, error
         state = gate.advance(state, lead, result, symbol(r))
-        if r["passed"]:
+
+
+def accounts_for(names):
+    return [dict.fromkeys(names, limit) for _, limit in CONDITIONS.values()]
+
+
+def verify_wallets(r, i, accounts, values, old, horizon, scale=None):
+    verify_runs(r, values, [p for p, _ in CONDITIONS.values()])
+    r["states"] = {name: p+[v*v for v in p] for name, p in values.items()}
+    for run, wallet in zip(r["runs"], accounts, strict=True):
+        check(set(run) == {"prices", *values} and values.keys() == wallet.keys(), "unexpected switch trial")
+        for name in values:
+            c, prices, cash = run[name], run["prices"], wallet[name]
+            prior = name in ("tempo", "transfer")
+            rate = horizon_replay.reserve("tempo" if prior else "horizon",
+                                          old["tempo"] if prior else horizon, prices, 179-i, cash)
+            if scale is not None:
+                rate = rate*scale(name, prices)//100
+            check(all(type(c[k]) is int for k in ("premium", "before", "after"))
+                  and c["premium"] == rate and c["before"] == cash, "wrong switch reserve or wallet")
+            wallet[name] -= sum(prices[k] for k in c["path"])
+            check(c["after"] == wallet[name] >= 0, "incorrect switch debit")
+
+
+def verify_stream(rows, base, previous, old, horizon, model):
+    accounts = accounts_for(NAMES)
+    error = 0.
+    source = forecasts(rows, base, previous, old, horizon, model)
+    for i, (past, tempo, lead, result, seen, gap) in enumerate(source):
+        error = max(error, gap, compare(seen, past))
+        if rows[i]["passed"]:
             continue
-        verify_runs(r, NAMES, [p for p, _ in CONDITIONS.values()])
         values = dict(switch=result["p"], instant=result["instant"], confirm=result["confirm"],
                       horizon=lead["p"], tempo=tempo["p"], transfer=result["p"])
-        r["states"] = {name: p+[v*v for v in p] for name, p in values.items()}
-        for run, wallet in zip(r["runs"], accounts, strict=True):
-            check(set(run) == {"prices", *NAMES}, "unexpected switch trial")
-            for name in NAMES:
-                c, prices, cash = run[name], run["prices"], wallet[name]
-                prior = name in ("tempo", "transfer")
-                rate = horizon_replay.reserve("tempo" if prior else "horizon",
-                                              old["tempo"] if prior else horizon, prices, 179-i, cash)
-                check(all(type(c[k]) is int for k in ("premium", "before", "after"))
-                      and c["premium"] == rate and c["before"] == cash, "wrong switch reserve or wallet")
-                wallet[name] -= sum(prices[k] for k in c["path"])
-                check(c["after"] == wallet[name] >= 0, "incorrect switch debit")
+        verify_wallets(rows[i], i, accounts, values, old, horizon)
     return error
+
+
+def replay_heads(rows, base, layers):
+    diagnostic = joined(base["cause"])
+    for r in rows:
+        if not r["passed"]:
+            for heads, arms in layers:
+                for name, policy, key in arms:
+                    verify_head(r, name, base, diagnostic, heads, policy, key)
 
 
 def main(exe):
     base, previous, old, horizon, model, _ = load()
     layers = [([joined(h) for h in net["heads"]], arms) for net, arms in controls(old, horizon)]
-    diagnostic = joined(base["cause"])
     streams, _ = population(exe, 53, 4, held=True)
     for rows in streams:
         verify_stream(rows, base, previous, old, horizon, model)
-        for r in rows:
-            if not r["passed"]:
-                for heads, arms in layers:
-                    for name, policy, key in arms:
-                        verify_head(r, name, base, diagnostic, heads, policy, key)
+        replay_heads(rows, base, layers)
 
 
 if __name__ == "__main__":

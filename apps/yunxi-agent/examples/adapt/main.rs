@@ -150,6 +150,10 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "revise-recheck" => {
+            diagnosis::inquiry::drift::blind::revise_recheck(&mut out, seed, blocks)?
+        }
+        "revise-test" => diagnosis::inquiry::drift::blind::revise(&mut out, seed, blocks)?,
         "switch-test" => diagnosis::inquiry::drift::blind::switch(&mut out, seed, blocks)?,
         "horizon-recheck" => diagnosis::inquiry::drift::blind::recheck(&mut out, seed, blocks)?,
         "horizon-test" => diagnosis::inquiry::drift::blind::horizon(&mut out, seed, blocks)?,
@@ -219,7 +223,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat|balance-test|tempo-fit|tempo-receipts|tempo-test|horizon-test|horizon-recheck|switch-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat|balance-test|tempo-fit|tempo-receipts|tempo-test|horizon-test|horizon-recheck|switch-test|revise-test|revise-recheck".into(),
             );
         }
     }

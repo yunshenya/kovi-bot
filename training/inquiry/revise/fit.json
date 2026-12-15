@@ -1,0 +1,5006 @@
+{
+  "audit": [
+    {
+      "events": 161280,
+      "failures": 96079,
+      "seed": 90101,
+      "sha256": "c678238823319cf82705d069e1235398b6e995062380ac5d581ea8639320849b",
+      "streams": 896
+    },
+    {
+      "events": 161280,
+      "failures": 96771,
+      "seed": 90103,
+      "sha256": "6d146c5f1ae7fd44ce341efc5043862dbfd1f309dc468f49d73aceba7c650b47",
+      "streams": 896
+    },
+    {
+      "events": 69120,
+      "failures": 41316,
+      "seed": 90113,
+      "sha256": "75aa0f68c166e60bdc87af482c4617098473280ea6281f55d56908847038995f",
+      "streams": 384
+    }
+  ],
+  "calibration": 256,
+  "model": "bd691c4bd36f2bd700430c68de28538fa7710b3c1b22b27f6a4575909865a46d",
+  "prices": {
+    "cheap": [
+      1,
+      3,
+      2
+    ],
+    "costly": [
+      20,
+      65,
+      50
+    ],
+    "scarce": [
+      2,
+      45,
+      20
+    ],
+    "standard": [
+      4,
+      12,
+      10
+    ]
+  },
+  "pricing": {
+    "costly": [
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1103,
+              "net": 116815,
+              "paid": 1949,
+              "spent": 126685
+            },
+            "late": {
+              "future": 620,
+              "net": 40120,
+              "paid": 1347,
+              "spent": 81480
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1923,
+              "net": 163500,
+              "paid": 3872,
+              "spent": 244600
+            },
+            "late": {
+              "future": 1345,
+              "net": 74940,
+              "paid": 2933,
+              "spent": 176260
+            }
+          }
+        },
+        "pair": [
+          55,
+          55
+        ],
+        "score": 644925
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1016,
+              "net": 110895,
+              "paid": 1757,
+              "spent": 114205
+            },
+            "late": {
+              "future": 698,
+              "net": 48465,
+              "paid": 1482,
+              "spent": 90435
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1814,
+              "net": 165280,
+              "paid": 3538,
+              "spent": 225320
+            },
+            "late": {
+              "future": 1467,
+              "net": 81720,
+              "paid": 3194,
+              "spent": 191680
+            }
+          }
+        },
+        "pair": [
+          55,
+          70
+        ],
+        "score": 656110
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 806,
+              "net": 88825,
+              "paid": 1415,
+              "spent": 91975
+            },
+            "late": {
+              "future": 809,
+              "net": 59845,
+              "paid": 1764,
+              "spent": 108255
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1642,
+              "net": 156995,
+              "paid": 3156,
+              "spent": 202605
+            },
+            "late": {
+              "future": 1590,
+              "net": 88970,
+              "paid": 3479,
+              "spent": 208630
+            }
+          }
+        },
+        "pair": [
+          55,
+          85
+        ],
+        "score": 636985
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 637,
+              "net": 69355,
+              "paid": 1173,
+              "spent": 76245
+            },
+            "late": {
+              "future": 935,
+              "net": 68565,
+              "paid": 1973,
+              "spent": 121135
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1532,
+              "net": 150215,
+              "paid": 2939,
+              "spent": 189685
+            },
+            "late": {
+              "future": 1687,
+              "net": 93395,
+              "paid": 3636,
+              "spent": 217905
+            }
+          }
+        },
+        "pair": [
+          55,
+          95
+        ],
+        "score": 621080
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 575,
+              "net": 61210,
+              "paid": 1086,
+              "spent": 70590
+            },
+            "late": {
+              "future": 965,
+              "net": 70095,
+              "paid": 2036,
+              "spent": 125005
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1490,
+              "net": 147315,
+              "paid": 2856,
+              "spent": 184485
+            },
+            "late": {
+              "future": 1701,
+              "net": 93300,
+              "paid": 3680,
+              "spent": 220900
+            }
+          }
+        },
+        "pair": [
+          55,
+          100
+        ],
+        "score": 608470
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 492,
+              "net": 51240,
+              "paid": 984,
+              "spent": 63960
+            },
+            "late": {
+              "future": 994,
+              "net": 70970,
+              "paid": 2117,
+              "spent": 130030
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1463,
+              "net": 146720,
+              "paid": 2798,
+              "spent": 180880
+            },
+            "late": {
+              "future": 1726,
+              "net": 95115,
+              "paid": 3713,
+              "spent": 222985
+            }
+          }
+        },
+        "pair": [
+          55,
+          105
+        ],
+        "score": 597795
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 391,
+              "net": 38330,
+              "paid": 858,
+              "spent": 55770
+            },
+            "late": {
+              "future": 1014,
+              "net": 71430,
+              "paid": 2213,
+              "spent": 135970
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1392,
+              "net": 139580,
+              "paid": 2668,
+              "spent": 172520
+            },
+            "late": {
+              "future": 1750,
+              "net": 98110,
+              "paid": 3789,
+              "spent": 228090
+            }
+          }
+        },
+        "pair": [
+          55,
+          115
+        ],
+        "score": 574800
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 311,
+              "net": 28015,
+              "paid": 729,
+              "spent": 47385
+            },
+            "late": {
+              "future": 1061,
+              "net": 72615,
+              "paid": 2295,
+              "spent": 140985
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1270,
+              "net": 127055,
+              "paid": 2489,
+              "spent": 160945
+            },
+            "late": {
+              "future": 1814,
+              "net": 102225,
+              "paid": 3894,
+              "spent": 234675
+            }
+          }
+        },
+        "pair": [
+          55,
+          130
+        ],
+        "score": 552710
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 266,
+              "net": 22370,
+              "paid": 662,
+              "spent": 43030
+            },
+            "late": {
+              "future": 1062,
+              "net": 72200,
+              "paid": 2292,
+              "spent": 140700
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1117,
+              "net": 109050,
+              "paid": 2278,
+              "spent": 147050
+            },
+            "late": {
+              "future": 1883,
+              "net": 106660,
+              "paid": 4025,
+              "spent": 242740
+            }
+          }
+        },
+        "pair": [
+          55,
+          150
+        ],
+        "score": 526680
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1057,
+              "net": 114170,
+              "paid": 1762,
+              "spent": 114530
+            },
+            "late": {
+              "future": 727,
+              "net": 49790,
+              "paid": 1525,
+              "spent": 92510
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1868,
+              "net": 160335,
+              "paid": 3703,
+              "spent": 233765
+            },
+            "late": {
+              "future": 1427,
+              "net": 80045,
+              "paid": 3093,
+              "spent": 185355
+            }
+          }
+        },
+        "pair": [
+          70,
+          55
+        ],
+        "score": 658290
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 942,
+              "net": 105320,
+              "paid": 1552,
+              "spent": 100880
+            },
+            "late": {
+              "future": 828,
+              "net": 61435,
+              "paid": 1670,
+              "spent": 101965
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1758,
+              "net": 162370,
+              "paid": 3368,
+              "spent": 214630
+            },
+            "late": {
+              "future": 1542,
+              "net": 87100,
+              "paid": 3342,
+              "spent": 199800
+            }
+          }
+        },
+        "pair": [
+          70,
+          70
+        ],
+        "score": 669725
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 741,
+              "net": 86770,
+              "paid": 1222,
+              "spent": 79430
+            },
+            "late": {
+              "future": 898,
+              "net": 66820,
+              "paid": 1918,
+              "spent": 117380
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1592,
+              "net": 155590,
+              "paid": 2992,
+              "spent": 192410
+            },
+            "late": {
+              "future": 1652,
+              "net": 92160,
+              "paid": 3608,
+              "spent": 215740
+            }
+          }
+        },
+        "pair": [
+          70,
+          85
+        ],
+        "score": 645490
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 594,
+              "net": 69505,
+              "paid": 1003,
+              "spent": 65195
+            },
+            "late": {
+              "future": 974,
+              "net": 71840,
+              "paid": 2095,
+              "spent": 128360
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1466,
+              "net": 146060,
+              "paid": 2771,
+              "spent": 179140
+            },
+            "late": {
+              "future": 1731,
+              "net": 96460,
+              "paid": 3766,
+              "spent": 225440
+            }
+          }
+        },
+        "pair": [
+          70,
+          95
+        ],
+        "score": 622115
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 535,
+              "net": 61860,
+              "paid": 896,
+              "spent": 58240
+            },
+            "late": {
+              "future": 1030,
+              "net": 76360,
+              "paid": 2180,
+              "spent": 133540
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1420,
+              "net": 142965,
+              "paid": 2689,
+              "spent": 174035
+            },
+            "late": {
+              "future": 1763,
+              "net": 99165,
+              "paid": 3803,
+              "spent": 227935
+            }
+          }
+        },
+        "pair": [
+          70,
+          100
+        ],
+        "score": 617750
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 463,
+              "net": 52680,
+              "paid": 788,
+              "spent": 51220
+            },
+            "late": {
+              "future": 1095,
+              "net": 80770,
+              "paid": 2273,
+              "spent": 139330
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1398,
+              "net": 142315,
+              "paid": 2638,
+              "spent": 170885
+            },
+            "late": {
+              "future": 1808,
+              "net": 103015,
+              "paid": 3830,
+              "spent": 229585
+            }
+          }
+        },
+        "pair": [
+          70,
+          105
+        ],
+        "score": 616980
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 343,
+              "net": 37310,
+              "paid": 626,
+              "spent": 40690
+            },
+            "late": {
+              "future": 1158,
+              "net": 86575,
+              "paid": 2392,
+              "spent": 146825
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1336,
+              "net": 137115,
+              "paid": 2521,
+              "spent": 163385
+            },
+            "late": {
+              "future": 1815,
+              "net": 102855,
+              "paid": 3886,
+              "spent": 233645
+            }
+          }
+        },
+        "pair": [
+          70,
+          115
+        ],
+        "score": 596455
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 243,
+              "net": 24470,
+              "paid": 482,
+              "spent": 31330
+            },
+            "late": {
+              "future": 1177,
+              "net": 83290,
+              "paid": 2484,
+              "spent": 152310
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1235,
+              "net": 127280,
+              "paid": 2354,
+              "spent": 152620
+            },
+            "late": {
+              "future": 1861,
+              "net": 106315,
+              "paid": 3969,
+              "spent": 239085
+            }
+          }
+        },
+        "pair": [
+          70,
+          130
+        ],
+        "score": 567155
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 171,
+              "net": 15690,
+              "paid": 394,
+              "spent": 25610
+            },
+            "late": {
+              "future": 1188,
+              "net": 83630,
+              "paid": 2503,
+              "spent": 153470
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1083,
+              "net": 110020,
+              "paid": 2140,
+              "spent": 138680
+            },
+            "late": {
+              "future": 1956,
+              "net": 113090,
+              "paid": 4114,
+              "spent": 247910
+            }
+          }
+        },
+        "pair": [
+          70,
+          150
+        ],
+        "score": 542330
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1019,
+              "net": 110450,
+              "paid": 1670,
+              "spent": 108550
+            },
+            "late": {
+              "future": 775,
+              "net": 52150,
+              "paid": 1602,
+              "spent": 97050
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1819,
+              "net": 156385,
+              "paid": 3575,
+              "spent": 225415
+            },
+            "late": {
+              "future": 1507,
+              "net": 84145,
+              "paid": 3223,
+              "spent": 192155
+            }
+          }
+        },
+        "pair": [
+          85,
+          55
+        ],
+        "score": 659130
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 912,
+              "net": 102240,
+              "paid": 1444,
+              "spent": 93860
+            },
+            "late": {
+              "future": 866,
+              "net": 63315,
+              "paid": 1752,
+              "spent": 106785
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1712,
+              "net": 157915,
+              "paid": 3243,
+              "spent": 206385
+            },
+            "late": {
+              "future": 1619,
+              "net": 91470,
+              "paid": 3450,
+              "spent": 206130
+            }
+          }
+        },
+        "pair": [
+          85,
+          70
+        ],
+        "score": 670390
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 705,
+              "net": 81925,
+              "paid": 1115,
+              "spent": 72475
+            },
+            "late": {
+              "future": 956,
+              "net": 72020,
+              "paid": 1992,
+              "spent": 121680
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1545,
+              "net": 152670,
+              "paid": 2846,
+              "spent": 183130
+            },
+            "late": {
+              "future": 1711,
+              "net": 94395,
+              "paid": 3724,
+              "spent": 222305
+            }
+          }
+        },
+        "pair": [
+          85,
+          85
+        ],
+        "score": 646860
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 566,
+              "net": 67835,
+              "paid": 881,
+              "spent": 57265
+            },
+            "late": {
+              "future": 1057,
+              "net": 79770,
+              "paid": 2181,
+              "spent": 133530
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1424,
+              "net": 143265,
+              "paid": 2646,
+              "spent": 171135
+            },
+            "late": {
+              "future": 1798,
+              "net": 101335,
+              "paid": 3851,
+              "spent": 230065
+            }
+          }
+        },
+        "pair": [
+          85,
+          95
+        ],
+        "score": 634455
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 491,
+              "net": 59140,
+              "paid": 764,
+              "spent": 49660
+            },
+            "late": {
+              "future": 1104,
+              "net": 83280,
+              "paid": 2267,
+              "spent": 138820
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1390,
+              "net": 141605,
+              "paid": 2559,
+              "spent": 165795
+            },
+            "late": {
+              "future": 1825,
+              "net": 103710,
+              "paid": 3888,
+              "spent": 232590
+            }
+          }
+        },
+        "pair": [
+          85,
+          100
+        ],
+        "score": 628235
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 429,
+              "net": 51535,
+              "paid": 661,
+              "spent": 42965
+            },
+            "late": {
+              "future": 1165,
+              "net": 87965,
+              "paid": 2354,
+              "spent": 144235
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1367,
+              "net": 140040,
+              "paid": 2510,
+              "spent": 162760
+            },
+            "late": {
+              "future": 1854,
+              "net": 106470,
+              "paid": 3915,
+              "spent": 234330
+            }
+          }
+        },
+        "pair": [
+          85,
+          105
+        ],
+        "score": 626760
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 316,
+              "net": 37990,
+              "paid": 494,
+              "spent": 32110
+            },
+            "late": {
+              "future": 1237,
+              "net": 94800,
+              "paid": 2483,
+              "spent": 152200
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1310,
+              "net": 135835,
+              "paid": 2388,
+              "spent": 154965
+            },
+            "late": {
+              "future": 1879,
+              "net": 108225,
+              "paid": 3973,
+              "spent": 238475
+            }
+          }
+        },
+        "pair": [
+          85,
+          115
+        ],
+        "score": 613950
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 211,
+              "net": 24080,
+              "paid": 328,
+              "spent": 21320
+            },
+            "late": {
+              "future": 1276,
+              "net": 92690,
+              "paid": 2591,
+              "spent": 158710
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1211,
+              "net": 125540,
+              "paid": 2225,
+              "spent": 144460
+            },
+            "late": {
+              "future": 1887,
+              "net": 108970,
+              "paid": 4050,
+              "spent": 243630
+            }
+          }
+        },
+        "pair": [
+          85,
+          130
+        ],
+        "score": 580530
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 120,
+              "net": 13130,
+              "paid": 218,
+              "spent": 14170
+            },
+            "late": {
+              "future": 1310,
+              "net": 95040,
+              "paid": 2638,
+              "spent": 161660
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1055,
+              "net": 108635,
+              "paid": 2022,
+              "spent": 131265
+            },
+            "late": {
+              "future": 1991,
+              "net": 116725,
+              "paid": 4174,
+              "spent": 251375
+            }
+          }
+        },
+        "pair": [
+          85,
+          150
+        ],
+        "score": 557330
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1009,
+              "net": 109705,
+              "paid": 1643,
+              "spent": 106795
+            },
+            "late": {
+              "future": 795,
+              "net": 53725,
+              "paid": 1624,
+              "spent": 98375
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1807,
+              "net": 156410,
+              "paid": 3490,
+              "spent": 219590
+            },
+            "late": {
+              "future": 1539,
+              "net": 83740,
+              "paid": 3318,
+              "spent": 197460
+            }
+          }
+        },
+        "pair": [
+          95,
+          55
+        ],
+        "score": 661080
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 889,
+              "net": 99875,
+              "paid": 1405,
+              "spent": 91325
+            },
+            "late": {
+              "future": 889,
+              "net": 65030,
+              "paid": 1780,
+              "spent": 108470
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1705,
+              "net": 158490,
+              "paid": 3161,
+              "spent": 201010
+            },
+            "late": {
+              "future": 1662,
+              "net": 91880,
+              "paid": 3532,
+              "spent": 210620
+            }
+          }
+        },
+        "pair": [
+          95,
+          70
+        ],
+        "score": 672525
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 681,
+              "net": 79165,
+              "paid": 1079,
+              "spent": 70135
+            },
+            "late": {
+              "future": 968,
+              "net": 72740,
+              "paid": 2005,
+              "spent": 122360
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1529,
+              "net": 152510,
+              "paid": 2761,
+              "spent": 177590
+            },
+            "late": {
+              "future": 1769,
+              "net": 98585,
+              "paid": 3800,
+              "spent": 226615
+            }
+          }
+        },
+        "pair": [
+          95,
+          85
+        ],
+        "score": 650350
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 529,
+              "net": 62855,
+              "paid": 833,
+              "spent": 54145
+            },
+            "late": {
+              "future": 1081,
+              "net": 81130,
+              "paid": 2208,
+              "spent": 134970
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1406,
+              "net": 143580,
+              "paid": 2558,
+              "spent": 165520
+            },
+            "late": {
+              "future": 1813,
+              "net": 100525,
+              "paid": 3923,
+              "spent": 234175
+            }
+          }
+        },
+        "pair": [
+          95,
+          95
+        ],
+        "score": 629540
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 469,
+              "net": 56795,
+              "paid": 717,
+              "spent": 46605
+            },
+            "late": {
+              "future": 1123,
+              "net": 82420,
+              "paid": 2295,
+              "spent": 140280
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1366,
+              "net": 141565,
+              "paid": 2460,
+              "spent": 159435
+            },
+            "late": {
+              "future": 1857,
+              "net": 104075,
+              "paid": 3977,
+              "spent": 237625
+            }
+          }
+        },
+        "pair": [
+          95,
+          100
+        ],
+        "score": 625605
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 398,
+              "net": 48075,
+              "paid": 605,
+              "spent": 39325
+            },
+            "late": {
+              "future": 1192,
+              "net": 89335,
+              "paid": 2387,
+              "spent": 146065
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1345,
+              "net": 139840,
+              "paid": 2415,
+              "spent": 156660
+            },
+            "late": {
+              "future": 1899,
+              "net": 108830,
+              "paid": 4000,
+              "spent": 238970
+            }
+          }
+        },
+        "pair": [
+          95,
+          105
+        ],
+        "score": 627780
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 279,
+              "net": 34150,
+              "paid": 430,
+              "spent": 27950
+            },
+            "late": {
+              "future": 1251,
+              "net": 94120,
+              "paid": 2526,
+              "spent": 154680
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1291,
+              "net": 134885,
+              "paid": 2303,
+              "spent": 149515
+            },
+            "late": {
+              "future": 1907,
+              "net": 109915,
+              "paid": 4037,
+              "spent": 241885
+            }
+          }
+        },
+        "pair": [
+          95,
+          115
+        ],
+        "score": 609470
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 176,
+              "net": 21435,
+              "paid": 261,
+              "spent": 16965
+            },
+            "late": {
+              "future": 1293,
+              "net": 92810,
+              "paid": 2644,
+              "spent": 161690
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1207,
+              "net": 126990,
+              "paid": 2149,
+              "spent": 139610
+            },
+            "late": {
+              "future": 1922,
+              "net": 108895,
+              "paid": 4113,
+              "spent": 247005
+            }
+          }
+        },
+        "pair": [
+          95,
+          130
+        ],
+        "score": 580030
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 83,
+              "net": 9525,
+              "paid": 135,
+              "spent": 8775
+            },
+            "late": {
+              "future": 1341,
+              "net": 96975,
+              "paid": 2700,
+              "spent": 165225
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1049,
+              "net": 109710,
+              "paid": 1941,
+              "spent": 126090
+            },
+            "late": {
+              "future": 2021,
+              "net": 118375,
+              "paid": 4234,
+              "spent": 254825
+            }
+          }
+        },
+        "pair": [
+          95,
+          150
+        ],
+        "score": 559285
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1005,
+              "net": 109265,
+              "paid": 1639,
+              "spent": 106535
+            },
+            "late": {
+              "future": 789,
+              "net": 52865,
+              "paid": 1625,
+              "spent": 98335
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1790,
+              "net": 154685,
+              "paid": 3441,
+              "spent": 216315
+            },
+            "late": {
+              "future": 1560,
+              "net": 84405,
+              "paid": 3368,
+              "spent": 200095
+            }
+          }
+        },
+        "pair": [
+          100,
+          55
+        ],
+        "score": 658420
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 885,
+              "net": 99400,
+              "paid": 1400,
+              "spent": 91000
+            },
+            "late": {
+              "future": 905,
+              "net": 66640,
+              "paid": 1781,
+              "spent": 108460
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1686,
+              "net": 156915,
+              "paid": 3116,
+              "spent": 198085
+            },
+            "late": {
+              "future": 1672,
+              "net": 91260,
+              "paid": 3575,
+              "spent": 212740
+            }
+          }
+        },
+        "pair": [
+          100,
+          70
+        ],
+        "score": 671615
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 679,
+              "net": 78990,
+              "paid": 1074,
+              "spent": 69810
+            },
+            "late": {
+              "future": 973,
+              "net": 72755,
+              "paid": 2008,
+              "spent": 122345
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1520,
+              "net": 152845,
+              "paid": 2722,
+              "spent": 175055
+            },
+            "late": {
+              "future": 1779,
+              "net": 98060,
+              "paid": 3831,
+              "spent": 228240
+            }
+          }
+        },
+        "pair": [
+          100,
+          85
+        ],
+        "score": 650200
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 519,
+              "net": 61605,
+              "paid": 823,
+              "spent": 53495
+            },
+            "late": {
+              "future": 1089,
+              "net": 81655,
+              "paid": 2212,
+              "spent": 134945
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1396,
+              "net": 143265,
+              "paid": 2520,
+              "spent": 163035
+            },
+            "late": {
+              "future": 1822,
+              "net": 99970,
+              "paid": 3949,
+              "spent": 235430
+            }
+          }
+        },
+        "pair": [
+          100,
+          95
+        ],
+        "score": 627795
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 456,
+              "net": 54970,
+              "paid": 702,
+              "spent": 45630
+            },
+            "late": {
+              "future": 1128,
+              "net": 82285,
+              "paid": 2301,
+              "spent": 140415
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1360,
+              "net": 141320,
+              "paid": 2422,
+              "spent": 156980
+            },
+            "late": {
+              "future": 1874,
+              "net": 105310,
+              "paid": 4000,
+              "spent": 238790
+            }
+          }
+        },
+        "pair": [
+          100,
+          100
+        ],
+        "score": 624785
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 382,
+              "net": 45715,
+              "paid": 589,
+              "spent": 38285
+            },
+            "late": {
+              "future": 1188,
+              "net": 87965,
+              "paid": 2392,
+              "spent": 146135
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1335,
+              "net": 139895,
+              "paid": 2375,
+              "spent": 154105
+            },
+            "late": {
+              "future": 1910,
+              "net": 108975,
+              "paid": 4023,
+              "spent": 240225
+            }
+          }
+        },
+        "pair": [
+          100,
+          105
+        ],
+        "score": 623300
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 263,
+              "net": 32285,
+              "paid": 411,
+              "spent": 26715
+            },
+            "late": {
+              "future": 1251,
+              "net": 93395,
+              "paid": 2534,
+              "spent": 155005
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1275,
+              "net": 134810,
+              "paid": 2265,
+              "spent": 147090
+            },
+            "late": {
+              "future": 1923,
+              "net": 110415,
+              "paid": 4064,
+              "spent": 243385
+            }
+          }
+        },
+        "pair": [
+          100,
+          115
+        ],
+        "score": 606505
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 161,
+              "net": 19910,
+              "paid": 246,
+              "spent": 15990
+            },
+            "late": {
+              "future": 1311,
+              "net": 95130,
+              "paid": 2644,
+              "spent": 161570
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1194,
+              "net": 127090,
+              "paid": 2096,
+              "spent": 136210
+            },
+            "late": {
+              "future": 1944,
+              "net": 110410,
+              "paid": 4157,
+              "spent": 249490
+            }
+          }
+        },
+        "pair": [
+          100,
+          130
+        ],
+        "score": 583040
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 72,
+              "net": 8565,
+              "paid": 119,
+              "spent": 7735
+            },
+            "late": {
+              "future": 1358,
+              "net": 98700,
+              "paid": 2697,
+              "spent": 165000
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1045,
+              "net": 109830,
+              "paid": 1900,
+              "spent": 123470
+            },
+            "late": {
+              "future": 2034,
+              "net": 119915,
+              "paid": 4261,
+              "spent": 256385
+            }
+          }
+        },
+        "pair": [
+          100,
+          150
+        ],
+        "score": 562460
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1006,
+              "net": 109625,
+              "paid": 1635,
+              "spent": 106275
+            },
+            "late": {
+              "future": 796,
+              "net": 53875,
+              "paid": 1626,
+              "spent": 98325
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1787,
+              "net": 153745,
+              "paid": 3412,
+              "spent": 214355
+            },
+            "late": {
+              "future": 1587,
+              "net": 86965,
+              "paid": 3393,
+              "spent": 201435
+            }
+          }
+        },
+        "pair": [
+          105,
+          55
+        ],
+        "score": 663010
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 886,
+              "net": 99725,
+              "paid": 1395,
+              "spent": 90675
+            },
+            "late": {
+              "future": 914,
+              "net": 67515,
+              "paid": 1785,
+              "spent": 108585
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1672,
+              "net": 155325,
+              "paid": 3082,
+              "spent": 195875
+            },
+            "late": {
+              "future": 1671,
+              "net": 89570,
+              "paid": 3608,
+              "spent": 214630
+            }
+          }
+        },
+        "pair": [
+          105,
+          70
+        ],
+        "score": 669285
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 679,
+              "net": 79280,
+              "paid": 1068,
+              "spent": 69420
+            },
+            "late": {
+              "future": 981,
+              "net": 73335,
+              "paid": 2009,
+              "spent": 122365
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1507,
+              "net": 151515,
+              "paid": 2693,
+              "spent": 173185
+            },
+            "late": {
+              "future": 1789,
+              "net": 97670,
+              "paid": 3857,
+              "spent": 229630
+            }
+          }
+        },
+        "pair": [
+          105,
+          85
+        ],
+        "score": 649600
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 514,
+              "net": 61225,
+              "paid": 815,
+              "spent": 52975
+            },
+            "late": {
+              "future": 1098,
+              "net": 82325,
+              "paid": 2216,
+              "spent": 135175
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1386,
+              "net": 143170,
+              "paid": 2483,
+              "spent": 160630
+            },
+            "late": {
+              "future": 1855,
+              "net": 101140,
+              "paid": 3986,
+              "spent": 237460
+            }
+          }
+        },
+        "pair": [
+          105,
+          95
+        ],
+        "score": 630510
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 455,
+              "net": 55090,
+              "paid": 694,
+              "spent": 45110
+            },
+            "late": {
+              "future": 1140,
+              "net": 83300,
+              "paid": 2307,
+              "spent": 140700
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1346,
+              "net": 140965,
+              "paid": 2389,
+              "spent": 154835
+            },
+            "late": {
+              "future": 1894,
+              "net": 105055,
+              "paid": 4034,
+              "spent": 240745
+            }
+          }
+        },
+        "pair": [
+          105,
+          100
+        ],
+        "score": 626160
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 384,
+              "net": 46135,
+              "paid": 581,
+              "spent": 37765
+            },
+            "late": {
+              "future": 1200,
+              "net": 88765,
+              "paid": 2393,
+              "spent": 146035
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1328,
+              "net": 140170,
+              "paid": 2340,
+              "spent": 151830
+            },
+            "late": {
+              "future": 1921,
+              "net": 108165,
+              "paid": 4057,
+              "spent": 242135
+            }
+          }
+        },
+        "pair": [
+          105,
+          105
+        ],
+        "score": 624885
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 260,
+              "net": 32070,
+              "paid": 402,
+              "spent": 26130
+            },
+            "late": {
+              "future": 1269,
+              "net": 94610,
+              "paid": 2539,
+              "spent": 155090
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1267,
+              "net": 135330,
+              "paid": 2226,
+              "spent": 144570
+            },
+            "late": {
+              "future": 1928,
+              "net": 108780,
+              "paid": 4098,
+              "spent": 245220
+            }
+          }
+        },
+        "pair": [
+          105,
+          115
+        ],
+        "score": 606990
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 154,
+              "net": 19125,
+              "paid": 235,
+              "spent": 15275
+            },
+            "late": {
+              "future": 1341,
+              "net": 97145,
+              "paid": 2652,
+              "spent": 161955
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1180,
+              "net": 127290,
+              "paid": 2065,
+              "spent": 134210
+            },
+            "late": {
+              "future": 1978,
+              "net": 113120,
+              "paid": 4177,
+              "spent": 250580
+            }
+          }
+        },
+        "pair": [
+          105,
+          130
+        ],
+        "score": 589330
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 59,
+              "net": 7105,
+              "paid": 103,
+              "spent": 6695
+            },
+            "late": {
+              "future": 1380,
+              "net": 100220,
+              "paid": 2712,
+              "spent": 165780
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1034,
+              "net": 109410,
+              "paid": 1877,
+              "spent": 121990
+            },
+            "late": {
+              "future": 2054,
+              "net": 121180,
+              "paid": 4274,
+              "spent": 257020
+            }
+          }
+        },
+        "pair": [
+          105,
+          150
+        ],
+        "score": 564265
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1006,
+              "net": 109620,
+              "paid": 1632,
+              "spent": 106080
+            },
+            "late": {
+              "future": 797,
+              "net": 53950,
+              "paid": 1628,
+              "spent": 98350
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1759,
+              "net": 150575,
+              "paid": 3353,
+              "spent": 210325
+            },
+            "late": {
+              "future": 1604,
+              "net": 84730,
+              "paid": 3454,
+              "spent": 204470
+            }
+          }
+        },
+        "pair": [
+          115,
+          55
+        ],
+        "score": 657175
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 886,
+              "net": 99720,
+              "paid": 1392,
+              "spent": 90480
+            },
+            "late": {
+              "future": 904,
+              "net": 66725,
+              "paid": 1786,
+              "spent": 108575
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1637,
+              "net": 151250,
+              "paid": 3010,
+              "spent": 191150
+            },
+            "late": {
+              "future": 1690,
+              "net": 87840,
+              "paid": 3680,
+              "spent": 218260
+            }
+          }
+        },
+        "pair": [
+          115,
+          70
+        ],
+        "score": 661385
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 679,
+              "net": 79240,
+              "paid": 1064,
+              "spent": 69160
+            },
+            "late": {
+              "future": 979,
+              "net": 72360,
+              "paid": 2010,
+              "spent": 122340
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1477,
+              "net": 148800,
+              "paid": 2628,
+              "spent": 168900
+            },
+            "late": {
+              "future": 1823,
+              "net": 98845,
+              "paid": 3914,
+              "spent": 232555
+            }
+          }
+        },
+        "pair": [
+          115,
+          85
+        ],
+        "score": 647145
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 516,
+              "net": 61580,
+              "paid": 808,
+              "spent": 52520
+            },
+            "late": {
+              "future": 1101,
+              "net": 81105,
+              "paid": 2214,
+              "spent": 134895
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1362,
+              "net": 140975,
+              "paid": 2419,
+              "spent": 156425
+            },
+            "late": {
+              "future": 1892,
+              "net": 102995,
+              "paid": 4045,
+              "spent": 240605
+            }
+          }
+        },
+        "pair": [
+          115,
+          95
+        ],
+        "score": 630205
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 446,
+              "net": 54235,
+              "paid": 681,
+              "spent": 44265
+            },
+            "late": {
+              "future": 1152,
+              "net": 83670,
+              "paid": 2308,
+              "spent": 140630
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1320,
+              "net": 138555,
+              "paid": 2323,
+              "spent": 150545
+            },
+            "late": {
+              "future": 1938,
+              "net": 106360,
+              "paid": 4096,
+              "spent": 244040
+            }
+          }
+        },
+        "pair": [
+          115,
+          100
+        ],
+        "score": 625620
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 371,
+              "net": 44710,
+              "paid": 566,
+              "spent": 36790
+            },
+            "late": {
+              "future": 1218,
+              "net": 89120,
+              "paid": 2402,
+              "spent": 146380
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1302,
+              "net": 137490,
+              "paid": 2272,
+              "spent": 147410
+            },
+            "late": {
+              "future": 1965,
+              "net": 109630,
+              "paid": 4118,
+              "spent": 245470
+            }
+          }
+        },
+        "pair": [
+          115,
+          105
+        ],
+        "score": 623750
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 251,
+              "net": 30810,
+              "paid": 386,
+              "spent": 25090
+            },
+            "late": {
+              "future": 1284,
+              "net": 94200,
+              "paid": 2536,
+              "spent": 154700
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1257,
+              "net": 134975,
+              "paid": 2162,
+              "spent": 140425
+            },
+            "late": {
+              "future": 1960,
+              "net": 109460,
+              "paid": 4156,
+              "spent": 248240
+            }
+          }
+        },
+        "pair": [
+          115,
+          115
+        ],
+        "score": 607045
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 142,
+              "net": 17680,
+              "paid": 208,
+              "spent": 13520
+            },
+            "late": {
+              "future": 1358,
+              "net": 98405,
+              "paid": 2664,
+              "spent": 162495
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1172,
+              "net": 127300,
+              "paid": 2000,
+              "spent": 130000
+            },
+            "late": {
+              "future": 2014,
+              "net": 115160,
+              "paid": 4233,
+              "spent": 253740
+            }
+          }
+        },
+        "pair": [
+          115,
+          130
+        ],
+        "score": 592845
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 47,
+              "net": 5830,
+              "paid": 78,
+              "spent": 5070
+            },
+            "late": {
+              "future": 1391,
+              "net": 101350,
+              "paid": 2717,
+              "spent": 165850
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1032,
+              "net": 111060,
+              "paid": 1816,
+              "spent": 118040
+            },
+            "late": {
+              "future": 2080,
+              "net": 122000,
+              "paid": 4325,
+              "spent": 259900
+            }
+          }
+        },
+        "pair": [
+          115,
+          150
+        ],
+        "score": 567740
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1006,
+              "net": 109620,
+              "paid": 1632,
+              "spent": 106080
+            },
+            "late": {
+              "future": 797,
+              "net": 53520,
+              "paid": 1625,
+              "spent": 98080
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1739,
+              "net": 148305,
+              "paid": 3293,
+              "spent": 206095
+            },
+            "late": {
+              "future": 1663,
+              "net": 86930,
+              "paid": 3532,
+              "spent": 208670
+            }
+          }
+        },
+        "pair": [
+          130,
+          55
+        ],
+        "score": 658625
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 886,
+              "net": 99785,
+              "paid": 1391,
+              "spent": 90415
+            },
+            "late": {
+              "future": 898,
+              "net": 65185,
+              "paid": 1783,
+              "spent": 108215
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1619,
+              "net": 150060,
+              "paid": 2935,
+              "spent": 186140
+            },
+            "late": {
+              "future": 1728,
+              "net": 89600,
+              "paid": 3751,
+              "spent": 222200
+            }
+          }
+        },
+        "pair": [
+          130,
+          70
+        ],
+        "score": 661180
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 679,
+              "net": 79305,
+              "paid": 1063,
+              "spent": 69095
+            },
+            "late": {
+              "future": 973,
+              "net": 70685,
+              "paid": 2004,
+              "spent": 121815
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1450,
+              "net": 146610,
+              "paid": 2549,
+              "spent": 163690
+            },
+            "late": {
+              "future": 1866,
+              "net": 99150,
+              "paid": 3990,
+              "spent": 236550
+            }
+          }
+        },
+        "pair": [
+          130,
+          85
+        ],
+        "score": 644150
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 516,
+              "net": 61580,
+              "paid": 808,
+              "spent": 52520
+            },
+            "late": {
+              "future": 1092,
+              "net": 78840,
+              "paid": 2200,
+              "spent": 133760
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1336,
+              "net": 139325,
+              "paid": 2342,
+              "spent": 151375
+            },
+            "late": {
+              "future": 1949,
+              "net": 106425,
+              "paid": 4117,
+              "spent": 244475
+            }
+          }
+        },
+        "pair": [
+          130,
+          95
+        ],
+        "score": 630820
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 446,
+              "net": 54230,
+              "paid": 678,
+              "spent": 44070
+            },
+            "late": {
+              "future": 1162,
+              "net": 83495,
+              "paid": 2297,
+              "spent": 139705
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1295,
+              "net": 136725,
+              "paid": 2245,
+              "spent": 145475
+            },
+            "late": {
+              "future": 1985,
+              "net": 109665,
+              "paid": 4155,
+              "spent": 247335
+            }
+          }
+        },
+        "pair": [
+          130,
+          100
+        ],
+        "score": 628515
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 373,
+              "net": 45070,
+              "paid": 562,
+              "spent": 36530
+            },
+            "late": {
+              "future": 1226,
+              "net": 88955,
+              "paid": 2386,
+              "spent": 145145
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1276,
+              "net": 135720,
+              "paid": 2190,
+              "spent": 142080
+            },
+            "late": {
+              "future": 1998,
+              "net": 110370,
+              "paid": 4184,
+              "spent": 249130
+            }
+          }
+        },
+        "pair": [
+          130,
+          105
+        ],
+        "score": 623765
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 244,
+              "net": 30060,
+              "paid": 376,
+              "spent": 24440
+            },
+            "late": {
+              "future": 1289,
+              "net": 94025,
+              "paid": 2531,
+              "spent": 154075
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1236,
+              "net": 132995,
+              "paid": 2094,
+              "spent": 136005
+            },
+            "late": {
+              "future": 2005,
+              "net": 111660,
+              "paid": 4214,
+              "spent": 251440
+            }
+          }
+        },
+        "pair": [
+          130,
+          115
+        ],
+        "score": 607440
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 133,
+              "net": 16660,
+              "paid": 196,
+              "spent": 12740
+            },
+            "late": {
+              "future": 1360,
+              "net": 98940,
+              "paid": 2660,
+              "spent": 161860
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1147,
+              "net": 125640,
+              "paid": 1924,
+              "spent": 125060
+            },
+            "late": {
+              "future": 2071,
+              "net": 118570,
+              "paid": 4290,
+              "spent": 256830
+            }
+          }
+        },
+        "pair": [
+          130,
+          130
+        ],
+        "score": 595360
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 37,
+              "net": 4695,
+              "paid": 57,
+              "spent": 3705
+            },
+            "late": {
+              "future": 1427,
+              "net": 104455,
+              "paid": 2727,
+              "spent": 165945
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1026,
+              "net": 112590,
+              "paid": 1734,
+              "spent": 112710
+            },
+            "late": {
+              "future": 2128,
+              "net": 125405,
+              "paid": 4380,
+              "spent": 262995
+            }
+          }
+        },
+        "pair": [
+          130,
+          150
+        ],
+        "score": 578045
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 1006,
+              "net": 109620,
+              "paid": 1632,
+              "spent": 106080
+            },
+            "late": {
+              "future": 792,
+              "net": 52420,
+              "paid": 1622,
+              "spent": 97780
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1723,
+              "net": 145335,
+              "paid": 3241,
+              "spent": 202265
+            },
+            "late": {
+              "future": 1707,
+              "net": 86930,
+              "paid": 3604,
+              "spent": 212270
+            }
+          }
+        },
+        "pair": [
+          150,
+          55
+        ],
+        "score": 655705
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 886,
+              "net": 99785,
+              "paid": 1391,
+              "spent": 90415
+            },
+            "late": {
+              "future": 905,
+              "net": 65835,
+              "paid": 1779,
+              "spent": 107865
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1585,
+              "net": 145265,
+              "paid": 2865,
+              "spent": 181335
+            },
+            "late": {
+              "future": 1816,
+              "net": 95575,
+              "paid": 3838,
+              "spent": 226925
+            }
+          }
+        },
+        "pair": [
+          150,
+          70
+        ],
+        "score": 666060
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 679,
+              "net": 79305,
+              "paid": 1063,
+              "spent": 69095
+            },
+            "late": {
+              "future": 984,
+              "net": 72150,
+              "paid": 1991,
+              "spent": 120850
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1428,
+              "net": 144010,
+              "paid": 2473,
+              "spent": 158690
+            },
+            "late": {
+              "future": 1887,
+              "net": 96250,
+              "paid": 4063,
+              "spent": 240350
+            }
+          }
+        },
+        "pair": [
+          150,
+          85
+        ],
+        "score": 640615
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 516,
+              "net": 61645,
+              "paid": 807,
+              "spent": 52455
+            },
+            "late": {
+              "future": 1091,
+              "net": 78595,
+              "paid": 2188,
+              "spent": 132905
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1314,
+              "net": 136985,
+              "paid": 2262,
+              "spent": 146115
+            },
+            "late": {
+              "future": 1962,
+              "net": 103670,
+              "paid": 4180,
+              "spent": 248030
+            }
+          }
+        },
+        "pair": [
+          150,
+          95
+        ],
+        "score": 625045
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 446,
+              "net": 54295,
+              "paid": 677,
+              "spent": 44005
+            },
+            "late": {
+              "future": 1159,
+              "net": 83210,
+              "paid": 2283,
+              "spent": 138690
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1265,
+              "net": 133585,
+              "paid": 2156,
+              "spent": 139615
+            },
+            "late": {
+              "future": 2018,
+              "net": 109475,
+              "paid": 4222,
+              "spent": 250925
+            }
+          }
+        },
+        "pair": [
+          150,
+          100
+        ],
+        "score": 624965
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 373,
+              "net": 45135,
+              "paid": 561,
+              "spent": 36465
+            },
+            "late": {
+              "future": 1224,
+              "net": 88610,
+              "paid": 2376,
+              "spent": 144390
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1245,
+              "net": 132730,
+              "paid": 2100,
+              "spent": 136170
+            },
+            "late": {
+              "future": 2013,
+              "net": 107720,
+              "paid": 4249,
+              "spent": 252680
+            }
+          }
+        },
+        "pair": [
+          150,
+          105
+        ],
+        "score": 616945
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 244,
+              "net": 30125,
+              "paid": 375,
+              "spent": 24375
+            },
+            "late": {
+              "future": 1268,
+              "net": 91365,
+              "paid": 2518,
+              "spent": 153035
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1201,
+              "net": 129205,
+              "paid": 2000,
+              "spent": 129895
+            },
+            "late": {
+              "future": 2020,
+              "net": 109705,
+              "paid": 4280,
+              "spent": 255295
+            }
+          }
+        },
+        "pair": [
+          150,
+          115
+        ],
+        "score": 597050
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 133,
+              "net": 16725,
+              "paid": 195,
+              "spent": 12675
+            },
+            "late": {
+              "future": 1348,
+              "net": 95925,
+              "paid": 2651,
+              "spent": 160975
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1124,
+              "net": 123905,
+              "paid": 1843,
+              "spent": 119795
+            },
+            "late": {
+              "future": 2090,
+              "net": 117270,
+              "paid": 4343,
+              "spent": 259630
+            }
+          }
+        },
+        "pair": [
+          150,
+          130
+        ],
+        "score": 588575
+      },
+      {
+        "cases": {
+          "costly": {
+            "first": {
+              "future": 36,
+              "net": 4625,
+              "paid": 55,
+              "spent": 3575
+            },
+            "late": {
+              "future": 1405,
+              "net": 100335,
+              "paid": 2717,
+              "spent": 164965
+            }
+          },
+          "larger": {
+            "first": {
+              "future": 1004,
+              "net": 111095,
+              "paid": 1637,
+              "spent": 106405
+            },
+            "late": {
+              "future": 2161,
+              "net": 124445,
+              "paid": 4454,
+              "spent": 267055
+            }
+          }
+        },
+        "pair": [
+          150,
+          150
+        ],
+        "score": 570800
+      }
+    ],
+    "standard": [
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5625,
+              "net": 779446,
+              "paid": 13427,
+              "spent": 150654
+            },
+            "late": {
+              "future": 2529,
+              "net": 353790,
+              "paid": 6452,
+              "spent": 71910
+            }
+          }
+        },
+        "pair": [
+          55,
+          55
+        ],
+        "score": 1540936
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5294,
+              "net": 750188,
+              "paid": 12459,
+              "spent": 140412
+            },
+            "late": {
+              "future": 2871,
+              "net": 411802,
+              "paid": 7266,
+              "spent": 81398
+            }
+          }
+        },
+        "pair": [
+          55,
+          70
+        ],
+        "score": 1570240
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4946,
+              "net": 717128,
+              "paid": 11454,
+              "spent": 129672
+            },
+            "late": {
+              "future": 3175,
+              "net": 456846,
+              "paid": 8093,
+              "spent": 91054
+            }
+          }
+        },
+        "pair": [
+          55,
+          85
+        ],
+        "score": 1580024
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4546,
+              "net": 676712,
+              "paid": 10467,
+              "spent": 118788
+            },
+            "late": {
+              "future": 3542,
+              "net": 511510,
+              "paid": 8980,
+              "spent": 101190
+            }
+          }
+        },
+        "pair": [
+          55,
+          95
+        ],
+        "score": 1592622
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4281,
+              "net": 651638,
+              "paid": 9886,
+              "spent": 112662
+            },
+            "late": {
+              "future": 3708,
+              "net": 531702,
+              "paid": 9478,
+              "spent": 106798
+            }
+          }
+        },
+        "pair": [
+          55,
+          100
+        ],
+        "score": 1582790
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3995,
+              "net": 625466,
+              "paid": 9312,
+              "spent": 106634
+            },
+            "late": {
+              "future": 3915,
+              "net": 558508,
+              "paid": 9965,
+              "spent": 112492
+            }
+          }
+        },
+        "pair": [
+          55,
+          105
+        ],
+        "score": 1579474
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3564,
+              "net": 583906,
+              "paid": 8351,
+              "spent": 96194
+            },
+            "late": {
+              "future": 4216,
+              "net": 593516,
+              "paid": 10764,
+              "spent": 121784
+            }
+          }
+        },
+        "pair": [
+          55,
+          115
+        ],
+        "score": 1566422
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3265,
+              "net": 551036,
+              "paid": 7595,
+              "spent": 88164
+            },
+            "late": {
+              "future": 4389,
+              "net": 616416,
+              "paid": 11311,
+              "spent": 128584
+            }
+          }
+        },
+        "pair": [
+          55,
+          130
+        ],
+        "score": 1550152
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3000,
+              "net": 518120,
+              "paid": 6980,
+              "spent": 81380
+            },
+            "late": {
+              "future": 4541,
+              "net": 636132,
+              "paid": 11734,
+              "spent": 133968
+            }
+          }
+        },
+        "pair": [
+          55,
+          150
+        ],
+        "score": 1531302
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5522,
+              "net": 765272,
+              "paid": 12990,
+              "spent": 145628
+            },
+            "late": {
+              "future": 2773,
+              "net": 383154,
+              "paid": 6867,
+              "spent": 76546
+            }
+          }
+        },
+        "pair": [
+          70,
+          55
+        ],
+        "score": 1563176
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5181,
+              "net": 734770,
+              "paid": 11998,
+              "spent": 135130
+            },
+            "late": {
+              "future": 3092,
+              "net": 436544,
+              "paid": 7679,
+              "spent": 86056
+            }
+          }
+        },
+        "pair": [
+          70,
+          70
+        ],
+        "score": 1584964
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4843,
+              "net": 702072,
+              "paid": 11044,
+              "spent": 124928
+            },
+            "late": {
+              "future": 3463,
+              "net": 491876,
+              "paid": 8461,
+              "spent": 95224
+            }
+          }
+        },
+        "pair": [
+          70,
+          85
+        ],
+        "score": 1609248
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4479,
+              "net": 664916,
+              "paid": 10099,
+              "spent": 114484
+            },
+            "late": {
+              "future": 3755,
+              "net": 533704,
+              "paid": 9322,
+              "spent": 104896
+            }
+          }
+        },
+        "pair": [
+          70,
+          95
+        ],
+        "score": 1610320
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4236,
+              "net": 642028,
+              "paid": 9549,
+              "spent": 108672
+            },
+            "late": {
+              "future": 3876,
+              "net": 549060,
+              "paid": 9778,
+              "spent": 110140
+            }
+          }
+        },
+        "pair": [
+          70,
+          100
+        ],
+        "score": 1596688
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3966,
+              "net": 618230,
+              "paid": 9016,
+              "spent": 103070
+            },
+            "late": {
+              "future": 4061,
+              "net": 576098,
+              "paid": 10225,
+              "spent": 115302
+            }
+          }
+        },
+        "pair": [
+          70,
+          105
+        ],
+        "score": 1595678
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3518,
+              "net": 575128,
+              "paid": 8087,
+              "spent": 92972
+            },
+            "late": {
+              "future": 4357,
+              "net": 609096,
+              "paid": 11018,
+              "spent": 124504
+            }
+          }
+        },
+        "pair": [
+          70,
+          115
+        ],
+        "score": 1577974
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3215,
+              "net": 542166,
+              "paid": 7305,
+              "spent": 84634
+            },
+            "late": {
+              "future": 4567,
+              "net": 635066,
+              "paid": 11598,
+              "spent": 131534
+            }
+          }
+        },
+        "pair": [
+          70,
+          130
+        ],
+        "score": 1566332
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2962,
+              "net": 511208,
+              "paid": 6664,
+              "spent": 77592
+            },
+            "late": {
+              "future": 4692,
+              "net": 649372,
+              "paid": 12055,
+              "spent": 137228
+            }
+          }
+        },
+        "pair": [
+          70,
+          150
+        ],
+        "score": 1543280
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5371,
+              "net": 744730,
+              "paid": 12532,
+              "spent": 140370
+            },
+            "late": {
+              "future": 2951,
+              "net": 403044,
+              "paid": 7307,
+              "spent": 81356
+            }
+          }
+        },
+        "pair": [
+          85,
+          55
+        ],
+        "score": 1563874
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5051,
+              "net": 716700,
+              "paid": 11581,
+              "spent": 130300
+            },
+            "late": {
+              "future": 3280,
+              "net": 458230,
+              "paid": 8056,
+              "spent": 90270
+            }
+          }
+        },
+        "pair": [
+          85,
+          70
+        ],
+        "score": 1591480
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4737,
+              "net": 686192,
+              "paid": 10643,
+              "spent": 120308
+            },
+            "late": {
+              "future": 3676,
+              "net": 515936,
+              "paid": 8836,
+              "spent": 99264
+            }
+          }
+        },
+        "pair": [
+          85,
+          85
+        ],
+        "score": 1622778
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4370,
+              "net": 649972,
+              "paid": 9768,
+              "spent": 110628
+            },
+            "late": {
+              "future": 3947,
+              "net": 552860,
+              "paid": 9604,
+              "spent": 108040
+            }
+          }
+        },
+        "pair": [
+          85,
+          95
+        ],
+        "score": 1618682
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4140,
+              "net": 628262,
+              "paid": 9242,
+              "spent": 105038
+            },
+            "late": {
+              "future": 4092,
+              "net": 572844,
+              "paid": 10044,
+              "spent": 113156
+            }
+          }
+        },
+        "pair": [
+          85,
+          100
+        ],
+        "score": 1612706
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3907,
+              "net": 606574,
+              "paid": 8717,
+              "spent": 99526
+            },
+            "late": {
+              "future": 4235,
+              "net": 591764,
+              "paid": 10481,
+              "spent": 118136
+            }
+          }
+        },
+        "pair": [
+          85,
+          105
+        ],
+        "score": 1605438
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3489,
+              "net": 568848,
+              "paid": 7821,
+              "spent": 89852
+            },
+            "late": {
+              "future": 4505,
+              "net": 625498,
+              "paid": 11243,
+              "spent": 127002
+            }
+          }
+        },
+        "pair": [
+          85,
+          115
+        ],
+        "score": 1594046
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3158,
+              "net": 533736,
+              "paid": 7026,
+              "spent": 81364
+            },
+            "late": {
+              "future": 4667,
+              "net": 642984,
+              "paid": 11865,
+              "spent": 134316
+            }
+          }
+        },
+        "pair": [
+          85,
+          130
+        ],
+        "score": 1567970
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2901,
+              "net": 503344,
+              "paid": 6377,
+              "spent": 74256
+            },
+            "late": {
+              "future": 4812,
+              "net": 660366,
+              "paid": 12332,
+              "spent": 140134
+            }
+          }
+        },
+        "pair": [
+          85,
+          150
+        ],
+        "score": 1549360
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5281,
+              "net": 732218,
+              "paid": 12204,
+              "spent": 136582
+            },
+            "late": {
+              "future": 3073,
+              "net": 415278,
+              "paid": 7625,
+              "spent": 84922
+            }
+          }
+        },
+        "pair": [
+          95,
+          55
+        ],
+        "score": 1565196
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4928,
+              "net": 700126,
+              "paid": 11268,
+              "spent": 126674
+            },
+            "late": {
+              "future": 3409,
+              "net": 469744,
+              "paid": 8352,
+              "spent": 93556
+            }
+          }
+        },
+        "pair": [
+          95,
+          70
+        ],
+        "score": 1586720
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4641,
+              "net": 673544,
+              "paid": 10353,
+              "spent": 116956
+            },
+            "late": {
+              "future": 3764,
+              "net": 523392,
+              "paid": 9098,
+              "spent": 102208
+            }
+          }
+        },
+        "pair": [
+          95,
+          85
+        ],
+        "score": 1617186
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4305,
+              "net": 639148,
+              "paid": 9524,
+              "spent": 107752
+            },
+            "late": {
+              "future": 4029,
+              "net": 561918,
+              "paid": 9834,
+              "spent": 110482
+            }
+          }
+        },
+        "pair": [
+          95,
+          95
+        ],
+        "score": 1617766
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4061,
+              "net": 614862,
+              "paid": 9026,
+              "spent": 102438
+            },
+            "late": {
+              "future": 4184,
+              "net": 580616,
+              "paid": 10239,
+              "spent": 115284
+            }
+          }
+        },
+        "pair": [
+          95,
+          100
+        ],
+        "score": 1607728
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3854,
+              "net": 596710,
+              "paid": 8535,
+              "spent": 97290
+            },
+            "late": {
+              "future": 4347,
+              "net": 600684,
+              "paid": 10656,
+              "spent": 120016
+            }
+          }
+        },
+        "pair": [
+          95,
+          105
+        ],
+        "score": 1607444
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3413,
+              "net": 554262,
+              "paid": 7624,
+              "spent": 87438
+            },
+            "late": {
+              "future": 4612,
+              "net": 632902,
+              "paid": 11417,
+              "spent": 128898
+            }
+          }
+        },
+        "pair": [
+          95,
+          115
+        ],
+        "score": 1588414
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3091,
+              "net": 522876,
+              "paid": 6812,
+              "spent": 78824
+            },
+            "late": {
+              "future": 4776,
+              "net": 655486,
+              "paid": 12055,
+              "spent": 136414
+            }
+          }
+        },
+        "pair": [
+          95,
+          130
+        ],
+        "score": 1571712
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2814,
+              "net": 490164,
+              "paid": 6146,
+              "spent": 71536
+            },
+            "late": {
+              "future": 4887,
+              "net": 670204,
+              "paid": 12537,
+              "spent": 142396
+            }
+          }
+        },
+        "pair": [
+          95,
+          150
+        ],
+        "score": 1545418
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5221,
+              "net": 724774,
+              "paid": 12067,
+              "spent": 135026
+            },
+            "late": {
+              "future": 3113,
+              "net": 419428,
+              "paid": 7758,
+              "spent": 86372
+            }
+          }
+        },
+        "pair": [
+          100,
+          55
+        ],
+        "score": 1560902
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4884,
+              "net": 694770,
+              "paid": 11139,
+              "spent": 125230
+            },
+            "late": {
+              "future": 3466,
+              "net": 475202,
+              "paid": 8481,
+              "spent": 94898
+            }
+          }
+        },
+        "pair": [
+          100,
+          70
+        ],
+        "score": 1587472
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4611,
+              "net": 669634,
+              "paid": 10231,
+              "spent": 115566
+            },
+            "late": {
+              "future": 3820,
+              "net": 528910,
+              "paid": 9211,
+              "spent": 103390
+            }
+          }
+        },
+        "pair": [
+          100,
+          85
+        ],
+        "score": 1620094
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4267,
+              "net": 633592,
+              "paid": 9424,
+              "spent": 106608
+            },
+            "late": {
+              "future": 4053,
+              "net": 564730,
+              "paid": 9909,
+              "spent": 111370
+            }
+          }
+        },
+        "pair": [
+          100,
+          95
+        ],
+        "score": 1614322
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4045,
+              "net": 613084,
+              "paid": 8947,
+              "spent": 101516
+            },
+            "late": {
+              "future": 4193,
+              "net": 581090,
+              "paid": 10298,
+              "spent": 115910
+            }
+          }
+        },
+        "pair": [
+          100,
+          100
+        ],
+        "score": 1606074
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3824,
+              "net": 593188,
+              "paid": 8461,
+              "spent": 96412
+            },
+            "late": {
+              "future": 4390,
+              "net": 604496,
+              "paid": 10727,
+              "spent": 120704
+            }
+          }
+        },
+        "pair": [
+          100,
+          105
+        ],
+        "score": 1608384
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3391,
+              "net": 550752,
+              "paid": 7553,
+              "spent": 86548
+            },
+            "late": {
+              "future": 4644,
+              "net": 636690,
+              "paid": 11494,
+              "spent": 129710
+            }
+          }
+        },
+        "pair": [
+          100,
+          115
+        ],
+        "score": 1589192
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3080,
+              "net": 520230,
+              "paid": 6725,
+              "spent": 77770
+            },
+            "late": {
+              "future": 4816,
+              "net": 659592,
+              "paid": 12133,
+              "spent": 137308
+            }
+          }
+        },
+        "pair": [
+          100,
+          130
+        ],
+        "score": 1574622
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2787,
+              "net": 486498,
+              "paid": 6058,
+              "spent": 70502
+            },
+            "late": {
+              "future": 4932,
+              "net": 673956,
+              "paid": 12619,
+              "spent": 143344
+            }
+          }
+        },
+        "pair": [
+          100,
+          150
+        ],
+        "score": 1546404
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5177,
+              "net": 719762,
+              "paid": 11910,
+              "spent": 133238
+            },
+            "late": {
+              "future": 3169,
+              "net": 424204,
+              "paid": 7902,
+              "spent": 87996
+            }
+          }
+        },
+        "pair": [
+          105,
+          55
+        ],
+        "score": 1561266
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4835,
+              "net": 689680,
+              "paid": 10999,
+              "spent": 123620
+            },
+            "late": {
+              "future": 3533,
+              "net": 480438,
+              "paid": 8620,
+              "spent": 96362
+            }
+          }
+        },
+        "pair": [
+          105,
+          70
+        ],
+        "score": 1588518
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4559,
+              "net": 664016,
+              "paid": 10092,
+              "spent": 113984
+            },
+            "late": {
+              "future": 3885,
+              "net": 534908,
+              "paid": 9344,
+              "spent": 104792
+            }
+          }
+        },
+        "pair": [
+          105,
+          85
+        ],
+        "score": 1621124
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4238,
+              "net": 630044,
+              "paid": 9298,
+              "spent": 105156
+            },
+            "late": {
+              "future": 4124,
+              "net": 568738,
+              "paid": 10025,
+              "spent": 112662
+            }
+          }
+        },
+        "pair": [
+          105,
+          95
+        ],
+        "score": 1616882
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4026,
+              "net": 610154,
+              "paid": 8838,
+              "spent": 100246
+            },
+            "late": {
+              "future": 4237,
+              "net": 583866,
+              "paid": 10392,
+              "spent": 116934
+            }
+          }
+        },
+        "pair": [
+          105,
+          100
+        ],
+        "score": 1607170
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3814,
+              "net": 591666,
+              "paid": 8368,
+              "spent": 95334
+            },
+            "late": {
+              "future": 4433,
+              "net": 607706,
+              "paid": 10808,
+              "spent": 121594
+            }
+          }
+        },
+        "pair": [
+          105,
+          105
+        ],
+        "score": 1611722
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3379,
+              "net": 549470,
+              "paid": 7485,
+              "spent": 85730
+            },
+            "late": {
+              "future": 4690,
+              "net": 641944,
+              "paid": 11551,
+              "spent": 130356
+            }
+          }
+        },
+        "pair": [
+          105,
+          115
+        ],
+        "score": 1594864
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3053,
+              "net": 516340,
+              "paid": 6631,
+              "spent": 76660
+            },
+            "late": {
+              "future": 4845,
+              "net": 662926,
+              "paid": 12223,
+              "spent": 138274
+            }
+          }
+        },
+        "pair": [
+          105,
+          130
+        ],
+        "score": 1574166
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2759,
+              "net": 483794,
+              "paid": 5955,
+              "spent": 69306
+            },
+            "late": {
+              "future": 4979,
+              "net": 679544,
+              "paid": 12707,
+              "spent": 144356
+            }
+          }
+        },
+        "pair": [
+          105,
+          150
+        ],
+        "score": 1550238
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5088,
+              "net": 706678,
+              "paid": 11695,
+              "spent": 130722
+            },
+            "late": {
+              "future": 3267,
+              "net": 435102,
+              "paid": 8098,
+              "spent": 90198
+            }
+          }
+        },
+        "pair": [
+          115,
+          55
+        ],
+        "score": 1559530
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4756,
+              "net": 677184,
+              "paid": 10767,
+              "spent": 120916
+            },
+            "late": {
+              "future": 3612,
+              "net": 486876,
+              "paid": 8841,
+              "spent": 98824
+            }
+          }
+        },
+        "pair": [
+          115,
+          70
+        ],
+        "score": 1582460
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4480,
+              "net": 652778,
+              "paid": 9880,
+              "spent": 111522
+            },
+            "late": {
+              "future": 3927,
+              "net": 537766,
+              "paid": 9536,
+              "spent": 106934
+            }
+          }
+        },
+        "pair": [
+          115,
+          85
+        ],
+        "score": 1610894
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4168,
+              "net": 619112,
+              "paid": 9095,
+              "spent": 102788
+            },
+            "late": {
+              "future": 4160,
+              "net": 570586,
+              "paid": 10195,
+              "spent": 114614
+            }
+          }
+        },
+        "pair": [
+          115,
+          95
+        ],
+        "score": 1606098
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3960,
+              "net": 600174,
+              "paid": 8632,
+              "spent": 97826
+            },
+            "late": {
+              "future": 4334,
+              "net": 590762,
+              "paid": 10591,
+              "spent": 119138
+            }
+          }
+        },
+        "pair": [
+          115,
+          100
+        ],
+        "score": 1605636
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3738,
+              "net": 581420,
+              "paid": 8160,
+              "spent": 92880
+            },
+            "late": {
+              "future": 4509,
+              "net": 615046,
+              "paid": 10995,
+              "spent": 123754
+            }
+          }
+        },
+        "pair": [
+          115,
+          105
+        ],
+        "score": 1608816
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3366,
+              "net": 546744,
+              "paid": 7326,
+              "spent": 83856
+            },
+            "late": {
+              "future": 4734,
+              "net": 644940,
+              "paid": 11690,
+              "spent": 131860
+            }
+          }
+        },
+        "pair": [
+          115,
+          115
+        ],
+        "score": 1596684
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3022,
+              "net": 512196,
+              "paid": 6493,
+              "spent": 75004
+            },
+            "late": {
+              "future": 4884,
+              "net": 665542,
+              "paid": 12341,
+              "spent": 139558
+            }
+          }
+        },
+        "pair": [
+          115,
+          130
+        ],
+        "score": 1573038
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2712,
+              "net": 477008,
+              "paid": 5775,
+              "spent": 67192
+            },
+            "late": {
+              "future": 5021,
+              "net": 680652,
+              "paid": 12866,
+              "spent": 146148
+            }
+          }
+        },
+        "pair": [
+          115,
+          150
+        ],
+        "score": 1544310
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 5052,
+              "net": 697148,
+              "paid": 11511,
+              "spent": 128552
+            },
+            "late": {
+              "future": 3314,
+              "net": 439334,
+              "paid": 8265,
+              "spent": 92066
+            }
+          }
+        },
+        "pair": [
+          130,
+          55
+        ],
+        "score": 1554782
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4712,
+              "net": 667888,
+              "paid": 10582,
+              "spent": 118712
+            },
+            "late": {
+              "future": 3678,
+              "net": 493634,
+              "paid": 9003,
+              "spent": 100566
+            }
+          }
+        },
+        "pair": [
+          130,
+          70
+        ],
+        "score": 1581022
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4422,
+              "net": 641602,
+              "paid": 9676,
+              "spent": 109098
+            },
+            "late": {
+              "future": 3987,
+              "net": 538328,
+              "paid": 9718,
+              "spent": 108972
+            }
+          }
+        },
+        "pair": [
+          130,
+          85
+        ],
+        "score": 1600380
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4106,
+              "net": 607772,
+              "paid": 8886,
+              "spent": 100328
+            },
+            "late": {
+              "future": 4229,
+              "net": 575844,
+              "paid": 10375,
+              "spent": 116656
+            }
+          }
+        },
+        "pair": [
+          130,
+          95
+        ],
+        "score": 1600366
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3899,
+              "net": 588822,
+              "paid": 8431,
+              "spent": 95478
+            },
+            "late": {
+              "future": 4385,
+              "net": 594886,
+              "paid": 10747,
+              "spent": 120914
+            }
+          }
+        },
+        "pair": [
+          130,
+          100
+        ],
+        "score": 1597908
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3679,
+              "net": 569542,
+              "paid": 7971,
+              "spent": 90658
+            },
+            "late": {
+              "future": 4571,
+              "net": 619214,
+              "paid": 11140,
+              "spent": 125386
+            }
+          }
+        },
+        "pair": [
+          130,
+          105
+        ],
+        "score": 1601256
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3299,
+              "net": 535464,
+              "paid": 7103,
+              "spent": 81236
+            },
+            "late": {
+              "future": 4854,
+              "net": 652680,
+              "paid": 11889,
+              "spent": 134020
+            }
+          }
+        },
+        "pair": [
+          130,
+          115
+        ],
+        "score": 1595794
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2968,
+              "net": 502216,
+              "paid": 6314,
+              "spent": 72884
+            },
+            "late": {
+              "future": 5017,
+              "net": 677660,
+              "paid": 12491,
+              "spent": 141240
+            }
+          }
+        },
+        "pair": [
+          130,
+          130
+        ],
+        "score": 1579126
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2660,
+              "net": 467538,
+              "paid": 5587,
+              "spent": 64962
+            },
+            "late": {
+              "future": 5111,
+              "net": 690086,
+              "paid": 13027,
+              "spent": 148014
+            }
+          }
+        },
+        "pair": [
+          130,
+          150
+        ],
+        "score": 1546174
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4950,
+              "net": 674652,
+              "paid": 11237,
+              "spent": 125248
+            },
+            "late": {
+              "future": 3454,
+              "net": 451702,
+              "paid": 8548,
+              "spent": 95198
+            }
+          }
+        },
+        "pair": [
+          150,
+          55
+        ],
+        "score": 1546554
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4597,
+              "net": 644266,
+              "paid": 10319,
+              "spent": 115534
+            },
+            "late": {
+              "future": 3756,
+              "net": 497496,
+              "paid": 9248,
+              "spent": 103404
+            }
+          }
+        },
+        "pair": [
+          150,
+          70
+        ],
+        "score": 1559412
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4341,
+              "net": 622774,
+              "paid": 9412,
+              "spent": 105926
+            },
+            "late": {
+              "future": 4074,
+              "net": 545776,
+              "paid": 9937,
+              "spent": 111524
+            }
+          }
+        },
+        "pair": [
+          150,
+          85
+        ],
+        "score": 1589300
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 4054,
+              "net": 593876,
+              "paid": 8671,
+              "spent": 97724
+            },
+            "late": {
+              "future": 4315,
+              "net": 581410,
+              "paid": 10564,
+              "spent": 118790
+            }
+          }
+        },
+        "pair": [
+          150,
+          95
+        ],
+        "score": 1593736
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3823,
+              "net": 571978,
+              "paid": 8205,
+              "spent": 92722
+            },
+            "late": {
+              "future": 4435,
+              "net": 597142,
+              "paid": 10936,
+              "spent": 123158
+            }
+          }
+        },
+        "pair": [
+          150,
+          100
+        ],
+        "score": 1582020
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3621,
+              "net": 555136,
+              "paid": 7742,
+              "spent": 87864
+            },
+            "late": {
+              "future": 4606,
+              "net": 617932,
+              "paid": 11326,
+              "spent": 127668
+            }
+          }
+        },
+        "pair": [
+          150,
+          105
+        ],
+        "score": 1584418
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 3242,
+              "net": 521668,
+              "paid": 6896,
+              "spent": 78732
+            },
+            "late": {
+              "future": 4849,
+              "net": 653126,
+              "paid": 12047,
+              "spent": 136074
+            }
+          }
+        },
+        "pair": [
+          150,
+          115
+        ],
+        "score": 1579344
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2887,
+              "net": 486664,
+              "paid": 6084,
+              "spent": 70136
+            },
+            "late": {
+              "future": 5099,
+              "net": 681818,
+              "paid": 12697,
+              "spent": 143682
+            }
+          }
+        },
+        "pair": [
+          150,
+          130
+        ],
+        "score": 1567782
+      },
+      {
+        "cases": {
+          "standard": {
+            "first": {
+              "future": 2609,
+              "net": 455664,
+              "paid": 5398,
+              "spent": 62636
+            },
+            "late": {
+              "future": 5195,
+              "net": 697840,
+              "paid": 13200,
+              "spent": 149960
+            }
+          }
+        },
+        "pair": [
+          150,
+          150
+        ],
+        "score": 1543704
+      }
+    ]
+  },
+  "run": {
+    "epoch": 30,
+    "epochs": 36,
+    "seed": 41,
+    "validation": 0.3624057465266003
+  },
+  "temperatures": [
+    {
+      "losses": [
+        0.33554911907830665,
+        0.38507580517967205
+      ],
+      "score": 0.3603124621289894,
+      "temperature": 0.8
+    },
+    {
+      "losses": [
+        0.3330000235186258,
+        0.3797790168517195
+      ],
+      "score": 0.35638952018517267,
+      "temperature": 0.85
+    },
+    {
+      "losses": [
+        0.33204383750293365,
+        0.3763577014722747
+      ],
+      "score": 0.35420076948760415,
+      "temperature": 0.9
+    },
+    {
+      "losses": [
+        0.3324241166500729,
+        0.37451408030511335
+      ],
+      "score": 0.3534690984775931,
+      "temperature": 0.95
+    },
+    {
+      "losses": [
+        0.3339296556426498,
+        0.3740038509494169
+      ],
+      "score": 0.35396675329603333,
+      "temperature": 1.0
+    },
+    {
+      "losses": [
+        0.3363846900822978,
+        0.3746243001293322
+      ],
+      "score": 0.355504495105815,
+      "temperature": 1.05
+    },
+    {
+      "losses": [
+        0.3396416917485761,
+        0.37620562434707483
+      ],
+      "score": 0.35792365804782544,
+      "temperature": 1.1
+    },
+    {
+      "losses": [
+        0.34357595526864293,
+        0.3786044595644512
+      ],
+      "score": 0.36109020741654707,
+      "temperature": 1.15
+    },
+    {
+      "losses": [
+        0.34808145072491115,
+        0.3816989644019894
+      ],
+      "score": 0.36489020756345025,
+      "temperature": 1.2
+    },
+    {
+      "losses": [
+        0.35845666888224953,
+        0.389573232825374
+      ],
+      "score": 0.37401495085381176,
+      "temperature": 1.3
+    }
+  ],
+  "torch": "2.14.0",
+  "training": 1280,
+  "validation": 256
+}

@@ -21,7 +21,7 @@ def project(row):
                 to_id=row["to_id"], mix=row["mix"], snapshot=forecasts)
 
 
-def transitions(guess, truth, signal, weights):
+def transitions(guess, truth, signal, weights, names=TRACKERS):
     """Condition on the shared horizon signal at the second tick of each pair.
 
     Score each policy's previous guess against today's dominant regime. A
@@ -54,7 +54,7 @@ def transitions(guess, truth, signal, weights):
         counts["pairs"] = (batch @ mask.sum(1))[:, None]
         rates = {k: ratio(counts[k], counts[den]) for k, den in denominators.items()}
         policies, paired = {}, {}
-        for j, name in enumerate(TRACKERS):
+        for j, name in enumerate(names):
             policies[name] = {k+"_count": int(counts[k][0, j]) for k in events}
             policies[name].update({k: float(v[0, j]) if np.isfinite(v[0, j]) else None
                                    for k, v in rates.items()})
@@ -76,14 +76,14 @@ def beliefs(streams, ramp, weights):
     return tracking, transitions(guess, truth, signal, weights)
 
 
-def decisions(rows, phase, index, weights):
-    result = actions(rows, phase, index, NAMES)
-    # Isolate the belief change under the old spending rule. Subtracting
-    # separately reported confidence bounds would lose the pairing.
-    transfer = actions(rows, phase, index, ("transfer", "tempo"))
-    result["transfer_minus_tempo"] = transfer["paired"]["tempo"]
+def decisions(rows, phase, index, weights, names=NAMES, contrast=("transfer", "tempo")):
+    result = actions(rows, phase, index, names)
+    # Recompute the matched contrasts with their own reference policy.
+    extra = actions(rows, phase, index, contrast)
+    for control in contrast[1:]:
+        result[f"{contrast[0]}_minus_{control}"] = extra["paired"][control]
     # Count failures already unable to pay for any channel before the decision.
-    counts = np.zeros((len(rows), len(NAMES), 1), dtype=int)
+    counts = np.zeros((len(rows), len(names), 1), dtype=int)
     failures = np.zeros(len(rows), dtype=int)
     for i, stream in enumerate(rows):
         for row in stream:
@@ -91,9 +91,9 @@ def decisions(rows, phase, index, weights):
                 run = row["runs"][index]
                 floor = min(run["prices"])
                 failures[i] += 1
-                for j, name in enumerate(NAMES):
+                for j, name in enumerate(names):
                     counts[i, j, 0] += run[name]["before"] < floor
-    result["unaffordable"] = paired_rates(NAMES, ("empty",), counts, failures, weights)
+    result["unaffordable"] = paired_rates(names, ("empty",), counts, failures, weights)
     return result
 
 

@@ -26,7 +26,7 @@ def main():
     run(sys.executable, "-B", ROOT / "training/diagnosis/replay.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/inquiry/replay.py", agent.parent / "examples" / "adapt")
     for replay in ("plan_replay", "guard_replay", "drift_replay", "return_replay", "blind_replay",
-                   "balance_replay", "tempo_replay", "horizon_replay", "switch_replay"):
+                   "balance_replay", "tempo_replay", "horizon_replay", "switch_replay", "revise_replay"):
         run(sys.executable, "-B", ROOT / f"training/inquiry/{replay}.py", agent.parent / "examples" / "adapt")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_audit.py", "-v")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_guard_train.py", "-v")
@@ -52,7 +52,8 @@ def main():
                       "test_blind_repeat_train", "test_plastic", "test_balance_train", "test_balance_metrics",
                       "test_tempo_filter", "test_tempo_train", "test_tempo_metrics",
                       "test_lead_filter", "test_horizon_budget", "test_horizon_metrics",
-                      "test_switch_train", "test_switch_metrics"):
+                      "test_switch_train", "test_switch_metrics",
+                      "test_revise_train", "test_revise_metrics"):
             run(trainer, "-B", ROOT / f"training/inquiry/{suite}.py", "-v")
     with tempfile.TemporaryDirectory() as work:
         report = json.loads(run(agent, "lab", "--evaluate", "--seed", "42", "--trials", "4",

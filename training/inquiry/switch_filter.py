@@ -35,6 +35,14 @@ def top(p):
     return p.index(max(p))
 
 
+def prefer(instant, index):
+    if index == top(instant):
+        return instant
+    p = instant.copy()
+    p[index] = max(p)+BOOST
+    return [v/sum(p) for v in p]
+
+
 def decide(model, previous, instant, future, abrupt):
     winner = top(instant)
     active = top(previous["p"]) if previous else winner
@@ -45,14 +53,7 @@ def decide(model, previous, instant, future, abrupt):
     if q[challenger]-q[active] > model["threshold"]*(1-model["bias"]*abrupt):
         active = challenger
 
-    def commit(index):
-        if index == winner:
-            return instant
-        p = instant.copy()
-        p[index] = max(p)+BOOST
-        return [v/sum(p) for v in p]
-
-    return dict(p=commit(active), instant=instant, confirm=commit(confirm), future=future)
+    return dict(p=prefer(instant, active), instant=instant, confirm=prefer(instant, confirm), future=future)
 
 
 def predict(model, state, tempo, horizon):

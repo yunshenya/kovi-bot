@@ -17,6 +17,13 @@ POLICIES = ("switch", "instant")
 COLUMNS = ("first", "third", "errors_after_first", "no_hit", "no_streak")
 
 
+def timing(hits):
+    n = len(hits)
+    first = hits.index(True) if any(hits) else n
+    third = next((j for j in range(2, n) if all(hits[j-2:j+1])), n)
+    return [first, third, hits[first:].count(False), int(first == n), int(third == n)]
+
+
 def analyze(rows):
     changes = dict(abrupt=[], gradual=[])
     overrides = dict(hold=[0, 0, 0], replace=[0, 0, 0])
@@ -38,13 +45,7 @@ def analyze(rows):
         if phase[0]["from_id"] == phase[0]["to_id"] or not correct:
             continue
         kind = "gradual" if phase[0]["mix"] == 0 else "abrupt"
-        pair = []
-        for hits in zip(*correct, strict=True):
-            n = len(hits)
-            first = hits.index(True) if any(hits) else n
-            third = next((j for j in range(2, n) if all(hits[j-2:j+1])), n)
-            pair.append([first, third, hits[first:].count(False), int(first == n), int(third == n)])
-        changes[kind].append(pair)
+        changes[kind].append([timing(hits) for hits in zip(*correct, strict=True)])
     return changes, overrides
 
 
