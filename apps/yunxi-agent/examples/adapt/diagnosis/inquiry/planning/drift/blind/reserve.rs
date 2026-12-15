@@ -208,7 +208,13 @@ impl Policy {
         self.heads.iter().all(Head::finite) && self.standard.valid(301) && self.costly.valid(241)
     }
 
-    fn terms(&self, prices: Prices, left: u32, cash: u16, pacing: Pacing<'_>) -> (f64, u16) {
+    pub(super) fn terms(
+        &self,
+        prices: Prices,
+        left: u32,
+        cash: u16,
+        pacing: Pacing<'_>,
+    ) -> (f64, u16) {
         // Each table indexes the exact reachable balances, in units of
         // the greatest common divisor of the three quoted prices.
         let (curve, unit) = if prices == PRICES[0] {

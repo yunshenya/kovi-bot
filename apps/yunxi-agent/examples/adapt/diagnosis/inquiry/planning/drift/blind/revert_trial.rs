@@ -31,8 +31,8 @@ pub(super) struct Run {
 
 pub(super) struct Quota<'a> {
     // Count initial failures already completed, independent of any retries.
-    failures: u16,
-    cutoffs: Option<&'a [f64; 6]>,
+    pub(super) failures: u16,
+    pub(super) cutoffs: Option<&'a [f64; 6]>,
 }
 
 impl Quota<'_> {

@@ -78,6 +78,8 @@ mod balance;
 mod budget;
 mod gate;
 mod horizon;
+mod joint;
+mod joint_trial;
 mod lead;
 mod observer;
 mod opportunity;
@@ -160,6 +162,8 @@ struct Forecast {
     review: Option<review::Forecast>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revert: Option<revert::Forecast>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    joint: Option<joint::Forecast>,
 }
 
 #[derive(Serialize)]
@@ -176,6 +180,8 @@ enum Comparison {
     Trust(trust_trial::Run),
     Pivot(pivot_trial::Run),
     Revert(revert_trial::Run),
+    Joint(joint_trial::Run),
+    Cost(joint_trial::Cost),
 }
 
 #[derive(Serialize)]
@@ -193,10 +199,12 @@ struct Wallet {
     purchases: Purchases,
 }
 
+const WALLETS: usize = 10;
+
 struct Accounts {
     prices: Prices,
     limit: u16,
-    wallets: [Wallet; 8],
+    wallets: [Wallet; WALLETS],
 }
 
 impl Accounts {
@@ -208,7 +216,7 @@ impl Accounts {
         Self {
             prices,
             limit,
-            wallets: [wallet; 8],
+            wallets: [wallet; WALLETS],
         }
     }
 }
@@ -228,6 +236,9 @@ enum Inquiry<'a> {
     Horizon(&'a Reserve, reserve::Pacing<'a>),
     Pivot(&'a reserve::Policy, reserve::Pacing<'a>),
     Quota(&'a reserve::Policy, revert_trial::Quota<'a>),
+    Joint(&'a reserve::Policy, &'a joint::Pair),
+    Unit(&'a reserve::Policy, &'a joint::Pair),
+    Slot(&'a joint::Pair, revert_trial::Quota<'a>),
 }
 
 struct Study {
@@ -350,6 +361,21 @@ impl Study {
                 || m.test_value(context, forecast),
                 read,
             ),
+            Inquiry::Joint(policy, pair) | Inquiry::Unit(policy, pair) => {
+                let (_, premium) = policy.terms(prices, left, *cash, reserve::Pacing::Dynamic);
+                if matches!(pricing, Inquiry::Unit(..)) {
+                    pair.acquire::<1>(context, forecast.p, prices, premium, cash, read)
+                } else {
+                    pair.acquire::<3>(context, forecast.p, prices, premium, cash, read)
+                }
+            }
+            Inquiry::Slot(pair, quota) => quota.acquire(
+                accounts.limit,
+                cash,
+                prices[2],
+                || pair.values(&context.features([None; 3]), forecast.p)[2],
+                read,
+            ),
             Inquiry::Pivot(m, pacing) => {
                 m.acquire(context, forecast, prices, left, cash, pacing, read)
             }
@@ -415,6 +441,7 @@ enum Correction<'a> {
     Pivot,
     Review(&'a review::Model),
     Revert(&'a review::Model, &'a revert::Model),
+    Joint(&'a review::Model, &'a revert::Model, &'a joint::Model, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -540,6 +567,20 @@ pub(crate) fn revert(out: &mut impl Write, seed: u32, streams: u32, balanced: bo
     )
 }
 
+pub(crate) fn joint(out: &mut impl Write, seed: u32, streams: u32, cost: bool) -> Result<()> {
+    correction(
+        out,
+        seed,
+        streams,
+        Correction::Joint(
+            &review::Model::load()?,
+            &revert::Model::balanced()?,
+            &joint::Model::load()?,
+            cost,
+        ),
+    )
+}
+
 fn correction(out: &mut impl Write, seed: u32, streams: u32, mode: Correction<'_>) -> Result<()> {
     let revision = revise::Model::load()?;
     trial(
@@ -585,14 +626,17 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
         }
         _ => (None, None, None, None),
     };
-    let (pivot_model, review_model, revert_model) = match trial {
+    let (pivot_model, review_model, revert_model, joint_model) = match trial {
         Some(Trial::Pivot(_, _, _, m, mode)) => match mode {
-            Correction::Pivot => (Some(m), None, None),
-            Correction::Review(r) => (Some(m), Some(r), None),
-            Correction::Revert(r, v) => (Some(m), Some(r), Some(v)),
+            Correction::Pivot => (Some(m), None, None, None),
+            Correction::Review(r) => (Some(m), Some(r), None, None),
+            Correction::Revert(r, v) => (Some(m), Some(r), Some(v), None),
+            Correction::Joint(r, v, j, cost) => (Some(m), Some(r), Some(v), Some((j, cost))),
         },
-        _ => (None, None, None),
+        _ => (None, None, None, None),
     };
+    let cost = joint_model.is_some_and(|(_, cost)| cost);
+    let joint_model = joint_model.map(|(model, _)| model);
     for stream in 0..streams {
         let mut history = History::default();
         let mut previous = Drift::new(filter);
@@ -654,26 +698,30 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                 )),
                 _ => None,
             };
-            let (pivot, revert) = match (&pivoting, trust, revise, horizon) {
+            let (pivot, revert, joint) = match (&pivoting, trust, revise, horizon) {
                 (Some((m, state)), Some((_, baseline)), Some(prediction), Some((_, forecast))) => {
                     let revised = prediction.adjusted;
                     let prior = prediction.prior;
                     let corrected = m.predict(state, baseline, revised, prior, forecast);
-                    let mut revert = None;
-                    let review = review_model.map(|r| {
-                        let x = state.inputs(baseline, revised, prior, forecast);
-                        let choice = r.predict(&x, baseline.p, corrected.p);
-                        revert = reverting
-                            .as_mut()
-                            .map(|(v, memory)| revert_trial::Prediction {
-                                policy: &m.policy,
-                                cutoffs: &v.cutoffs,
-                                original: baseline.p,
-                                review: choice.p,
-                                forecast: v.predict(memory, &x, corrected.p),
-                            });
-                        choice
+                    let x = state.inputs(baseline, revised, prior, forecast);
+                    let review = review_model.map(|r| r.predict(&x, baseline.p, corrected.p));
+                    let revert = reverting.as_mut().zip(review).map(|((v, memory), choice)| {
+                        revert_trial::Prediction {
+                            policy: &m.policy,
+                            cutoffs: &v.cutoffs,
+                            original: baseline.p,
+                            review: choice.p,
+                            forecast: v.predict(memory, &x, corrected.p),
+                        }
                     });
+                    let joint =
+                        joint_model
+                            .zip(revert)
+                            .map(|(model, earlier)| joint_trial::Prediction {
+                                model,
+                                earlier,
+                                forecast: model.predict(&x, earlier.forecast.p),
+                            });
                     (
                         Some(pivot_trial::Prediction {
                             model: m,
@@ -681,9 +729,10 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                             review,
                         }),
                         revert,
+                        joint,
                     )
                 }
-                _ => (None, None),
+                _ => (None, None, None),
             };
             let (world, from_id, to_id, mix, w) = World::hidden(seed, stream, tick, true);
             let e = Incident::begin(&w, &study.controller);
@@ -711,7 +760,13 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                 reserve,
                                 forecast,
                             };
-                            if let Some(next) = revert {
+                            if let Some(next) = joint {
+                                if cost {
+                                    Comparison::Cost(f.cost(&study, a, &failure, next))
+                                } else {
+                                    Comparison::Joint(f.joint(&study, a, &failure, next, failures))
+                                }
+                            } else if let Some(next) = revert {
                                 Comparison::Revert(f.revert(&study, a, &failure, next, failures))
                             } else if let Some((prediction, baseline)) = revise.zip(trust) {
                                 if let Some(next) = pivot {
@@ -786,6 +841,7 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                         pivot: pivot.map(|p| p.corrected),
                         review: pivot.and_then(|p| p.review),
                         revert: revert.map(|p| p.forecast),
+                        joint: joint.map(|p| p.forecast),
                     },
                     runs,
                 },

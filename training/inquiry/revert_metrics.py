@@ -23,6 +23,19 @@ def project(r):
                 to_id=r["to_id"], mix=r["mix"], snapshot=p)
 
 
+def corrections(mask, choice, baseline, truth, batch):
+    n = batch @ mask.sum(1)
+    if not n[0]:
+        return None
+    change = mask & (choice != baseline)
+    corrected = (change & (choice == truth)).sum(1)
+    abandoned = (change & (baseline == truth)).sum(1)
+    return dict(ticks=int(n[0]), changes=int(change.sum()), corrected=int(corrected.sum()),
+                abandoned=int(abandoned.sum()),
+                both_wrong=int(change.sum()-corrected.sum()-abandoned.sum()),
+                accuracy_delta=paired(ratio(batch @ (corrected-abandoned), n)))
+
+
 def windows(streams, guess, truth, signal, weights):
     """Attribute a whole trial to the predicted mode *when it opened*.
 
@@ -45,16 +58,7 @@ def windows(streams, guess, truth, signal, weights):
     batch = np.vstack((np.ones(len(streams), int), weights))
 
     def effect(mask, choice, baseline):
-        n = batch @ mask.sum(1)
-        if not n[0]:
-            return None
-        change = mask & (choice != baseline)
-        corrected = (change & (choice == truth)).sum(1)
-        abandoned = (change & (baseline == truth)).sum(1)
-        return dict(ticks=int(n[0]), changes=int(change.sum()), corrected=int(corrected.sum()),
-                    abandoned=int(abandoned.sum()),
-                    both_wrong=int(change.sum()-corrected.sum()-abandoned.sum()),
-                    accuracy_delta=paired(ratio(batch @ (corrected-abandoned), n)))
+        return corrections(mask, choice, baseline, truth, batch)
 
     def selection(mask):
         block = effect(mask, pivot, trust)
@@ -71,15 +75,15 @@ def windows(streams, guess, truth, signal, weights):
             for k, m in groups.items()}
 
 
-def purchases(failures):
+def purchases(failures, *, names=QUOTA, early="early"):
     """Independently check purchase slots and actual spending, including a partial final block."""
-    flags = np.zeros((len(failures), len(QUOTA)), bool)
-    paid = [0]*len(QUOTA)
+    flags = np.zeros((len(failures), len(names)), bool)
+    paid = [0]*len(names)
     for t, r in enumerate(failures):
-        flags[t] = [bool(r["runs"][0][name]["path"]) for name in QUOTA]
+        flags[t] = [bool(r["runs"][0][name]["path"]) for name in names]
         for run, (prices, limit) in zip(r["runs"], CONDITIONS.values(), strict=True):
             check(run["prices"] == prices, "wrong experiment quote")
-            for j, name in enumerate(QUOTA):
+            for j, name in enumerate(names):
                 choice = run[name]
                 path = choice["path"]
                 check(bool(path) == flags[t, j], "experiment timing depends on price")
@@ -92,23 +96,24 @@ def purchases(failures):
     for i in range(0, min(len(failures), LIMIT), BLOCK):
         group = flags[i:i+BLOCK]
         n = group.sum(0)
-        check(group[0, -1] and (n <= 1).all() and (len(group) < BLOCK or (n == 1).all()),
+        check((early is None or group[0, names.index(early)]) and (n <= 1).all()
+              and (len(group) < BLOCK or (n == 1).all()),
               "invalid experiment block")
     return flags
 
 
-def fixed(streams):
+def fixed(streams, *, names=QUOTA, early="early"):
     """All failures count, including those after the last opportunity to buy.
 
     The same purchase timing runs at each quote. Compute hits once and use
     integer cents until after the pairing to keep exact cost ties at zero.
     """
     # Totals per half, stream and policy: retry hits, following hits, purchases.
-    records = np.zeros((2, len(streams), len(QUOTA), 3), int)
+    records = np.zeros((2, len(streams), len(names), 3), int)
     counts = np.zeros((2, len(streams)), int)
     for i, s in enumerate(streams):
         failures = [r for r in s if not r["passed"]]
-        for r, paid in zip(failures, purchases(failures), strict=True):
+        for r, paid in zip(failures, purchases(failures, names=names, early=early), strict=True):
             h = int(r["tick"] >= 90)
             counts[h, i] += 1
             hits = verify_outcomes(r)
@@ -140,7 +145,7 @@ def fixed(streams):
                 values = dict(net=(100*(retry+future)-cost, 100), retry=(retry, 1), future=(future, 4),
                               cost=(cost, 100), purchased=(paid, 1))
                 policies, pairs = {}, {}
-                for j, name in enumerate(QUOTA):
+                for j, name in enumerate(names):
                     policies[name] = {k: float(v[0, j]/(n[0]*scale)) for k, (v, scale) in values.items()}
                     policies[name].update(probes=int(paid[0, j]), spend=float(cost[0, j]/100))
                     if j:

@@ -11,7 +11,7 @@ from lead_filter import valid_net
 import pivot_filter as pf
 import pivot_replay
 from return_replay import compare
-from revert_data import BLOCK, DEV, DYNAMIC, FIT, LIMIT, NAMES, QUOTA, RECEIPTS, ROOT, TRAIN, population
+from revert_data import BLOCK, DEV, DYNAMIC, FIT, LIMIT, QUOTA, RECEIPTS, ROOT, TRAIN, population
 import revert_filter as rf
 import switch_replay
 from tempo_filter import symbol
@@ -76,38 +76,40 @@ def quota_rule(cutoffs):
     return select
 
 
-def verify_stream(rows, base, previous, old, horizon, gate, revision, trust, pivot, reviewer, model):
-    accounts = switch_replay.accounts_for(NAMES)
-    plans = dict.fromkeys(NAMES, pivot["policy"])
+def forecasts(rows, base, previous, old, horizon, gate, revision, trust, pivot, reviewer, model):
     source = trust_replay.forecasts(rows, base, previous, old, horizon, gate, revision, trust)
-    past_receipts, state, failures, error = pf.initial(), None, 0, 0.
-    free = set()
+    past_receipts, state = pf.initial(), None
     for i, (past, lead, belief, revised, trusted, seen, gap) in enumerate(source):
         r = rows[i]
         x = pf.inputs(past_receipts, trusted, revised, belief, lead)
         candidate = pf.predict(pivot, past_receipts, trusted, revised, belief, lead)
-        prior = trusted["p"]
-        review = pf.review(reviewer, x, prior, candidate["p"])
+        review = pf.review(reviewer, x, trusted["p"], candidate["p"])
         result, state = rf.step(model, state, x, candidate["p"])
         actual = dict(seen.pop("revert"))
         check(actual.pop("event") == result.pop("event")
               and all(type(actual[k]) is int for k in ("target", "age", "mode")), "wrong trial transition")
-        error = max(error, gap, compare(actual, result), compare(seen.pop("review"), review),
-                    compare(seen.pop("pivot"), candidate), compare(seen, past))
+        error = max(gap, compare(actual, result), compare(seen.pop("review"), review),
+                    compare(seen.pop("pivot"), candidate))
+        yield x, result, review, seen, past, error
         past_receipts = pf.advance(revision, past_receipts, symbol(r))
+
+
+def verify_accounts(rows, old, horizon, policy, dynamic, quota):
+    names = dynamic+quota
+    accounts = switch_replay.accounts_for(names)
+    plans = dict.fromkeys(names, policy)
+    failures, free = 0, set()
+    for i, r in enumerate(rows):
         if r["passed"]:
             continue
-        p, hold = result["p"], result["hold"]
-        values = dict(revert=p, hold=hold, allocate=prior, review=review["p"],
-                      quota=p, quota_hold=hold, quota_old=prior, early=prior)
-        switch_replay.verify_wallets(r, i, accounts, values, old, horizon,
-                                     lambda name, *_: 100 if name in DYNAMIC else 0, policies=plans)
+        switch_replay.verify_wallets(r, i, accounts, r.pop("priors"), old, horizon,
+                                     lambda name, *_: 100 if name in dynamic else 0, policies=plans)
         # The independent verifier counts purchases, without inferring the
         # current block from balances or reading any future failure count.
         if failures % BLOCK == 0:
-            free = set(QUOTA) if failures < LIMIT else set()
+            free = set(quota) if failures < LIMIT else set()
         r["ordinal"], r["available"] = failures, free.copy()
-        for name in QUOTA:
+        for name in quota:
             path = r["runs"][0][name]["path"]
             check(all(run[name]["path"] == path for run in r["runs"]), "unequal quota paths")
             if path:
@@ -115,6 +117,18 @@ def verify_stream(rows, base, previous, old, horizon, gate, revision, trust, piv
                 free.remove(name)
         failures += 1
         check(failures % BLOCK or not free, "unused complete quota block")
+
+
+def verify_stream(rows, base, previous, old, horizon, gate, revision, trust, pivot, reviewer, model):
+    source = forecasts(rows, base, previous, old, horizon, gate, revision, trust, pivot, reviewer, model)
+    error = 0.
+    for r, (x, result, review, seen, past, gap) in zip(rows, source, strict=True):
+        error = max(error, gap, compare(seen, past))
+        if not r["passed"]:
+            p, hold, prior = result["p"], result["hold"], x[:3]
+            r["priors"] = dict(revert=p, hold=hold, allocate=prior, review=review["p"],
+                               quota=p, quota_hold=hold, quota_old=prior, early=prior)
+    verify_accounts(rows, old, horizon, pivot["policy"], DYNAMIC, QUOTA)
     return error
 
 
