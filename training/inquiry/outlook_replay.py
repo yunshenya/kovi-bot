@@ -59,11 +59,13 @@ def premium(model, scarcity, name, row, prices, cash):
     return base*curve["scale"]//100+extra
 
 
-def verify_stream(rows, models, joint, scarcity, model):
+def verify_stream(rows, models, joint, scarcity, model, *, names=NAMES, override=None):
     error = 0.
     policy = models[-3]["policy"]
 
     def rate(row, name, prices, left, cash):
+        if override is not None and name in override:
+            return override[name](row, name, prices, cash)
         if name in NAMES[:4]:
             return premium(model, scarcity, name, row, prices, cash)
         return prior.rate(scarcity, policy, row, name, prices, left, cash)
@@ -73,35 +75,44 @@ def verify_stream(rows, models, joint, scarcity, model):
         if not r["passed"]:
             p = estimate["p"]
             r["bucket"] = state(p, r["snapshot"]["horizon"]["mode"])
-            r["priors"] = {name: previous if name == "legacy" else p for name in NAMES}
-    verify_accounts(rows, models[2], models[3], policy, NAMES, (), premium=rate)
+            r["priors"] = {name: previous if name == "legacy" else p for name in names}
+    verify_accounts(rows, models[2], models[3], policy, names, (), premium=rate)
     return error
 
 
 def route(model, scarcity, r, run, name, prob, scores, simulated):
     prices = run["prices"]
     curve = schedule(model, prices)
-    cash = run[name]["before"]
+
+    def quote(balance):
+        rate = premium(model, scarcity, name, r, prices, balance)
+        return [cost*(100+rate)/10000 for cost in prices]
+
+    option = curve["option"] if name in ("outlook", "no_risk") else 0
+    return acquire(prices, run[name]["before"], curve["weight"], option, quote, prob, scores, simulated)
+
+
+def acquire(prices, cash, weight, option, quote, prob, scores, simulated, attempts=2):
     path = []
 
-    def margin(values, i, rate):
+    def margin(values, i, fees):
         bonus = values[i+3]+.5*min(1., max(0., values[i+6]))
-        return values[i]+curve["weight"]/100*bonus-prices[i]*(100+rate)/10000
+        return values[i]+weight/100*bonus-fees[i]
 
-    for _ in range(2):
-        rate = premium(model, scarcity, name, r, prices, cash)
+    for _ in range(attempts):
+        fees = quote(cash)
         values = scores[1+path[0] if path else 0]
         high, take = 0., None
         for i, cost in enumerate(prices):
             if i in path or cost > cash:
                 continue
-            net = margin(values, i, rate)
-            if not path and name in ("outlook", "no_risk"):
-                after = premium(model, scarcity, name, r, prices, cash-cost)
+            net = margin(values, i, fees)
+            if not path and option:
+                after = quote(cash-cost)
                 allowed = [k for k, p in enumerate(prices) if k != i and p <= cash-cost]
                 gain = sum(p*max([0.]+[margin(v, k, after) for k in allowed])
                            for p, v in zip(prob[i], simulated[i], strict=True))
-                net += curve["option"]/100*gain
+                net += option/100*gain
             if net > high+1e-12:
                 high, take = net, i
         if take is None:
@@ -111,7 +122,7 @@ def route(model, scarcity, r, run, name, prob, scores, simulated):
     return path
 
 
-def scalar(r, heads, predictors):
+def scalar(r, heads, predictors, *, extra=()):
     h = history(r, "outlook", "horizon")
     c = r["context"]
 
@@ -121,6 +132,7 @@ def scalar(r, heads, predictors):
 
     root = features(c, [0]*3, 0)
     logits = output(predictors, flags(c)+root[3:])
+    h = h+list(extra)
     prob, simulated = [], []
     for i, order in enumerate(symbols(c)):
         group = logits[4*i:4*i+4]
@@ -146,13 +158,18 @@ def replay(exe):
             for name in ("adaptive", "pooled"):
                 verify_head(r, name, base, diagnostic, heads, scarcity, "horizon")
             bids = scalar(r, heads, predictors)
-            for run in r["runs"]:
-                for name in NAMES[:4]:
-                    path = route(model, scarcity, r, run, name, *bids)
-                    logits = forward(diagnostic, r["x"][mask(path)]+r["states"][name])
-                    peak = max(logits)
-                    confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)
-                    verify_choice(run[name], path, logits.index(peak)+1, confidence, base["threshold"])
+            verify_paths(r, base, diagnostic, NAMES[:4], lambda run, name:
+                         route(model, scarcity, r, run, name, *bids))
+
+
+def verify_paths(r, base, diagnostic, names, choose):
+    for run in r["runs"]:
+        for name in names:
+            path = choose(run, name)
+            logits = forward(diagnostic, r["x"][mask(path)]+r["states"][name])
+            peak = max(logits)
+            confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)
+            verify_choice(run[name], path, logits.index(peak)+1, confidence, base["threshold"])
 
 
 if __name__ == "__main__":

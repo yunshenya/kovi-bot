@@ -73,7 +73,11 @@ pub(super) fn history(f: Forecast) -> [f64; 8] {
     ]
 }
 
-pub(super) fn values(heads: &[Head<9, 8>; 3], x: &[f64; 32], h: &[f64; 8]) -> [f64; 9] {
+pub(super) fn values<const H: usize>(
+    heads: &[Head<9, H>; 3],
+    x: &[f64; 32],
+    h: &[f64; H],
+) -> [f64; 9] {
     let mut mean = [0.; 9];
     for head in heads {
         for (sum, value) in mean.iter_mut().zip(head.eval(x, h)) {

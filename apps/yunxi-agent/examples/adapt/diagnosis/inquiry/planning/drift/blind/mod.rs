@@ -88,6 +88,8 @@ mod outlook_trial;
 mod pivot;
 mod pivot_trial;
 mod plastic;
+mod regret;
+mod regret_trial;
 mod repeat;
 mod reserve;
 mod revert;
@@ -188,6 +190,7 @@ enum Comparison {
     Cost(joint_trial::Cost),
     Scarcity(scarcity_trial::Run),
     Outlook(outlook_trial::Run),
+    Regret(regret_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -248,6 +251,7 @@ enum Inquiry<'a> {
     Scarcity(&'a scarcity::Model, scarcity::Mode),
     Fixed(&'a scarcity::Model, u16, bool),
     Outlook(&'a outlook::Model, &'a scarcity::Model, outlook::Mode),
+    Regret(&'a regret_trial::Models, regret::Mode),
 }
 
 struct Study {
@@ -391,6 +395,15 @@ impl Study {
             Inquiry::Outlook(m, base, mode) => {
                 m.acquire(context, forecast, prices, left, cash, (base, mode), read)
             }
+            Inquiry::Regret(models, mode) => models.regret.acquire(
+                context,
+                forecast,
+                prices,
+                left,
+                cash,
+                (&models.scarcity, &models.outlook, mode),
+                read,
+            ),
             Inquiry::Fixed(m, failures, pooled) => {
                 let (bid, cutoffs) = m.fixed(context, forecast, pooled);
                 revert_trial::Quota {
@@ -465,6 +478,7 @@ enum Experiment<'a> {
     Cost,
     Scarcity(&'a scarcity::Model),
     Outlook(&'a outlook::Model, &'a scarcity::Model),
+    Regret(&'a regret_trial::Models),
 }
 
 #[derive(Clone, Copy)]
@@ -631,6 +645,15 @@ pub(crate) fn outlook(out: &mut impl Write, seed: u32, streams: u32) -> Result<(
         seed,
         streams,
         Experiment::Outlook(&outlook::Model::load()?, &scarcity::Model::load()?),
+    )
+}
+
+pub(crate) fn regret(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    experiment(
+        out,
+        seed,
+        streams,
+        Experiment::Regret(&regret_trial::Models::load()?),
     )
 }
 
@@ -840,6 +863,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                     ),
                                     Experiment::Outlook(model, base) => Comparison::Outlook(
                                         f.outlook(&study, a, &failure, next, model, base),
+                                    ),
+                                    Experiment::Regret(models) => Comparison::Regret(
+                                        f.regret(&study, a, &failure, next, models),
                                     ),
                                 }
                             } else if let Some(next) = revert {

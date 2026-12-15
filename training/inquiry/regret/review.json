@@ -1,0 +1,103 @@
+{
+  "model": "73b670ebead4ded19289c56917ce62f5b4e517bbfdfd53dec2b517f1fdc6ccbe",
+  "populations": {
+    "1611041": {
+      "affordable": {
+        "count": 76003,
+        "mae": 1.2919472915542807,
+        "mse": 3.6231525716090154,
+        "negative": 3452,
+        "observed": 0.356537899819744,
+        "predicted": 0.8952067681538887,
+        "zero": 61965,
+        "zero_mae": 0.6989164901385472,
+        "zero_mse": 3.037046728418615
+      },
+      "audit": {
+        "events": 46080,
+        "failures": 26363,
+        "seed": 1611041,
+        "sha256": "5b2cd318c36d95b63904b8b8c94c4cd8239eb5225614f9e94b4b3a2bf05b7f39",
+        "streams": 256
+      },
+      "balances": 3189923,
+      "purchased": {
+        "count": 2145,
+        "mae": 1.1842097902097901,
+        "mse": 2.3887826107226107,
+        "negative": 5,
+        "observed": 0.4717016317016317,
+        "predicted": 1.068097902097902,
+        "zero": 1852,
+        "zero_mae": 0.4929137529137529,
+        "zero_mse": 1.8823566433566434
+      },
+      "second_only": {
+        "costly": {
+          "combined_minus_second": -4.4,
+          "count": 22,
+          "same_actions": 22
+        },
+        "larger": {
+          "combined_minus_second": -2.8,
+          "count": 14,
+          "same_actions": 14
+        },
+        "standard": {
+          "combined_minus_second": 51.2,
+          "count": 285,
+          "same_actions": 168
+        }
+      }
+    },
+    "1619061": {
+      "affordable": {
+        "count": 75766,
+        "mae": 1.266536837103714,
+        "mse": 3.8358246482591136,
+        "negative": 3329,
+        "observed": 0.3455144787899586,
+        "predicted": 0.816667634559037,
+        "zero": 62584,
+        "zero_mae": 0.6908237204022913,
+        "zero_mse": 3.276371756460682
+      },
+      "audit": {
+        "events": 46080,
+        "failures": 26214,
+        "seed": 1619061,
+        "sha256": "d936b8b384ccd01b3ef0d3411682a734979d182a3146ea22d3011300a44c83d8",
+        "streams": 256
+      },
+      "balances": 3171894,
+      "purchased": {
+        "count": 2105,
+        "mae": 1.0727220902612826,
+        "mse": 2.0267667458432306,
+        "negative": 3,
+        "observed": 0.37505938242280285,
+        "predicted": 0.9922660332541569,
+        "zero": 1885,
+        "zero_mae": 0.38603325415676965,
+        "zero_mse": 1.4957885985748218
+      },
+      "second_only": {
+        "costly": {
+          "combined_minus_second": -6.45,
+          "count": 30,
+          "same_actions": 30
+        },
+        "larger": {
+          "combined_minus_second": -6.1,
+          "count": 26,
+          "same_actions": 26
+        },
+        "standard": {
+          "combined_minus_second": 46.28,
+          "count": 311,
+          "same_actions": 188
+        }
+      }
+    }
+  }
+}

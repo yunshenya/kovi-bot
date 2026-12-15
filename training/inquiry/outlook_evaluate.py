@@ -25,7 +25,7 @@ from train import PREFIX, encode, setup
 
 
 @torch.no_grad()
-def verify_plans(streams, base, scarcity, model, parity):
+def verify_plans(streams, base, scarcity, model, parity, *, names=NAMES[:4], predict=predictions, choose=route):
     diagnostic = head(base, "cause", 15)
     for start in range(0, len(streams), 16):
         rows = [r for s in streams[start:start+16] for r in s if not r["passed"]]
@@ -37,12 +37,12 @@ def verify_plans(streams, base, scarcity, model, parity):
         peaks, winners = (diagnostic(observed)/base["temperature"]).softmax(-1).max(-1)
         h = torch.tensor([history(r, "outlook", "horizon") for r in rows])
         inputs = torch.cat((x[:, PREFIX], h[:, None].expand(-1, 4, -1)), -1)
-        bids = predictions(model, scarcity, [r["context"] for r in rows], inputs)
+        bids = predict(model, scarcity, [r["context"] for r in rows], inputs)
         arrays = [v.tolist() for v in (*bids, peaks, winners)]
         for r, prob, now, simulated, peak, winner in zip(rows, *arrays, strict=True):
             for run in r["runs"]:
-                for name in NAMES[:4]:
-                    path = route(model, scarcity, r, run, name, prob, now, simulated)
+                for name in names:
+                    path = choose(model, scarcity, r, run, name, prob, now, simulated)
                     m = mask(path)
                     verify_choice(run[name], path, winner[m]+1, peak[m], base["threshold"])
                     error = abs(run[name]["confidence"]-peak[m])

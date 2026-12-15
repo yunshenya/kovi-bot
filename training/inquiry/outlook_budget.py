@@ -61,13 +61,13 @@ def demand_curves(demand, prices, limit):
 @torch.no_grad()
 def predictions(model, scarcity, contexts, x):
     def ensemble(policy, width, inputs):
-        outputs = [frozen(joined(h), width, 40)(inputs) for h in policy["heads"]]
+        outputs = [frozen(joined(h), width, inputs.shape[-1])(inputs) for h in policy["heads"]]
         return torch.stack(outputs).mean(0)
 
     initial = x[:, 0].clone()
     check(len(initial) == len(contexts) and not initial[:, :3].any(), "unpaid evidence at root")
     initial[:, :3] = torch.tensor([flags(c) for c in contexts])
-    logits = ensemble(model, 12, initial).reshape(-1, 3, 4)
+    logits = ensemble(model, 12, initial[:, :40]).reshape(-1, 3, 4)
     # Every possible lamp is synthesized before payment. Actual readings only
     # enter the separate post-purchase array, indexed by the selected channel.
     candidates = torch.tensor([[[features(c, [v]*3, 1 << i) for v in order]
@@ -77,18 +77,23 @@ def predictions(model, scarcity, contexts, x):
     return logits.softmax(-1).numpy(), ensemble(scarcity, 9, x), futures
 
 
-def plan(prices, cash, premium, after, option, prob, now, later):
+def plan(prices, cash, premium, after, option, prob, now, later, *, loss=None):
     """All candidate accounts × failures. Only selected first readings can affect continuation."""
+    def threshold(i, j):
+        rate = premium if i is None else after[i]
+        price = prices[j]*(100+rate)/10000
+        return price if loss is None else price+loss(i, j)
+
     first = np.full_like(cash, 3)
     high = np.zeros_like(cash, dtype=float)
     for i, cost in enumerate(prices):
         best = np.zeros((*cash.shape, 4))
         for j, extra in enumerate(prices):
             if i != j:
-                margin = later[:, i, :, j]-extra*(100+after[i][..., None])/10000
+                margin = later[:, i, :, j]-threshold(i, j)[..., None]
                 np.maximum(best, margin, out=best, where=(cash >= cost+extra)[..., None])
         continuation = (best*prob[:, i]).sum(-1)
-        net = now[:, 0, i]+option/100*continuation-cost*(100+premium)/10000
+        net = now[:, 0, i]+option/100*continuation-threshold(None, i)
         take = (cash >= cost) & (net > high+1e-12)
         first[take], high[take] = i, net[take]
     costs = np.array([*prices, 0])
@@ -99,7 +104,7 @@ def plan(prices, cash, premium, after, option, prob, now, later):
     for i in range(3):
         for j, cost in enumerate(prices):
             if i != j:
-                net = now[:, 1+i, j]-cost*(100+after[i])/10000
+                net = now[:, 1+i, j]-threshold(i, j)
                 take = (first == i) & (remaining >= cost) & (net > high+1e-12)
                 second[take], high[take] = j, net[take]
     return remaining-costs[second], bits[first] | bits[second]

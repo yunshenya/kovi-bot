@@ -23,7 +23,7 @@ struct Curve {
     scale: u16,
     risk: u16,
     option: u16,
-    tables: [Vec<Vec<u16>>; 6],
+    tables: RiskTables,
 }
 
 #[derive(Deserialize)]
@@ -44,13 +44,7 @@ impl Curve {
             && matches!(self.scale, 80 | 100 | 120)
             && matches!(self.risk, 50 | 100 | 200 | 400)
             && matches!(self.option, 50 | 100)
-            && self.tables.iter().all(|table| {
-                table.len() == 180
-                    && table.iter().all(|row| {
-                        row.len() == width && row[0] <= 10000 && row.is_sorted_by(|a, b| a >= b)
-                    })
-                    && table[0][0] == 0
-            })
+            && valid_risks(&self.tables, width)
     }
 
     fn premium(&self, base: u16, probability: u16, mode: Mode) -> u16 {
@@ -61,6 +55,24 @@ impl Curve {
         };
         (reserve + extra) as u16
     }
+}
+
+pub(super) type RiskTables = [Vec<Vec<u16>>; 6];
+
+pub(super) fn valid_risks(tables: &RiskTables, width: usize) -> bool {
+    tables.iter().all(|table| {
+        table.len() == 180
+            && table
+                .iter()
+                .all(|row| row.len() == width && row[0] <= 10000 && row.is_sorted_by(|a, b| a >= b))
+            && table[0][0] == 0
+    })
+}
+
+pub(super) enum FollowUp {
+    Single,
+    Sequential,
+    Lookahead(f64),
 }
 
 // The classifier predicts symbols relative to the context. Its class order
@@ -134,6 +146,18 @@ impl Model {
         })
     }
 
+    fn curve(&self, prices: Prices) -> (&Curve, u16) {
+        if prices == PRICES[0] {
+            (&self.standard, 2)
+        } else {
+            (&self.costly, 5)
+        }
+    }
+
+    pub(super) fn risks(&self, prices: Prices, state: usize, left: usize) -> &[u16] {
+        &self.curve(prices).0.tables[state][left]
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn acquire(
         &self,
@@ -143,44 +167,70 @@ impl Model {
         left: u32,
         cash: &mut u16,
         (base, mode): (&scarcity::Model, Mode),
-        mut read: impl FnMut(usize) -> u8,
+        read: impl FnMut(usize) -> u8,
     ) -> (Decision, u16) {
-        let (curve, unit) = if prices == PRICES[0] {
-            (&self.standard, 2)
-        } else {
-            (&self.costly, 5)
-        };
-        let risks = &curve.tables[scarcity::bucket(forecast)][left as usize];
+        let (curve, unit) = self.curve(prices);
+        let risks = self.risks(prices, scarcity::bucket(forecast), left as usize);
         let premium = |balance| {
             let (_, prior) = base.terms(forecast, prices, left, balance, scarcity::Mode::Adaptive);
             curve.premium(prior, risks[usize::from(balance / unit)], mode)
         };
         let history = opportunity::history(forecast);
-        let bids = |evidence| {
+        let bids = |_, evidence| {
             let x = context.features(evidence);
             let values = opportunity::values(&base.heads, &x, &history);
             opportunity::utility(values, f64::from(curve.weight) / 100.)
         };
 
+        let follow_up = match mode {
+            Mode::Full | Mode::NoRisk => FollowUp::Lookahead(f64::from(curve.option) / 100.),
+            Mode::NoOption | Mode::Neither => FollowUp::Sequential,
+        };
+        self.purchase(
+            context, history, prices, cash, follow_up, premium, bids, read,
+        )
+    }
+
+    // Both controllers price hypothetical and realized second purchases
+    // against the balance *after* the first payment. Only the real path reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn purchase(
+        &self,
+        context: &Context,
+        history: [f64; 8],
+        prices: Prices,
+        cash: &mut u16,
+        follow_up: FollowUp,
+        premium: impl Fn(u16) -> u16,
+        bids: impl Fn(u16, [Option<u8>; 3]) -> [f64; 3],
+        mut read: impl FnMut(usize) -> u8,
+    ) -> (Decision, u16) {
         let opening = premium(*cash);
         let mut evidence = [None; 3];
-        let mut first = bids(evidence);
-        if matches!(mode, Mode::Full | Mode::NoRisk) {
+        let mut first = bids(*cash, evidence);
+        if let FollowUp::Lookahead(weight) = follow_up {
             let readings = self.readings(context, &history);
             for (i, bid) in first.iter_mut().enumerate() {
                 if let Some(after) = cash.checked_sub(prices[i]) {
-                    let gain = continuation(i, readings[i], prices, after, premium(after), bids);
-                    *bid += gain * f64::from(curve.option) / 100.;
+                    let gain = continuation(i, readings[i], prices, after, premium(after), |e| {
+                        bids(after, e)
+                    });
+                    *bid += gain * weight;
                 }
             }
         }
 
         let mut path = vec![];
-        for step in 0..2 {
+        let limit = if matches!(follow_up, FollowUp::Single) {
+            1
+        } else {
+            2
+        };
+        for step in 0..limit {
             let (values, rate) = if step == 0 {
                 (first, opening)
             } else {
-                (bids(evidence), premium(*cash))
+                (bids(*cash, evidence), premium(*cash))
             };
             let Some(k) = budget::best(values, prices, rate, *cash, evidence) else {
                 break;

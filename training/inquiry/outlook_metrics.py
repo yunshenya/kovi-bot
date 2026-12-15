@@ -19,7 +19,7 @@ EXTENSION = ("realized", "unrealized", "second", "second_net", "missed_second", 
 MATCHED = ("net", "retry", "future", "cost", "missed_any", "unrealized")
 
 
-def choices(run, hits, important):
+def choices(run, hits, important, names=NAMES):
     """Compare the second reading to the actual first, and the final path to stopping."""
     prices = run["prices"]
     costs = [sum(p for i, p in enumerate(prices) if m & (1 << i)) for m in range(7)]
@@ -29,7 +29,7 @@ def choices(run, hits, important):
         return hits[m][1]-hits[base][1] >= 2 and net[m] > net[base]
 
     records = []
-    for name in NAMES:
+    for name in names:
         c = run[name]
         path = c["path"]
         first, end = mask(path[:1]), mask(path)
@@ -46,14 +46,14 @@ def choices(run, hits, important):
     return records
 
 
-def extension(data, failures, batch):
+def extension(data, failures, batch, names=NAMES):
     # Second-reading gain is in net reward per failure; also report the mean
     # conditional on making that second purchase, undefined when never bought.
     counts = batch @ failures
-    totals = (batch @ data.reshape(len(data), -1)).reshape(len(batch), len(NAMES), -1)
+    totals = (batch @ data.reshape(len(data), -1)).reshape(len(batch), len(names), -1)
     denominators = counts[:, None]*np.array([1, 1, 1, 100, 1, 1])
     policies, contrasts = {}, {}
-    for i, name in enumerate(NAMES):
+    for i, name in enumerate(names):
         values = totals[:, i]
         policy = dict(zip(EXTENSION, (values[0]/denominators[0]).tolist(), strict=True))
         policy.update({k+"_count": int(v) for k, v in zip(EXTENSION, values[0], strict=True) if k != "second_net"})
@@ -66,7 +66,7 @@ def extension(data, failures, batch):
     return dict(failures=int(counts[0]), policies=policies, paired=contrasts)
 
 
-def matched(data, failures, spending):
+def matched(data, failures, spending, names=NAMES):
     """Select on equal *whole-stream* expenditure separately per control.
 
     This is a post-treatment restriction. Only descriptive differences are
@@ -74,7 +74,7 @@ def matched(data, failures, spending):
     equal timing, spend within a half, channel mix or number of probes.
     """
     result = {}
-    for j, name in enumerate(NAMES[1:], 1):
+    for j, name in enumerate(names[1:], 1):
         keep = spending[:, 0] == spending[:, j]
         n = int(failures[keep].sum())
         delta = None
