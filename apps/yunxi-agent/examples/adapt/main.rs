@@ -150,15 +150,19 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "tempo-test" => diagnosis::inquiry::drift::blind::tempo(&mut out, seed, blocks)?,
         "balance-test" => diagnosis::inquiry::drift::blind::balance(&mut out, seed, blocks)?,
         "blind-repeat" => diagnosis::inquiry::drift::blind::repeat(&mut out, seed, blocks)?,
         "blind-test" => diagnosis::inquiry::drift::blind::evaluate(&mut out, seed, blocks)?,
-        "blind-fit" | "blind-receipts" => diagnosis::inquiry::drift::blind::generate(
-            &mut out,
-            seed,
-            blocks,
-            mode == "blind-receipts",
-        )?,
+        "blind-fit" | "blind-receipts" | "tempo-fit" | "tempo-receipts" => {
+            diagnosis::inquiry::drift::blind::generate(
+                &mut out,
+                seed,
+                blocks,
+                mode.ends_with("-receipts"),
+                mode.starts_with("tempo-"),
+            )?
+        }
         "return-test" | "return-confirm" => diagnosis::inquiry::drift::recall::evaluate(
             &mut out,
             seed,
@@ -212,7 +216,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat|balance-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat|balance-test|tempo-fit|tempo-receipts|tempo-test".into(),
             );
         }
     }

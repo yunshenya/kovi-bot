@@ -3,6 +3,18 @@
 use super::{Incident, Model, Record, Result, World, record};
 use serde::Serialize;
 use std::io::Write;
+use yunxi_lab::study::diagnosis::{FUTURE, PAST};
+
+// These are the ordinary follow-up signals, independent of chosen commands.
+// A successful initial command has no continuation and therefore no echo.
+fn echo(w: &World, passed: bool) -> Option<u8> {
+    (!passed).then(|| {
+        let initial = w.observe(PAST, 0).value;
+        (1..=FUTURE)
+            .filter(|i| w.observe(PAST + i, 0).value == initial)
+            .count() as u8
+    })
+}
 
 #[derive(Serialize)]
 struct Event {
@@ -16,11 +28,20 @@ struct Event {
     expected: u8,
     emitted: u8,
     passed: bool,
+    // Distinguish an absent field in legacy records from an unobserved value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    echo: Option<Option<u8>>,
     #[serde(flatten)]
     record: Option<Record>,
 }
 
-pub(crate) fn generate(out: &mut impl Write, seed: u32, streams: u32, compact: bool) -> Result<()> {
+pub(crate) fn generate(
+    out: &mut impl Write,
+    seed: u32,
+    streams: u32,
+    compact: bool,
+    include_echo: bool,
+) -> Result<()> {
     let model = Model::load()?;
     for stream in 0..streams {
         for tick in 0..180 {
@@ -43,6 +64,7 @@ pub(crate) fn generate(out: &mut impl Write, seed: u32, streams: u32, compact: b
                     expected,
                     emitted,
                     passed,
+                    echo: include_echo.then(|| echo(&w, passed)),
                     record,
                 },
             )?;
@@ -55,14 +77,18 @@ pub(crate) fn generate(out: &mut impl Write, seed: u32, streams: u32, compact: b
 mod balance;
 mod budget;
 mod observer;
+mod opportunity;
 mod plastic;
 mod repeat;
+mod speed;
+mod tempo;
 mod threshold;
 use repeat::{Purchases, Rule};
 
 use super::{Adaptive, Choice, Context, Decision, History as Drift, PRICES, Policies, Prices};
 use budget::{Budget, Terms};
 use observer::{History, Observer, Snapshot};
+use opportunity::Opportunity;
 use serde::Deserialize;
 use threshold::Calibration;
 
@@ -103,6 +129,8 @@ struct Forecast {
     original: Snapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     balanced: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tempo: Option<speed::Forecast>,
 }
 
 #[derive(Serialize)]
@@ -110,6 +138,7 @@ struct Forecast {
 enum Comparison {
     Earlier(Run),
     Balanced(balance::Run),
+    Tempo(tempo::Run),
 }
 
 #[derive(Serialize)]
@@ -231,24 +260,34 @@ impl Study {
             budget::decide(&self.net, c, history, prices, terms, cash, read)
         };
         wallet.purchases.record(tick, &features, &decision.path);
-        let [obs, cross, test] = decision.evidence;
-        let actions = failure.incident.continuation(
-            w,
-            &self.controller,
-            obs,
-            cross,
-            test.map(|r| (c.test, r)),
-        );
         Paid {
             before,
             after: *cash,
             premium,
-            choice: Choice {
-                decision,
-                prediction,
-                confidence,
-                actions,
-            },
+            choice: self.finish(failure, decision, prediction, confidence),
+        }
+    }
+
+    fn finish(
+        &self,
+        failure: &Failure<'_>,
+        decision: Decision,
+        prediction: u8,
+        confidence: f64,
+    ) -> Choice {
+        let [obs, cross, test] = decision.evidence;
+        let actions = failure.incident.continuation(
+            failure.world,
+            &self.controller,
+            obs,
+            cross,
+            test.map(|r| (failure.context.test, r)),
+        );
+        Choice {
+            decision,
+            prediction,
+            confidence,
+            actions,
         }
     }
 
@@ -274,6 +313,7 @@ enum Design<'a> {
     Original,
     Repeat(&'a Rule),
     Balance(&'a Rule, &'a Calibration),
+    Tempo(&'a Calibration, &'a Opportunity),
 }
 
 pub(crate) fn evaluate(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
@@ -293,16 +333,30 @@ pub(crate) fn balance(out: &mut impl Write, seed: u32, streams: u32) -> Result<(
     )
 }
 
+pub(crate) fn tempo(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    study(
+        out,
+        seed,
+        streams,
+        Design::Tempo(&Calibration::load()?, &Opportunity::load()?),
+    )
+}
+
 fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> Result<()> {
     let study = Study::load()?;
     let filter = &study.old.net.observer;
     for stream in 0..streams {
         let mut history = History::default();
         let mut previous = Drift::new(filter);
-        let (rule, mut tracker) = match design {
-            Design::Original => (None, None),
-            Design::Repeat(r) => (Some(r), None),
-            Design::Balance(r, c) => (None, Some((c, r, c.plastic.initial()))),
+        let (rule, mut tracker, mut motion) = match design {
+            Design::Original => (None, None, None),
+            Design::Repeat(r) => (Some(r), None, None),
+            Design::Balance(r, c) => (Some(r), Some((c, c.plastic.initial())), None),
+            Design::Tempo(c, o) => (
+                None,
+                Some((c, c.plastic.initial())),
+                Some((o, o.speed.initial())),
+            ),
         };
         let mut accounts = [
             Accounts::new(PRICES[2], 600),
@@ -312,13 +366,12 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
         for tick in 0..180 {
             let snapshot = history.snapshot(&study.net.observer.context);
             let drift = previous.snapshot(filter).features();
-            let frame = tracker
+            let balanced = tracker
                 .as_ref()
-                .map(|(calibration, rule, state)| balance::Frame {
-                    calibration,
-                    rule,
-                    prior: calibration.plastic.predict(state),
-                });
+                .map(|(c, state)| (*c, c.plastic.predict(state)));
+            let tempo = motion
+                .as_ref()
+                .map(|(o, state)| (*o, o.speed.predict(state)));
             let (world, from_id, to_id, mix, w) = World::hidden(seed, stream, tick, true);
             let e = Incident::begin(&w, &study.controller);
             let (expected, emitted) = e.receipt();
@@ -335,12 +388,30 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                     drift,
                     future_devices: 179 - tick,
                 };
-                let runs = accounts.each_mut().map(|a| match &frame {
-                    Some(f) => Comparison::Balanced(f.run(&study, a, &failure)),
-                    None => Comparison::Earlier(study.run(a, &failure, rule)),
+                let runs = accounts.each_mut().map(|a| match (balanced, tempo, rule) {
+                    (Some((calibration, prior)), Some((opportunity, forecast)), _) => {
+                        let f = tempo::Frame {
+                            calibration,
+                            prior,
+                            opportunity,
+                            forecast,
+                        };
+                        Comparison::Tempo(f.run(&study, a, &failure))
+                    }
+                    (Some((calibration, prior)), None, Some(rule)) => {
+                        let f = balance::Frame {
+                            calibration,
+                            rule,
+                            prior,
+                        };
+                        Comparison::Balanced(f.run(&study, a, &failure))
+                    }
+                    _ => Comparison::Earlier(study.run(a, &failure, rule)),
                 });
                 (Some(runs), Some(record(&w, &study.controller, &e, c)))
             };
+            // A continuation must finish before any of its signals can be used.
+            let completed = tempo.map(|_| echo(&w, passed));
             serde_json::to_writer(
                 &mut *out,
                 &Scored {
@@ -355,11 +426,13 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                         expected,
                         emitted,
                         passed,
+                        echo: completed,
                         record,
                     },
                     snapshot: Forecast {
                         original: snapshot,
-                        balanced: frame.map(|f| f.prior),
+                        balanced: balanced.map(|(_, prior)| prior),
+                        tempo: tempo.map(|(_, forecast)| forecast),
                     },
                     runs,
                 },
@@ -367,8 +440,16 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
             writeln!(out)?;
             let symbol = 2 * usize::from(expected != emitted) + usize::from(passed);
             history.advance(symbol);
-            if let Some((c, _, state)) = &mut tracker {
+            if let Some((c, state)) = &mut tracker {
                 c.plastic.advance(state, symbol);
+            }
+            if let Some((o, state)) = &mut motion {
+                let changed = usize::from(expected != emitted);
+                let input = match completed.flatten() {
+                    None => changed,
+                    Some(n) => 2 + 5 * changed + usize::from(n),
+                };
+                o.speed.advance(state, input);
             }
             previous.advance(filter, passed, expected != emitted);
         }

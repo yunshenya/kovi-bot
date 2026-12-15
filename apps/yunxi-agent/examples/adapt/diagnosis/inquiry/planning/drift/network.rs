@@ -8,16 +8,16 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "Linear<32, O>: Deserialize<'de>")
+    bound(deserialize = "Linear<32, O>: Deserialize<'de>, [[f64; H]; 32]: Deserialize<'de>")
 )]
-struct Head<const O: usize> {
+pub(super) struct Head<const O: usize, const H: usize = 6> {
     hidden: Linear<32, 32>,
-    history: [[f64; 6]; 32],
+    history: [[f64; H]; 32],
     output: Linear<32, O>,
 }
 
-impl<const O: usize> Head<O> {
-    fn eval(&self, x: &[f64; 32], state: &[f64; 6]) -> [f64; O] {
+impl<const O: usize, const H: usize> Head<O, H> {
+    pub(super) fn eval(&self, x: &[f64; 32], state: &[f64; H]) -> [f64; O] {
         let mut hidden = self.hidden.eval(x);
         for (unit, weights) in hidden.iter_mut().zip(&self.history) {
             let extra = state.iter().zip(weights).map(|(v, w)| v * w).sum::<f64>();
@@ -26,7 +26,7 @@ impl<const O: usize> Head<O> {
         self.output.eval(&hidden)
     }
 
-    fn finite(&self) -> bool {
+    pub(super) fn finite(&self) -> bool {
         self.hidden.finite()
             && self.output.finite()
             && self.history.iter().flatten().all(|x| x.is_finite())

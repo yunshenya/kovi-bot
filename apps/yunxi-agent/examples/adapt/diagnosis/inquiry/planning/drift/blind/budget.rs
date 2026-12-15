@@ -38,7 +38,7 @@ impl Budget {
     }
 }
 
-fn best(
+pub(super) fn best(
     values: [f64; 3],
     prices: Prices,
     premium: u16,
