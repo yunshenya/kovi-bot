@@ -14,8 +14,8 @@ from train import setup
 import trust_evaluate
 
 
-def validate(exe, logs, extra):
-    trust_evaluate.validate(exe, logs[:-1], (*FIT, *TEST, *REVIEW, *RETEST))
+def validate(exe, logs, extra, additional=()):
+    trust_evaluate.validate(exe, logs[:-1], (*FIT, *TEST, *REVIEW, *RETEST, *additional))
     for audit in [*logs[-1]["audit"], *extra]:
         rows, actual = population(exe, audit["seed"], audit["streams"])
         check(actual == audit, "pivot training data changed")

@@ -195,6 +195,15 @@ impl Reserve {
 }
 
 impl Policy {
+    // In the matched-spend experiment the only choice is when to buy the
+    // first repeat test. Its cost is constant across all eligible positions.
+    pub(super) fn test_value(&self, context: &Context, forecast: Forecast) -> f64 {
+        let x = context.features([None; 3]);
+        let h = opportunity::history(forecast);
+        let values = opportunity::values(&self.heads, &x, &h);
+        values[2] + 0.5 * values[5]
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.heads.iter().all(Head::finite) && self.standard.valid(301) && self.costly.valid(241)
     }
@@ -230,6 +239,30 @@ impl Policy {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn quota_score_prices_a_repeat_from_the_unpaid_prefix() {
+        use super::super::{Incident, Study, World, pivot};
+        let study = Study::load().unwrap();
+        let policy = pivot::Model::load().unwrap().policy;
+        let (_, _, _, _, world) = World::hidden(53, 0, 0, true);
+        let incident = Incident::begin(&world, &study.controller);
+        let context = incident.context(world.original());
+        let f = Forecast {
+            p: [0.2, 0.3, 0.5],
+            mode: [0.1, 0.3, 0.6],
+            rate: 0.75,
+            fixed: [0.4, 0.2, 0.4],
+        };
+        let x = context.features([None; 3]);
+        let h = [0.2, 0.3, 0.5, 0.1, 0.3, 0.6, 0.75, 0.62];
+        let mut value = 0.;
+        for head in policy.heads.iter() {
+            let estimate = head.eval(&x, &h);
+            value += (estimate[2] + estimate[5] / 2.) / 3.;
+        }
+        assert!((policy.test_value(&context, f) - value).abs() < 1e-12);
+    }
 
     #[test]
     fn recheck_changes_the_price_at_the_halfway_boundary_only() {

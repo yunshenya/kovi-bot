@@ -86,6 +86,8 @@ mod pivot_trial;
 mod plastic;
 mod repeat;
 mod reserve;
+mod revert;
+mod revert_trial;
 mod review;
 mod revise;
 mod revise_trial;
@@ -156,6 +158,8 @@ struct Forecast {
     pivot: Option<pivot::Forecast>,
     #[serde(skip_serializing_if = "Option::is_none")]
     review: Option<review::Forecast>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revert: Option<revert::Forecast>,
 }
 
 #[derive(Serialize)]
@@ -171,6 +175,7 @@ enum Comparison {
     Calibration(revise_trial::Recheck),
     Trust(trust_trial::Run),
     Pivot(pivot_trial::Run),
+    Revert(revert_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -222,6 +227,7 @@ enum Inquiry<'a> {
     NetOnly(&'a Opportunity),
     Horizon(&'a Reserve, reserve::Pacing<'a>),
     Pivot(&'a reserve::Policy, reserve::Pacing<'a>),
+    Quota(&'a reserve::Policy, revert_trial::Quota<'a>),
 }
 
 struct Study {
@@ -337,6 +343,13 @@ impl Study {
             Inquiry::Horizon(m, pacing) => {
                 m.acquire(context, forecast, prices, left, cash, pacing, read)
             }
+            Inquiry::Quota(m, quota) => quota.acquire(
+                accounts.limit,
+                cash,
+                prices[2],
+                || m.test_value(context, forecast),
+                read,
+            ),
             Inquiry::Pivot(m, pacing) => {
                 m.acquire(context, forecast, prices, left, cash, pacing, read)
             }
@@ -398,6 +411,13 @@ impl Study {
 }
 
 #[derive(Clone, Copy)]
+enum Correction<'a> {
+    Pivot,
+    Review(&'a review::Model),
+    Revert(&'a review::Model, &'a revert::Model),
+}
+
+#[derive(Clone, Copy)]
 enum Trial<'a> {
     Horizon,
     Recheck(&'a Schedule),
@@ -409,7 +429,7 @@ enum Trial<'a> {
         &'a revise::Model,
         &'a trust::Model,
         &'a pivot::Model,
-        Option<&'a review::Model>,
+        Correction<'a>,
     ),
 }
 
@@ -494,19 +514,33 @@ pub(crate) fn trust(out: &mut impl Write, seed: u32, streams: u32) -> Result<()>
 }
 
 pub(crate) fn pivot(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
-    correction(out, seed, streams, None)
+    correction(out, seed, streams, Correction::Pivot)
 }
 
 pub(crate) fn review(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
-    correction(out, seed, streams, Some(&review::Model::load()?))
+    correction(
+        out,
+        seed,
+        streams,
+        Correction::Review(&review::Model::load()?),
+    )
 }
 
-fn correction(
-    out: &mut impl Write,
-    seed: u32,
-    streams: u32,
-    review: Option<&review::Model>,
-) -> Result<()> {
+pub(crate) fn revert(out: &mut impl Write, seed: u32, streams: u32, balanced: bool) -> Result<()> {
+    let model = if balanced {
+        revert::Model::balanced()?
+    } else {
+        revert::Model::load()?
+    };
+    correction(
+        out,
+        seed,
+        streams,
+        Correction::Revert(&review::Model::load()?, &model),
+    )
+}
+
+fn correction(out: &mut impl Write, seed: u32, streams: u32, mode: Correction<'_>) -> Result<()> {
     let revision = revise::Model::load()?;
     trial(
         out,
@@ -517,7 +551,7 @@ fn correction(
             &revision,
             &trust::Model::load(&revision)?,
             &pivot::Model::load()?,
-            review,
+            mode,
         ),
     )
 }
@@ -551,9 +585,13 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
         }
         _ => (None, None, None, None),
     };
-    let pivot_model = match trial {
-        Some(Trial::Pivot(_, _, _, m, review)) => Some((m, review)),
-        _ => None,
+    let (pivot_model, review_model, revert_model) = match trial {
+        Some(Trial::Pivot(_, _, _, m, mode)) => match mode {
+            Correction::Pivot => (Some(m), None, None),
+            Correction::Review(r) => (Some(m), Some(r), None),
+            Correction::Revert(r, v) => (Some(m), Some(r), Some(v)),
+        },
+        _ => (None, None, None),
     };
     for stream in 0..streams {
         let mut history = History::default();
@@ -561,7 +599,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
         let mut switching = gate.map(|g| (g, g.initial()));
         let mut revising = revision.map(|(m, mode)| (m, m.initial(), mode));
         let mut trusting = trust_model.map(|m| (m, m.initial()));
-        let mut pivoting = pivot_model.map(|(m, review)| (m, m.initial(), review));
+        let mut pivoting = pivot_model.map(|m| (m, m.initial()));
+        let mut reverting = revert_model.map(|m| (m, m.initial()));
+        let mut failures = 0;
         let (rule, mut tracker, mut motion, mut lead) = match design {
             Design::Original => (None, None, None, None),
             Design::Repeat(r) => (Some(r), None, None, None),
@@ -614,27 +654,36 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                 )),
                 _ => None,
             };
-            let pivot = match (&pivoting, trust, revise, horizon) {
-                (
-                    Some((m, state, review)),
-                    Some((_, baseline)),
-                    Some(prediction),
-                    Some((_, forecast)),
-                ) => {
+            let (pivot, revert) = match (&pivoting, trust, revise, horizon) {
+                (Some((m, state)), Some((_, baseline)), Some(prediction), Some((_, forecast))) => {
                     let revised = prediction.adjusted;
                     let prior = prediction.prior;
                     let corrected = m.predict(state, baseline, revised, prior, forecast);
-                    let review = review.map(|r| {
+                    let mut revert = None;
+                    let review = review_model.map(|r| {
                         let x = state.inputs(baseline, revised, prior, forecast);
-                        r.predict(&x, baseline.p, corrected.p)
+                        let choice = r.predict(&x, baseline.p, corrected.p);
+                        revert = reverting
+                            .as_mut()
+                            .map(|(v, memory)| revert_trial::Prediction {
+                                policy: &m.policy,
+                                cutoffs: &v.cutoffs,
+                                original: baseline.p,
+                                review: choice.p,
+                                forecast: v.predict(memory, &x, corrected.p),
+                            });
+                        choice
                     });
-                    Some(pivot_trial::Prediction {
-                        model: m,
-                        corrected,
-                        review,
-                    })
+                    (
+                        Some(pivot_trial::Prediction {
+                            model: m,
+                            corrected,
+                            review,
+                        }),
+                        revert,
+                    )
                 }
-                _ => None,
+                _ => (None, None),
             };
             let (world, from_id, to_id, mix, w) = World::hidden(seed, stream, tick, true);
             let e = Incident::begin(&w, &study.controller);
@@ -662,7 +711,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                 reserve,
                                 forecast,
                             };
-                            if let Some((prediction, baseline)) = revise.zip(trust) {
+                            if let Some(next) = revert {
+                                Comparison::Revert(f.revert(&study, a, &failure, next, failures))
+                            } else if let Some((prediction, baseline)) = revise.zip(trust) {
                                 if let Some(next) = pivot {
                                     Comparison::Pivot(
                                         f.pivot(&study, a, &failure, prediction, baseline, next),
@@ -702,6 +753,7 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                         _ => Comparison::Earlier(study.run(a, &failure, rule)),
                     })
                     .collect();
+                failures += 1;
                 (Some(runs), Some(record(&w, &study.controller, &e, c)))
             };
             // A continuation must finish before any of its signals can be used.
@@ -733,6 +785,7 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                         trust: trust.map(|(_, forecast)| forecast),
                         pivot: pivot.map(|p| p.corrected),
                         review: pivot.and_then(|p| p.review),
+                        revert: revert.map(|p| p.forecast),
                     },
                     runs,
                 },
@@ -762,7 +815,7 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                 if let (Some((m, state)), Some((_, estimate))) = (&mut trusting, trust) {
                     m.advance(state, estimate, input);
                 }
-                if let (Some((m, state, _)), Some((revision, _))) = (&mut pivoting, revision) {
+                if let (Some((m, state)), Some((revision, _))) = (&mut pivoting, revision) {
                     m.advance(state, revision, input);
                 }
                 o.speed.advance(state, input);

@@ -22,7 +22,7 @@ from train import Head, PREFIX, encode, setup
 
 
 @torch.no_grad()
-def verify_heads(streams, base, model, parity, controls):
+def verify_heads(streams, base, model, parity, controls, *, rule=None):
     diagnostic = head(base, "cause", 15)
     estimators = []
     for weights in model["heads"]:
@@ -45,7 +45,7 @@ def verify_heads(streams, base, model, parity, controls):
                 for run in r["runs"]:
                     prices, c = run["prices"], run[name]
                     weight = schedule(policy, prices)["weight"]
-                    path = route(scores[i], prices, c["before"], c["premium"], weight)
+                    path = rule(r, name, scores[i][0]) if rule else route(scores[i], prices, c["before"], c["premium"], weight)
                     m = mask(path)
                     verify_choice(c, path, winners[i][m]+1, peaks[i][m], base["threshold"])
                     gap = abs(peaks[i][m]-c["confidence"])

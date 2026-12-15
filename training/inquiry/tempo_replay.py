@@ -118,7 +118,7 @@ def verify_stream(rows, base, previous, model):
     return error
 
 
-def verify_head(r, name, base, diagnostic, heads, policy, observer):
+def verify_head(r, name, base, diagnostic, heads, policy, observer, *, rule=None):
     h = history(r, name, observer)
     scores = []
     for m in (0, 1, 2, 4):
@@ -126,7 +126,7 @@ def verify_head(r, name, base, diagnostic, heads, policy, observer):
         scores.append([sum(v)/len(heads) for v in zip(*outputs, strict=True)])
     for run in r["runs"]:
         c, prices = run[name], run["prices"]
-        path = route(scores, prices, c["before"], c["premium"], schedule(policy, prices)["weight"])
+        path = rule(r, name, scores[0]) if rule else route(scores, prices, c["before"], c["premium"], schedule(policy, prices)["weight"])
         logits = forward(diagnostic, r["x"][mask(path)]+r["states"][name])
         peak = max(logits)
         confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)

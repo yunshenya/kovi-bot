@@ -58,7 +58,7 @@ pub(super) struct Opportunity {
     net_only: Pricing,
 }
 
-fn history(f: Forecast) -> [f64; 8] {
+pub(super) fn history(f: Forecast) -> [f64; 8] {
     let [x, y, z] = f.p;
     let [steady, jump, ramp] = f.mode;
     [
@@ -71,6 +71,16 @@ fn history(f: Forecast) -> [f64; 8] {
         f.rate,
         1. - (x * x + y * y + z * z),
     ]
+}
+
+pub(super) fn values(heads: &[Head<9, 8>; 3], x: &[f64; 32], h: &[f64; 8]) -> [f64; 9] {
+    let mut mean = [0.; 9];
+    for head in heads {
+        for (sum, value) in mean.iter_mut().zip(head.eval(x, h)) {
+            *sum += value;
+        }
+    }
+    mean.map(|v| v / heads.len() as f64)
 }
 
 fn utility(values: [f64; 9], weight: f64) -> [f64; 3] {
@@ -141,13 +151,7 @@ pub(super) fn purchase(
     let mut path = vec![];
     for _ in 0..2 {
         let x = context.features(evidence);
-        let mut mean = [0.; 9];
-        for head in heads.iter() {
-            for (sum, value) in mean.iter_mut().zip(head.eval(&x, &h)) {
-                *sum += value;
-            }
-        }
-        let bids = utility(mean.map(|v| v / heads.len() as f64), weight);
+        let bids = utility(values(heads, &x, &h), weight);
         let Some(k) = budget::best(bids, prices, premium, *cash, evidence) else {
             break;
         };
