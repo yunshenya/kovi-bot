@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! A fitted two-stage decision. Counterfactual trajectories are recorded only
 //! after all live policies have finished their evidence purchases.
+pub(crate) mod drift;
 mod guard;
 mod network;
 use super::{
@@ -198,6 +199,14 @@ fn execute(
     }
 }
 
+fn load_guard() -> Result<Guard> {
+    Guard::decode(
+        include_bytes!("../../../../../../../training/inquiry/planning/guard.json"),
+        include_str!("../../../../../../../training/inquiry/planning/guard.sha256"),
+        include_str!("../../../../../../../training/inquiry/planning/model.sha256"),
+    )
+}
+
 pub(crate) fn evaluate(
     out: &mut impl Write,
     seed: u32,
@@ -205,15 +214,7 @@ pub(crate) fn evaluate(
     practice: bool,
     guarded: bool,
 ) -> Result<()> {
-    let guard = guarded
-        .then(|| {
-            Guard::decode(
-                include_bytes!("../../../../../../../training/inquiry/planning/guard.json"),
-                include_str!("../../../../../../../training/inquiry/planning/guard.sha256"),
-                include_str!("../../../../../../../training/inquiry/planning/model.sha256"),
-            )
-        })
-        .transpose()?;
+    let guard = guarded.then(load_guard).transpose()?;
     let model = Model::load()?;
     let p = Policy::load()?;
     for (world, split, w) in trials(seed, blocks, !practice) {

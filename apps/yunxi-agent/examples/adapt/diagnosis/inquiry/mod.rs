@@ -7,7 +7,7 @@ mod planning;
 mod policy;
 use super::{Incident, Model, PAST, Result, World, best, minimal, trials};
 pub(crate) use evaluate::evaluate;
-pub(crate) use planning::evaluate as plan;
+pub(crate) use planning::{drift, evaluate as plan};
 use serde::Serialize;
 use std::io::Write;
 

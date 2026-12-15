@@ -150,6 +150,10 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "drift-review-test" => diagnosis::inquiry::drift::reviewed(&mut out, seed, blocks)?,
+        "drift-review-fit" => diagnosis::inquiry::drift::practice(&mut out, seed, blocks)?,
+        "drift-test" => diagnosis::inquiry::drift::evaluate(&mut out, seed, blocks)?,
+        "drift-fit" => diagnosis::inquiry::drift::generate(&mut out, seed, blocks)?,
         "plan-test" | "plan-practice" | "plan-guard-test" => diagnosis::inquiry::plan(
             &mut out,
             seed,
@@ -187,7 +191,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test".into(),
             );
         }
     }

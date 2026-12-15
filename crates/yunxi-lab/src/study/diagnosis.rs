@@ -186,6 +186,67 @@ impl World {
         world
     }
 
+    /// A stream shares a changing fault distribution across fresh devices.
+    /// Only the recorder gets the phase and identifier. Draw the schedule once
+    /// per stream, independently of all device measurements and outcomes.
+    pub fn sequence(seed: u32, stream: u32, tick: u32, held: bool) -> (u64, &'static str, Self) {
+        assert!(stream < 1_000 && tick < 96);
+        let namespace = u64::from(seed) << 32;
+        let mut clock = Draw((namespace | u64::from(stream)) ^ 0xae13_9bfe_14a7_2f05);
+        let start = 21 + clock.index(10) as u32;
+        let end = 62 + clock.index(12) as u32;
+        let phase = match stream % 4 {
+            0 => "steady",
+            _ if tick < start => "stable",
+            _ if tick >= end => "return",
+            1 => "sensor",
+            2 => "mapping",
+            _ => "mixed",
+        };
+
+        // Reserve disjoint candidate IDs for each event and each split.
+        // Rejection depends on the sampled family, never on a policy result.
+        let base = namespace | (u64::from(stream * 96 + tick) << 14) | (u64::from(held) << 13);
+        let draw = Draw(base ^ 0xdacc_47f2_a2fa_f8c9).index(100);
+        let wanted = match phase {
+            "mixed" if held => return (base, phase, Self::new(base, true)),
+            "mixed" => None,
+            "mapping" if held => Some(if draw < 70 { "cycle" } else { "combined" }),
+            "mapping" => Some(match draw {
+                0..=49 => "ring",
+                50..=79 => "ring_jam",
+                _ => "swap",
+            }),
+            "sensor" => Some(match draw {
+                0..=84 => "jam",
+                85..=94 => "normal",
+                _ => "both",
+            }),
+            _ => Some(match draw {
+                0..=83 => "normal",
+                84..=91 => "jam",
+                _ => "swap",
+            }),
+        };
+        for id in base..base + 8192 {
+            let world = match phase {
+                "mapping" | "mixed" if !held => Self::practice(id),
+                _ => Self::new(id, phase == "mapping"),
+            };
+            let keep = match wanted {
+                Some(family) => world.family == family,
+                None => matches!(
+                    world.family,
+                    "ring" | "fading" | "fading_ring" | "fading_swap"
+                ),
+            };
+            if keep {
+                return (id, phase, world);
+            }
+        }
+        panic!("exhausted candidate device IDs for {phase}");
+    }
+
     /// Evaluation stratum only. Attribution is scored by replaying actions.
     pub fn family(&self) -> &'static str {
         self.family
@@ -284,6 +345,106 @@ mod tests {
 
     fn near(hit: u32, total: u32, rate: f64) {
         assert!((f64::from(hit) / f64::from(total) - rate).abs() < 0.04);
+    }
+
+    #[test]
+    fn sequence_reserves_disjoint_ids_and_jitters_both_switches() {
+        let mut starts = BTreeSet::new();
+        let mut ends = BTreeSet::new();
+        for stream in 840..1_000 {
+            let phases: Vec<_> = (0..96)
+                .map(|tick| {
+                    let (id, phase, _) = World::sequence(u32::MAX, stream, tick, true);
+                    assert_eq!(id >> 32, u64::from(u32::MAX));
+                    assert_eq!((id as u32) >> 14, stream * 96 + tick);
+                    assert_eq!(id & 8192, 8192);
+                    phase
+                })
+                .collect();
+            if stream % 4 == 0 {
+                assert_eq!(phases, ["steady"; 96]);
+                continue;
+            }
+            let start = phases.partition_point(|&phase| phase == "stable");
+            let end = phases.partition_point(|&phase| phase != "return");
+            let drift = ["", "sensor", "mapping", "mixed"][(stream % 4) as usize];
+            assert!(phases[..start].iter().all(|&p| p == "stable"));
+            assert!(phases[start..end].iter().all(|&p| p == drift));
+            assert!(phases[end..].iter().all(|&p| p == "return"));
+            starts.insert(start);
+            ends.insert(end);
+        }
+        assert_eq!(starts, (21..=30).collect());
+        assert_eq!(ends, (62..=73).collect());
+    }
+
+    #[test]
+    fn sequence_replays_intact_devices_and_reserves_three_cycles_for_transfer() {
+        for held in [false, true] {
+            let mut groups = BTreeMap::new();
+            for stream in 0..160 {
+                for tick in 0..96 {
+                    let (id, phase, w) = World::sequence(131, stream, tick, held);
+                    assert_eq!(id & 8192 != 0, held);
+                    let transfer = matches!(phase, "mapping" | "mixed");
+                    if phase == "mixed" && held {
+                        assert_eq!(id & 8191, 0);
+                    }
+                    let source = if transfer && !held {
+                        World::practice(id)
+                    } else {
+                        World::new(id, transfer)
+                    };
+                    assert_eq!(source.family, w.family);
+                    assert_eq!(source.gap, w.gap);
+                    assert_eq!(source.repeats, w.repeats);
+                    for t in 0..STEPS {
+                        assert_eq!(source.truth(t), w.truth(t));
+                        assert_eq!(source.observe(t, 0), w.observe(t, 0));
+                        assert_eq!(source.secondary(t), w.secondary(t));
+                    }
+                    let counts = groups.entry(phase).or_insert_with(BTreeMap::new);
+                    *counts.entry(w.family).or_insert(0_u32) += 1;
+                }
+            }
+            let check = |phase, rates: &[(&str, f64)]| {
+                let counts = &groups[phase];
+                let total = counts.values().sum();
+                assert_eq!(counts.len(), rates.len());
+                for &(key, rate) in rates {
+                    near(counts[key], total, rate);
+                }
+            };
+            for phase in ["steady", "stable", "return"] {
+                check(phase, &[("normal", 0.84), ("jam", 0.08), ("swap", 0.08)]);
+            }
+            check("sensor", &[("jam", 0.85), ("normal", 0.10), ("both", 0.05)]);
+            if held {
+                check("mapping", &[("cycle", 0.70), ("combined", 0.30)]);
+                check(
+                    "mixed",
+                    &[
+                        ("intermittent", 1. / 3.),
+                        ("cycle", 1. / 3.),
+                        ("combined", 1. / 3.),
+                    ],
+                );
+            } else {
+                check(
+                    "mapping",
+                    &[("ring", 0.5), ("ring_jam", 0.3), ("swap", 0.2)],
+                );
+                check(
+                    "mixed",
+                    &[
+                        ("ring", 5. / 12.),
+                        ("fading", 5. / 12.),
+                        ("fading_ring", 1. / 12.),
+                        ("fading_swap", 1. / 12.),
+                    ],
+                );
+            }
+        }
     }
 
     #[test]

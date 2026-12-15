@@ -212,6 +212,10 @@ impl Incident {
         }
     }
 
+    pub(super) fn receipt(&self) -> (u8, u8) {
+        (self.predicted, self.outcome.relay)
+    }
+
     pub(super) fn passed(&self) -> bool {
         self.outcome.passed
     }
