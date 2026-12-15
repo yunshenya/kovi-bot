@@ -16,14 +16,14 @@ ADAPTIVE = ("dynamic", "reset", "no_local")
 POLICIES = (*ADAPTIVE, "planned", "guarded")
 
 
-def weights(root=ROOT):
+def weights(root=ROOT, fit=FIT):
     raw = (root/"model.json").read_bytes()
     model = json.loads(raw)
     meta = json.loads((root/"fit.json").read_text())
     check(sha256(raw).hexdigest() == meta["model"] == (root/"model.sha256").read_text().strip(),
           "wrong sequential weights")
     digest = sha256("".join(a["sha256"] for a in meta["audit"]).encode()).hexdigest()
-    check([(a["seed"], a["streams"]) for a in meta["audit"]] == list(FIT.items())
+    check([(a["seed"], a["streams"]) for a in meta["audit"]] == list(fit.items())
           and meta["prices"] == PRICES and model["dataset"] == digest, "wrong training evidence")
     return model, meta
 
@@ -36,6 +36,21 @@ def joined(head):
 def states(snapshot, prior):
     b, local = snapshot["belief"], snapshot["local"]
     return dict(dynamic=b+local, reset=prior["belief"]+prior["local"], no_local=b+prior["local"])
+
+
+def verify_runs(r, policies):
+    for prices, run in zip(QUOTES.values(), r["runs"], strict=True):
+        check(run["prices"] == prices, "quote mismatch")
+        for name in policies:
+            c = run[name]
+            path = c["path"]
+            check(len(path) <= 2 and len(set(path)) == len(path)
+                  and all(type(i) is int and i in range(3) for i in path), "invalid purchase")
+            check(c["evidence"] == [v if j in path else None for j, v in enumerate(r["readings"])],
+                  "unpaid evidence")
+            check(c["actions"] == r["branches"][mask(path)]["actions"], "wrong live trajectory")
+            check(0 <= c["confidence"] <= 1 and c["prediction"] in range(1, 16)
+                  and c["cause"] in (c["prediction"], None), "invalid claim")
 
 
 def verify_stream(rows, model):
@@ -53,18 +68,7 @@ def verify_stream(rows, model):
                 error = max(error, abs(x-y))
         check(seen["learning"] is state["learning"], "wrong learning gate")
         if not r["passed"]:
-            for prices, run in zip(QUOTES.values(), r["runs"], strict=True):
-                check(run["prices"] == prices, "quote mismatch")
-                for name in POLICIES:
-                    c = run[name]
-                    path = c["path"]
-                    check(len(path) <= 2 and len(set(path)) == len(path)
-                          and all(type(i) is int and i in range(3) for i in path), "invalid purchase")
-                    check(c["evidence"] == [v if j in path else None for j, v in enumerate(r["readings"])],
-                          "unpaid evidence")
-                    check(c["actions"] == r["branches"][mask(path)]["actions"], "wrong live trajectory")
-                    check(0 <= c["confidence"] <= 1 and c["prediction"] in range(1, 16)
-                          and c["cause"] in (c["prediction"], None), "invalid claim")
+            verify_runs(r, POLICIES)
             r["states"] = states(state, initial)
         state = update(observer, state, symbol(r))
     return error

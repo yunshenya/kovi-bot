@@ -28,12 +28,17 @@ def head(model, name, width):
 @torch.no_grad()
 def parity(streams, model):
     error = max(verify_stream(s, model) for s in streams)
+    return compare_network(streams, model, ADAPTIVE, error)
+
+
+@torch.no_grad()
+def compare_network(streams, model, names, error=0.):
     gain, option, cause = (head(model, name, n) for name, n in (("gain", 3), ("option", 3), ("cause", 15)))
     count = 0
     for start in range(0, len(streams), 8):
         rows = [r for s in streams[start:start+8] for r in s if not r["passed"]]
         x = encode(rows)
-        for name in ADAPTIVE:
+        for name in names:
             history = torch.tensor([r["states"][name] for r in rows])
             inputs = torch.cat((x, history[:, None].expand(-1, 7, -1)), -1)
             gains = gain(inputs).tolist()

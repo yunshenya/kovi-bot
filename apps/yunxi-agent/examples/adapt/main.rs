@@ -150,6 +150,18 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "return-test" | "return-confirm" => diagnosis::inquiry::drift::recall::evaluate(
+            &mut out,
+            seed,
+            blocks,
+            mode == "return-confirm",
+        )?,
+        "return-fit" | "return-receipts" => diagnosis::inquiry::drift::recall::generate(
+            &mut out,
+            seed,
+            blocks,
+            mode == "return-receipts",
+        )?,
         "drift-review-test" => diagnosis::inquiry::drift::reviewed(&mut out, seed, blocks)?,
         "drift-review-fit" => diagnosis::inquiry::drift::practice(&mut out, seed, blocks)?,
         "drift-test" => diagnosis::inquiry::drift::evaluate(&mut out, seed, blocks)?,
@@ -191,7 +203,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm".into(),
             );
         }
     }

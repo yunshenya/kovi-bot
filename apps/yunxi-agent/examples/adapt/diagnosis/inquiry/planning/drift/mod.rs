@@ -3,6 +3,7 @@
 //! can change the prior used at the next device.
 mod history;
 mod network;
+pub(crate) mod recall;
 mod review;
 use super::super::Record;
 use super::{
@@ -116,16 +117,24 @@ impl Policies {
         c: &Context,
         prices: Prices,
         state: Snapshot,
+        read: impl FnMut(usize) -> u8,
+    ) -> (Decision, u8, f64) {
+        self.select(&self.net, c, prices, state.features(), read)
+    }
+
+    fn select<O>(
+        &self,
+        net: &Adaptive<O>,
+        c: &Context,
+        prices: Prices,
+        state: [f64; 6],
         mut read: impl FnMut(usize) -> u8,
     ) -> (Decision, u8, f64) {
-        let state = state.features();
         let mut evidence = [None; 3];
         let mut path = Vec::new();
         let mut mask = 0;
         for step in 0..2 {
-            let gains =
-                self.net
-                    .values(&c.features(evidence), &state, (step == 0).then_some(prices));
+            let gains = net.values(&c.features(evidence), &state, (step == 0).then_some(prices));
             let Some(channel) = self.previous.frozen.decide(gains, prices, mask) else {
                 break;
             };
@@ -133,9 +142,8 @@ impl Policies {
             path.push(channel);
             mask |= 1 << channel;
         }
-        let (prediction, confidence) = self.net.diagnosis(&c.features(evidence), &state);
-        let cause =
-            (self.net.threshold < 1. && confidence >= self.net.threshold).then_some(prediction);
+        let (prediction, confidence) = net.diagnosis(&c.features(evidence), &state);
+        let cause = (net.threshold < 1. && confidence >= net.threshold).then_some(prediction);
         (
             Decision {
                 path,

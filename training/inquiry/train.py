@@ -17,10 +17,10 @@ LR, BATCH, EPOCHS, PATIENCE = .004, 256, 48, 7
 
 
 class Head(nn.Module):
-    def __init__(self, width, inputs=32):
+    def __init__(self, width, inputs=32, hidden=32):
         super().__init__()
-        self.hidden = nn.Linear(inputs, 32)
-        self.output = nn.Linear(32, width)
+        self.hidden = nn.Linear(inputs, hidden)
+        self.output = nn.Linear(hidden, width)
 
     def forward(self, x):
         return self.output(self.hidden(x).tanh())
@@ -62,10 +62,10 @@ def loss(model, x, y):
     return (model(x)-y).square()[available].mean()
 
 
-def fit(train, valid, seed, *, width=None, objective=loss):
+def fit(train, valid, seed, *, width=None, objective=loss, hidden=32):
     torch.manual_seed(seed)
     x, y = train
-    model = Head(width if width is not None else (15 if y.ndim == 1 else 3), x.shape[-1])
+    model = Head(width if width is not None else (15 if y.ndim == 1 else 3), x.shape[-1], hidden)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=.001)
     best, chosen = float("inf"), 0
     for epoch in range(1, EPOCHS+1):

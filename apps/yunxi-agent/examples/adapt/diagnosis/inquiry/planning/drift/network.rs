@@ -35,11 +35,11 @@ impl<const O: usize> Head<O> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Adaptive {
+pub(super) struct Adaptive<O = Filter> {
     format: String,
     domain: String,
     dataset: String,
-    pub(super) observer: Filter,
+    pub(super) observer: O,
     gain: Box<Head<3>>,
     option: Box<Head<3>>,
     cause: Box<Head<15>>,
@@ -50,15 +50,29 @@ pub(super) struct Adaptive {
 
 impl Adaptive {
     pub(super) fn decode(raw: &[u8], expected: &str) -> super::Result<Self> {
+        Self::decode_as(raw, expected, "yunxi-drift/1", Filter::valid)
+    }
+}
+
+impl<O> Adaptive<O> {
+    pub(super) fn decode_as(
+        raw: &[u8],
+        expected: &str,
+        format: &str,
+        valid: fn(&O) -> bool,
+    ) -> super::Result<Self>
+    where
+        O: serde::de::DeserializeOwned,
+    {
         if checksum(raw) != expected.trim() {
             return Err("invalid sequential model checksum".into());
         }
         let net: Self = serde_json::from_slice(raw)?;
-        if net.format != "yunxi-drift/1"
+        if net.format != format
             || net.domain != "synthetic"
             || net.dataset.len() != 64
             || !net.dataset.bytes().all(|b| b.is_ascii_hexdigit())
-            || !net.observer.valid()
+            || !valid(&net.observer)
             || !(0.5..=3.).contains(&net.temperature)
             || !(0.5..=1.).contains(&net.threshold)
             || !(0.0..=0.24).contains(&net.reserve)

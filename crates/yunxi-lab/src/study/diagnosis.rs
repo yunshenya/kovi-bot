@@ -204,12 +204,78 @@ impl World {
             _ => "mixed",
         };
 
-        // Reserve disjoint candidate IDs for each event and each split.
-        // Rejection depends on the sampled family, never on a policy result.
         let base = namespace | (u64::from(stream * 96 + tick) << 14) | (u64::from(held) << 13);
+        let (id, world) = Self::sample_device(base, phase, held);
+        (id, phase, world)
+    }
+
+    /// Six visits to three sites. The policy sees the site and ordinary
+    /// device feedback. Only scoring uses the visit type, regimes and mix.
+    pub fn revisit(
+        seed: u32,
+        stream: u32,
+        tick: u32,
+        held: bool,
+    ) -> (u64, u8, &'static str, u8, u8, f64, Self) {
+        const ROUTE: [usize; 6] = [0, 1, 2, 0, 1, 0];
+        fn order(mut rng: Draw) -> [u8; 3] {
+            let mut group = [0, 1, 2];
+            group.swap(2, rng.index(3));
+            group.swap(1, rng.index(2));
+            group
+        }
+
+        assert!(stream < 1_000 && tick < 180);
+        let namespace = u64::from(seed) << 32;
+        let key = namespace | u64::from(stream);
+        let mut clock = Draw(key ^ 0x19b7_9298_e1f4_5fb1);
+        let mut starts = [0; 6];
+        for (i, t) in starts.iter_mut().enumerate().skip(1) {
+            *t = 30 * i as u32 - 4 + clock.index(9) as u32;
+        }
+        let visit = starts.partition_point(|&t| t <= tick) - 1;
+        let sites = order(Draw(key ^ 0x6faa_740f_5a7e_ebc1));
+        let mut end = order(Draw(key ^ 0xd02a_8418_fa63_8b17));
+        let mut changes = Draw(key ^ 0x7208_46cb_3d58_1771);
+        let mut from = end[ROUTE[visit]];
+        let mut phase = "first";
+        // Reconstruct earlier endpoints in order. The last visit to A must
+        // start at the fourth visit's endpoint even after intervening B.
+        for (i, &place) in ROUTE.iter().enumerate().take(visit + 1).skip(3) {
+            phase = match (stream % 4, i) {
+                (1, _) | (3, 4) => "replace",
+                (2, _) | (3, 3) => "gradual",
+                _ => "repeat",
+            };
+            from = end[place];
+            if phase != "repeat" {
+                end[place] = (from + 1 + changes.index(2) as u8) % 3;
+            }
+        }
+        let to = end[ROUTE[visit]];
+        let mix = if phase == "gradual" {
+            let last = if held { 19 } else { 15 };
+            f64::from((tick - starts[visit]).min(last)) / f64::from(last)
+        } else {
+            1.
+        };
+        let base = namespace | (u64::from(stream * 180 + tick) << 14) | (u64::from(held) << 13);
+        let regime = if Draw(base ^ 0xedb4_af94_3d23_c296).chance(mix) {
+            to
+        } else {
+            from
+        };
+        let kind = ["stable", "sensor", "mapping"][usize::from(regime)];
+        let (id, world) = Self::sample_device(base, kind, held);
+        (id, sites[ROUTE[visit]], phase, from, to, mix, world)
+    }
+
+    // Reserve disjoint candidate IDs for each event and each split.
+    // Rejection depends on the sampled family, never on a policy result.
+    fn sample_device(base: u64, phase: &str, held: bool) -> (u64, Self) {
         let draw = Draw(base ^ 0xdacc_47f2_a2fa_f8c9).index(100);
         let wanted = match phase {
-            "mixed" if held => return (base, phase, Self::new(base, true)),
+            "mixed" if held => return (base, Self::new(base, true)),
             "mixed" => None,
             "mapping" if held => Some(if draw < 70 { "cycle" } else { "combined" }),
             "mapping" => Some(match draw {
@@ -241,7 +307,7 @@ impl World {
                 ),
             };
             if keep {
-                return (id, phase, world);
+                return (id, world);
             }
         }
         panic!("exhausted candidate device IDs for {phase}");
@@ -345,6 +411,112 @@ mod tests {
 
     fn near(hit: u32, total: u32, rate: f64) {
         assert!((f64::from(hit) / f64::from(total) - rate).abs() < 0.04);
+    }
+
+    #[test]
+    fn revisit_jitters_boundaries_and_keeps_each_sites_own_endpoint() {
+        let mut offsets = [const { BTreeSet::new() }; 5];
+        let mut assignments = [const { BTreeSet::new() }; 3];
+        for stream in 900..1_000 {
+            let mut visits = Vec::new();
+            for tick in 0..180 {
+                let (id, site, phase, from, to, mix, w) =
+                    World::revisit(u32::MAX, stream, tick, false);
+                assert_eq!(id >> 32, u64::from(u32::MAX));
+                assert_eq!(id as u32 >> 13, (stream * 180 + tick) * 2);
+                let allowed = |regime| match regime {
+                    0 => matches!(w.family, "normal" | "jam" | "swap"),
+                    1 => matches!(w.family, "jam" | "normal" | "both"),
+                    2 => matches!(w.family, "ring" | "ring_jam" | "swap"),
+                    _ => false,
+                };
+                assert!((mix < 1. && allowed(from)) || (mix > 0. && allowed(to)));
+                if visits.last().is_none_or(|&(_, prev, _, _, _)| prev != site) {
+                    visits.push((tick, site, phase, from, to));
+                }
+                let &(start, _, kind, a, b) = visits.last().unwrap();
+                assert_eq!((phase, from, to), (kind, a, b));
+                let elapsed = tick - start;
+                assert_eq!(
+                    mix,
+                    if kind == "gradual" {
+                        f64::from(elapsed.min(15)) / 15.
+                    } else {
+                        1.
+                    }
+                );
+            }
+            assert_eq!(visits.len(), 6);
+            let mut ends = BTreeMap::new();
+            for (i, &(tick, site, phase, from, to)) in visits.iter().enumerate() {
+                assert!(site < 3 && to < 3);
+                if i > 0 {
+                    offsets[i - 1].insert(tick + 4 - 30 * i as u32);
+                }
+                if i < 3 {
+                    assert_eq!(phase, "first");
+                    assert_eq!(from, to);
+                    assert!(!ends.values().any(|v| *v == from));
+                    assignments[i].insert((site, from));
+                } else {
+                    assert_eq!(site, visits[[0, 1, 0][i - 3]].1);
+                    let kinds = [
+                        ["repeat"; 3],
+                        ["replace"; 3],
+                        ["gradual"; 3],
+                        ["gradual", "replace", "repeat"],
+                    ];
+                    assert_eq!(phase, kinds[stream as usize % 4][i - 3]);
+                    assert_eq!(from == to, phase == "repeat");
+                }
+                assert_eq!(ends.insert(site, to), (i >= 3).then_some(from));
+            }
+        }
+        for seen in offsets {
+            assert_eq!(seen, (0..9).collect());
+        }
+        for seen in assignments {
+            assert_eq!(seen.len(), 9);
+        }
+    }
+
+    #[test]
+    fn revisit_changes_device_frequencies_throughout_the_longer_transfer_ramp() {
+        // Only the held mapping regime can install a three-cycle. Its
+        // frequency should track the continuous mixture in both directions.
+        let mut counts = [[0.; 3]; 4];
+        for stream in (2..514).step_by(4) {
+            let mut last = None;
+            let mut start = 0;
+            for tick in 82..180 {
+                let (id, site, phase, from, to, mix, w) = World::revisit(27, stream, tick, true);
+                assert_eq!((id as u32) >> 13, 2 * (stream * 180 + tick) + 1);
+                if last != Some(site) {
+                    last = Some(site);
+                    start = tick;
+                }
+                if phase == "first" {
+                    continue;
+                }
+                assert_eq!(mix, f64::from((tick - start).min(19)) / 19.);
+                let p = (1. - mix) * f64::from(from == 2) + mix * f64::from(to == 2);
+                let mapped = matches!(w.family, "cycle" | "combined");
+                if p == 0. || p == 1. {
+                    assert_eq!(mapped, p == 1.);
+                } else {
+                    // Count draws from the destination in either direction.
+                    // Pooling raw mapping rates can cancel nonlinear ramps.
+                    let bin = &mut counts[(4. * mix) as usize];
+                    bin[0] += 1.;
+                    bin[1] += mix;
+                    bin[2] += f64::from(mapped == (to == 2));
+                }
+                assert_eq!(w.truth(PAST), World::new(id, mapped).truth(PAST));
+            }
+        }
+        for [n, expected, observed] in counts {
+            assert!(n > 500. && (observed - expected).abs() / n < 0.05);
+        }
     }
 
     #[test]
