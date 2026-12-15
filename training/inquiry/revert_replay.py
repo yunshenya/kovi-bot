@@ -94,7 +94,7 @@ def forecasts(rows, base, previous, old, horizon, gate, revision, trust, pivot, 
         past_receipts = pf.advance(revision, past_receipts, symbol(r))
 
 
-def verify_accounts(rows, old, horizon, policy, dynamic, quota):
+def verify_accounts(rows, old, horizon, policy, dynamic, quota, *, premium=None):
     names = dynamic+quota
     accounts = switch_replay.accounts_for(names)
     plans = dict.fromkeys(names, policy)
@@ -103,7 +103,8 @@ def verify_accounts(rows, old, horizon, policy, dynamic, quota):
         if r["passed"]:
             continue
         switch_replay.verify_wallets(r, i, accounts, r.pop("priors"), old, horizon,
-                                     lambda name, *_: 100 if name in dynamic else 0, policies=plans)
+                                     lambda name, *_: 100 if name in dynamic else 0, policies=plans,
+                                     premium=premium)
         # The independent verifier counts purchases, without inferring the
         # current block from balances or reading any future failure count.
         if failures % BLOCK == 0:

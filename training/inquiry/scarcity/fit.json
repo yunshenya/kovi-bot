@@ -1,0 +1,4845 @@
+{
+  "audit": [
+    {
+      "events": 69120,
+      "failures": 41033,
+      "seed": 140101,
+      "sha256": "2fdb94507485cc0ce9e9267304b924c8d8ac3bc4cf006eadf8c721d419ff8904",
+      "streams": 384
+    },
+    {
+      "events": 69120,
+      "failures": 40844,
+      "seed": 140103,
+      "sha256": "6feee39ebe9291eccc4b9331fe311a3c27892b185c7a8af014158562375884da",
+      "streams": 384
+    },
+    {
+      "events": 28800,
+      "failures": 17063,
+      "seed": 140107,
+      "sha256": "876a2a7f7fdd2c1e4ae77477e999d75bb951c2936eafdd7e88dcca7be277466a",
+      "streams": 160
+    },
+    {
+      "events": 69120,
+      "failures": 41282,
+      "seed": 140109,
+      "sha256": "10b9400d36655a31de22c8c94eac7fd1d20a0b41b2a4224aca47aaf3d14639e6",
+      "streams": 384
+    },
+    {
+      "events": 69120,
+      "failures": 41722,
+      "seed": 140113,
+      "sha256": "ba9d5f56b56f56d0ce2d0470563ee52bd01f7b9528b7020101f8f5f6019e3219",
+      "streams": 384
+    }
+  ],
+  "calendar": [
+    [
+      0.9000320204931156,
+      6.404098623118796e-05,
+      0.00019212295869356388,
+      0.0803714377201409,
+      0.0072366314441242394,
+      0.012103746397694525
+    ],
+    [
+      6.358087487283825e-05,
+      0.8979526958290946,
+      6.358087487283825e-05,
+      0.00801119023397762,
+      0.07960325534079349,
+      0.014305696846388606
+    ],
+    [
+      5.7723389517432465e-05,
+      5.7723389517432465e-05,
+      0.930731932579081,
+      0.0020780420226275687,
+      0.011891018240591087,
+      0.05518356037866543
+    ],
+    [
+      0.22671038902966165,
+      0.017886421225219853,
+      0.0031301237144134744,
+      0.5376360113280668,
+      0.1393650320465047,
+      0.07527202265613356
+    ],
+    [
+      0.01218228305008272,
+      0.22394345014287864,
+      0.003759963904346518,
+      0.1443826139269063,
+      0.5600842231914573,
+      0.05564746578432847
+    ],
+    [
+      0.00755891507336594,
+      0.013783903957314362,
+      0.1843782421817104,
+      0.11264265599525715,
+      0.06625166740773678,
+      0.6153846153846154
+    ]
+  ],
+  "counts": [
+    15703,
+    15821,
+    17412,
+    6738,
+    6671,
+    6775
+  ],
+  "cutoffs": [
+    [
+      0.057625061227661284,
+      0.09679625815671948,
+      0.13539100953358693,
+      0.17113080500021985,
+      0.2038705233365202,
+      0.23382206692937224
+    ],
+    [
+      0.03202226277107762,
+      0.06407683169713804,
+      0.09646719320426665,
+      0.1276251436820039,
+      0.15705680916797954,
+      0.1846887132869489
+    ],
+    [
+      0.5294998474390643,
+      0.6089304719353238,
+      0.6503782503787054,
+      0.6751357026072267,
+      0.6905533685088069,
+      0.7005008962862344
+    ],
+    [
+      0.11417664586176367,
+      0.17820319590678163,
+      0.22270005447751048,
+      0.2570976663267443,
+      0.28570836940625727,
+      0.3106277285415832
+    ],
+    [
+      0.08541588521142127,
+      0.142698327586465,
+      0.18447123154113623,
+      0.21771400852310183,
+      0.2459576138602761,
+      0.27098135114588107
+    ],
+    [
+      0.43281398879494104,
+      0.511283783291987,
+      0.547090842074009,
+      0.5695964837481541,
+      0.5855699000462166,
+      0.5977797480566546
+    ],
+    [
+      0.2628434698295063,
+      0.39738923404081433,
+      0.4809867631822802,
+      0.5364851942619391,
+      0.5773067290599367,
+      0.6090657570451952
+    ]
+  ],
+  "failed": [
+    [
+      0.8109893651305189,
+      0.00016113438607798906,
+      0.0011279407025459234,
+      0.14969384466645183,
+      0.012890750886239123,
+      0.02513696422816629
+    ],
+    [
+      0.008072328059412335,
+      0.8720266924981165,
+      0.00010763104079216446,
+      0.022064363362393716,
+      0.07566462167689161,
+      0.022064363362393716
+    ],
+    [
+      0.001673822865875846,
+      7.27749072119933e-05,
+      0.9211847754894112,
+      0.01229895931882687,
+      0.014918855978458628,
+      0.049850811440215415
+    ],
+    [
+      0.2656199935917975,
+      0.0256328099967959,
+      0.0067286126241589235,
+      0.3492470362063441,
+      0.23646267222044218,
+      0.11630887536046139
+    ],
+    [
+      0.05389221556886228,
+      0.30783886771910723,
+      0.006260206859009254,
+      0.0979858464888405,
+      0.45345672291780076,
+      0.08056614044637997
+    ],
+    [
+      0.020812079167516834,
+      0.014486839420526422,
+      0.22668843093246277,
+      0.0632523974699041,
+      0.0640685574372577,
+      0.6106916955723322
+    ]
+  ],
+  "model": "7a99d68d70801f9678a5f8bfd1683ae9a2ca01e51863e3547d4f8056a6730e8e",
+  "prices": {
+    "cheap": [
+      1,
+      3,
+      2
+    ],
+    "costly": [
+      20,
+      65,
+      50
+    ],
+    "scarce": [
+      2,
+      45,
+      20
+    ],
+    "standard": [
+      4,
+      12,
+      10
+    ]
+  },
+  "runs": [
+    {
+      "epoch": 46,
+      "epochs": 48,
+      "seed": 17,
+      "validation": 0.2814249009857405
+    },
+    {
+      "epoch": 18,
+      "epochs": 25,
+      "seed": 43,
+      "validation": 0.2816315556102737
+    },
+    {
+      "epoch": 10,
+      "epochs": 17,
+      "seed": 97,
+      "validation": 0.28208471779257777
+    }
+  ],
+  "torch": "2.14.0",
+  "trials": {
+    "costly": [
+      {
+        "cases": {
+          "costly": {
+            "future": 1722,
+            "missed": 2856,
+            "net": 158950,
+            "spent": 204650
+          },
+          "larger": {
+            "future": 3201,
+            "missed": 2457,
+            "net": 262890,
+            "spent": 396910
+          }
+        },
+        "dynamic": true,
+        "objective": 402340,
+        "rate": 50,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1763,
+            "missed": 2832,
+            "net": 168250,
+            "spent": 200750
+          },
+          "larger": {
+            "future": 3206,
+            "missed": 2449,
+            "net": 268005,
+            "spent": 391195
+          }
+        },
+        "dynamic": true,
+        "objective": 420655,
+        "rate": 65,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1745,
+            "missed": 2839,
+            "net": 170600,
+            "spent": 194300
+          },
+          "larger": {
+            "future": 3170,
+            "missed": 2470,
+            "net": 270155,
+            "spent": 379545
+          }
+        },
+        "dynamic": true,
+        "objective": 421055,
+        "rate": 80,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1704,
+            "missed": 2857,
+            "net": 166315,
+            "spent": 189785
+          },
+          "larger": {
+            "future": 3115,
+            "missed": 2477,
+            "net": 263150,
+            "spent": 374350
+          }
+        },
+        "dynamic": true,
+        "objective": 403715,
+        "rate": 90,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1622,
+            "missed": 2885,
+            "net": 157290,
+            "spent": 181210
+          },
+          "larger": {
+            "future": 2990,
+            "missed": 2511,
+            "net": 257440,
+            "spent": 362960
+          }
+        },
+        "dynamic": true,
+        "objective": 375530,
+        "rate": 100,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1603,
+            "missed": 2903,
+            "net": 154240,
+            "spent": 176060
+          },
+          "larger": {
+            "future": 3004,
+            "missed": 2513,
+            "net": 259480,
+            "spent": 358420
+          }
+        },
+        "dynamic": true,
+        "objective": 373270,
+        "rate": 110,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1513,
+            "missed": 2949,
+            "net": 139365,
+            "spent": 166235
+          },
+          "larger": {
+            "future": 2977,
+            "missed": 2529,
+            "net": 254630,
+            "spent": 350970
+          }
+        },
+        "dynamic": true,
+        "objective": 344595,
+        "rate": 125,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1331,
+            "missed": 3019,
+            "net": 115575,
+            "spent": 152225
+          },
+          "larger": {
+            "future": 2873,
+            "missed": 2567,
+            "net": 247525,
+            "spent": 334075
+          }
+        },
+        "dynamic": true,
+        "objective": 294000,
+        "rate": 150,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1676,
+            "missed": 3057,
+            "net": 51575,
+            "spent": 216825
+          },
+          "larger": {
+            "future": 3373,
+            "missed": 2683,
+            "net": 129480,
+            "spent": 430320
+          }
+        },
+        "dynamic": false,
+        "objective": 146505,
+        "rate": 0,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1469,
+            "missed": 2910,
+            "net": 132655,
+            "spent": 191945
+          },
+          "larger": {
+            "future": 2739,
+            "missed": 2498,
+            "net": 252105,
+            "spent": 355095
+          }
+        },
+        "dynamic": false,
+        "objective": 324760,
+        "rate": 10,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1516,
+            "missed": 2896,
+            "net": 143675,
+            "spent": 188825
+          },
+          "larger": {
+            "future": 2722,
+            "missed": 2503,
+            "net": 262455,
+            "spent": 341445
+          }
+        },
+        "dynamic": false,
+        "objective": 348080,
+        "rate": 20,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1529,
+            "missed": 2889,
+            "net": 147555,
+            "spent": 186745
+          },
+          "larger": {
+            "future": 2667,
+            "missed": 2519,
+            "net": 263535,
+            "spent": 330265
+          }
+        },
+        "dynamic": false,
+        "objective": 350490,
+        "rate": 30,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1529,
+            "missed": 2883,
+            "net": 150800,
+            "spent": 184600
+          },
+          "larger": {
+            "future": 2630,
+            "missed": 2530,
+            "net": 265180,
+            "spent": 317720
+          }
+        },
+        "dynamic": false,
+        "objective": 353280,
+        "rate": 40,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1542,
+            "missed": 2874,
+            "net": 157630,
+            "spent": 181870
+          },
+          "larger": {
+            "future": 2548,
+            "missed": 2550,
+            "net": 262625,
+            "spent": 305175
+          }
+        },
+        "dynamic": false,
+        "objective": 353555,
+        "rate": 50,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1481,
+            "missed": 2869,
+            "net": 162185,
+            "spent": 167115
+          },
+          "larger": {
+            "future": 2096,
+            "missed": 2654,
+            "net": 229170,
+            "spent": 236730
+          }
+        },
+        "dynamic": false,
+        "objective": 294055,
+        "rate": 65,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1427,
+            "missed": 2886,
+            "net": 161780,
+            "spent": 157820
+          },
+          "larger": {
+            "future": 1896,
+            "missed": 2723,
+            "net": 214095,
+            "spent": 209105
+          }
+        },
+        "dynamic": false,
+        "objective": 261575,
+        "rate": 80,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1125,
+            "missed": 2993,
+            "net": 134480,
+            "spent": 116220
+          },
+          "larger": {
+            "future": 1377,
+            "missed": 2911,
+            "net": 166380,
+            "spent": 142220
+          }
+        },
+        "dynamic": false,
+        "objective": 130760,
+        "rate": 100,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 87,
+            "missed": 3373,
+            "net": 10260,
+            "spent": 7540
+          },
+          "larger": {
+            "future": 87,
+            "missed": 3373,
+            "net": 10260,
+            "spent": 7540
+          }
+        },
+        "dynamic": false,
+        "objective": -308080,
+        "rate": 125,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 150,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 175,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 200,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 250,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 300,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 400,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 500,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 600,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 800,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1807,
+            "missed": 2856,
+            "net": 156720,
+            "spent": 211980
+          },
+          "larger": {
+            "future": 3560,
+            "missed": 2513,
+            "net": 241675,
+            "spent": 425925
+          }
+        },
+        "dynamic": true,
+        "objective": 398295,
+        "rate": 50,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1818,
+            "missed": 2840,
+            "net": 164030,
+            "spent": 209370
+          },
+          "larger": {
+            "future": 3523,
+            "missed": 2464,
+            "net": 258930,
+            "spent": 419670
+          }
+        },
+        "dynamic": true,
+        "objective": 424810,
+        "rate": 65,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1841,
+            "missed": 2836,
+            "net": 167545,
+            "spent": 205055
+          },
+          "larger": {
+            "future": 3489,
+            "missed": 2455,
+            "net": 262665,
+            "spent": 410935
+          }
+        },
+        "dynamic": true,
+        "objective": 432160,
+        "rate": 80,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1777,
+            "missed": 2856,
+            "net": 160170,
+            "spent": 200330
+          },
+          "larger": {
+            "future": 3394,
+            "missed": 2480,
+            "net": 256640,
+            "spent": 404360
+          }
+        },
+        "dynamic": true,
+        "objective": 408560,
+        "rate": 90,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1719,
+            "missed": 2882,
+            "net": 151765,
+            "spent": 193735
+          },
+          "larger": {
+            "future": 3294,
+            "missed": 2495,
+            "net": 250595,
+            "spent": 395805
+          }
+        },
+        "dynamic": true,
+        "objective": 384160,
+        "rate": 100,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1657,
+            "missed": 2917,
+            "net": 139165,
+            "spent": 187735
+          },
+          "larger": {
+            "future": 3322,
+            "missed": 2497,
+            "net": 254560,
+            "spent": 389740
+          }
+        },
+        "dynamic": true,
+        "objective": 371975,
+        "rate": 110,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1591,
+            "missed": 2965,
+            "net": 128675,
+            "spent": 178225
+          },
+          "larger": {
+            "future": 3236,
+            "missed": 2525,
+            "net": 247250,
+            "spent": 378450
+          }
+        },
+        "dynamic": true,
+        "objective": 342775,
+        "rate": 125,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1441,
+            "missed": 3043,
+            "net": 105000,
+            "spent": 165100
+          },
+          "larger": {
+            "future": 3146,
+            "missed": 2564,
+            "net": 238210,
+            "spent": 363090
+          }
+        },
+        "dynamic": true,
+        "objective": 292210,
+        "rate": 150,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1665,
+            "missed": 3061,
+            "net": 39775,
+            "spent": 220425
+          },
+          "larger": {
+            "future": 3293,
+            "missed": 2694,
+            "net": 106855,
+            "spent": 434845
+          }
+        },
+        "dynamic": false,
+        "objective": 106780,
+        "rate": 0,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1702,
+            "missed": 3063,
+            "net": 48405,
+            "spent": 215995
+          },
+          "larger": {
+            "future": 3368,
+            "missed": 2697,
+            "net": 122085,
+            "spent": 429415
+          }
+        },
+        "dynamic": false,
+        "objective": 135990,
+        "rate": 10,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1755,
+            "missed": 3039,
+            "net": 61995,
+            "spent": 212105
+          },
+          "larger": {
+            "future": 3462,
+            "missed": 2663,
+            "net": 140840,
+            "spent": 425160
+          }
+        },
+        "dynamic": false,
+        "objective": 178585,
+        "rate": 20,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1511,
+            "missed": 2903,
+            "net": 140070,
+            "spent": 189430
+          },
+          "larger": {
+            "future": 2759,
+            "missed": 2497,
+            "net": 259430,
+            "spent": 346370
+          }
+        },
+        "dynamic": false,
+        "objective": 343000,
+        "rate": 30,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1522,
+            "missed": 2894,
+            "net": 144875,
+            "spent": 187525
+          },
+          "larger": {
+            "future": 2686,
+            "missed": 2513,
+            "net": 260950,
+            "spent": 334750
+          }
+        },
+        "dynamic": false,
+        "objective": 345875,
+        "rate": 40,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1529,
+            "missed": 2886,
+            "net": 147905,
+            "spent": 186095
+          },
+          "larger": {
+            "future": 2652,
+            "missed": 2523,
+            "net": 264175,
+            "spent": 325325
+          }
+        },
+        "dynamic": false,
+        "objective": 350680,
+        "rate": 50,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1541,
+            "missed": 2872,
+            "net": 154755,
+            "spent": 182845
+          },
+          "larger": {
+            "future": 2581,
+            "missed": 2542,
+            "net": 263895,
+            "spent": 309205
+          }
+        },
+        "dynamic": false,
+        "objective": 354050,
+        "rate": 65,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1506,
+            "missed": 2871,
+            "net": 162985,
+            "spent": 169715
+          },
+          "larger": {
+            "future": 2188,
+            "missed": 2635,
+            "net": 237195,
+            "spent": 246805
+          }
+        },
+        "dynamic": false,
+        "objective": 309580,
+        "rate": 80,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1464,
+            "missed": 2879,
+            "net": 164485,
+            "spent": 160615
+          },
+          "larger": {
+            "future": 1976,
+            "missed": 2701,
+            "net": 221700,
+            "spent": 217100
+          }
+        },
+        "dynamic": false,
+        "objective": 279185,
+        "rate": 100,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1129,
+            "missed": 2990,
+            "net": 134690,
+            "spent": 116610
+          },
+          "larger": {
+            "future": 1383,
+            "missed": 2908,
+            "net": 166825,
+            "spent": 142675
+          }
+        },
+        "dynamic": false,
+        "objective": 132215,
+        "rate": 125,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 244,
+            "missed": 3319,
+            "net": 28970,
+            "spent": 19630
+          },
+          "larger": {
+            "future": 244,
+            "missed": 3319,
+            "net": 28905,
+            "spent": 19695
+          }
+        },
+        "dynamic": false,
+        "objective": -249625,
+        "rate": 150,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 175,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 200,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 250,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 300,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 400,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 500,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 600,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 800,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1858,
+            "missed": 2880,
+            "net": 153245,
+            "spent": 212555
+          },
+          "larger": {
+            "future": 3646,
+            "missed": 2583,
+            "net": 201915,
+            "spent": 430085
+          }
+        },
+        "dynamic": true,
+        "objective": 357210,
+        "rate": 50,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1831,
+            "missed": 2848,
+            "net": 160480,
+            "spent": 211120
+          },
+          "larger": {
+            "future": 3652,
+            "missed": 2532,
+            "net": 229670,
+            "spent": 427330
+          }
+        },
+        "dynamic": true,
+        "objective": 395300,
+        "rate": 65,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1838,
+            "missed": 2843,
+            "net": 161215,
+            "spent": 207485
+          },
+          "larger": {
+            "future": 3601,
+            "missed": 2485,
+            "net": 248770,
+            "spent": 421630
+          }
+        },
+        "dynamic": true,
+        "objective": 415535,
+        "rate": 80,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1819,
+            "missed": 2852,
+            "net": 158370,
+            "spent": 203630
+          },
+          "larger": {
+            "future": 3557,
+            "missed": 2482,
+            "net": 250920,
+            "spent": 415080
+          }
+        },
+        "dynamic": true,
+        "objective": 411390,
+        "rate": 90,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1776,
+            "missed": 2887,
+            "net": 149585,
+            "spent": 198215
+          },
+          "larger": {
+            "future": 3453,
+            "missed": 2501,
+            "net": 247030,
+            "spent": 408670
+          }
+        },
+        "dynamic": true,
+        "objective": 388665,
+        "rate": 100,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1709,
+            "missed": 2921,
+            "net": 136380,
+            "spent": 192920
+          },
+          "larger": {
+            "future": 3429,
+            "missed": 2497,
+            "net": 249470,
+            "spent": 401230
+          }
+        },
+        "dynamic": true,
+        "objective": 371850,
+        "rate": 110,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1634,
+            "missed": 2977,
+            "net": 119735,
+            "spent": 183865
+          },
+          "larger": {
+            "future": 3340,
+            "missed": 2524,
+            "net": 241765,
+            "spent": 390135
+          }
+        },
+        "dynamic": true,
+        "objective": 335150,
+        "rate": 125,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1545,
+            "missed": 3037,
+            "net": 100585,
+            "spent": 172615
+          },
+          "larger": {
+            "future": 3266,
+            "missed": 2554,
+            "net": 230530,
+            "spent": 376070
+          }
+        },
+        "dynamic": true,
+        "objective": 292115,
+        "rate": 150,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1565,
+            "missed": 3070,
+            "net": 20475,
+            "spent": 221525
+          },
+          "larger": {
+            "future": 3202,
+            "missed": 2691,
+            "net": 70255,
+            "spent": 434745
+          }
+        },
+        "dynamic": false,
+        "objective": 41030,
+        "rate": 0,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1625,
+            "missed": 3065,
+            "net": 30175,
+            "spent": 219125
+          },
+          "larger": {
+            "future": 3213,
+            "missed": 2700,
+            "net": 86915,
+            "spent": 432185
+          }
+        },
+        "dynamic": false,
+        "objective": 70740,
+        "rate": 10,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1670,
+            "missed": 3067,
+            "net": 42390,
+            "spent": 214510
+          },
+          "larger": {
+            "future": 3301,
+            "missed": 2698,
+            "net": 108330,
+            "spent": 428070
+          }
+        },
+        "dynamic": false,
+        "objective": 111020,
+        "rate": 20,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1730,
+            "missed": 3060,
+            "net": 51710,
+            "spent": 212590
+          },
+          "larger": {
+            "future": 3393,
+            "missed": 2696,
+            "net": 122525,
+            "spent": 425775
+          }
+        },
+        "dynamic": false,
+        "objective": 142585,
+        "rate": 30,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1815,
+            "missed": 3029,
+            "net": 71750,
+            "spent": 210750
+          },
+          "larger": {
+            "future": 3560,
+            "missed": 2661,
+            "net": 155590,
+            "spent": 423410
+          }
+        },
+        "dynamic": false,
+        "objective": 211590,
+        "rate": 40,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1802,
+            "missed": 3017,
+            "net": 87740,
+            "spent": 210160
+          },
+          "larger": {
+            "future": 3708,
+            "missed": 2623,
+            "net": 196585,
+            "spent": 421815
+          }
+        },
+        "dynamic": false,
+        "objective": 277825,
+        "rate": 50,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1538,
+            "missed": 2882,
+            "net": 147610,
+            "spent": 186290
+          },
+          "larger": {
+            "future": 2666,
+            "missed": 2517,
+            "net": 262875,
+            "spent": 326625
+          }
+        },
+        "dynamic": false,
+        "objective": 350735,
+        "rate": 65,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1533,
+            "missed": 2877,
+            "net": 152300,
+            "spent": 183300
+          },
+          "larger": {
+            "future": 2607,
+            "missed": 2537,
+            "net": 264575,
+            "spent": 312325
+          }
+        },
+        "dynamic": false,
+        "objective": 353175,
+        "rate": 80,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1515,
+            "missed": 2869,
+            "net": 163395,
+            "spent": 170105
+          },
+          "larger": {
+            "future": 2196,
+            "missed": 2632,
+            "net": 237345,
+            "spent": 247455
+          }
+        },
+        "dynamic": false,
+        "objective": 311240,
+        "rate": 100,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1444,
+            "missed": 2884,
+            "net": 162415,
+            "spent": 159185
+          },
+          "larger": {
+            "future": 1942,
+            "missed": 2710,
+            "net": 217770,
+            "spent": 213330
+          }
+        },
+        "dynamic": false,
+        "objective": 269785,
+        "rate": 125,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1126,
+            "missed": 2990,
+            "net": 134395,
+            "spent": 116805
+          },
+          "larger": {
+            "future": 1379,
+            "missed": 2909,
+            "net": 166400,
+            "spent": 143000
+          }
+        },
+        "dynamic": false,
+        "objective": 131095,
+        "rate": 150,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 399,
+            "missed": 3254,
+            "net": 47860,
+            "spent": 36140
+          },
+          "larger": {
+            "future": 440,
+            "missed": 3242,
+            "net": 52965,
+            "spent": 40235
+          }
+        },
+        "dynamic": false,
+        "objective": -182025,
+        "rate": 175,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 200,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 250,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 300,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 400,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 500,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 600,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 800,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1844,
+            "missed": 2933,
+            "net": 119225,
+            "spent": 213475
+          },
+          "larger": {
+            "future": 3620,
+            "missed": 2620,
+            "net": 178955,
+            "spent": 430845
+          }
+        },
+        "dynamic": true,
+        "objective": 293730,
+        "rate": 50,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1875,
+            "missed": 2854,
+            "net": 157655,
+            "spent": 211845
+          },
+          "larger": {
+            "future": 3690,
+            "missed": 2571,
+            "net": 205835,
+            "spent": 429165
+          }
+        },
+        "dynamic": true,
+        "objective": 370490,
+        "rate": 65,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1909,
+            "missed": 2845,
+            "net": 164415,
+            "spent": 209285
+          },
+          "larger": {
+            "future": 3718,
+            "missed": 2513,
+            "net": 236075,
+            "spent": 425325
+          }
+        },
+        "dynamic": true,
+        "objective": 413940,
+        "rate": 80,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1830,
+            "missed": 2858,
+            "net": 153240,
+            "spent": 206060
+          },
+          "larger": {
+            "future": 3668,
+            "missed": 2507,
+            "net": 241150,
+            "spent": 421650
+          }
+        },
+        "dynamic": true,
+        "objective": 401040,
+        "rate": 90,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1840,
+            "missed": 2877,
+            "net": 149230,
+            "spent": 200570
+          },
+          "larger": {
+            "future": 3607,
+            "missed": 2504,
+            "net": 247625,
+            "spent": 413975
+          }
+        },
+        "dynamic": true,
+        "objective": 400155,
+        "rate": 100,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1730,
+            "missed": 2928,
+            "net": 133480,
+            "spent": 194920
+          },
+          "larger": {
+            "future": 3496,
+            "missed": 2495,
+            "net": 243715,
+            "spent": 407285
+          }
+        },
+        "dynamic": true,
+        "objective": 367345,
+        "rate": 110,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1688,
+            "missed": 2973,
+            "net": 118915,
+            "spent": 187285
+          },
+          "larger": {
+            "future": 3457,
+            "missed": 2515,
+            "net": 242490,
+            "spent": 397210
+          }
+        },
+        "dynamic": true,
+        "objective": 344255,
+        "rate": 125,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1522,
+            "missed": 3060,
+            "net": 89680,
+            "spent": 175320
+          },
+          "larger": {
+            "future": 3255,
+            "missed": 2568,
+            "net": 214790,
+            "spent": 382110
+          }
+        },
+        "dynamic": true,
+        "objective": 261920,
+        "rate": 150,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1544,
+            "missed": 3072,
+            "net": 15565,
+            "spent": 221535
+          },
+          "larger": {
+            "future": 3158,
+            "missed": 2710,
+            "net": 46780,
+            "spent": 435520
+          }
+        },
+        "dynamic": false,
+        "objective": 8345,
+        "rate": 0,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1570,
+            "missed": 3066,
+            "net": 18935,
+            "spent": 220965
+          },
+          "larger": {
+            "future": 3192,
+            "missed": 2698,
+            "net": 57870,
+            "spent": 434630
+          }
+        },
+        "dynamic": false,
+        "objective": 26705,
+        "rate": 10,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1602,
+            "missed": 3067,
+            "net": 25605,
+            "spent": 218595
+          },
+          "larger": {
+            "future": 3197,
+            "missed": 2695,
+            "net": 77630,
+            "spent": 431270
+          }
+        },
+        "dynamic": false,
+        "objective": 55085,
+        "rate": 20,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1658,
+            "missed": 3060,
+            "net": 35475,
+            "spent": 214225
+          },
+          "larger": {
+            "future": 3270,
+            "missed": 2696,
+            "net": 95605,
+            "spent": 426895
+          }
+        },
+        "dynamic": false,
+        "objective": 89680,
+        "rate": 30,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1696,
+            "missed": 3065,
+            "net": 44365,
+            "spent": 212835
+          },
+          "larger": {
+            "future": 3343,
+            "missed": 2697,
+            "net": 111370,
+            "spent": 426130
+          }
+        },
+        "dynamic": false,
+        "objective": 119585,
+        "rate": 40,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1742,
+            "missed": 3059,
+            "net": 52745,
+            "spent": 211255
+          },
+          "larger": {
+            "future": 3467,
+            "missed": 2680,
+            "net": 129545,
+            "spent": 424355
+          }
+        },
+        "dynamic": false,
+        "objective": 155790,
+        "rate": 50,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1831,
+            "missed": 3020,
+            "net": 81240,
+            "spent": 210360
+          },
+          "larger": {
+            "future": 3672,
+            "missed": 2644,
+            "net": 175325,
+            "spent": 423075
+          }
+        },
+        "dynamic": false,
+        "objective": 248515,
+        "rate": 65,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1541,
+            "missed": 2887,
+            "net": 146340,
+            "spent": 186560
+          },
+          "larger": {
+            "future": 2690,
+            "missed": 2514,
+            "net": 262670,
+            "spent": 327630
+          }
+        },
+        "dynamic": false,
+        "objective": 350510,
+        "rate": 80,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1542,
+            "missed": 2872,
+            "net": 154215,
+            "spent": 182585
+          },
+          "larger": {
+            "future": 2588,
+            "missed": 2539,
+            "net": 264025,
+            "spent": 310375
+          }
+        },
+        "dynamic": false,
+        "objective": 354190,
+        "rate": 100,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1499,
+            "missed": 2871,
+            "net": 162860,
+            "spent": 168740
+          },
+          "larger": {
+            "future": 2159,
+            "missed": 2642,
+            "net": 234580,
+            "spent": 242320
+          }
+        },
+        "dynamic": false,
+        "objective": 304690,
+        "rate": 125,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1429,
+            "missed": 2887,
+            "net": 160950,
+            "spent": 157950
+          },
+          "larger": {
+            "future": 1920,
+            "missed": 2716,
+            "net": 216190,
+            "spent": 210210
+          }
+        },
+        "dynamic": false,
+        "objective": 264440,
+        "rate": 150,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1130,
+            "missed": 2988,
+            "net": 134755,
+            "spent": 116545
+          },
+          "larger": {
+            "future": 1383,
+            "missed": 2907,
+            "net": 166825,
+            "spent": 142675
+          }
+        },
+        "dynamic": false,
+        "objective": 132480,
+        "rate": 175,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 516,
+            "missed": 3209,
+            "net": 62080,
+            "spent": 47320
+          },
+          "larger": {
+            "future": 629,
+            "missed": 3171,
+            "net": 76580,
+            "spent": 59020
+          }
+        },
+        "dynamic": false,
+        "objective": -123090,
+        "rate": 200,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 250,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 300,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 400,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 500,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 600,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 800,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1822,
+            "missed": 2988,
+            "net": 97065,
+            "spent": 213035
+          },
+          "larger": {
+            "future": 3595,
+            "missed": 2623,
+            "net": 162520,
+            "spent": 430780
+          }
+        },
+        "dynamic": true,
+        "objective": 249885,
+        "rate": 50,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1907,
+            "missed": 2866,
+            "net": 151105,
+            "spent": 211795
+          },
+          "larger": {
+            "future": 3688,
+            "missed": 2593,
+            "net": 192150,
+            "spent": 429750
+          }
+        },
+        "dynamic": true,
+        "objective": 350055,
+        "rate": 65,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1900,
+            "missed": 2847,
+            "net": 157725,
+            "spent": 209875
+          },
+          "larger": {
+            "future": 3734,
+            "missed": 2550,
+            "net": 214425,
+            "spent": 426975
+          }
+        },
+        "dynamic": true,
+        "objective": 384000,
+        "rate": 80,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1873,
+            "missed": 2861,
+            "net": 154470,
+            "spent": 207030
+          },
+          "larger": {
+            "future": 3743,
+            "missed": 2524,
+            "net": 232490,
+            "spent": 423010
+          }
+        },
+        "dynamic": true,
+        "objective": 398510,
+        "rate": 90,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1832,
+            "missed": 2884,
+            "net": 143025,
+            "spent": 201675
+          },
+          "larger": {
+            "future": 3673,
+            "missed": 2509,
+            "net": 242340,
+            "spent": 417660
+          }
+        },
+        "dynamic": true,
+        "objective": 390965,
+        "rate": 100,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1759,
+            "missed": 2922,
+            "net": 130085,
+            "spent": 196215
+          },
+          "larger": {
+            "future": 3558,
+            "missed": 2489,
+            "net": 243985,
+            "spent": 409515
+          }
+        },
+        "dynamic": true,
+        "objective": 369370,
+        "rate": 110,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1700,
+            "missed": 2976,
+            "net": 113900,
+            "spent": 188500
+          },
+          "larger": {
+            "future": 3465,
+            "missed": 2528,
+            "net": 232930,
+            "spent": 399770
+          }
+        },
+        "dynamic": true,
+        "objective": 329880,
+        "rate": 125,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1549,
+            "missed": 3058,
+            "net": 86520,
+            "spent": 177080
+          },
+          "larger": {
+            "future": 3283,
+            "missed": 2588,
+            "net": 208240,
+            "spent": 385360
+          }
+        },
+        "dynamic": true,
+        "objective": 254060,
+        "rate": 150,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1506,
+            "missed": 3075,
+            "net": 11085,
+            "spent": 222315
+          },
+          "larger": {
+            "future": 3091,
+            "missed": 2721,
+            "net": 36665,
+            "spent": 437035
+          }
+        },
+        "dynamic": false,
+        "objective": -12200,
+        "rate": 0,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1537,
+            "missed": 3070,
+            "net": 14700,
+            "spent": 221400
+          },
+          "larger": {
+            "future": 3135,
+            "missed": 2712,
+            "net": 42985,
+            "spent": 435415
+          }
+        },
+        "dynamic": false,
+        "objective": 2185,
+        "rate": 10,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1546,
+            "missed": 3071,
+            "net": 15535,
+            "spent": 219465
+          },
+          "larger": {
+            "future": 3175,
+            "missed": 2707,
+            "net": 51125,
+            "spent": 432575
+          }
+        },
+        "dynamic": false,
+        "objective": 13810,
+        "rate": 20,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1585,
+            "missed": 3060,
+            "net": 21525,
+            "spent": 217475
+          },
+          "larger": {
+            "future": 3207,
+            "missed": 2688,
+            "net": 69680,
+            "spent": 429920
+          }
+        },
+        "dynamic": false,
+        "objective": 43405,
+        "rate": 30,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1641,
+            "missed": 3061,
+            "net": 30570,
+            "spent": 214330
+          },
+          "larger": {
+            "future": 3231,
+            "missed": 2694,
+            "net": 85400,
+            "spent": 426600
+          }
+        },
+        "dynamic": false,
+        "objective": 71820,
+        "rate": 40,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1702,
+            "missed": 3059,
+            "net": 40260,
+            "spent": 213140
+          },
+          "larger": {
+            "future": 3319,
+            "missed": 2691,
+            "net": 100300,
+            "spent": 426000
+          }
+        },
+        "dynamic": false,
+        "objective": 104110,
+        "rate": 50,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1720,
+            "missed": 3060,
+            "net": 49525,
+            "spent": 211175
+          },
+          "larger": {
+            "future": 3450,
+            "missed": 2682,
+            "net": 126085,
+            "spent": 424315
+          }
+        },
+        "dynamic": false,
+        "objective": 147010,
+        "rate": 65,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1857,
+            "missed": 3023,
+            "net": 80345,
+            "spent": 210555
+          },
+          "larger": {
+            "future": 3686,
+            "missed": 2646,
+            "net": 172570,
+            "spent": 423130
+          }
+        },
+        "dynamic": false,
+        "objective": 246615,
+        "rate": 80,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1849,
+            "missed": 2996,
+            "net": 99565,
+            "spent": 209235
+          },
+          "larger": {
+            "future": 3720,
+            "missed": 2596,
+            "net": 208460,
+            "spent": 418540
+          }
+        },
+        "dynamic": false,
+        "objective": 306875,
+        "rate": 100,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1519,
+            "missed": 2876,
+            "net": 154805,
+            "spent": 180895
+          },
+          "larger": {
+            "future": 2544,
+            "missed": 2550,
+            "net": 260750,
+            "spent": 303550
+          }
+        },
+        "dynamic": false,
+        "objective": 347405,
+        "rate": 125,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1475,
+            "missed": 2875,
+            "net": 161880,
+            "spent": 166920
+          },
+          "larger": {
+            "future": 2111,
+            "missed": 2653,
+            "net": 231115,
+            "spent": 237185
+          }
+        },
+        "dynamic": false,
+        "objective": 295895,
+        "rate": 150,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1420,
+            "missed": 2892,
+            "net": 160385,
+            "spent": 156715
+          },
+          "larger": {
+            "future": 1909,
+            "missed": 2724,
+            "net": 215820,
+            "spent": 207480
+          }
+        },
+        "dynamic": false,
+        "objective": 261855,
+        "rate": 175,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1131,
+            "missed": 2988,
+            "net": 134920,
+            "spent": 116480
+          },
+          "larger": {
+            "future": 1383,
+            "missed": 2907,
+            "net": 166790,
+            "spent": 142610
+          }
+        },
+        "dynamic": false,
+        "objective": 132660,
+        "rate": 200,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 1,
+            "missed": 3401,
+            "net": 205,
+            "spent": 195
+          },
+          "larger": {
+            "future": 1,
+            "missed": 3401,
+            "net": 205,
+            "spent": 195
+          }
+        },
+        "dynamic": false,
+        "objective": -339590,
+        "rate": 250,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 300,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 400,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 500,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 600,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "costly": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          },
+          "larger": {
+            "future": 0,
+            "missed": 3401,
+            "net": 0,
+            "spent": 0
+          }
+        },
+        "dynamic": false,
+        "objective": -340100,
+        "rate": 800,
+        "weight": 100
+      }
+    ],
+    "standard": [
+      {
+        "cases": {
+          "standard": {
+            "future": 8065,
+            "missed": 1599,
+            "net": 1108694,
+            "spent": 224206
+          }
+        },
+        "dynamic": true,
+        "objective": 1431994,
+        "rate": 50,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8395,
+            "missed": 1542,
+            "net": 1181662,
+            "spent": 223238
+          }
+        },
+        "dynamic": true,
+        "objective": 1524312,
+        "rate": 65,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8567,
+            "missed": 1519,
+            "net": 1228466,
+            "spent": 222034
+          }
+        },
+        "dynamic": true,
+        "objective": 1580866,
+        "rate": 80,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8586,
+            "missed": 1511,
+            "net": 1236448,
+            "spent": 221252
+          }
+        },
+        "dynamic": true,
+        "objective": 1590198,
+        "rate": 90,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8641,
+            "missed": 1485,
+            "net": 1261056,
+            "spent": 220044
+          }
+        },
+        "dynamic": true,
+        "objective": 1618856,
+        "rate": 100,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8505,
+            "missed": 1511,
+            "net": 1252312,
+            "spent": 218488
+          }
+        },
+        "dynamic": true,
+        "objective": 1602012,
+        "rate": 110,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8252,
+            "missed": 1522,
+            "net": 1241612,
+            "spent": 216488
+          }
+        },
+        "dynamic": true,
+        "objective": 1578112,
+        "rate": 125,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7888,
+            "missed": 1518,
+            "net": 1203020,
+            "spent": 213280
+          }
+        },
+        "dynamic": true,
+        "objective": 1521520,
+        "rate": 150,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5751,
+            "missed": 1976,
+            "net": 781636,
+            "spent": 228764
+          }
+        },
+        "dynamic": false,
+        "objective": 970386,
+        "rate": 0,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5950,
+            "missed": 1903,
+            "net": 814030,
+            "spent": 228570
+          }
+        },
+        "dynamic": false,
+        "objective": 1016380,
+        "rate": 10,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6228,
+            "missed": 1873,
+            "net": 851330,
+            "spent": 228270
+          }
+        },
+        "dynamic": false,
+        "objective": 1069080,
+        "rate": 20,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6549,
+            "missed": 1826,
+            "net": 900418,
+            "spent": 228082
+          }
+        },
+        "dynamic": false,
+        "objective": 1136568,
+        "rate": 30,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6733,
+            "missed": 1795,
+            "net": 930846,
+            "spent": 227754
+          }
+        },
+        "dynamic": false,
+        "objective": 1177746,
+        "rate": 40,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6800,
+            "missed": 1777,
+            "net": 939104,
+            "spent": 227096
+          }
+        },
+        "dynamic": false,
+        "objective": 1190254,
+        "rate": 50,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6897,
+            "missed": 1764,
+            "net": 950362,
+            "spent": 224738
+          }
+        },
+        "dynamic": false,
+        "objective": 1207012,
+        "rate": 65,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7020,
+            "missed": 1751,
+            "net": 966124,
+            "spent": 222976
+          }
+        },
+        "dynamic": false,
+        "objective": 1229574,
+        "rate": 80,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7168,
+            "missed": 1726,
+            "net": 981054,
+            "spent": 220646
+          }
+        },
+        "dynamic": false,
+        "objective": 1253154,
+        "rate": 100,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7343,
+            "missed": 1706,
+            "net": 998336,
+            "spent": 219664
+          }
+        },
+        "dynamic": false,
+        "objective": 1280186,
+        "rate": 125,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7472,
+            "missed": 1702,
+            "net": 1010232,
+            "spent": 218968
+          }
+        },
+        "dynamic": false,
+        "objective": 1298732,
+        "rate": 150,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7609,
+            "missed": 1693,
+            "net": 1025238,
+            "spent": 218462
+          }
+        },
+        "dynamic": false,
+        "objective": 1321038,
+        "rate": 175,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7828,
+            "missed": 1668,
+            "net": 1051984,
+            "spent": 217916
+          }
+        },
+        "dynamic": false,
+        "objective": 1359984,
+        "rate": 200,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8187,
+            "missed": 1611,
+            "net": 1123602,
+            "spent": 215598
+          }
+        },
+        "dynamic": false,
+        "objective": 1452402,
+        "rate": 250,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8384,
+            "missed": 1598,
+            "net": 1169974,
+            "spent": 211426
+          }
+        },
+        "dynamic": false,
+        "objective": 1509274,
+        "rate": 300,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8216,
+            "missed": 1640,
+            "net": 1176168,
+            "spent": 199932
+          }
+        },
+        "dynamic": false,
+        "objective": 1504968,
+        "rate": 400,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 4099,
+            "missed": 2061,
+            "net": 817968,
+            "spent": 97332
+          }
+        },
+        "dynamic": false,
+        "objective": 919868,
+        "rate": 500,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 3721,
+            "missed": 2178,
+            "net": 746372,
+            "spent": 85128
+          }
+        },
+        "dynamic": false,
+        "objective": 823522,
+        "rate": 600,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 2495,
+            "missed": 2529,
+            "net": 505076,
+            "spent": 51624
+          }
+        },
+        "dynamic": false,
+        "objective": 503376,
+        "rate": 800,
+        "weight": 0
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8072,
+            "missed": 1594,
+            "net": 1093156,
+            "spent": 223944
+          }
+        },
+        "dynamic": true,
+        "objective": 1417056,
+        "rate": 50,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8408,
+            "missed": 1544,
+            "net": 1164534,
+            "spent": 223266
+          }
+        },
+        "dynamic": true,
+        "objective": 1507734,
+        "rate": 65,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8592,
+            "missed": 1525,
+            "net": 1212380,
+            "spent": 222320
+          }
+        },
+        "dynamic": true,
+        "objective": 1565730,
+        "rate": 80,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8640,
+            "missed": 1528,
+            "net": 1232470,
+            "spent": 221330
+          }
+        },
+        "dynamic": true,
+        "objective": 1588070,
+        "rate": 90,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8644,
+            "missed": 1515,
+            "net": 1246946,
+            "spent": 220254
+          }
+        },
+        "dynamic": true,
+        "objective": 1603396,
+        "rate": 100,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8642,
+            "missed": 1501,
+            "net": 1254680,
+            "spent": 218820
+          }
+        },
+        "dynamic": true,
+        "objective": 1611730,
+        "rate": 110,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8389,
+            "missed": 1527,
+            "net": 1238588,
+            "spent": 216612
+          }
+        },
+        "dynamic": true,
+        "objective": 1581688,
+        "rate": 125,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8031,
+            "missed": 1533,
+            "net": 1206058,
+            "spent": 213642
+          }
+        },
+        "dynamic": true,
+        "objective": 1530958,
+        "rate": 150,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5631,
+            "missed": 2006,
+            "net": 755482,
+            "spent": 229018
+          }
+        },
+        "dynamic": false,
+        "objective": 936732,
+        "rate": 0,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5779,
+            "missed": 1968,
+            "net": 778586,
+            "spent": 228614
+          }
+        },
+        "dynamic": false,
+        "objective": 969136,
+        "rate": 10,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5912,
+            "missed": 1937,
+            "net": 797004,
+            "spent": 228396
+          }
+        },
+        "dynamic": false,
+        "objective": 995754,
+        "rate": 20,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6074,
+            "missed": 1900,
+            "net": 820846,
+            "spent": 228054
+          }
+        },
+        "dynamic": false,
+        "objective": 1029546,
+        "rate": 30,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6244,
+            "missed": 1861,
+            "net": 843540,
+            "spent": 227560
+          }
+        },
+        "dynamic": false,
+        "objective": 1062690,
+        "rate": 40,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6369,
+            "missed": 1844,
+            "net": 863160,
+            "spent": 226740
+          }
+        },
+        "dynamic": false,
+        "objective": 1089410,
+        "rate": 50,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6732,
+            "missed": 1807,
+            "net": 920942,
+            "spent": 224658
+          }
+        },
+        "dynamic": false,
+        "objective": 1167192,
+        "rate": 65,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6891,
+            "missed": 1775,
+            "net": 943144,
+            "spent": 223056
+          }
+        },
+        "dynamic": false,
+        "objective": 1198944,
+        "rate": 80,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7053,
+            "missed": 1751,
+            "net": 962276,
+            "spent": 220724
+          }
+        },
+        "dynamic": false,
+        "objective": 1227376,
+        "rate": 100,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7251,
+            "missed": 1716,
+            "net": 985700,
+            "spent": 219800
+          }
+        },
+        "dynamic": false,
+        "objective": 1262450,
+        "rate": 125,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7399,
+            "missed": 1703,
+            "net": 999944,
+            "spent": 219156
+          }
+        },
+        "dynamic": false,
+        "objective": 1284744,
+        "rate": 150,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7508,
+            "missed": 1699,
+            "net": 1010922,
+            "spent": 218578
+          }
+        },
+        "dynamic": false,
+        "objective": 1301372,
+        "rate": 175,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7630,
+            "missed": 1687,
+            "net": 1024480,
+            "spent": 218320
+          }
+        },
+        "dynamic": false,
+        "objective": 1321630,
+        "rate": 200,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7937,
+            "missed": 1634,
+            "net": 1056742,
+            "spent": 217158
+          }
+        },
+        "dynamic": false,
+        "objective": 1371892,
+        "rate": 250,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8168,
+            "missed": 1604,
+            "net": 1088540,
+            "spent": 216060
+          }
+        },
+        "dynamic": false,
+        "objective": 1416740,
+        "rate": 300,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8432,
+            "missed": 1599,
+            "net": 1175144,
+            "spent": 209656
+          }
+        },
+        "dynamic": false,
+        "objective": 1516794,
+        "rate": 400,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8274,
+            "missed": 1654,
+            "net": 1170948,
+            "spent": 198352
+          }
+        },
+        "dynamic": false,
+        "objective": 1501948,
+        "rate": 500,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 4006,
+            "missed": 2092,
+            "net": 797320,
+            "spent": 93480
+          }
+        },
+        "dynamic": false,
+        "objective": 893020,
+        "rate": 600,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 3442,
+            "missed": 2265,
+            "net": 690684,
+            "spent": 76416
+          }
+        },
+        "dynamic": false,
+        "objective": 749534,
+        "rate": 800,
+        "weight": 25
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8124,
+            "missed": 1592,
+            "net": 1087126,
+            "spent": 223674
+          }
+        },
+        "dynamic": true,
+        "objective": 1413726,
+        "rate": 50,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8446,
+            "missed": 1543,
+            "net": 1151412,
+            "spent": 223188
+          }
+        },
+        "dynamic": true,
+        "objective": 1496562,
+        "rate": 65,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8617,
+            "missed": 1527,
+            "net": 1207834,
+            "spent": 222166
+          }
+        },
+        "dynamic": true,
+        "objective": 1562334,
+        "rate": 80,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8694,
+            "missed": 1518,
+            "net": 1230426,
+            "spent": 221174
+          }
+        },
+        "dynamic": true,
+        "objective": 1589226,
+        "rate": 90,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8717,
+            "missed": 1499,
+            "net": 1248654,
+            "spent": 220146
+          }
+        },
+        "dynamic": true,
+        "objective": 1609554,
+        "rate": 100,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8715,
+            "missed": 1500,
+            "net": 1255092,
+            "spent": 218608
+          }
+        },
+        "dynamic": true,
+        "objective": 1615842,
+        "rate": 110,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8485,
+            "missed": 1538,
+            "net": 1236486,
+            "spent": 216514
+          }
+        },
+        "dynamic": true,
+        "objective": 1583836,
+        "rate": 125,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8128,
+            "missed": 1532,
+            "net": 1206918,
+            "spent": 213282
+          }
+        },
+        "dynamic": true,
+        "objective": 1536718,
+        "rate": 150,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5573,
+            "missed": 2030,
+            "net": 743066,
+            "spent": 228934
+          }
+        },
+        "dynamic": false,
+        "objective": 920216,
+        "rate": 0,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5642,
+            "missed": 2004,
+            "net": 755108,
+            "spent": 228792
+          }
+        },
+        "dynamic": false,
+        "objective": 937008,
+        "rate": 10,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5789,
+            "missed": 1966,
+            "net": 777420,
+            "spent": 228580
+          }
+        },
+        "dynamic": false,
+        "objective": 968570,
+        "rate": 20,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5951,
+            "missed": 1931,
+            "net": 798992,
+            "spent": 228108
+          }
+        },
+        "dynamic": false,
+        "objective": 999992,
+        "rate": 30,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6039,
+            "missed": 1909,
+            "net": 812084,
+            "spent": 227516
+          }
+        },
+        "dynamic": false,
+        "objective": 1018584,
+        "rate": 40,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6151,
+            "missed": 1883,
+            "net": 825806,
+            "spent": 226494
+          }
+        },
+        "dynamic": false,
+        "objective": 1039206,
+        "rate": 50,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6267,
+            "missed": 1859,
+            "net": 843074,
+            "spent": 224726
+          }
+        },
+        "dynamic": false,
+        "objective": 1063474,
+        "rate": 65,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6455,
+            "missed": 1843,
+            "net": 866844,
+            "spent": 222656
+          }
+        },
+        "dynamic": false,
+        "objective": 1097444,
+        "rate": 80,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6889,
+            "missed": 1791,
+            "net": 931998,
+            "spent": 220902
+          }
+        },
+        "dynamic": false,
+        "objective": 1186898,
+        "rate": 100,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7105,
+            "missed": 1744,
+            "net": 962644,
+            "spent": 219956
+          }
+        },
+        "dynamic": false,
+        "objective": 1230694,
+        "rate": 125,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7312,
+            "missed": 1720,
+            "net": 987608,
+            "spent": 219392
+          }
+        },
+        "dynamic": false,
+        "objective": 1267208,
+        "rate": 150,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7427,
+            "missed": 1707,
+            "net": 1001136,
+            "spent": 218764
+          }
+        },
+        "dynamic": false,
+        "objective": 1287136,
+        "rate": 175,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7544,
+            "missed": 1693,
+            "net": 1013794,
+            "spent": 218406
+          }
+        },
+        "dynamic": false,
+        "objective": 1306344,
+        "rate": 200,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7811,
+            "missed": 1660,
+            "net": 1039782,
+            "spent": 217918
+          }
+        },
+        "dynamic": false,
+        "objective": 1347332,
+        "rate": 250,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8016,
+            "missed": 1626,
+            "net": 1060408,
+            "spent": 216992
+          }
+        },
+        "dynamic": false,
+        "objective": 1379908,
+        "rate": 300,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8305,
+            "missed": 1602,
+            "net": 1120454,
+            "spent": 214646
+          }
+        },
+        "dynamic": false,
+        "objective": 1455604,
+        "rate": 400,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8436,
+            "missed": 1602,
+            "net": 1173220,
+            "spent": 207580
+          }
+        },
+        "dynamic": false,
+        "objective": 1514920,
+        "rate": 500,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8284,
+            "missed": 1662,
+            "net": 1161486,
+            "spent": 195714
+          }
+        },
+        "dynamic": false,
+        "objective": 1492586,
+        "rate": 600,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 3672,
+            "missed": 2192,
+            "net": 733088,
+            "spent": 83112
+          }
+        },
+        "dynamic": false,
+        "objective": 807088,
+        "rate": 800,
+        "weight": 50
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8153,
+            "missed": 1591,
+            "net": 1088620,
+            "spent": 223580
+          }
+        },
+        "dynamic": true,
+        "objective": 1416720,
+        "rate": 50,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8441,
+            "missed": 1547,
+            "net": 1140998,
+            "spent": 223102
+          }
+        },
+        "dynamic": true,
+        "objective": 1485698,
+        "rate": 65,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8632,
+            "missed": 1516,
+            "net": 1198928,
+            "spent": 222272
+          }
+        },
+        "dynamic": true,
+        "objective": 1554728,
+        "rate": 80,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8692,
+            "missed": 1517,
+            "net": 1221696,
+            "spent": 221504
+          }
+        },
+        "dynamic": true,
+        "objective": 1580446,
+        "rate": 90,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8704,
+            "missed": 1520,
+            "net": 1239162,
+            "spent": 220038
+          }
+        },
+        "dynamic": true,
+        "objective": 1598362,
+        "rate": 100,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8729,
+            "missed": 1508,
+            "net": 1250238,
+            "spent": 218762
+          }
+        },
+        "dynamic": true,
+        "objective": 1611288,
+        "rate": 110,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8586,
+            "missed": 1529,
+            "net": 1239154,
+            "spent": 216546
+          }
+        },
+        "dynamic": true,
+        "objective": 1592004,
+        "rate": 125,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8140,
+            "missed": 1535,
+            "net": 1199526,
+            "spent": 213274
+          }
+        },
+        "dynamic": true,
+        "objective": 1529776,
+        "rate": 150,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5559,
+            "missed": 2032,
+            "net": 737584,
+            "spent": 229016
+          }
+        },
+        "dynamic": false,
+        "objective": 913934,
+        "rate": 0,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5601,
+            "missed": 2016,
+            "net": 744552,
+            "spent": 228748
+          }
+        },
+        "dynamic": false,
+        "objective": 923802,
+        "rate": 10,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5696,
+            "missed": 1995,
+            "net": 759948,
+            "spent": 228452
+          }
+        },
+        "dynamic": false,
+        "objective": 944998,
+        "rate": 20,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5811,
+            "missed": 1969,
+            "net": 776382,
+            "spent": 228118
+          }
+        },
+        "dynamic": false,
+        "objective": 968482,
+        "rate": 30,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5938,
+            "missed": 1937,
+            "net": 795206,
+            "spent": 227594
+          }
+        },
+        "dynamic": false,
+        "objective": 995256,
+        "rate": 40,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6063,
+            "missed": 1908,
+            "net": 811652,
+            "spent": 226548
+          }
+        },
+        "dynamic": false,
+        "objective": 1019402,
+        "rate": 50,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6165,
+            "missed": 1883,
+            "net": 821634,
+            "spent": 225066
+          }
+        },
+        "dynamic": false,
+        "objective": 1035734,
+        "rate": 65,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6258,
+            "missed": 1869,
+            "net": 831040,
+            "spent": 222560
+          }
+        },
+        "dynamic": false,
+        "objective": 1050490,
+        "rate": 80,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6460,
+            "missed": 1851,
+            "net": 859994,
+            "spent": 221006
+          }
+        },
+        "dynamic": false,
+        "objective": 1090444,
+        "rate": 100,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6906,
+            "missed": 1806,
+            "net": 926546,
+            "spent": 220154
+          }
+        },
+        "dynamic": false,
+        "objective": 1181546,
+        "rate": 125,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7173,
+            "missed": 1737,
+            "net": 967934,
+            "spent": 219566
+          }
+        },
+        "dynamic": false,
+        "objective": 1239734,
+        "rate": 150,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7329,
+            "missed": 1717,
+            "net": 986050,
+            "spent": 219050
+          }
+        },
+        "dynamic": false,
+        "objective": 1266650,
+        "rate": 175,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7456,
+            "missed": 1709,
+            "net": 1003444,
+            "spent": 218556
+          }
+        },
+        "dynamic": false,
+        "objective": 1290794,
+        "rate": 200,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7717,
+            "missed": 1671,
+            "net": 1029230,
+            "spent": 218170
+          }
+        },
+        "dynamic": false,
+        "objective": 1331530,
+        "rate": 250,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7880,
+            "missed": 1654,
+            "net": 1042706,
+            "spent": 217394
+          }
+        },
+        "dynamic": false,
+        "objective": 1354006,
+        "rate": 300,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8143,
+            "missed": 1615,
+            "net": 1067308,
+            "spent": 216092
+          }
+        },
+        "dynamic": false,
+        "objective": 1393708,
+        "rate": 400,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8464,
+            "missed": 1584,
+            "net": 1146932,
+            "spent": 213268
+          }
+        },
+        "dynamic": false,
+        "objective": 1490932,
+        "rate": 500,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8449,
+            "missed": 1604,
+            "net": 1168898,
+            "spent": 205202
+          }
+        },
+        "dynamic": false,
+        "objective": 1511148,
+        "rate": 600,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 3894,
+            "missed": 2126,
+            "net": 772408,
+            "spent": 89492
+          }
+        },
+        "dynamic": false,
+        "objective": 860808,
+        "rate": 800,
+        "weight": 75
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8185,
+            "missed": 1580,
+            "net": 1085754,
+            "spent": 223546
+          }
+        },
+        "dynamic": true,
+        "objective": 1416004,
+        "rate": 50,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8436,
+            "missed": 1550,
+            "net": 1135620,
+            "spent": 223080
+          }
+        },
+        "dynamic": true,
+        "objective": 1479920,
+        "rate": 65,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8637,
+            "missed": 1533,
+            "net": 1189436,
+            "spent": 222364
+          }
+        },
+        "dynamic": true,
+        "objective": 1544636,
+        "rate": 80,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8701,
+            "missed": 1521,
+            "net": 1217220,
+            "spent": 221380
+          }
+        },
+        "dynamic": true,
+        "objective": 1576220,
+        "rate": 90,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8712,
+            "missed": 1531,
+            "net": 1232192,
+            "spent": 220308
+          }
+        },
+        "dynamic": true,
+        "objective": 1591242,
+        "rate": 100,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8750,
+            "missed": 1514,
+            "net": 1247140,
+            "spent": 218760
+          }
+        },
+        "dynamic": true,
+        "objective": 1608940,
+        "rate": 110,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8597,
+            "missed": 1537,
+            "net": 1234358,
+            "spent": 216542
+          }
+        },
+        "dynamic": true,
+        "objective": 1587358,
+        "rate": 125,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8192,
+            "missed": 1531,
+            "net": 1198368,
+            "spent": 213232
+          }
+        },
+        "dynamic": true,
+        "objective": 1531418,
+        "rate": 150,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5424,
+            "missed": 2075,
+            "net": 714528,
+            "spent": 229072
+          }
+        },
+        "dynamic": false,
+        "objective": 881978,
+        "rate": 0,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5565,
+            "missed": 2026,
+            "net": 738316,
+            "spent": 228684
+          }
+        },
+        "dynamic": false,
+        "objective": 915266,
+        "rate": 10,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5665,
+            "missed": 2011,
+            "net": 753072,
+            "spent": 228328
+          }
+        },
+        "dynamic": false,
+        "objective": 935772,
+        "rate": 20,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5753,
+            "missed": 1987,
+            "net": 763602,
+            "spent": 227998
+          }
+        },
+        "dynamic": false,
+        "objective": 951902,
+        "rate": 30,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5842,
+            "missed": 1962,
+            "net": 778884,
+            "spent": 227316
+          }
+        },
+        "dynamic": false,
+        "objective": 972884,
+        "rate": 40,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 5918,
+            "missed": 1941,
+            "net": 788858,
+            "spent": 226642
+          }
+        },
+        "dynamic": false,
+        "objective": 987708,
+        "rate": 50,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6114,
+            "missed": 1903,
+            "net": 812734,
+            "spent": 225466
+          }
+        },
+        "dynamic": false,
+        "objective": 1023284,
+        "rate": 65,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6166,
+            "missed": 1890,
+            "net": 816560,
+            "spent": 222840
+          }
+        },
+        "dynamic": false,
+        "objective": 1030360,
+        "rate": 80,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6268,
+            "missed": 1878,
+            "net": 828700,
+            "spent": 221200
+          }
+        },
+        "dynamic": false,
+        "objective": 1048200,
+        "rate": 100,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6508,
+            "missed": 1856,
+            "net": 861026,
+            "spent": 220274
+          }
+        },
+        "dynamic": false,
+        "objective": 1093626,
+        "rate": 125,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 6835,
+            "missed": 1804,
+            "net": 911554,
+            "spent": 219746
+          }
+        },
+        "dynamic": false,
+        "objective": 1163104,
+        "rate": 150,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7205,
+            "missed": 1745,
+            "net": 966978,
+            "spent": 219222
+          }
+        },
+        "dynamic": false,
+        "objective": 1239978,
+        "rate": 175,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7352,
+            "missed": 1720,
+            "net": 984282,
+            "spent": 218818
+          }
+        },
+        "dynamic": false,
+        "objective": 1265882,
+        "rate": 200,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7621,
+            "missed": 1684,
+            "net": 1017656,
+            "spent": 218244
+          }
+        },
+        "dynamic": false,
+        "objective": 1314506,
+        "rate": 250,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 7843,
+            "missed": 1651,
+            "net": 1039648,
+            "spent": 217952
+          }
+        },
+        "dynamic": false,
+        "objective": 1349248,
+        "rate": 300,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8067,
+            "missed": 1613,
+            "net": 1059606,
+            "spent": 216594
+          }
+        },
+        "dynamic": false,
+        "objective": 1382306,
+        "rate": 400,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8266,
+            "missed": 1590,
+            "net": 1083246,
+            "spent": 215354
+          }
+        },
+        "dynamic": false,
+        "objective": 1417046,
+        "rate": 500,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8484,
+            "missed": 1569,
+            "net": 1152560,
+            "spent": 211540
+          }
+        },
+        "dynamic": false,
+        "objective": 1498310,
+        "rate": 600,
+        "weight": 100
+      },
+      {
+        "cases": {
+          "standard": {
+            "future": 8254,
+            "missed": 1695,
+            "net": 1143206,
+            "spent": 191594
+          }
+        },
+        "dynamic": false,
+        "objective": 1471156,
+        "rate": 800,
+        "weight": 100
+      }
+    ]
+  }
+}

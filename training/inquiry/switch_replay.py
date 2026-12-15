@@ -55,7 +55,7 @@ def accounts_for(names):
     return [dict.fromkeys(names, limit) for _, limit in CONDITIONS.values()]
 
 
-def verify_wallets(r, i, accounts, values, old, horizon, scale=None, *, policies=None):
+def verify_wallets(r, i, accounts, values, old, horizon, scale=None, *, policies=None, premium=None):
     verify_runs(r, values, [p for p, _ in CONDITIONS.values()])
     r["states"] = {name: p+[v*v for v in p] for name, p in values.items()}
     for run, wallet, (_, limit) in zip(r["runs"], accounts, CONDITIONS.values(), strict=True):
@@ -67,7 +67,8 @@ def verify_wallets(r, i, accounts, values, old, horizon, scale=None, *, policies
             if policies is not None:
                 plan = policies[name]
             mode = "tempo" if prior else ("flat" if name == "flat" else "horizon")
-            rate = horizon_replay.reserve(mode, plan, prices, 179-i, cash)
+            rate = (premium(r, name, prices, 179-i, cash) if premium is not None else
+                    horizon_replay.reserve(mode, plan, prices, 179-i, cash))
             if scale is not None:
                 rate = rate*scale(name, prices, limit, cash)//100
             check(all(type(c[k]) is int for k in ("premium", "before", "after"))

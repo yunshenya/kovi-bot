@@ -11,6 +11,55 @@ VALID = 256
 TICKS = 180
 
 
+def offers_by_cost(offers, prices, unit):
+    margins = offers*100-np.asarray(prices)
+    winners = margins.argmax(axis=1)
+    groups = []
+    for i, price in enumerate(prices):
+        gains = np.sort(margins[(winners == i) & (margins[:, i] > 0), i])
+        groups.append((price//unit, gains, np.r_[0., gains.cumsum()]))
+    return groups
+
+
+def next_value(previous, groups, events):
+    row = previous.copy()
+    for cost, gains, sums in groups:
+        difference = previous[cost:]-previous[:-cost]
+        start = gains.searchsorted(difference, side="right")
+        row[cost:] += (sums[-1]-sums[start]-(len(gains)-start)*difference)/events
+    return row
+
+
+def opportunity_rate(value, prices):
+    unit = gcd(*prices)
+    b = np.arange(value.shape[1])
+    span = np.minimum(b, sorted(prices)[1]//unit)
+    price = (value-value[:, b-span])*100/(unit*np.maximum(span, 1))
+    return price
+
+
+def purchase(scores, rows, cash, hurdle, costs, bits):
+    """Debit each wallet at most twice and return the purchased mask."""
+    threshold = (100+hurdle[..., None])*costs[:3]/10000
+    path = np.zeros_like(cash)
+    prefix = np.zeros_like(cash)
+    for _ in range(2):
+        bids = scores[rows, prefix]-threshold
+        high = np.zeros_like(cash, dtype=float)
+        chosen = np.full_like(cash, 3)
+        for k in range(3):
+            take = ((cash >= costs[k]) & ((path & bits[k]) == 0)
+                    & (bids[..., k] > high+1e-12))
+            high[take] = bids[..., k][take]
+            chosen[take] = k
+        path |= bits[chosen]
+        cash -= costs[chosen]
+        # With no purchase there is no new information, so a repeated
+        # evaluation at the same prefix also stops.
+        prefix = (chosen+1) % 4
+    return path
+
+
 def continuation(offers, prices, events, limit, steps):
     """Expected *additional* net utility in cents at each remaining time and balance.
 
@@ -20,31 +69,19 @@ def continuation(offers, prices, events, limit, steps):
     """
     unit = gcd(*prices)
     check(0 < len(offers) <= events and offers.shape[1] == 3 and limit % unit == 0, "invalid offers")
-    margins = offers*100-np.asarray(prices)
-    winners = margins.argmax(axis=1)
-    groups = []
-    for i, price in enumerate(prices):
-        gains = np.sort(margins[(winners == i) & (margins[:, i] > 0), i])
-        groups.append((price//unit, gains, np.r_[0., gains.cumsum()]))
+    groups = offers_by_cost(offers, prices, unit)
     value = np.zeros((steps+1, limit//unit+1))
     for previous, row in zip(value[:-1], value[1:], strict=True):
-        row[:] = previous
-        for cost, gains, sums in groups:
-            difference = previous[cost:]-previous[:-cost]
-            start = gains.searchsorted(difference, side="right")
-            row[cost:] += (sums[-1]-sums[start]-(len(gains)-start)*difference)/events
+        row[:] = next_value(previous, groups, events)
     return value
 
 
 def table(offers, quote):
     prices, limit = PRICES[quote], CONDITIONS["larger" if quote == "costly" else quote][1]
-    unit = gcd(*prices)
     value = continuation(offers, prices, DEMAND*TICKS, limit, TICKS-1)
     # One common rate per incident. Smooth the price of cash over the cost
     # of the median channel to avoid jumps at wallet denomination boundaries.
-    b = np.arange(value.shape[1])
-    span = np.minimum(b, sorted(prices)[1]//unit)
-    price = (value-value[:, b-span])*100/(unit*np.maximum(span, 1))
+    price = opportunity_rate(value, prices)
     return np.clip(np.floor(price+.5), 0, 4000).astype(int)
 
 
@@ -85,23 +122,7 @@ def simulate(scores, hits, order, reserve, condition, *, pairs=None, start=DEMAN
             empty[:, half] += (cash < min(prices)).sum(axis=1)
         rates = reserve[TICKS-1-tick, cash[:len(scales)]//unit]*multiplier//100
         hurdle = np.concatenate((rates, flat[:, ids]))
-        threshold = (100+hurdle[..., None])*costs[:3]/10000
-        path = np.zeros_like(cash)
-        prefix = np.zeros_like(cash)
-        for _ in range(2):
-            bids = scores[rows, prefix]-threshold
-            high = np.zeros_like(cash, dtype=float)
-            chosen = np.full_like(cash, 3)
-            for k in range(3):
-                take = ((cash >= costs[k]) & ((path & bits[k]) == 0)
-                        & (bids[..., k] > high+1e-12))
-                high[take] = bids[..., k][take]
-                chosen[take] = k
-            path |= bits[chosen]
-            cash -= costs[chosen]
-            # With no purchase there is no new information, so a repeated
-            # evaluation at the same prefix also stops.
-            prefix = (chosen+1) % 4
+        path = purchase(scores, rows, cash, hurdle, costs, bits)
         spent = balance[:, ids]-cash
         balance[:, ids] = cash
         delta = hits[rows, path]-hits[rows, 0]

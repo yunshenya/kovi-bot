@@ -62,16 +62,22 @@ def prediction(net, z):
     return dict(p=[.8*a+.2*b for a, b in zip(now, later, strict=True)], now=now, later=later)
 
 
-def verify_stream(rows, models, model, *, cost=False):
-    dynamic, quota = (COST, ()) if cost else (DYNAMIC, QUOTA)
-    error = 0.
+def predictions(rows, models, model):
     for r, (x, result, _, seen, past, gap) in zip(rows, forecasts(rows, *models), strict=True):
         z = x[:3]+result["p"]+x[6:]
         estimate = prediction(model["joint"], z)
         estimate["detached"] = prediction(model["detached"], z)["p"]
-        error = max(error, gap, compare(seen.pop("joint"), estimate), compare(seen, past))
+        error = max(gap, compare(seen.pop("joint"), estimate), compare(seen, past))
+        yield r, estimate, x[:3], result["p"], error
+
+
+def verify_stream(rows, models, model, *, cost=False):
+    dynamic, quota = (COST, ()) if cost else (DYNAMIC, QUOTA)
+    error = 0.
+    for r, estimate, original, previous, gap in predictions(rows, models, model):
+        error = max(error, gap)
         if not r["passed"]:
-            priors = [estimate["p"], estimate["detached"], x[:3], [1/3]*3, result["p"]]
+            priors = [estimate["p"], estimate["detached"], original, [1/3]*3, previous]
             values = [*priors[:4], priors[0], priors[4]] if cost else priors*2
             r["priors"] = dict(zip(dynamic+quota, values, strict=True))
     verify_accounts(rows, models[2], models[3], models[-3]["policy"], dynamic, quota)
@@ -118,6 +124,20 @@ def arms(cost):
         yield ("joint",), "joint", 3
 
 
+def verify_arms(r, base, diagnostic, model, controls):
+    for names, key, weight in controls:
+        net = model[key]
+        state = r["states"][names[0]]
+        bids = [bid(net, r["x"][m], state[:3], weight) for m in (0, 1, 2, 4)]
+        for arm in names:
+            for run in r["runs"]:
+                path = choose(r, run, arm, bids, net["cutoffs"])
+                logits = forward(diagnostic, r["x"][mask(path)]+state)
+                peak = max(logits)
+                confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)
+                verify_choice(run[arm], path, logits.index(peak)+1, confidence, base["threshold"])
+
+
 def replay(exe, cost):
     models, model, *_ = load()
     base, policy = models[0], models[-3]["policy"]
@@ -133,17 +153,7 @@ def replay(exe, cost):
             verify_head(r, "legacy", base, diagnostic, heads, policy, "horizon")
             if not cost:
                 verify_head(r, "previous", base, diagnostic, heads, policy, "horizon", rule=quota)
-            for names, key, weight in arms(cost):
-                net = model[key]
-                state = r["states"][names[0]]
-                bids = [bid(net, r["x"][m], state[:3], weight) for m in (0, 1, 2, 4)]
-                for arm in names:
-                    for run in r["runs"]:
-                        path = choose(r, run, arm, bids, net["cutoffs"])
-                        logits = forward(diagnostic, r["x"][mask(path)]+state)
-                        peak = max(logits)
-                        confidence = 1/sum(math.exp((v-peak)/base["temperature"]) for v in logits)
-                        verify_choice(run[arm], path, logits.index(peak)+1, confidence, base["threshold"])
+            verify_arms(r, base, diagnostic, model, arms(cost))
 
 
 if __name__ == "__main__":

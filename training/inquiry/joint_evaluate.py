@@ -27,7 +27,7 @@ from trust_metrics import budgets
 
 
 @torch.no_grad()
-def verify_new(streams, models, model, parity, cost):
+def verify_new(streams, models, model, parity, controls):
     base = models[0]
     diagnostic = head(base, "cause", 15)
     z = histories(models, receipts_for(streams))
@@ -47,7 +47,7 @@ def verify_new(streams, models, model, parity, cost):
     for offset in range(0, len(streams), 8):
         rows = [r for s in streams[offset:offset+8] for r in s if not r["passed"]]
         x = encode(rows)
-        for names, key, weight in arms(cost):
+        for names, key, weight in controls:
             net = networks[key]
             state = torch.tensor([r["states"][names[0]] for r in rows])
             deltas, _, _ = net.values(x[:, PREFIX], state[:, :3])
@@ -75,7 +75,7 @@ def evaluate(exe, seed, models, model, cost):
     if not cost:
         verify_heads(streams, models[0], policy, parity, [("previous", policy, "horizon")],
                      rule=quota_rule(models[-1]["cutoffs"]))
-    verify_new(streams, models, model, parity, cost)
+    verify_new(streams, models, model, parity, tuple(arms(cost)))
     count = len(COST if cost else NAMES)
     check(parity["decisions"] == audit["failures"]*count*len(CONDITIONS), "missing decisions")
     if cost:
@@ -86,8 +86,8 @@ def evaluate(exe, seed, models, model, cost):
     return dict(audit=audit, parity=parity, **results)
 
 
-def validate(exe, logs, reviewer, previous, info):
-    splits = (*revert_data.FIT, *revert_data.TEST, *revert_data.RETEST, *FIT, *TEST, *RETEST)
+def validate(exe, logs, reviewer, previous, info, additional=()):
+    splits = (*revert_data.FIT, *revert_data.TEST, *revert_data.RETEST, *FIT, *TEST, *RETEST, *additional)
     pivot_evaluate.validate(exe, logs, reviewer["audit"], splits)
     for source, reader in ((previous, revert_data.population), (info, population)):
         for audit in source["audit"]:
