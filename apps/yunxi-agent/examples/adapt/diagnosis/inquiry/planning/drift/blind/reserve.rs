@@ -117,15 +117,28 @@ impl Curve {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Reserve {
+struct Archive {
     format: String,
     domain: String,
     dataset: String,
     source: String,
-    pub(super) lead: Lead,
+    lead: Lead,
     heads: Box<[Head<9, 8>; 3]>,
     standard: Curve,
     costly: Curve,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Policy {
+    heads: Box<[Head<9, 8>; 3]>,
+    standard: Curve,
+    costly: Curve,
+}
+
+pub(super) struct Reserve {
+    pub(super) lead: Lead,
+    policy: Policy,
 }
 
 impl Reserve {
@@ -140,7 +153,14 @@ impl Reserve {
         if checksum(raw) != digest.trim() {
             return Err("invalid horizon checksum".into());
         }
-        let model: Self = serde_json::from_slice(raw)?;
+        // Keep the original flat archive strict while allowing a new policy
+        // to price evidence using the very same frozen observer.
+        let model: Archive = serde_json::from_slice(raw)?;
+        let policy = Policy {
+            heads: model.heads,
+            standard: model.standard,
+            costly: model.costly,
+        };
         let source = include_str!("../../../../../../../../../training/inquiry/tempo/model.sha256");
         if model.format != "yunxi-horizon/1"
             || model.domain != "synthetic"
@@ -148,13 +168,35 @@ impl Reserve {
             || model.dataset.len() != 64
             || !model.dataset.bytes().all(|b| b.is_ascii_hexdigit())
             || !model.lead.valid()
-            || !model.heads.iter().all(Head::finite)
-            || !model.standard.valid(301)
-            || !model.costly.valid(241)
+            || !policy.valid()
         {
             return Err("invalid horizon model".into());
         }
-        Ok(model)
+        Ok(Self {
+            lead: model.lead,
+            policy,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn acquire(
+        &self,
+        context: &Context,
+        forecast: Forecast,
+        prices: Prices,
+        left: u32,
+        cash: &mut u16,
+        pacing: Pacing<'_>,
+        read: impl FnMut(usize) -> u8,
+    ) -> (Decision, u16) {
+        self.policy
+            .acquire(context, forecast, prices, left, cash, pacing, read)
+    }
+}
+
+impl Policy {
+    pub(super) fn valid(&self) -> bool {
+        self.heads.iter().all(Head::finite) && self.standard.valid(301) && self.costly.valid(241)
     }
 
     fn terms(&self, prices: Prices, left: u32, cash: u16, pacing: Pacing<'_>) -> (f64, u16) {
@@ -193,7 +235,12 @@ mod tests {
     fn recheck_changes_the_price_at_the_halfway_boundary_only() {
         let plan = Schedule::load().unwrap();
         let model = Reserve::load().unwrap();
-        let price = |left| model.terms(PRICES[2], left, 600, Pacing::Even(&plan)).1;
+        let price = |left| {
+            model
+                .policy
+                .terms(PRICES[2], left, 600, Pacing::Even(&plan))
+                .1
+        };
         assert_eq!(price(90), 70);
         assert_eq!(price(89), 57);
         assert_eq!(price(0), 0);
@@ -249,7 +296,11 @@ mod tests {
     #[test]
     fn calibration_scales_the_integer_premium_after_rounding() {
         let model = Reserve::load().unwrap();
-        let price = |left, cash, pct| model.terms(PRICES[2], left, cash, Pacing::Calibrated(pct));
+        let price = |left, cash, pct| {
+            model
+                .policy
+                .terms(PRICES[2], left, cash, Pacing::Calibrated(pct))
+        };
         // The control quotes 147. Scaling the unrounded curve would give 103.
         assert_eq!(price(179, 600, 70), (0.25, 102));
         assert_eq!(price(179, 600, 150), (0.25, 220));
@@ -260,7 +311,7 @@ mod tests {
     #[test]
     fn time_and_cash_change_only_the_dynamic_reserve() {
         let model = Reserve::load().unwrap();
-        let high = |left, cash, pacing| model.terms(PRICES[2], left, cash, pacing);
+        let high = |left, cash, pacing| model.policy.terms(PRICES[2], left, cash, pacing);
         // Independently calculated from the frozen practice demand distribution.
         assert_eq!(high(179, 600, Pacing::Dynamic), (0.25, 147));
         assert_eq!(high(179, 1200, Pacing::Dynamic), (0.25, 86));
@@ -270,11 +321,11 @@ mod tests {
         assert_eq!(high(179, 600, Pacing::Flat), (0.25, 65));
         assert_eq!(high(0, 1200, Pacing::Flat), (0.25, 65));
         assert_eq!(
-            model.terms(PRICES[0], 179, 600, Pacing::Dynamic),
+            model.policy.terms(PRICES[0], 179, 600, Pacing::Dynamic),
             (0.25, 531)
         );
         assert_eq!(
-            model.terms(PRICES[0], 89, 128, Pacing::Dynamic),
+            model.policy.terms(PRICES[0], 89, 128, Pacing::Dynamic),
             (0.25, 608)
         );
     }

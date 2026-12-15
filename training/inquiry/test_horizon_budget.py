@@ -111,7 +111,8 @@ class HorizonTests(unittest.TestCase):
         bids[:, 0, 0] = torch.arange(4)
         bids[:, 0, 3] = 1.
 
-        def trial(scores, hits, ids, reserve, condition):
+        def trial(scores, hits, ids, reserve, condition, *, count):
+            self.assertEqual(count, 256)
             self.assertEqual(ids[:, 0].tolist(), [128, 383])
             self.assertAlmostEqual(reserve[0], scores[0, 0, 0]-2)
             cases = []

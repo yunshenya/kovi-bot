@@ -8,6 +8,10 @@ ROOT = Path(__file__).resolve().parent / "horizon"
 RECEIPTS = {70101: 768, 70103: 768}
 FIT = {**RECEIPTS, 70111: 640, 70133: 384}
 TEST = (711041, 719061)
+WEIGHTS = (0, 25, 60, 100)
+SCALES = (25, 50, 75, 90, 100, 110, 125, 150, 175, 200, 250)
+FLAT = (0, 10, 20, 30, 40, 50, 65, 80, 100, 125, 150, 175, 200, 250, 300, 400, 500, 600, 800)
+DEMAND = 128
 STREAMS = 256
 NAMES = ("horizon", "fixed", "unpaced", "track", "budget", "tempo", "flat")
 

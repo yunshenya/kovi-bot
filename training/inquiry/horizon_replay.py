@@ -13,7 +13,7 @@ from audit import check
 from blind_data import CONDITIONS
 from blind_replay import premium
 from drift_replay import joined, verify_runs, weights
-from horizon_data import FIT, NAMES, ROOT, population
+from horizon_data import FIT, FLAT, NAMES, ROOT, SCALES, WEIGHTS, population
 from return_replay import compare
 from tempo_replay import schedule, verify_head
 
@@ -36,16 +36,32 @@ def load():
     for key, field in (("dynamic", "shift"), ("constant", "fixed")):
         picks[field] = min(grid[key], key=lambda r: r["objective"])[field]
     check(picks == grid["selected"] and all(lead[k] == v for k, v in picks.items()), "wrong lead setting")
-    for quote in ("costly", "standard"):
-        data, curve = info["calibration"][quote], model[quote]
-        for trial in data["trials"]:
-            score = sum(half["net"]+half["future"]*bonus for v in trial["cases"].values()
-                        for half, bonus in ((v["first"], 50), (v["late"], 100)))
+    validate_prices(model, info["calibration"], late_bonus=100)
+    return base, previous, old, model, (*logs, info)
+
+
+def validate_prices(model, calibration, *, late_bonus):
+    grid = [(w, i < len(SCALES), rate) for w in WEIGHTS for i, rate in enumerate((*SCALES, *FLAT))]
+    for quote, conditions in (("costly", {"costly", "larger"}), ("standard", {"standard"})):
+        data, curve = calibration[quote], model[quote]
+        for trial, params in zip(data["trials"], grid, strict=True):
+            cases = trial["cases"]
+            check((trial["weight"], trial["dynamic"], trial["rate"]) == params
+                  and type(trial["dynamic"]) is bool and cases.keys() == conditions, "wrong price trial")
+            score = 0
+            for case in cases.values():
+                check(case.keys() == {"first", "late"}, "missing price phase")
+                for phase, bonus in (("first", 50), ("late", late_bonus)):
+                    row = case[phase]
+                    check(row.keys() == {"net", "future", "spent", "paid"}
+                          and all(type(v) is int for v in row.values())
+                          and min(row["paid"], row["spent"]) >= 0, "invalid price ledger")
+                    score += row["net"]+bonus*row["future"]
             check(score == trial["score"], "invalid score")
         best = max((r for r in data["trials"] if r["dynamic"]), key=lambda r: r["score"])
         flat = max((r for r in data["trials"] if not r["dynamic"] and r["weight"] == best["weight"]),
                    key=lambda r: r["score"])
-        check(len(data["trials"]) == 120 and data["selected"] == best and flat == data["flat"]
+        check(data["selected"] == best and flat == data["flat"]
               and best["weight"] == curve["weight"] and best["rate"] == curve["scale"]
               and flat["rate"] == curve["flat"], "wrong spending grid")
         table = curve["table"]
@@ -53,7 +69,6 @@ def load():
         check(len(table) == 180 and not any(table[0]) and any(table[-1])
               and all(len(row) == width and not row[0] and all(type(v) is int and 0 <= v <= 4000 for v in row)
                       for row in table), "wrong horizon or cash range")
-    return base, previous, old, model, (*logs, info)
 
 
 def observer(name):

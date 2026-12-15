@@ -23,7 +23,7 @@ from trust_metrics import coverage, summarize
 from trust_replay import load, verify_stream
 
 
-def validate(exe, logs):
+def validate(exe, logs, additional=()):
     revise_evaluate.validate(exe, logs[:-1])
     seeds = {*drift_data.TEST, *return_data.TEST, *blind_data.TEST, *blind_data.RETEST,
              *balance_data.TEST, *tempo_data.TEST, *horizon_data.TEST, *switch_data.TEST,
@@ -31,7 +31,7 @@ def validate(exe, logs):
     for parent in logs[:-1]:
         audits = parent["audit"]
         seeds.update(a["seed"] for a in (audits if isinstance(audits, list) else [audits]))
-    fresh = (*FIT, *TEST, *COVERAGE)
+    fresh = (*FIT, *TEST, *COVERAGE, *additional)
     check(len(set(fresh)) == len(fresh) and not seeds.intersection(fresh), "overlapping trust populations")
     for audit in logs[-1]["audit"]:
         rows, actual = population(exe, audit["seed"], audit["streams"])

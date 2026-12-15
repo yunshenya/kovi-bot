@@ -50,15 +50,23 @@ def load():
     return *parents, model, (*logs, info)
 
 
+def forecasts(rows, base, previous, old, horizon, gate, revision, model):
+    state = tf.initial()
+    source = revise_replay.forecasts(rows, base, previous, old, horizon, gate, revision)
+    for r, (past, _, lead, belief, revised, seen, gap) in zip(rows, source, strict=True):
+        output = tf.predict(model, state, revised, belief, lead)
+        error = max(gap, compare(seen.pop("trust"), output))
+        yield past, lead, belief, revised, output, seen, error
+        state = tf.advance(model, state, revised, symbol(r))
+
+
 def verify_stream(rows, base, previous, old, horizon, gate, revision, model):
     accounts = switch_replay.accounts_for(NAMES)
-    state, error = tf.initial(), 0.
-    source = revise_replay.forecasts(rows, base, previous, old, horizon, gate, revision)
-    for i, (past, _, lead, belief, revised, seen, gap) in enumerate(source):
+    error = 0.
+    source = forecasts(rows, base, previous, old, horizon, gate, revision, model)
+    for i, (past, _, belief, revised, output, seen, gap) in enumerate(source):
         r = rows[i]
-        output = tf.predict(model, state, revised, belief, lead)
-        error = max(error, gap, compare(seen.pop("trust"), output), compare(seen, past))
-        state = tf.advance(model, state, revised, symbol(r))
+        error = max(error, gap, compare(seen, past))
         if r["passed"]:
             continue
         values = dict(trust=output["p"], belief=output["p"], eager=output["p"], cold=output["cold"],

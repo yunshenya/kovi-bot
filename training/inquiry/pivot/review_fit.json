@@ -1,0 +1,83 @@
+{
+  "audit": [
+    {
+      "events": 172800,
+      "failures": 101727,
+      "seed": 112101,
+      "sha256": "72756ee07b9e31e690a877fb05e9113b5f84e357ee409f152811cf195ba3f624",
+      "streams": 960
+    },
+    {
+      "events": 172800,
+      "failures": 102752,
+      "seed": 112103,
+      "sha256": "649258da91be67d2b510cecf869083a53fcd0e6126cfa8f5d62aab21a97712cb",
+      "streams": 960
+    }
+  ],
+  "disagreements": [
+    14965,
+    2730,
+    2765
+  ],
+  "grid": [
+    {
+      "accepted": 2353,
+      "gain": -208,
+      "threshold": -0.2
+    },
+    {
+      "accepted": 2003,
+      "gain": -128,
+      "threshold": -0.15
+    },
+    {
+      "accepted": 1583,
+      "gain": -83,
+      "threshold": -0.1
+    },
+    {
+      "accepted": 1157,
+      "gain": -11,
+      "threshold": -0.05
+    },
+    {
+      "accepted": 324,
+      "gain": 9,
+      "threshold": 0.0
+    },
+    {
+      "accepted": 153,
+      "gain": -3,
+      "threshold": 0.05
+    },
+    {
+      "accepted": 51,
+      "gain": -1,
+      "threshold": 0.1
+    },
+    {
+      "accepted": 21,
+      "gain": 0,
+      "threshold": 0.15
+    },
+    {
+      "accepted": 6,
+      "gain": -4,
+      "threshold": 0.2
+    }
+  ],
+  "model": "9b0a2e0175c9f0856eb57dd205e89ba96c8ca68cddfea47c629867d73494ef04",
+  "run": {
+    "epoch": 16,
+    "epochs": 23,
+    "seed": 59,
+    "validation": 0.8365006111676768
+  },
+  "splits": [
+    1408,
+    256,
+    256
+  ],
+  "torch": "2.14.0"
+}

@@ -23,19 +23,19 @@ def project(r):
                 to_id=r["to_id"], mix=r["mix"], snapshot=p)
 
 
-def exhaustion(streams, index, weights):
+def exhaustion(streams, index, weights, names=NAMES):
     """First failed task whose opening balance buys nothing. Censor at tick 180."""
-    first = np.full((len(streams), len(NAMES)), 180, dtype=int)
+    first = np.full((len(streams), len(names)), 180, dtype=int)
     for i, rows in enumerate(streams):
         for r in rows:
             if not r["passed"]:
                 run = r["runs"][index]
                 cheapest = min(run["prices"])
-                for j, name in enumerate(NAMES):
+                for j, name in enumerate(names):
                     if first[i, j] == 180 and run[name]["before"] < cheapest:
                         first[i, j] = r["tick"]
     totals = np.stack((first, first < 90, first < 180), axis=-1)
-    rates = paired_rates(NAMES, ("first", "early", "ever"), totals, np.ones(len(streams), int), weights)
+    rates = paired_rates(names, ("first", "early", "ever"), totals, np.ones(len(streams), int), weights)
     return dict(streams=len(streams), censored_at=180, **rates)
 
 
@@ -100,14 +100,14 @@ def responses(streams, truth, p, weights):
     return result
 
 
-def predictions(streams):
+def predictions(streams, project=project, names=TRACKERS):
     rows = [[project(r) for r in s] for s in streams]
-    p = np.array([[[r["snapshot"][k] for k in TRACKERS] for r in s] for s in rows])
+    p = np.array([[[r["snapshot"][k] for k in names] for r in s] for s in rows])
     truth = np.array([[r["to_id"] if r["mix"] >= .5 else r["from_id"] for r in s] for s in rows])
     return rows, p, truth
 
 
-def matched(p, truth, weights, sizes=(90, 120, 144, 180)):
+def matched(p, truth, weights, sizes=(90, 120, 144, 180), *, names=TRACKERS):
     """Offline selective risk. Each tracker gets the same quota on every stream."""
     confidence = p.max(-1)
     error = (p.argmax(-1) != truth[..., None]).astype(float)
@@ -122,7 +122,7 @@ def matched(p, truth, weights, sizes=(90, 120, 144, 180)):
         mass = conf[:, :k].sum(1)
         misses = wrong[:, :k].sum(1)
         block = dict(selected=k*len(p), policies={}, paired={})
-        for i, name in enumerate(TRACKERS):
+        for i, name in enumerate(names):
             block["policies"][name] = {}
             if i:
                 block["paired"][name] = {}
@@ -152,16 +152,21 @@ def beliefs(streams, ramp, weights):
                 responses=responses(streams, truth, p, weights))
 
 
+def budgets(streams, weights, names, contrast):
+    groups = {}
+    for phase, window in (("all", slice(None)), ("first", slice(90)), ("late", slice(90, None))):
+        labeled = [[dict(r, phase=phase) for r in s[window]] for s in streams]
+        groups[phase] = {k: decisions(labeled, phase, i, weights, names, contrast)
+                         for i, k in enumerate(CONDITIONS)}
+    resources = {k: accounting(streams, i, names, detailed=True) for i, k in enumerate(CONDITIONS)}
+    depleted = {k: exhaustion(streams, i, weights, names) for i, k in enumerate(CONDITIONS)}
+    return dict(groups=groups, resources=resources, exhaustion=depleted,
+                opportunities=opportunities(streams, weights, names))
+
+
 def summarize(streams):
     weights = draws([s[0]["stream"] for s in streams])
     mode, ramp = modes(streams, weights)
     forecasts = beliefs(streams, ramp, weights)
-    groups = {}
-    for phase, window in (("all", slice(None)), ("first", slice(90)), ("late", slice(90, None))):
-        labeled = [[dict(r, phase=phase) for r in s[window]] for s in streams]
-        groups[phase] = {k: decisions(labeled, phase, i, weights, NAMES, ("belief", "raw", "cold", "fixed"))
-                         for i, k in enumerate(CONDITIONS)}
-    resources = {k: accounting(streams, i, NAMES, detailed=True) for i, k in enumerate(CONDITIONS)}
-    depleted = {k: exhaustion(streams, i, weights) for i, k in enumerate(CONDITIONS)}
-    return dict(mode=mode, groups=groups, resources=resources, exhaustion=depleted,
-                opportunities=opportunities(streams, weights, NAMES), **forecasts)
+    spending = budgets(streams, weights, NAMES, ("belief", "raw", "cold", "fixed"))
+    return dict(mode=mode, **spending, **forecasts)

@@ -150,6 +150,8 @@ fn main() -> Result<()> {
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "pivot-review" => diagnosis::inquiry::drift::blind::review(&mut out, seed, blocks)?,
+        "pivot-test" => diagnosis::inquiry::drift::blind::pivot(&mut out, seed, blocks)?,
         "trust-test" => diagnosis::inquiry::drift::blind::trust(&mut out, seed, blocks)?,
         "revise-recheck" => {
             diagnosis::inquiry::drift::blind::revise_recheck(&mut out, seed, blocks)?
@@ -224,7 +226,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat|balance-test|tempo-fit|tempo-receipts|tempo-test|horizon-test|horizon-recheck|switch-test|revise-test|revise-recheck|trust-test".into(),
+                "expected fit|test|diagnose-fit|diagnose-test|inquire[-diverse]-fit|inquire[-diverse]-test|plan-fit|plan-practice|plan-test|plan-guard-test|drift-fit|drift-test|drift-review-fit|drift-review-test|return-fit|return-receipts|return-test|return-confirm|blind-fit|blind-receipts|blind-test|blind-repeat|balance-test|tempo-fit|tempo-receipts|tempo-test|horizon-test|horizon-recheck|switch-test|revise-test|revise-recheck|trust-test|pivot-test|pivot-review".into(),
             );
         }
     }

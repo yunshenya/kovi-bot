@@ -5,11 +5,8 @@ import numpy as np
 
 from audit import PRICES, check
 from blind_data import CONDITIONS
+from horizon_data import DEMAND, FLAT, SCALES, WEIGHTS
 
-WEIGHTS = (0, 25, 60, 100)
-SCALES = (25, 50, 75, 90, 100, 110, 125, 150, 175, 200, 250)
-FLAT = (0, 10, 20, 30, 40, 50, 65, 80, 100, 125, 150, 175, 200, 250, 300, 400, 500, 600, 800)
-DEMAND = 128
 VALID = 256
 TICKS = 180
 
@@ -129,7 +126,7 @@ def objective(cases):
                for case in cases.values() for half, row in case.items())
 
 
-def calibrate(values, hits, order):
+def calibrate(values, hits, order, *, count=VALID, score=objective):
     from tempo_train import utility
 
     demand = order[:, 0] < DEMAND
@@ -140,12 +137,12 @@ def calibrate(values, hits, order):
         for weight in WEIGHTS:
             scores = utility(values, weight).numpy()
             tables[weight] = table(scores[demand, 0], quote)
-            results = {key: simulate(scores[~demand], hits[~demand], order[~demand], tables[weight], key)
+            results = {key: simulate(scores[~demand], hits[~demand], order[~demand], tables[weight], key, count=count)
                        for key in conditions}
             for i, rate in enumerate((*SCALES, *FLAT)):
                 cases = {key: records[i] for key, records in results.items()}
                 trials.append(dict(weight=weight, dynamic=i < len(SCALES), rate=rate,
-                                   score=objective(cases), cases=cases))
+                                   score=score(cases), cases=cases))
         selected = max((r for r in trials if r["dynamic"]), key=lambda r: r["score"])
         w = selected["weight"]
         flat = max((r for r in trials if not r["dynamic"] and r["weight"] == w), key=lambda r: r["score"])
