@@ -1,0 +1,89 @@
+"""Reconstruct the switch gate and all six paid policies without PyTorch."""
+from pathlib import Path
+import sys
+
+from audit import check
+from blind_data import CONDITIONS
+from drift_replay import joined, verify_runs, weights
+import horizon_replay
+from return_replay import compare
+from switch_data import FIT, NAMES, ROOT, TRAIN, population
+import switch_filter as gate
+from tempo_filter import symbol
+from tempo_replay import verify_head
+
+
+def validate_grid(model, info):
+    grid = info["calibration"]
+    for trial, params in zip(grid["trials"], gate.GRID, strict=True):
+        views = trial["views"]
+        check(tuple(trial[k] for k in gate.PARAMETERS) == params and len(views) == 2
+              and trial["objective"] == sum(v["objective"] for v in views)/2, "invalid switch trial")
+    best = min(grid["trials"], key=lambda row: row["objective"])
+    check(grid["selected"] == {k: best[k] for k in gate.PARAMETERS}
+          and all(model[k] == best[k] for k in gate.PARAMETERS), "wrong switch setting")
+
+
+def load():
+    base, previous, old, horizon, logs = horizon_replay.load()
+    model, info = weights(ROOT, FIT)
+    check(gate.valid(model) and model["source"] == logs[-1]["model"]
+          and info["training"] == TRAIN and info["validation"] == sum(FIT.values())-TRAIN
+          and info["lookahead"] == 4, "wrong switch lineage")
+    validate_grid(model, info)
+    return base, previous, old, horizon, model, (*logs, info)
+
+
+def controls(old, horizon):
+    yield horizon, [(n, horizon, "horizon") for n in ("switch", "instant", "confirm", "horizon")]
+    yield old, [(n, old["tempo"], "tempo") for n in ("tempo", "transfer")]
+
+
+def verify_stream(rows, base, previous, old, horizon, model):
+    accounts = [dict.fromkeys(NAMES, limit) for _, limit in CONDITIONS.values()]
+    state = gate.initial()
+    error = 0.
+    source = horizon_replay.forecasts(rows, base, previous, old, horizon)
+    for i, (past, tempo, lead) in enumerate(source):
+        r = rows[i]
+        result = gate.predict(model, state, tempo, lead)
+        seen = dict(r["snapshot"])
+        error = max(error, compare(seen.pop("switch"), result), compare(seen.pop("horizon"), lead),
+                    compare(seen.pop("tempo"), tempo), compare(seen, past))
+        state = gate.advance(state, lead, result, symbol(r))
+        if r["passed"]:
+            continue
+        verify_runs(r, NAMES, [p for p, _ in CONDITIONS.values()])
+        values = dict(switch=result["p"], instant=result["instant"], confirm=result["confirm"],
+                      horizon=lead["p"], tempo=tempo["p"], transfer=result["p"])
+        r["states"] = {name: p+[v*v for v in p] for name, p in values.items()}
+        for run, wallet in zip(r["runs"], accounts, strict=True):
+            check(set(run) == {"prices", *NAMES}, "unexpected switch trial")
+            for name in NAMES:
+                c, prices, cash = run[name], run["prices"], wallet[name]
+                prior = name in ("tempo", "transfer")
+                rate = horizon_replay.reserve("tempo" if prior else "horizon",
+                                              old["tempo"] if prior else horizon, prices, 179-i, cash)
+                check(all(type(c[k]) is int for k in ("premium", "before", "after"))
+                      and c["premium"] == rate and c["before"] == cash, "wrong switch reserve or wallet")
+                wallet[name] -= sum(prices[k] for k in c["path"])
+                check(c["after"] == wallet[name] >= 0, "incorrect switch debit")
+    return error
+
+
+def main(exe):
+    base, previous, old, horizon, model, _ = load()
+    layers = [([joined(h) for h in net["heads"]], arms) for net, arms in controls(old, horizon)]
+    diagnostic = joined(base["cause"])
+    streams, _ = population(exe, 53, 4, held=True)
+    for rows in streams:
+        verify_stream(rows, base, previous, old, horizon, model)
+        for r in rows:
+            if not r["passed"]:
+                for heads, arms in layers:
+                    for name, policy, key in arms:
+                        verify_head(r, name, base, diagnostic, heads, policy, key)
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

@@ -1,0 +1,305 @@
+{
+  "populations": {
+    "811041": {
+      "abrupt": {
+        "changes": 1520,
+        "paired": {
+          "instant": {
+            "errors_after_first": {
+              "ci95": [
+                -0.062384818559142304,
+                0.04477588841048431
+              ],
+              "delta": -0.003947368421052699
+            },
+            "first": {
+              "ci95": [
+                0.057454703423207215,
+                0.14485035718153175
+              ],
+              "delta": 0.10131578947368425
+            },
+            "no_hit": {
+              "ci95": [
+                0.0,
+                0.0032832102192538633
+              ],
+              "delta": 0.0013157894736842094
+            },
+            "no_streak": {
+              "ci95": [
+                -0.012459220773632805,
+                -0.0013166124119686686
+              ],
+              "delta": -0.006578947368421052
+            },
+            "third": {
+              "ci95": [
+                -0.22334739037067006,
+                -0.10670464641832617
+              ],
+              "delta": -0.16052631578947363
+            }
+          }
+        },
+        "policies": {
+          "instant": {
+            "errors_after_first": 1.5032894736842106,
+            "errors_after_first_count": 2285,
+            "first": 2.150657894736842,
+            "first_count": 3269,
+            "no_hit": 0.015131578947368421,
+            "no_hit_count": 23,
+            "no_streak": 0.0506578947368421,
+            "no_streak_count": 77,
+            "third": 4.724342105263158,
+            "third_count": 7181
+          },
+          "switch": {
+            "errors_after_first": 1.499342105263158,
+            "errors_after_first_count": 2279,
+            "first": 2.2519736842105265,
+            "first_count": 3423,
+            "no_hit": 0.01644736842105263,
+            "no_hit_count": 25,
+            "no_streak": 0.04407894736842105,
+            "no_streak_count": 67,
+            "third": 4.563815789473685,
+            "third_count": 6937
+          }
+        }
+      },
+      "gradual": {
+        "changes": 212,
+        "paired": {
+          "instant": {
+            "errors_after_first": {
+              "ci95": [
+                -0.15966223883585876,
+                0.1628074686940966
+              ],
+              "delta": 0.0
+            },
+            "first": {
+              "ci95": [
+                -0.23048771121351766,
+                0.1191814764183184
+              ],
+              "delta": -0.04245283018867907
+            },
+            "no_hit": {
+              "ci95": [
+                0.0,
+                0.0
+              ],
+              "delta": 0.0
+            },
+            "no_streak": {
+              "ci95": [
+                -0.014020336975121759,
+                0.013639491242702249
+              ],
+              "delta": 0.0
+            },
+            "third": {
+              "ci95": [
+                -0.6055078175474868,
+                -0.19428988196369493
+              ],
+              "delta": -0.38207547169811384
+            }
+          }
+        },
+        "policies": {
+          "instant": {
+            "errors_after_first": 1.528301886792453,
+            "errors_after_first_count": 324,
+            "first": 2.561320754716981,
+            "first_count": 543,
+            "no_hit": 0.03773584905660377,
+            "no_hit_count": 8,
+            "no_streak": 0.08962264150943396,
+            "no_streak_count": 19,
+            "third": 5.518867924528302,
+            "third_count": 1170
+          },
+          "switch": {
+            "errors_after_first": 1.528301886792453,
+            "errors_after_first_count": 324,
+            "first": 2.518867924528302,
+            "first_count": 534,
+            "no_hit": 0.03773584905660377,
+            "no_hit_count": 8,
+            "no_streak": 0.08962264150943396,
+            "no_streak_count": 19,
+            "third": 5.136792452830188,
+            "third_count": 1089
+          }
+        }
+      },
+      "overrides": {
+        "hold": {
+          "lost": 768,
+          "neither": 138,
+          "won": 546
+        },
+        "replace": {
+          "lost": 18,
+          "neither": 9,
+          "won": 13
+        }
+      }
+    },
+    "819061": {
+      "abrupt": {
+        "changes": 1513,
+        "paired": {
+          "instant": {
+            "errors_after_first": {
+              "ci95": [
+                -0.03076221510294292,
+                0.07307640129016778
+              ],
+              "delta": 0.018506278916060825
+            },
+            "first": {
+              "ci95": [
+                0.07137541792057488,
+                0.14295318629305034
+              ],
+              "delta": 0.10641110376734986
+            },
+            "no_hit": {
+              "ci95": [
+                -0.0013098006377016973,
+                0.003970945954830141
+              ],
+              "delta": 0.0013218770654329151
+            },
+            "no_streak": {
+              "ci95": [
+                -0.010603048376408217,
+                -0.00199203187250996
+              ],
+              "delta": -0.0059484467944481215
+            },
+            "third": {
+              "ci95": [
+                -0.2582568215419878,
+                -0.15158662683823532
+              ],
+              "delta": -0.2009253139458025
+            }
+          }
+        },
+        "policies": {
+          "instant": {
+            "errors_after_first": 1.4818241903502973,
+            "errors_after_first_count": 2242,
+            "first": 2.0502313284864506,
+            "first_count": 3102,
+            "no_hit": 0.01982815598149372,
+            "no_hit_count": 30,
+            "no_streak": 0.044282881692002646,
+            "no_streak_count": 67,
+            "third": 4.575677461996034,
+            "third_count": 6923
+          },
+          "switch": {
+            "errors_after_first": 1.5003304692663582,
+            "errors_after_first_count": 2270,
+            "first": 2.1566424322538005,
+            "first_count": 3263,
+            "no_hit": 0.021150033046926635,
+            "no_hit_count": 32,
+            "no_streak": 0.038334434897554524,
+            "no_streak_count": 58,
+            "third": 4.374752148050232,
+            "third_count": 6619
+          }
+        }
+      },
+      "gradual": {
+        "changes": 203,
+        "paired": {
+          "instant": {
+            "errors_after_first": {
+              "ci95": [
+                -0.2488870408379928,
+                0.009665387894288146
+              ],
+              "delta": -0.11822660098522175
+            },
+            "first": {
+              "ci95": [
+                -0.04878646580583453,
+                0.1822885675267034
+              ],
+              "delta": 0.059113300492610765
+            },
+            "no_hit": {
+              "ci95": [
+                0.0,
+                0.0
+              ],
+              "delta": 0.0
+            },
+            "no_streak": {
+              "ci95": [
+                -0.02512562814070352,
+                0.0
+              ],
+              "delta": -0.009852216748768475
+            },
+            "third": {
+              "ci95": [
+                -0.4776281635301752,
+                -0.07173267326732678
+              ],
+              "delta": -0.26108374384236477
+            }
+          }
+        },
+        "policies": {
+          "instant": {
+            "errors_after_first": 1.8472906403940887,
+            "errors_after_first_count": 375,
+            "first": 2.3793103448275863,
+            "first_count": 483,
+            "no_hit": 0.03940886699507389,
+            "no_hit_count": 8,
+            "no_streak": 0.07881773399014778,
+            "no_streak_count": 16,
+            "third": 5.413793103448276,
+            "third_count": 1099
+          },
+          "switch": {
+            "errors_after_first": 1.729064039408867,
+            "errors_after_first_count": 351,
+            "first": 2.438423645320197,
+            "first_count": 495,
+            "no_hit": 0.03940886699507389,
+            "no_hit_count": 8,
+            "no_streak": 0.06896551724137931,
+            "no_streak_count": 14,
+            "third": 5.152709359605911,
+            "third_count": 1046
+          }
+        }
+      },
+      "overrides": {
+        "hold": {
+          "lost": 812,
+          "neither": 135,
+          "won": 573
+        },
+        "replace": {
+          "lost": 21,
+          "neither": 9,
+          "won": 7
+        }
+      }
+    }
+  },
+  "report": "c06abeb1c29d90fdab67751a6a9491aa618a46f58ddfb8c2b2ba714bd26a5fb0"
+}

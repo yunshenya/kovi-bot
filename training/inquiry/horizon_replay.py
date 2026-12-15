@@ -74,19 +74,24 @@ def reserve(name, policy, prices, left, cash, even=None):
     return plan["table"][left][cash//unit]*scale//100
 
 
+def forecasts(rows, base, previous, old, model):
+    lead = model["lead"]
+    state = lead_filter.initial(lead)
+    for r, (past, tempo) in zip(rows, tempo_replay.forecasts(rows, base, previous, old), strict=True):
+        new = lead_filter.predict(lead, state, tempo)
+        yield past, tempo, new
+        state = lead_filter.advance(lead, state, tempo, tempo_filter.symbol(r))
+
+
 def verify_stream(rows, base, previous, old, model, even=None):
     names = even_train.NAMES if even else NAMES
     conditions = [CONDITIONS["costly"]] if even else list(CONDITIONS.values())
     accounts = [dict.fromkeys(names, limit) for _, limit in conditions]
-    lead = model["lead"]
-    state = lead_filter.initial(lead)
     error = 0.
-    for i, (past, tempo) in enumerate(tempo_replay.forecasts(rows, base, previous, old)):
+    for i, (past, tempo, new) in enumerate(forecasts(rows, base, previous, old, model)):
         r = rows[i]
-        new = lead_filter.predict(lead, state, tempo)
         seen = dict(r["snapshot"])
         error = max(error, compare(seen.pop("tempo"), tempo), compare(seen.pop("horizon"), new), compare(seen, past))
-        state = lead_filter.advance(lead, state, tempo, tempo_filter.symbol(r))
         if r["passed"]:
             continue
         verify_runs(r, names, [p for p, _ in conditions])

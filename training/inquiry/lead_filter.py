@@ -23,7 +23,7 @@ FIXED = (.4, .6, .75, .85, .9, .95, 1.)
 TRAIN = 1280
 
 
-def valid(model):
+def valid_net(net, outputs):
     def vector(v, n):
         return (isinstance(v, list) and len(v) == n
                 and all(type(x) is float and math.isfinite(x) for x in v))
@@ -33,11 +33,15 @@ def valid(model):
                 and isinstance(v["weight"], list) and len(v["weight"]) == n
                 and all(vector(row, 32) for row in v["weight"]))
 
+    return (isinstance(net, dict) and set(net) == {"hidden", "output"}
+            and layer(net["hidden"], 32) and layer(net["output"], outputs))
+
+
+def valid(model):
     grid = dict(jump=JUMP, ramp=RAMP, shift=SHIFTS, fixed=FIXED)
     return (isinstance(model, dict) and set(model) == {*grid, "net"}
             and all(type(model[k]) is float and model[k] in values for k, values in grid.items())
-            and isinstance(model["net"], dict) and set(model["net"]) == {"hidden", "output"}
-            and layer(model["net"]["hidden"], 32) and layer(model["net"]["output"], 7))
+            and valid_net(model["net"], 7))
 
 
 def initial(model):
