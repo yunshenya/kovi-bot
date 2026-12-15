@@ -2,6 +2,7 @@
 //! to message windows, candidate routes or paired counterfactual outcomes.
 pub mod adaptation;
 mod arrivals;
+pub mod diagnosis;
 mod practice;
 pub mod recall;
 mod routes;

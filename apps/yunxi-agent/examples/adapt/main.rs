@@ -1,5 +1,6 @@
 //! Offline T25 / T29 study. Labels enter the recorder only after acting.
 mod belief;
+mod diagnosis;
 mod inference;
 mod policy;
 mod tracking;
@@ -141,14 +142,18 @@ fn evaluate(id: u64, split: &'static str, w: &World, model: &Model) -> Evaluatio
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().ok_or("expected fit|test")?;
+    let mode = args
+        .next()
+        .ok_or("expected fit|test|diagnose-fit|diagnose-test")?;
     let seed = args.next().ok_or("missing seed")?.parse()?;
     let blocks = args.next().ok_or("missing blocks")?.parse()?;
     if !(1..=1000).contains(&blocks) || args.next().is_some() {
-        return Err("expected fit|test SEED BLOCKS (1..1000)".into());
+        return Err("expected MODE SEED BLOCKS (1..1000)".into());
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode.as_str() {
+        "diagnose-fit" => diagnosis::generate(&mut out, seed, blocks)?,
+        "diagnose-test" => diagnosis::evaluate(&mut out, seed, blocks)?,
         "fit" => {
             for (id, split, w) in trials(seed, blocks, false) {
                 let (_, trace) = rollout(&w, &Agent::baseline(), w.archive(), false);
@@ -163,7 +168,7 @@ fn main() -> Result<()> {
                 writeln!(out)?;
             }
         }
-        _ => return Err("expected fit|test".into()),
+        _ => return Err("expected fit|test|diagnose-fit|diagnose-test".into()),
     }
     out.flush()?;
     Ok(())

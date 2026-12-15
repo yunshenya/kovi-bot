@@ -59,7 +59,7 @@ impl Initial {
         }
     }
 
-    fn probe(&self) -> Option<Probe> {
+    pub(super) fn probe(&self) -> Option<Probe> {
         match self.review {
             0 => None,
             1 => Some(Probe::Sense),

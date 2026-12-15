@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! A single diagnostic decision between two stretches of ordinary operation.
+//! Pre-draw all disturbances so interventions cannot resample a hard world.
+
+use super::{
+    Draw,
+    adaptation::{Outcome, SENSE_QUALITY, Signal},
+    partition,
+};
+
+pub const PAST: usize = 6;
+pub const FUTURE: usize = 4;
+const STEPS: usize = PAST + 1 + FUTURE;
+const LAMPS: [u8; 4] = [0, 1, 2, 3];
+
+struct Frame {
+    target: u8,
+    raw: Signal,
+    stuck: Option<u8>,
+    secondary: u8,
+    reread: u8,
+}
+
+pub struct World {
+    gap: usize,
+    family: &'static str,
+    original: [u8; 4],
+    current: [u8; 4],
+    frames: [Frame; STEPS],
+    repeats: [u8; 2],
+}
+
+fn other(rng: &mut Draw, value: u8) -> u8 {
+    (value + 1 + rng.index(3) as u8) % 4
+}
+
+fn reading(rng: &mut Draw, target: u8, quality: f64) -> u8 {
+    if rng.chance(quality) {
+        target
+    } else {
+        other(rng, target)
+    }
+}
+
+fn permutation(rng: &mut Draw) -> [u8; 4] {
+    let mut values = LAMPS;
+    for i in (1..values.len()).rev() {
+        values.swap(i, rng.index(i + 1));
+    }
+    values
+}
+
+impl World {
+    pub fn new(id: u64, shift: bool) -> Self {
+        let mut seeds = Draw(id ^ 0x43db_86f1_e26e_3ac5);
+        let mut targets = Draw(seeds.next());
+        let mut primary = Draw(seeds.next());
+        let mut secondary = Draw(seeds.next());
+        let mut device = Draw(seeds.next());
+        let mut fault = Draw(seeds.next());
+        let mut extra = Draw(seeds.next());
+        let family = if shift {
+            ["intermittent", "cycle", "combined"][fault.index(3)]
+        } else {
+            match fault.index(20) {
+                0..=7 => "normal",
+                8..=12 => "jam",
+                13..=17 => "swap",
+                _ => "both",
+            }
+        };
+        let jam = matches!(family, "jam" | "both" | "intermittent" | "combined");
+        let original = permutation(&mut device);
+        let mut current = original;
+        let [a, b, c, _] = permutation(&mut device).map(usize::from);
+        match family {
+            "swap" | "both" => current.swap(a, b),
+            "cycle" | "combined" => {
+                current.swap(a, b);
+                current.swap(b, c);
+            }
+            _ => {}
+        }
+
+        let mut target = targets.index(4) as u8;
+        let prior_change = targets.chance(0.5).then(|| 1 + targets.index(PAST - 1));
+        let last = PAST + 2 + fault.index(3);
+        // A held reading does not track the changing target. A later target
+        // can therefore coincide with the stuck value by chance.
+        let gap = PAST + 1 + fault.index(last - PAST);
+        let mut held = None;
+        let frames = std::array::from_fn(|t| {
+            let change = match t.cmp(&PAST) {
+                std::cmp::Ordering::Less => prior_change == Some(t),
+                std::cmp::Ordering::Equal => targets.chance(0.4),
+                std::cmp::Ordering::Greater => targets.chance(if shift { 0.5 } else { 0.3 }),
+            };
+            if change {
+                target = other(&mut targets, target);
+            }
+            let quality = [0.65, 0.9][primary.index(2)];
+            let raw = Signal {
+                value: reading(&mut primary, target, quality),
+                quality,
+            };
+            if t == PAST && jam {
+                held = Some(other(&mut fault, target));
+            }
+            let stuck = held.filter(|_| t <= last && !(shift && t == gap));
+            Frame {
+                target,
+                raw,
+                stuck,
+                secondary: reading(&mut secondary, target, SENSE_QUALITY),
+                reread: reading(&mut extra, target, quality),
+            }
+        });
+        let incident = &frames[PAST];
+        let repeats = std::array::from_fn(|_| {
+            let value = reading(&mut primary, incident.target, incident.raw.quality);
+            match incident.stuck {
+                Some(stuck) if !shift || fault.chance(0.5) => stuck,
+                _ => value,
+            }
+        });
+        Self {
+            gap: if seeds.chance(0.35) { 12 } else { 0 },
+            family,
+            original,
+            current,
+            frames,
+            repeats,
+        }
+    }
+
+    /// Evaluation stratum only. Attribution is scored by replaying actions.
+    pub fn family(&self) -> &'static str {
+        self.family
+    }
+
+    /// Additional ticks with no observation between warm-up and the incident.
+    pub fn gap(&self) -> usize {
+        self.gap
+    }
+
+    pub fn original(&self) -> [u8; 4] {
+        self.original
+    }
+
+    /// Intervention bits are local to the incident. Bit 1 repairs the raw
+    /// measurement, while bit 2 removes only the overriding sensor fault.
+    pub fn observe(&self, t: usize, repair: u8) -> Signal {
+        let frame = &self.frames[t];
+        let mut signal = frame.raw;
+        if t == PAST && repair & 1 != 0 {
+            signal.value = frame.target;
+        }
+        if let Some(stuck) = frame.stuck
+            && !(t == PAST && repair & 2 != 0)
+        {
+            signal.value = stuck;
+        }
+        signal
+    }
+
+    /// Bit 4 restores only the wiring for this execution. The policy owns bit 8.
+    pub fn execute(&self, t: usize, action: u8, repair: u8) -> Outcome {
+        let relay = if t == PAST && repair & 4 != 0 {
+            self.original[usize::from(action)]
+        } else {
+            self.test(t, action)
+        };
+        Outcome {
+            relay,
+            passed: relay == self.frames[t].target,
+        }
+    }
+
+    pub fn repeats(&self) -> [u8; 2] {
+        self.repeats
+    }
+
+    pub fn reread(&self, t: usize) -> u8 {
+        if t == PAST {
+            return self.repeats[0];
+        }
+        let f = &self.frames[t];
+        f.stuck.unwrap_or(f.reread)
+    }
+
+    pub fn secondary(&self, t: usize) -> u8 {
+        self.frames[t].secondary
+    }
+
+    pub fn test(&self, t: usize, action: u8) -> u8 {
+        self.wiring(t)[usize::from(action)]
+    }
+
+    fn wiring(&self, t: usize) -> [u8; 4] {
+        if t < PAST {
+            self.original
+        } else {
+            self.current
+        }
+    }
+
+    /// For the scorer only, never included in sensor readings.
+    pub fn truth(&self, t: usize) -> (u8, [u8; 4]) {
+        (self.frames[t].target, self.wiring(t))
+    }
+}
+
+pub fn trials(
+    seed: u32,
+    blocks: u32,
+    held_out: bool,
+) -> impl Iterator<Item = (u64, &'static str, World)> {
+    (0..23 * u64::from(blocks))
+        .filter(move |i| matches!(partition(*i), "test" | "shift") == held_out)
+        .map(move |i| {
+            let id = (u64::from(seed) << 32) | i;
+            let split = partition(i);
+            (id, split, World::new(id, split == "shift"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn near(hit: u32, total: u32, rate: f64) {
+        assert!((f64::from(hit) / f64::from(total) - rate).abs() < 0.04);
+    }
+
+    #[test]
+    fn split_whole_worlds_without_changing_history_or_announcing_switches() {
+        let mut seen = BTreeSet::new();
+        let mut groups = BTreeMap::<_, [u32; 3]>::new();
+        for held in [false, true] {
+            for (id, split, world) in trials(37, 384, held) {
+                assert!(seen.insert(id));
+                assert_eq!(id >> 32, 37);
+                assert_eq!(held, matches!(split, "test" | "shift"));
+                let shift = split == "shift";
+                let family = world.family();
+                assert_eq!(
+                    shift,
+                    matches!(family, "intermittent" | "cycle" | "combined")
+                );
+                let paired = World::new(id, !shift);
+                for t in 0..PAST {
+                    assert_eq!(world.truth(t), paired.truth(t));
+                    assert_eq!(world.observe(t, 0), paired.observe(t, 0));
+                }
+                let row = groups.entry(family).or_default();
+                row[0] += 1;
+                for t in PAST..STEPS {
+                    row[1 + usize::from(t > PAST)] +=
+                        u32::from(world.truth(t).0 != world.truth(t - 1).0);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 384 * 23);
+        for (family, rate) in [
+            ("normal", 0.4),
+            ("jam", 0.25),
+            ("swap", 0.25),
+            ("both", 0.1),
+            ("intermittent", 1. / 3.),
+            ("cycle", 1. / 3.),
+            ("combined", 1. / 3.),
+        ] {
+            let [n, incident, future] = groups[family];
+            let shift = matches!(family, "intermittent" | "cycle" | "combined");
+            near(n, 384 * if shift { 3 } else { 20 }, rate);
+            near(incident, n, 0.4);
+            near(future, n * FUTURE as u32, if shift { 0.5 } else { 0.3 });
+        }
+    }
+
+    #[test]
+    fn raw_noise_and_stuck_sensor_are_separate_local_interventions() {
+        let mut exposed_error = false;
+        for id in 0..256 {
+            let w = World::new(id, id % 2 == 1);
+            for (t, frame) in w.frames.iter().enumerate() {
+                let actual = w.observe(t, 0);
+                if t != PAST {
+                    assert_eq!(actual, w.observe(t, 15));
+                    continue;
+                }
+                assert_eq!(actual, w.observe(t, 12));
+                assert_eq!(w.observe(t, 2), frame.raw);
+                assert_eq!(w.observe(t, 3).value, frame.target);
+                if matches!(w.family(), "jam" | "both" | "intermittent" | "combined") {
+                    assert_ne!(actual.value, frame.target);
+                    assert_eq!(w.observe(t, 1), actual);
+                    exposed_error |= frame.raw.value != frame.target;
+                } else {
+                    assert_eq!(actual, frame.raw);
+                    assert_eq!(w.observe(t, 1).value, frame.target);
+                }
+            }
+        }
+        assert!(exposed_error);
+    }
+
+    #[test]
+    fn hardware_diagnosis_preserves_the_factual_device_after_replay() {
+        for id in 0..128 {
+            let w = World::new(id, id % 2 == 1);
+            let changed = match w.family() {
+                "swap" | "both" => 2,
+                "cycle" | "combined" => 3,
+                _ => 0,
+            };
+            let initial = w.original();
+            let installed = w.truth(PAST).1;
+            assert_eq!(
+                initial
+                    .iter()
+                    .zip(installed)
+                    .filter(|(a, b)| **a != *b)
+                    .count(),
+                changed
+            );
+            for t in 0..STEPS {
+                let (target, map) = w.truth(t);
+                assert_eq!(map, if t < PAST { initial } else { installed });
+                let mut sorted = map;
+                sorted.sort();
+                assert_eq!(sorted, LAMPS);
+                for action in LAMPS {
+                    let a = usize::from(action);
+                    for repair in [0, 4, 11, 15] {
+                        let relay = if t == PAST && repair & 4 != 0 {
+                            initial[a]
+                        } else {
+                            map[a]
+                        };
+                        assert_eq!(
+                            w.execute(t, action, repair),
+                            Outcome {
+                                relay,
+                                passed: relay == target
+                            }
+                        );
+                        assert_eq!(w.test(t, action), map[a]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_reads_share_the_fault_but_not_independent_measurement_noise() {
+        let mut partial = false;
+        let mut independent = [0_u32; 3];
+        let mut backup_hits = 0;
+        let mut lengths = BTreeSet::new();
+        for id in 0..1024 {
+            let w = World::new(id, id % 2 == 1);
+            let first = w.observe(PAST, 0).value;
+            assert_eq!(w.reread(PAST), w.repeats()[0]);
+            let jammed = w.frames.iter().filter(|r| r.stuck.is_some()).count();
+            match w.family() {
+                "jam" | "both" => {
+                    lengths.insert(jammed);
+                    assert_eq!(w.repeats(), [first; 2]);
+                }
+                "intermittent" | "combined" => {
+                    assert!((2..=4).contains(&jammed));
+                    partial |= w.repeats().contains(&first) && w.repeats()[0] != w.repeats()[1];
+                }
+                _ => assert_eq!(jammed, 0),
+            }
+            for (t, frame) in w.frames.iter().enumerate() {
+                backup_hits += u32::from(w.secondary(t) == frame.target);
+                if frame.stuck.is_some() && t != PAST {
+                    assert_eq!(w.reread(t), first);
+                    assert_eq!(w.observe(t, 0).value, first);
+                } else if frame.stuck.is_none() {
+                    independent[0] += 1;
+                    independent[1] += u32::from(w.reread(t) == frame.target);
+                    independent[2] += u32::from(w.reread(t) == w.observe(t, 0).value);
+                }
+            }
+        }
+        assert!(partial);
+        assert_eq!(lengths, BTreeSet::from([3, 4, 5]));
+        near(backup_hits, 1024 * STEPS as u32, 0.94);
+        near(independent[1], independent[0], 0.775);
+        // Mean of q² + (1−q)² / 3 over the two instrument qualities.
+        near(independent[2], independent[0], 0.6383333333333333);
+    }
+}

@@ -10,7 +10,7 @@ use yunxi_lab::study::adaptation::Signal;
     deny_unknown_fields,
     bound(deserialize = "[[f64; I]; O]: Deserialize<'de>, [f64; O]: Deserialize<'de>")
 )]
-struct Linear<const I: usize, const O: usize> {
+pub(super) struct Linear<const I: usize, const O: usize> {
     weight: [[f64; I]; O],
     bias: [f64; O],
 }
@@ -20,10 +20,10 @@ fn dot<const N: usize>(x: &[f64; N], y: &[f64; N]) -> f64 {
 }
 
 impl<const I: usize, const O: usize> Linear<I, O> {
-    fn eval(&self, x: &[f64; I]) -> [f64; O] {
+    pub(super) fn eval(&self, x: &[f64; I]) -> [f64; O] {
         from_fn(|i| dot(&self.weight[i], x) + self.bias[i])
     }
-    fn finite(&self) -> bool {
+    pub(super) fn finite(&self) -> bool {
         self.weight
             .iter()
             .flatten()

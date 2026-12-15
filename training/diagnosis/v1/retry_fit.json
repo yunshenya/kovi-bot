@@ -1,0 +1,151 @@
+{
+  "audit": {
+    "blocks": 1000,
+    "failed": {
+      "calibration": {
+        "masks": {
+          "1": 80,
+          "2": 159,
+          "3": 60,
+          "4": 195,
+          "5": 14,
+          "6": 20,
+          "7": 2,
+          "8": 197,
+          "9": 56,
+          "10": 129,
+          "11": 39,
+          "12": 51,
+          "13": 7,
+          "14": 8,
+          "15": 1
+        },
+        "worlds": 1018
+      },
+      "train": {
+        "masks": {
+          "1": 530,
+          "2": 979,
+          "3": 330,
+          "4": 1096,
+          "5": 81,
+          "6": 119,
+          "7": 25,
+          "8": 1281,
+          "9": 345,
+          "10": 693,
+          "11": 207,
+          "12": 299,
+          "13": 53,
+          "14": 54,
+          "15": 13
+        },
+        "worlds": 6105
+      },
+      "validation": {
+        "masks": {
+          "1": 118,
+          "2": 274,
+          "3": 54,
+          "4": 305,
+          "5": 20,
+          "6": 24,
+          "7": 6,
+          "8": 338,
+          "9": 105,
+          "10": 172,
+          "11": 48,
+          "12": 81,
+          "13": 8,
+          "14": 13,
+          "15": 5
+        },
+        "worlds": 1571
+      }
+    },
+    "seed": 508,
+    "sha256": "c79ad3158dd7f5b1961180eb29b31f6ae15d9d26996bd8ebaf70d5cbd913f110",
+    "worlds": 17000
+  },
+  "batch_size": 128,
+  "clip": 1.0,
+  "lr": 0.005,
+  "max_epochs": 60,
+  "model": "07ec228e69571e28cade6f400e7bd677d1e7e1464a5a7f2ff9125290ea286fba",
+  "optimizer": "AdamW",
+  "parameters": {
+    "diagnosis": 804,
+    "direct": 837
+  },
+  "patience": 8,
+  "runs": {
+    "diagnosis": [
+      {
+        "best_epoch": 59,
+        "epochs": 60,
+        "seed": 17,
+        "validation": 0.2436099320074724
+      },
+      {
+        "best_epoch": 44,
+        "epochs": 52,
+        "seed": 43,
+        "validation": 0.2443164750027333
+      },
+      {
+        "best_epoch": 56,
+        "epochs": 60,
+        "seed": 97,
+        "validation": 0.24385574543554012
+      }
+    ],
+    "direct": [
+      {
+        "best_epoch": 50,
+        "epochs": 58,
+        "seed": 17,
+        "validation": 0.17753629978284058
+      },
+      {
+        "best_epoch": 36,
+        "epochs": 44,
+        "seed": 43,
+        "validation": 0.17910734753889274
+      },
+      {
+        "best_epoch": 52,
+        "epochs": 60,
+        "seed": 97,
+        "validation": 0.1773224131984753
+      }
+    ]
+  },
+  "selected": {
+    "diagnosis": {
+      "best_epoch": 59,
+      "epochs": 60,
+      "seed": 17,
+      "validation": 0.2436099320074724
+    },
+    "direct": {
+      "best_epoch": 52,
+      "epochs": 60,
+      "seed": 97,
+      "validation": 0.1773224131984753
+    }
+  },
+  "temperature": [
+    1.05,
+    1.3,
+    1.0,
+    1.1
+  ],
+  "thresholds": [
+    0.35,
+    0.35,
+    0.3,
+    0.3
+  ],
+  "torch": "2.14.0",
+  "weight_decay": 0.001
+}
