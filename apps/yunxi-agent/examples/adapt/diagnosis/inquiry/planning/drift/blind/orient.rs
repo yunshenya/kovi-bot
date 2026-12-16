@@ -188,6 +188,28 @@ impl Policy {
 }
 
 impl Model {
+    pub(super) fn alert(
+        &self,
+        x: &[f64; 32],
+        h: &[f64; 17],
+        prices: Prices,
+        cash: u16,
+        flip: bool,
+    ) -> Option<usize> {
+        let logits = opportunity::values(&self.priority.heads, x, h);
+        self.priority.first(
+            logits,
+            prices,
+            cash,
+            if flip { Mode::Flipped } else { Mode::Selective },
+        )
+    }
+
+    pub(super) fn follow(&self, x: &[f64; 32], h: &[f64; 17], boost: f64) -> [f64; 3] {
+        let y = opportunity::values(&self.policy.after, x, h);
+        from_fn(|j| y[j] + 0.25 * y[3 + j] + boost * rare(y[6 + j], y[9 + j]))
+    }
+
     pub(super) fn load() -> Result<Self> {
         let policy = Policy::decode(
             include_bytes!("../../../../../../../../../training/inquiry/orient/model.json"),
@@ -253,8 +275,7 @@ impl Model {
             let after = |value| {
                 let mut prefix = [None; 3];
                 prefix[i] = Some(value);
-                let y = opportunity::values(&self.policy.after, &context.features(prefix), &h);
-                from_fn::<_, 3, _>(|j| y[j] + 0.25 * y[3 + j] + boost * rare(y[6 + j], y[9 + j]))
+                self.follow(&context.features(prefix), &h, boost)
             };
             let locked = match mode {
                 Mode::Single => Some(None),

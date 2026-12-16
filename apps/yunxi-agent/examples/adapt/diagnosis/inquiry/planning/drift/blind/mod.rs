@@ -80,6 +80,8 @@ mod gate;
 mod horizon;
 mod joint;
 mod joint_trial;
+mod launch;
+mod launch_trial;
 mod lead;
 mod observer;
 mod opportunity;
@@ -202,6 +204,7 @@ enum Comparison {
     Realize(realize_trial::Run),
     Sequence(sequence_trial::Run),
     Pathway(pathway_trial::Run),
+    Launch(launch_trial::Run),
     Orient(orient_trial::Run),
 }
 
@@ -267,6 +270,7 @@ enum Inquiry<'a> {
     Realize(&'a realize_trial::Models, realize::Mode),
     Sequence(&'a sequence_trial::Models, sequence::Mode),
     Pathway(&'a pathway::Model, &'a scarcity::Model, pathway::Mode),
+    Launch(&'a launch_trial::Models, launch::Mode),
     Orient(
         &'a orient::Model,
         &'a scarcity::Model,
@@ -434,6 +438,9 @@ impl Study {
                 (&models.prior.scarcity, &models.prior.outlook, mode),
                 read,
             ),
+            Inquiry::Launch(models, mode) => models
+                .policy
+                .acquire(context, forecast, prices, left, cash, models, mode, read),
             Inquiry::Orient(model, base, observer, mode) => model.acquire(
                 context,
                 forecast,
@@ -536,6 +543,7 @@ enum Experiment<'a> {
     Realize(&'a realize_trial::Models),
     Sequence(&'a sequence_trial::Models),
     Pathway(&'a pathway_trial::Models),
+    Launch(&'a launch_trial::Models),
     Orient(&'a orient_trial::Models),
 }
 
@@ -739,6 +747,15 @@ pub(crate) fn pathway(out: &mut impl Write, seed: u32, streams: u32) -> Result<(
         seed,
         streams,
         Experiment::Pathway(&pathway_trial::Models::load()?),
+    )
+}
+
+pub(crate) fn launch(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    experiment(
+        out,
+        seed,
+        streams,
+        Experiment::Launch(&launch_trial::Models::load()?),
     )
 }
 
@@ -970,6 +987,10 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                     Experiment::Pathway(models) => Comparison::Pathway(
                                         f.pathway(&study, a, &failure, next, models),
                                     ),
+                                    Experiment::Launch(models) => Comparison::Launch(
+                                        f.launch(&study, a, &failure, next, models),
+                                    ),
+
                                     Experiment::Orient(models) => Comparison::Orient(
                                         f.orient(&study, a, &failure, next, models),
                                     ),

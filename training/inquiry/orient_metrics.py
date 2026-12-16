@@ -15,8 +15,8 @@ FIELDS = pathway.FIELDS + ("rare_offered", "rare_affordable", "rare_realized",
 ADDITIONAL = (("selective", "flipped"),)
 
 
-def classify(run, hits, branches):
-    records, _ = sequence.classify(run, hits, branches, NAMES, pathway.stages)
+def classify(run, hits, branches, names=NAMES):
+    records, _ = sequence.classify(run, hits, branches, names, pathway.stages)
     # The benchmark and opportunity set are independent of the account.
     # Several profitable pairs on one device still offer just one opportunity.
     prices = run["prices"]
@@ -29,7 +29,7 @@ def classify(run, hits, branches):
             pairs[end] = cost
     minimum = min(pairs.values(), default=None)
     result = []
-    for name, record in zip(NAMES, records, strict=True):
+    for name, record in zip(names, records, strict=True):
         choice = run[name]
         affordable = minimum is not None and minimum <= choice["before"]
         realized = mask(choice["path"]) in pairs

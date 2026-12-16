@@ -1,0 +1,268 @@
+{
+  "bootstrap": {
+    "draws": 1000,
+    "seed": 20261215,
+    "stratified": true,
+    "unit": "stream"
+  },
+  "model": "e97782876b9ccaa9d508c0026d20d150176d768afe9d29c1ed84f192c8501e04",
+  "populations": {
+    "2111041": {
+      "affordable": {
+        "actual_probability": 0.2991762290767449,
+        "brier": 0.14958106764385512,
+        "count": 75992,
+        "downside": 0.41649055163701443,
+        "extra": 0.06621486472260237,
+        "extra_mse": 0.2898285507949237,
+        "loss": 0.5942871359633476,
+        "net": -0.19455666385935363,
+        "net_mse": 0.6292104284602532,
+        "predicted_downside": 0.4637202739308928,
+        "predicted_extra": 0.04469059594079126,
+        "predicted_loss": 0.6039702174770296,
+        "predicted_net": -0.258339828430616,
+        "predicted_probability": 0.24178782961278375,
+        "predicted_win": 0.7942748393282715,
+        "versus_optimistic_mse": {
+          "ci95": [
+            -0.0328668122132865,
+            -0.025257017684893104
+          ],
+          "delta": -0.02911168856422084
+        },
+        "versus_solo_mse": {
+          "ci95": [
+            -0.026628920789716785,
+            -0.019227482884601677
+          ],
+          "delta": -0.02306464613518678
+        },
+        "win": 0.741816582361997,
+        "wins": 22735,
+        "zero_extra_mse": 0.30880632171807565
+      },
+      "alerts": {
+        "affordable": 104,
+        "passed": 0
+      },
+      "audit": {
+        "events": 46080,
+        "failures": 27285,
+        "seed": 2111041,
+        "sha256": "2db2552c32dda82603a24f8cd228a22fd3f15df0a2161dbc24b5ebb0639dab1c",
+        "streams": 256
+      },
+      "continued": {
+        "actual_probability": 0.625,
+        "brier": 0.2350379458199966,
+        "count": 136,
+        "downside": 0.3691176470588235,
+        "extra": 0.6003676470588236,
+        "extra_mse": 1.6346067050427668,
+        "loss": 0.9843137254901961,
+        "net": 0.39889705882352944,
+        "net_mse": 1.8090952654547399,
+        "predicted_downside": 0.2720510311607177,
+        "predicted_extra": 0.5368243429913774,
+        "predicted_loss": 0.7913190942396664,
+        "predicted_net": 0.4755349506407962,
+        "predicted_probability": 0.6561668751891735,
+        "predicted_win": 1.1633039526244464,
+        "versus_optimistic_mse": {
+          "ci95": [
+            -0.10006078194092875,
+            0.01758161534480417
+          ],
+          "delta": -0.039907244378505353
+        },
+        "versus_solo_mse": {
+          "ci95": [
+            -0.7981591656346486,
+            -0.24206993807915292
+          ],
+          "delta": -0.5264551043117244
+        },
+        "win": 1.2288235294117653,
+        "wins": 85,
+        "zero_extra_mse": 2.1505698529411763
+      },
+      "launched": {
+        "actual_probability": 0.6428098078197482,
+        "brier": 0.22669401424587865,
+        "count": 1509,
+        "downside": 0.3069582504970179,
+        "extra": 0.05410868124585819,
+        "extra_mse": 0.15307901301856347,
+        "loss": 0.8593692022263452,
+        "net": 0.4899602385685884,
+        "net_mse": 1.5970632340369642,
+        "predicted_downside": 0.2741799062644859,
+        "predicted_extra": 0.024594842926828512,
+        "predicted_loss": 0.8202928049478319,
+        "predicted_net": 0.5608655419669909,
+        "predicted_probability": 0.6664002303685358,
+        "predicted_win": 1.2603856074771265,
+        "versus_optimistic_mse": {
+          "ci95": [
+            -0.0558643367277954,
+            -0.02140127884480143
+          ],
+          "delta": -0.03810777421431484
+        },
+        "versus_solo_mse": {
+          "ci95": [
+            -0.07342863311761784,
+            -0.021229192516647146
+          ],
+          "delta": -0.04776050627449587
+        },
+        "win": 1.239742268041237,
+        "wins": 970,
+        "zero_extra_mse": 0.19382206759443346
+      },
+      "missed_gate": {
+        "all_reachable_nonpositive": 68,
+        "any_reachable_positive": 1
+      },
+      "necessary": {
+        "affordable": 109,
+        "completed": 0,
+        "missed_at_gate": 69,
+        "one_way": 53,
+        "reachable": 73
+      }
+    },
+    "2119061": {
+      "affordable": {
+        "actual_probability": 0.2849331629779225,
+        "brier": 0.14322607158126208,
+        "count": 72789,
+        "downside": 0.4162634463998682,
+        "extra": 0.06218659412823367,
+        "extra_mse": 0.28054451008432013,
+        "loss": 0.5821322215604526,
+        "net": -0.19887482998804767,
+        "net_mse": 0.6182631847655228,
+        "predicted_downside": 0.4550866807622885,
+        "predicted_extra": 0.045655022549994324,
+        "predicted_loss": 0.5864939221782806,
+        "predicted_net": -0.25047767657310477,
+        "predicted_probability": 0.23501994875561782,
+        "predicted_win": 0.8158692632758987,
+        "versus_optimistic_mse": {
+          "ci95": [
+            -0.037379402033947885,
+            -0.028611039685644477
+          ],
+          "delta": -0.033012899298798644
+        },
+        "versus_solo_mse": {
+          "ci95": [
+            -0.02938535071003243,
+            -0.021487748648454954
+          ],
+          "delta": -0.025385526670313373
+        },
+        "win": 0.7629459980713597,
+        "wins": 20740,
+        "zero_extra_mse": 0.30241574963249945
+      },
+      "alerts": {
+        "affordable": 111,
+        "passed": 0
+      },
+      "audit": {
+        "events": 46080,
+        "failures": 26721,
+        "seed": 2119061,
+        "sha256": "e0f83fdfe1d8c500f2aa0b61acc749d08423b832601be9ad3760586ca18290d1",
+        "streams": 256
+      },
+      "continued": {
+        "actual_probability": 0.6060606060606061,
+        "brier": 0.24627990048571513,
+        "count": 165,
+        "downside": 0.3912121212121213,
+        "extra": 0.5666666666666667,
+        "extra_mse": 1.675526952252139,
+        "loss": 0.9930769230769231,
+        "net": 0.3006060606060606,
+        "net_mse": 1.8001839135634583,
+        "predicted_downside": 0.2721320686623438,
+        "predicted_extra": 0.5467017539856117,
+        "predicted_loss": 0.807939298530656,
+        "predicted_net": 0.48933359520662245,
+        "predicted_probability": 0.658442323051473,
+        "predicted_win": 1.1883204541776633,
+        "versus_optimistic_mse": {
+          "ci95": [
+            -0.11970156308515345,
+            -0.009145412418146447
+          ],
+          "delta": -0.06391113291268673
+        },
+        "versus_solo_mse": {
+          "ci95": [
+            -0.6593559463574209,
+            -0.14154248608085113
+          ],
+          "delta": -0.3954395517795324
+        },
+        "win": 1.1415000000000004,
+        "wins": 100,
+        "zero_extra_mse": 2.0559696969696972
+      },
+      "launched": {
+        "actual_probability": 0.6649842271293376,
+        "brier": 0.22120274424006528,
+        "count": 1585,
+        "downside": 0.2800946372239748,
+        "extra": 0.05899053627760252,
+        "extra_mse": 0.17790573975477966,
+        "loss": 0.8360640301318268,
+        "net": 0.5456782334384858,
+        "net_mse": 1.5579619153492283,
+        "predicted_downside": 0.2725926792339461,
+        "predicted_extra": 0.031592716516968135,
+        "predicted_loss": 0.819132698324132,
+        "predicted_net": 0.5612857245914035,
+        "predicted_probability": 0.6679602264583349,
+        "predicted_win": 1.2573935999676948,
+        "versus_optimistic_mse": {
+          "ci95": [
+            -0.03815151199980907,
+            -0.004565529186675697
+          ],
+          "delta": -0.02147734607369545
+        },
+        "versus_solo_mse": {
+          "ci95": [
+            -0.06743294133730676,
+            -0.011975527893102094
+          ],
+          "delta": -0.041180785543026587
+        },
+        "win": 1.2417931688804553,
+        "wins": 1054,
+        "zero_extra_mse": 0.21402839116719244
+      },
+      "missed_gate": {
+        "all_reachable_nonpositive": 48,
+        "any_reachable_positive": 0
+      },
+      "necessary": {
+        "affordable": 84,
+        "completed": 0,
+        "missed_at_gate": 48,
+        "one_way": 43,
+        "reachable": 52
+      }
+    }
+  },
+  "prices": [
+    20,
+    65,
+    50
+  ]
+}
