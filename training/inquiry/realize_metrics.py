@@ -103,7 +103,8 @@ def pricing(data, sizes, batch, overlap):
                 overlap=dict(zip(OVERLAP, overlap.tolist(), strict=True)))
 
 
-def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify, with_pricing=True, additional=()):
+def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify, with_pricing=True,
+             additional=(), select=selection):
     shape = (2, len(streams), len(CONDITIONS))
     failures = np.zeros(shape[:2], int)
     scores = np.zeros((*shape, len(names), len(EXTENSION)+len(MATCHED)+len(fields)), int)
@@ -137,13 +138,13 @@ def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify,
                 fixed, routes = np.split(data, [len(MATCHED)], axis=-1)
                 report["extension"][phase][quote] = extension(extra, sizes, batch, names)
                 report["matched"][phase][quote] = matched(fixed, sizes, spending[:, q], names)
-                report["selection"][phase][quote] = selection(routes, sizes, batch, names, fields)
+                report["selection"][phase][quote] = select(routes, sizes, batch, names, fields)
                 for pair in additional:
                     left, right = pair
                     tag = f"{left}_minus_{right}"
                     cols = [names.index(left), names.index(right)]
                     probes = extension(extra[:, cols], sizes, batch, pair)
-                    paths = selection(routes[:, cols], sizes, batch, pair, fields)
+                    paths = select(routes[:, cols], sizes, batch, pair, fields)
                     report["extension"][phase][quote][tag] = probes["paired"][right]
                     report["selection"][phase][quote][tag] = paths["paired"][right]
                 if with_pricing:

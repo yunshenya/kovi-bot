@@ -7,8 +7,8 @@ use super::{
 use serde::Serialize;
 
 pub(super) struct Models {
-    pathway: pathway::Model,
-    prior: sequence_trial::Models,
+    pub(super) pathway: pathway::Model,
+    pub(super) prior: sequence_trial::Models,
 }
 
 #[derive(Serialize)]

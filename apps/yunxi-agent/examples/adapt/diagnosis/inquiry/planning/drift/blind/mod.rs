@@ -83,6 +83,8 @@ mod joint_trial;
 mod lead;
 mod observer;
 mod opportunity;
+mod orient;
+mod orient_trial;
 mod outlook;
 mod outlook_trial;
 mod pathway;
@@ -200,6 +202,7 @@ enum Comparison {
     Realize(realize_trial::Run),
     Sequence(sequence_trial::Run),
     Pathway(pathway_trial::Run),
+    Orient(orient_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -217,7 +220,7 @@ struct Wallet {
     purchases: Purchases,
 }
 
-const WALLETS: usize = 14;
+const WALLETS: usize = 16;
 
 struct Accounts {
     prices: Prices,
@@ -264,6 +267,12 @@ enum Inquiry<'a> {
     Realize(&'a realize_trial::Models, realize::Mode),
     Sequence(&'a sequence_trial::Models, sequence::Mode),
     Pathway(&'a pathway::Model, &'a scarcity::Model, pathway::Mode),
+    Orient(
+        &'a orient::Model,
+        &'a scarcity::Model,
+        &'a outlook::Model,
+        orient::Mode,
+    ),
 }
 
 struct Study {
@@ -425,6 +434,15 @@ impl Study {
                 (&models.prior.scarcity, &models.prior.outlook, mode),
                 read,
             ),
+            Inquiry::Orient(model, base, observer, mode) => model.acquire(
+                context,
+                forecast,
+                prices,
+                left,
+                cash,
+                (base, observer, mode),
+                read,
+            ),
             Inquiry::Pathway(model, base, mode) => {
                 model.acquire(context, forecast, prices, left, cash, (base, mode), read)
             }
@@ -518,6 +536,7 @@ enum Experiment<'a> {
     Realize(&'a realize_trial::Models),
     Sequence(&'a sequence_trial::Models),
     Pathway(&'a pathway_trial::Models),
+    Orient(&'a orient_trial::Models),
 }
 
 #[derive(Clone, Copy)]
@@ -720,6 +739,15 @@ pub(crate) fn pathway(out: &mut impl Write, seed: u32, streams: u32) -> Result<(
         seed,
         streams,
         Experiment::Pathway(&pathway_trial::Models::load()?),
+    )
+}
+
+pub(crate) fn orient(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    experiment(
+        out,
+        seed,
+        streams,
+        Experiment::Orient(&orient_trial::Models::load()?),
     )
 }
 
@@ -941,6 +969,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                     ),
                                     Experiment::Pathway(models) => Comparison::Pathway(
                                         f.pathway(&study, a, &failure, next, models),
+                                    ),
+                                    Experiment::Orient(models) => Comparison::Orient(
+                                        f.orient(&study, a, &failure, next, models),
                                     ),
                                 }
                             } else if let Some(next) = revert {

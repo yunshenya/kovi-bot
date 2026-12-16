@@ -1,0 +1,65 @@
+{
+  "audit": [
+    {
+      "events": 92160,
+      "failures": 54663,
+      "seed": 200109,
+      "sha256": "8516952de2bf2ada2f66363e6008f50627d24d37c2b9d33ab9264972baaacb00",
+      "streams": 512
+    },
+    {
+      "events": 92160,
+      "failures": 54882,
+      "seed": 200111,
+      "sha256": "79eb207a1068dc723504c6ee677b2d6892183a4c39c6bd44af3490b1109dcd80",
+      "streams": 512
+    },
+    {
+      "events": 34560,
+      "failures": 20834,
+      "seed": 200113,
+      "sha256": "7173251136fe2958a2b0d0887baad9397688afdbd6e1cdaf9be00817d742bdf8",
+      "streams": 192
+    }
+  ],
+  "dev_positives": [
+    1,
+    6,
+    1,
+    188,
+    2,
+    127
+  ],
+  "model": "7a6d30ff6f591ee46df2fe4833047805adb775510c5c19ddd6e6b93846bf9674",
+  "positives": [
+    13,
+    55,
+    7,
+    1019,
+    21,
+    678
+  ],
+  "quantile": 0.995,
+  "runs": [
+    {
+      "epoch": 15,
+      "epochs": 22,
+      "seed": 17,
+      "validation": 0.23873926534320355
+    },
+    {
+      "epoch": 16,
+      "epochs": 23,
+      "seed": 43,
+      "validation": 0.23909711837448921
+    },
+    {
+      "epoch": 7,
+      "epochs": 14,
+      "seed": 97,
+      "validation": 0.2399392890855804
+    }
+  ],
+  "torch": "2.14.0",
+  "weight": 100
+}

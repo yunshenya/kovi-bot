@@ -11,18 +11,18 @@ from test_horizon_metrics import annotate
 from test_pivot_metrics import incident
 
 
-def trajectory(index, plan, required=()):
+def trajectory(index, plan, required=(), *, names=NAMES):
     rows = annotate(stream(index))
-    wallets = [dict.fromkeys(NAMES, limit) for _, limit in CONDITIONS.values()]
+    wallets = [dict.fromkeys(names, limit) for _, limit in CONDITIONS.values()]
     for tick, paths in sorted(plan.items()):
         row = rows[tick]
-        incident(row, paths, NAMES)
+        incident(row, paths, names)
         if tick in required:
             # Leave only [0, 2] qualifying, in either order.
             traces = row["branches"]
             traces[2] = traces[3] = traces[0]
         for run, wallet in zip(row["runs"], wallets, strict=True):
-            for name in NAMES:
+            for name in names:
                 choice = run[name]
                 choice["before"] = wallet[name]
                 wallet[name] -= sum(run["prices"][i] for i in choice["path"])

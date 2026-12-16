@@ -54,7 +54,7 @@ def plan(curve, prices, cash, name, start, follow, root, child, focus):
 
 
 @torch.no_grad()
-def verify_current(streams, base, scarcity, model, focus, parity):
+def verify_current(streams, base, scarcity, model, focus, parity, *, names=CURRENT):
     diagnostic = head(base, "cause", 15)
     for start in range(0, len(streams), 8):
         rows = [r for s in streams[start:start+8] for r in s if not r["passed"]]
@@ -72,11 +72,11 @@ def verify_current(streams, base, scarcity, model, focus, parity):
         left = np.array([179-r["tick"] for r in rows])
         for q, (prices, _) in enumerate(CONDITIONS.values()):
             runs = [r["runs"][q] for r in rows]
-            cash = np.array([[run[n]["before"] for n in CURRENT] for run in runs])
+            cash = np.array([[run[n]["before"] for n in names] for run in runs])
             curve, opening, follow, root = offers(model, scarcity, prices, cash, states, left,
-                                                  features[:, 0].numpy(), CURRENT)
+                                                  features[:, 0].numpy(), names)
             for i, run in enumerate(runs):
-                for j, name in enumerate(CURRENT):
+                for j, name in enumerate(names):
                     path = plan(curve, prices, cash[i, j], name, opening[i, j], follow[i, j], root[i, j],
                                 child[i], classifiers[i])
                     m = mask(path)

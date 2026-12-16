@@ -89,7 +89,7 @@ fn symbols(priority: [u8; 5]) -> [u8; 4] {
     result
 }
 
-type Distribution = [(u8, f64); 4];
+pub(super) type Distribution = [(u8, f64); 4];
 
 impl Model {
     pub(super) fn load() -> Result<Self> {
@@ -123,7 +123,7 @@ impl Model {
             && self.costly.valid(241)
     }
 
-    fn readings(&self, c: &Context, history: &[f64; 8]) -> [Distribution; 3] {
+    pub(super) fn readings(&self, c: &Context, history: &[f64; 8]) -> [Distribution; 3] {
         let test = c.original[c.test as usize];
         let top = crate::policy::best(&c.state) as u8;
         let mut x = c.features([None; 3]);
