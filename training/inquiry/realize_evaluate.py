@@ -44,9 +44,9 @@ def evaluate(exe, seed, models, joint, scarcity, outlook, regret, model, count=S
     return dict(audit=audit, parity=parity, **summarize(streams))
 
 
-def validate(exe, models, joint, scarcity, outlook, regret, model, info, source, logs):
+def validate(exe, models, joint, scarcity, outlook, regret, model, info, source, logs, *, additional=()):
     previous, upstream = logs
-    additional = (*outlook_eval.FIT, *outlook_eval.TEST, *REVIEW, *regret_eval.FIT, *regret_eval.TEST, *FIT, *TEST)
+    additional = (*outlook_eval.FIT, *outlook_eval.TEST, *REVIEW, *regret_eval.FIT, *regret_eval.TEST, *FIT, *TEST, *additional)
     scarcity_evaluate.validate(exe, models, joint, scarcity, *upstream, additional=additional)
     outlook_eval.validate(exe, models, joint, scarcity, outlook, previous)
     regret_eval.validate(exe, models, joint, scarcity, outlook, regret, source)

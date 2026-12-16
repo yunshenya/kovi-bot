@@ -101,6 +101,8 @@ mod revise;
 mod revise_trial;
 mod scarcity;
 mod scarcity_trial;
+mod sequence;
+mod sequence_trial;
 mod speed;
 mod switch_trial;
 mod tempo;
@@ -194,6 +196,7 @@ enum Comparison {
     Outlook(outlook_trial::Run),
     Regret(regret_trial::Run),
     Realize(realize_trial::Run),
+    Sequence(sequence_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -211,7 +214,7 @@ struct Wallet {
     purchases: Purchases,
 }
 
-const WALLETS: usize = 11;
+const WALLETS: usize = 12;
 
 struct Accounts {
     prices: Prices,
@@ -256,6 +259,7 @@ enum Inquiry<'a> {
     Outlook(&'a outlook::Model, &'a scarcity::Model, outlook::Mode),
     Regret(&'a regret_trial::Models, regret::Mode),
     Realize(&'a realize_trial::Models, realize::Mode),
+    Sequence(&'a sequence_trial::Models, sequence::Mode),
 }
 
 struct Study {
@@ -417,6 +421,18 @@ impl Study {
                 (&models.prior.scarcity, &models.prior.outlook, mode),
                 read,
             ),
+            Inquiry::Sequence(models, mode) => {
+                let base = &models.prior.prior;
+                models.sequence.acquire(
+                    context,
+                    forecast,
+                    prices,
+                    left,
+                    cash,
+                    (&base.scarcity, &base.outlook, mode),
+                    read,
+                )
+            }
             Inquiry::Fixed(m, failures, pooled) => {
                 let (bid, cutoffs) = m.fixed(context, forecast, pooled);
                 revert_trial::Quota {
@@ -493,6 +509,7 @@ enum Experiment<'a> {
     Outlook(&'a outlook::Model, &'a scarcity::Model),
     Regret(&'a regret_trial::Models),
     Realize(&'a realize_trial::Models),
+    Sequence(&'a sequence_trial::Models),
 }
 
 #[derive(Clone, Copy)]
@@ -677,6 +694,15 @@ pub(crate) fn realize(out: &mut impl Write, seed: u32, streams: u32) -> Result<(
         seed,
         streams,
         Experiment::Realize(&realize_trial::Models::load()?),
+    )
+}
+
+pub(crate) fn sequence(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    experiment(
+        out,
+        seed,
+        streams,
+        Experiment::Sequence(&sequence_trial::Models::load()?),
     )
 }
 
@@ -892,6 +918,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                     ),
                                     Experiment::Realize(models) => Comparison::Realize(
                                         f.realize(&study, a, &failure, next, models),
+                                    ),
+                                    Experiment::Sequence(models) => Comparison::Sequence(
+                                        f.sequence(&study, a, &failure, next, models),
                                     ),
                                 }
                             } else if let Some(next) = revert {

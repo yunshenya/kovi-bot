@@ -58,9 +58,9 @@ def read(exe, seed, count, models, joint):
     return audit, (contexts, batch(streams, models, joint))
 
 
-def save(dest, audits, source, heads, runs, curves, record):
+def save(dest, audits, source, heads, runs, curves, record, *, schema="yunxi-realize/1"):
     digest = sha256("".join(a["sha256"] for a in audits).encode()).hexdigest()
-    model = dict(format="yunxi-realize/1", domain="synthetic", dataset=digest,
+    model = dict(format=schema, domain="synthetic", dataset=digest,
                  source=source["model"], heads=heads, **curves)
     raw = (json.dumps(model, separators=(",", ":"), allow_nan=False)+"\n").encode()
     info = dict(audit=audits, prices=PRICES, torch=str(torch.__version__), runs=runs,

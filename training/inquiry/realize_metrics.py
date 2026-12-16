@@ -22,7 +22,7 @@ OVERLAP = ("same_cash", "agreed_first", "stacked_stopped", "both_helped", "both_
 UNITS = dict(net=100, cost=100, future=4, unhelpful_cost=100, net_over_single=100)
 
 
-def classify(run, hits, branches):
+def evidence(run, hits, branches, names):
     prices = run["prices"]
     costs = [sum(p for i, p in enumerate(prices) if m & (1 << i)) for m in range(7)]
     net = [100*sum(h)-c for h, c in zip(hits, costs, strict=True)]
@@ -31,7 +31,7 @@ def classify(run, hits, branches):
     direct = min((c for m, (c, _) in important.items() if m.bit_count() == 1), default=None)
     minimum = min((c for c, _ in important.values()), default=None)
     records = []
-    for name in NAMES:
+    for name in names:
         c = run[name]
         cash, path = c["before"], c["path"]
         end = mask(path)
@@ -50,6 +50,12 @@ def classify(run, hits, branches):
                         pair_only, pair_only and realized, single, single and realized,
                         single and realized and len(path) == 1, gain > 0, sum(hits[end]) > best_hits, same, gain))
 
+    base = choices(run, hits, bool(important), names)
+    return [left+right for left, right in zip(base, records, strict=True)], net, important
+
+
+def classify(run, hits, branches):
+    records, net, important = evidence(run, hits, branches, NAMES)
     # Descriptive, post-treatment subset. Equal balances allow a comparison
     # of first choices, even when subsequent probes differ.
     stacked, wait, value, neither = (run[k] for k in PRICING)
@@ -59,25 +65,24 @@ def classify(run, hits, branches):
     a, b = mask(wait["path"]), mask(value["path"])
     overlap = (equal, agreed, stop, stop and min(net[a], net[b]) > net[0],
                stop and a in important and b in important, stop and max(net[a], net[b]) <= net[0])
-    base = choices(run, hits, bool(important), NAMES)
-    return [left+right for left, right in zip(base, records, strict=True)], overlap
+    return records, overlap
 
 
-def selection(data, sizes, batch):
+def selection(data, sizes, batch, names=NAMES, fields=SELECTION):
     counts = batch @ sizes
-    totals = (batch @ data.reshape(len(sizes), -1)).reshape(len(batch), len(NAMES), len(SELECTION))
-    units = np.array([UNITS.get(k, 1) for k in SELECTION])
+    totals = (batch @ data.reshape(len(sizes), -1)).reshape(len(batch), len(names), len(fields))
+    units = np.array([UNITS.get(k, 1) for k in fields])
     policies, contrasts = {}, {}
-    for j, name in enumerate(NAMES):
+    for j, name in enumerate(names):
         values = totals[:, j]
-        raw = dict(zip(SELECTION, values[0].tolist(), strict=True))
+        raw = dict(zip(fields, values[0].tolist(), strict=True))
         policy = {k+"_count": v for k, v in raw.items() if k not in UNITS}
-        policy.update(zip(SELECTION, (values[0]/(counts[0]*units)).tolist(), strict=True))
+        policy.update(zip(fields, (values[0]/(counts[0]*units)).tolist(), strict=True))
         policy["unhelpful_per_purchase"] = raw["unhelpful"]/raw["purchased"] if raw["purchased"] else None
         policies[name] = policy
         if j:
             delta = ratio(totals[:, 0]-values, counts[:, None]*units)
-            contrasts[name] = {k: paired(delta[:, i]) for i, k in enumerate(SELECTION)}
+            contrasts[name] = {k: paired(delta[:, i]) for i, k in enumerate(fields)}
     return dict(failures=int(counts[0]), policies=policies, paired=contrasts)
 
 
@@ -97,11 +102,11 @@ def pricing(data, sizes, batch, overlap):
                 overlap=dict(zip(OVERLAP, overlap.tolist(), strict=True)))
 
 
-def outcomes(streams, weights):
+def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify, with_pricing=True):
     shape = (2, len(streams), len(CONDITIONS))
     failures = np.zeros(shape[:2], int)
-    scores = np.zeros((*shape, len(NAMES), len(EXTENSION)+len(MATCHED)+len(SELECTION)), int)
-    overlap = np.zeros((*shape, len(OVERLAP)), int)
+    scores = np.zeros((*shape, len(names), len(EXTENSION)+len(MATCHED)+len(fields)), int)
+    overlap = np.zeros((*shape, len(OVERLAP)), int) if with_pricing else None
     for i, rows in enumerate(streams):
         for row in rows:
             if row["passed"]:
@@ -111,13 +116,16 @@ def outcomes(streams, weights):
             hits = verify_outcomes(row)
             for q, (run, (prices, _)) in enumerate(zip(row["runs"], CONDITIONS.values(), strict=True)):
                 check(run["prices"] == prices, "wrong quote order")
-                records, equal = classify(run, hits, row["branches"])
+                records, equal = score(run, hits, row["branches"])
                 scores[h, i, q] += records
-                overlap[h, i, q] += equal
+                if with_pricing:
+                    overlap[h, i, q] += equal
 
     batch = np.vstack((np.ones(len(streams), int), weights))
     spending = scores.sum(0)[..., len(EXTENSION)+MATCHED.index("cost")]
-    report = {k: {} for k in ("extension", "matched", "selection", "pricing")}
+    report = {k: {} for k in ("extension", "matched", "selection")}
+    if with_pricing:
+        report["pricing"] = {}
     for phase, h in (("all", slice(None)), ("first", slice(1)), ("late", slice(1, None))):
         sizes = failures[h].sum(0)
         for group in report.values():
@@ -126,10 +134,11 @@ def outcomes(streams, weights):
             for q, quote in enumerate(CONDITIONS):
                 extra, data = np.split(scores[h, :, q].sum(0), [len(EXTENSION)], axis=-1)
                 fixed, routes = np.split(data, [len(MATCHED)], axis=-1)
-                report["extension"][phase][quote] = extension(extra, sizes, batch, NAMES)
-                report["matched"][phase][quote] = matched(fixed, sizes, spending[:, q], NAMES)
-                report["selection"][phase][quote] = selection(routes, sizes, batch)
-                report["pricing"][phase][quote] = pricing(data, sizes, batch, overlap[h, :, q].sum((0, 1)))
+                report["extension"][phase][quote] = extension(extra, sizes, batch, names)
+                report["matched"][phase][quote] = matched(fixed, sizes, spending[:, q], names)
+                report["selection"][phase][quote] = selection(routes, sizes, batch, names, fields)
+                if with_pricing:
+                    report["pricing"][phase][quote] = pricing(data, sizes, batch, overlap[h, :, q].sum((0, 1)))
     return report
 
 

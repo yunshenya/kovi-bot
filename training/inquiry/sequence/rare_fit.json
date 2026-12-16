@@ -1,0 +1,36 @@
+{
+  "audit": [
+    {
+      "events": 80640,
+      "failures": 48144,
+      "seed": 180117,
+      "sha256": "88a65682e249e9e936799f617751c8c39c21f4c56d9f33d7143c14993904b256",
+      "streams": 448
+    },
+    {
+      "events": 80640,
+      "failures": 48495,
+      "seed": 180119,
+      "sha256": "4b8427d9a74c6535bb4901136eafbf91f09c8fb1a4d378c2d561f2de9ea7da25",
+      "streams": 448
+    },
+    {
+      "events": 34560,
+      "failures": 20509,
+      "seed": 180121,
+      "sha256": "2a2c4b39c654435c09b439c888f8899e085b796dc86de5be0046598eeb786c86",
+      "streams": 192
+    }
+  ],
+  "dev_positives": 270,
+  "model": "be069a39ac278c5c330cc5fe718e9ef5c9826823457962558a531f413460f311",
+  "positive_weight": 100,
+  "run": {
+    "epoch": 19,
+    "epochs": 26,
+    "seed": 17,
+    "validation": 0.34348011863643496
+  },
+  "torch": "2.14.0",
+  "training_positives": 1194
+}

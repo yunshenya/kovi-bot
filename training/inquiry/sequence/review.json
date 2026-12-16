@@ -1,0 +1,464 @@
+{
+  "detector": "be069a39ac278c5c330cc5fe718e9ef5c9826823457962558a531f413460f311",
+  "model": "29c57040558d8fe7c41780946eb6b7de313e672c6aabee2bbf7b90bb1eb041be",
+  "populations": {
+    "1811041": {
+      "audit": {
+        "events": 46080,
+        "failures": 26832,
+        "seed": 1811041,
+        "sha256": "2e488fa0b097e226e0e8ba1f796b8081d896edc9fba5117134bab7f413e1a86e",
+        "streams": 256
+      },
+      "evidence": {
+        "advantage": {
+          "actual": 0.020609719737626715,
+          "count": 160992,
+          "mse": 0.02123760954773595,
+          "positive": 3156,
+          "prediction": 0.012744940043189264,
+          "zero_mse": 0.022870701649771417
+        },
+        "direct": {
+          "actual": 0.023479427549194992,
+          "count": 80496,
+          "mse": 0.02154464684725022,
+          "positive": 1890,
+          "prediction": 0.03700295544457138,
+          "zero_mse": 0.023479427549194992
+        },
+        "necessary": {
+          "actual": 0.0017889087656529517,
+          "count": 160992,
+          "mse": 0.0017897390818976935,
+          "positive": 288,
+          "prediction": 0.002526328746136763,
+          "zero_mse": 0.0017889087656529517
+        },
+        "substitute": {
+          "actual": 0.021299194991055457,
+          "count": 160992,
+          "mse": 0.01927207434669408,
+          "positive": 3429,
+          "prediction": 0.03149487719094417,
+          "zero_mse": 0.021299194991055457
+        },
+        "top_percent": {
+          "count": 1610,
+          "rare": 25,
+          "sequence": 20
+        }
+      },
+      "losses": {
+        "blend": {
+          "count": 70185,
+          "mae": 0.9516361330768683,
+          "mse": 2.943156353494336,
+          "mse_minus_wait": {
+            "ci95": [
+              -0.03341358181055417,
+              -0.004601279899009243
+            ],
+            "delta": -0.019203269765619434
+          },
+          "negative": 2864,
+          "observed": 0.41880387547196696,
+          "predicted": 0.33608205457006485,
+          "zero": 56474,
+          "zero_mae": 0.7304317161786706,
+          "zero_mse": 3.1391866851891432
+        },
+        "loss": {
+          "count": 70185,
+          "mae": 0.9721020161003063,
+          "mse": 2.9416175051649214,
+          "mse_minus_wait": {
+            "ci95": [
+              -0.07702629179230196,
+              0.03835431382622785
+            ],
+            "delta": -0.020742118095034512
+          },
+          "negative": 2864,
+          "observed": 0.41880387547196696,
+          "predicted": 0.3951079290446677,
+          "zero": 56474,
+          "zero_mae": 0.7304317161786706,
+          "zero_mse": 3.1391866851891432
+        },
+        "wait": {
+          "count": 70185,
+          "mae": 0.9464786920282111,
+          "mse": 2.962359623259956,
+          "mse_minus_wait": {
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "delta": 0.0
+          },
+          "negative": 2864,
+          "observed": 0.41880387547196696,
+          "predicted": 0.3181837144689036,
+          "zero": 56474,
+          "zero_mae": 0.7304317161786706,
+          "zero_mse": 3.1391866851891432
+        }
+      },
+      "same_wallet": {
+        "accounts": {
+          "cash_only": {
+            "changed": 9990,
+            "later": 3307,
+            "net": 284320,
+            "paid": 12113,
+            "pairs": 197,
+            "spent": 720980,
+            "unhelpful": 4165
+          },
+          "commit_second": {
+            "changed": 13,
+            "later": 940,
+            "net": 104085,
+            "paid": 2139,
+            "pairs": 18,
+            "spent": 133815,
+            "unhelpful": 697
+          },
+          "rare": {
+            "changed": 106,
+            "later": 949,
+            "net": 101645,
+            "paid": 2202,
+            "pairs": 124,
+            "spent": 142355,
+            "unhelpful": 750
+          },
+          "residual": {
+            "changed": 720,
+            "later": 1164,
+            "net": 121855,
+            "paid": 2591,
+            "pairs": 17,
+            "spent": 160445,
+            "unhelpful": 913
+          },
+          "sequence": {
+            "changed": 0,
+            "later": 944,
+            "net": 104790,
+            "paid": 2139,
+            "pairs": 21,
+            "spent": 134010,
+            "unhelpful": 691
+          },
+          "single": {
+            "changed": 38,
+            "later": 941,
+            "net": 104780,
+            "paid": 2120,
+            "pairs": 0,
+            "spent": 133120,
+            "unhelpful": 683
+          },
+          "stacked": {
+            "changed": 1851,
+            "later": 100,
+            "net": 12075,
+            "paid": 298,
+            "pairs": 8,
+            "spent": 17925,
+            "unhelpful": 90
+          },
+          "wait_only": {
+            "changed": 1144,
+            "later": 1042,
+            "net": 98325,
+            "paid": 2363,
+            "pairs": 900,
+            "spent": 161275,
+            "unhelpful": 797
+          }
+        },
+        "conditioned_on_reading": {
+          "add": 8,
+          "better": 11,
+          "redirect": 0,
+          "skip": 5,
+          "worse": 2
+        },
+        "necessary": {
+          "cash_only": {
+            "failed": 41,
+            "stopped": 64,
+            "success": 0
+          },
+          "commit_second": {
+            "failed": 5,
+            "stopped": 100,
+            "success": 0
+          },
+          "rare": {
+            "failed": 5,
+            "stopped": 100,
+            "success": 0
+          },
+          "residual": {
+            "failed": 7,
+            "stopped": 98,
+            "success": 0
+          },
+          "sequence": {
+            "failed": 5,
+            "stopped": 100,
+            "success": 0
+          },
+          "single": {
+            "failed": 5,
+            "stopped": 100,
+            "success": 0
+          },
+          "stacked": {
+            "failed": 1,
+            "stopped": 104,
+            "success": 0
+          },
+          "wait_only": {
+            "failed": 5,
+            "stopped": 99,
+            "success": 1
+          }
+        }
+      }
+    },
+    "1819061": {
+      "audit": {
+        "events": 46080,
+        "failures": 26601,
+        "seed": 1819061,
+        "sha256": "32f34a4e20ca58dfd6d520867c8148745a9cf45aa9cc375e83430c046b8aad99",
+        "streams": 256
+      },
+      "evidence": {
+        "advantage": {
+          "actual": 0.01963585328872348,
+          "count": 159606,
+          "mse": 0.02048365782700285,
+          "positive": 2954,
+          "prediction": 0.012640095713930865,
+          "zero_mse": 0.02201671616355275
+        },
+        "direct": {
+          "actual": 0.02316955502925955,
+          "count": 79803,
+          "mse": 0.021107494845377002,
+          "positive": 1849,
+          "prediction": 0.03679627602849743,
+          "zero_mse": 0.02316955502925955
+        },
+        "necessary": {
+          "actual": 0.0019673445860431313,
+          "count": 159606,
+          "mse": 0.001964155000878797,
+          "positive": 314,
+          "prediction": 0.0025025534954318915,
+          "zero_mse": 0.0019673445860431313
+        },
+        "substitute": {
+          "actual": 0.021089432728092928,
+          "count": 159606,
+          "mse": 0.01889802140858175,
+          "positive": 3366,
+          "prediction": 0.03131130828326331,
+          "zero_mse": 0.021089432728092928
+        },
+        "top_percent": {
+          "count": 1597,
+          "rare": 35,
+          "sequence": 16
+        }
+      },
+      "losses": {
+        "blend": {
+          "count": 70036,
+          "mae": 0.8963352775715346,
+          "mse": 2.774709401054458,
+          "mse_minus_wait": {
+            "ci95": [
+              -0.03998210777758841,
+              -0.006826949976520932
+            ],
+            "delta": -0.022643173560740196
+          },
+          "negative": 2636,
+          "observed": 0.3809248100976641,
+          "predicted": 0.3359313138957108,
+          "zero": 57758,
+          "zero_mae": 0.6607480438631561,
+          "zero_mse": 2.9317881875035696
+        },
+        "loss": {
+          "count": 70036,
+          "mae": 0.9149161859615055,
+          "mse": 2.763317223999086,
+          "mse_minus_wait": {
+            "ci95": [
+              -0.10247009202811379,
+              0.028994462403514012
+            ],
+            "delta": -0.03403535061611173
+          },
+          "negative": 2636,
+          "observed": 0.3809248100976641,
+          "predicted": 0.393144954023645,
+          "zero": 57758,
+          "zero_mae": 0.6607480438631561,
+          "zero_mse": 2.9317881875035696
+        },
+        "wait": {
+          "count": 70036,
+          "mae": 0.8919175495459478,
+          "mse": 2.7973525746151977,
+          "mse_minus_wait": {
+            "ci95": [
+              0.0,
+              0.0
+            ],
+            "delta": 0.0
+          },
+          "negative": 2636,
+          "observed": 0.3809248100976641,
+          "predicted": 0.31864087754868925,
+          "zero": 57758,
+          "zero_mae": 0.6607480438631561,
+          "zero_mse": 2.9317881875035696
+        }
+      },
+      "same_wallet": {
+        "accounts": {
+          "cash_only": {
+            "changed": 9792,
+            "later": 3328,
+            "net": 285830,
+            "paid": 11910,
+            "pairs": 202,
+            "spent": 709970,
+            "unhelpful": 4071
+          },
+          "commit_second": {
+            "changed": 14,
+            "later": 938,
+            "net": 109295,
+            "paid": 2136,
+            "pairs": 20,
+            "spent": 133405,
+            "unhelpful": 661
+          },
+          "rare": {
+            "changed": 84,
+            "later": 936,
+            "net": 105705,
+            "paid": 2187,
+            "pairs": 102,
+            "spent": 140295,
+            "unhelpful": 714
+          },
+          "residual": {
+            "changed": 789,
+            "later": 1135,
+            "net": 123095,
+            "paid": 2599,
+            "pairs": 11,
+            "spent": 160905,
+            "unhelpful": 890
+          },
+          "sequence": {
+            "changed": 0,
+            "later": 943,
+            "net": 109895,
+            "paid": 2136,
+            "pairs": 20,
+            "spent": 133405,
+            "unhelpful": 658
+          },
+          "single": {
+            "changed": 30,
+            "later": 930,
+            "net": 108980,
+            "paid": 2117,
+            "pairs": 0,
+            "spent": 132220,
+            "unhelpful": 649
+          },
+          "stacked": {
+            "changed": 1889,
+            "later": 107,
+            "net": 12215,
+            "paid": 265,
+            "pairs": 8,
+            "spent": 15885,
+            "unhelpful": 84
+          },
+          "wait_only": {
+            "changed": 1096,
+            "later": 1055,
+            "net": 105755,
+            "paid": 2362,
+            "pairs": 879,
+            "spent": 160745,
+            "unhelpful": 753
+          }
+        },
+        "conditioned_on_reading": {
+          "add": 7,
+          "better": 9,
+          "redirect": 0,
+          "skip": 7,
+          "worse": 5
+        },
+        "necessary": {
+          "cash_only": {
+            "failed": 55,
+            "stopped": 55,
+            "success": 0
+          },
+          "commit_second": {
+            "failed": 6,
+            "stopped": 104,
+            "success": 0
+          },
+          "rare": {
+            "failed": 6,
+            "stopped": 104,
+            "success": 0
+          },
+          "residual": {
+            "failed": 9,
+            "stopped": 101,
+            "success": 0
+          },
+          "sequence": {
+            "failed": 6,
+            "stopped": 104,
+            "success": 0
+          },
+          "single": {
+            "failed": 6,
+            "stopped": 104,
+            "success": 0
+          },
+          "stacked": {
+            "failed": 1,
+            "stopped": 109,
+            "success": 0
+          },
+          "wait_only": {
+            "failed": 7,
+            "stopped": 103,
+            "success": 0
+          }
+        }
+      }
+    }
+  }
+}
