@@ -1,0 +1,557 @@
+{
+  "focus": "b6b1f8179194f44293141c04b7993fc1c680cd6865047a47e30116e31a8ed5e8",
+  "model": "e2bb33110821779f3b3fe921db36c8ea011f968f776282f077195b908e595691",
+  "populations": {
+    "1911041": {
+      "audit": {
+        "events": 46080,
+        "failures": 26407,
+        "seed": 1911041,
+        "sha256": "6c3307dcf47910805e73f1701b54d7a868fc78842ac254072d5745888b0454ff",
+        "streams": 256
+      },
+      "focused": {
+        "before_reading": {
+          "add": 29,
+          "better": 33,
+          "by_channel": [
+            {
+              "purchased": 264,
+              "sensitive": 192
+            },
+            {
+              "purchased": 838,
+              "sensitive": 216
+            },
+            {
+              "purchased": 572,
+              "sensitive": 532
+            }
+          ],
+          "cancel": 36,
+          "later": 2,
+          "net": 615,
+          "paired_net": {
+            "ci95": [
+              -0.00024351810748483293,
+              0.0007593774590018323
+            ],
+            "delta": 0.0002328927935774605
+          },
+          "purchased": 1674,
+          "redirect": 0,
+          "sensitive": 940,
+          "spent": -215,
+          "worse": 32
+        },
+        "local": {
+          "add": 55,
+          "better": 79,
+          "cancel": 129,
+          "later": -7,
+          "net": 825,
+          "paired_net": {
+            "ci95": [
+              -0.0004939456355292377,
+              0.0011034935642704506
+            ],
+            "delta": 0.0003124171621161056
+          },
+          "redirect": 2,
+          "spent": -3625,
+          "worse": 107
+        },
+        "order": {
+          "affordable": 35,
+          "available_by_order": [
+            [
+              0,
+              0,
+              5
+            ],
+            [
+              0,
+              0,
+              30
+            ],
+            [
+              5,
+              30,
+              0
+            ]
+          ],
+          "completed": 8,
+          "completions_by_order": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              23
+            ],
+            [
+              1,
+              26,
+              0
+            ]
+          ],
+          "exactly_one_start": 10,
+          "forced_first_possible": 30,
+          "opened": 8,
+          "recoverable_after_wrong_order": 0,
+          "required": 115
+        }
+      },
+      "forecasts": {
+        "conditional_vs_unread": {
+          "actual": 0.2386789623631729,
+          "alternative_mse": 0.5859732015508341,
+          "count": 133380,
+          "forecast": 0.20955278606394273,
+          "mse": 0.5816805119174443,
+          "paired_mse": {
+            "ci95": [
+              -0.005844640661223697,
+              -0.0027054878736102453
+            ],
+            "delta": -0.004292689633389817
+          },
+          "positive": 30922,
+          "predicted_positive": 91169,
+          "true_positive": 28087,
+          "zero_mse": 0.7570503448792922
+        },
+        "continuation_vs_fixed": {
+          "actual": 0.03966395252157459,
+          "alternative_mse": 0.30794611236766933,
+          "count": 69758,
+          "forecast": 0.05232450944690136,
+          "mse": 0.31118783972299563,
+          "paired_mse": {
+            "ci95": [
+              0.002665965624884844,
+              0.00374237475977306
+            ],
+            "delta": 0.0032417273553263046
+          },
+          "positive": 9605,
+          "predicted_positive": 50877,
+          "true_positive": 9560,
+          "zero_mse": 0.32295216416755074
+        },
+        "joint_vs_sum": {
+          "actual": 0.4404333483280852,
+          "alternative_mse": 1.018714669128243,
+          "count": 133380,
+          "forecast": 0.37407786112543234,
+          "mse": 0.9880988180278971,
+          "paired_mse": {
+            "ci95": [
+              -0.0339705866303575,
+              -0.02729504532876811
+            ],
+            "delta": -0.030615851100345877
+          },
+          "positive": 52878,
+          "predicted_positive": 108565,
+          "true_positive": 50228,
+          "zero_mse": 1.3297270955165692
+        },
+        "pair_gap_vs_zero": {
+          "actual": -0.9624298995351627,
+          "alternative_mse": 1.4195645149197778,
+          "count": 133380,
+          "forecast": -1.00612994195754,
+          "mse": 0.42321078402304907,
+          "paired_mse": {
+            "ci95": [
+              -1.006951466301249,
+              -0.9842886358337672
+            ],
+            "delta": -0.9963537308967292
+          },
+          "positive": 1340,
+          "predicted_positive": 0,
+          "true_positive": 0,
+          "zero_mse": 1.4195645149197778
+        }
+      },
+      "pathway": {
+        "before_reading": {
+          "add": 14,
+          "better": 12,
+          "by_channel": [
+            {
+              "purchased": 31,
+              "sensitive": 30
+            },
+            {
+              "purchased": 1773,
+              "sensitive": 1
+            },
+            {
+              "purchased": 286,
+              "sensitive": 0
+            }
+          ],
+          "cancel": 1,
+          "later": 10,
+          "net": 1355,
+          "paired_net": {
+            "ci95": [
+              0.0001812620762214533,
+              0.0009411392158935684
+            ],
+            "delta": 0.0005131215208088764
+          },
+          "purchased": 2090,
+          "redirect": 0,
+          "sensitive": 31,
+          "spent": 845,
+          "worse": 3
+        },
+        "local": {
+          "add": 14,
+          "better": 11,
+          "cancel": 0,
+          "later": 8,
+          "net": 990,
+          "paired_net": {
+            "ci95": [
+              0.00013116736155722113,
+              0.0007113853538510217
+            ],
+            "delta": 0.0003749005945393267
+          },
+          "redirect": 0,
+          "spent": 910,
+          "worse": 3
+        },
+        "order": {
+          "affordable": 95,
+          "available_by_order": [
+            [
+              0,
+              2,
+              12
+            ],
+            [
+              2,
+              0,
+              86
+            ],
+            [
+              12,
+              86,
+              0
+            ]
+          ],
+          "completed": 0,
+          "completions_by_order": [
+            [
+              0,
+              0,
+              1
+            ],
+            [
+              0,
+              0,
+              16
+            ],
+            [
+              0,
+              3,
+              0
+            ]
+          ],
+          "exactly_one_start": 20,
+          "forced_first_possible": 20,
+          "opened": 4,
+          "recoverable_after_wrong_order": 1,
+          "required": 115
+        }
+      }
+    },
+    "1919061": {
+      "audit": {
+        "events": 46080,
+        "failures": 26746,
+        "seed": 1919061,
+        "sha256": "6ddfe611bfa9e4adbccd991fa4cf71ae7e7563e767046b89eb8811fc3c227f9e",
+        "streams": 256
+      },
+      "focused": {
+        "before_reading": {
+          "add": 37,
+          "better": 22,
+          "by_channel": [
+            {
+              "purchased": 274,
+              "sensitive": 204
+            },
+            {
+              "purchased": 773,
+              "sensitive": 207
+            },
+            {
+              "purchased": 591,
+              "sensitive": 558
+            }
+          ],
+          "cancel": 28,
+          "later": 1,
+          "net": -1450,
+          "paired_net": {
+            "ci95": [
+              -0.0010199130439861128,
+              -5.9680262233218916e-05
+            ],
+            "delta": -0.0005421371420025425
+          },
+          "purchased": 1638,
+          "redirect": 1,
+          "sensitive": 969,
+          "spent": 750,
+          "worse": 44
+        },
+        "local": {
+          "add": 47,
+          "better": 78,
+          "cancel": 155,
+          "later": -5,
+          "net": -745,
+          "paired_net": {
+            "ci95": [
+              -0.0011429021546916337,
+              0.0005886335453824823
+            ],
+            "delta": -0.0002785463246840649
+          },
+          "redirect": 2,
+          "spent": -5355,
+          "worse": 126
+        },
+        "order": {
+          "affordable": 32,
+          "available_by_order": [
+            [
+              0,
+              0,
+              8
+            ],
+            [
+              0,
+              0,
+              30
+            ],
+            [
+              8,
+              30,
+              0
+            ]
+          ],
+          "completed": 7,
+          "completions_by_order": [
+            [
+              0,
+              0,
+              2
+            ],
+            [
+              0,
+              0,
+              22
+            ],
+            [
+              0,
+              29,
+              0
+            ]
+          ],
+          "exactly_one_start": 9,
+          "forced_first_possible": 30,
+          "opened": 8,
+          "recoverable_after_wrong_order": 1,
+          "required": 112
+        }
+      },
+      "forecasts": {
+        "conditional_vs_unread": {
+          "actual": 0.23867043775530897,
+          "alternative_mse": 0.587551264616116,
+          "count": 138068,
+          "forecast": 0.2078317765949436,
+          "mse": 0.5828439516227012,
+          "paired_mse": {
+            "ci95": [
+              -0.006383266888561618,
+              -0.003166694731721122
+            ],
+            "delta": -0.004707312993414532
+          },
+          "positive": 32588,
+          "predicted_positive": 94140,
+          "true_positive": 29553,
+          "zero_mse": 0.7555185669380305
+        },
+        "continuation_vs_fixed": {
+          "actual": 0.039403938654583484,
+          "alternative_mse": 0.2995896284505816,
+          "count": 71725,
+          "forecast": 0.05139031568113422,
+          "mse": 0.30297474407786434,
+          "paired_mse": {
+            "ci95": [
+              0.002856649436960007,
+              0.0038956920912042547
+            ],
+            "delta": 0.0033851156272827645
+          },
+          "positive": 10191,
+          "predicted_positive": 52841,
+          "true_positive": 10139,
+          "zero_mse": 0.3121375795643081
+        },
+        "joint_vs_sum": {
+          "actual": 0.4318306921227221,
+          "alternative_mse": 1.0081114126734296,
+          "count": 138068,
+          "forecast": 0.3676416972249147,
+          "mse": 0.9777146960756765,
+          "paired_mse": {
+            "ci95": [
+              -0.033651552055229926,
+              -0.027251718342870566
+            ],
+            "delta": -0.030396716597753108
+          },
+          "positive": 54852,
+          "predicted_positive": 111853,
+          "true_positive": 52125,
+          "zero_mse": 1.308060158762349
+        },
+        "pair_gap_vs_zero": {
+          "actual": -0.9628393255497291,
+          "alternative_mse": 1.4187959194020334,
+          "count": 138068,
+          "forecast": -1.0077092260617186,
+          "mse": 0.42074317955965396,
+          "paired_mse": {
+            "ci95": [
+              -1.01140185600579,
+              -0.9853503960437312
+            ],
+            "delta": -0.9980527398423796
+          },
+          "positive": 1532,
+          "predicted_positive": 0,
+          "true_positive": 0,
+          "zero_mse": 1.4187959194020334
+        }
+      },
+      "pathway": {
+        "before_reading": {
+          "add": 6,
+          "better": 6,
+          "by_channel": [
+            {
+              "purchased": 24,
+              "sensitive": 22
+            },
+            {
+              "purchased": 1726,
+              "sensitive": 1
+            },
+            {
+              "purchased": 319,
+              "sensitive": 0
+            }
+          ],
+          "cancel": 1,
+          "later": 4,
+          "net": 675,
+          "paired_net": {
+            "ci95": [
+              1.457261840413945e-05,
+              0.0005042954466949114
+            ],
+            "delta": 0.000252374186794287
+          },
+          "purchased": 2069,
+          "redirect": 0,
+          "sensitive": 23,
+          "spent": 325,
+          "worse": 1
+        },
+        "local": {
+          "add": 7,
+          "better": 6,
+          "cancel": 0,
+          "later": 4,
+          "net": 545,
+          "paired_net": {
+            "ci95": [
+              1.8389012219253602e-06,
+              0.000425475694543689
+            ],
+            "delta": 0.00020376878785612803
+          },
+          "redirect": 0,
+          "spent": 455,
+          "worse": 1
+        },
+        "order": {
+          "affordable": 95,
+          "available_by_order": [
+            [
+              0,
+              1,
+              20
+            ],
+            [
+              1,
+              0,
+              87
+            ],
+            [
+              20,
+              87,
+              0
+            ]
+          ],
+          "completed": 0,
+          "completions_by_order": [
+            [
+              0,
+              0,
+              4
+            ],
+            [
+              0,
+              0,
+              19
+            ],
+            [
+              0,
+              6,
+              0
+            ]
+          ],
+          "exactly_one_start": 27,
+          "forced_first_possible": 28,
+          "opened": 6,
+          "recoverable_after_wrong_order": 5,
+          "required": 112
+        }
+      }
+    }
+  },
+  "prices": [
+    20,
+    65,
+    50
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "audit": [
+    {
+      "events": 80640,
+      "failures": 47588,
+      "seed": 190101,
+      "sha256": "5ff6e2460431ebbd2d0468adfdd2cff4ef40e38c8a4b31414959e9cb706e7c28",
+      "streams": 448
+    },
+    {
+      "events": 80640,
+      "failures": 47728,
+      "seed": 190103,
+      "sha256": "7f28332d6ea243d7d6f9d63184192bfde69c4657284a3f845f7991cb31d72f92",
+      "streams": 448
+    },
+    {
+      "events": 28800,
+      "failures": 17106,
+      "seed": 190107,
+      "sha256": "fea80bf1d6a2146019206d1b7f9c8f39d4ca05df001e287fa1fbb4d635f31ad0",
+      "streams": 160
+    },
+    {
+      "events": 80640,
+      "failures": 47734,
+      "seed": 190109,
+      "sha256": "a317237b22bd0a91f20c53c1e5095fe2f905d898362370fa1ba7529de3bf4705",
+      "streams": 448
+    },
+    {
+      "events": 80640,
+      "failures": 48078,
+      "seed": 190111,
+      "sha256": "49970058dbd1ac8268ad05969fe988f75df677d793e07b78bfb878a983f287a4",
+      "streams": 448
+    },
+    {
+      "events": 28800,
+      "failures": 16859,
+      "seed": 190113,
+      "sha256": "225cf0abe9bbb47a6a37a3bad59dc852bc7dc0e56cb41593bc3d960731b625c9",
+      "streams": 160
+    }
+  ],
+  "model": "b6b1f8179194f44293141c04b7993fc1c680cd6865047a47e30116e31a8ed5e8",
+  "positive_weight": 100,
+  "runs": {
+    "after": {
+      "epoch": 3,
+      "epochs": 10,
+      "positives": 1106,
+      "seed": 17,
+      "validation": 0.30787014680914165,
+      "validation_positives": 186
+    },
+    "root": {
+      "epoch": 18,
+      "epochs": 25,
+      "positives": 535,
+      "seed": 17,
+      "validation": 0.3951180283737946,
+      "validation_positives": 108
+    }
+  },
+  "torch": "2.14.0"
+}

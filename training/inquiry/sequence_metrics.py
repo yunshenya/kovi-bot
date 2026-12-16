@@ -14,14 +14,14 @@ FIELDS = SELECTION + ("missed_unaffordable", "paid_unrealized", "pair_required",
                       "both_needed", "second_also_success", "second_replaces_pair")
 
 
-def classify(run, hits, branches):
-    records, _, important = evidence(run, hits, branches, NAMES)
+def classify(run, hits, branches, names=NAMES, extend=None):
+    records, net, important = evidence(run, hits, branches, names)
     # Count required combinations before conditioning on the policy's wallet.
     # An episode can stay in this denominator even after the budget runs out.
     required = bool(important) and all(m.bit_count() == 2 for m in important)
     minimum = min((cost for cost, _ in important.values()), default=None)
     result = []
-    for name, record in zip(NAMES, records, strict=True):
+    for name, record in zip(names, records, strict=True):
         choice = run[name]
         cash, path = choice["before"], choice["path"]
         short = minimum is not None and cash < minimum
@@ -36,20 +36,24 @@ def classify(run, hits, branches):
         # A successful second channel on its own is only a hindsight substitute.
         # Whether the first receipt helped choose that channel needs a policy control.
         same = second_ok and branches[end]["actions"] == branches[second]["actions"]
-        result.append(record + (short and not path, bool(important and path) and end not in important,
-                                required, required and short, started, started and pair, success, first_ok, second_ok,
-                                success and not (first_ok or second_ok), success and second_ok, same))
+        record += (short and not path, bool(important and path) and end not in important,
+                   required, required and short, started, started and pair, success, first_ok, second_ok,
+                   success and not (first_ok or second_ok), success and second_ok, same)
+        if extend is not None:
+            record += extend(path, run["prices"], required=required, short=short, started=started,
+                             success=success, second_net=net[end]-net[first])
+        result.append(record)
     return result, None
 
 
-def midpoint(streams, weights):
+def midpoint(streams, weights, names=NAMES):
     """Balance after 90 devices, even when the next failure is much later."""
     last = [next((r for r in reversed(rows[:90]) if not r["passed"]), None) for rows in streams]
     result = {}
     for q, (key, (prices, limit)) in enumerate(CONDITIONS.items()):
-        cash = np.array([[r["runs"][q][name]["after"] if r else limit for name in NAMES] for r in last])
+        cash = np.array([[r["runs"][q][name]["after"] if r else limit for name in names] for r in last])
         counts = np.stack((cash, cash < min(prices)), axis=-1)
-        rates = paired_rates(NAMES, ("left_cents", "depleted"), counts, np.ones(len(last), int), weights)
+        rates = paired_rates(names, ("left_cents", "depleted"), counts, np.ones(len(last), int), weights)
         result[key] = dict(streams=len(last), **rates)
     return result
 

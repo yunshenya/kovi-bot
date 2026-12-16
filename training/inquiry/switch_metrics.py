@@ -76,12 +76,13 @@ def beliefs(streams, ramp, weights):
     return tracking, transitions(guess, truth, signal, weights)
 
 
-def decisions(rows, phase, index, weights, names=NAMES, contrast=("transfer", "tempo")):
+def decisions(rows, phase, index, weights, names=NAMES, contrast=("transfer", "tempo"), *, additional=()):
     result = actions(rows, phase, index, names)
     # Recompute the matched contrasts with their own reference policy.
-    extra = actions(rows, phase, index, contrast)
-    for control in contrast[1:]:
-        result[f"{contrast[0]}_minus_{control}"] = extra["paired"][control]
+    for group in (contrast, *additional):
+        extra = actions(rows, phase, index, group)
+        for control in group[1:]:
+            result[f"{group[0]}_minus_{control}"] = extra["paired"][control]
     # Count failures already unable to pay for any channel before the decision.
     counts = np.zeros((len(rows), len(names), 1), dtype=int)
     failures = np.zeros(len(rows), dtype=int)

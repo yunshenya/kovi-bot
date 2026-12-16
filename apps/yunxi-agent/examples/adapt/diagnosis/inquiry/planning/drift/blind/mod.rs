@@ -85,6 +85,8 @@ mod observer;
 mod opportunity;
 mod outlook;
 mod outlook_trial;
+mod pathway;
+mod pathway_trial;
 mod pivot;
 mod pivot_trial;
 mod plastic;
@@ -197,6 +199,7 @@ enum Comparison {
     Regret(regret_trial::Run),
     Realize(realize_trial::Run),
     Sequence(sequence_trial::Run),
+    Pathway(pathway_trial::Run),
 }
 
 #[derive(Serialize)]
@@ -214,7 +217,7 @@ struct Wallet {
     purchases: Purchases,
 }
 
-const WALLETS: usize = 12;
+const WALLETS: usize = 14;
 
 struct Accounts {
     prices: Prices,
@@ -260,6 +263,7 @@ enum Inquiry<'a> {
     Regret(&'a regret_trial::Models, regret::Mode),
     Realize(&'a realize_trial::Models, realize::Mode),
     Sequence(&'a sequence_trial::Models, sequence::Mode),
+    Pathway(&'a pathway::Model, &'a scarcity::Model, pathway::Mode),
 }
 
 struct Study {
@@ -421,6 +425,9 @@ impl Study {
                 (&models.prior.scarcity, &models.prior.outlook, mode),
                 read,
             ),
+            Inquiry::Pathway(model, base, mode) => {
+                model.acquire(context, forecast, prices, left, cash, (base, mode), read)
+            }
             Inquiry::Sequence(models, mode) => {
                 let base = &models.prior.prior;
                 models.sequence.acquire(
@@ -510,6 +517,7 @@ enum Experiment<'a> {
     Regret(&'a regret_trial::Models),
     Realize(&'a realize_trial::Models),
     Sequence(&'a sequence_trial::Models),
+    Pathway(&'a pathway_trial::Models),
 }
 
 #[derive(Clone, Copy)]
@@ -703,6 +711,15 @@ pub(crate) fn sequence(out: &mut impl Write, seed: u32, streams: u32) -> Result<
         seed,
         streams,
         Experiment::Sequence(&sequence_trial::Models::load()?),
+    )
+}
+
+pub(crate) fn pathway(out: &mut impl Write, seed: u32, streams: u32) -> Result<()> {
+    experiment(
+        out,
+        seed,
+        streams,
+        Experiment::Pathway(&pathway_trial::Models::load()?),
     )
 }
 
@@ -921,6 +938,9 @@ fn study(out: &mut impl Write, seed: u32, streams: u32, design: Design<'_>) -> R
                                     ),
                                     Experiment::Sequence(models) => Comparison::Sequence(
                                         f.sequence(&study, a, &failure, next, models),
+                                    ),
+                                    Experiment::Pathway(models) => Comparison::Pathway(
+                                        f.pathway(&study, a, &failure, next, models),
                                     ),
                                 }
                             } else if let Some(next) = revert {

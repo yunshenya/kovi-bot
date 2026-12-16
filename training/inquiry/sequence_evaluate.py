@@ -76,9 +76,10 @@ def validate_practice(exe, models, joint, scarcity, outlook, realize, model, inf
           "changed sequence estimates or calibration")
 
 
-def validate(exe, models, joint, scarcity, outlook, regret, realize, model, detector, info, rare_info, source, logs):
+def validate(exe, models, joint, scarcity, outlook, regret, realize, model, detector, info, rare_info, source, logs,
+             *, additional=()):
     realize_evaluate.validate(exe, models, joint, scarcity, outlook, regret, realize, source, *logs,
-                              additional=(*FIT, *RARE_FIT, *TEST))
+                              additional=(*FIT, *RARE_FIT, *TEST, *additional))
     validate_practice(exe, models, joint, scarcity, outlook, realize, model, info, rare_info)
 
 

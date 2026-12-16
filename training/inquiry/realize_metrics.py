@@ -19,7 +19,8 @@ SELECTION = ("purchased", "unhelpful", "unhelpful_cost", "missed_affordable",
              "beats_single", "synergy", "same_as_second", "net_over_single")
 PRICING = ("stacked", "wait_only", "value_only", "neither")
 OVERLAP = ("same_cash", "agreed_first", "stacked_stopped", "both_helped", "both_realized", "both_unhelpful")
-UNITS = dict(net=100, cost=100, future=4, unhelpful_cost=100, net_over_single=100)
+UNITS = dict(net=100, cost=100, future=4, unhelpful_cost=100, net_over_single=100,
+             second_cost=100, unhelpful_second_cost=100)
 
 
 def evidence(run, hits, branches, names):
@@ -102,7 +103,7 @@ def pricing(data, sizes, batch, overlap):
                 overlap=dict(zip(OVERLAP, overlap.tolist(), strict=True)))
 
 
-def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify, with_pricing=True):
+def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify, with_pricing=True, additional=()):
     shape = (2, len(streams), len(CONDITIONS))
     failures = np.zeros(shape[:2], int)
     scores = np.zeros((*shape, len(names), len(EXTENSION)+len(MATCHED)+len(fields)), int)
@@ -137,6 +138,14 @@ def outcomes(streams, weights, *, names=NAMES, fields=SELECTION, score=classify,
                 report["extension"][phase][quote] = extension(extra, sizes, batch, names)
                 report["matched"][phase][quote] = matched(fixed, sizes, spending[:, q], names)
                 report["selection"][phase][quote] = selection(routes, sizes, batch, names, fields)
+                for pair in additional:
+                    left, right = pair
+                    tag = f"{left}_minus_{right}"
+                    cols = [names.index(left), names.index(right)]
+                    probes = extension(extra[:, cols], sizes, batch, pair)
+                    paths = selection(routes[:, cols], sizes, batch, pair, fields)
+                    report["extension"][phase][quote][tag] = probes["paired"][right]
+                    report["selection"][phase][quote][tag] = paths["paired"][right]
                 if with_pricing:
                     report["pricing"][phase][quote] = pricing(data, sizes, batch, overlap[h, :, q].sum((0, 1)))
     return report

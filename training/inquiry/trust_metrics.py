@@ -152,11 +152,11 @@ def beliefs(streams, ramp, weights):
                 responses=responses(streams, truth, p, weights))
 
 
-def budgets(streams, weights, names, contrast):
+def budgets(streams, weights, names, contrast, *, additional=()):
     groups = {}
     for phase, window in (("all", slice(None)), ("first", slice(90)), ("late", slice(90, None))):
         labeled = [[dict(r, phase=phase) for r in s[window]] for s in streams]
-        groups[phase] = {k: decisions(labeled, phase, i, weights, names, contrast)
+        groups[phase] = {k: decisions(labeled, phase, i, weights, names, contrast, additional=additional)
                          for i, k in enumerate(CONDITIONS)}
     resources = {k: accounting(streams, i, names, detailed=True) for i, k in enumerate(CONDITIONS)}
     depleted = {k: exhaustion(streams, i, weights, names) for i, k in enumerate(CONDITIONS)}
