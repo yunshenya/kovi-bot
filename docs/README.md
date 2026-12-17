@@ -71,6 +71,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
+| [`yunxi-agent-ledger.md`](yunxi-agent-ledger.md) | 台账 | 芸汐自主智能体实施台账总索引（P0–P5 历史原样拆档至 `docs/ledger/`，合成求证预算线已封存） |
 | [`legacy-memory-retirement.md`](legacy-memory-retirement.md) | 台账 | legacy 记忆库退役过程（已关闭） |
 | [`neobot-learnings-2026-09-26.md`](neobot-learnings-2026-09-26.md) | 在办方案 | 从 NeoBot 移植经验的交接记录 |
 | [`code-review-2026-09-24-full-tree.md`](code-review-2026-09-24-full-tree.md) | 评审记录 | 全仓评审基线 f6626d1 |
@@ -81,6 +82,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
+| [芸汐独立自主智能体 · v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) | 已拍板方案 | 2026-12-18 定稿：立即封存合成求证线、情绪与作息升级为全局自我状态、连续感知行动环（快瞥一眼 + 慢沉浸 + 内心便签 + 双层动作）、先修生产 Surf 全局锁并落地 WP-A/B/F/C/D/E |
 | [芸汐独立自主智能体总体架构设计 · 第二版](yunxi-autonomous-agent-architecture-v2.md) | 设计快照 | 当前评审稿。整合自主选题、因果推断、元认知、记忆巩固、人格与学习，给出 24 项预测、五组认知实验和逐步迁移方案，尚未实施 |
 | [芸汐独立自主智能体总体架构设计 · 第一版](yunxi-autonomous-agent-architecture.md) | 设计快照 | 保留最初的独立进程、目标规划、能力组合、跨端提醒与回退设计，供版本对照 |
 | [`surf-neural-architecture.md`](surf-neural-architecture.md) | 设计快照 | Surf 的 20 项预测任务、训练数据、验证与接入方案。首轮聚焦续句和群聊插话，尚未实施 |
