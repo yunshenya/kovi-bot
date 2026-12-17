@@ -1,4 +1,5 @@
 //! One bounded research episode. No file access, scenario ID, seed, model or clock source.
+pub mod continuous;
 mod search;
 
 use serde::{Deserialize, Serialize};

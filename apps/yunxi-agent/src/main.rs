@@ -25,6 +25,7 @@ yunxi-agent lab --evaluate [--seed N] [--trials N] [--export NAME]
 yunxi-agent study schema
 yunxi-agent study data [--seed N] [--blocks 1..256] --export NAME
 yunxi-agent study shadow [--seed N] [--blocks 1..256] [--off T02|T21|T27|all] [--export NAME] [--candidate-sha256 HEX < models.json]
+yunxi-agent loop --benchmark
 SLOT / NAME: ASCII letters, digits, '_' and '-' under target/yunxi-lab.
 Live commands on stdin: status, pause, resume, cancel, quit.";
 
@@ -218,6 +219,20 @@ async fn main() -> Result<()> {
     }
     let value = if env::args().nth(1).as_deref() == Some("study") {
         study::run(env::args().skip(2))?
+    } else if env::args().nth(1).as_deref() == Some("loop") {
+        let mut args = env::args().skip(2);
+        if args.next().as_deref() != Some("--benchmark") || args.next().is_some() {
+            return Err(HELP.into());
+        }
+        let report = yunxi_runtime::continuous::run_human_likeness_benchmark();
+        if report.failed > 0 {
+            return Err(format!(
+                "human-likeness benchmark failed: {} scenario(s)",
+                report.failed
+            )
+            .into());
+        }
+        serde_json::to_value(report)?
     } else {
         run(Options::parse()?).await?
     };
