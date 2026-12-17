@@ -23,7 +23,9 @@ use crate::send::{single_line_for_qq, strip_history_markers};
 use crate::tools;
 
 mod correction;
+mod deferred;
 pub use correction::{Correction, CorrectionResult};
+pub use deferred::{DeliveryReceipt, PendingDelivery};
 
 #[derive(Clone, Debug)]
 pub enum DrainEffect {
@@ -146,6 +148,8 @@ async fn drain_texts<Q: QqPort>(
         .map(Val::to_number);
     let mut gaps = std::iter::once(0.0).chain(gaps);
     let user_id = private_user(key);
+    let instant_outbound = host.cfg.instant_outbound;
+    let started = Instant::now();
     let mut sent_ids = Vec::new();
     let mut failed = Vec::new();
     let mut first_error = None;
@@ -163,34 +167,36 @@ async fn drain_texts<Q: QqPort>(
                 at_user: if index == 0 { at.clone() } else { None },
             })
             .await;
+        let sent_at = if instant_outbound {
+            now
+        } else {
+            now + started.elapsed().as_secs_f64() * 1000.0
+        };
+        let msg_time = if instant_outbound {
+            now + index as f64 * 1000.0
+        } else {
+            sent_at
+        };
         match receipt {
             DeliverResult::Unsupported if sent_ids.is_empty() && first_error.is_none() => {
                 return DrainEffect::Unchanged;
             }
             DeliverResult::Unsupported => {
                 let error = "出站端口不再接收".to_string();
-                fail_one(host, key, "send", &error, now);
+                fail_one(host, key, "send", &error, sent_at);
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
                 failed.push(text.clone());
             }
             DeliverResult::Sent { message_id } => {
-                commit_text(
-                    host,
-                    key,
-                    &clean,
-                    message_id,
-                    now,
-                    now + index as f64 * 1000.0,
-                    None,
-                );
+                commit_text(host, key, &clean, message_id, sent_at, msg_time, None);
                 note_success(host, key);
-                audit(host, key, "send", "sent", "", message_id, now);
+                audit(host, key, "send", "sent", "", message_id, sent_at);
                 sent_ids.push(message_id);
             }
             DeliverResult::Failed { error } => {
-                fail_one(host, key, "send", &error, now);
+                fail_one(host, key, "send", &error, sent_at);
                 if first_error.is_none() {
                     first_error = Some(error);
                 }

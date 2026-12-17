@@ -164,6 +164,9 @@ pub struct HostCfg {
     /// quoted pictures (under the OneBot port's media cap) and puts the bytes
     /// on the wake user message. Legacy stays off this path.
     pub attach_inbound_images: bool,
+    /// 将打字等待、OneBot 文本投递与慢外部工具（`workshop_job`、`web_search`、
+    /// `web_fetch`、`threat_lookup`、`mc_bot_*`）交还调用方在全局会话锁外执行。
+    pub defer_external_io: bool,
 }
 
 impl HostCfg {
@@ -205,6 +208,7 @@ impl HostCfg {
             rollout: RolloutStage::Off,
             pilot_group: None,
             attach_inbound_images: false,
+            defer_external_io: false,
         }
     }
 

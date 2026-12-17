@@ -219,6 +219,16 @@ pub enum TurnPrep {
         pending: Box<crate::outbound::Correction>,
         live: Box<LiveLoop>,
     },
+    /// 已算好打字延迟与发送列表，释放宿主会话锁后执行真实打字等待与发信。
+    Deliver {
+        pending: Box<crate::outbound::PendingDelivery>,
+        live: Box<LiveLoop>,
+    },
+    /// 慢外部工具（工坊、搜索、抓取、MC sidecar）释放宿主会话锁后执行。
+    ExternalTool {
+        task: Box<crate::tools::ExternalToolTask>,
+        live: Box<LiveLoop>,
+    },
     Parked(ParkedLoop),
     Done(AgentReport),
 }
@@ -700,6 +710,18 @@ pub async fn prep_turn<Q: QqPort>(
                 live: Box::new(live),
             };
         }
+        Drain::Deliver(pending) => {
+            return TurnPrep::Deliver {
+                pending,
+                live: Box::new(live),
+            };
+        }
+        Drain::ExternalTool(task) => {
+            return TurnPrep::ExternalTool {
+                task,
+                live: Box::new(live),
+            };
+        }
         Drain::Query(query) => {
             return TurnPrep::NeedQuery {
                 query,
@@ -821,6 +843,12 @@ pub async fn absorb_completion<Q: QqPort>(
                     live: Box::new(live),
                 };
             }
+            if let Some(pending) = outcome.pending_delivery {
+                return TurnPrep::Deliver {
+                    pending,
+                    live: Box::new(live),
+                };
+            }
             live.state.sent = !outcome.is_error && outcome.value.get("sent").to_number() > 0.0;
         }
         if live.state.sent || (live.state.speech == Speech::Aside && live.state.wake_user.is_some())
@@ -894,6 +922,14 @@ async fn drive<C: Completer, Q: QqPort>(
                 let result = pending.recall(qq).await;
                 prep = resume_correction(host, store, qq, *live, result, now).await;
             }
+            TurnPrep::Deliver { pending, live } => {
+                let receipt = pending.execute(qq).await;
+                prep = resume_delivery(host, store, qq, *live, receipt, now).await;
+            }
+            TurnPrep::ExternalTool { task, live } => {
+                let result = task.execute().await;
+                prep = resume_external_tool(host, store, qq, *live, result, now).await;
+            }
             TurnPrep::NeedQuery { query, live } => {
                 let answer = qq.query(query.clone()).await;
                 qq.tool_reads()
@@ -912,6 +948,8 @@ async fn drive<C: Completer, Q: QqPort>(
 enum Drain {
     Query(QqQuery),
     Correction(Box<crate::outbound::Correction>),
+    Deliver(Box<crate::outbound::PendingDelivery>),
+    ExternalTool(Box<crate::tools::ExternalToolTask>),
     Wait(f64),
     Done,
 }
@@ -973,6 +1011,12 @@ async fn drain_pending<Q: QqPort>(
         if let Some(pending) = outcome.correction {
             return Drain::Correction(pending);
         }
+        if let Some(pending) = outcome.pending_delivery {
+            return Drain::Deliver(pending);
+        }
+        if let Some(task) = outcome.external_tool {
+            return Drain::ExternalTool(task);
+        }
         if let Some(reads) = qq.tool_reads() {
             reads.clear();
         }
@@ -1010,6 +1054,59 @@ pub async fn resume_correction<Q: QqPort>(
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
     }
     let call = live.state.pending_tools.remove(0);
+    account_tool(host, &mut live.state, &call, &outcome, now);
+    if live.state.halt {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    prep_turn(host, store, qq, live, now).await
+}
+
+/// 锁外打字等待与发信已完成。回到锁内用真实发出时间戳落账并继续本轮。
+pub async fn resume_delivery<Q: QqPort>(
+    host: &mut Host,
+    store: &mut dyn MemoryCardStore,
+    qq: &mut Q,
+    mut live: LiveLoop,
+    receipt: crate::outbound::DeliveryReceipt,
+    now: f64,
+) -> TurnPrep {
+    let outcome = receipt.finish(host, now);
+    if let Some(reads) = qq.tool_reads() {
+        reads.clear();
+    }
+    if live.state.pending_tools.is_empty() {
+        live.state.sent = !outcome.is_error && outcome.value.get("sent").to_number() > 0.0;
+        if live.state.sent {
+            tools::ack_shown(host, &live.state.key, now);
+        }
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    let call = live.state.pending_tools.remove(0);
+    account_tool(host, &mut live.state, &call, &outcome, now);
+    if live.state.halt {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    }
+    prep_turn(host, store, qq, live, now).await
+}
+
+/// 锁外慢外部工具已完成。回到锁内记账并继续本轮。
+pub async fn resume_external_tool<Q: QqPort>(
+    host: &mut Host,
+    store: &mut dyn MemoryCardStore,
+    qq: &mut Q,
+    mut live: LiveLoop,
+    result: crate::tools::ExternalToolResult,
+    now: f64,
+) -> TurnPrep {
+    let outcome = result.finish(host, qq).await;
+    if let Some(reads) = qq.tool_reads() {
+        reads.clear();
+    }
+    let Some(call) =
+        (!live.state.pending_tools.is_empty()).then(|| live.state.pending_tools.remove(0))
+    else {
+        return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());
+    };
     account_tool(host, &mut live.state, &call, &outcome, now);
     if live.state.halt {
         return TurnPrep::Done(finish_drive(host, live.state, now).expect_done());

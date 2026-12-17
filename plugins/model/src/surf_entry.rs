@@ -107,8 +107,8 @@ pub(crate) enum AccessReload {
 
 /// 黑名单在后台被改过之后，把新名单应用到现在这个会话上。
 ///
-/// 会话锁在整轮 agent（含模型调用）期间是被占住的，所以最多等 2 秒：
-/// 等不到就排一个后台任务补上，而不是把后台请求挂在那里。
+/// 会话锁只在内存状态流转和落库期间短暂占用（模型调用、等待、打字发信与慢外部工具均在锁外执行），
+/// 这里最多等 2 秒：等不到就排一个后台任务补上，而不是把后台请求挂在那里。
 /// 返回 `Err` 表示库读失败——接口要如实告诉运维"这次没热加载上"。
 pub(crate) async fn reload_access() -> Result<AccessReload, String> {
     const WAIT: Duration = Duration::from_secs(2);
@@ -702,6 +702,7 @@ async fn drive_chain(
                 return first;
             };
             session.host.cfg.deliver_outbound = true;
+            session.host.cfg.defer_external_io = true;
             session.host.cfg.attach_inbound_images =
                 crate::config::get().server_config().supports_vision();
             let mut port = KoviPort::new(Arc::clone(&bot));
@@ -815,6 +816,70 @@ async fn drive_chain(
                     .await;
                     if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
                         warn!("surf: 错字更正落库失败: {error}");
+                        return first;
+                    }
+                }
+                surf::agent::TurnPrep::Deliver { pending, live } => {
+                    // 打字睡眠与 OneBot 文本投递全程在全局会话锁外执行，不阻塞其他群的入站与思考。
+                    let receipt = pending.execute(&mut port).await;
+                    let mut slot = session_slot().lock().await;
+                    let session = slot.as_mut()?;
+                    if !surf_tick_open() {
+                        return first;
+                    }
+                    apply_rollout(&mut session.host);
+                    session.host.cfg.deliver_outbound = true;
+                    session.host.cfg.defer_external_io = true;
+                    let state = session.host.conversations.get(&key)?;
+                    if state.get("agentToken").as_str() != Some(token.as_str())
+                        || !state.get("agentBusy").is_true()
+                    {
+                        return first;
+                    }
+                    let (host, memory) = session.host_and_memory();
+                    prep = surf::agent::resume_delivery(
+                        host,
+                        memory,
+                        &mut port,
+                        *live,
+                        receipt,
+                        now_ms(),
+                    )
+                    .await;
+                    if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                        warn!("surf: 发送落库失败: {error}");
+                        return first;
+                    }
+                }
+                surf::agent::TurnPrep::ExternalTool { task, live } => {
+                    // 工坊轮询、搜索抓取、威胁情报与 MC sidecar 调用全程在全局会话锁外执行。
+                    let result = task.execute().await;
+                    let mut slot = session_slot().lock().await;
+                    let session = slot.as_mut()?;
+                    if !surf_tick_open() {
+                        return first;
+                    }
+                    apply_rollout(&mut session.host);
+                    session.host.cfg.deliver_outbound = true;
+                    session.host.cfg.defer_external_io = true;
+                    let state = session.host.conversations.get(&key)?;
+                    if state.get("agentToken").as_str() != Some(token.as_str())
+                        || !state.get("agentBusy").is_true()
+                    {
+                        return first;
+                    }
+                    let (host, memory) = session.host_and_memory();
+                    prep = surf::agent::resume_external_tool(
+                        host,
+                        memory,
+                        &mut port,
+                        *live,
+                        result,
+                        now_ms(),
+                    )
+                    .await;
+                    if let Err(error) = flush_prep_terminal(session, &key, &prep).await {
+                        warn!("surf: 外部工具后续落库失败: {error}");
                         return first;
                     }
                 }
@@ -1017,7 +1082,10 @@ async fn flush_prep_terminal(
             }
             Ok(())
         }
-        surf::agent::TurnPrep::NeedQuery { .. } | surf::agent::TurnPrep::NeedCompletion { .. } => {
+        surf::agent::TurnPrep::NeedQuery { .. }
+        | surf::agent::TurnPrep::NeedCompletion { .. }
+        | surf::agent::TurnPrep::Deliver { .. }
+        | surf::agent::TurnPrep::ExternalTool { .. } => {
             // Persist agentBusy so a crash mid-completion still restores cleanly (#118).
             session.flush_agent(key).await
         }
@@ -1271,7 +1339,9 @@ async fn drive_call_turn(
                 }
                 // CallPort 没有开启工具查询缓存，通话只允许挂断。
                 surf::agent::TurnPrep::NeedQuery { .. }
-                | surf::agent::TurnPrep::CorrectTypo { .. } => {
+                | surf::agent::TurnPrep::CorrectTypo { .. }
+                | surf::agent::TurnPrep::Deliver { .. }
+                | surf::agent::TurnPrep::ExternalTool { .. } => {
                     warn!("[qq_call] 电话回合意外请求 QQ 操作，停止本轮");
                     return None;
                 }

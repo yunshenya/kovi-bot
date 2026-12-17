@@ -77,6 +77,10 @@ pub struct ToolOutcome {
     pub(crate) pending_query: Option<Box<QqQuery>>,
     /// 首次发送已有回执，只能继续处理这一次更正，不能重放发送工具。
     pub(crate) correction: Option<Box<crate::outbound::Correction>>,
+    /// 已在锁内算好打字延迟与脱敏文本，交还调用方在锁外睡眠和发送。
+    pub(crate) pending_delivery: Option<Box<crate::outbound::PendingDelivery>>,
+    /// 慢外部工具（工坊轮询、网页搜索/抓取、威胁情报、MC sidecar）交还调用方在锁外执行。
+    pub(crate) external_tool: Option<Box<ExternalToolTask>>,
     /// 工具已经取到的图片字节，**不进** `value`。
     ///
     /// `value` 会被原样序列化成 `role: "tool"` 消息发给模型，而图片 base64
@@ -116,6 +120,8 @@ impl ToolOutcome {
             defer_until: None,
             pending_query: None,
             correction: None,
+            pending_delivery: None,
+            external_tool: None,
             images: Vec::new(),
         }
     }
@@ -124,6 +130,110 @@ impl ToolOutcome {
     fn with_images(mut self, images: Vec<ImageBytes>) -> Self {
         self.images = images;
         self
+    }
+}
+
+/// 已完成会话鉴权与参数校验、可脱离 `Host` 锁异步执行的慢外部工具任务。
+pub enum ExternalToolTask {
+    WorkshopJob {
+        job_id: String,
+    },
+    WebSearch {
+        args: Val,
+    },
+    WebFetch {
+        args: Val,
+    },
+    ThreatLookup {
+        args: Val,
+    },
+    McCall {
+        key: String,
+        name: String,
+        action: Option<&'static str>,
+        payload: Option<serde_json::Value>,
+        budget: std::time::Duration,
+    },
+}
+
+/// 锁外执行慢外部工具后的结果，回到锁内结算为 [`ToolOutcome`]。
+pub enum ExternalToolResult {
+    Outcome(ToolOutcome),
+    McScreenshot {
+        key: String,
+        value: serde_json::Value,
+    },
+}
+
+impl ExternalToolTask {
+    /// 在全局会话锁外执行网络/阻塞 I/O。
+    pub async fn execute(self: Box<Self>) -> ExternalToolResult {
+        match *self {
+            Self::WorkshopJob { job_id } => {
+                let outcome =
+                    match tokio::task::spawn_blocking(move || wait_for_workshop_job(&job_id)).await
+                    {
+                        Ok(Ok(value)) => ToolOutcome::ok(Val::from_json(&value)),
+                        Ok(Err(error)) => ToolOutcome::err(error),
+                        Err(error) => ToolOutcome::err(format!("等待后台任务失败: {error}")),
+                    };
+                ExternalToolResult::Outcome(outcome)
+            }
+            Self::WebSearch { args } => ExternalToolResult::Outcome(web_search_tool(&args).await),
+            Self::WebFetch { args } => ExternalToolResult::Outcome(web_fetch_tool(&args).await),
+            Self::ThreatLookup { args } => {
+                ExternalToolResult::Outcome(threat_lookup_tool(&args).await)
+            }
+            Self::McCall {
+                key,
+                name,
+                action,
+                payload,
+                budget,
+            } => {
+                let Some(provider) = crate::mc::provider() else {
+                    return ExternalToolResult::Outcome(ToolOutcome::err(
+                        "Minecraft 具身后端未配置：请在 bot.conf.toml 打开 [minecraft].enabled 并重启",
+                    ));
+                };
+                let call = async {
+                    if name == crate::mc::MC_STATUS_TOOL {
+                        provider.state().await
+                    } else {
+                        let Some(action) = action else {
+                            return Err(format!("未知的 MC 工具：{name}"));
+                        };
+                        let payload = payload.unwrap_or_else(|| serde_json::json!({}));
+                        provider.act(action, &payload).await
+                    }
+                };
+                match tokio::time::timeout(budget, call).await {
+                    Ok(Ok(value)) => {
+                        if name == crate::mc::MC_SCREENSHOT_TOOL {
+                            ExternalToolResult::McScreenshot { key, value }
+                        } else {
+                            ExternalToolResult::Outcome(ToolOutcome::ok(Val::from_json(&value)))
+                        }
+                    }
+                    Ok(Err(error)) => ExternalToolResult::Outcome(ToolOutcome::err(format!(
+                        "MC 调用失败：{error}"
+                    ))),
+                    Err(_) => ExternalToolResult::Outcome(ToolOutcome::err(format!(
+                        "MC 调用超时（{} 秒）；她可能卡在寻路、采集或合成上",
+                        budget.as_secs()
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+impl ExternalToolResult {
+    pub(crate) async fn finish<Q: QqPort>(self, host: &mut Host, qq: &mut Q) -> ToolOutcome {
+        match self {
+            Self::Outcome(outcome) => outcome,
+            Self::McScreenshot { key, value } => deliver_screenshot(host, qq, &key, &value).await,
+        }
     }
 }
 
@@ -2359,6 +2469,31 @@ async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val)
             "Minecraft 具身后端未配置：请在 bot.conf.toml 打开 [minecraft].enabled 并重启",
         );
     };
+    let budget = mc_timeout(name);
+    if host.cfg.defer_external_io {
+        let (action, payload) = if name == crate::mc::MC_STATUS_TOOL {
+            (None, None)
+        } else {
+            let Some(action) = crate::mc::action_of(name) else {
+                return ToolOutcome::err(format!("未知的 MC 工具：{name}"));
+            };
+            let payload = match mc_payload(name, args) {
+                Ok(payload) => payload,
+                Err(error) => return ToolOutcome::err(error),
+            };
+            (Some(action), Some(payload))
+        };
+        return ToolOutcome {
+            external_tool: Some(Box::new(ExternalToolTask::McCall {
+                key,
+                name: name.to_string(),
+                action,
+                payload,
+                budget,
+            })),
+            ..ToolOutcome::from_parts(Val::Null, false, false, false)
+        };
+    }
     let call = async {
         if name == crate::mc::MC_STATUS_TOOL {
             provider.state().await
@@ -2370,7 +2505,6 @@ async fn mc_tool<Q: QqPort>(host: &mut Host, qq: &mut Q, name: &str, args: &Val)
             provider.act(action, &payload).await
         }
     };
-    let budget = mc_timeout(name);
     match tokio::time::timeout(budget, call).await {
         Ok(Ok(value)) => {
             // 截图不是"查状态"：拍完必须真的发到当前会话，否则主人看不到。
@@ -2906,9 +3040,36 @@ async fn dispatch<Q: QqPort>(
         "qq_set_reminder" => set_reminder(host, &args, now),
         crate::schedule::SCHEDULE_TOOL => schedule_tool(host, &args, now),
         crate::plan::PLAN_TOOL => plans_tool(host, &args, now, mode),
-        crate::search::WEB_SEARCH_TOOL => web_search_tool(&args).await,
-        crate::search::WEB_FETCH_TOOL => web_fetch_tool(&args).await,
-        crate::threat_intel::THREAT_LOOKUP_TOOL => threat_lookup_tool(&args).await,
+        crate::search::WEB_SEARCH_TOOL => {
+            if host.cfg.defer_external_io {
+                ToolOutcome {
+                    external_tool: Some(Box::new(ExternalToolTask::WebSearch { args })),
+                    ..ToolOutcome::from_parts(Val::Null, false, false, false)
+                }
+            } else {
+                web_search_tool(&args).await
+            }
+        }
+        crate::search::WEB_FETCH_TOOL => {
+            if host.cfg.defer_external_io {
+                ToolOutcome {
+                    external_tool: Some(Box::new(ExternalToolTask::WebFetch { args })),
+                    ..ToolOutcome::from_parts(Val::Null, false, false, false)
+                }
+            } else {
+                web_fetch_tool(&args).await
+            }
+        }
+        crate::threat_intel::THREAT_LOOKUP_TOOL => {
+            if host.cfg.defer_external_io {
+                ToolOutcome {
+                    external_tool: Some(Box::new(ExternalToolTask::ThreatLookup { args })),
+                    ..ToolOutcome::from_parts(Val::Null, false, false, false)
+                }
+            } else {
+                threat_lookup_tool(&args).await
+            }
+        }
         crate::blog::POST_MOMENT_TOOL => blog_post_moment(host, &args, now).await,
         crate::blog::UPLOAD_IMAGE_TOOL => blog_upload_image(host, qq, &args).await,
         crate::blog::CREATE_ARTICLE_TOOL => blog_create_article(host, &args).await,
@@ -3306,6 +3467,19 @@ async fn finish_held<Q: QqPort>(
     if !outcome.sent_held || !host.cfg.deliver_outbound {
         return outcome;
     }
+    let outcome = if host.cfg.defer_external_io {
+        match crate::outbound::PendingDelivery::prepare(host, key, queued, outcome, now) {
+            Ok(pending) => {
+                return ToolOutcome {
+                    pending_delivery: Some(pending),
+                    ..ToolOutcome::from_parts(Val::Null, false, false, false)
+                };
+            }
+            Err(outcome) => outcome,
+        }
+    } else {
+        outcome
+    };
     // `into_tool` 按投递结果重建 value，`hold` 挂的截断说明会丢。先取出来再挂回去：
     // 否则模型只看到 `ok: true, sent: 1`，不知道自己少发了一条、也不知道该收尾。
     let truncated = outcome.value.get("truncated").clone();
@@ -4861,6 +5035,8 @@ fn mark_read(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         defer_until: None,
         pending_query: None,
         correction: None,
+        pending_delivery: None,
+        external_tool: None,
         images: Vec::new(),
     }
 }
@@ -5279,6 +5455,8 @@ fn set_wake(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         defer_until: None,
         pending_query: None,
         correction: None,
+        pending_delivery: None,
+        external_tool: None,
         images: Vec::new(),
     }
 }
@@ -5378,6 +5556,8 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
             defer_until: None,
             pending_query: None,
             correction: None,
+            pending_delivery: None,
+            external_tool: None,
             images: Vec::new(),
         };
     }
@@ -5446,6 +5626,8 @@ fn close_conversation(host: &mut Host, args: &Val, now: f64) -> ToolOutcome {
         defer_until: None,
         pending_query: None,
         correction: None,
+        pending_delivery: None,
+        external_tool: None,
         images: Vec::new(),
     }
 }
@@ -6574,6 +6756,12 @@ async fn workshop_job(host: &Host, args: &Val) -> ToolOutcome {
     let job_id = args.get("jobId").to_string_or_empty().trim().to_string();
     if job_id.is_empty() {
         return ToolOutcome::err("jobId 不能为空：用 workshop_agent / computer_run 返回的那个");
+    }
+    if host.cfg.defer_external_io {
+        return ToolOutcome {
+            external_tool: Some(Box::new(ExternalToolTask::WorkshopJob { job_id })),
+            ..ToolOutcome::from_parts(Val::Null, false, false, false)
+        };
     }
     // 阻塞查询放到 blocking 线程池：工具本身是同步的，而这里要等最多 30 秒。
     match tokio::task::spawn_blocking(move || wait_for_workshop_job(&job_id)).await {
