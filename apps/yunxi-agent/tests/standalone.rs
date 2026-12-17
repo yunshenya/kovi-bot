@@ -47,3 +47,21 @@ fn resume_an_in_flight_action_in_a_new_process() {
     assert_eq!(stopped["run"]["actions"], 1);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn loop_benchmark_runs_cleanly_in_standalone_process() {
+    let output = Command::new(env!("CARGO_BIN_EXE_yunxi-agent"))
+        .env_clear()
+        .args(["loop", "--benchmark"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["total"], 16);
+    assert_eq!(report["passed"], 16);
+    assert_eq!(report["failed"], 0);
+}
