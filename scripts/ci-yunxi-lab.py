@@ -17,19 +17,21 @@ def run(*args, cwd=ROOT):
 def main():
     run(sys.executable, "-B", EVALUATION / "t02.py", "--self-test")
     run("cargo", "build", "-p", "yunxi-agent", "--locked", "--bin", "yunxi-agent",
-        "--example", "recall_data", "--example", "recall", "--example", "adapt")
+        "--example", "recall_data", "--example", "recall")
+    run("cargo", "build", "-p", "yunxi-inquiry-lab", "--locked", "--bin", "yunxi-inquiry-lab")
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"))
     agent = Path(metadata["target_directory"]) / "debug" / "yunxi-agent"
+    adapt = agent.parent / "yunxi-inquiry-lab"
     run(sys.executable, "-B", ROOT / "training/study/replay.py", agent)
     run(sys.executable, "-B", ROOT / "training/recall/replay.py", agent.parent / "examples")
-    run(sys.executable, "-B", ROOT / "training/adapt/replay.py", agent.parent / "examples" / "adapt")
-    run(sys.executable, "-B", ROOT / "training/diagnosis/replay.py", agent.parent / "examples" / "adapt")
-    run(sys.executable, "-B", ROOT / "training/inquiry/replay.py", agent.parent / "examples" / "adapt")
+    run(sys.executable, "-B", ROOT / "training/adapt/replay.py", adapt)
+    run(sys.executable, "-B", ROOT / "training/diagnosis/replay.py", adapt)
+    run(sys.executable, "-B", ROOT / "training/inquiry/replay.py", adapt)
     for replay in ("plan_replay", "guard_replay", "drift_replay", "return_replay", "blind_replay",
                    "balance_replay", "tempo_replay", "horizon_replay", "switch_replay", "revise_replay",
                    "trust_replay", "pivot_replay", "revert_replay", "joint_replay", "scarcity_replay",
                    "outlook_replay", "regret_replay", "realize_replay", "sequence_replay", "pathway_replay", "orient_replay", "launch_replay"):
-        run(sys.executable, "-B", ROOT / f"training/inquiry/{replay}.py", agent.parent / "examples" / "adapt")
+        run(sys.executable, "-B", ROOT / f"training/inquiry/{replay}.py", adapt)
     run(sys.executable, "-B", ROOT / "training/inquiry/test_audit.py", "-v")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_guard_train.py", "-v")
     run(sys.executable, "-B", ROOT / "training/inquiry/test_return_data.py", "-v")

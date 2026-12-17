@@ -16,6 +16,7 @@ members = [
     "apps/yunxi-cli",
     "crates/yunxi-contracts",
     "crates/yunxi-core",
+    "crates/yunxi-inquiry-lab",
     "crates/yunxi-lab",
     "crates/yunxi-runtime",
     "plugins/model",
