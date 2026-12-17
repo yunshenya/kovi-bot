@@ -296,6 +296,12 @@ async fn ingest(bot: &Arc<RuntimeBot>, mut msg: InboundMessage, voice: bool) {
         }
         None => None,
     };
+    crate::yunxi::cadence_recorder::observe_inbound(
+        msg,
+        owner_qq.as_deref(),
+        member_count,
+        now_ms(),
+    );
 
     let mut slot = session_slot().lock().await;
     if !surf_tick_open() {

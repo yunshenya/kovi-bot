@@ -1,5 +1,6 @@
 //! Versioned, platform-free values shared by the controller and the simulated providers.
 mod aggregate;
+pub mod identity;
 pub use aggregate::*;
 
 use serde::{Deserialize, Serialize};

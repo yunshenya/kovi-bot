@@ -5,10 +5,12 @@
 
 pub(crate) mod asset_files;
 pub(crate) mod asset_store;
+pub(crate) mod cadence_recorder;
 pub(crate) mod corpus_export;
 pub(crate) mod database;
 pub(crate) mod dialogue_store;
 pub(crate) mod embedding;
+pub(crate) mod gateway_identity;
 pub(crate) mod hygiene_verifiers;
 mod identity_store;
 mod memory_recall_log;

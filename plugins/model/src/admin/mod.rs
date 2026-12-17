@@ -493,6 +493,26 @@ struct IndexQuery {
     page: Option<String>,
 }
 
+/// WP-B 只读节奏采集健康报告（不含正文与原始用户 ID）。
+async fn cadence_report() -> Json<crate::yunxi::cadence_recorder::CadenceReport> {
+    Json(crate::yunxi::cadence_recorder::global_report())
+}
+
+/// WP-B 显式逐空间采集许可开关（默认关闭）。
+async fn cadence_set_consent(
+    Json(consent): Json<crate::yunxi::cadence_recorder::CadenceConsent>,
+) -> Json<Value> {
+    let enabled = consent.enabled;
+    let allowed: Vec<String> = consent.allowed_spaces.iter().cloned().collect();
+    crate::yunxi::cadence_recorder::set_global_consent(consent);
+    Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "allowed_spaces": allowed,
+        "report": crate::yunxi::cadence_recorder::global_report(),
+    }))
+}
+
 /// 组装路由。
 pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let protected = Router::new()
@@ -502,6 +522,8 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/mc/event", post(mc_event))
         .route("/api/mc/tick", post(mc_tick))
         .route("/api/surf/state", get(surf_api::state))
+        .route("/api/yunxi/cadence", get(cadence_report))
+        .route("/api/yunxi/cadence/consent", post(cadence_set_consent))
         .route("/api/access", get(access_api::list).post(access_api::add))
         .route(
             "/api/access/{kind}/{id}",
