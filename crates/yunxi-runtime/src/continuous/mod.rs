@@ -43,9 +43,10 @@ pub use hopfield_memory::{
     MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
 };
 pub use neural_expression::{
-    EXPRESSION_TOTAL_PARAMS, NATURALNESS_IN_DIM, NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic,
-    NeuralProsodyNet, PROSODY_IN_DIM, PROSODY_PARAM_COUNT, PreferenceDistillBuffer,
-    PreferenceTraceRecord, ProsodyControl, extract_expression_features,
+    DpoPairRecord, EXPRESSION_TOTAL_PARAMS, ExpressionGateResult, NATURALNESS_IN_DIM,
+    NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic, NeuralProsodyNet, PROSODY_IN_DIM,
+    PROSODY_PARAM_COUNT, PreferenceDistillBuffer, PreferenceTraceRecord, ProsodyControl,
+    extract_expression_features, strip_markdown_scaffolding,
 };
 pub use neural_router::{
     ActorAttentionWeight, BI_ENCODER_PARAM_COUNT, BiEncoderDistillSample, BiEncoderRouterWeights,

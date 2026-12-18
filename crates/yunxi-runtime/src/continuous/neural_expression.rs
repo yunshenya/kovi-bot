@@ -258,6 +258,12 @@ impl NeuralNaturalnessCritic {
             ("在呢，刚看到你叫我", 1.0),
             ("日志看了下，服务稳稳跑着，没看到报错", 1.0),
             ("Sure, I checked the disk and it looks healthy at 41%.", 1.0),
+            ("服务目前正常，但中途出现过一点波动", 1.0),
+            ("刚刚看完了，提醒也帮你定好啦", 1.0),
+            ("**检查结果：服务目前正常，但中途出现过波动**", 0.0),
+            ("**总结**：一切正常，提醒已创建。", 0.0),
+            ("### 检查状态：正常", 0.0),
+            ("**Status**: Service is active and healthy.", 0.0),
             ("1. 第一点：首先检查磁盘\n2. 第二点：其次检查内存\n3. 第三点：总结如下：\n- CPU: 5%\n- 内存: 24%\n如果您还有任何其他问题，请随时告诉我！", 0.0),
             ("### 服务器健康检查报告\n**状态**：正常\n- **CPU**：5.4%\n- **内存**：24.6%\n- **建议**：1. 保持监控；2. 定期清理。\n希望以上信息对您有所帮助！", 0.0),
             ("Here is a comprehensive summary:\n1. CPU usage: 5.4%\n2. Memory usage: 24.6%\n3. Disk usage: 41.9%\nPlease let me know if you need any further assistance!", 0.0),
@@ -302,6 +308,50 @@ impl NeuralNaturalnessCritic {
     pub fn score_text(&self, text: &str) -> f64 {
         let x = extract_expression_features(text);
         self.forward_cache(&x).2
+    }
+
+    /// 零提示词神经表达后门控：若自然度评判网判定商业模型吐出了 Markdown/分点报告模板，
+    /// 本地剥离格式脚手架并复评，同时产出标准 DPO `(chosen, rejected)` 成对训练样本。
+    pub fn gate_and_denoise(&self, raw: &str) -> ExpressionGateResult {
+        let raw_trimmed = raw.trim().to_string();
+        let raw_score = self.score_text(&raw_trimmed);
+        if raw_score >= 0.60 {
+            return ExpressionGateResult {
+                output: raw_trimmed,
+                final_score: raw_score,
+                raw_score,
+                was_denoised: false,
+                rejected_raw: None,
+            };
+        }
+        let cleaned = strip_markdown_scaffolding(&raw_trimmed);
+        if cleaned.is_empty() || cleaned == raw_trimmed {
+            return ExpressionGateResult {
+                output: raw_trimmed,
+                final_score: raw_score,
+                raw_score,
+                was_denoised: false,
+                rejected_raw: None,
+            };
+        }
+        let cleaned_score = self.score_text(&cleaned);
+        if cleaned_score > raw_score + 0.15 {
+            ExpressionGateResult {
+                output: cleaned,
+                final_score: cleaned_score,
+                raw_score,
+                was_denoised: true,
+                rejected_raw: Some(raw_trimmed),
+            }
+        } else {
+            ExpressionGateResult {
+                output: raw_trimmed,
+                final_score: raw_score,
+                raw_score,
+                was_denoised: false,
+                rejected_raw: None,
+            }
+        }
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -419,6 +469,69 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
     ]
 }
 
+/// 神经表达后门控输出。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionGateResult {
+    pub output: String,
+    pub final_score: f64,
+    pub raw_score: f64,
+    pub was_denoised: bool,
+    pub rejected_raw: Option<String>,
+}
+
+/// 纯结构剥离商业模型自带的 Markdown 加粗、标题井号与列表编号脚手架（零词表、零提示词）。
+pub fn strip_markdown_scaffolding(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let mut s = line.trim().to_string();
+        if s.is_empty() || s.starts_with("```") {
+            continue;
+        }
+        while s.starts_with('#') {
+            s = s.trim_start_matches('#').trim_start().to_string();
+        }
+        for prefix in ["- ", "* ", "• "] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start().to_string();
+            }
+        }
+        // 剥离行首 `1. ` / `2) ` / `1、` 编号
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_digit() {
+            let mut idx = 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if let Some(rest) = s.get(idx..)
+                && let Some(after) = rest
+                    .strip_prefix(". ")
+                    .or_else(|| rest.strip_prefix(") "))
+                    .or_else(|| rest.strip_prefix('、'))
+            {
+                s = after.trim_start().to_string();
+            }
+        }
+        s = s.replace("**", "").replace("__", "").trim().to_string();
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    parts.join("，")
+}
+
+/// 标准 DPO 成对偏好三元组（直接兼容 TRL / Unsloth / LLaMA-Factory LoRA 微调）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DpoPairRecord {
+    pub id: String,
+    pub at_ms: i64,
+    pub prompt: String,
+    pub chosen: String,
+    pub rejected: String,
+    pub chosen_score: f64,
+    pub rejected_score: f64,
+    pub source: String,
+}
+
 /// 沉淀的 SFT / DPO 权重微调样本（用于后续直接训练开源模型权重，彻底脱离提示词工程）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreferenceTraceRecord {
@@ -437,6 +550,8 @@ pub struct PreferenceTraceRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PreferenceDistillBuffer {
     pub records: VecDeque<PreferenceTraceRecord>,
+    #[serde(default)]
+    pub dpo_pairs: VecDeque<DpoPairRecord>,
     pub total_logged: u64,
 }
 
@@ -470,6 +585,33 @@ impl PreferenceDistillBuffer {
             reward,
             kind: kind.into(),
             correction_note,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dpo_pair(
+        &mut self,
+        prompt: String,
+        chosen: String,
+        rejected: String,
+        chosen_score: f64,
+        rejected_score: f64,
+        source: impl Into<String>,
+        now_ms: i64,
+    ) {
+        if self.dpo_pairs.len() >= MAX_PREF_RECORDS {
+            self.dpo_pairs.pop_front();
+        }
+        self.total_logged = self.total_logged.saturating_add(1);
+        self.dpo_pairs.push_back(DpoPairRecord {
+            id: format!("dpo-{now_ms}-{}", self.total_logged),
+            at_ms: now_ms,
+            prompt,
+            chosen,
+            rejected,
+            chosen_score,
+            rejected_score,
+            source: source.into(),
         });
     }
 }

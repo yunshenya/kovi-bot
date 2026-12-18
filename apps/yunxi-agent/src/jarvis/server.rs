@@ -1234,7 +1234,7 @@ impl JarvisAppState {
                 guard.neural_suite.prosody.compute_control(&final_p_state)
             };
 
-            let plan = match final_plan {
+            let mut plan = match final_plan {
                 Some(p) => p,
                 None => match decide_jarvis_turn(
                     &self.http_client,
@@ -1280,16 +1280,39 @@ impl JarvisAppState {
                 },
             };
 
-            // 用 385 参数神经自然度偏好网评估本次真实发言，自动沉淀 SFT/DPO 权重微调样本！
-            if let ExternalAction::Say { ref text, .. } = plan.proposal.external {
+            // 用 385 参数神经自然度偏好网做零提示词后门控：若商业模型吐出 Markdown/报告脚手架，
+            // 自动剥离脚手架并把 (prompt, chosen=自然版, rejected=模板版) 成对沉淀为标准 DPO 三元组！
+            if let ExternalAction::Say { ref mut text, .. } = plan.proposal.external {
                 let mut guard = self.inner.lock().await;
-                let nat = guard.neural_suite.naturalness.score_text(text);
-                guard.last_naturalness = Some(nat);
-                let nat_reward = if nat >= 0.60 { 0.35 } else { -0.25 };
+                let gate = guard.neural_suite.naturalness.gate_and_denoise(text);
+                guard.last_naturalness = Some(gate.final_score);
+                if gate.was_denoised {
+                    if let Some(rejected_raw) = gate.rejected_raw {
+                        guard.neural_suite.pref_buffer.record_dpo_pair(
+                            latest_text.to_string(),
+                            gate.output.clone(),
+                            rejected_raw.clone(),
+                            gate.final_score,
+                            gate.raw_score,
+                            "neural_expression_gate",
+                            now_ms,
+                        );
+                        guard.neural_suite.pref_buffer.record(
+                            latest_text.to_string(),
+                            rejected_raw,
+                            gate.raw_score,
+                            -0.30,
+                            None,
+                            now_ms,
+                        );
+                    }
+                    *text = gate.output.clone();
+                }
+                let nat_reward = if gate.final_score >= 0.60 { 0.35 } else { -0.25 };
                 guard.neural_suite.pref_buffer.record(
                     latest_text.to_string(),
                     text.clone(),
-                    nat,
+                    gate.final_score,
                     nat_reward,
                     None,
                     now_ms,
@@ -1719,6 +1742,10 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/neural/route", post(api_neural_route))
         .route("/api/jarvis/neural/open-route", post(api_neural_open_route))
         .route("/api/jarvis/neural/export-dpo", get(api_neural_export_dpo))
+        .route(
+            "/api/jarvis/neural/export-dpo.jsonl",
+            get(api_neural_export_dpo_jsonl),
+        )
         .route("/api/jarvis/persona", get(api_get_persona).post(api_set_persona))
         .route("/api/jarvis/tools", get(api_list_tools))
         .route("/api/jarvis/notes", get(api_list_notes))
@@ -2499,6 +2526,13 @@ async fn api_neural_export_dpo(
     verify_auth(&headers, None, &state.auth_token)?;
     let guard = state.inner.lock().await;
     let records: Vec<_> = guard.neural_suite.pref_buffer.records.iter().cloned().collect();
+    let dpo_pairs: Vec<_> = guard
+        .neural_suite
+        .pref_buffer
+        .dpo_pairs
+        .iter()
+        .cloned()
+        .collect();
     let sft_count = records.iter().filter(|r| r.kind == "sft_positive").count();
     let dpo_neg_count = records.len().saturating_sub(sft_count);
     Ok(Json(json!({
@@ -2506,8 +2540,43 @@ async fn api_neural_export_dpo(
         "total_records": records.len(),
         "sft_positive_count": sft_count,
         "dpo_negative_count": dpo_neg_count,
+        "dpo_pairs_count": dpo_pairs.len(),
+        "dpo_pairs": dpo_pairs,
         "records": records,
     })))
+}
+
+/// 导出 TRL / Unsloth / LLaMA-Factory 开箱即用的标准 DPO JSONL（每行 `{"prompt","chosen","rejected"}`）。
+async fn api_neural_export_dpo_jsonl(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    let mut lines = Vec::with_capacity(guard.neural_suite.pref_buffer.dpo_pairs.len());
+    for p in &guard.neural_suite.pref_buffer.dpo_pairs {
+        let row = json!({
+            "prompt": p.prompt,
+            "chosen": p.chosen,
+            "rejected": p.rejected,
+            "chosen_score": p.chosen_score,
+            "rejected_score": p.rejected_score,
+            "source": p.source,
+            "at_ms": p.at_ms,
+        });
+        if let Ok(s) = serde_json::to_string(&row) {
+            lines.push(s);
+        }
+    }
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        body,
+    ))
 }
 
 async fn api_neural_open_route(

@@ -190,6 +190,7 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s52_memory_driven_affinity_and_ten_network_sleep_consolidation(),
         s53_neural_prosody_and_naturalness_control_without_prompt_rules(),
         s54_dpo_preference_distillation_and_sleep_evolution(),
+        s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -4151,6 +4152,45 @@ fn s54_dpo_preference_distillation_and_sleep_evolution() -> ScenarioResult {
     }
 }
 
+fn s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair() -> ScenarioResult {
+    use super::sleep_consolidation::NeuralBrainSuite;
+
+    let mut suite = NeuralBrainSuite::new(2026);
+    let raw = "**检查结果：服务目前正常，但中途出现过波动**";
+    let gate = suite.naturalness.gate_and_denoise(raw);
+    if gate.was_denoised
+        && let Some(rej) = gate.rejected_raw.clone()
+    {
+        suite.pref_buffer.record_dpo_pair(
+            "帮我查一下服务日志".into(),
+            gate.output.clone(),
+            rej,
+            gate.final_score,
+            gate.raw_score,
+            "neural_expression_gate",
+            DAYTIME_MS,
+        );
+    }
+    let ok = gate.was_denoised
+        && !gate.output.contains("**")
+        && gate.raw_score < 0.40
+        && gate.final_score > 0.70
+        && suite.pref_buffer.dpo_pairs.len() == 1;
+    ScenarioResult {
+        id: "S55".into(),
+        title: "神经表达后门控自动识别剥离单行Markdown模板并成对沉淀DPO三元组".into(),
+        passed: ok,
+        detail: format!(
+            "denoised={}, score={:.2}->{:.2}, out={}, dpo_pairs={}",
+            gate.was_denoised,
+            gate.raw_score,
+            gate.final_score,
+            gate.output,
+            suite.pref_buffer.dpo_pairs.len()
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -4166,12 +4206,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fifty_four_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_fifty_five_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 54);
+        assert_eq!(report.total, 55);
         assert_eq!(report.failed, 0);
     }
 
@@ -4400,6 +4440,12 @@ mod tests {
     #[test]
     fn regression_s54_dpo_preference_distillation() {
         let s = s54_dpo_preference_distillation_and_sleep_evolution();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s55_expression_gate_markdown_denoise_and_dpo_pair() {
+        let s = s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair();
         assert!(s.passed, "{}", s.detail);
     }
 }
