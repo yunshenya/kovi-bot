@@ -8,6 +8,7 @@ use yunxi_contracts::identity::{
 };
 
 use super::self_state::GlobalSelfState;
+use super::social_crowd::is_low_value_filler_text;
 
 const HOUR_MS: i64 = 3_600_000;
 const MAX_RECENT_LINES: usize = 24;
@@ -344,40 +345,7 @@ impl SemanticRuleGlance {
     }
 
     pub fn is_low_value_filler(text: &str) -> bool {
-        let t = text.trim();
-        if t.is_empty() {
-            return true;
-        }
-        if matches!(
-            t,
-            "哈哈"
-                | "哈哈哈"
-                | "哈哈哈哈"
-                | "6"
-                | "666"
-                | "6666"
-                | "嗯"
-                | "嗯嗯"
-                | "哦"
-                | "ok"
-                | "OK"
-                | "好"
-                | "行"
-                | "草"
-                | "确实"
-                | "确实+1"
-                | "+1"
-                | "笑死"
-                | "绷不住了"
-                | "离谱"
-        ) {
-            return true;
-        }
-        // 纯由「哈/6/w/！/!/+1」组成的短水群起哄词（例如“哈哈哈哈哈！”）
-        let chars = t.chars().count();
-        chars <= 8
-            && t.chars()
-                .all(|c| matches!(c, '哈' | '6' | 'w' | 'W' | '！' | '!' | '。' | '.'))
+        is_low_value_filler_text(text)
     }
 }
 
@@ -418,11 +386,17 @@ impl GlanceGate for SemanticRuleGlance {
             .iter()
             .any(|l| l.text.contains('?') || l.text.contains('？'));
         let has_substantive = unread.iter().any(|l| l.text.trim().chars().count() >= 10);
+        // 话题亲和度由动态内心笔记与近期经历驱动（彻底移除写死“成都/新都/MC”词表）
         let has_affinity = unread.iter().any(|l| {
-            l.text.contains("成都")
-                || l.text.contains("新都")
-                || l.text.contains("MC")
-                || l.text.contains("Minecraft")
+            let txt = l.text.trim();
+            self_state
+                .notes
+                .iter()
+                .any(|n| has_shared_bigram(txt, &n.text))
+                || self_state
+                    .episodes
+                    .iter()
+                    .any(|e| has_shared_bigram(txt, &e.summary))
         });
         if has_question {
             score += 0.25;
@@ -478,4 +452,18 @@ impl GlanceGate for SemanticRuleGlance {
             }
         }
     }
+}
+
+fn has_shared_bigram(a: &str, b: &str) -> bool {
+    let ca: Vec<char> = a.chars().filter(|c| !c.is_whitespace()).collect();
+    let cb: Vec<char> = b.chars().filter(|c| !c.is_whitespace()).collect();
+    if ca.len() < 2 || cb.len() < 2 {
+        return false;
+    }
+    for wa in ca.windows(2) {
+        if cb.windows(2).any(|wb| wb == wa) {
+            return true;
+        }
+    }
+    false
 }

@@ -14,13 +14,16 @@ use std::time::Instant;
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
 use super::neural_router::{
-    NeuralToolRouter, ROUTER_PARAM_COUNT, SET_ATTN_PARAM_COUNT, SetAttentionEncoder,
-    bootstrap_router_dataset,
+    BI_ENCODER_PARAM_COUNT, BiEncoderToolRouter, NeuralToolRouter, ROUTER_PARAM_COUNT,
+    SET_ATTN_PARAM_COUNT, SetAttentionEncoder, bootstrap_router_dataset,
 };
-use super::open_world_brain::{OnlineAdaptationOutcome, OpenWorldBrain};
+use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
 
-pub const NEURAL_SUITE_PARAM_COUNT: usize =
-    HOPFIELD_PARAM_COUNT + CRITIC_PARAM_COUNT + SET_ATTN_PARAM_COUNT + ROUTER_PARAM_COUNT; // 11,587
+pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
+    + CRITIC_PARAM_COUNT
+    + SET_ATTN_PARAM_COUNT
+    + ROUTER_PARAM_COUNT
+    + BI_ENCODER_PARAM_COUNT; // 11,587 + 1,857 = 13,444
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -62,17 +65,24 @@ pub struct NeuralSuiteStatus {
     pub router_predictions: u64,
     pub router_prefetches: u64,
     pub router_distill_samples: usize,
+    pub bi_router_params: usize,
+    pub bi_router_version: u64,
+    pub bi_router_routes: u64,
+    pub bi_router_prefetches: u64,
+    pub intent_head_params: usize,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
 
-/// 统一承载 WP-N 4 个核心脑区神经网络的可持久化大脑套件。
+/// 统一承载 WP-N / WP-O 脑区神经网络的可持久化大脑套件。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralBrainSuite {
     pub hopfield: HopfieldMemoryNet,
     pub critic: DopamineCriticNet,
     pub set_attention: SetAttentionEncoder,
     pub tool_router: NeuralToolRouter,
+    #[serde(default)]
+    pub bi_router: BiEncoderToolRouter,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
@@ -90,6 +100,7 @@ impl NeuralBrainSuite {
             critic: DopamineCriticNet::new(seed.wrapping_add(17)),
             set_attention: SetAttentionEncoder::new(seed.wrapping_add(31)),
             tool_router: NeuralToolRouter::bootstrapped(seed.wrapping_add(53)),
+            bi_router: BiEncoderToolRouter::new(seed.wrapping_add(71)),
             sleep_cycles: 0,
             last_sleep_report: None,
         }
@@ -100,7 +111,8 @@ impl NeuralBrainSuite {
             total_suite_params: self.hopfield.weights.param_count()
                 + self.critic.weights.param_count()
                 + self.set_attention.weights.param_count()
-                + self.tool_router.weights.param_count(),
+                + self.tool_router.weights.param_count()
+                + self.bi_router.weights.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -118,6 +130,11 @@ impl NeuralBrainSuite {
             router_predictions: self.tool_router.total_predictions,
             router_prefetches: self.tool_router.speculative_prefetches,
             router_distill_samples: self.tool_router.distill_buffer.len(),
+            bi_router_params: self.bi_router.weights.param_count(),
+            bi_router_version: self.bi_router.weights.model_version,
+            bi_router_routes: self.bi_router.total_routes,
+            bi_router_prefetches: self.bi_router.open_prefetches,
+            intent_head_params: INTENT_HEAD_PARAM_COUNT,
             sleep_cycles: self.sleep_cycles,
             last_sleep_report: self.last_sleep_report.clone(),
         }
@@ -261,6 +278,40 @@ impl NeuralBrainSuite {
                 metric_after: 1.0,
                 promoted: false,
                 note: "暂无新增线上自蒸馏样本".into(),
+            });
+        }
+
+        // 3b. 双塔开放工具路由对比自蒸馏巩固（支持任意动态新工具）
+        let bi_samples: Vec<_> = self.bi_router.distill_buffer.iter().cloned().collect();
+        if !bi_samples.is_empty() {
+            let loss_before: f64 = bi_samples
+                .iter()
+                .map(|s| self.bi_router.contrastive_loss_and_grads(s).0)
+                .sum::<f64>()
+                / (bi_samples.len() as f64);
+            let mut candidate = self.bi_router.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..15 {
+                loss_after = candidate.train_epoch(&bi_samples, 0.06, 1e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.bi_router = candidate;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "bi_encoder_open_router".into(),
+                samples_used: bi_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "双塔开放路由对比损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.bi_router.weights.model_version
+                    )
+                } else {
+                    "双塔路由已收敛".into()
+                },
             });
         }
 

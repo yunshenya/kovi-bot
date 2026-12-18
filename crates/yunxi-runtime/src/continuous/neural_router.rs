@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use yunxi_contracts::embodiment::{ActorSignal, ModalityKind};
 
-use super::hopfield_memory::combine_context_and_text;
+use super::hopfield_memory::{combine_context_and_text, text_to_semantic_16};
 
 // ============================================================================
 // Part A: Set-Attention 多模态感知融合编码器 (2,144 params)
@@ -732,6 +732,488 @@ fn linear_vec(w: &[f64], b: &[f64], x: &[f64], out_dim: usize) -> Vec<f64> {
         out[i] = sum;
     }
     out
+}
+
+// ============================================================================
+// Part C: 双塔开放工具路由网 BiEncoderToolRouter (1,857 params，零固定工具枚举！)
+// ============================================================================
+
+pub const BI_ENCODER_Q_IN: usize = 32;
+pub const BI_ENCODER_Q_H: usize = 32;
+pub const BI_ENCODER_LATENT: usize = 16;
+pub const BI_ENCODER_PARAM_COUNT: usize = (BI_ENCODER_Q_H * BI_ENCODER_Q_IN + BI_ENCODER_Q_H) // 1056
+    + (BI_ENCODER_LATENT * BI_ENCODER_Q_H + BI_ENCODER_LATENT) // 528
+    + (BI_ENCODER_LATENT * BI_ENCODER_LATENT + BI_ENCODER_LATENT) // 272
+    + 1; // beta_raw -> total 1,857
+
+/// 任意动态注册工具/硬件动作的开放描述（无需写死枚举，热插拔第 N 个工具直接参与路由）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenToolDescriptor {
+    pub name: String,
+    pub description: String,
+    pub readonly_safe: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenToolRouteScore {
+    pub name: String,
+    pub probability: f64,
+    pub similarity: f64,
+    pub readonly_safe: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenToolRoutePrediction {
+    pub selected_tool: Option<String>,
+    pub confidence: f64,
+    pub allow_speculative_prefetch: bool,
+    pub ranked: Vec<OpenToolRouteScore>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BiEncoderDistillSample {
+    pub query_32: [f32; BI_ENCODER_Q_IN],
+    pub positive_tool_16: [f32; BI_ENCODER_LATENT],
+    pub negative_tools_16: Vec<[f32; BI_ENCODER_LATENT]>,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BiEncoderRouterWeights {
+    pub model_version: u64,
+    pub w_q1: Vec<f64>,
+    pub b_q1: Vec<f64>,
+    pub w_q2: Vec<f64>,
+    pub b_q2: Vec<f64>,
+    pub w_t: Vec<f64>,
+    pub b_t: Vec<f64>,
+    pub beta_raw: f64,
+}
+
+impl BiEncoderRouterWeights {
+    pub fn init_seeded(seed: u64) -> Self {
+        let mut rng = Lcg::new(seed ^ 0x4249_454e_434f_4445);
+        let init_mat = |rows: usize, cols: usize, rng: &mut Lcg, mult: f64| -> Vec<f64> {
+            let scale = (2.0 / (rows + cols) as f64).sqrt() * mult;
+            (0..rows * cols)
+                .map(|_| (rng.next_f64() * 2.0 - 1.0) * scale)
+                .collect()
+        };
+        // 近恒等冷启动：保持后 16 维查询语义与工具描述 16 维语义同空间对齐，零训练即可路由任意新工具
+        let mut w_q1 = init_mat(BI_ENCODER_Q_H, BI_ENCODER_Q_IN, &mut rng, 0.10);
+        for i in 0..16 {
+            w_q1[i * BI_ENCODER_Q_IN + (16 + i)] += 1.30;
+            w_q1[(16 + i) * BI_ENCODER_Q_IN + i] += 0.35;
+        }
+        let mut w_q2 = init_mat(BI_ENCODER_LATENT, BI_ENCODER_Q_H, &mut rng, 0.10);
+        for i in 0..BI_ENCODER_LATENT {
+            w_q2[i * BI_ENCODER_Q_H + i] += 1.30;
+        }
+        let mut w_t = init_mat(BI_ENCODER_LATENT, BI_ENCODER_LATENT, &mut rng, 0.10);
+        for i in 0..BI_ENCODER_LATENT {
+            w_t[i * BI_ENCODER_LATENT + i] += 1.30;
+        }
+        Self {
+            model_version: 1,
+            w_q1,
+            b_q1: vec![0.0; BI_ENCODER_Q_H],
+            w_q2,
+            b_q2: vec![0.0; BI_ENCODER_LATENT],
+            w_t,
+            b_t: vec![0.0; BI_ENCODER_LATENT],
+            beta_raw: 2.2,
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.w_q1.len()
+            + self.b_q1.len()
+            + self.w_q2.len()
+            + self.b_q2.len()
+            + self.w_t.len()
+            + self.b_t.len()
+            + 1
+    }
+
+    pub fn beta(&self) -> f64 {
+        let sp = if self.beta_raw > 20.0 {
+            self.beta_raw
+        } else {
+            (1.0 + self.beta_raw.exp()).ln()
+        };
+        sp + 1.5
+    }
+}
+
+/// 1,857 参数双塔开放工具路由网：彻底脱离固定 7 类枚举，支持动态热插拔任意新工具/硬件动作。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BiEncoderToolRouter {
+    pub weights: BiEncoderRouterWeights,
+    pub distill_buffer: VecDeque<BiEncoderDistillSample>,
+    pub total_routes: u64,
+    pub open_prefetches: u64,
+}
+
+impl Default for BiEncoderToolRouter {
+    fn default() -> Self {
+        Self::new(2026_1220)
+    }
+}
+
+impl BiEncoderToolRouter {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            weights: BiEncoderRouterWeights::init_seeded(seed),
+            distill_buffer: VecDeque::new(),
+            total_routes: 0,
+            open_prefetches: 0,
+        }
+    }
+
+    fn encode_query_cache(
+        &self,
+        x: &[f32; BI_ENCODER_Q_IN],
+    ) -> (
+        [f64; BI_ENCODER_Q_H],
+        [f64; BI_ENCODER_LATENT],
+        [f64; BI_ENCODER_LATENT],
+    ) {
+        let mut h = [0.0_f64; BI_ENCODER_Q_H];
+        for (i, hv) in h.iter_mut().enumerate() {
+            let mut sum = self.weights.b_q1[i];
+            let row = i * BI_ENCODER_Q_IN;
+            for (j, &xj) in x.iter().enumerate() {
+                sum += self.weights.w_q1[row + j] * (xj as f64);
+            }
+            *hv = sum.tanh();
+        }
+        let mut raw = [0.0_f64; BI_ENCODER_LATENT];
+        for (i, rv) in raw.iter_mut().enumerate() {
+            let mut sum = self.weights.b_q2[i];
+            let row = i * BI_ENCODER_Q_H;
+            for (j, &hj) in h.iter().enumerate() {
+                sum += self.weights.w_q2[row + j] * hj;
+            }
+            *rv = sum;
+        }
+        let norm = l2_norm_16(&raw);
+        (h, raw, norm)
+    }
+
+    fn encode_tool_cache(
+        &self,
+        t16: &[f32; BI_ENCODER_LATENT],
+    ) -> ([f64; BI_ENCODER_LATENT], [f64; BI_ENCODER_LATENT]) {
+        let mut raw = [0.0_f64; BI_ENCODER_LATENT];
+        for (i, rv) in raw.iter_mut().enumerate() {
+            let mut sum = self.weights.b_t[i];
+            let row = i * BI_ENCODER_LATENT;
+            for (j, &tj) in t16.iter().enumerate() {
+                sum += self.weights.w_t[row + j] * (tj as f64);
+            }
+            *rv = sum;
+        }
+        let norm = l2_norm_16(&raw);
+        (raw, norm)
+    }
+
+    /// 对任意动态候选工具清单执行双塔开放路由打分。
+    pub fn route(
+        &mut self,
+        context_16: &[f32; 16],
+        query_text: &str,
+        candidates: &[OpenToolDescriptor],
+    ) -> OpenToolRoutePrediction {
+        self.total_routes = self.total_routes.saturating_add(1);
+        if candidates.is_empty() {
+            return OpenToolRoutePrediction {
+                selected_tool: None,
+                confidence: 1.0,
+                allow_speculative_prefetch: false,
+                ranked: Vec::new(),
+            };
+        }
+        let q32 = combine_context_and_text(context_16, query_text);
+        let (_, _, q_vec) = self.encode_query_cache(&q32);
+        let beta = self.weights.beta();
+
+        let mut logits = Vec::with_capacity(candidates.len() + 1);
+        let mut sims = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let combined = format!("{} {}", cand.name, cand.description);
+            let t16 = text_to_semantic_16(&combined);
+            let (_, t_vec) = self.encode_tool_cache(&t16);
+            let cos: f64 = q_vec.iter().zip(t_vec.iter()).map(|(a, b)| a * b).sum();
+            let lex = bi_char_bigram_overlap(query_text, &combined);
+            let sim = (cos + 0.70 * lex).clamp(-1.0, 1.0);
+            sims.push(sim);
+            logits.push(beta * sim);
+        }
+        // 最后一个槽位表示“纯闲聊无需工具”中性基线（门槛相似度 ~ 0.24）
+        logits.push(beta * 0.24);
+        let probs = softmax(&logits);
+
+        let mut ranked: Vec<OpenToolRouteScore> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| OpenToolRouteScore {
+                name: c.name.clone(),
+                probability: probs[i],
+                similarity: sims[i],
+                readonly_safe: c.readonly_safe,
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.probability
+                .partial_cmp(&a.probability)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let no_tool_prob = *probs.last().unwrap_or(&0.0);
+        let (selected_tool, confidence, allow_speculative_prefetch) =
+            if let Some(top) = ranked.first()
+                && top.probability > no_tool_prob
+                && top.similarity >= 0.28
+            {
+                let prefetch = top.readonly_safe && top.probability >= 0.42 && top.similarity >= 0.38;
+                if prefetch {
+                    self.open_prefetches = self.open_prefetches.saturating_add(1);
+                }
+                (Some(top.name.clone()), top.probability, prefetch)
+            } else {
+                (None, no_tool_prob, false)
+            };
+
+        OpenToolRoutePrediction {
+            selected_tool,
+            confidence,
+            allow_speculative_prefetch,
+            ranked,
+        }
+    }
+
+    /// 记录一次真实工具调用到双塔自蒸馏缓冲（任意新工具均可直接学）。
+    pub fn record_open_distill(
+        &mut self,
+        context_16: &[f32; 16],
+        query_text: &str,
+        chosen_tool_name: &str,
+        candidates: &[OpenToolDescriptor],
+        now_ms: i64,
+    ) {
+        let Some(pos) = candidates.iter().find(|c| c.name == chosen_tool_name) else {
+            return;
+        };
+        let pos_16 = text_to_semantic_16(&format!("{} {}", pos.name, pos.description));
+        let negs: Vec<[f32; BI_ENCODER_LATENT]> = candidates
+            .iter()
+            .filter(|c| c.name != chosen_tool_name)
+            .take(5)
+            .map(|c| text_to_semantic_16(&format!("{} {}", c.name, c.description)))
+            .collect();
+        if negs.is_empty() {
+            return;
+        }
+        let sample = BiEncoderDistillSample {
+            query_32: combine_context_and_text(context_16, query_text),
+            positive_tool_16: pos_16,
+            negative_tools_16: negs,
+            at_ms: now_ms,
+        };
+        if self.distill_buffer.len() >= MAX_DISTILL_SAMPLES {
+            self.distill_buffer.pop_front();
+        }
+        self.distill_buffer.push_back(sample);
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    pub fn contrastive_loss_and_grads(
+        &self,
+        sample: &BiEncoderDistillSample,
+    ) -> (f64, BiEncoderGrads) {
+        let mut g = BiEncoderGrads::zeros();
+        let beta = self.weights.beta();
+        let dbeta_draw = sigmoid(self.weights.beta_raw);
+        let (h_q, raw_q, q) = self.encode_query_cache(&sample.query_32);
+
+        let mut all_t: Vec<&[f32; BI_ENCODER_LATENT]> =
+            Vec::with_capacity(1 + sample.negative_tools_16.len());
+        all_t.push(&sample.positive_tool_16);
+        for neg in &sample.negative_tools_16 {
+            all_t.push(neg);
+        }
+
+        let mut caches = Vec::with_capacity(all_t.len());
+        let mut logits = Vec::with_capacity(all_t.len());
+        for t16 in &all_t {
+            let (raw_t, t) = self.encode_tool_cache(t16);
+            let sim: f64 = q.iter().zip(t.iter()).map(|(a, b)| a * b).sum();
+            logits.push(beta * sim);
+            caches.push((raw_t, t, sim));
+        }
+        let probs = softmax(&logits);
+        let loss = -probs[0].max(1e-12).ln();
+
+        let mut dq = [0.0_f64; BI_ENCODER_LATENT];
+        for (i, (raw_t, t, sim)) in caches.iter().enumerate() {
+            let target = if i == 0 { 1.0 } else { 0.0 };
+            let dlogit = probs[i] - target;
+            g.beta_raw += dlogit * (*sim) * dbeta_draw;
+            for d in 0..BI_ENCODER_LATENT {
+                dq[d] += dlogit * beta * t[d];
+            }
+            let mut dt = [0.0_f64; BI_ENCODER_LATENT];
+            for d in 0..BI_ENCODER_LATENT {
+                dt[d] = dlogit * beta * q[d];
+            }
+            let draw_t = l2_norm_16_backward(raw_t, t, &dt);
+            let t16 = all_t[i];
+            for r in 0..BI_ENCODER_LATENT {
+                g.b_t[r] += draw_t[r];
+                let row = r * BI_ENCODER_LATENT;
+                for c in 0..BI_ENCODER_LATENT {
+                    g.w_t[row + c] += draw_t[r] * (t16[c] as f64);
+                }
+            }
+        }
+
+        let draw_q = l2_norm_16_backward(&raw_q, &q, &dq);
+        let mut dh = [0.0_f64; BI_ENCODER_Q_H];
+        for r in 0..BI_ENCODER_LATENT {
+            g.b_q2[r] += draw_q[r];
+            let row = r * BI_ENCODER_Q_H;
+            for c in 0..BI_ENCODER_Q_H {
+                g.w_q2[row + c] += draw_q[r] * h_q[c];
+                dh[c] += draw_q[r] * self.weights.w_q2[row + c];
+            }
+        }
+        for r in 0..BI_ENCODER_Q_H {
+            let dpre = dh[r] * (1.0 - h_q[r] * h_q[r]);
+            g.b_q1[r] += dpre;
+            let row = r * BI_ENCODER_Q_IN;
+            for c in 0..BI_ENCODER_Q_IN {
+                g.w_q1[row + c] += dpre * (sample.query_32[c] as f64);
+            }
+        }
+
+        (loss, g)
+    }
+
+    pub fn train_epoch(&mut self, batch: &[BiEncoderDistillSample], lr: f64, decay: f64) -> f64 {
+        if batch.is_empty() {
+            return 0.0;
+        }
+        let mut total_loss = 0.0;
+        let mut acc = BiEncoderGrads::zeros();
+        for s in batch {
+            let (l, g) = self.contrastive_loss_and_grads(s);
+            total_loss += l;
+            acc.add_assign(&g);
+        }
+        let inv_n = 1.0 / (batch.len() as f64);
+        let apply = |w: &mut [f64], g: &[f64], d: f64| {
+            for (wi, &gi) in w.iter_mut().zip(g.iter()) {
+                let grad = (gi * inv_n).clamp(-4.0, 4.0);
+                *wi = *wi * (1.0 - lr * d) - lr * grad;
+            }
+        };
+        apply(&mut self.weights.w_q1, &acc.w_q1, decay);
+        apply(&mut self.weights.b_q1, &acc.b_q1, 0.0);
+        apply(&mut self.weights.w_q2, &acc.w_q2, decay);
+        apply(&mut self.weights.b_q2, &acc.b_q2, 0.0);
+        apply(&mut self.weights.w_t, &acc.w_t, decay);
+        apply(&mut self.weights.b_t, &acc.b_t, 0.0);
+        self.weights.beta_raw = (self.weights.beta_raw - lr * (acc.beta_raw * inv_n).clamp(-2.0, 2.0)).clamp(-1.0, 4.0);
+        self.weights.model_version = self.weights.model_version.saturating_add(1);
+        total_loss * inv_n
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BiEncoderGrads {
+    pub w_q1: Vec<f64>,
+    pub b_q1: Vec<f64>,
+    pub w_q2: Vec<f64>,
+    pub b_q2: Vec<f64>,
+    pub w_t: Vec<f64>,
+    pub b_t: Vec<f64>,
+    pub beta_raw: f64,
+}
+
+impl BiEncoderGrads {
+    fn zeros() -> Self {
+        Self {
+            w_q1: vec![0.0; BI_ENCODER_Q_H * BI_ENCODER_Q_IN],
+            b_q1: vec![0.0; BI_ENCODER_Q_H],
+            w_q2: vec![0.0; BI_ENCODER_LATENT * BI_ENCODER_Q_H],
+            b_q2: vec![0.0; BI_ENCODER_LATENT],
+            w_t: vec![0.0; BI_ENCODER_LATENT * BI_ENCODER_LATENT],
+            b_t: vec![0.0; BI_ENCODER_LATENT],
+            beta_raw: 0.0,
+        }
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        for (a, b) in self.w_q1.iter_mut().zip(&other.w_q1) {
+            *a += *b;
+        }
+        for (a, b) in self.b_q1.iter_mut().zip(&other.b_q1) {
+            *a += *b;
+        }
+        for (a, b) in self.w_q2.iter_mut().zip(&other.w_q2) {
+            *a += *b;
+        }
+        for (a, b) in self.b_q2.iter_mut().zip(&other.b_q2) {
+            *a += *b;
+        }
+        for (a, b) in self.w_t.iter_mut().zip(&other.w_t) {
+            *a += *b;
+        }
+        for (a, b) in self.b_t.iter_mut().zip(&other.b_t) {
+            *a += *b;
+        }
+        self.beta_raw += other.beta_raw;
+    }
+}
+
+fn l2_norm_16(v: &[f64; 16]) -> [f64; 16] {
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-8);
+    let mut out = [0.0_f64; 16];
+    for i in 0..16 {
+        out[i] = v[i] / norm;
+    }
+    out
+}
+
+fn l2_norm_16_backward(raw: &[f64; 16], normed: &[f64; 16], dnormed: &[f64; 16]) -> [f64; 16] {
+    let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-8);
+    let dot: f64 = normed.iter().zip(dnormed.iter()).map(|(y, dy)| y * dy).sum();
+    let mut out = [0.0_f64; 16];
+    for i in 0..16 {
+        out[i] = (dnormed[i] - normed[i] * dot) / norm;
+    }
+    out
+}
+
+fn bi_char_bigram_overlap(a: &str, b: &str) -> f64 {
+    let norm = |s: &str| -> Vec<char> {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let ca = norm(a);
+    let cb = norm(b);
+    if ca.len() < 2 || cb.len() < 2 {
+        return 0.0;
+    }
+    let set_a: std::collections::HashSet<(char, char)> =
+        ca.windows(2).map(|w| (w[0], w[1])).collect();
+    let set_b: std::collections::HashSet<(char, char)> =
+        cb.windows(2).map(|w| (w[0], w[1])).collect();
+    let inter = set_a.intersection(&set_b).count() as f64;
+    let denom = set_a.len().min(set_b.len()).max(1) as f64;
+    (inter / denom).clamp(0.0, 1.0)
 }
 
 fn layer_norm(x: &[f64], gamma: &[f64], beta: &[f64]) -> Vec<f64> {

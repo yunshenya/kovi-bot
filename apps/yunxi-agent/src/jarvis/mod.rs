@@ -3,6 +3,7 @@
 
 pub mod adapters;
 pub mod llm;
+pub mod persona;
 pub mod sensors;
 pub mod server;
 pub mod tools;

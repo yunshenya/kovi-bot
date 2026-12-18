@@ -4,6 +4,7 @@
 //! - 未显式配置时自动只读尝试复用同目录 `bot.conf.override.toml` 或 `bot.conf.toml` 的 `[server_config]`；
 //! - 无可用 Key 或离线模式下自动降级为确定性中文贾维斯兜底回复（不崩溃、方便离线验证）。
 
+use super::persona::PersonaConfig;
 use super::tools::{ToolCallRequest, tools_prompt_catalog};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -181,6 +182,8 @@ pub struct ReplyContext<'a> {
     pub notes_brief: &'a str,
     pub hopfield_brief: &'a str,
     pub user_or_event_text: &'a str,
+    pub persona: &'a PersonaConfig,
+    pub include_world_brief: bool,
     pub allow_tools: bool,
 }
 
@@ -200,15 +203,7 @@ pub async fn decide_jarvis_turn(
     let is_group = space_kind == SpaceKind::Group;
     let is_direct = matches!(reason, TriggerReason::Reflex(_));
     let is_goal_due = matches!(reason, TriggerReason::GoalDue(_));
-    let asked_server = user_or_event_text.contains("服务器")
-        || user_or_event_text.contains("磁盘")
-        || user_or_event_text.contains("状态")
-        || user_or_event_text.contains("健康")
-        || user_or_event_text.contains("CPU")
-        || user_or_event_text.contains("内存")
-        || user_or_event_text.contains("巡检")
-        || user_or_event_text.contains("日志")
-        || is_goal_due;
+    let asked_server = ctx.include_world_brief || is_goal_due;
 
     if let (Some(url), Some(api_key)) = (&cfg.chat_url, &cfg.api_key)
         && !api_key.is_empty()
@@ -227,15 +222,16 @@ pub async fn decide_jarvis_turn(
         };
 
         let system_prompt = format!(
-            "你是芸汐，19岁成都新都大一女生，活在连续的时间流与朋友群聊里。\
+            "{}\
 严格要求：\
-1) 说话像真实女生聊天：短句为主（4-36字），口语自然，禁止客服腔（严禁说“收到主人”“作为AI/助理”“好的我为您”），禁止列1/2/3要点，禁止写动作旁白；\
+1) {}\
 2) 在多人群聊里默认克制：如果别人已经把问题答完了、两人在互聊互喷、或你插嘴会显得突兀，直接选 silent 闭嘴；如果只是图一乐/恭喜，选 react 轻点表情；\
-3) 只有在别人明确问服务器/提醒告警/刚执行完巡检工具时才提机器状态，平时聊天绝不主动报 CPU/内存；\
+3) 只有在别人问到系统状态、提醒告警或刚执行完巡检工具时才提机器数据，平时聊天绝不主动报负载；\
 4) 只输出一行合法 JSON，格式选择：\
 {{\"action\":\"silent\",\"why\":\"简短理由\"}}\
 或 {{\"action\":\"react\",\"emoji\":\"👏\",\"why\":\"简短理由\"}}\
-或 {{\"action\":\"say\",\"bubbles\":[\"第一句短话\",\"可选第二句补充\"],\"why\":\"简短理由\"}}{tool_clause}"
+或 {{\"action\":\"say\",\"bubbles\":[\"第一句短话\",\"可选第二句补充\"],\"why\":\"简短理由\"}}{tool_clause}",
+            ctx.persona.bio_prompt, ctx.persona.style_rules
         );
 
         let server_hint = if asked_server || !prior_rounds.is_empty() {

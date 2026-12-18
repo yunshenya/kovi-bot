@@ -31,11 +31,12 @@ use yunxi_contracts::identity::{
     SpaceKind,
 };
 use yunxi_runtime::continuous::{
-    AgentSnapshot, ContinuousAgent, ContinuousConfig, CrowdAtmosphere, CrowdMessage,
-    ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures,
-    HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor, IntactJepaHabitPolicy,
-    IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer,
-    IntactJepaWeights, LoopTraceEntry, NeuralBrainSuite, OnlineAdaptationOutcome, OpenWorldBrain,
+    ATMO_HEAD_PARAM_COUNT, AgentSnapshot, ContinuousAgent, ContinuousConfig, CrowdAtmosphere,
+    CrowdMessage, ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction,
+    HabitFeatures, HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor,
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
+    IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry, NeuralBrainSuite,
+    OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain,
     PerceptionEvent, SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction,
     TriggerReason, WorldTransition, generate_social_crowd_transitions, social_awkward_risk_obs,
     social_warm_goal_obs, train_social_crowd_jepa,
@@ -45,6 +46,7 @@ use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_c
 use super::llm::{
     LlmConfig, LlmTurnOutcome, ReplyContext, ToolRoundFeedback, decide_jarvis_turn,
 };
+use super::persona::PersonaConfig;
 use super::sensors::{
     HostAlertTracker, HostMetrics, ReminderItem, ReminderStore, SensorThresholds, UrlWatchStatus,
     WorldSignal, collect_host_metrics, encode_world_observation, probe_urls_with_diff,
@@ -136,9 +138,11 @@ pub struct JarvisInner {
     pub agent: ContinuousAgent<IntactJepaHabitPolicy>,
     pub open_brain: OpenWorldBrain,
     pub neural_suite: NeuralBrainSuite,
+    pub persona: PersonaConfig,
     pub last_hopfield_recall: Option<HopfieldRecallResult>,
     pub last_set_attention: Option<SetAttentionOutput>,
     pub last_route_prediction: Option<ToolRoutePrediction>,
+    pub last_open_route: Option<OpenToolRoutePrediction>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -227,6 +231,38 @@ impl JarvisInner {
         self.tool_log.push_back(rec);
     }
 
+    fn default_watched_service(&self) -> String {
+        self.watch_services
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "nginx.service".into())
+    }
+
+    /// 构造开放工具与热插拔动作的统一双塔候选描述表（零固定工具枚举）。
+    fn open_tool_descriptors(&self) -> Vec<OpenToolDescriptor> {
+        let mut out: Vec<OpenToolDescriptor> = builtin_tool_specs()
+            .into_iter()
+            .map(|s| OpenToolDescriptor {
+                readonly_safe: matches!(
+                    s.name.as_str(),
+                    "inspect_host" | "inspect_service" | "read_notes" | "list_reminders"
+                ),
+                name: s.name,
+                description: format!("{} {}", s.label, s.description),
+            })
+            .collect();
+        for aff in &self.open_brain.manifest.affordances {
+            if !out.iter().any(|d| d.name == aff.id) {
+                out.push(OpenToolDescriptor {
+                    name: aff.id.clone(),
+                    description: aff.label.clone(),
+                    readonly_safe: aff.reversible && !aff.requires_owner_approval,
+                });
+            }
+        }
+        out
+    }
+
     fn room_atmosphere(&self, room_id: &str, now_ms: i64) -> CrowdAtmosphere {
         let sid = SpaceId(room_id.to_string());
         let Some(st) = self.agent.spaces.get(&sid) else {
@@ -240,7 +276,7 @@ impl JarvisInner {
                 speaker_id: l.speaker.clone(),
                 speaker_name: l.speaker.clone(),
                 text: l.text.clone(),
-                mentioned_self: l.text.contains("芸汐"),
+                mentioned_self: self.persona.mentions_self(&l.text),
                 quoted_self: false,
                 is_self: l.is_self,
                 at_ms: l.occurred_at_ms,
@@ -366,6 +402,7 @@ impl JarvisAppState {
         let reminders = ReminderStore::load_or_default(&reminders_path);
         let notes = NoteStore::load(&cfg.state_dir.join("notes.json"));
         let approvals = ApprovalStore::load(&cfg.state_dir.join("approvals.json"));
+        let persona = PersonaConfig::load_or_default(&cfg.state_dir.join("persona.json"));
         let neural_path = cfg.state_dir.join("neural-suite.json");
         let mut neural_suite = std::fs::read_to_string(&neural_path)
             .ok()
@@ -393,9 +430,11 @@ impl JarvisAppState {
             agent,
             open_brain,
             neural_suite,
+            persona,
             last_hopfield_recall: None,
             last_set_attention: None,
             last_route_prediction: None,
+            last_open_route: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -474,6 +513,7 @@ impl JarvisAppState {
         let _ = guard.reminders.save(&rem_path);
         let _ = guard.notes.save(&self.state_dir.join("notes.json"));
         let _ = guard.approvals.save(&self.state_dir.join("approvals.json"));
+        let _ = guard.persona.save(&self.state_dir.join("persona.json"));
         let neural_path = self.state_dir.join("neural-suite.json");
         if let Ok(bytes) = serde_json::to_vec_pretty(&guard.neural_suite) {
             let tmp = neural_path.with_extension("json.tmp");
@@ -498,11 +538,15 @@ impl JarvisAppState {
         if is_high_consequence_tool(&tool) {
             let (status, output_summary) = match tool.as_str() {
                 "restart_service" => {
+                    let default_unit = {
+                        let guard = self.inner.lock().await;
+                        guard.default_watched_service()
+                    };
                     let unit_raw = call
                         .args
                         .get("unit")
                         .and_then(Value::as_str)
-                        .unwrap_or("kovi-bot.service");
+                        .unwrap_or(default_unit.as_str());
                     let reason = call
                         .args
                         .get("reason")
@@ -717,11 +761,15 @@ impl JarvisAppState {
                 ("ok", summary)
             }
             "inspect_service" => {
+                let default_unit = {
+                    let guard = self.inner.lock().await;
+                    guard.default_watched_service()
+                };
                 let unit = call
                     .args
                     .get("unit")
                     .and_then(Value::as_str)
-                    .unwrap_or("kovi-bot.service");
+                    .unwrap_or(default_unit.as_str());
                 let lines = call
                     .args
                     .get("lines")
@@ -933,7 +981,16 @@ impl JarvisAppState {
                     TriggerReason::Reflex(_) | TriggerReason::GoalDue(_)
                 );
             let mut cur_world_brief = world_brief.clone();
-            let (mut cur_notes_brief, hopfield_brief, ctx16, route_pred) = {
+            let (
+                mut cur_notes_brief,
+                hopfield_brief,
+                ctx16,
+                route_pred,
+                open_route_pred,
+                open_descs,
+                persona_snapshot,
+                default_svc,
+            ) = {
                 let mut guard = self.inner.lock().await;
                 let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
                 let recall = guard
@@ -956,6 +1013,12 @@ impl JarvisAppState {
                         .join("\n")
                 };
                 guard.last_hopfield_recall = Some(recall);
+                let descs = guard.open_tool_descriptors();
+                let open_pred = guard
+                    .neural_suite
+                    .bi_router
+                    .route(&ctx16, latest_text, &descs);
+                guard.last_open_route = Some(open_pred.clone());
                 let pred = if allow_tools {
                     let p = guard.neural_suite.tool_router.predict(&ctx16, latest_text);
                     guard.last_route_prediction = Some(p.clone());
@@ -963,22 +1026,58 @@ impl JarvisAppState {
                 } else {
                     None
                 };
-                (guard.notes.format_summary(), hop_str, ctx16, pred)
+                (
+                    guard.notes.format_summary(),
+                    hop_str,
+                    ctx16,
+                    pred,
+                    open_pred,
+                    descs,
+                    guard.persona.clone(),
+                    guard.default_watched_service(),
+                )
             };
+
+            // 由双塔开放神经路由动态判定是否与宿主机/服务相关（彻底取代硬编码 contains("服务器") 等关键词列表）
+            let include_world_brief = open_route_pred.ranked.iter().any(|r| {
+                matches!(r.name.as_str(), "inspect_host" | "inspect_service" | "restart_service")
+                    && r.similarity >= 0.30
+            }) || route_pred.as_ref().is_some_and(|p| {
+                matches!(p.predicted, ToolRouteClass::InspectHost | ToolRouteClass::InspectService)
+                    && p.confidence >= 0.45
+            });
 
             let mut rounds: Vec<ToolRoundFeedback> = Vec::new();
             let mut executed_tool_names: Vec<String> = Vec::new();
 
             // 神经工具路由网高置信度只读预取：在调大模型之前先完成只读体检/日志/笔记查询，省掉一轮 LLM 往返！
-            if self.llm_cfg.is_live_enabled()
-                && let Some(ref pred) = route_pred
-                && pred.allow_speculative_prefetch
-                && let Some(ref tool_name) = pred.tool_name
-            {
-                let args = match pred.predicted {
-                    ToolRouteClass::InspectService => json!({ "unit": "kovi-bot.service", "lines": 8 }),
-                    _ => json!({}),
-                };
+            let prefetch_tool: Option<(String, Value, f64)> = if self.llm_cfg.is_live_enabled() {
+                if let Some(ref pred) = route_pred
+                    && pred.allow_speculative_prefetch
+                    && let Some(ref tool_name) = pred.tool_name
+                {
+                    let args = match pred.predicted {
+                        ToolRouteClass::InspectService => json!({ "unit": default_svc, "lines": 8 }),
+                        _ => json!({}),
+                    };
+                    Some((tool_name.clone(), args, pred.confidence))
+                } else if open_route_pred.allow_speculative_prefetch
+                    && let Some(ref tool_name) = open_route_pred.selected_tool
+                {
+                    let args = if tool_name == "inspect_service" {
+                        json!({ "unit": default_svc, "lines": 8 })
+                    } else {
+                        json!({})
+                    };
+                    Some((tool_name.clone(), args, open_route_pred.confidence))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((tool_name, args, conf)) = prefetch_tool {
                 let pre_call = ToolCallRequest {
                     tool: tool_name.clone(),
                     args,
@@ -993,7 +1092,7 @@ impl JarvisAppState {
                 rounds.push(ToolRoundFeedback {
                     why: format!(
                         "神经工具路由网高置信度预取（置信度 {:.0}%，省去一轮大模型往返）",
-                        pred.confidence * 100.0
+                        conf * 100.0
                     ),
                     calls_summary: format!("{tool_name}(prefetch)"),
                     results_summary: format!("- {} [{}]: {}", rec.tool, rec.status, rec.output_summary),
@@ -1015,6 +1114,8 @@ impl JarvisAppState {
                         notes_brief: &cur_notes_brief,
                         hopfield_brief: &hopfield_brief,
                         user_or_event_text: latest_text,
+                        persona: &persona_snapshot,
+                        include_world_brief,
                         allow_tools,
                     },
                     &rounds,
@@ -1052,7 +1153,7 @@ impl JarvisAppState {
                 }
             }
 
-            // 把本轮 Layer 2 的真实工具选择反哺进神经工具路由网的自蒸馏缓冲（供睡眠期进化）
+            // 把本轮 Layer 2 的真实工具选择同步反哺进固定路由与双塔开放路由的自蒸馏缓冲（供睡眠期进化）
             if allow_tools {
                 let mut guard = self.inner.lock().await;
                 let primary_tool = executed_tool_names.first().map(String::as_str);
@@ -1062,6 +1163,15 @@ impl JarvisAppState {
                     primary_tool,
                     now_ms,
                 );
+                if let Some(tool_name) = primary_tool {
+                    guard.neural_suite.bi_router.record_open_distill(
+                        &ctx16,
+                        latest_text,
+                        tool_name,
+                        &open_descs,
+                        now_ms,
+                    );
+                }
             }
 
             let plan = match final_plan {
@@ -1078,6 +1188,8 @@ impl JarvisAppState {
                         notes_brief: &cur_notes_brief,
                         hopfield_brief: &hopfield_brief,
                         user_or_event_text: latest_text,
+                        persona: &persona_snapshot,
+                        include_world_brief,
                         allow_tools: false,
                     },
                     &rounds,
@@ -1097,6 +1209,8 @@ impl JarvisAppState {
                             notes_brief: &cur_notes_brief,
                             hopfield_brief: &hopfield_brief,
                             user_or_event_text: latest_text,
+                            persona: &persona_snapshot,
+                            include_world_brief,
                             allow_tools: false,
                         },
                     )
@@ -1525,6 +1639,8 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/neural/recall", post(api_neural_recall))
         .route("/api/jarvis/neural/sleep", post(api_neural_sleep))
         .route("/api/jarvis/neural/route", post(api_neural_route))
+        .route("/api/jarvis/neural/open-route", post(api_neural_open_route))
+        .route("/api/jarvis/persona", get(api_get_persona).post(api_set_persona))
         .route("/api/jarvis/tools", get(api_list_tools))
         .route("/api/jarvis/notes", get(api_list_notes))
         .route("/api/jarvis/approvals", get(api_list_approvals))
@@ -1741,14 +1857,19 @@ async fn api_status(
             "last_report": guard.last_jepa_report,
         },
         "open_world_brain": guard.open_brain.status(),
+        "persona": guard.persona,
         "neural_suite": guard.neural_suite.status(),
         "last_hopfield_recall": guard.last_hopfield_recall,
         "last_set_attention": guard.last_set_attention,
         "last_route_prediction": guard.last_route_prediction,
+        "last_open_route": guard.last_open_route,
+        "total_neural_networks": 10,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
-            + guard.neural_suite.status().total_suite_params,
+            + guard.open_brain.intent_head.param_count()
+            + guard.neural_suite.status().total_suite_params
+            + ATMO_HEAD_PARAM_COUNT,
         "tools_count": builtin_tool_specs().len(),
         "tool_log": guard.tool_log,
         "notes": guard.notes.notes.values().collect::<Vec<_>>(),
@@ -1845,15 +1966,15 @@ async fn api_room_message(
         req.sender_name.trim().to_string()
     };
     let role = req.role.unwrap_or_else(|| "familiar".into());
-    let mentioned = req
-        .mentioned_self
-        .unwrap_or_else(|| text.contains("@芸汐") || text.contains("芸汐"));
-    let (is_group, member_count, title) = {
+    let (is_group, member_count, title, mentioned) = {
         let guard = state.inner.lock().await;
+        let m_self = req
+            .mentioned_self
+            .unwrap_or_else(|| guard.persona.mentions_self(&text));
         if let Some(m) = guard.rooms.get(&room_id) {
-            (m.is_group, m.member_count, m.title.clone())
+            (m.is_group, m.member_count, m.title.clone(), m_self)
         } else {
-            (true, 24, room_id.clone())
+            (true, 24, room_id.clone(), m_self)
         }
     };
     let settle_ms = if req.settle.unwrap_or(true) {
@@ -1949,8 +2070,14 @@ async fn api_platform_webhook(
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
-    let inbound =
+    let mut inbound =
         parse_platform_webhook(&platform, &payload).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    {
+        let guard = state.inner.lock().await;
+        if guard.persona.mentions_self(&inbound.text) {
+            inbound.mentioned_self = true;
+        }
+    }
     let settle_ms = if inbound.mentioned_self || !inbound.is_group {
         650
     } else {
@@ -2249,24 +2376,85 @@ async fn api_neural_status(
     let guard = state.inner.lock().await;
     let jepa_params = guard.agent.habit_policy.model.weights().param_count();
     let open_jepa_params = guard.open_brain.open_action_jepa.weights().param_count();
+    let intent_head_params = guard.open_brain.intent_head.param_count();
     let suite = guard.neural_suite.status();
-    let total_params = HABIT_NET_PARAM_COUNT + jepa_params + open_jepa_params + suite.total_suite_params;
+    let total_params = HABIT_NET_PARAM_COUNT
+        + jepa_params
+        + open_jepa_params
+        + intent_head_params
+        + suite.total_suite_params
+        + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 7,
+        "total_neural_networks": 10,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
             "discrete_intact_jepa": jepa_params,
             "open_action_intact_jepa": open_jepa_params,
+            "neural_intent_profile_head": intent_head_params,
             "hopfield_associative_memory": suite.hopfield_params,
             "dopamine_td_critic": suite.critic_params,
             "set_attention_encoder": suite.set_attention_params,
             "neural_tool_router": suite.router_params,
+            "bi_encoder_open_router": suite.bi_router_params,
+            "neural_atmosphere_head": ATMO_HEAD_PARAM_COUNT,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
         "last_set_attention": guard.last_set_attention,
         "last_route_prediction": guard.last_route_prediction,
+        "last_open_route": guard.last_open_route,
+    })))
+}
+
+async fn api_neural_open_route(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<NeuralRouteRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let pred = {
+        let mut guard = state.inner.lock().await;
+        let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
+        let descs = guard.open_tool_descriptors();
+        let p = guard.neural_suite.bi_router.route(&ctx16, text, &descs);
+        guard.last_open_route = Some(p.clone());
+        p
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "open_route": pred,
+    })))
+}
+
+async fn api_get_persona(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<PersonaConfig>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    Ok(Json(guard.persona.clone()))
+}
+
+async fn api_set_persona(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<PersonaConfig>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    if req.display_name.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut guard = state.inner.lock().await;
+    guard.persona = req.clone();
+    let _ = guard.persona.save(&state.state_dir.join("persona.json"));
+    Ok(Json(json!({
+        "ok": true,
+        "persona": guard.persona,
     })))
 }
 
@@ -2400,7 +2588,7 @@ async fn api_approve_ticket(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
-    let (tool, args, allowed_units) = {
+    let (tool, args, allowed_units, default_unit) = {
         let guard = state.inner.lock().await;
         let Some(t) = guard.approvals.tickets.iter().find(|t| t.id == id) else {
             return Err((StatusCode::NOT_FOUND, format!("未找到审批工单 `{id}`")));
@@ -2411,7 +2599,12 @@ async fn api_approve_ticket(
                 format!("工单 `{id}` 状态已是 `{}`，不可重复审批", t.status),
             ));
         }
-        (t.tool.clone(), t.args.clone(), guard.watch_services.clone())
+        (
+            t.tool.clone(),
+            t.args.clone(),
+            guard.watch_services.clone(),
+            guard.default_watched_service(),
+        )
     };
 
     let exec_res = match tool.as_str() {
@@ -2419,7 +2612,7 @@ async fn api_approve_ticket(
             let unit = args
                 .get("unit")
                 .and_then(Value::as_str)
-                .unwrap_or("kovi-bot.service");
+                .unwrap_or(default_unit.as_str());
             run_approved_restart_service(unit, &allowed_units).await
         }
         other => Err(format!("暂不支持自动执行审批工具 `{other}`")),
@@ -3362,8 +3555,38 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 7);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 22_000);
+        assert_eq!(n_status["total_neural_networks"], 10);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 25_000);
+
+        // WP-O 双塔开放工具路由（可路由到动态注册的物理动作 dim_ambient_lights）+ 动态人设热更新
+        let open_rt: Value = client
+            .post(format!("{base}/api/jarvis/neural/open-route"))
+            .bearer_auth(token)
+            .json(&json!({ "text": "帮我柔光调暗桌面环境灯" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(open_rt["open_route"]["selected_tool"], "dim_ambient_lights");
+
+        let persona_set: Value = client
+            .post(format!("{base}/api/jarvis/persona"))
+            .bearer_auth(token)
+            .json(&json!({
+                "display_name": "星澜",
+                "aliases": ["星澜", "@星澜"],
+                "bio_prompt": "你是星澜，冷静敏锐的常驻伙伴。",
+                "style_rules": "自然短句交流。"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(persona_set["persona"]["display_name"], "星澜");
 
         let n_recall: Value = client
             .post(format!("{base}/api/jarvis/neural/recall"))

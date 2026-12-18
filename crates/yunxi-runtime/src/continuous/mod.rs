@@ -42,10 +42,12 @@ pub use hopfield_memory::{
     MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
 };
 pub use neural_router::{
-    ActorAttentionWeight, NeuralToolRouter, ROUTER_CLASSES, ROUTER_IN_DIM, ROUTER_PARAM_COUNT,
-    RouterDistillSample, SET_ATTN_PARAM_COUNT, SET_D_MODEL, SIGNAL_FEAT_DIM, SetAttentionEncoder,
-    SetAttentionOutput, SetAttentionWeights, ToolRouteClass, ToolRoutePrediction,
-    ToolRouterWeights, bootstrap_router_dataset,
+    ActorAttentionWeight, BI_ENCODER_PARAM_COUNT, BiEncoderDistillSample, BiEncoderRouterWeights,
+    BiEncoderToolRouter, NeuralToolRouter, OpenToolDescriptor, OpenToolRoutePrediction,
+    OpenToolRouteScore, ROUTER_CLASSES, ROUTER_IN_DIM, ROUTER_PARAM_COUNT, RouterDistillSample,
+    SET_ATTN_PARAM_COUNT, SET_D_MODEL, SIGNAL_FEAT_DIM, SetAttentionEncoder, SetAttentionOutput,
+    SetAttentionWeights, ToolRouteClass, ToolRoutePrediction, ToolRouterWeights,
+    bootstrap_router_dataset,
 };
 pub use sleep_consolidation::{
     ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
@@ -86,8 +88,9 @@ pub use open_action_jepa::{
     OpenActionTransition, generate_open_action_transitions, train_default_open_action_jepa,
 };
 pub use open_world_brain::{
-    BrainStatusSummary, EnvironmentMemory, EnvironmentStatus, OnlineAdaptationOutcome,
-    OpenWorldBrain, ProjectedObservation, UniversalInteractionProjector,
+    BrainStatusSummary, EnvironmentMemory, EnvironmentStatus, INTENT_HEAD_IN,
+    INTENT_HEAD_PARAM_COUNT, NeuralIntentProfileHead, OnlineAdaptationOutcome, OpenWorldBrain,
+    ProjectedObservation, UniversalInteractionProjector, encode_intent_features,
 };
 pub use replay_suite::{BenchmarkReport, ScenarioResult, run_human_likeness_benchmark};
 pub use scheduler::{
@@ -100,4 +103,8 @@ pub use self_state::{
 pub use shadow::{ShadowComparisonReport, ShadowRunner, run_default_shadow_comparison};
 pub use situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};
 pub use snapshot::{AgentSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError};
-pub use social_crowd::{ActiveThread, CrowdAtmosphere, CrowdMessage, SocialCrowdAnalyzer};
+pub use social_crowd::{
+    ATMO_HEAD_PARAM_COUNT, ActiveThread, AtmosphereNeuralScores, CrowdAtmosphere, CrowdMessage,
+    NeuralAtmosphereHead, SocialCrowdAnalyzer, extract_text_structural_features,
+    is_low_value_filler_text, shared_atmosphere_head,
+};

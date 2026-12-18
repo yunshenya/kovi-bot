@@ -184,6 +184,10 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s46_dopamine_td_critic_value_separation_and_curiosity_drive(),
         s47_set_attention_focus_and_neural_tool_router_prefetch(),
         s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates(),
+        s49_zero_hardcoded_channel_names_via_neural_intent_head(),
+        s50_bi_encoder_open_tool_router_hotswaps_arbitrary_new_tools(),
+        s51_language_agnostic_neural_atmosphere_head_without_wordlists(),
+        s52_memory_driven_affinity_and_ten_network_sleep_consolidation(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -3847,6 +3851,224 @@ fn s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates() -> Scenario
     }
 }
 
+fn s49_zero_hardcoded_channel_names_via_neural_intent_head() -> ScenarioResult {
+    use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OpenWorldBrain};
+    use yunxi_contracts::embodiment::{
+        ActionAffordance, ActionClass, ActorSignal, AffordanceConsequence, EmbodimentManifest,
+        ModalityKind, OpenObservation,
+    };
+
+    let mut robot = EmbodimentManifest::desktop_companion_robot("body:deskbot-wpo", "去硬编码物理伴侣");
+    robot.register_affordance(ActionAffordance {
+        id: "dim_ambient_lights".into(),
+        action_class: ActionClass::ExecuteAffordance,
+        label: "柔光调暗桌面环境灯".into(),
+        consequence: AffordanceConsequence::Low,
+        reversible: true,
+        requires_owner_approval: false,
+        max_per_hour: Some(30),
+        profile: [0.05, 0.15, 0.10, 0.95, 0.15, 0.35, 0.95, 0.0],
+    });
+    let mut brain = OpenWorldBrain::with_default_social_jepa(robot);
+
+    // 使用代码库里从未出现过的任意物理传感器通道名验证零硬编码通道映射
+    let cmd_lux = brain.perceive_and_decide(
+        &OpenObservation {
+            environment_id: "env:sensor:lab".into(),
+            at_ms: DAYTIME_MS,
+            signals: vec![],
+            ambient_activity: 0.15,
+            actor_count: 1,
+            novelty_hint: 0.1,
+            self_energy: 0.9,
+            urgent_stimulus: false,
+            safety_stop: false,
+            custom_channels: vec![("optical_lux_spike_900".into(), 0.95)],
+        },
+        None,
+    );
+    let cmd_wave = brain.perceive_and_decide(
+        &OpenObservation {
+            environment_id: "env:sensor:lab".into(),
+            at_ms: DAYTIME_MS + 2_000,
+            signals: vec![ActorSignal {
+                actor_id: "u:guest".into(),
+                actor_label: "走廊熟人".into(),
+                modality: ModalityKind::VisionScene,
+                directed_at_self: 0.55,
+                directed_at_other: None,
+                intensity: 0.45,
+                salience: 0.80,
+                is_self: false,
+                closed_loop: false,
+                summary: None,
+                at_ms: DAYTIME_MS + 2_000,
+            }],
+            ambient_activity: 0.35,
+            actor_count: 3,
+            novelty_hint: 0.15,
+            self_energy: 0.9,
+            urgent_stimulus: false,
+            safety_stop: false,
+            custom_channels: vec![("palm_greet_motion_xyz".into(), 0.92)],
+        },
+        None,
+    );
+    let ok = brain.intent_head.param_count() == INTENT_HEAD_PARAM_COUNT
+        && cmd_lux.affordance_id == "dim_ambient_lights"
+        && cmd_wave.affordance_id == "wave_hand";
+    ScenarioResult {
+        id: "S49".into(),
+        title: "零硬编码传感器通道名：800参数神经意图头端到端映射到开放动作".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, lux->{}, wave->{}",
+            brain.intent_head.param_count(),
+            cmd_lux.affordance_id,
+            cmd_wave.affordance_id
+        ),
+    }
+}
+
+fn s50_bi_encoder_open_tool_router_hotswaps_arbitrary_new_tools() -> ScenarioResult {
+    use super::neural_router::{BI_ENCODER_PARAM_COUNT, BiEncoderToolRouter, OpenToolDescriptor};
+
+    let mut router = BiEncoderToolRouter::new(2026);
+    let tools = vec![
+        OpenToolDescriptor {
+            name: "inspect_host".into(),
+            description: "即时体检宿主机CPU内存磁盘负载".into(),
+            readonly_safe: true,
+        },
+        OpenToolDescriptor {
+            name: "measure_room_co2".into(),
+            description: "读取室内二氧化碳CO2浓度与空气质量传感器".into(),
+            readonly_safe: true,
+        },
+        OpenToolDescriptor {
+            name: "brew_pour_over_coffee".into(),
+            description: "启动智能咖啡机手冲一杯热咖啡".into(),
+            readonly_safe: false,
+        },
+    ];
+    let pred = router.route(&[0.0; 16], "帮我测一下室内二氧化碳CO2浓度", &tools);
+    let selected_ok = pred.selected_tool.as_deref() == Some("measure_room_co2")
+        && pred.allow_speculative_prefetch;
+
+    // 校验 InfoNCE 解析梯度与有限差分一致 + 训练降损
+    router.record_open_distill(
+        &[0.0; 16],
+        "测一下空气CO2浓度",
+        "measure_room_co2",
+        &tools,
+        DAYTIME_MS,
+    );
+    let sample = router.distill_buffer[0].clone();
+    let (loss0, g) = router.contrastive_loss_and_grads(&sample);
+    let h = 1e-5;
+    let (mut p, mut m) = (router.clone(), router.clone());
+    p.weights.w_q2[7] += h;
+    m.weights.w_q2[7] -= h;
+    let num = (p.contrastive_loss_and_grads(&sample).0 - m.contrastive_loss_and_grads(&sample).0)
+        / (2.0 * h);
+    let grad_ok = (g.w_q2[7] - num).abs() < 1e-5;
+
+    let mut loss1 = loss0;
+    for _ in 0..12 {
+        loss1 = router.train_epoch(std::slice::from_ref(&sample), 0.08, 1e-4);
+    }
+    let ok = router.weights.param_count() == BI_ENCODER_PARAM_COUNT
+        && selected_ok
+        && grad_ok
+        && loss1 < loss0;
+    ScenarioResult {
+        id: "S50".into(),
+        title: "双塔开放工具路由热插拔未知新工具与 InfoNCE 有限差分梯度核验".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, selected={:?}({:.2}), grad_ok={}, loss={:.4}->{:.4}",
+            router.weights.param_count(),
+            pred.selected_tool,
+            pred.confidence,
+            grad_ok,
+            loss0,
+            loss1
+        ),
+    }
+}
+
+fn s51_language_agnostic_neural_atmosphere_head_without_wordlists() -> ScenarioResult {
+    use super::social_crowd::{
+        ATMO_HEAD_PARAM_COUNT, is_low_value_filler_text, looks_like_peer_answer,
+        shared_atmosphere_head,
+    };
+
+    let head = shared_atmosphere_head();
+    let filler_en = is_low_value_filler_text("lol");
+    let filler_rep = is_low_value_filler_text("zzzzzz");
+    let answer_en = looks_like_peer_answer(
+        "Check the nginx upstream timeout setting and reload the service directly.",
+    );
+    let answer_zh = looks_like_peer_answer("把超时参数调大一点再重新编译运行就能解决");
+    let ok = head.param_count() == ATMO_HEAD_PARAM_COUNT
+        && filler_en
+        && filler_rep
+        && answer_en
+        && answer_zh;
+    ScenarioResult {
+        id: "S51".into(),
+        title: "259参数语言无关神经空气判别头：零词表跨语言区分水群与实质解答".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, filler_en={filler_en}, filler_rep={filler_rep}, ans_en={answer_en}, ans_zh={answer_zh}",
+            head.param_count()
+        ),
+    }
+}
+
+fn s52_memory_driven_affinity_and_ten_network_sleep_consolidation() -> ScenarioResult {
+    use super::neural_router::OpenToolDescriptor;
+    use super::sleep_consolidation::{NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite};
+
+    let mut suite = NeuralBrainSuite::new(2026);
+    let tools = vec![
+        OpenToolDescriptor {
+            name: "scan_lidar".into(),
+            description: "扫描室内激光雷达障碍物地图".into(),
+            readonly_safe: true,
+        },
+        OpenToolDescriptor {
+            name: "toggle_fan".into(),
+            description: "开关桌面小风扇调节风速".into(),
+            readonly_safe: false,
+        },
+    ];
+    suite.bi_router.record_open_distill(
+        &[0.1; 16],
+        "帮我扫一下室内障碍物地图",
+        "scan_lidar",
+        &tools,
+        DAYTIME_MS,
+    );
+    let report = suite.run_sleep_consolidation(None, DAYTIME_MS + 5_000);
+    let bi_promoted = report
+        .modules
+        .iter()
+        .any(|m| m.module == "bi_encoder_open_router" && m.promoted);
+    let ok = suite.status().total_suite_params == NEURAL_SUITE_PARAM_COUNT && bi_promoted;
+    ScenarioResult {
+        id: "S52".into(),
+        title: "双塔开放路由睡眠巩固进化与 10 大神经网络完整闭环".into(),
+        passed: ok,
+        detail: format!(
+            "suite_params={}, bi_promoted={}, summary={}",
+            suite.status().total_suite_params,
+            bi_promoted,
+            report.summary
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -3862,12 +4084,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_forty_eight_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_fifty_two_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 48);
+        assert_eq!(report.total, 52);
         assert_eq!(report.failed, 0);
     }
 
@@ -4060,6 +4282,30 @@ mod tests {
     #[test]
     fn regression_s48_sleep_consolidation_joint_evolution() {
         let s = s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s49_zero_hardcoded_channel_names() {
+        let s = s49_zero_hardcoded_channel_names_via_neural_intent_head();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s50_bi_encoder_open_tool_router() {
+        let s = s50_bi_encoder_open_tool_router_hotswaps_arbitrary_new_tools();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s51_language_agnostic_neural_atmosphere_head() {
+        let s = s51_language_agnostic_neural_atmosphere_head_without_wordlists();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s52_open_router_sleep_consolidation() {
+        let s = s52_memory_driven_affinity_and_ten_network_sleep_consolidation();
         assert!(s.passed, "{}", s.detail);
     }
 }

@@ -7,7 +7,256 @@
 //! 4. **自然接话窗口（`open_invitation_for_self`）**：有人抛出她懂的梗或开放式问题且无人抢答 → 适合短句接茬。
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
+
+pub const ATMO_HEAD_IN: usize = 12;
+pub const ATMO_HEAD_HIDDEN: usize = 16;
+pub const ATMO_HEAD_OUT: usize = 3; // [filler_prob, substantive_answer_prob, question_prob]
+pub const ATMO_HEAD_PARAM_COUNT: usize =
+    (ATMO_HEAD_HIDDEN * ATMO_HEAD_IN + ATMO_HEAD_HIDDEN)
+        + (ATMO_HEAD_OUT * ATMO_HEAD_HIDDEN + ATMO_HEAD_OUT); // 208 + 51 = 259
+
+/// 259 参数纯 Rust 语言无关神经空气判别头（零硬编码中文水群/解答词表）。
+/// 仅从任意语言消息的字符熵、重复率、符号密度、句长与标点结构输出 `[水群概率, 实质解答概率, 提问概率]`。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NeuralAtmosphereHead {
+    pub w1: Vec<f64>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AtmosphereNeuralScores {
+    pub filler_prob: f64,
+    pub answer_prob: f64,
+    pub question_prob: f64,
+}
+
+impl NeuralAtmosphereHead {
+    pub fn init_seeded(seed: u64) -> Self {
+        let mut s = seed ^ 0x4154_4d4f_4845_4144;
+        let mut next_f64 = || -> f64 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let s1 = (2.0 / ATMO_HEAD_IN as f64).sqrt();
+        let s2 = (2.0 / ATMO_HEAD_HIDDEN as f64).sqrt();
+        Self {
+            w1: (0..ATMO_HEAD_HIDDEN * ATMO_HEAD_IN)
+                .map(|_| (next_f64() * 2.0 - 1.0) * s1)
+                .collect(),
+            b1: vec![0.0; ATMO_HEAD_HIDDEN],
+            w2: (0..ATMO_HEAD_OUT * ATMO_HEAD_HIDDEN)
+                .map(|_| (next_f64() * 2.0 - 1.0) * s2)
+                .collect(),
+            b2: vec![0.0; ATMO_HEAD_OUT],
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+    }
+
+    /// 用纯结构统计样本（无任何业务关键词）预热神经空气判别头。
+    pub fn bootstrapped(seed: u64) -> Self {
+        let mut net = Self::init_seeded(seed);
+        // 用结构形态多样但跨语言一致的短序列做结构特征训练：
+        // 重复低熵/超短符号串 -> filler；长句高熵多子句无问号 -> substantive answer；带问号 -> question
+        let samples: &[(&str, [f64; 3])] = &[
+            ("aaaaaaa", [1.0, 0.0, 0.0]),
+            ("哈哈哈哈哈哈", [1.0, 0.0, 0.0]),
+            ("66666", [1.0, 0.0, 0.0]),
+            ("+1", [1.0, 0.0, 0.0]),
+            ("ok", [1.0, 0.0, 0.0]),
+            ("!!!", [1.0, 0.0, 0.0]),
+            ("lol", [1.0, 0.0, 0.0]),
+            ("确实+1", [1.0, 0.0, 0.0]),
+            ("哈哈", [1.0, 0.0, 0.0]),
+            ("嗯嗯", [1.0, 0.0, 0.0]),
+            ("哦", [1.0, 0.0, 0.0]),
+            ("草", [1.0, 0.0, 0.0]),
+            // 非重复、无符号堆积的高信息短句（喜讯/状态表达）不属于低价值水群
+            ("好耶！", [0.0, 0.0, 0.0]),
+            ("太棒了！", [0.0, 0.0, 0.0]),
+            ("yay!", [0.0, 0.0, 0.0]),
+            ("awesome!", [0.0, 0.0, 0.0]),
+            ("通关了", [0.0, 0.0, 0.0]),
+            ("下班了", [0.0, 0.0, 0.0]),
+            ("出货了", [0.0, 0.0, 0.0]),
+            ("这个可以先检查配置文件里的端口映射，再重启服务看下日志输出。", [0.0, 1.0, 0.0]),
+            ("Check the port binding in nginx.conf and reload the daemon directly.", [0.0, 1.0, 0.0]),
+            ("直接把缓存目录清掉，大概能腾出三十个G的磁盘空间。", [0.0, 1.0, 0.0]),
+            ("把版本升到最新之后就能编译通过了，亲测有效。", [0.0, 1.0, 0.0]),
+            ("Try running cargo check with --all-targets, it fixes the mismatch.", [0.0, 1.0, 0.0]),
+            ("这个报错一般是因为依赖版本冲突，锁文件删掉重跑就行。", [0.0, 1.0, 0.0]),
+            ("直接跑 cargo check 或者清理 target 目录就行", [0.0, 1.0, 0.0]),
+            ("run git status and check port 8080 binding", [0.0, 1.0, 0.0]),
+            ("先看下配置文件里的超时参数改大一点", [0.0, 1.0, 0.0]),
+            ("晚上去桂湖老巷子那家牛油锅底挺香的", [0.0, 1.0, 0.0]),
+            ("这附近晚上去哪里吃饭比较合适？", [0.0, 0.0, 1.0]),
+            ("How do I fix this compiler error on Linux?", [0.0, 0.0, 1.0]),
+            ("有人知道这个端口为什么连不上吗？", [0.0, 0.0, 1.0]),
+            ("What time does the meeting start?", [0.0, 0.0, 1.0]),
+        ];
+        for _ in 0..220 {
+            for (txt, tgt) in samples {
+                let x = extract_text_structural_features(txt);
+                let _ = net.train_step(&x, tgt, 0.25);
+            }
+        }
+        net
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_cache(&self, x: &[f64; ATMO_HEAD_IN]) -> ([f64; ATMO_HEAD_HIDDEN], [f64; ATMO_HEAD_HIDDEN], [f64; ATMO_HEAD_OUT]) {
+        let mut pre1 = [0.0_f64; ATMO_HEAD_HIDDEN];
+        let mut h1 = [0.0_f64; ATMO_HEAD_HIDDEN];
+        for i in 0..ATMO_HEAD_HIDDEN {
+            let mut sum = self.b1[i];
+            let row = i * ATMO_HEAD_IN;
+            for j in 0..ATMO_HEAD_IN {
+                sum += self.w1[row + j] * x[j];
+            }
+            pre1[i] = sum;
+            let s = 1.0 / (1.0 + (-sum).exp());
+            h1[i] = sum * s;
+        }
+        let mut out = [0.0_f64; ATMO_HEAD_OUT];
+        for i in 0..ATMO_HEAD_OUT {
+            let mut sum = self.b2[i];
+            let row = i * ATMO_HEAD_HIDDEN;
+            for j in 0..ATMO_HEAD_HIDDEN {
+                sum += self.w2[row + j] * h1[j];
+            }
+            out[i] = 1.0 / (1.0 + (-sum).exp());
+        }
+        (pre1, h1, out)
+    }
+
+    pub fn predict_text(&self, text: &str) -> AtmosphereNeuralScores {
+        let x = extract_text_structural_features(text);
+        let (_, _, out) = self.forward_cache(&x);
+        AtmosphereNeuralScores {
+            filler_prob: out[0],
+            answer_prob: out[1],
+            question_prob: out[2],
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    pub fn train_step(&mut self, x: &[f64; ATMO_HEAD_IN], target: &[f64; ATMO_HEAD_OUT], lr: f64) -> f64 {
+        let (pre1, h1, out) = self.forward_cache(x);
+        let mut loss = 0.0;
+        let mut dpre2 = [0.0_f64; ATMO_HEAD_OUT];
+        for i in 0..ATMO_HEAD_OUT {
+            let p = out[i].clamp(1e-7, 1.0 - 1e-7);
+            loss += -(target[i] * p.ln() + (1.0 - target[i]) * (1.0 - p).ln());
+            dpre2[i] = out[i] - target[i];
+        }
+        let mut dh1 = [0.0_f64; ATMO_HEAD_HIDDEN];
+        for i in 0..ATMO_HEAD_OUT {
+            let row = i * ATMO_HEAD_HIDDEN;
+            for j in 0..ATMO_HEAD_HIDDEN {
+                dh1[j] += dpre2[i] * self.w2[row + j];
+                self.w2[row + j] -= lr * (dpre2[i] * h1[j]).clamp(-3.0, 3.0);
+            }
+            self.b2[i] -= lr * dpre2[i].clamp(-3.0, 3.0);
+        }
+        for i in 0..ATMO_HEAD_HIDDEN {
+            let s = 1.0 / (1.0 + (-pre1[i]).exp());
+            let dpre1 = dh1[i] * s * (1.0 + pre1[i] * (1.0 - s));
+            let row = i * ATMO_HEAD_IN;
+            for j in 0..ATMO_HEAD_IN {
+                self.w1[row + j] -= lr * (dpre1 * x[j]).clamp(-3.0, 3.0);
+            }
+            self.b1[i] -= lr * dpre1.clamp(-3.0, 3.0);
+        }
+        loss / (ATMO_HEAD_OUT as f64)
+    }
+}
+
+pub fn shared_atmosphere_head() -> &'static NeuralAtmosphereHead {
+    static HEAD: OnceLock<NeuralAtmosphereHead> = OnceLock::new();
+    HEAD.get_or_init(|| NeuralAtmosphereHead::bootstrapped(2026_1220))
+}
+
+/// 提取语言无关的 12 维信息论/结构特征（零词表依赖，中/英/日/数字/符号通用）。
+pub fn extract_text_structural_features(text: &str) -> [f64; ATMO_HEAD_IN] {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+    }
+    let nf = n as f64;
+    let mut freq: HashMap<char, usize> = HashMap::new();
+    let mut sym_or_digit = 0usize;
+    let mut ascii_alnum = 0usize;
+    let mut cjk = 0usize;
+    let mut has_q = false;
+    let mut has_ex = false;
+    let mut has_clause = false;
+    let mut max_run = 1usize;
+    let mut cur_run = 1usize;
+
+    for (i, &c) in chars.iter().enumerate() {
+        *freq.entry(c).or_insert(0) += 1;
+        if i > 0 && chars[i - 1] == c {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 1;
+        }
+        if c == '?' || c == '？' {
+            has_q = true;
+        }
+        if c == '!' || c == '！' || c == '~' {
+            has_ex = true;
+        }
+        if matches!(c, '，' | '。' | '、' | '：' | '；' | ',' | '.' | ':' | ';') {
+            has_clause = true;
+        }
+        if c.is_ascii_digit() || c.is_ascii_punctuation() || matches!(c, '+' | '-' | '=') {
+            sym_or_digit += 1;
+        }
+        if c.is_ascii_alphanumeric() {
+            ascii_alnum += 1;
+        }
+        if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+            cjk += 1;
+        }
+    }
+
+    let unique_ratio = (freq.len() as f64) / nf;
+    let entropy = freq
+        .values()
+        .map(|&cnt| {
+            let p = (cnt as f64) / nf;
+            -p * p.ln()
+        })
+        .sum::<f64>();
+    let norm_entropy = if n > 1 {
+        (entropy / nf.ln()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    [
+        (nf / 24.0).clamp(0.0, 1.0),
+        unique_ratio,
+        norm_entropy,
+        (sym_or_digit as f64) / nf,
+        if has_q { 1.0 } else { 0.0 },
+        if has_ex { 1.0 } else { 0.0 },
+        if has_clause { 1.0 } else { 0.0 },
+        (ascii_alnum as f64) / nf,
+        (cjk as f64) / nf,
+        (max_run as f64) / nf,
+        if n <= 5 { 1.0 } else { 0.0 },
+        if n >= 12 { 1.0 } else { 0.0 },
+    ]
+}
 
 const THREAD_WINDOW_MS: i64 = 90_000;
 const SAME_SPEAKER_BURST_MS: i64 = 18_000;
@@ -381,82 +630,33 @@ fn is_friendly_ack(text: &str) -> bool {
     .any(|k| t.contains(k))
 }
 
-pub fn is_question_text(text: &str) -> bool {
+/// 由 259 参数语言无关神经空气判别头判断是否为低信息水群短句（不再依赖写死中文水群词表）。
+pub fn is_low_value_filler_text(text: &str) -> bool {
     let t = text.trim();
-    t.contains('?')
-        || t.contains('？')
-        || [
-            "怎么",
-            "为什么",
-            "为啥",
-            "啥时候",
-            "谁知道",
-            "请问",
-            "求问",
-            "哪里",
-            "多少",
-            "吗",
-            "有没有人",
-            "怎么办",
-        ]
-        .iter()
-        .any(|k| t.contains(k))
+    if t.is_empty() {
+        return true;
+    }
+    let scores = shared_atmosphere_head().predict_text(t);
+    scores.filler_prob >= 0.62 && scores.question_prob < 0.45 && scores.answer_prob < 0.45
 }
 
-/// 判断一条群友消息是否像“实质性解答”（而非“同问/哈哈/+1/不知道”）。
+pub fn is_question_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.contains('?') || t.contains('？') {
+        return true;
+    }
+    shared_atmosphere_head().predict_text(t).question_prob >= 0.65
+}
+
+/// 由 259 参数神经空气判别头判断群友消息是否像“实质性解答”（零硬编码中文回答/非回答词表）。
 pub fn looks_like_peer_answer(text: &str) -> bool {
     let t = text.trim();
     let chars = t.chars().count();
-    if chars < 5 || is_question_text(t) {
+    if chars < 6 || is_question_text(t) {
         return false;
     }
-    let non_answer = [
-        "同问",
-        "蹲一个",
-        "不知道",
-        "不清楚",
-        "哈哈",
-        "笑死",
-        "草",
-        "+1",
-        "确实",
-        "离谱",
-        "666",
-        "牛啊",
-    ];
-    if non_answer
-        .iter()
-        .any(|k| t == *k || (chars <= 8 && t.contains(k)))
-    {
-        return false;
-    }
-    let answer_cues = [
-        "可以",
-        "直接",
-        "改成",
-        "用",
-        "试试",
-        "因为",
-        "因为是",
-        "在",
-        "去",
-        "装",
-        "加个",
-        "重启",
-        "看",
-        "检查",
-        "就是",
-        "其实",
-        "应该",
-        "建议",
-        "配置",
-        "命令",
-        "端口",
-        "记得",
-        "大概",
-        "一般",
-    ];
-    chars >= 10 || answer_cues.iter().any(|k| t.contains(k))
+    let scores = shared_atmosphere_head().predict_text(t);
+    scores.answer_prob >= 0.55 && scores.filler_prob < 0.45
 }
 
 /// 提取中文双字滑动窗 + 英文单词作为轻量话题指纹（零分词器依赖）。

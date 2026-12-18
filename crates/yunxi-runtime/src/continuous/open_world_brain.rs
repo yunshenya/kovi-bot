@@ -19,6 +19,7 @@ use yunxi_contracts::embodiment::{
 };
 
 use super::habit::{HABIT_FEATURE_DIM, HabitAction};
+use super::hopfield_memory::text_to_semantic_16;
 use super::jepa::{
     IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, WorldTransition,
     generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
@@ -223,6 +224,8 @@ pub struct OpenWorldBrain {
     pub manifest: EmbodimentManifest,
     pub jepa: IntactJepaModel,
     pub open_action_jepa: OpenActionJepaModel,
+    /// 800 参数纯 Rust 神经意图映射头（零硬编码通道名：从多模态几何+任意通道连续嵌入端到端预测 8 维动作画像，并靠真实反馈在线强化）。
+    pub intent_head: NeuralIntentProfileHead,
     pub environments: BTreeMap<String, EnvironmentMemory>,
     pub online_transitions: VecDeque<WorldTransition>,
     pub online_open_transitions: VecDeque<OpenActionTransition>,
@@ -237,6 +240,7 @@ impl OpenWorldBrain {
             manifest,
             jepa,
             open_action_jepa,
+            intent_head: NeuralIntentProfileHead::bootstrapped(2026_1220),
             environments: BTreeMap::new(),
             online_transitions: VecDeque::new(),
             online_open_transitions: VecDeque::new(),
@@ -464,8 +468,14 @@ impl OpenWorldBrain {
             );
         }
 
-        // A2. 开放动作意图匹配（非仅说话：搜索、挥手、调灯、拍照或任意热插拔动作，均由连续动作 INTACT-JEPA 统一排序！）
-        let desired_hint = infer_open_action_profile_hint(obs);
+        // A2. 开放动作意图匹配（零硬编码通道名！由 800 参数神经意图头从多模态几何与连续通道特征端到端预测 8 维动作画像，
+        //     再由连续动作 INTACT-JEPA 对任意热插拔动作统一排序！）
+        let intent_feat = encode_intent_features(obs, &proj);
+        let has_open_drive = obs
+            .custom_channels
+            .iter()
+            .any(|(_, v)| v.abs() >= 0.55);
+        let desired_hint = has_open_drive.then(|| self.intent_head.predict(&intent_feat));
         let open_ranked = if let (Some(zw), Some(zr)) = (
             self.open_action_jepa.encode(&warm_obs),
             self.open_action_jepa.encode(&awkward_obs),
@@ -703,6 +713,18 @@ impl OpenWorldBrain {
                     action_embed: act_embed,
                     obs_next: next_proj.vec,
                 });
+            // 在线强化神经意图映射头：正反馈向本次有效动作画像靠拢，负反馈推向静观安全画像
+            let feat = encode_intent_features(next_obs, &next_proj);
+            match feedback {
+                OutcomeFeedback::PositiveEngagement => {
+                    let _ = self.intent_head.train_step(&feat, &act_embed, 0.06);
+                }
+                OutcomeFeedback::NegativeOrInterrupted | OutcomeFeedback::OwnerCorrection => {
+                    let calm = default_action_profile(ActionClass::HoldStill);
+                    let _ = self.intent_head.train_step(&feat, &calm, 0.08);
+                }
+                _ => {}
+            }
         }
         true
     }
@@ -814,29 +836,211 @@ fn habit_action_for_class(class: ActionClass) -> HabitAction {
     }
 }
 
-/// 从通用开放感知通道（不写死任何固定动作名或文字词表）提取期望动作的 8 维连续画像提示。
-fn infer_open_action_profile_hint(obs: &OpenObservation) -> Option<[f32; ACTION_EMBED_DIM]> {
-    let channel_val = |keys: &[&str]| -> f32 {
-        obs.custom_channels
-            .iter()
-            .filter(|(k, _)| keys.iter().any(|target| k.eq_ignore_ascii_case(target)))
-            .map(|(_, v)| v.clamp(0.0, 1.0))
-            .fold(0.0_f32, f32::max)
-    };
-    let info_gap = channel_val(&["information_gap", "need_search", "knowledge_uncertainty"]);
-    let gesture_cue = channel_val(&["friendly_nonverbal", "wave_cue", "greeting_gesture"]);
-    let env_adjust = channel_val(&["ambient_adjust", "env_actuation_need", "lighting_glare"]);
+pub const INTENT_HEAD_IN: usize = 24;
+pub const INTENT_HEAD_HIDDEN: usize = 24;
+pub const INTENT_HEAD_PARAM_COUNT: usize =
+    (INTENT_HEAD_HIDDEN * INTENT_HEAD_IN + INTENT_HEAD_HIDDEN)
+        + (ACTION_EMBED_DIM * INTENT_HEAD_HIDDEN + ACTION_EMBED_DIM); // 600 + 200 = 800
 
-    if info_gap >= 0.55 && info_gap >= gesture_cue && info_gap >= env_adjust {
-        return Some([0.0, 0.0, 0.98, 0.0, 0.0, 0.30, 1.0, 0.05]);
+/// 800 参数纯 Rust 神经意图映射头（24 -> 24 SiLU -> 8 Sigmoid），零硬编码通道名。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NeuralIntentProfileHead {
+    pub model_version: u64,
+    pub w1: Vec<f64>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: Vec<f64>,
+}
+
+impl NeuralIntentProfileHead {
+    pub fn init_seeded(seed: u64) -> Self {
+        let mut s = seed ^ 0x494e_5445_4e54_3038;
+        let mut next_f64 = || -> f64 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let scale1 = (2.0 / INTENT_HEAD_IN as f64).sqrt();
+        let scale2 = (2.0 / INTENT_HEAD_HIDDEN as f64).sqrt();
+        Self {
+            model_version: 1,
+            w1: (0..INTENT_HEAD_HIDDEN * INTENT_HEAD_IN)
+                .map(|_| (next_f64() * 2.0 - 1.0) * scale1)
+                .collect(),
+            b1: vec![0.0; INTENT_HEAD_HIDDEN],
+            w2: (0..ACTION_EMBED_DIM * INTENT_HEAD_HIDDEN)
+                .map(|_| (next_f64() * 2.0 - 1.0) * scale2)
+                .collect(),
+            b2: vec![0.0; ACTION_EMBED_DIM],
+        }
     }
-    if gesture_cue >= 0.55 && gesture_cue >= env_adjust {
-        return Some([0.0, 0.98, 0.0, 0.05, 0.15, 0.18, 1.0, 0.0]);
+
+    /// 用纯多模态几何先验（零通道字符串）预热神经意图头，支持任何未知物理传感器冷启动与在线强化。
+    pub fn bootstrapped(seed: u64) -> Self {
+        let mut head = Self::init_seeded(seed);
+        let mut ds: Vec<([f32; INTENT_HEAD_IN], [f32; ACTION_EMBED_DIM])> = Vec::new();
+        // 1) 语音/文字/遥测 + 显著传感器驱动 → 信息检索画像
+        for mod_idx in [0usize, 1, 5] {
+            let mut f = [0.0_f32; INTENT_HEAD_IN];
+            f[mod_idx] = 1.0;
+            f[6] = 0.5;
+            f[7] = 0.8;
+            f[8] = 0.3;
+            f[10] = 0.9;
+            f[11] = 1.0;
+            ds.push((f, [0.0, 0.0, 0.98, 0.0, 0.0, 0.30, 1.0, 0.05]));
+        }
+        // 2) 视觉/接近/触摸 + 显著传感器驱动 → 非语言肢体/手势回应画像
+        for mod_idx in [2usize, 3, 4] {
+            let mut f = [0.0_f32; INTENT_HEAD_IN];
+            f[mod_idx] = 1.0;
+            f[6] = 0.55;
+            f[7] = 0.8;
+            f[8] = 0.4;
+            f[10] = 0.9;
+            f[11] = 1.0;
+            ds.push((f, [0.0, 0.98, 0.0, 0.05, 0.15, 0.18, 1.0, 0.0]));
+        }
+        // 3) 纯环境传感器读数（无说话/无视觉主体） → 物理环境执行/调节画像
+        for peak in [0.75_f32, 0.92] {
+            let mut f = [0.0_f32; INTENT_HEAD_IN];
+            f[8] = 0.2;
+            f[10] = peak;
+            f[11] = 0.0;
+            ds.push((f, [0.05, 0.15, 0.10, 0.94, 0.15, 0.35, 0.95, 0.0]));
+        }
+        for _ in 0..180 {
+            for (x, y) in &ds {
+                let _ = head.train_step(x, y, 0.22);
+            }
+        }
+        head
     }
-    if env_adjust >= 0.55 {
-        return Some([0.05, 0.15, 0.10, 0.92, 0.20, 0.45, 0.90, 0.0]);
+
+    pub fn param_count(&self) -> usize {
+        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
     }
-    None
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_cache(&self, x: &[f32; INTENT_HEAD_IN]) -> ([f64; INTENT_HEAD_HIDDEN], [f64; INTENT_HEAD_HIDDEN], [f64; ACTION_EMBED_DIM]) {
+        let mut pre1 = [0.0_f64; INTENT_HEAD_HIDDEN];
+        let mut h1 = [0.0_f64; INTENT_HEAD_HIDDEN];
+        for i in 0..INTENT_HEAD_HIDDEN {
+            let mut sum = self.b1[i];
+            let row = i * INTENT_HEAD_IN;
+            for j in 0..INTENT_HEAD_IN {
+                sum += self.w1[row + j] * (x[j] as f64);
+            }
+            pre1[i] = sum;
+            let s = 1.0 / (1.0 + (-sum).exp());
+            h1[i] = sum * s;
+        }
+        let mut out = [0.0_f64; ACTION_EMBED_DIM];
+        for i in 0..ACTION_EMBED_DIM {
+            let mut sum = self.b2[i];
+            let row = i * INTENT_HEAD_HIDDEN;
+            for j in 0..INTENT_HEAD_HIDDEN {
+                sum += self.w2[row + j] * h1[j];
+            }
+            out[i] = 1.0 / (1.0 + (-sum).exp());
+        }
+        (pre1, h1, out)
+    }
+
+    pub fn predict(&self, x: &[f32; INTENT_HEAD_IN]) -> [f32; ACTION_EMBED_DIM] {
+        let (_, _, out) = self.forward_cache(x);
+        let mut res = [0.0_f32; ACTION_EMBED_DIM];
+        for (dst, &v) in res.iter_mut().zip(out.iter()) {
+            *dst = v as f32;
+        }
+        res
+    }
+
+    /// 单步精确解析反向传播（MSE 损失），返回当前步损失。
+    #[allow(clippy::needless_range_loop)]
+    pub fn train_step(
+        &mut self,
+        x: &[f32; INTENT_HEAD_IN],
+        target: &[f32; ACTION_EMBED_DIM],
+        lr: f64,
+    ) -> f64 {
+        let (pre1, h1, out) = self.forward_cache(x);
+        let mut loss = 0.0;
+        let mut dpre2 = [0.0_f64; ACTION_EMBED_DIM];
+        for i in 0..ACTION_EMBED_DIM {
+            let diff = out[i] - (target[i] as f64);
+            loss += 0.5 * diff * diff;
+            dpre2[i] = diff * out[i] * (1.0 - out[i]);
+        }
+
+        let mut dh1 = [0.0_f64; INTENT_HEAD_HIDDEN];
+        for i in 0..ACTION_EMBED_DIM {
+            let row = i * INTENT_HEAD_HIDDEN;
+            for j in 0..INTENT_HEAD_HIDDEN {
+                dh1[j] += dpre2[i] * self.w2[row + j];
+                self.w2[row + j] -= lr * (dpre2[i] * h1[j]).clamp(-3.0, 3.0);
+            }
+            self.b2[i] -= lr * dpre2[i].clamp(-3.0, 3.0);
+        }
+
+        for i in 0..INTENT_HEAD_HIDDEN {
+            let s = 1.0 / (1.0 + (-pre1[i]).exp());
+            let silu_d = s * (1.0 + pre1[i] * (1.0 - s));
+            let dpre1 = dh1[i] * silu_d;
+            let row = i * INTENT_HEAD_IN;
+            for j in 0..INTENT_HEAD_IN {
+                self.w1[row + j] -= lr * (dpre1 * (x[j] as f64)).clamp(-3.0, 3.0);
+            }
+            self.b1[i] -= lr * dpre1.clamp(-3.0, 3.0);
+        }
+        self.model_version = self.model_version.saturating_add(1);
+        loss / (ACTION_EMBED_DIM as f64)
+    }
+}
+
+/// 将任意开放观测投影为 24 维无硬编码通道名的连续意图特征。
+pub fn encode_intent_features(
+    obs: &OpenObservation,
+    proj: &ProjectedObservation,
+) -> [f32; INTENT_HEAD_IN] {
+    let mut f = [0.0_f32; INTENT_HEAD_IN];
+    for sig in &obs.signals {
+        if sig.is_self {
+            continue;
+        }
+        match sig.modality {
+            yunxi_contracts::embodiment::ModalityKind::TextStream => f[0] = 1.0,
+            yunxi_contracts::embodiment::ModalityKind::AudioSpeech => f[1] = 1.0,
+            yunxi_contracts::embodiment::ModalityKind::VisionScene => f[2] = 1.0,
+            yunxi_contracts::embodiment::ModalityKind::TouchOrImu => f[3] = 1.0,
+            yunxi_contracts::embodiment::ModalityKind::ProximityOrRadar => f[4] = 1.0,
+            yunxi_contracts::embodiment::ModalityKind::SystemTelemetry
+            | yunxi_contracts::embodiment::ModalityKind::Custom(_) => f[5] = 1.0,
+        }
+    }
+    f[6] = proj.max_directed_at_self.clamp(0.0, 1.0);
+    f[7] = proj.max_salience.clamp(0.0, 1.0);
+    f[8] = obs.ambient_activity.clamp(0.0, 1.0);
+    f[9] = obs.novelty_hint.clamp(0.0, 1.0);
+    f[10] = obs
+        .custom_channels
+        .iter()
+        .map(|(_, v)| v.abs())
+        .fold(0.0_f32, f32::max)
+        .clamp(0.0, 1.0);
+    f[11] = if obs.signals.iter().any(|s| !s.is_self) {
+        1.0
+    } else {
+        0.0
+    };
+    // 将任意自定义传感器通道键名经通用语义投影（零写死键名）写入后 12 维，供在线强化区分任意新通道
+    for (k, v) in &obs.custom_channels {
+        let sem = text_to_semantic_16(k);
+        let w = v.clamp(-1.0, 1.0) * 0.20;
+        for d in 0..12 {
+            f[12 + d] += sem[d] * w;
+        }
+    }
+    f
 }
 
 #[allow(clippy::too_many_arguments)]
