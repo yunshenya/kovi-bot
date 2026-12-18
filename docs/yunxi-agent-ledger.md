@@ -1,10 +1,10 @@
 # 芸汐独立智能体实施台账
 
-> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I/J 全部交付（含无 QQ 多人群聊读空气、社交动力学 INTACT-JEPA 与多平台适配网关），全套本地 CI 验证就绪
+> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I/J/K 全部交付（含环境与硬件无关的通用具身开放世界大脑与在线自适应 INTACT-JEPA），全套本地 CI 验证就绪
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 全部离线架构、无 QQ 服务器常驻与多人群聊去 AI 味升级（WP-E/D/0/A/B/F/C + WP-G 三层决策 + WP-H 2,630 参数因果多头自注意力 + WP-I 4,134 参数 INTACT-JEPA 与独立服务 + WP-J 多人群读空气、社交反事实预演、30 人乱聊实战房与 Discord/飞书/钉钉/企微/MC 统一适配网关）。
+- **当前位置**：已完成 v2.1 全部离线架构、无 QQ 服务器常驻、多人群读空气与**通用具身开放世界大脑**升级（WP-E/D/0/A/B/F/C + WP-G 三层决策 + WP-H 2,630 参数因果多头自注意力 + WP-I 4,134 参数 INTACT-JEPA 与独立服务 + WP-J 多人群读空气/30人实战房/多平台网关 + WP-K 身体与大脑彻底解耦、硬件可移植 `OpenWorldBrain` 与 Experience Replay 在线自适应）。
 - **下一个决定**：① 由你确认后部署 `yunxi-agent jarvis`（参考 `deploy/yunxi-jarvis.service`）及/或切换 `kovi-bot` 到 `KOVI_NO_QQ=1` 无头模式，通过浏览器直接访问 Jarvis Web/SSE 控制台；② 持续接入更多真实服务器传感器与定时任务，由 INTACT-JEPA 在线自监督演化。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
@@ -66,3 +66,12 @@
   - **社交动力学 INTACT-JEPA 反事实预演**（`jepa.rs`）：新增 `generate_social_crowd_transitions`、`evaluate_social_counterfactual` 与 `IntactJepaHabitPolicy::new_social`，在潜空间预演「沉默 / 轻表情 / 插嘴」靠近融洽态 vs 冷场嫌吵态的开口净收益 `speak_net_gain`，大群刷屏时净收益为负自动抑制开口，顺话头递茬时为正果断接话；
   - **去 AI 味活人节奏 + 30 人实战房 + 多平台网关**（`apps/yunxi-agent/src/jarvis/{adapters,llm,server,ui}.rs`）：Layer 2 改由结构化 JSON 自主决定 `silent` / `react` / 1–2 条活人短句气泡（平时绝不乱报 CPU 指标）；内置多人群聊大厅、一键 30 人高频乱聊压测、脑内实时透明窗及 `/api/jarvis/adapters/{discord,feishu,dingtalk,wecom,minecraft}/webhook` 统一群网关；
   - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 36/36 全绿（新增 `S33`–`S36`），端到端 30 人大群压测与多平台 webhook 集成测试全绿，新增 M20–M22 单点变异验证与全套本地 CI + release 全绿。
+
+## v2.1 · WP-K 通用具身开放世界大脑（任意环境与硬件可移植，2026-12-18）
+
+- **改变了哪个决定**：将「大脑」与「身体/环境」彻底解耦，不再局限于固定聊天场景或写死词表；任意线上社区或未来真实物理硬件（机器人/音箱/可穿戴）只需提交身体能力清单并上报多模态通用感知帧，大脑内核零改动即可在未知环境里自动谨慎观察并在线自监督进化。
+- **核心交付**：
+  - **硬件与环境无关契约**（`yunxi-contracts::embodiment`）：定义 `ModalityKind`、`ActionClass`、`ActionAffordance`、`EmbodimentManifest`（含软件多人房与物理桌面伴侣机器人两套预设）、`ActorSignal`、`OpenObservation`、`OutcomeFeedback` 与 `EmbodimentCommand`；
+  - **通用具身大脑与在线自进化**（`yunxi-runtime::continuous::open_world_brain`）：零场景词表的 16 维跨模态 `UniversalInteractionProjector`、物理急停与高后果动作审批 Layer 0 硬门禁、未知环境高意外度自动谨慎观察、按环境隔离的目标/风险潜态在线校准，以及 **Experience Replay + 防坍缩门禁**在线增量更新 INTACT-JEPA；
+  - **开放协议接入**（`apps/yunxi-agent/src/jarvis/server.rs`）：暴露 `/api/jarvis/brain/{embodiment,observe,feedback,adapt}` 端点，支持热切换身体并实时同步到脑内透明窗；
+  - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 40/40 全绿（新增 `S37`–`S40`），物理机器人 HTTP 端到端集成测试与 M23–M25 单点变异、全套本地 CI + release 全绿。

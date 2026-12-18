@@ -61,8 +61,8 @@ fn loop_benchmark_runs_cleanly_in_standalone_process() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["total"], 36);
-    assert_eq!(report["passed"], 36);
+    assert_eq!(report["total"], 40);
+    assert_eq!(report["passed"], 40);
     assert_eq!(report["failed"], 0);
 }
 

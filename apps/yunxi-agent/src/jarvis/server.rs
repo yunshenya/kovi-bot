@@ -23,6 +23,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast, mpsc};
+use yunxi_contracts::embodiment::{
+    EmbodimentCommand, EmbodimentManifest, OpenObservation, OutcomeFeedback,
+};
 use yunxi_contracts::identity::{
     AccountBinding, AgentId, PlatformKind, Principal, PrincipalId, PrincipalRole, Space, SpaceId,
     SpaceKind,
@@ -31,9 +34,10 @@ use yunxi_runtime::continuous::{
     AgentSnapshot, ContinuousAgent, ContinuousConfig, CrowdAtmosphere, CrowdMessage,
     ExternalAction, HABIT_FEATURE_DIM, HabitAction, HabitFeatures, HabitPolicy,
     InMemoryCognitiveExecutor, IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport,
-    IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry, PerceptionEvent,
-    SocialCrowdAnalyzer, WorldTransition, generate_social_crowd_transitions,
-    social_awkward_risk_obs, social_warm_goal_obs, train_social_crowd_jepa,
+    IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry,
+    OnlineAdaptationOutcome, OpenWorldBrain, PerceptionEvent, SocialCrowdAnalyzer, WorldTransition,
+    generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
+    train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
@@ -120,6 +124,7 @@ struct SseEventPayload {
 
 pub struct JarvisInner {
     pub agent: ContinuousAgent<IntactJepaHabitPolicy>,
+    pub open_brain: OpenWorldBrain,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
     pub room_messages: BTreeMap<String, VecDeque<ChatRecord>>,
@@ -284,6 +289,10 @@ impl JarvisAppState {
         // 1. 加载或初始化社交动力学 INTACT-JEPA（懂大群读空气 + 反事实预演闭嘴/接话）
         let jepa_path = cfg.state_dir.join("jepa-weights.json");
         let (jepa_model, initial_report) = load_or_bootstrap_social_jepa(&jepa_path);
+        let open_brain = OpenWorldBrain::new(
+            EmbodimentManifest::virtual_social_room("body:web-jarvis", "服务器多人群聊虚拟身体"),
+            jepa_model.clone(),
+        );
         let policy = IntactJepaHabitPolicy::new_social(jepa_model)
             .map_err(|e| format!("init social INTACT-JEPA policy failed: {e}"))?;
 
@@ -339,6 +348,7 @@ impl JarvisAppState {
 
         let mut inner = JarvisInner {
             agent,
+            open_brain,
             console_space,
             rooms: BTreeMap::new(),
             room_messages: BTreeMap::new(),
@@ -921,6 +931,13 @@ pub fn build_router(state: JarvisAppState) -> Router {
             post(api_platform_webhook),
         )
         .route(
+            "/api/jarvis/brain/embodiment",
+            get(api_brain_embodiment).post(api_brain_set_embodiment),
+        )
+        .route("/api/jarvis/brain/observe", post(api_brain_observe))
+        .route("/api/jarvis/brain/feedback", post(api_brain_feedback))
+        .route("/api/jarvis/brain/adapt", post(api_brain_adapt))
+        .route(
             "/api/jarvis/reminders",
             get(api_list_reminders).post(api_add_reminder),
         )
@@ -1093,6 +1110,7 @@ async fn api_status(
             "social_counterfactual_enabled": guard.agent.habit_policy.awkward_latent.is_some(),
             "last_report": guard.last_jepa_report,
         },
+        "open_world_brain": guard.open_brain.status(),
         "history": guard.history,
     })))
 }
@@ -1298,6 +1316,157 @@ async fn api_platform_webhook(
     };
     let out = state.ingest_normalized_message(inbound, settle_ms).await;
     Ok(Json(out))
+}
+
+async fn api_brain_embodiment(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    Ok(Json(json!({
+        "manifest": guard.open_brain.manifest,
+        "status": guard.open_brain.status(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetEmbodimentRequest {
+    preset: Option<String>,
+    manifest: Option<EmbodimentManifest>,
+}
+
+async fn api_brain_set_embodiment(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetEmbodimentRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
+    let manifest = if let Some(m) = req.manifest {
+        m
+    } else {
+        match req.preset.as_deref() {
+            Some("desktop_companion_robot") => {
+                EmbodimentManifest::desktop_companion_robot("body:deskbot-1", "物理桌面伴侣机器人")
+            }
+            Some("virtual_social_room") => {
+                EmbodimentManifest::virtual_social_room("body:web-jarvis", "服务器多人群聊虚拟身体")
+            }
+            other => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "未知 preset `{other:?}`，请传 manifest 或 desktop_companion_robot / virtual_social_room"
+                    ),
+                ));
+            }
+        }
+    };
+    let mut guard = state.inner.lock().await;
+    guard.open_brain.attach_embodiment(manifest);
+    Ok(Json(json!({
+        "ok": true,
+        "status": guard.open_brain.status(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct OpenObserveRequest {
+    observation: OpenObservation,
+    requested_affordance_id: Option<String>,
+}
+
+async fn api_brain_observe(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenObserveRequest>,
+) -> Result<Json<EmbodimentCommand>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let cmd = {
+        let mut guard = state.inner.lock().await;
+        let cmd = guard
+            .open_brain
+            .perceive_and_decide(&req.observation, req.requested_affordance_id.as_deref());
+        guard.record_brain(BrainDecisionEntry {
+            at_ms: cmd.at_ms,
+            room_id: cmd.environment_id.clone(),
+            trigger_summary: format!(
+                "[{}] {}",
+                cmd.embodiment_id,
+                req.observation
+                    .signals
+                    .last()
+                    .and_then(|s| s.summary.as_deref())
+                    .unwrap_or("多模态开放世界观测")
+            ),
+            decision: format!("{} ({:?})", cmd.affordance_id, cmd.action_class),
+            layer: cmd.layer.clone(),
+            speak_net_gain: cmd.speak_net_gain,
+            crowd_summary: format!(
+                "环境={}｜主体数={}｜意外度={:.3}｜熟悉度={:.2}",
+                cmd.environment_id, req.observation.actor_count, cmd.surprise, cmd.familiarity
+            ),
+            reason: cmd.rationale.clone(),
+        });
+        cmd
+    };
+    state.emit_sse(&SseEventPayload {
+        kind: "brain".into(),
+        room_id: cmd.environment_id.clone(),
+        sender_name: cmd.embodiment_id.clone(),
+        layer: cmd.layer.clone(),
+        signal_kind: cmd.affordance_id.clone(),
+        text: cmd.rationale.clone(),
+        at_ms: cmd.at_ms,
+    });
+    Ok(Json(cmd))
+}
+
+#[derive(Deserialize)]
+struct OpenFeedbackRequest {
+    next_observation: OpenObservation,
+    feedback: OutcomeFeedback,
+    auto_adapt: Option<bool>,
+}
+
+async fn api_brain_feedback(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenFeedbackRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let (recorded, adaptation) = {
+        let mut guard = state.inner.lock().await;
+        let rec = guard
+            .open_brain
+            .observe_outcome(&req.next_observation, req.feedback);
+        let adapt = if req.auto_adapt.unwrap_or(false)
+            && guard.open_brain.online_transitions.len()
+                >= guard.open_brain.min_transitions_to_adapt
+        {
+            Some(guard.open_brain.adapt_online())
+        } else {
+            None
+        };
+        (rec, adapt)
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "recorded_transition": recorded,
+        "adaptation": adaptation,
+    })))
+}
+
+async fn api_brain_adapt(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<OnlineAdaptationOutcome>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let outcome = {
+        let mut guard = state.inner.lock().await;
+        guard.open_brain.adapt_online()
+    };
+    Ok(Json(outcome))
 }
 
 struct MpscSseStream {
@@ -1851,6 +2020,84 @@ mod tests {
             .unwrap();
         assert_eq!(jepa_rep.param_count, 4134);
         assert!(dir.join("jepa-weights.json").exists());
+
+        // 8. 通用具身大脑 HTTP 端到端：热切换物理桌面机器人身体 + 陌生客厅语音观测 + 高后果物理审批门禁
+        let swap: Value = client
+            .post(format!("{base}/api/jarvis/brain/embodiment"))
+            .bearer_auth(token)
+            .json(&json!({ "preset": "desktop_companion_robot" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(swap["ok"], true);
+        assert_eq!(swap["status"]["is_physical_hardware"], true);
+
+        let obs_cmd: EmbodimentCommand = client
+            .post(format!("{base}/api/jarvis/brain/observe"))
+            .bearer_auth(token)
+            .json(&json!({
+                "observation": {
+                    "environment_id": "env:living_room",
+                    "at_ms": now_epoch_ms(),
+                    "signals": [{
+                        "actor_id": "voice:a",
+                        "actor_label": "人声A",
+                        "modality": "audio_speech",
+                        "directed_at_self": 0.08,
+                        "directed_at_other": "voice:b",
+                        "intensity": 0.6,
+                        "salience": 0.4,
+                        "is_self": false,
+                        "closed_loop": true,
+                        "summary": null,
+                        "at_ms": now_epoch_ms()
+                    }],
+                    "ambient_activity": 0.75,
+                    "actor_count": 5,
+                    "novelty_hint": 0.8,
+                    "self_energy": 0.85,
+                    "urgent_stimulus": false,
+                    "safety_stop": false,
+                    "custom_channels": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(obs_cmd.affordance_id, "idle_listen");
+
+        let high_cmd: EmbodimentCommand = client
+            .post(format!("{base}/api/jarvis/brain/observe"))
+            .bearer_auth(token)
+            .json(&json!({
+                "requested_affordance_id": "actuate_smart_home",
+                "observation": {
+                    "environment_id": "env:living_room",
+                    "at_ms": now_epoch_ms() + 1000,
+                    "signals": [],
+                    "ambient_activity": 0.2,
+                    "actor_count": 2,
+                    "novelty_hint": 0.1,
+                    "self_energy": 0.85,
+                    "urgent_stimulus": false,
+                    "safety_stop": false,
+                    "custom_channels": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(high_cmd.requires_approval);
+        assert_eq!(high_cmd.layer, "Layer0ApprovalGate");
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

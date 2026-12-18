@@ -13,6 +13,7 @@ pub mod habit;
 pub mod habit_net;
 pub mod jepa;
 pub mod loop_engine;
+pub mod open_world_brain;
 pub mod replay_suite;
 pub mod scheduler;
 pub mod self_state;
@@ -54,6 +55,10 @@ pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
     LoopTraceEntry, MultiStepThinker, PendingAuditContext, PreparedThought, ScriptedThinker,
     Thinker,
+};
+pub use open_world_brain::{
+    BrainStatusSummary, EnvironmentMemory, EnvironmentStatus, OnlineAdaptationOutcome,
+    OpenWorldBrain, ProjectedObservation, UniversalInteractionProjector,
 };
 pub use replay_suite::{BenchmarkReport, ScenarioResult, run_human_likeness_benchmark};
 pub use scheduler::{
