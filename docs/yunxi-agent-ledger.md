@@ -1,10 +1,10 @@
 # 芸汐独立智能体实施台账
 
-> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I/J/K 全部交付（含环境与硬件无关的通用具身开放世界大脑与在线自适应 INTACT-JEPA），全套本地 CI 验证就绪
+> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I/J/K/L 全部交付（含环境/硬件/动作全开放的通用具身大脑与连续动作 INTACT-JEPA），全套本地 CI 验证就绪
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 全部离线架构、无 QQ 服务器常驻、多人群读空气与**通用具身开放世界大脑**升级（WP-E/D/0/A/B/F/C + WP-G 三层决策 + WP-H 2,630 参数因果多头自注意力 + WP-I 4,134 参数 INTACT-JEPA 与独立服务 + WP-J 多人群读空气/30人实战房/多平台网关 + WP-K 身体与大脑彻底解耦、硬件可移植 `OpenWorldBrain` 与 Experience Replay 在线自适应）。
+- **当前位置**：已完成 v2.1 全部离线架构与开放世界具身升级（WP-E/D/0/A/B/F/C + WP-G 三层决策 + WP-H 2,630 参数因果多头自注意力 + WP-I 4,134 参数 INTACT-JEPA 与无 QQ 常驻服务 + WP-J 多人群读空气/30人实战房/多平台网关 + WP-K 通用具身大脑 + WP-L **4,264 参数连续动作条件 INTACT-JEPA 与运行期零样本动作热插拔**）。
 - **下一个决定**：① 由你确认后部署 `yunxi-agent jarvis`（参考 `deploy/yunxi-jarvis.service`）及/或切换 `kovi-bot` 到 `KOVI_NO_QQ=1` 无头模式，通过浏览器直接访问 Jarvis Web/SSE 控制台；② 持续接入更多真实服务器传感器与定时任务，由 INTACT-JEPA 在线自监督演化。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
@@ -75,3 +75,12 @@
   - **通用具身大脑与在线自进化**（`yunxi-runtime::continuous::open_world_brain`）：零场景词表的 16 维跨模态 `UniversalInteractionProjector`、物理急停与高后果动作审批 Layer 0 硬门禁、未知环境高意外度自动谨慎观察、按环境隔离的目标/风险潜态在线校准，以及 **Experience Replay + 防坍缩门禁**在线增量更新 INTACT-JEPA；
   - **开放协议接入**（`apps/yunxi-agent/src/jarvis/server.rs`）：暴露 `/api/jarvis/brain/{embodiment,observe,feedback,adapt}` 端点，支持热切换身体并实时同步到脑内透明窗；
   - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 40/40 全绿（新增 `S37`–`S40`），物理机器人 HTTP 端到端集成测试与 M23–M25 单点变异、全套本地 CI + release 全绿。
+
+## v2.1 · WP-L 开放连续动作空间 INTACT-JEPA 与运行期零样本动作热插拔（2026-12-18）
+
+- **改变了哪个决定**：彻底打破“动作=说话或固定 6 个槽位”的限制，将动作泛化为任意 8 维通用物理/信息属性嵌入（搜索、挥手、点头、调灯、拍照、静观、说话等平等竞争），大脑无需改代码即可在运行期热插拔全新动作并由连续动作 INTACT-JEPA 零搜索选中与在线进化。
+- **核心交付**：
+  - **8 维开放动作画像与动态注册**（`yunxi-contracts::embodiment`）：为 `ActionAffordance` 引入 `profile: [f32; 8]`、`register_affordance` 与 `ActionCandidateScore` 候选排序透明输出；
+  - **4,264 参数连续动作条件 INTACT-JEPA**（`yunxi-runtime::continuous::open_action_jepa`）：实现 $P_\phi(z_t, \mathbf{e}_a \in \mathbb{R}^8) \to \hat{z}_{t+1}$、同构连续逆算子 $I_\theta(z_t, z_{\text{target}}) \to \hat{\mathbf{e}}_a$、VICReg 防坍缩、全量解析反向传播（有限差分误差 `< 1e-5`）与 `rank_open_affordances` 任意数量动作统一打分；
+  - **全开放具身大脑与热插拔 API**（`open_world_brain.rs`、`apps/yunxi-agent/src/jarvis/server.rs`）：新增 `POST /api/jarvis/brain/affordances`，`adapt_online()` 同步通过 Experience Replay 进化连续动作世界模型；
+  - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 44/44 全绿（新增 `S41`–`S44`），HTTP 动态注册调灯与挥手端到端全绿，M26–M28 单点变异与全套本地 CI + release 全绿。

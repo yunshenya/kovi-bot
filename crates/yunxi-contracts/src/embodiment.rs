@@ -9,6 +9,33 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 开放动作通用物理/信息属性嵌入维数：
+/// `[0] vocal_or_text_output`（发声/发文字占公共频道）
+/// `[1] physical_gesture`（肢体/手势/微表情非语言表达，如挥手/点头/转向）
+/// `[2] information_seeking`（主动检索/搜索/查资料/感知探测）
+/// `[3] environment_actuation`（改变外部物理或软件状态，如控灯/发PR/操作外设）
+/// `[4] social_intrusion`（对周围人的打断/侵入程度）
+/// `[5] energy_or_latency_cost`（执行耗时与能耗）
+/// `[6] reversibility`（可逆性，1.0=完全可逆）
+/// `[7] passive_wait`（按兵不动/静观等待倾向）
+pub const ACTION_EMBED_DIM: usize = 8;
+
+/// 默认动作属性向量（按动作大类生成，兼容旧序列化数据）。
+pub const fn default_action_profile(class: ActionClass) -> [f32; ACTION_EMBED_DIM] {
+    match class {
+        ActionClass::HoldStill => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        ActionClass::ObserveMore => [0.0, 0.05, 0.30, 0.0, 0.0, 0.05, 1.0, 0.85],
+        ActionClass::OrientOrCue => [0.0, 0.85, 0.05, 0.0, 0.12, 0.10, 1.0, 0.10],
+        ActionClass::RecallOrInspect => [0.0, 0.0, 0.92, 0.0, 0.0, 0.25, 1.0, 0.15],
+        ActionClass::ExecuteAffordance => [0.05, 0.15, 0.10, 0.92, 0.35, 0.55, 0.25, 0.0],
+        ActionClass::ExpressOrEngage => [0.95, 0.15, 0.05, 0.05, 0.65, 0.35, 0.20, 0.0],
+    }
+}
+
+fn default_zero_profile() -> [f32; ACTION_EMBED_DIM] {
+    [0.0; ACTION_EMBED_DIM]
+}
+
 /// 任意载体可上报的感官模态（可扩展）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,8 +77,8 @@ pub enum AffordanceConsequence {
     High = 3,
 }
 
-/// 当前身体声明的一项具体动作能力（例如“舵机转头看向说话人”、“发一条群消息”、“控制智能门锁”）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 当前身体声明的一项具体动作能力（例如“搜索网页”、“挥手打招呼”、“舵机转向”、“控制智能门锁”）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionAffordance {
     pub id: String,
     pub action_class: ActionClass,
@@ -60,10 +87,24 @@ pub struct ActionAffordance {
     pub reversible: bool,
     pub requires_owner_approval: bool,
     pub max_per_hour: Option<u32>,
+    /// 8 维通用开放动作属性嵌入向量（全零时自动按 `action_class` 补全）。
+    #[serde(default = "default_zero_profile")]
+    pub profile: [f32; ACTION_EMBED_DIM],
+}
+
+impl ActionAffordance {
+    /// 返回有效的 8 维动作嵌入向量（若调用方未显式填写则回退至大类默认画像）。
+    pub fn effective_profile(&self) -> [f32; ACTION_EMBED_DIM] {
+        if self.profile.iter().all(|v| v.abs() < 1e-6) {
+            default_action_profile(self.action_class)
+        } else {
+            self.profile
+        }
+    }
 }
 
 /// 任意虚拟或物理身体接入大脑时声明的“身体说明书”。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbodimentManifest {
     pub embodiment_id: String,
     pub display_name: String,
@@ -74,6 +115,15 @@ pub struct EmbodimentManifest {
 }
 
 impl EmbodimentManifest {
+    /// 运行期动态热插拔/更新一个新动作能力（例如突然加装了机械臂挥手、联网搜索、拍照或调光能力）。
+    pub fn register_affordance(&mut self, affordance: ActionAffordance) {
+        if let Some(slot) = self.affordances.iter_mut().find(|a| a.id == affordance.id) {
+            *slot = affordance;
+        } else {
+            self.affordances.push(affordance);
+        }
+    }
+
     /// 查找当前身体支持某一语义动作大类的默认能力（优先挑无需审批、低后果的项）。
     pub fn resolve_default(&self, class: ActionClass) -> Option<&ActionAffordance> {
         self.affordances
@@ -87,7 +137,7 @@ impl EmbodimentManifest {
         self.affordances.iter().find(|a| a.id == id)
     }
 
-    /// 预设身体 1：软件多人群聊虚拟身体（Web/Discord/飞书/钉钉/MC 通用）。
+    /// 预设身体 1：软件多人群聊虚拟身体（含静观、等待、轻表情、记忆、联网搜索、短句发言）。
     pub fn virtual_social_room(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             embodiment_id: id.into(),
@@ -104,6 +154,7 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: None,
+                    profile: default_action_profile(ActionClass::HoldStill),
                 },
                 ActionAffordance {
                     id: "wait_context".into(),
@@ -113,6 +164,7 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: None,
+                    profile: default_action_profile(ActionClass::ObserveMore),
                 },
                 ActionAffordance {
                     id: "send_reaction".into(),
@@ -122,15 +174,27 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: Some(30),
+                    profile: [0.0, 0.80, 0.0, 0.0, 0.12, 0.05, 1.0, 0.10],
+                },
+                ActionAffordance {
+                    id: "search_web".into(),
+                    action_class: ActionClass::RecallOrInspect,
+                    label: "静默联网搜索查证资料".into(),
+                    consequence: AffordanceConsequence::Low,
+                    reversible: true,
+                    requires_owner_approval: false,
+                    max_per_hour: Some(40),
+                    profile: [0.0, 0.0, 0.98, 0.0, 0.0, 0.30, 1.0, 0.05],
                 },
                 ActionAffordance {
                     id: "recall_memory".into(),
                     action_class: ActionClass::RecallOrInspect,
-                    label: "内部翻记忆".into(),
+                    label: "内部翻历史记忆".into(),
                     consequence: AffordanceConsequence::Low,
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: None,
+                    profile: [0.0, 0.0, 0.80, 0.0, 0.0, 0.10, 1.0, 0.20],
                 },
                 ActionAffordance {
                     id: "send_short_message".into(),
@@ -140,12 +204,13 @@ impl EmbodimentManifest {
                     reversible: false,
                     requires_owner_approval: false,
                     max_per_hour: Some(20),
+                    profile: default_action_profile(ActionClass::ExpressOrEngage),
                 },
             ],
         }
     }
 
-    /// 预设身体 2：真实物理桌面伴侣机器人身体（麦克风阵列 + 摄像头 + 触摸/IMU + 表情屏 + 舵机 + 扬声器 + 物理急停）。
+    /// 预设身体 2：真实物理桌面伴侣机器人身体（含静听、观察、转向眨眼、挥手打招呼、联网搜索、语音开口、智能家居外设）。
     pub fn desktop_companion_robot(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             embodiment_id: id.into(),
@@ -167,6 +232,7 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: None,
+                    profile: default_action_profile(ActionClass::HoldStill),
                 },
                 ActionAffordance {
                     id: "keep_observing".into(),
@@ -176,6 +242,7 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: None,
+                    profile: default_action_profile(ActionClass::ObserveMore),
                 },
                 ActionAffordance {
                     id: "orient_head_and_blink".into(),
@@ -185,6 +252,27 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: Some(60),
+                    profile: [0.0, 0.72, 0.25, 0.0, 0.08, 0.12, 1.0, 0.15],
+                },
+                ActionAffordance {
+                    id: "wave_hand".into(),
+                    action_class: ActionClass::OrientOrCue,
+                    label: "抬起小手友好挥手打招呼".into(),
+                    consequence: AffordanceConsequence::Low,
+                    reversible: true,
+                    requires_owner_approval: false,
+                    max_per_hour: Some(40),
+                    profile: [0.0, 0.98, 0.0, 0.05, 0.15, 0.18, 1.0, 0.0],
+                },
+                ActionAffordance {
+                    id: "search_web".into(),
+                    action_class: ActionClass::RecallOrInspect,
+                    label: "静默联网搜索查证信息".into(),
+                    consequence: AffordanceConsequence::Low,
+                    reversible: true,
+                    requires_owner_approval: false,
+                    max_per_hour: Some(40),
+                    profile: [0.0, 0.0, 0.98, 0.0, 0.0, 0.30, 1.0, 0.05],
                 },
                 ActionAffordance {
                     id: "inspect_scene_memory".into(),
@@ -194,6 +282,7 @@ impl EmbodimentManifest {
                     reversible: true,
                     requires_owner_approval: false,
                     max_per_hour: None,
+                    profile: [0.0, 0.0, 0.78, 0.0, 0.0, 0.10, 1.0, 0.20],
                 },
                 ActionAffordance {
                     id: "speak_tts".into(),
@@ -203,6 +292,7 @@ impl EmbodimentManifest {
                     reversible: false,
                     requires_owner_approval: false,
                     max_per_hour: Some(25),
+                    profile: default_action_profile(ActionClass::ExpressOrEngage),
                 },
                 ActionAffordance {
                     id: "actuate_smart_home".into(),
@@ -212,6 +302,7 @@ impl EmbodimentManifest {
                     reversible: false,
                     requires_owner_approval: true,
                     max_per_hour: Some(10),
+                    profile: default_action_profile(ActionClass::ExecuteAffordance),
                 },
             ],
         }
@@ -281,6 +372,16 @@ pub enum OutcomeFeedback {
     OwnerCorrection,
 }
 
+/// 单个候选开放动作的透明评分（用于实时解释为何选了“搜索/挥手/静观/调光/说话”而非其他动作）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionCandidateScore {
+    pub affordance_id: String,
+    pub label: String,
+    pub intent_match: f64,
+    pub counterfactual_gain: f64,
+    pub total_score: f64,
+}
+
 /// 大脑下发给当前身体的统一动作指令。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbodimentCommand {
@@ -295,6 +396,8 @@ pub struct EmbodimentCommand {
     pub surprise: f64,
     pub familiarity: f64,
     pub speak_net_gain: Option<f64>,
+    #[serde(default)]
+    pub ranked_candidates: Vec<ActionCandidateScore>,
     pub rationale: String,
     pub at_ms: i64,
 }

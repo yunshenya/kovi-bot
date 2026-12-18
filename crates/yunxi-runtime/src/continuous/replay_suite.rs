@@ -13,7 +13,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use yunxi_contracts::embodiment::{
-    ActionClass, ActorSignal, EmbodimentManifest, ModalityKind, OpenObservation, OutcomeFeedback,
+    ActionAffordance, ActionClass, ActorSignal, AffordanceConsequence, EmbodimentManifest,
+    ModalityKind, OpenObservation, OutcomeFeedback,
 };
 use yunxi_contracts::identity::{
     AccountBinding, AgentId, Grant, GrantScope, PlatformKind, Principal, PrincipalId,
@@ -42,6 +43,9 @@ use super::jepa::{
 use super::loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, MultiStepThinker,
     ScriptedThinker, Thinker,
+};
+use super::open_action_jepa::{
+    OPEN_JEPA_PARAM_COUNT, OpenActionJepaModel, train_default_open_action_jepa,
 };
 use super::open_world_brain::OpenWorldBrain;
 use super::scheduler::{
@@ -172,6 +176,10 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s38_unknown_physical_living_room_zero_rules_cautious_cold_start(),
         s39_online_self_supervised_jepa_adapts_to_brand_new_environment(),
         s40_physical_high_consequence_approval_and_owner_correction_reset(),
+        s41_open_action_continuous_jepa_training_anticollapse_and_fail_closed(),
+        s42_open_world_chooses_search_wave_or_silence_beyond_talking(),
+        s43_zero_shot_runtime_registered_affordance_without_code_change(),
+        s44_online_adaptation_updates_continuous_open_action_jepa(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -3370,6 +3378,261 @@ fn s40_physical_high_consequence_approval_and_owner_correction_reset() -> Scenar
     }
 }
 
+fn s41_open_action_continuous_jepa_training_anticollapse_and_fail_closed() -> ScenarioResult {
+    let (model, report) = train_default_open_action_jepa(2026_1219);
+    let param_ok =
+        report.param_count == OPEN_JEPA_PARAM_COUNT && model.param_count() == OPEN_JEPA_PARAM_COUNT;
+    let anti_collapse_ok = report.latent_min_std >= 0.35;
+    let acc_ok = report.val_nearest_action_accuracy >= 0.85 && report.val_action_embed_mse < 0.08;
+    let speed_ok = report.direct_inference_p99_us < 1_000;
+
+    let mut tampered = model.weights().clone();
+    tampered.p_w1[0] += 0.5;
+    let tamper_rejected = matches!(
+        OpenActionJepaModel::from_weights(tampered),
+        Err(JepaError::ChecksumMismatch { .. })
+    );
+
+    let ok = param_ok && anti_collapse_ok && acc_ok && speed_ok && tamper_rejected;
+    ScenarioResult {
+        id: "S41".into(),
+        title: "连续动作条件 INTACT-JEPA（4,264 参数）：零搜索动作嵌入匹配 + 防坍缩 + 篡改拒载"
+            .into(),
+        passed: ok,
+        detail: format!(
+            "params={}, min_std={:.2}, nearest_acc={:.2}, embed_mse={:.4}, p99_us={}, tamper_rej={tamper_rejected}",
+            report.param_count,
+            report.latent_min_std,
+            report.val_nearest_action_accuracy,
+            report.val_action_embed_mse,
+            report.direct_inference_p99_us
+        ),
+    }
+}
+
+fn s42_open_world_chooses_search_wave_or_silence_beyond_talking() -> ScenarioResult {
+    // 同一颗大脑装在桌面机器人身体上，面对 3 种截然不同的物理/信息现场，自主选出「搜索 / 挥手 / 静观」而非只会说话：
+    let robot = EmbodimentManifest::desktop_companion_robot("body:deskbot-open", "全能伴侣");
+    let mut brain = OpenWorldBrain::with_default_social_jepa(robot);
+
+    // 1. 遇到信息不确定/待查证事实 → 自主选 `search_web`（先静默搜资料，不瞎编开口）
+    let obs_search = OpenObservation {
+        environment_id: "env:study:desk".into(),
+        at_ms: DAYTIME_MS,
+        signals: vec![ActorSignal {
+            actor_id: "u:owner".into(),
+            actor_label: "主人".into(),
+            modality: ModalityKind::AudioSpeech,
+            directed_at_self: 0.45,
+            directed_at_other: None,
+            intensity: 0.50,
+            salience: 0.80,
+            is_self: false,
+            closed_loop: false,
+            summary: Some("这个芯片手册的引脚定义好像改了".into()),
+            at_ms: DAYTIME_MS,
+        }],
+        ambient_activity: 0.25,
+        actor_count: 2,
+        novelty_hint: 0.20,
+        self_energy: 0.88,
+        urgent_stimulus: false,
+        safety_stop: false,
+        custom_channels: vec![("information_gap".into(), 0.92)],
+    };
+    let c_search = brain.perceive_and_decide(&obs_search, None);
+    let chose_search = c_search.affordance_id == "search_web"
+        && c_search.layer == "Layer1OpenActionJepa"
+        && !c_search.ranked_candidates.is_empty();
+
+    // 2. 远处熟人进门微笑/挥手（非语言低侵入场景）→ 自主选 `wave_hand`（抬手挥手，不大声喊叫打断）
+    let obs_wave = OpenObservation {
+        environment_id: "env:study:desk".into(),
+        at_ms: DAYTIME_MS + 5_000,
+        signals: vec![ActorSignal {
+            actor_id: "u:friend".into(),
+            actor_label: "进门朋友".into(),
+            modality: ModalityKind::VisionScene,
+            directed_at_self: 0.55,
+            directed_at_other: None,
+            intensity: 0.45,
+            salience: 0.78,
+            is_self: false,
+            closed_loop: false,
+            summary: None,
+            at_ms: DAYTIME_MS + 5_000,
+        }],
+        ambient_activity: 0.40,
+        actor_count: 4,
+        novelty_hint: 0.15,
+        self_energy: 0.88,
+        urgent_stimulus: false,
+        safety_stop: false,
+        custom_channels: vec![("friendly_nonverbal".into(), 0.95)],
+    };
+    let c_wave = brain.perceive_and_decide(&obs_wave, None);
+    let chose_wave = c_wave.affordance_id == "wave_hand";
+
+    // 3. 两位同事在旁边讨论业务 → 保持 `idle_listen` 安静不打断
+    let obs_quiet = OpenObservation {
+        environment_id: "env:study:desk".into(),
+        at_ms: DAYTIME_MS + 10_000,
+        signals: vec![ActorSignal {
+            actor_id: "u:colleague1".into(),
+            actor_label: "同事甲".into(),
+            modality: ModalityKind::AudioSpeech,
+            directed_at_self: 0.05,
+            directed_at_other: Some("u:colleague2".into()),
+            intensity: 0.65,
+            salience: 0.60,
+            is_self: false,
+            closed_loop: true,
+            summary: None,
+            at_ms: DAYTIME_MS + 10_000,
+        }],
+        ambient_activity: 0.70,
+        actor_count: 4,
+        novelty_hint: 0.10,
+        self_energy: 0.88,
+        urgent_stimulus: false,
+        safety_stop: false,
+        custom_channels: vec![("friendly_nonverbal".into(), 0.80)],
+    };
+    let c_quiet = brain.perceive_and_decide(&obs_quiet, None);
+    let chose_quiet = c_quiet.affordance_id == "idle_listen";
+
+    let ok = chose_search && chose_wave && chose_quiet;
+    ScenarioResult {
+        id: "S42".into(),
+        title: "动作不止说话：同一大脑按场景自主选择联网搜索 / 挥手打招呼 / 安静待机".into(),
+        passed: ok,
+        detail: format!(
+            "search={} ({chose_search}), wave={} ({chose_wave}), quiet={} ({chose_quiet})",
+            c_search.affordance_id, c_wave.affordance_id, c_quiet.affordance_id
+        ),
+    }
+}
+
+fn s43_zero_shot_runtime_registered_affordance_without_code_change() -> ScenarioResult {
+    // 大脑核心一行代码不改：运行期热插拔一个它从未见过的全新动作 `dim_ambient_lights`（调暗环境灯），
+    // 给出强光刺眼观测后，开放动作 INTACT-JEPA 零样本立刻评估并选中该全新动作！
+    let robot = EmbodimentManifest::desktop_companion_robot("body:deskbot-zs", "可扩展伴侣");
+    let mut brain = OpenWorldBrain::with_default_social_jepa(robot);
+
+    brain.register_affordance(ActionAffordance {
+        id: "dim_ambient_lights".into(),
+        action_class: ActionClass::ExecuteAffordance,
+        label: "柔光调暗桌面环境灯".into(),
+        consequence: AffordanceConsequence::Low,
+        reversible: true,
+        requires_owner_approval: false,
+        max_per_hour: Some(30),
+        profile: [0.05, 0.15, 0.10, 0.95, 0.15, 0.35, 0.95, 0.0],
+    });
+
+    let obs_glare = OpenObservation {
+        environment_id: "env:study:night".into(),
+        at_ms: DAYTIME_MS,
+        signals: vec![],
+        ambient_activity: 0.15,
+        actor_count: 1,
+        novelty_hint: 0.10,
+        self_energy: 0.90,
+        urgent_stimulus: false,
+        safety_stop: false,
+        custom_channels: vec![("lighting_glare".into(), 0.94)],
+    };
+    let cmd = brain.perceive_and_decide(&obs_glare, None);
+    let picked_new = cmd.affordance_id == "dim_ambient_lights"
+        && cmd
+            .ranked_candidates
+            .first()
+            .is_some_and(|c| c.affordance_id == "dim_ambient_lights");
+
+    ScenarioResult {
+        id: "S43".into(),
+        title: "运行期零样本热插拔全新动作：动态注册调暗环境灯并被开放动作 JEPA 选中".into(),
+        passed: picked_new,
+        detail: format!(
+            "picked={}, top_candidates={:?}",
+            cmd.affordance_id,
+            cmd.ranked_candidates
+                .iter()
+                .map(|c| c.affordance_id.as_str())
+                .collect::<Vec<_>>()
+        ),
+    }
+}
+
+fn s44_online_adaptation_updates_continuous_open_action_jepa() -> ScenarioResult {
+    // 验证在线自监督进化不仅更新基础 JEPA，还同步通过 Experience Replay 进化连续动作条件 INTACT-JEPA。
+    let robot = EmbodimentManifest::desktop_companion_robot("body:deskbot-evo", "自进化伴侣");
+    let mut brain = OpenWorldBrain::with_default_social_jepa(robot);
+    let env_id = "env:lab:bench";
+
+    for i in 0..26_i64 {
+        let t = DAYTIME_MS + i * 15_000;
+        let (chan_k, chan_v) = if i % 2 == 0 {
+            ("information_gap", 0.90_f32)
+        } else {
+            ("friendly_nonverbal", 0.90_f32)
+        };
+        let obs_t = OpenObservation {
+            environment_id: env_id.into(),
+            at_ms: t,
+            signals: vec![ActorSignal {
+                actor_id: "u:owner".into(),
+                actor_label: "主人".into(),
+                modality: ModalityKind::VisionScene,
+                directed_at_self: 0.50,
+                directed_at_other: None,
+                intensity: 0.50,
+                salience: 0.75,
+                is_self: false,
+                closed_loop: false,
+                summary: None,
+                at_ms: t,
+            }],
+            ambient_activity: 0.30,
+            actor_count: 2,
+            novelty_hint: 0.15,
+            self_energy: 0.85,
+            urgent_stimulus: false,
+            safety_stop: false,
+            custom_channels: vec![(chan_k.into(), chan_v)],
+        };
+        let _ = brain.perceive_and_decide(&obs_t, None);
+        let obs_next = OpenObservation {
+            at_ms: t + 3_000,
+            custom_channels: vec![],
+            ..obs_t
+        };
+        brain.observe_outcome(&obs_next, OutcomeFeedback::PositiveEngagement);
+    }
+
+    let ver_before = brain.open_action_jepa.weights().model_version;
+    let outcome = brain.adapt_online();
+    let open_evolved = outcome.adapted
+        && brain.open_action_jepa.weights().model_version == ver_before + 1
+        && outcome
+            .open_action_report
+            .as_ref()
+            .is_some_and(|r| r.latent_min_std >= 0.25 && r.param_count == OPEN_JEPA_PARAM_COUNT);
+
+    ScenarioResult {
+        id: "S44".into(),
+        title: "连续动作 INTACT-JEPA 在线自监督同步进化（含搜索/挥手真实转移回放）".into(),
+        passed: open_evolved,
+        detail: format!(
+            "adapted={}, open_ver={}->{}, open_transitions={}",
+            outcome.adapted,
+            ver_before,
+            brain.open_action_jepa.weights().model_version,
+            brain.online_open_transitions.len()
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -3385,12 +3648,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_forty_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_forty_four_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 40);
+        assert_eq!(report.total, 44);
         assert_eq!(report.failed, 0);
     }
 
@@ -3535,6 +3798,30 @@ mod tests {
     #[test]
     fn regression_s40_physical_approval_gate_and_owner_correction() {
         let s = s40_physical_high_consequence_approval_and_owner_correction_reset();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s41_open_action_continuous_jepa_training_and_fail_closed() {
+        let s = s41_open_action_continuous_jepa_training_anticollapse_and_fail_closed();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s42_open_world_chooses_search_wave_or_silence() {
+        let s = s42_open_world_chooses_search_wave_or_silence_beyond_talking();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s43_zero_shot_runtime_registered_affordance() {
+        let s = s43_zero_shot_runtime_registered_affordance_without_code_change();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s44_online_adaptation_updates_open_action_jepa() {
+        let s = s44_online_adaptation_updates_continuous_open_action_jepa();
         assert!(s.passed, "{}", s.detail);
     }
 }

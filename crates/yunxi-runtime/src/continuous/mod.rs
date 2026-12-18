@@ -13,6 +13,7 @@ pub mod habit;
 pub mod habit_net;
 pub mod jepa;
 pub mod loop_engine;
+pub mod open_action_jepa;
 pub mod open_world_brain;
 pub mod replay_suite;
 pub mod scheduler;
@@ -55,6 +56,11 @@ pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
     LoopTraceEntry, MultiStepThinker, PendingAuditContext, PreparedThought, ScriptedThinker,
     Thinker,
+};
+pub use open_action_jepa::{
+    OPEN_JEPA_PARAM_COUNT, OPEN_JEPA_SCHEMA_VERSION, OPEN_PRED_IN, OpenActionJepaModel,
+    OpenActionJepaReport, OpenActionJepaTrainer, OpenActionJepaWeights, OpenActionTrainConfig,
+    OpenActionTransition, generate_open_action_transitions, train_default_open_action_jepa,
 };
 pub use open_world_brain::{
     BrainStatusSummary, EnvironmentMemory, EnvironmentStatus, OnlineAdaptationOutcome,

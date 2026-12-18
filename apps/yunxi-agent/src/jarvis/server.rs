@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use yunxi_contracts::embodiment::{
-    EmbodimentCommand, EmbodimentManifest, OpenObservation, OutcomeFeedback,
+    ActionAffordance, EmbodimentCommand, EmbodimentManifest, OpenObservation, OutcomeFeedback,
 };
 use yunxi_contracts::identity::{
     AccountBinding, AgentId, PlatformKind, Principal, PrincipalId, PrincipalRole, Space, SpaceId,
@@ -934,6 +934,10 @@ pub fn build_router(state: JarvisAppState) -> Router {
             "/api/jarvis/brain/embodiment",
             get(api_brain_embodiment).post(api_brain_set_embodiment),
         )
+        .route(
+            "/api/jarvis/brain/affordances",
+            post(api_brain_register_affordance),
+        )
         .route("/api/jarvis/brain/observe", post(api_brain_observe))
         .route("/api/jarvis/brain/feedback", post(api_brain_feedback))
         .route("/api/jarvis/brain/adapt", post(api_brain_adapt))
@@ -1367,6 +1371,25 @@ async fn api_brain_set_embodiment(
     Ok(Json(json!({
         "ok": true,
         "status": guard.open_brain.status(),
+    })))
+}
+
+async fn api_brain_register_affordance(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(affordance): Json<ActionAffordance>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    if affordance.id.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let id = affordance.id.clone();
+    let mut guard = state.inner.lock().await;
+    guard.open_brain.register_affordance(affordance);
+    Ok(Json(json!({
+        "ok": true,
+        "affordance_id": id,
+        "affordance_count": guard.open_brain.manifest.affordances.len(),
     })))
 }
 
@@ -2098,6 +2121,88 @@ mod tests {
             .unwrap();
         assert!(high_cmd.requires_approval);
         assert_eq!(high_cmd.layer, "Layer0ApprovalGate");
+
+        // 9. 运行期动态热插拔全新开放动作（调暗环境灯）+ 自主选中搜索/挥手/调灯
+        let reg = client
+            .post(format!("{base}/api/jarvis/brain/affordances"))
+            .bearer_auth(token)
+            .json(&json!({
+                "id": "dim_ambient_lights",
+                "action_class": "execute_affordance",
+                "label": "柔光调暗桌面环境灯",
+                "consequence": "low",
+                "reversible": true,
+                "requires_owner_approval": false,
+                "max_per_hour": 30,
+                "profile": [0.05, 0.15, 0.10, 0.94, 0.15, 0.35, 0.95, 0.0]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::OK);
+
+        let wave_cmd: EmbodimentCommand = client
+            .post(format!("{base}/api/jarvis/brain/observe"))
+            .bearer_auth(token)
+            .json(&json!({
+                "observation": {
+                    "environment_id": "env:living_room",
+                    "at_ms": now_epoch_ms() + 2000,
+                    "signals": [{
+                        "actor_id": "friend:遠處",
+                        "actor_label": "进门挥手的朋友",
+                        "modality": "vision_scene",
+                        "directed_at_self": 0.60,
+                        "directed_at_other": null,
+                        "intensity": 0.50,
+                        "salience": 0.80,
+                        "is_self": false,
+                        "closed_loop": false,
+                        "summary": null,
+                        "at_ms": now_epoch_ms() + 2000
+                    }],
+                    "ambient_activity": 0.45,
+                    "actor_count": 5,
+                    "novelty_hint": 0.2,
+                    "self_energy": 0.85,
+                    "urgent_stimulus": false,
+                    "safety_stop": false,
+                    "custom_channels": [["friendly_nonverbal", 0.95]]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wave_cmd.affordance_id, "wave_hand");
+        assert!(!wave_cmd.ranked_candidates.is_empty());
+
+        let dim_cmd: EmbodimentCommand = client
+            .post(format!("{base}/api/jarvis/brain/observe"))
+            .bearer_auth(token)
+            .json(&json!({
+                "observation": {
+                    "environment_id": "env:living_room",
+                    "at_ms": now_epoch_ms() + 3000,
+                    "signals": [],
+                    "ambient_activity": 0.20,
+                    "actor_count": 2,
+                    "novelty_hint": 0.1,
+                    "self_energy": 0.85,
+                    "urgent_stimulus": false,
+                    "safety_stop": false,
+                    "custom_channels": [["lighting_glare", 0.92]]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dim_cmd.affordance_id, "dim_ambient_lights");
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

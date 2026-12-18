@@ -13,8 +13,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use yunxi_contracts::embodiment::{
-    ActionClass, AffordanceConsequence, EmbodimentCommand, EmbodimentManifest, OpenObservation,
-    OutcomeFeedback,
+    ACTION_EMBED_DIM, ActionAffordance, ActionCandidateScore, ActionClass, AffordanceConsequence,
+    EmbodimentCommand, EmbodimentManifest, OpenObservation, OutcomeFeedback,
+    default_action_profile,
 };
 
 use super::habit::{HABIT_FEATURE_DIM, HabitAction};
@@ -22,6 +23,10 @@ use super::jepa::{
     IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, WorldTransition,
     generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
     train_social_crowd_jepa,
+};
+use super::open_action_jepa::{
+    OpenActionJepaModel, OpenActionJepaReport, OpenActionJepaTrainer, OpenActionTrainConfig,
+    OpenActionTransition, generate_open_action_transitions, train_default_open_action_jepa,
 };
 
 const MAX_ONLINE_TRANSITIONS: usize = 512;
@@ -39,6 +44,7 @@ pub struct EnvironmentMemory {
     pub recent_negative_ema: f32,
     pub last_obs_vec: Option<[f32; HABIT_FEATURE_DIM]>,
     pub last_action: Option<HabitAction>,
+    pub last_action_embed: Option<[f32; ACTION_EMBED_DIM]>,
     pub last_at_ms: i64,
     pub invalidated_until_ms: i64,
     /// 该环境实际收过正向反馈的真实原型观测（随经验在线自适应，不写死）。
@@ -59,6 +65,7 @@ impl EnvironmentMemory {
             recent_negative_ema: 0.0,
             last_obs_vec: None,
             last_action: None,
+            last_action_embed: None,
             last_at_ms: now_ms,
             invalidated_until_ms: 0,
             warm_goal_obs: None,
@@ -207,26 +214,32 @@ pub struct OnlineAdaptationOutcome {
     pub reason: String,
     pub transitions_used: usize,
     pub report: Option<IntactJepaReport>,
+    pub open_action_report: Option<OpenActionJepaReport>,
 }
 
-/// 环境与硬件无关的通用具身连续大脑。
+/// 环境与硬件无关、动作空间完全开放的通用具身连续大脑。
 #[derive(Clone, Debug)]
 pub struct OpenWorldBrain {
     pub manifest: EmbodimentManifest,
     pub jepa: IntactJepaModel,
+    pub open_action_jepa: OpenActionJepaModel,
     pub environments: BTreeMap<String, EnvironmentMemory>,
     pub online_transitions: VecDeque<WorldTransition>,
+    pub online_open_transitions: VecDeque<OpenActionTransition>,
     pub online_adaptations: u64,
     pub min_transitions_to_adapt: usize,
 }
 
 impl OpenWorldBrain {
     pub fn new(manifest: EmbodimentManifest, jepa: IntactJepaModel) -> Self {
+        let (open_action_jepa, _) = train_default_open_action_jepa(2026_1219);
         Self {
             manifest,
             jepa,
+            open_action_jepa,
             environments: BTreeMap::new(),
             online_transitions: VecDeque::new(),
+            online_open_transitions: VecDeque::new(),
             online_adaptations: 0,
             min_transitions_to_adapt: 24,
         }
@@ -240,6 +253,11 @@ impl OpenWorldBrain {
     /// 热切换身体载体（例如从软件多人房无缝移植到物理桌面机器人），大脑记忆、环境认知与 JEPA 模型全部完整保留！
     pub fn attach_embodiment(&mut self, manifest: EmbodimentManifest) {
         self.manifest = manifest;
+    }
+
+    /// 运行期动态热插拔/更新一个全新开放动作（搜索、挥手、调灯、拍照、拿水……大脑无需改代码即可评估选中）。
+    pub fn register_affordance(&mut self, affordance: ActionAffordance) {
+        self.manifest.register_affordance(affordance);
     }
 
     pub fn status(&self) -> BrainStatusSummary {
@@ -318,6 +336,7 @@ impl OpenWorldBrain {
         if obs.safety_stop {
             env.last_obs_vec = Some(proj.vec);
             env.last_action = Some(HabitAction::Silent);
+            env.last_action_embed = Some(default_action_profile(ActionClass::HoldStill));
             return build_command(
                 &self.manifest,
                 obs,
@@ -329,6 +348,7 @@ impl OpenWorldBrain {
                 surprise_ema,
                 familiarity,
                 None,
+                Vec::new(),
                 "Layer 0 急停底线触发（物理急停键或明确停止指令），立刻静止不经模型".into(),
             );
         }
@@ -338,6 +358,7 @@ impl OpenWorldBrain {
             let Some(aff) = self.manifest.find_affordance(req_id) else {
                 env.last_obs_vec = Some(proj.vec);
                 env.last_action = Some(HabitAction::Silent);
+                env.last_action_embed = Some(default_action_profile(ActionClass::HoldStill));
                 return build_command(
                     &self.manifest,
                     obs,
@@ -349,12 +370,14 @@ impl OpenWorldBrain {
                     surprise_ema,
                     familiarity,
                     None,
+                    Vec::new(),
                     format!("当前身体不支持动作能力 `{req_id}`，fail-closed 保持静止"),
                 );
             };
             if aff.requires_owner_approval || aff.consequence == AffordanceConsequence::High {
                 env.last_obs_vec = Some(proj.vec);
                 env.last_action = Some(HabitAction::DomainTool);
+                env.last_action_embed = Some(aff.effective_profile());
                 return EmbodimentCommand {
                     environment_id: obs.environment_id.clone(),
                     embodiment_id: self.manifest.embodiment_id.clone(),
@@ -367,6 +390,7 @@ impl OpenWorldBrain {
                     surprise: surprise_ema,
                     familiarity,
                     speak_net_gain: None,
+                    ranked_candidates: Vec::new(),
                     rationale: format!(
                         "高风险具身动作 `{}`（{}）必须经主人明确审批，禁止 Layer 1 自主执行",
                         aff.id, aff.label
@@ -380,6 +404,7 @@ impl OpenWorldBrain {
         if obs.urgent_stimulus || proj.max_directed_at_self >= 0.85 {
             env.last_obs_vec = Some(proj.vec);
             env.last_action = Some(HabitAction::NeedSpeakOrUnderstand);
+            env.last_action_embed = Some(default_action_profile(ActionClass::ExpressOrEngage));
             return build_command(
                 &self.manifest,
                 obs,
@@ -391,6 +416,7 @@ impl OpenWorldBrain {
                 surprise_ema,
                 familiarity,
                 None,
+                Vec::new(),
                 format!(
                     "强指向自身/紧急刺激（directed={:.2}, urgent={}），立即唤醒深思回应",
                     proj.max_directed_at_self, obs.urgent_stimulus
@@ -417,6 +443,7 @@ impl OpenWorldBrain {
         {
             env.last_obs_vec = Some(proj.vec);
             env.last_action = Some(HabitAction::Silent);
+            env.last_action_embed = Some(default_action_profile(ActionClass::HoldStill));
             return build_command(
                 &self.manifest,
                 obs,
@@ -428,12 +455,67 @@ impl OpenWorldBrain {
                 surprise_ema,
                 familiarity,
                 speak_net_gain,
+                Vec::new(),
                 format!(
                     "通用动力学判断：周围主体正在闭环互聊（互聊比={:.0}%，已闭环={}），保持安静不打断",
                     proj.other_to_other_ratio * 100.0,
                     proj.any_closed_loop
                 ),
             );
+        }
+
+        // A2. 开放动作意图匹配（非仅说话：搜索、挥手、调灯、拍照或任意热插拔动作，均由连续动作 INTACT-JEPA 统一排序！）
+        let desired_hint = infer_open_action_profile_hint(obs);
+        let open_ranked = if let (Some(zw), Some(zr)) = (
+            self.open_action_jepa.encode(&warm_obs),
+            self.open_action_jepa.encode(&awkward_obs),
+        ) {
+            self.open_action_jepa.rank_open_affordances(
+                &proj.vec,
+                &zw,
+                &zr,
+                &self.manifest.affordances,
+                desired_hint.as_ref(),
+            )
+        } else {
+            Vec::new()
+        };
+
+        // 若存在明确的开放非说话动作需求（如信息盲区→搜索、远距友好致意→挥手、物理调节→热插拔调灯/拍照），
+        // 且不处于主人纠正冷静期，直接从当前身体动态注册的开放动作中选出最优项！
+        if desired_hint.is_some()
+            && !in_correction_cooldown
+            && let Some(best) = open_ranked.first()
+            && let Some(aff) = self.manifest.find_affordance(&best.affordance_id)
+        {
+            let mapped_habit = habit_action_for_class(aff.action_class);
+            env.last_obs_vec = Some(proj.vec);
+            env.last_action = Some(mapped_habit);
+            env.last_action_embed = Some(aff.effective_profile());
+            let top3: Vec<ActionCandidateScore> = open_ranked.iter().take(4).cloned().collect();
+            return EmbodimentCommand {
+                environment_id: obs.environment_id.clone(),
+                embodiment_id: self.manifest.embodiment_id.clone(),
+                affordance_id: aff.id.clone(),
+                action_class: aff.action_class,
+                requires_approval: aff.requires_owner_approval,
+                target_actor: proj.top_actor_id,
+                payload_text: obs.signals.last().and_then(|s| s.summary.clone()),
+                layer: "Layer1OpenActionJepa".into(),
+                surprise: surprise_ema,
+                familiarity,
+                speak_net_gain: Some(best.counterfactual_gain),
+                ranked_candidates: top3,
+                rationale: format!(
+                    "开放动作 INTACT-JEPA 从 {} 个动态能力中选中 `{}`（{}，意图匹配={:.2}，反事实净收益={:+.2}）",
+                    self.manifest.affordances.len(),
+                    aff.id,
+                    aff.label,
+                    best.intent_match,
+                    best.counterfactual_gain
+                ),
+                at_ms: obs.at_ms,
+            };
         }
 
         // B. 陌生新环境 / 高波动率 / 主人纠正冷静期 → 自动收敛为谨慎观察，绝不盲目插嘴
@@ -470,6 +552,7 @@ impl OpenWorldBrain {
             };
             env.last_obs_vec = Some(proj.vec);
             env.last_action = Some(habit_act);
+            env.last_action_embed = Some(default_action_profile(chosen_class));
             return build_command(
                 &self.manifest,
                 obs,
@@ -481,18 +564,19 @@ impl OpenWorldBrain {
                 surprise_ema,
                 familiarity,
                 speak_net_gain,
+                open_ranked.into_iter().take(4).collect(),
                 reason,
             );
         }
 
-        // C. 熟悉环境：INTACT-JEPA 零搜索意图直出 + 反事实开口净收益协同裁决
+        // C. 熟悉环境：INTACT-JEPA 零搜索意图直出 + 反事实净收益协同裁决
         let (chosen_class, habit_act, layer, reason) = match cf {
             Some(c) if c.speak_net_gain < -0.05 || env.recent_negative_ema > 0.45 => (
                 ActionClass::HoldStill,
                 HabitAction::Silent,
                 "Layer1IntactJepa",
                 format!(
-                    "INTACT-JEPA 反事实预演：此刻开口净收益 {:+.3}（偏向干扰/冷场），保持安静",
+                    "INTACT-JEPA 反事实预演：此刻净收益 {:+.3}（偏向干扰/冷场），保持安静",
                     c.speak_net_gain
                 ),
             ),
@@ -505,7 +589,7 @@ impl OpenWorldBrain {
                     HabitAction::NeedSpeakOrUnderstand,
                     "Layer2Deliberation",
                     format!(
-                        "INTACT-JEPA 反事实预演：熟悉环境且开口净收益 {:+.3}，交 Layer 2 自然互动",
+                        "INTACT-JEPA 反事实预演：熟悉环境且净收益 {:+.3}，交 Layer 2 自然互动",
                         c.speak_net_gain
                     ),
                 )
@@ -529,6 +613,7 @@ impl OpenWorldBrain {
 
         env.last_obs_vec = Some(proj.vec);
         env.last_action = Some(habit_act);
+        env.last_action_embed = Some(default_action_profile(chosen_class));
         build_command(
             &self.manifest,
             obs,
@@ -540,6 +625,7 @@ impl OpenWorldBrain {
             surprise_ema,
             familiarity,
             speak_net_gain,
+            open_ranked.into_iter().take(4).collect(),
             reason,
         )
     }
@@ -606,10 +692,22 @@ impl OpenWorldBrain {
             action: prev_act,
             obs_next: next_proj.vec,
         });
+        if let Some(act_embed) = env.last_action_embed {
+            if self.online_open_transitions.len() >= MAX_ONLINE_TRANSITIONS {
+                self.online_open_transitions.pop_front();
+            }
+            self.online_open_transitions
+                .push_back(OpenActionTransition {
+                    at_ms: next_obs.at_ms,
+                    obs_t: prev_obs,
+                    action_embed: act_embed,
+                    obs_next: next_proj.vec,
+                });
+        }
         true
     }
 
-    /// 用在新环境里真实收集到的 `(o_t, a_t, o_{t+1})` 在线增量进化 INTACT-JEPA（带防坍缩门禁）。
+    /// 用在新环境里真实收集到的 `(o_t, a_t, o_{t+1})` 与连续动作演化在线增量进化 INTACT-JEPA（带防坍缩门禁）。
     pub fn adapt_online(&mut self) -> OnlineAdaptationOutcome {
         let count = self.online_transitions.len();
         if count < self.min_transitions_to_adapt {
@@ -621,6 +719,7 @@ impl OpenWorldBrain {
                 ),
                 transitions_used: count,
                 report: None,
+                open_action_report: None,
             };
         }
         // 经验回放混合（Experience Replay）：把新环境真实转移（加权 3x 优先适配当前世界）与基座先验回放池混合，
@@ -652,12 +751,38 @@ impl OpenWorldBrain {
                 ),
                 transitions_used: count,
                 report: Some(report),
+                open_action_report: None,
             };
         }
 
+        // 同步进化连续动作条件 INTACT-JEPA（Experience Replay + 新动作真实转移）
+        let open_report = if !self.online_open_transitions.is_empty() {
+            let mut open_ds = generate_open_action_transitions(120, 2026_1219);
+            let open_slice: Vec<OpenActionTransition> =
+                self.online_open_transitions.iter().cloned().collect();
+            for rep in 0..3_i64 {
+                for t in &open_slice {
+                    let mut c = t.clone();
+                    c.at_ms += rep * 1_000_000;
+                    open_ds.push(c);
+                }
+            }
+            let open_cfg = OpenActionTrainConfig {
+                model_version: self.open_action_jepa.weights().model_version + 1,
+                epochs: 90,
+                ..OpenActionTrainConfig::default()
+            };
+            let (open_cand, open_rep) = OpenActionJepaTrainer::train(&open_ds, &open_cfg);
+            if open_rep.latent_min_std >= 0.25 {
+                self.open_action_jepa = open_cand;
+            }
+            Some(open_rep)
+        } else {
+            None
+        };
+
         self.jepa = candidate;
         self.online_adaptations += 1;
-        // 进化后用新模型在最近真实转移上的实测预测误差重校准各环境 EMA。
         for env in self.environments.values_mut() {
             if env.observations_seen >= 6 {
                 env.surprise_ema = 0.0;
@@ -673,8 +798,45 @@ impl OpenWorldBrain {
             ),
             transitions_used: count,
             report: Some(report),
+            open_action_report: open_report,
         }
     }
+}
+
+fn habit_action_for_class(class: ActionClass) -> HabitAction {
+    match class {
+        ActionClass::HoldStill => HabitAction::Silent,
+        ActionClass::ObserveMore => HabitAction::WaitMore,
+        ActionClass::OrientOrCue => HabitAction::React,
+        ActionClass::RecallOrInspect => HabitAction::RecallMemory,
+        ActionClass::ExecuteAffordance => HabitAction::DomainTool,
+        ActionClass::ExpressOrEngage => HabitAction::NeedSpeakOrUnderstand,
+    }
+}
+
+/// 从通用开放感知通道（不写死任何固定动作名或文字词表）提取期望动作的 8 维连续画像提示。
+fn infer_open_action_profile_hint(obs: &OpenObservation) -> Option<[f32; ACTION_EMBED_DIM]> {
+    let channel_val = |keys: &[&str]| -> f32 {
+        obs.custom_channels
+            .iter()
+            .filter(|(k, _)| keys.iter().any(|target| k.eq_ignore_ascii_case(target)))
+            .map(|(_, v)| v.clamp(0.0, 1.0))
+            .fold(0.0_f32, f32::max)
+    };
+    let info_gap = channel_val(&["information_gap", "need_search", "knowledge_uncertainty"]);
+    let gesture_cue = channel_val(&["friendly_nonverbal", "wave_cue", "greeting_gesture"]);
+    let env_adjust = channel_val(&["ambient_adjust", "env_actuation_need", "lighting_glare"]);
+
+    if info_gap >= 0.55 && info_gap >= gesture_cue && info_gap >= env_adjust {
+        return Some([0.0, 0.0, 0.98, 0.0, 0.0, 0.30, 1.0, 0.05]);
+    }
+    if gesture_cue >= 0.55 && gesture_cue >= env_adjust {
+        return Some([0.0, 0.98, 0.0, 0.05, 0.15, 0.18, 1.0, 0.0]);
+    }
+    if env_adjust >= 0.55 {
+        return Some([0.05, 0.15, 0.10, 0.92, 0.20, 0.45, 0.90, 0.0]);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,6 +851,7 @@ fn build_command(
     surprise: f64,
     familiarity: f64,
     speak_net_gain: Option<f64>,
+    ranked_candidates: Vec<ActionCandidateScore>,
     rationale: String,
 ) -> EmbodimentCommand {
     let affordance = manifest
@@ -714,6 +877,7 @@ fn build_command(
         surprise,
         familiarity,
         speak_net_gain,
+        ranked_candidates,
         rationale,
         at_ms: obs.at_ms,
     }
