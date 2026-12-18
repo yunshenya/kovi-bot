@@ -1,28 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 连续感知行动环主引擎（`ContinuousAgent`）。
+//! 连续感知行动环主引擎（`ContinuousAgent`）与三层决策架构闭环。
 //!
-//! 将观测事件、三类反射、快瞥一眼、全局自我状态、固定六段情境卡、
-//! 双层动作模型、程序硬约束分发器与代次围栏串成一条可确定性回放的闭环。
+//! - **Layer 0（反射与硬规则，微秒级）**：三类反射（直呼、主人私聊、紧急停止/撤权）、
+//!   事件去重、代次围栏、特权 Grant、配额/安静时段/旁白拦截，永远最先跑且不可覆盖；
+//! - **Layer 1（基底节习惯网，CPU 毫秒级）**：从完整未读窗口提取结构特征，输出 6 维动作分布、
+//!   自信度与熟悉度，按 4 条仲裁规则裁决自主执行或升级 Layer 2，并对 5%–10% 随机抽检做漂移复评；
+//! - **Layer 2（前额叶深思，大模型）**：支持真正“先内部认知（0–2 步）回填证据，再产出外部动作（0–1 步）”
+//!   的同步/异步微循环，并通过空间事件版本围栏作废长耗时思考期间产生的过时提案。
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use yunxi_contracts::identity::{
-    AgentId, GenerationFence, GrantLedger, PlatformKind, PrincipalRole, RelationshipStore, Space,
-    SpaceId, SpaceKind,
+    AgentId, GenerationFence, GrantLedger, PlatformKind, Principal, PrincipalRole,
+    RelationshipStore, Space, SpaceId, SpaceKind,
 };
 
 use super::action::{
-    DispatchContext, DispatchOutcome, DispatchRejection, ExternalAction, HardConstraintConfig,
-    HardConstraintDispatcher, InternalAction, ThoughtProposal,
+    CognitiveExecutor, CognitiveStep, DispatchContext, DispatchOutcome, DispatchRejection,
+    EvidenceItem, ExternalAction, HardConstraintConfig, HardConstraintDispatcher,
+    InMemoryCognitiveExecutor, InternalAction, MAX_INTERNAL_ACTIONS_PER_THOUGHT, ThoughtProposal,
+};
+use super::habit::{
+    ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, DistillationConsent,
+    DistillationFeedback, DistillationSource, EscalationReason, HABIT_ACTION_COUNT,
+    HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats, HabitFeatures, HabitOutput,
+    HabitPolicy, HabitTrustState, ProceduralCacheConfig, ProceduralKind, ProceduralMemoryCache,
+    SelfDistillationBuffer, arbitrate_with_trust,
 };
 use super::scheduler::{
-    GlanceGate, GlanceVerdict, PerceptionEvent, ReflexKind, SchedulerConfig, SemanticRuleGlance,
-    SpaceRuntimeState, TriggerReason,
+    PerceptionEvent, ReflexKind, SchedulerConfig, SpaceRuntimeState, TriggerReason,
 };
 use super::self_state::{AttentionFocus, GlobalSelfState, SelfEvent};
 use super::situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};
 
-/// 思考器接口：生产由大模型实现，回放与测试由确定性脚本/启发式实现。
+const MAX_DEDUP_ENTRIES: usize = 128;
+const MAX_AUDIT_LOG_ENTRIES: usize = 256;
+
+/// 标记每条执行轨迹由哪一层决策架构产出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionLayer {
+    Layer0Reflex,
+    Layer1Habit,
+    Layer2Deliberation,
+}
+
+/// 同步单步思考器接口：兼容离线脚本回放与基础测试。
 pub trait Thinker {
     fn think(
         &mut self,
@@ -30,6 +54,30 @@ pub trait Thinker {
         space: &Space,
         trigger: &TriggerReason,
     ) -> ThoughtProposal;
+}
+
+/// 真正「先查后说」的同步多步思考器：先执行 0–2 步内部认知拿到 `EvidenceItem`，再决定外部动作。
+pub trait MultiStepThinker {
+    fn next_step(
+        &mut self,
+        card: &SituationCard,
+        space: &Space,
+        trigger: &TriggerReason,
+        evidence: &[EvidenceItem],
+        step_index: usize,
+    ) -> CognitiveStep;
+}
+
+/// 异步多步思考器接口（纯 `std::future::Future`，不引入重型异步运行时依赖）。
+pub trait AsyncMultiStepThinker {
+    fn next_step_async<'a>(
+        &'a mut self,
+        card: &'a SituationCard,
+        space: &'a Space,
+        trigger: &'a TriggerReason,
+        evidence: &'a [EvidenceItem],
+        step_index: usize,
+    ) -> impl Future<Output = CognitiveStep> + 'a;
 }
 
 /// 测试与回放用脚本化思考器：按顺序返回预设提案，用完默认沉默。
@@ -61,19 +109,47 @@ impl Thinker for ScriptedThinker {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContinuousConfig {
     pub scheduler: SchedulerConfig,
     pub constraints: HardConstraintConfig,
+    pub arbitration: ArbitrationConfig,
+    pub procedural_cache: ProceduralCacheConfig,
+    pub distillation_source: DistillationSource,
+    pub distillation_consent: DistillationConsent,
+    /// 主人明确纠正后该空间自主习惯立即失效的冷却时长（默认 30 分钟）。
+    pub owner_correction_cooldown_ms: i64,
+    /// Layer 0 事件去重时间窗（毫秒），拦截网关重推的完全相同消息。
+    pub dedup_window_ms: i64,
+    /// 异步/长耗时思考期间，若非直呼群聊新增消息数达到该阈值，则将旧提案作废重评。
+    pub stale_burst_threshold: u64,
+}
+
+impl Default for ContinuousConfig {
+    fn default() -> Self {
+        Self {
+            scheduler: SchedulerConfig::default(),
+            constraints: HardConstraintConfig::default(),
+            arbitration: ArbitrationConfig::default(),
+            procedural_cache: ProceduralCacheConfig::default(),
+            distillation_source: DistillationSource::SyntheticOrShadow,
+            distillation_consent: DistillationConsent::default(),
+            owner_correction_cooldown_ms: 30 * 60_000,
+            dedup_window_ms: 5_000,
+            stale_burst_threshold: 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoopTraceEntry {
     pub at_ms: i64,
     pub space_id: SpaceId,
+    pub decision_layer: DecisionLayer,
     pub trigger: TriggerReason,
     pub card_chars: usize,
     pub card_preview: String,
+    pub evidence_used: Vec<EvidenceItem>,
     pub outcome: DispatchOutcome,
     pub reflex_latency_ms: Option<i64>,
 }
@@ -81,6 +157,19 @@ pub struct LoopTraceEntry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoopMetrics {
     pub events_observed: u64,
+    pub dedup_dropped: u64,
+    pub layer1_evaluations: u64,
+    pub layer1_autonomous: u64,
+    pub layer1_reacts: u64,
+    pub layer1_cached_acks: u64,
+    pub layer1_recalls: u64,
+    pub habit_invalidations: u64,
+    pub distillation_samples_recorded: u64,
+    pub distillation_feedback_backfilled: u64,
+    pub rule1_escalations: u64,
+    pub rule2_escalations: u64,
+    pub rule3_escalations: u64,
+    pub rule4_audit_escalations: u64,
     pub glances_ignored: u64,
     pub glances_waited: u64,
     pub thoughts_run: u64,
@@ -89,11 +178,49 @@ pub struct LoopMetrics {
     pub external_domain_tools: u64,
     pub internal_actions_executed: u64,
     pub hard_rejections: u64,
+    pub stale_thoughts_superseded: u64,
     pub max_card_chars: usize,
     pub reflex_latencies_ms: Vec<i64>,
 }
 
-pub struct ContinuousAgent<G: GlanceGate = SemanticRuleGlance> {
+impl LoopMetrics {
+    /// Layer 1 自主消化比例（衡量省去大模型调用的效率）。
+    pub fn layer1_offload_rate(&self) -> f64 {
+        if self.layer1_evaluations == 0 {
+            0.0
+        } else {
+            self.layer1_autonomous as f64 / self.layer1_evaluations as f64
+        }
+    }
+}
+
+/// 规则 4 抽检复评所需的上下文快照。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingAuditContext {
+    pub proposed_action: HabitAction,
+    pub habit_confidence: f64,
+    pub habit_familiarity: f64,
+    pub feature_vector: [f32; HABIT_FEATURE_DIM],
+}
+
+/// 已通过 Layer 0 / Layer 1 排期仲裁、可移出会话锁交由 Layer 2 异步执行的思考工单。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreparedThought {
+    pub generation: u64,
+    pub space_id: SpaceId,
+    pub space: Space,
+    pub last_actor: Option<Principal>,
+    pub started_event_version: u64,
+    pub started_at_ms: i64,
+    pub trigger: TriggerReason,
+    pub card: SituationCard,
+    pub feature_vector: [f32; HABIT_FEATURE_DIM],
+    pub layer1_probs: Option<[f64; HABIT_ACTION_COUNT]>,
+    pub cue_tag: Option<String>,
+    pub audit_context: Option<PendingAuditContext>,
+}
+
+pub struct ContinuousAgent<P: HabitPolicy = CalibratedRuleHabit> {
     pub agent_id: AgentId,
     pub generation: u64,
     pub fence: GenerationFence,
@@ -104,31 +231,46 @@ pub struct ContinuousAgent<G: GlanceGate = SemanticRuleGlance> {
     pub memories: BTreeMap<SpaceId, Vec<MemoryBlurb>>,
     pub cfg: ContinuousConfig,
     pub dispatcher: HardConstraintDispatcher,
-    pub glance_gate: G,
+    pub habit_policy: P,
+    pub procedural_cache: ProceduralMemoryCache,
+    pub habit_trust: HabitTrustState,
+    pub distillation: SelfDistillationBuffer,
+    pub audit_sampler: AuditSampler,
+    pub audit_stats: HabitAuditStats,
+    pub audit_log: VecDeque<HabitAuditRecord>,
     pub halted: bool,
     pub halt_reason: Option<String>,
     pub trace: Vec<LoopTraceEntry>,
     pub metrics: LoopMetrics,
+    /// Layer 0 事件去重窗口 `(fnv64_fingerprint, occurred_at_ms)`。
+    recent_event_fingerprints: VecDeque<(u64, i64)>,
     /// 记录最后一次直呼事件的时间，用于统计反射首答时延。
     last_reflex_event_ms: BTreeMap<SpaceId, i64>,
 }
 
-impl ContinuousAgent<SemanticRuleGlance> {
+impl ContinuousAgent<CalibratedRuleHabit> {
     pub fn new(agent_id: AgentId, generation: u64, now_ms: i64, cfg: ContinuousConfig) -> Self {
-        Self::with_glance(agent_id, generation, now_ms, cfg, SemanticRuleGlance)
+        Self::with_habit(
+            agent_id,
+            generation,
+            now_ms,
+            cfg,
+            CalibratedRuleHabit::default(),
+        )
     }
 }
 
-impl<G: GlanceGate> ContinuousAgent<G> {
-    pub fn with_glance(
+impl<P: HabitPolicy> ContinuousAgent<P> {
+    pub fn with_habit(
         agent_id: AgentId,
         generation: u64,
         now_ms: i64,
         cfg: ContinuousConfig,
-        glance_gate: G,
+        habit_policy: P,
     ) -> Self {
         let fence = GenerationFence::new(agent_id.clone(), generation);
         let dispatcher = HardConstraintDispatcher::new(cfg.constraints.clone());
+        let audit_sampler = AuditSampler::new(cfg.arbitration.audit_rng_seed);
         Self {
             agent_id,
             generation,
@@ -140,11 +282,18 @@ impl<G: GlanceGate> ContinuousAgent<G> {
             memories: BTreeMap::new(),
             cfg,
             dispatcher,
-            glance_gate,
+            habit_policy,
+            procedural_cache: ProceduralMemoryCache::default(),
+            habit_trust: HabitTrustState::default(),
+            distillation: SelfDistillationBuffer::default(),
+            audit_sampler,
+            audit_stats: HabitAuditStats::default(),
+            audit_log: VecDeque::new(),
             halted: false,
             halt_reason: None,
             trace: Vec::new(),
             metrics: LoopMetrics::default(),
+            recent_event_fingerprints: VecDeque::new(),
             last_reflex_event_ms: BTreeMap::new(),
         }
     }
@@ -169,7 +318,45 @@ impl<G: GlanceGate> ContinuousAgent<G> {
         }
     }
 
-    /// 吸收一条世界观测事件，仅更新状态并按规则排期；第三类反射立即生效不经模型。
+    pub fn drift_alert(&self) -> bool {
+        self.audit_stats.drift_alert(&self.cfg.arbitration)
+    }
+
+    fn is_duplicate_message(
+        &mut self,
+        space_id: &SpaceId,
+        principal_id: &str,
+        text: &str,
+        mentioned_self: bool,
+        quoted_self: bool,
+        occurred_at_ms: i64,
+    ) -> bool {
+        if self.cfg.dedup_window_ms <= 0 {
+            return false;
+        }
+        while let Some(&(_, seen_at)) = self.recent_event_fingerprints.front() {
+            if occurred_at_ms.saturating_sub(seen_at) > self.cfg.dedup_window_ms {
+                self.recent_event_fingerprints.pop_front();
+            } else {
+                break;
+            }
+        }
+        let fp = message_fingerprint(space_id, principal_id, text, mentioned_self, quoted_self);
+        let duplicate = self.recent_event_fingerprints.iter().any(|&(seen_fp, ts)| {
+            seen_fp == fp && occurred_at_ms >= ts && occurred_at_ms - ts <= self.cfg.dedup_window_ms
+        });
+        if duplicate {
+            return true;
+        }
+        if self.recent_event_fingerprints.len() >= MAX_DEDUP_ENTRIES {
+            self.recent_event_fingerprints.pop_front();
+        }
+        self.recent_event_fingerprints
+            .push_back((fp, occurred_at_ms));
+        false
+    }
+
+    /// Layer 0 吸收一条世界观测事件：微秒级去重、即时安全反射、更新状态并按规则排期。
     pub fn observe(&mut self, event: PerceptionEvent) {
         self.metrics.events_observed += 1;
         let now_ms = event.occurred_at_ms();
@@ -177,7 +364,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
 
         match event {
             PerceptionEvent::EmergencyStop { reason, .. } => {
-                // 第三类反射：即时路径，不经模型，立即清空所有待执行排期。
+                // Layer 0 第三类反射：即时路径，不经模型，立即清空所有待执行排期。
                 self.halted = true;
                 self.halt_reason = Some(reason);
                 for st in self.spaces.values_mut() {
@@ -191,6 +378,31 @@ impl<G: GlanceGate> ContinuousAgent<G> {
             } => {
                 self.grants.revoke(&grant_id, occurred_at_ms);
             }
+            PerceptionEvent::OwnerCorrection {
+                space_id,
+                cue_tag,
+                reason,
+                occurred_at_ms,
+            } => {
+                // 主人明确纠正：立即令相关自主习惯与程序性记忆缓存失效，不等重训或攒满抽检。
+                self.habit_trust.invalidate_immediately(
+                    space_id.as_ref(),
+                    reason,
+                    self.cfg.owner_correction_cooldown_ms,
+                    occurred_at_ms,
+                );
+                let _ = self.procedural_cache.invalidate(cue_tag.as_deref());
+                self.metrics.habit_invalidations += 1;
+                if let Some(sid) = &space_id {
+                    let _ = self.distillation.backfill_feedback(
+                        sid,
+                        DistillationFeedback::OwnerCorrected,
+                        occurred_at_ms,
+                    );
+                    self.metrics.distillation_feedback_backfilled =
+                        self.distillation.feedback_backfilled_total;
+                }
+            }
             PerceptionEvent::Message {
                 space_id,
                 principal,
@@ -201,6 +413,20 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                 occurred_at_ms,
             } => {
                 if self.halted {
+                    return;
+                }
+                // Layer 0 去重：网关重推的完全相同非自身消息立即丢弃。
+                if principal.role != PrincipalRole::SelfActor
+                    && self.is_duplicate_message(
+                        &space_id,
+                        &principal.id.0,
+                        &text,
+                        mentioned_self,
+                        quoted_self,
+                        occurred_at_ms,
+                    )
+                {
+                    self.metrics.dedup_dropped += 1;
                     return;
                 }
                 let Some(st) = self.spaces.get_mut(&space_id) else {
@@ -216,6 +442,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                 if principal.role == PrincipalRole::SelfActor {
                     return;
                 }
+                st.event_version = st.event_version.saturating_add(1);
                 st.note_peer(principal.clone());
 
                 // 主人发来消息：清零主动私聊连续未回复计数，刷新全局注意力焦点。
@@ -233,8 +460,18 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                     );
                 }
 
-                // 检测双向接话并更新跨空间关系熟络度。
-                if st.waiting_reply_from.as_ref() == Some(&principal.id)
+                let is_owner_correction = principal.role == PrincipalRole::Owner
+                    && (text.contains("别这么回")
+                        || text.contains("以后别发")
+                        || text.contains("别自动回")
+                        || text.contains("太吵了"));
+                let is_scolding =
+                    text.contains("好吵") || text.contains("别刷屏") || text.contains("闭嘴");
+
+                // 检测双向接话并更新跨空间关系熟络度（嫌吵/纠正绝不算友好接话）。
+                if !is_scolding
+                    && !is_owner_correction
+                    && st.waiting_reply_from.as_ref() == Some(&principal.id)
                     && st
                         .last_self_speak_ms
                         .is_some_and(|t| occurred_at_ms - t <= 5 * 60_000)
@@ -252,11 +489,40 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                             occurred_at_ms,
                         );
                     }
+                    self.habit_trust
+                        .calm_volatility(&space_id, 0.85, occurred_at_ms);
+                    let _ = self.distillation.backfill_feedback(
+                        &space_id,
+                        DistillationFeedback::PositiveReciprocal,
+                        occurred_at_ms,
+                    );
+                    self.metrics.distillation_feedback_backfilled =
+                        self.distillation.feedback_backfilled_total;
                 }
 
-                // 被明确嫌吵 → 更新情绪惯性与关系降温。
-                if text.contains("好吵") || text.contains("别刷屏") || text.contains("闭嘴")
-                {
+                // 主人明确纠正短语 → 立即使当前空间自主习惯与程序性缓存失效，不等重训。
+                if is_owner_correction {
+                    st.waiting_reply_from = None;
+                    self.habit_trust.invalidate_immediately(
+                        Some(&space_id),
+                        "主人发言明确纠正",
+                        self.cfg.owner_correction_cooldown_ms,
+                        occurred_at_ms,
+                    );
+                    let _ = self.procedural_cache.invalidate(None);
+                    self.metrics.habit_invalidations += 1;
+                    let _ = self.distillation.backfill_feedback(
+                        &space_id,
+                        DistillationFeedback::OwnerCorrected,
+                        occurred_at_ms,
+                    );
+                    self.metrics.distillation_feedback_backfilled =
+                        self.distillation.feedback_backfilled_total;
+                }
+
+                // 被明确嫌吵 → 更新情绪惯性、关系降温、拉高波动率并回填自蒸馏负反馈。
+                if is_scolding {
+                    st.waiting_reply_from = None;
                     self.self_state.apply_event(
                         SelfEvent::ToldTooNoisy,
                         st.space.platform,
@@ -266,9 +532,19 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                         .relationships
                         .get_or_create(principal.id.clone(), occurred_at_ms);
                     rel.record_cold_shoulder(0.45, occurred_at_ms);
+                    self.habit_trust
+                        .bump_volatility(&space_id, 0.50, occurred_at_ms);
+                    let _ = self.procedural_cache.invalidate(None);
+                    let _ = self.distillation.backfill_feedback(
+                        &space_id,
+                        DistillationFeedback::ToldTooNoisy,
+                        occurred_at_ms,
+                    );
+                    self.metrics.distillation_feedback_backfilled =
+                        self.distillation.feedback_backfilled_total;
                 }
 
-                // 排期：前两类反射绕过最小间隔（≤1s）；普通消息走防抖静默窗。
+                // Layer 0 排期：前两类反射绕过最小间隔（≤1s）；普通消息走防抖静默窗进 Layer 1。
                 if is_owner_dm {
                     let due = occurred_at_ms + self.cfg.scheduler.reflex_delay_ms;
                     st.pending_due_at_ms = Some(due);
@@ -294,7 +570,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                             self.cfg.scheduler.quiet_debounce_ms
                         };
                         st.pending_due_at_ms = Some(occurred_at_ms + debounce);
-                        st.pending_trigger = None; // 到点先走 FastGlance
+                        st.pending_trigger = None; // 到点先走 Layer 1 基底节习惯网
                     }
                 }
             }
@@ -325,6 +601,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                         format!("血{hp}/20 饿{food}/20｜{summary}"),
                         occurred_at_ms,
                     );
+                    st.event_version = st.event_version.saturating_add(1);
                     if let Some(gp) = goal_progress {
                         st.open_goal = Some(gp);
                     }
@@ -355,6 +632,15 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                         PlatformKind::Qq,
                         occurred_at_ms,
                     );
+                    self.habit_trust
+                        .bump_volatility(&space_id, 0.25, occurred_at_ms);
+                    let _ = self.distillation.backfill_feedback(
+                        &space_id,
+                        DistillationFeedback::ReceiptFailed,
+                        occurred_at_ms,
+                    );
+                    self.metrics.distillation_feedback_backfilled =
+                        self.distillation.feedback_backfilled_total;
                 }
                 if let Some(st) = self.spaces.get_mut(&space_id) {
                     st.push_line("回执".into(), false, detail.clone(), occurred_at_ms);
@@ -380,10 +666,74 @@ impl<G: GlanceGate> ContinuousAgent<G> {
         }
     }
 
-    /// 将虚拟/真实时钟推进到 `now_ms`，触发所有到点的反射、快瞥一眼或慢思考。
+    /// 将虚拟/真实时钟推进到 `now_ms`，使用同步单步 `Thinker` 运行三层决策闭环。
     pub fn advance_to<T: Thinker>(&mut self, now_ms: i64, thinker: &mut T) -> Vec<LoopTraceEntry> {
+        let executor = InMemoryCognitiveExecutor::default();
+        let (mut produced, prepared) = self.prepare_due_thoughts(now_ms, &executor);
+        for prep in prepared {
+            let proposal = thinker.think(&prep.card, &prep.space, &prep.trigger);
+            if let Some(entry) = self.commit_prepared_thought(prep, proposal, Vec::new(), now_ms) {
+                produced.push(entry);
+            }
+        }
+        produced
+    }
+
+    /// 同步多步「先查后说」推进：每步内部动作真实调用 `CognitiveExecutor` 回填 `EvidenceItem`。
+    pub fn advance_to_multistep<T: MultiStepThinker, E: CognitiveExecutor>(
+        &mut self,
+        now_ms: i64,
+        thinker: &mut T,
+        executor: &E,
+    ) -> Vec<LoopTraceEntry> {
+        let (mut produced, prepared) = self.prepare_due_thoughts(now_ms, executor);
+        for prep in prepared {
+            let memories = self
+                .memories
+                .get(&prep.space_id)
+                .map_or(&[][..], Vec::as_slice)
+                .to_vec();
+            let (proposal, evidence) = run_multistep_loop(&prep, thinker, executor, &memories);
+            if let Some(entry) = self.commit_prepared_thought(prep, proposal, evidence, now_ms) {
+                produced.push(entry);
+            }
+        }
+        produced
+    }
+
+    /// 异步多步「先查后说」推进：使用标准 `Future`，支持在真实异步运行时中非阻塞调用大模型。
+    pub async fn advance_to_async<T: AsyncMultiStepThinker, E: CognitiveExecutor>(
+        &mut self,
+        now_ms: i64,
+        thinker: &mut T,
+        executor: &E,
+    ) -> Vec<LoopTraceEntry> {
+        let (mut produced, prepared) = self.prepare_due_thoughts(now_ms, executor);
+        for prep in prepared {
+            let memories = self
+                .memories
+                .get(&prep.space_id)
+                .map_or(&[][..], Vec::as_slice)
+                .to_vec();
+            let (proposal, evidence) =
+                run_async_multistep_loop(&prep, thinker, executor, &memories).await;
+            if let Some(entry) = self.commit_prepared_thought(prep, proposal, evidence, now_ms) {
+                produced.push(entry);
+            }
+        }
+        produced
+    }
+
+    /// 在锁内快速执行 Layer 0 排期检查与 Layer 1 基底节习惯网+4条仲裁：
+    /// - 自主消化的低后果动作当场返回轨迹（0 LLM token）；
+    /// - 需要 Layer 2 深思的工单以 `PreparedThought` 返回，可在锁外执行慢思考再调用 `commit_prepared_thought`。
+    pub fn prepare_due_thoughts<E: CognitiveExecutor>(
+        &mut self,
+        now_ms: i64,
+        executor: &E,
+    ) -> (Vec<LoopTraceEntry>, Vec<PreparedThought>) {
         if self.halted {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         self.self_state.prune_notes(now_ms);
         let due_spaces: Vec<SpaceId> = self
@@ -396,22 +746,27 @@ impl<G: GlanceGate> ContinuousAgent<G> {
             })
             .collect();
 
-        let mut produced = Vec::new();
+        let mut layer1_entries = Vec::new();
+        let mut prepared = Vec::new();
         for space_id in due_spaces {
-            if let Some(entry) = self.process_due_space(&space_id, now_ms, thinker) {
-                produced.push(entry);
+            match self.evaluate_due_space(&space_id, now_ms, executor) {
+                DueOutcome::None => {}
+                DueOutcome::Layer1Executed(entry) => layer1_entries.push(*entry),
+                DueOutcome::Escalate(prep) => prepared.push(*prep),
             }
         }
-        produced
+        (layer1_entries, prepared)
     }
 
-    fn process_due_space<T: Thinker>(
+    fn evaluate_due_space<E: CognitiveExecutor>(
         &mut self,
         space_id: &SpaceId,
         now_ms: i64,
-        thinker: &mut T,
-    ) -> Option<LoopTraceEntry> {
-        let st = self.spaces.get_mut(space_id)?;
+        executor: &E,
+    ) -> DueOutcome {
+        let Some(st) = self.spaces.get_mut(space_id) else {
+            return DueOutcome::None;
+        };
         st.prune_hourly(now_ms);
         let explicit_trigger = st.pending_trigger.take();
         st.pending_due_at_ms = None;
@@ -420,11 +775,11 @@ impl<G: GlanceGate> ContinuousAgent<G> {
             .as_ref()
             .is_some_and(TriggerReason::is_direct_reflex);
 
-        // 非反射检查：每小时思考上限 + 最小思考间隔（含全局注意力焦点的群聊阻尼）。
+        // Layer 0 预算与最小思考间隔硬约束（反射不受限）。
         if !is_reflex {
             if st.thinks_last_hour() >= self.cfg.scheduler.max_thinks_per_hour {
                 st.advance_watermark();
-                return None;
+                return DueOutcome::None;
             }
             let (gap_mult, _) = if st.space.kind == SpaceKind::Group {
                 self.self_state.focus.casual_group_damping(now_ms)
@@ -435,36 +790,97 @@ impl<G: GlanceGate> ContinuousAgent<G> {
             if let Some(last) = st.last_think_at_ms
                 && now_ms - last < min_gap
             {
-                // 延迟到最小间隔结束后再瞥一眼。
                 st.pending_due_at_ms = Some(last + min_gap);
                 st.pending_trigger = explicit_trigger;
-                return None;
+                return DueOutcome::None;
             }
         }
 
-        // 若没有显式触发（即普通群聊消息静默收敛），先走「快瞥一眼（Fast Glance）」。
+        // 统一提取当前窗口结构化特征（供 Layer 1 仲裁与全量 Layer 2 自蒸馏共用）。
+        let cues = self.habit_policy.affinity_cues();
+        let features =
+            HabitFeatures::extract(st, &self.self_state, &self.relationships, now_ms, cues);
+        let default_cue_tag = features
+            .window_has_reactable_cheer
+            .then(|| "cheer".to_string());
+
+        // 若没有显式反射/目标触发，则运行 Layer 1 基底节习惯网 + 带波动率/失效感知的 4 条仲裁规则。
+        let mut audit_context = None;
+        let mut layer1_probs = None;
+        let mut cue_tag = default_cue_tag;
         let trigger = match explicit_trigger {
             Some(t) => t,
-            None => match self
-                .glance_gate
-                .glance(st, &self.self_state, &self.relationships, now_ms)
-            {
-                GlanceVerdict::Ignore { .. } => {
-                    self.metrics.glances_ignored += 1;
-                    st.advance_watermark();
-                    return None;
+            None => {
+                let output = self.habit_policy.evaluate(
+                    &features,
+                    st,
+                    &self.self_state,
+                    &self.relationships,
+                    now_ms,
+                );
+                layer1_probs = Some(output.probs);
+                if output.cue_tag.is_some() {
+                    cue_tag = output.cue_tag.clone();
                 }
-                GlanceVerdict::WaitMore { wait_ms, .. } => {
-                    self.metrics.glances_waited += 1;
-                    st.pending_due_at_ms = Some(now_ms + wait_ms);
-                    st.pending_trigger = None;
-                    return None;
+                self.metrics.layer1_evaluations += 1;
+
+                match arbitrate_with_trust(
+                    output,
+                    &self.cfg.arbitration,
+                    &self.habit_trust,
+                    space_id,
+                    now_ms,
+                    &mut self.audit_sampler,
+                ) {
+                    ArbitrationDecision::Autonomous { action, output } => {
+                        self.metrics.layer1_autonomous += 1;
+                        return self
+                            .execute_layer1_autonomous(space_id, action, output, now_ms, executor);
+                    }
+                    ArbitrationDecision::Escalate { reason, output } => {
+                        let rule_num = match &reason {
+                            EscalationReason::Rule1NeedsSpeechOrUnderstanding => {
+                                self.metrics.rule1_escalations += 1;
+                                1
+                            }
+                            EscalationReason::Rule2UncertainOrOod { familiarity, .. } => {
+                                self.metrics.rule2_escalations += 1;
+                                if *familiarity < self.cfg.arbitration.min_familiarity {
+                                    self.habit_trust.bump_volatility(space_id, 0.15, now_ms);
+                                }
+                                2
+                            }
+                            EscalationReason::Rule2HabitInvalidated { .. } => {
+                                self.metrics.rule2_escalations += 1;
+                                2
+                            }
+                            EscalationReason::Rule3ConsequenceAboveThreshold { .. } => {
+                                self.metrics.rule3_escalations += 1;
+                                3
+                            }
+                            EscalationReason::Rule4RandomAuditSample { proposed_action } => {
+                                self.metrics.rule4_audit_escalations += 1;
+                                audit_context = Some(PendingAuditContext {
+                                    proposed_action: *proposed_action,
+                                    habit_confidence: output.confidence(),
+                                    habit_familiarity: output.familiarity,
+                                    feature_vector: features.dense_vector,
+                                });
+                                4
+                            }
+                        };
+                        TriggerReason::HabitEscalated {
+                            rule: rule_num,
+                            detail: format!("{}（{}）", reason.label(), output.rationale),
+                        }
+                    }
                 }
-                GlanceVerdict::Engage { reason, .. } => TriggerReason::GlanceEngaged(reason),
-            },
+            }
         };
 
-        // 渲染固定六段极简情境卡（严格有界）。
+        let Some(st) = self.spaces.get(space_id) else {
+            return DueOutcome::None;
+        };
         let remaining_thinks = self
             .cfg
             .scheduler
@@ -473,6 +889,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
         let space = st.space.clone();
         let visible_peers = st.visible_peers.clone();
         let last_actor = st.last_actor.clone();
+        let started_event_version = st.event_version;
         let memories = self.memories.get(space_id).map_or(&[][..], Vec::as_slice);
         let card = render_situation_card(&CardInput {
             space: &space,
@@ -487,32 +904,160 @@ impl<G: GlanceGate> ContinuousAgent<G> {
         });
         self.metrics.max_card_chars = self.metrics.max_card_chars.max(card.char_count);
 
-        // 调用慢沉浸思考器。
-        let proposal = thinker.think(&card, &space, &trigger);
-        self.metrics.thoughts_run += 1;
-
-        // 程序分发层硬约束核查（含 WP-C 代次围栏）。
-        let is_proactive_outreach = matches!(
+        DueOutcome::Escalate(Box::new(PreparedThought {
+            generation: self.generation,
+            space_id: space_id.clone(),
+            space,
+            last_actor,
+            started_event_version,
+            started_at_ms: now_ms,
             trigger,
-            TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
-        ) && space.kind == SpaceKind::DirectMessage;
+            card,
+            feature_vector: features.dense_vector,
+            layer1_probs,
+            cue_tag,
+            audit_context,
+        }))
+    }
+
+    /// 执行 Layer 1 自主决定的低后果动作（仍受 Layer 0 硬约束分发器不可覆盖的校验）。
+    fn execute_layer1_autonomous<E: CognitiveExecutor>(
+        &mut self,
+        space_id: &SpaceId,
+        action: HabitAction,
+        output: HabitOutput,
+        now_ms: i64,
+        executor: &E,
+    ) -> DueOutcome {
+        match action {
+            HabitAction::Silent => {
+                self.metrics.glances_ignored += 1;
+                if let Some(st) = self.spaces.get_mut(space_id) {
+                    st.advance_watermark();
+                }
+                DueOutcome::None
+            }
+            HabitAction::WaitMore => {
+                self.metrics.glances_waited += 1;
+                if let Some(st) = self.spaces.get_mut(space_id) {
+                    st.pending_due_at_ms =
+                        Some(now_ms + (output.wait_ms.clamp(2_000, 30_000) as i64));
+                    st.pending_trigger = None;
+                }
+                DueOutcome::None
+            }
+            HabitAction::RecallMemory => {
+                self.metrics.layer1_recalls += 1;
+                let query = output.recall_query.unwrap_or_default();
+                let memories = self.memories.get(space_id).map_or(&[][..], Vec::as_slice);
+                let evidence = executor.recall_memory(space_id, &query, memories);
+                let proposal = ThoughtProposal {
+                    internal: vec![InternalAction::RecallMemory { query }],
+                    external: ExternalAction::Silent,
+                };
+                self.apply_layer1_proposal(space_id, proposal, evidence, &output.rationale, now_ms)
+            }
+            HabitAction::React => {
+                // 已拍板（2026-12-18）：若程序性记忆中有芸汐自己过去发过的匹配短附和，且未超单群每小时上限与防重复冷却，
+                // 可直接由 Layer 1 挑出（绝不生成新文本），否则回落至轻度表情；两者均必须经过 Layer 0 硬约束校验。
+                if let Some(tag) = output.cue_tag.as_deref()
+                    && let Some(entry) = self.procedural_cache.pick_short_ack(
+                        tag,
+                        space_id,
+                        now_ms,
+                        &self.cfg.procedural_cache,
+                    )
+                {
+                    let proposal = ThoughtProposal {
+                        internal: Vec::new(),
+                        external: ExternalAction::Say {
+                            space_id: space_id.clone(),
+                            text: entry.content,
+                            reply_to: None,
+                        },
+                    };
+                    return self.apply_layer1_proposal(
+                        space_id,
+                        proposal,
+                        Vec::new(),
+                        &format!("程序性记忆缓存短附和（{}）", output.rationale),
+                        now_ms,
+                    );
+                }
+                let (kind, detail) = output
+                    .react_detail
+                    .unwrap_or((super::action::ReactKind::Sticker, "微笑".into()));
+                let proposal = ThoughtProposal {
+                    internal: Vec::new(),
+                    external: ExternalAction::React {
+                        space_id: space_id.clone(),
+                        kind,
+                        detail,
+                    },
+                };
+                self.apply_layer1_proposal(
+                    space_id,
+                    proposal,
+                    Vec::new(),
+                    &output.rationale,
+                    now_ms,
+                )
+            }
+            HabitAction::DomainTool => {
+                let Some((tool, payload, required_grant)) = output.domain_tool else {
+                    if let Some(st) = self.spaces.get_mut(space_id) {
+                        st.advance_watermark();
+                    }
+                    return DueOutcome::None;
+                };
+                let proposal = ThoughtProposal {
+                    internal: Vec::new(),
+                    external: ExternalAction::DomainTool {
+                        tool,
+                        payload,
+                        required_grant,
+                    },
+                };
+                self.apply_layer1_proposal(
+                    space_id,
+                    proposal,
+                    Vec::new(),
+                    &output.rationale,
+                    now_ms,
+                )
+            }
+            HabitAction::NeedSpeakOrUnderstand => DueOutcome::None,
+        }
+    }
+
+    fn apply_layer1_proposal(
+        &mut self,
+        space_id: &SpaceId,
+        proposal: ThoughtProposal,
+        evidence: Vec<EvidenceItem>,
+        rationale: &str,
+        now_ms: i64,
+    ) -> DueOutcome {
+        let Some(st) = self.spaces.get(space_id) else {
+            return DueOutcome::None;
+        };
+        let space = st.space.clone();
+        let last_actor = st.last_actor.clone();
         let ctx = DispatchContext {
             generation: self.generation,
             halted: self.halted,
             space: &space,
             actor: last_actor.as_ref(),
-            is_direct_reflex: trigger.is_direct_reflex(),
-            is_proactive_outreach,
+            is_direct_reflex: false,
+            is_proactive_outreach: false,
             unaddressed_speaks_last_hour: st.unaddressed_speaks_last_hour(),
             unanswered_outreach_streak: st.unanswered_outreach_streak,
             now_ms,
         };
+        // 即使 Layer 1 自主动作，也必须经 Layer 0 硬约束分发器校验，绝不可覆盖 Layer 0。
         let outcome = self
             .dispatcher
             .validate(proposal, &ctx, &self.fence, &self.grants);
-
-        // 统计与状态落账（旧代次拒绝时不写入业务状态）。
-        let mut reflex_latency_ms = None;
         if outcome.rejection.is_some() {
             self.metrics.hard_rejections += 1;
         }
@@ -521,6 +1066,135 @@ impl<G: GlanceGate> ContinuousAgent<G> {
             Some(DispatchRejection::StaleGeneration { .. })
         );
         if !stale {
+            self.metrics.internal_actions_executed += outcome.accepted_internal.len() as u64;
+            if let Some(st) = self.spaces.get_mut(space_id) {
+                st.advance_watermark();
+                match &outcome.accepted_external {
+                    ExternalAction::Say { text, .. } => {
+                        self.metrics.layer1_cached_acks += 1;
+                        self.metrics.external_speaks += 1;
+                        st.push_line("芸汐".into(), true, text.clone(), now_ms);
+                        st.last_self_speak_ms = Some(now_ms);
+                        if space.kind == SpaceKind::Group {
+                            st.unaddressed_speak_timestamps.push_back(now_ms);
+                        }
+                    }
+                    ExternalAction::React { detail, .. } => {
+                        self.metrics.layer1_reacts += 1;
+                        self.metrics.external_reacts += 1;
+                        st.push_line("芸汐".into(), true, format!("[互动:{detail}]"), now_ms);
+                        st.last_self_speak_ms = Some(now_ms);
+                        if space.kind == SpaceKind::Group {
+                            st.unaddressed_speak_timestamps.push_back(now_ms);
+                        }
+                    }
+                    ExternalAction::DomainTool { tool, .. } => {
+                        self.metrics.external_domain_tools += 1;
+                        st.push_line("芸汐".into(), true, format!("[动作:{tool}]"), now_ms);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let entry = LoopTraceEntry {
+            at_ms: now_ms,
+            space_id: space_id.clone(),
+            decision_layer: DecisionLayer::Layer1Habit,
+            trigger: TriggerReason::GlanceEngaged(format!("Layer1自主：{rationale}")),
+            card_chars: 0,
+            card_preview: String::new(),
+            evidence_used: evidence,
+            outcome,
+            reflex_latency_ms: None,
+        };
+        self.trace.push(entry.clone());
+        DueOutcome::Layer1Executed(Box::new(entry))
+    }
+
+    /// 提交 Layer 2 思考提案：先查 Layer 0 停机/代次围栏/过时上下文围栏，再执行硬约束分发与状态落账。
+    pub fn commit_prepared_thought(
+        &mut self,
+        prep: PreparedThought,
+        proposal: ThoughtProposal,
+        evidence_used: Vec<EvidenceItem>,
+        now_ms: i64,
+    ) -> Option<LoopTraceEntry> {
+        self.metrics.thoughts_run += 1;
+
+        let current_version = self
+            .spaces
+            .get(&prep.space_id)
+            .map_or(prep.started_event_version, |st| st.event_version);
+
+        // 过时思考作废检查：若异步思考期间触发停机或非直呼群聊刷屏转题，则作废旧提案。
+        let outcome = if self.halted {
+            DispatchOutcome {
+                accepted_internal: Vec::new(),
+                dropped_internal_count: proposal.internal.len(),
+                accepted_external: ExternalAction::Silent,
+                rejection: Some(DispatchRejection::EmergencyHalted),
+            }
+        } else if !prep.trigger.is_direct_reflex()
+            && self.cfg.stale_burst_threshold > 0
+            && current_version.saturating_sub(prep.started_event_version)
+                >= self.cfg.stale_burst_threshold
+        {
+            self.metrics.stale_thoughts_superseded += 1;
+            if let Some(st) = self.spaces.get_mut(&prep.space_id) {
+                // 不推进水位，重新排期让 Layer 1 评估新涌入的上下文。
+                st.pending_due_at_ms = Some(now_ms + self.cfg.scheduler.quiet_debounce_ms);
+                st.pending_trigger = None;
+            }
+            DispatchOutcome {
+                accepted_internal: Vec::new(),
+                dropped_internal_count: proposal.internal.len(),
+                accepted_external: ExternalAction::Silent,
+                rejection: Some(DispatchRejection::StaleContextSuperseded {
+                    started_version: prep.started_event_version,
+                    current_version,
+                }),
+            }
+        } else {
+            let is_proactive_outreach = matches!(
+                prep.trigger,
+                TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+            ) && prep.space.kind == SpaceKind::DirectMessage;
+            let (unaddressed_last_hour, unanswered_streak) =
+                self.spaces.get(&prep.space_id).map_or((0, 0), |st| {
+                    (
+                        st.unaddressed_speaks_last_hour(),
+                        st.unanswered_outreach_streak,
+                    )
+                });
+            let ctx = DispatchContext {
+                generation: prep.generation,
+                halted: self.halted,
+                space: &prep.space,
+                actor: prep.last_actor.as_ref(),
+                is_direct_reflex: prep.trigger.is_direct_reflex(),
+                is_proactive_outreach,
+                unaddressed_speaks_last_hour: unaddressed_last_hour,
+                unanswered_outreach_streak: unanswered_streak,
+                now_ms,
+            };
+            self.dispatcher
+                .validate(proposal, &ctx, &self.fence, &self.grants)
+        };
+
+        // 统计与状态落账（旧代次/停机/过时作废拒绝时不写入业务状态）。
+        let mut reflex_latency_ms = None;
+        if outcome.rejection.is_some() {
+            self.metrics.hard_rejections += 1;
+        }
+        let blocked_state_write = matches!(
+            outcome.rejection,
+            Some(
+                DispatchRejection::StaleGeneration { .. }
+                    | DispatchRejection::EmergencyHalted
+                    | DispatchRejection::StaleContextSuperseded { .. }
+            )
+        );
+        if !blocked_state_write {
             for internal in &outcome.accepted_internal {
                 self.metrics.internal_actions_executed += 1;
                 match internal {
@@ -529,7 +1203,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                         space_scoped,
                         ttl_ms,
                     } => {
-                        let target = space_scoped.then(|| space_id.clone());
+                        let target = space_scoped.then(|| prep.space_id.clone());
                         self.self_state.jot_note(target, text, *ttl_ms, now_ms);
                     }
                     InternalAction::ResolveNote { note_id } => {
@@ -539,7 +1213,12 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                 }
             }
 
-            let st = self.spaces.get_mut(space_id)?;
+            let is_proactive_outreach = matches!(
+                prep.trigger,
+                TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+            ) && prep.space.kind == SpaceKind::DirectMessage;
+
+            let st = self.spaces.get_mut(&prep.space_id)?;
             st.last_think_at_ms = Some(now_ms);
             st.think_timestamps.push_back(now_ms);
             st.advance_watermark();
@@ -550,10 +1229,10 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                     st.push_line("芸汐".into(), true, text.clone(), now_ms);
                     st.last_self_speak_ms = Some(now_ms);
                     st.quiet_streak = 0;
-                    if let Some(actor) = &last_actor {
+                    if let Some(actor) = &prep.last_actor {
                         st.waiting_reply_from = Some(actor.id.clone());
                     }
-                    if space.kind == SpaceKind::Group && !trigger.is_direct_reflex() {
+                    if prep.space.kind == SpaceKind::Group && !prep.trigger.is_direct_reflex() {
                         st.unaddressed_speak_timestamps.push_back(now_ms);
                     }
                     if is_proactive_outreach {
@@ -564,11 +1243,11 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                         SelfEvent::SpokeExternally {
                             chars: text.chars().count(),
                         },
-                        space.platform,
+                        prep.space.platform,
                         now_ms,
                     );
-                    if trigger.is_direct_reflex()
-                        && let Some(ev_ms) = self.last_reflex_event_ms.remove(space_id)
+                    if prep.trigger.is_direct_reflex()
+                        && let Some(ev_ms) = self.last_reflex_event_ms.remove(&prep.space_id)
                     {
                         let lat = now_ms - ev_ms;
                         reflex_latency_ms = Some(lat);
@@ -579,7 +1258,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                     self.metrics.external_reacts += 1;
                     st.push_line("芸汐".into(), true, format!("[互动:{detail}]"), now_ms);
                     st.last_self_speak_ms = Some(now_ms);
-                    if space.kind == SpaceKind::Group && !trigger.is_direct_reflex() {
+                    if prep.space.kind == SpaceKind::Group && !prep.trigger.is_direct_reflex() {
                         st.unaddressed_speak_timestamps.push_back(now_ms);
                     }
                 }
@@ -592,7 +1271,7 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                     st.push_line("芸汐".into(), true, format!("[动作:{tool}]"), now_ms);
                 }
                 ExternalAction::Silent => {
-                    if matches!(trigger, TriggerReason::IdleOpenGoal) {
+                    if matches!(prep.trigger, TriggerReason::IdleOpenGoal) {
                         st.quiet_streak = st.quiet_streak.saturating_add(1);
                     }
                 }
@@ -604,18 +1283,250 @@ impl<G: GlanceGate> ContinuousAgent<G> {
                 st.pending_due_at_ms = Some(now_ms + gap);
                 st.pending_trigger = Some(TriggerReason::IdleOpenGoal);
             }
+
+            // 1) 从芸汐自己经 Layer 2 发出且通过 Layer 0 的短附和自动沉淀程序性记忆（不生成新文本）。
+            if let ExternalAction::Say { text, .. } = &outcome.accepted_external
+                && let Some(tag) = prep.cue_tag.as_deref()
+            {
+                let _ = self.procedural_cache.learn_from_self_output(
+                    tag,
+                    ProceduralKind::ShortAck,
+                    text,
+                    &self.cfg.procedural_cache,
+                );
+            }
+
+            // 2) 全量 Layer 2 自蒸馏样本记录（受逐群/合成许可门禁控制，绝不存正文与原始用户 ID）。
+            let llm_action = HabitAction::from_layer2_outcome(
+                &outcome.accepted_internal,
+                &outcome.accepted_external,
+            );
+            let was_audit = prep.audit_context.is_some();
+            if self
+                .distillation
+                .record(
+                    &prep.space_id,
+                    self.cfg.distillation_source,
+                    &self.cfg.distillation_consent,
+                    prep.feature_vector,
+                    prep.layer1_probs,
+                    llm_action,
+                    was_audit,
+                    now_ms,
+                )
+                .is_some()
+            {
+                self.metrics.distillation_samples_recorded += 1;
+            }
+
+            // 3) 规则 4 随机抽检复评落账：比对 L1 拟选动作 vs L2 复评结果，同步驱动波动率与漂移统计。
+            if let Some(audit) = prep.audit_context {
+                let agreed = llm_action == audit.proposed_action;
+                self.audit_stats.record(agreed);
+                if agreed {
+                    self.habit_trust
+                        .calm_volatility(&prep.space_id, 0.88, now_ms);
+                } else {
+                    self.habit_trust
+                        .bump_volatility(&prep.space_id, 0.30, now_ms);
+                }
+                if self.audit_log.len() >= MAX_AUDIT_LOG_ENTRIES {
+                    self.audit_log.pop_front();
+                }
+                self.audit_log.push_back(HabitAuditRecord {
+                    at_ms: now_ms,
+                    space_id: prep.space_id.clone(),
+                    habit_action: audit.proposed_action,
+                    habit_confidence: audit.habit_confidence,
+                    habit_familiarity: audit.habit_familiarity,
+                    llm_action,
+                    agreed,
+                    feature_vector: audit.feature_vector,
+                });
+            }
         }
 
+        let decision_layer = if blocked_state_write {
+            DecisionLayer::Layer0Reflex
+        } else {
+            DecisionLayer::Layer2Deliberation
+        };
         let entry = LoopTraceEntry {
             at_ms: now_ms,
-            space_id: space_id.clone(),
-            trigger,
-            card_chars: card.char_count,
-            card_preview: card.text,
+            space_id: prep.space_id,
+            decision_layer,
+            trigger: prep.trigger,
+            card_chars: prep.card.char_count,
+            card_preview: prep.card.text,
+            evidence_used,
             outcome,
             reflex_latency_ms,
         };
         self.trace.push(entry.clone());
         Some(entry)
     }
+}
+
+enum DueOutcome {
+    None,
+    Layer1Executed(Box<LoopTraceEntry>),
+    Escalate(Box<PreparedThought>),
+}
+
+fn run_multistep_loop<T: MultiStepThinker, E: CognitiveExecutor>(
+    prep: &PreparedThought,
+    thinker: &mut T,
+    executor: &E,
+    memories: &[MemoryBlurb],
+) -> (ThoughtProposal, Vec<EvidenceItem>) {
+    let mut internal = Vec::new();
+    let mut evidence = Vec::new();
+    for step_index in 0..=MAX_INTERNAL_ACTIONS_PER_THOUGHT {
+        let step = thinker.next_step(
+            &prep.card,
+            &prep.space,
+            &prep.trigger,
+            &evidence,
+            step_index,
+        );
+        match step {
+            CognitiveStep::Finalize(external) => {
+                return (ThoughtProposal { internal, external }, evidence);
+            }
+            CognitiveStep::RunInternal(action) => {
+                if internal.len() >= MAX_INTERNAL_ACTIONS_PER_THOUGHT {
+                    // 超出内部预算上限时不再执行更多内部步骤，直接沉默兜底。
+                    return (
+                        ThoughtProposal {
+                            internal,
+                            external: ExternalAction::Silent,
+                        },
+                        evidence,
+                    );
+                }
+                execute_internal_evidence(
+                    &prep.space_id,
+                    &action,
+                    executor,
+                    memories,
+                    &mut evidence,
+                );
+                internal.push(action);
+            }
+        }
+    }
+    (
+        ThoughtProposal {
+            internal,
+            external: ExternalAction::Silent,
+        },
+        evidence,
+    )
+}
+
+async fn run_async_multistep_loop<T: AsyncMultiStepThinker, E: CognitiveExecutor>(
+    prep: &PreparedThought,
+    thinker: &mut T,
+    executor: &E,
+    memories: &[MemoryBlurb],
+) -> (ThoughtProposal, Vec<EvidenceItem>) {
+    let mut internal = Vec::new();
+    let mut evidence = Vec::new();
+    for step_index in 0..=MAX_INTERNAL_ACTIONS_PER_THOUGHT {
+        let step = thinker
+            .next_step_async(
+                &prep.card,
+                &prep.space,
+                &prep.trigger,
+                &evidence,
+                step_index,
+            )
+            .await;
+        match step {
+            CognitiveStep::Finalize(external) => {
+                return (ThoughtProposal { internal, external }, evidence);
+            }
+            CognitiveStep::RunInternal(action) => {
+                if internal.len() >= MAX_INTERNAL_ACTIONS_PER_THOUGHT {
+                    return (
+                        ThoughtProposal {
+                            internal,
+                            external: ExternalAction::Silent,
+                        },
+                        evidence,
+                    );
+                }
+                execute_internal_evidence(
+                    &prep.space_id,
+                    &action,
+                    executor,
+                    memories,
+                    &mut evidence,
+                );
+                internal.push(action);
+            }
+        }
+    }
+    (
+        ThoughtProposal {
+            internal,
+            external: ExternalAction::Silent,
+        },
+        evidence,
+    )
+}
+
+fn execute_internal_evidence<E: CognitiveExecutor>(
+    space_id: &SpaceId,
+    action: &InternalAction,
+    executor: &E,
+    memories: &[MemoryBlurb],
+    evidence: &mut Vec<EvidenceItem>,
+) {
+    match action {
+        InternalAction::RecallMemory { query } => {
+            evidence.extend(executor.recall_memory(space_id, query, memories));
+        }
+        InternalAction::SearchInfo { query } => {
+            evidence.extend(executor.search_info(query));
+        }
+        InternalAction::JotNote { text, .. } => {
+            evidence.push(EvidenceItem {
+                source: "note".into(),
+                query: "jot".into(),
+                content: text.clone(),
+            });
+        }
+        InternalAction::ResolveNote { note_id } => {
+            evidence.push(EvidenceItem {
+                source: "note".into(),
+                query: "resolve".into(),
+                content: format!("已结清便签 #{note_id}"),
+            });
+        }
+    }
+}
+
+/// FNV-1a 64-bit 稳定指纹，用于 Layer 0 微秒级重复消息去重（零外部依赖）。
+fn message_fingerprint(
+    space_id: &SpaceId,
+    principal_id: &str,
+    text: &str,
+    mentioned_self: bool,
+    quoted_self: bool,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(space_id.0.as_bytes());
+    feed(principal_id.as_bytes());
+    feed(text.trim().as_bytes());
+    feed(&[u8::from(mentioned_self), u8::from(quoted_self)]);
+    hash
 }

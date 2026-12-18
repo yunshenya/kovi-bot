@@ -61,7 +61,31 @@ fn loop_benchmark_runs_cleanly_in_standalone_process() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["total"], 16);
-    assert_eq!(report["passed"], 16);
+    assert_eq!(report["total"], 25);
+    assert_eq!(report["passed"], 25);
     assert_eq!(report["failed"], 0);
+}
+
+#[test]
+fn loop_shadow_comparison_runs_cleanly_in_standalone_process() {
+    let output = Command::new(env!("CARGO_BIN_EXE_yunxi-agent"))
+        .env_clear()
+        .args(["loop", "--shadow"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["llm_call_reduction_ratio"].as_f64().unwrap_or(0.0) >= 0.65);
+    assert!(report["layer1_offload_rate"].as_f64().unwrap_or(0.0) >= 0.70);
+    assert!(
+        report["distillation_samples_recorded"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 10
+    );
+    assert!(report["direct_reflex_p95_ms"].as_i64().unwrap_or(9_999) <= 1_000);
 }

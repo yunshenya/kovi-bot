@@ -59,6 +59,13 @@ pub enum PerceptionEvent {
         goal_summary: String,
         occurred_at_ms: i64,
     },
+    /// 主人明确纠正：立即让相关空间/线索的自主习惯与程序性记忆缓存失效（非第四类反射）。
+    OwnerCorrection {
+        space_id: Option<SpaceId>,
+        cue_tag: Option<String>,
+        reason: String,
+        occurred_at_ms: i64,
+    },
     EmergencyStop {
         reason: String,
         occurred_at_ms: i64,
@@ -77,6 +84,7 @@ impl PerceptionEvent {
             | Self::ActionReceipt { occurred_at_ms, .. }
             | Self::McTick { occurred_at_ms, .. }
             | Self::GoalDue { occurred_at_ms, .. }
+            | Self::OwnerCorrection { occurred_at_ms, .. }
             | Self::EmergencyStop { occurred_at_ms, .. }
             | Self::RevokeGrant { occurred_at_ms, .. } => *occurred_at_ms,
         }
@@ -87,6 +95,7 @@ impl PerceptionEvent {
 pub enum TriggerReason {
     Reflex(ReflexKind),
     GlanceEngaged(String),
+    HabitEscalated { rule: u8, detail: String },
     McStateDiff(String),
     GoalDue(String),
     IdleOpenGoal,
@@ -107,6 +116,9 @@ impl TriggerReason {
             Self::Reflex(ReflexKind::OwnerDirectMessage) => "反射：主人发来私聊".into(),
             Self::Reflex(ReflexKind::SafetyStopOrRevoke) => "反射：安全停止或撤权".into(),
             Self::GlanceEngaged(why) => format!("瞥见值得参与：{why}"),
+            Self::HabitEscalated { rule, detail } => {
+                format!("三层仲裁(规则{rule})升级深思：{detail}")
+            }
             Self::McStateDiff(why) => format!("游戏状态变化：{why}"),
             Self::GoalDue(goal) => format!("未结目标到期：{goal}"),
             Self::IdleOpenGoal => "空闲推进未结目标".into(),
@@ -159,6 +171,8 @@ pub struct SpaceRuntimeState {
     pub next_seq: u64,
     /// 程序自动推进的已读水位，无需模型操心 `throughSeq`。
     pub seen_watermark: u64,
+    /// 每次收到新的非自身入站消息时递增，用于异步长耗时思考的「过时上下文围栏」。
+    pub event_version: u64,
     pub last_think_at_ms: Option<i64>,
     pub pending_due_at_ms: Option<i64>,
     pub pending_trigger: Option<TriggerReason>,
@@ -180,6 +194,7 @@ impl SpaceRuntimeState {
             last_actor: None,
             next_seq: 1,
             seen_watermark: 0,
+            event_version: 0,
             last_think_at_ms: None,
             pending_due_at_ms: None,
             pending_trigger: None,
@@ -328,7 +343,7 @@ impl SemanticRuleGlance {
         t.ends_with("...") || t.ends_with('…') || t.ends_with("——")
     }
 
-    fn is_low_value_filler(text: &str) -> bool {
+    pub fn is_low_value_filler(text: &str) -> bool {
         let t = text.trim();
         matches!(
             t,
@@ -361,27 +376,32 @@ impl GlanceGate for SemanticRuleGlance {
             };
         }
 
-        // 2. 纯附和/水群短词，不值得打断自己。
-        if unread.len() == 1 && Self::is_low_value_filler(&latest.text) {
+        // 2. 整个未读窗口全是纯附和/水群短词才安静看过去（防止尾句「哈哈」误杀前句提问）。
+        if unread.iter().all(|l| Self::is_low_value_filler(&l.text)) {
             return GlanceVerdict::Ignore {
                 reason: "纯附和短句，安静看过去".into(),
             };
         }
 
-        // 3. 结合语境相关度、关系熟络度、当前精力情绪与注意力焦点打分。
+        // 3. 结合整个未读窗口语境相关度、关系熟络度、当前精力情绪与注意力焦点打分。
         let mut score = 0.20;
-        let text = latest.text.as_str();
-        if text.contains('?') || text.contains('？') {
+        let has_question = unread
+            .iter()
+            .any(|l| l.text.contains('?') || l.text.contains('？'));
+        let has_substantive = unread.iter().any(|l| l.text.trim().chars().count() >= 10);
+        let has_affinity = unread.iter().any(|l| {
+            l.text.contains("成都")
+                || l.text.contains("新都")
+                || l.text.contains("MC")
+                || l.text.contains("Minecraft")
+        });
+        if has_question {
             score += 0.25;
         }
-        if text.chars().count() >= 10 {
+        if has_substantive {
             score += 0.12;
         }
-        if text.contains("成都")
-            || text.contains("新都")
-            || text.contains("MC")
-            || text.contains("Minecraft")
-        {
+        if has_affinity {
             score += 0.25;
         }
         // 最近有来有回的对话延续感

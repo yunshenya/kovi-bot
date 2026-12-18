@@ -12,8 +12,105 @@ use yunxi_contracts::identity::{
 };
 
 use super::self_state::shanghai_minute_of_day;
+use super::situation_card::MemoryBlurb;
 
 pub const MAX_INTERNAL_ACTIONS_PER_THOUGHT: usize = 2;
+
+/// 内部认知动作执行后回填给 Layer 2 下一步思考的真实证据条目。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceItem {
+    pub source: String,
+    pub query: String,
+    pub content: String,
+}
+
+/// 真正「先查后说」微循环的单步思考指令。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CognitiveStep {
+    /// 先执行一步内部认知动作（查记忆/查资料/记便签），拿到证据后再决定最终外部动作。
+    RunInternal(InternalAction),
+    /// 结束本轮微循环，提交最终外部动作（0–1 个）。
+    Finalize(ExternalAction),
+}
+
+/// 内部认知动作执行器：把 `RecallMemory` / `SearchInfo` 真实变成可回填的 `EvidenceItem`。
+pub trait CognitiveExecutor {
+    fn recall_memory(
+        &self,
+        space_id: &SpaceId,
+        query: &str,
+        memories: &[MemoryBlurb],
+    ) -> Vec<EvidenceItem>;
+
+    fn search_info(&self, query: &str) -> Vec<EvidenceItem>;
+}
+
+/// 默认内存认知执行器：从空间记忆余光按关键词召回，并支持预设离线百科条目用于回放测试。
+#[derive(Clone, Debug, Default)]
+pub struct InMemoryCognitiveExecutor {
+    pub knowledge_base: Vec<(String, String)>,
+}
+
+impl InMemoryCognitiveExecutor {
+    pub fn with_knowledge(entries: Vec<(impl Into<String>, impl Into<String>)>) -> Self {
+        Self {
+            knowledge_base: entries
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+}
+
+impl CognitiveExecutor for InMemoryCognitiveExecutor {
+    fn recall_memory(
+        &self,
+        _space_id: &SpaceId,
+        query: &str,
+        memories: &[MemoryBlurb],
+    ) -> Vec<EvidenceItem> {
+        let q = query.trim();
+        let tokens: Vec<&str> = q
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '，' | '。' | '？' | '?' | ',' | '、')
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut hits = Vec::new();
+        for m in memories {
+            let matched = q.is_empty()
+                || m.subject.contains(q)
+                || m.text.contains(q)
+                || tokens
+                    .iter()
+                    .any(|t| m.subject.contains(*t) || m.text.contains(*t));
+            if matched {
+                hits.push(EvidenceItem {
+                    source: "memory".into(),
+                    query: q.to_string(),
+                    content: format!("{}：{}", m.subject, m.text),
+                });
+            }
+        }
+        hits
+    }
+
+    fn search_info(&self, query: &str) -> Vec<EvidenceItem> {
+        let q = query.trim();
+        self.knowledge_base
+            .iter()
+            .filter(|(k, v)| {
+                q.is_empty() || k.contains(q) || q.contains(k.as_str()) || v.contains(q)
+            })
+            .map(|(k, v)| EvidenceItem {
+                source: "search".into(),
+                query: q.to_string(),
+                content: format!("{k}：{v}"),
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +218,10 @@ pub struct DispatchContext<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchRejection {
-    StaleGeneration { attempted: u64, active: u64 },
+    StaleGeneration {
+        attempted: u64,
+        active: u64,
+    },
     EmergencyHalted,
     MissingGrant(GrantScope),
     UnaddressedCapReached,
@@ -129,6 +229,11 @@ pub enum DispatchRejection {
     QuietHoursBlocked,
     LeakedStageDirectionOrTool,
     EmptySpeech,
+    /// 异步/长耗时思考期间发生了剧烈刷屏转题，旧提案已过时作废。
+    StaleContextSuperseded {
+        started_version: u64,
+        current_version: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

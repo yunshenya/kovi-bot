@@ -1,24 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! WP-F / WP-C 16 场景「人味 + 硬约束」连续环离线回放验收套件。
+//! WP-F / WP-C / WP-G 22 场景「人味 + 三层决策 + 硬约束」连续环离线回放验收套件。
 //!
 //! 覆盖：直呼反射时延、热聊克制、碎句连发先等再答、冷场沉默、被冷落降温与主动停线、
 //! 深夜犯困与安静时段、MC 经历跨空间流进 QQ 情境卡、主人专注阻尼闲聊群、
 //! 双层动作先查后说、内心便签跨思考延续、陌生/熟人/主人差异化、硬约束零越界、
-//! 紧急停止不经模型、无人说话后台目标推进、长程 token 恒定性、WP-C 旧代次写入被拒。
+//! 紧急停止不经模型、无人说话后台目标推进、长程 token 恒定性、WP-C 旧代次写入被拒、
+//! Layer 0 微秒级去重、未读窗口聚合防尾句误杀、Layer 1 低后果自主执行与 L0 不可覆盖、
+//! 4 条仲裁规则全覆盖与漂移告警、真正先查后说异步微循环与过时思考作废、跨重启快照与旧代次拒收。
 
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use yunxi_contracts::identity::{
     AccountBinding, AgentId, Grant, GrantScope, PlatformKind, Principal, PrincipalId,
-    PrincipalRole, Space, SpaceId, SpaceKind,
+    PrincipalRole, RelationshipStore, Space, SpaceId, SpaceKind,
 };
 
 use super::action::{
-    DispatchRejection, ExternalAction, InternalAction, ReactKind, ThoughtProposal,
+    CognitiveStep, DispatchRejection, EvidenceItem, ExternalAction, InMemoryCognitiveExecutor,
+    InternalAction, ReactKind, ThoughtProposal,
 };
-use super::loop_engine::{ContinuousAgent, ContinuousConfig, ScriptedThinker, Thinker};
-use super::scheduler::{PerceptionEvent, TriggerReason};
-use super::self_state::MoodKind;
+use super::habit::{
+    ArbitrationConfig, ConsequenceLevel, DistillationFeedback, DistillationSource, HabitFeatures,
+    HabitOutput, HabitPolicy, ProceduralKind,
+};
+use super::loop_engine::{
+    AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, MultiStepThinker,
+    ScriptedThinker, Thinker,
+};
+use super::scheduler::{
+    GlanceGate, GlanceVerdict, PerceptionEvent, SemanticRuleGlance, SpaceRuntimeState,
+    TriggerReason,
+};
+use super::self_state::{GlobalSelfState, MoodKind};
 use super::situation_card::{MAX_CARD_CHARS, MemoryBlurb, SituationCard};
+use super::snapshot::SnapshotError;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioResult {
@@ -116,6 +133,15 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s14_background_goal_advances_during_silence_with_backoff(),
         s15_long_run_500_events_constant_card_budget(),
         s16_wp_c_generation_fence_rejects_stale_writes(),
+        s17_layer0_dedup_drops_duplicate_redelivery(),
+        s18_unread_window_aggregation_preserves_prior_question(),
+        s19_layer1_autonomous_low_consequence_respects_layer0(),
+        s20_four_arbitration_rules_and_drift_alert(),
+        s21_multistep_recall_then_say_and_stale_thought_fence(),
+        s22_snapshot_roundtrip_and_stale_snapshot_rejection(),
+        s23_procedural_cache_short_ack_cooldown_and_hourly_cap(),
+        s24_owner_correction_immediate_invalidation_and_volatility(),
+        s25_self_distillation_feedback_backfill_and_live_consent(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -1016,17 +1042,1164 @@ fn s16_wp_c_generation_fence_rejects_stale_writes() -> ScenarioResult {
     }
 }
 
+fn s17_layer0_dedup_drops_duplicate_redelivery() -> ScenarioResult {
+    let mut agent = make_agent(DAYTIME_MS);
+    let g = group_space("group:dedup", 25);
+    agent.register_space(g.clone());
+    let peer = principal("p:dup", PrincipalRole::Peer, "阿杰", "81001");
+    let mut thinker = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g.id.clone(),
+                text: "在的，刚看到".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g.id.clone(),
+                text: "第二次回复（不应被去重窗内重推触发）".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+
+    // 网关在 400ms 内重推完全相同的直呼消息 → 第二条必须在 Layer 0 直接去重丢弃。
+    for delta in [0_i64, 400] {
+        agent.observe(PerceptionEvent::Message {
+            space_id: g.id.clone(),
+            principal: peer.clone(),
+            text: "@芸汐 在吗".into(),
+            mentioned_self: true,
+            quoted_self: false,
+            has_media: false,
+            occurred_at_ms: DAYTIME_MS + delta,
+        });
+    }
+    agent.advance_to(DAYTIME_MS + 1_200, &mut thinker);
+    let first_speaks = agent.metrics.external_speaks;
+    let dropped_first = agent.metrics.dedup_dropped;
+
+    // 超过 5 秒去重窗后再发同样一句话，应正常响应。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer,
+        text: "@芸汐 在吗".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 10_000,
+    });
+    agent.advance_to(DAYTIME_MS + 10_600, &mut thinker);
+
+    let ok = dropped_first == 1
+        && first_speaks == 1
+        && agent.metrics.external_speaks == 2
+        && agent.metrics.thoughts_run == 2;
+    ScenarioResult {
+        id: "S17".into(),
+        title: "Layer 0 微秒级去重拦截重推且不误伤窗口外新消息".into(),
+        passed: ok,
+        detail: format!(
+            "dedup_dropped={dropped_first}, first_speaks={first_speaks}, total_speaks={}, thoughts={}",
+            agent.metrics.external_speaks, agent.metrics.thoughts_run
+        ),
+    }
+}
+
+fn s18_unread_window_aggregation_preserves_prior_question() -> ScenarioResult {
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let g = group_space("group:window", 22);
+    agent.register_space(g.clone());
+    let peer = principal("p:win", PrincipalRole::Peer, "小雨", "82001");
+    let rel = agent
+        .relationships
+        .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&g.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+
+    // 第 1 句是实质话题提问，第 2 句紧跟一句纯水词「哈哈」——旧版只看 unread.last() 会直接 Ignore。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "成都新都周末去哪玩比较好？".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer,
+        text: "哈哈".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 800,
+    });
+
+    // 同时核验兼容的 SemanticRuleGlance 同样采用整窗聚合而非仅看尾句。
+    let glance_ok = matches!(
+        SemanticRuleGlance.glance(
+            agent.spaces.get(&g.id).expect("group"),
+            &agent.self_state,
+            &agent.relationships,
+            DAYTIME_MS + 3_500
+        ),
+        GlanceVerdict::Engage { .. }
+    );
+
+    let mut thinker = ScriptedThinker::new(vec![ThoughtProposal {
+        internal: vec![],
+        external: ExternalAction::Say {
+            space_id: g.id.clone(),
+            text: "桂湖或者宝光寺那边逛逛挺舒服的呀".into(),
+            reply_to: None,
+        },
+    }]);
+    agent.advance_to(DAYTIME_MS + 3_500, &mut thinker);
+
+    let ok = glance_ok
+        && agent.metrics.rule1_escalations == 1
+        && agent.metrics.thoughts_run == 1
+        && agent.metrics.external_speaks == 1;
+    ScenarioResult {
+        id: "S18".into(),
+        title: "未读窗口聚合：尾句「哈哈」不再误杀前句提问".into(),
+        passed: ok,
+        detail: format!(
+            "glance_ok={glance_ok}, r1={}, thoughts={}, speaks={}",
+            agent.metrics.rule1_escalations,
+            agent.metrics.thoughts_run,
+            agent.metrics.external_speaks
+        ),
+    }
+}
+
+fn s19_layer1_autonomous_low_consequence_respects_layer0() -> ScenarioResult {
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let g = group_space("group:habit", 20);
+    let mut quiet_g = group_space("group:habit-quiet", 20);
+    // 14:00 处于该群自定义安静时段（13:00–15:00），使 Layer 1 精力充沛地尝试自主 React，验证 Layer 0 强拦截。
+    quiet_g.quiet_hours = Some((13 * 60, 15 * 60));
+    agent.register_space(g.clone());
+    agent.register_space(quiet_g.clone());
+
+    let peer = principal("p:cheer", PrincipalRole::Peer, "小雨", "83001");
+    let rel = agent
+        .relationships
+        .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&g.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+
+    let mut thinker = ScriptedThinker::default();
+    // 1. 白天熟人喜讯短句 → Layer 1 自主发表情，0 次 Layer 2 思考。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "好耶！".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let entries = agent.advance_to(DAYTIME_MS + 2_500, &mut thinker);
+    let layer1_react_ok = entries.first().is_some_and(|e| {
+        e.decision_layer == DecisionLayer::Layer1Habit
+            && matches!(e.outcome.accepted_external, ExternalAction::React { .. })
+    });
+
+    // 2. 纯水词 → Layer 1 自主 Silent；碎句 → Layer 1 自主 WaitMore（均不消耗 Layer 2）。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "666".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 20_000,
+    });
+    agent.advance_to(DAYTIME_MS + 22_500, &mut thinker);
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "等一下".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 40_000,
+    });
+    agent.advance_to(DAYTIME_MS + 42_500, &mut thinker);
+
+    // 3. 安静时段内同样发喜讯 → Layer 1 尝试自主 React，但必须被 Layer 0 QuietHoursBlocked 硬拦截！
+    agent.observe(PerceptionEvent::Message {
+        space_id: quiet_g.id.clone(),
+        principal: peer,
+        text: "好耶！".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 60_000,
+    });
+    let quiet_entries = agent.advance_to(DAYTIME_MS + 62_500, &mut thinker);
+    let quiet_blocked_by_layer0 = quiet_entries.first().is_some_and(|e| {
+        e.decision_layer == DecisionLayer::Layer1Habit
+            && e.outcome.accepted_external == ExternalAction::Silent
+            && e.outcome.rejection == Some(DispatchRejection::QuietHoursBlocked)
+    });
+
+    let ok = layer1_react_ok
+        && quiet_blocked_by_layer0
+        && agent.metrics.thoughts_run == 0
+        && agent.metrics.layer1_reacts == 1
+        && agent.metrics.hard_rejections == 1
+        && agent.metrics.layer1_autonomous >= 4;
+    ScenarioResult {
+        id: "S19".into(),
+        title: "Layer 1 毫秒级自主消化低后果动作且绝不突破 Layer 0".into(),
+        passed: ok,
+        detail: format!(
+            "l1_react={layer1_react_ok}, quiet_l0_blocked={quiet_blocked_by_layer0}, thoughts={}, l1_auto={}, l1_reacts={}, rejections={}",
+            agent.metrics.thoughts_run,
+            agent.metrics.layer1_autonomous,
+            agent.metrics.layer1_reacts,
+            agent.metrics.hard_rejections
+        ),
+    }
+}
+
+fn s20_four_arbitration_rules_and_drift_alert() -> ScenarioResult {
+    // 1. 规则 1（需开口）+ 规则 2（OOD 超长报错文本）
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let g = group_space("group:arb", 600);
+    agent.register_space(g.clone());
+    let stranger = principal("p:str", PrincipalRole::Peer, "路人", "84001");
+    let close = principal("p:cls", PrincipalRole::Peer, "小雨", "84002");
+    let rel = agent
+        .relationships
+        .get_or_create(close.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&g.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+
+    let mut thinker = ScriptedThinker::default();
+    // 规则 1：明确相关提问
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: close,
+        text: "成都新都今天天气怎么样呀？".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    agent.advance_to(DAYTIME_MS + 2_500, &mut thinker);
+
+    // 规则 2（OOD）：超大群陌生人发 400 字异常报错文本，熟悉度跌破 min_familiarity。
+    let ood_text = "Error: panicked at runtime/core.rs:912 ".repeat(12);
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: stranger.clone(),
+        text: ood_text,
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 30_000,
+    });
+    agent.advance_to(DAYTIME_MS + 32_500, &mut thinker);
+
+    // 2. 规则 3：自定义 HabitPolicy 拟调用高后果工具，触发规则 3 升级 Layer 2。
+    struct HighConsequenceHabit;
+    impl HabitPolicy for HighConsequenceHabit {
+        fn affinity_cues(&self) -> &[String] {
+            &[]
+        }
+        fn evaluate(
+            &self,
+            _f: &HabitFeatures,
+            _s: &SpaceRuntimeState,
+            _self_state: &GlobalSelfState,
+            _rel: &RelationshipStore,
+            _now_ms: i64,
+        ) -> HabitOutput {
+            HabitOutput::from_logits(
+                [-3.0, -3.0, -3.0, -3.0, 5.0, -3.0],
+                0.95,
+                Some(ConsequenceLevel::High),
+                "拟调用高后果外部工具",
+            )
+        }
+    }
+    let mut cfg3 = ContinuousConfig::default();
+    cfg3.arbitration.audit_sample_rate = 0.0;
+    let mut agent3 = ContinuousAgent::with_habit(
+        AgentId("agent:yunxi".into()),
+        1,
+        DAYTIME_MS,
+        cfg3,
+        HighConsequenceHabit,
+    );
+    let g3 = group_space("group:arb3", 15);
+    agent3.register_space(g3.clone());
+    agent3.observe(PerceptionEvent::Message {
+        space_id: g3.id.clone(),
+        principal: stranger.clone(),
+        text: "帮忙改一下系统配置".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    agent3.advance_to(DAYTIME_MS + 2_500, &mut thinker);
+
+    // 3. 规则 4：8% 随机抽检 200 轮，验证抽检率合理且 Layer 2 持续反驳时触发漂移告警。
+    let mut cfg4 = ContinuousConfig {
+        arbitration: ArbitrationConfig {
+            audit_sample_rate: 0.08,
+            drift_disagreement_threshold: 0.25,
+            drift_min_samples: 5,
+            ..ArbitrationConfig::default()
+        },
+        ..ContinuousConfig::default()
+    };
+    cfg4.scheduler.max_thinks_per_hour = 500;
+    let mut agent4 = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg4);
+    let g4 = group_space("group:arb4", 30);
+    agent4.register_space(g4.clone());
+
+    struct AlwaysDisagreeSay(SpaceId);
+    impl Thinker for AlwaysDisagreeSay {
+        fn think(&mut self, _: &SituationCard, _: &Space, _: &TriggerReason) -> ThoughtProposal {
+            ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: self.0.clone(),
+                    text: "其实这句该接一下".into(),
+                    reply_to: None,
+                },
+            }
+        }
+    }
+    let mut disagree = AlwaysDisagreeSay(g4.id.clone());
+    for i in 0..200 {
+        let t = DAYTIME_MS + (i as i64) * 20_000;
+        agent4.observe(PerceptionEvent::Message {
+            space_id: g4.id.clone(),
+            principal: stranger.clone(),
+            text: "哈哈".into(),
+            mentioned_self: false,
+            quoted_self: false,
+            has_media: false,
+            occurred_at_ms: t,
+        });
+        agent4.advance_to(t + 2_500, &mut disagree);
+    }
+
+    let r4_hits = agent4.metrics.rule4_audit_escalations;
+    let r4_in_band = (6..=30).contains(&r4_hits);
+    let ok = agent.metrics.rule1_escalations == 1
+        && agent.metrics.rule2_escalations == 1
+        && agent3.metrics.rule3_escalations == 1
+        && r4_in_band
+        && agent4.audit_stats.total_samples == r4_hits
+        && agent4.drift_alert();
+    ScenarioResult {
+        id: "S20".into(),
+        title: "4 条仲裁规则全命中且规则 4 随机复评可触发漂移告警".into(),
+        passed: ok,
+        detail: format!(
+            "r1={}, r2={}, r3={}, r4={r4_hits}/200, audit_samples={}, drift_alert={}",
+            agent.metrics.rule1_escalations,
+            agent.metrics.rule2_escalations,
+            agent3.metrics.rule3_escalations,
+            agent4.audit_stats.total_samples,
+            agent4.drift_alert()
+        ),
+    }
+}
+
+fn s21_multistep_recall_then_say_and_stale_thought_fence() -> ScenarioResult {
+    // Part A：真正「先查记忆拿回证据、再基于证据生成回复」的同步 + 异步微循环。
+    let mut agent = make_agent(DAYTIME_MS);
+    let g = group_space("group:micro", 16);
+    agent.register_space(g.clone());
+    agent.add_memory(
+        g.id.clone(),
+        MemoryBlurb {
+            subject: "主人忌口".into(),
+            text: "云深不吃香菜，吃火锅喜欢微微辣".into(),
+        },
+    );
+    let peer = principal("p:hotpot", PrincipalRole::Peer, "阿明", "85001");
+    let executor = InMemoryCognitiveExecutor::default();
+
+    struct RecallThenSay(SpaceId);
+    impl MultiStepThinker for RecallThenSay {
+        fn next_step(
+            &mut self,
+            _card: &SituationCard,
+            _space: &Space,
+            _trigger: &TriggerReason,
+            evidence: &[EvidenceItem],
+            step_index: usize,
+        ) -> CognitiveStep {
+            if step_index == 0 {
+                CognitiveStep::RunInternal(InternalAction::RecallMemory {
+                    query: "香菜".into(),
+                })
+            } else {
+                let grounded = evidence
+                    .iter()
+                    .find(|e| e.content.contains("不吃香菜"))
+                    .map(|e| format!("记得{}，所以别放香菜呀", e.content))
+                    .unwrap_or_else(|| "随便吧".into());
+                CognitiveStep::Finalize(ExternalAction::Say {
+                    space_id: self.0.clone(),
+                    text: grounded,
+                    reply_to: None,
+                })
+            }
+        }
+    }
+
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 等会点火锅放香菜吗？".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let mut ms_thinker = RecallThenSay(g.id.clone());
+    let entries = agent.advance_to_multistep(DAYTIME_MS + 500, &mut ms_thinker, &executor);
+    let grounded_ok = entries.first().is_some_and(|e| {
+        !e.evidence_used.is_empty()
+            && matches!(
+                &e.outcome.accepted_external,
+                ExternalAction::Say { text, .. } if text.contains("不吃香菜")
+            )
+    });
+
+    // 验证纯 std::future 异步微循环接口无需 tokio 即可正常运行。
+    struct AsyncRecallThinker(SpaceId);
+    impl AsyncMultiStepThinker for AsyncRecallThinker {
+        fn next_step_async<'a>(
+            &'a mut self,
+            _card: &'a SituationCard,
+            _space: &'a Space,
+            _trigger: &'a TriggerReason,
+            evidence: &'a [EvidenceItem],
+            step_index: usize,
+        ) -> impl Future<Output = CognitiveStep> + 'a {
+            let space_id = self.0.clone();
+            let has_hit = evidence.iter().any(|e| e.content.contains("微微辣"));
+            async move {
+                if step_index == 0 {
+                    CognitiveStep::RunInternal(InternalAction::RecallMemory {
+                        query: "微微辣".into(),
+                    })
+                } else {
+                    CognitiveStep::Finalize(ExternalAction::Say {
+                        space_id,
+                        text: if has_hit {
+                            "要微微辣就好".into()
+                        } else {
+                            "不知道".into()
+                        },
+                        reply_to: None,
+                    })
+                }
+            }
+        }
+    }
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 锅底要什么辣度？".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 20_000,
+    });
+    let mut async_thinker = AsyncRecallThinker(g.id.clone());
+    let async_entries =
+        block_on_ready(agent.advance_to_async(DAYTIME_MS + 20_500, &mut async_thinker, &executor));
+    let async_ok = async_entries.first().is_some_and(|e| {
+        matches!(
+            &e.outcome.accepted_external,
+            ExternalAction::Say { text, .. } if text.contains("微微辣")
+        )
+    });
+
+    // Part B：过时思考作废围栏 — 非直呼思考中途群聊突增 3 条新消息，旧回复必须作废。
+    let mut cfg_stale = ContinuousConfig::default();
+    cfg_stale.arbitration.audit_sample_rate = 0.0;
+    let mut agent_stale =
+        ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg_stale);
+    let g2 = group_space("group:stale", 18);
+    agent_stale.register_space(g2.clone());
+    let rel = agent_stale
+        .relationships
+        .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&g2.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+    agent_stale.observe(PerceptionEvent::Message {
+        space_id: g2.id.clone(),
+        principal: peer.clone(),
+        text: "成都新都今天下午下雨了吗？".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let (_, mut prepared) = agent_stale.prepare_due_thoughts(DAYTIME_MS + 2_500, &executor);
+    let prep = prepared.pop();
+
+    // 模拟慢思考仍在跑时，群里连续刷了 3 条转题消息。
+    for k in 1..=3 {
+        agent_stale.observe(PerceptionEvent::Message {
+            space_id: g2.id.clone(),
+            principal: peer.clone(),
+            text: format!("算了不聊天气了，换个话题第{k}条"),
+            mentioned_self: false,
+            quoted_self: false,
+            has_media: false,
+            occurred_at_ms: DAYTIME_MS + 3_000 + k * 400,
+        });
+    }
+    let stale_rejected = prep.is_some_and(|p| {
+        let out = agent_stale.commit_prepared_thought(
+            p,
+            ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: g2.id.clone(),
+                    text: "我刚看窗外没下雨呀".into(),
+                    reply_to: None,
+                },
+            },
+            Vec::new(),
+            DAYTIME_MS + 5_000,
+        );
+        out.is_some_and(|e| {
+            matches!(
+                e.outcome.rejection,
+                Some(DispatchRejection::StaleContextSuperseded { .. })
+            )
+        })
+    });
+
+    let ok = grounded_ok
+        && async_ok
+        && stale_rejected
+        && agent_stale.metrics.stale_thoughts_superseded == 1
+        && agent_stale.metrics.external_speaks == 0;
+    ScenarioResult {
+        id: "S21".into(),
+        title: "先查后说同步/异步微循环回填证据 + 刷屏转题作废过时思考".into(),
+        passed: ok,
+        detail: format!(
+            "grounded={grounded_ok}, async={async_ok}, stale_rejected={stale_rejected}, superseded={}",
+            agent_stale.metrics.stale_thoughts_superseded
+        ),
+    }
+}
+
+fn s22_snapshot_roundtrip_and_stale_snapshot_rejection() -> ScenarioResult {
+    let mut agent = make_agent(DAYTIME_MS);
+    let dm = dm_space("private:10001", false);
+    agent.register_space(dm.clone());
+
+    // 先产生 2 次未回复主动私聊 + 1 条内心便签 + 1 条规则 4 审计记录。
+    let mut thinker = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![InternalAction::JotNote {
+                text: "晚上顺口问云深吃晚饭没".into(),
+                space_scoped: false,
+                ttl_ms: 4 * 3_600_000,
+            }],
+            external: ExternalAction::Say {
+                space_id: dm.id.clone(),
+                text: "忙完了吗呀".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: dm.id.clone(),
+                text: "记得按时吃饭哦".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+    for i in 0..2 {
+        let t = DAYTIME_MS + (i as i64) * 3_600_000;
+        agent.observe(PerceptionEvent::GoalDue {
+            space_id: dm.id.clone(),
+            goal_summary: format!("问候{i}"),
+            occurred_at_ms: t,
+        });
+        agent.advance_to(t + 100, &mut thinker);
+    }
+    agent.audit_stats.record(true);
+    agent.audit_stats.record(false);
+
+    // 导出快照 → 在新进程实例恢复，验证便签/未回复计数/审计统计全部保留。
+    let snap = agent.export_snapshot(DAYTIME_MS + 4_000_000);
+    let mut restored = make_agent(DAYTIME_MS + 4_000_000);
+    let restore_ok = restored.restore_snapshot(snap.clone()).is_ok();
+    let notes_preserved =
+        restored.self_state.notes.len() == 1 && restored.audit_stats.total_samples == 2;
+
+    // 恢复后再发第 3 条通过、第 4 条被连续未回复停线拦截（重启未绕过硬约束）。
+    let mut thinker2 = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: dm.id.clone(),
+                text: "早点休息呀".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: dm.id.clone(),
+                text: "第4条必须被拦截".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+    for i in 2..4 {
+        let t = DAYTIME_MS + (i as i64) * 3_600_000;
+        restored.observe(PerceptionEvent::GoalDue {
+            space_id: dm.id.clone(),
+            goal_summary: format!("问候{i}"),
+            occurred_at_ms: t,
+        });
+        restored.advance_to(t + 100, &mut thinker2);
+    }
+    let streak_enforced =
+        restored.metrics.external_speaks == 1 && restored.metrics.hard_rejections == 1;
+
+    // 代次推进到第 2 代后，拒绝回放第 1 代旧快照。
+    let mut gen2 = ContinuousAgent::new(
+        AgentId("agent:yunxi".into()),
+        2,
+        DAYTIME_MS + 8_000_000,
+        ContinuousConfig::default(),
+    );
+    let stale_rejected = matches!(
+        gen2.restore_snapshot(snap),
+        Err(SnapshotError::StaleSnapshotGeneration {
+            snapshot_gen: 1,
+            current_active: 2
+        })
+    );
+
+    let ok = restore_ok && notes_preserved && streak_enforced && stale_rejected;
+    ScenarioResult {
+        id: "S22".into(),
+        title: "跨重启状态快照无损延续停线与便签 + 拒收旧代次快照".into(),
+        passed: ok,
+        detail: format!(
+            "restore={restore_ok}, notes={notes_preserved}, streak={streak_enforced}, stale_rejected={stale_rejected}"
+        ),
+    }
+}
+
+fn s23_procedural_cache_short_ack_cooldown_and_hourly_cap() -> ScenarioResult {
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    cfg.procedural_cache.max_cached_outputs_per_space_per_hour = 2;
+    cfg.procedural_cache.entry_repeat_cooldown_ms = 15 * 60_000;
+    cfg.constraints.small_group_unaddressed_per_hour = 8;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let g = group_space("group:proc", 18);
+    agent.register_space(g.clone());
+    let peer = principal("p:proc", PrincipalRole::Peer, "小雨", "86001");
+    let rel = agent
+        .relationships
+        .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&g.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+
+    // 1. 先经 Layer 2 自然发过一句短附和「太棒啦！」与一句长回复 → 只沉淀短附和，长回复绝不入缓存。
+    let mut thinker = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g.id.clone(),
+                text: "太棒啦！".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g.id.clone(),
+                text: "这是一段超过十二字的新生成长回复，绝对不能被程序性记忆缓存起来".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 好耶！".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    agent.advance_to(DAYTIME_MS + 500, &mut thinker);
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 太棒了".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 10_000,
+    });
+    agent.advance_to(DAYTIME_MS + 10_500, &mut thinker);
+    let learned_only_short = agent.procedural_cache.entries.len() == 1
+        && agent.procedural_cache.entries[0].content == "太棒啦！";
+    let thoughts_before_l1 = agent.metrics.thoughts_run;
+
+    // 2. 非点名熟人喜讯 → Layer 1 毫秒级直接挑出缓存的「太棒啦！」，不调用 Layer 2。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "好耶！".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 40_000,
+    });
+    let e1 = agent.advance_to(DAYTIME_MS + 42_500, &mut thinker);
+    let first_hit_cached = e1.first().is_some_and(|e| {
+        e.decision_layer == DecisionLayer::Layer1Habit
+            && matches!(
+                &e.outcome.accepted_external,
+                ExternalAction::Say { text, .. } if text == "太棒啦！"
+            )
+    });
+
+    // 3. 1 分钟后再次发喜讯 → 同条目仍在 15 分钟防重复冷却期，绝不复读，自动回落轻度表情。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "通关了".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 100_000,
+    });
+    let e2 = agent.advance_to(DAYTIME_MS + 102_500, &mut thinker);
+    let cooldown_prevented_repeat = e2.first().is_some_and(|e| {
+        e.decision_layer == DecisionLayer::Layer1Habit
+            && matches!(e.outcome.accepted_external, ExternalAction::React { .. })
+    });
+
+    // 4. 再加入 2 条她自己的历史短附和，测试每小时上限=2：第 2 次缓存直出命中，第 3 次被上限拦住回落表情。
+    let _ = agent.procedural_cache.learn_from_self_output(
+        "cheer",
+        ProceduralKind::ShortAck,
+        "恭喜呀！",
+        &agent.cfg.procedural_cache,
+    );
+    let _ = agent.procedural_cache.learn_from_self_output(
+        "cheer",
+        ProceduralKind::ShortAck,
+        "真厉害～",
+        &agent.cfg.procedural_cache,
+    );
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "出货了".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 160_000,
+    });
+    let e3 = agent.advance_to(DAYTIME_MS + 162_500, &mut thinker);
+    let second_cached_ok = e3.first().is_some_and(|e| {
+        matches!(&e.outcome.accepted_external, ExternalAction::Say { text, .. } if text == "恭喜呀！")
+    });
+
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer,
+        text: "上岸了".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 220_000,
+    });
+    let e4 = agent.advance_to(DAYTIME_MS + 222_500, &mut thinker);
+    let cap_enforced = e4
+        .first()
+        .is_some_and(|e| matches!(e.outcome.accepted_external, ExternalAction::React { .. }));
+
+    let ok = learned_only_short
+        && first_hit_cached
+        && cooldown_prevented_repeat
+        && second_cached_ok
+        && cap_enforced
+        && agent.metrics.thoughts_run == thoughts_before_l1
+        && agent.metrics.layer1_cached_acks == 2;
+    ScenarioResult {
+        id: "S23".into(),
+        title: "程序性记忆缓存短附和 + 防重复冷却 + 每小时上限且拒绝长文".into(),
+        passed: ok,
+        detail: format!(
+            "learned={learned_only_short}, hit1={first_hit_cached}, cooldown={cooldown_prevented_repeat}, hit2={second_cached_ok}, cap={cap_enforced}, l1_cached={}, thoughts={}/{thoughts_before_l1}",
+            agent.metrics.layer1_cached_acks, agent.metrics.thoughts_run
+        ),
+    }
+}
+
+fn s24_owner_correction_immediate_invalidation_and_volatility() -> ScenarioResult {
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let g = group_space("group:corr", 18);
+    agent.register_space(g.clone());
+    let peer = principal("p:corr", PrincipalRole::Peer, "小雨", "87001");
+    let rel = agent
+        .relationships
+        .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&g.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+    let _ = agent.procedural_cache.learn_from_self_output(
+        "cheer",
+        ProceduralKind::ShortAck,
+        "好棒呀！",
+        &agent.cfg.procedural_cache,
+    );
+
+    let mut thinker = ScriptedThinker::default();
+    // 1. 正常低波动：Layer 1 自主使用缓存短附和，0 次 Layer 2 思考。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "好耶！".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    agent.advance_to(DAYTIME_MS + 2_500, &mut thinker);
+    let autonomous_before =
+        agent.metrics.thoughts_run == 0 && agent.metrics.layer1_cached_acks == 1;
+
+    // 2. 主人明确纠正 → 立即使该空间自主习惯与程序性缓存失效（不等重训、不等攒满抽检）。
+    agent.observe(PerceptionEvent::OwnerCorrection {
+        space_id: Some(g.id.clone()),
+        cue_tag: Some("cheer".into()),
+        reason: "这个群别自动接喜讯".into(),
+        occurred_at_ms: DAYTIME_MS + 10_000,
+    });
+    let cache_invalidated = agent.procedural_cache.entries.iter().all(|e| e.invalidated);
+    let high_volatility = agent.habit_trust.volatility_at(&g.id, DAYTIME_MS + 10_000) >= 0.80;
+
+    // 3. 30 秒后同类喜讯再来 → 必须立刻升级 Layer 2（规则 2 习惯失效），Layer 1 不得再自主发。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer,
+        text: "通关了".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 40_000,
+    });
+    agent.advance_to(DAYTIME_MS + 42_500, &mut thinker);
+    let escalated_immediately =
+        agent.metrics.thoughts_run == 1 && agent.metrics.rule2_escalations == 1;
+
+    // 4. 独立验证波动率收紧门槛：在另一群无主人纠正，仅靠波动率飙升到 0.80，熟悉度 0.65 的习惯也必须升级 Layer 2。
+    let g_vol = group_space("group:vol", 20);
+    let mut trust = super::habit::HabitTrustState::default();
+    trust.bump_volatility(&g_vol.id, 0.80, DAYTIME_MS);
+    let mut sampler = super::habit::AuditSampler::new(7);
+    let border_out = HabitOutput::from_logits(
+        [4.5, -2.0, -2.0, -2.0, -3.0, -2.0],
+        0.65,
+        Some(ConsequenceLevel::None),
+        "中等熟悉度沉默",
+    );
+    let vol_escalated = matches!(
+        super::habit::arbitrate_with_trust(
+            border_out,
+            &ArbitrationConfig {
+                audit_sample_rate: 0.0,
+                ..ArbitrationConfig::default()
+            },
+            &trust,
+            &g_vol.id,
+            DAYTIME_MS,
+            &mut sampler,
+        ),
+        super::habit::ArbitrationDecision::Escalate {
+            reason: super::habit::EscalationReason::Rule2UncertainOrOod { .. },
+            ..
+        }
+    );
+
+    let ok = autonomous_before
+        && cache_invalidated
+        && high_volatility
+        && escalated_immediately
+        && vol_escalated
+        && agent.metrics.habit_invalidations == 1;
+    ScenarioResult {
+        id: "S24".into(),
+        title: "主人明确纠正立即使习惯与缓存失效 + 高波动率收紧信任".into(),
+        passed: ok,
+        detail: format!(
+            "before={autonomous_before}, cache_inv={cache_invalidated}, vol={high_volatility}, esc={escalated_immediately}, vol_tight={vol_escalated}"
+        ),
+    }
+}
+
+fn s25_self_distillation_feedback_backfill_and_live_consent() -> ScenarioResult {
+    // 1. 合成回放模式：全量记录 Layer 2 决策，并根据后续双向接话 / 被嫌吵自动回填反馈。
+    let mut agent = make_agent(DAYTIME_MS);
+    let g = group_space("group:distill", 20);
+    agent.register_space(g.clone());
+    let peer = principal("p:distill", PrincipalRole::Peer, "阿明", "88001");
+    let mut thinker = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g.id.clone(),
+                text: "在呢，刚看到你叫我".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g.id.clone(),
+                text: "我再来回一句".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 在吗".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    agent.advance_to(DAYTIME_MS + 500, &mut thinker);
+    // 1 分钟内对方友好接话 → 第 1 条样本自动回填 PositiveReciprocal。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "太好了，谢谢你呀".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 30_000,
+    });
+
+    // 第 2 轮被嫌吵 → 第 2 条样本自动回填 ToldTooNoisy。
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 再说说".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 120_000,
+    });
+    agent.advance_to(DAYTIME_MS + 120_500, &mut thinker);
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer.clone(),
+        text: "好吵啊别刷屏".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 140_000,
+    });
+
+    let samples: Vec<_> = agent.distillation.samples.iter().collect();
+    let feedback_ok = samples.len() == 2
+        && samples[0].feedback == DistillationFeedback::PositiveReciprocal
+        && samples[1].feedback == DistillationFeedback::ToldTooNoisy
+        && agent.metrics.distillation_feedback_backfilled == 2;
+
+    // 2. 真实 QQ 模式逐群许可门禁：未授权群严格 0 采集，授权群正常采集。
+    let g_denied = group_space("group:live-denied", 25);
+    let g_allowed = group_space("group:live-allowed", 25);
+    let mut live_cfg = ContinuousConfig {
+        distillation_source: DistillationSource::LiveAuthorized,
+        ..ContinuousConfig::default()
+    };
+    live_cfg
+        .distillation_consent
+        .allowed_live_spaces
+        .insert(g_allowed.id.clone());
+    let mut live_agent =
+        ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, live_cfg);
+    live_agent.register_space(g_denied.clone());
+    live_agent.register_space(g_allowed.clone());
+    let mut live_thinker = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g_denied.id.clone(),
+                text: "收到".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: g_allowed.id.clone(),
+                text: "收到".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+    live_agent.observe(PerceptionEvent::Message {
+        space_id: g_denied.id.clone(),
+        principal: peer.clone(),
+        text: "@芸汐 确认一下".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    live_agent.advance_to(DAYTIME_MS + 500, &mut live_thinker);
+    let denied_zero = live_agent.metrics.distillation_samples_recorded == 0;
+
+    live_agent.observe(PerceptionEvent::Message {
+        space_id: g_allowed.id.clone(),
+        principal: peer,
+        text: "@芸汐 确认一下".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 10_000,
+    });
+    live_agent.advance_to(DAYTIME_MS + 10_500, &mut live_thinker);
+    let allowed_one = live_agent.metrics.distillation_samples_recorded == 1
+        && live_agent
+            .distillation
+            .samples
+            .front()
+            .is_some_and(|s| s.source == DistillationSource::LiveAuthorized);
+
+    let ok = feedback_ok && denied_zero && allowed_one;
+    ScenarioResult {
+        id: "S25".into(),
+        title: "全量 Layer 2 自蒸馏样本回填回执/嫌吵反馈 + 真实模式逐群许可门禁".into(),
+        passed: ok,
+        detail: format!(
+            "feedback={feedback_ok}, denied_zero={denied_zero}, allowed_one={allowed_one}"
+        ),
+    }
+}
+
+fn block_on_ready<F: Future>(fut: F) -> F::Output {
+    let mut pinned = Box::pin(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    match Pin::as_mut(&mut pinned).poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("test future unexpectedly pending"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_sixteen_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_twenty_five_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 16);
+        assert_eq!(report.total, 25);
         assert_eq!(report.failed, 0);
+    }
+
+    #[test]
+    fn regression_s17_layer0_dedup() {
+        let s = s17_layer0_dedup_drops_duplicate_redelivery();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s18_unread_window_aggregation() {
+        let s = s18_unread_window_aggregation_preserves_prior_question();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s19_layer1_autonomous_and_layer0_guard() {
+        let s = s19_layer1_autonomous_low_consequence_respects_layer0();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s20_four_arbitration_rules_and_drift() {
+        let s = s20_four_arbitration_rules_and_drift_alert();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s21_multistep_micro_loop_and_stale_fence() {
+        let s = s21_multistep_recall_then_say_and_stale_thought_fence();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s22_snapshot_persistence_and_generation_guard() {
+        let s = s22_snapshot_roundtrip_and_stale_snapshot_rejection();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s23_procedural_cache_and_anti_repeat() {
+        let s = s23_procedural_cache_short_ack_cooldown_and_hourly_cap();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s24_owner_correction_and_volatility_invalidation() {
+        let s = s24_owner_correction_immediate_invalidation_and_volatility();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s25_self_distillation_and_live_consent_gate() {
+        let s = s25_self_distillation_feedback_backfill_and_live_consent();
+        assert!(s.passed, "{}", s.detail);
     }
 }

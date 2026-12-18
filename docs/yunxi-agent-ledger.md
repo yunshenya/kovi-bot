@@ -1,11 +1,11 @@
 # 芸汐独立智能体实施台账
 
-> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E、WP-D、WP-0、WP-A、WP-B、WP-F 与 WP-C 首批交付，全套本地 CI 验证就绪
+> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C 首批交付及 WP-G 三层决策仲裁架构升级，全套本地 CI 验证就绪
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 首批全部 7 项交付（WP-E 拆档封存、WP-D 迁出独立 crate、WP-0 解除 Surf 全局锁卡顿、WP-A 统一身份与跨空间关系、WP-B 默认关闭的脱敏节奏采集、WP-F 增强版连续感知行动环与 16 场景人味回放、WP-C 单向切换方案与代次围栏）。
-- **下一个决定**：① 由用户确认 WP-B 逐群许可名单后在线上采集真实节奏并做回放标定；② 在隔离库完成 WP-F 影子对拍并由用户单独批准 WP-C 停机切换窗口。
+- **当前位置**：已完成 v2.1 全部 8 项交付（WP-E 拆档封存、WP-D 迁出独立 crate、WP-0 解除 Surf 全局锁卡顿、WP-A 统一身份与跨空间关系、WP-B 默认关闭的脱敏节奏采集、WP-F 增强版连续感知行动环、WP-C 单向切换方案与代次围栏、WP-G 三层决策仲裁引擎与影子对拍器）。
+- **下一个决定**：① 由用户确认 WP-B 逐群许可名单后在线上采集真实节奏并做回放标定；② 接上真实 LLM/记忆适配器在隔离库完成 WP-F/WP-G 影子对拍并由用户单独批准 WP-C 停机切换窗口。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
 ### 历史归档索引（原样拆分，未改写）
@@ -31,3 +31,12 @@
   - `WP-D`：`apps/yunxi-agent/examples/adapt/` 迁入 `crates/yunxi-inquiry-lab`，`scripts/ci-yunxi-lab.py` 全量逐字节复现；
   - `WP-A` / `WP-B`：`yunxi-contracts::identity`（绑定版本轮换/撤销、代次围栏、跨空间熟络度）、QQ 只读映射与默认关闭的脱敏节奏采集器（零业务随机数消耗、P99 < 0.5 ms）；
   - `WP-F` / `WP-C`：`yunxi-runtime::continuous`（全局自我状态、小时级情绪惯性、今日经历流、注意力焦点、内心便签、快瞥一眼、固定六段情境卡、双层动作与硬约束分发）+ `yunxi-agent loop --benchmark` 16/16 通过（4 处变异验证通过）+ [cutover-runbook-wp-c.md](cutover-runbook-wp-c.md)。
+
+## v2.1 · WP-G 三层决策架构、先查后说微循环与只读影子对拍（2026-12-18）
+
+- **改变了哪个决定**：将 Daw (2005) 双向不确定性仲裁、三层决策架构（Layer 0 反射硬规则、Layer 1 基底节习惯网、Layer 2 前额叶深思）、4 条仲裁规则及 4 条已拍板习惯网落地准则（程序性记忆缓存表情+历史短附和、全量自蒸馏先合成后按许可开真实 QQ、波动率信任衰减、主人纠正即时失效）写入 [v2.1 定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md)并落地运行时。
+- **核心交付**：
+  - **Layer 0 + Layer 1 + 4 条仲裁与 4 条落地准则**（`yunxi-runtime::continuous::habit`）：整窗未读特征聚合、6 维离散动作分布 + 熵自信度 + OOD 熟悉度、外部后果分级、独立 PRNG 5%–10% 随机复评与漂移告警；程序性记忆缓存（仅从芸汐自己过去经 Layer 2 发出的短附和沉淀、防重复冷却 + 每小时上限 + 拒绝长文）；环境波动率收紧仲裁门槛与主人明确纠正即时失效；全量脱敏 Layer 2 自蒸馏样本流 + 后续回执/被嫌吵自动回填 + 真实模式逐群许可门禁；
+  - **真正先查后说微循环 + 过时思考作废**（`action.rs`、`loop_engine.rs`）：新增 `CognitiveExecutor`、`MultiStepThinker` 与零重依赖 `AsyncMultiStepThinker`，并以空间事件版本围栏在异步思考中途刷屏转题或停机时作废旧提案；顺手修掉“被嫌吵消息误计为双向友好接话”的交互缺口；
+  - **跨重启状态快照与只读影子对拍**（`snapshot.rs`、`shadow.rs`）：跨重启保留情绪、便签、停线、程序性缓存、波动率/失效窗、审计与自蒸馏状态且拒收旧代次快照；`yunxi-agent loop --shadow` 实测 124 事件 LLM 降幅 83.9%、Layer 1 自主消化率 87.7%、直呼 P95 500 ms；
+  - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 25/25 全绿，独立进程测试全过；9 处单点变异验证（M1 去重、M2 整窗聚合、M3 L1 不可绕过 L0、M4 规则 3 后果阈值、M5 过时思考围栏、M6 旧代次快照拒收、M7 程序性缓存每小时上限、M8 主人纠正即时失效、M9 自蒸馏逐群许可门禁）全部精准改错即红、还原即绿。

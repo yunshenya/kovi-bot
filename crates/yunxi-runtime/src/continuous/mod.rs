@@ -1,26 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! WP-F 连续感知行动环（Continuous Perception-Action Loop）。
+//! WP-F / WP-G 连续感知行动环（Continuous Perception-Action Loop）与三层决策架构。
 //!
-//! 将芸汐从“一问一答的回合制聊天机器人”升级为“活在连续时间流里的女孩”：
+//! 将芸汐从“一问一答的回合制聊天机器人”升级为“活在连续时间流里、既省 token 又低延迟的女孩”：
 //! - 跨空间统一的全局自我状态（作息与精力、情绪惯性、今日经历流、全局注意力焦点、内心便签）；
-//! - 仅保留三类反射（被直呼、主人私聊、紧急停止/撤权）；
-//! - 快瞥一眼（语义/规则门）+ 慢沉浸思考（双层动作预算：0–2 内部认知 + 0–1 外部动作）；
-//! - 极简固定六段情境卡（输入规模恒定，不随运行时长线性增长）；
-//! - 硬约束与代次围栏（WP-C）全在程序分发层强制执行。
+//! - Layer 0 反射与硬规则（仅三类反射 + 事件去重 + 代次围栏 + 特权与配额硬校验，永远先跑不可覆盖）；
+//! - Layer 1 基底节习惯网（未读窗口聚合特征 + 6 维离散动作分布 + 自信度/熟悉度 + 4 条仲裁规则与 5%–10% 随机复评）；
+//! - Layer 2 前额叶深思（真正先查后说微循环 + 过时思考作废围栏 + 极简固定六段情境卡）；
+//! - 跨重启状态快照与只读影子对拍器。
 
 pub mod action;
+pub mod habit;
 pub mod loop_engine;
 pub mod replay_suite;
 pub mod scheduler;
 pub mod self_state;
+pub mod shadow;
 pub mod situation_card;
+pub mod snapshot;
 
 pub use action::{
-    DispatchOutcome, DispatchRejection, ExternalAction, HardConstraintConfig,
-    HardConstraintDispatcher, InternalAction, ReactKind, ThoughtProposal,
+    CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,
+    ExternalAction, HardConstraintConfig, HardConstraintDispatcher, InMemoryCognitiveExecutor,
+    InternalAction, ReactKind, ThoughtProposal,
+};
+pub use habit::{
+    ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,
+    DistillationConsent, DistillationFeedback, DistillationSource, EscalationReason,
+    HABIT_ACTION_COUNT, HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats,
+    HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, ProceduralCacheConfig,
+    ProceduralEntry, ProceduralKind, ProceduralMemoryCache, SelfDistillationBuffer,
+    SelfDistillationSample, SpaceTrustRecord, arbitrate, arbitrate_with_trust,
 };
 pub use loop_engine::{
-    ContinuousAgent, ContinuousConfig, LoopMetrics, LoopTraceEntry, ScriptedThinker, Thinker,
+    AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
+    LoopTraceEntry, MultiStepThinker, PendingAuditContext, PreparedThought, ScriptedThinker,
+    Thinker,
 };
 pub use replay_suite::{BenchmarkReport, ScenarioResult, run_human_likeness_benchmark};
 pub use scheduler::{
@@ -30,4 +44,6 @@ pub use scheduler::{
 pub use self_state::{
     AttentionFocus, EpisodeItem, GlobalSelfState, MoodInertia, MoodKind, SelfEvent, WorkingNote,
 };
+pub use shadow::{ShadowComparisonReport, ShadowRunner, run_default_shadow_comparison};
 pub use situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};
+pub use snapshot::{AgentSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError};
