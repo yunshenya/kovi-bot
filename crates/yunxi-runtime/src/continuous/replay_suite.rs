@@ -22,8 +22,14 @@ use super::action::{
     InternalAction, ReactKind, ThoughtProposal,
 };
 use super::habit::{
-    ArbitrationConfig, ConsequenceLevel, DistillationFeedback, DistillationSource, HabitFeatures,
-    HabitOutput, HabitPolicy, ProceduralKind,
+    ArbitrationConfig, CalibratedRuleHabit, ConsequenceLevel, DistillationFeedback,
+    DistillationSource, HABIT_FEATURE_DIM, HabitAction, HabitFeatures, HabitOutput, HabitPolicy,
+    ProceduralKind,
+};
+use super::habit_net::{
+    HABIT_NET_PARAM_COUNT, HabitDistillTrainer, HabitNetError, HabitRolloutMode, HabitTrainConfig,
+    HybridHabitPolicy, NeuralHabitNet, PromotionGateConfig, PromotionVerdict,
+    generate_habit_distillation_dataset,
 };
 use super::loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, MultiStepThinker,
@@ -142,6 +148,9 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s23_procedural_cache_short_ack_cooldown_and_hourly_cap(),
         s24_owner_correction_immediate_invalidation_and_volatility(),
         s25_self_distillation_feedback_backfill_and_live_consent(),
+        s26_neural_habit_net_speed_ood_and_fail_closed(),
+        s27_distillation_promotion_gate_hotswap_and_rollback(),
+        s28_negative_feedback_reshapes_neural_habit_policy(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -2125,6 +2134,215 @@ fn s25_self_distillation_feedback_backfill_and_live_consent() -> ScenarioResult 
     }
 }
 
+fn s26_neural_habit_net_speed_ood_and_fail_closed() -> ScenarioResult {
+    let dataset = generate_habit_distillation_dataset(200, 2026_1218);
+    let baseline = CalibratedRuleHabit::default();
+    let outcome = HabitDistillTrainer::train_and_evaluate(
+        &dataset,
+        &baseline,
+        &HabitTrainConfig::default(),
+        &PromotionGateConfig::default(),
+    );
+    let Some(weights) = outcome.weights.clone() else {
+        return ScenarioResult {
+            id: "S26".into(),
+            title: "纯 Rust 2,582 参数习惯网亚毫秒推理 + OOD 识别 + 篡改/NaN 拒载".into(),
+            passed: false,
+            detail: format!("unexpected rejection: {:?}", outcome.verdict),
+        };
+    };
+
+    let param_ok = weights.param_count() == HABIT_NET_PARAM_COUNT
+        && (2_000..=4_000).contains(&weights.param_count());
+    let net = NeuralHabitNet::from_weights(weights.clone()).expect("valid weights");
+
+    // 1. 正常分布内样本推理应返回高熟悉度且单次 P99 远小于 2ms。
+    let mut lats = Vec::with_capacity(100);
+    let mut in_dist_fam = 0.0;
+    for s in dataset.iter().take(100) {
+        let t0 = std::time::Instant::now();
+        let (_, fam) = net.infer_dense(&s.feature_vector).expect("finite");
+        lats.push(t0.elapsed().as_micros() as u64);
+        in_dist_fam += fam;
+    }
+    in_dist_fam /= 100.0;
+    lats.sort_unstable();
+    let p99_us = lats[98];
+
+    // 2. 极端 OOD 分布外特征（超长刷屏 + 异常极端值）熟悉度必须显著跌破 0.30。
+    let ood_vec = [9.0f32; HABIT_FEATURE_DIM];
+    let (_, ood_fam) = net.infer_dense(&ood_vec).expect("ood finite");
+
+    // 3. NaN 注入与权重校验和篡改必须 fail-closed 拒载。
+    let mut nan_weights = weights.clone();
+    nan_weights.w1[0] = f64::NAN;
+    nan_weights.seal_checksum();
+    let nan_rejected = matches!(
+        NeuralHabitNet::from_weights(nan_weights),
+        Err(HabitNetError::NonFiniteWeightOrStat)
+    );
+
+    let mut tampered = weights;
+    tampered.w3[0] += 0.123;
+    let tamper_rejected = matches!(
+        NeuralHabitNet::from_weights(tampered),
+        Err(HabitNetError::ChecksumMismatch { .. })
+    );
+
+    // 4. 推理时遇到 NaN 特征必须 fail-closed 返回 None。
+    let mut bad_feat = [0.0f32; HABIT_FEATURE_DIM];
+    bad_feat[3] = f32::NAN;
+    let nan_input_safe = net.infer_dense(&bad_feat).is_none();
+
+    let ok = param_ok
+        && p99_us < 2_000
+        && in_dist_fam > 0.70
+        && ood_fam < 0.30
+        && nan_rejected
+        && tamper_rejected
+        && nan_input_safe;
+    ScenarioResult {
+        id: "S26".into(),
+        title: "纯 Rust 2,582 参数习惯网亚毫秒推理 + OOD 识别 + 篡改/NaN 拒载".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, p99_us={p99_us}, in_fam={in_dist_fam:.2}, ood_fam={ood_fam:.2}, nan_rej={nan_rejected}, tamper_rej={tamper_rejected}",
+            net.param_count()
+        ),
+    }
+}
+
+fn s27_distillation_promotion_gate_hotswap_and_rollback() -> ScenarioResult {
+    let baseline = CalibratedRuleHabit::default();
+
+    // Part A：样本太少或达不到 Brier 改善门槛 → 门禁坚决拒升，保留规则基线。
+    let tiny = generate_habit_distillation_dataset(24, 99);
+    let rejected_outcome = HabitDistillTrainer::train_and_evaluate(
+        &tiny,
+        &baseline,
+        &HabitTrainConfig::default(),
+        &PromotionGateConfig::default(),
+    );
+    let dataset = generate_habit_distillation_dataset(240, 2026_1218);
+    let strict_gate_rejected = HabitDistillTrainer::train_and_evaluate(
+        &dataset,
+        &baseline,
+        &HabitTrainConfig::default(),
+        &PromotionGateConfig {
+            min_relative_brier_gain: 1.0,
+            ..PromotionGateConfig::default()
+        },
+    );
+    let mut hybrid = HybridHabitPolicy::default();
+    let tiny_rejected = matches!(rejected_outcome.verdict, PromotionVerdict::Rejected { .. })
+        && matches!(
+            strict_gate_rejected.verdict,
+            PromotionVerdict::Rejected { .. }
+        )
+        && !hybrid
+            .promote_if_passed(&rejected_outcome, HabitRolloutMode::NeuralPrimary)
+            .unwrap_or(true)
+        && !hybrid.is_neural_active();
+
+    // Part B：完整 240 条含规则盲区样本 → 候选项留出 Brier 显著优于基线 ≥ 5% 且 NLL 更低 → 门禁放行并热切换。
+    let promoted_outcome = HabitDistillTrainer::train_and_evaluate(
+        &dataset,
+        &baseline,
+        &HabitTrainConfig::default(),
+        &PromotionGateConfig::default(),
+    );
+    let promoted = promoted_outcome.verdict == PromotionVerdict::Promoted
+        && promoted_outcome.relative_brier_gain >= 0.05
+        && promoted_outcome.candidate_val.nll < promoted_outcome.baseline_val.nll
+        && hybrid
+            .promote_if_passed(&promoted_outcome, HabitRolloutMode::NeuralPrimary)
+            .unwrap_or(false)
+        && hybrid.is_neural_active();
+
+    // 将热切换后的 HybridHabitPolicy 装入 ContinuousAgent 跑真实消息并验证一键回滚。
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent =
+        ContinuousAgent::with_habit(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg, hybrid);
+    let g = group_space("group:hotswap", 80);
+    agent.register_space(g.clone());
+    let peer = principal("p:hs", PrincipalRole::Peer, "路人", "89001");
+    agent.observe(PerceptionEvent::Message {
+        space_id: g.id.clone(),
+        principal: peer,
+        text: "哈哈".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let mut thinker = ScriptedThinker::default();
+    agent.advance_to(DAYTIME_MS + 2_500, &mut thinker);
+    let neural_silent_ok = agent.metrics.layer1_autonomous == 1 && agent.metrics.thoughts_run == 0;
+
+    agent.habit_policy.rollback_to_rules();
+    let rollback_ok = !agent.habit_policy.is_neural_active()
+        && agent.habit_policy.mode == HabitRolloutMode::RuleOnly;
+
+    let ok = tiny_rejected && promoted && neural_silent_ok && rollback_ok;
+    ScenarioResult {
+        id: "S27".into(),
+        title: "自蒸馏训练门禁（劣质拒升 / 胜过规则晋升热切换 + 一键回滚）".into(),
+        passed: ok,
+        detail: format!(
+            "tiny_rej={tiny_rejected}, promoted={promoted}, brier_gain={:.1}%, neural_run={neural_silent_ok}, rollback={rollback_ok}",
+            promoted_outcome.relative_brier_gain * 100.0
+        ),
+    }
+}
+
+fn s28_negative_feedback_reshapes_neural_habit_policy() -> ScenarioResult {
+    // 验证训练器真正消费 ToldTooNoisy 负反馈：场景 B 原本 layer2_action=NeedSpeakOrUnderstand，
+    // 但标注为 ToldTooNoisy，训练后神经习惯网应对该特征压低开口概率并预测 Silent。
+    let dataset = generate_habit_distillation_dataset(240, 2026_1218);
+    let baseline = CalibratedRuleHabit::default();
+    let outcome = HabitDistillTrainer::train_and_evaluate(
+        &dataset,
+        &baseline,
+        &HabitTrainConfig::default(),
+        &PromotionGateConfig::default(),
+    );
+    let Some(weights) = outcome.weights else {
+        return ScenarioResult {
+            id: "S28".into(),
+            title: "被嫌吵负反馈纠偏学习：习惯网学会在该语境沉默而非模仿多嘴".into(),
+            passed: false,
+            detail: format!("training did not promote: {:?}", outcome.verdict),
+        };
+    };
+    let net = NeuralHabitNet::from_weights(weights).expect("valid");
+
+    let noisy_samples: Vec<_> = dataset
+        .iter()
+        .filter(|s| s.feedback == DistillationFeedback::ToldTooNoisy)
+        .collect();
+    let mut silent_hits = 0usize;
+    for s in &noisy_samples {
+        let (logits, _) = net.infer_dense(&s.feature_vector).expect("finite");
+        let out = HabitOutput::from_logits(logits, 0.9, None, "eval");
+        if out.top_action().0 == HabitAction::Silent {
+            silent_hits += 1;
+        }
+    }
+    let ratio = silent_hits as f64 / noisy_samples.len().max(1) as f64;
+    let ok = !noisy_samples.is_empty() && ratio >= 0.85;
+    ScenarioResult {
+        id: "S28".into(),
+        title: "被嫌吵负反馈纠偏学习：习惯网学会在该语境沉默而非模仿多嘴".into(),
+        passed: ok,
+        detail: format!(
+            "noisy_samples={}, predicted_silent={silent_hits} ({:.1}%)",
+            noisy_samples.len(),
+            ratio * 100.0
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -2140,12 +2358,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_twenty_five_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_twenty_eight_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 25);
+        assert_eq!(report.total, 28);
         assert_eq!(report.failed, 0);
     }
 
@@ -2200,6 +2418,24 @@ mod tests {
     #[test]
     fn regression_s25_self_distillation_and_live_consent_gate() {
         let s = s25_self_distillation_feedback_backfill_and_live_consent();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s26_neural_habit_net_speed_ood_and_fail_closed() {
+        let s = s26_neural_habit_net_speed_ood_and_fail_closed();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s27_distillation_promotion_gate_and_hotswap() {
+        let s = s27_distillation_promotion_gate_hotswap_and_rollback();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s28_negative_feedback_reshapes_policy() {
+        let s = s28_negative_feedback_reshapes_neural_habit_policy();
         assert!(s.passed, "{}", s.detail);
     }
 }

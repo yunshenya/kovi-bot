@@ -113,6 +113,7 @@
 | WP-F | 连续感知行动环原型（全局自我状态、情绪惯性、内心便签、快瞥一眼、双层动作、极简情境卡、MC tick 接入） | 落在 `crates/yunxi-runtime` + `apps/yunxi-agent`；15+ 场景人味回放与 2.4 节全部验收通过 | 不持有真实 QQ 发送权、不碰生产库 |
 | WP-C | 停机一次性切换方案 + 代次围栏（Generation Fence） | 切换检查清单与回退路径成文；合成测试“旧代次写入被拒”通过 | 不做在线双向交接；实际切换另行批准 |
 | WP-G | 三层决策仲裁引擎（Layer 0 去重与硬规则、Layer 1 基底节习惯网与未读窗口聚合、4 条仲裁规则与 5%–10% 复评闭环、程序性记忆缓存、全量自蒸馏样本流、波动率信任衰减与主人纠正即时失效）、先查后说微循环、过时思考作废、跨重启快照与只读影子对拍器 | 落在 `crates/yunxi-runtime` + `apps/yunxi-agent`；25 场景人味与三层仲裁回放全通过，影子对拍可量化 token 节省率与复评一致率，关键防线均过单点变异验证 | 不训练新小网络权重、不持有真实 QQ 发送权 |
+| WP-H | 纯 Rust 零重依赖 2,582 参数 CPU 习惯网（`NeuralHabitNet` + OOD 距离 + 温度校准）、自蒸馏训练器（AdamW + 负反馈纠偏）、“赢过规则才接管”验收门禁与规则/神经热插拔回滚（`HybridHabitPolicy`） | 落在 `crates/yunxi-runtime::continuous::habit_net` + `yunxi-agent loop --train-habit`；28 场景回放全通过，CPU 推理 P99 < 1 ms，篡改/NaN fail-closed，门禁仅在留出 Brier ≥ 5% 改善且关键漏答不恶化时晋升，关键防线均过单点变异 | 不引入 PyTorch/candle 依赖；真实 QQ 权重上线须等真实自蒸馏样本过线 |
 
 ## 4. 明确不做
 

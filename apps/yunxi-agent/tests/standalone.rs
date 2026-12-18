@@ -61,8 +61,8 @@ fn loop_benchmark_runs_cleanly_in_standalone_process() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["total"], 25);
-    assert_eq!(report["passed"], 25);
+    assert_eq!(report["total"], 28);
+    assert_eq!(report["passed"], 28);
     assert_eq!(report["failed"], 0);
 }
 
@@ -88,4 +88,24 @@ fn loop_shadow_comparison_runs_cleanly_in_standalone_process() {
             >= 10
     );
     assert!(report["direct_reflex_p95_ms"].as_i64().unwrap_or(9_999) <= 1_000);
+}
+
+#[test]
+fn loop_train_habit_promotes_neural_net_in_standalone_process() {
+    let output = Command::new(env!("CARGO_BIN_EXE_yunxi-agent"))
+        .env_clear()
+        .args(["loop", "--train-habit"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["neural_promoted"], true);
+    assert_eq!(report["verdict"], "promoted");
+    assert!(report["param_count"].as_u64().unwrap_or(0) >= 2_000);
+    assert!(report["relative_brier_gain"].as_f64().unwrap_or(0.0) >= 0.05);
+    assert!(report["inference_p99_us"].as_u64().unwrap_or(9_999) < 2_000);
 }

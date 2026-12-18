@@ -10,6 +10,7 @@
 
 pub mod action;
 pub mod habit;
+pub mod habit_net;
 pub mod loop_engine;
 pub mod replay_suite;
 pub mod scheduler;
@@ -30,6 +31,13 @@ pub use habit::{
     HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, ProceduralCacheConfig,
     ProceduralEntry, ProceduralKind, ProceduralMemoryCache, SelfDistillationBuffer,
     SelfDistillationSample, SpaceTrustRecord, arbitrate, arbitrate_with_trust,
+};
+pub use habit_net::{
+    EvalMetrics, HABIT_NET_PARAM_COUNT, HABIT_NET_SCHEMA_VERSION, HabitDistillTrainer,
+    HabitNetError, HabitNetWeights, HabitRolloutMode, HabitTrainConfig, HabitTrainOutcome,
+    HabitTrainingCliReport, HybridHabitPolicy, NeuralHabitNet, PromotionGateConfig,
+    PromotionVerdict, generate_habit_distillation_dataset, run_habit_training_pipeline,
+    target_from_sample,
 };
 pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,

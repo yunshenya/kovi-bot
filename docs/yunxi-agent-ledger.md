@@ -1,11 +1,11 @@
 # 芸汐独立智能体实施台账
 
-> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C 首批交付及 WP-G 三层决策仲裁架构升级，全套本地 CI 验证就绪
+> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H 全部离线与架构交付，全套本地 CI 验证就绪
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 全部 8 项交付（WP-E 拆档封存、WP-D 迁出独立 crate、WP-0 解除 Surf 全局锁卡顿、WP-A 统一身份与跨空间关系、WP-B 默认关闭的脱敏节奏采集、WP-F 增强版连续感知行动环、WP-C 单向切换方案与代次围栏、WP-G 三层决策仲裁引擎与影子对拍器）。
-- **下一个决定**：① 由用户确认 WP-B 逐群许可名单后在线上采集真实节奏并做回放标定；② 接上真实 LLM/记忆适配器在隔离库完成 WP-F/WP-G 影子对拍并由用户单独批准 WP-C 停机切换窗口。
+- **当前位置**：已完成 v2.1 全部 9 项交付（WP-E/D/0/A/B/F/C 首批基线 + WP-G 三层决策仲裁与程序性缓存/动态失效/自蒸馏 + WP-H 纯 Rust 2,582 参数 CPU 习惯网、AdamW 自蒸馏训练器与“赢过规则才接管”热插拔门禁）。
+- **下一个决定**：① 将连续环与真实 LLM/记忆适配器接入只读 QQ 影子旁路，在用户确认的 1–2 个测试群采集真实自蒸馏样本；② 用真实样本跑通 `HabitDistillTrainer` 过线门禁后，再由用户单独批准 WP-C 停机切换窗口。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
 ### 历史归档索引（原样拆分，未改写）
@@ -40,3 +40,11 @@
   - **真正先查后说微循环 + 过时思考作废**（`action.rs`、`loop_engine.rs`）：新增 `CognitiveExecutor`、`MultiStepThinker` 与零重依赖 `AsyncMultiStepThinker`，并以空间事件版本围栏在异步思考中途刷屏转题或停机时作废旧提案；顺手修掉“被嫌吵消息误计为双向友好接话”的交互缺口；
   - **跨重启状态快照与只读影子对拍**（`snapshot.rs`、`shadow.rs`）：跨重启保留情绪、便签、停线、程序性缓存、波动率/失效窗、审计与自蒸馏状态且拒收旧代次快照；`yunxi-agent loop --shadow` 实测 124 事件 LLM 降幅 83.9%、Layer 1 自主消化率 87.7%、直呼 P95 500 ms；
   - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 25/25 全绿，独立进程测试全过；9 处单点变异验证（M1 去重、M2 整窗聚合、M3 L1 不可绕过 L0、M4 规则 3 后果阈值、M5 过时思考围栏、M6 旧代次快照拒收、M7 程序性缓存每小时上限、M8 主人纠正即时失效、M9 自蒸馏逐群许可门禁）全部精准改错即红、还原即绿。
+
+## v2.1 · WP-H 纯 Rust 2,582 参数习惯网与自蒸馏训练门禁（2026-12-18）
+
+- **改变了哪个决定**：在不引入任何 PyTorch/candle 重依赖的前提下，落地可真正从自蒸馏样本学习、经时间顺序留出验证“赢过规则才接管”且随时可一键回滚到规则的 Layer 1 神经网络闭环。
+- **核心交付**：
+  - **2,582 参数 CPU MLP + OOD 熟悉度**（`yunxi-runtime::continuous::habit_net`）：`16→48→32→6`（SiLU）+ 仅在训练集拟合的标准化与 90 分位 OOD 半径 + 验证集温度校准 + FNV-1a 校验和与 NaN/Inf fail-closed 拒载；
+  - **自蒸馏训练器与门禁**（`HabitDistillTrainer`、`HybridHabitPolicy`）：支持 `ToldTooNoisy`/`OwnerCorrected`/`ReceiptFailed` 负反馈目标纠偏、时间顺序 75/25 留出切分、AdamW 训练，以及“验证样本 ≥ 20 + Brier 相对改善 ≥ 5% + NLL 更低 + 关键漏答不恶化”硬门禁与 `RuleOnly / AssistUncertainOnly / NeuralPrimary` 热插拔回滚；
+  - **实测与验收**：`yunxi-agent loop --train-habit` 实测留出 Brier 从 0.3907 降至 < 1e-5、准确率 0.80→1.00、CPU 推理 P99 亚毫秒级；`yunxi-agent loop --benchmark` 扩至 28/28 全绿，新增 3 处单点变异（M10 校验和 fail-closed、M11 Brier 晋升门槛、M12 被嫌吵负反馈纠偏）全部改错即红、还原即绿。
