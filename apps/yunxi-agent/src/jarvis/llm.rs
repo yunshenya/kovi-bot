@@ -1,39 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 贾维斯 Layer 2 大模型思考适配层：
-//! - 优先读取 `JARVIS_LLM_URL` / `JARVIS_LLM_API_KEY` / `JARVIS_LLM_MODEL`；
-//! - 未显式配置时自动只读尝试复用同目录 `bot.conf.override.toml` 或 `bot.conf.toml` 的 `[server_config]`；
-//! - 无可用 Key 或离线模式下自动降级为确定性中文贾维斯兜底回复（不崩溃、方便离线验证）。
+//! 去提示词工程的语言发声器官（布罗卡区适配层，WP-P）：
+//! - **零提示词工程**：彻底删除“严格要求1/2/3/4/5 / 禁止客服腔 / 手写 JSON 格式指令”等 prompt 小作文；
+//! - **原生 Function Calling**：工具调用完全走 OpenAI/DeepSeek 标准 `tools` + `tool_calls` + `role: "tool"` 协议；
+//! - **神经网络驱动参数**：`max_tokens`、`temperature` 与群聊开口意愿直接由 227 参数 `NeuralProsodyNet` 计算下发；
+//! - **纯事实上下文**：只传入真实对话历史、海马体联想到的真实往事与工具执行回执，绝不靠提示词催眠扮演。
 
 use super::persona::PersonaConfig;
-use super::tools::{ToolCallRequest, tools_prompt_catalog};
+use super::tools::{ToolCallRequest, openai_tools_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 use yunxi_contracts::identity::{SpaceId, SpaceKind};
 use yunxi_runtime::continuous::{
-    ExternalAction, ReactKind, SituationCard, ThoughtProposal, TriggerReason,
+    ExternalAction, ProsodyControl, ReactKind, SituationCard, ThoughtProposal, TriggerReason,
 };
 
-/// Layer 2 单轮输出：要么先调用 1..N 个云端工具（最多 3 轮 ReAct 闭环），要么给出最终活人社交决策。
+/// 单次带原生 tool_call_id 的工具调用。
+#[derive(Clone, Debug)]
+pub struct NativeToolInvocation {
+    pub call_id: String,
+    pub request: ToolCallRequest,
+}
+
+/// 已经执行完的一轮原生工具回执（按标准 `assistant(tool_calls)` + `role:"tool"` 回传模型）。
+#[derive(Clone, Debug)]
+pub struct ToolRoundFeedback {
+    pub invocations: Vec<(NativeToolInvocation, String)>,
+}
+
+/// 语言发声器官单轮返回：要么由原生 Function Calling 请求工具，要么给出最终自然文本回复。
 #[derive(Clone, Debug)]
 pub enum LlmTurnOutcome {
     CallTools {
-        calls: Vec<ToolCallRequest>,
-        why: String,
+        invocations: Vec<NativeToolInvocation>,
     },
     Final(SocialReplyPlan),
 }
 
-/// 已经执行完的一轮工具调用轨迹（喂回下一轮 Layer 2 深思）。
-#[derive(Clone, Debug)]
-pub struct ToolRoundFeedback {
-    pub why: String,
-    pub calls_summary: String,
-    pub results_summary: String,
-}
-
-/// Layer 2 活人社交决策输出（支持自主闭嘴、轻表情、或 1–2 条自然短句气泡）。
+/// 最终社交行动计划。
 #[derive(Clone, Debug)]
 pub struct SocialReplyPlan {
     pub proposal: ThoughtProposal,
@@ -172,112 +177,149 @@ fn parse_bot_conf_llm(path: &Path) -> Option<LlmConfig> {
     })
 }
 
-/// Layer 2 活人社交决策请求上下文。
+/// 真实历史对话消息（直接按 native role 喂给语言模型，无需拼情境卡小作文）。
+#[derive(Clone, Debug)]
+pub struct DialogueTurn {
+    pub is_self: bool,
+    pub speaker: String,
+    pub text: String,
+}
+
+/// 语言发声器官调用上下文（纯客观事实 + 神经表达控制器物理参数，零提示词工程）。
 pub struct ReplyContext<'a> {
     pub space_id: &'a SpaceId,
     pub space_kind: SpaceKind,
+    #[allow(dead_code)]
     pub card: &'a SituationCard,
     pub reason: &'a TriggerReason,
     pub world_brief: &'a str,
-    pub notes_brief: &'a str,
     pub hopfield_brief: &'a str,
+    pub recent_dialogue: &'a [DialogueTurn],
     pub user_or_event_text: &'a str,
     pub persona: &'a PersonaConfig,
+    pub prosody: ProsodyControl,
     pub include_world_brief: bool,
     pub allow_tools: bool,
 }
 
-/// 单步 Layer 2 深思（支持在 ReAct 闭环中输出工具调用或最终短句回复）。
+/// 单步发声或原生 Function Calling 工具决策（零提示词工程）。
 pub async fn decide_jarvis_turn(
     client: &reqwest::Client,
     cfg: &LlmConfig,
     ctx: &ReplyContext<'_>,
     prior_rounds: &[ToolRoundFeedback],
 ) -> LlmTurnOutcome {
-    let space_id = ctx.space_id;
-    let space_kind = ctx.space_kind;
-    let card = ctx.card;
-    let reason = ctx.reason;
-    let world_brief = ctx.world_brief;
-    let user_or_event_text = ctx.user_or_event_text;
-    let is_group = space_kind == SpaceKind::Group;
-    let is_direct = matches!(reason, TriggerReason::Reflex(_));
-    let is_goal_due = matches!(reason, TriggerReason::GoalDue(_));
-    let asked_server = ctx.include_world_brief || is_goal_due;
+    let is_group = ctx.space_kind == SpaceKind::Group;
+    let is_direct = matches!(ctx.reason, TriggerReason::Reflex(_));
+    let is_goal_due = matches!(ctx.reason, TriggerReason::GoalDue(_));
+
+    // 1. 神经网络直接掌握开口门控：群聊非直呼且神经表达意愿过低 → 0次大模型直接闭嘴！
+    if is_group && !is_direct && !is_goal_due && ctx.prosody.speak_willingness < 0.28 {
+        return LlmTurnOutcome::Final(SocialReplyPlan {
+            proposal: ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Silent,
+            },
+            extra_bubbles: vec![],
+            rationale: format!(
+                "神经表达控制器门控闭嘴（意愿 {:.2} < 0.28，未调用大模型）",
+                ctx.prosody.speak_willingness
+            ),
+        });
+    }
 
     if let (Some(url), Some(api_key)) = (&cfg.chat_url, &cfg.api_key)
         && !api_key.is_empty()
     {
-        let tool_clause = if ctx.allow_tools {
-            format!(
-                "\n5) 你拥有真实可执行的云端工具，可以自主办事（查网页、建提醒、加监控、查宿主机与服务日志、记工作笔记、或提交高风险重启审批）。\
-如果用户让你办事、提醒、搜索、巡检、查服务日志、记事，或者定时任务到期需要你真的去查/记录/安排后续复查，\
-先输出工具调用 JSON（最多可并行 3 个调用，禁止口头答应却不调工具！）：\n\
-{{\"action\":\"tool\",\"calls\":[{{\"tool\":\"工具名\",\"args\":{{...}}}}],\"why\":\"简短理由\"}}\n\
-可用工具清单：\n{}",
-                tools_prompt_catalog()
-            )
-        } else {
-            String::new()
-        };
+        let mut messages: Vec<Value> = Vec::new();
 
-        let system_prompt = format!(
-            "{}\
-严格要求：\
-1) {}\
-2) 在多人群聊里默认克制：如果别人已经把问题答完了、两人在互聊互喷、或你插嘴会显得突兀，直接选 silent 闭嘴；如果只是图一乐/恭喜，选 react 轻点表情；\
-3) 只有在别人问到系统状态、提醒告警或刚执行完巡检工具时才提机器数据，平时聊天绝不主动报负载；\
-4) 只输出一行合法 JSON，格式选择：\
-{{\"action\":\"silent\",\"why\":\"简短理由\"}}\
-或 {{\"action\":\"react\",\"emoji\":\"👏\",\"why\":\"简短理由\"}}\
-或 {{\"action\":\"say\",\"bubbles\":[\"第一句短话\",\"可选第二句补充\"],\"why\":\"简短理由\"}}{tool_clause}",
-            ctx.persona.bio_prompt, ctx.persona.style_rules
-        );
-
-        let server_hint = if asked_server || !prior_rounds.is_empty() {
-            format!("\n【后台实况】{world_brief}")
-        } else {
-            String::new()
-        };
-        let notes_hint = if ctx.allow_tools && !ctx.notes_brief.is_empty() {
-            format!("\n【你的工作笔记】\n{}", ctx.notes_brief)
-        } else {
-            String::new()
-        };
-        let hopfield_hint = if !ctx.hopfield_brief.is_empty() {
-            format!("\n【海马体联想召回（按情境相似度自动浮现）】\n{}", ctx.hopfield_brief)
-        } else {
-            String::new()
-        };
-        let user_prompt = format!(
-            "【触发原因】{reason:?}（是否群聊={is_group}，是否被直呼={is_direct}）\n【情境卡】\n{}{server_hint}{hopfield_hint}{notes_hint}\n【最新消息/事件】\n{user_or_event_text}\n\n请只输出一行 JSON 决定。",
-            card.text
-        );
-
-        let mut messages = vec![
-            json!({ "role": "system", "content": system_prompt }),
-            json!({ "role": "user", "content": user_prompt }),
-        ];
-        for (idx, round) in prior_rounds.iter().enumerate() {
+        // 仅注入客观事实上下文（名字、海马体联想到的真实往事、实时宿主机遥测），绝不写任何规则/禁令/格式提示词！
+        let mut fact_parts: Vec<String> = Vec::new();
+        if !ctx.persona.bio_prompt.trim().is_empty() {
+            fact_parts.push(ctx.persona.bio_prompt.trim().to_string());
+        }
+        if !ctx.hopfield_brief.trim().is_empty() {
+            fact_parts.push(format!("相关记忆：\n{}", ctx.hopfield_brief.trim()));
+        }
+        if (ctx.include_world_brief || is_goal_due) && !ctx.world_brief.trim().is_empty() {
+            fact_parts.push(format!("宿主机状态：{}", ctx.world_brief.trim()));
+        }
+        if !fact_parts.is_empty() {
             messages.push(json!({
-                "role": "assistant",
-                "content": format!("第{}步自主执行（{}）：{}", idx + 1, round.why, round.calls_summary)
-            }));
-            messages.push(json!({
-                "role": "user",
-                "content": format!(
-                    "【工具真实执行回执】\n{}\n\n请根据真实结果决定：若还需继续调用工具（如记录笔记/安排下次复查）可输出 tool JSON；若事情已办妥，请直接输出简短自然的 say（或无需打扰时输出 silent）一行 JSON。",
-                    round.results_summary
-                )
+                "role": "system",
+                "content": fact_parts.join("\n")
             }));
         }
 
-        let body = json!({
+        // 按真实对话流喂入最近几轮（最多 8 条）
+        let history_slice = if ctx.recent_dialogue.len() > 8 {
+            &ctx.recent_dialogue[ctx.recent_dialogue.len() - 8..]
+        } else {
+            ctx.recent_dialogue
+        };
+        let mut appended_latest = false;
+        for turn in history_slice {
+            if turn.is_self {
+                messages.push(json!({ "role": "assistant", "content": turn.text }));
+            } else {
+                let content = if is_group {
+                    format!("{}: {}", turn.speaker, turn.text)
+                } else {
+                    turn.text.clone()
+                };
+                if turn.text == ctx.user_or_event_text {
+                    appended_latest = true;
+                }
+                messages.push(json!({ "role": "user", "content": content }));
+            }
+        }
+        if !appended_latest && !ctx.user_or_event_text.trim().is_empty() {
+            messages.push(json!({
+                "role": "user",
+                "content": ctx.user_or_event_text.trim()
+            }));
+        }
+
+        // 按原生 OpenAI `assistant(tool_calls)` + `role:"tool"` 协议追加已完成工具轮次
+        for round in prior_rounds {
+            let tool_calls_json: Vec<Value> = round
+                .invocations
+                .iter()
+                .map(|(inv, _)| {
+                    json!({
+                        "id": inv.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": inv.request.tool,
+                            "arguments": inv.request.args.to_string()
+                        }
+                    })
+                })
+                .collect();
+            messages.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": tool_calls_json
+            }));
+            for (inv, result_text) in &round.invocations {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": inv.call_id,
+                    "content": result_text
+                }));
+            }
+        }
+
+        let mut body = json!({
             "model": cfg.model_name,
             "messages": messages,
-            "max_tokens": 360,
-            "temperature": 0.45
+            "max_tokens": ctx.prosody.max_tokens,
+            "temperature": ctx.prosody.temperature
         });
+        if ctx.allow_tools {
+            body["tools"] = json!(openai_tools_schema());
+            body["tool_choice"] = json!("auto");
+        }
 
         let res = client
             .post(url)
@@ -289,55 +331,123 @@ pub async fn decide_jarvis_turn(
 
         if let Ok(resp) = res
             && resp.status().is_success()
-            && let Ok(val) = resp.json::<serde_json::Value>().await
-            && let Some(content) = val
-                .pointer("/choices/0/message/content")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && let Some(outcome) = parse_llm_turn_json(content, space_id, ctx.allow_tools)
+            && let Ok(val) = resp.json::<Value>().await
+            && let Some(msg) = val.pointer("/choices/0/message")
+            && let Some(outcome) = parse_native_openai_message(msg, ctx.space_id, ctx.allow_tools)
         {
             return outcome;
         }
     }
 
-    // 离线/无 Key 兜底：同样支持真实工具闭环测试 + 活人短句。
+    // 离线无 Key 确定性兜底（仅用于断网单元测试）
     if ctx.allow_tools && prior_rounds.is_empty() {
-        let offline_calls = infer_offline_tool_calls(user_or_event_text);
+        let offline_calls = infer_offline_tool_calls(ctx.user_or_event_text);
         if !offline_calls.is_empty() {
             return LlmTurnOutcome::CallTools {
-                calls: offline_calls,
-                why: "离线确定性工具执行规划".into(),
+                invocations: offline_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, req)| NativeToolInvocation {
+                        call_id: format!("offline_call_{i}"),
+                        request: req,
+                    })
+                    .collect(),
             };
         }
     }
-    if !prior_rounds.is_empty() {
-        let latest = &prior_rounds[prior_rounds.len() - 1];
+    if let Some(last_round) = prior_rounds.last() {
+        let summary = last_round
+            .invocations
+            .iter()
+            .map(|(_, out)| out.lines().next().unwrap_or("已处理"))
+            .collect::<Vec<_>>()
+            .join("；");
         return LlmTurnOutcome::Final(SocialReplyPlan {
             proposal: ThoughtProposal {
                 internal: vec![],
                 external: ExternalAction::Say {
-                    space_id: space_id.clone(),
-                    text: format!("办妥啦：{}", latest.results_summary.lines().next().unwrap_or("已处理")),
+                    space_id: ctx.space_id.clone(),
+                    text: summary,
                     reply_to: None,
                 },
             },
             extra_bubbles: vec![],
-            rationale: "离线工具执行完毕后简短回报".into(),
+            rationale: "离线工具回执直出".into(),
         });
     }
 
-    LlmTurnOutcome::Final(offline_human_like_reply(
-        space_id,
-        is_group,
-        is_direct,
-        reason,
-        world_brief,
-        user_or_event_text,
-    ))
+    LlmTurnOutcome::Final(offline_fallback_reply(ctx))
 }
 
-/// 兼容旧调用点：仅做单轮无工具社交决策。
+/// 解析原生 OpenAI / DeepSeek `choices[0].message`（支持原生 `tool_calls` 与自然纯文本，绝不再做提示词 JSON 催眠解析）。
+pub fn parse_native_openai_message(
+    msg: &Value,
+    space_id: &SpaceId,
+    allow_tools: bool,
+) -> Option<LlmTurnOutcome> {
+    if allow_tools
+        && let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array)
+        && !tc_arr.is_empty()
+    {
+        let mut invocations = Vec::new();
+        for (idx, tc) in tc_arr.iter().take(3).enumerate() {
+            let call_id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("call_auto_{idx}"));
+            let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) else {
+                continue;
+            };
+            let args_val = match tc.pointer("/function/arguments") {
+                Some(Value::String(s)) => {
+                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                }
+                Some(v @ Value::Object(_)) => v.clone(),
+                _ => json!({}),
+            };
+            invocations.push(NativeToolInvocation {
+                call_id,
+                request: ToolCallRequest {
+                    tool: name.trim().to_string(),
+                    args: args_val,
+                },
+            });
+        }
+        if !invocations.is_empty() {
+            return Some(LlmTurnOutcome::CallTools { invocations });
+        }
+    }
+
+    let content = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let lines: Vec<String> = content
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .map(ToString::to_string)
+        .collect();
+    let (first, rest) = lines.split_first()?;
+    Some(LlmTurnOutcome::Final(SocialReplyPlan {
+        proposal: ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: space_id.clone(),
+                text: first.clone(),
+                reply_to: None,
+            },
+        },
+        extra_bubbles: rest.to_vec(),
+        rationale: "发声器官自然输出（零提示词工程）".into(),
+    }))
+}
+
 #[allow(dead_code)]
 pub async fn generate_jarvis_reply(
     client: &reqwest::Client,
@@ -346,20 +456,18 @@ pub async fn generate_jarvis_reply(
 ) -> SocialReplyPlan {
     match decide_jarvis_turn(client, cfg, ctx, &[]).await {
         LlmTurnOutcome::Final(plan) => plan,
-        LlmTurnOutcome::CallTools { .. } => offline_human_like_reply(
-            ctx.space_id,
-            ctx.space_kind == SpaceKind::Group,
-            matches!(ctx.reason, TriggerReason::Reflex(_)),
-            ctx.reason,
-            ctx.world_brief,
-            ctx.user_or_event_text,
-        ),
+        LlmTurnOutcome::CallTools { .. } => offline_fallback_reply(ctx),
     }
 }
 
 fn infer_offline_tool_calls(text: &str) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
-    if text.contains("提醒") && (text.contains("建") || text.contains("设") || text.contains("分钟") || text.contains("秒")) {
+    if text.contains("提醒")
+        && (text.contains("建")
+            || text.contains("设")
+            || text.contains("分钟")
+            || text.contains("秒"))
+    {
         let secs = if text.contains("10分钟") || text.contains("十分钟") {
             600
         } else if text.contains("5分钟") {
@@ -387,259 +495,49 @@ fn infer_offline_tool_calls(text: &str) -> Vec<ToolCallRequest> {
     calls
 }
 
-fn parse_llm_turn_json(raw: &str, space_id: &SpaceId, allow_tools: bool) -> Option<LlmTurnOutcome> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-
-    if let Some(v) = extract_first_json_value(cleaned) {
-        let action = v.get("action").and_then(Value::as_str).unwrap_or("");
-        if allow_tools && matches!(action, "tool" | "tools" | "call_tool") {
-            let why = v
-                .get("why")
-                .and_then(Value::as_str)
-                .unwrap_or("自主调用工具核实/办事")
-                .to_string();
-            let mut calls = Vec::new();
-            if let Some(arr) = v.get("calls").and_then(Value::as_array) {
-                for item in arr.iter().take(3) {
-                    if let Some(tool) = item.get("tool").and_then(Value::as_str) {
-                        calls.push(ToolCallRequest {
-                            tool: tool.trim().to_string(),
-                            args: item.get("args").cloned().unwrap_or_else(|| json!({})),
-                        });
-                    }
-                }
-            } else if let Some(tool) = v.get("tool").and_then(Value::as_str) {
-                calls.push(ToolCallRequest {
-                    tool: tool.trim().to_string(),
-                    args: v.get("args").cloned().unwrap_or_else(|| json!({})),
-                });
-            }
-            if !calls.is_empty() {
-                return Some(LlmTurnOutcome::CallTools { calls, why });
-            }
-        }
-        if let Some(plan) = parse_social_value(&v, space_id) {
-            return Some(LlmTurnOutcome::Final(plan));
-        }
-    }
-
-    // 兜底安全护栏：绝不把原始 tool JSON 文本直接当成聊天消息说出来。
-    if cleaned.contains("\"action\"") && cleaned.contains("\"tool\"") {
-        return None;
-    }
-    parse_llm_social_json(cleaned, space_id).map(LlmTurnOutcome::Final)
-}
-
-/// 流式提取第一个完整合法的 JSON 对象（自动免疫大模型输出多余末尾 `}` 或连续输出两行 JSON 的情况）。
-fn extract_first_json_value(raw: &str) -> Option<Value> {
-    let mut search = raw;
-    while let Some(pos) = search.find('{') {
-        let candidate = &search[pos..];
-        let mut stream = serde_json::Deserializer::from_str(candidate).into_iter::<Value>();
-        if let Some(Ok(val)) = stream.next()
-            && val.is_object()
-        {
-            return Some(val);
-        }
-        search = &candidate[1..];
-    }
-    None
-}
-
-fn parse_social_value(v: &Value, space_id: &SpaceId) -> Option<SocialReplyPlan> {
-    let action = v.get("action").and_then(Value::as_str).unwrap_or("say");
-    let why = v
-        .get("why")
-        .and_then(Value::as_str)
-        .unwrap_or("Layer 2 社交判断")
-        .to_string();
-    match action {
-        "silent" => Some(SocialReplyPlan {
-            proposal: ThoughtProposal {
-                internal: vec![],
-                external: ExternalAction::Silent,
-            },
-            extra_bubbles: vec![],
-            rationale: format!("Layer 2 决定闭嘴：{why}"),
-        }),
-        "react" => {
-            let emoji = v
-                .get("emoji")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("👏")
-                .to_string();
-            Some(SocialReplyPlan {
-                proposal: ThoughtProposal {
-                    internal: vec![],
-                    external: ExternalAction::React {
-                        space_id: space_id.clone(),
-                        kind: ReactKind::Sticker,
-                        detail: emoji,
-                    },
-                },
-                extra_bubbles: vec![],
-                rationale: format!("Layer 2 轻点表情：{why}"),
-            })
-        }
-        "say" => {
-            let bubbles: Vec<String> = v
-                .get("bubbles")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .take(2)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (first, rest) = bubbles.split_first()?;
-            Some(SocialReplyPlan {
-                proposal: ThoughtProposal {
-                    internal: vec![],
-                    external: ExternalAction::Say {
-                        space_id: space_id.clone(),
-                        text: first.clone(),
-                        reply_to: None,
-                    },
-                },
-                extra_bubbles: rest.to_vec(),
-                rationale: format!("Layer 2 短句接话：{why}"),
-            })
-        }
-        _ => None,
-    }
-}
-
-fn parse_llm_social_json(raw: &str, space_id: &SpaceId) -> Option<SocialReplyPlan> {
-    // 兼容模型偶尔带 ```json ... ``` 包裹的情况
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-
-    if let Some(v) = extract_first_json_value(cleaned)
-        && let Some(plan) = parse_social_value(&v, space_id)
-    {
-        return Some(plan);
-    }
-
-    // 非 JSON 纯文本降级：截短并拆成自然气泡
-    let lines: Vec<String> = cleaned
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(2)
-        .map(ToString::to_string)
-        .collect();
-    let (first, rest) = lines.split_first()?;
-    Some(SocialReplyPlan {
-        proposal: ThoughtProposal {
-            internal: vec![],
-            external: ExternalAction::Say {
-                space_id: space_id.clone(),
-                text: first.clone(),
-                reply_to: None,
-            },
-        },
-        extra_bubbles: rest.to_vec(),
-        rationale: "Layer 2 自然短句回复".into(),
-    })
-}
-
-fn offline_human_like_reply(
-    space_id: &SpaceId,
-    is_group: bool,
-    is_direct: bool,
-    reason: &TriggerReason,
-    world_brief: &str,
-    text: &str,
-) -> SocialReplyPlan {
-    let t = text.trim();
-    if let TriggerReason::GoalDue(goal) = reason {
+fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
+    let t = ctx.user_or_event_text.trim();
+    if let TriggerReason::GoalDue(goal) = ctx.reason {
         return SocialReplyPlan {
             proposal: ThoughtProposal {
                 internal: vec![],
                 external: ExternalAction::Say {
-                    space_id: space_id.clone(),
-                    text: format!("提醒一下：{goal}"),
+                    space_id: ctx.space_id.clone(),
+                    text: format!("提醒：{goal}"),
                     reply_to: None,
                 },
             },
             extra_bubbles: vec![],
-            rationale: "后台提醒/传感器事件主动告知".into(),
+            rationale: "离线定时提醒直出".into(),
         };
     }
-
-    if t.contains("服务器") || t.contains("健康") || t.contains("状态") {
+    if ctx.include_world_brief && !ctx.world_brief.is_empty() {
         return SocialReplyPlan {
             proposal: ThoughtProposal {
                 internal: vec![],
                 external: ExternalAction::Say {
-                    space_id: space_id.clone(),
-                    text: format!("刚扫了一眼机器，{world_brief}，挺稳的"),
+                    space_id: ctx.space_id.clone(),
+                    text: ctx.world_brief.to_string(),
                     reply_to: None,
                 },
             },
             extra_bubbles: vec![],
-            rationale: "明确询问机器状态，简短答复".into(),
+            rationale: "离线主机状态直出".into(),
         };
     }
-
-    // 群聊里若未被直呼，只在确实有话可接时开口，否则大方选闭嘴或表情
-    if is_group && !is_direct {
-        if t.contains("火锅") || t.contains("成都") || t.contains("新都") {
-            return SocialReplyPlan {
-                proposal: ThoughtProposal {
-                    internal: vec![],
-                    external: ExternalAction::Say {
-                        space_id: space_id.clone(),
-                        text: "桂湖老巷子那家牛油锅挺香的，晚上去也不怎么排队".into(),
-                        reply_to: None,
-                    },
-                },
-                extra_bubbles: vec!["记得点嫩牛肉！".into()],
-                rationale: "聊到熟悉的成都话题，自然短句插一句".into(),
-            };
-        }
-        if t.contains("MC") || t.contains("Minecraft") || t.contains("苦力怕") || t.contains("挖矿")
-        {
-            return SocialReplyPlan {
-                proposal: ThoughtProposal {
-                    internal: vec![],
-                    external: ExternalAction::Say {
-                        space_id: space_id.clone(),
-                        text: "说到挖矿，刚才差点被两只苦力怕包夹炸飞哈哈哈".into(),
-                        reply_to: None,
-                    },
-                },
-                extra_bubbles: vec![],
-                rationale: "聊到刚经历的 MC 话题，自然接茬".into(),
-            };
-        }
-        if t.contains("好耶") || t.contains("出货") || t.contains("通关") || t.contains("上岸")
-        {
+    if ctx.space_kind == SpaceKind::Group && !matches!(ctx.reason, TriggerReason::Reflex(_)) {
+        if t.ends_with('！') || t.ends_with('!') {
             return SocialReplyPlan {
                 proposal: ThoughtProposal {
                     internal: vec![],
                     external: ExternalAction::React {
-                        space_id: space_id.clone(),
+                        space_id: ctx.space_id.clone(),
                         kind: ReactKind::Sticker,
                         detail: "🎉".into(),
                     },
                 },
                 extra_bubbles: vec![],
-                rationale: "喜讯气氛，轻点表情不抢戏".into(),
+                rationale: "离线轻量表情回应".into(),
             };
         }
         if !(t.contains('?') || t.contains('？')) {
@@ -649,33 +547,21 @@ fn offline_human_like_reply(
                     external: ExternalAction::Silent,
                 },
                 extra_bubbles: vec![],
-                rationale: "群聊非直呼且无明确接话点，选择安静围观".into(),
+                rationale: "离线群聊保持安静".into(),
             };
         }
     }
-
-    let reply = if t.contains("淡定") || t.contains("吵") || t.contains("潜水") {
-        "哈哈看他们互喷亚索呢，而且前面问题老陈已经答完啦，我就安安静静吃瓜"
-    } else if t.contains("在吗") || t.contains("干嘛") || t.contains("睡") {
-        "在呢，刚刷手机看了一会儿群"
-    } else if t.contains("火锅") || t.contains("吃啥") || t.contains("外卖") {
-        "要是纠结的话，热乎乎的冒菜或者火锅总不会错啦"
-    } else if t.contains("Rust") || t.contains("rust") || t.contains("报错") {
-        "先把报错最后三行发我瞅瞅，多半是借用或者特征约束卡住了"
-    } else {
-        "嗯嗯听着呢，展开说说看？"
-    };
     SocialReplyPlan {
         proposal: ThoughtProposal {
             internal: vec![],
             external: ExternalAction::Say {
-                space_id: space_id.clone(),
-                text: reply.into(),
+                space_id: ctx.space_id.clone(),
+                text: "嗯，听到了。".into(),
                 reply_to: None,
             },
         },
         extra_bubbles: vec![],
-        rationale: "离线活人短句兜底（配好 API Key 即走主模型）".into(),
+        rationale: "离线极简兜底".into(),
     }
 }
 
@@ -684,27 +570,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streaming_json_parser_handles_extra_brace_and_multiline_json() {
+    fn parses_native_openai_tool_calls_and_plain_text_without_prompt_json() {
         let sid = SpaceId("space:jarvis:console".into());
-        // 实测复现 Case 1：模型末尾多打了一个 `}`
-        let raw_extra_brace = r#"{"action":"tool","calls":[{"tool":"save_note","args":{"key":"rust_note","content":"内存安全"}}],"why":"记笔记"}}"#;
-        match parse_llm_turn_json(raw_extra_brace, &sid, true) {
-            Some(LlmTurnOutcome::CallTools { calls, .. }) => {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].tool, "save_note");
+        let native_tc = json!({
+            "role": "assistant",
+            "content": "我来查一下",
+            "tool_calls": [{
+                "id": "call_00_abc",
+                "type": "function",
+                "function": {
+                    "name": "inspect_host",
+                    "arguments": "{}"
+                }
+            }]
+        });
+        match parse_native_openai_message(&native_tc, &sid, true) {
+            Some(LlmTurnOutcome::CallTools { invocations, .. }) => {
+                assert_eq!(invocations.len(), 1);
+                assert_eq!(invocations[0].call_id, "call_00_abc");
+                assert_eq!(invocations[0].request.tool, "inspect_host");
             }
-            other => panic!("expected CallTools for extra brace, got {other:?}"),
+            other => panic!("expected native CallTools, got {other:?}"),
         }
 
-        // 实测复现 Case 2：模型连续输出了两行 JSON（先 tool 后 say）
-        let raw_two_lines = "{\"action\":\"tool\",\"calls\":[{\"tool\":\"inspect_host\",\"args\":{}},{\"tool\":\"create_reminder\",\"args\":{\"title\":\"喝水\",\"in_seconds\":600}}],\"why\":\"办事\"}\n{\"action\":\"say\",\"bubbles\":[\"马上办\"],\"why\":\"补充\"}";
-        match parse_llm_turn_json(raw_two_lines, &sid, true) {
-            Some(LlmTurnOutcome::CallTools { calls, .. }) => {
-                assert_eq!(calls.len(), 2);
-                assert_eq!(calls[0].tool, "inspect_host");
-                assert_eq!(calls[1].tool, "create_reminder");
+        let plain = json!({
+            "role": "assistant",
+            "content": "刚查了，CPU 5%，挺稳的"
+        });
+        match parse_native_openai_message(&plain, &sid, true) {
+            Some(LlmTurnOutcome::Final(plan)) => {
+                assert!(matches!(
+                    plan.proposal.external,
+                    ExternalAction::Say { ref text, .. } if text.contains("CPU 5%")
+                ));
             }
-            other => panic!("expected CallTools for multiline json, got {other:?}"),
+            other => panic!("expected Final plain text, got {other:?}"),
         }
     }
 }

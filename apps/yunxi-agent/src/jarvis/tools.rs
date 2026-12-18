@@ -238,7 +238,149 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-/// 生成给 Layer 2 System Prompt 使用的紧凑工具说明书。
+/// 生成标准 OpenAI / DeepSeek 原生 Function Calling `tools` Schema（彻底淘汰提示词手写 JSON 教程）。
+pub fn openai_tools_schema() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "create_reminder",
+                "description": "创建一条未来到点自动唤醒执行的定时提醒或复查计划",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "提醒或待办内容" },
+                        "in_seconds": { "type": "integer", "description": "多少秒后触发，例如10分钟填600" }
+                    },
+                    "required": ["title", "in_seconds"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_reminders",
+                "description": "查询当前待触发与已触发的定时提醒清单",
+                "parameters": { "type": "object", "properties": {}, "required": [] }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "delete_reminder",
+                "description": "按 ID 删除一条定时提醒",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_web",
+                "description": "联网搜索公开网页实时信息、技术文档或事实",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "搜索关键词" },
+                        "limit": { "type": "integer", "description": "返回条数(1-6)" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "check_url",
+                "description": "探测公网 HTTP/HTTPS 网址状态码、延迟与标题",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "add_url_watch",
+                "description": "将公网网址加入后台每15秒持续健康巡检清单",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_host",
+                "description": "即时采样当前宿主机 CPU、内存、磁盘、负载与监控服务状态",
+                "parameters": { "type": "object", "properties": {}, "required": [] }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_service",
+                "description": "只读查询指定 systemd 服务状态与近期日志",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "unit": { "type": "string", "description": "systemd 服务单元名，如 kovi-bot.service" },
+                        "lines": { "type": "integer", "description": "读取日志行数(1-20)" }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "save_note",
+                "description": "写入一条持久化长期工作笔记并同步索引进海马体记忆",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "笔记主题键名" },
+                        "content": { "type": "string", "description": "笔记内容" }
+                    },
+                    "required": ["key", "content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_notes",
+                "description": "读取所有持久化长期工作笔记",
+                "parameters": { "type": "object", "properties": {}, "required": [] }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "restart_service",
+                "description": "提交重启系统服务的高后果审批工单（Layer 0 拦截，需主人批准才执行）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "unit": { "type": "string", "description": "目标 systemd 服务名" },
+                        "reason": { "type": "string", "description": "申请重启的原因" }
+                    },
+                    "required": ["unit", "reason"]
+                }
+            }
+        }),
+    ]
+}
+
+/// 生成给兼容调试视图使用的工具说明书。
+#[allow(dead_code)]
 pub fn tools_prompt_catalog() -> String {
     builtin_tool_specs()
         .into_iter()

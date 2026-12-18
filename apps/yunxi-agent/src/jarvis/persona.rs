@@ -11,7 +11,11 @@ use std::path::Path;
 pub struct PersonaConfig {
     pub display_name: String,
     pub aliases: Vec<String>,
+    /// 客观身份事实（可为空，不再承载提示词工程禁令/格式约束）。
+    #[serde(default)]
     pub bio_prompt: String,
+    /// 保留向后兼容字段，默认空，不再注入提示词规则。
+    #[serde(default)]
     pub style_rules: String,
 }
 
@@ -20,8 +24,8 @@ impl Default for PersonaConfig {
         Self {
             display_name: "芸汐".into(),
             aliases: vec!["芸汐".into(), "@芸汐".into()],
-            bio_prompt: "你是芸汐，19岁成都新都大一女生，活在连续的时间流与朋友群聊里。".into(),
-            style_rules: "说话像真实女生聊天：短句为主（4-36字），口语自然，禁止客服腔（严禁说“收到主人”“作为AI/助理”“好的我为您”），禁止列1/2/3要点，禁止写动作旁白。".into(),
+            bio_prompt: "名字：芸汐。".into(),
+            style_rules: String::new(),
         }
     }
 }

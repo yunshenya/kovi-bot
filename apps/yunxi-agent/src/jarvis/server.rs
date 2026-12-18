@@ -44,7 +44,8 @@ use yunxi_runtime::continuous::{
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
 use super::llm::{
-    LlmConfig, LlmTurnOutcome, ReplyContext, ToolRoundFeedback, decide_jarvis_turn,
+    DialogueTurn, LlmConfig, LlmTurnOutcome, NativeToolInvocation, ReplyContext, ToolRoundFeedback,
+    decide_jarvis_turn,
 };
 use super::persona::PersonaConfig;
 use super::sensors::{
@@ -143,6 +144,8 @@ pub struct JarvisInner {
     pub last_set_attention: Option<SetAttentionOutput>,
     pub last_route_prediction: Option<ToolRoutePrediction>,
     pub last_open_route: Option<OpenToolRoutePrediction>,
+    pub last_prosody: Option<yunxi_runtime::continuous::ProsodyControl>,
+    pub last_naturalness: Option<f64>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -435,6 +438,8 @@ impl JarvisAppState {
             last_set_attention: None,
             last_route_prediction: None,
             last_open_route: None,
+            last_prosody: None,
+            last_naturalness: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -982,7 +987,6 @@ impl JarvisAppState {
                 );
             let mut cur_world_brief = world_brief.clone();
             let (
-                mut cur_notes_brief,
                 hopfield_brief,
                 ctx16,
                 route_pred,
@@ -990,6 +994,8 @@ impl JarvisAppState {
                 open_descs,
                 persona_snapshot,
                 default_svc,
+                recent_dialogue,
+                prosody_state_base,
             ) = {
                 let mut guard = self.inner.lock().await;
                 let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
@@ -1026,8 +1032,46 @@ impl JarvisAppState {
                 } else {
                     None
                 };
+                let recent_dialogue: Vec<DialogueTurn> = guard
+                    .room_messages
+                    .get(&room_id_str)
+                    .map(|dq| {
+                        dq.iter()
+                            .rev()
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .map(|m| DialogueTurn {
+                                is_self: m.role == "yunxi",
+                                speaker: m.sender_name.clone(),
+                                text: m.text.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let atmo = guard.room_atmosphere(&room_id_str, now_ms);
+                let energy = guard.agent.self_state.energy_at(now_ms);
+                let aff = guard.neural_suite.critic.affect;
+                let is_group_f = if space_kind == SpaceKind::Group { 1.0 } else { 0.0 };
+                let is_direct_f = if matches!(prep.trigger, TriggerReason::Reflex(_)) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let prosody_state_base = [
+                    energy,
+                    aff.valence,
+                    aff.arousal,
+                    aff.curiosity_reserve,
+                    (atmo.messages_per_minute / 20.0).clamp(0.0, 1.0),
+                    is_group_f,
+                    is_direct_f,
+                    guard.last_jepa_familiarity.clamp(0.0, 1.0),
+                    if atmo.self_recently_ignored { 0.7 } else { 0.05 },
+                    0.0,
+                ];
                 (
-                    guard.notes.format_summary(),
                     hop_str,
                     ctx16,
                     pred,
@@ -1035,6 +1079,8 @@ impl JarvisAppState {
                     descs,
                     guard.persona.clone(),
                     guard.default_watched_service(),
+                    recent_dialogue,
+                    prosody_state_base,
                 )
             };
 
@@ -1051,7 +1097,7 @@ impl JarvisAppState {
             let mut executed_tool_names: Vec<String> = Vec::new();
 
             // 神经工具路由网高置信度只读预取：在调大模型之前先完成只读体检/日志/笔记查询，省掉一轮 LLM 往返！
-            let prefetch_tool: Option<(String, Value, f64)> = if self.llm_cfg.is_live_enabled() {
+            let prefetch_tool: Option<(String, Value)> = if self.llm_cfg.is_live_enabled() {
                 if let Some(ref pred) = route_pred
                     && pred.allow_speculative_prefetch
                     && let Some(ref tool_name) = pred.tool_name
@@ -1060,7 +1106,7 @@ impl JarvisAppState {
                         ToolRouteClass::InspectService => json!({ "unit": default_svc, "lines": 8 }),
                         _ => json!({}),
                     };
-                    Some((tool_name.clone(), args, pred.confidence))
+                    Some((tool_name.clone(), args))
                 } else if open_route_pred.allow_speculative_prefetch
                     && let Some(ref tool_name) = open_route_pred.selected_tool
                 {
@@ -1069,7 +1115,7 @@ impl JarvisAppState {
                     } else {
                         json!({})
                     };
-                    Some((tool_name.clone(), args, open_route_pred.confidence))
+                    Some((tool_name.clone(), args))
                 } else {
                     None
                 }
@@ -1077,7 +1123,7 @@ impl JarvisAppState {
                 None
             };
 
-            if let Some((tool_name, args, conf)) = prefetch_tool {
+            if let Some((tool_name, args)) = prefetch_tool {
                 let pre_call = ToolCallRequest {
                     tool: tool_name.clone(),
                     args,
@@ -1087,21 +1133,30 @@ impl JarvisAppState {
                 {
                     let guard = self.inner.lock().await;
                     cur_world_brief = format_world_brief(&guard);
-                    cur_notes_brief = guard.notes.format_summary();
                 }
                 rounds.push(ToolRoundFeedback {
-                    why: format!(
-                        "神经工具路由网高置信度预取（置信度 {:.0}%，省去一轮大模型往返）",
-                        conf * 100.0
-                    ),
-                    calls_summary: format!("{tool_name}(prefetch)"),
-                    results_summary: format!("- {} [{}]: {}", rec.tool, rec.status, rec.output_summary),
+                    invocations: vec![(
+                        NativeToolInvocation {
+                            call_id: "prefetch_0".into(),
+                            request: pre_call,
+                        },
+                        rec.output_summary,
+                    )],
                 });
             }
 
             let mut final_plan = None;
 
             for _round in 0..MAX_TOOL_ROUNDS {
+                let mut p_state = prosody_state_base;
+                p_state[9] = if rounds.is_empty() { 0.0 } else { 1.0 };
+                let prosody = {
+                    let mut guard = self.inner.lock().await;
+                    let pc = guard.neural_suite.prosody.compute_control(&p_state);
+                    guard.last_prosody = Some(pc);
+                    pc
+                };
+
                 let outcome = decide_jarvis_turn(
                     &self.http_client,
                     &self.llm_cfg,
@@ -1111,10 +1166,11 @@ impl JarvisAppState {
                         card: &prep.card,
                         reason: &prep.trigger,
                         world_brief: &cur_world_brief,
-                        notes_brief: &cur_notes_brief,
                         hopfield_brief: &hopfield_brief,
+                        recent_dialogue: &recent_dialogue,
                         user_or_event_text: latest_text,
                         persona: &persona_snapshot,
+                        prosody,
                         include_world_brief,
                         allow_tools,
                     },
@@ -1127,33 +1183,25 @@ impl JarvisAppState {
                         final_plan = Some(plan);
                         break;
                     }
-                    LlmTurnOutcome::CallTools { calls, why } => {
-                        let mut call_names = Vec::new();
-                        let mut result_lines = Vec::new();
-                        for call in calls.iter().take(3) {
-                            call_names.push(format!("{}({})", call.tool, truncate_chars(&call.args.to_string(), 64)));
-                            let rec = self.execute_tool_call(call, &room_id_str).await;
+                    LlmTurnOutcome::CallTools { invocations, .. } => {
+                        let mut round_pairs = Vec::new();
+                        for inv in invocations.into_iter().take(3) {
+                            let rec = self.execute_tool_call(&inv.request, &room_id_str).await;
                             executed_tool_names.push(rec.tool.clone());
-                            result_lines.push(format!(
-                                "- {} [{}]: {}",
-                                rec.tool, rec.status, rec.output_summary
-                            ));
+                            round_pairs.push((inv, rec.output_summary));
                         }
                         {
                             let guard = self.inner.lock().await;
                             cur_world_brief = format_world_brief(&guard);
-                            cur_notes_brief = guard.notes.format_summary();
                         }
                         rounds.push(ToolRoundFeedback {
-                            why,
-                            calls_summary: call_names.join(", "),
-                            results_summary: result_lines.join("\n"),
+                            invocations: round_pairs,
                         });
                     }
                 }
             }
 
-            // 把本轮 Layer 2 的真实工具选择同步反哺进固定路由与双塔开放路由的自蒸馏缓冲（供睡眠期进化）
+            // 把本轮真实工具选择反哺进双塔开放路由与固定路由自蒸馏缓冲（供睡眠期进化）
             if allow_tools {
                 let mut guard = self.inner.lock().await;
                 let primary_tool = executed_tool_names.first().map(String::as_str);
@@ -1174,6 +1222,13 @@ impl JarvisAppState {
                 }
             }
 
+            let mut final_p_state = prosody_state_base;
+            final_p_state[9] = if rounds.is_empty() { 0.0 } else { 1.0 };
+            let final_prosody = {
+                let guard = self.inner.lock().await;
+                guard.neural_suite.prosody.compute_control(&final_p_state)
+            };
+
             let plan = match final_plan {
                 Some(p) => p,
                 None => match decide_jarvis_turn(
@@ -1185,10 +1240,11 @@ impl JarvisAppState {
                         card: &prep.card,
                         reason: &prep.trigger,
                         world_brief: &cur_world_brief,
-                        notes_brief: &cur_notes_brief,
                         hopfield_brief: &hopfield_brief,
+                        recent_dialogue: &recent_dialogue,
                         user_or_event_text: latest_text,
                         persona: &persona_snapshot,
+                        prosody: final_prosody,
                         include_world_brief,
                         allow_tools: false,
                     },
@@ -1206,10 +1262,11 @@ impl JarvisAppState {
                             card: &prep.card,
                             reason: &prep.trigger,
                             world_brief: &cur_world_brief,
-                            notes_brief: &cur_notes_brief,
                             hopfield_brief: &hopfield_brief,
+                            recent_dialogue: &recent_dialogue,
                             user_or_event_text: latest_text,
                             persona: &persona_snapshot,
+                            prosody: final_prosody,
                             include_world_brief,
                             allow_tools: false,
                         },
@@ -1217,6 +1274,22 @@ impl JarvisAppState {
                     .await,
                 },
             };
+
+            // 用 385 参数神经自然度偏好网评估本次真实发言，自动沉淀 SFT/DPO 权重微调样本！
+            if let ExternalAction::Say { ref text, .. } = plan.proposal.external {
+                let mut guard = self.inner.lock().await;
+                let nat = guard.neural_suite.naturalness.score_text(text);
+                guard.last_naturalness = Some(nat);
+                let nat_reward = if nat >= 0.60 { 0.35 } else { -0.25 };
+                guard.neural_suite.pref_buffer.record(
+                    latest_text.to_string(),
+                    text.clone(),
+                    nat,
+                    nat_reward,
+                    None,
+                    now_ms,
+                );
+            }
 
             let commit_now = now_epoch_ms().max(now_ms);
             let (committed, stale_dropped) = {
@@ -1640,6 +1713,7 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/neural/sleep", post(api_neural_sleep))
         .route("/api/jarvis/neural/route", post(api_neural_route))
         .route("/api/jarvis/neural/open-route", post(api_neural_open_route))
+        .route("/api/jarvis/neural/export-dpo", get(api_neural_export_dpo))
         .route("/api/jarvis/persona", get(api_get_persona).post(api_set_persona))
         .route("/api/jarvis/tools", get(api_list_tools))
         .route("/api/jarvis/notes", get(api_list_notes))
@@ -1863,7 +1937,9 @@ async fn api_status(
         "last_set_attention": guard.last_set_attention,
         "last_route_prediction": guard.last_route_prediction,
         "last_open_route": guard.last_open_route,
-        "total_neural_networks": 10,
+        "last_prosody": guard.last_prosody,
+        "last_naturalness": guard.last_naturalness,
+        "total_neural_networks": 12,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -2385,7 +2461,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 10,
+        "total_neural_networks": 12,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -2398,12 +2474,34 @@ async fn api_neural_status(
             "neural_tool_router": suite.router_params,
             "bi_encoder_open_router": suite.bi_router_params,
             "neural_atmosphere_head": ATMO_HEAD_PARAM_COUNT,
+            "neural_prosody_net": suite.prosody_params,
+            "neural_naturalness_critic": suite.naturalness_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
         "last_set_attention": guard.last_set_attention,
         "last_route_prediction": guard.last_route_prediction,
         "last_open_route": guard.last_open_route,
+        "last_prosody": guard.last_prosody,
+        "last_naturalness": guard.last_naturalness,
+    })))
+}
+
+async fn api_neural_export_dpo(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    let records: Vec<_> = guard.neural_suite.pref_buffer.records.iter().cloned().collect();
+    let sft_count = records.iter().filter(|r| r.kind == "sft_positive").count();
+    let dpo_neg_count = records.len().saturating_sub(sft_count);
+    Ok(Json(json!({
+        "ok": true,
+        "total_records": records.len(),
+        "sft_positive_count": sft_count,
+        "dpo_negative_count": dpo_neg_count,
+        "records": records,
     })))
 }
 
@@ -2955,9 +3053,23 @@ async fn api_owner_correction(
     guard.agent.observe(PerceptionEvent::OwnerCorrection {
         space_id: Some(space_id),
         cue_tag: None,
-        reason,
+        reason: reason.clone(),
         occurred_at_ms: now_ms,
     });
+    // 主人纠正时立即作为负样本沉淀进 DPO 缓冲并即时在线微调自然度评判网（零提示词纠偏）
+    if let Some(last_yunxi) = guard.history.iter().rev().find(|m| m.role == "yunxi").cloned() {
+        let feat = yunxi_runtime::continuous::extract_expression_features(&last_yunxi.text);
+        let _ = guard.neural_suite.naturalness.train_step(&feat, 0.0, 0.12);
+        let prompt_hint = guard.last_input_hint.clone();
+        guard.neural_suite.pref_buffer.record(
+            prompt_hint,
+            last_yunxi.text,
+            0.0,
+            -0.9,
+            Some(reason),
+            now_ms,
+        );
+    }
     state.persist_snapshot_and_reminders(&guard, now_ms);
     Ok(Json(json!({
         "ok": true,
@@ -3555,8 +3667,20 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 10);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 25_000);
+        assert_eq!(n_status["total_neural_networks"], 12);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 26_000);
+
+        let dpo_res: Value = client
+            .get(format!("{base}/api/jarvis/neural/export-dpo"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dpo_res["ok"], true);
+        assert!(dpo_res["total_records"].as_u64().unwrap() >= 1);
 
         // WP-O 双塔开放工具路由（可路由到动态注册的物理动作 dim_ambient_lights）+ 动态人设热更新
         let open_rt: Value = client

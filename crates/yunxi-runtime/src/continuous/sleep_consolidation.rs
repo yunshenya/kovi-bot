@@ -13,6 +13,10 @@ use std::time::Instant;
 
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
+use super::neural_expression::{
+    EXPRESSION_TOTAL_PARAMS, NeuralNaturalnessCritic, NeuralProsodyNet, PreferenceDistillBuffer,
+    extract_expression_features,
+};
 use super::neural_router::{
     BI_ENCODER_PARAM_COUNT, BiEncoderToolRouter, NeuralToolRouter, ROUTER_PARAM_COUNT,
     SET_ATTN_PARAM_COUNT, SetAttentionEncoder, bootstrap_router_dataset,
@@ -23,7 +27,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + CRITIC_PARAM_COUNT
     + SET_ATTN_PARAM_COUNT
     + ROUTER_PARAM_COUNT
-    + BI_ENCODER_PARAM_COUNT; // 11,587 + 1,857 = 13,444
+    + BI_ENCODER_PARAM_COUNT
+    + EXPRESSION_TOTAL_PARAMS; // 13,444 + 612 = 14,056
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -70,11 +75,14 @@ pub struct NeuralSuiteStatus {
     pub bi_router_routes: u64,
     pub bi_router_prefetches: u64,
     pub intent_head_params: usize,
+    pub prosody_params: usize,
+    pub naturalness_params: usize,
+    pub dpo_records_count: usize,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
 
-/// 统一承载 WP-N / WP-O 脑区神经网络的可持久化大脑套件。
+/// 统一承载 WP-N / WP-O / WP-P 脑区神经网络的可持久化大脑套件。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralBrainSuite {
     pub hopfield: HopfieldMemoryNet,
@@ -83,6 +91,12 @@ pub struct NeuralBrainSuite {
     pub tool_router: NeuralToolRouter,
     #[serde(default)]
     pub bi_router: BiEncoderToolRouter,
+    #[serde(default)]
+    pub prosody: NeuralProsodyNet,
+    #[serde(default)]
+    pub naturalness: NeuralNaturalnessCritic,
+    #[serde(default)]
+    pub pref_buffer: PreferenceDistillBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
@@ -101,6 +115,9 @@ impl NeuralBrainSuite {
             set_attention: SetAttentionEncoder::new(seed.wrapping_add(31)),
             tool_router: NeuralToolRouter::bootstrapped(seed.wrapping_add(53)),
             bi_router: BiEncoderToolRouter::new(seed.wrapping_add(71)),
+            prosody: NeuralProsodyNet::bootstrapped(seed.wrapping_add(89)),
+            naturalness: NeuralNaturalnessCritic::bootstrapped(seed.wrapping_add(101)),
+            pref_buffer: PreferenceDistillBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
         }
@@ -112,7 +129,9 @@ impl NeuralBrainSuite {
                 + self.critic.weights.param_count()
                 + self.set_attention.weights.param_count()
                 + self.tool_router.weights.param_count()
-                + self.bi_router.weights.param_count(),
+                + self.bi_router.weights.param_count()
+                + self.prosody.param_count()
+                + self.naturalness.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -135,6 +154,9 @@ impl NeuralBrainSuite {
             bi_router_routes: self.bi_router.total_routes,
             bi_router_prefetches: self.bi_router.open_prefetches,
             intent_head_params: INTENT_HEAD_PARAM_COUNT,
+            prosody_params: self.prosody.param_count(),
+            naturalness_params: self.naturalness.param_count(),
+            dpo_records_count: self.pref_buffer.records.len(),
             sleep_cycles: self.sleep_cycles,
             last_sleep_report: self.last_sleep_report.clone(),
         }
@@ -311,6 +333,52 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "双塔路由已收敛".into()
+                },
+            });
+        }
+
+        // 3c. 神经自然度偏好网基于真实沉淀交互样本巩固（越用越贴合主人风格偏好）
+        let pref_pairs: Vec<([f64; 14], f64)> = self
+            .pref_buffer
+            .records
+            .iter()
+            .map(|r| {
+                let y = if r.kind == "sft_positive" { 1.0 } else { 0.0 };
+                (extract_expression_features(&r.response), y)
+            })
+            .collect();
+        if pref_pairs.len() >= 2 {
+            let loss_before: f64 = pref_pairs
+                .iter()
+                .map(|(x, y)| self.naturalness.loss_and_grads(x, *y).0)
+                .sum::<f64>()
+                / (pref_pairs.len() as f64);
+            let mut cand = self.naturalness.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..12 {
+                let mut sum = 0.0;
+                for (x, y) in &pref_pairs {
+                    sum += cand.train_step(x, *y, 0.06);
+                }
+                loss_after = sum / (pref_pairs.len() as f64);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.naturalness = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_naturalness_critic".into(),
+                samples_used: pref_pairs.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "自然度偏好损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.naturalness.model_version
+                    )
+                } else {
+                    "自然度评判网已收敛".into()
                 },
             });
         }

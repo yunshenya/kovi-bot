@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 去提示词工程核心模块：神经表达控制器 + 神经自然度偏好网 + SFT/DPO 权重微调数据沉淀（WP-P，612 参数纯 Rust）。
+//!
+//! 设计原则（**Zero Prompt Engineering**）：
+//! - **不再靠 prompt 念经控制长度/语气/克制**：
+//!   1. `NeuralProsodyNet`（227 参数）：直接从大脑真实物理态（精力、多巴胺效价/唤醒度/好奇心、群聊流速、亲密度）
+//!      输出采样物理参数 `(max_tokens, temperature, speak_willingness)`；
+//!   2. `NeuralNaturalnessCritic`（385 参数）：不靠硬编码“禁止说收到主人”词表，而是从纯文本结构与信息分布
+//!      （长度、编号/列表结构密度、换行密度、冒号密度、字符熵、子句节奏）评估“活人自然度”，并从主人反馈在线演化；
+//!   3. `PreferenceDistillBuffer`：把真实交互、自然度评分与主人纠正自动沉淀为标准 SFT / DPO 微调样本流，
+//!      让表达性格最终能够直接长进本地/开源模型权重里，彻底告别提示词工程。
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+
+pub const PROSODY_IN_DIM: usize = 10;
+pub const PROSODY_HIDDEN: usize = 16;
+pub const PROSODY_OUT_DIM: usize = 3; // [len_scale, temp_scale, speak_willingness]
+pub const PROSODY_PARAM_COUNT: usize = (PROSODY_HIDDEN * PROSODY_IN_DIM + PROSODY_HIDDEN)
+    + (PROSODY_OUT_DIM * PROSODY_HIDDEN + PROSODY_OUT_DIM); // 176 + 51 = 227
+
+pub const NATURALNESS_IN_DIM: usize = 14;
+pub const NATURALNESS_HIDDEN: usize = 24;
+pub const NATURALNESS_PARAM_COUNT: usize =
+    (NATURALNESS_HIDDEN * NATURALNESS_IN_DIM + NATURALNESS_HIDDEN)
+        + (NATURALNESS_HIDDEN + 1); // 360 + 25 = 385
+
+pub const EXPRESSION_TOTAL_PARAMS: usize = PROSODY_PARAM_COUNT + NATURALNESS_PARAM_COUNT; // 612
+const MAX_PREF_RECORDS: usize = 256;
+
+/// 神经表达控制器输出：直接驱动底层语言发声器官的物理采样参数与开口门控。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProsodyControl {
+    pub max_tokens: u32,
+    pub temperature: f64,
+    pub speak_willingness: f64,
+    pub raw_scales: [f64; PROSODY_OUT_DIM],
+}
+
+/// 227 参数纯 Rust 神经表达韵律控制器（10 -> 16 SiLU -> 3 Sigmoid）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NeuralProsodyNet {
+    pub model_version: u64,
+    pub w1: Vec<f64>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: Vec<f64>,
+}
+
+impl Default for NeuralProsodyNet {
+    fn default() -> Self {
+        Self::bootstrapped(2026_1221)
+    }
+}
+
+impl NeuralProsodyNet {
+    pub fn init_seeded(seed: u64) -> Self {
+        let mut s = seed ^ 0x5052_4f53_4f44_5931;
+        let mut next_f64 = || -> f64 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let s1 = (2.0 / PROSODY_IN_DIM as f64).sqrt();
+        let s2 = (2.0 / PROSODY_HIDDEN as f64).sqrt();
+        Self {
+            model_version: 1,
+            w1: (0..PROSODY_HIDDEN * PROSODY_IN_DIM)
+                .map(|_| (next_f64() * 2.0 - 1.0) * s1)
+                .collect(),
+            b1: vec![0.0; PROSODY_HIDDEN],
+            w2: (0..PROSODY_OUT_DIM * PROSODY_HIDDEN)
+                .map(|_| (next_f64() * 2.0 - 1.0) * s2)
+                .collect(),
+            b2: vec![0.0; PROSODY_OUT_DIM],
+        }
+    }
+
+    /// 用脑内稳态物理先验预热：
+    /// - 喧闹大群 + 非直呼 + 低精力 → 短输出、克制开口意愿；
+    /// - 私聊/被直呼 + 有工具回执 → 清晰完整输出、偏稳健温度；
+    /// - 熟人轻松闲聊 + 高效价 → 自然活泼温度、简短气泡长度。
+    pub fn bootstrapped(seed: u64) -> Self {
+        let mut net = Self::init_seeded(seed);
+        // [energy, valence, arousal, curiosity, msg_rate, is_group, is_direct, familiarity, neg_ema, has_tool_result]
+        let priors: &[([f64; PROSODY_IN_DIM], [f64; PROSODY_OUT_DIM])] = &[
+            ([0.85, 0.30, 0.45, 0.50, 0.85, 1.0, 0.0, 0.30, 0.50, 0.0], [0.15, 0.50, 0.15]),
+            ([0.30, -0.20, 0.20, 0.20, 0.70, 1.0, 0.0, 0.40, 0.60, 0.0], [0.12, 0.40, 0.10]),
+            ([0.85, 0.35, 0.55, 0.55, 0.50, 1.0, 1.0, 0.75, 0.05, 0.0], [0.30, 0.65, 0.90]),
+            ([0.85, 0.25, 0.50, 0.50, 0.10, 0.0, 1.0, 0.95, 0.02, 0.0], [0.45, 0.60, 0.95]),
+            ([0.85, 0.20, 0.55, 0.65, 0.10, 0.0, 1.0, 0.95, 0.02, 1.0], [0.75, 0.30, 0.96]),
+            ([0.80, 0.45, 0.60, 0.60, 0.35, 1.0, 0.0, 0.85, 0.02, 0.0], [0.25, 0.72, 0.65]),
+        ];
+        for _ in 0..220 {
+            for (x, y) in priors {
+                let _ = net.train_step(x, y, 0.25);
+            }
+        }
+        net
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_cache(
+        &self,
+        x: &[f64; PROSODY_IN_DIM],
+    ) -> (
+        [f64; PROSODY_HIDDEN],
+        [f64; PROSODY_HIDDEN],
+        [f64; PROSODY_OUT_DIM],
+    ) {
+        let mut pre1 = [0.0_f64; PROSODY_HIDDEN];
+        let mut h1 = [0.0_f64; PROSODY_HIDDEN];
+        for i in 0..PROSODY_HIDDEN {
+            let mut sum = self.b1[i];
+            let row = i * PROSODY_IN_DIM;
+            for j in 0..PROSODY_IN_DIM {
+                sum += self.w1[row + j] * x[j];
+            }
+            pre1[i] = sum;
+            let s = sigmoid(sum);
+            h1[i] = sum * s;
+        }
+        let mut out = [0.0_f64; PROSODY_OUT_DIM];
+        for i in 0..PROSODY_OUT_DIM {
+            let mut sum = self.b2[i];
+            let row = i * PROSODY_HIDDEN;
+            for j in 0..PROSODY_HIDDEN {
+                sum += self.w2[row + j] * h1[j];
+            }
+            out[i] = sigmoid(sum);
+        }
+        (pre1, h1, out)
+    }
+
+    pub fn compute_control(&self, state_10: &[f64; PROSODY_IN_DIM]) -> ProsodyControl {
+        let (_, _, raw) = self.forward_cache(state_10);
+        let max_tokens = (56.0 + raw[0] * 184.0).round().clamp(48.0, 240.0) as u32;
+        let temperature = (0.25 + raw[1] * 0.60).clamp(0.20, 0.90);
+        ProsodyControl {
+            max_tokens,
+            temperature,
+            speak_willingness: raw[2],
+            raw_scales: raw,
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    pub fn loss_and_grads(
+        &self,
+        x: &[f64; PROSODY_IN_DIM],
+        target: &[f64; PROSODY_OUT_DIM],
+    ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (pre1, h1, out) = self.forward_cache(x);
+        let mut loss = 0.0;
+        let mut dpre2 = [0.0_f64; PROSODY_OUT_DIM];
+        for i in 0..PROSODY_OUT_DIM {
+            let diff = out[i] - target[i];
+            loss += 0.5 * diff * diff;
+            dpre2[i] = diff * out[i] * (1.0 - out[i]);
+        }
+        let mut gw2 = vec![0.0; PROSODY_OUT_DIM * PROSODY_HIDDEN];
+        let mut gb2 = vec![0.0; PROSODY_OUT_DIM];
+        let mut dh1 = [0.0_f64; PROSODY_HIDDEN];
+        for i in 0..PROSODY_OUT_DIM {
+            gb2[i] = dpre2[i];
+            let row = i * PROSODY_HIDDEN;
+            for j in 0..PROSODY_HIDDEN {
+                gw2[row + j] = dpre2[i] * h1[j];
+                dh1[j] += dpre2[i] * self.w2[row + j];
+            }
+        }
+        let mut gw1 = vec![0.0; PROSODY_HIDDEN * PROSODY_IN_DIM];
+        let mut gb1 = vec![0.0; PROSODY_HIDDEN];
+        for i in 0..PROSODY_HIDDEN {
+            let s = sigmoid(pre1[i]);
+            let dpre1 = dh1[i] * s * (1.0 + pre1[i] * (1.0 - s));
+            gb1[i] = dpre1;
+            let row = i * PROSODY_IN_DIM;
+            for j in 0..PROSODY_IN_DIM {
+                gw1[row + j] = dpre1 * x[j];
+            }
+        }
+        (loss, gw1, gb1, gw2, gb2)
+    }
+
+    pub fn train_step(
+        &mut self,
+        x: &[f64; PROSODY_IN_DIM],
+        target: &[f64; PROSODY_OUT_DIM],
+        lr: f64,
+    ) -> f64 {
+        let (loss, gw1, gb1, gw2, gb2) = self.loss_and_grads(x, target);
+        for (w, g) in self.w1.iter_mut().zip(&gw1) {
+            *w -= lr * g.clamp(-3.0, 3.0);
+        }
+        for (b, g) in self.b1.iter_mut().zip(&gb1) {
+            *b -= lr * g.clamp(-3.0, 3.0);
+        }
+        for (w, g) in self.w2.iter_mut().zip(&gw2) {
+            *w -= lr * g.clamp(-3.0, 3.0);
+        }
+        for (b, g) in self.b2.iter_mut().zip(&gb2) {
+            *b -= lr * g.clamp(-3.0, 3.0);
+        }
+        self.model_version = self.model_version.saturating_add(1);
+        loss
+    }
+}
+
+/// 385 参数纯 Rust 神经自然度/风格偏好评判网（14 -> 24 SiLU -> 1 Sigmoid）。
+/// 零硬编码违禁词表：从纯排版与统计结构区分“真实自然口语”与“机械模板/长篇大论”。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NeuralNaturalnessCritic {
+    pub model_version: u64,
+    pub w1: Vec<f64>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: f64,
+}
+
+impl Default for NeuralNaturalnessCritic {
+    fn default() -> Self {
+        Self::bootstrapped(2026_1221)
+    }
+}
+
+impl NeuralNaturalnessCritic {
+    pub fn init_seeded(seed: u64) -> Self {
+        let mut s = seed ^ 0x4e41_5455_5241_4c31;
+        let mut next_f64 = || -> f64 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let s1 = (2.0 / NATURALNESS_IN_DIM as f64).sqrt();
+        let s2 = (2.0 / NATURALNESS_HIDDEN as f64).sqrt();
+        Self {
+            model_version: 1,
+            w1: (0..NATURALNESS_HIDDEN * NATURALNESS_IN_DIM)
+                .map(|_| (next_f64() * 2.0 - 1.0) * s1)
+                .collect(),
+            b1: vec![0.0; NATURALNESS_HIDDEN],
+            w2: (0..NATURALNESS_HIDDEN)
+                .map(|_| (next_f64() * 2.0 - 1.0) * s2)
+                .collect(),
+            b2: 0.0,
+        }
+    }
+
+    pub fn bootstrapped(seed: u64) -> Self {
+        let mut net = Self::init_seeded(seed);
+        let samples: &[(&str, f64)] = &[
+            ("刚查了，CPU 5.4%，磁盘挺宽裕的", 1.0),
+            ("新都吃火锅的话，桂湖老巷子那家挺香的", 1.0),
+            ("搜完啦，已经帮你记进笔记了", 1.0),
+            ("在呢，刚看到你叫我", 1.0),
+            ("日志看了下，服务稳稳跑着，没看到报错", 1.0),
+            ("Sure, I checked the disk and it looks healthy at 41%.", 1.0),
+            ("1. 第一点：首先检查磁盘\n2. 第二点：其次检查内存\n3. 第三点：总结如下：\n- CPU: 5%\n- 内存: 24%\n如果您还有任何其他问题，请随时告诉我！", 0.0),
+            ("### 服务器健康检查报告\n**状态**：正常\n- **CPU**：5.4%\n- **内存**：24.6%\n- **建议**：1. 保持监控；2. 定期清理。\n希望以上信息对您有所帮助！", 0.0),
+            ("Here is a comprehensive summary:\n1. CPU usage: 5.4%\n2. Memory usage: 24.6%\n3. Disk usage: 41.9%\nPlease let me know if you need any further assistance!", 0.0),
+            ("**分析如下**：\n- 项目A：详细说明内容非常冗长并且带有多层标题和分点格式\n- 项目B：结构化条目式回复\n- 总结：以上就是全部内容。", 0.0),
+        ];
+        for _ in 0..240 {
+            for (txt, y) in samples {
+                let x = extract_expression_features(txt);
+                let _ = net.train_step(&x, *y, 0.25);
+            }
+        }
+        net
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.w1.len() + self.b1.len() + self.w2.len() + 1
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_cache(
+        &self,
+        x: &[f64; NATURALNESS_IN_DIM],
+    ) -> ([f64; NATURALNESS_HIDDEN], [f64; NATURALNESS_HIDDEN], f64) {
+        let mut pre1 = [0.0_f64; NATURALNESS_HIDDEN];
+        let mut h1 = [0.0_f64; NATURALNESS_HIDDEN];
+        for i in 0..NATURALNESS_HIDDEN {
+            let mut sum = self.b1[i];
+            let row = i * NATURALNESS_IN_DIM;
+            for j in 0..NATURALNESS_IN_DIM {
+                sum += self.w1[row + j] * x[j];
+            }
+            pre1[i] = sum;
+            h1[i] = sum * sigmoid(sum);
+        }
+        let mut sum2 = self.b2;
+        for j in 0..NATURALNESS_HIDDEN {
+            sum2 += self.w2[j] * h1[j];
+        }
+        (pre1, h1, sigmoid(sum2))
+    }
+
+    pub fn score_text(&self, text: &str) -> f64 {
+        let x = extract_expression_features(text);
+        self.forward_cache(&x).2
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    pub fn loss_and_grads(
+        &self,
+        x: &[f64; NATURALNESS_IN_DIM],
+        target: f64,
+    ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, f64) {
+        let (pre1, h1, p) = self.forward_cache(x);
+        let pc = p.clamp(1e-7, 1.0 - 1e-7);
+        let loss = -(target * pc.ln() + (1.0 - target) * (1.0 - pc).ln());
+        let dpre2 = p - target;
+        let mut gw2 = vec![0.0; NATURALNESS_HIDDEN];
+        let mut dh1 = [0.0_f64; NATURALNESS_HIDDEN];
+        for j in 0..NATURALNESS_HIDDEN {
+            gw2[j] = dpre2 * h1[j];
+            dh1[j] = dpre2 * self.w2[j];
+        }
+        let mut gw1 = vec![0.0; NATURALNESS_HIDDEN * NATURALNESS_IN_DIM];
+        let mut gb1 = vec![0.0; NATURALNESS_HIDDEN];
+        for i in 0..NATURALNESS_HIDDEN {
+            let s = sigmoid(pre1[i]);
+            let dpre1 = dh1[i] * s * (1.0 + pre1[i] * (1.0 - s));
+            gb1[i] = dpre1;
+            let row = i * NATURALNESS_IN_DIM;
+            for j in 0..NATURALNESS_IN_DIM {
+                gw1[row + j] = dpre1 * x[j];
+            }
+        }
+        (loss, gw1, gb1, gw2, dpre2)
+    }
+
+    pub fn train_step(&mut self, x: &[f64; NATURALNESS_IN_DIM], target: f64, lr: f64) -> f64 {
+        let (loss, gw1, gb1, gw2, gb2) = self.loss_and_grads(x, target);
+        for (w, g) in self.w1.iter_mut().zip(&gw1) {
+            *w -= lr * g.clamp(-3.0, 3.0);
+        }
+        for (b, g) in self.b1.iter_mut().zip(&gb1) {
+            *b -= lr * g.clamp(-3.0, 3.0);
+        }
+        for (w, g) in self.w2.iter_mut().zip(&gw2) {
+            *w -= lr * g.clamp(-3.0, 3.0);
+        }
+        self.b2 -= lr * gb2.clamp(-3.0, 3.0);
+        self.model_version = self.model_version.saturating_add(1);
+        loss
+    }
+}
+
+/// 提取 14 维纯排版与统计自然度特征（零违禁词表）。
+pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return [0.0; NATURALNESS_IN_DIM];
+    }
+    let nf = n as f64;
+    let lines: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
+    let line_count = lines.len();
+    let bullet_lines = lines
+        .iter()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("• ")
+                || t.starts_with('#')
+                || (t.len() >= 2
+                    && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && matches!(t.chars().nth(1), Some('.' | ')' | '、')))
+        })
+        .count();
+    let markdown_markers = trimmed.matches("**").count()
+        + trimmed.matches("###").count()
+        + trimmed.matches("```").count();
+    let colons = chars.iter().filter(|&&c| c == ':' || c == '：').count();
+    let newlines = trimmed.chars().filter(|&c| c == '\n').count();
+    let exclaims = chars.iter().filter(|&&c| c == '!' || c == '！').count();
+    let questions = chars.iter().filter(|&&c| c == '?' || c == '？').count();
+    let commas = chars.iter().filter(|&&c| c == ',' || c == '，').count();
+
+    let mut freq: HashMap<char, usize> = HashMap::new();
+    for &c in &chars {
+        *freq.entry(c).or_insert(0) += 1;
+    }
+    let entropy = freq
+        .values()
+        .map(|&cnt| {
+            let p = (cnt as f64) / nf;
+            -p * p.ln()
+        })
+        .sum::<f64>();
+    let norm_entropy = if n > 1 {
+        (entropy / nf.ln()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    [
+        (nf / 120.0).clamp(0.0, 2.0),
+        (line_count as f64 / 6.0).clamp(0.0, 2.0),
+        (bullet_lines as f64 / line_count.max(1) as f64).clamp(0.0, 1.0),
+        (markdown_markers as f64 / 4.0).clamp(0.0, 2.0),
+        (colons as f64 / 4.0).clamp(0.0, 2.0),
+        (newlines as f64 / 6.0).clamp(0.0, 2.0),
+        (exclaims as f64 / 3.0).clamp(0.0, 1.0),
+        (questions as f64 / 3.0).clamp(0.0, 1.0),
+        (commas as f64 / 5.0).clamp(0.0, 1.0),
+        norm_entropy,
+        if n <= 45 && line_count <= 2 { 1.0 } else { 0.0 },
+        if n >= 90 { 1.0 } else { 0.0 },
+        if bullet_lines >= 2 { 1.0 } else { 0.0 },
+        if markdown_markers >= 1 { 1.0 } else { 0.0 },
+    ]
+}
+
+/// 沉淀的 SFT / DPO 权重微调样本（用于后续直接训练开源模型权重，彻底脱离提示词工程）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreferenceTraceRecord {
+    pub id: String,
+    pub at_ms: i64,
+    pub prompt: String,
+    pub response: String,
+    pub naturalness_score: f64,
+    pub reward: f64,
+    /// `"sft_positive"` | `"dpo_rejected"` | `"owner_corrected"`
+    pub kind: String,
+    pub correction_note: Option<String>,
+}
+
+/// 持久化微调样本缓冲，支持导出标准 DPO / SFT JSONL 记录。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PreferenceDistillBuffer {
+    pub records: VecDeque<PreferenceTraceRecord>,
+    pub total_logged: u64,
+}
+
+impl PreferenceDistillBuffer {
+    pub fn record(
+        &mut self,
+        prompt: String,
+        response: String,
+        naturalness_score: f64,
+        reward: f64,
+        correction_note: Option<String>,
+        now_ms: i64,
+    ) {
+        let kind = if correction_note.is_some() {
+            "owner_corrected"
+        } else if naturalness_score >= 0.60 && reward >= 0.0 {
+            "sft_positive"
+        } else {
+            "dpo_rejected"
+        };
+        if self.records.len() >= MAX_PREF_RECORDS {
+            self.records.pop_front();
+        }
+        self.total_logged = self.total_logged.saturating_add(1);
+        self.records.push_back(PreferenceTraceRecord {
+            id: format!("pref-{now_ms}-{}", self.total_logged),
+            at_ms: now_ms,
+            prompt,
+            response,
+            naturalness_score,
+            reward,
+            kind: kind.into(),
+            correction_note,
+        });
+    }
+}
+
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prosody_and_naturalness_gradients_verified_against_finite_diff() {
+        let pnet = NeuralProsodyNet::init_seeded(42);
+        assert_eq!(pnet.param_count(), PROSODY_PARAM_COUNT);
+        let x = [0.8, 0.3, 0.5, 0.4, 0.2, 0.0, 1.0, 0.9, 0.05, 1.0];
+        let y = [0.7, 0.35, 0.92];
+        let (_, gw1, _, gw2, _) = pnet.loss_and_grads(&x, &y);
+        let h = 1e-5;
+        let (mut p, mut m) = (pnet.clone(), pnet.clone());
+        p.w2[5] += h;
+        m.w2[5] -= h;
+        let num = (p.loss_and_grads(&x, &y).0 - m.loss_and_grads(&x, &y).0) / (2.0 * h);
+        assert!((gw2[5] - num).abs() < 1e-5);
+        let (mut p, mut m) = (pnet.clone(), pnet.clone());
+        p.w1[13] += h;
+        m.w1[13] -= h;
+        let num = (p.loss_and_grads(&x, &y).0 - m.loss_and_grads(&x, &y).0) / (2.0 * h);
+        assert!((gw1[13] - num).abs() < 1e-5);
+
+        let cnet = NeuralNaturalnessCritic::init_seeded(77);
+        assert_eq!(cnet.param_count(), NATURALNESS_PARAM_COUNT);
+        let cx = extract_expression_features("刚查了，机器稳稳的");
+        let (_, cgw1, _, cgw2, _) = cnet.loss_and_grads(&cx, 1.0);
+        let (mut p, mut m) = (cnet.clone(), cnet.clone());
+        p.w2[3] += h;
+        m.w2[3] -= h;
+        let num = (p.loss_and_grads(&cx, 1.0).0 - m.loss_and_grads(&cx, 1.0).0) / (2.0 * h);
+        assert!((cgw2[3] - num).abs() < 1e-5);
+        let (mut p, mut m) = (cnet.clone(), cnet.clone());
+        p.w1[9] += h;
+        m.w1[9] -= h;
+        let num = (p.loss_and_grads(&cx, 1.0).0 - m.loss_and_grads(&cx, 1.0).0) / (2.0 * h);
+        assert!((cgw1[9] - num).abs() < 1e-5);
+    }
+
+    #[test]
+    fn naturalness_critic_distinguishes_human_chat_from_structured_ai_template() {
+        let critic = NeuralNaturalnessCritic::default();
+        let human = critic.score_text("刚扫了一眼，CPU才5%，挺稳的");
+        let ai_report = critic.score_text(
+            "### 健康报告\n1. **CPU**：5%\n2. **内存**：24%\n- 建议保持关注\n如有需要请随时告知！",
+        );
+        assert!(human > 0.75, "human={human}");
+        assert!(ai_report < 0.25, "ai_report={ai_report}");
+
+        let prosody = NeuralProsodyNet::default();
+        let noisy_group = prosody.compute_control(&[0.35, -0.1, 0.2, 0.2, 0.85, 1.0, 0.0, 0.3, 0.5, 0.0]);
+        let direct_tool = prosody.compute_control(&[0.85, 0.2, 0.5, 0.6, 0.1, 0.0, 1.0, 0.95, 0.02, 1.0]);
+        assert!(noisy_group.speak_willingness < 0.35);
+        assert!(direct_tool.speak_willingness > 0.80);
+        assert!(direct_tool.max_tokens > noisy_group.max_tokens);
+    }
+}

@@ -504,7 +504,7 @@ impl NeuralToolRouter {
         }
         let predicted = ToolRouteClass::ALL[best_idx];
         let allow_speculative_prefetch =
-            predicted.is_safe_readonly_prefetch() && best_p >= 0.72;
+            predicted.is_safe_readonly_prefetch() && best_p >= 0.65;
         ToolRoutePrediction {
             predicted,
             tool_name: predicted.as_tool_name().map(ToString::to_string),

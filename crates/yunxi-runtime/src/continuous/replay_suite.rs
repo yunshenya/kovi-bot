@@ -188,6 +188,8 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s50_bi_encoder_open_tool_router_hotswaps_arbitrary_new_tools(),
         s51_language_agnostic_neural_atmosphere_head_without_wordlists(),
         s52_memory_driven_affinity_and_ten_network_sleep_consolidation(),
+        s53_neural_prosody_and_naturalness_control_without_prompt_rules(),
+        s54_dpo_preference_distillation_and_sleep_evolution(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -4069,6 +4071,86 @@ fn s52_memory_driven_affinity_and_ten_network_sleep_consolidation() -> ScenarioR
     }
 }
 
+fn s53_neural_prosody_and_naturalness_control_without_prompt_rules() -> ScenarioResult {
+    use super::neural_expression::{
+        NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic, NeuralProsodyNet, PROSODY_PARAM_COUNT,
+    };
+
+    let prosody = NeuralProsodyNet::default();
+    let noisy_group =
+        prosody.compute_control(&[0.35, -0.1, 0.2, 0.2, 0.85, 1.0, 0.0, 0.3, 0.5, 0.0]);
+    let direct_tool =
+        prosody.compute_control(&[0.85, 0.2, 0.5, 0.6, 0.1, 0.0, 1.0, 0.95, 0.02, 1.0]);
+
+    let nat = NeuralNaturalnessCritic::default();
+    let s_human = nat.score_text("刚查了，CPU 5%，机器挺稳的");
+    let s_template = nat.score_text(
+        "### 总结报告\n1. **CPU**：5%\n2. **磁盘**：41%\n- 建议定期维护\n如果您还有其他问题请随时告诉我！",
+    );
+    let ok = prosody.param_count() == PROSODY_PARAM_COUNT
+        && nat.param_count() == NATURALNESS_PARAM_COUNT
+        && noisy_group.speak_willingness < 0.35
+        && direct_tool.speak_willingness > 0.80
+        && direct_tool.max_tokens > noisy_group.max_tokens
+        && s_human > 0.75
+        && s_template < 0.25;
+    ScenarioResult {
+        id: "S53".into(),
+        title: "零提示词工程：神经表达控制器动态控参 + 神经自然度评判头区分活人与AI模板".into(),
+        passed: ok,
+        detail: format!(
+            "noisy_will={:.2}(tok={}), direct_will={:.2}(tok={}), nat_human={:.2}, nat_ai={:.2}",
+            noisy_group.speak_willingness,
+            noisy_group.max_tokens,
+            direct_tool.speak_willingness,
+            direct_tool.max_tokens,
+            s_human,
+            s_template
+        ),
+    }
+}
+
+fn s54_dpo_preference_distillation_and_sleep_evolution() -> ScenarioResult {
+    use super::sleep_consolidation::{NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite};
+
+    let mut suite = NeuralBrainSuite::new(2026);
+    suite.pref_buffer.record(
+        "服务器稳不稳".into(),
+        "刚查了，挺稳的".into(),
+        0.92,
+        0.5,
+        None,
+        DAYTIME_MS,
+    );
+    suite.pref_buffer.record(
+        "服务器稳不稳".into(),
+        "### 详细分析报告\n1. **CPU**：5%\n2. **内存**：24%\n- 如有需要随时告知！".into(),
+        0.10,
+        -0.8,
+        Some("太像AI客服报告".into()),
+        DAYTIME_MS + 1_000,
+    );
+    let report = suite.run_sleep_consolidation(None, DAYTIME_MS + 5_000);
+    let nat_mod = report
+        .modules
+        .iter()
+        .find(|m| m.module == "neural_naturalness_critic");
+    let ok = suite.status().total_suite_params == NEURAL_SUITE_PARAM_COUNT
+        && suite.pref_buffer.records.len() == 2
+        && nat_mod.is_some_and(|m| m.samples_used == 2);
+    ScenarioResult {
+        id: "S54".into(),
+        title: "SFT/DPO 权重微调样本自动沉淀与睡眠期自然度偏好评判进化".into(),
+        passed: ok,
+        detail: format!(
+            "suite_params={}, dpo_records={}, nat_module={:?}",
+            suite.status().total_suite_params,
+            suite.pref_buffer.records.len(),
+            nat_mod.map(|m| (&m.promoted, &m.note))
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -4084,12 +4166,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fifty_two_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_fifty_four_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 52);
+        assert_eq!(report.total, 54);
         assert_eq!(report.failed, 0);
     }
 
@@ -4306,6 +4388,18 @@ mod tests {
     #[test]
     fn regression_s52_open_router_sleep_consolidation() {
         let s = s52_memory_driven_affinity_and_ten_network_sleep_consolidation();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s53_neural_prosody_and_naturalness_control() {
+        let s = s53_neural_prosody_and_naturalness_control_without_prompt_rules();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s54_dpo_preference_distillation() {
+        let s = s54_dpo_preference_distillation_and_sleep_evolution();
         assert!(s.passed, "{}", s.detail);
     }
 }

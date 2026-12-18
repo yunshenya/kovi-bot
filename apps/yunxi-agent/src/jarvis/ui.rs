@@ -145,7 +145,7 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       <div class="brain-list" id="brainList"></div>
     </div>
     <div class="card">
-      <h2>10 大纯 Rust 神经网络实时仪表盘 &amp; 睡眠巩固</h2>
+      <h2>12 大纯 Rust 神经网络仪表盘（零提示词工程）</h2>
       <div class="kv" id="jepaBox"></div>
       <div id="hopfieldBox" style="margin-top:8px;font-size:11px;color:var(--muted);"></div>
       <div class="row">
@@ -275,15 +275,21 @@ async function refreshAll() {
         ? `${s.last_route_prediction.predicted} (${(s.last_route_prediction.confidence*100).toFixed(0)}%)`
         : '待触发');
   const attnTxt = s.last_set_attention?.focus_actor || '待感知';
+  const prosTxt = s.last_prosody
+    ? `tokens=${s.last_prosody.max_tokens} · temp=${s.last_prosody.temperature.toFixed(2)} · 意愿=${(s.last_prosody.speak_willingness*100).toFixed(0)}%`
+    : '待发声';
+  const natTxt = typeof s.last_naturalness === 'number'
+    ? `${(s.last_naturalness*100).toFixed(0)}% · DPO样本 ${ns.dpo_records_count ?? 0} 条`
+    : `DPO样本 ${ns.dpo_records_count ?? 0} 条`;
   document.getElementById('jepaBox').innerHTML = `
-    <span class="k">总神经网络 / 总参数</span><span>${s.total_neural_networks || 10} 个纯 Rust 网络 / ${(s.total_neural_params || 0).toLocaleString()} 参数</span>
-    <span class="k">社交 INTACT-JEPA</span><span>${s.jepa.param_count} 参数 / v${s.jepa.model_version}</span>
+    <span class="k">总神经网络 / 总参数</span><span>${s.total_neural_networks || 12} 个纯 Rust 网络 / ${(s.total_neural_params || 0).toLocaleString()} 参数</span>
+    <span class="k">神经表达物理控制</span><span>${prosTxt}</span>
+    <span class="k">自然度评判 / 权重沉淀</span><span>${natTxt}</span>
     <span class="k">海马体 Hopfield 记忆</span><span>${ns.hopfield_memories ?? 0} 条 · 召回 ${ns.hopfield_recalls ?? 0} 次 (v${ns.hopfield_version ?? 1})</span>
     <span class="k">多巴胺价值 / 好奇心</span><span>V=${(ns.critic_value ?? 0).toFixed(2)} · 好奇心=${(ns.critic_curiosity ?? 0).toFixed(2)} · 效价=${aff.valence.toFixed(2)}</span>
     <span class="k">Set-Attention 焦点</span><span>${attnTxt}</span>
     <span class="k">双塔开放路由 / 预取</span><span>${routeTxt} · 预取 ${(ns.router_prefetches ?? 0) + (ns.bi_router_prefetches ?? 0)} 次</span>
-    <span class="k">睡眠巩固轮次</span><span>第 ${ns.sleep_cycles ?? 0} 轮</span>
-    <span class="k">Layer 1 闭嘴 / Layer 2 深思</span><span>${s.metrics.glances_ignored} / ${s.metrics.thoughts_run}</span>`;
+    <span class="k">睡眠巩固 / L1闭嘴 / L2</span><span>第 ${ns.sleep_cycles ?? 0} 轮 · ${s.metrics.glances_ignored} / ${s.metrics.thoughts_run}</span>`;
   const hb = document.getElementById('hopfieldBox');
   const hits = s.last_hopfield_recall?.hits || [];
   if (hits.length > 0) {

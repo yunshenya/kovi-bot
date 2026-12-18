@@ -15,6 +15,7 @@ pub mod habit_net;
 pub mod hopfield_memory;
 pub mod jepa;
 pub mod loop_engine;
+pub mod neural_expression;
 pub mod neural_router;
 pub mod open_action_jepa;
 pub mod open_world_brain;
@@ -40,6 +41,11 @@ pub use hopfield_memory::{
     AssociativeTrainingPair, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM, HOPFIELD_LATENT,
     HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights, HopfieldRecallResult,
     MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
+};
+pub use neural_expression::{
+    EXPRESSION_TOTAL_PARAMS, NATURALNESS_IN_DIM, NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic,
+    NeuralProsodyNet, PROSODY_IN_DIM, PROSODY_PARAM_COUNT, PreferenceDistillBuffer,
+    PreferenceTraceRecord, ProsodyControl, extract_expression_features,
 };
 pub use neural_router::{
     ActorAttentionWeight, BI_ENCODER_PARAM_COUNT, BiEncoderDistillSample, BiEncoderRouterWeights,
