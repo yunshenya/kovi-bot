@@ -153,6 +153,11 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       </div>
     </div>
     <div class="card">
+      <h2>云端手脚执行 &amp; Layer 0 高风险审批</h2>
+      <div class="brain-list" id="toolList" style="max-height:170px;"></div>
+      <ul class="list" id="approvalList" style="margin-top:8px;"></ul>
+    </div>
+    <div class="card">
       <h2>宿主机巡检 &amp; 定时提醒</h2>
       <div class="kv" id="hostBox"></div>
       <ul class="list" id="remList"></ul>
@@ -272,8 +277,69 @@ async function refreshAll() {
   reml.innerHTML = '';
   for (const rem of s.reminders) {
     const li = document.createElement('li');
-    li.innerHTML = `<span>${rem.fired ? '[已响] ' : '[待响] '}${rem.title}</span><button class="secondary" onclick="delReminder('${rem.id}')">删</button>`;
+    const sp = document.createElement('span');
+    sp.textContent = (rem.fired ? '[已响] ' : '[待响] ') + rem.title;
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = '删';
+    btn.onclick = () => delReminder(rem.id);
+    li.appendChild(sp);
+    li.appendChild(btn);
     reml.appendChild(li);
+  }
+  const tl = document.getElementById('toolList');
+  tl.innerHTML = '';
+  const recentTools = [...(s.tool_log || [])].reverse().slice(0, 10);
+  if (recentTools.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'color:var(--muted);font-size:12px;';
+    empty.textContent = '芸汐自主查网页、建提醒、记笔记或查服务日志时，动作回执会实时出现在这里。';
+    tl.appendChild(empty);
+  } else {
+    for (const t of recentTools) {
+      const div = document.createElement('div');
+      div.className = 'brain-item';
+      const top = document.createElement('div');
+      top.className = 'top';
+      const left = document.createElement('span');
+      left.className = t.status === 'ok' ? 'tag-silent' : (t.status === 'pending_approval' ? 'tag-warn' : 'tag-speak');
+      left.textContent = `${t.tool} [${t.status}]`;
+      const right = document.createElement('span');
+      right.style.color = 'var(--muted)';
+      right.textContent = `${t.duration_ms}ms`;
+      top.appendChild(left);
+      top.appendChild(right);
+      const body = document.createElement('div');
+      body.style.fontSize = '11px';
+      body.textContent = t.output_summary;
+      div.appendChild(top);
+      div.appendChild(body);
+      tl.appendChild(div);
+    }
+  }
+  const al = document.getElementById('approvalList');
+  al.innerHTML = '';
+  for (const tk of [...(s.approvals || [])].reverse().slice(0, 6)) {
+    const li = document.createElement('li');
+    const sp = document.createElement('span');
+    sp.textContent = `[${tk.status}] ${tk.tool}: ${tk.reason}`;
+    li.appendChild(sp);
+    if (tk.status === 'pending') {
+      const wrap = document.createElement('span');
+      wrap.style.display = 'flex';
+      wrap.style.gap = '4px';
+      const okBtn = document.createElement('button');
+      okBtn.textContent = '批准';
+      okBtn.onclick = () => resolveApproval(tk.id, 'approve');
+      const noBtn = document.createElement('button');
+      noBtn.className = 'secondary';
+      noBtn.textContent = '拒绝';
+      noBtn.onclick = () => resolveApproval(tk.id, 'reject');
+      wrap.appendChild(okBtn);
+      wrap.appendChild(noBtn);
+      li.appendChild(wrap);
+    }
+    al.appendChild(li);
   }
 }
 async function sendRoomMsg(ev) {
@@ -317,6 +383,10 @@ async function addReminder() {
 }
 async function delReminder(id) {
   await fetch('/api/jarvis/reminders/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
+  refreshAll();
+}
+async function resolveApproval(id, action) {
+  await fetch('/api/jarvis/approvals/' + encodeURIComponent(id) + '/' + action, { method: 'POST', headers: headers() });
   refreshAll();
 }
 async function trainJepa() {

@@ -5,6 +5,7 @@ pub mod adapters;
 pub mod llm;
 pub mod sensors;
 pub mod server;
+pub mod tools;
 pub mod ui;
 
 use server::{JarvisConfig, serve_jarvis};

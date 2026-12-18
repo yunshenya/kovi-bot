@@ -35,16 +35,23 @@ use yunxi_runtime::continuous::{
     ExternalAction, HABIT_FEATURE_DIM, HabitAction, HabitFeatures, HabitPolicy,
     InMemoryCognitiveExecutor, IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport,
     IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry,
-    OnlineAdaptationOutcome, OpenWorldBrain, PerceptionEvent, SocialCrowdAnalyzer, WorldTransition,
-    generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
-    train_social_crowd_jepa,
+    OnlineAdaptationOutcome, OpenWorldBrain, PerceptionEvent, SocialCrowdAnalyzer, TriggerReason,
+    WorldTransition, generate_social_crowd_transitions, social_awkward_risk_obs,
+    social_warm_goal_obs, train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
-use super::llm::{LlmConfig, ReplyContext, generate_jarvis_reply};
+use super::llm::{
+    LlmConfig, LlmTurnOutcome, ReplyContext, ToolRoundFeedback, decide_jarvis_turn,
+};
 use super::sensors::{
     HostAlertTracker, HostMetrics, ReminderItem, ReminderStore, SensorThresholds, UrlWatchStatus,
     WorldSignal, collect_host_metrics, encode_world_observation, probe_urls_with_diff,
+};
+use super::tools::{
+    ApprovalStore, NoteStore, ToolCallRequest, ToolExecutionRecord, builtin_tool_specs,
+    is_high_consequence_tool, run_approved_restart_service, run_check_url, run_inspect_service,
+    run_web_search, truncate_chars, validate_public_http_url, validate_systemd_unit,
 };
 use super::ui::JARVIS_INDEX_HTML;
 
@@ -54,6 +61,8 @@ const DEV_ROOM_ID: &str = "room:dev-group";
 const MAX_WORLD_TRANSITIONS: usize = 512;
 const MAX_CHAT_HISTORY: usize = 120;
 const MAX_BRAIN_LOG: usize = 80;
+const MAX_TOOL_LOG: usize = 80;
+const MAX_TOOL_ROUNDS: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct JarvisConfig {
@@ -137,6 +146,9 @@ pub struct JarvisInner {
     pub watch_services: Vec<String>,
     pub url_statuses: BTreeMap<String, UrlWatchStatus>,
     pub reminders: ReminderStore,
+    pub notes: NoteStore,
+    pub approvals: ApprovalStore,
+    pub tool_log: VecDeque<ToolExecutionRecord>,
     pub last_world_obs: Option<[f32; HABIT_FEATURE_DIM]>,
     pub last_jepa_surprise: f64,
     pub last_jepa_familiarity: f64,
@@ -200,6 +212,13 @@ impl JarvisInner {
             self.brain_log.pop_front();
         }
         self.brain_log.push_back(entry);
+    }
+
+    fn record_tool_exec(&mut self, rec: ToolExecutionRecord) {
+        if self.tool_log.len() >= MAX_TOOL_LOG {
+            self.tool_log.pop_front();
+        }
+        self.tool_log.push_back(rec);
     }
 
     fn room_atmosphere(&self, room_id: &str, now_ms: i64) -> CrowdAtmosphere {
@@ -339,6 +358,8 @@ impl JarvisAppState {
 
         let reminders_path = cfg.state_dir.join("reminders.json");
         let reminders = ReminderStore::load_or_default(&reminders_path);
+        let notes = NoteStore::load(&cfg.state_dir.join("notes.json"));
+        let approvals = ApprovalStore::load(&cfg.state_dir.join("approvals.json"));
 
         let llm_cfg = LlmConfig::from_env_or_bot_conf(cfg.config_dir.as_deref());
         let http_client = reqwest::Client::builder()
@@ -361,6 +382,9 @@ impl JarvisAppState {
             watch_services: cfg.watch_services.clone(),
             url_statuses: BTreeMap::new(),
             reminders,
+            notes,
+            approvals,
+            tool_log: VecDeque::new(),
             last_world_obs: None,
             last_jepa_surprise: 0.0,
             last_jepa_familiarity: 1.0,
@@ -421,6 +445,318 @@ impl JarvisAppState {
         }
         let rem_path = self.state_dir.join("reminders.json");
         let _ = guard.reminders.save(&rem_path);
+        let _ = guard.notes.save(&self.state_dir.join("notes.json"));
+        let _ = guard.approvals.save(&self.state_dir.join("approvals.json"));
+    }
+
+    /// 执行单个云端工具调用（Layer 0 高后果硬门禁 + 低后果真实执行 + 实时 SSE 广播）。
+    pub async fn execute_tool_call(
+        &self,
+        call: &ToolCallRequest,
+        room_id: &str,
+    ) -> ToolExecutionRecord {
+        let started = std::time::Instant::now();
+        let now_ms = now_epoch_ms();
+        let tool = call.tool.trim().to_string();
+        let args_summary = truncate_chars(&call.args.to_string(), 140);
+
+        // Layer 0 高后果安全门禁：永不越权自动执行高风险外部动作，必须先建审批工单等主人确认。
+        if is_high_consequence_tool(&tool) {
+            let (status, output_summary) = match tool.as_str() {
+                "restart_service" => {
+                    let unit_raw = call
+                        .args
+                        .get("unit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("kovi-bot.service");
+                    let reason = call
+                        .args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("芸汐建议重启该服务")
+                        .to_string();
+                    match validate_systemd_unit(unit_raw) {
+                        Ok(unit) => {
+                            let ticket = {
+                                let mut guard = self.inner.lock().await;
+                                let t = guard.approvals.create(
+                                    tool.clone(),
+                                    json!({ "unit": unit }),
+                                    reason,
+                                    now_ms,
+                                );
+                                let _ = guard
+                                    .approvals
+                                    .save(&self.state_dir.join("approvals.json"));
+                                t
+                            };
+                            self.emit_sse(&SseEventPayload {
+                                kind: "approval".into(),
+                                room_id: room_id.to_string(),
+                                sender_name: "Layer0审批门禁".into(),
+                                layer: "Layer0ApprovalGate".into(),
+                                signal_kind: ticket.id.clone(),
+                                text: format!(
+                                    "高后果动作 `{}` 已拦截为待审批工单 {}（目标={}，理由={}）",
+                                    ticket.tool, ticket.id, unit_raw, ticket.reason
+                                ),
+                                at_ms: now_ms,
+                            });
+                            (
+                                "pending_approval".to_string(),
+                                format!(
+                                    "已按 Layer 0 安全规则拦截，生成待审批工单 {}（重启 {}），等待主人确认",
+                                    ticket.id, unit_raw
+                                ),
+                            )
+                        }
+                        Err(e) => ("error".to_string(), format!("参数校验失败: {e}")),
+                    }
+                }
+                _ => (
+                    "pending_approval".to_string(),
+                    "高后果工具已拦截待审批".into(),
+                ),
+            };
+            let rec = ToolExecutionRecord {
+                id: format!("tool-{now_ms}"),
+                at_ms: now_ms,
+                tool,
+                args_summary,
+                status,
+                output_summary,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            let mut guard = self.inner.lock().await;
+            guard.record_tool_exec(rec.clone());
+            return rec;
+        }
+
+        let (status, output_summary): (&str, String) = match tool.as_str() {
+            "create_reminder" => {
+                let title = call
+                    .args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("自主安排的定时提醒")
+                    .to_string();
+                let in_seconds = call
+                    .args
+                    .get("in_seconds")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        call.args
+                            .get("in_minutes")
+                            .and_then(Value::as_i64)
+                            .map(|m| m * 60)
+                    })
+                    .unwrap_or(300)
+                    .clamp(3, 86_400 * 30);
+                let due_at_ms = now_ms + in_seconds * 1_000;
+                let item = {
+                    let mut guard = self.inner.lock().await;
+                    let item = guard.reminders.add(title.clone(), due_at_ms, now_ms);
+                    let _ = guard.reminders.save(&self.state_dir.join("reminders.json"));
+                    item
+                };
+                (
+                    "ok",
+                    format!(
+                        "已真实创建定时提醒 {}：「{}」（{} 秒后自动唤醒执行）",
+                        item.id, item.title, in_seconds
+                    ),
+                )
+            }
+            "list_reminders" => {
+                let guard = self.inner.lock().await;
+                if guard.reminders.items.is_empty() {
+                    ("ok", "当前没有任何提醒".into())
+                } else {
+                    let lines: Vec<String> = guard
+                        .reminders
+                        .items
+                        .iter()
+                        .map(|r| {
+                            let remain = ((r.due_at_ms - now_ms) / 1000).max(0);
+                            format!(
+                                "{} [{}] {}（{}）",
+                                r.id,
+                                if r.fired { "已触发" } else { "待触发" },
+                                r.title,
+                                if r.fired {
+                                    "完成".into()
+                                } else {
+                                    format!("约{remain}秒后")
+                                }
+                            )
+                        })
+                        .collect();
+                    ("ok", lines.join("；"))
+                }
+            }
+            "delete_reminder" => {
+                let id = call
+                    .args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let removed = {
+                    let mut guard = self.inner.lock().await;
+                    let ok = guard.reminders.remove(id);
+                    if ok {
+                        let _ = guard.reminders.save(&self.state_dir.join("reminders.json"));
+                    }
+                    ok
+                };
+                if removed {
+                    ("ok", format!("已删除提醒 {id}"))
+                } else {
+                    ("error", format!("未找到提醒 ID `{id}`"))
+                }
+            }
+            "search_web" => {
+                let query = call
+                    .args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let limit = call
+                    .args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4) as usize;
+                match run_web_search(&self.http_client, query, limit).await {
+                    Ok(txt) => ("ok", txt),
+                    Err(e) => ("error", e),
+                }
+            }
+            "check_url" => {
+                let url = call
+                    .args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                match run_check_url(&self.http_client, url).await {
+                    Ok(v) => ("ok", v.to_string()),
+                    Err(e) => ("error", e),
+                }
+            }
+            "add_url_watch" => {
+                let raw_url = call
+                    .args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                match validate_public_http_url(raw_url) {
+                    Ok(url) => {
+                        let url_s = url.to_string();
+                        let mut guard = self.inner.lock().await;
+                        if !guard.watch_urls.contains(&url_s) {
+                            guard.watch_urls.push(url_s.clone());
+                        }
+                        ("ok", format!("已将 {url_s} 加入后台持续健康监控清单"))
+                    }
+                    Err(e) => ("error", e),
+                }
+            }
+            "inspect_host" => {
+                let watch_services = {
+                    let guard = self.inner.lock().await;
+                    guard.watch_services.clone()
+                };
+                let host = collect_host_metrics(&watch_services, now_ms).await;
+                let summary = {
+                    let mut guard = self.inner.lock().await;
+                    guard.host_metrics = host.clone();
+                    format!(
+                        "即时体检：{}｜服务={:?}",
+                        format_world_brief(&guard),
+                        host.services
+                    )
+                };
+                ("ok", summary)
+            }
+            "inspect_service" => {
+                let unit = call
+                    .args
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("kovi-bot.service");
+                let lines = call
+                    .args
+                    .get("lines")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8) as usize;
+                match run_inspect_service(unit, lines).await {
+                    Ok(txt) => ("ok", txt),
+                    Err(e) => ("error", e),
+                }
+            }
+            "save_note" => {
+                let key = call
+                    .args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("general")
+                    .to_string();
+                let content = call
+                    .args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if content.is_empty() {
+                    ("error", "笔记内容不能为空".into())
+                } else {
+                    let mut guard = self.inner.lock().await;
+                    let note = guard.notes.upsert(key, content, now_ms);
+                    let _ = guard.notes.save(&self.state_dir.join("notes.json"));
+                    (
+                        "ok",
+                        format!("已保存工作笔记 [{}]：{}", note.key, truncate_chars(&note.content, 100)),
+                    )
+                }
+            }
+            "read_notes" => {
+                let guard = self.inner.lock().await;
+                ("ok", guard.notes.format_summary())
+            }
+            other => ("error", format!("未知内置工具 `{other}`")),
+        };
+
+        let rec = ToolExecutionRecord {
+            id: format!("tool-{now_ms}-{}", started.elapsed().subsec_micros()),
+            at_ms: now_ms,
+            tool: tool.clone(),
+            args_summary,
+            status: status.into(),
+            output_summary: truncate_chars(&output_summary, 900),
+            duration_ms: started.elapsed().as_millis() as u64,
+        };
+        {
+            let mut guard = self.inner.lock().await;
+            guard.record_tool_exec(rec.clone());
+        }
+        self.emit_sse(&SseEventPayload {
+            kind: "tool".into(),
+            room_id: room_id.to_string(),
+            sender_name: "芸汐动手".into(),
+            layer: "CloudToolExecutor".into(),
+            signal_kind: format!("{} ({})", rec.tool, rec.status),
+            text: truncate_chars(&rec.output_summary, 180),
+            at_ms: now_ms,
+        });
+        rec
     }
 
     fn emit_sse(&self, payload: &SseEventPayload) {
@@ -537,19 +873,104 @@ impl JarvisAppState {
         for prep in prepared {
             let space_kind = prep.space.kind;
             let room_id_str = prep.space_id.0.clone();
-            let plan = generate_jarvis_reply(
-                &self.http_client,
-                &self.llm_cfg,
-                &ReplyContext {
-                    space_id: &prep.space_id,
-                    space_kind,
-                    card: &prep.card,
-                    reason: &prep.trigger,
-                    world_brief: &world_brief,
-                    user_or_event_text: latest_text,
+            let allow_tools = space_kind == SpaceKind::DirectMessage
+                || matches!(
+                    prep.trigger,
+                    TriggerReason::Reflex(_) | TriggerReason::GoalDue(_)
+                );
+            let mut cur_world_brief = world_brief.clone();
+            let mut cur_notes_brief = {
+                let guard = self.inner.lock().await;
+                guard.notes.format_summary()
+            };
+            let mut rounds: Vec<ToolRoundFeedback> = Vec::new();
+            let mut final_plan = None;
+
+            for _round in 0..MAX_TOOL_ROUNDS {
+                let outcome = decide_jarvis_turn(
+                    &self.http_client,
+                    &self.llm_cfg,
+                    &ReplyContext {
+                        space_id: &prep.space_id,
+                        space_kind,
+                        card: &prep.card,
+                        reason: &prep.trigger,
+                        world_brief: &cur_world_brief,
+                        notes_brief: &cur_notes_brief,
+                        user_or_event_text: latest_text,
+                        allow_tools,
+                    },
+                    &rounds,
+                )
+                .await;
+
+                match outcome {
+                    LlmTurnOutcome::Final(plan) => {
+                        final_plan = Some(plan);
+                        break;
+                    }
+                    LlmTurnOutcome::CallTools { calls, why } => {
+                        let mut call_names = Vec::new();
+                        let mut result_lines = Vec::new();
+                        for call in calls.iter().take(3) {
+                            call_names.push(format!("{}({})", call.tool, truncate_chars(&call.args.to_string(), 64)));
+                            let rec = self.execute_tool_call(call, &room_id_str).await;
+                            result_lines.push(format!(
+                                "- {} [{}]: {}",
+                                rec.tool, rec.status, rec.output_summary
+                            ));
+                        }
+                        {
+                            let guard = self.inner.lock().await;
+                            cur_world_brief = format_world_brief(&guard);
+                            cur_notes_brief = guard.notes.format_summary();
+                        }
+                        rounds.push(ToolRoundFeedback {
+                            why,
+                            calls_summary: call_names.join(", "),
+                            results_summary: result_lines.join("\n"),
+                        });
+                    }
+                }
+            }
+
+            let plan = match final_plan {
+                Some(p) => p,
+                None => match decide_jarvis_turn(
+                    &self.http_client,
+                    &self.llm_cfg,
+                    &ReplyContext {
+                        space_id: &prep.space_id,
+                        space_kind,
+                        card: &prep.card,
+                        reason: &prep.trigger,
+                        world_brief: &cur_world_brief,
+                        notes_brief: &cur_notes_brief,
+                        user_or_event_text: latest_text,
+                        allow_tools: false,
+                    },
+                    &rounds,
+                )
+                .await
+                {
+                    LlmTurnOutcome::Final(p) => p,
+                    LlmTurnOutcome::CallTools { .. } => super::llm::generate_jarvis_reply(
+                        &self.http_client,
+                        &self.llm_cfg,
+                        &ReplyContext {
+                            space_id: &prep.space_id,
+                            space_kind,
+                            card: &prep.card,
+                            reason: &prep.trigger,
+                            world_brief: &cur_world_brief,
+                            notes_brief: &cur_notes_brief,
+                            user_or_event_text: latest_text,
+                            allow_tools: false,
+                        },
+                    )
+                    .await,
                 },
-            )
-            .await;
+            };
 
             let commit_now = now_epoch_ms().max(now_ms);
             let (committed, stale_dropped) = {
@@ -939,8 +1360,20 @@ pub fn build_router(state: JarvisAppState) -> Router {
             post(api_brain_register_affordance),
         )
         .route("/api/jarvis/brain/observe", post(api_brain_observe))
+        .route("/api/jarvis/brain/act", post(api_brain_act))
         .route("/api/jarvis/brain/feedback", post(api_brain_feedback))
         .route("/api/jarvis/brain/adapt", post(api_brain_adapt))
+        .route("/api/jarvis/tools", get(api_list_tools))
+        .route("/api/jarvis/notes", get(api_list_notes))
+        .route("/api/jarvis/approvals", get(api_list_approvals))
+        .route(
+            "/api/jarvis/approvals/{id}/approve",
+            post(api_approve_ticket),
+        )
+        .route(
+            "/api/jarvis/approvals/{id}/reject",
+            post(api_reject_ticket),
+        )
         .route(
             "/api/jarvis/reminders",
             get(api_list_reminders).post(api_add_reminder),
@@ -1115,6 +1548,10 @@ async fn api_status(
             "last_report": guard.last_jepa_report,
         },
         "open_world_brain": guard.open_brain.status(),
+        "tools_count": builtin_tool_specs().len(),
+        "tool_log": guard.tool_log,
+        "notes": guard.notes.notes.values().collect::<Vec<_>>(),
+        "approvals": guard.approvals.tickets,
         "history": guard.history,
     })))
 }
@@ -1492,6 +1929,247 @@ async fn api_brain_adapt(
     Ok(Json(outcome))
 }
 
+#[derive(Deserialize)]
+struct OpenActRequest {
+    observation: OpenObservation,
+    requested_affordance_id: Option<String>,
+    #[serde(default)]
+    action_args: Value,
+}
+
+/// 开放世界端到端「感知 → 连续动作 JEPA 决策 → 云端执行器真实派发 → 结果自动回灌 JEPA」闭环。
+async fn api_brain_act(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenActRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let cmd = {
+        let mut guard = state.inner.lock().await;
+        guard
+            .open_brain
+            .perceive_and_decide(&req.observation, req.requested_affordance_id.as_deref())
+    };
+
+    let signal_summary = req
+        .observation
+        .signals
+        .last()
+        .and_then(|s| s.summary.clone())
+        .unwrap_or_default();
+
+    let builtin_call: Option<ToolCallRequest> = match cmd.affordance_id.as_str() {
+        "search_web" => {
+            let query = req
+                .action_args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| signal_summary.clone());
+            Some(ToolCallRequest {
+                tool: "search_web".into(),
+                args: json!({ "query": query, "limit": 4 }),
+            })
+        }
+        "inspect_system" | "inspect_host" => Some(ToolCallRequest {
+            tool: "inspect_host".into(),
+            args: json!({}),
+        }),
+        "recall_memory" | "read_notes" => Some(ToolCallRequest {
+            tool: "read_notes".into(),
+            args: json!({}),
+        }),
+        "check_url" | "create_reminder" | "save_note" | "inspect_service" | "restart_service" => {
+            Some(ToolCallRequest {
+                tool: cmd.affordance_id.clone(),
+                args: req.action_args.clone(),
+            })
+        }
+        _ => None,
+    };
+
+    if let Some(call) = builtin_call {
+        let exec_rec = state.execute_tool_call(&call, &cmd.environment_id).await;
+        let feedback = match exec_rec.status.as_str() {
+            "ok" => OutcomeFeedback::PositiveEngagement,
+            "pending_approval" => OutcomeFeedback::NeutralContinuation,
+            _ => OutcomeFeedback::NegativeOrInterrupted,
+        };
+        let mut next_obs = req.observation.clone();
+        next_obs.at_ms = now_epoch_ms().max(req.observation.at_ms + 500);
+        next_obs.novelty_hint = (req.observation.novelty_hint * 0.4).clamp(0.0, 1.0);
+        let feedback_recorded = {
+            let mut guard = state.inner.lock().await;
+            guard.open_brain.observe_outcome(&next_obs, feedback)
+        };
+        return Ok(Json(json!({
+            "ok": true,
+            "dispatched_to": "cloud_builtin_executor",
+            "command": cmd,
+            "execution": exec_rec,
+            "feedback_recorded": feedback_recorded,
+        })));
+    }
+
+    let dispatched_to = if matches!(
+        cmd.affordance_id.as_str(),
+        "stay_silent" | "idle_listen" | "wait_and_listen" | "keep_observing"
+    ) {
+        "no_op_hold"
+    } else {
+        "external_embodiment"
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "dispatched_to": dispatched_to,
+        "command": cmd,
+        "execution": null,
+        "feedback_recorded": false,
+    })))
+}
+
+async fn api_list_tools(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    Ok(Json(json!({
+        "tools": builtin_tool_specs(),
+        "recent_executions": guard.tool_log,
+    })))
+}
+
+async fn api_list_notes(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    Ok(Json(json!({
+        "notes": guard.notes.notes.values().collect::<Vec<_>>(),
+    })))
+}
+
+async fn api_list_approvals(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    Ok(Json(json!({
+        "tickets": guard.approvals.tickets,
+    })))
+}
+
+async fn api_approve_ticket(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
+    let (tool, args, allowed_units) = {
+        let guard = state.inner.lock().await;
+        let Some(t) = guard.approvals.tickets.iter().find(|t| t.id == id) else {
+            return Err((StatusCode::NOT_FOUND, format!("未找到审批工单 `{id}`")));
+        };
+        if t.status != "pending" {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("工单 `{id}` 状态已是 `{}`，不可重复审批", t.status),
+            ));
+        }
+        (t.tool.clone(), t.args.clone(), guard.watch_services.clone())
+    };
+
+    let exec_res = match tool.as_str() {
+        "restart_service" => {
+            let unit = args
+                .get("unit")
+                .and_then(Value::as_str)
+                .unwrap_or("kovi-bot.service");
+            run_approved_restart_service(unit, &allowed_units).await
+        }
+        other => Err(format!("暂不支持自动执行审批工具 `{other}`")),
+    };
+
+    let now_ms = now_epoch_ms();
+    let updated = {
+        let mut guard = state.inner.lock().await;
+        let ticket = guard
+            .approvals
+            .tickets
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "ticket vanished".to_string()))?;
+        ticket.resolved_at_ms = Some(now_ms);
+        match &exec_res {
+            Ok(msg) => {
+                ticket.status = "executed".into();
+                ticket.execution_result = Some(msg.clone());
+            }
+            Err(err) => {
+                ticket.status = "failed".into();
+                ticket.execution_result = Some(err.clone());
+            }
+        }
+        let cloned = ticket.clone();
+        let _ = guard.approvals.save(&state.state_dir.join("approvals.json"));
+        cloned
+    };
+
+    state.emit_sse(&SseEventPayload {
+        kind: "approval".into(),
+        room_id: CONSOLE_SPACE_ID.into(),
+        sender_name: "审批执行".into(),
+        layer: "Layer0ApprovalGate".into(),
+        signal_kind: format!("{} ({})", updated.id, updated.status),
+        text: updated
+            .execution_result
+            .clone()
+            .unwrap_or_else(|| "已处理".into()),
+        at_ms: now_ms,
+    });
+
+    Ok(Json(json!({
+        "ok": exec_res.is_ok(),
+        "ticket": updated,
+    })))
+}
+
+async fn api_reject_ticket(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
+    let now_ms = now_epoch_ms();
+    let updated = {
+        let mut guard = state.inner.lock().await;
+        let Some(ticket) = guard.approvals.tickets.iter_mut().find(|t| t.id == id) else {
+            return Err((StatusCode::NOT_FOUND, format!("未找到审批工单 `{id}`")));
+        };
+        if ticket.status != "pending" {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("工单 `{id}` 状态已是 `{}`", ticket.status),
+            ));
+        }
+        ticket.status = "rejected".into();
+        ticket.resolved_at_ms = Some(now_ms);
+        ticket.execution_result = Some("主人已拒绝执行".into());
+        let cloned = ticket.clone();
+        let _ = guard.approvals.save(&state.state_dir.join("approvals.json"));
+        cloned
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "ticket": updated,
+    })))
+}
+
 struct MpscSseStream {
     rx: mpsc::Receiver<String>,
 }
@@ -1586,6 +2264,10 @@ async fn api_chat(
         });
     }
 
+    let tool_log_before = {
+        let guard = state.inner.lock().await;
+        guard.tool_log.len()
+    };
     let entries = state
         .step_continuous_loop(now_ms + 600, &text, Some(CONSOLE_SPACE_ID))
         .await;
@@ -1595,14 +2277,17 @@ async fn api_chat(
             ExternalAction::Say { text, .. } => Some(text.clone()),
             _ => None,
         });
-    {
+    let recent_tools: Vec<ToolExecutionRecord> = {
         let guard = state.inner.lock().await;
         state.persist_snapshot_and_reminders(&guard, now_epoch_ms());
-    }
+        let skip = tool_log_before.min(guard.tool_log.len());
+        guard.tool_log.iter().skip(skip).cloned().collect()
+    };
     Ok(Json(json!({
         "ok": true,
         "reply": reply,
         "traces": entries.len(),
+        "tool_calls": recent_tools,
     })))
 }
 
@@ -2203,6 +2888,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dim_cmd.affordance_id, "dim_ambient_lights");
+
+        // 10. WP-M 云端手脚自主执行闭环：私聊让芸汐建提醒 + 记笔记 + 触发高后果重启审批门禁
+        let tools_res: Value = client
+            .get(format!("{base}/api/jarvis/tools"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(tools_res["tools"].as_array().unwrap().len() >= 10);
+
+        let act_chat: Value = client
+            .post(format!("{base}/api/jarvis/chat"))
+            .bearer_auth(token)
+            .json(&json!({
+                "text": "帮我建一个10分钟后提醒我喝水，顺便记住我喜欢喝温水，还有帮我重启一下 kovi-bot"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(act_chat["ok"], true);
+        let calls = act_chat["tool_calls"].as_array().unwrap();
+        assert!(calls.iter().any(|c| c["tool"] == "create_reminder" && c["status"] == "ok"));
+        assert!(calls.iter().any(|c| c["tool"] == "save_note" && c["status"] == "ok"));
+        assert!(calls.iter().any(|c| c["tool"] == "restart_service" && c["status"] == "pending_approval"));
+
+        // 验证提醒与笔记真正写入了持久状态
+        let rems_after: Vec<ReminderItem> = client
+            .get(format!("{base}/api/jarvis/reminders"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(rems_after.iter().any(|r| r.title.contains("喝水")));
+
+        let notes_after: Value = client
+            .get(format!("{base}/api/jarvis/notes"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!notes_after["notes"].as_array().unwrap().is_empty());
+
+        // 验证高风险审批工单被 Layer 0 拦截且支持主人拒绝
+        let approvals: Value = client
+            .get(format!("{base}/api/jarvis/approvals"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket_id = approvals["tickets"][0]["id"].as_str().unwrap().to_string();
+        let rej: Value = client
+            .post(format!("{base}/api/jarvis/approvals/{ticket_id}/reject"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rej["ticket"]["status"], "rejected");
+
+        // 11. WP-M 开放世界脑 -> 云端内置执行器自动派发 + 反馈回灌闭环
+        let _ = client
+            .post(format!("{base}/api/jarvis/brain/affordances"))
+            .bearer_auth(token)
+            .json(&json!({
+                "id": "inspect_host",
+                "action_class": "recall_or_inspect",
+                "label": "宿主机即时体检",
+                "consequence": "low",
+                "reversible": true,
+                "requires_owner_approval": false,
+                "max_per_hour": 60,
+                "profile": [0.0, 0.0, 0.98, 0.0, 0.0, 0.30, 1.0, 0.05]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let act_out: Value = client
+            .post(format!("{base}/api/jarvis/brain/act"))
+            .bearer_auth(token)
+            .json(&json!({
+                "observation": {
+                    "environment_id": "env:living_room",
+                    "at_ms": now_epoch_ms() + 4000,
+                    "signals": [{
+                        "actor_id": "owner:desk",
+                        "actor_label": "主人",
+                        "modality": "system_telemetry",
+                        "directed_at_self": 0.45,
+                        "directed_at_other": null,
+                        "intensity": 0.40,
+                        "salience": 0.85,
+                        "is_self": false,
+                        "closed_loop": false,
+                        "summary": "查询服务器负载与健康状态",
+                        "at_ms": now_epoch_ms() + 4000
+                    }],
+                    "ambient_activity": 0.25,
+                    "actor_count": 2,
+                    "novelty_hint": 0.15,
+                    "self_energy": 0.9,
+                    "urgent_stimulus": false,
+                    "safety_stop": false,
+                    "custom_channels": [["information_gap", 0.95]]
+                },
+                "action_args": {}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(act_out["ok"], true);
+        assert_eq!(act_out["dispatched_to"], "cloud_builtin_executor");
+        assert_eq!(act_out["execution"]["status"], "ok");
+        assert_eq!(act_out["feedback_recorded"], true);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
