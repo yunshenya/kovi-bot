@@ -61,8 +61,8 @@ fn loop_benchmark_runs_cleanly_in_standalone_process() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["total"], 29);
-    assert_eq!(report["passed"], 29);
+    assert_eq!(report["total"], 32);
+    assert_eq!(report["passed"], 32);
     assert_eq!(report["failed"], 0);
 }
 
@@ -113,4 +113,26 @@ fn loop_train_habit_promotes_neural_net_in_standalone_process() {
     assert!(report["param_count"].as_u64().unwrap_or(0) >= 2_500);
     assert!(report["relative_brier_gain"].as_f64().unwrap_or(0.0) >= 0.05);
     assert!(report["inference_p99_us"].as_u64().unwrap_or(9_999) < 2_000);
+}
+
+#[test]
+fn loop_train_jepa_runs_cleanly_in_standalone_process() {
+    let output = Command::new(env!("CARGO_BIN_EXE_yunxi-agent"))
+        .env_clear()
+        .args(["loop", "--train-jepa"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["architecture"], "intact-jepa-search-free-v1");
+    assert_eq!(report["param_count"], 4134);
+    assert!(report["val_direct_intent_accuracy"].as_f64().unwrap_or(0.0) >= 0.85);
+    assert!(report["val_goal_direct_accuracy"].as_f64().unwrap_or(0.0) >= 0.80);
+    assert!(report["latent_min_std"].as_f64().unwrap_or(0.0) >= 0.35);
+    assert!(report["surprise_separation_ratio"].as_f64().unwrap_or(0.0) >= 2.0);
+    assert!(report["direct_inference_p99_us"].as_u64().unwrap_or(9_999) < 1_000);
 }

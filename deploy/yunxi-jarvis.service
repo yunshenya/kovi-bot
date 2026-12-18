@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# 芸汐无 QQ 独立服务器贾维斯常驻服务模板（基于 INTACT-JEPA + 连续感知行动环 + Web/SSE 控制台）
+# 用法：按实际目录调整 WorkingDirectory 与 ExecStart 后拷贝至 /etc/systemd/system/yunxi-jarvis.service
+#       sudo systemctl daemon-reload && sudo systemctl enable --now yunxi-jarvis.service
+
+[Unit]
+Description=Yunxi Jarvis Headless Autonomous Agent (QQ-free + INTACT-JEPA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/kovi-bot/current
+EnvironmentFile=-/home/ubuntu/kovi-bot/shared/kovi-bot.env
+ExecStart=/home/ubuntu/kovi-bot/current/yunxi-agent jarvis \
+  --bind 127.0.0.1:7098 \
+  --state-dir /home/ubuntu/kovi-bot/shared/runtime/jarvis \
+  --config-dir /home/ubuntu/kovi-bot/shared \
+  --poll-secs 15 \
+  --watch-service kovi-bot.service
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

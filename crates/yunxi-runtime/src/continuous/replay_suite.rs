@@ -31,6 +31,10 @@ use super::habit_net::{
     HybridHabitPolicy, NeuralHabitNet, PromotionGateConfig, PromotionVerdict,
     generate_habit_distillation_dataset,
 };
+use super::jepa::{
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaTrainConfig, IntactJepaTrainer,
+    JEPA_PARAM_COUNT, JepaError, generate_jarvis_world_transitions, jarvis_healthy_goal_obs,
+};
 use super::loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, MultiStepThinker,
     ScriptedThinker, Thinker,
@@ -152,6 +156,9 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s27_distillation_promotion_gate_hotswap_and_rollback(),
         s28_negative_feedback_reshapes_neural_habit_policy(),
         s29_causal_self_attention_disambiguates_identical_bag_different_order(),
+        s30_intact_jepa_search_free_training_anticollapse_and_fail_closed(),
+        s31_intact_jepa_surprise_anomaly_and_layer0_unoverridable(),
+        s32_jarvis_headless_server_sensors_and_open_loop_reminders(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -2412,6 +2419,224 @@ fn s29_causal_self_attention_disambiguates_identical_bag_different_order() -> Sc
     }
 }
 
+fn s30_intact_jepa_search_free_training_anticollapse_and_fail_closed() -> ScenarioResult {
+    let transitions = generate_jarvis_world_transitions(240, 2026_1218);
+    let (model, report) = IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
+
+    let param_ok =
+        report.param_count == JEPA_PARAM_COUNT && model.param_count() == JEPA_PARAM_COUNT;
+    let anti_collapse_ok = report.latent_min_std >= 0.35 && report.latent_mean_std >= 0.55;
+    let direct_acc_ok =
+        report.val_direct_intent_accuracy >= 0.85 && report.val_goal_direct_accuracy >= 0.80;
+    let speed_ok = report.direct_inference_p99_us < 1_000;
+
+    // 校验和篡改 + NaN 注入必须 fail-closed 拒载。
+    let mut tampered = model.weights().clone();
+    tampered.i_w1[0] += 0.25;
+    let tamper_rejected = matches!(
+        IntactJepaModel::from_weights(tampered),
+        Err(JepaError::ChecksumMismatch { .. })
+    );
+
+    let mut nan_w = model.weights().clone();
+    nan_w.e_w1[0] = f64::NAN;
+    nan_w.seal_checksum();
+    let nan_rejected = matches!(
+        IntactJepaModel::from_weights(nan_w),
+        Err(JepaError::NonFiniteValue)
+    );
+
+    let ok = param_ok
+        && anti_collapse_ok
+        && direct_acc_ok
+        && speed_ok
+        && tamper_rejected
+        && nan_rejected;
+    ScenarioResult {
+        id: "S30".into(),
+        title: "纯 Rust INTACT-JEPA 零搜索意图→动作训练、VICReg 防坍缩与篡改/NaN 拒载".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, min_std={:.2}, direct_acc={:.2}, goal_acc={:.2}, p99_us={}, tamper_rej={tamper_rejected}, nan_rej={nan_rejected}",
+            report.param_count,
+            report.latent_min_std,
+            report.val_direct_intent_accuracy,
+            report.val_goal_direct_accuracy,
+            report.direct_inference_p99_us
+        ),
+    }
+}
+
+fn s31_intact_jepa_surprise_anomaly_and_layer0_unoverridable() -> ScenarioResult {
+    let transitions = generate_jarvis_world_transitions(240, 2026_1218);
+    let (model, report) = IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
+
+    let surprise_sep_ok = report.surprise_separation_ratio >= 2.0
+        && report.anomaly_surprise_mean > report.normal_surprise_mean;
+    let fam_normal = model.familiarity_from_surprise(report.normal_surprise_mean);
+    let fam_anomaly = model.familiarity_from_surprise(report.anomaly_surprise_mean * 3.0);
+    let familiarity_drop_ok = fam_normal > 0.70 && fam_anomaly < 0.40 && fam_normal > fam_anomaly;
+
+    // 接入 ContinuousAgent 后，Layer 0 紧急停止与主人直呼绝对不可被 JEPA Layer 1 覆盖。
+    let policy = IntactJepaHabitPolicy::new(model, &jarvis_healthy_goal_obs()).expect("valid goal");
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent =
+        ContinuousAgent::with_habit(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg, policy);
+    let jarvis_space = Space {
+        id: SpaceId("space:jarvis:console".into()),
+        kind: SpaceKind::DirectMessage,
+        platform: PlatformKind::Workshop,
+        external_key: "jarvis:console".into(),
+        member_count: None,
+        quiet_hours: None,
+    };
+    agent.register_space(jarvis_space.clone());
+    let owner = Principal {
+        id: PrincipalId("p:owner".into()),
+        role: PrincipalRole::Owner,
+        callable_name: "主人".into(),
+        bindings: vec![AccountBinding {
+            platform: PlatformKind::Workshop,
+            external_id: "owner:web".into(),
+            binding_version: 1,
+            verified: true,
+            revoked_at: None,
+        }],
+    };
+    let mut thinker = ScriptedThinker::new(vec![ThoughtProposal {
+        internal: vec![],
+        external: ExternalAction::Say {
+            space_id: jarvis_space.id.clone(),
+            text: "收到，系统运行正常".into(),
+            reply_to: None,
+        },
+    }]);
+
+    // 1. 主人发消息 → Layer 0 反射必达 Layer 2。
+    agent.observe(PerceptionEvent::Message {
+        space_id: jarvis_space.id.clone(),
+        principal: owner.clone(),
+        text: "汇报服务器状态".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let e_owner = agent.advance_to(DAYTIME_MS + 600, &mut thinker);
+    let owner_reflex_ok = e_owner.len() == 1
+        && matches!(
+            e_owner[0].outcome.accepted_external,
+            ExternalAction::Say { .. }
+        );
+
+    // 2. 紧急停止 → Layer 0 立刻熔断，不走模型也不走 JEPA。
+    agent.observe(PerceptionEvent::EmergencyStop {
+        reason: "暂停播报".into(),
+        occurred_at_ms: DAYTIME_MS + 5_000,
+    });
+    let _ = owner;
+    let thoughts_before = agent.metrics.thoughts_run;
+    let e_stop = agent.advance_to(DAYTIME_MS + 6_000, &mut thinker);
+    let stop_unoverridable = e_stop.is_empty() && agent.metrics.thoughts_run == thoughts_before;
+
+    let ok = surprise_sep_ok && familiarity_drop_ok && owner_reflex_ok && stop_unoverridable;
+    ScenarioResult {
+        id: "S31".into(),
+        title: "INTACT-JEPA 潜空间预测意外度识别异常 + 接入连续环且 Layer 0 不可覆盖".into(),
+        passed: ok,
+        detail: format!(
+            "sep={:.2}x, fam_norm={fam_normal:.2}, fam_anom={fam_anomaly:.2}, owner_reflex={owner_reflex_ok}, stop_ok={stop_unoverridable}",
+            report.surprise_separation_ratio
+        ),
+    }
+}
+
+fn s32_jarvis_headless_server_sensors_and_open_loop_reminders() -> ScenarioResult {
+    // 脱离 QQ：仅使用 Workshop/LocalCli 空间，验证世界状态变化、定时提醒与跨重启快照无缝运转。
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let console = Space {
+        id: SpaceId("space:jarvis:console".into()),
+        kind: SpaceKind::DirectMessage,
+        platform: PlatformKind::Workshop,
+        external_key: "jarvis:console".into(),
+        member_count: None,
+        quiet_hours: None,
+    };
+    agent.register_space(console.clone());
+
+    let mut thinker = ScriptedThinker::new(vec![
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: console.id.clone(),
+                text: "告警：检测到目标站点 502 超时，已记录并持续观察。".into(),
+                reply_to: None,
+            },
+        },
+        ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: console.id.clone(),
+                text: "提醒时间到：该核对服务器备份了。".into(),
+                reply_to: None,
+            },
+        },
+    ]);
+
+    // 1. 常态无异常心跳期间不刷屏（0 次思考）。
+    let quiet_ticks = agent.advance_to(DAYTIME_MS + 60_000, &mut thinker);
+    let quiet_ok = quiet_ticks.is_empty() && agent.metrics.thoughts_run == 0;
+
+    // 2. 传感器检测到 URL 异常，通过 GoalDue 在完全无聊天消息的情况下自主唤醒汇报。
+    agent.observe(PerceptionEvent::GoalDue {
+        space_id: console.id.clone(),
+        goal_summary: "URL 探活告警：https://example.internal 返回 502".into(),
+        occurred_at_ms: DAYTIME_MS + 120_000,
+    });
+    let alert_entries = agent.advance_to(DAYTIME_MS + 125_000, &mut thinker);
+    let alert_sent = alert_entries.len() == 1
+        && matches!(
+            &alert_entries[0].outcome.accepted_external,
+            ExternalAction::Say { text, .. } if text.contains("502")
+        );
+
+    // 3. 导出快照并模拟服务重启恢复，再触发定时提醒，验证无 QQ 状态连续不丢。
+    let snap = agent.export_snapshot(DAYTIME_MS + 130_000);
+    let mut restarted = ContinuousAgent::new(
+        AgentId("agent:yunxi".into()),
+        1,
+        DAYTIME_MS + 135_000,
+        ContinuousConfig::default(),
+    );
+    restarted.register_space(console.clone());
+    let restore_ok = restarted.restore_snapshot(snap).is_ok();
+
+    restarted.observe(PerceptionEvent::GoalDue {
+        space_id: console.id.clone(),
+        goal_summary: "主人定时提醒：核对服务器每日备份".into(),
+        occurred_at_ms: DAYTIME_MS + 200_000,
+    });
+    let rem_entries = restarted.advance_to(DAYTIME_MS + 205_000, &mut thinker);
+    let reminder_sent = rem_entries.len() == 1
+        && matches!(
+            &rem_entries[0].outcome.accepted_external,
+            ExternalAction::Say { text, .. } if text.contains("备份")
+        );
+
+    let ok = quiet_ok && alert_sent && restore_ok && reminder_sent;
+    ScenarioResult {
+        id: "S32".into(),
+        title: "无 QQ 服务器贾维斯闭环：常态静默 + 传感器故障/定时提醒自主唤醒 + 重启恢复".into(),
+        passed: ok,
+        detail: format!(
+            "quiet={quiet_ok}, alert={alert_sent}, restore={restore_ok}, reminder={reminder_sent}"
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -2427,12 +2652,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_twenty_nine_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_thirty_two_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 29);
+        assert_eq!(report.total, 32);
         assert_eq!(report.failed, 0);
     }
 
@@ -2511,6 +2736,24 @@ mod tests {
     #[test]
     fn regression_s29_causal_self_attention_order_disambiguation() {
         let s = s29_causal_self_attention_disambiguates_identical_bag_different_order();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s30_intact_jepa_search_free_training_and_anticollapse() {
+        let s = s30_intact_jepa_search_free_training_anticollapse_and_fail_closed();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s31_intact_jepa_surprise_and_layer0_guard() {
+        let s = s31_intact_jepa_surprise_anomaly_and_layer0_unoverridable();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s32_jarvis_headless_sensors_and_reminders() {
+        let s = s32_jarvis_headless_server_sensors_and_open_loop_reminders();
         assert!(s.passed, "{}", s.detail);
     }
 }

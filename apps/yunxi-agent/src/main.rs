@@ -2,6 +2,7 @@ mod controls;
 mod episode;
 mod evaluate;
 mod inference;
+mod jarvis;
 mod shadow;
 mod store;
 mod study;
@@ -25,7 +26,8 @@ yunxi-agent lab --evaluate [--seed N] [--trials N] [--export NAME]
 yunxi-agent study schema
 yunxi-agent study data [--seed N] [--blocks 1..256] --export NAME
 yunxi-agent study shadow [--seed N] [--blocks 1..256] [--off T02|T21|T27|all] [--export NAME] [--candidate-sha256 HEX < models.json]
-yunxi-agent loop --benchmark | --shadow | --train-habit
+yunxi-agent loop --benchmark | --shadow | --train-habit | --train-jepa
+yunxi-agent jarvis [--bind 127.0.0.1:7098] [--state-dir ./runtime/jarvis] [--poll-secs 15] [--watch-url URL]... [--watch-service UNIT]... [--token TOKEN]
 SLOT / NAME: ASCII letters, digits, '_' and '-' under target/yunxi-lab.
 Live commands on stdin: status, pause, resume, cancel, quit.";
 
@@ -211,10 +213,14 @@ async fn run(mut opt: Options) -> Result<Value> {
     Ok(report)
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> Result<()> {
-    if env::args().len() == 1 || env::args().any(|a| a == "--help") {
+    if env::args().len() == 1 || (env::args().nth(1).as_deref() == Some("--help")) {
         println!("{HELP}");
+        return Ok(());
+    }
+    if env::args().nth(1).as_deref() == Some("jarvis") {
+        jarvis::run_cli(env::args().skip(2)).await?;
         return Ok(());
     }
     let value = if env::args().nth(1).as_deref() == Some("study") {
@@ -239,6 +245,10 @@ async fn main() -> Result<()> {
             }
             (Some("--train-habit"), None) => {
                 let report = yunxi_runtime::continuous::run_habit_training_pipeline();
+                serde_json::to_value(report)?
+            }
+            (Some("--train-jepa"), None) => {
+                let report = yunxi_runtime::continuous::run_intact_jepa_benchmark();
                 serde_json::to_value(report)?
             }
             _ => return Err(HELP.into()),

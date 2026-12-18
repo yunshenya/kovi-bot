@@ -11,6 +11,7 @@
 pub mod action;
 pub mod habit;
 pub mod habit_net;
+pub mod jepa;
 pub mod loop_engine;
 pub mod replay_suite;
 pub mod scheduler;
@@ -38,6 +39,13 @@ pub use habit_net::{
     HabitTrainOutcome, HabitTrainingCliReport, HybridHabitPolicy, NUM_HEADS, NeuralHabitNet,
     PromotionGateConfig, PromotionVerdict, generate_habit_distillation_dataset,
     run_habit_training_pipeline, sinusoidal_pe, target_from_sample,
+};
+pub use jepa::{
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
+    IntactJepaTrainer, IntactJepaWeights, JEPA_ENC_HIDDEN, JEPA_INTENT_HIDDEN, JEPA_INTENT_IN,
+    JEPA_LATENT_DIM, JEPA_PARAM_COUNT, JEPA_PRED_HIDDEN, JEPA_PRED_IN, JEPA_SCHEMA_VERSION,
+    JepaError, WorldTransition, generate_jarvis_world_transitions, jarvis_healthy_goal_obs,
+    run_intact_jepa_benchmark,
 };
 pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,

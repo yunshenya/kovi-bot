@@ -459,6 +459,68 @@ async fn main() {
     info!("Kovi Bot 插件已就绪");
 }
 
+/// 脱离 QQ / OneBot 的无头服务器运行模式（由 `kovi-bot --headless` 或 `KOVI_NO_QQ=1` 触发）。
+///
+/// 不连接 NapCat/OneBot，也不依赖 Kovi 聊天适配器，直接拉起宿主工具、数据库、Redis 与
+/// 管理后台（含全部 `/api/yunxi/*` 控制台与数据接口），写入 readiness 标记并常驻等待退出信号。
+pub fn run_headless() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("创建 headless Tokio 运行时失败");
+    rt.block_on(async {
+        boot_plugin_logging();
+        crate::host::search::install();
+        crate::host::mc::install();
+        crate::host::douyin_spark::install();
+        crate::host::threat_intel::install();
+        crate::host::blog::install();
+        clear_ready_marker();
+
+        eprintln!("[kovi-bot] 无头模式（headless / KOVI_NO_QQ）启动中：跳过 QQ/OneBot 网关");
+        for attempt in 1..=DATABASE_INIT_MAX_ATTEMPTS {
+            match yunxi::database::initialize().await {
+                Ok(_) => break,
+                Err(error) if attempt == DATABASE_INIT_MAX_ATTEMPTS => {
+                    eprintln!(
+                        "[kovi-bot] PostgreSQL 连续 {} 次初始化失败（无头模式降级继续提供管理台）: {}",
+                        DATABASE_INIT_MAX_ATTEMPTS, error
+                    );
+                    break;
+                }
+                Err(error) => {
+                    let delay_secs = (1_u64 << (attempt - 1).min(5)).min(30);
+                    eprintln!(
+                        "[kovi-bot] PostgreSQL 初始化失败（第 {}/{} 次），{} 秒后重试: {}",
+                        attempt, DATABASE_INIT_MAX_ATTEMPTS, delay_secs, error
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                }
+            }
+        }
+        if yunxi::database::pool_ref().is_some()
+            && let Err(error) = yunxi::initialize_database().await
+        {
+            eprintln!("[kovi-bot] Yunxi identity mapping 初始化告警: {error}");
+        }
+
+        redis_store::initialize().await;
+        if let Err(error) = redis_store::check_readiness().await {
+            eprintln!("[kovi-bot] Redis 未就绪，短期运行态使用进程内兜底: {error}");
+        }
+
+        // bot = None：管理后台所有非 QQ 接口、模型配置、影子/习惯网接口均可独立使用。
+        admin::spawn(&config::get().admin().clone(), None);
+        if let Err(error) = write_ready_marker() {
+            panic!("headless 初始化完成但无法写入 readiness 标记: {error}");
+        }
+        eprintln!("[kovi-bot] 无头模式已就绪（管理后台与数据面独立运行中，按 Ctrl-C 退出）");
+
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("[kovi-bot] 无头模式收到退出信号，正常停止");
+    });
+}
+
 fn ready_file_path() -> Option<PathBuf> {
     std::env::var_os("KOVI_READY_FILE")
         .filter(|value| !value.is_empty())

@@ -10,11 +10,30 @@ const ENDPOINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ENDPOINT_MAX_BACKOFF_SECS: u64 = 30;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let no_qq_env = std::env::var("KOVI_NO_QQ").ok();
+    if should_run_headless(&args, no_qq_env.as_deref()) {
+        model::run_headless();
+        return;
+    }
     let endpoint = validate_access_token();
     if let Some((host, port)) = endpoint {
         wait_for_onebot_endpoint(&host, port);
     }
     build_bot!(model).run();
+}
+
+/// 判断是否应脱离 QQ/OneBot 以无头服务器模式启动（`--headless` / `--no-qq` 或 `KOVI_NO_QQ=1/true`）。
+fn should_run_headless(args: &[String], no_qq_env: Option<&str>) -> bool {
+    let flag = args
+        .iter()
+        .skip(1)
+        .any(|a| a == "--headless" || a == "--no-qq");
+    let env_on = no_qq_env.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+    });
+    flag || env_on
 }
 
 /// 启动前验证 OneBot 访问令牌，防止使用危险的占位值。
@@ -208,5 +227,19 @@ mod tests {
         .expect("合法 TOML");
         let server = value.get("server").expect("server 段");
         assert_eq!(server_endpoint(server), None);
+    }
+
+    #[test]
+    fn headless_mode_triggers_on_flag_or_env_only() {
+        let bin = vec!["kovi-bot".to_string()];
+        assert!(!should_run_headless(&bin, None));
+        assert!(!should_run_headless(&bin, Some("0")));
+        assert!(!should_run_headless(&bin, Some("false")));
+        assert!(should_run_headless(&bin, Some("1")));
+        assert!(should_run_headless(&bin, Some("TRUE")));
+        let with_flag = vec!["kovi-bot".to_string(), "--headless".to_string()];
+        assert!(should_run_headless(&with_flag, None));
+        let with_no_qq = vec!["kovi-bot".to_string(), "--no-qq".to_string()];
+        assert!(should_run_headless(&with_no_qq, Some("0")));
     }
 }

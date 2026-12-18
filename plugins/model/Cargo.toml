@@ -35,7 +35,7 @@ yunxi-core.workspace = true
 yunxi-runtime = { version = "0.1.0", path = "../../crates/yunxi-runtime" }
 axum = "0.8"
 toml_edit = "0.23"
-tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-thread", "signal"] }
 tracing.workspace = true
 
 [dev-dependencies]

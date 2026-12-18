@@ -1,11 +1,11 @@
 # 芸汐独立智能体实施台账
 
-> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H 全部离线与架构交付，全套本地 CI 验证就绪
+> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I 全部交付（含无 QQ 服务器贾维斯常驻服务与纯 Rust INTACT-JEPA 世界模型），全套本地 CI 验证就绪
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 全部离线与只读旁路交付（WP-E/D/0/A/B/F/C 基线 + WP-G 三层决策仲裁 + WP-H 纯 Rust 2,582 参数习惯网训练门禁 + 生产 `plugins/model` 默认关闭的只读连续环影子旁路与管理端训练/回滚接口）。
-- **下一个决定**：① 由你按需部署并通过 `POST /api/yunxi/shadow/consent` 逐群开启 1–2 个测试群的只读影子旁路采集真实自蒸馏样本；② 样本达标后调用 `POST /api/yunxi/shadow/train` 验过门禁，再另行批准 WP-C 停机切换窗口。
+- **当前位置**：已完成 v2.1 全部离线架构与无 QQ 服务器运行形态交付（WP-E/D/0/A/B/F/C 基线 + WP-G 三层决策仲裁 + WP-H 纯 Rust 2,630 参数因果多头自注意力习惯网 + WP-I 纯 Rust 4,134 参数 INTACT-JEPA 世界模型 + 独立 `yunxi-agent jarvis` 常驻服务与 `kovi-bot --headless` 无 QQ 模式）。
+- **下一个决定**：① 由你确认后部署 `yunxi-agent jarvis`（参考 `deploy/yunxi-jarvis.service`）及/或切换 `kovi-bot` 到 `KOVI_NO_QQ=1` 无头模式，通过浏览器直接访问 Jarvis Web/SSE 控制台；② 持续接入更多真实服务器传感器与定时任务，由 INTACT-JEPA 在线自监督演化。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
 ### 历史归档索引（原样拆分，未改写）
@@ -48,3 +48,12 @@
   - **2,630 参数因果多头自注意力网络 + OOD 熟悉度**（`yunxi-runtime::continuous::habit_net`）：`TURN_TOKEN_DIM=12 -> d_model=16` 投影 + 正弦位置编码（§3.5）+ 4 头因果缩放点积自注意力（§3.2，`d_k=4`）+ 残差与 LayerNorm + 逐位置 FFN（`16->32->16` SiLU，§3.3）+ 全局 16 维融合头 + 训练集拟合 OOD 半径 + 验证集温度校准 + FNV-1a 校验和/NaN fail-closed；
   - **完整解析反向传播与门禁**（`HabitDistillTrainer`、`HybridHabitPolicy`）：有限差分逐层梯度核验误差 `< 1e-5`（覆盖 Q/K/V/O、LN1/LN2、FFN、Head）、Warmup + Cosine 调度（§5.3）、Label Smoothing（§5.4）、AdamW（`β2=0.98`）、`ToldTooNoisy`/`OwnerCorrected` 负反馈目标纠偏、时间顺序 75/25 留出切分与 Brier ≥ 5% 晋升门禁；
   - **实测与验收**：`yunxi-agent loop --benchmark` 扩至 29/29 全绿（含 `S29` 同袋特征不同轮次顺序区分）；生产只读影子旁路 `plugins/model/src/yunxi/continuous_shadow.rs` 同步记录逐轮脱敏 `turn_sequence`（默认关闭、锁外挂 `surf_entry.rs`）；累计 16 处单点变异（含 M15 因果遮罩、M16 跨轮注意力去位置编码退化）与全套本地 CI + release 全绿。
+
+## v2.1 · WP-I 无 QQ 服务器贾维斯常驻模式与纯 Rust INTACT-JEPA 世界模型（2026-12-18）
+
+- **改变了哪个决定**：彻底解除对 QQ/OneBot 网关的硬依赖，让芸汐作为服务器常驻个人助理（Jarvis）独立运行；并参考 `arXiv:2607.26056`（INTACT-JEPA）在纯 Rust 中实现零搜索潜空间世界模型，以共享同构意图→动作算子消除部署期搜索税，以前向潜空间预测意外度驱动异常感知。
+- **核心交付**：
+  - **纯 Rust 4,134 参数 INTACT-JEPA**（`yunxi-runtime::continuous::jepa`）：在线编码器 `E_psi` + EMA 目标编码器 + 前向残差预测器 `P_phi(z_t, a_t)` + 共享同构意图逆算子 `I_theta([z_t || z_target || (z_target - z_t)])` + VICReg 方差/协方差防坍缩与全量解析反向传播（有限差分误差 `< 1e-5`）+ 冻结编码器前向预测器精调 + `IntactJepaHabitPolicy` 无缝接入连续环与 `yunxi-agent loop --train-jepa`；
+  - **独立无 QQ 常驻服务 `yunxi-agent jarvis`**（`apps/yunxi-agent/src/jarvis/`）：内置三大 diff-only 世界传感器（宿主机 CPU/内存/磁盘与 systemd 服务健康、HTTP/URL 探活、持久化定时提醒 `GoalDue`）、OpenAI 兼容 LLM 适配（自动只读复用 `bot.conf.toml` 的 `[server_config]` 并带离线兜底）、Token 鉴权 Axum HTTP + SSE 嵌入式单文件 Web 控制台、实时 INTACT-JEPA 意外度采样/在线重训与 `SIGTERM` 原子快照落盘，附带 `deploy/yunxi-jarvis.service` 模板；
+  - **`kovi-bot` 无头模式**：`src/main.rs` 支持 `--headless` / `--no-qq` / `KOVI_NO_QQ=1`，跳过 OneBot 等待并调用 `model::run_headless()` 独立启动数据面与管理后台（`admin::spawn(..., None)`）；
+  - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 32/32 全绿（新增 `S30`–`S32`），`jarvis` 端到端 HTTP/SSE/提醒/JEPA/快照测试全绿，新增 M17–M19 单点变异验证与全套本地 CI + release 构建全绿。
