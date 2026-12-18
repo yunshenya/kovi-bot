@@ -7,4 +7,4 @@ publish = false
 
 [dependencies]
 serde.workspace = true
-yunxi-contracts = { path = "../yunxi-contracts" }
+yunxi-contracts = { version = "0.1.0", path = "../yunxi-contracts" }

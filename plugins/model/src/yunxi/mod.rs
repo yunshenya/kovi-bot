@@ -6,6 +6,7 @@
 pub(crate) mod asset_files;
 pub(crate) mod asset_store;
 pub(crate) mod cadence_recorder;
+pub(crate) mod continuous_shadow;
 pub(crate) mod corpus_export;
 pub(crate) mod database;
 pub(crate) mod dialogue_store;

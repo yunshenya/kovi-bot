@@ -513,6 +513,45 @@ async fn cadence_set_consent(
     }))
 }
 
+/// WP-G / WP-H 只读连续环影子运行报告（默认关闭，不含正文与原始用户 ID）。
+async fn shadow_report() -> Json<crate::yunxi::continuous_shadow::ContinuousShadowReport> {
+    Json(crate::yunxi::continuous_shadow::global_report())
+}
+
+/// WP-G / WP-H 显式逐空间影子观测与真实自蒸馏许可开关（默认关闭）。
+async fn shadow_set_consent(
+    Json(consent): Json<crate::yunxi::continuous_shadow::ShadowConsent>,
+) -> Json<Value> {
+    let enabled = consent.enabled;
+    let allowed: Vec<String> = consent.allowed_spaces.iter().cloned().collect();
+    crate::yunxi::continuous_shadow::set_global_consent(consent);
+    Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "allowed_spaces": allowed,
+        "report": crate::yunxi::continuous_shadow::global_report(),
+    }))
+}
+
+/// WP-H 用已采真实自蒸馏样本训练纯 Rust 2,582 参数习惯网（仅过门禁才热切换）。
+async fn shadow_train(
+    Json(req): Json<crate::yunxi::continuous_shadow::ShadowTrainRequest>,
+) -> Json<crate::yunxi::continuous_shadow::ShadowTrainResponse> {
+    Json(crate::yunxi::continuous_shadow::train_global_habit(&req))
+}
+
+/// WP-H 零停机一键回滚影子习惯网回 Phase 1 规则基线。
+async fn shadow_rollback() -> Json<crate::yunxi::continuous_shadow::ContinuousShadowReport> {
+    Json(crate::yunxi::continuous_shadow::rollback_global_habit())
+}
+
+/// WP-G 主人通过后台下发即时纠正，立刻令指定空间自主习惯与程序性缓存失效。
+async fn shadow_owner_correction(
+    Json(req): Json<crate::yunxi::continuous_shadow::ShadowCorrectionRequest>,
+) -> Json<crate::yunxi::continuous_shadow::ContinuousShadowReport> {
+    Json(crate::yunxi::continuous_shadow::apply_global_owner_correction(req))
+}
+
 /// 组装路由。
 pub(crate) fn router(state: Arc<AdminState>) -> Router {
     let protected = Router::new()
@@ -524,6 +563,14 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/surf/state", get(surf_api::state))
         .route("/api/yunxi/cadence", get(cadence_report))
         .route("/api/yunxi/cadence/consent", post(cadence_set_consent))
+        .route("/api/yunxi/shadow", get(shadow_report))
+        .route("/api/yunxi/shadow/consent", post(shadow_set_consent))
+        .route("/api/yunxi/shadow/train", post(shadow_train))
+        .route("/api/yunxi/shadow/rollback", post(shadow_rollback))
+        .route(
+            "/api/yunxi/shadow/owner-correction",
+            post(shadow_owner_correction),
+        )
         .route("/api/access", get(access_api::list).post(access_api::add))
         .route(
             "/api/access/{kind}/{id}",

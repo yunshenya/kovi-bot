@@ -4,8 +4,8 @@
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 全部 9 项交付（WP-E/D/0/A/B/F/C 首批基线 + WP-G 三层决策仲裁与程序性缓存/动态失效/自蒸馏 + WP-H 纯 Rust 2,582 参数 CPU 习惯网、AdamW 自蒸馏训练器与“赢过规则才接管”热插拔门禁）。
-- **下一个决定**：① 将连续环与真实 LLM/记忆适配器接入只读 QQ 影子旁路，在用户确认的 1–2 个测试群采集真实自蒸馏样本；② 用真实样本跑通 `HabitDistillTrainer` 过线门禁后，再由用户单独批准 WP-C 停机切换窗口。
+- **当前位置**：已完成 v2.1 全部离线与只读旁路交付（WP-E/D/0/A/B/F/C 基线 + WP-G 三层决策仲裁 + WP-H 纯 Rust 2,582 参数习惯网训练门禁 + 生产 `plugins/model` 默认关闭的只读连续环影子旁路与管理端训练/回滚接口）。
+- **下一个决定**：① 由你按需部署并通过 `POST /api/yunxi/shadow/consent` 逐群开启 1–2 个测试群的只读影子旁路采集真实自蒸馏样本；② 样本达标后调用 `POST /api/yunxi/shadow/train` 验过门禁，再另行批准 WP-C 停机切换窗口。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
 ### 历史归档索引（原样拆分，未改写）
@@ -47,4 +47,4 @@
 - **核心交付**：
   - **2,582 参数 CPU MLP + OOD 熟悉度**（`yunxi-runtime::continuous::habit_net`）：`16→48→32→6`（SiLU）+ 仅在训练集拟合的标准化与 90 分位 OOD 半径 + 验证集温度校准 + FNV-1a 校验和与 NaN/Inf fail-closed 拒载；
   - **自蒸馏训练器与门禁**（`HabitDistillTrainer`、`HybridHabitPolicy`）：支持 `ToldTooNoisy`/`OwnerCorrected`/`ReceiptFailed` 负反馈目标纠偏、时间顺序 75/25 留出切分、AdamW 训练，以及“验证样本 ≥ 20 + Brier 相对改善 ≥ 5% + NLL 更低 + 关键漏答不恶化”硬门禁与 `RuleOnly / AssistUncertainOnly / NeuralPrimary` 热插拔回滚；
-  - **实测与验收**：`yunxi-agent loop --train-habit` 实测留出 Brier 从 0.3907 降至 < 1e-5、准确率 0.80→1.00、CPU 推理 P99 亚毫秒级；`yunxi-agent loop --benchmark` 扩至 28/28 全绿，新增 3 处单点变异（M10 校验和 fail-closed、M11 Brier 晋升门槛、M12 被嫌吵负反馈纠偏）全部改错即红、还原即绿。
+  - **实测与验收**：`yunxi-agent loop --train-habit` 实测留出 Brier 从 0.3907 降至 < 1e-5、准确率 0.80→1.00、CPU 推理 P99 8 μs；`yunxi-agent loop --benchmark` 28/28 全绿；新增生产只读影子旁路 `plugins/model/src/yunxi/continuous_shadow.rs`（默认关闭、锁外挂 `surf_entry.rs`、零额外 LLM 开销借旧 Surf 真实回合回流自蒸馏标签、管理端 `/api/yunxi/shadow{,/consent,/train,/rollback,/owner-correction}`），5 处单点变异（M10–M14）与全套本地 CI 全绿。

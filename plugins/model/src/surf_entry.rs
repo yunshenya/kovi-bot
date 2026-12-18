@@ -302,6 +302,12 @@ async fn ingest(bot: &Arc<RuntimeBot>, mut msg: InboundMessage, voice: bool) {
         member_count,
         now_ms(),
     );
+    crate::yunxi::continuous_shadow::observe_inbound(
+        msg,
+        owner_qq.as_deref(),
+        member_count,
+        now_ms(),
+    );
 
     let mut slot = session_slot().lock().await;
     if !surf_tick_open() {
@@ -775,6 +781,8 @@ async fn drive_chain(
         };
         // 工具读请求可能多次让出会话。保留该批次端口，图片额度与已读结果都不能重置。
         let mut port = KoviPort::new(Arc::clone(&bot)).for_tools();
+        let mut turn_delivered_speech = false;
+        let mut turn_used_external_tool = false;
         let finished = loop {
             match prep {
                 surf::agent::TurnPrep::Done(report) => {
@@ -784,6 +792,12 @@ async fn drive_chain(
                         report.steps,
                         report.held,
                         report.stopped.clone().unwrap_or_else(|| "none".into())
+                    );
+                    crate::yunxi::continuous_shadow::observe_legacy_turn_outcome(
+                        &report.key,
+                        turn_delivered_speech,
+                        turn_used_external_tool,
+                        now_ms(),
                     );
                     break report;
                 }
@@ -827,6 +841,7 @@ async fn drive_chain(
                 }
                 surf::agent::TurnPrep::Deliver { pending, live } => {
                     // 打字睡眠与 OneBot 文本投递全程在全局会话锁外执行，不阻塞其他群的入站与思考。
+                    turn_delivered_speech = true;
                     let receipt = pending.execute(&mut port).await;
                     let mut slot = session_slot().lock().await;
                     let session = slot.as_mut()?;
@@ -859,6 +874,7 @@ async fn drive_chain(
                 }
                 surf::agent::TurnPrep::ExternalTool { task, live } => {
                     // 工坊轮询、搜索抓取、威胁情报与 MC sidecar 调用全程在全局会话锁外执行。
+                    turn_used_external_tool = true;
                     let result = task.execute().await;
                     let mut slot = session_slot().lock().await;
                     let session = slot.as_mut()?;

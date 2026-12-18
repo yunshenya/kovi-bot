@@ -1604,6 +1604,7 @@ dependencies = [
  "uuid",
  "yunxi-contracts",
  "yunxi-core",
+ "yunxi-runtime",
 ]
 
 [[package]]
