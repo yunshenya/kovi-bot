@@ -386,10 +386,16 @@ fn infer_offline_tool_calls(text: &str) -> Vec<ToolCallRequest> {
 }
 
 fn parse_llm_turn_json(raw: &str, space_id: &SpaceId, allow_tools: bool) -> Option<LlmTurnOutcome> {
-    let cleaned = extract_json_object_or_raw(raw);
-    if allow_tools && let Ok(v) = serde_json::from_str::<Value>(cleaned) {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    if let Some(v) = extract_first_json_value(cleaned) {
         let action = v.get("action").and_then(Value::as_str).unwrap_or("");
-        if action == "tool" || action == "tools" || action == "call_tool" {
+        if allow_tools && matches!(action, "tool" | "tools" | "call_tool") {
             let why = v
                 .get("why")
                 .and_then(Value::as_str)
@@ -415,23 +421,99 @@ fn parse_llm_turn_json(raw: &str, space_id: &SpaceId, allow_tools: bool) -> Opti
                 return Some(LlmTurnOutcome::CallTools { calls, why });
             }
         }
+        if let Some(plan) = parse_social_value(&v, space_id) {
+            return Some(LlmTurnOutcome::Final(plan));
+        }
+    }
+
+    // 兜底安全护栏：绝不把原始 tool JSON 文本直接当成聊天消息说出来。
+    if cleaned.contains("\"action\"") && cleaned.contains("\"tool\"") {
+        return None;
     }
     parse_llm_social_json(cleaned, space_id).map(LlmTurnOutcome::Final)
 }
 
-fn extract_json_object_or_raw(raw: &str) -> &str {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && end > start
-    {
-        &trimmed[start..=end]
-    } else {
-        trimmed
+/// 流式提取第一个完整合法的 JSON 对象（自动免疫大模型输出多余末尾 `}` 或连续输出两行 JSON 的情况）。
+fn extract_first_json_value(raw: &str) -> Option<Value> {
+    let mut search = raw;
+    while let Some(pos) = search.find('{') {
+        let candidate = &search[pos..];
+        let mut stream = serde_json::Deserializer::from_str(candidate).into_iter::<Value>();
+        if let Some(Ok(val)) = stream.next()
+            && val.is_object()
+        {
+            return Some(val);
+        }
+        search = &candidate[1..];
+    }
+    None
+}
+
+fn parse_social_value(v: &Value, space_id: &SpaceId) -> Option<SocialReplyPlan> {
+    let action = v.get("action").and_then(Value::as_str).unwrap_or("say");
+    let why = v
+        .get("why")
+        .and_then(Value::as_str)
+        .unwrap_or("Layer 2 社交判断")
+        .to_string();
+    match action {
+        "silent" => Some(SocialReplyPlan {
+            proposal: ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Silent,
+            },
+            extra_bubbles: vec![],
+            rationale: format!("Layer 2 决定闭嘴：{why}"),
+        }),
+        "react" => {
+            let emoji = v
+                .get("emoji")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("👏")
+                .to_string();
+            Some(SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::React {
+                        space_id: space_id.clone(),
+                        kind: ReactKind::Sticker,
+                        detail: emoji,
+                    },
+                },
+                extra_bubbles: vec![],
+                rationale: format!("Layer 2 轻点表情：{why}"),
+            })
+        }
+        "say" => {
+            let bubbles: Vec<String> = v
+                .get("bubbles")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(2)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (first, rest) = bubbles.split_first()?;
+            Some(SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Say {
+                        space_id: space_id.clone(),
+                        text: first.clone(),
+                        reply_to: None,
+                    },
+                },
+                extra_bubbles: rest.to_vec(),
+                rationale: format!("Layer 2 短句接话：{why}"),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -444,77 +526,10 @@ fn parse_llm_social_json(raw: &str, space_id: &SpaceId) -> Option<SocialReplyPla
         .trim_end_matches("```")
         .trim();
 
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(cleaned) {
-        let action = v
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("say");
-        let why = v
-            .get("why")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Layer 2 社交判断")
-            .to_string();
-        match action {
-            "silent" => {
-                return Some(SocialReplyPlan {
-                    proposal: ThoughtProposal {
-                        internal: vec![],
-                        external: ExternalAction::Silent,
-                    },
-                    extra_bubbles: vec![],
-                    rationale: format!("Layer 2 决定闭嘴：{why}"),
-                });
-            }
-            "react" => {
-                let emoji = v
-                    .get("emoji")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("👏")
-                    .to_string();
-                return Some(SocialReplyPlan {
-                    proposal: ThoughtProposal {
-                        internal: vec![],
-                        external: ExternalAction::React {
-                            space_id: space_id.clone(),
-                            kind: ReactKind::Sticker,
-                            detail: emoji,
-                        },
-                    },
-                    extra_bubbles: vec![],
-                    rationale: format!("Layer 2 轻点表情：{why}"),
-                });
-            }
-            _ => {
-                let bubbles: Vec<String> = v
-                    .get("bubbles")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .take(2)
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some((first, rest)) = bubbles.split_first() {
-                    return Some(SocialReplyPlan {
-                        proposal: ThoughtProposal {
-                            internal: vec![],
-                            external: ExternalAction::Say {
-                                space_id: space_id.clone(),
-                                text: first.clone(),
-                                reply_to: None,
-                            },
-                        },
-                        extra_bubbles: rest.to_vec(),
-                        rationale: format!("Layer 2 短句接话：{why}"),
-                    });
-                }
-            }
-        }
+    if let Some(v) = extract_first_json_value(cleaned)
+        && let Some(plan) = parse_social_value(&v, space_id)
+    {
+        return Some(plan);
     }
 
     // 非 JSON 纯文本降级：截短并拆成自然气泡
@@ -659,5 +674,35 @@ fn offline_human_like_reply(
         },
         extra_bubbles: vec![],
         rationale: "离线活人短句兜底（配好 API Key 即走主模型）".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_json_parser_handles_extra_brace_and_multiline_json() {
+        let sid = SpaceId("space:jarvis:console".into());
+        // 实测复现 Case 1：模型末尾多打了一个 `}`
+        let raw_extra_brace = r#"{"action":"tool","calls":[{"tool":"save_note","args":{"key":"rust_note","content":"内存安全"}}],"why":"记笔记"}}"#;
+        match parse_llm_turn_json(raw_extra_brace, &sid, true) {
+            Some(LlmTurnOutcome::CallTools { calls, .. }) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].tool, "save_note");
+            }
+            other => panic!("expected CallTools for extra brace, got {other:?}"),
+        }
+
+        // 实测复现 Case 2：模型连续输出了两行 JSON（先 tool 后 say）
+        let raw_two_lines = "{\"action\":\"tool\",\"calls\":[{\"tool\":\"inspect_host\",\"args\":{}},{\"tool\":\"create_reminder\",\"args\":{\"title\":\"喝水\",\"in_seconds\":600}}],\"why\":\"办事\"}\n{\"action\":\"say\",\"bubbles\":[\"马上办\"],\"why\":\"补充\"}";
+        match parse_llm_turn_json(raw_two_lines, &sid, true) {
+            Some(LlmTurnOutcome::CallTools { calls, .. }) => {
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0].tool, "inspect_host");
+                assert_eq!(calls[1].tool, "create_reminder");
+            }
+            other => panic!("expected CallTools for multiline json, got {other:?}"),
+        }
     }
 }
