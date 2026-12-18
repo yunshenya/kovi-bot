@@ -345,10 +345,39 @@ impl SemanticRuleGlance {
 
     pub fn is_low_value_filler(text: &str) -> bool {
         let t = text.trim();
-        matches!(
+        if t.is_empty() {
+            return true;
+        }
+        if matches!(
             t,
-            "哈哈" | "哈哈哈" | "6" | "666" | "嗯" | "哦" | "ok" | "OK" | "好" | "行" | "草"
-        )
+            "哈哈"
+                | "哈哈哈"
+                | "哈哈哈哈"
+                | "6"
+                | "666"
+                | "6666"
+                | "嗯"
+                | "嗯嗯"
+                | "哦"
+                | "ok"
+                | "OK"
+                | "好"
+                | "行"
+                | "草"
+                | "确实"
+                | "确实+1"
+                | "+1"
+                | "笑死"
+                | "绷不住了"
+                | "离谱"
+        ) {
+            return true;
+        }
+        // 纯由「哈/6/w/！/!/+1」组成的短水群起哄词（例如“哈哈哈哈哈！”）
+        let chars = t.chars().count();
+        chars <= 8
+            && t.chars()
+                .all(|c| matches!(c, '哈' | '6' | 'w' | 'W' | '！' | '!' | '。' | '.'))
     }
 }
 

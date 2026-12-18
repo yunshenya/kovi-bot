@@ -7,10 +7,11 @@
 //! - 记忆余光严格受限于同域至多 6 条、总计 ≤ 900 字。
 
 use serde::{Deserialize, Serialize};
-use yunxi_contracts::identity::{Principal, RelationshipStore, Space, SpaceKind};
+use yunxi_contracts::identity::{PlatformKind, Principal, RelationshipStore, Space, SpaceKind};
 
 use super::scheduler::{SpaceRuntimeState, TriggerReason};
 use super::self_state::GlobalSelfState;
+use super::social_crowd::{CrowdMessage, SocialCrowdAnalyzer};
 
 pub const MAX_MEMORY_ITEMS: usize = 6;
 pub const MAX_MEMORY_CHARS: usize = 900;
@@ -57,17 +58,25 @@ pub fn render_situation_card(input: &CardInput<'_>) -> SituationCard {
     let mut out = String::with_capacity(1024);
 
     // 1. 身份与受众
-    let space_label = match space.kind {
-        SpaceKind::Group => format!(
+    let space_label = match (space.platform, space.kind) {
+        (PlatformKind::Qq, SpaceKind::Group) => format!(
             "QQ群({})",
             space
                 .member_count
                 .map(|m| format!("{m}人"))
                 .unwrap_or_else(|| "人数未知".into())
         ),
-        SpaceKind::DirectMessage => "QQ私聊".into(),
-        SpaceKind::MinecraftWorld => "Minecraft世界".into(),
-        SpaceKind::Workshop => "电脑工坊".into(),
+        (PlatformKind::Qq, SpaceKind::DirectMessage) => "QQ私聊".into(),
+        (PlatformKind::Minecraft, _) | (_, SpaceKind::MinecraftWorld) => "Minecraft公屏".into(),
+        (_, SpaceKind::Group) => format!(
+            "多人聊天群({})",
+            space
+                .member_count
+                .map(|m| format!("{m}人"))
+                .unwrap_or_else(|| "多人".into())
+        ),
+        (_, SpaceKind::DirectMessage) => "私聊".into(),
+        (_, SpaceKind::Workshop) => "工坊频道".into(),
     };
     let peer_desc: Vec<String> = visible_peers
         .iter()
@@ -93,8 +102,26 @@ pub fn render_situation_card(input: &CardInput<'_>) -> SituationCard {
         }
     ));
 
-    // 2. 空间现场（最多最近 8 条压缩行，每条截断 80 字）
+    // 2. 空间现场（最多最近 8 条压缩行，每条截断 80 字；群聊附带 1 行并发线程与空气速览）
     out.push_str("【空间现场】");
+    if space.kind == SpaceKind::Group && !space_state.recent_lines.is_empty() {
+        let crowd_msgs: Vec<CrowdMessage> = space_state
+            .recent_lines
+            .iter()
+            .map(|l| CrowdMessage {
+                seq: l.seq,
+                speaker_id: l.speaker.clone(),
+                speaker_name: l.speaker.clone(),
+                text: l.text.clone(),
+                mentioned_self: l.text.contains("芸汐"),
+                quoted_self: false,
+                is_self: l.is_self,
+                at_ms: l.occurred_at_ms,
+            })
+            .collect();
+        let atmo = SocialCrowdAnalyzer::analyze(&crowd_msgs, now_ms, &[]);
+        out.push_str(&format!("（空气：{}）", atmo.focus_thread_summary));
+    }
     let recent = space_state.recent_compressed_lines(8);
     if recent.is_empty() {
         out.push_str("安静，暂无新消息\n");

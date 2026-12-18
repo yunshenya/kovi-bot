@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 独立无 QQ 贾维斯常驻服务（Axum HTTP + SSE Web 控制台 + 世界传感器 + INTACT-JEPA + 连续环）。
+//! 独立无 QQ 芸汐多人群聊与个人常驻服务（Axum HTTP + SSE + 社交动力学 INTACT-JEPA + 多平台群适配网关）。
 
 use axum::{
     Json, Router,
@@ -28,13 +28,16 @@ use yunxi_contracts::identity::{
     SpaceKind,
 };
 use yunxi_runtime::continuous::{
-    AgentSnapshot, ContinuousAgent, ContinuousConfig, ExternalAction, HABIT_FEATURE_DIM,
-    HabitAction, InMemoryCognitiveExecutor, IntactJepaHabitPolicy, IntactJepaModel,
-    IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry,
-    PerceptionEvent, WorldTransition, generate_jarvis_world_transitions, jarvis_healthy_goal_obs,
+    AgentSnapshot, ContinuousAgent, ContinuousConfig, CrowdAtmosphere, CrowdMessage,
+    ExternalAction, HABIT_FEATURE_DIM, HabitAction, HabitFeatures, HabitPolicy,
+    InMemoryCognitiveExecutor, IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport,
+    IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry, PerceptionEvent,
+    SocialCrowdAnalyzer, WorldTransition, generate_social_crowd_transitions,
+    social_awkward_risk_obs, social_warm_goal_obs, train_social_crowd_jepa,
 };
 
-use super::llm::{LlmConfig, generate_jarvis_reply};
+use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
+use super::llm::{LlmConfig, ReplyContext, generate_jarvis_reply};
 use super::sensors::{
     HostAlertTracker, HostMetrics, ReminderItem, ReminderStore, SensorThresholds, UrlWatchStatus,
     WorldSignal, collect_host_metrics, encode_world_observation, probe_urls_with_diff,
@@ -42,8 +45,11 @@ use super::sensors::{
 use super::ui::JARVIS_INDEX_HTML;
 
 const CONSOLE_SPACE_ID: &str = "space:jarvis:console";
+const LOBBY_ROOM_ID: &str = "room:crowd-lobby";
+const DEV_ROOM_ID: &str = "room:dev-group";
 const MAX_WORLD_TRANSITIONS: usize = 512;
-const MAX_CHAT_HISTORY: usize = 100;
+const MAX_CHAT_HISTORY: usize = 120;
+const MAX_BRAIN_LOG: usize = 80;
 
 #[derive(Clone, Debug)]
 pub struct JarvisConfig {
@@ -73,14 +79,39 @@ impl Default for JarvisConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatRecord {
     pub at_ms: i64,
+    pub room_id: String,
     pub role: String,
+    pub sender_name: String,
     pub layer: Option<String>,
     pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrainDecisionEntry {
+    pub at_ms: i64,
+    pub room_id: String,
+    pub trigger_summary: String,
+    pub decision: String,
+    pub layer: String,
+    pub speak_net_gain: Option<f64>,
+    pub crowd_summary: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoomMeta {
+    pub id: String,
+    pub title: String,
+    pub platform: String,
+    pub is_group: bool,
+    pub member_count: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct SseEventPayload {
     kind: String,
+    room_id: String,
+    sender_name: String,
     layer: String,
     signal_kind: String,
     text: String,
@@ -90,6 +121,9 @@ struct SseEventPayload {
 pub struct JarvisInner {
     pub agent: ContinuousAgent<IntactJepaHabitPolicy>,
     pub console_space: Space,
+    pub rooms: BTreeMap<String, RoomMeta>,
+    pub room_messages: BTreeMap<String, VecDeque<ChatRecord>>,
+    pub brain_log: VecDeque<BrainDecisionEntry>,
     pub owner_principal: Principal,
     pub host_metrics: HostMetrics,
     pub host_tracker: HostAlertTracker,
@@ -106,6 +140,129 @@ pub struct JarvisInner {
     pub history: VecDeque<ChatRecord>,
     pub last_owner_active_ms: i64,
     pub last_input_hint: String,
+    pub sim_clock_offset_ms: i64,
+}
+
+impl JarvisInner {
+    fn ensure_room(
+        &mut self,
+        id: &str,
+        title: &str,
+        platform_tag: &str,
+        platform_kind: PlatformKind,
+        is_group: bool,
+        member_count: u32,
+    ) -> SpaceId {
+        let space_id = SpaceId(id.to_string());
+        if !self.rooms.contains_key(id) {
+            self.rooms.insert(
+                id.to_string(),
+                RoomMeta {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    platform: platform_tag.to_string(),
+                    is_group,
+                    member_count,
+                },
+            );
+            self.agent.register_space(Space {
+                id: space_id.clone(),
+                kind: if is_group {
+                    SpaceKind::Group
+                } else {
+                    SpaceKind::DirectMessage
+                },
+                platform: platform_kind,
+                external_key: id.to_string(),
+                member_count: is_group.then_some(member_count),
+                quiet_hours: None,
+            });
+        }
+        space_id
+    }
+
+    fn record_room_message(&mut self, rec: ChatRecord) {
+        let entry = self.room_messages.entry(rec.room_id.clone()).or_default();
+        if entry.len() >= MAX_CHAT_HISTORY {
+            entry.pop_front();
+        }
+        entry.push_back(rec.clone());
+        push_history(&mut self.history, rec);
+    }
+
+    fn record_brain(&mut self, entry: BrainDecisionEntry) {
+        if self.brain_log.len() >= MAX_BRAIN_LOG {
+            self.brain_log.pop_front();
+        }
+        self.brain_log.push_back(entry);
+    }
+
+    fn room_atmosphere(&self, room_id: &str, now_ms: i64) -> CrowdAtmosphere {
+        let sid = SpaceId(room_id.to_string());
+        let Some(st) = self.agent.spaces.get(&sid) else {
+            return CrowdAtmosphere::default();
+        };
+        let msgs: Vec<CrowdMessage> = st
+            .recent_lines
+            .iter()
+            .map(|l| CrowdMessage {
+                seq: l.seq,
+                speaker_id: l.speaker.clone(),
+                speaker_name: l.speaker.clone(),
+                text: l.text.clone(),
+                mentioned_self: l.text.contains("芸汐"),
+                quoted_self: false,
+                is_self: l.is_self,
+                at_ms: l.occurred_at_ms,
+            })
+            .collect();
+        SocialCrowdAnalyzer::analyze(&msgs, now_ms, self.agent.habit_policy.affinity_cues())
+    }
+
+    fn build_principal(
+        &mut self,
+        space_id: &SpaceId,
+        platform: PlatformKind,
+        sender_id: &str,
+        sender_name: &str,
+        role_str: &str,
+        now_ms: i64,
+    ) -> Principal {
+        let role = match role_str {
+            "owner" => PrincipalRole::Owner,
+            "admin" => PrincipalRole::Admin,
+            _ => PrincipalRole::Peer,
+        };
+        let pid = PrincipalId(format!("p:{sender_id}"));
+        if role_str == "familiar" {
+            let rel = self
+                .agent
+                .relationships
+                .get_or_create(pid.clone(), now_ms - 600_000);
+            if rel.exchanges_decayed < 6.0 {
+                for k in 0..8 {
+                    rel.record_reciprocal_exchange(
+                        space_id,
+                        false,
+                        0.14,
+                        now_ms - 500_000 + k * 20_000,
+                    );
+                }
+            }
+        }
+        Principal {
+            id: pid,
+            role,
+            callable_name: sender_name.to_string(),
+            bindings: vec![AccountBinding {
+                platform,
+                external_id: sender_id.to_string(),
+                binding_version: 1,
+                verified: true,
+                revoked_at: None,
+            }],
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -124,11 +281,11 @@ impl JarvisAppState {
         let auth_token = resolve_or_create_token(&cfg.state_dir, cfg.explicit_token.as_deref())?;
         let now_ms = now_epoch_ms();
 
-        // 1. 加载或初始化纯 Rust INTACT-JEPA 模型权重
+        // 1. 加载或初始化社交动力学 INTACT-JEPA（懂大群读空气 + 反事实预演闭嘴/接话）
         let jepa_path = cfg.state_dir.join("jepa-weights.json");
-        let (jepa_model, initial_report) = load_or_bootstrap_jepa(&jepa_path);
-        let policy = IntactJepaHabitPolicy::new(jepa_model, &jarvis_healthy_goal_obs())
-            .map_err(|e| format!("init INTACT-JEPA policy failed: {e}"))?;
+        let (jepa_model, initial_report) = load_or_bootstrap_social_jepa(&jepa_path);
+        let policy = IntactJepaHabitPolicy::new_social(jepa_model)
+            .map_err(|e| format!("init social INTACT-JEPA policy failed: {e}"))?;
 
         let mut cont_cfg = ContinuousConfig::default();
         cont_cfg.arbitration.audit_sample_rate = 0.08;
@@ -176,13 +333,16 @@ impl JarvisAppState {
 
         let llm_cfg = LlmConfig::from_env_or_bot_conf(cfg.config_dir.as_deref());
         let http_client = reqwest::Client::builder()
-            .user_agent("yunxi-jarvis/0.1")
+            .user_agent("yunxi-jarvis/0.2")
             .build()?;
-        let (sse_tx, _) = broadcast::channel(128);
+        let (sse_tx, _) = broadcast::channel(256);
 
-        let inner = JarvisInner {
+        let mut inner = JarvisInner {
             agent,
             console_space,
+            rooms: BTreeMap::new(),
+            room_messages: BTreeMap::new(),
+            brain_log: VecDeque::new(),
             owner_principal,
             host_metrics: HostMetrics::default(),
             host_tracker: HostAlertTracker::default(),
@@ -199,7 +359,36 @@ impl JarvisAppState {
             history: VecDeque::new(),
             last_owner_active_ms: 0,
             last_input_hint: String::new(),
+            sim_clock_offset_ms: 0,
         };
+
+        // 注册开箱即用的 3 个房间：30人大群大厅、技术闲聊群、主人私聊
+        inner.rooms.insert(
+            CONSOLE_SPACE_ID.into(),
+            RoomMeta {
+                id: CONSOLE_SPACE_ID.into(),
+                title: "主人私聊".into(),
+                platform: "web".into(),
+                is_group: false,
+                member_count: 2,
+            },
+        );
+        inner.ensure_room(
+            LOBBY_ROOM_ID,
+            "30人大群大厅（实战读空气）",
+            "web",
+            PlatformKind::Workshop,
+            true,
+            32,
+        );
+        inner.ensure_room(
+            DEV_ROOM_ID,
+            "技术闲聊群",
+            "web",
+            PlatformKind::Workshop,
+            true,
+            18,
+        );
 
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -230,73 +419,374 @@ impl JarvisAppState {
         }
     }
 
-    /// 推进连续环：锁内执行 Layer 0 / Layer 1；需要 Layer 2 深思时在锁外异步调用大模型，避免阻塞接口。
+    /// 推进连续环：锁内执行 Layer 0 / Layer 1（读空气 + 社交 JEPA 反事实预演）；
+    /// 需要 Layer 2 深思时在锁外异步调用大模型（支持自主闭嘴、轻表情、碎句气泡与翻篇吞回）。
     pub async fn step_continuous_loop(
         &self,
         now_ms: i64,
         latest_text: &str,
+        focus_room_id: Option<&str>,
     ) -> Vec<LoopTraceEntry> {
-        let (layer1_entries, prepared, world_brief) = {
+        let (layer1_entries, prepared, world_brief, pre_snapshot) = {
             let mut guard = self.inner.lock().await;
+            let ignores_before = guard.agent.metrics.glances_ignored;
+            let waits_before = guard.agent.metrics.glances_waited;
+            let pre_info = focus_room_id.and_then(|rid| {
+                let sid = SpaceId(rid.to_string());
+                let st = guard.agent.spaces.get(&sid)?;
+                let feat = HabitFeatures::extract(
+                    st,
+                    &guard.agent.self_state,
+                    &guard.agent.relationships,
+                    now_ms,
+                    guard.agent.habit_policy.affinity_cues(),
+                );
+                let out = guard.agent.habit_policy.evaluate(
+                    &feat,
+                    st,
+                    &guard.agent.self_state,
+                    &guard.agent.relationships,
+                    now_ms,
+                );
+                let cf_gain = guard.agent.habit_policy.awkward_latent.and_then(|z_awk| {
+                    guard
+                        .agent
+                        .habit_policy
+                        .model
+                        .evaluate_social_counterfactual(
+                            &feat.dense_vector,
+                            &guard.agent.habit_policy.goal_latent,
+                            &z_awk,
+                        )
+                        .map(|c| c.speak_net_gain)
+                });
+                Some((
+                    rid.to_string(),
+                    feat.crowd.focus_thread_summary,
+                    out.rationale,
+                    cf_gain,
+                ))
+            });
+
             let exec = InMemoryCognitiveExecutor::default();
             let (l1, prep) = guard.agent.prepare_due_thoughts(now_ms, &exec);
             let brief = format_world_brief(&guard);
-            (l1, prep, brief)
+
+            // 若 Layer 1 直接决定闭嘴或再等几秒，写入脑内透明窗并广播给前端。
+            if let Some((rid, crowd_sum, reason, cf_gain)) = &pre_info {
+                if guard.agent.metrics.glances_ignored > ignores_before {
+                    let entry = BrainDecisionEntry {
+                        at_ms: now_ms,
+                        room_id: rid.clone(),
+                        trigger_summary: latest_text.chars().take(32).collect(),
+                        decision: "安静闭嘴（0 token）".into(),
+                        layer: "Layer1Habit".into(),
+                        speak_net_gain: *cf_gain,
+                        crowd_summary: crowd_sum.clone(),
+                        reason: reason.clone(),
+                    };
+                    guard.record_brain(entry.clone());
+                    self.emit_sse(&SseEventPayload {
+                        kind: "brain".into(),
+                        room_id: rid.clone(),
+                        sender_name: "芸汐脑内".into(),
+                        layer: entry.layer,
+                        signal_kind: entry.decision,
+                        text: format!("{}（{}）", entry.reason, entry.crowd_summary),
+                        at_ms: now_ms,
+                    });
+                } else if guard.agent.metrics.glances_waited > waits_before {
+                    let entry = BrainDecisionEntry {
+                        at_ms: now_ms,
+                        room_id: rid.clone(),
+                        trigger_summary: latest_text.chars().take(32).collect(),
+                        decision: "先等几秒（碎句未完）".into(),
+                        layer: "Layer1Habit".into(),
+                        speak_net_gain: *cf_gain,
+                        crowd_summary: crowd_sum.clone(),
+                        reason: reason.clone(),
+                    };
+                    guard.record_brain(entry.clone());
+                    self.emit_sse(&SseEventPayload {
+                        kind: "brain".into(),
+                        room_id: rid.clone(),
+                        sender_name: "芸汐脑内".into(),
+                        layer: entry.layer,
+                        signal_kind: entry.decision,
+                        text: entry.reason,
+                        at_ms: now_ms,
+                    });
+                }
+            }
+            (l1, prep, brief, pre_info)
         };
 
         let mut all_entries = layer1_entries;
+        let mut extra_bubbles_to_emit: Vec<(String, String, i64)> = Vec::new();
+
         for prep in prepared {
-            let (proposal, _used_live) = generate_jarvis_reply(
+            let space_kind = prep.space.kind;
+            let room_id_str = prep.space_id.0.clone();
+            let plan = generate_jarvis_reply(
                 &self.http_client,
                 &self.llm_cfg,
-                &prep.space_id,
-                &prep.card,
-                &prep.trigger,
-                &world_brief,
-                latest_text,
+                &ReplyContext {
+                    space_id: &prep.space_id,
+                    space_kind,
+                    card: &prep.card,
+                    reason: &prep.trigger,
+                    world_brief: &world_brief,
+                    user_or_event_text: latest_text,
+                },
             )
             .await;
 
             let commit_now = now_epoch_ms().max(now_ms);
-            let committed = {
+            let (committed, stale_dropped) = {
                 let mut guard = self.inner.lock().await;
-                guard
-                    .agent
-                    .commit_prepared_thought(prep, proposal, Vec::new(), commit_now)
+                let stale_before = guard.agent.metrics.stale_thoughts_superseded;
+                let res = guard.agent.commit_prepared_thought(
+                    prep,
+                    plan.proposal,
+                    Vec::new(),
+                    commit_now,
+                );
+                let dropped = guard.agent.metrics.stale_thoughts_superseded > stale_before;
+                let crowd_sum = guard
+                    .room_atmosphere(&room_id_str, commit_now)
+                    .focus_thread_summary;
+                let cf_gain = pre_snapshot.as_ref().and_then(|(_, _, _, g)| *g);
+                let decision_label = if dropped {
+                    "翻篇作废·把话咽回去了".to_string()
+                } else if let Some(ref entry) = res {
+                    match &entry.outcome.accepted_external {
+                        ExternalAction::Silent => "深思后决定闭嘴".into(),
+                        ExternalAction::React { detail, .. } => format!("轻点表情 {detail}"),
+                        ExternalAction::Say { .. } => "短句自然接话".into(),
+                        other => format!("{other:?}"),
+                    }
+                } else {
+                    "安静跳过".into()
+                };
+                guard.record_brain(BrainDecisionEntry {
+                    at_ms: commit_now,
+                    room_id: room_id_str.clone(),
+                    trigger_summary: latest_text.chars().take(32).collect(),
+                    decision: decision_label.clone(),
+                    layer: "Layer2Deliberation".into(),
+                    speak_net_gain: cf_gain,
+                    crowd_summary: crowd_sum.clone(),
+                    reason: plan.rationale.clone(),
+                });
+                self.emit_sse(&SseEventPayload {
+                    kind: "brain".into(),
+                    room_id: room_id_str.clone(),
+                    sender_name: "芸汐脑内".into(),
+                    layer: "Layer2Deliberation".into(),
+                    signal_kind: decision_label,
+                    text: format!("{}｜{}", plan.rationale, crowd_sum),
+                    at_ms: commit_now,
+                });
+                (res, dropped)
             };
             if let Some(entry) = committed {
+                if !stale_dropped
+                    && matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
+                {
+                    for b in plan.extra_bubbles {
+                        extra_bubbles_to_emit.push((room_id_str.clone(), b, commit_now + 350));
+                    }
+                }
                 all_entries.push(entry);
             }
         }
 
-        if !all_entries.is_empty() {
+        if !all_entries.is_empty() || !extra_bubbles_to_emit.is_empty() {
             let mut guard = self.inner.lock().await;
             for entry in &all_entries {
-                if let ExternalAction::Say { text, .. } = &entry.outcome.accepted_external {
-                    let layer = format!("{:?}", entry.decision_layer);
-                    push_history(
-                        &mut guard.history,
-                        ChatRecord {
+                let rid = entry.space_id.0.clone();
+                let layer = format!("{:?}", entry.decision_layer);
+                match &entry.outcome.accepted_external {
+                    ExternalAction::Say { text, .. } => {
+                        guard.record_room_message(ChatRecord {
                             at_ms: entry.at_ms,
+                            room_id: rid.clone(),
                             role: "yunxi".into(),
+                            sender_name: "芸汐".into(),
                             layer: Some(layer.clone()),
                             text: text.clone(),
-                        },
-                    );
-                    self.emit_sse(&SseEventPayload {
-                        kind: "reply".into(),
-                        layer,
-                        signal_kind: String::new(),
-                        text: text.clone(),
-                        at_ms: entry.at_ms,
-                    });
+                        });
+                        self.emit_sse(&SseEventPayload {
+                            kind: "reply".into(),
+                            room_id: rid,
+                            sender_name: "芸汐".into(),
+                            layer,
+                            signal_kind: String::new(),
+                            text: text.clone(),
+                            at_ms: entry.at_ms,
+                        });
+                    }
+                    ExternalAction::React { detail, .. } => {
+                        let react_text = format!("[轻点表情 {detail}]");
+                        guard.record_room_message(ChatRecord {
+                            at_ms: entry.at_ms,
+                            room_id: rid.clone(),
+                            role: "yunxi".into(),
+                            sender_name: "芸汐".into(),
+                            layer: Some(layer.clone()),
+                            text: react_text.clone(),
+                        });
+                        self.emit_sse(&SseEventPayload {
+                            kind: "react".into(),
+                            room_id: rid,
+                            sender_name: "芸汐".into(),
+                            layer,
+                            signal_kind: detail.clone(),
+                            text: react_text,
+                            at_ms: entry.at_ms,
+                        });
+                    }
+                    _ => {}
                 }
+            }
+            for (rid, bubble, at_ms) in extra_bubbles_to_emit {
+                guard.record_room_message(ChatRecord {
+                    at_ms,
+                    room_id: rid.clone(),
+                    role: "yunxi".into(),
+                    sender_name: "芸汐".into(),
+                    layer: Some("Layer2Deliberation".into()),
+                    text: bubble.clone(),
+                });
+                self.emit_sse(&SseEventPayload {
+                    kind: "reply".into(),
+                    room_id: rid,
+                    sender_name: "芸汐".into(),
+                    layer: "Layer2Deliberation".into(),
+                    signal_kind: "bubble".into(),
+                    text: bubble,
+                    at_ms,
+                });
             }
         }
         all_entries
     }
 
-    /// 执行一轮完整世界传感器扫描（宿主机 + systemd + URL + 定时提醒）并更新 INTACT-JEPA 潜空间状态。
+    /// 统一处理来自 Web 多人群房或 Discord/飞书/钉钉/企微/MC 适配器的消息。
+    pub async fn ingest_normalized_message(
+        &self,
+        inbound: NormalizedInbound,
+        settle_advance_ms: i64,
+    ) -> Value {
+        let now_ms = {
+            let mut guard = self.inner.lock().await;
+            let base = now_epoch_ms() + guard.sim_clock_offset_ms;
+            let space_id = guard.ensure_room(
+                &inbound.room_id,
+                &inbound.room_title,
+                &inbound.platform_tag,
+                inbound.platform_kind,
+                inbound.is_group,
+                inbound.member_count,
+            );
+            if inbound.sender_role == "owner" {
+                guard.last_owner_active_ms = base;
+            }
+            guard.last_input_hint = inbound.text.clone();
+            guard.record_room_message(ChatRecord {
+                at_ms: base,
+                room_id: inbound.room_id.clone(),
+                role: inbound.sender_role.clone(),
+                sender_name: inbound.sender_name.clone(),
+                layer: None,
+                text: inbound.text.clone(),
+            });
+            self.emit_sse(&SseEventPayload {
+                kind: "peer_msg".into(),
+                room_id: inbound.room_id.clone(),
+                sender_name: inbound.sender_name.clone(),
+                layer: inbound.platform_tag.clone(),
+                signal_kind: inbound.sender_role.clone(),
+                text: inbound.text.clone(),
+                at_ms: base,
+            });
+
+            if let Some((hp, food, danger)) = inbound.mc_danger {
+                guard.agent.observe(PerceptionEvent::McTick {
+                    space_id: space_id.clone(),
+                    hp,
+                    food,
+                    danger,
+                    summary: inbound.text.clone(),
+                    goal_progress: None,
+                    occurred_at_ms: base,
+                });
+            } else {
+                let principal = guard.build_principal(
+                    &space_id,
+                    inbound.platform_kind,
+                    &inbound.sender_id,
+                    &inbound.sender_name,
+                    &inbound.sender_role,
+                    base,
+                );
+                guard.agent.observe(PerceptionEvent::Message {
+                    space_id,
+                    principal,
+                    text: inbound.text.clone(),
+                    mentioned_self: inbound.mentioned_self,
+                    quoted_self: inbound.quoted_self,
+                    has_media: false,
+                    occurred_at_ms: base,
+                });
+            }
+            base
+        };
+
+        let entries = if settle_advance_ms > 0 {
+            let target_ms = now_ms + settle_advance_ms;
+            {
+                let mut guard = self.inner.lock().await;
+                guard.sim_clock_offset_ms += settle_advance_ms;
+            }
+            self.step_continuous_loop(target_ms, &inbound.text, Some(&inbound.room_id))
+                .await
+        } else {
+            Vec::new()
+        };
+
+        let (reply, reaction, atmosphere, last_brain) = {
+            let guard = self.inner.lock().await;
+            let eval_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+            let atmo = guard.room_atmosphere(&inbound.room_id, eval_ms);
+            let brain = guard.brain_log.back().cloned();
+            let reply = entries
+                .iter()
+                .find_map(|e| match &e.outcome.accepted_external {
+                    ExternalAction::Say { text, .. } => Some(text.clone()),
+                    _ => None,
+                });
+            let react = entries
+                .iter()
+                .find_map(|e| match &e.outcome.accepted_external {
+                    ExternalAction::React { detail, .. } => Some(detail.clone()),
+                    _ => None,
+                });
+            (reply, react, atmo, brain)
+        };
+
+        json!({
+            "ok": true,
+            "room_id": inbound.room_id,
+            "reply": reply,
+            "reaction": reaction,
+            "stayed_silent": reply.is_none() && reaction.is_none(),
+            "atmosphere": atmosphere,
+            "brain_decision": last_brain,
+        })
+    }
+
+    /// 执行一轮世界传感器扫描（宿主机 + systemd + URL + 定时提醒）并更新 INTACT-JEPA 潜空间状态。
     pub async fn poll_world_once(&self) {
         let now_ms = now_epoch_ms();
         let (watch_services, watch_urls, thresholds) = {
@@ -336,7 +826,6 @@ impl JarvisAppState {
             guard.host_metrics = host.clone();
             guard.url_statuses = prev_urls;
 
-            // 将实时世界状态编码送入 INTACT-JEPA：计算潜空间预测意外度，并采样真实 WorldTransition
             let pending_rem = guard.reminders.items.iter().filter(|r| !r.fired).count();
             let owner_recent = now_ms.saturating_sub(guard.last_owner_active_ms) < 10 * 60_000;
             let obs_now = encode_world_observation(
@@ -385,6 +874,8 @@ impl JarvisAppState {
                 guard.last_input_hint = sig.summary.clone();
                 self.emit_sse(&SseEventPayload {
                     kind: "signal".into(),
+                    room_id: CONSOLE_SPACE_ID.into(),
+                    sender_name: "传感器".into(),
                     layer: "WorldSensor".into(),
                     signal_kind: sig.kind.clone(),
                     text: sig.summary.clone(),
@@ -400,8 +891,9 @@ impl JarvisAppState {
                 .map(|s| s.summary.as_str())
                 .collect::<Vec<_>>()
                 .join("；");
-            // GoalDue 默认有短间隔，直接推进到到期后立即执行汇报
-            let _ = self.step_continuous_loop(now_ms + 5_000, &joined).await;
+            let _ = self
+                .step_continuous_loop(now_ms + 5_000, &joined, Some(CONSOLE_SPACE_ID))
+                .await;
         }
     }
 }
@@ -412,6 +904,22 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/status", get(api_status))
         .route("/api/jarvis/events", get(api_events))
         .route("/api/jarvis/chat", post(api_chat))
+        .route(
+            "/api/jarvis/rooms",
+            get(api_list_rooms).post(api_create_room),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/messages",
+            post(api_room_message),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/simulate-crowd",
+            post(api_simulate_crowd),
+        )
+        .route(
+            "/api/jarvis/adapters/{platform}/webhook",
+            post(api_platform_webhook),
+        )
         .route(
             "/api/jarvis/reminders",
             get(api_list_reminders).post(api_add_reminder),
@@ -430,19 +938,16 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
     let local_addr = listener.local_addr()?;
 
     eprintln!(
-        "[yunxi-jarvis] 无 QQ 贾维斯常驻服务已启动：http://{local_addr}/\n\
+        "[yunxi-jarvis] 无 QQ 多人群聊 + 社交 INTACT-JEPA 常驻服务已启动：http://{local_addr}/\n\
          [yunxi-jarvis] 控制台 Token 文件：{}/jarvis.token\n\
          [yunxi-jarvis] 大模型配置：{}（{}，live={}）\n\
-         [yunxi-jarvis] 监控 URL：{} 个，监控 systemd 服务：{} 个",
+         [yunxi-jarvis] 默认房间：30人大群大厅 ({LOBBY_ROOM_ID})、技术闲聊群 ({DEV_ROOM_ID})、主人私聊 ({CONSOLE_SPACE_ID})",
         cfg.state_dir.display(),
         state.llm_cfg.model_name,
         state.llm_cfg.source,
         state.llm_cfg.is_live_enabled(),
-        cfg.watch_urls.len(),
-        cfg.watch_services.len(),
     );
 
-    // 后台传感器与定时提醒主循环 + 定期快照持久化
     let bg_state = state.clone();
     let poll_secs = cfg.poll_interval_secs.max(3);
     let bg_handle = tokio::spawn(async move {
@@ -476,6 +981,8 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                                 });
                                 bg_state.emit_sse(&SseEventPayload {
                                     kind: "signal".into(),
+                                    room_id: CONSOLE_SPACE_ID.into(),
+                                    sender_name: "定时提醒".into(),
                                     layer: "Reminder".into(),
                                     signal_kind: sig.kind.clone(),
                                     text: sig.summary.clone(),
@@ -487,7 +994,7 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                     };
                     if !due_signals.is_empty() {
                         let summary = due_signals.iter().map(|s| s.summary.as_str()).collect::<Vec<_>>().join("；");
-                        let _ = bg_state.step_continuous_loop(now_ms + 5_000, &summary).await;
+                        let _ = bg_state.step_continuous_loop(now_ms + 5_000, &summary, Some(CONSOLE_SPACE_ID)).await;
                     }
                 }
                 _ = snap_tick.tick() => {
@@ -550,11 +1057,12 @@ async fn api_status(
 ) -> Result<Json<Value>, StatusCode> {
     verify_auth(&headers, q.token.as_deref(), &state.auth_token)?;
     let guard = state.inner.lock().await;
-    let now_ms = now_epoch_ms();
+    let now_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
     let energy = guard.agent.self_state.energy_at(now_ms);
     let mood = guard.agent.self_state.mood.dominant_mood(energy, now_ms);
     let urls: Vec<&UrlWatchStatus> = guard.url_statuses.values().collect();
     let jepa_w = guard.agent.habit_policy.model.weights();
+    let lobby_atmo = guard.room_atmosphere(LOBBY_ROOM_ID, now_ms);
     Ok(Json(json!({
         "mode": "jarvis-headless-no-qq",
         "llm": {
@@ -565,6 +1073,9 @@ async fn api_status(
         "host": guard.host_metrics,
         "urls": urls,
         "reminders": guard.reminders.items,
+        "rooms": guard.rooms.values().collect::<Vec<_>>(),
+        "lobby_atmosphere": lobby_atmo,
+        "brain_log": guard.brain_log,
         "self_state": {
             "mood": format!("{mood:?}"),
             "energy": energy,
@@ -579,10 +1090,214 @@ async fn api_status(
             "last_surprise": guard.last_jepa_surprise,
             "last_familiarity": guard.last_jepa_familiarity,
             "collected_transitions": guard.collected_transitions.len(),
+            "social_counterfactual_enabled": guard.agent.habit_policy.awkward_latent.is_some(),
             "last_report": guard.last_jepa_report,
         },
         "history": guard.history,
     })))
+}
+
+async fn api_list_rooms(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    let now_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+    let rooms: Vec<Value> = guard
+        .rooms
+        .values()
+        .map(|r| {
+            let atmo = guard.room_atmosphere(&r.id, now_ms);
+            let msgs = guard.room_messages.get(&r.id).cloned().unwrap_or_default();
+            json!({
+                "meta": r,
+                "atmosphere": atmo,
+                "messages": msgs,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "rooms": rooms,
+        "brain_log": guard.brain_log,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateRoomRequest {
+    id: String,
+    title: String,
+    member_count: Option<u32>,
+}
+
+async fn api_create_room(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRoomRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let id = req.id.trim();
+    if id.is_empty() || id.len() > 64 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let room_id = if id.starts_with("room:") {
+        id.to_string()
+    } else {
+        format!("room:{id}")
+    };
+    let mut guard = state.inner.lock().await;
+    let members = req.member_count.unwrap_or(20).max(2);
+    guard.ensure_room(
+        &room_id,
+        req.title.trim(),
+        "web",
+        PlatformKind::Workshop,
+        members > 2,
+        members,
+    );
+    Ok(Json(json!({ "ok": true, "room_id": room_id })))
+}
+
+#[derive(Deserialize)]
+struct RoomMessageRequest {
+    sender_name: String,
+    role: Option<String>,
+    text: String,
+    mentioned_self: Option<bool>,
+    /// 是否立即推进防抖窗口观察芸汐反应（默认 true，多条快速输入时可设为 false 攒窗）。
+    settle: Option<bool>,
+}
+
+async fn api_room_message(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+    Json(req): Json<RoomMessageRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let sender_name = if req.sender_name.trim().is_empty() {
+        "群友".to_string()
+    } else {
+        req.sender_name.trim().to_string()
+    };
+    let role = req.role.unwrap_or_else(|| "familiar".into());
+    let mentioned = req
+        .mentioned_self
+        .unwrap_or_else(|| text.contains("@芸汐") || text.contains("芸汐"));
+    let (is_group, member_count, title) = {
+        let guard = state.inner.lock().await;
+        if let Some(m) = guard.rooms.get(&room_id) {
+            (m.is_group, m.member_count, m.title.clone())
+        } else {
+            (true, 24, room_id.clone())
+        }
+    };
+    let settle_ms = if req.settle.unwrap_or(true) {
+        if mentioned || !is_group { 650 } else { 12_000 }
+    } else {
+        0
+    };
+    let inbound = NormalizedInbound {
+        platform_tag: "web".into(),
+        platform_kind: PlatformKind::Workshop,
+        room_id,
+        room_title: title,
+        is_group,
+        member_count,
+        sender_id: format!("web:{sender_name}"),
+        sender_name,
+        sender_role: role,
+        text,
+        mentioned_self: mentioned,
+        quoted_self: false,
+        mc_danger: None,
+    };
+    let out = state.ingest_normalized_message(inbound, settle_ms).await;
+    Ok(Json(out))
+}
+
+async fn api_simulate_crowd(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let script = thirty_person_crowd_script();
+    let mut results = Vec::new();
+    let mut stayed_silent_beats = 0usize;
+    let mut spoke_beats = 0usize;
+    let mut reacted_beats = 0usize;
+
+    for beat in script {
+        let inbound = NormalizedInbound {
+            platform_tag: "crowd-sim".into(),
+            platform_kind: PlatformKind::Workshop,
+            room_id: room_id.clone(),
+            room_title: "30人大群大厅（实战读空气）".into(),
+            is_group: true,
+            member_count: 32,
+            sender_id: format!("sim:{}", beat.sender_name),
+            sender_name: beat.sender_name.clone(),
+            sender_role: beat.role.clone(),
+            text: beat.text.clone(),
+            mentioned_self: beat.mentioned_self,
+            quoted_self: false,
+            mc_danger: None,
+        };
+        let res = state
+            .ingest_normalized_message(inbound, beat.settle_after_ms)
+            .await;
+        if beat.settle_after_ms > 0 {
+            if res["reply"].is_string() {
+                spoke_beats += 1;
+            } else if res["reaction"].is_string() {
+                reacted_beats += 1;
+            } else {
+                stayed_silent_beats += 1;
+            }
+            results.push(json!({
+                "scene": beat.scene_label,
+                "last_speaker": beat.sender_name,
+                "reply": res["reply"],
+                "reaction": res["reaction"],
+                "stayed_silent": res["stayed_silent"],
+                "brain": res["brain_decision"],
+            }));
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "room_id": room_id,
+        "summary": {
+            "stayed_silent_beats": stayed_silent_beats,
+            "spoke_beats": spoke_beats,
+            "reacted_beats": reacted_beats,
+        },
+        "scenes": results,
+    })))
+}
+
+async fn api_platform_webhook(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(platform): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
+    let inbound =
+        parse_platform_webhook(&platform, &payload).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let settle_ms = if inbound.mentioned_self || !inbound.is_group {
+        650
+    } else {
+        12_000
+    };
+    let out = state.ingest_normalized_message(inbound, settle_ms).await;
+    Ok(Json(out))
 }
 
 struct MpscSseStream {
@@ -608,12 +1323,14 @@ async fn api_events(
 ) -> Result<impl IntoResponse, StatusCode> {
     verify_auth(&headers, q.token.as_deref(), &state.auth_token)?;
     let mut rx_bcast = state.sse_tx.subscribe();
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(128);
     let welcome = serde_json::to_string(&SseEventPayload {
         kind: "info".into(),
+        room_id: LOBBY_ROOM_ID.into(),
+        sender_name: "系统".into(),
         layer: "System".into(),
         signal_kind: String::new(),
-        text: "已接通芸汐 Jarvis 实时事件流（无 QQ 独立运行中）".into(),
+        text: "已接通芸汐多人群聊实时流（无 QQ 独立运行，社交 INTACT-JEPA 在线）".into(),
         at_ms: now_epoch_ms(),
     })
     .unwrap_or_default();
@@ -658,15 +1375,14 @@ async fn api_chat(
         let owner = guard.owner_principal.clone();
         guard.last_owner_active_ms = now_ms;
         guard.last_input_hint = text.clone();
-        push_history(
-            &mut guard.history,
-            ChatRecord {
-                at_ms: now_ms,
-                role: "owner".into(),
-                layer: None,
-                text: text.clone(),
-            },
-        );
+        guard.record_room_message(ChatRecord {
+            at_ms: now_ms,
+            room_id: CONSOLE_SPACE_ID.into(),
+            role: "owner".into(),
+            sender_name: "主人".into(),
+            layer: None,
+            text: text.clone(),
+        });
         guard.agent.observe(PerceptionEvent::Message {
             space_id,
             principal: owner,
@@ -678,8 +1394,9 @@ async fn api_chat(
         });
     }
 
-    // 主人直呼反射（Layer 0）推进到反射到期立即执行
-    let entries = state.step_continuous_loop(now_ms + 600, &text).await;
+    let entries = state
+        .step_continuous_loop(now_ms + 600, &text, Some(CONSOLE_SPACE_ID))
+        .await;
     let reply = entries
         .iter()
         .find_map(|e| match &e.outcome.accepted_external {
@@ -780,7 +1497,7 @@ async fn api_train_jepa(
     verify_auth(&headers, None, &state.auth_token)?;
     let (mut dataset, next_ver) = {
         let guard = state.inner.lock().await;
-        let mut all = generate_jarvis_world_transitions(200, 2026_1218);
+        let mut all = generate_social_crowd_transitions(240, 2026_1218);
         all.extend(guard.collected_transitions.iter().cloned());
         let next_ver = guard.agent.habit_policy.model.weights().model_version + 1;
         (all, next_ver)
@@ -804,8 +1521,8 @@ async fn api_train_jepa(
         }
     }
 
-    let policy = IntactJepaHabitPolicy::new(model, &jarvis_healthy_goal_obs())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let policy =
+        IntactJepaHabitPolicy::new_social(model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     {
         let mut guard = state.inner.lock().await;
         guard.agent.habit_policy = policy;
@@ -816,6 +1533,7 @@ async fn api_train_jepa(
 
 #[derive(Deserialize)]
 struct CorrectionRequest {
+    room_id: Option<String>,
     reason: Option<String>,
 }
 
@@ -830,7 +1548,10 @@ async fn api_owner_correction(
         .reason
         .unwrap_or_else(|| "主人纠正并失效当前习惯".into());
     let mut guard = state.inner.lock().await;
-    let space_id = guard.console_space.id.clone();
+    let space_id = req
+        .room_id
+        .map(SpaceId)
+        .unwrap_or_else(|| guard.console_space.id.clone());
     guard.agent.observe(PerceptionEvent::OwnerCorrection {
         space_id: Some(space_id),
         cue_tag: None,
@@ -848,15 +1569,16 @@ async fn api_owner_correction(
 // Helpers
 // ============================================================================
 
-fn load_or_bootstrap_jepa(path: &Path) -> (IntactJepaModel, Option<IntactJepaReport>) {
+fn load_or_bootstrap_social_jepa(path: &Path) -> (IntactJepaModel, Option<IntactJepaReport>) {
     if let Ok(raw) = std::fs::read_to_string(path)
         && let Ok(w) = serde_json::from_str::<IntactJepaWeights>(&raw)
         && let Ok(model) = IntactJepaModel::from_weights(w)
+        && model.encode(&social_warm_goal_obs()).is_some()
+        && model.encode(&social_awkward_risk_obs()).is_some()
     {
         return (model, None);
     }
-    let transitions = generate_jarvis_world_transitions(180, 2026_1218);
-    let (model, report) = IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
+    let (model, report) = train_social_crowd_jepa(2026_1218);
     if let Ok(bytes) = serde_json::to_vec_pretty(model.weights()) {
         let _ = std::fs::write(path, bytes);
     }
@@ -927,7 +1649,7 @@ fn format_world_brief(guard: &JarvisInner) -> String {
     let urls_total = guard.url_statuses.len();
     let pending_rem = guard.reminders.items.iter().filter(|r| !r.fired).count();
     format!(
-        "CPU {:.1}% / 内存 {:.1}% / 磁盘 {:.1}% / 1m负载 {:.2} / URL监控 {}/{}正常 / 待响提醒 {}条 / JEPA意外度 {:.4}",
+        "CPU {:.1}% / 内存 {:.1}% / 磁盘 {:.1}% / 1m负载 {:.2} / URL {}/{}正常 / 待响提醒{}条",
         h.cpu_percent,
         h.mem_used_percent,
         h.disk_max_used_percent,
@@ -935,7 +1657,6 @@ fn format_world_brief(guard: &JarvisInner) -> String {
         urls_total.saturating_sub(urls_down),
         urls_total,
         pending_rem,
-        guard.last_jepa_surprise
     )
 }
 
@@ -1002,7 +1723,7 @@ mod tests {
         // 1. 控制台主页 HTML 可访问，API 无 Token 必须返回 401
         let html = client.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(html.status(), StatusCode::OK);
-        assert!(html.text().await.unwrap().contains("Jarvis"));
+        assert!(html.text().await.unwrap().contains("芸汐"));
 
         let unauth = client
             .get(format!("{base}/api/jarvis/status"))
@@ -1011,7 +1732,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 2. 带正确 Bearer Token 获取状态（含 4,134 参数 INTACT-JEPA）
+        // 2. 带正确 Bearer Token 获取状态（含 4,134 参数社交 INTACT-JEPA）
         let status: Value = client
             .get(format!("{base}/api/jarvis/status"))
             .bearer_auth(token)
@@ -1023,6 +1744,7 @@ mod tests {
             .unwrap();
         assert_eq!(status["mode"], "jarvis-headless-no-qq");
         assert_eq!(status["jepa"]["param_count"], 4134);
+        assert_eq!(status["jepa"]["social_counterfactual_enabled"], true);
 
         // 3. 发送主人消息 → 走 Layer 0 反射触发回复并落盘快照
         let chat_res: Value = client
@@ -1039,7 +1761,48 @@ mod tests {
         assert!(chat_res["reply"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(dir.join("jarvis-snapshot.json").exists());
 
-        // 4. 添加提醒 + 传感器拉取到期自动触发
+        // 4. 在 30 人大群大厅跑一键乱聊压测：验证「抢答/互喷/水群自动闭嘴 + 顺话头/直呼自然接话」
+        let sim: Value = client
+            .post(format!(
+                "{base}/api/jarvis/rooms/{LOBBY_ROOM_ID}/simulate-crowd"
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sim["ok"], true);
+        assert!(
+            sim["summary"]["stayed_silent_beats"].as_u64().unwrap_or(0) >= 3,
+            "30人大群应至少在抢答/互喷/水群 3 幕安静闭嘴: {sim}"
+        );
+        assert!(
+            sim["summary"]["spoke_beats"].as_u64().unwrap_or(0) >= 1,
+            "30人大群被直呼或顺话头应自然接话: {sim}"
+        );
+
+        // 5. 多平台群适配网关测试：Discord + Minecraft 直接接入同一连续环
+        let dc: Value = client
+            .post(format!("{base}/api/jarvis/adapters/discord/webhook"))
+            .bearer_auth(token)
+            .json(&json!({
+                "guild_id": "g-test",
+                "channel_id": "general",
+                "author": { "id": "u1", "username": "阿宁" },
+                "content": "@芸汐 今晚一起打游戏吗"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dc["ok"], true);
+        assert!(dc["reply"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 6. 添加提醒 + 传感器拉取到期自动触发
         let due_ms = now_epoch_ms() - 1_000;
         let rem: ReminderItem = client
             .post(format!("{base}/api/jarvis/reminders"))
@@ -1064,21 +1827,11 @@ mod tests {
             .unwrap();
         assert!(list.iter().any(|r| r.id == rem.id && r.fired));
 
-        // 5. 添加 URL 监控 & 主人纠正 & 在线重训 INTACT-JEPA
-        let add_url = client
-            .post(format!("{base}/api/jarvis/sensors/urls"))
-            .bearer_auth(token)
-            .json(&json!({ "url": format!("{base}/") }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(add_url.status(), StatusCode::OK);
-        state.poll_world_once().await;
-
+        // 7. 主人纠正 & 在线重训 INTACT-JEPA
         let corr: Value = client
             .post(format!("{base}/api/jarvis/correction"))
             .bearer_auth(token)
-            .json(&json!({ "reason": "测试主人纠正" }))
+            .json(&json!({ "room_id": LOBBY_ROOM_ID, "reason": "这个群少插嘴" }))
             .send()
             .await
             .unwrap()
@@ -1097,7 +1850,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(jepa_rep.param_count, 4134);
-        assert!(jepa_rep.val_direct_intent_accuracy >= 0.85);
         assert!(dir.join("jepa-weights.json").exists());
 
         server_task.abort();

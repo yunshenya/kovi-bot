@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 嵌入式单文件 Jarvis Web 控制台（零外部 CDN 依赖，HTTP + SSE 实时推送）。
+//! 嵌入式单文件「芸汐多人群聊实战台 + 脑内实时透明窗」（零外部 CDN 依赖，HTTP + SSE）。
 
 pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>芸汐 · Jarvis 控制台</title>
+<title>芸汐 · 多人群聊与脑内透明窗</title>
 <style>
   :root {
-    --bg: #0b101b; --panel: #131b2c; --border: #24314a;
+    --bg: #0b101b; --panel: #131b2c; --panel2: #0e1625; --border: #24314a;
     --text: #e6eefb; --muted: #8ea1be; --accent: #56b6f7;
-    --ok: #38d39f; --warn: #f5b942; --err: #f26d6d;
+    --ok: #38d39f; --warn: #f5b942; --err: #f26d6d; --pink: #f48fb1;
   }
   * { box-sizing: border-box; }
   body {
@@ -19,10 +19,10 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
     background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column;
   }
   header {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel);
   }
-  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.4px; }
+  header h1 { margin: 0; font-size: 15px; font-weight: 600; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
     border-radius: 999px; font-size: 12px; border: 1px solid var(--border); color: var(--muted);
@@ -30,97 +30,136 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
   .dot.ok { background: var(--ok); }
   .dot.err { background: var(--err); }
-  main { flex: 1; display: grid; grid-template-columns: 1.5fr 1fr; min-height: 0; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  main { flex: 1; display: grid; grid-template-columns: 220px 1.55fr 1.05fr; min-height: 0; }
+  @media (max-width: 1024px) { main { grid-template-columns: 1fr; } }
+  .rooms-col {
+    border-right: 1px solid var(--border); background: var(--panel2);
+    display: flex; flex-direction: column; padding: 10px; gap: 8px; overflow-y: auto;
+  }
+  .room-btn {
+    text-align: left; width: 100%; padding: 9px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    cursor: pointer; font-size: 13px; display: flex; flex-direction: column; gap: 3px;
+  }
+  .room-btn.active { border-color: var(--accent); background: #192b46; }
+  .room-sub { font-size: 11px; color: var(--muted); }
   .chat-col { display: flex; flex-direction: column; border-right: 1px solid var(--border); min-height: 0; }
-  #feed { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .room-bar {
+    padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--panel2);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .atmo-line { font-size: 12px; color: var(--accent); }
+  #feed { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
   .msg {
-    max-width: 82%; padding: 10px 14px; border-radius: 12px; line-height: 1.5; font-size: 14px;
+    max-width: 82%; padding: 9px 13px; border-radius: 12px; line-height: 1.48; font-size: 14px;
     border: 1px solid var(--border); background: var(--panel); white-space: pre-wrap;
   }
   .msg.owner { align-self: flex-end; background: #193152; border-color: #2b4e7c; }
+  .msg.yunxi { align-self: flex-start; background: #231932; border-color: #4f3574; }
+  .msg.react { align-self: flex-start; background: #182722; border-color: #295948; font-size: 13px; }
+  .msg.peer { align-self: flex-start; background: #131b2c; border-color: #263653; }
   .msg.alert { align-self: stretch; max-width: 100%; border-color: var(--warn); background: #261e12; }
-  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
   .composer {
-    display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--panel);
+    display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border);
+    background: var(--panel); flex-wrap: wrap;
   }
-  input, button {
-    font: inherit; color: var(--text); background: #0e1625; border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 12px;
+  input, select, button {
+    font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
   }
-  input:focus { outline: 1px solid var(--accent); }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
   button { cursor: pointer; background: #1c3556; border-color: #2d5587; font-weight: 500; }
   button:hover { background: #254673; }
+  button.accent { background: #274a3c; border-color: #388e6c; }
   button.secondary { background: #162033; border-color: var(--border); }
   button.danger { background: #461b22; border-color: #7c2d39; }
-  .side-col { overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
-  }
-  .card h2 { margin: 0 0 8px 0; font-size: 13px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.6px; }
-  .kv { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; font-size: 13px; }
+  .side-col { overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 11px; }
+  .card h2 { margin: 0 0 8px 0; font-size: 12px; color: var(--accent); letter-spacing: 0.5px; text-transform: uppercase; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 5px 8px; font-size: 12px; }
   .kv .k { color: var(--muted); }
-  .row { display: flex; gap: 6px; margin-top: 8px; }
-  .row input { flex: 1; min-width: 0; font-size: 13px; padding: 6px 8px; }
-  .row button { font-size: 12px; padding: 6px 10px; }
-  ul.list { list-style: none; margin: 6px 0 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-  ul.list li {
-    display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    padding: 6px 8px; border-radius: 6px; background: #0e1625; border: 1px solid var(--border);
+  .brain-list { display: flex; flex-direction: column; gap: 7px; max-height: 310px; overflow-y: auto; }
+  .brain-item {
+    padding: 8px; border-radius: 8px; background: var(--panel2); border: 1px solid var(--border); font-size: 12px;
   }
-  .badge-ok { color: var(--ok); }
-  .badge-err { color: var(--err); }
+  .brain-item .top { display: flex; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+  .tag-silent { color: var(--ok); font-weight: 600; }
+  .tag-speak { color: var(--pink); font-weight: 600; }
+  .tag-warn { color: var(--warn); font-weight: 600; }
+  .row { display: flex; gap: 6px; margin-top: 7px; }
+  .row input { flex: 1; min-width: 0; font-size: 12px; padding: 5px 8px; }
+  .row button { font-size: 12px; padding: 5px 9px; }
+  ul.list { list-style: none; margin: 6px 0 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+  ul.list li { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 6px; background: var(--panel2); border: 1px solid var(--border); }
 </style>
 </head>
 <body>
 <header>
-  <div style="display:flex;align-items:center;gap:10px;">
-    <h1>芸汐 · Jarvis 无 QQ 服务器控制台</h1>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <h1>芸汐 · 多人群聊 &amp; 社交 INTACT-JEPA 实时控制台</h1>
     <span class="pill"><span id="sseDot" class="dot"></span><span id="sseText">连接中</span></span>
     <span class="pill" id="llmPill">LLM: --</span>
   </div>
-  <div style="display:flex;gap:8px;align-items:center;">
-    <input id="tokenInput" type="password" placeholder="Jarvis Token" style="width:180px;padding:5px 8px;font-size:12px;" />
+  <div style="display:flex;gap:6px;align-items:center;">
+    <input id="tokenInput" type="password" placeholder="Jarvis Token" style="width:165px;padding:5px 8px;font-size:12px;" />
     <button class="secondary" onclick="saveToken()">连接</button>
-    <button class="danger" onclick="sendCorrection()">纠正习惯</button>
+    <button class="danger" onclick="sendCorrection()">纠正本群习惯</button>
   </div>
 </header>
 <main>
+  <aside class="rooms-col">
+    <div style="font-size:12px;color:var(--muted);font-weight:600;">多人群聊 / 平台频道</div>
+    <div id="roomList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    <div class="row" style="margin-top:auto;">
+      <input id="newRoomTitle" placeholder="新群聊名" />
+      <button class="secondary" onclick="createRoom()">建群</button>
+    </div>
+  </aside>
   <section class="chat-col">
+    <div class="room-bar">
+      <div>
+        <strong id="roomTitle">30人大群大厅（实战读空气）</strong>
+        <div class="atmo-line" id="atmoLine">空气检测就绪</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="accent" onclick="simulateCrowd()">模拟 30 人高频乱聊</button>
+        <button class="secondary" onclick="refreshAll()">刷新</button>
+      </div>
+    </div>
     <div id="feed"></div>
-    <form class="composer" onsubmit="sendChat(event)">
-      <input id="chatInput" placeholder="直接对芸汐说话（例如：汇报服务器状态 / 帮我盯着服务）..." autocomplete="off" />
-      <button type="submit">发送</button>
+    <form class="composer" onsubmit="sendRoomMsg(event)">
+      <input id="senderName" value="小王" style="width:76px;" title="发言人昵称（可切不同群友）" />
+      <select id="senderRole" title="与芸汐的熟络身份">
+        <option value="familiar">熟人</option>
+        <option value="owner">主人</option>
+        <option value="stranger">陌生路人</option>
+      </select>
+      <input id="chatInput" style="flex:1;min-width:160px;" placeholder="在当前群发句话试试（含 @芸汐 必答；普通话由她自己决定闭嘴还是接话）..." autocomplete="off" />
+      <button type="submit">发言</button>
     </form>
   </section>
   <aside class="side-col">
     <div class="card">
-      <h2>宿主机 &amp; 服务健康</h2>
-      <div class="kv" id="hostBox"></div>
+      <h2>芸汐脑内实时透明窗（为何闭嘴 / 接话 / 咽回）</h2>
+      <div class="brain-list" id="brainList"></div>
     </div>
     <div class="card">
-      <h2>INTACT-JEPA 世界模型 &amp; 三层仲裁</h2>
+      <h2>社交 INTACT-JEPA &amp; 三层分流统计</h2>
       <div class="kv" id="jepaBox"></div>
       <div class="row">
-        <button onclick="trainJepa()">训练 / 更新 INTACT-JEPA</button>
-        <button class="secondary" onclick="refreshStatus()">刷新状态</button>
+        <button onclick="trainJepa()">重训社交 INTACT-JEPA</button>
+        <button class="secondary" onclick="refreshAll()">同步状态</button>
       </div>
     </div>
     <div class="card">
-      <h2>URL 探活监控</h2>
-      <ul class="list" id="urlList"></ul>
-      <div class="row">
-        <input id="newUrl" placeholder="https://example.com/health" />
-        <button onclick="addUrl()">添加</button>
-      </div>
-    </div>
-    <div class="card">
-      <h2>独立定时提醒（无人说话也会准点触发）</h2>
+      <h2>宿主机巡检 &amp; 定时提醒</h2>
+      <div class="kv" id="hostBox"></div>
       <ul class="list" id="remList"></ul>
       <div class="row">
-        <input id="remTitle" placeholder="提醒内容" />
-        <input id="remSecs" type="number" min="5" value="60" style="max-width:74px;" title="多少秒后触发" />
-        <button onclick="addReminder()">定闹钟</button>
+        <input id="remTitle" placeholder="添加后台提醒（无人说话也会准点提醒）" />
+        <input id="remSecs" type="number" min="5" value="60" style="max-width:68px;" />
+        <button class="secondary" onclick="addReminder()">定闹钟</button>
       </div>
     </div>
   </aside>
@@ -133,30 +172,58 @@ if (location.hash.startsWith('#token=')) {
   history.replaceState(null, '', location.pathname);
 }
 document.getElementById('tokenInput').value = token;
+let currentRoom = 'room:crowd-lobby';
+let roomsCache = {};
 let es = null;
 
-function headers() {
-  return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
-}
+function headers() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }; }
 function saveToken() {
   token = document.getElementById('tokenInput').value.trim();
   localStorage.setItem('jarvis_token', token);
   connectSse();
-  refreshStatus();
+  refreshAll();
 }
-function appendMsg(role, title, text) {
+function renderFeed() {
   const feed = document.getElementById('feed');
-  const div = document.createElement('div');
-  div.className = 'msg ' + role;
-  const meta = document.createElement('div');
-  meta.className = 'meta';
-  meta.textContent = title + ' · ' + new Date().toLocaleTimeString();
-  const body = document.createElement('div');
-  body.textContent = text;
-  div.appendChild(meta);
-  div.appendChild(body);
-  feed.appendChild(div);
+  feed.innerHTML = '';
+  const data = roomsCache[currentRoom];
+  if (!data) return;
+  document.getElementById('roomTitle').textContent = `${data.meta.title} (${data.meta.platform} · ${data.meta.member_count}人)`;
+  document.getElementById('atmoLine').textContent = '空气：' + (data.atmosphere?.focus_thread_summary || '安静');
+  for (const m of (data.messages || [])) {
+    const div = document.createElement('div');
+    const cls = m.role === 'owner' ? 'owner' : (m.role === 'yunxi' ? (m.text.startsWith('[轻点表情') ? 'react' : 'yunxi') : 'peer');
+    div.className = 'msg ' + cls;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const layer = m.layer ? ` · ${m.layer}` : '';
+    meta.textContent = `${m.sender_name} (${m.role})${layer} · ${new Date(m.at_ms).toLocaleTimeString()}`;
+    const body = document.createElement('div');
+    body.textContent = m.text;
+    div.appendChild(meta);
+    div.appendChild(body);
+    feed.appendChild(div);
+  }
   feed.scrollTop = feed.scrollHeight;
+}
+function renderBrain(items) {
+  const box = document.getElementById('brainList');
+  box.innerHTML = '';
+  const list = [...(items || [])].reverse().slice(0, 18);
+  if (list.length === 0) {
+    box.innerHTML = '<div style="color:var(--muted);font-size:12px;">点击「模拟 30 人高频乱聊」或在群里发句话，这里会实时直播芸汐的读空气与 INTACT-JEPA 反事实决策。</div>';
+    return;
+  }
+  for (const b of list) {
+    const div = document.createElement('div');
+    div.className = 'brain-item';
+    const cls = b.decision.includes('闭嘴') ? 'tag-silent' : (b.decision.includes('咽回') || b.decision.includes('等') ? 'tag-warn' : 'tag-speak');
+    const gain = typeof b.speak_net_gain === 'number' ? ` · 开口净收益 ${(b.speak_net_gain >= 0 ? '+' : '') + b.speak_net_gain.toFixed(2)}` : '';
+    div.innerHTML = `<div class="top"><span class="${cls}">${b.decision}</span><span style="color:var(--muted)">${b.layer}${gain}</span></div>` +
+      `<div style="color:var(--text);margin-bottom:2px;">${b.reason}</div>` +
+      `<div style="color:var(--muted);font-size:11px;">${b.crowd_summary}</div>`;
+    box.appendChild(div);
+  }
 }
 function connectSse() {
   if (es) es.close();
@@ -166,70 +233,79 @@ function connectSse() {
   es = new EventSource('/api/jarvis/events?token=' + encodeURIComponent(token));
   es.onopen = () => { dot.className = 'dot ok'; txt.textContent = 'SSE 在线'; };
   es.onerror = () => { dot.className = 'dot err'; txt.textContent = '重连中'; };
-  es.onmessage = (ev) => {
-    try {
-      const data = JSON.parse(ev.data);
-      if (data.kind === 'reply') appendMsg('yunxi', '芸汐 (' + data.layer + ')', data.text);
-      else if (data.kind === 'signal') appendMsg('alert', '世界传感器 · ' + data.signal_kind, data.text);
-      else if (data.kind === 'info') appendMsg('yunxi', '系统', data.text);
-      refreshStatus();
-    } catch (_) {}
-  };
+  es.onmessage = () => { refreshAll(); };
 }
-async function refreshStatus() {
+async function refreshAll() {
   if (!token) return;
-  const res = await fetch('/api/jarvis/status', { headers: headers() });
-  if (!res.ok) return;
-  const s = await res.json();
-  document.getElementById('llmPill').textContent = 'LLM: ' + s.llm.model_name + (s.llm.live ? ' (在线)' : ' (离线兜底)');
-  const svcs = Object.entries(s.host.services || {}).map(([k,v]) => `${k}:${v}`).join(', ') || '无';
-  document.getElementById('hostBox').innerHTML = `
-    <span class="k">CPU / 负载(1m)</span><span>${s.host.cpu_percent.toFixed(1)}% / ${s.host.load_avg_1m.toFixed(2)}</span>
-    <span class="k">内存占用</span><span>${s.host.mem_used_percent.toFixed(1)}%</span>
-    <span class="k">最高磁盘占用</span><span>${s.host.disk_max_used_percent.toFixed(1)}%</span>
-    <span class="k">Systemd 服务</span><span>${svcs}</span>`;
-  document.getElementById('jepaBox').innerHTML = `
-    <span class="k">模型参数 / 版本</span><span>${s.jepa.param_count} / v${s.jepa.model_version}</span>
-    <span class="k">最新潜空间意外度</span><span>${s.jepa.last_surprise.toFixed(4)} (熟悉度 ${(s.jepa.last_familiarity*100).toFixed(0)}%)</span>
-    <span class="k">累计世界转移样本</span><span>${s.jepa.collected_transitions}</span>
-    <span class="k">L0反射 / L1习惯 / L2深思</span><span>${s.metrics.reflex_triggers} / ${s.metrics.layer1_autonomous} / ${s.metrics.thoughts_run}</span>
-    <span class="k">心情 / 精力</span><span>${s.self_state.mood} / ${(s.self_state.energy*100).toFixed(0)}%</span>`;
-  const ul = document.getElementById('urlList');
-  ul.innerHTML = '';
-  for (const u of s.urls) {
-    const li = document.createElement('li');
-    li.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;">${u.url}</span><span class="${u.ok?'badge-ok':'badge-err'}">${u.ok?('HTTP '+u.status_code+' · '+u.latency_ms+'ms'):(u.error||'DOWN')}</span>`;
-    ul.appendChild(li);
-  }
-  const rl = document.getElementById('remList');
+  const [stRes, rmRes] = await Promise.all([
+    fetch('/api/jarvis/status', { headers: headers() }),
+    fetch('/api/jarvis/rooms', { headers: headers() }),
+  ]);
+  if (!stRes.ok || !rmRes.ok) return;
+  const s = await stRes.json();
+  const r = await rmRes.json();
+  document.getElementById('llmPill').textContent = 'LLM: ' + s.llm.model_name + (s.llm.live ? ' (在线)' : ' (活人离线兜底)');
+  roomsCache = {};
+  const rl = document.getElementById('roomList');
   rl.innerHTML = '';
-  for (const r of s.reminders) {
+  for (const item of r.rooms) {
+    roomsCache[item.meta.id] = item;
+    const btn = document.createElement('button');
+    btn.className = 'room-btn' + (item.meta.id === currentRoom ? ' active' : '');
+    btn.onclick = () => { currentRoom = item.meta.id; refreshAll(); };
+    btn.innerHTML = `<span>${item.meta.title}</span><span class="room-sub">${item.meta.platform} · ${item.meta.member_count}人 · ${(item.messages||[]).length}条</span>`;
+    rl.appendChild(btn);
+  }
+  if (!roomsCache[currentRoom] && r.rooms.length > 0) currentRoom = r.rooms[0].meta.id;
+  renderFeed();
+  renderBrain(r.brain_log);
+
+  document.getElementById('jepaBox').innerHTML = `
+    <span class="k">社交 INTACT-JEPA</span><span>${s.jepa.param_count} 参数 / v${s.jepa.model_version}</span>
+    <span class="k">反事实预演模式</span><span>${s.jepa.social_counterfactual_enabled ? '已启用（闭嘴/接话净收益）' : '基础模式'}</span>
+    <span class="k">Layer 1 自主闭嘴 / 等待</span><span>${s.metrics.glances_ignored} / ${s.metrics.glances_waited}</span>
+    <span class="k">Layer 2 深思 / 翻篇咽回</span><span>${s.metrics.thoughts_run} / ${s.metrics.stale_thoughts_superseded}</span>
+    <span class="k">心情 / 精力</span><span>${s.self_state.mood} / ${(s.self_state.energy*100).toFixed(0)}%</span>`;
+  document.getElementById('hostBox').innerHTML = `
+    <span class="k">CPU / 内存 / 磁盘</span><span>${s.host.cpu_percent.toFixed(0)}% / ${s.host.mem_used_percent.toFixed(0)}% / ${s.host.disk_max_used_percent.toFixed(0)}%</span>`;
+  const reml = document.getElementById('remList');
+  reml.innerHTML = '';
+  for (const rem of s.reminders) {
     const li = document.createElement('li');
-    const dueStr = new Date(r.due_at_ms).toLocaleTimeString();
-    li.innerHTML = `<span>${r.fired?'[已响] ':'[待响] '}${r.title} (${dueStr})</span><button class="secondary" onclick="delReminder('${r.id}')">删</button>`;
-    rl.appendChild(li);
+    li.innerHTML = `<span>${rem.fired ? '[已响] ' : '[待响] '}${rem.title}</span><button class="secondary" onclick="delReminder('${rem.id}')">删</button>`;
+    reml.appendChild(li);
   }
 }
-async function sendChat(ev) {
+async function sendRoomMsg(ev) {
   ev.preventDefault();
   const input = document.getElementById('chatInput');
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
-  appendMsg('owner', '主人', text);
-  const res = await fetch('/api/jarvis/chat', { method: 'POST', headers: headers(), body: JSON.stringify({ text }) });
-  if (res.ok) {
-    const data = await res.json();
-    if (!es && data.reply) appendMsg('yunxi', '芸汐', data.reply);
-    refreshStatus();
-  }
+  const sender_name = document.getElementById('senderName').value.trim() || '群友';
+  const role = document.getElementById('senderRole').value;
+  await fetch('/api/jarvis/rooms/' + encodeURIComponent(currentRoom) + '/messages', {
+    method: 'POST', headers: headers(),
+    body: JSON.stringify({ sender_name, role, text })
+  });
+  refreshAll();
 }
-async function addUrl() {
-  const url = document.getElementById('newUrl').value.trim();
-  if (!url) return;
-  await fetch('/api/jarvis/sensors/urls', { method: 'POST', headers: headers(), body: JSON.stringify({ url }) });
-  document.getElementById('newUrl').value = '';
-  refreshStatus();
+async function simulateCrowd() {
+  const target = currentRoom.startsWith('room:') ? currentRoom : 'room:crowd-lobby';
+  currentRoom = target;
+  await fetch('/api/jarvis/rooms/' + encodeURIComponent(target) + '/simulate-crowd', {
+    method: 'POST', headers: headers()
+  });
+  refreshAll();
+}
+async function createRoom() {
+  const title = document.getElementById('newRoomTitle').value.trim();
+  if (!title) return;
+  const id = 'room:' + Date.now();
+  await fetch('/api/jarvis/rooms', { method: 'POST', headers: headers(), body: JSON.stringify({ id, title, member_count: 25 }) });
+  document.getElementById('newRoomTitle').value = '';
+  currentRoom = id;
+  refreshAll();
 }
 async function addReminder() {
   const title = document.getElementById('remTitle').value.trim();
@@ -237,28 +313,23 @@ async function addReminder() {
   if (!title) return;
   await fetch('/api/jarvis/reminders', { method: 'POST', headers: headers(), body: JSON.stringify({ title, in_seconds }) });
   document.getElementById('remTitle').value = '';
-  refreshStatus();
+  refreshAll();
 }
 async function delReminder(id) {
   await fetch('/api/jarvis/reminders/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
-  refreshStatus();
+  refreshAll();
 }
 async function trainJepa() {
-  const res = await fetch('/api/jarvis/jepa/train', { method: 'POST', headers: headers() });
-  if (res.ok) {
-    const r = await res.json();
-    appendMsg('yunxi', 'INTACT-JEPA 训练完成', `参数=${r.param_count}, 直出准确率=${(r.val_direct_intent_accuracy*100).toFixed(1)}%, 目标直出=${(r.val_goal_direct_accuracy*100).toFixed(1)}%, 意外度分离=${r.surprise_separation_ratio.toFixed(1)}x, 延迟P99=${r.direct_inference_p99_us}us`);
-    refreshStatus();
-  }
+  await fetch('/api/jarvis/jepa/train', { method: 'POST', headers: headers() });
+  refreshAll();
 }
 async function sendCorrection() {
-  await fetch('/api/jarvis/correction', { method: 'POST', headers: headers(), body: JSON.stringify({ reason: '主人通过控制台手动纠正并失效当前习惯' }) });
-  appendMsg('yunxi', '系统', '已执行主人纠正：当前空间自主习惯与缓存已立即失效。');
-  refreshStatus();
+  await fetch('/api/jarvis/correction', { method: 'POST', headers: headers(), body: JSON.stringify({ room_id: currentRoom, reason: '主人通过群聊控制台纠正并失效本群自主习惯' }) });
+  refreshAll();
 }
 connectSse();
-refreshStatus();
-setInterval(refreshStatus, 10000);
+refreshAll();
+setInterval(refreshAll, 12000);
 </script>
 </body>
 </html>

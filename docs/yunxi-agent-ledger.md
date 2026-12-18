@@ -1,10 +1,10 @@
 # 芸汐独立智能体实施台账
 
-> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I 全部交付（含无 QQ 服务器贾维斯常驻服务与纯 Rust INTACT-JEPA 世界模型），全套本地 CI 验证就绪
+> **状态：** 台账 · 2026-12-18 · 已按 [v2.1 范围收窄与人味架构定稿](yunxi-autonomous-agent-architecture-v2.1-scope.md) 完成 WP-E/D/0/A/B/F/C/G/H/I/J 全部交付（含无 QQ 多人群聊读空气、社交动力学 INTACT-JEPA 与多平台适配网关），全套本地 CI 验证就绪
 
 ## 当前状态与下一步
 
-- **当前位置**：已完成 v2.1 全部离线架构与无 QQ 服务器运行形态交付（WP-E/D/0/A/B/F/C 基线 + WP-G 三层决策仲裁 + WP-H 纯 Rust 2,630 参数因果多头自注意力习惯网 + WP-I 纯 Rust 4,134 参数 INTACT-JEPA 世界模型 + 独立 `yunxi-agent jarvis` 常驻服务与 `kovi-bot --headless` 无 QQ 模式）。
+- **当前位置**：已完成 v2.1 全部离线架构、无 QQ 服务器常驻与多人群聊去 AI 味升级（WP-E/D/0/A/B/F/C + WP-G 三层决策 + WP-H 2,630 参数因果多头自注意力 + WP-I 4,134 参数 INTACT-JEPA 与独立服务 + WP-J 多人群读空气、社交反事实预演、30 人乱聊实战房与 Discord/飞书/钉钉/企微/MC 统一适配网关）。
 - **下一个决定**：① 由你确认后部署 `yunxi-agent jarvis`（参考 `deploy/yunxi-jarvis.service`）及/或切换 `kovi-bot` 到 `KOVI_NO_QQ=1` 无头模式，通过浏览器直接访问 Jarvis Web/SSE 控制台；② 持续接入更多真实服务器传感器与定时任务，由 INTACT-JEPA 在线自监督演化。
 - **开放问题**：WP-B 逐群开启范围；`crates/yunxi-core` 残留的 51 处旧后台依赖（当前已由 `KOVI_LEGACY_STORES=1` 隔离）何时随旧管理页一并下线。
 
@@ -57,3 +57,12 @@
   - **独立无 QQ 常驻服务 `yunxi-agent jarvis`**（`apps/yunxi-agent/src/jarvis/`）：内置三大 diff-only 世界传感器（宿主机 CPU/内存/磁盘与 systemd 服务健康、HTTP/URL 探活、持久化定时提醒 `GoalDue`）、OpenAI 兼容 LLM 适配（自动只读复用 `bot.conf.toml` 的 `[server_config]` 并带离线兜底）、Token 鉴权 Axum HTTP + SSE 嵌入式单文件 Web 控制台、实时 INTACT-JEPA 意外度采样/在线重训与 `SIGTERM` 原子快照落盘，附带 `deploy/yunxi-jarvis.service` 模板；
   - **`kovi-bot` 无头模式**：`src/main.rs` 支持 `--headless` / `--no-qq` / `KOVI_NO_QQ=1`，跳过 OneBot 等待并调用 `model::run_headless()` 独立启动数据面与管理后台（`admin::spawn(..., None)`）；
   - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 32/32 全绿（新增 `S30`–`S32`），`jarvis` 端到端 HTTP/SSE/提醒/JEPA/快照测试全绿，新增 M17–M19 单点变异验证与全套本地 CI + release 构建全绿。
+
+## v2.1 · WP-J 去 AI 味多人群聊「读空气」与社交动力学 INTACT-JEPA（2026-12-18）
+
+- **改变了哪个决定**：去掉 1v1 运维客服播报味，把 INTACT-JEPA 与连续感知环的核心战场对准「一大群人里知道什么时候闭嘴、什么时候接话、什么时候把嘴边的话咽回去」的真实社交空气感，并打通无 QQ 多平台群适配网关。
+- **核心交付**：
+  - **多人群聊并发线程与读空气分析器**（`yunxi-runtime::continuous::social_crowd`）：90 秒窗口自动拆分多条并行话题，微秒级识别双人互聊互喷（`dyadic_crosstalk`）、问题已被群友抢答（`latest_question_already_answered`）与刚说话被冷落（`self_recently_ignored`），同步接入 `HabitFeatures`、`CalibratedRuleHabit`、`IntactJepaHabitPolicy` 与平台无关的 `SituationCard`；
+  - **社交动力学 INTACT-JEPA 反事实预演**（`jepa.rs`）：新增 `generate_social_crowd_transitions`、`evaluate_social_counterfactual` 与 `IntactJepaHabitPolicy::new_social`，在潜空间预演「沉默 / 轻表情 / 插嘴」靠近融洽态 vs 冷场嫌吵态的开口净收益 `speak_net_gain`，大群刷屏时净收益为负自动抑制开口，顺话头递茬时为正果断接话；
+  - **去 AI 味活人节奏 + 30 人实战房 + 多平台网关**（`apps/yunxi-agent/src/jarvis/{adapters,llm,server,ui}.rs`）：Layer 2 改由结构化 JSON 自主决定 `silent` / `react` / 1–2 条活人短句气泡（平时绝不乱报 CPU 指标）；内置多人群聊大厅、一键 30 人高频乱聊压测、脑内实时透明窗及 `/api/jarvis/adapters/{discord,feishu,dingtalk,wecom,minecraft}/webhook` 统一群网关；
+  - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 36/36 全绿（新增 `S33`–`S36`），端到端 30 人大群压测与多平台 webhook 集成测试全绿，新增 M20–M22 单点变异验证与全套本地 CI + release 全绿。

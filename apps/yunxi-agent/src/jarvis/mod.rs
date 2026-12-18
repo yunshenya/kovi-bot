@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 无 QQ 独立贾维斯常驻服务器模式（`yunxi-agent jarvis`）。
 
+pub mod adapters;
 pub mod llm;
 pub mod sensors;
 pub mod server;

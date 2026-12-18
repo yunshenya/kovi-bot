@@ -290,13 +290,64 @@ impl IntactJepaModel {
         let excess = (ratio - 1.0).max(0.0);
         (-0.85 * excess).exp().clamp(0.0, 1.0)
     }
+
+    /// **社交动力学反事实预演**：
+    /// 在潜空间分别模拟此刻选择「沉默」「轻表情」「开口插话」后的下一群聊状态 $\hat{z}_{t+1}$，
+    /// 对比它们离「融洽顺接态 $z_{\text{warm}}$」和「冷场嫌吵态 $z_{\text{awkward}}$」的距离，
+    /// 直接算出开口净收益 `speak_net_gain`（< 0 表示插嘴反而更容易打断/冷场，建议闭嘴）。
+    pub fn evaluate_social_counterfactual(
+        &self,
+        obs: &[f32; HABIT_FEATURE_DIM],
+        z_warm_goal: &[f64; JEPA_LATENT_DIM],
+        z_awkward_risk: &[f64; JEPA_LATENT_DIM],
+    ) -> Option<SocialCounterfactual> {
+        let z_t = self.encode(obs)?;
+        let score_action = |act: HabitAction| -> f64 {
+            let z_pred = self.predict_next_latent(&z_t, act);
+            let dist_warm = mse_16(&z_pred, z_warm_goal);
+            let dist_awkward = mse_16(&z_pred, z_awkward_risk);
+            // 越贴近融洽目标且越远离冷场/嫌吵态，得分越高
+            dist_awkward - dist_warm
+        };
+        let silent_score = score_action(HabitAction::Silent);
+        let react_score = score_action(HabitAction::React);
+        let speak_score = score_action(HabitAction::NeedSpeakOrUnderstand);
+        let speak_net_gain = speak_score - silent_score;
+
+        let preferred = if speak_score >= silent_score && speak_score >= react_score {
+            HabitAction::NeedSpeakOrUnderstand
+        } else if react_score >= silent_score {
+            HabitAction::React
+        } else {
+            HabitAction::Silent
+        };
+
+        Some(SocialCounterfactual {
+            silent_score,
+            react_score,
+            speak_score,
+            speak_net_gain,
+            preferred,
+        })
+    }
 }
 
-/// 将 INTACT-JEPA 世界模型直接接入 Layer 1 `HabitPolicy`（零搜索朝向贾维斯稳态目标行动）。
+/// 社交动力学反事实预演结果（用于实时解释「为何此时选择闭嘴/发表情/接话」）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SocialCounterfactual {
+    pub silent_score: f64,
+    pub react_score: f64,
+    pub speak_score: f64,
+    pub speak_net_gain: f64,
+    pub preferred: HabitAction,
+}
+
+/// 将 INTACT-JEPA 世界模型直接接入 Layer 1 `HabitPolicy`（支持服务器稳态与多人群聊社交动力学双模式）。
 #[derive(Clone, Debug)]
 pub struct IntactJepaHabitPolicy {
     pub model: IntactJepaModel,
     pub goal_latent: [f64; JEPA_LATENT_DIM],
+    pub awkward_latent: Option<[f64; JEPA_LATENT_DIM]>,
     pub affinity_cues: Vec<String>,
 }
 
@@ -309,6 +360,23 @@ impl IntactJepaHabitPolicy {
         Ok(Self {
             model,
             goal_latent,
+            awkward_latent: None,
+            affinity_cues: CalibratedRuleHabit::default().affinity_cues,
+        })
+    }
+
+    /// 社交动力学模式：同时注入「融洽接茬目标态」与「冷场嫌吵危险态」，启用前向反事实预演。
+    pub fn new_social(model: IntactJepaModel) -> Result<Self, JepaError> {
+        let goal_latent = model
+            .encode(&social_warm_goal_obs())
+            .ok_or(JepaError::NonFiniteValue)?;
+        let awkward_latent = model
+            .encode(&social_awkward_risk_obs())
+            .ok_or(JepaError::NonFiniteValue)?;
+        Ok(Self {
+            model,
+            goal_latent,
+            awkward_latent: Some(awkward_latent),
             affinity_cues: CalibratedRuleHabit::default().affinity_cues,
         })
     }
@@ -335,6 +403,54 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                 "INTACT-JEPA：无未读观测，保持沉默",
             );
         }
+        let familiarity = f.estimate_familiarity();
+
+        // 多人群聊强社交空气抑制：双人互聊/已被抢答/刚被冷落/纯水群词 → 毫秒级果断闭嘴，不浪费 LLM。
+        if f.space_is_group {
+            if f.crowd.dyadic_crosstalk {
+                return HabitOutput::from_logits(
+                    [5.0, -2.0, -3.0, -3.0, -4.0, -3.0],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    format!("读空气闭嘴：{}", f.crowd.focus_thread_summary),
+                );
+            }
+            if f.crowd.latest_question_already_answered {
+                return HabitOutput::from_logits(
+                    [4.8, -2.0, -2.5, -3.0, -4.0, -2.8],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    format!("问题已由群友答完，不抢答：{}", f.crowd.focus_thread_summary),
+                );
+            }
+            if f.crowd.self_recently_ignored {
+                return HabitOutput::from_logits(
+                    [4.9, -2.0, -3.0, -3.0, -4.0, -3.0],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "刚说话没人接茬，主动降温闭嘴",
+                );
+            }
+            if f.latest_looks_dangling {
+                let mut out = HabitOutput::from_logits(
+                    [-1.5, 4.6, -3.0, -2.5, -4.0, -1.8],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "对方话还没说完（碎句连发），先等几秒",
+                );
+                out.wait_ms = 8_000;
+                return out;
+            }
+            if f.window_all_low_value_filler {
+                return HabitOutput::from_logits(
+                    [4.8, -2.0, -2.5, -3.0, -4.0, -2.8],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "全是水群附和短句，默默围观不插嘴",
+                );
+            }
+        }
+
         let Some(z_t) = self.model.encode(&f.dense_vector) else {
             return HabitOutput::from_logits(
                 [0.0; HABIT_ACTION_COUNT],
@@ -343,14 +459,29 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                 "INTACT-JEPA 编码异常，fail-closed 升级深思",
             );
         };
-        let logits = self.model.direct_intent_to_action(&z_t, &self.goal_latent);
-        let familiarity = f.estimate_familiarity();
+        let mut logits = self.model.direct_intent_to_action(&z_t, &self.goal_latent);
+        let mut cf_note = String::new();
+        if let Some(z_awk) = &self.awkward_latent
+            && let Some(cf) =
+                self.model
+                    .evaluate_social_counterfactual(&f.dense_vector, &self.goal_latent, z_awk)
+        {
+            cf_note = format!(
+                "｜反事实预演 开口净收益={:+.2}（建议={:?}）",
+                cf.speak_net_gain, cf.preferred
+            );
+            // 若前向世界模型预测“此时插嘴反而比闭嘴更靠近冷场/嫌吵态”，显式抑制开口。
+            if f.space_is_group && cf.speak_net_gain < -0.10 {
+                logits[HabitAction::Silent.index()] += 3.2;
+                logits[HabitAction::NeedSpeakOrUnderstand.index()] -= 2.6;
+            }
+        }
         let mut out = HabitOutput::from_logits(
             logits,
             familiarity,
             None,
             format!(
-                "INTACT-JEPA v{} 零搜索意图→动作推理（熟悉度={familiarity:.2}）",
+                "INTACT-JEPA v{} 零搜索推理（熟悉度={familiarity:.2}{cf_note}）",
                 self.model.weights().model_version
             ),
         );
@@ -812,6 +943,113 @@ pub fn run_intact_jepa_benchmark() -> IntactJepaReport {
     let (_model, report) =
         IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
     report
+}
+
+/// 多人群聊「融洽接茬、气氛自然」的目标潜空间原型观测。
+pub fn social_warm_goal_obs() -> [f32; HABIT_FEATURE_DIM] {
+    [
+        1.0, 1.0, 0.50, 0.20, 0.0, 0.30, 0.0, 0.0, 0.0, 0.0, 1.0, 0.80, 0.85, 0.0, 0.0, 0.25,
+    ]
+}
+
+/// 多人群聊「突然冷场 / 抢话被打断 / 嫌吵尴尬」的危险原型观测。
+pub fn social_awkward_risk_obs() -> [f32; HABIT_FEATURE_DIM] {
+    [
+        1.0, 1.0, 0.85, 1.20, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.12, 0.35, 0.35, 0.35, 1.20,
+    ]
+}
+
+/// 生成多人群聊社交动力学演化样本 `(o_t, a_t, o_{t+1})`：
+/// 显式包含「热聊刷屏时闭嘴→融洽」「热聊刷屏时硬插嘴→冷场尴尬」「顺话头递茬时开口→融洽双向互动」
+/// 「顺话头递茬时死沉默→错失冷淡」「熟人报喜发轻表情→融洽」「碎句连发先等→对方补完」正反对照转移，
+/// 让前向预测器 $P_\phi(z_t, a_t)$ 真正学会预演「此刻说话是接茬还是冷场」！
+pub fn generate_social_crowd_transitions(count: usize, seed: u64) -> Vec<WorldTransition> {
+    let mut rng = AuditSampler::new(seed);
+    let base_ms: i64 = 1_797_573_600_000;
+    let warm = social_warm_goal_obs();
+    let awkward = social_awkward_risk_obs();
+    let mut out = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let mode = i % 6;
+        let mut noise = || ((rng.next_unit_f64() - 0.5) * 0.02) as f32;
+        let (mut obs_t, action, mut obs_next) = match mode {
+            // 0: 30人大群高频刷屏水群 → 保持 Silent → 群聊自然融洽推进
+            0 => (
+                [
+                    1.0, 1.0, 0.70, 1.00, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.75, 0.0, 0.0,
+                    0.15,
+                ],
+                HabitAction::Silent,
+                warm,
+            ),
+            // 1: 反例！30人大群高频刷屏水群 → 硬插嘴 NeedSpeakOrUnderstand → 瞬间冷场/嫌吵尴尬态
+            1 => (
+                [
+                    1.0, 1.0, 0.70, 1.00, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.75, 0.0, 0.0,
+                    0.15,
+                ],
+                HabitAction::NeedSpeakOrUnderstand,
+                awkward,
+            ),
+            // 2: 熟人报喜/出货短句 → React（轻表情）→ 气氛融洽不抢戏
+            2 => (
+                [
+                    1.0, 0.0, 0.40, 0.20, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.85, 0.80, 0.0, 0.0,
+                    0.10,
+                ],
+                HabitAction::React,
+                warm,
+            ),
+            // 3: 对方碎句未说完 → WaitMore → 下一步自然补完
+            3 => (
+                [
+                    1.0, 0.0, 0.35, 0.20, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0, 0.0, 0.65, 0.80, 0.0, 0.0,
+                    0.12,
+                ],
+                HabitAction::WaitMore,
+                [
+                    1.0, 0.0, 0.35, 0.40, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.65, 0.80, 0.0, 0.0,
+                    0.35,
+                ],
+            ),
+            // 4: 群里提到芸汐懂的梗/开放提问无人抢答 → NeedSpeakOrUnderstand → 顺利接茬进入融洽态
+            4 => (
+                [
+                    1.0, 0.0, 0.45, 0.25, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.85, 0.0, 0.0,
+                    0.45,
+                ],
+                HabitAction::NeedSpeakOrUnderstand,
+                warm,
+            ),
+            // 5: 反例！群里顺着芸汐聊的话题追问 → 突然死沉默 Silent → 尴尬冷场
+            _ => (
+                [
+                    1.0, 0.0, 0.45, 0.25, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.85, 0.0, 0.0,
+                    0.45,
+                ],
+                HabitAction::Silent,
+                awkward,
+            ),
+        };
+        for j in 0..HABIT_FEATURE_DIM {
+            obs_t[j] = (obs_t[j] + noise() * 0.2).clamp(-2.0, 5.0);
+            obs_next[j] = (obs_next[j] + noise() * 0.2).clamp(-2.0, 5.0);
+        }
+        out.push(WorldTransition {
+            at_ms: base_ms + (i as i64) * 45_000,
+            obs_t,
+            action,
+            obs_next,
+        });
+    }
+    out
+}
+
+/// 一键训练多人群聊社交动力学版 INTACT-JEPA 模型。
+pub fn train_social_crowd_jepa(seed: u64) -> (IntactJepaModel, IntactJepaReport) {
+    let transitions = generate_social_crowd_transitions(240, seed);
+    IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default())
 }
 
 // ============================================================================

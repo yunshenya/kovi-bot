@@ -20,6 +20,7 @@ use yunxi_contracts::identity::{
 use super::action::{ExternalAction, InternalAction, ReactKind, is_stage_direction_or_tool_leak};
 use super::scheduler::{SemanticRuleGlance, SpaceRuntimeState};
 use super::self_state::GlobalSelfState;
+use super::social_crowd::{CrowdAtmosphere, CrowdMessage, SocialCrowdAnalyzer};
 
 pub const HABIT_ACTION_COUNT: usize = 6;
 pub const HABIT_FEATURE_DIM: usize = 16;
@@ -122,6 +123,9 @@ pub struct HabitFeatures {
     /// 按时间从旧到新排列的最近 `1..=MAX_TURN_SEQ` 条脱敏消息 token，供因果多头自注意力使用（绝不含原文与用户 ID）。
     #[serde(default)]
     pub turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
+    /// 多人群聊空气快照（并发话题线、双人互聊、已被群友抢答、刚发言被冷落）。
+    #[serde(default)]
+    pub crowd: CrowdAtmosphere,
 }
 
 impl HabitFeatures {
@@ -260,6 +264,27 @@ impl HabitFeatures {
             ]);
         }
 
+        // 构造多人群聊空气快照（仅在群聊中拆分线程与识别抢答/互聊/冷落）。
+        let crowd = if space_is_group {
+            let crowd_msgs: Vec<CrowdMessage> = space_state
+                .recent_lines
+                .iter()
+                .map(|l| CrowdMessage {
+                    seq: l.seq,
+                    speaker_id: l.speaker.clone(),
+                    speaker_name: l.speaker.clone(),
+                    text: l.text.clone(),
+                    mentioned_self: l.text.contains("芸汐"),
+                    quoted_self: false,
+                    is_self: l.is_self,
+                    at_ms: l.occurred_at_ms,
+                })
+                .collect();
+            SocialCrowdAnalyzer::analyze(&crowd_msgs, now_ms, affinity_cues)
+        } else {
+            CrowdAtmosphere::default()
+        };
+
         Self {
             space_is_group,
             is_large_group,
@@ -281,6 +306,7 @@ impl HabitFeatures {
             max_unread_chars,
             dense_vector,
             turn_sequence,
+            crowd,
         }
     }
 
@@ -503,6 +529,34 @@ impl HabitPolicy for CalibratedRuleHabit {
                 Some(ConsequenceLevel::None),
                 "未读窗口全为纯附和短句，安静看过去",
             );
+        }
+
+        // 2b. 多人群聊空气感知：双人互聊/互喷、问题已被群友抢答、刚发言被冷落 → 主动闭嘴不尬插。
+        if f.space_is_group {
+            if f.crowd.dyadic_crosstalk {
+                return HabitOutput::from_logits(
+                    [4.9, -2.0, -3.0, -3.0, -4.0, -3.0],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "群内两位成员正在连续互聊，不打断别人",
+                );
+            }
+            if f.crowd.latest_question_already_answered {
+                return HabitOutput::from_logits(
+                    [4.7, -2.0, -2.2, -3.0, -4.0, -2.8],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "这个问题刚才已有群友回答完毕，不抢答复读",
+                );
+            }
+            if f.crowd.self_recently_ignored {
+                return HabitOutput::from_logits(
+                    [4.8, -2.0, -2.8, -3.0, -4.0, -3.0],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "刚发完言大家在聊别的话题，自然收声降温",
+                );
+            }
         }
 
         // 3. 轻度庆祝/喜讯短句且无提问：熟人/亲近圈里 Layer 1 可直接发轻度表情或程序性缓存短附和，零 LLM 开销。

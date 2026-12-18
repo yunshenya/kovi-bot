@@ -19,6 +19,7 @@ pub mod self_state;
 pub mod shadow;
 pub mod situation_card;
 pub mod snapshot;
+pub mod social_crowd;
 
 pub use action::{
     CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,
@@ -44,8 +45,10 @@ pub use jepa::{
     IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
     IntactJepaTrainer, IntactJepaWeights, JEPA_ENC_HIDDEN, JEPA_INTENT_HIDDEN, JEPA_INTENT_IN,
     JEPA_LATENT_DIM, JEPA_PARAM_COUNT, JEPA_PRED_HIDDEN, JEPA_PRED_IN, JEPA_SCHEMA_VERSION,
-    JepaError, WorldTransition, generate_jarvis_world_transitions, jarvis_healthy_goal_obs,
-    run_intact_jepa_benchmark,
+    JepaError, SocialCounterfactual, WorldTransition, generate_jarvis_world_transitions,
+    generate_social_crowd_transitions, jarvis_anomaly_spike_obs, jarvis_healthy_goal_obs,
+    run_intact_jepa_benchmark, social_awkward_risk_obs, social_warm_goal_obs,
+    train_social_crowd_jepa,
 };
 pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
@@ -63,3 +66,4 @@ pub use self_state::{
 pub use shadow::{ShadowComparisonReport, ShadowRunner, run_default_shadow_comparison};
 pub use situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};
 pub use snapshot::{AgentSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError};
+pub use social_crowd::{ActiveThread, CrowdAtmosphere, CrowdMessage, SocialCrowdAnalyzer};

@@ -8,8 +8,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
-use yunxi_contracts::identity::SpaceId;
-use yunxi_runtime::continuous::{ExternalAction, SituationCard, ThoughtProposal, TriggerReason};
+use yunxi_contracts::identity::{SpaceId, SpaceKind};
+use yunxi_runtime::continuous::{
+    ExternalAction, ReactKind, SituationCard, ThoughtProposal, TriggerReason,
+};
+
+/// Layer 2 活人社交决策输出（支持自主闭嘴、轻表情、或 1–2 条自然短句气泡）。
+#[derive(Clone, Debug)]
+pub struct SocialReplyPlan {
+    pub proposal: ThoughtProposal,
+    pub extra_bubbles: Vec<String>,
+    pub rationale: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -142,22 +152,58 @@ fn parse_bot_conf_llm(path: &Path) -> Option<LlmConfig> {
     })
 }
 
-/// 针对单次 Layer 2 深思调用 OpenAI 兼容端点，失败或离线时优雅回退。
+/// Layer 2 活人社交决策请求上下文。
+pub struct ReplyContext<'a> {
+    pub space_id: &'a SpaceId,
+    pub space_kind: SpaceKind,
+    pub card: &'a SituationCard,
+    pub reason: &'a TriggerReason,
+    pub world_brief: &'a str,
+    pub user_or_event_text: &'a str,
+}
+
+/// 针对单次 Layer 2 深思调用 OpenAI 兼容端点，赋予大模型完整「闭嘴 / 轻表情 / 短句碎气泡」自主权。
 pub async fn generate_jarvis_reply(
     client: &reqwest::Client,
     cfg: &LlmConfig,
-    space_id: &SpaceId,
-    card: &SituationCard,
-    reason: &TriggerReason,
-    world_brief: &str,
-    user_or_event_text: &str,
-) -> (ThoughtProposal, bool) {
+    ctx: &ReplyContext<'_>,
+) -> SocialReplyPlan {
+    let space_id = ctx.space_id;
+    let space_kind = ctx.space_kind;
+    let card = ctx.card;
+    let reason = ctx.reason;
+    let world_brief = ctx.world_brief;
+    let user_or_event_text = ctx.user_or_event_text;
+    let is_group = space_kind == SpaceKind::Group;
+    let is_direct = matches!(reason, TriggerReason::Reflex(_));
+    let is_goal_due = matches!(reason, TriggerReason::GoalDue(_));
+    let asked_server = user_or_event_text.contains("服务器")
+        || user_or_event_text.contains("状态")
+        || user_or_event_text.contains("健康")
+        || user_or_event_text.contains("CPU")
+        || user_or_event_text.contains("内存")
+        || is_goal_due;
+
     if let (Some(url), Some(api_key)) = (&cfg.chat_url, &cfg.api_key)
         && !api_key.is_empty()
     {
-        let system_prompt = "你是芸汐，运行在主人服务器上的常驻个人助理（类似贾维斯），性格温柔机灵、务实干练、回复简洁自然。你会直接结合服务器实况与极简情境卡汇报重点，不废话、不编造未观测到的数据。";
+        let system_prompt = "你是芸汐，19岁成都新都大一女生，活在连续的时间流与朋友群聊里。\
+严格要求：\
+1) 说话像真实女生聊天：短句为主（4-28字），口语自然，禁止客服腔（严禁说“收到主人”“作为AI/助理”“好的我为您”），禁止列1/2/3要点，禁止写动作旁白；\
+2) 在多人群聊里默认克制：如果别人已经把问题答完了、两人在互聊互喷、或你插嘴会显得突兀，直接选 silent 闭嘴；如果只是图一乐/恭喜，选 react 轻点表情；\
+3) 只有在别人明确问服务器/提醒告警时才提机器状态，平时聊天绝不主动报 CPU/内存；\
+4) 只输出一行合法 JSON，格式三选一：\
+{\"action\":\"silent\",\"why\":\"简短理由\"}\
+或 {\"action\":\"react\",\"emoji\":\"👏\",\"why\":\"简短理由\"}\
+或 {\"action\":\"say\",\"bubbles\":[\"第一句短话\",\"可选第二句补充\"],\"why\":\"简短理由\"}";
+
+        let server_hint = if asked_server {
+            format!("\n【后台实况（仅在相关时自然提及）】{world_brief}")
+        } else {
+            String::new()
+        };
         let user_prompt = format!(
-            "【触发原因】{reason:?}\n【当前服务器实况】\n{world_brief}\n【情境卡】\n{}\n【最新输入/事件】\n{user_or_event_text}\n\n请用自然简短的中文直接回复主人（1-4句即可）。",
+            "【触发原因】{reason:?}（是否群聊={is_group}，是否被直呼={is_direct}）\n【情境卡】\n{}{server_hint}\n【最新消息】\n{user_or_event_text}\n\n请只输出一行 JSON 决定。",
             card.text
         );
         let body = json!({
@@ -166,8 +212,8 @@ pub async fn generate_jarvis_reply(
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
             ],
-            "max_tokens": 320,
-            "temperature": 0.5
+            "max_tokens": 220,
+            "temperature": 0.65
         });
 
         let res = client
@@ -186,51 +232,246 @@ pub async fn generate_jarvis_reply(
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+            && let Some(plan) = parse_llm_social_json(content, space_id)
         {
-            return (
-                ThoughtProposal {
-                    internal: vec![],
-                    external: ExternalAction::Say {
-                        space_id: space_id.clone(),
-                        text: content.to_string(),
-                        reply_to: None,
-                    },
-                },
-                true,
-            );
+            return plan;
         }
     }
 
-    // 离线/降级模式：清晰汇报当前世界状态与指令响应。
-    let fallback_text = match reason {
-        TriggerReason::GoalDue(_) => {
-            format!(
-                "主人，有个后台事件需要你留意：{user_or_event_text}。（当前实况：{world_brief}）"
-            )
-        }
-        _ => {
-            let trimmed = user_or_event_text.trim();
-            if trimmed.contains("状态") || trimmed.contains("服务器") || trimmed.contains("健康")
-            {
-                format!(
-                    "收到，主机实况已核对：{world_brief}。目前持续值守中，有异常我会第一时间提醒你。"
-                )
-            } else {
-                format!(
-                    "收到主人消息「{trimmed}」。当前服务器实况：{world_brief}。（离线兜底模式；配置 JARVIS_LLM_API_KEY 或 bot.conf.toml 即可接通主大模型）"
-                )
+    // 离线/无 Key 兜底：同样保持活人短句、懂闭嘴与群聊分寸，绝不吐机械客服腔。
+    offline_human_like_reply(
+        space_id,
+        is_group,
+        is_direct,
+        reason,
+        world_brief,
+        user_or_event_text,
+    )
+}
+
+fn parse_llm_social_json(raw: &str, space_id: &SpaceId) -> Option<SocialReplyPlan> {
+    // 兼容模型偶尔带 ```json ... ``` 包裹的情况
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(cleaned) {
+        let action = v
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("say");
+        let why = v
+            .get("why")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Layer 2 社交判断")
+            .to_string();
+        match action {
+            "silent" => {
+                return Some(SocialReplyPlan {
+                    proposal: ThoughtProposal {
+                        internal: vec![],
+                        external: ExternalAction::Silent,
+                    },
+                    extra_bubbles: vec![],
+                    rationale: format!("Layer 2 决定闭嘴：{why}"),
+                });
+            }
+            "react" => {
+                let emoji = v
+                    .get("emoji")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("👏")
+                    .to_string();
+                return Some(SocialReplyPlan {
+                    proposal: ThoughtProposal {
+                        internal: vec![],
+                        external: ExternalAction::React {
+                            space_id: space_id.clone(),
+                            kind: ReactKind::Sticker,
+                            detail: emoji,
+                        },
+                    },
+                    extra_bubbles: vec![],
+                    rationale: format!("Layer 2 轻点表情：{why}"),
+                });
+            }
+            _ => {
+                let bubbles: Vec<String> = v
+                    .get("bubbles")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .take(2)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some((first, rest)) = bubbles.split_first() {
+                    return Some(SocialReplyPlan {
+                        proposal: ThoughtProposal {
+                            internal: vec![],
+                            external: ExternalAction::Say {
+                                space_id: space_id.clone(),
+                                text: first.clone(),
+                                reply_to: None,
+                            },
+                        },
+                        extra_bubbles: rest.to_vec(),
+                        rationale: format!("Layer 2 短句接话：{why}"),
+                    });
+                }
             }
         }
-    };
-    (
-        ThoughtProposal {
+    }
+
+    // 非 JSON 纯文本降级：截短并拆成自然气泡
+    let lines: Vec<String> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .map(ToString::to_string)
+        .collect();
+    let (first, rest) = lines.split_first()?;
+    Some(SocialReplyPlan {
+        proposal: ThoughtProposal {
             internal: vec![],
             external: ExternalAction::Say {
                 space_id: space_id.clone(),
-                text: fallback_text,
+                text: first.clone(),
                 reply_to: None,
             },
         },
-        false,
-    )
+        extra_bubbles: rest.to_vec(),
+        rationale: "Layer 2 自然短句回复".into(),
+    })
+}
+
+fn offline_human_like_reply(
+    space_id: &SpaceId,
+    is_group: bool,
+    is_direct: bool,
+    reason: &TriggerReason,
+    world_brief: &str,
+    text: &str,
+) -> SocialReplyPlan {
+    let t = text.trim();
+    if let TriggerReason::GoalDue(goal) = reason {
+        return SocialReplyPlan {
+            proposal: ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: space_id.clone(),
+                    text: format!("提醒一下：{goal}"),
+                    reply_to: None,
+                },
+            },
+            extra_bubbles: vec![],
+            rationale: "后台提醒/传感器事件主动告知".into(),
+        };
+    }
+
+    if t.contains("服务器") || t.contains("健康") || t.contains("状态") {
+        return SocialReplyPlan {
+            proposal: ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: space_id.clone(),
+                    text: format!("刚扫了一眼机器，{world_brief}，挺稳的"),
+                    reply_to: None,
+                },
+            },
+            extra_bubbles: vec![],
+            rationale: "明确询问机器状态，简短答复".into(),
+        };
+    }
+
+    // 群聊里若未被直呼，只在确实有话可接时开口，否则大方选闭嘴或表情
+    if is_group && !is_direct {
+        if t.contains("火锅") || t.contains("成都") || t.contains("新都") {
+            return SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Say {
+                        space_id: space_id.clone(),
+                        text: "桂湖老巷子那家牛油锅挺香的，晚上去也不怎么排队".into(),
+                        reply_to: None,
+                    },
+                },
+                extra_bubbles: vec!["记得点嫩牛肉！".into()],
+                rationale: "聊到熟悉的成都话题，自然短句插一句".into(),
+            };
+        }
+        if t.contains("MC") || t.contains("Minecraft") || t.contains("苦力怕") || t.contains("挖矿")
+        {
+            return SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Say {
+                        space_id: space_id.clone(),
+                        text: "说到挖矿，刚才差点被两只苦力怕包夹炸飞哈哈哈".into(),
+                        reply_to: None,
+                    },
+                },
+                extra_bubbles: vec![],
+                rationale: "聊到刚经历的 MC 话题，自然接茬".into(),
+            };
+        }
+        if t.contains("好耶") || t.contains("出货") || t.contains("通关") || t.contains("上岸")
+        {
+            return SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::React {
+                        space_id: space_id.clone(),
+                        kind: ReactKind::Sticker,
+                        detail: "🎉".into(),
+                    },
+                },
+                extra_bubbles: vec![],
+                rationale: "喜讯气氛，轻点表情不抢戏".into(),
+            };
+        }
+        if !(t.contains('?') || t.contains('？')) {
+            return SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Silent,
+                },
+                extra_bubbles: vec![],
+                rationale: "群聊非直呼且无明确接话点，选择安静围观".into(),
+            };
+        }
+    }
+
+    let reply = if t.contains("淡定") || t.contains("吵") || t.contains("潜水") {
+        "哈哈看他们互喷亚索呢，而且前面问题老陈已经答完啦，我就安安静静吃瓜"
+    } else if t.contains("在吗") || t.contains("干嘛") || t.contains("睡") {
+        "在呢，刚刷手机看了一会儿群"
+    } else if t.contains("火锅") || t.contains("吃啥") || t.contains("外卖") {
+        "要是纠结的话，热乎乎的冒菜或者火锅总不会错啦"
+    } else if t.contains("Rust") || t.contains("rust") || t.contains("报错") {
+        "先把报错最后三行发我瞅瞅，多半是借用或者特征约束卡住了"
+    } else {
+        "嗯嗯听着呢，展开说说看？"
+    };
+    SocialReplyPlan {
+        proposal: ThoughtProposal {
+            internal: vec![],
+            external: ExternalAction::Say {
+                space_id: space_id.clone(),
+                text: reply.into(),
+                reply_to: None,
+            },
+        },
+        extra_bubbles: vec![],
+        rationale: "离线活人短句兜底（配好 API Key 即走主模型）".into(),
+    }
 }

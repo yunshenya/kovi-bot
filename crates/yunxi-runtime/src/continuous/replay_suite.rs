@@ -34,6 +34,7 @@ use super::habit_net::{
 use super::jepa::{
     IntactJepaHabitPolicy, IntactJepaModel, IntactJepaTrainConfig, IntactJepaTrainer,
     JEPA_PARAM_COUNT, JepaError, generate_jarvis_world_transitions, jarvis_healthy_goal_obs,
+    social_awkward_risk_obs, social_warm_goal_obs, train_social_crowd_jepa,
 };
 use super::loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, MultiStepThinker,
@@ -159,6 +160,10 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s30_intact_jepa_search_free_training_anticollapse_and_fail_closed(),
         s31_intact_jepa_surprise_anomaly_and_layer0_unoverridable(),
         s32_jarvis_headless_server_sensors_and_open_loop_reminders(),
+        s33_thirty_person_crowd_threads_peer_answer_and_dyadic_silence(),
+        s34_social_jepa_counterfactual_knows_when_to_shut_up_or_chime_in(),
+        s35_swallows_stale_reply_when_crowd_moves_on_mid_thought(),
+        s36_multiplatform_headless_persona_continuity_without_qq(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -2637,6 +2642,346 @@ fn s32_jarvis_headless_server_sensors_and_open_loop_reminders() -> ScenarioResul
     }
 }
 
+fn s33_thirty_person_crowd_threads_peer_answer_and_dyadic_silence() -> ScenarioResult {
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let crowd = Space {
+        id: SpaceId("room:crowd-30".into()),
+        kind: SpaceKind::Group,
+        platform: PlatformKind::Workshop,
+        external_key: "room:crowd-30".into(),
+        member_count: Some(36),
+        quiet_hours: None,
+    };
+    agent.register_space(crowd.clone());
+    let mk_peer = |id: &str, name: &str| Principal {
+        id: PrincipalId(id.into()),
+        role: PrincipalRole::Peer,
+        callable_name: name.into(),
+        bindings: vec![AccountBinding {
+            platform: PlatformKind::Workshop,
+            external_id: id.into(),
+            binding_version: 1,
+            verified: true,
+            revoked_at: None,
+        }],
+    };
+    let li = mk_peer("p:li", "小李");
+    let wang = mk_peer("p:wang", "小王");
+    let qiang = mk_peer("p:qiang", "阿强");
+    let chen = mk_peer("p:chen", "老陈");
+    // 故意把小王、阿强设为亲近熟人（正常发问原本必触发 Layer 2），专门验证「已被抢答」与「双人互聊」防线确实生效。
+    for peer in [&wang, &qiang, &li] {
+        let rel = agent
+            .relationships
+            .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+        for k in 0..8 {
+            rel.record_reciprocal_exchange(
+                &crowd.id,
+                false,
+                0.14,
+                DAYTIME_MS - 500_000 + k * 20_000,
+            );
+        }
+    }
+    let mut thinker = ScriptedThinker::new(vec![ThoughtProposal {
+        internal: vec![],
+        external: ExternalAction::Say {
+            space_id: crowd.id.clone(),
+            text: "不应该抢答".into(),
+            reply_to: None,
+        },
+    }]);
+
+    // 1. 双线穿插：小李问外卖、熟人小王问成都/Rust 报错、阿强回外卖、老陈已把问题答完 → 芸汐绝不抢答复读（0 次 Layer 2）。
+    for (p, text, dt) in [
+        (&li, "中午外卖点烤肉拌饭还是螺蛳粉？", 0),
+        (
+            &wang,
+            "请问成都这边买 Rust 书或者 cargo deny 报错怎么排查？",
+            1_000,
+        ),
+        (&qiang, "烤肉拌饭吧，螺蛳粉办公室味太大了", 2_000),
+        (
+            &chen,
+            "直接跑 cargo deny check bans 看具体哪条依赖冲突就行",
+            3_000,
+        ),
+    ] {
+        agent.observe(PerceptionEvent::Message {
+            space_id: crowd.id.clone(),
+            principal: p.clone(),
+            text: text.into(),
+            mentioned_self: false,
+            quoted_self: false,
+            has_media: false,
+            occurred_at_ms: DAYTIME_MS + dt,
+        });
+    }
+    let e_answered = agent.advance_to(DAYTIME_MS + 20_000, &mut thinker);
+    let silent_on_answered = e_answered.is_empty()
+        && agent.metrics.thoughts_run == 0
+        && agent.metrics.glances_ignored == 1
+        && agent.metrics.layer1_autonomous == 1;
+
+    // 2. 两位熟人连续互喷亚索 4 轮（即使带了“成都”兴趣词且未提芸汐）→ 识别为双人互聊，继续安静围观不插嘴。
+    let base2 = DAYTIME_MS + 120_000;
+    for (p, text, dt) in [
+        (&qiang, "你昨晚在成都网吧排位连跪五把是不是又选亚索了", 0),
+        (&li, "滚蛋，昨晚打野全在逛街我亚索尽力了", 2_000),
+        (&qiang, "我看了战绩你亚索 0-8 还好意思怪打野", 4_000),
+        (&li, "那把对面三人越塔抓我亚索我能咋办？", 6_000),
+    ] {
+        agent.observe(PerceptionEvent::Message {
+            space_id: crowd.id.clone(),
+            principal: p.clone(),
+            text: text.into(),
+            mentioned_self: false,
+            quoted_self: false,
+            has_media: false,
+            occurred_at_ms: base2 + dt,
+        });
+    }
+    let e_dyadic = agent.advance_to(base2 + 25_000, &mut thinker);
+    let silent_on_dyadic = e_dyadic.is_empty()
+        && agent.metrics.thoughts_run == 0
+        && agent.metrics.glances_ignored == 2
+        && agent.metrics.layer1_autonomous == 2;
+
+    let ok = silent_on_answered && silent_on_dyadic;
+    ScenarioResult {
+        id: "S33".into(),
+        title: "30人并发大群读空气：已被群友抢答不复读 + 双人互喷不插嘴".into(),
+        passed: ok,
+        detail: format!(
+            "silent_on_answered={silent_on_answered}, silent_on_dyadic={silent_on_dyadic}, thoughts={}",
+            agent.metrics.thoughts_run
+        ),
+    }
+}
+
+fn s34_social_jepa_counterfactual_knows_when_to_shut_up_or_chime_in() -> ScenarioResult {
+    let (model, report) = train_social_crowd_jepa(2026_1218);
+    let z_warm = model.encode(&social_warm_goal_obs()).expect("warm finite");
+    let z_awk = model
+        .encode(&social_awkward_risk_obs())
+        .expect("awk finite");
+
+    // 场景 A：30人大群高频刷屏水群 → 反事实预演预测“硬插嘴反而滑向冷场嫌吵”，speak_net_gain < 0，首选 Silent。
+    let spam_obs = [
+        1.0, 1.0, 0.70, 1.00, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.75, 0.0, 0.0, 0.15,
+    ];
+    let cf_spam = model
+        .evaluate_social_counterfactual(&spam_obs, &z_warm, &z_awk)
+        .expect("cf spam");
+
+    // 场景 B：熟人顺着刚聊的话题抛出她懂的梗/开放追问 → 预演“此时接茬进入融洽互动”，speak_net_gain > 0。
+    let invite_obs = [
+        1.0, 0.0, 0.45, 0.25, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.85, 0.0, 0.0, 0.45,
+    ];
+    let cf_invite = model
+        .evaluate_social_counterfactual(&invite_obs, &z_warm, &z_awk)
+        .expect("cf invite");
+
+    let spam_shuts_up = cf_spam.speak_net_gain < -0.10 && cf_spam.preferred == HabitAction::Silent;
+    let invite_speaks = cf_invite.speak_net_gain > 0.10
+        && cf_invite.preferred == HabitAction::NeedSpeakOrUnderstand;
+    let speed_ok = report.direct_inference_p99_us < 1_000;
+
+    let ok = spam_shuts_up && invite_speaks && speed_ok;
+    ScenarioResult {
+        id: "S34".into(),
+        title: "社交动力学 INTACT-JEPA 反事实预演：大群水屏闭嘴 vs 顺话头接茬".into(),
+        passed: ok,
+        detail: format!(
+            "spam_gain={:+.3} ({:?}), invite_gain={:+.3} ({:?}), p99_us={}",
+            cf_spam.speak_net_gain,
+            cf_spam.preferred,
+            cf_invite.speak_net_gain,
+            cf_invite.preferred,
+            report.direct_inference_p99_us
+        ),
+    }
+}
+
+fn s35_swallows_stale_reply_when_crowd_moves_on_mid_thought() -> ScenarioResult {
+    let mut cfg = ContinuousConfig::default();
+    cfg.arbitration.audit_sample_rate = 0.0;
+    cfg.stale_burst_threshold = 3;
+    let mut agent = ContinuousAgent::new(AgentId("agent:yunxi".into()), 1, DAYTIME_MS, cfg);
+    let room = Space {
+        id: SpaceId("room:fast-crowd".into()),
+        kind: SpaceKind::Group,
+        platform: PlatformKind::Workshop,
+        external_key: "room:fast-crowd".into(),
+        member_count: Some(40),
+        quiet_hours: None,
+    };
+    agent.register_space(room.clone());
+    let peer = principal("p:fc1", PrincipalRole::Peer, "阿明", "91001");
+    let rel = agent
+        .relationships
+        .get_or_create(peer.id.clone(), DAYTIME_MS - 600_000);
+    for k in 0..8 {
+        rel.record_reciprocal_exchange(&room.id, false, 0.15, DAYTIME_MS - 500_000 + k * 20_000);
+    }
+
+    // 1. 熟人聊到她懂的成都话题 → 触发普通 Layer 2 深思（非直呼）。
+    agent.observe(PerceptionEvent::Message {
+        space_id: room.id.clone(),
+        principal: peer.clone(),
+        text: "成都新都晚上哪里吃火锅比较地道啊？".into(),
+        mentioned_self: false,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let exec = InMemoryCognitiveExecutor::default();
+    let (_, prepared) = agent.prepare_due_thoughts(DAYTIME_MS + 6_000, &exec);
+    let got_prepared = prepared.len() == 1;
+
+    // 2. 在她思考打字期间，大群突然刷了 4 条新消息把话题聊飞了 → 必须把嘴边的话咽回去（返回 None / 作废计数 +1）。
+    for i in 0..4 {
+        agent.observe(PerceptionEvent::Message {
+            space_id: room.id.clone(),
+            principal: principal(&format!("p:b{i}"), PrincipalRole::Peer, "路人", "91009"),
+            text: format!("快看热搜，刚出的新游戏预告片炸裂 #{i}"),
+            mentioned_self: false,
+            quoted_self: false,
+            has_media: false,
+            occurred_at_ms: DAYTIME_MS + 6_500 + i * 500,
+        });
+    }
+    let committed = if let Some(prep) = prepared.into_iter().next() {
+        agent.commit_prepared_thought(
+            prep,
+            ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: room.id.clone(),
+                    text: "桂湖那边有家老火锅挺香的".into(),
+                    reply_to: None,
+                },
+            },
+            Vec::new(),
+            DAYTIME_MS + 9_000,
+        )
+    } else {
+        None
+    };
+    let swallowed_stale = committed
+        .as_ref()
+        .is_none_or(|e| matches!(e.outcome.accepted_external, ExternalAction::Silent))
+        && agent.metrics.stale_thoughts_superseded == 1;
+
+    // 3. 被明确直呼时，即便期间有人插话，也照常回复不丢单。
+    agent.observe(PerceptionEvent::Message {
+        space_id: room.id.clone(),
+        principal: peer,
+        text: "@芸汐 刚才说的老火锅叫啥名来着？".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 20_000,
+    });
+    let (_, prep2) = agent.prepare_due_thoughts(DAYTIME_MS + 21_000, &exec);
+    let direct_sent = prep2.into_iter().next().is_some_and(|p| {
+        agent
+            .commit_prepared_thought(
+                p,
+                ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Say {
+                        space_id: room.id.clone(),
+                        text: "桂湖老巷子那家，晚上去不用怎么排队".into(),
+                        reply_to: None,
+                    },
+                },
+                Vec::new(),
+                DAYTIME_MS + 22_000,
+            )
+            .is_some()
+    });
+
+    let ok = got_prepared && swallowed_stale && direct_sent;
+    ScenarioResult {
+        id: "S35".into(),
+        title: "大群思考中途翻篇自动把话咽回去 + 被直呼仍稳答".into(),
+        passed: ok,
+        detail: format!(
+            "prepared={got_prepared}, swallowed={swallowed_stale}, stale_cnt={}, direct_sent={direct_sent}",
+            agent.metrics.stale_thoughts_superseded
+        ),
+    }
+}
+
+fn s36_multiplatform_headless_persona_continuity_without_qq() -> ScenarioResult {
+    // 无 QQ：在 Minecraft 公屏遇事后，同一人格与经历自动流进 Web/Discord 多人群聊情境卡，且陌生人/熟人分寸不同。
+    let mut agent = make_agent(DAYTIME_MS);
+    let mc = mc_space("mc:survival-server");
+    let web_group = Space {
+        id: SpaceId("room:discord:general".into()),
+        kind: SpaceKind::Group,
+        platform: PlatformKind::Workshop,
+        external_key: "discord:general".into(),
+        member_count: Some(25),
+        quiet_hours: None,
+    };
+    agent.register_space(mc.clone());
+    agent.register_space(web_group.clone());
+
+    agent.observe(PerceptionEvent::McTick {
+        space_id: mc.id.clone(),
+        hp: 8,
+        food: 16,
+        danger: true,
+        summary: "矿洞里差点被两只苦力怕包夹".into(),
+        goal_progress: Some("刚挖到钻石准备回城".into()),
+        occurred_at_ms: DAYTIME_MS,
+    });
+    let mut thinker = ScriptedThinker::default();
+    let _ = agent.advance_to(DAYTIME_MS + 5_000, &mut thinker);
+
+    let friend = Principal {
+        id: PrincipalId("p:web-friend".into()),
+        role: PrincipalRole::Peer,
+        callable_name: "阿宁".into(),
+        bindings: vec![AccountBinding {
+            platform: PlatformKind::Workshop,
+            external_id: "discord:aning".into(),
+            binding_version: 1,
+            verified: true,
+            revoked_at: None,
+        }],
+    };
+    agent.observe(PerceptionEvent::Message {
+        space_id: web_group.id.clone(),
+        principal: friend,
+        text: "@芸汐 刚才干嘛去了这么安静".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        has_media: false,
+        occurred_at_ms: DAYTIME_MS + 60_000,
+    });
+
+    let exec = InMemoryCognitiveExecutor::default();
+    let (_, prepared) = agent.prepare_due_thoughts(DAYTIME_MS + 61_000, &exec);
+    let card_ok = prepared.first().is_some_and(|p| {
+        p.card.text.contains("多人聊天群(25人)")
+            && !p.card.text.contains("QQ群")
+            && p.card.text.contains("苦力怕")
+            && p.card.text.contains("空气：")
+    });
+
+    ScenarioResult {
+        id: "S36".into(),
+        title: "无 QQ 多平台人格延续：MC 经历流入 Web/Discord 群情境卡且附群空气".into(),
+        passed: card_ok,
+        detail: format!("prepared={}, card_ok={card_ok}", prepared.len()),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -2652,12 +2997,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_thirty_two_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_thirty_six_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 32);
+        assert_eq!(report.total, 36);
         assert_eq!(report.failed, 0);
     }
 
@@ -2754,6 +3099,30 @@ mod tests {
     #[test]
     fn regression_s32_jarvis_headless_sensors_and_reminders() {
         let s = s32_jarvis_headless_server_sensors_and_open_loop_reminders();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s33_thirty_person_crowd_threads_and_peer_answer() {
+        let s = s33_thirty_person_crowd_threads_peer_answer_and_dyadic_silence();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s34_social_jepa_counterfactual_timing() {
+        let s = s34_social_jepa_counterfactual_knows_when_to_shut_up_or_chime_in();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s35_swallows_stale_reply_when_crowd_moves_on() {
+        let s = s35_swallows_stale_reply_when_crowd_moves_on_mid_thought();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s36_multiplatform_headless_persona_continuity() {
+        let s = s36_multiplatform_headless_persona_continuity_without_qq();
         assert!(s.passed, "{}", s.detail);
     }
 }
