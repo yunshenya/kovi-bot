@@ -22,7 +22,7 @@ use yunxi_runtime::continuous::{
     ContinuousAgent, ContinuousConfig, DistillationSource, ExternalAction, HabitAction,
     HabitDistillTrainer, HabitFeatures, HabitPolicy, HabitRolloutMode, HabitTrainConfig,
     HabitTrainOutcome, HybridHabitPolicy, InMemoryCognitiveExecutor, PerceptionEvent,
-    PreparedThought, PromotionGateConfig, PromotionVerdict, ThoughtProposal,
+    PreparedThought, PromotionGateConfig, PromotionVerdict, TURN_TOKEN_DIM, ThoughtProposal,
 };
 
 use crate::yunxi::gateway_identity::{map_qq_principal, map_qq_space};
@@ -111,13 +111,19 @@ pub(crate) struct ShadowTrainResponse {
     pub candidate_nll: f64,
 }
 
+struct SilentSnapshot {
+    dense: [f32; 16],
+    sequence: Vec<[f32; TURN_TOKEN_DIM]>,
+    at_ms: i64,
+}
+
 pub(crate) struct ContinuousShadowObserver {
     consent: ShadowConsent,
     agent: ContinuousAgent<HybridHabitPolicy>,
     /// 记录各空间最近一次已升级待 Layer 2（旧 Surf 实际回合）落账的工单。
     pending_prepared: BTreeMap<SpaceId, PreparedThought>,
-    /// 记录各空间最近一次由 Layer 1 自主判为沉默时的特征向量，用于捕获真实漏答并回补自蒸馏样本。
-    last_autonomous_silent: BTreeMap<SpaceId, ([f32; 16], i64)>,
+    /// 记录各空间最近一次由 Layer 1 自主判为沉默时的特征向量与脱敏逐轮序列，用于捕获真实漏答并回补自蒸馏样本。
+    last_autonomous_silent: BTreeMap<SpaceId, SilentSnapshot>,
     legacy_turns_observed: u64,
     legacy_speaks_observed: u64,
     shadow_layer1_misses: u64,
@@ -237,8 +243,14 @@ impl ContinuousShadowObserver {
                 eval_at,
                 cues,
             );
-            self.last_autonomous_silent
-                .insert(space_id, (f.dense_vector, now_i64));
+            self.last_autonomous_silent.insert(
+                space_id,
+                SilentSnapshot {
+                    dense: f.dense_vector,
+                    sequence: f.turn_sequence,
+                    at_ms: now_i64,
+                },
+            );
         }
         true
     }
@@ -301,8 +313,8 @@ impl ContinuousShadowObserver {
 
         // 若 Layer 1 此前自主判为沉默，而旧 Surf 真实大模型实际上开了口 → 记一次真实漏答并补录自蒸馏正样本。
         if delivered_speech
-            && let Some((fv, silent_at)) = self.last_autonomous_silent.remove(&space_id)
-            && now_i64.saturating_sub(silent_at) <= 5 * 60_000
+            && let Some(snap) = self.last_autonomous_silent.remove(&space_id)
+            && now_i64.saturating_sub(snap.at_ms) <= 5 * 60_000
         {
             self.shadow_layer1_misses = self.shadow_layer1_misses.saturating_add(1);
             self.agent
@@ -311,11 +323,12 @@ impl ContinuousShadowObserver {
             if self
                 .agent
                 .distillation
-                .record(
+                .record_with_sequence(
                     &space_id,
                     self.agent.cfg.distillation_source,
                     &self.agent.cfg.distillation_consent,
-                    fv,
+                    snap.dense,
+                    snap.sequence,
                     None,
                     HabitAction::NeedSpeakOrUnderstand,
                     false,

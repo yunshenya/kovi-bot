@@ -23,6 +23,10 @@ use super::self_state::GlobalSelfState;
 
 pub const HABIT_ACTION_COUNT: usize = 6;
 pub const HABIT_FEATURE_DIM: usize = 16;
+/// 供给 Layer 1 因果多头自注意力（Vaswani et al. 2017）的每条消息脱敏结构特征维数。
+pub const TURN_TOKEN_DIM: usize = 12;
+/// Layer 1 因果自注意力窗口最大步长（最近 8 条消息，严格有界，保证亚毫秒推理）。
+pub const MAX_TURN_SEQ: usize = 8;
 const HOUR_MS: i64 = 3_600_000;
 const VOLATILITY_HALF_LIFE_MS: f64 = 2.0 * 3_600_000.0;
 const MAX_PROCEDURAL_ENTRIES: usize = 64;
@@ -115,6 +119,9 @@ pub struct HabitFeatures {
     pub thinks_last_hour: u32,
     pub max_unread_chars: usize,
     pub dense_vector: [f32; HABIT_FEATURE_DIM],
+    /// 按时间从旧到新排列的最近 `1..=MAX_TURN_SEQ` 条脱敏消息 token，供因果多头自注意力使用（绝不含原文与用户 ID）。
+    #[serde(default)]
+    pub turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
 }
 
 impl HabitFeatures {
@@ -215,6 +222,44 @@ impl HabitFeatures {
             ((max_unread_chars as f64) / 120.0).clamp(0.0, 5.0) as f32,
         ];
 
+        // 构造按时间顺序排列的最近 `<= MAX_TURN_SEQ` 条脱敏消息 token（供 Transformer 因果自注意力捕捉跨轮顺序）。
+        let total_recent = space_state.recent_lines.len();
+        let skip = total_recent.saturating_sub(MAX_TURN_SEQ);
+        let tail_lines: Vec<_> = space_state.recent_lines.iter().skip(skip).collect();
+        let last_speaker = tail_lines.last().map(|l| l.speaker.as_str());
+        let seq_len = tail_lines.len();
+        let mut turn_sequence = Vec::with_capacity(seq_len.max(1));
+        for (idx, line) in tail_lines.iter().enumerate() {
+            let trimmed = line.text.trim();
+            let char_len = trimmed.chars().count();
+            let same_prev = idx > 0 && tail_lines[idx - 1].speaker == line.speaker;
+            let same_last = last_speaker.is_some_and(|s| s == line.speaker.as_str());
+            let dt_sec = (now_ms.saturating_sub(line.occurred_at_ms).max(0) as f64) / 1000.0;
+            let pos_ratio = if seq_len <= 1 {
+                1.0
+            } else {
+                idx as f32 / (seq_len - 1) as f32
+            };
+            turn_sequence.push([
+                f32::from(line.is_self),
+                f32::from(!line.is_self && line.seq > space_state.seen_watermark),
+                f32::from(same_prev),
+                f32::from(same_last),
+                ((char_len as f64).ln_1p() / 5.0).clamp(0.0, 2.0) as f32,
+                f32::from(trimmed.contains('?') || trimmed.contains('？')),
+                f32::from(
+                    affinity_cues
+                        .iter()
+                        .any(|cue| !cue.is_empty() && trimmed.contains(cue.as_str())),
+                ),
+                f32::from(SemanticRuleGlance::is_low_value_filler(trimmed)),
+                f32::from(is_reactable_cheer(trimmed)),
+                f32::from(SemanticRuleGlance::looks_dangling(trimmed)),
+                (dt_sec.ln_1p() / 8.0).clamp(0.0, 2.0) as f32,
+                pos_ratio,
+            ]);
+        }
+
         Self {
             space_is_group,
             is_large_group,
@@ -235,6 +280,7 @@ impl HabitFeatures {
             thinks_last_hour,
             max_unread_chars,
             dense_vector,
+            turn_sequence,
         }
     }
 
@@ -1112,7 +1158,7 @@ pub enum DistillationFeedback {
     OwnerCorrected,
 }
 
-/// 脱敏自蒸馏训练样本：只保存结构特征、动作标签与后续回执纠偏，绝不存消息正文与原始用户 ID。
+/// 脱敏自蒸馏训练样本：只保存结构特征、脱敏逐轮 token 序列、动作标签与后续回执纠偏，绝不存消息正文与原始用户 ID。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SelfDistillationSample {
     pub sample_id: u64,
@@ -1120,6 +1166,8 @@ pub struct SelfDistillationSample {
     pub space_tag_hash: u64,
     pub source: DistillationSource,
     pub feature_vector: [f32; HABIT_FEATURE_DIM],
+    #[serde(default)]
+    pub turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
     pub layer1_probs: Option<[f64; HABIT_ACTION_COUNT]>,
     pub layer2_action: HabitAction,
     pub was_audit_sample: bool,
@@ -1165,6 +1213,7 @@ impl SelfDistillationBuffer {
             space_tag_hash: hash_space_tag(&space_id.0),
             source,
             feature_vector,
+            turn_sequence: Vec::new(),
             layer1_probs,
             layer2_action,
             was_audit_sample,
@@ -1172,6 +1221,37 @@ impl SelfDistillationBuffer {
             feedback_at_ms: None,
         });
         self.latest_by_space.insert(space_id.clone(), (id, at_ms));
+        Some(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_sequence(
+        &mut self,
+        space_id: &SpaceId,
+        source: DistillationSource,
+        consent: &DistillationConsent,
+        feature_vector: [f32; HABIT_FEATURE_DIM],
+        turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
+        layer1_probs: Option<[f64; HABIT_ACTION_COUNT]>,
+        layer2_action: HabitAction,
+        was_audit_sample: bool,
+        at_ms: i64,
+    ) -> Option<u64> {
+        let id = self.record(
+            space_id,
+            source,
+            consent,
+            feature_vector,
+            layer1_probs,
+            layer2_action,
+            was_audit_sample,
+            at_ms,
+        )?;
+        if let Some(last) = self.samples.back_mut()
+            && last.sample_id == id
+        {
+            last.turn_sequence = turn_sequence;
+        }
         Some(id)
     }
 

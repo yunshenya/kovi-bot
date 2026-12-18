@@ -28,16 +28,16 @@ pub use habit::{
     ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,
     DistillationConsent, DistillationFeedback, DistillationSource, EscalationReason,
     HABIT_ACTION_COUNT, HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats,
-    HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, ProceduralCacheConfig,
+    HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, MAX_TURN_SEQ, ProceduralCacheConfig,
     ProceduralEntry, ProceduralKind, ProceduralMemoryCache, SelfDistillationBuffer,
-    SelfDistillationSample, SpaceTrustRecord, arbitrate, arbitrate_with_trust,
+    SelfDistillationSample, SpaceTrustRecord, TURN_TOKEN_DIM, arbitrate, arbitrate_with_trust,
 };
 pub use habit_net::{
-    EvalMetrics, HABIT_NET_PARAM_COUNT, HABIT_NET_SCHEMA_VERSION, HabitDistillTrainer,
-    HabitNetError, HabitNetWeights, HabitRolloutMode, HabitTrainConfig, HabitTrainOutcome,
-    HabitTrainingCliReport, HybridHabitPolicy, NeuralHabitNet, PromotionGateConfig,
-    PromotionVerdict, generate_habit_distillation_dataset, run_habit_training_pipeline,
-    target_from_sample,
+    D_FF, D_HEAD, D_MODEL, EvalMetrics, HABIT_NET_PARAM_COUNT, HABIT_NET_SCHEMA_VERSION,
+    HabitDistillTrainer, HabitNetError, HabitNetWeights, HabitRolloutMode, HabitTrainConfig,
+    HabitTrainOutcome, HabitTrainingCliReport, HybridHabitPolicy, NUM_HEADS, NeuralHabitNet,
+    PromotionGateConfig, PromotionVerdict, generate_habit_distillation_dataset,
+    run_habit_training_pipeline, sinusoidal_pe, target_from_sample,
 };
 pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,

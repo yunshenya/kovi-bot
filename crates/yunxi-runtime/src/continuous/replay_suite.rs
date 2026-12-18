@@ -151,6 +151,7 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s26_neural_habit_net_speed_ood_and_fail_closed(),
         s27_distillation_promotion_gate_hotswap_and_rollback(),
         s28_negative_feedback_reshapes_neural_habit_policy(),
+        s29_causal_self_attention_disambiguates_identical_bag_different_order(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -2175,7 +2176,7 @@ fn s26_neural_habit_net_speed_ood_and_fail_closed() -> ScenarioResult {
 
     // 3. NaN 注入与权重校验和篡改必须 fail-closed 拒载。
     let mut nan_weights = weights.clone();
-    nan_weights.w1[0] = f64::NAN;
+    nan_weights.w_q[0] = f64::NAN;
     nan_weights.seal_checksum();
     let nan_rejected = matches!(
         NeuralHabitNet::from_weights(nan_weights),
@@ -2183,7 +2184,7 @@ fn s26_neural_habit_net_speed_ood_and_fail_closed() -> ScenarioResult {
     );
 
     let mut tampered = weights;
-    tampered.w3[0] += 0.123;
+    tampered.w_head[0] += 0.123;
     let tamper_rejected = matches!(
         NeuralHabitNet::from_weights(tampered),
         Err(HabitNetError::ChecksumMismatch { .. })
@@ -2323,7 +2324,9 @@ fn s28_negative_feedback_reshapes_neural_habit_policy() -> ScenarioResult {
         .collect();
     let mut silent_hits = 0usize;
     for s in &noisy_samples {
-        let (logits, _) = net.infer_dense(&s.feature_vector).expect("finite");
+        let (logits, _, _) = net
+            .infer_sequence(&s.turn_sequence, &s.feature_vector)
+            .expect("finite");
         let out = HabitOutput::from_logits(logits, 0.9, None, "eval");
         if out.top_action().0 == HabitAction::Silent {
             silent_hits += 1;
@@ -2343,6 +2346,72 @@ fn s28_negative_feedback_reshapes_neural_habit_policy() -> ScenarioResult {
     }
 }
 
+fn s29_causal_self_attention_disambiguates_identical_bag_different_order() -> ScenarioResult {
+    // 构造两段「全局 16 维袋特征完全相同、仅消息先后顺序不同」的对话：
+    // - 序列 A：[我刚说完 -> 陌生人紧接提问 -> 路人插一句哈哈] → 因果自注意力回看前两轮识别为追问，输出 NeedSpeakOrUnderstand；
+    // - 序列 B：[路人早先提问 -> 我已经回复收尾 -> 路人回一句哈哈] → 已答完，输出 Silent。
+    let dataset = generate_habit_distillation_dataset(240, 2026_1218);
+    let baseline = CalibratedRuleHabit::default();
+    let outcome = HabitDistillTrainer::train_and_evaluate(
+        &dataset,
+        &baseline,
+        &HabitTrainConfig::default(),
+        &PromotionGateConfig::default(),
+    );
+    let Some(weights) = outcome.weights else {
+        return ScenarioResult {
+            id: "S29".into(),
+            title: "因果多头自注意力（Attention Is All You Need）区分同袋特征不同轮次顺序".into(),
+            passed: false,
+            detail: format!("training did not promote: {:?}", outcome.verdict),
+        };
+    };
+    let net = NeuralHabitNet::from_weights(weights).expect("valid");
+
+    let shared_dense: [f32; HABIT_FEATURE_DIM] = [
+        1.0, 1.0, 0.55, 0.33, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.15, 0.70, 0.0, 0.0, 0.30,
+    ];
+    let seq_followup = vec![
+        [1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.30, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 0.6, 1.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.5],
+        [0.0, 1.0, 0.0, 1.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.05, 1.0],
+    ];
+    let seq_already_answered = vec![
+        [0.0, 0.0, 0.0, 1.0, 0.6, 1.0, 0.0, 0.0, 0.0, 0.0, 0.40, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.5],
+        [0.0, 1.0, 0.0, 1.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.05, 1.0],
+    ];
+
+    let (logits_a, _, attn_a) = net
+        .infer_sequence(&seq_followup, &shared_dense)
+        .expect("finite A");
+    let (logits_b, _, attn_b) = net
+        .infer_sequence(&seq_already_answered, &shared_dense)
+        .expect("finite B");
+
+    let act_a = HabitOutput::from_logits(logits_a, 0.9, None, "A")
+        .top_action()
+        .0;
+    let act_b = HabitOutput::from_logits(logits_b, 0.9, None, "B")
+        .top_action()
+        .0;
+    let attn_norm_ok = attn_a.len() == 3
+        && (attn_a.iter().sum::<f64>() - 1.0).abs() < 1e-6
+        && attn_b.len() == 3
+        && (attn_b.iter().sum::<f64>() - 1.0).abs() < 1e-6;
+
+    let ok =
+        act_a == HabitAction::NeedSpeakOrUnderstand && act_b == HabitAction::Silent && attn_norm_ok;
+    ScenarioResult {
+        id: "S29".into(),
+        title: "因果多头自注意力（Attention Is All You Need）区分同袋特征不同轮次顺序".into(),
+        passed: ok,
+        detail: format!(
+            "act_a={act_a:?}, act_b={act_b:?}, attn_a={attn_a:.2?}, attn_b={attn_b:.2?}"
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -2358,12 +2427,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_twenty_eight_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_twenty_nine_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 28);
+        assert_eq!(report.total, 29);
         assert_eq!(report.failed, 0);
     }
 
@@ -2436,6 +2505,12 @@ mod tests {
     #[test]
     fn regression_s28_negative_feedback_reshapes_policy() {
         let s = s28_negative_feedback_reshapes_neural_habit_policy();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s29_causal_self_attention_order_disambiguation() {
+        let s = s29_causal_self_attention_disambiguates_identical_bag_different_order();
         assert!(s.passed, "{}", s.detail);
     }
 }

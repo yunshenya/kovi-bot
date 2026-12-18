@@ -26,7 +26,7 @@ use super::habit::{
     DistillationFeedback, DistillationSource, EscalationReason, HABIT_ACTION_COUNT,
     HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats, HabitFeatures, HabitOutput,
     HabitPolicy, HabitTrustState, ProceduralCacheConfig, ProceduralKind, ProceduralMemoryCache,
-    SelfDistillationBuffer, arbitrate_with_trust,
+    SelfDistillationBuffer, TURN_TOKEN_DIM, arbitrate_with_trust,
 };
 use super::scheduler::{
     PerceptionEvent, ReflexKind, SchedulerConfig, SpaceRuntimeState, TriggerReason,
@@ -215,6 +215,8 @@ pub struct PreparedThought {
     pub trigger: TriggerReason,
     pub card: SituationCard,
     pub feature_vector: [f32; HABIT_FEATURE_DIM],
+    #[serde(default)]
+    pub turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
     pub layer1_probs: Option<[f64; HABIT_ACTION_COUNT]>,
     pub cue_tag: Option<String>,
     pub audit_context: Option<PendingAuditContext>,
@@ -914,6 +916,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             trigger,
             card,
             feature_vector: features.dense_vector,
+            turn_sequence: features.turn_sequence,
             layer1_probs,
             cue_tag,
             audit_context,
@@ -1304,11 +1307,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             let was_audit = prep.audit_context.is_some();
             if self
                 .distillation
-                .record(
+                .record_with_sequence(
                     &prep.space_id,
                     self.cfg.distillation_source,
                     &self.cfg.distillation_consent,
                     prep.feature_vector,
+                    prep.turn_sequence,
                     prep.layer1_probs,
                     llm_action,
                     was_audit,

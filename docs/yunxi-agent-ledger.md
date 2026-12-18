@@ -41,10 +41,10 @@
   - **跨重启状态快照与只读影子对拍**（`snapshot.rs`、`shadow.rs`）：跨重启保留情绪、便签、停线、程序性缓存、波动率/失效窗、审计与自蒸馏状态且拒收旧代次快照；`yunxi-agent loop --shadow` 实测 124 事件 LLM 降幅 83.9%、Layer 1 自主消化率 87.7%、直呼 P95 500 ms；
   - **验收与变异验证**：`yunxi-agent loop --benchmark` 扩至 25/25 全绿，独立进程测试全过；9 处单点变异验证（M1 去重、M2 整窗聚合、M3 L1 不可绕过 L0、M4 规则 3 后果阈值、M5 过时思考围栏、M6 旧代次快照拒收、M7 程序性缓存每小时上限、M8 主人纠正即时失效、M9 自蒸馏逐群许可门禁）全部精准改错即红、还原即绿。
 
-## v2.1 · WP-H 纯 Rust 2,582 参数习惯网与自蒸馏训练门禁（2026-12-18）
+## v2.1 · WP-H 纯 Rust 2,630 参数因果多头自注意力习惯网与自蒸馏训练门禁（2026-12-18）
 
-- **改变了哪个决定**：在不引入任何 PyTorch/candle 重依赖的前提下，落地可真正从自蒸馏样本学习、经时间顺序留出验证“赢过规则才接管”且随时可一键回滚到规则的 Layer 1 神经网络闭环。
+- **改变了哪个决定**：参考 *Attention Is All You Need*（Vaswani et al., 2017），在不引入任何 PyTorch/candle 重依赖的前提下，将 Layer 1 习惯网升级为处理最近 `<= 8` 条脱敏逐轮消息序列的因果多头自注意力 Micro-Transformer，解决纯袋特征无法区分跨轮先后顺序的盲区，同时保持 CPU 亚毫秒推理与“赢过规则才接管”硬门禁。
 - **核心交付**：
-  - **2,582 参数 CPU MLP + OOD 熟悉度**（`yunxi-runtime::continuous::habit_net`）：`16→48→32→6`（SiLU）+ 仅在训练集拟合的标准化与 90 分位 OOD 半径 + 验证集温度校准 + FNV-1a 校验和与 NaN/Inf fail-closed 拒载；
-  - **自蒸馏训练器与门禁**（`HabitDistillTrainer`、`HybridHabitPolicy`）：支持 `ToldTooNoisy`/`OwnerCorrected`/`ReceiptFailed` 负反馈目标纠偏、时间顺序 75/25 留出切分、AdamW 训练，以及“验证样本 ≥ 20 + Brier 相对改善 ≥ 5% + NLL 更低 + 关键漏答不恶化”硬门禁与 `RuleOnly / AssistUncertainOnly / NeuralPrimary` 热插拔回滚；
-  - **实测与验收**：`yunxi-agent loop --train-habit` 实测留出 Brier 从 0.3907 降至 < 1e-5、准确率 0.80→1.00、CPU 推理 P99 8 μs；`yunxi-agent loop --benchmark` 28/28 全绿；新增生产只读影子旁路 `plugins/model/src/yunxi/continuous_shadow.rs`（默认关闭、锁外挂 `surf_entry.rs`、零额外 LLM 开销借旧 Surf 真实回合回流自蒸馏标签、管理端 `/api/yunxi/shadow{,/consent,/train,/rollback,/owner-correction}`），5 处单点变异（M10–M14）与全套本地 CI 全绿。
+  - **2,630 参数因果多头自注意力网络 + OOD 熟悉度**（`yunxi-runtime::continuous::habit_net`）：`TURN_TOKEN_DIM=12 -> d_model=16` 投影 + 正弦位置编码（§3.5）+ 4 头因果缩放点积自注意力（§3.2，`d_k=4`）+ 残差与 LayerNorm + 逐位置 FFN（`16->32->16` SiLU，§3.3）+ 全局 16 维融合头 + 训练集拟合 OOD 半径 + 验证集温度校准 + FNV-1a 校验和/NaN fail-closed；
+  - **完整解析反向传播与门禁**（`HabitDistillTrainer`、`HybridHabitPolicy`）：有限差分逐层梯度核验误差 `< 1e-5`（覆盖 Q/K/V/O、LN1/LN2、FFN、Head）、Warmup + Cosine 调度（§5.3）、Label Smoothing（§5.4）、AdamW（`β2=0.98`）、`ToldTooNoisy`/`OwnerCorrected` 负反馈目标纠偏、时间顺序 75/25 留出切分与 Brier ≥ 5% 晋升门禁；
+  - **实测与验收**：`yunxi-agent loop --benchmark` 扩至 29/29 全绿（含 `S29` 同袋特征不同轮次顺序区分）；生产只读影子旁路 `plugins/model/src/yunxi/continuous_shadow.rs` 同步记录逐轮脱敏 `turn_sequence`（默认关闭、锁外挂 `surf_entry.rs`）；累计 16 处单点变异（含 M15 因果遮罩、M16 跨轮注意力去位置编码退化）与全套本地 CI + release 全绿。
