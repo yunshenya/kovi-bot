@@ -23,9 +23,10 @@ pub struct NativeToolInvocation {
     pub request: ToolCallRequest,
 }
 
-/// 已经执行完的一轮原生工具回执（按标准 `assistant(tool_calls)` + `role:"tool"` 回传模型）。
+/// 已经执行完的一轮原生工具回执（按标准 `assistant(tool_calls)` + `role:"tool"` 回传模型，兼容 thinking 模式的 `reasoning_content`）。
 #[derive(Clone, Debug)]
 pub struct ToolRoundFeedback {
+    pub reasoning_content: String,
     pub invocations: Vec<(NativeToolInvocation, String)>,
 }
 
@@ -33,6 +34,7 @@ pub struct ToolRoundFeedback {
 #[derive(Clone, Debug)]
 pub enum LlmTurnOutcome {
     CallTools {
+        reasoning_content: String,
         invocations: Vec<NativeToolInvocation>,
     },
     Final(SocialReplyPlan),
@@ -298,7 +300,8 @@ pub async fn decide_jarvis_turn(
                 .collect();
             messages.push(json!({
                 "role": "assistant",
-                "content": Value::Null,
+                "content": "",
+                "reasoning_content": round.reasoning_content,
                 "tool_calls": tool_calls_json
             }));
             for (inv, result_text) in &round.invocations {
@@ -310,10 +313,16 @@ pub async fn decide_jarvis_turn(
             }
         }
 
+        // 工具轮次保留充足 token 余量以防 thinking 模式截断原生 tool_calls JSON 参数；纯发声轮次由神经表达网物理控长
+        let effective_max_tokens = if ctx.allow_tools {
+            ctx.prosody.max_tokens.max(640)
+        } else {
+            ctx.prosody.max_tokens
+        };
         let mut body = json!({
             "model": cfg.model_name,
             "messages": messages,
-            "max_tokens": ctx.prosody.max_tokens,
+            "max_tokens": effective_max_tokens,
             "temperature": ctx.prosody.temperature
         });
         if ctx.allow_tools {
@@ -344,6 +353,7 @@ pub async fn decide_jarvis_turn(
         let offline_calls = infer_offline_tool_calls(ctx.user_or_event_text);
         if !offline_calls.is_empty() {
             return LlmTurnOutcome::CallTools {
+                reasoning_content: String::new(),
                 invocations: offline_calls
                     .into_iter()
                     .enumerate()
@@ -416,7 +426,15 @@ pub fn parse_native_openai_message(
             });
         }
         if !invocations.is_empty() {
-            return Some(LlmTurnOutcome::CallTools { invocations });
+            let reasoning_content = msg
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            return Some(LlmTurnOutcome::CallTools {
+                reasoning_content,
+                invocations,
+            });
         }
     }
 

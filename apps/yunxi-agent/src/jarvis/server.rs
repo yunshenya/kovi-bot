@@ -1135,6 +1135,7 @@ impl JarvisAppState {
                     cur_world_brief = format_world_brief(&guard);
                 }
                 rounds.push(ToolRoundFeedback {
+                    reasoning_content: String::new(),
                     invocations: vec![(
                         NativeToolInvocation {
                             call_id: "prefetch_0".into(),
@@ -1183,7 +1184,10 @@ impl JarvisAppState {
                         final_plan = Some(plan);
                         break;
                     }
-                    LlmTurnOutcome::CallTools { invocations, .. } => {
+                    LlmTurnOutcome::CallTools {
+                        reasoning_content,
+                        invocations,
+                    } => {
                         let mut round_pairs = Vec::new();
                         for inv in invocations.into_iter().take(3) {
                             let rec = self.execute_tool_call(&inv.request, &room_id_str).await;
@@ -1195,6 +1199,7 @@ impl JarvisAppState {
                             cur_world_brief = format_world_brief(&guard);
                         }
                         rounds.push(ToolRoundFeedback {
+                            reasoning_content,
                             invocations: round_pairs,
                         });
                     }
