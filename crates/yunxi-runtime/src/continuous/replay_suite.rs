@@ -4156,7 +4156,7 @@ fn s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair() -> Scenari
     use super::sleep_consolidation::NeuralBrainSuite;
 
     let mut suite = NeuralBrainSuite::new(2026);
-    let raw = "**检查结果：服务目前正常，但中途出现过波动**";
+    let raw = "**提醒已设好**：一条「喝水提醒」，600 秒后会自动唤醒你。ID 是 `rem-1`。";
     let gate = suite.naturalness.gate_and_denoise(raw);
     if gate.was_denoised
         && let Some(rej) = gate.rejected_raw.clone()
@@ -4173,7 +4173,8 @@ fn s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair() -> Scenari
     }
     let ok = gate.was_denoised
         && !gate.output.contains("**")
-        && gate.raw_score < 0.40
+        && !gate.output.contains('`')
+        && gate.raw_score < 0.55
         && gate.final_score > 0.70
         && suite.pref_buffer.dpo_pairs.len() == 1;
     ScenarioResult {

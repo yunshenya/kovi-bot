@@ -315,7 +315,7 @@ impl NeuralNaturalnessCritic {
     pub fn gate_and_denoise(&self, raw: &str) -> ExpressionGateResult {
         let raw_trimmed = raw.trim().to_string();
         let raw_score = self.score_text(&raw_trimmed);
-        if raw_score >= 0.60 {
+        if raw_score >= 0.72 {
             return ExpressionGateResult {
                 output: raw_trimmed,
                 final_score: raw_score,
@@ -335,7 +335,7 @@ impl NeuralNaturalnessCritic {
             };
         }
         let cleaned_score = self.score_text(&cleaned);
-        if cleaned_score > raw_score + 0.15 {
+        if cleaned_score > raw_score + 0.08 {
             ExpressionGateResult {
                 output: cleaned,
                 final_score: cleaned_score,
@@ -427,7 +427,8 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
         .count();
     let markdown_markers = trimmed.matches("**").count()
         + trimmed.matches("###").count()
-        + trimmed.matches("```").count();
+        + trimmed.matches("```").count()
+        + trimmed.matches('`').count() / 2;
     let colons = chars.iter().filter(|&&c| c == ':' || c == '：').count();
     let newlines = trimmed.chars().filter(|&c| c == '\n').count();
     let exclaims = chars.iter().filter(|&&c| c == '!' || c == '！').count();
@@ -511,7 +512,12 @@ pub fn strip_markdown_scaffolding(raw: &str) -> String {
                 s = after.trim_start().to_string();
             }
         }
-        s = s.replace("**", "").replace("__", "").trim().to_string();
+        s = s
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
         if !s.is_empty() {
             parts.push(s);
         }
