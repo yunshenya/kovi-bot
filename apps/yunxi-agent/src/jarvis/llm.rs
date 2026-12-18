@@ -179,6 +179,7 @@ pub struct ReplyContext<'a> {
     pub reason: &'a TriggerReason,
     pub world_brief: &'a str,
     pub notes_brief: &'a str,
+    pub hopfield_brief: &'a str,
     pub user_or_event_text: &'a str,
     pub allow_tools: bool,
 }
@@ -247,8 +248,13 @@ pub async fn decide_jarvis_turn(
         } else {
             String::new()
         };
+        let hopfield_hint = if !ctx.hopfield_brief.is_empty() {
+            format!("\n【海马体联想召回（按情境相似度自动浮现）】\n{}", ctx.hopfield_brief)
+        } else {
+            String::new()
+        };
         let user_prompt = format!(
-            "【触发原因】{reason:?}（是否群聊={is_group}，是否被直呼={is_direct}）\n【情境卡】\n{}{server_hint}{notes_hint}\n【最新消息/事件】\n{user_or_event_text}\n\n请只输出一行 JSON 决定。",
+            "【触发原因】{reason:?}（是否群聊={is_group}，是否被直呼={is_direct}）\n【情境卡】\n{}{server_hint}{hopfield_hint}{notes_hint}\n【最新消息/事件】\n{user_or_event_text}\n\n请只输出一行 JSON 决定。",
             card.text
         );
 

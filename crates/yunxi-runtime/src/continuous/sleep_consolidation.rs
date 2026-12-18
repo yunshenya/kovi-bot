@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 神经大脑套件（NeuralBrainSuite）与后台“睡眠巩固”联合演化引擎（WP-N ④）。
+//!
+//! 脑科学对齐：
+//! - **海马体-新皮层睡眠重放（Hippocampal-Neocortical Sleep Consolidation）**：
+//!   在低负载空闲期或手动触发时，统一使用白天积累的真实经历、多巴胺回报、工具自蒸馏样本和 JEPA 转移，
+//!   在后台离线克隆候选权重做联合巩固微调；
+//! - **验证门禁热切换（Validation-Gated Promotion）**：
+//!   每个子网络必须证明“巩固后损失下降 / 准确率不退化”才允许原子替换线上权重，杜绝灾难性遗忘或越训越傻。
+
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
+use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
+use super::neural_router::{
+    NeuralToolRouter, ROUTER_PARAM_COUNT, SET_ATTN_PARAM_COUNT, SetAttentionEncoder,
+    bootstrap_router_dataset,
+};
+use super::open_world_brain::{OnlineAdaptationOutcome, OpenWorldBrain};
+
+pub const NEURAL_SUITE_PARAM_COUNT: usize =
+    HOPFIELD_PARAM_COUNT + CRITIC_PARAM_COUNT + SET_ATTN_PARAM_COUNT + ROUTER_PARAM_COUNT; // 11,587
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModuleConsolidationStatus {
+    pub module: String,
+    pub samples_used: usize,
+    pub metric_before: f64,
+    pub metric_after: f64,
+    pub promoted: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SleepConsolidationReport {
+    pub cycle_index: u64,
+    pub at_ms: i64,
+    pub duration_ms: u64,
+    pub modules: Vec<ModuleConsolidationStatus>,
+    pub open_brain_adapted: Option<OnlineAdaptationOutcome>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NeuralSuiteStatus {
+    pub total_suite_params: usize,
+    pub hopfield_params: usize,
+    pub hopfield_version: u64,
+    pub hopfield_memories: usize,
+    pub hopfield_recalls: u64,
+    pub critic_params: usize,
+    pub critic_version: u64,
+    pub critic_value: f64,
+    pub critic_td_error: f64,
+    pub critic_curiosity: f64,
+    pub critic_affect: super::dopamine_critic::AffectiveVector,
+    pub critic_experiences: usize,
+    pub set_attention_params: usize,
+    pub router_params: usize,
+    pub router_version: u64,
+    pub router_predictions: u64,
+    pub router_prefetches: u64,
+    pub router_distill_samples: usize,
+    pub sleep_cycles: u64,
+    pub last_sleep_report: Option<SleepConsolidationReport>,
+}
+
+/// 统一承载 WP-N 4 个核心脑区神经网络的可持久化大脑套件。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NeuralBrainSuite {
+    pub hopfield: HopfieldMemoryNet,
+    pub critic: DopamineCriticNet,
+    pub set_attention: SetAttentionEncoder,
+    pub tool_router: NeuralToolRouter,
+    pub sleep_cycles: u64,
+    pub last_sleep_report: Option<SleepConsolidationReport>,
+}
+
+impl Default for NeuralBrainSuite {
+    fn default() -> Self {
+        Self::new(2026_1218)
+    }
+}
+
+impl NeuralBrainSuite {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            hopfield: HopfieldMemoryNet::new(seed),
+            critic: DopamineCriticNet::new(seed.wrapping_add(17)),
+            set_attention: SetAttentionEncoder::new(seed.wrapping_add(31)),
+            tool_router: NeuralToolRouter::bootstrapped(seed.wrapping_add(53)),
+            sleep_cycles: 0,
+            last_sleep_report: None,
+        }
+    }
+
+    pub fn status(&self) -> NeuralSuiteStatus {
+        NeuralSuiteStatus {
+            total_suite_params: self.hopfield.weights.param_count()
+                + self.critic.weights.param_count()
+                + self.set_attention.weights.param_count()
+                + self.tool_router.weights.param_count(),
+            hopfield_params: self.hopfield.weights.param_count(),
+            hopfield_version: self.hopfield.weights.model_version,
+            hopfield_memories: self.hopfield.traces.len(),
+            hopfield_recalls: self.hopfield.total_recalls,
+            critic_params: self.critic.weights.param_count(),
+            critic_version: self.critic.weights.model_version,
+            critic_value: self.critic.last_value,
+            critic_td_error: self.critic.last_td_error,
+            critic_curiosity: self.critic.last_curiosity,
+            critic_affect: self.critic.affect,
+            critic_experiences: self.critic.replay_buffer.len(),
+            set_attention_params: self.set_attention.weights.param_count(),
+            router_params: self.tool_router.weights.param_count(),
+            router_version: self.tool_router.weights.model_version,
+            router_predictions: self.tool_router.total_predictions,
+            router_prefetches: self.tool_router.speculative_prefetches,
+            router_distill_samples: self.tool_router.distill_buffer.len(),
+            sleep_cycles: self.sleep_cycles,
+            last_sleep_report: self.last_sleep_report.clone(),
+        }
+    }
+
+    /// 执行一次完整的“睡眠巩固”离线经验重放（带防劣化验证门禁）。
+    pub fn run_sleep_consolidation(
+        &mut self,
+        open_brain: Option<&mut OpenWorldBrain>,
+        now_ms: i64,
+    ) -> SleepConsolidationReport {
+        let started = Instant::now();
+        let mut modules = Vec::new();
+
+        // 1. 海马体 Modern Hopfield 对比重放巩固
+        let hop_pairs = self.hopfield.build_self_supervised_pairs();
+        if hop_pairs.len() >= 2 {
+            let before_loss: f64 = hop_pairs
+                .iter()
+                .map(|p| self.hopfield.contrastive_loss_and_grads(p).0)
+                .sum::<f64>()
+                / (hop_pairs.len() as f64);
+            let mut candidate = self.hopfield.clone();
+            let mut after_loss = before_loss;
+            for _ in 0..12 {
+                after_loss = candidate.train_contrastive_epoch(&hop_pairs, 0.05, 1e-4);
+            }
+            let promoted = after_loss.is_finite() && after_loss < before_loss;
+            if promoted {
+                self.hopfield = candidate;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "hopfield_memory".into(),
+                samples_used: hop_pairs.len(),
+                metric_before: before_loss,
+                metric_after: after_loss,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "联想对比损失 {:.4} -> {:.4}，已热更新至 v{}",
+                        before_loss, after_loss, self.hopfield.weights.model_version
+                    )
+                } else {
+                    "已收敛无需替换权重".into()
+                },
+            });
+        } else {
+            modules.push(ModuleConsolidationStatus {
+                module: "hopfield_memory".into(),
+                samples_used: hop_pairs.len(),
+                metric_before: 0.0,
+                metric_after: 0.0,
+                promoted: false,
+                note: "记忆痕不足 2 条，跳过对比巩固".into(),
+            });
+        }
+
+        // 2. 多巴胺 TD-Critic 经验回放巩固
+        let td_batch: Vec<_> = self.critic.replay_buffer.iter().cloned().collect();
+        if td_batch.len() >= 4 {
+            let mse_before = self.critic.eval_mse(&td_batch);
+            let mut candidate = self.critic.clone();
+            for _ in 0..18 {
+                let _ = candidate.train_batch(&td_batch, 0.035, 1e-4);
+            }
+            let mse_after = candidate.eval_mse(&td_batch);
+            let promoted = mse_after.is_finite() && mse_after <= mse_before;
+            if promoted {
+                self.critic = candidate;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "dopamine_critic".into(),
+                samples_used: td_batch.len(),
+                metric_before: mse_before,
+                metric_after: mse_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "TD 价值 MSE {:.4} -> {:.4}，已热更新至 v{}",
+                        mse_before, mse_after, self.critic.weights.model_version
+                    )
+                } else {
+                    "验证门禁拦截：候选 MSE 未优于当前".into()
+                },
+            });
+        } else {
+            modules.push(ModuleConsolidationStatus {
+                module: "dopamine_critic".into(),
+                samples_used: td_batch.len(),
+                metric_before: 0.0,
+                metric_after: 0.0,
+                promoted: false,
+                note: "TD 经验不足 4 条，跳过巩固".into(),
+            });
+        }
+
+        // 3. 神经工具路由网自蒸馏巩固（混合基线防遗忘 + 3x 真实线上样本）
+        let real_samples: Vec<_> = self.tool_router.distill_buffer.iter().cloned().collect();
+        if !real_samples.is_empty() {
+            let mut train_mix = bootstrap_router_dataset();
+            let eval_set = {
+                let mut e = bootstrap_router_dataset();
+                e.extend(real_samples.iter().cloned());
+                e
+            };
+            for _ in 0..3 {
+                train_mix.extend(real_samples.iter().cloned());
+            }
+            let acc_before = self.tool_router.eval_accuracy(&eval_set);
+            let mut candidate = self.tool_router.clone();
+            for _ in 0..30 {
+                let _ = candidate.train_epoch(&train_mix, 0.10, 1e-4);
+            }
+            let acc_after = candidate.eval_accuracy(&eval_set);
+            let promoted = acc_after.is_finite() && acc_after >= acc_before;
+            if promoted {
+                self.tool_router = candidate;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_tool_router".into(),
+                samples_used: real_samples.len(),
+                metric_before: acc_before,
+                metric_after: acc_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "混合准确率 {:.1}% -> {:.1}%，已热更新至 v{}",
+                        acc_before * 100.0,
+                        acc_after * 100.0,
+                        self.tool_router.weights.model_version
+                    )
+                } else {
+                    "验证门禁拦截：候选准确率低于当前".into()
+                },
+            });
+        } else {
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_tool_router".into(),
+                samples_used: 0,
+                metric_before: 1.0,
+                metric_after: 1.0,
+                promoted: false,
+                note: "暂无新增线上自蒸馏样本".into(),
+            });
+        }
+
+        // 4. 若开放世界大脑已攒够真实迁移样本，一并同步在线演化 INTACT-JEPA
+        let open_brain_adapted = open_brain.and_then(|ob| {
+            if ob.online_transitions.len() >= ob.min_transitions_to_adapt {
+                Some(ob.adapt_online())
+            } else {
+                None
+            }
+        });
+
+        self.sleep_cycles = self.sleep_cycles.saturating_add(1);
+        let promoted_cnt = modules.iter().filter(|m| m.promoted).count();
+        let summary = format!(
+            "第 {} 轮睡眠巩固完成：{} 个子网通过验证门禁并热切换权重（耗时 {}ms）",
+            self.sleep_cycles,
+            promoted_cnt,
+            started.elapsed().as_millis()
+        );
+        let report = SleepConsolidationReport {
+            cycle_index: self.sleep_cycles,
+            at_ms: now_ms,
+            duration_ms: started.elapsed().as_millis() as u64,
+            modules,
+            open_brain_adapted,
+            summary,
+        };
+        self.last_sleep_report = Some(report.clone());
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_consolidation_trains_and_gates_all_neural_modules() {
+        let mut suite = NeuralBrainSuite::new(2026);
+        assert_eq!(suite.status().total_suite_params, NEURAL_SUITE_PARAM_COUNT);
+
+        let ctx_a = [0.3_f32; 16];
+        let ctx_b = [-0.3_f32; 16];
+        suite
+            .hopfield
+            .store_memory("ops_disk", "清理workshop目录释放30G磁盘", &ctx_a, 0.8, 1_000);
+        suite
+            .hopfield
+            .store_memory("pref_drink", "主人晚上喜欢喝温水不喝冰咖啡", &ctx_b, 0.6, 2_000);
+        suite
+            .hopfield
+            .store_memory("rust_perf", "纯Rust无GC零拷贝推理微秒级", &ctx_a, 0.7, 3_000);
+
+        for i in 0..8 {
+            suite
+                .critic
+                .observe_reward_and_step(&ctx_a, &ctx_a, 0.75, 0.6, true, 4_000 + i * 1_000);
+            suite
+                .critic
+                .observe_reward_and_step(&ctx_b, &ctx_b, -0.7, 0.1, false, 4_500 + i * 1_000);
+        }
+        suite
+            .tool_router
+            .record_distill_sample(&ctx_a, "帮我瞅瞅今天磁盘还剩几成", Some("inspect_host"), 15_000);
+        suite
+            .tool_router
+            .record_distill_sample(&ctx_b, "搜一下最新开源模型榜单", Some("search_web"), 16_000);
+
+        let report = suite.run_sleep_consolidation(None, 20_000);
+        assert_eq!(report.cycle_index, 1);
+        assert_eq!(report.modules.len(), 3);
+        assert!(report.modules.iter().any(|m| m.promoted));
+    }
+}

@@ -180,6 +180,10 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s42_open_world_chooses_search_wave_or_silence_beyond_talking(),
         s43_zero_shot_runtime_registered_affordance_without_code_change(),
         s44_online_adaptation_updates_continuous_open_action_jepa(),
+        s45_hopfield_associative_memory_recall_and_contrastive_training(),
+        s46_dopamine_td_critic_value_separation_and_curiosity_drive(),
+        s47_set_attention_focus_and_neural_tool_router_prefetch(),
+        s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -3633,6 +3637,216 @@ fn s44_online_adaptation_updates_continuous_open_action_jepa() -> ScenarioResult
     }
 }
 
+fn s45_hopfield_associative_memory_recall_and_contrastive_training() -> ScenarioResult {
+    use super::hopfield_memory::{
+        AssociativeTrainingPair, HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, combine_context_and_text,
+    };
+
+    let mut net = HopfieldMemoryNet::new(2026);
+    let ctx_ops = [0.22_f32; 16];
+    let ctx_life = [-0.22_f32; 16];
+    net.store_memory(
+        "disk_ops",
+        "服务器磁盘占满92%时清理workshop和废旧docker释放30G",
+        &ctx_ops,
+        0.95,
+        DAYTIME_MS,
+    );
+    net.store_memory(
+        "food_pref",
+        "成都新都桂湖老巷子牛油火锅和嫩牛肉",
+        &ctx_life,
+        0.35,
+        DAYTIME_MS + 1_000,
+    );
+    net.store_memory(
+        "rust_mem",
+        "Rust所有权机制实现无GC内存安全",
+        &ctx_ops,
+        0.55,
+        DAYTIME_MS + 2_000,
+    );
+
+    let recall = net.recall(&ctx_ops, "磁盘满了怎么清理释放空间", DAYTIME_MS + 5_000, 2);
+    let hit_ok = recall
+        .hits
+        .first()
+        .is_some_and(|h| h.key_tag == "disk_ops" && h.attention_weight > 0.35);
+
+    let pair = AssociativeTrainingPair {
+        query_32: combine_context_and_text(&ctx_ops, "磁盘满了清理哪里"),
+        positive_key_32: combine_context_and_text(&ctx_ops, "清理workshop目录释放磁盘"),
+        negative_keys_32: vec![combine_context_and_text(&ctx_life, "晚上去吃成都火锅")],
+    };
+    let loss0 = net.contrastive_loss_and_grads(&pair).0;
+    let mut loss1 = loss0;
+    for _ in 0..15 {
+        loss1 = net.train_contrastive_epoch(std::slice::from_ref(&pair), 0.08, 1e-4);
+    }
+    let ok = net.weights.param_count() == HOPFIELD_PARAM_COUNT && hit_ok && loss1 < loss0;
+    ScenarioResult {
+        id: "S45".into(),
+        title: "海马体 Modern Hopfield 联想记忆召回与 InfoNCE 对比进化".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, top_hit={:?}, loss={:.4}->{:.4}",
+            net.weights.param_count(),
+            recall.hits.first().map(|h| &h.key_tag),
+            loss0,
+            loss1
+        ),
+    }
+}
+
+fn s46_dopamine_td_critic_value_separation_and_curiosity_drive() -> ScenarioResult {
+    use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
+
+    let mut critic = DopamineCriticNet::new(2026);
+    let good = [0.42_f32; 16];
+    let bad = [-0.42_f32; 16];
+    for step in 0..25_i64 {
+        critic.observe_reward_and_step(&good, &good, 0.85, 0.75, true, DAYTIME_MS + step * 1_000);
+        critic.observe_reward_and_step(
+            &bad,
+            &bad,
+            -0.85,
+            0.15,
+            false,
+            DAYTIME_MS + step * 1_000 + 500,
+        );
+    }
+    let batch: Vec<_> = critic.replay_buffer.iter().cloned().collect();
+    for _ in 0..45 {
+        let _ = critic.train_batch(&batch, 0.14, 1e-4);
+    }
+    let eg = critic.evaluate_state(&good, 0.80, true);
+    let eb = critic.evaluate_state(&bad, 0.80, false);
+    let ok = critic.weights.param_count() == CRITIC_PARAM_COUNT
+        && eg.value_estimate > eb.value_estimate + 0.50
+        && eg.should_proactively_explore
+        && !eb.should_proactively_explore;
+    ScenarioResult {
+        id: "S46".into(),
+        title: "多巴胺 TD-Critic 长期价值区分与安全好奇心探索驱动".into(),
+        passed: ok,
+        detail: format!(
+            "params={}, v_good={:+.3}, v_bad={:+.3}, explore_good={}, explore_bad={}",
+            critic.weights.param_count(),
+            eg.value_estimate,
+            eb.value_estimate,
+            eg.should_proactively_explore,
+            eb.should_proactively_explore
+        ),
+    }
+}
+
+fn s47_set_attention_focus_and_neural_tool_router_prefetch() -> ScenarioResult {
+    use super::neural_router::{
+        NeuralToolRouter, ROUTER_PARAM_COUNT, SET_ATTN_PARAM_COUNT, SetAttentionEncoder,
+        ToolRouteClass,
+    };
+    use yunxi_contracts::embodiment::{ActorSignal, ModalityKind};
+
+    let set_enc = SetAttentionEncoder::new(2026);
+    let out = set_enc.encode_signals(&[
+        ActorSignal {
+            actor_id: "peer:noise".into(),
+            actor_label: "闲聊路人".into(),
+            modality: ModalityKind::AudioSpeech,
+            directed_at_self: 0.05,
+            directed_at_other: Some("peer:2".into()),
+            intensity: 0.35,
+            salience: 0.15,
+            is_self: false,
+            closed_loop: false,
+            summary: None,
+            at_ms: DAYTIME_MS,
+        },
+        ActorSignal {
+            actor_id: "owner".into(),
+            actor_label: "直呼芸汐的主人".into(),
+            modality: ModalityKind::AudioSpeech,
+            directed_at_self: 0.95,
+            directed_at_other: None,
+            intensity: 0.70,
+            salience: 0.92,
+            is_self: false,
+            closed_loop: false,
+            summary: None,
+            at_ms: DAYTIME_MS + 100,
+        },
+    ]);
+
+    let mut router = NeuralToolRouter::bootstrapped(2026);
+    let pred_host = router.predict(&[0.0; 16], "帮我查一下服务器磁盘和CPU负载");
+    let pred_chat = router.predict(&[0.0; 16], "哈哈哈哈笑死我了");
+    let ok = set_enc.weights.param_count() == SET_ATTN_PARAM_COUNT
+        && router.weights.param_count() == ROUTER_PARAM_COUNT
+        && out.focus_actor.as_deref() == Some("直呼芸汐的主人")
+        && pred_host.predicted == ToolRouteClass::InspectHost
+        && pred_host.allow_speculative_prefetch
+        && pred_chat.predicted == ToolRouteClass::NoTool
+        && !pred_chat.allow_speculative_prefetch;
+    ScenarioResult {
+        id: "S47".into(),
+        title: "多模态 Set-Attention 焦点锁定与神经工具路由只读预取".into(),
+        passed: ok,
+        detail: format!(
+            "focus={:?}, host_pred={:?}({:.2}), chat_pred={:?}({:.2})",
+            out.focus_actor,
+            pred_host.predicted,
+            pred_host.confidence,
+            pred_chat.predicted,
+            pred_chat.confidence
+        ),
+    }
+}
+
+fn s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates() -> ScenarioResult {
+    use super::sleep_consolidation::{NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite};
+
+    let mut suite = NeuralBrainSuite::new(2026);
+    let a = [0.30_f32; 16];
+    let b = [-0.30_f32; 16];
+    suite
+        .hopfield
+        .store_memory("m1", "服务器磁盘清理30G经验", &a, 0.85, DAYTIME_MS);
+    suite
+        .hopfield
+        .store_memory("m2", "主人偏好温水与新都火锅", &b, 0.40, DAYTIME_MS + 1_000);
+    for i in 0..8_i64 {
+        suite
+            .critic
+            .observe_reward_and_step(&a, &a, 0.80, 0.70, true, DAYTIME_MS + 2_000 + i * 500);
+        suite
+            .critic
+            .observe_reward_and_step(&b, &b, -0.75, 0.10, false, DAYTIME_MS + 2_250 + i * 500);
+    }
+    suite.tool_router.record_distill_sample(
+        &a,
+        "看看宿主机CPU内存和磁盘",
+        Some("inspect_host"),
+        DAYTIME_MS + 10_000,
+    );
+
+    let report = suite.run_sleep_consolidation(None, DAYTIME_MS + 20_000);
+    let promoted_any = report.modules.iter().any(|m| m.promoted);
+    let ok = suite.status().total_suite_params == NEURAL_SUITE_PARAM_COUNT
+        && report.cycle_index == 1
+        && report.modules.len() == 3
+        && promoted_any;
+    ScenarioResult {
+        id: "S48".into(),
+        title: "空闲期睡眠巩固联合重放与验证门禁防劣化热更新".into(),
+        passed: ok,
+        detail: format!(
+            "suite_params={}, summary={}",
+            suite.status().total_suite_params,
+            report.summary
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -3648,12 +3862,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_forty_four_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_forty_eight_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 44);
+        assert_eq!(report.total, 48);
         assert_eq!(report.failed, 0);
     }
 
@@ -3822,6 +4036,30 @@ mod tests {
     #[test]
     fn regression_s44_online_adaptation_updates_open_action_jepa() {
         let s = s44_online_adaptation_updates_continuous_open_action_jepa();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s45_hopfield_associative_memory() {
+        let s = s45_hopfield_associative_memory_recall_and_contrastive_training();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s46_dopamine_td_critic_and_curiosity() {
+        let s = s46_dopamine_td_critic_value_separation_and_curiosity_drive();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s47_set_attention_and_neural_tool_router() {
+        let s = s47_set_attention_focus_and_neural_tool_router_prefetch();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s48_sleep_consolidation_joint_evolution() {
+        let s = s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates();
         assert!(s.passed, "{}", s.detail);
     }
 }

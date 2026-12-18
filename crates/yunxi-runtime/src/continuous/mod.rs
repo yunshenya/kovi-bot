@@ -9,10 +9,13 @@
 //! - 跨重启状态快照与只读影子对拍器。
 
 pub mod action;
+pub mod dopamine_critic;
 pub mod habit;
 pub mod habit_net;
+pub mod hopfield_memory;
 pub mod jepa;
 pub mod loop_engine;
+pub mod neural_router;
 pub mod open_action_jepa;
 pub mod open_world_brain;
 pub mod replay_suite;
@@ -20,6 +23,7 @@ pub mod scheduler;
 pub mod self_state;
 pub mod shadow;
 pub mod situation_card;
+pub mod sleep_consolidation;
 pub mod snapshot;
 pub mod social_crowd;
 
@@ -27,6 +31,25 @@ pub use action::{
     CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,
     ExternalAction, HardConstraintConfig, HardConstraintDispatcher, InMemoryCognitiveExecutor,
     InternalAction, ReactKind, ThoughtProposal,
+};
+pub use dopamine_critic::{
+    AFFECT_DIM, AffectiveVector, CRITIC_H1, CRITIC_H2, CRITIC_IN_DIM, CRITIC_PARAM_COUNT,
+    DopamineCriticNet, DopamineCriticWeights, DopamineEvaluation, DopamineExperience,
+};
+pub use hopfield_memory::{
+    AssociativeTrainingPair, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM, HOPFIELD_LATENT,
+    HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights, HopfieldRecallResult,
+    MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
+};
+pub use neural_router::{
+    ActorAttentionWeight, NeuralToolRouter, ROUTER_CLASSES, ROUTER_IN_DIM, ROUTER_PARAM_COUNT,
+    RouterDistillSample, SET_ATTN_PARAM_COUNT, SET_D_MODEL, SIGNAL_FEAT_DIM, SetAttentionEncoder,
+    SetAttentionOutput, SetAttentionWeights, ToolRouteClass, ToolRoutePrediction,
+    ToolRouterWeights, bootstrap_router_dataset,
+};
+pub use sleep_consolidation::{
+    ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
+    SleepConsolidationReport,
 };
 pub use habit::{
     ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,

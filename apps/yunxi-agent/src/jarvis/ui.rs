@@ -145,11 +145,13 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       <div class="brain-list" id="brainList"></div>
     </div>
     <div class="card">
-      <h2>社交 INTACT-JEPA &amp; 三层分流统计</h2>
+      <h2>7 大纯 Rust 神经网络实时仪表盘 &amp; 睡眠巩固</h2>
       <div class="kv" id="jepaBox"></div>
+      <div id="hopfieldBox" style="margin-top:8px;font-size:11px;color:var(--muted);"></div>
       <div class="row">
-        <button onclick="trainJepa()">重训社交 INTACT-JEPA</button>
-        <button class="secondary" onclick="refreshAll()">同步状态</button>
+        <button onclick="triggerSleep()">执行睡眠巩固</button>
+        <button class="secondary" onclick="trainJepa()">重训社交 JEPA</button>
+        <button class="secondary" onclick="refreshAll()">同步</button>
       </div>
     </div>
     <div class="card">
@@ -265,12 +267,28 @@ async function refreshAll() {
   renderFeed();
   renderBrain(r.brain_log);
 
+  const ns = s.neural_suite || {};
+  const aff = ns.critic_affect || { valence: 0, arousal: 0, energy: 0, curiosity_reserve: 0 };
+  const routeTxt = s.last_route_prediction
+    ? `${s.last_route_prediction.predicted} (${(s.last_route_prediction.confidence*100).toFixed(0)}%)`
+    : '待触发';
+  const attnTxt = s.last_set_attention?.focus_actor || '待感知';
   document.getElementById('jepaBox').innerHTML = `
+    <span class="k">总神经网络 / 总参数</span><span>7 个纯 Rust 网络 / ${(s.total_neural_params || 0).toLocaleString()} 参数</span>
     <span class="k">社交 INTACT-JEPA</span><span>${s.jepa.param_count} 参数 / v${s.jepa.model_version}</span>
-    <span class="k">反事实预演模式</span><span>${s.jepa.social_counterfactual_enabled ? '已启用（闭嘴/接话净收益）' : '基础模式'}</span>
-    <span class="k">Layer 1 自主闭嘴 / 等待</span><span>${s.metrics.glances_ignored} / ${s.metrics.glances_waited}</span>
-    <span class="k">Layer 2 深思 / 翻篇咽回</span><span>${s.metrics.thoughts_run} / ${s.metrics.stale_thoughts_superseded}</span>
-    <span class="k">心情 / 精力</span><span>${s.self_state.mood} / ${(s.self_state.energy*100).toFixed(0)}%</span>`;
+    <span class="k">海马体 Hopfield 记忆</span><span>${ns.hopfield_memories ?? 0} 条 · 召回 ${ns.hopfield_recalls ?? 0} 次 (v${ns.hopfield_version ?? 1})</span>
+    <span class="k">多巴胺价值 / 好奇心</span><span>V=${(ns.critic_value ?? 0).toFixed(2)} · 好奇心=${(ns.critic_curiosity ?? 0).toFixed(2)} · 效价=${aff.valence.toFixed(2)}</span>
+    <span class="k">Set-Attention 焦点</span><span>${attnTxt}</span>
+    <span class="k">工具路由网 / 预取</span><span>${routeTxt} · 预取 ${ns.router_prefetches ?? 0} 次</span>
+    <span class="k">睡眠巩固轮次</span><span>第 ${ns.sleep_cycles ?? 0} 轮</span>
+    <span class="k">Layer 1 闭嘴 / Layer 2 深思</span><span>${s.metrics.glances_ignored} / ${s.metrics.thoughts_run}</span>`;
+  const hb = document.getElementById('hopfieldBox');
+  const hits = s.last_hopfield_recall?.hits || [];
+  if (hits.length > 0) {
+    hb.textContent = '最近联想召回：' + hits.map(h => `[${h.key_tag} ${(h.attention_weight*100).toFixed(0)}%] ${h.text.slice(0, 28)}`).join(' ｜ ');
+  } else {
+    hb.textContent = '海马体待命中：记笔记或聊到过往经历时会自动按潜态联想召回。';
+  }
   document.getElementById('hostBox').innerHTML = `
     <span class="k">CPU / 内存 / 磁盘</span><span>${s.host.cpu_percent.toFixed(0)}% / ${s.host.mem_used_percent.toFixed(0)}% / ${s.host.disk_max_used_percent.toFixed(0)}%</span>`;
   const reml = document.getElementById('remList');
@@ -391,6 +409,10 @@ async function resolveApproval(id, action) {
 }
 async function trainJepa() {
   await fetch('/api/jarvis/jepa/train', { method: 'POST', headers: headers() });
+  refreshAll();
+}
+async function triggerSleep() {
+  await fetch('/api/jarvis/neural/sleep', { method: 'POST', headers: headers() });
   refreshAll();
 }
 async function sendCorrection() {
