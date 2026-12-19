@@ -2002,8 +2002,15 @@ impl JarvisAppState {
                 );
             }
 
-            // 神经工具路由网高置信度只读预取：仅在允许工具调用（主人通道）时预取只读体检/日志/笔记查询，省掉一轮 LLM 往返！
-            let prefetch_tool: Option<(String, Value)> = if allow_owner_tools && self.llm_cfg.is_live_enabled() {
+            // 神经工具路由网高置信度只读预取：仅在允许工具调用（主人通道）且路由未明确判为纯闲聊时，
+            // 预取真实只读体检/日志/笔记查询（绝不误执行 wait_context / schedule_self 等非只读/虚拟动作），省掉一轮 LLM 往返！
+            let closed_says_no_tool = route_pred
+                .as_ref()
+                .is_some_and(|p| p.predicted == ToolRouteClass::NoTool && p.confidence >= 0.72);
+            let prefetch_tool: Option<(String, Value)> = if allow_owner_tools
+                && self.llm_cfg.is_live_enabled()
+                && !closed_says_no_tool
+            {
                 if let Some(ref pred) = route_pred
                     && pred.allow_speculative_prefetch
                     && let Some(ref tool_name) = pred.tool_name
@@ -2014,7 +2021,12 @@ impl JarvisAppState {
                     };
                     Some((tool_name.clone(), args))
                 } else if open_route_pred.allow_speculative_prefetch
-                    && let Some(ref tool_name) = open_route_pred.selected_tool
+                    && let Some(tool_name) = open_route_pred.prefetch_tools.first().filter(|t| {
+                        matches!(
+                            t.as_str(),
+                            "inspect_host" | "inspect_service" | "read_notes" | "list_reminders"
+                        )
+                    })
                 {
                     let args = if tool_name == "inspect_service" {
                         json!({ "unit": default_svc, "lines": 8 })
