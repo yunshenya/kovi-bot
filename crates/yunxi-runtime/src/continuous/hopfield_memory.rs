@@ -12,7 +12,8 @@
 //!   让海马体在后台睡眠巩固期越用越准。
 
 use super::semantic_embed::{
-    encode_semantic_16, global_embedder, hybrid_semantic_similarity, memory_retrieval_similarity,
+    cosine_slice, encode_semantic_16, global_embedder, hybrid_semantic_similarity,
+    memory_retrieval_similarity,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -1023,10 +1024,11 @@ const EPHEMERAL_QUERY_PROTOS: &[&str] = &[
     "我刚才泡的什么茶桌子上差点出啥意外",
     "你平时晚上一般几点睡觉呀",
     "你觉得蓝色和绿色哪个更耐看呀",
-    "怎么不发语音呀给我唱首歌听听",
+    "怎么不发语音呀给我唱首歌听听清唱一段",
     "今天外面云层好厚啊晚上风好凉",
     "在吗在干嘛呀今天天气怎么样",
-    "帮我查一下现在几点了或者看看状态",
+    "帮我查一下现在几点了或者帮我看看服务器状态",
+    "发四句话给我试试看连续发几条消息",
 ];
 
 fn memory_gate_protos() -> Option<&'static MemoryGatePrototypes> {
@@ -1050,8 +1052,14 @@ fn max_proto_cos(q: &[f32], bank: &[Arc<[f32]>]) -> f64 {
         .fold(-1.0_f64, f64::max)
 }
 
-/// 纯神经海马体写入门控：利用 50 万词表静态嵌入原型对比（持久事实 / 具身事件 vs 纯提问 / 闲聊水话），
-/// 自动过滤掉用户自己的提问句（杜绝“问句污染”抢占召回位），并给持久事实赋予更高的 FSRS 巩固显著度。
+fn max_sem16_proto_cos(q: &[f32; 16], bank: &[&str]) -> f64 {
+    bank.iter()
+        .map(|p| cosine_slice(q, &encode_semantic_16(p)))
+        .fold(-1.0_f64, f64::max)
+}
+
+/// 纯神经海马体写入门控：利用 50 万词表静态嵌入原型对比（持久事实 / 具身事件 vs 纯提问 / 指令 / 闲聊水话），
+/// 彻底告别 14 词硬编码问句尾巴表，自动过滤纯提问与动作指令并给持久事实赋予更高 FSRS 巩固显著度。
 pub fn assess_memory_write_worthiness(clause: &str) -> MemoryWriteDecision {
     let trimmed = clause.trim();
     let char_len = trimmed.chars().count();
@@ -1064,75 +1072,44 @@ pub fn assess_memory_write_worthiness(clause: &str) -> MemoryWriteDecision {
         };
     }
 
-    // 明确的纯提问句（无声明性事实、仅索取回忆或向对方发问）不应作为“事实记忆”落入海马体
     let ends_question = trimmed.ends_with('？') || trimmed.ends_with('?');
-    let has_question_tail = trimmed.contains("来着")
-        || trimmed.contains("叫什么")
-        || trimmed.contains("是什么")
-        || trimmed.contains("哪家")
-        || trimmed.contains("周几")
-        || trimmed.contains("几点")
-        || trimmed.contains("哪个更")
-        || trimmed.contains("能吃吗")
-        || trimmed.contains("不能碰")
-        || trimmed.contains("发语音")
-        || trimmed.contains("唱一段")
-        || trimmed.contains("清唱")
-        || trimmed.contains("帮我查")
-        || trimmed.contains("帮我看");
-    let starts_second_person_q = (trimmed.starts_with("你平时")
-        || trimmed.starts_with("你觉得")
-        || trimmed.starts_with("你知道")
-        || trimmed.starts_with("你喜欢")
-        || trimmed.starts_with("你怎么"))
-        && (ends_question
-            || trimmed.ends_with('呀')
-            || trimmed.ends_with('吗')
-            || trimmed.ends_with('呢'));
-    if (ends_question && (has_question_tail || char_len <= 32))
-        || starts_second_person_q
-        || (has_question_tail && !trimmed.contains("改到") && !trimmed.contains("收养"))
-    {
-        return MemoryWriteDecision {
-            should_store: false,
-            worth_score: 0.12,
-            is_durable_fact: false,
-            suggested_salience: 0.0,
-        };
-    }
-
-    if let (Some(emb), Some(protos)) = (global_embedder(), memory_gate_protos()) {
-        let v = emb.encode(trimmed);
-        let s_durable = max_proto_cos(&v, &protos.durable_facts);
-        let s_event = max_proto_cos(&v, &protos.concrete_events);
-        let s_ephem = max_proto_cos(&v, &protos.ephemeral_queries);
-        let s_pos = s_durable.max(s_event);
-        let is_durable = s_durable >= s_event && s_durable >= 0.36;
-        // Softmax margin over positive (fact/event) vs negative (ephemeral/question)
-        let margin = (s_pos - s_ephem) * 5.0 + if trimmed.contains('我') { 0.35 } else { -0.15 };
-        let worth_score = sigmoid(margin);
-        let should_store = worth_score >= 0.42 || s_pos >= 0.42;
-        let suggested_salience = if is_durable {
-            (0.90 + 0.40 * worth_score).clamp(0.85, 1.38)
+    let (s_durable, s_event, s_ephem) =
+        if let (Some(emb), Some(protos)) = (global_embedder(), memory_gate_protos()) {
+            let v = emb.encode(trimmed);
+            (
+                max_proto_cos(&v, &protos.durable_facts),
+                max_proto_cos(&v, &protos.concrete_events),
+                max_proto_cos(&v, &protos.ephemeral_queries),
+            )
         } else {
-            (0.55 + 0.35 * worth_score).clamp(0.50, 0.95)
+            let sem = encode_semantic_16(trimmed);
+            (
+                max_sem16_proto_cos(&sem, DURABLE_FACT_PROTOS),
+                max_sem16_proto_cos(&sem, CONCRETE_EVENT_PROTOS),
+                max_sem16_proto_cos(&sem, EPHEMERAL_QUERY_PROTOS),
+            )
         };
-        return MemoryWriteDecision {
-            should_store,
-            worth_score,
-            is_durable_fact: is_durable,
-            suggested_salience,
-        };
-    }
 
-    // 离线无静态嵌入模型时的轻量降级（单测环境）
-    let first_person = trimmed.contains('我') || trimmed.contains("下周") || trimmed.contains("明天");
-    let worth_score = if first_person { 0.72 } else { 0.48 };
+    let s_pos = s_durable.max(s_event);
+    let is_durable = s_durable >= s_event && s_durable >= 0.34;
+    // 连续神经对比边界：若纯问句/指令原型显著高于事实/事件原型，或短句以问号结尾且未显著偏向陈述事实，则不污染海马体
+    let q_bias = if ends_question { -0.95 } else { 0.0 };
+    let self_bias = if trimmed.contains('我') { 0.30 } else { -0.10 };
+    let margin = (s_pos - s_ephem) * 5.5 + q_bias + self_bias;
+    let worth_score = sigmoid(margin);
+    let pure_query_reject =
+        (ends_question && s_pos <= s_ephem + 0.12) || (s_ephem >= s_pos + 0.08 && s_ephem >= 0.35);
+    let should_store = !pure_query_reject && (worth_score >= 0.45 || (s_pos >= 0.44 && !ends_question));
+    let suggested_salience = if is_durable {
+        (0.90 + 0.40 * worth_score).clamp(0.85, 1.38)
+    } else {
+        (0.55 + 0.35 * worth_score).clamp(0.50, 0.95)
+    };
     MemoryWriteDecision {
-        should_store: worth_score >= 0.45,
+        should_store,
         worth_score,
-        is_durable_fact: first_person && char_len >= 10,
-        suggested_salience: if first_person { 0.92 } else { 0.60 },
+        is_durable_fact: is_durable,
+        suggested_salience,
     }
 }
 

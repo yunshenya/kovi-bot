@@ -435,10 +435,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     return;
                 };
                 st.quiet_streak = 0;
-                st.push_line(
+                st.push_line_with_address(
                     principal.callable_name.clone(),
                     principal.role == PrincipalRole::SelfActor,
                     text.clone(),
+                    mentioned_self,
+                    quoted_self,
                     occurred_at_ms,
                 );
                 if principal.role == PrincipalRole::SelfActor {

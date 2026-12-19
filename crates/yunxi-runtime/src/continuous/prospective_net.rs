@@ -18,7 +18,9 @@
 
 use super::attention_core::{ATTN_D_MODEL, TransformerBlockGrads, TransformerEncoderBlock};
 use super::initiative_net::MemorySparkCandidate;
-use super::semantic_embed::{encode_semantic_tokens_16, global_embedder, memory_retrieval_similarity};
+use super::semantic_embed::{
+    encode_semantic_tokens_16, global_embedder, memory_retrieval_similarity,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -80,11 +82,45 @@ fn cst_hour_and_dow(now_ms: i64) -> (f64, f64) {
     (hour, dow)
 }
 
+const PROSP_NEAR_PROTOS: &[&str] = &[
+    "一会儿吃退烧药看看退不退烧",
+    "待会儿要面试有点紧张",
+    "等雨停了出去跑一圈",
+    "今晚要加班赶项目发布",
+    "马上开会汇报方案",
+];
+const PROSP_NEXT_PROTOS: &[&str] = &[
+    "明天上午有个大汇报好紧张",
+    "明天要去医院复查身体",
+    "明早赶高铁出差去外地",
+    "明天考试希望能顺利过关",
+];
+const PROSP_MULTI_PROTOS: &[&str] = &[
+    "下周五要去重庆出差两天吃老甘家小龙虾",
+    "过几天周末打算回家看外婆",
+    "下周三要参加毕业答辩",
+    "这周末准备搬新家收拾屋子",
+];
+const PROSP_FLAT_PROTOS: &[&str] = &[
+    "昨天看了一部老电影挺好看的",
+    "今天下午外面云层好厚啊",
+    "刚整理完书桌舒服多了",
+    "你觉得蓝色和绿色哪个更耐看呀",
+    "平时喜欢喝乌龙茶和拿铁",
+];
+const PROSP_STAKES_PROTOS: &[&str] = &[
+    "重要汇报答辩面试考试好紧张",
+    "发烧感冒生病去医院复查吃药",
+    "赶高铁出差搬新家签合同手术",
+    "线上发布加班怕出事故有点忐忑",
+];
+
 struct ProspectiveProtoBank {
     near_future: Vec<Arc<[f32]>>,
     next_day: Vec<Arc<[f32]>>,
     multi_day: Vec<Arc<[f32]>>,
     past_or_flat: Vec<Arc<[f32]>>,
+    high_stakes: Vec<Arc<[f32]>>,
 }
 
 static PROSPECTIVE_PROTOS: OnceLock<ProspectiveProtoBank> = OnceLock::new();
@@ -94,32 +130,11 @@ fn prospective_protos() -> Option<&'static ProspectiveProtoBank> {
     Some(PROSPECTIVE_PROTOS.get_or_init(|| {
         let enc = |list: &[&str]| list.iter().map(|s| emb.encode(s)).collect::<Vec<_>>();
         ProspectiveProtoBank {
-            near_future: enc(&[
-                "一会儿吃退烧药看看退不退烧",
-                "待会儿要面试有点紧张",
-                "等雨停了出去跑一圈",
-                "今晚要加班赶项目发布",
-                "马上开会汇报方案",
-            ]),
-            next_day: enc(&[
-                "明天上午有个大汇报好紧张",
-                "明天要去医院复查身体",
-                "明早赶高铁出差去外地",
-                "明天考试希望能顺利过关",
-            ]),
-            multi_day: enc(&[
-                "下周五要去重庆出差两天吃老甘家小龙虾",
-                "过几天周末打算回家看外婆",
-                "下周三要参加毕业答辩",
-                "这周末准备搬新家收拾屋子",
-            ]),
-            past_or_flat: enc(&[
-                "昨天看了一部老电影挺好看的",
-                "今天下午外面云层好厚啊",
-                "刚整理完书桌舒服多了",
-                "你觉得蓝色和绿色哪个更耐看呀",
-                "平时喜欢喝乌龙茶和拿铁",
-            ]),
+            near_future: enc(PROSP_NEAR_PROTOS),
+            next_day: enc(PROSP_NEXT_PROTOS),
+            multi_day: enc(PROSP_MULTI_PROTOS),
+            past_or_flat: enc(PROSP_FLAT_PROTOS),
+            high_stakes: enc(PROSP_STAKES_PROTOS),
         }
     }))
 }
@@ -135,14 +150,21 @@ fn max_cos_bank(v: &[f32], bank: &[Arc<[f32]>]) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-/// 提取前瞻记忆 12 维连续辅助特征（周期时间编码 + 50 万词表时间尺度语义原型响应 + 话轮形态）。
+fn max_offline_proto_sim(text: &str, protos: &[&str]) -> f64 {
+    protos
+        .iter()
+        .map(|s| memory_retrieval_similarity(text, s).0)
+        .fold(0.0_f64, f64::max)
+}
+
+/// 提取前瞻记忆 12 维纯神经连续辅助特征（周期时间编码 + 50 万词表时间尺度与重要性语义原型响应 + 话轮形态，零关键词表）。
 pub fn extract_prospective_aux(text: &str, now_ms: i64) -> [f64; PROSPECTIVE_AUX_DIM] {
     let trimmed = text.trim();
     let (hour, dow) = cst_hour_and_dow(now_ms);
     let h_rad = 2.0 * std::f64::consts::PI * hour / 24.0;
     let d_rad = 2.0 * std::f64::consts::PI * dow / 7.0;
 
-    let (sim_near, sim_next, sim_multi, sim_flat) =
+    let (sim_near, sim_next, sim_multi, sim_flat, emotional_urgency) =
         if let (Some(emb), Some(bank)) = (global_embedder(), prospective_protos()) {
             let v = emb.encode(trimmed);
             (
@@ -150,26 +172,16 @@ pub fn extract_prospective_aux(text: &str, now_ms: i64) -> [f64; PROSPECTIVE_AUX
                 max_cos_bank(&v, &bank.next_day),
                 max_cos_bank(&v, &bank.multi_day),
                 max_cos_bank(&v, &bank.past_or_flat),
+                ((max_cos_bank(&v, &bank.high_stakes) - 0.25) / 0.55).clamp(0.0, 1.0),
             )
         } else {
-            // 离线无静态模型时走轻量词元相似度兜底，确保单测稳定收敛
-            let near = ["一会儿", "待会儿", "今晚", "马上", "稍后", "等雨停", "吃药"]
-                .iter()
-                .any(|k| trimmed.contains(k)) as u8 as f64
-                * 0.72;
-            let next = ["明天", "明早", "明晚"]
-                .iter()
-                .any(|k| trimmed.contains(k)) as u8 as f64
-                * 0.76;
-            let multi = ["下周", "后天", "过几天", "这周末", "周末", "出差", "答辩"]
-                .iter()
-                .any(|k| trimmed.contains(k)) as u8 as f64
-                * 0.78;
-            let flat = ["昨天", "刚才", "以前", "平时", "哪个", "云层", "？", "?"]
-                .iter()
-                .any(|k| trimmed.contains(k)) as u8 as f64
-                * 0.70;
-            (near, next, multi, flat)
+            (
+                max_offline_proto_sim(trimmed, PROSP_NEAR_PROTOS),
+                max_offline_proto_sim(trimmed, PROSP_NEXT_PROTOS),
+                max_offline_proto_sim(trimmed, PROSP_MULTI_PROTOS),
+                max_offline_proto_sim(trimmed, PROSP_FLAT_PROTOS),
+                (max_offline_proto_sim(trimmed, PROSP_STAKES_PROTOS) * 1.4).clamp(0.0, 1.0),
+            )
         };
 
     let char_len_norm = (trimmed.chars().count() as f64 / 48.0).clamp(0.0, 1.5);
@@ -178,21 +190,7 @@ pub fn extract_prospective_aux(text: &str, now_ms: i64) -> [f64; PROSPECTIVE_AUX
     } else {
         0.0
     };
-    let has_first_person = if trimmed.contains('我') || trimmed.contains("咱") {
-        1.0
-    } else {
-        0.0
-    };
-    let emotional_urgency = if trimmed.contains("紧张")
-        || trimmed.contains("发烧")
-        || trimmed.contains("感冒")
-        || trimmed.contains("考试")
-        || trimmed.contains("面试")
-        || trimmed.contains("答辩")
-        || trimmed.contains("医院")
-        || trimmed.contains("出差")
-        || trimmed.contains("汇报")
-    {
+    let has_first_person = if trimmed.contains('我') || trimmed.contains('咱') {
         1.0
     } else {
         0.0

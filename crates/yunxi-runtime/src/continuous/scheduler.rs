@@ -160,6 +160,10 @@ pub struct RecentLine {
     pub speaker: String,
     pub is_self: bool,
     pub text: String,
+    #[serde(default)]
+    pub mentioned_self: bool,
+    #[serde(default)]
+    pub quoted_self: bool,
 }
 
 /// 单个空间的现场状态（不含全局自我状态，绝不随时间无限增长）。
@@ -210,6 +214,18 @@ impl SpaceRuntimeState {
     }
 
     pub fn push_line(&mut self, speaker: String, is_self: bool, text: String, occurred_at_ms: i64) {
+        self.push_line_with_address(speaker, is_self, text, false, false, occurred_at_ms);
+    }
+
+    pub fn push_line_with_address(
+        &mut self,
+        speaker: String,
+        is_self: bool,
+        text: String,
+        mentioned_self: bool,
+        quoted_self: bool,
+        occurred_at_ms: i64,
+    ) {
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.recent_lines.len() >= MAX_RECENT_LINES {
@@ -221,6 +237,8 @@ impl SpaceRuntimeState {
             speaker,
             is_self,
             text,
+            mentioned_self,
+            quoted_self,
         });
     }
 

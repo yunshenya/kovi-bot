@@ -516,7 +516,7 @@ pub async fn decide_jarvis_turn(
                                 msg,
                                 ctx.space_id,
                                 allow_tools_wire,
-                                ctx.space_kind == SpaceKind::Group,
+                                &ctx.prosody,
                             )
                         {
                             // 若首次因 max_tokens 被截断成半截字（finish_reason=="length"）且仍是文本回复，再重试 1 次拿完整句
@@ -650,7 +650,7 @@ pub fn parse_native_openai_message(
     msg: &Value,
     space_id: &SpaceId,
     allow_tools: bool,
-    is_group: bool,
+    prosody: &ProsodyControl,
 ) -> Option<LlmTurnOutcome> {
     if allow_tools
         && let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array)
@@ -707,18 +707,8 @@ pub fn parse_native_openai_message(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect();
-    if raw_lines.is_empty() {
-        return None;
-    }
-    // 私聊允许最多 6 个自然连发气泡，大群克制在 3 个以内；超出上限时折叠到末尾气泡，绝不静默丢字。
-    let max_bubbles = if is_group { 3 } else { 6 };
-    let lines: Vec<String> = if raw_lines.len() <= max_bubbles {
-        raw_lines
-    } else {
-        let mut folded = raw_lines[..max_bubbles - 1].to_vec();
-        folded.push(raw_lines[max_bubbles - 1..].join("\n"));
-        folded
-    };
+    // 由 #10 NeuralProsodyNet 连续输出的 bubble_granularity 动态塑形自然气泡，彻底去除硬编码上限
+    let lines = prosody.shape_output_bubbles(raw_lines);
     let (first, rest) = lines.split_first()?;
     Some(LlmTurnOutcome::Final(SocialReplyPlan {
         proposal: ThoughtProposal {
@@ -987,7 +977,13 @@ mod tests {
                 }
             }]
         });
-        match parse_native_openai_message(&native_tc, &sid, true, false) {
+        let pnet = yunxi_runtime::continuous::NeuralProsodyNet::bootstrapped(2026_1221);
+        let dm_prosody =
+            pnet.compute_control(&[0.85, 0.35, 0.60, 0.55, 0.12, 0.0, 1.0, 0.88, 0.05, 0.0]);
+        let crowd_prosody =
+            pnet.compute_control(&[0.35, -0.10, 0.25, 0.25, 0.85, 1.0, 0.0, 0.30, 0.50, 0.0]);
+
+        match parse_native_openai_message(&native_tc, &sid, true, &dm_prosody) {
             Some(LlmTurnOutcome::CallTools { invocations, .. }) => {
                 assert_eq!(invocations.len(), 1);
                 assert_eq!(invocations[0].call_id, "call_00_abc");
@@ -1000,7 +996,7 @@ mod tests {
             "role": "assistant",
             "content": "刚查了，CPU 5%，挺稳的"
         });
-        match parse_native_openai_message(&plain, &sid, true, false) {
+        match parse_native_openai_message(&plain, &sid, true, &dm_prosody) {
             Some(LlmTurnOutcome::Final(plan)) => {
                 assert!(matches!(
                     plan.proposal.external,
@@ -1014,21 +1010,30 @@ mod tests {
             "role": "assistant",
             "content": "行，那来四句——\n一，成都今晚真冷\n二，操场风刮耳朵疼\n三，宿舍飘来泡面味\n四，快早点休息吧"
         });
-        match parse_native_openai_message(&five_bubbles, &sid, false, false) {
+        match parse_native_openai_message(&five_bubbles, &sid, false, &dm_prosody) {
             Some(LlmTurnOutcome::Final(plan)) => {
                 assert_eq!(plan.extra_bubbles.len(), 4);
                 assert!(plan.extra_bubbles[3].contains("早点休息"));
             }
-            other => panic!("expected 5-bubble DM Final, got {other:?}"),
+            other => panic!("expected 5-bubble lively DM Final, got {other:?}"),
         }
 
-        let group_five = parse_native_openai_message(&five_bubbles, &sid, false, true);
-        match group_five {
+        let crowd_five = parse_native_openai_message(&five_bubbles, &sid, false, &crowd_prosody);
+        match crowd_five {
             Some(LlmTurnOutcome::Final(plan)) => {
-                assert_eq!(plan.extra_bubbles.len(), 2);
-                assert!(plan.extra_bubbles[1].contains("早点休息"), "must fold instead of dropping");
+                assert!(plan.extra_bubbles.len() <= 2);
+                let all_txt = match &plan.proposal.external {
+                    ExternalAction::Say { text, .. } => {
+                        format!("{text}\n{}", plan.extra_bubbles.join("\n"))
+                    }
+                    _ => String::new(),
+                };
+                assert!(
+                    all_txt.contains("早点休息"),
+                    "neural folding must preserve every word without dropping"
+                );
             }
-            other => panic!("expected folded group Final, got {other:?}"),
+            other => panic!("expected compact neural-shaped crowd Final, got {other:?}"),
         }
     }
 }

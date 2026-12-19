@@ -532,8 +532,9 @@ impl JarvisAppState {
             .ok()
             .and_then(|s| serde_json::from_str::<NeuralBrainSuite>(&s).ok())
             .unwrap_or_default();
-        // 从旧 14 维自然度权重无缝升级到含 Meena SSA 具体性的 17 维权重
+        // 从旧 14 维自然度权重无缝升级到 17 维，并将旧 3 输出韵律网平滑升级到含气泡节奏与打字节拍的 5 输出权重
         neural_suite.naturalness.ensure_current_schema();
+        neural_suite.prosody.ensure_schema_upgraded();
         // 启动时自动检测并挂载多语言静态词向量模型（优先环境变量，其次状态目录下 models/）
         let model_dir_candidates = [
             std::env::var("YUNXI_EMBEDDING_MODEL_DIR").ok().map(PathBuf::from),
@@ -579,6 +580,11 @@ impl JarvisAppState {
                 {
                     neural_suite
                         .prospective
+                        .rebootstrap_with_current_embedder();
+                }
+                if !neural_suite.multimodal_affect.bootstrapped_with_static_embed {
+                    neural_suite
+                        .multimodal_affect
                         .rebootstrap_with_current_embedder();
                 }
                 break;
@@ -1567,7 +1573,8 @@ impl JarvisAppState {
         };
 
         let mut all_entries = layer1_entries;
-        let mut extra_bubbles_to_emit: Vec<(String, String, u64)> = Vec::new();
+        let mut extra_bubbles_to_emit: Vec<(String, String, u64, yunxi_runtime::continuous::ProsodyControl)> =
+            Vec::new();
 
         for prep in prepared {
             let space_kind = prep.space.kind;
@@ -2298,10 +2305,11 @@ impl JarvisAppState {
                     }
                 }
                 let chosen_text = replacement.unwrap_or_else(|| {
-                    let asks_home = latest_text.contains("住哪")
-                        || latest_text.contains("在哪")
-                        || latest_text.contains("哪里人")
-                        || latest_text.contains("哪个城市");
+                    let asks_home = yunxi_runtime::continuous::hybrid_semantic_similarity(
+                        latest_text,
+                        "你住在哪里是哪个城市老家坐标现居哪边人",
+                    )
+                    .0 >= 0.36;
                     let seed = (now_ms as u64).wrapping_add(latest_text.len() as u64 * 17);
                     yunxi_runtime::continuous::soft_identity_deflection(
                         probe_kind, seed, arousal, asks_home,
@@ -2586,6 +2594,12 @@ impl JarvisAppState {
                     && matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
                 {
                     let guard = self.inner.lock().await;
+                    let turn_prosody = guard.last_prosody.unwrap_or_else(|| {
+                        guard
+                            .neural_suite
+                            .prosody
+                            .compute_control(&[0.75, 0.25, 0.50, 0.50, 0.15, 0.0, 1.0, 0.80, 0.05, 0.0])
+                    });
                     for b in plan.extra_bubbles {
                         if yunxi_runtime::continuous::detects_ai_self_disclosure(&b) {
                             continue;
@@ -2598,6 +2612,7 @@ impl JarvisAppState {
                                 room_id_str.clone(),
                                 final_b,
                                 cancel_seq_before,
+                                turn_prosody,
                             ));
                         }
                     }
@@ -2624,7 +2639,7 @@ impl JarvisAppState {
                 let rid = entry.space_id.0.clone();
                 let layer = format!("{:?}", entry.decision_layer);
                 let is_proactive = matches!(entry.trigger, TriggerReason::GoalDue(_));
-                let has_more_for_room = extra_bubbles_to_emit.iter().any(|(r, _, _)| r == &rid);
+                let has_more_for_room = extra_bubbles_to_emit.iter().any(|(r, _, _, _)| r == &rid);
                 match &entry.outcome.accepted_external {
                     ExternalAction::Say { text, .. } => {
                         guard.record_room_message(ChatRecord {
@@ -2700,11 +2715,16 @@ impl JarvisAppState {
             if !extra_bubbles_to_emit.is_empty() {
                 let bubble_state = self.clone();
                 tokio::spawn(async move {
-                    let total = extra_bubbles_to_emit.len();
-                    for (idx, (rid, bubble, expected_cancel_seq)) in
+                    let seed_base = now_epoch_ms() as u64;
+                    for (idx, (rid, bubble, expected_cancel_seq, prosody)) in
                         extra_bubbles_to_emit.iter().enumerate()
                     {
-                        let delay_ms = (450 + bubble.chars().count() as u64 * 35).min(1_800);
+                        // 由 #10 NeuralProsodyNet 输出的连续 typing_pace + 字符量 + 有机抖动驱动打字停顿
+                        let delay_ms = prosody.bubble_delay_ms(
+                            bubble.chars().count(),
+                            idx,
+                            seed_base.wrapping_add(idx as u64 * 97),
+                        );
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         let emit_ms = now_epoch_ms();
                         let (cancelled, m_label, m_note) = {
@@ -2746,8 +2766,7 @@ impl JarvisAppState {
                         let has_more_after = extra_bubbles_to_emit
                             .iter()
                             .skip(idx + 1)
-                            .any(|(r, _, _)| r == rid);
-                        let _ = total;
+                            .any(|(r, _, _, _)| r == rid);
                         bubble_state.emit_sse_rich(
                             SseEventPayload {
                                 kind: "reply".into(),
@@ -2775,7 +2794,7 @@ impl JarvisAppState {
         inbound: NormalizedInbound,
         settle_advance_ms: i64,
     ) -> Value {
-        let now_ms = {
+        let (now_ms, effective_settle_ms) = {
             let mut guard = self.inner.lock().await;
             let base = now_epoch_ms() + guard.sim_clock_offset_ms;
             let space_id = guard.ensure_room(
@@ -2786,6 +2805,7 @@ impl JarvisAppState {
                 inbound.is_group,
                 inbound.member_count,
             );
+            let mut computed_settle = settle_advance_ms;
             if inbound.sender_role == "owner" {
                 guard.last_owner_active_ms = base;
             }
@@ -2895,16 +2915,28 @@ impl JarvisAppState {
                     } else if let Some(existing) = st.pending_due_at_ms {
                         st.pending_due_at_ms = Some(existing.max(neural_due));
                     }
+                } else if settle_advance_ms < 0 {
+                    // 同步模式（settle=true）：由 #14 NeuralTurnCompletionNet 连续预测驱动等待步进，彻底告别 looks_dangling 硬编码
+                    let direct_or_dm =
+                        !inbound.is_group || inbound.mentioned_self || inbound.quoted_self;
+                    computed_settle = if direct_or_dm && eou_pred.p_complete >= 0.45 {
+                        (eou_pred.predicted_wait_ms as i64).clamp(650, 4_500)
+                    } else {
+                        (eou_pred.predicted_wait_ms as i64).clamp(6_000, 12_000)
+                    };
                 }
             }
-            base
+            if computed_settle < 0 {
+                computed_settle = 650;
+            }
+            (base, computed_settle)
         };
 
-        let entries = if settle_advance_ms > 0 {
-            let target_ms = now_ms + settle_advance_ms;
+        let entries = if effective_settle_ms > 0 {
+            let target_ms = now_ms + effective_settle_ms;
             {
                 let mut guard = self.inner.lock().await;
-                guard.sim_clock_offset_ms += settle_advance_ms;
+                guard.sim_clock_offset_ms += effective_settle_ms;
             }
             self.step_continuous_loop(target_ms, &inbound.text, Some(&inbound.room_id))
                 .await
@@ -3475,15 +3507,13 @@ fn record_dm_user_interaction(
     let is_annoyed = sig.annoyed_noisy >= 0.62 || sig.owner_correction >= 0.72;
     let warmth = (sig.cheer * 0.8 + sig.friendly_ack * 0.4 - sig.annoyed_noisy * 0.9)
         .clamp(-1.0, 1.0);
-    let unfinished = yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(trimmed)
-        || trimmed.contains("明天")
-        || trimmed.contains("待会")
-        || trimmed.contains("去忙")
-        || trimmed.contains("加班")
-        || trimmed.contains("感冒")
-        || trimmed.contains("发烧")
-        || trimmed.contains("考试")
-        || trimmed.contains("面试");
+    // 由 #21 前瞻记忆 Transformer 与 #14 话轮完结网联合判定未完结事件（彻底去除 8 词硬编码列表）
+    let prosp_pred = guard.neural_suite.prospective.predict(trimmed, now_ms);
+    let eou_incomplete = guard
+        .last_turn_eou
+        .as_ref()
+        .is_some_and(|e| e.p_complete < 0.45);
+    let unfinished = prosp_pred.future_prob >= 0.55 || eou_incomplete;
 
     if let Some(reward) = guard
         .neural_suite
@@ -3638,15 +3668,14 @@ fn collect_room_sparks(
             .predict_social_signals(&trace.text);
         let emo = (sig.cheer * 0.7 + sig.annoyed_noisy * 0.5 + (trace.strength - 0.5).max(0.0) * 0.5)
             .clamp(0.05, 1.0);
+        // 由 #21 前瞻记忆网连续预测是否仍存在待跟进的未完结事项（去除 8 词硬编码）
         let unfinished = !is_self_bg
-            && (trace.text.contains("明天")
-                || trace.text.contains("加班")
-                || trace.text.contains("感冒")
-                || trace.text.contains("发烧")
-                || trace.text.contains("考试")
-                || trace.text.contains("面试")
-                || trace.text.contains("待会")
-                || trace.text.contains("先去"));
+            && guard
+                .neural_suite
+                .prospective
+                .predict(&trace.text, trace.created_at_ms)
+                .future_prob
+                >= 0.55;
         let freshness = if is_self_bg {
             0.18
         } else {
@@ -4555,18 +4584,7 @@ async fn api_room_message(
             (true, 24, t, m_self)
         }
     };
-    let is_dangling_pause = yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&text)
-        && !text.contains('?')
-        && !text.contains('？');
-    let settle_ms = if req.settle.unwrap_or(true) {
-        if (mentioned || !is_group) && !is_dangling_pause {
-            650
-        } else {
-            12_000
-        }
-    } else {
-        0
-    };
+    let settle_ms = if req.settle.unwrap_or(true) { -1 } else { 0 };
     let platform_tag = req
         .platform
         .as_deref()
@@ -4858,16 +4876,7 @@ async fn api_multimodal_audio(
         quoted_self: false,
         mc_danger: None,
     };
-    let audio_settle_ms = if req.settle == Some(false) {
-        0
-    } else if yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&transcript)
-        && !transcript.contains('?')
-        && !transcript.contains('？')
-    {
-        12_000
-    } else {
-        650
-    };
+    let audio_settle_ms = if req.settle == Some(false) { 0 } else { -1 };
     let mut out = state.ingest_normalized_message(inbound, audio_settle_ms).await;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("transcript".into(), json!(transcript));
@@ -5212,18 +5221,10 @@ async fn api_platform_webhook(
             inbound.mentioned_self = true;
         }
     }
-    let hook_dangling_pause =
-        yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&inbound.text)
-            && !inbound.text.contains('?')
-            && !inbound.text.contains('？');
     let settle_ms = if payload.get("settle").and_then(Value::as_bool) == Some(false) {
         0
-    } else if (inbound.mentioned_self || inbound.quoted_self || !inbound.is_group)
-        && !hook_dangling_pause
-    {
-        650
     } else {
-        12_000
+        -1
     };
     let out = state.ingest_normalized_message(inbound, settle_ms).await;
     Ok(Json(out))

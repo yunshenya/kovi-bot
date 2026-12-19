@@ -15,9 +15,9 @@ use std::collections::{HashMap, VecDeque};
 
 pub const PROSODY_IN_DIM: usize = 10;
 pub const PROSODY_HIDDEN: usize = 16;
-pub const PROSODY_OUT_DIM: usize = 3; // [len_scale, temp_scale, speak_willingness]
+pub const PROSODY_OUT_DIM: usize = 5; // [len_scale, temp_scale, speak_willingness, bubble_granularity, typing_pace]
 pub const PROSODY_PARAM_COUNT: usize = (PROSODY_HIDDEN * PROSODY_IN_DIM + PROSODY_HIDDEN)
-    + (PROSODY_OUT_DIM * PROSODY_HIDDEN + PROSODY_OUT_DIM); // 176 + 51 = 227
+    + (PROSODY_OUT_DIM * PROSODY_HIDDEN + PROSODY_OUT_DIM); // 176 + 85 = 261
 
 pub const NATURALNESS_IN_DIM: usize = 17;
 pub const NATURALNESS_HIDDEN: usize = 24;
@@ -25,19 +25,117 @@ pub const NATURALNESS_PARAM_COUNT: usize =
     (NATURALNESS_HIDDEN * NATURALNESS_IN_DIM + NATURALNESS_HIDDEN)
         + (NATURALNESS_HIDDEN + 1); // 432 + 25 = 457
 
-pub const EXPRESSION_TOTAL_PARAMS: usize = PROSODY_PARAM_COUNT + NATURALNESS_PARAM_COUNT; // 684
+pub const EXPRESSION_TOTAL_PARAMS: usize = PROSODY_PARAM_COUNT + NATURALNESS_PARAM_COUNT; // 718
 const MAX_PREF_RECORDS: usize = 256;
 
-/// 神经表达控制器输出：直接驱动底层语言发声器官的物理采样参数与开口门控。
+fn default_prosody_mid() -> f64 {
+    0.5
+}
+
+/// 神经表达控制器输出：直接驱动底层语言发声器官的物理采样参数、开口门控、气泡拆分粒度与打字节拍。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProsodyControl {
     pub max_tokens: u32,
     pub temperature: f64,
     pub speak_willingness: f64,
+    /// 连续气泡拆分粒度 `0..1`（高：熟人活跃/情绪饱满时自然连发多气泡；低：吵闹大群/犯困/克制时收拢为精简气泡）
+    #[serde(default = "default_prosody_mid")]
+    pub bubble_granularity: f64,
+    /// 连续打字节拍速度 `0..1`（高：精神轻快、熟络接话利落；低：深夜犯困、琢磨长句或情绪克制时放慢停顿）
+    #[serde(default = "default_prosody_mid")]
+    pub typing_pace: f64,
     pub raw_scales: [f64; PROSODY_OUT_DIM],
 }
 
-/// 227 参数纯 Rust 神经表达韵律控制器（10 -> 16 SiLU -> 3 Sigmoid）。
+impl ProsodyControl {
+    /// 由神经 `bubble_granularity` 连续塑形输出气泡（绝不硬卡 2/3/6，也绝不静默丢弃文字）：
+    /// - 高粒度（熟人/活跃私聊）：完整尊重模型自然分段，甚至对过长单段按句末自然拆成更易读的短泡；
+    /// - 低粒度（吵闹大群/犯困/情绪收着）：按连续神经预算温和收拢为精简气泡，超出部分折叠而非丢弃。
+    pub fn shape_output_bubbles(&self, raw_lines: Vec<String>) -> Vec<String> {
+        let lines: Vec<String> = raw_lines
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let g = self.bubble_granularity.clamp(0.0, 1.0);
+        if lines.len() == 1 {
+            // 高连发活力时，把单段过长（>=92字）的大段文字在自然句末一分为二，让对话更有呼吸感
+            let only = &lines[0];
+            if g >= 0.72
+                && only.chars().count() >= 92
+                && let Some((head, tail)) = split_long_sentence_naturally(only)
+            {
+                return vec![head, tail];
+            }
+            return lines;
+        }
+
+        // 高粒度区（>= 0.62）：完全尊重模型自然发出的连续多句（安全上限仅防止异常死循环刷屏）
+        // 中低粒度区（< 0.62）：随神经网络连续值平滑收拢气泡数（1..4 泡），多余行折叠至尾泡绝不丢字
+        let soft_cap = if g >= 0.62 {
+            10usize
+        } else {
+            (1.0 + g * 5.0).round().clamp(1.0, 4.0) as usize
+        };
+        if lines.len() <= soft_cap {
+            lines
+        } else {
+            let mut folded = lines[..soft_cap - 1].to_vec();
+            folded.push(lines[soft_cap - 1..].join("\n"));
+            folded
+        }
+    }
+
+    /// 由神经 `typing_pace` + 字符物理打字量 + 有机微抖动计算气泡间自然停顿（取代写死线性公式）。
+    pub fn bubble_delay_ms(&self, bubble_chars: usize, beat_index: usize, seed: u64) -> u64 {
+        let pace = self.typing_pace.clamp(0.0, 1.0);
+        let base_pause = 820.0 - pace * 480.0; // 340ms (轻快) .. 820ms (慢思/犯困)
+        let ms_per_char = 56.0 - pace * 34.0; // 22ms/字 .. 56ms/字
+        let beat_breath = ((beat_index.min(5)) as f64) * (1.0 - pace * 0.5) * 90.0;
+        let raw = base_pause + (bubble_chars.min(72) as f64) * ms_per_char + beat_breath;
+        // 轻量确定性有机抖动（±16%），避免机械等距滴答声
+        let mut h = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add((beat_index as u64 + 1).wrapping_mul(1_442_695_040_888_963_407));
+        h ^= h >> 33;
+        let u = ((h & 0xFFFF) as f64) / 65535.0; // 0..1
+        let jitter = 0.84 + u * 0.32;
+        (raw * jitter).round().clamp(280.0, 2_600.0) as u64
+    }
+}
+
+fn split_long_sentence_naturally(text: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    let mid = total / 2;
+    let mut best_idx: Option<usize> = None;
+    let mut best_dist = usize::MAX;
+    for (i, &ch) in chars.iter().enumerate() {
+        if i < 20 || i + 18 >= total {
+            continue;
+        }
+        if matches!(ch, '。' | '！' | '？' | '!' | '?') {
+            let dist = i.abs_diff(mid);
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = Some(i);
+            }
+        }
+    }
+    let idx = best_idx?;
+    let head: String = chars[..=idx].iter().collect::<String>().trim().to_string();
+    let tail: String = chars[idx + 1..].iter().collect::<String>().trim().to_string();
+    if head.is_empty() || tail.is_empty() {
+        None
+    } else {
+        Some((head, tail))
+    }
+}
+
+/// 261 参数纯 Rust 神经表达韵律控制器（10 -> 16 SiLU -> 5 Sigmoid）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NeuralProsodyNet {
     pub model_version: u64,
@@ -76,26 +174,46 @@ impl NeuralProsodyNet {
     }
 
     /// 用脑内稳态物理先验预热：
-    /// - 喧闹大群 + 非直呼 + 低精力 → 短输出、克制开口意愿；
-    /// - 私聊/被直呼 + 有工具回执 → 清晰完整输出、偏稳健温度；
-    /// - 熟人轻松闲聊 + 高效价 → 自然活泼温度、简短气泡长度。
+    /// - 喧闹大群 + 非直呼 + 低精力 → 短输出、克制开口、单泡收拢、不抢节奏；
+    /// - 熟人活跃私聊 → 自然多泡呼吸感、轻快打字节拍；
+    /// - 深夜犯困 / 轻微委屈克制私聊 → 精简气泡、慢半拍停顿；
+    /// - 私聊 + 有工具回执 → 清晰完整输出、稳健温度。
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
-        // [energy, valence, arousal, curiosity, msg_rate, is_group, is_direct, familiarity, neg_ema, has_tool_result]
+        // x = [energy, valence, arousal, curiosity, msg_rate, is_group, is_direct, familiarity, restraint, has_tool_result]
+        // y = [len_scale, temp_scale, speak_willingness, bubble_granularity, typing_pace]
         let priors: &[([f64; PROSODY_IN_DIM], [f64; PROSODY_OUT_DIM])] = &[
-            ([0.85, 0.30, 0.45, 0.50, 0.85, 1.0, 0.0, 0.30, 0.50, 0.0], [0.15, 0.50, 0.15]),
-            ([0.30, -0.20, 0.20, 0.20, 0.70, 1.0, 0.0, 0.40, 0.60, 0.0], [0.12, 0.40, 0.10]),
-            ([0.85, 0.35, 0.55, 0.55, 0.50, 1.0, 1.0, 0.75, 0.05, 0.0], [0.30, 0.65, 0.90]),
-            ([0.85, 0.25, 0.50, 0.50, 0.10, 0.0, 1.0, 0.95, 0.02, 0.0], [0.45, 0.60, 0.95]),
-            ([0.85, 0.20, 0.55, 0.65, 0.10, 0.0, 1.0, 0.95, 0.02, 1.0], [0.75, 0.30, 0.96]),
-            ([0.80, 0.45, 0.60, 0.60, 0.35, 1.0, 0.0, 0.85, 0.02, 0.0], [0.25, 0.72, 0.65]),
+            // 1. 喧闹大群非直呼 → 克制闭嘴、1 泡精简
+            ([0.85, 0.30, 0.45, 0.50, 0.85, 1.0, 0.0, 0.30, 0.50, 0.0], [0.15, 0.50, 0.15, 0.14, 0.42]),
+            // 2. 低精力喧闹大群 → 极度安静
+            ([0.30, -0.20, 0.20, 0.20, 0.70, 1.0, 0.0, 0.40, 0.60, 0.0], [0.12, 0.40, 0.10, 0.10, 0.20]),
+            // 3. 大群被直呼 → 利落 1–2 泡接住
+            ([0.85, 0.35, 0.55, 0.55, 0.50, 1.0, 1.0, 0.75, 0.05, 0.0], [0.32, 0.65, 0.90, 0.42, 0.74]),
+            // 4. 活跃熟人私聊 → 自然连发多气泡 + 轻快打字节拍
+            ([0.85, 0.35, 0.60, 0.55, 0.12, 0.0, 1.0, 0.88, 0.05, 0.0], [0.58, 0.68, 0.96, 0.88, 0.84]),
+            // 5. 深夜犯困/低精力私聊 → 温和简短、放慢停顿
+            ([0.28, 0.05, 0.22, 0.25, 0.10, 0.0, 1.0, 0.78, 0.20, 0.0], [0.34, 0.52, 0.86, 0.34, 0.24]),
+            // 6. 轻微委屈/边界克制私聊 → 短句冷静、不讨好连发
+            ([0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.82, 0.0], [0.28, 0.42, 0.80, 0.22, 0.28]),
+            // 7. 私聊带工具回执 → 信息完整、稳健温度
+            ([0.85, 0.20, 0.55, 0.65, 0.10, 0.0, 1.0, 0.95, 0.02, 1.0], [0.78, 0.30, 0.96, 0.44, 0.62]),
+            // 8. 熟人轻松小群闲聊 → 轻松 1–2 泡
+            ([0.80, 0.45, 0.60, 0.60, 0.35, 1.0, 0.0, 0.85, 0.02, 0.0], [0.25, 0.72, 0.65, 0.48, 0.72]),
         ];
-        for _ in 0..220 {
+        for _ in 0..280 {
             for (x, y) in priors {
-                let _ = net.train_step(x, y, 0.25);
+                let _ = net.train_step(x, y, 0.22);
             }
         }
+        net.model_version = 2;
         net
+    }
+
+    /// 兼容从旧版 3 输出 `neural-suite.json` 加载：自动平滑升级为 5 输出（含气泡粒度与打字节拍）。
+    pub fn ensure_schema_upgraded(&mut self) {
+        if self.b2.len() != PROSODY_OUT_DIM || self.w2.len() != PROSODY_OUT_DIM * PROSODY_HIDDEN {
+            *self = Self::bootstrapped(2026_1221);
+        }
     }
 
     pub fn param_count(&self) -> usize {
@@ -124,25 +242,33 @@ impl NeuralProsodyNet {
             h1[i] = sum * s;
         }
         let mut out = [0.0_f64; PROSODY_OUT_DIM];
-        for i in 0..PROSODY_OUT_DIM {
+        let avail_out = self.b2.len().min(PROSODY_OUT_DIM);
+        for i in 0..avail_out {
             let mut sum = self.b2[i];
             let row = i * PROSODY_HIDDEN;
-            for j in 0..PROSODY_HIDDEN {
-                sum += self.w2[row + j] * h1[j];
+            if row + PROSODY_HIDDEN <= self.w2.len() {
+                for j in 0..PROSODY_HIDDEN {
+                    sum += self.w2[row + j] * h1[j];
+                }
             }
             out[i] = sigmoid(sum);
+        }
+        for i in avail_out..PROSODY_OUT_DIM {
+            out[i] = 0.55;
         }
         (pre1, h1, out)
     }
 
     pub fn compute_control(&self, state_10: &[f64; PROSODY_IN_DIM]) -> ProsodyControl {
         let (_, _, raw) = self.forward_cache(state_10);
-        let max_tokens = (56.0 + raw[0] * 184.0).round().clamp(48.0, 240.0) as u32;
+        let max_tokens = (56.0 + raw[0] * 224.0).round().clamp(48.0, 280.0) as u32;
         let temperature = (0.25 + raw[1] * 0.60).clamp(0.20, 0.90);
         ProsodyControl {
             max_tokens,
             temperature,
             speak_willingness: raw[2],
+            bubble_granularity: raw[3],
+            typing_pace: raw[4],
             raw_scales: raw,
         }
     }
@@ -1039,7 +1165,7 @@ mod tests {
         let pnet = NeuralProsodyNet::init_seeded(42);
         assert_eq!(pnet.param_count(), PROSODY_PARAM_COUNT);
         let x = [0.8, 0.3, 0.5, 0.4, 0.2, 0.0, 1.0, 0.9, 0.05, 1.0];
-        let y = [0.7, 0.35, 0.92];
+        let y = [0.7, 0.35, 0.92, 0.45, 0.62];
         let (_, gw1, _, gw2, _) = pnet.loss_and_grads(&x, &y);
         let h = 1e-5;
         let (mut p, mut m) = (pnet.clone(), pnet.clone());
@@ -1047,6 +1173,21 @@ mod tests {
         m.w2[5] -= h;
         let num = (p.loss_and_grads(&x, &y).0 - m.loss_and_grads(&x, &y).0) / (2.0 * h);
         assert!((gw2[5] - num).abs() < 1e-5);
+        let (mut p, mut m) = (pnet.clone(), pnet.clone());
+        p.w2[PROSODY_HIDDEN * 4 + 3] += h;
+        m.w2[PROSODY_HIDDEN * 4 + 3] -= h;
+        let num2 = (p.loss_and_grads(&x, &y).0 - m.loss_and_grads(&x, &y).0) / (2.0 * h);
+        assert!((gw2[PROSODY_HIDDEN * 4 + 3] - num2).abs() < 1e-5);
+
+        let trained = NeuralProsodyNet::bootstrapped(2026_1221);
+        let lively_dm = trained.compute_control(&[0.85, 0.35, 0.60, 0.55, 0.12, 0.0, 1.0, 0.88, 0.05, 0.0]);
+        let sleepy_dm = trained.compute_control(&[0.25, 0.05, 0.20, 0.25, 0.10, 0.0, 1.0, 0.78, 0.20, 0.0]);
+        assert!(lively_dm.bubble_granularity > sleepy_dm.bubble_granularity + 0.25);
+        assert!(lively_dm.typing_pace > sleepy_dm.typing_pace + 0.30);
+        assert!(lively_dm.bubble_delay_ms(16, 0, 7) < sleepy_dm.bubble_delay_ms(16, 0, 7));
+        let five = vec!["一".into(), "二".into(), "三".into(), "四".into(), "五".into()];
+        assert_eq!(lively_dm.shape_output_bubbles(five.clone()).len(), 5);
+        assert!(sleepy_dm.shape_output_bubbles(five).len() <= 3);
         let (mut p, mut m) = (pnet.clone(), pnet.clone());
         p.w1[13] += h;
         m.w1[13] -= h;

@@ -275,8 +275,8 @@ impl HabitFeatures {
                     speaker_id: l.speaker.clone(),
                     speaker_name: l.speaker.clone(),
                     text: l.text.clone(),
-                    mentioned_self: l.text.contains("芸汐"),
-                    quoted_self: false,
+                    mentioned_self: l.mentioned_self,
+                    quoted_self: l.quoted_self,
                     is_self: l.is_self,
                     at_ms: l.occurred_at_ms,
                 })

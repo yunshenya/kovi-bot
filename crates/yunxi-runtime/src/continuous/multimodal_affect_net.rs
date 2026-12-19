@@ -14,8 +14,9 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use super::semantic_embed::encode_semantic_16;
+use super::semantic_embed::{cosine_slice, encode_semantic_16, global_embedder};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 
 pub const MM_D_MODEL: usize = 16;
 pub const MM_N_HEADS: usize = 4;
@@ -275,7 +276,61 @@ pub struct MultimodalAffectSample {
     pub target_comfort: f64,
 }
 
-/// 将任意中文文本编码为 20 维文本情绪特征（16 维神经语义向量 + 4 维句面自陈强撑/积极/消极/短句线索）。
+const STOIC_OK_PROTOS: &[&str] = &[
+    "我没事啦，挺好的不用担心",
+    "还好，习惯了没关系",
+    "行吧没关系就这样我抗得住",
+    "小问题不用管我真没事",
+];
+const OVERT_POS_PROTOS: &[&str] = &[
+    "哈哈哈终于通过啦今天太棒了",
+    "看今天的晚霞好漂亮心情超好",
+    "这杯茶好香好开心太满足了",
+    "成功搞定了太爽了",
+];
+const OVERT_NEG_PROTOS: &[&str] = &[
+    "今天加班到头疼，真有点撑不住了",
+    "心里好委屈好难过压力好大",
+    "感冒发烧状态好差浑身没力气",
+    "刚下班还在下雨整个人好崩溃好烦",
+];
+
+struct MultimodalTextProtoBank {
+    stoic: Vec<Arc<[f32]>>,
+    pos: Vec<Arc<[f32]>>,
+    neg: Vec<Arc<[f32]>>,
+}
+
+static MM_TEXT_PROTOS: OnceLock<MultimodalTextProtoBank> = OnceLock::new();
+
+fn mm_text_protos() -> Option<&'static MultimodalTextProtoBank> {
+    let emb = global_embedder()?;
+    Some(MM_TEXT_PROTOS.get_or_init(|| MultimodalTextProtoBank {
+        stoic: STOIC_OK_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+        pos: OVERT_POS_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+        neg: OVERT_NEG_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+    }))
+}
+
+fn max_dense_cos(q: &[f32], bank: &[Arc<[f32]>]) -> f64 {
+    bank.iter()
+        .map(|p| {
+            q.iter()
+                .zip(p.iter())
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum::<f64>()
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+fn max_offline_sem16_cos(q: &[f32; 16], protos: &[&str]) -> f64 {
+    protos
+        .iter()
+        .map(|s| cosine_slice(q, &encode_semantic_16(s)).max(0.0))
+        .fold(0.0_f64, f64::max)
+}
+
+/// 将任意中文文本编码为 20 维纯神经文本情绪特征（16 维语义向量 + 3 维 50 万词表神经情绪原型余弦响应 + 短句密度），零硬编码词表。
 pub fn encode_multimodal_text_20(text: &str) -> [f64; MM_TEXT_IN_DIM] {
     let trimmed = text.trim();
     let sem = encode_semantic_16(trimmed);
@@ -283,16 +338,23 @@ pub fn encode_multimodal_text_20(text: &str) -> [f64; MM_TEXT_IN_DIM] {
     for i in 0..16 {
         out[i] = sem[i] as f64;
     }
-    let stoic_ok = ["没事", "还好", "挺好的", "不用担心", "习惯了", "没关系", "还行", "我没事"]
-        .iter()
-        .any(|k| trimmed.contains(k)) as u8 as f64;
-    let overt_pos = ["开心", "太棒", "哈哈哈", "好美", "好香", "好喝", "终于", "过啦", "成功", "晚霞", "漂亮"]
-        .iter()
-        .any(|k| trimmed.contains(k)) as u8 as f64;
-    let overt_neg = ["累", "难过", "崩溃", "委屈", "烦", "头疼", "发烧", "吵架", "哭", "好差", "压力"]
-        .iter()
-        .any(|k| trimmed.contains(k)) as u8 as f64;
-    let short_utter = (1.0 - (trimmed.chars().count() as f64 / 24.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let (stoic_ok, overt_pos, overt_neg) =
+        if let (Some(emb), Some(bank)) = (global_embedder(), mm_text_protos()) {
+            let v = emb.encode(trimmed);
+            (
+                ((max_dense_cos(&v, &bank.stoic) - 0.25) / 0.55).clamp(0.0, 1.0),
+                ((max_dense_cos(&v, &bank.pos) - 0.25) / 0.55).clamp(0.0, 1.0),
+                ((max_dense_cos(&v, &bank.neg) - 0.25) / 0.55).clamp(0.0, 1.0),
+            )
+        } else {
+            (
+                ((max_offline_sem16_cos(&sem, STOIC_OK_PROTOS) - 0.15) / 0.65).clamp(0.0, 1.0),
+                ((max_offline_sem16_cos(&sem, OVERT_POS_PROTOS) - 0.15) / 0.65).clamp(0.0, 1.0),
+                ((max_offline_sem16_cos(&sem, OVERT_NEG_PROTOS) - 0.15) / 0.65).clamp(0.0, 1.0),
+            )
+        };
+    let short_utter =
+        (1.0 - (trimmed.chars().count() as f64 / 24.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
     out[16] = stoic_ok;
     out[17] = overt_pos;
     out[18] = overt_neg;
@@ -328,6 +390,8 @@ pub struct NeuralMultimodalAffectFusionNet {
     pub total_mismatches_detected: u64,
     #[serde(default)]
     pub last_output: Option<MultimodalAffectOutput>,
+    #[serde(default)]
+    pub bootstrapped_with_static_embed: bool,
 }
 
 impl Default for NeuralMultimodalAffectFusionNet {
@@ -448,18 +512,39 @@ impl NeuralMultimodalAffectFusionNet {
             total_fusions: 0,
             total_mismatches_detected: 0,
             last_output: None,
+            bootstrapped_with_static_embed: global_embedder().is_some(),
         }
     }
 
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_multimodal_affect_dataset();
-        for ep in 0..220 {
-            let lr = if ep < 100 { 0.04 } else { 0.02 };
+        for ep in 0..240 {
+            let lr = if ep < 110 { 0.045 } else { 0.02 };
             net.train_epoch(&data, lr, 1.5e-4);
         }
         net.model_version = 1;
+        net.bootstrapped_with_static_embed = global_embedder().is_some();
         net
+    }
+
+    pub fn rebootstrap_with_current_embedder(&mut self) {
+        let existing_online = std::mem::take(&mut self.online_samples);
+        let fusions = self.total_fusions;
+        let mismatches = self.total_mismatches_detected;
+        let last = self.last_output;
+        let mut fresh = Self::bootstrapped(2026_1223);
+        if !existing_online.is_empty() {
+            for _ in 0..10 {
+                fresh.train_epoch(&existing_online, 0.02, 1.5e-4);
+            }
+        }
+        fresh.online_samples = existing_online;
+        fresh.total_fusions = fusions;
+        fresh.total_mismatches_detected = mismatches;
+        fresh.last_output = last;
+        fresh.bootstrapped_with_static_embed = global_embedder().is_some();
+        *self = fresh;
     }
 
     pub fn param_count(&self) -> usize {
