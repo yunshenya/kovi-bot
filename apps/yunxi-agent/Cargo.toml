@@ -20,4 +20,3 @@ tokio = { workspace = true, features = ["net", "process", "rt-multi-thread", "si
 toml.workspace = true
 yunxi-contracts = { version = "0.1.0", path = "../../crates/yunxi-contracts" }
 yunxi-runtime = { version = "0.1.0", path = "../../crates/yunxi-runtime" }
-yunxi-lab = { version = "0.1.0", path = "../../crates/yunxi-lab" }

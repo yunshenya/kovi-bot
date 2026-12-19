@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! QQ (OneBot / Kovi) → `yunxi-jarvis` 统一大脑桥接层（方案 A）。
+//! QQ (OneBot / Kovi) → `yunxi-jarvis` 统一大脑纯收发桥接层。
 //!
-//! 职责单一：把 `kovi-bot` 变成纯收发躯壳，所有群聊/私聊消息原样转发到本机或远端的
+//! 职责单一：把 `kovi-bot` 作为纯收发躯壳，所有 QQ 群聊与私聊事件原样转发给
 //! `yunxi-jarvis`（`/api/jarvis/adapters/onebot/webhook`），统一复用：
-//! - Layer 0 反射硬规则 + Layer 1 INTACT-JEPA / 30人线程拆分 / 第三人称过滤 / 碎句等待
-//! - Layer 2 零提示词工程深思 + 统一长期海马体记忆
-//!
-//! 环境变量：
-//! - `YUNXI_QQ_BRAIN`：默认 `jarvis`（检测到可用 token 即启用）；显式设为 `surf` 可回退旧 Surf 引擎。
-//! - `YUNXI_JARVIS_URL`：默认 `http://127.0.0.1:7098`。
-//! - `YUNXI_JARVIS_TOKEN` / `YUNXI_JARVIS_TOKEN_FILE`：Bearer 鉴权令牌（默认自动探测 `runtime/jarvis/jarvis.token`）。
+//! - Layer 0 反射硬规则 + Layer 1 INTACT-JEPA / 30人线程拆分 / 第三人称过滤 / 碎句等待 / 反套话冷处理
+//! - Layer 2 零提示词工程深思 + 群聊空气复评门控 + 统一海马体长期记忆
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kovi::RuntimeBot;
+use kovi::bot::SendApi;
+use kovi::tokio::sync::oneshot;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -55,49 +52,27 @@ fn group_cache() -> &'static Mutex<HashMap<i64, CachedGroupMeta>> {
     GROUP_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 判定是否启用 `yunxi-jarvis` 统一大脑模式。
-pub(crate) fn is_enabled() -> bool {
-    resolve_config().is_some()
-}
-
-/// 启动日志用的可读模式说明（不含密钥）。
+/// 启动日志用的可读桥接目标说明（不含密钥）。
 pub(crate) fn status_summary() -> String {
     match resolve_config() {
         Some(cfg) => format!("yunxi-jarvis 统一大脑桥接 ({})", cfg.url),
-        None => "legacy surf 引擎（未启用 jarvis 桥接）".into(),
+        None => "未发现 jarvis.token（等待配置 YUNXI_JARVIS_TOKEN 或 runtime/jarvis/jarvis.token）"
+            .into(),
     }
 }
 
 fn resolve_config() -> Option<BridgeConfig> {
-    let mode = std::env::var("YUNXI_QQ_BRAIN").ok();
     let url = std::env::var("YUNXI_JARVIS_URL").ok();
     let token_env = std::env::var("YUNXI_JARVIS_TOKEN").ok();
     let token_file = std::env::var("YUNXI_JARVIS_TOKEN_FILE").ok();
-    resolve_config_from(
-        mode.as_deref(),
-        url.as_deref(),
-        token_env.as_deref(),
-        token_file.as_deref(),
-    )
+    resolve_config_from(url.as_deref(), token_env.as_deref(), token_file.as_deref())
 }
 
 fn resolve_config_from(
-    mode: Option<&str>,
     url: Option<&str>,
     token_env: Option<&str>,
     token_file: Option<&str>,
 ) -> Option<BridgeConfig> {
-    if let Some(m) = mode {
-        let m = m.trim();
-        if m.eq_ignore_ascii_case("surf")
-            || m.eq_ignore_ascii_case("legacy")
-            || m.eq_ignore_ascii_case("off")
-            || m == "0"
-        {
-            return None;
-        }
-    }
-
     let token = token_env
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -133,6 +108,51 @@ fn read_token_file(explicit: Option<&str>) -> Option<String> {
         }
     }
     None
+}
+
+/// 过滤 QQ 损坏群名片（控制字符或 JSON 碎片），保留人类可读昵称。
+pub(crate) fn usable_member_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2066}'..='\u{2069}' | '\u{202A}'..='\u{202E}'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.chars().count() > 36 {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_bot_admin(bot: &RuntimeBot, user_id: i64) -> bool {
+    if bot.get_main_admin().ok() == Some(user_id) {
+        return true;
+    }
+    bot.get_deputy_admins()
+        .ok()
+        .is_some_and(|admins| admins.contains(&user_id))
+}
+
+async fn send_onebot_api(bot: &RuntimeBot, action: &str, params: Value) -> Result<Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    let request = SendApi::new(action, params);
+    match kovi::tokio::time::timeout(
+        Duration::from_secs(5),
+        bot.api_tx.send((request, Some(response_tx))),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        _ => return Err(format!("{action} 请求队列不可用")),
+    }
+    match kovi::tokio::time::timeout(Duration::from_secs(15), response_rx).await {
+        Ok(Ok(Ok(resp))) => Ok(resp.data),
+        Ok(Ok(Err(rej))) => Err(format!(
+            "{action} status={} retcode={}",
+            rej.status, rej.retcode
+        )),
+        Ok(Err(_)) => Err(format!("{action} 响应通道关闭")),
+        Err(_) => Err(format!("{action} 超时")),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,20 +291,15 @@ pub(crate) fn reaction_to_qq_emoji_id(reaction: &str) -> &'static str {
 /// 群聊入站：纯收发转发到 `yunxi-jarvis` 统一大脑，按大脑裁决决定闭嘴、贴表情或自然发言。
 pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event::GroupMsgEvent) {
     let Some(cfg) = resolve_config() else {
+        warn!("[jarvis-bridge] 未找到 jarvis.token，跳过群消息");
         return;
     };
     let display_name = event
         .sender
         .card
         .as_deref()
-        .and_then(crate::qq_render::usable_member_name)
-        .or_else(|| {
-            event
-                .sender
-                .nickname
-                .as_deref()
-                .and_then(crate::qq_render::usable_member_name)
-        })
+        .and_then(usable_member_name)
+        .or_else(|| event.sender.nickname.as_deref().and_then(usable_member_name))
         .unwrap_or_else(|| event.user_id.to_string());
 
     let plain = event.borrow_text().unwrap_or_default().trim().to_string();
@@ -295,7 +310,7 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
 
     let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
     let (group_name, member_count) = resolve_group_meta(bot, event.group_id).await;
-    let is_owner = crate::model::utils::is_bot_admin(bot, event.user_id);
+    let is_owner = is_bot_admin(bot, event.user_id);
 
     let payload = json!({
         "message_type": "group",
@@ -323,7 +338,7 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
                 let emoji_id = reaction_to_qq_emoji_id(react);
                 let _ = kovi::tokio::time::timeout(
                     ONEBOT_HELPER_TIMEOUT,
-                    crate::surf_agent::raw_api(
+                    send_onebot_api(
                         bot,
                         "set_msg_emoji_like",
                         json!({
@@ -344,7 +359,7 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Err(err) = crate::surf_agent::raw_api(
+                if let Err(err) = send_onebot_api(
                     bot,
                     "send_group_msg",
                     json!({
@@ -378,16 +393,17 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
     }
 }
 
-/// 私聊入站：纯收发转发到 `yunxi-jarvis` 统一大脑，保持与 Web / 多平台一致的记忆与语气。
+/// 私聊入站：纯收发转发到 `yunxi-jarvis` 统一大脑。
 pub(crate) async fn on_private_message(bot: &Arc<RuntimeBot>, event: &kovi::event::PrivateMsgEvent) {
     let Some(cfg) = resolve_config() else {
+        warn!("[jarvis-bridge] 未找到 jarvis.token，跳过私聊消息");
         return;
     };
     let display_name = event
         .sender
         .nickname
         .as_deref()
-        .and_then(crate::qq_render::usable_member_name)
+        .and_then(usable_member_name)
         .unwrap_or_else(|| event.user_id.to_string());
 
     let plain = event.borrow_text().unwrap_or_default().trim().to_string();
@@ -397,7 +413,7 @@ pub(crate) async fn on_private_message(bot: &Arc<RuntimeBot>, event: &kovi::even
     }
 
     let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
-    let is_owner = crate::model::utils::is_bot_admin(bot, event.user_id);
+    let is_owner = is_bot_admin(bot, event.user_id);
 
     let payload = json!({
         "message_type": "private",
@@ -419,7 +435,7 @@ pub(crate) async fn on_private_message(bot: &Arc<RuntimeBot>, event: &kovi::even
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Err(err) = crate::surf_agent::raw_api(
+                if let Err(err) = send_onebot_api(
                     bot,
                     "send_private_msg",
                     json!({
@@ -462,7 +478,10 @@ async fn forward_to_jarvis(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {status}: {}", body.chars().take(160).collect::<String>()));
+        return Err(format!(
+            "HTTP {status}: {}",
+            body.chars().take(160).collect::<String>()
+        ));
     }
     resp.json::<JarvisWebhookReply>()
         .await
@@ -474,15 +493,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_bridge_mode_and_explicit_surf_opt_out() {
-        let enabled = resolve_config_from(None, Some("http://127.0.0.1:7098/"), Some("tok123"), None)
-            .expect("default mode with token enables jarvis bridge");
-        assert_eq!(enabled.url, "http://127.0.0.1:7098");
-        assert_eq!(enabled.token, "tok123");
+    fn resolves_bridge_config_and_cleans_member_names() {
+        let cfg = resolve_config_from(Some("http://127.0.0.1:7098/"), Some("tok123"), None)
+            .expect("token enables bridge");
+        assert_eq!(cfg.url, "http://127.0.0.1:7098");
+        assert_eq!(cfg.token, "tok123");
 
-        assert!(resolve_config_from(Some("surf"), None, Some("tok123"), None).is_none());
-        assert!(resolve_config_from(Some("legacy"), None, Some("tok123"), None).is_none());
-        assert!(resolve_config_from(Some("off"), None, Some("tok123"), None).is_none());
+        assert_eq!(usable_member_name(" 老王 "), Some("老王".into()));
+        assert_eq!(usable_member_name("{\"msg\":\"broken"), None);
+        assert_eq!(usable_member_name("   "), None);
     }
 
     #[test]
