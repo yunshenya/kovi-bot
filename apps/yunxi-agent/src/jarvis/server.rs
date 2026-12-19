@@ -1579,8 +1579,13 @@ impl JarvisAppState {
         };
 
         let mut all_entries = layer1_entries;
-        let mut extra_bubbles_to_emit: Vec<(String, String, u64, yunxi_runtime::continuous::ProsodyControl)> =
-            Vec::new();
+        let mut extra_bubbles_to_emit: Vec<(
+            String,
+            String,
+            u64,
+            yunxi_runtime::continuous::ProsodyControl,
+            Option<u64>,
+        )> = Vec::new();
 
         for prep in prepared {
             let space_kind = prep.space.kind;
@@ -2856,6 +2861,7 @@ impl JarvisAppState {
                                 final_b,
                                 cancel_seq_before,
                                 turn_prosody,
+                                plan.paced_interval_ms,
                             ));
                         }
                     }
@@ -2882,7 +2888,8 @@ impl JarvisAppState {
                 let rid = entry.space_id.0.clone();
                 let layer = format!("{:?}", entry.decision_layer);
                 let is_proactive = matches!(entry.trigger, TriggerReason::GoalDue(_));
-                let has_more_for_room = extra_bubbles_to_emit.iter().any(|(r, _, _, _)| r == &rid);
+                let has_more_for_room =
+                    extra_bubbles_to_emit.iter().any(|(r, _, _, _, _)| r == &rid);
                 match &entry.outcome.accepted_external {
                     ExternalAction::Say { text, .. } => {
                         guard.record_room_message(ChatRecord {
@@ -2959,11 +2966,12 @@ impl JarvisAppState {
                 let bubble_state = self.clone();
                 tokio::spawn(async move {
                     let seed_base = now_epoch_ms() as u64;
-                    for (idx, (rid, bubble, expected_cancel_seq, prosody)) in
+                    for (idx, (rid, bubble, expected_cancel_seq, prosody, paced_ms)) in
                         extra_bubbles_to_emit.iter().enumerate()
                     {
-                        // 由 #10 NeuralProsodyNet 输出的连续 typing_pace + 字符量 + 有机抖动驱动打字停顿
-                        let delay_ms = prosody.bubble_delay_ms(
+                        // 由 #10 NeuralProsodyNet + Weber-Fechner 生物标量计时驱动粗略拟人停顿（绝非死板秒表）
+                        let delay_ms = prosody.organic_paced_delay_ms(
+                            *paced_ms,
                             bubble.chars().count(),
                             idx,
                             seed_base.wrapping_add(idx as u64 * 97),
@@ -3009,7 +3017,7 @@ impl JarvisAppState {
                         let has_more_after = extra_bubbles_to_emit
                             .iter()
                             .skip(idx + 1)
-                            .any(|(r, _, _, _)| r == rid);
+                            .any(|(r, _, _, _, _)| r == rid);
                         bubble_state.emit_sse_rich(
                             SseEventPayload {
                                 kind: "reply".into(),
@@ -3053,6 +3061,13 @@ impl JarvisAppState {
                 guard.last_owner_active_ms = base;
             }
             if !inbound.is_group || inbound.room_id == CONSOLE_SPACE_ID {
+                // 私聊中收到用户新消息时，顺手递增中止序号：若上一轮还在慢慢逐条连发（如 10 句连发到第 4 句），
+                // 用户中途插话或叫停（如“停/别发了”）会立刻咽回剩下未发的气泡，像真人一样随时被打断！
+                guard
+                    .room_cancel_seq
+                    .entry(inbound.room_id.clone())
+                    .and_modify(|v| *v = v.wrapping_add(1).max(1))
+                    .or_insert(1);
                 record_dm_user_interaction(&mut guard, &inbound.room_id, &inbound.text, base);
             }
             guard.last_input_hint = inbound.text.clone();
@@ -6484,6 +6499,11 @@ async fn api_chat(
         let space_id = guard.console_space.id.clone();
         let owner = guard.owner_principal.clone();
         guard.last_owner_active_ms = now_ms;
+        guard
+            .room_cancel_seq
+            .entry(CONSOLE_SPACE_ID.to_string())
+            .and_modify(|v| *v = v.wrapping_add(1).max(1))
+            .or_insert(1);
         record_dm_user_interaction(&mut guard, CONSOLE_SPACE_ID, &text, now_ms);
         guard.last_input_hint = text.clone();
         guard.record_room_message(ChatRecord {

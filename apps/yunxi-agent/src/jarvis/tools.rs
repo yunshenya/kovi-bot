@@ -428,6 +428,33 @@ pub fn openai_stay_quiet_tool_schema() -> Value {
     })
 }
 
+/// 生成拟人粗略控时连发工具：当对方要求「连发十句」「大概两秒发一次」「隔几秒倒数/提醒」时调用。
+/// 底层会自动叠加 Weber-Fechner 生物标量计时起伏与 `#10` 实时打字节奏，不是死板秒表，且对方打断即停。
+pub fn openai_send_paced_messages_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "send_paced_messages",
+            "description": "按大致节拍分条连续发送多条短消息。当对方明确要求连续发多条（如连发五句/十句）或指定大致间隔（如两秒发一次、每几秒报一次数）时直接调用。系统会按当下精力与自然打字手感粗略间隔逐条发出，对方中途说话或叫停会立即中止。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "messages": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "要逐条发出的自然短消息数组（2~20 条，每条一句自然口语）"
+                    },
+                    "approx_interval_secs": {
+                        "type": "number",
+                        "description": "大致期望间隔秒数（0.6~30，如两秒一次填 2；不指定则按当下自然语速）"
+                    }
+                },
+                "required": ["messages"]
+            }
+        }
+    })
+}
+
 /// 按权限分层返回当前轮次可调用的原生 Function Calling Schema。
 pub fn openai_tools_schema_for_tier(tier: ToolAccessTier) -> Vec<Value> {
     match tier {
@@ -435,6 +462,7 @@ pub fn openai_tools_schema_for_tier(tier: ToolAccessTier) -> Vec<Value> {
         ToolAccessTier::VoiceOnly => {
             let mut tools = openai_voice_tools_schema();
             tools.push(openai_stay_quiet_tool_schema());
+            tools.push(openai_send_paced_messages_tool_schema());
             tools
         }
         ToolAccessTier::FullOwner { voice_enabled } => {
@@ -443,6 +471,7 @@ pub fn openai_tools_schema_for_tier(tier: ToolAccessTier) -> Vec<Value> {
                 tools.extend(openai_voice_tools_schema());
             }
             tools.push(openai_stay_quiet_tool_schema());
+            tools.push(openai_send_paced_messages_tool_schema());
             tools
         }
     }

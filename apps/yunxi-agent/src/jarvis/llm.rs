@@ -46,6 +46,8 @@ pub enum LlmTurnOutcome {
 pub struct SocialReplyPlan {
     pub proposal: ThoughtProposal,
     pub extra_bubbles: Vec<String>,
+    /// 可选的大致控时间隔（毫秒，由原生 `send_paced_messages` 传入，底层叠加 Weber-Fechner 拟人起伏）。
+    pub paced_interval_ms: Option<u64>,
     pub rationale: String,
 }
 
@@ -275,6 +277,7 @@ pub async fn decide_jarvis_turn(
                     external: ExternalAction::Silent,
                 },
                 extra_bubbles: vec![],
+                paced_interval_ms: None,
                 rationale: format!("群聊空气复评闭嘴（{restraint}，未调用大模型）"),
             });
         }
@@ -285,6 +288,7 @@ pub async fn decide_jarvis_turn(
                     external: ExternalAction::Silent,
                 },
                 extra_bubbles: vec![],
+                paced_interval_ms: None,
                 rationale: format!(
                     "神经表达控制器门控闭嘴（意愿 {:.2} < 0.28，未调用大模型）",
                     ctx.prosody.speak_willingness
@@ -298,6 +302,7 @@ pub async fn decide_jarvis_turn(
                 external: ExternalAction::Silent,
             },
             extra_bubbles: vec![],
+            paced_interval_ms: None,
             rationale: format!(
                 "神经表达控制器低意愿闭嘴（意愿 {:.2} < 0.18，未调用大模型）",
                 ctx.prosody.speak_willingness
@@ -602,6 +607,7 @@ pub async fn decide_jarvis_turn(
                     },
                 },
                 extra_bubbles: vec![],
+                paced_interval_ms: None,
                 rationale: format!("工具回执直出（上游异常：{last_fail_reason}）"),
             });
         }
@@ -612,6 +618,7 @@ pub async fn decide_jarvis_turn(
                 external: ExternalAction::Silent,
             },
             extra_bubbles: vec![],
+            paced_interval_ms: None,
             rationale: format!("Live LLM 上游异常暂不发言（{last_fail_reason}）"),
         });
     }
@@ -650,6 +657,7 @@ pub async fn decide_jarvis_turn(
                 },
             },
             extra_bubbles: vec![],
+            paced_interval_ms: None,
             rationale: "离线工具回执直出".into(),
         });
     }
@@ -709,8 +717,61 @@ pub fn parse_native_openai_message(
                     external: ExternalAction::Silent,
                 },
                 extra_bubbles: vec![],
+                paced_interval_ms: None,
                 rationale: format!("发声器官主动调用 stay_quiet（{reason}）"),
             }));
+        }
+        if let Some(paced_inv) = invocations
+            .iter()
+            .find(|inv| inv.request.tool == "send_paced_messages")
+        {
+            let msgs: Vec<String> = paced_inv
+                .request
+                .args
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| {
+                            yunxi_runtime::continuous::strip_llm_control_tokens(s)
+                                .trim()
+                                .to_string()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .take(20)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some((first, rest)) = msgs.split_first() {
+                let approx_ms = paced_inv
+                    .request
+                    .args
+                    .get("approx_interval_secs")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|secs| (secs * 1_000.0).round().clamp(600.0, 30_000.0) as u64);
+                let pace_desc = approx_ms
+                    .map(|ms| format!("约 {:.1}s/条", (ms as f64) / 1000.0))
+                    .unwrap_or_else(|| "自然语速".into());
+                return Some(LlmTurnOutcome::Final(SocialReplyPlan {
+                    proposal: ThoughtProposal {
+                        internal: vec![],
+                        external: ExternalAction::Say {
+                            space_id: space_id.clone(),
+                            text: first.clone(),
+                            reply_to: None,
+                        },
+                    },
+                    extra_bubbles: rest.to_vec(),
+                    paced_interval_ms: approx_ms,
+                    rationale: format!(
+                        "拟人粗略控时连发 {} 条（{}，Weber-Fechner 自然起伏）",
+                        msgs.len(),
+                        pace_desc
+                    ),
+                }));
+            }
         }
         if !invocations.is_empty() {
             let reasoning_content = msg
@@ -750,6 +811,7 @@ pub fn parse_native_openai_message(
             },
         },
         extra_bubbles: rest.to_vec(),
+        paced_interval_ms: None,
         rationale: "发声器官自然输出（零提示词工程）".into(),
     }))
 }
@@ -814,6 +876,7 @@ fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
                 },
             },
             extra_bubbles: vec![],
+            paced_interval_ms: None,
             rationale: "离线定时提醒直出".into(),
         };
     }
@@ -828,6 +891,7 @@ fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
                 },
             },
             extra_bubbles: vec![],
+            paced_interval_ms: None,
             rationale: "离线主机状态直出".into(),
         };
     }
@@ -843,6 +907,7 @@ fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
                     },
                 },
                 extra_bubbles: vec![],
+                paced_interval_ms: None,
                 rationale: "离线轻量表情回应".into(),
             };
         }
@@ -853,6 +918,7 @@ fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
                     external: ExternalAction::Silent,
                 },
                 extra_bubbles: vec![],
+                paced_interval_ms: None,
                 rationale: "离线群聊保持安静".into(),
             };
         }
@@ -867,6 +933,7 @@ fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
             },
         },
         extra_bubbles: vec![],
+        paced_interval_ms: None,
         rationale: "离线极简兜底".into(),
     }
 }
@@ -1021,6 +1088,34 @@ mod tests {
                 assert!(plan.extra_bubbles.is_empty());
             }
             other => panic!("expected Final(Silent), got {other:?}"),
+        }
+
+        // 校验 send_paced_messages 直接映射为拟人粗略控时多气泡计划（支持 10 句约 2 秒一次）
+        let paced_msg = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_p1",
+                "type": "function",
+                "function": {
+                    "name": "send_paced_messages",
+                    "arguments": "{\"messages\":[\"一\",\"二\",\"三\",\"四\",\"五\",\"六\",\"七\",\"八\",\"九\",\"十\"],\"approx_interval_secs\":2}"
+                }
+            }]
+        });
+        let paced_out = parse_native_openai_message(
+            &paced_msg,
+            &SpaceId("space:jarvis:console".into()),
+            true,
+            &prosody,
+        )
+        .expect("should parse send_paced_messages");
+        match paced_out {
+            LlmTurnOutcome::Final(plan) => {
+                assert_eq!(plan.extra_bubbles.len(), 9);
+                assert_eq!(plan.paced_interval_ms, Some(2_000));
+            }
+            other => panic!("expected Final(paced), got {other:?}"),
         }
     }
 

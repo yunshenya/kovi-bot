@@ -111,6 +111,52 @@ impl ProsodyControl {
         let jitter = 0.84 + u * 0.32;
         (raw * jitter).round().clamp(280.0, 2_600.0) as u64
     }
+
+    /// 拟人粗略控时节拍（Weber-Fechner 生物标量计时定律 + `#10` 实时 `typing_pace` + 字符打字耗时）：
+    /// - 当对方没指定间隔（`target_ms = None`）时，走纯 `#10` 潜意识自然打字节奏；
+    /// - 当对方说「大概两秒发一次，发十句」（`target_ms = Some(2000)`）时，不搞机械秒表 `setInterval(2000)`，
+    ///   而是叠加生物计时标量抖动（Weber 比例 ~0.22）、当前犯困/轻快语速偏置、单句长短打字耗时与多拍呼吸起伏，
+    ///   自然落在 `~1.55s–2.65s` 粗略围绕 2 秒波动，像真人心里默数“一、二、发！”一样。
+    pub fn organic_paced_delay_ms(
+        &self,
+        target_ms: Option<u64>,
+        bubble_chars: usize,
+        beat_index: usize,
+        seed: u64,
+    ) -> u64 {
+        let Some(base_ms) = target_ms else {
+            return self.bubble_delay_ms(bubble_chars, beat_index, seed);
+        };
+        let base = (base_ms.clamp(500, 30_000)) as f64;
+        let pace = self.typing_pace.clamp(0.0, 1.0);
+        // 精力/语速生理偏置：犯困慢 ~9%，精神轻快快 ~8%
+        let pace_factor = 1.09 - pace * 0.17;
+        // 物理打字量微调：字多的句子自然多花一点点时间，最多占目标间隔 30%
+        let extra_chars = bubble_chars.saturating_sub(10).min(48) as f64;
+        let typing_bump = (extra_chars * (22.0 - pace * 12.0)).min(base * 0.30);
+        // 多拍自然呼吸起伏 + 轻微长连发松弛感（第 6 句后略微放缓）
+        let wave = ((beat_index as f64) * 0.85).sin() * 0.06;
+        let fatigue = ((beat_index.saturating_sub(5).min(10)) as f64) * 0.012;
+
+        // 两路独立均匀噪声相加形成三角/类高斯标量抖动 [-1, 1]（Weber-Fechner 比例 k ≈ 0.24）
+        let mut h1 = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add((beat_index as u64 + 1).wrapping_mul(1_442_695_040_888_963_407));
+        h1 ^= h1 >> 33;
+        let mut h2 = h1
+            .wrapping_mul(0xff51_afd7_ed55_8ccd)
+            .wrapping_add((bubble_chars as u64 + 7).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        h2 ^= h2 >> 33;
+        let u1 = ((h1 & 0xFFFF) as f64) / 65535.0;
+        let u2 = ((h2 & 0xFFFF) as f64) / 65535.0;
+        let tri_noise = (u1 + u2) - 1.0; // [-1, 1], 集中在 0 附近
+        let weber_jitter = 1.0 + tri_noise * 0.24;
+
+        let raw = (base * (pace_factor + wave + fatigue) + typing_bump) * weber_jitter;
+        let lo = (base * 0.58).max(420.0);
+        let hi = (base * 1.65).min(36_000.0);
+        raw.round().clamp(lo, hi) as u64
+    }
 }
 
 fn split_long_sentence_naturally(text: &str) -> Option<(String, String)> {
@@ -1351,6 +1397,21 @@ mod tests {
         assert_eq!(lively_dm.shape_output_bubbles(four_in_one.clone()).len(), 4);
         assert!(sleepy_dm.shape_output_bubbles(four_in_one.clone()).len() >= 3);
         assert_eq!(noisy_crowd.shape_output_bubbles(four_in_one).len(), 1);
+
+        // Weber-Fechner 粗略拟人控时：围绕 2 秒自然起伏，不是死板 2000ms 秒表，且犯困比活跃略慢
+        let delays_lively: Vec<u64> = (0..10)
+            .map(|i| lively_dm.organic_paced_delay_ms(Some(2_000), 14, i, 2026_1220))
+            .collect();
+        let delays_sleepy: Vec<u64> = (0..10)
+            .map(|i| sleepy_dm.organic_paced_delay_ms(Some(2_000), 14, i, 2026_1220))
+            .collect();
+        assert!(delays_lively.iter().all(|&d| (1_160..=3_300).contains(&d)));
+        let min_d = *delays_lively.iter().min().unwrap();
+        let max_d = *delays_lively.iter().max().unwrap();
+        assert!(max_d - min_d >= 200, "应具真人标量起伏而非机械秒表: {delays_lively:?}");
+        let mean_lively: u64 = delays_lively.iter().sum::<u64>() / 10;
+        let mean_sleepy: u64 = delays_sleepy.iter().sum::<u64>() / 10;
+        assert!(mean_sleepy > mean_lively, "sleepy={mean_sleepy} lively={mean_lively}");
         let (mut p, mut m) = (pnet.clone(), pnet.clone());
         p.w1[13] += h;
         m.w1[13] -= h;
