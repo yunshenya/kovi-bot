@@ -14,8 +14,26 @@ use std::time::Instant;
 use super::attention_core::{
     CROWD_CROSS_ATTN_PARAM_COUNT, CrowdCrossAttentionRouter, sync_global_crowd_cross_attention,
 };
+use super::autobiographical_life_net::{
+    AUTOBIO_LIFE_PARAM_COUNT, LifeActivityKind, NeuralAutobiographicalLifeNet,
+    bootstrap_life_dataset,
+};
 use super::cerebellar_timing_net::{
     CEREBELLAR_PARAM_COUNT, NeuralCerebellarTimingNet, bootstrap_cerebellar_timing_dataset,
+};
+use super::mood_inertia_acc_net::{
+    AccConflictReadout, MOOD_INERTIA_ACC_PARAM_COUNT, NeuralMoodInertiaAccNet,
+    bootstrap_mood_acc_datasets,
+};
+use super::sensorimotor_duplex_net::{
+    NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SensorimotorReflexOutput,
+    bootstrap_sensorimotor_dataset,
+};
+use super::theory_of_mind_net::{
+    NeuralTheoryOfMindNet, TOM_NET_PARAM_COUNT, bootstrap_tom_dataset,
+};
+use super::working_memory_gate_net::{
+    NeuralWorkingMemoryGateNet, WM_GATE_PARAM_COUNT, bootstrap_wm_gate_dataset,
 };
 use super::circadian_ode_net::{
     CIRCADIAN_ODE_PARAM_COUNT, CircadianReadout, LivingStateVector, LocalWeatherSnapshot,
@@ -66,7 +84,12 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + MULTIMODAL_AFFECT_PARAM_COUNT
     + RELATIONAL_SCHEMA_PARAM_COUNT
     + MEMORY_POLICY_PARAM_COUNT
-    + CEREBELLAR_PARAM_COUNT;
+    + CEREBELLAR_PARAM_COUNT
+    + TOM_NET_PARAM_COUNT
+    + MOOD_INERTIA_ACC_PARAM_COUNT
+    + AUTOBIO_LIFE_PARAM_COUNT
+    + WM_GATE_PARAM_COUNT
+    + SENSORIMOTOR_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -158,6 +181,34 @@ pub struct NeuralSuiteStatus {
     pub cerebellar_timing_version: u64,
     pub cerebellar_timing_samples_drawn: u64,
     pub cerebellar_timing_online_updates: u64,
+    pub tom_net_params: usize,
+    pub tom_net_version: u64,
+    pub tom_inferences: u64,
+    pub tom_rooms_tracked: usize,
+    pub tom_online_updates: u64,
+    pub mood_inertia_acc_params: usize,
+    pub mood_inertia_acc_version: u64,
+    pub mood_inertia_steps: u64,
+    pub acc_audits_total: u64,
+    pub acc_repair_impulses: u64,
+    pub acc_last_readout: Option<AccConflictReadout>,
+    pub autobio_life_params: usize,
+    pub autobio_life_version: u64,
+    pub autobio_current_activity: LifeActivityKind,
+    pub autobio_timeline_count: usize,
+    pub autobio_transitions: u64,
+    pub wm_gate_params: usize,
+    pub wm_gate_version: u64,
+    pub wm_gate_evaluations: u64,
+    pub wm_gate_fuzzy_recalls: u64,
+    pub wm_gate_faded_filtered: u64,
+    pub wm_gate_spontaneous_assocs: u64,
+    pub sensorimotor_params: usize,
+    pub sensorimotor_version: u64,
+    pub sensorimotor_reflex_steps: u64,
+    pub sensorimotor_barge_in_yields: u64,
+    pub sensorimotor_orienting_reflexes: u64,
+    pub sensorimotor_last_reflex: Option<SensorimotorReflexOutput>,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -209,6 +260,16 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub cerebellar_timing: NeuralCerebellarTimingNet,
     #[serde(default)]
+    pub theory_of_mind: NeuralTheoryOfMindNet,
+    #[serde(default)]
+    pub mood_inertia_acc: NeuralMoodInertiaAccNet,
+    #[serde(default)]
+    pub autobio_life: NeuralAutobiographicalLifeNet,
+    #[serde(default)]
+    pub wm_gate: NeuralWorkingMemoryGateNet,
+    #[serde(default)]
+    pub sensorimotor: NeuralFullDuplexSensorimotorNet,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -243,6 +304,11 @@ impl NeuralBrainSuite {
             relational_schema: NeuralRelationalSchemaNet::bootstrapped(seed.wrapping_add(263)),
             memory_policy: NeuralMemoryPolicyModulator::bootstrapped(seed.wrapping_add(277)),
             cerebellar_timing: NeuralCerebellarTimingNet::bootstrapped(seed.wrapping_add(293)),
+            theory_of_mind: NeuralTheoryOfMindNet::bootstrapped(seed.wrapping_add(307)),
+            mood_inertia_acc: NeuralMoodInertiaAccNet::bootstrapped(seed.wrapping_add(311)),
+            autobio_life: NeuralAutobiographicalLifeNet::bootstrapped(seed.wrapping_add(313)),
+            wm_gate: NeuralWorkingMemoryGateNet::bootstrapped(seed.wrapping_add(317)),
+            sensorimotor: NeuralFullDuplexSensorimotorNet::bootstrapped(seed.wrapping_add(331)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -269,7 +335,12 @@ impl NeuralBrainSuite {
                 + self.multimodal_affect.param_count()
                 + self.relational_schema.param_count()
                 + self.memory_policy.param_count()
-                + self.cerebellar_timing.param_count(),
+                + self.cerebellar_timing.param_count()
+                + self.theory_of_mind.param_count()
+                + self.mood_inertia_acc.param_count()
+                + self.autobio_life.param_count()
+                + self.wm_gate.param_count()
+                + self.sensorimotor.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -337,6 +408,34 @@ impl NeuralBrainSuite {
             cerebellar_timing_version: self.cerebellar_timing.model_version,
             cerebellar_timing_samples_drawn: self.cerebellar_timing.total_samples_drawn,
             cerebellar_timing_online_updates: self.cerebellar_timing.total_online_updates,
+            tom_net_params: self.theory_of_mind.param_count(),
+            tom_net_version: self.theory_of_mind.model_version,
+            tom_inferences: self.theory_of_mind.total_inferences,
+            tom_rooms_tracked: self.theory_of_mind.room_states.len(),
+            tom_online_updates: self.theory_of_mind.total_online_updates,
+            mood_inertia_acc_params: self.mood_inertia_acc.param_count(),
+            mood_inertia_acc_version: self.mood_inertia_acc.model_version,
+            mood_inertia_steps: self.mood_inertia_acc.total_inertia_steps,
+            acc_audits_total: self.mood_inertia_acc.total_acc_audits,
+            acc_repair_impulses: self.mood_inertia_acc.total_repair_impulses,
+            acc_last_readout: self.mood_inertia_acc.last_acc_readout,
+            autobio_life_params: self.autobio_life.param_count(),
+            autobio_life_version: self.autobio_life.model_version,
+            autobio_current_activity: self.autobio_life.current_activity,
+            autobio_timeline_count: self.autobio_life.recent_timeline.len(),
+            autobio_transitions: self.autobio_life.total_transitions,
+            wm_gate_params: self.wm_gate.param_count(),
+            wm_gate_version: self.wm_gate.model_version,
+            wm_gate_evaluations: self.wm_gate.total_evaluations,
+            wm_gate_fuzzy_recalls: self.wm_gate.total_fuzzy_recalls,
+            wm_gate_faded_filtered: self.wm_gate.total_faded_filtered,
+            wm_gate_spontaneous_assocs: self.wm_gate.total_spontaneous_assocs,
+            sensorimotor_params: self.sensorimotor.param_count(),
+            sensorimotor_version: self.sensorimotor.model_version,
+            sensorimotor_reflex_steps: self.sensorimotor.total_reflex_steps,
+            sensorimotor_barge_in_yields: self.sensorimotor.total_barge_in_yields,
+            sensorimotor_orienting_reflexes: self.sensorimotor.total_orienting_reflexes,
+            sensorimotor_last_reflex: self.sensorimotor.last_reflex,
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -919,6 +1018,182 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "小脑节拍计时网已收敛".into()
+                },
+            });
+        }
+
+        // 3m. #27 心智理论网（TPJ ToMnet）睡眠巩固
+        if self.theory_of_mind.online_samples.len() >= 2 {
+            let mut train_mix = bootstrap_tom_dataset();
+            let mut eval_set = bootstrap_tom_dataset();
+            eval_set.extend(self.theory_of_mind.online_samples.iter().cloned());
+            for _ in 0..2 {
+                train_mix.extend(self.theory_of_mind.online_samples.iter().cloned());
+            }
+            let loss_before = self.theory_of_mind.eval_loss(&eval_set);
+            let mut cand = self.theory_of_mind.clone();
+            for _ in 0..10 {
+                let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
+            }
+            let loss_after = cand.eval_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.theory_of_mind = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_theory_of_mind_net".into(),
+                samples_used: self.theory_of_mind.online_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "心智理论潜台词损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.theory_of_mind.model_version
+                    )
+                } else {
+                    "心智理论网已收敛".into()
+                },
+            });
+        }
+
+        // 3n. #28 前扣带回情绪惯性与发后自省网睡眠巩固
+        if self.mood_inertia_acc.online_acc_samples.len() >= 2 {
+            let (_, base_acc) = bootstrap_mood_acc_datasets();
+            let mut train_mix = base_acc.clone();
+            let mut eval_set = base_acc;
+            eval_set.extend(self.mood_inertia_acc.online_acc_samples.iter().cloned());
+            for _ in 0..2 {
+                train_mix.extend(self.mood_inertia_acc.online_acc_samples.iter().cloned());
+            }
+            let loss_before = self.mood_inertia_acc.eval_acc_loss(&eval_set);
+            let mut cand = self.mood_inertia_acc.clone();
+            for _ in 0..10 {
+                let _ = cand.train_acc_epoch(&train_mix, 0.025, 2e-4);
+            }
+            let loss_after = cand.eval_acc_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.mood_inertia_acc = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_mood_inertia_acc_net".into(),
+                samples_used: self.mood_inertia_acc.online_acc_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "ACC 冲突自省损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.mood_inertia_acc.model_version
+                    )
+                } else {
+                    "情绪惯性 ACC 网已收敛".into()
+                },
+            });
+        }
+
+        // 3o. #29 离线自传体连续生活流网睡眠巩固
+        if self.autobio_life.online_samples.len() >= 2 {
+            let mut train_mix = bootstrap_life_dataset();
+            let mut eval_set = bootstrap_life_dataset();
+            eval_set.extend(self.autobio_life.online_samples.iter().cloned());
+            for _ in 0..2 {
+                train_mix.extend(self.autobio_life.online_samples.iter().cloned());
+            }
+            let loss_before = self.autobio_life.eval_loss(&eval_set);
+            let mut cand = self.autobio_life.clone();
+            for _ in 0..10 {
+                let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
+            }
+            let loss_after = cand.eval_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.autobio_life = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_autobiographical_life_net".into(),
+                samples_used: self.autobio_life.online_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "离线自传生活流转移损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.autobio_life.model_version
+                    )
+                } else {
+                    "离线自传生活流网已收敛".into()
+                },
+            });
+        }
+
+        // 3p. #30 前额叶工作记忆 PBWM 门控网睡眠巩固
+        if self.wm_gate.online_samples.len() >= 2 {
+            let mut train_mix = bootstrap_wm_gate_dataset();
+            let mut eval_set = bootstrap_wm_gate_dataset();
+            eval_set.extend(self.wm_gate.online_samples.iter().cloned());
+            for _ in 0..2 {
+                train_mix.extend(self.wm_gate.online_samples.iter().cloned());
+            }
+            let loss_before = self.wm_gate.eval_loss(&eval_set);
+            let mut cand = self.wm_gate.clone();
+            for _ in 0..10 {
+                let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
+            }
+            let loss_after = cand.eval_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.wm_gate = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_working_memory_gate_net".into(),
+                samples_used: self.wm_gate.online_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "工作记忆门控损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.wm_gate.model_version
+                    )
+                } else {
+                    "工作记忆门控网已收敛".into()
+                },
+            });
+        }
+
+        // 3q. #31 全双工感觉运动反射网睡眠巩固
+        if self.sensorimotor.online_samples.len() >= 2 {
+            let mut train_mix = bootstrap_sensorimotor_dataset();
+            let mut eval_set = bootstrap_sensorimotor_dataset();
+            eval_set.extend(self.sensorimotor.online_samples.iter().cloned());
+            for _ in 0..2 {
+                train_mix.extend(self.sensorimotor.online_samples.iter().cloned());
+            }
+            let loss_before = self.sensorimotor.eval_loss(&eval_set);
+            let mut cand = self.sensorimotor.clone();
+            for _ in 0..10 {
+                let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
+            }
+            let loss_after = cand.eval_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.sensorimotor = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_full_duplex_sensorimotor_net".into(),
+                samples_used: self.sensorimotor.online_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "感觉运动反射损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.sensorimotor.model_version
+                    )
+                } else {
+                    "感觉运动反射网已收敛".into()
                 },
             });
         }

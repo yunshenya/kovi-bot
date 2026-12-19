@@ -10,6 +10,7 @@
 
 pub mod action;
 pub mod attention_core;
+pub mod autobiographical_life_net;
 pub mod cerebellar_timing_net;
 pub mod circadian_ode_net;
 pub mod conformal;
@@ -21,6 +22,7 @@ pub mod initiative_net;
 pub mod jepa;
 pub mod loop_engine;
 pub mod memory_policy_net;
+pub mod mood_inertia_acc_net;
 pub mod multimodal_affect_net;
 pub mod neural_expression;
 pub mod neural_router;
@@ -33,13 +35,16 @@ pub mod replay_suite;
 pub mod scheduler;
 pub mod self_state;
 pub mod semantic_embed;
+pub mod sensorimotor_duplex_net;
 pub mod shadow;
 pub mod situation_card;
 pub mod sleep_consolidation;
 pub mod snapshot;
 pub mod social_crowd;
 pub mod social_perception_net;
+pub mod theory_of_mind_net;
 pub mod turn_completion_net;
+pub mod working_memory_gate_net;
 
 pub use action::{
     CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,
@@ -56,6 +61,31 @@ pub use cerebellar_timing_net::{
     CEREBELLAR_HIDDEN, CEREBELLAR_IN_DIM, CEREBELLAR_OUT_DIM, CEREBELLAR_PARAM_COUNT,
     CerebellarTimingSampleOutput, CerebellarTimingTrainSample, NeuralCerebellarTimingNet,
     bootstrap_cerebellar_timing_dataset, build_cerebellar_timing_features,
+};
+pub use autobiographical_life_net::{
+    AUTOBIO_LIFE_PARAM_COUNT, AutobiographicalEpisode, LIFE_ACT_CLASSES, LIFE_IN_DIM,
+    LIFE_LATENT_DIM, LifeActivityKind, LifeTrainSample, LifeTransitionResult,
+    NeuralAutobiographicalLifeNet, bootstrap_life_dataset, build_life_features,
+};
+pub use mood_inertia_acc_net::{
+    ACC_IN_DIM, ACC_OUT_DIM, AccConflictReadout, AccTrainSample, INERTIA_IN_DIM, INERTIA_OUT_DIM,
+    InertiaTrainSample, MOOD_INERTIA_ACC_PARAM_COUNT, NeuralMoodInertiaAccNet, RoomMoodInertia,
+    bootstrap_mood_acc_datasets, build_acc_conflict_features, build_inertia_features,
+};
+pub use sensorimotor_duplex_net::{
+    NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SM_IN_DIM, SM_OUT_DIM,
+    SensorimotorReflexOutput, SensorimotorTelemetry, SensorimotorTrainSample,
+    bootstrap_sensorimotor_dataset, build_sensorimotor_features,
+};
+pub use theory_of_mind_net::{
+    MentalStateBelief, NeuralTheoryOfMindNet, RoomMentalState, TOM_CTX_DIM, TOM_NET_PARAM_COUNT,
+    TOM_OUT_DIM, TOM_TURN_IN_DIM, TomTrainSample, TomTurnObservation, bootstrap_tom_dataset,
+    build_tom_context_features, build_tom_turn_features,
+};
+pub use working_memory_gate_net::{
+    MemoryClarityTier, NeuralWorkingMemoryGateNet, WM_GATE_IN_DIM, WM_GATE_OUT_DIM,
+    WM_GATE_PARAM_COUNT, WmGateTrainSample, WorkingMemoryGateDecision, bootstrap_wm_gate_dataset,
+    build_wm_gate_features,
 };
 pub use circadian_ode_net::{
     CIRCADIAN_ODE_PARAM_COUNT, CircadianDriveInput, CircadianReadout, CircadianTrainingSample,
