@@ -154,6 +154,7 @@ pub struct JarvisInner {
     pub last_open_route: Option<OpenToolRoutePrediction>,
     pub last_prosody: Option<yunxi_runtime::continuous::ProsodyControl>,
     pub last_naturalness: Option<f64>,
+    pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -450,6 +451,9 @@ impl JarvisAppState {
                     st.output_dim,
                     st.dtype
                 );
+                if !neural_suite.turn_eou.bootstrapped_with_static_embed {
+                    neural_suite.turn_eou.rebootstrap_with_current_embedder();
+                }
                 break;
             }
         }
@@ -515,6 +519,7 @@ impl JarvisAppState {
             last_open_route: None,
             last_prosody: None,
             last_naturalness: None,
+            last_turn_eou: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -2016,7 +2021,7 @@ impl JarvisAppState {
                     base,
                 );
                 guard.agent.observe(PerceptionEvent::Message {
-                    space_id,
+                    space_id: space_id.clone(),
                     principal,
                     text: inbound.text.clone(),
                     mentioned_self: inbound.mentioned_self,
@@ -2024,6 +2029,58 @@ impl JarvisAppState {
                     has_media: false,
                     occurred_at_ms: base,
                 });
+
+                // 第 14 个纯 Rust 神经网络（VAP / Semantic EOU）：结合 50 万词表语义与个性化打字节奏，
+                // 连续预测话轮完结概率与自适应等待时长，并在每次连发时自动在线自监督更新权重！
+                let (same_streak, merged_unread) = guard
+                    .agent
+                    .spaces
+                    .get(&space_id)
+                    .map(|st| {
+                        let unread = st.unread_lines();
+                        let mut parts: Vec<&str> = Vec::new();
+                        for line in unread.iter().rev() {
+                            if !line.is_self && line.speaker == inbound.sender_name {
+                                parts.push(line.text.trim());
+                            } else {
+                                break;
+                            }
+                        }
+                        parts.reverse();
+                        let streak = parts.len().max(1);
+                        let merged = if parts.is_empty() {
+                            inbound.text.clone()
+                        } else {
+                            parts.join(" ")
+                        };
+                        (streak, merged)
+                    })
+                    .unwrap_or_else(|| (1, inbound.text.clone()));
+
+                let eou_pred = guard.neural_suite.turn_eou.observe_and_predict(
+                    &inbound.sender_id,
+                    &inbound.text,
+                    &merged_unread,
+                    same_streak,
+                    base,
+                );
+                guard.last_turn_eou = Some(eou_pred.clone());
+
+                // 真实挂钟异步模式（settle=false）：把神经网络连续输出的自适应等待时长直接作用到调度器！
+                if settle_advance_ms == 0
+                    && let Some(st) = guard.agent.spaces.get_mut(&space_id)
+                {
+                    let neural_due = base + eou_pred.predicted_wait_ms as i64;
+                    let is_reflex = st
+                        .pending_trigger
+                        .as_ref()
+                        .is_some_and(TriggerReason::is_direct_reflex);
+                    if is_reflex {
+                        st.pending_due_at_ms = Some(neural_due);
+                    } else if let Some(existing) = st.pending_due_at_ms {
+                        st.pending_due_at_ms = Some(existing.max(neural_due));
+                    }
+                }
             }
             base
         };
@@ -2338,27 +2395,62 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                 _ = loop_tick.tick() => {
                     // 真实挂钟连续环驱动：自动结算异步入队的攒窗消息与 WaitMore 到期房间，彻底摆脱一问一答
                     let due_room = {
-                        let guard = bg_state.inner.lock().await;
+                        let mut guard = bg_state.inner.lock().await;
                         let eval_now = now_epoch_ms() + guard.sim_clock_offset_ms;
-                        guard
+                        let found = guard
                             .agent
                             .spaces
                             .iter()
                             .find(|(_, st)| st.pending_due_at_ms.is_some_and(|due| due <= eval_now))
                             .map(|(sid, st)| {
-                                let latest = st
-                                    .recent_lines
+                                // 合并同一说话人未读连发碎句（如“你帮 我看看 服务器 现在 怎么样了”），
+                                // 让双塔开放工具路由与海马体完整看见整句话的意图！
+                                let unread = st.unread_lines();
+                                let last_speaker = unread
                                     .iter()
                                     .rev()
                                     .find(|l| !l.is_self)
-                                    .map(|l| l.text.clone())
-                                    .unwrap_or_default();
-                                (sid.0.clone(), latest, eval_now)
-                            })
+                                    .map(|l| l.speaker.as_str());
+                                let mut merged_parts: Vec<&str> = Vec::new();
+                                if let Some(spk) = last_speaker {
+                                    for line in unread.iter().rev() {
+                                        if !line.is_self && line.speaker == spk {
+                                            merged_parts.push(line.text.trim());
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    merged_parts.reverse();
+                                }
+                                let streak = merged_parts.len();
+                                let merged_text = if !merged_parts.is_empty() {
+                                    merged_parts.join(" ")
+                                } else {
+                                    st.recent_lines
+                                        .iter()
+                                        .rev()
+                                        .find(|l| !l.is_self)
+                                        .map(|l| l.text.clone())
+                                        .unwrap_or_default()
+                                };
+                                let speaker_ext_id = st
+                                    .last_actor
+                                    .as_ref()
+                                    .and_then(|a| a.bindings.first())
+                                    .map(|b| b.external_id.clone());
+                                (sid.0.clone(), merged_text, eval_now, speaker_ext_id, streak <= 1)
+                            });
+                        if let Some((_, _, _, Some(ref spk_id), was_single)) = found {
+                            guard
+                                .neural_suite
+                                .turn_eou
+                                .confirm_turn_completed(spk_id, was_single);
+                        }
+                        found
                     };
-                    if let Some((room_id, latest_text, eval_now)) = due_room {
+                    if let Some((room_id, merged_text, eval_now, _, _)) = due_room {
                         let _ = bg_state
-                            .step_continuous_loop(eval_now, &latest_text, Some(&room_id))
+                            .step_continuous_loop(eval_now, &merged_text, Some(&room_id))
                             .await;
                     }
                 }
@@ -2536,7 +2628,8 @@ async fn api_status(
         "last_open_route": guard.last_open_route,
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
-        "total_neural_networks": 13,
+        "last_turn_eou": guard.last_turn_eou,
+        "total_neural_networks": 14,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -3543,7 +3636,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 13,
+        "total_neural_networks": 14,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -3558,6 +3651,8 @@ async fn api_neural_status(
             "neural_atmosphere_head": ATMO_HEAD_PARAM_COUNT,
             "neural_prosody_net": suite.prosody_params,
             "neural_naturalness_critic": suite.naturalness_params,
+            "epistemic_predictor_ensemble": suite.epistemic_ensemble_params,
+            "neural_turn_completion_net": suite.turn_eou_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -3566,6 +3661,7 @@ async fn api_neural_status(
         "last_open_route": guard.last_open_route,
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
+        "last_turn_eou": guard.last_turn_eou,
     })))
 }
 
@@ -4830,8 +4926,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 13);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 26_000);
+        assert_eq!(n_status["total_neural_networks"], 14);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 27_000);
 
         let dpo_res: Value = client
             .get(format!("{base}/api/jarvis/neural/export-dpo"))

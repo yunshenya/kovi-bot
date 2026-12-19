@@ -1145,13 +1145,41 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             .get(&prep.space_id)
             .map_or(prep.started_event_version, |st| st.event_version);
 
-        // 过时思考作废检查：若异步思考期间触发停机或非直呼群聊刷屏转题，则作废旧提案。
+        let same_speaker_interrupted = prep.trigger.is_direct_reflex()
+            && current_version > prep.started_event_version
+            && self.spaces.get(&prep.space_id).is_some_and(|st| {
+                match (&prep.last_actor, &st.last_actor) {
+                    (Some(a), Some(b)) => a.id == b.id,
+                    _ => prep.space.kind == SpaceKind::DirectMessage,
+                }
+            });
+
+        // 过时思考作废检查：
+        // 1. 停机时立刻作废；
+        // 2. 非直呼群聊刷屏转题时作废；
+        // 3. 私聊/直呼思考期间同一说话人又补发了新碎句 → 像真人一样咽回半截草稿，合并全部新句重答一次。
         let outcome = if self.halted {
             DispatchOutcome {
                 accepted_internal: Vec::new(),
                 dropped_internal_count: proposal.internal.len(),
                 accepted_external: ExternalAction::Silent,
                 rejection: Some(DispatchRejection::EmergencyHalted),
+            }
+        } else if same_speaker_interrupted {
+            self.metrics.stale_thoughts_superseded += 1;
+            if let Some(st) = self.spaces.get_mut(&prep.space_id)
+                && st.pending_due_at_ms.is_none()
+            {
+                st.pending_due_at_ms = Some(now_ms + self.cfg.scheduler.reflex_delay_ms);
+            }
+            DispatchOutcome {
+                accepted_internal: Vec::new(),
+                dropped_internal_count: proposal.internal.len(),
+                accepted_external: ExternalAction::Silent,
+                rejection: Some(DispatchRejection::StaleContextSuperseded {
+                    started_version: prep.started_event_version,
+                    current_version,
+                }),
             }
         } else if !prep.trigger.is_direct_reflex()
             && self.cfg.stale_burst_threshold > 0

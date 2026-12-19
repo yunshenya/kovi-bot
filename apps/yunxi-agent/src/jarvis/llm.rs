@@ -394,6 +394,10 @@ pub async fn decide_jarvis_turn(
             }
         }
 
+        // 合并相邻同角色文本消息（如真人 0.8s 连发 5 条碎句），严格满足 DeepSeek/OpenAI 交替角色协议，
+        // 避免连续 user 触发 HTTP 400 退回离线兜底。
+        messages = coalesce_adjacent_chat_messages(messages);
+
         // 按原生 OpenAI `assistant(tool_calls)` + `role:"tool"` 协议追加已完成工具轮次
         for round in prior_rounds {
             let tool_calls_json: Vec<Value> = round
@@ -695,9 +699,74 @@ fn offline_fallback_reply(ctx: &ReplyContext<'_>) -> SocialReplyPlan {
     }
 }
 
+/// 合并相邻同角色（`user`+`user` / `assistant`+`assistant`）消息，兼容文本与多模态 `image_url` 数组。
+fn coalesce_adjacent_chat_messages(messages: Vec<Value>) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let cur_role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        let prev_same = merged
+            .last()
+            .and_then(|m| m.get("role").and_then(Value::as_str))
+            .is_some_and(|r| r == cur_role && matches!(r, "user" | "assistant"));
+        if prev_same && let Some(prev) = merged.last_mut() {
+            let prev_str = prev.get("content").and_then(Value::as_str).map(ToString::to_string);
+            let cur_str = msg.get("content").and_then(Value::as_str).map(ToString::to_string);
+            match (prev_str, cur_str) {
+                (Some(a), Some(b)) => {
+                    let combined = if a.is_empty() {
+                        b
+                    } else if b.is_empty() {
+                        a
+                    } else {
+                        format!("{a}\n{b}")
+                    };
+                    prev["content"] = Value::String(combined);
+                    continue;
+                }
+                (Some(a), None) if msg.get("content").is_some_and(Value::is_array) => {
+                    if let Some(mut arr) = msg.get("content").and_then(Value::as_array).cloned() {
+                        if !a.is_empty() {
+                            arr.insert(0, json!({ "type": "text", "text": a }));
+                        }
+                        prev["content"] = Value::Array(arr);
+                        continue;
+                    }
+                }
+                (None, Some(b)) if prev.get("content").is_some_and(Value::is_array) => {
+                    if let Some(arr) = prev.get_mut("content").and_then(Value::as_array_mut) {
+                        if !b.is_empty() {
+                            arr.push(json!({ "type": "text", "text": b }));
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        merged.push(msg);
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesces_rapid_consecutive_user_fragments_into_single_turn() {
+        let msgs = vec![
+            json!({"role": "system", "content": "芸汐"}),
+            json!({"role": "user", "content": "你帮"}),
+            json!({"role": "user", "content": "我看看"}),
+            json!({"role": "user", "content": "服务器"}),
+            json!({"role": "user", "content": "现在"}),
+            json!({"role": "user", "content": "怎么样了"}),
+        ];
+        let out = coalesce_adjacent_chat_messages(msgs);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[1]["content"], "你帮\n我看看\n服务器\n现在\n怎么样了");
+    }
 
     #[test]
     fn parses_native_openai_tool_calls_and_plain_text_without_prompt_json() {

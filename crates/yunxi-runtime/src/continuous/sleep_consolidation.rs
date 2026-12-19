@@ -28,6 +28,7 @@ use super::neural_router::{
 use super::online_opt::statistical_promotion_test;
 use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
 use super::semantic_embed::{SemanticEngineStatus, semantic_engine_status};
+use super::turn_completion_net::{NeuralTurnCompletionNet, TURN_EOU_PARAM_COUNT};
 
 pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + CRITIC_PARAM_COUNT
@@ -35,7 +36,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + ROUTER_PARAM_COUNT
     + BI_ENCODER_PARAM_COUNT
     + EXPRESSION_TOTAL_PARAMS
-    + ENSEMBLE_PARAM_COUNT;
+    + ENSEMBLE_PARAM_COUNT
+    + TURN_EOU_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -86,6 +88,10 @@ pub struct NeuralSuiteStatus {
     pub naturalness_params: usize,
     pub dpo_records_count: usize,
     pub epistemic_ensemble_params: usize,
+    pub turn_eou_params: usize,
+    pub turn_eou_version: u64,
+    pub turn_eou_predictions: u64,
+    pub turn_eou_online_updates: u64,
     pub conformal: ConformalStatus,
     pub propensity_logged: u64,
     pub dormant_ratio: f64,
@@ -115,6 +121,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub epistemic_ensemble: EpistemicPredictorEnsemble,
     #[serde(default)]
+    pub turn_eou: NeuralTurnCompletionNet,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -139,6 +147,7 @@ impl NeuralBrainSuite {
             pref_buffer: PreferenceDistillBuffer::default(),
             conformal: AdaptiveConformalCalibrator::default(),
             epistemic_ensemble: EpistemicPredictorEnsemble::new(seed.wrapping_add(131)),
+            turn_eou: NeuralTurnCompletionNet::bootstrapped(seed.wrapping_add(149)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -155,7 +164,8 @@ impl NeuralBrainSuite {
                 + self.bi_router.weights.param_count()
                 + self.prosody.param_count()
                 + self.naturalness.param_count()
-                + self.epistemic_ensemble.param_count(),
+                + self.epistemic_ensemble.param_count()
+                + self.turn_eou.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -182,6 +192,10 @@ impl NeuralBrainSuite {
             naturalness_params: self.naturalness.param_count(),
             dpo_records_count: self.pref_buffer.records.len(),
             epistemic_ensemble_params: self.epistemic_ensemble.param_count(),
+            turn_eou_params: self.turn_eou.param_count(),
+            turn_eou_version: self.turn_eou.model_version,
+            turn_eou_predictions: self.turn_eou.total_predictions,
+            turn_eou_online_updates: self.turn_eou.total_online_updates,
             conformal: self.conformal.status(),
             propensity_logged: self.propensity_log.total_logged,
             dormant_ratio: redo.dormant_ratio,
@@ -441,6 +455,49 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "自然度评判网已收敛".into()
+                },
+            });
+        }
+
+        // 3d. 语义话轮完结预测网（VAP / Semantic EOU）睡眠巩固
+        if self.turn_eou.replay_buffer.len() >= 4 {
+            let samples: Vec<_> = self.turn_eou.replay_buffer.iter().cloned().collect();
+            let loss_before: f64 = samples
+                .iter()
+                .map(|s| {
+                    self.turn_eou
+                        .loss_and_grads(&s.feat, s.y_complete, s.y_wait_norm)
+                        .0
+                })
+                .sum::<f64>()
+                / (samples.len() as f64);
+            let mut cand = self.turn_eou.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..10 {
+                let mut sum = 0.0;
+                for s in &samples {
+                    sum += cand.train_step(&s.feat, s.y_complete, s.y_wait_norm, 0.04);
+                }
+                loss_after = sum / (samples.len() as f64);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                cand.model_version = cand.model_version.saturating_add(1);
+                self.turn_eou = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_turn_completion_net".into(),
+                samples_used: samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "语义话轮完结损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.turn_eou.model_version
+                    )
+                } else {
+                    "语义话轮完结预测网已收敛".into()
                 },
             });
         }

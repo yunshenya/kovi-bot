@@ -30,6 +30,7 @@ pub mod situation_card;
 pub mod sleep_consolidation;
 pub mod snapshot;
 pub mod social_crowd;
+pub mod turn_completion_net;
 
 pub use action::{
     CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,
@@ -72,6 +73,10 @@ pub use online_opt::{
 pub use sleep_consolidation::{
     ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
     SleepConsolidationReport,
+};
+pub use turn_completion_net::{
+    NeuralTurnCompletionNet, SpeakerRhythmProfile, TURN_EOU_IN_DIM, TURN_EOU_PARAM_COUNT,
+    TurnCompletionPrediction, TurnCompletionSample, extract_turn_eou_features,
 };
 pub use habit::{
     ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,
