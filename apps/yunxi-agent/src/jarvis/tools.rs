@@ -332,6 +332,96 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// 工具权限分层：严格隔离主人运维工具与面向所有私聊用户的安全语音表达工具。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolAccessTier {
+    /// 禁止任何工具调用（如大群闲聊、重采样或工具终结总结轮）
+    None,
+    /// 仅开放安全语音/清唱表达工具（`send_voice_message`、`sing_song`），绝不暴露主机/笔记/提醒/搜索
+    VoiceOnly,
+    /// 主人全权限工具（主机/服务/笔记/提醒/搜索；若语音服务可用则一并包含语音/清唱）
+    FullOwner { voice_enabled: bool },
+}
+
+impl ToolAccessTier {
+    pub fn allows_any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn allows_owner_tools(self) -> bool {
+        matches!(self, Self::FullOwner { .. })
+    }
+}
+
+/// 判定是否为对所有私聊用户安全的语音表达工具（不触碰宿主机、笔记、提醒或外网）。
+pub fn is_voice_expression_tool(tool: &str) -> bool {
+    matches!(tool, "send_voice_message" | "sing_song")
+}
+
+/// 生成仅包含安全语音与清唱表达工具的原生 OpenAI Function Calling Schema。
+pub fn openai_voice_tools_schema() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "send_voice_message",
+                "description": "用芸汐真实女声合成并发送一条语音消息。当对方让你发语音、想听你声音，或对方刚发来语音消息时直接调用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "要念出的自然口语正文（1~140字，不含括号动作描写）"
+                        },
+                        "speed": {
+                            "type": "number",
+                            "description": "可选语速（0.85~1.20，默认 1.0）"
+                        }
+                    },
+                    "required": ["text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "sing_song",
+                "description": "用芸汐真实歌声合成并发送一段清唱语音。当对方让你唱歌或哼一段歌时调用。支持模板：xiaoxingxing(小星星·轻快28字)、liangzhilaohu(两只老虎·俏皮14字)、molihua(茉莉花·温柔11字)、zichang-qingkuai(自创轻快·8字)、zichang-manban(自创慢板抒情·8字)。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "template": {
+                            "type": "string",
+                            "enum": ["xiaoxingxing", "liangzhilaohu", "molihua", "zichang-qingkuai", "zichang-manban"],
+                            "description": "旋律模板 ID"
+                        },
+                        "lyrics": {
+                            "type": "string",
+                            "description": "纯中文歌词（不要标点与括号动作，字数尽量匹配模板）"
+                        }
+                    },
+                    "required": ["template", "lyrics"]
+                }
+            }
+        }),
+    ]
+}
+
+/// 按权限分层返回当前轮次可调用的原生 Function Calling Schema。
+pub fn openai_tools_schema_for_tier(tier: ToolAccessTier) -> Vec<Value> {
+    match tier {
+        ToolAccessTier::None => Vec::new(),
+        ToolAccessTier::VoiceOnly => openai_voice_tools_schema(),
+        ToolAccessTier::FullOwner { voice_enabled } => {
+            let mut tools = openai_tools_schema();
+            if voice_enabled {
+                tools.extend(openai_voice_tools_schema());
+            }
+            tools
+        }
+    }
+}
+
 /// 生成标准 OpenAI / DeepSeek 原生 Function Calling `tools` Schema（彻底淘汰提示词手写 JSON 教程）。
 pub fn openai_tools_schema() -> Vec<Value> {
     vec![

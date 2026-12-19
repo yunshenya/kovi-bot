@@ -23,7 +23,7 @@ use yunxi_contracts::embodiment::{ActorSignal, ModalityKind};
 
 pub const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
 pub const MAX_AUDIO_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
-pub const MAX_STORED_MEDIA_FILES: usize = 60;
+pub const MAX_STORED_MEDIA_FILES: usize = 120;
 
 // ============================================================================
 // 1. 多模态外部端点配置（支持独立 Vision / STT / TTS + 自动优雅降级）
@@ -55,11 +55,26 @@ pub struct TtsEndpointConfig {
     pub source: String,
 }
 
+/// 宿主机本地/内网芸汐专用语音与清唱服务配置（Seed-Audio 语音消息 + SenseVoice ASR/ZipVoice + PSOLA 唱歌）。
+#[derive(Clone, Debug)]
+pub struct YunxiSpeechConfig {
+    /// 主语音消息合成端点（默认 `http://127.0.0.1:6130/v1/tts`，Seed-Audio）
+    pub tts_primary_url: String,
+    /// 备用本地语音合成端点（默认 `http://127.0.0.1:6120/v1/tts`，ZipVoice）
+    pub tts_fallback_url: String,
+    /// 本地语音识别端点（默认 `http://127.0.0.1:6120/v1/asr`，SenseVoice）
+    pub asr_url: String,
+    /// 本地歌声合成端点（默认 `http://127.0.0.1:6121/v1/sing`，PSOLA）
+    pub sing_url: String,
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MultimodalConfig {
     pub vision: Option<VisionEndpointConfig>,
     pub stt: Option<SttEndpointConfig>,
     pub tts: Option<TtsEndpointConfig>,
+    pub yunxi_speech: Option<YunxiSpeechConfig>,
 }
 
 /// 脱敏后的多模态能力状态（暴露给 `/api/jarvis/status` 与控制台 UI，绝不包含密钥）。
@@ -73,6 +88,7 @@ pub struct MultimodalCapabilities {
     pub tts_api_enabled: bool,
     pub tts_mode: String,
     pub tts_voice: String,
+    pub sing_enabled: bool,
     pub camera_live_supported: bool,
 }
 
@@ -81,10 +97,44 @@ impl MultimodalConfig {
         let vision = load_vision_config(config_dir);
         let stt = load_stt_config();
         let tts = load_tts_config();
-        Self { vision, stt, tts }
+        let yunxi_speech = load_yunxi_speech_config(config_dir);
+        Self {
+            vision,
+            stt,
+            tts,
+            yunxi_speech,
+        }
+    }
+
+    pub fn has_voice_output(&self) -> bool {
+        self.yunxi_speech.is_some() || self.tts.is_some()
     }
 
     pub fn capabilities(&self) -> MultimodalCapabilities {
+        let stt_api_enabled = self.stt.is_some() || self.yunxi_speech.is_some();
+        let stt_mode = if let Some(ref s) = self.stt {
+            format!("api:{} ({})", s.model_name, s.source)
+        } else if let Some(ref y) = self.yunxi_speech {
+            format!("sensevoice:local ({})", y.source)
+        } else {
+            "browser_web_speech_api".into()
+        };
+        let tts_api_enabled = self.tts.is_some() || self.yunxi_speech.is_some();
+        let tts_mode = if let Some(ref y) = self.yunxi_speech {
+            format!("yunxi-seed-audio+zipvoice ({})", y.source)
+        } else if let Some(ref t) = self.tts {
+            format!("api:{} ({})", t.model_name, t.source)
+        } else {
+            "browser_speech_synthesis".into()
+        };
+        let tts_voice = if self.yunxi_speech.is_some() {
+            "yunxi-voice".into()
+        } else {
+            self.tts
+                .as_ref()
+                .map(|t| t.voice.clone())
+                .unwrap_or_else(|| "zh-CN-female".into())
+        };
         MultimodalCapabilities {
             vision_vlm_enabled: self.vision.is_some(),
             vision_model: self
@@ -97,23 +147,12 @@ impl MultimodalConfig {
                 .as_ref()
                 .map(|v| v.source.clone())
                 .unwrap_or_else(|| "local_rust_encoder".into()),
-            stt_api_enabled: self.stt.is_some(),
-            stt_mode: self
-                .stt
-                .as_ref()
-                .map(|s| format!("api:{} ({})", s.model_name, s.source))
-                .unwrap_or_else(|| "browser_web_speech_api".into()),
-            tts_api_enabled: self.tts.is_some(),
-            tts_mode: self
-                .tts
-                .as_ref()
-                .map(|t| format!("api:{} ({})", t.model_name, t.source))
-                .unwrap_or_else(|| "browser_speech_synthesis".into()),
-            tts_voice: self
-                .tts
-                .as_ref()
-                .map(|t| t.voice.clone())
-                .unwrap_or_else(|| "zh-CN-female".into()),
+            stt_api_enabled,
+            stt_mode,
+            tts_api_enabled,
+            tts_mode,
+            tts_voice,
+            sing_enabled: self.yunxi_speech.is_some(),
             camera_live_supported: true,
         }
     }
@@ -245,6 +284,94 @@ fn load_stt_config() -> Option<SttEndpointConfig> {
         api_key,
         source: "env:JARVIS_STT_*".into(),
     })
+}
+
+fn load_yunxi_speech_config(config_dir: Option<&Path>) -> Option<YunxiSpeechConfig> {
+    if std::env::var("JARVIS_LLM_OFFLINE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var("JARVIS_DISABLE_LOCAL_SPEECH")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+
+    let env_seed = std::env::var("YUNXI_SPEECH_SEED_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_tts = std::env::var("YUNXI_SPEECH_TTS_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_asr = std::env::var("YUNXI_SPEECH_ASR_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_sing = std::env::var("YUNXI_SING_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if env_seed.is_some() || env_tts.is_some() || env_asr.is_some() || env_sing.is_some() {
+        return Some(YunxiSpeechConfig {
+            tts_primary_url: env_seed.unwrap_or_else(|| "http://127.0.0.1:6130/v1/tts".into()),
+            tts_fallback_url: env_tts.unwrap_or_else(|| "http://127.0.0.1:6120/v1/tts".into()),
+            asr_url: env_asr.unwrap_or_else(|| "http://127.0.0.1:6120/v1/asr".into()),
+            sing_url: env_sing.unwrap_or_else(|| "http://127.0.0.1:6121/v1/sing".into()),
+            source: "env:YUNXI_SPEECH_*".into(),
+        });
+    }
+
+    // 若存在 bot.conf.toml，自动继承其中的本地语音/清唱端点（与 QQ 通道共用同一套芸汐真实音色）
+    if let Some(dir) = config_dir {
+        for filename in ["bot.conf.override.toml", "bot.conf.toml"] {
+            let p = dir.join(filename);
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+                continue;
+            };
+            let mut tts_primary: Option<String> = None;
+            let mut asr_url: Option<String> = None;
+            // 递归扫描 bot.conf.toml 任意嵌套层级（如 [plugins.qq_voice] / [voice]）中的 tts_url / asr_url
+            fn scan_toml_speech(v: &toml::Value, tts_p: &mut Option<String>, asr: &mut Option<String>) {
+                if let Some(tbl) = v.as_table() {
+                    if let Some(u) = tbl.get("tts_url").and_then(toml::Value::as_str)
+                        && u.contains(":6130")
+                    {
+                        *tts_p = Some(u.trim().to_string());
+                    }
+                    if let Some(u) = tbl.get("asr_url").and_then(toml::Value::as_str)
+                        && !u.trim().is_empty()
+                    {
+                        *asr = Some(u.trim().to_string());
+                    }
+                    for (_, child) in tbl {
+                        scan_toml_speech(child, tts_p, asr);
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    for item in arr {
+                        scan_toml_speech(item, tts_p, asr);
+                    }
+                }
+            }
+            scan_toml_speech(&val, &mut tts_primary, &mut asr_url);
+            if tts_primary.is_some() || asr_url.is_some() {
+                return Some(YunxiSpeechConfig {
+                    tts_primary_url: tts_primary
+                        .unwrap_or_else(|| "http://127.0.0.1:6130/v1/tts".into()),
+                    tts_fallback_url: "http://127.0.0.1:6120/v1/tts".into(),
+                    asr_url: asr_url.unwrap_or_else(|| "http://127.0.0.1:6120/v1/asr".into()),
+                    sing_url: "http://127.0.0.1:6121/v1/sing".into(),
+                    source: format!("file:{filename}"),
+                });
+            }
+        }
+    }
+    None
 }
 
 fn load_tts_config() -> Option<TtsEndpointConfig> {
@@ -589,6 +716,33 @@ impl MediaStore {
     }
 
     pub fn save_jpeg(&self, prefix: &str, now_ms: i64, bytes: &[u8]) -> Result<String, String> {
+        self.save_with_ext(prefix, now_ms, "jpg", bytes)
+    }
+
+    pub fn save_audio(
+        &self,
+        prefix: &str,
+        now_ms: i64,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<String, String> {
+        let safe_ext = match ext.to_ascii_lowercase().as_str() {
+            "wav" => "wav",
+            "m4a" => "m4a",
+            "mp3" => "mp3",
+            "ogg" => "ogg",
+            _ => "wav",
+        };
+        self.save_with_ext(prefix, now_ms, safe_ext, bytes)
+    }
+
+    fn save_with_ext(
+        &self,
+        prefix: &str,
+        now_ms: i64,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建媒体目录失败: {e}"))?;
         let safe_prefix: String = prefix
             .chars()
@@ -596,14 +750,31 @@ impl MediaStore {
             .take(16)
             .collect();
         let filename = format!(
-            "{}-{now_ms}-{}.jpg",
-            if safe_prefix.is_empty() { "img" } else { &safe_prefix },
+            "{}-{now_ms}-{}.{ext}",
+            if safe_prefix.is_empty() { "media" } else { &safe_prefix },
             bytes.len()
         );
         let path = self.dir.join(&filename);
-        std::fs::write(&path, bytes).map_err(|e| format!("写入图片失败: {e}"))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("写入媒体失败: {e}"))?;
         self.prune_old_files();
         Ok(filename)
+    }
+
+    pub fn mime_for_filename(filename: &str) -> &'static str {
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".wav") {
+            "audio/wav"
+        } else if lower.ends_with(".m4a") {
+            "audio/mp4"
+        } else if lower.ends_with(".mp3") {
+            "audio/mpeg"
+        } else if lower.ends_with(".ogg") {
+            "audio/ogg"
+        } else if lower.ends_with(".png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        }
     }
 
     /// 严格校验文件名防路径穿越，读取受管媒体文件字节。
@@ -725,6 +896,203 @@ pub async fn call_stt_api(
         .ok_or_else(|| "STT 返回文本为空".into())
 }
 
+/// 将 16 位单声道小端 PCM 封装为标准 44 字节 RIFF/WAVE（若输入已是 RIFF WAV 则直接解析时长并返回）。
+pub fn pcm16_mono_to_wav(raw: &[u8], fallback_sample_rate: u32) -> (Vec<u8>, u32) {
+    let rate = fallback_sample_rate.clamp(8_000, 48_000);
+    if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        let hdr_rate = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]).clamp(8_000, 48_000);
+        let channels = u16::from_le_bytes([raw[22], raw[23]]).max(1) as u64;
+        let bits = u16::from_le_bytes([raw[34], raw[35]]).max(8) as u64;
+        let bytes_per_sec = (hdr_rate as u64) * channels * (bits / 8);
+        let data_bytes = raw.len().saturating_sub(44) as u64;
+        let dur_ms = (data_bytes * 1000)
+            .checked_div(bytes_per_sec)
+            .map(|ms| ms.clamp(300, 180_000) as u32)
+            .unwrap_or(1500);
+        return (raw.to_vec(), dur_ms);
+    }
+
+    let data_len = raw.len() as u32;
+    let byte_rate = rate * 2;
+    let mut wav = Vec::with_capacity(44 + raw.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(raw);
+
+    let dur_ms = (((raw.len() as u64) * 1000) / (byte_rate as u64)).clamp(300, 180_000) as u32;
+    (wav, dur_ms)
+}
+
+/// 调用本地芸汐 TTS（优先 Seed-Audio `6130/v1/tts`，失败自动回退本地 ZipVoice `6120/v1/tts`），
+/// 返回标准 WAV 字节、精确时长（毫秒）与所用引擎标识。
+pub async fn call_yunxi_tts(
+    client: &reqwest::Client,
+    cfg: &YunxiSpeechConfig,
+    text: &str,
+    speed: f64,
+) -> Result<(Vec<u8>, u32, String), String> {
+    let trimmed: String = text.trim().chars().take(160).collect();
+    if trimmed.is_empty() {
+        return Err("语音正文为空".into());
+    }
+    let payload = json!({
+        "text": trimmed,
+        "sample_rate": 24000,
+        "speed": speed.clamp(0.80, 1.25),
+    });
+    let mut last_err = String::new();
+    for (engine, url, timeout_secs) in [
+        ("seed-audio", cfg.tts_primary_url.as_str(), 25u64),
+        ("zipvoice", cfg.tts_fallback_url.as_str(), 45u64),
+    ] {
+        let resp = match client
+            .post(url)
+            .timeout(Duration::from_secs(timeout_secs))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("{engine} 连接失败: {e}");
+                eprintln!("[yunxi-jarvis][tts] warn: engine={engine} url={url} err={e}");
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            last_err = format!("{engine} 返回 HTTP {status}: {}", err_txt.chars().take(120).collect::<String>());
+            eprintln!("[yunxi-jarvis][tts] warn: engine={engine} http={status}");
+            continue;
+        }
+        let sample_rate = resp
+            .headers()
+            .get("x-sample-rate")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(24_000);
+        let bytes = match resp.bytes().await {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                last_err = format!("{engine} 返回空音频");
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("{engine} 读取音频失败: {e}");
+                continue;
+            }
+        };
+        let (wav, dur_ms) = pcm16_mono_to_wav(&bytes, sample_rate);
+        return Ok((wav, dur_ms, engine.to_string()));
+    }
+    Err(if last_err.is_empty() {
+        "所有芸汐 TTS 引擎不可用".into()
+    } else {
+        last_err
+    })
+}
+
+/// 调用本地芸汐 SenseVoice ASR（`127.0.0.1:6120/v1/asr`，接收单声道 16 位 PCM WAV）。
+pub async fn call_yunxi_asr(
+    client: &reqwest::Client,
+    cfg: &YunxiSpeechConfig,
+    wav_bytes: &[u8],
+) -> Result<String, String> {
+    if wav_bytes.is_empty() {
+        return Err("空音频数据".into());
+    }
+    let resp = client
+        .post(&cfg.asr_url)
+        .header(reqwest::header::CONTENT_TYPE, "audio/wav")
+        .timeout(Duration::from_secs(25))
+        .body(wav_bytes.to_vec())
+        .send()
+        .await
+        .map_err(|e| format!("SenseVoice ASR 请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("SenseVoice ASR 返回 HTTP {status}: {body}"));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("SenseVoice ASR 响应解析失败: {e}"))?;
+    Ok(val
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+/// 调用本地芸汐 PSOLA 歌声合成服务（`127.0.0.1:6121/v1/sing`），返回完整 WAV 字节与时长。
+pub async fn call_yunxi_sing(
+    client: &reqwest::Client,
+    cfg: &YunxiSpeechConfig,
+    template: &str,
+    lyrics: &str,
+) -> Result<(Vec<u8>, u32, String), String> {
+    let tpl = match template.trim() {
+        "xiaoxingxing" | "liangzhilaohu" | "molihua" | "zichang-qingkuai" | "zichang-manban" => {
+            template.trim()
+        }
+        _ => "zichang-manban",
+    };
+    let clean_lyrics: String = lyrics
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(40)
+        .collect();
+    if clean_lyrics.is_empty() {
+        return Err("歌词不能为空".into());
+    }
+    let payload = json!({
+        "template": tpl,
+        "lyrics": clean_lyrics,
+    });
+    let resp = client
+        .post(&cfg.sing_url)
+        .timeout(Duration::from_secs(75))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("芸汐歌声合成请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_txt = resp.text().await.unwrap_or_default();
+        return Err(format!("芸汐歌声合成返回 HTTP {status}: {err_txt}"));
+    }
+    let sample_rate = resp
+        .headers()
+        .get("x-sample-rate")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(24_000);
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取歌声 WAV 失败: {e}"))?;
+    if bytes.is_empty() {
+        return Err("歌声服务返回空音频".into());
+    }
+    let (wav, dur_ms) = pcm16_mono_to_wav(&bytes, sample_rate);
+    Ok((wav, dur_ms, tpl.to_string()))
+}
+
 /// 调用 OpenAI Audio Speech 兼容 TTS 端点，返回音频字节与 Content-Type。
 pub async fn call_tts_api(
     client: &reqwest::Client,
@@ -819,6 +1187,21 @@ mod tests {
         assert_eq!(read_back, jpg);
         assert!(store.read_safe("../etc/passwd").is_err());
         assert!(store.read_safe("a/b.jpg").is_err());
+
+        // 验证纯 PCM -> WAV 封装、时长计算与安全音频存取
+        let raw_pcm = vec![0u8; 24_000 * 2 * 2]; // 24kHz mono 16-bit = 2 秒
+        let (wav, dur_ms) = pcm16_mono_to_wav(&raw_pcm, 24_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(dur_ms, 2_000);
+        let (wav2, dur2) = pcm16_mono_to_wav(&wav, 24_000);
+        assert_eq!(wav2.len(), wav.len());
+        assert_eq!(dur2, 2_000);
+
+        let audio_name = store.save_audio("voice", 12346, "wav", &wav).unwrap();
+        assert!(audio_name.ends_with(".wav"));
+        assert_eq!(MediaStore::mime_for_filename(&audio_name), "audio/wav");
+        assert_eq!(store.read_safe(&audio_name).unwrap(), wav);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

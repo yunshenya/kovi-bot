@@ -7,7 +7,7 @@
 
 use super::multimodal::VisionEndpointConfig;
 use super::persona::PersonaConfig;
-use super::tools::{ToolCallRequest, openai_tools_schema};
+use super::tools::{ToolAccessTier, ToolCallRequest, openai_tools_schema_for_tier};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -202,7 +202,9 @@ pub struct ReplyContext<'a> {
     pub persona: &'a PersonaConfig,
     pub prosody: ProsodyControl,
     pub include_world_brief: bool,
-    pub allow_tools: bool,
+    pub tool_tier: ToolAccessTier,
+    /// 可选的客观渠道能力事实（如当前私聊支持语音/清唱，或本轮收到的是语音转写），纯客观事实，非提示词规则。
+    pub channel_capability_fact: Option<&'a str>,
     /// 若群聊空气处于强克制态（双人互聊/已抢答/第三人称提及/份额节流/刚被冷落），非直呼复评直接静默。
     pub crowd_restraint_reason: Option<&'a str>,
     /// 本轮附带的图片 data URL（`data:image/jpeg;base64,...`），非空且配置了视觉模型时走多模态 `image_url` 协议。
@@ -335,6 +337,11 @@ pub async fn decide_jarvis_turn(
         if (ctx.include_world_brief || is_goal_due) && !ctx.world_brief.trim().is_empty() {
             fact_parts.push(format!("宿主机状态：{}", ctx.world_brief.trim()));
         }
+        if let Some(cap) = ctx.channel_capability_fact
+            && !cap.trim().is_empty()
+        {
+            fact_parts.push(cap.trim().to_string());
+        }
         if !fact_parts.is_empty() {
             messages.push(json!({
                 "role": "system",
@@ -440,13 +447,19 @@ pub async fn decide_jarvis_turn(
             }
         }
 
-        // 工具轮次保留充足 token 余量以防 thinking 模式截断原生 tool_calls JSON 参数；主动开口给够完整句余量
-        let effective_max_tokens = if ctx.allow_tools {
-            ctx.prosody.max_tokens.max(640)
-        } else if is_goal_due {
-            ctx.prosody.max_tokens.max(128)
+        // 针对思考模型（如 deepseek-v4-flash / deepseek-reasoner）避免 reasoning_content 吃光 max_tokens：
+        // - 无需调工具的普通对话/重采样轮次显式关闭 thinking（零思考开销、低延迟且 ProsodyNet 的 token 预算 100% 给正文）；
+        // - 允许工具调用的轮次保留充足预算（>= 768），防止思考挤爆 tool_calls JSON 或把正文截成空串。
+        let allow_tools_wire = ctx.tool_tier.allows_any() && !use_vision_wire;
+        let is_deepseek = model_name.to_ascii_lowercase().contains("deepseek")
+            || url.to_ascii_lowercase().contains("deepseek");
+        let disable_thinking = is_deepseek && !allow_tools_wire;
+        let effective_max_tokens = if allow_tools_wire {
+            ctx.prosody.max_tokens.max(768)
+        } else if disable_thinking {
+            ctx.prosody.max_tokens.max(240)
         } else {
-            ctx.prosody.max_tokens
+            ctx.prosody.max_tokens.max(512)
         };
         let mut body = json!({
             "model": model_name,
@@ -454,31 +467,141 @@ pub async fn decide_jarvis_turn(
             "max_tokens": effective_max_tokens,
             "temperature": ctx.prosody.temperature
         });
-        if ctx.allow_tools && !use_vision_wire {
-            body["tools"] = json!(openai_tools_schema());
-            body["tool_choice"] = json!("auto");
+        if disable_thinking {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
+        if allow_tools_wire {
+            let tools_schema = openai_tools_schema_for_tier(ctx.tool_tier);
+            if !tools_schema.is_empty() {
+                body["tools"] = json!(tools_schema);
+                body["tool_choice"] = json!("auto");
+            }
         }
 
-        let res = client
-            .post(url)
-            .bearer_auth(api_key)
-            .timeout(Duration::from_secs(timeout_secs))
-            .json(&body)
-            .send()
-            .await;
+        let mut last_fail_reason = String::new();
+        for attempt in 0..2 {
+            let req_body = if attempt == 0 {
+                body.clone()
+            } else {
+                // 线上首次因长度截断/空正文/临时波动失败时，自动放大预算并关闭思考重试 1 次，
+                // 避免在 Live 模式下静默落入离线兜底「嗯，听到了。」
+                let mut retry_body = body.clone();
+                retry_body["max_tokens"] = json!(1024);
+                if is_deepseek {
+                    retry_body["thinking"] = json!({ "type": "disabled" });
+                }
+                retry_body
+            };
+            let res = client
+                .post(url)
+                .bearer_auth(api_key)
+                .timeout(Duration::from_secs(timeout_secs))
+                .json(&req_body)
+                .send()
+                .await;
 
-        if let Ok(resp) = res
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-            && let Some(msg) = val.pointer("/choices/0/message")
-            && let Some(outcome) = parse_native_openai_message(msg, ctx.space_id, ctx.allow_tools)
-        {
-            return outcome;
+            match res {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(val) => {
+                        let finish_reason = val
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let reasoning_tokens = val
+                            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if let Some(msg) = val.pointer("/choices/0/message")
+                            && let Some(outcome) =
+                                parse_native_openai_message(msg, ctx.space_id, allow_tools_wire)
+                        {
+                            // 若首次因 max_tokens 被截断成半截字（finish_reason=="length"）且仍是文本回复，再重试 1 次拿完整句
+                            if attempt == 0
+                                && finish_reason == "length"
+                                && matches!(outcome, LlmTurnOutcome::Final(_))
+                            {
+                                eprintln!(
+                                    "[yunxi-jarvis][llm] warn: model={model_name} effective_max_tokens={effective_max_tokens} reasoning_tokens={reasoning_tokens} length_truncated, retrying"
+                                );
+                                last_fail_reason = format!(
+                                    "length_truncated(reasoning_tokens={reasoning_tokens})"
+                                );
+                                continue;
+                            }
+                            return outcome;
+                        }
+                        last_fail_reason = format!(
+                            "empty_content(finish={finish_reason}, reasoning_tokens={reasoning_tokens})"
+                        );
+                        eprintln!(
+                            "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} finish={finish_reason} reasoning_tokens={reasoning_tokens} empty_or_unparsed"
+                        );
+                    }
+                    Err(e) => {
+                        last_fail_reason = format!("json_decode:{e}");
+                        eprintln!(
+                            "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} json_decode_err={e}"
+                        );
+                    }
+                },
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    let snippet: String = err_body.chars().take(180).collect();
+                    last_fail_reason = format!("http_{status}:{snippet}");
+                    eprintln!(
+                        "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} http={status} body={snippet}"
+                    );
+                    if status.as_u16() == 400 && is_deepseek && attempt == 0 {
+                        // 某些代理网关若不识别 thinking 字段，重试时去掉该字段
+                        body.as_object_mut().map(|m| m.remove("thinking"));
+                    }
+                }
+                Err(e) => {
+                    last_fail_reason = format!("transport:{e}");
+                    eprintln!(
+                        "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} transport_err={e}"
+                    );
+                }
+            }
         }
+        eprintln!(
+            "[yunxi-jarvis][llm] error: model={model_name} room={} reason={last_fail_reason} (falling back without fake '嗯，听到了。')",
+            ctx.space_id.0
+        );
+        if let Some(last_round) = prior_rounds.last() {
+            let summary = last_round
+                .invocations
+                .iter()
+                .map(|(_, out)| out.lines().next().unwrap_or("已处理"))
+                .collect::<Vec<_>>()
+                .join("；");
+            return LlmTurnOutcome::Final(SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Say {
+                        space_id: ctx.space_id.clone(),
+                        text: summary,
+                        reply_to: None,
+                    },
+                },
+                extra_bubbles: vec![],
+                rationale: format!("工具回执直出（上游异常：{last_fail_reason}）"),
+            });
+        }
+        // Live 模式上游确实不可用时绝不静默伪装成「嗯，听到了。」，转静默并记录诊断原因
+        return LlmTurnOutcome::Final(SocialReplyPlan {
+            proposal: ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Silent,
+            },
+            extra_bubbles: vec![],
+            rationale: format!("Live LLM 上游异常暂不发言（{last_fail_reason}）"),
+        });
     }
 
     // 离线无 Key 确定性兜底（仅用于断网单元测试）
-    if ctx.allow_tools && prior_rounds.is_empty() {
+    if ctx.tool_tier.allows_owner_tools() && prior_rounds.is_empty() {
         let offline_calls = infer_offline_tool_calls(ctx.user_or_event_text);
         if !offline_calls.is_empty() {
             return LlmTurnOutcome::CallTools {

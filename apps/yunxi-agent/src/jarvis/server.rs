@@ -51,7 +51,8 @@ use super::llm::{
 use super::multimodal::{
     CameraLiveState, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MediaAttachment, MediaStore,
     MultimodalConfig, analyze_and_normalize_image, audio_to_actor_signal, call_stt_api,
-    call_tts_api, decode_base64_media, vision_to_actor_signal,
+    call_tts_api, call_yunxi_asr, call_yunxi_sing, call_yunxi_tts, decode_base64_media,
+    vision_to_actor_signal,
 };
 use super::persona::PersonaConfig;
 use super::sensors::{
@@ -59,10 +60,11 @@ use super::sensors::{
     WorldSignal, collect_host_metrics, encode_world_observation, probe_urls_with_diff,
 };
 use super::tools::{
-    ApprovalStore, NoteStore, Tainted, ToolCallRequest, ToolExecutionRecord, builtin_tool_specs,
-    is_high_consequence_tool, is_untrusted_output_tool, requires_approval_when_tainted,
-    run_approved_restart_service, run_check_url, run_inspect_service, run_web_search,
-    truncate_chars, validate_public_http_url, validate_systemd_unit,
+    ApprovalStore, NoteStore, Tainted, ToolAccessTier, ToolCallRequest, ToolExecutionRecord,
+    builtin_tool_specs, is_high_consequence_tool, is_untrusted_output_tool,
+    is_voice_expression_tool, requires_approval_when_tainted, run_approved_restart_service,
+    run_check_url, run_inspect_service, run_web_search, truncate_chars, validate_public_http_url,
+    validate_systemd_unit,
 };
 use super::ui::JARVIS_INDEX_HTML;
 
@@ -145,6 +147,15 @@ struct SseEventPayload {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SentVoiceBubble {
+    kind: String,
+    text: String,
+    media_url: String,
+    mime_type: String,
+    audio_duration_ms: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct SseWireEvent {
     #[serde(flatten)]
     base: SseEventPayload,
@@ -154,6 +165,12 @@ struct SseWireEvent {
     status_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     has_more: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
 }
 
 /// 将连续自我状态（MoodKind + 精力 + TD-Critic 神经情感效价/唤醒度）映射为自然中文心境标签与短状态语。
@@ -250,6 +267,10 @@ pub struct JarvisInner {
     pub room_cancel_seq: BTreeMap<String, u64>,
     /// 最近一轮同步结算产出的追加气泡（供 `settle=true` 调用方一次取回完整多气泡）。
     pub last_extra_bubbles: BTreeMap<String, Vec<String>>,
+    /// 标记对应房间最新一条输入来自真实语音消息（供上下文客观标注）。
+    pub pending_room_voice_input: BTreeMap<String, bool>,
+    /// 最近一轮产出的真实语音/清唱气泡（供 `settle=true` 同步回执及重复文本去重使用）。
+    pub last_voice_bubbles: BTreeMap<String, Vec<SentVoiceBubble>>,
 }
 
 impl JarvisInner {
@@ -648,6 +669,8 @@ impl JarvisAppState {
             recent_identity_probes: BTreeMap::new(),
             room_cancel_seq: BTreeMap::new(),
             last_extra_bubbles: BTreeMap::new(),
+            pending_room_voice_input: BTreeMap::new(),
+            last_voice_bubbles: BTreeMap::new(),
         };
 
         // 注册开箱即用的 3 个房间：30人大群大厅、技术闲聊群、主人私聊
@@ -719,7 +742,8 @@ impl JarvisAppState {
         call: &ToolCallRequest,
         room_id: &str,
     ) -> ToolExecutionRecord {
-        self.execute_tool_call_with_taint(call, room_id, &[]).await
+        self.execute_tool_call_with_taint(call, room_id, &[], true)
+            .await
     }
 
     pub async fn execute_tool_call_with_taint(
@@ -727,11 +751,29 @@ impl JarvisAppState {
         call: &ToolCallRequest,
         room_id: &str,
         tainted_sources: &[String],
+        allow_owner_tools: bool,
     ) -> ToolExecutionRecord {
         let started = std::time::Instant::now();
         let now_ms = now_epoch_ms();
         let tool = call.tool.trim().to_string();
         let args_summary = truncate_chars(&call.args.to_string(), 140);
+
+        // Layer 0 严格权限隔离：非主人房间仅允许执行安全语音表达工具（send_voice_message / sing_song），
+        // 严禁接触宿主机体检、服务日志/重启、主人工作笔记、定时提醒或公网抓取工具。
+        if !allow_owner_tools && !is_voice_expression_tool(&tool) {
+            let rec = ToolExecutionRecord {
+                id: format!("tool-{now_ms}"),
+                at_ms: now_ms,
+                tool,
+                args_summary,
+                status: "error".into(),
+                output_summary: "Layer 0 权限隔离：当前房间无权执行主人宿主机或管理工具".into(),
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            let mut guard = self.inner.lock().await;
+            guard.record_tool_exec(rec.clone());
+            return rec;
+        }
 
         // CaMeL (2503.18813) 污点流硬防线：若本轮上下文已摄入外部网页/日志等不可信数据，
         // 任何具有状态变更/外部副作用的工具调用（即便是常规低危写工具）均强制拦截转主人审批！
@@ -1103,6 +1145,220 @@ impl JarvisAppState {
                 let guard = self.inner.lock().await;
                 ("ok", guard.notes.format_summary())
             }
+            "send_voice_message" => {
+                let raw_text = call
+                    .args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let (spoken_text, default_speed, m_label, m_note) = {
+                    let guard = self.inner.lock().await;
+                    let gate = guard.neural_suite.naturalness.gate_and_denoise(raw_text);
+                    let cleaned = gate.output.trim().chars().take(140).collect::<String>();
+                    let arousal = guard.neural_suite.critic.affect.arousal;
+                    let spd = (0.96 + arousal * 0.14).clamp(0.90, 1.15);
+                    let (ml, mn, _, _, _) = guard.live_mood_snapshot(now_ms);
+                    (cleaned, spd, ml, mn)
+                };
+                let speed = call
+                    .args
+                    .get("speed")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(default_speed)
+                    .clamp(0.85, 1.20);
+                if spoken_text.is_empty() {
+                    ("error", "语音正文为空，未发送".into())
+                } else if yunxi_runtime::continuous::detects_ai_self_disclosure(&spoken_text) {
+                    ("error", "语音文本触发出戏自曝拦截，未发送".into())
+                } else {
+                    let synth: Result<(Vec<u8>, u32, &str, &str, String), String> =
+                        if let Some(ref ycfg) = self.multimodal_cfg.yunxi_speech {
+                            call_yunxi_tts(&self.http_client, ycfg, &spoken_text, speed)
+                                .await
+                                .map(|(wav, dur, eng)| (wav, dur, "wav", "audio/wav", eng))
+                        } else if let Some(ref tcfg) = self.multimodal_cfg.tts {
+                            call_tts_api(&self.http_client, tcfg, &spoken_text, speed)
+                                .await
+                                .map(|(bytes, ct)| {
+                                    let ext = if ct.contains("wav") { "wav" } else { "mp3" };
+                                    let est_ms =
+                                        (spoken_text.chars().count() as u32 * 240).clamp(1200, 30_000);
+                                    (bytes, est_ms, ext, if ext == "wav" { "audio/wav" } else { "audio/mpeg" }, tcfg.model_name.clone())
+                                })
+                        } else {
+                            Err("当前未启用后端语音合成服务".into())
+                        };
+                    match synth {
+                        Ok((audio_bytes, dur_ms, ext, mime, engine)) => {
+                            match self.media_store.save_audio("voice", now_ms, ext, &audio_bytes) {
+                                Ok(filename) => {
+                                    let media_url = format!("/api/jarvis/media/{filename}");
+                                    let bubble = SentVoiceBubble {
+                                        kind: "tts".into(),
+                                        text: spoken_text.clone(),
+                                        media_url: media_url.clone(),
+                                        mime_type: mime.into(),
+                                        audio_duration_ms: dur_ms,
+                                    };
+                                    {
+                                        let mut guard = self.inner.lock().await;
+                                        guard.record_room_message(ChatRecord {
+                                            at_ms: now_ms,
+                                            room_id: room_id.to_string(),
+                                            role: "yunxi".into(),
+                                            sender_name: "芸汐".into(),
+                                            layer: Some("Layer2Voice".into()),
+                                            text: spoken_text.clone(),
+                                            attachments: vec![MediaAttachment {
+                                                kind: "audio".into(),
+                                                media_url: Some(media_url.clone()),
+                                                mime_type: mime.into(),
+                                                summary: format!(
+                                                    "🎙️ 语音 {:.1}s（{engine}）",
+                                                    dur_ms as f64 / 1000.0
+                                                ),
+                                                width: None,
+                                                height: None,
+                                            }],
+                                        });
+                                        guard
+                                            .last_voice_bubbles
+                                            .entry(room_id.to_string())
+                                            .or_default()
+                                            .push(bubble);
+                                    }
+                                    self.emit_sse_voice(
+                                        SseEventPayload {
+                                            kind: "voice".into(),
+                                            room_id: room_id.to_string(),
+                                            sender_name: "芸汐".into(),
+                                            layer: "Layer2Voice".into(),
+                                            signal_kind: "tts".into(),
+                                            text: spoken_text.clone(),
+                                            at_ms: now_ms,
+                                        },
+                                        Some(m_label),
+                                        Some(m_note),
+                                        media_url,
+                                        dur_ms,
+                                        mime.into(),
+                                    );
+                                    (
+                                        "ok",
+                                        format!(
+                                            "已成功发送真实语音消息（引擎={engine}，时长 {:.1}秒），念出内容：{spoken_text}",
+                                            dur_ms as f64 / 1000.0
+                                        ),
+                                    )
+                                }
+                                Err(e) => ("error", format!("语音落盘失败: {e}")),
+                            }
+                        }
+                        Err(e) => ("error", format!("语音合成失败: {e}")),
+                    }
+                }
+            }
+            "sing_song" => {
+                let template = call
+                    .args
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .unwrap_or("zichang-manban");
+                let raw_lyrics = call
+                    .args
+                    .get("lyrics")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let (clean_lyrics, m_label, m_note) = {
+                    let guard = self.inner.lock().await;
+                    let gate = guard.neural_suite.naturalness.gate_and_denoise(raw_lyrics);
+                    let cleaned = gate
+                        .output
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?'))
+                        .take(40)
+                        .collect::<String>();
+                    let (ml, mn, _, _, _) = guard.live_mood_snapshot(now_ms);
+                    (cleaned, ml, mn)
+                };
+                if clean_lyrics.is_empty() {
+                    ("error", "歌词为空，未合成歌声".into())
+                } else if let Some(ref ycfg) = self.multimodal_cfg.yunxi_speech {
+                    match call_yunxi_sing(&self.http_client, ycfg, template, &clean_lyrics).await {
+                        Ok((wav_bytes, dur_ms, used_tpl)) => {
+                            match self.media_store.save_audio("sing", now_ms, "wav", &wav_bytes) {
+                                Ok(filename) => {
+                                    let media_url = format!("/api/jarvis/media/{filename}");
+                                    let caption = format!("🎵 {clean_lyrics}");
+                                    let bubble = SentVoiceBubble {
+                                        kind: "singing".into(),
+                                        text: caption.clone(),
+                                        media_url: media_url.clone(),
+                                        mime_type: "audio/wav".into(),
+                                        audio_duration_ms: dur_ms,
+                                    };
+                                    {
+                                        let mut guard = self.inner.lock().await;
+                                        guard.record_room_message(ChatRecord {
+                                            at_ms: now_ms,
+                                            room_id: room_id.to_string(),
+                                            role: "yunxi".into(),
+                                            sender_name: "芸汐".into(),
+                                            layer: Some("Layer2Sing".into()),
+                                            text: caption.clone(),
+                                            attachments: vec![MediaAttachment {
+                                                kind: "audio".into(),
+                                                media_url: Some(media_url.clone()),
+                                                mime_type: "audio/wav".into(),
+                                                summary: format!(
+                                                    "🎵 清唱语音 {:.1}s（模板 {used_tpl}）",
+                                                    dur_ms as f64 / 1000.0
+                                                ),
+                                                width: None,
+                                                height: None,
+                                            }],
+                                        });
+                                        guard
+                                            .last_voice_bubbles
+                                            .entry(room_id.to_string())
+                                            .or_default()
+                                            .push(bubble);
+                                    }
+                                    self.emit_sse_voice(
+                                        SseEventPayload {
+                                            kind: "voice".into(),
+                                            room_id: room_id.to_string(),
+                                            sender_name: "芸汐".into(),
+                                            layer: "Layer2Sing".into(),
+                                            signal_kind: "singing".into(),
+                                            text: caption.clone(),
+                                            at_ms: now_ms,
+                                        },
+                                        Some(m_label),
+                                        Some(m_note),
+                                        media_url,
+                                        dur_ms,
+                                        "audio/wav".into(),
+                                    );
+                                    (
+                                        "ok",
+                                        format!(
+                                            "已成功发送清唱语音（模板={used_tpl}，时长 {:.1}秒），歌词：{clean_lyrics}",
+                                            dur_ms as f64 / 1000.0
+                                        ),
+                                    )
+                                }
+                                Err(e) => ("error", format!("歌声落盘失败: {e}")),
+                            }
+                        }
+                        Err(e) => ("error", format!("歌声合成失败: {e}")),
+                    }
+                } else {
+                    ("error", "当前未启用本地清唱服务".into())
+                }
+            }
             other => ("error", format!("未知内置工具 `{other}`")),
         };
 
@@ -1160,6 +1416,32 @@ impl JarvisAppState {
             mood,
             status_note,
             has_more,
+            media_url: None,
+            audio_duration_ms: None,
+            mime_type: None,
+        };
+        if let Ok(text) = serde_json::to_string(&wire) {
+            let _ = self.sse_tx.send(text);
+        }
+    }
+
+    fn emit_sse_voice(
+        &self,
+        base: SseEventPayload,
+        mood: Option<String>,
+        status_note: Option<String>,
+        media_url: String,
+        audio_duration_ms: u32,
+        mime_type: String,
+    ) {
+        let wire = SseWireEvent {
+            base,
+            mood,
+            status_note,
+            has_more: Some(false),
+            media_url: Some(media_url),
+            audio_duration_ms: Some(audio_duration_ms),
+            mime_type: Some(mime_type),
         };
         if let Ok(text) = serde_json::to_string(&wire) {
             let _ = self.sse_tx.send(text);
@@ -1386,12 +1668,41 @@ impl JarvisAppState {
                 let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(now_ms);
                 (owner_turn, cancel_seq, m_label, m_note)
             };
-            let allow_tools = is_owner_turn
+            let allow_owner_tools = is_owner_turn
                 && (space_kind == SpaceKind::DirectMessage
                     || matches!(
                         prep.trigger,
                         TriggerReason::Reflex(_) | TriggerReason::GoalDue(_)
                     ));
+            let voice_enabled = self.multimodal_cfg.has_voice_output()
+                && space_kind == SpaceKind::DirectMessage;
+            let tool_tier = if allow_owner_tools {
+                ToolAccessTier::FullOwner { voice_enabled }
+            } else if voice_enabled {
+                ToolAccessTier::VoiceOnly
+            } else {
+                ToolAccessTier::None
+            };
+            let input_was_voice = {
+                let mut guard = self.inner.lock().await;
+                guard.last_voice_bubbles.remove(&room_id_str);
+                guard
+                    .pending_room_voice_input
+                    .remove(&room_id_str)
+                    .unwrap_or(false)
+            };
+            let channel_capability_fact: Option<String> = match (voice_enabled, input_was_voice) {
+                (true, true) => Some(
+                    "当前私聊支持发语音消息和清唱语音（工具 send_voice_message / sing_song）；对方刚发来的是一条语音消息（已转成文字）。"
+                        .into(),
+                ),
+                (true, false) => Some(
+                    "当前私聊支持发语音消息和清唱语音（工具 send_voice_message / sing_song）。"
+                        .into(),
+                ),
+                (false, true) => Some("对方刚发来的是一条语音消息（已转成文字）。".into()),
+                (false, false) => None,
+            };
             // 进入 Layer 2 思考前先发实时 thinking 信令，让客户端（如云深 App）立刻展示自然「正在输入…」
             self.emit_sse_rich(
                 SseEventPayload {
@@ -1461,7 +1772,7 @@ impl JarvisAppState {
                     .bi_router
                     .route(&ctx16, latest_text, &descs);
                 guard.last_open_route = Some(open_pred.clone());
-                let pred = if allow_tools {
+                let pred = if allow_owner_tools {
                     let p = guard.neural_suite.tool_router.predict(&ctx16, latest_text);
                     guard.last_route_prediction = Some(p.clone());
                     Some(p)
@@ -1592,7 +1903,7 @@ impl JarvisAppState {
             }
 
             // 神经工具路由网高置信度只读预取：仅在允许工具调用（主人通道）时预取只读体检/日志/笔记查询，省掉一轮 LLM 往返！
-            let prefetch_tool: Option<(String, Value)> = if allow_tools && self.llm_cfg.is_live_enabled() {
+            let prefetch_tool: Option<(String, Value)> = if allow_owner_tools && self.llm_cfg.is_live_enabled() {
                 if let Some(ref pred) = route_pred
                     && pred.allow_speculative_prefetch
                     && let Some(ref tool_name) = pred.tool_name
@@ -1624,7 +1935,12 @@ impl JarvisAppState {
                     args,
                 };
                 let rec = self
-                    .execute_tool_call_with_taint(&pre_call, &room_id_str, &tainted_sources)
+                    .execute_tool_call_with_taint(
+                        &pre_call,
+                        &room_id_str,
+                        &tainted_sources,
+                        allow_owner_tools,
+                    )
                     .await;
                 executed_tool_names.push(rec.tool.clone());
                 let prompt_output = if is_untrusted_output_tool(&rec.tool) {
@@ -1687,7 +2003,8 @@ impl JarvisAppState {
                         persona: &persona_snapshot,
                         prosody,
                         include_world_brief,
-                        allow_tools,
+                        tool_tier,
+                        channel_capability_fact: channel_capability_fact.as_deref(),
                         crowd_restraint_reason,
                         image_data_urls: &turn_images,
                         vision_cfg: self.multimodal_cfg.vision.as_ref(),
@@ -1712,6 +2029,7 @@ impl JarvisAppState {
                                     &inv.request,
                                     &room_id_str,
                                     &tainted_sources,
+                                    allow_owner_tools,
                                 )
                                 .await;
                             executed_tool_names.push(rec.tool.clone());
@@ -1739,7 +2057,7 @@ impl JarvisAppState {
             }
 
             // 把本轮真实工具选择反哺进双塔开放路由与固定路由自蒸馏缓冲（供睡眠期进化）
-            if allow_tools {
+            if allow_owner_tools {
                 let mut guard = self.inner.lock().await;
                 let primary_tool = executed_tool_names.first().map(String::as_str);
                 guard.neural_suite.tool_router.record_distill_sample(
@@ -1787,7 +2105,8 @@ impl JarvisAppState {
                         persona: &persona_snapshot,
                         prosody: final_prosody,
                         include_world_brief,
-                        allow_tools: false,
+                        tool_tier: ToolAccessTier::None,
+                        channel_capability_fact: channel_capability_fact.as_deref(),
                         crowd_restraint_reason,
                         image_data_urls: &turn_images,
                         vision_cfg: self.multimodal_cfg.vision.as_ref(),
@@ -1812,7 +2131,8 @@ impl JarvisAppState {
                             persona: &persona_snapshot,
                             prosody: final_prosody,
                             include_world_brief,
-                            allow_tools: false,
+                            tool_tier: ToolAccessTier::None,
+                            channel_capability_fact: channel_capability_fact.as_deref(),
                             crowd_restraint_reason,
                             image_data_urls: &turn_images,
                             vision_cfg: self.multimodal_cfg.vision.as_ref(),
@@ -1850,7 +2170,7 @@ impl JarvisAppState {
                     );
                     let mut p = final_prosody;
                     p.temperature = 0.95;
-                    p.max_tokens = p.max_tokens.min(72);
+                    p.max_tokens = p.max_tokens.max(240);
                     (guard.neural_suite.critic.affect.arousal, p)
                 };
                 resample_prosody.speak_willingness = 1.0;
@@ -1873,7 +2193,8 @@ impl JarvisAppState {
                             persona: &persona_snapshot,
                             prosody: resample_prosody,
                             include_world_brief: false,
-                            allow_tools: false,
+                            tool_tier: ToolAccessTier::None,
+                            channel_capability_fact: None,
                             crowd_restraint_reason: None,
                             image_data_urls: &[],
                             vision_cfg: None,
@@ -1983,7 +2304,7 @@ impl JarvisAppState {
                 {
                     let mut retry_prosody = final_prosody;
                     retry_prosody.temperature = 0.88;
-                    retry_prosody.max_tokens = 100;
+                    retry_prosody.max_tokens = 240;
                     retry_prosody.speak_willingness = 1.0;
                     let retry_plan = super::llm::generate_jarvis_reply(
                         &self.http_client,
@@ -2000,7 +2321,8 @@ impl JarvisAppState {
                             persona: &persona_snapshot,
                             prosody: retry_prosody,
                             include_world_brief: false,
-                            allow_tools: false,
+                            tool_tier: ToolAccessTier::None,
+                            channel_capability_fact: None,
                             crowd_restraint_reason: None,
                             image_data_urls: &[],
                             vision_cfg: None,
@@ -2038,6 +2360,38 @@ impl JarvisAppState {
                     },
                     None => ExternalAction::Silent,
                 };
+            }
+
+            // 若本轮已通过 send_voice_message / sing_song 发出真实语音，且大模型终结轮又复读了同一句或工具回执文本，
+            // 自动静默掉重复文字气泡，避免语音气泡下面再贴一模一样的重复字。
+            if let ExternalAction::Say { ref text, .. } = plan.proposal.external {
+                let sent_voices: Vec<SentVoiceBubble> = {
+                    let guard = self.inner.lock().await;
+                    guard
+                        .last_voice_bubbles
+                        .get(&room_id_str)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                if !sent_voices.is_empty() {
+                    let norm = |s: &str| -> String {
+                        s.chars()
+                            .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '？' | '～' | '~' | ',' | '.' | '!' | '?' | '🎵'))
+                            .collect()
+                    };
+                    let tn = norm(text);
+                    let is_dup = tn.is_empty()
+                        || text.starts_with("已成功发送真实语音")
+                        || text.starts_with("已成功发送清唱语音")
+                        || sent_voices.iter().any(|vb| {
+                            let vn = norm(&vb.text);
+                            !vn.is_empty() && (tn == vn || tn.contains(&vn) || vn.contains(&tn))
+                        });
+                    if is_dup {
+                        plan.proposal.external = ExternalAction::Silent;
+                        plan.extra_bubbles.clear();
+                    }
+                }
             }
 
             // 若客户端在思考期间主动调用了 `/rooms/{id}/cancel`，静默放弃本轮提交并清除输入态。
@@ -2142,11 +2496,13 @@ impl JarvisAppState {
                 if !stale_dropped
                     && matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
                 {
+                    let guard = self.inner.lock().await;
                     for b in plan.extra_bubbles {
-                        let clean = yunxi_runtime::continuous::strip_markdown_scaffolding(&b);
-                        let (clean_stage, _) =
-                            yunxi_runtime::continuous::strip_roleplay_stage_directions(&clean);
-                        let final_b = clean_stage.trim().to_string();
+                        if yunxi_runtime::continuous::detects_ai_self_disclosure(&b) {
+                            continue;
+                        }
+                        let gate = guard.neural_suite.naturalness.gate_and_denoise(&b);
+                        let final_b = gate.output.trim().to_string();
                         if !final_b.is_empty() {
                             clean_room_extras.push(final_b.clone());
                             extra_bubbles_to_emit.push((
@@ -2467,7 +2823,7 @@ impl JarvisAppState {
             Vec::new()
         };
 
-        let (reply, bubbles, reaction, atmosphere, last_brain, mood_label, status_note) = {
+        let (reply, bubbles, voice_bubbles, reaction, atmosphere, last_brain, mood_label, status_note) = {
             let mut guard = self.inner.lock().await;
             let eval_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
             let atmo = guard.room_atmosphere(&inbound.room_id, eval_ms);
@@ -2483,6 +2839,10 @@ impl JarvisAppState {
                 .last_extra_bubbles
                 .remove(&inbound.room_id)
                 .unwrap_or_default();
+            let voices = guard
+                .last_voice_bubbles
+                .remove(&inbound.room_id)
+                .unwrap_or_default();
             let mut bubbles = Vec::new();
             if let Some(ref first) = reply {
                 bubbles.push(first.clone());
@@ -2494,7 +2854,7 @@ impl JarvisAppState {
                     ExternalAction::React { detail, .. } => Some(detail.clone()),
                     _ => None,
                 });
-            (reply, bubbles, react, atmo, brain, m_label, m_note)
+            (reply, bubbles, voices, react, atmo, brain, m_label, m_note)
         };
 
         json!({
@@ -2503,8 +2863,9 @@ impl JarvisAppState {
             "room_id": inbound.room_id,
             "reply": reply,
             "bubbles": bubbles,
+            "voice_bubbles": voice_bubbles,
             "reaction": reaction,
-            "stayed_silent": reply.is_none() && reaction.is_none(),
+            "stayed_silent": reply.is_none() && reaction.is_none() && voice_bubbles.is_empty(),
             "mood_label": mood_label,
             "status_note": status_note,
             "atmosphere": atmosphere,
@@ -3927,13 +4288,17 @@ async fn api_room_message(
 #[derive(Deserialize)]
 struct MultimodalAudioRequest {
     room_id: Option<String>,
+    sender_id: Option<String>,
     sender_name: Option<String>,
     role: Option<String>,
+    platform: Option<String>,
     audio_base64: Option<String>,
     mime_type: Option<String>,
-    /// 浏览器 Web Speech API 实时转写文本（当未配置外部 Whisper API 时无缝使用）。
+    /// 浏览器 Web Speech API 实时转写文本（当未配置后端 ASR 时无缝使用）。
     transcript: Option<String>,
     rms_energy: Option<f64>,
+    /// `Some(false)`：真实挂钟异步入队由 SSE 推送；默认/true：同步结算返回。
+    settle: Option<bool>,
 }
 
 async fn api_multimodal_audio(
@@ -3950,8 +4315,16 @@ async fn api_multimodal_audio(
         .sender_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "主人".into());
+    let sender_id = req
+        .sender_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("voice:{sender_name}"));
+    let platform_tag = req
+        .platform
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "voice".into());
     let role = req.role.unwrap_or_else(|| "owner".into());
-    let mime = req.mime_type.unwrap_or_else(|| "audio/webm".into());
+    let mime = req.mime_type.unwrap_or_else(|| "audio/wav".into());
     let rms = req.rms_energy.unwrap_or(0.65).clamp(0.05, 1.0);
 
     let mut stt_source = "browser_transcript".to_string();
@@ -3961,13 +4334,43 @@ async fn api_multimodal_audio(
         .trim()
         .to_string();
 
-    // 若上传了原始音频且配置了云端/本地 Whisper 兼容 STT，优先使用后端高精度识别
+    // 若上传了原始音频，优先走本地 SenseVoice ASR（6120）或配置的 Whisper STT
     if let Some(ref b64) = req.audio_base64
         && !b64.trim().is_empty()
     {
         let raw_audio =
             decode_base64_media(b64, MAX_AUDIO_BYTES).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if let Some(ref stt_cfg) = state.multimodal_cfg.stt {
+        if let Some(ref ycfg) = state.multimodal_cfg.yunxi_speech {
+            match call_yunxi_asr(&state.http_client, ycfg, &raw_audio).await {
+                Ok(t) => {
+                    transcript = t;
+                    stt_source = "sensevoice:local".into();
+                }
+                Err(e) if transcript.is_empty() => {
+                    eprintln!("[yunxi-jarvis][asr] warn: room={room_id} err={e}");
+                    if let Some(ref stt_cfg) = state.multimodal_cfg.stt {
+                        match call_stt_api(&state.http_client, stt_cfg, &raw_audio, &mime).await {
+                            Ok(t) => {
+                                transcript = t;
+                                stt_source = format!("api:{}", stt_cfg.model_name);
+                            }
+                            Err(e2) => {
+                                return Ok(Json(json!({
+                                    "ok": false,
+                                    "error": format!("STT 识别失败: {e}; {e2}"),
+                                })));
+                            }
+                        }
+                    } else {
+                        return Ok(Json(json!({
+                            "ok": false,
+                            "error": format!("SenseVoice ASR 识别失败: {e}"),
+                        })));
+                    }
+                }
+                Err(_) => {}
+            }
+        } else if let Some(ref stt_cfg) = state.multimodal_cfg.stt {
             match call_stt_api(&state.http_client, stt_cfg, &raw_audio, &mime).await {
                 Ok(t) => {
                     transcript = t;
@@ -3985,7 +4388,13 @@ async fn api_multimodal_audio(
     }
 
     if transcript.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Ok(Json(json!({
+            "ok": true,
+            "empty_speech": true,
+            "transcript": "",
+            "stt_source": stt_source,
+            "room_id": room_id,
+        })));
     }
 
     let now_ms = now_epoch_ms();
@@ -4004,6 +4413,9 @@ async fn api_multimodal_audio(
         guard.last_set_attention = Some(sa);
         // 用大脑情感唤醒度动态映射自然语速（0.92..1.18）
         let rate = (0.94 + guard.neural_suite.critic.affect.arousal * 0.22).clamp(0.90, 1.20);
+        guard
+            .pending_room_voice_input
+            .insert(room_id.clone(), true);
         guard
             .pending_room_attachments
             .entry(room_id.clone())
@@ -4030,13 +4442,13 @@ async fn api_multimodal_audio(
     };
 
     let inbound = NormalizedInbound {
-        platform_tag: "voice".into(),
+        platform_tag,
         platform_kind: PlatformKind::Workshop,
         room_id,
         room_title: title,
         is_group,
         member_count,
-        sender_id: format!("voice:{sender_name}"),
+        sender_id,
         sender_name,
         sender_role: role,
         text: transcript.clone(),
@@ -4044,15 +4456,16 @@ async fn api_multimodal_audio(
         quoted_self: false,
         mc_danger: None,
     };
-    let audio_settle_ms =
-        if yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&transcript)
-            && !transcript.contains('?')
-            && !transcript.contains('？')
-        {
-            12_000
-        } else {
-            650
-        };
+    let audio_settle_ms = if req.settle == Some(false) {
+        0
+    } else if yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&transcript)
+        && !transcript.contains('?')
+        && !transcript.contains('？')
+    {
+        12_000
+    } else {
+        650
+    };
     let mut out = state.ingest_normalized_message(inbound, audio_settle_ms).await;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("transcript".into(), json!(transcript));
@@ -4085,6 +4498,27 @@ async fn api_multimodal_tts(
     let speed = req
         .speed
         .unwrap_or_else(|| (0.95 + arousal * 0.18).clamp(0.88, 1.22));
+
+    if let Some(ref ycfg) = state.multimodal_cfg.yunxi_speech
+        && let Ok((wav_bytes, dur_ms, engine)) =
+            call_yunxi_tts(&state.http_client, ycfg, text, speed).await
+    {
+        return Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, "audio/wav".to_string()),
+                (
+                    axum::http::header::HeaderName::from_static("x-audio-duration-ms"),
+                    dur_ms.to_string(),
+                ),
+                (
+                    axum::http::header::HeaderName::from_static("x-tts-engine"),
+                    engine,
+                ),
+            ],
+            wav_bytes,
+        )
+            .into_response());
+    }
 
     if let Some(ref tts_cfg) = state.multimodal_cfg.tts
         && let Ok((bytes, content_type)) =
@@ -4287,9 +4721,10 @@ async fn api_serve_media(
         .media_store
         .read_safe(&filename)
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    let mime = MediaStore::mime_for_filename(&filename);
     Ok((
         [
-            (axum::http::header::CONTENT_TYPE, "image/jpeg"),
+            (axum::http::header::CONTENT_TYPE, mime),
             (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
         ],
         bytes,
@@ -6113,10 +6548,26 @@ mod tests {
                 },
                 CONSOLE_SPACE_ID,
                 &["search_web".into()],
+                true,
             )
             .await;
         assert_eq!(tainted_blocked.status, "pending_approval");
         assert!(tainted_blocked.output_summary.contains("CaMeL"));
+
+        // 验证非主人房间（allow_owner_tools=false）硬隔离：绝不能执行宿主机/笔记工具
+        let non_owner_blocked = state
+            .execute_tool_call_with_taint(
+                &ToolCallRequest {
+                    tool: "inspect_host".into(),
+                    args: json!({}),
+                },
+                "room:yunshen-app:dm-999",
+                &[],
+                false,
+            )
+            .await;
+        assert_eq!(non_owner_blocked.status, "error");
+        assert!(non_owner_blocked.output_summary.contains("Layer 0 权限隔离"));
 
         // WP-R 全栈多模态端到端测试：看图上传 + 媒体安全回显 + 语音 STT/TTS + 实时摄像头静观/唤醒
         use base64::Engine as _;
