@@ -30,6 +30,7 @@ pub mod situation_card;
 pub mod sleep_consolidation;
 pub mod snapshot;
 pub mod social_crowd;
+pub mod social_perception_net;
 pub mod turn_completion_net;
 
 pub use action::{
@@ -73,6 +74,13 @@ pub use online_opt::{
 pub use sleep_consolidation::{
     ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
     SleepConsolidationReport,
+};
+pub use social_perception_net::{
+    ADDR_INTENT_PARAM_COUNT, DenseBinaryMlp, NeuralSocialCortex, SAFETY_OOC_PARAM_COUNT,
+    SOCIAL_CORTEX_PARAM_COUNT, SOCIAL_CORTEX_SCHEMA_VERSION, SOCIAL_SIG_PARAM_COUNT,
+    SafetyOocScores, SocialSignalSample, SocialSignalScores, cosine_sim_16,
+    extract_address_intent_features, extract_safety_ooc_features, extract_social_signal_features,
+    shared_social_cortex, sync_global_social_cortex,
 };
 pub use turn_completion_net::{
     NeuralTurnCompletionNet, SpeakerRhythmProfile, TURN_EOU_IN_DIM, TURN_EOU_PARAM_COUNT,

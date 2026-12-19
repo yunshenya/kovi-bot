@@ -28,6 +28,9 @@ use super::neural_router::{
 use super::online_opt::statistical_promotion_test;
 use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
 use super::semantic_embed::{SemanticEngineStatus, semantic_engine_status};
+use super::social_perception_net::{
+    NeuralSocialCortex, SOCIAL_CORTEX_PARAM_COUNT, sync_global_social_cortex,
+};
 use super::turn_completion_net::{NeuralTurnCompletionNet, TURN_EOU_PARAM_COUNT};
 
 pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
@@ -37,7 +40,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + BI_ENCODER_PARAM_COUNT
     + EXPRESSION_TOTAL_PARAMS
     + ENSEMBLE_PARAM_COUNT
-    + TURN_EOU_PARAM_COUNT;
+    + TURN_EOU_PARAM_COUNT
+    + SOCIAL_CORTEX_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -92,6 +96,11 @@ pub struct NeuralSuiteStatus {
     pub turn_eou_version: u64,
     pub turn_eou_predictions: u64,
     pub turn_eou_online_updates: u64,
+    pub social_signal_params: usize,
+    pub address_intent_params: usize,
+    pub safety_ooc_params: usize,
+    pub social_cortex_online_samples: usize,
+    pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
     pub propensity_logged: u64,
     pub dormant_ratio: f64,
@@ -123,6 +132,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub turn_eou: NeuralTurnCompletionNet,
     #[serde(default)]
+    pub social_cortex: NeuralSocialCortex,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -148,6 +159,7 @@ impl NeuralBrainSuite {
             conformal: AdaptiveConformalCalibrator::default(),
             epistemic_ensemble: EpistemicPredictorEnsemble::new(seed.wrapping_add(131)),
             turn_eou: NeuralTurnCompletionNet::bootstrapped(seed.wrapping_add(149)),
+            social_cortex: NeuralSocialCortex::from_shared_or_bootstrap(),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -165,7 +177,8 @@ impl NeuralBrainSuite {
                 + self.prosody.param_count()
                 + self.naturalness.param_count()
                 + self.epistemic_ensemble.param_count()
-                + self.turn_eou.param_count(),
+                + self.turn_eou.param_count()
+                + self.social_cortex.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -196,6 +209,11 @@ impl NeuralBrainSuite {
             turn_eou_version: self.turn_eou.model_version,
             turn_eou_predictions: self.turn_eou.total_predictions,
             turn_eou_online_updates: self.turn_eou.total_online_updates,
+            social_signal_params: self.social_cortex.social_signal.param_count(),
+            address_intent_params: self.social_cortex.address_intent.param_count(),
+            safety_ooc_params: self.social_cortex.safety_ooc.param_count(),
+            social_cortex_online_samples: self.social_cortex.online_samples.len(),
+            social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
             propensity_logged: self.propensity_log.total_logged,
             dormant_ratio: redo.dormant_ratio,
@@ -498,6 +516,51 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "语义话轮完结预测网已收敛".into()
+                },
+            });
+        }
+
+        // 3e. 社交认知三联皮层（#15 NeuralSocialSignalNet）基于在线纠偏样本巩固
+        if self.social_cortex.online_samples.len() >= 2 {
+            let samples: Vec<_> = self.social_cortex.online_samples.iter().cloned().collect();
+            let loss_before: f64 = samples
+                .iter()
+                .map(|s| {
+                    self.social_cortex
+                        .social_signal
+                        .loss_and_grads(&s.feat, &s.labels)
+                        .0
+                })
+                .sum::<f64>()
+                / (samples.len() as f64);
+            let mut cand = self.social_cortex.social_signal.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..10 {
+                let mut sum = 0.0;
+                for s in &samples {
+                    sum += cand.train_step(&s.feat, &s.labels, 0.04);
+                }
+                loss_after = sum / (samples.len() as f64);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                cand.model_version = cand.model_version.saturating_add(1);
+                self.social_cortex.social_signal = cand;
+                sync_global_social_cortex(&self.social_cortex);
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_social_signal_net".into(),
+                samples_used: samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "社交情绪感知损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.social_cortex.social_signal.model_version
+                    )
+                } else {
+                    "社交情绪感知网已收敛".into()
                 },
             });
         }

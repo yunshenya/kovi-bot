@@ -384,6 +384,8 @@ struct ThreadWork {
     participant_names: Vec<String>,
     messages: Vec<CrowdMessage>,
     grams: HashSet<String>,
+    /// 线程多语言语义质心（来自 `potion-multilingual-128M` 16 维投影），支持字面零重叠的跨词/中英混聊线程归属。
+    centroid_16: [f32; 16],
     has_question: bool,
     question_asker: Option<String>,
     answered_by_peer: bool,
@@ -423,7 +425,8 @@ impl SocialCrowdAnalyzer {
 
         for &msg in &recent {
             let msg_grams = extract_topic_grams(&msg.text);
-            let target_idx = find_best_thread(&threads, msg, &msg_grams);
+            let msg_sem = super::hopfield_memory::text_to_semantic_16(&msg.text);
+            let target_idx = find_best_thread(&threads, msg, &msg_grams, &msg_sem);
 
             let idx = if let Some(i) = target_idx {
                 let th = &mut threads[i];
@@ -452,6 +455,13 @@ impl SocialCrowdAnalyzer {
                     th.answered_by_peer = true;
                 }
                 th.grams.extend(msg_grams);
+                // 增量平滑更新线程语义质心
+                let n = (th.messages.len() + 1) as f32;
+                let w_old = (n - 1.0) / n;
+                let w_new = 1.0 / n;
+                for (c, &m) in th.centroid_16.iter_mut().zip(&msg_sem) {
+                    *c = w_old * *c + w_new * m;
+                }
                 th.last_at_ms = msg.at_ms;
                 th.messages.push(msg.clone());
                 i
@@ -462,6 +472,7 @@ impl SocialCrowdAnalyzer {
                     participant_names: vec![msg.speaker_name.clone()],
                     messages: vec![msg.clone()],
                     grams: msg_grams,
+                    centroid_16: msg_sem,
                     has_question: is_q,
                     question_asker: is_q.then(|| msg.speaker_id.clone()),
                     answered_by_peer: false,
@@ -601,67 +612,23 @@ impl SocialCrowdAnalyzer {
     }
 }
 
-/// 判定包含角色名的群聊消息是否属于“第三人称转述/顺带提及”（而非直呼自己接话）：
-/// 如 “我刚问过芸汐，她说…”、“芸汐之前查过这个”、“刚才让芸汐看了下” 且未以 `@` 呼叫或直接发问。
+/// 由 769 参数 `NeuralAddressIntentNet`（角色名槽位化 `<SELF>` + 50 万词表语义向量 + 位置/标点特征）
+/// 判定包含角色名的消息是否属于“第三人称转述/顺带提及”，彻底取代 14 个写死转述词表。
 pub fn is_third_party_mention_text(text: &str, name_aliases: &[&str]) -> bool {
     let t = text.trim();
     if t.is_empty() {
         return false;
     }
-    let lower = t.to_lowercase();
-    // 显式 @ 提及视为直接点名
-    if t.starts_with('@')
-        || name_aliases.iter().any(|a| {
-            let bare = a.trim().trim_start_matches('@').to_lowercase();
-            !bare.is_empty() && lower.contains(&format!("@{bare}"))
-        })
-    {
-        return false;
-    }
-    // 以角色名开头且紧跟呼格逗号/空格/发问/求助词 → 直接呼唤
-    let starts_with_direct_call = name_aliases.iter().any(|a| {
-        let bare = a.trim().trim_start_matches('@').to_lowercase();
-        if bare.is_empty() || !lower.starts_with(&bare) {
-            return false;
-        }
-        let rest = lower[bare.len()..].trim_start();
-        rest.starts_with(',')
-            || rest.starts_with('，')
-            || rest.starts_with('!')
-            || rest.starts_with('！')
-            || rest.starts_with('在')
-            || rest.starts_with('帮')
-            || rest.starts_with('看')
-            || rest.starts_with('你')
-            || t.contains('?')
-            || t.contains('？')
-    });
-    if starts_with_direct_call {
-        return false;
-    }
-
-    let narrative_cue = t.contains("刚才")
-        || t.contains("刚刚")
-        || t.contains("之前")
-        || t.contains("上次")
-        || t.contains("说过")
-        || t.contains("查过")
-        || t.contains("问过")
-        || t.contains("找过")
-        || t.contains("她说")
-        || t.contains("她刚")
-        || t.contains("她之前")
-        || lower.contains("she said")
-        || lower.contains("told me")
-        || lower.contains("asked ");
-    let no_direct_question = !t.contains('?') && !t.contains('？');
-    narrative_cue && no_direct_question
+    super::social_perception_net::shared_social_cortex()
+        .read()
+        .is_ok_and(|c| c.predict_third_party_mention_prob(t, name_aliases) >= 0.55)
 }
 
 fn find_best_thread(
     threads: &[ThreadWork],
     msg: &CrowdMessage,
     msg_grams: &HashSet<String>,
+    msg_sem: &[f32; 16],
 ) -> Option<usize> {
     // 1. 同一发言人 18 秒内连发碎句且不带跨线程 @ 指向 → 归入其最近一条线程
     if let Some((idx, _)) = threads.iter().enumerate().rev().find(|(_, th)| {
@@ -693,7 +660,7 @@ fn find_best_thread(
         if (msg.mentioned_self || msg.quoted_self) && th.involves_self {
             score += 2.5;
         }
-        // 话题词/中文双字重叠（2 个以上实词双字命中已是极强同话题证据）
+        // 话题词/中文双字重叠
         if !msg_grams.is_empty() && !th.grams.is_empty() {
             let overlap = msg_grams.intersection(&th.grams).count() as f64;
             if overlap > 0.0 {
@@ -701,18 +668,21 @@ fn find_best_thread(
                 score += 2.0 * jaccard + 0.55 * overlap.min(4.0);
             }
         }
-        // 紧邻 10 秒内且带明显第二人称回怼/接话词（“你”、“滚蛋”等）
+        // 神经多语言语义质心相似度（即使零字面重叠，如“MySQL死锁”与“加联合索引”，也能归入同一线程）
+        let sem_sim = super::social_perception_net::cosine_sim_16(msg_sem, &th.centroid_16);
+        if sem_sim >= 0.35 {
+            score += 2.2 * (sem_sim - 0.25);
+        }
+        // 紧邻 10 秒内且由神经社交信号网识别为接茬/附和/互动回应（取代写死中文回怼词表）
         if dt <= 10_000
             && !msg.is_self
             && th
                 .messages
                 .last()
                 .is_some_and(|m| m.speaker_id != msg.speaker_id)
-            && ["你", "滚", "胡说", "哪有", "才不是", "笑死", "对啊", "确实"]
-                .iter()
-                .any(|k| msg.text.contains(k))
+            && is_friendly_ack(&msg.text)
         {
-            score += 0.45;
+            score += 0.55;
         }
         // 发言人本来就是该线程的 2 人互聊成员之一
         if th.participants.contains(&msg.speaker_id) && dt <= DYADIC_WINDOW_MS {
@@ -764,21 +734,15 @@ fn detect_self_recently_ignored(recent: &[&CrowdMessage], threads: &[ThreadWork]
     !any_engaged
 }
 
+/// 由 804 参数 `NeuralSocialSignalNet` 判定群友是否在友好接茬（取代写死中文接话词表）。
 fn is_friendly_ack(text: &str) -> bool {
     let t = text.trim();
-    [
-        "哈哈",
-        "确实",
-        "有道理",
-        "谢谢",
-        "笑死",
-        "赞同",
-        "对对",
-        "好耶",
-        "牛",
-    ]
-    .iter()
-    .any(|k| t.contains(k))
+    if t.is_empty() {
+        return false;
+    }
+    super::social_perception_net::shared_social_cortex()
+        .read()
+        .is_ok_and(|c| c.predict_social_signals(t).friendly_ack >= 0.50)
 }
 
 /// 由 259 参数语言无关神经空气判别头判断是否为低信息水群短句（不再依赖写死中文水群词表）。

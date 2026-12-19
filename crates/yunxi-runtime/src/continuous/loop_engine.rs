@@ -462,13 +462,19 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     );
                 }
 
-                let is_owner_correction = principal.role == PrincipalRole::Owner
-                    && (text.contains("别这么回")
-                        || text.contains("以后别发")
-                        || text.contains("别自动回")
-                        || text.contains("太吵了"));
-                let is_scolding =
-                    text.contains("好吵") || text.contains("别刷屏") || text.contains("闭嘴");
+                // 由 804 参数 `NeuralSocialSignalNet` 识别主人纠偏与群友嫌吵（委婉表达与多语言通用，取代写死词表）。
+                let social_sig = super::social_perception_net::shared_social_cortex()
+                    .read()
+                    .map(|c| c.predict_social_signals(&text))
+                    .unwrap_or(super::social_perception_net::SocialSignalScores {
+                        owner_correction: 0.0,
+                        annoyed_noisy: 0.0,
+                        cheer: 0.0,
+                        friendly_ack: 0.0,
+                    });
+                let is_owner_correction =
+                    principal.role == PrincipalRole::Owner && social_sig.owner_correction >= 0.62;
+                let is_scolding = social_sig.annoyed_noisy >= 0.68;
 
                 // 检测双向接话并更新跨空间关系熟络度（嫌吵/纠正绝不算友好接话）。
                 if !is_scolding
@@ -547,12 +553,17 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 }
 
                 // Layer 0 排期：前两类反射绕过最小间隔（≤1s）；
-                // 但若对方明显话只说了一半（如“芸汐，等一下那个路口……”且无问号），
+                // 若在群聊里被明确嫌吵/刷屏且非直呼追问，立即收声退让，不因波动率拉高反把嫌吵句送进 Layer 2；
+                // 若对方明显话只说了一半（如“芸汐，等一下那个路口……”且无问号），
                 // 不抢跑打断，让 Layer 1 先走 WaitMore 等对方把后半句说完。
                 let is_dangling_pause = super::scheduler::SemanticRuleGlance::looks_dangling(&text)
                     && !text.contains('?')
                     && !text.contains('？');
-                if is_owner_dm && !is_dangling_pause {
+                if is_scolding && !is_owner_dm && !mentioned_self && !quoted_self {
+                    st.pending_due_at_ms = None;
+                    st.pending_trigger = None;
+                    st.advance_watermark();
+                } else if is_owner_dm && !is_dangling_pause {
                     let due = occurred_at_ms + self.cfg.scheduler.reflex_delay_ms;
                     st.pending_due_at_ms = Some(due);
                     st.pending_trigger =

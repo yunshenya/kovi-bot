@@ -454,9 +454,18 @@ impl JarvisAppState {
                 if !neural_suite.turn_eou.bootstrapped_with_static_embed {
                     neural_suite.turn_eou.rebootstrap_with_current_embedder();
                 }
+                if !neural_suite.social_cortex.bootstrapped_with_static_embed
+                    || neural_suite.social_cortex.schema_version
+                        < yunxi_runtime::continuous::SOCIAL_CORTEX_SCHEMA_VERSION
+                {
+                    neural_suite
+                        .social_cortex
+                        .rebootstrap_with_current_embedder();
+                }
                 break;
             }
         }
+        yunxi_runtime::continuous::sync_global_social_cortex(&neural_suite.social_cortex);
         // 把持久化工作笔记同步索引进海马体 Modern Hopfield 记忆库
         let zero_ctx = [0.0_f32; 16];
         for note in notes.notes.values() {
@@ -1748,8 +1757,9 @@ impl JarvisAppState {
                 *text = chosen_text;
             }
 
-            // 用 385 参数神经自然度偏好网做零提示词后门控：若商业模型吐出 Markdown/报告脚手架，
+            // 用 385 参数神经自然度偏好网做零提示词后门控：若商业模型吐出 Markdown/报告脚手架或内部控制标签，
             // 自动剥离脚手架并把 (prompt, chosen=自然版, rejected=模板版) 成对沉淀为标准 DPO 三元组！
+            let mut drop_empty_after_ctrl = false;
             if let ExternalAction::Say { ref mut text, .. } = plan.proposal.external {
                 let mut guard = self.inner.lock().await;
                 let gate = guard.neural_suite.naturalness.gate_and_denoise(text);
@@ -1776,28 +1786,35 @@ impl JarvisAppState {
                     }
                     *text = gate.output.clone();
                 }
-                let nat_reward = if gate.final_score >= 0.60 { 0.35 } else { -0.25 };
-                guard.neural_suite.pref_buffer.record(
-                    latest_text.to_string(),
-                    text.clone(),
-                    gate.final_score,
-                    nat_reward,
-                    None,
-                    now_ms,
-                );
-                // KTO 非成对样本沉淀（基于自然度+具体性门控，绝不把主人回复长度当正向奖励）
-                guard.neural_suite.pref_buffer.record_kto(
-                    latest_text.to_string(),
-                    text.clone(),
-                    gate.final_score >= 0.62,
-                    1.0,
-                    if gate.was_denoised {
-                        "neural_gate_denoised"
-                    } else {
-                        "neural_gate_direct"
-                    },
-                    now_ms,
-                );
+                if text.trim().is_empty() {
+                    drop_empty_after_ctrl = true;
+                } else {
+                    let nat_reward = if gate.final_score >= 0.60 { 0.35 } else { -0.25 };
+                    guard.neural_suite.pref_buffer.record(
+                        latest_text.to_string(),
+                        text.clone(),
+                        gate.final_score,
+                        nat_reward,
+                        None,
+                        now_ms,
+                    );
+                    // KTO 非成对样本沉淀（基于自然度+具体性门控，绝不把主人回复长度当正向奖励）
+                    guard.neural_suite.pref_buffer.record_kto(
+                        latest_text.to_string(),
+                        text.clone(),
+                        gate.final_score >= 0.62,
+                        1.0,
+                        if gate.was_denoised {
+                            "neural_gate_denoised"
+                        } else {
+                            "neural_gate_direct"
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            if drop_empty_after_ctrl {
+                plan.proposal.external = ExternalAction::Silent;
             }
 
             let commit_now = now_epoch_ms().max(now_ms);
@@ -2629,7 +2646,7 @@ async fn api_status(
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
-        "total_neural_networks": 14,
+        "total_neural_networks": 17,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -3636,7 +3653,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 14,
+        "total_neural_networks": 17,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -3653,6 +3670,9 @@ async fn api_neural_status(
             "neural_naturalness_critic": suite.naturalness_params,
             "epistemic_predictor_ensemble": suite.epistemic_ensemble_params,
             "neural_turn_completion_net": suite.turn_eou_params,
+            "neural_social_signal_net": suite.social_signal_params,
+            "neural_address_intent_net": suite.address_intent_params,
+            "neural_safety_ooc_net": suite.safety_ooc_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -4315,6 +4335,12 @@ async fn api_owner_correction(
         reason: reason.clone(),
         occurred_at_ms: now_ms,
     });
+    // 主人纠正时同步微调 #15 社交情绪感知网并热更新到全局皮层（零提示词在线纠偏）
+    guard
+        .neural_suite
+        .social_cortex
+        .record_online_social_feedback(&reason, [1.0, 0.3, 0.0, 0.0]);
+    yunxi_runtime::continuous::sync_global_social_cortex(&guard.neural_suite.social_cortex);
     // 主人纠正时立即作为负样本沉淀进 DPO 缓冲并即时在线微调自然度评判网（零提示词纠偏）
     if let Some(last_yunxi) = guard.history.iter().rev().find(|m| m.role == "yunxi").cloned() {
         let feat = yunxi_runtime::continuous::extract_expression_features(&last_yunxi.text);
@@ -4926,8 +4952,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 14);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 27_000);
+        assert_eq!(n_status["total_neural_networks"], 17);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 30_000);
 
         let dpo_res: Value = client
             .get(format!("{base}/api/jarvis/neural/export-dpo"))

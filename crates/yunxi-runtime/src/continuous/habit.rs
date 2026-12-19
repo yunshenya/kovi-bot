@@ -339,20 +339,15 @@ impl HabitFeatures {
     }
 }
 
+/// 由 804 参数 `NeuralSocialSignalNet` 判定短句是否为值得轻贴表情的喜讯/庆祝（取代写死 `CHEERS` 词表）。
 fn is_reactable_cheer(text: &str) -> bool {
-    const CHEERS: &[&str] = &[
-        "好耶",
-        "太棒了",
-        "过关了",
-        "通关了",
-        "生日快乐",
-        "新年快乐",
-        "恭喜",
-        "出货了",
-        "牛啊",
-        "上岸了",
-    ];
-    text.chars().count() <= 16 && CHEERS.iter().any(|k| text.contains(k))
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 28 {
+        return false;
+    }
+    super::social_perception_net::shared_social_cortex()
+        .read()
+        .is_ok_and(|c| c.predict_social_signals(t).cheer >= 0.55)
 }
 
 /// Layer 1 基底节习惯网的完整输出：离散动作分布 + 自信度/熵 + 熟悉度 + 低后果载荷。

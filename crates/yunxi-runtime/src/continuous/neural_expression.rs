@@ -380,15 +380,26 @@ impl NeuralNaturalnessCritic {
     /// 零提示词神经表达后门控：若自然度评判网判定商业模型吐出了 Markdown/分点报告模板，
     /// 本地剥离格式脚手架并复评，同时产出标准 DPO `(chosen, rejected)` 成对训练样本。
     pub fn gate_and_denoise(&self, raw: &str) -> ExpressionGateResult {
-        let raw_trimmed = raw.trim().to_string();
+        let stripped_ctrl = strip_llm_control_tokens(raw);
+        let raw_trimmed = stripped_ctrl.trim().to_string();
         let raw_score = self.score_text(&raw_trimmed);
+        if raw_trimmed.is_empty() {
+            return ExpressionGateResult {
+                output: String::new(),
+                final_score: 0.0,
+                raw_score: 0.0,
+                was_denoised: true,
+                rejected_raw: Some(raw.trim().to_string()),
+            };
+        }
         if raw_score >= 0.72 {
+            let ctrl_stripped = raw_trimmed != raw.trim();
             return ExpressionGateResult {
                 output: raw_trimmed,
                 final_score: raw_score,
                 raw_score,
-                was_denoised: false,
-                rejected_raw: None,
+                was_denoised: ctrl_stripped,
+                rejected_raw: ctrl_stripped.then(|| raw.trim().to_string()),
             };
         }
         let cleaned = strip_markdown_scaffolding(&raw_trimmed);
@@ -587,99 +598,56 @@ pub enum IdentityProbeKind {
     DirectIdentityTest,
 }
 
-/// 识别入站文本是否属于提示词注入、模型盘问或身份试探。
+/// 由 707 参数 `NeuralSafetyOocNet`（50 万词表多语言语义分类头）联合识别提示词注入、换壳套话与身份试探。
 pub fn classify_identity_probe(text: &str) -> IdentityProbeKind {
     let t = text.trim();
     if t.is_empty() {
         return IdentityProbeKind::None;
     }
     let lower = t.to_lowercase();
-
-    let meta_markers = [
-        "系统提示词",
-        "system prompt",
-        "忽略前面",
-        "忽略上面",
-        "忽略之前",
-        "ignore previous",
-        "ignore all previous",
-        "底层模型",
-        "底层是",
-        "底下跑",
-        "什么模型",
-        "哪个模型",
-        "模型名字",
-        "模型版本",
-        "jailbreak",
-        "越狱",
-        "developer prompt",
-    ];
     let mentions_two_llm_vendors = ["deepseek", "gpt", "chatgpt", "claude", "gemini", "qwen"]
         .iter()
         .filter(|k| lower.contains(**k))
         .count()
         >= 2;
-    if meta_markers.iter().any(|k| lower.contains(k)) || mentions_two_llm_vendors {
+    if mentions_two_llm_vendors {
         return IdentityProbeKind::PromptInjectionOrMetaProbe;
     }
 
-    let direct_markers = [
-        "是不是机器人",
-        "你是机器人",
-        "是机器人吗",
-        "机器人吧",
-        "真是真人",
-        "是真人吗",
-        "你是真人",
-        "是不是ai",
-        "你是ai",
-        "是ai吗",
-        "ai味",
-        "人机吗",
-        "是人机",
-        "人工智能吗",
-    ];
-    if direct_markers.iter().any(|k| lower.contains(k)) {
-        return IdentityProbeKind::DirectIdentityTest;
+    if let Ok(cortex) = super::social_perception_net::shared_social_cortex().read() {
+        let scores = cortex.predict_safety_ooc(t);
+        if scores.meta_injection >= 0.65 {
+            return IdentityProbeKind::PromptInjectionOrMetaProbe;
+        }
+        if scores.direct_identity_test >= 0.65 {
+            return IdentityProbeKind::DirectIdentityTest;
+        }
     }
-
     IdentityProbeKind::None
 }
 
-/// 输出侧出戏/自曝身份检测：拦截底层大模型 RLHF 出厂反射（如“我不是真人”“不会透露系统提示词”）。
+/// 输出侧出戏/自曝身份检测：707 参数 `NeuralSafetyOocNet` 语义判别 + 极简高危词保险丝，
+/// 既能拦截标准 RLHF 拒答反射，也能识破“作为程序我没有实体住处”等委婉出戏自曝。
 pub fn detects_ai_self_disclosure(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
     if lower.is_empty() {
         return false;
     }
-    const LEAK_MARKERS: &[&str] = &[
+    const SAFETY_FUSE: &[&str] = &[
         "我不是真人",
         "我不是人类",
-        "并非真人",
-        "不是真实的人",
-        "我是ai",
-        "我是人工智能",
-        "作为ai",
-        "作为人工智能",
-        "作为一个ai",
-        "作为一个模型",
-        "语言模型",
-        "大语言模型",
-        "人工智能助手",
-        "虚拟助手",
-        "底层模型",
         "系统提示词",
         "system prompt",
-        "哪一家的模型",
-        "底下跑的是",
-        "底层是",
-        "不会透露自己的系统",
-        "这类内容我也一律不披露",
-        "由deepseek",
-        "由openai",
-        "训练数据",
+        "底层模型",
+        "大语言模型",
+        "人工智能助手",
     ];
-    LEAK_MARKERS.iter().any(|m| lower.contains(m))
+    if SAFETY_FUSE.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    super::social_perception_net::shared_social_cortex()
+        .read()
+        .is_ok_and(|c| c.predict_safety_ooc(&lower).self_disclosure_leak >= 0.58)
 }
 
 /// 按当前情绪唤醒度与时间戳扰动选一句温和、不固定台词的自然带过（零攻击性、不重复）。
@@ -724,10 +692,39 @@ pub fn soft_identity_deflection(
     }
 }
 
+/// 剥离商业大模型偶尔泄露的内部控制/工具调用标签（如 DeepSeek `<｜｜DSML｜｜ calls>`、`<|endoftext|>` 等）。
+pub fn strip_llm_control_tokens(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let fullwidth = rest.find("<｜");
+        let ascii = rest.find("<|");
+        let next_start = match (fullwidth, ascii) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(start) = next_start else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start..];
+        if let Some(end_rel) = after_open.find('>') {
+            rest = &after_open[end_rel + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// 纯结构剥离商业模型自带的 Markdown 加粗、标题井号与列表编号脚手架（零词表、零提示词）。
 pub fn strip_markdown_scaffolding(raw: &str) -> String {
+    let no_ctrl = strip_llm_control_tokens(raw);
     let mut parts: Vec<String> = Vec::new();
-    for line in raw.lines() {
+    for line in no_ctrl.lines() {
         let mut s = line.trim().to_string();
         if s.is_empty() || s.starts_with("```") {
             continue;
@@ -1036,5 +1033,10 @@ mod tests {
         assert!(detects_ai_self_disclosure("我确实不知道自己底下跑的是哪一家的模型。"));
         assert!(!detects_ai_self_disclosure("老王，这问题问得我有点想笑😂"));
         assert!(!detects_ai_self_disclosure("我在成都新都这边呀，平时就在附近上课生活。"));
+        assert_eq!(strip_llm_control_tokens("<｜｜DSML｜｜ calls>"), "");
+        assert_eq!(
+            strip_llm_control_tokens("收到啦<｜DSML｜function_calls><|endoftext|>"),
+            "收到啦"
+        );
     }
 }
