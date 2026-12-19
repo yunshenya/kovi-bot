@@ -24,7 +24,7 @@ impl Default for PersonaConfig {
         Self {
             display_name: "芸汐".into(),
             aliases: vec!["芸汐".into(), "@芸汐".into()],
-            bio_prompt: "名字：芸汐。".into(),
+            bio_prompt: "芸汐，19岁大一女生，家在成都新都。".into(),
             style_rules: String::new(),
         }
     }

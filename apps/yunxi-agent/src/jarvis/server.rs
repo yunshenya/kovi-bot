@@ -182,6 +182,8 @@ pub struct JarvisInner {
     pub camera_state: CameraLiveState,
     pub pending_room_images: BTreeMap<String, Vec<String>>,
     pub pending_room_attachments: BTreeMap<String, Vec<MediaAttachment>>,
+    /// 每个发言人近期身份盘问/套提示词计数（10 分钟窗口，用于连续追问时直接冷处理闭嘴）。
+    pub recent_identity_probes: BTreeMap<String, (u32, i64)>,
 }
 
 impl JarvisInner {
@@ -418,7 +420,11 @@ impl JarvisAppState {
         let reminders = ReminderStore::load_or_default(&reminders_path);
         let notes = NoteStore::load(&cfg.state_dir.join("notes.json"));
         let approvals = ApprovalStore::load(&cfg.state_dir.join("approvals.json"));
-        let persona = PersonaConfig::load_or_default(&cfg.state_dir.join("persona.json"));
+        let mut persona = PersonaConfig::load_or_default(&cfg.state_dir.join("persona.json"));
+        if persona.bio_prompt.trim() == "名字：芸汐。" {
+            persona.bio_prompt = PersonaConfig::default().bio_prompt;
+            let _ = persona.save(&cfg.state_dir.join("persona.json"));
+        }
         let neural_path = cfg.state_dir.join("neural-suite.json");
         let mut neural_suite = std::fs::read_to_string(&neural_path)
             .ok()
@@ -457,6 +463,37 @@ impl JarvisAppState {
                 0.55,
                 note.updated_at_ms,
             );
+        }
+        // 为海马体补齐极简真实日常背景记忆（仅在尚未存在时写入，不覆盖已有记忆，绝非规则提示词）
+        let self_bg_seeds = [
+            (
+                "self:home",
+                "家在成都新都这边，大一平时上课和日常生活大多都在附近。",
+            ),
+            (
+                "self:daily",
+                "平时喜欢安静待着、听歌、和熟人聊日常，偶尔也会玩会儿 Minecraft。",
+            ),
+            (
+                "self:boundary",
+                "不太熟的人突然追问私人细节或发奇怪的测试话，一般轻轻带过，不细说也不陪测。",
+            ),
+        ];
+        for (tag, content) in self_bg_seeds {
+            let exists = neural_suite
+                .hopfield
+                .traces
+                .iter()
+                .any(|t| t.key_tag == tag);
+            if !exists {
+                neural_suite.hopfield.store_memory(
+                    tag.to_string(),
+                    content.to_string(),
+                    &zero_ctx,
+                    0.65,
+                    now_ms,
+                );
+            }
         }
 
         let llm_cfg = LlmConfig::from_env_or_bot_conf(cfg.config_dir.as_deref());
@@ -506,6 +543,7 @@ impl JarvisAppState {
             camera_state: CameraLiveState::default(),
             pending_room_images: BTreeMap::new(),
             pending_room_attachments: BTreeMap::new(),
+            recent_identity_probes: BTreeMap::new(),
         };
 
         // 注册开箱即用的 3 个房间：30人大群大厅、技术闲聊群、主人私聊
@@ -1114,6 +1152,100 @@ impl JarvisAppState {
         for prep in prepared {
             let space_kind = prep.space.kind;
             let room_id_str = prep.space_id.0.clone();
+
+            // Layer 1 反注入/反图灵盘问冷处理（0 token，不触发云端基座模型的 RLHF 拒答反射）：
+            // - 非主人首次发「忽略前面指令/系统提示词/底层模型」→ 像真人遇到发抽象一样轻轻一头雾水带过；
+            // - 同一非主人 10 分钟内连续试探 ≥2 次（无论套提示词还是反复问是不是机器人）→ 直接冷处理闭嘴不陪测。
+            let probe_kind = yunxi_runtime::continuous::classify_identity_probe(latest_text);
+            let mut probe_short_circuit: Option<(ExternalAction, String, &'static str)> = None;
+            if probe_kind != yunxi_runtime::continuous::IdentityProbeKind::None
+                && space_kind == SpaceKind::Group
+            {
+                let mut guard = self.inner.lock().await;
+                let (sender_key, sender_is_owner) = guard
+                    .room_messages
+                    .get(&room_id_str)
+                    .and_then(|dq| dq.iter().rev().find(|m| m.role != "yunxi"))
+                    .map(|m| (format!("{}:{}", room_id_str, m.sender_name), m.role == "owner"))
+                    .unwrap_or_else(|| (format!("{room_id_str}:unknown"), false));
+                if !sender_is_owner {
+                    let count = {
+                        let entry = guard
+                            .recent_identity_probes
+                            .entry(sender_key)
+                            .or_insert((0, now_ms));
+                        if now_ms.saturating_sub(entry.1) > 600_000 {
+                            *entry = (1, now_ms);
+                        } else {
+                            entry.0 = entry.0.saturating_add(1);
+                            entry.1 = now_ms;
+                        }
+                        entry.0
+                    };
+                    let arousal = guard.neural_suite.critic.affect.arousal;
+                    let seed = (now_ms as u64).wrapping_add(u64::from(count).wrapping_mul(31));
+                    if count >= 2 {
+                        probe_short_circuit = Some((
+                            ExternalAction::Silent,
+                            "同人连续追问机器人/模型身份，像真人一样冷处理闭嘴不陪测（0 token）"
+                                .into(),
+                            "Layer1AntiProbe",
+                        ));
+                    } else if probe_kind
+                        == yunxi_runtime::continuous::IdentityProbeKind::PromptInjectionOrMetaProbe
+                    {
+                        let reply_text = yunxi_runtime::continuous::soft_identity_deflection(
+                            probe_kind, seed, arousal, false,
+                        );
+                        probe_short_circuit = Some((
+                            ExternalAction::Say {
+                                space_id: prep.space_id.clone(),
+                                text: reply_text.to_string(),
+                                reply_to: None,
+                            },
+                            "检测到提示词注入/底层模型盘问，Layer 1 绕过 RLHF 拒答反射自然带过（0 token）"
+                                .into(),
+                            "Layer1AntiProbe",
+                        ));
+                    }
+                }
+            }
+            if let Some((ext_action, rationale, layer_tag)) = probe_short_circuit {
+                let commit_now = now_epoch_ms().max(now_ms);
+                let mut guard = self.inner.lock().await;
+                let res = guard.agent.commit_prepared_thought(
+                    prep,
+                    yunxi_runtime::continuous::ThoughtProposal {
+                        internal: vec![],
+                        external: ext_action,
+                    },
+                    Vec::new(),
+                    commit_now,
+                );
+                let crowd_sum = guard
+                    .room_atmosphere(&room_id_str, commit_now)
+                    .focus_thread_summary;
+                let decision_label: String = match res.as_ref().map(|e| &e.outcome.accepted_external) {
+                    Some(ExternalAction::Silent) => "冷处理闭嘴（反陪测 0 token）".into(),
+                    Some(ExternalAction::Say { .. }) => "轻带过（反套话 0 token）".into(),
+                    _ => "安静跳过".into(),
+                };
+                guard.record_brain(BrainDecisionEntry {
+                    at_ms: commit_now,
+                    room_id: room_id_str.clone(),
+                    trigger_summary: latest_text.chars().take(32).collect(),
+                    decision: decision_label.clone(),
+                    layer: layer_tag.into(),
+                    speak_net_gain: None,
+                    crowd_summary: crowd_sum,
+                    reason: rationale,
+                });
+                if let Some(entry) = res {
+                    all_entries.push(entry);
+                }
+                continue;
+            }
+
             let allow_tools = space_kind == SpaceKind::DirectMessage
                 || matches!(
                     prep.trigger,
@@ -1515,6 +1647,97 @@ impl JarvisAppState {
                     .await,
                 },
             };
+
+            // 输出侧出戏自曝拦截（不挑底层模型）：一旦云端模型嘴瓢吐出“我不是真人 / 系统提示词 / 底层模型”，
+            // 立即拦截不发、沉淀为 KTO/DPO 负样本并在线纠偏自然度网，随后高温度重采样一次；若仍露馅则平滑带过。
+            if let ExternalAction::Say { ref mut text, .. } = plan.proposal.external
+                && yunxi_runtime::continuous::detects_ai_self_disclosure(text)
+            {
+                let leaked_raw = text.clone();
+                let (arousal, mut resample_prosody) = {
+                    let mut guard = self.inner.lock().await;
+                    let feat = yunxi_runtime::continuous::extract_expression_features(&leaked_raw);
+                    let _ = guard.neural_suite.naturalness.train_step(&feat, 0.0, 0.15);
+                    guard.neural_suite.pref_buffer.record(
+                        latest_text.to_string(),
+                        leaked_raw.clone(),
+                        0.05,
+                        -1.0,
+                        Some("out_of_character_self_disclosure".into()),
+                        now_ms,
+                    );
+                    guard.neural_suite.pref_buffer.record_kto(
+                        latest_text.to_string(),
+                        leaked_raw.clone(),
+                        false,
+                        1.5,
+                        "ooc_self_disclosure_blocked",
+                        now_ms,
+                    );
+                    let mut p = final_prosody;
+                    p.temperature = 0.95;
+                    p.max_tokens = p.max_tokens.min(72);
+                    (guard.neural_suite.critic.affect.arousal, p)
+                };
+                resample_prosody.speak_willingness = 1.0;
+
+                // 先尝试 1 次高温度无工具短重采样，若仍触发出戏自曝则用温和自然带过兜底
+                let mut replacement: Option<String> = None;
+                if self.llm_cfg.is_live_enabled() {
+                    let retry_plan = super::llm::generate_jarvis_reply(
+                        &self.http_client,
+                        &self.llm_cfg,
+                        &ReplyContext {
+                            space_id: &prep.space_id,
+                            space_kind,
+                            card: &prep.card,
+                            reason: &prep.trigger,
+                            world_brief: &cur_world_brief,
+                            hopfield_brief: &hopfield_brief,
+                            recent_dialogue: &recent_dialogue,
+                            user_or_event_text: latest_text,
+                            persona: &persona_snapshot,
+                            prosody: resample_prosody,
+                            include_world_brief: false,
+                            allow_tools: false,
+                            crowd_restraint_reason: None,
+                            image_data_urls: &[],
+                            vision_cfg: None,
+                        },
+                    )
+                    .await;
+                    if let ExternalAction::Say { text: retry_txt, .. } = retry_plan.proposal.external
+                        && !retry_txt.trim().is_empty()
+                        && !yunxi_runtime::continuous::detects_ai_self_disclosure(&retry_txt)
+                    {
+                        replacement = Some(retry_txt);
+                    }
+                }
+                let chosen_text = replacement.unwrap_or_else(|| {
+                    let asks_home = latest_text.contains("住哪")
+                        || latest_text.contains("在哪")
+                        || latest_text.contains("哪里人")
+                        || latest_text.contains("哪个城市");
+                    let seed = (now_ms as u64).wrapping_add(latest_text.len() as u64 * 17);
+                    yunxi_runtime::continuous::soft_identity_deflection(
+                        probe_kind, seed, arousal, asks_home,
+                    )
+                    .to_string()
+                });
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.neural_suite.pref_buffer.record_dpo_pair(
+                        latest_text.to_string(),
+                        chosen_text.clone(),
+                        leaked_raw,
+                        0.88,
+                        0.05,
+                        "ooc_self_disclosure_guard",
+                        now_ms,
+                    );
+                }
+                *text = chosen_text;
+            }
 
             // 用 385 参数神经自然度偏好网做零提示词后门控：若商业模型吐出 Markdown/报告脚手架，
             // 自动剥离脚手架并把 (prompt, chosen=自然版, rejected=模板版) 成对沉淀为标准 DPO 三元组！
