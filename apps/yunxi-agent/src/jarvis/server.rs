@@ -36,11 +36,12 @@ use yunxi_runtime::continuous::{
     HabitFeatures, HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor,
     InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent, IntactJepaHabitPolicy,
     IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights,
-    LoopTraceEntry, MemorySparkCandidate, NeuralBrainSuite, OnlineAdaptationOutcome,
-    OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain, PerceptionEvent, SelfEvent,
-    SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction, TriggerReason,
-    WorldTransition, generate_social_crowd_transitions, social_awkward_risk_obs,
-    social_warm_goal_obs, train_social_crowd_jepa,
+    LoopTraceEntry, MemoryRecallScope, MemorySparkCandidate, NeuralBrainSuite,
+    OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain,
+    PerceptionEvent, SelfEvent, SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass,
+    ToolRoutePrediction, TriggerReason, WorldTransition, assess_memory_write_worthiness,
+    format_relative_time_zh, generate_social_crowd_transitions, social_awkward_risk_obs,
+    social_warm_goal_obs, split_atomic_memory_clauses, train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
@@ -1737,29 +1738,42 @@ impl JarvisAppState {
             ) = {
                 let mut guard = self.inner.lock().await;
                 let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
-                let recall = guard
-                    .neural_suite
-                    .hopfield
-                    .recall(&ctx16, latest_text, now_ms, 3);
-                let room_mem_prefix = format!("room:{room_id_str}:");
-                let filtered_hits: Vec<_> = recall
-                    .hits
-                    .iter()
-                    .filter(|h| {
-                        is_owner_turn
-                            || h.key_tag.starts_with("self:")
-                            || h.key_tag.starts_with(&room_mem_prefix)
-                    })
-                    .collect();
-                let hop_str = if filtered_hits.is_empty() {
+                let recall_scope = if is_owner_turn {
+                    MemoryRecallScope::OwnerConsole {
+                        room_id: &room_id_str,
+                    }
+                } else {
+                    MemoryRecallScope::RoomIsolated {
+                        room_id: &room_id_str,
+                    }
+                };
+                // 前置作用域隔离 + ColBERT MaxSim 神经召回（纯对话使用零遥测上下文，避免主机波动干扰聊天记忆）
+                let zero_chat_ctx = [0.0_f32; HABIT_FEATURE_DIM];
+                let recall = guard.neural_suite.hopfield.recall_scoped(
+                    &zero_chat_ctx,
+                    latest_text,
+                    now_ms,
+                    5,
+                    recall_scope,
+                    true,
+                );
+                let hop_str = if recall.hits.is_empty() {
                     String::new()
                 } else {
-                    filtered_hits
+                    // 按写入时间从早到晚排列并附带人类可读相对时间锚点，使事实更新（如改期/搬家）天然无歧义
+                    let mut ordered = recall.hits.clone();
+                    ordered.sort_by_key(|h| h.created_at_ms);
+                    ordered
                         .iter()
                         .map(|h| {
+                            let time_anchor = if h.key_tag.starts_with("self:") {
+                                "自我记忆".to_string()
+                            } else {
+                                format_relative_time_zh(now_ms, h.created_at_ms)
+                            };
                             format!(
-                                "- [{}｜权重{:.2}] {}",
-                                h.key_tag, h.attention_weight, h.text
+                                "- [{time_anchor}｜相关度{:.2}] {}",
+                                h.cosine_similarity, h.text
                             )
                         })
                         .collect::<Vec<_>>()
@@ -3287,17 +3301,23 @@ fn record_dm_user_interaction(
         },
     );
 
-    // 实质性私聊内容按房间隔离写入海马体，供日后 DMN 默想交叉注意力自然想起（绝不跨用户串台）
-    if trimmed.chars().count() >= 8 {
-        let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
-        let salience = (0.55
-            + warmth.abs() * 0.35
-            + if unfinished { 0.35 } else { 0.0 })
-        .clamp(0.45, 1.35);
+    // 原子分句 + 神经写入门控：拆分复合句避免不同事实互相稀释，过滤纯提问句与无信息水话，
+    // 仅把高价值事实/偏好/约定/具体事件按房间严格隔离固化进海马体（绝不混入宿主机遥测噪声）。
+    let neutral_ctx = [0.0_f32; HABIT_FEATURE_DIM];
+    let clauses = split_atomic_memory_clauses(trimmed);
+    for (idx, clause) in clauses.into_iter().enumerate() {
+        let gate = assess_memory_write_worthiness(&clause);
+        if !gate.should_store {
+            continue;
+        }
+        let salience = (gate.suggested_salience
+            + warmth.abs() * 0.20
+            + if unfinished { 0.25 } else { 0.0 })
+        .clamp(0.45, 1.45);
         guard.neural_suite.hopfield.store_memory(
-            format!("room:{room_id}:chat-{now_ms}"),
-            trimmed.chars().take(160).collect::<String>(),
-            &ctx16,
+            format!("room:{room_id}:chat-{now_ms}-{idx}"),
+            clause,
+            &neutral_ctx,
             salience,
             now_ms,
         );
@@ -3441,6 +3461,10 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route(
             "/api/jarvis/rooms/{room_id}/simulate-crowd",
             post(api_simulate_crowd),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/memory",
+            delete(api_purge_room_memory),
         )
         .route(
             "/api/jarvis/adapters/{platform}/webhook",
@@ -5312,6 +5336,8 @@ async fn api_set_persona(
 struct NeuralRecallRequest {
     query: String,
     top_k: Option<usize>,
+    room_id: Option<String>,
+    owner: Option<bool>,
 }
 
 async fn api_neural_recall(
@@ -5325,17 +5351,65 @@ async fn api_neural_recall(
         return Err(StatusCode::BAD_REQUEST);
     }
     let now_ms = now_epoch_ms();
-    let top_k = req.top_k.unwrap_or(3).clamp(1, 8);
+    let top_k = req.top_k.unwrap_or(5).clamp(1, 10);
     let result = {
         let mut guard = state.inner.lock().await;
-        let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
-        let res = guard.neural_suite.hopfield.recall(&ctx16, q, now_ms, top_k);
+        let res = if let Some(ref rid) = req.room_id {
+            let scope = if req.owner == Some(true) || rid == CONSOLE_SPACE_ID {
+                MemoryRecallScope::OwnerConsole { room_id: rid }
+            } else {
+                MemoryRecallScope::RoomIsolated { room_id: rid }
+            };
+            guard.neural_suite.hopfield.recall_scoped(
+                &[0.0_f32; HABIT_FEATURE_DIM],
+                q,
+                now_ms,
+                top_k,
+                scope,
+                true,
+            )
+        } else {
+            let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
+            guard.neural_suite.hopfield.recall(&ctx16, q, now_ms, top_k)
+        };
         guard.last_hopfield_recall = Some(res.clone());
         res
     };
     Ok(Json(json!({
         "ok": true,
         "recall": result,
+    })))
+}
+
+async fn api_purge_room_memory(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let rid = room_id.trim();
+    if rid.is_empty() || rid == CONSOLE_SPACE_ID {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let removed = {
+        let mut guard = state.inner.lock().await;
+        let n = guard.neural_suite.hopfield.purge_room(rid);
+        guard.room_messages.remove(rid);
+        guard.rooms.remove(rid);
+        guard.neural_suite.initiative.rooms.remove(rid);
+        let neural_path = state.state_dir.join("neural-suite.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&guard.neural_suite) {
+            let tmp = neural_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &neural_path);
+            }
+        }
+        n
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "room_id": rid,
+        "purged_traces": removed,
     })))
 }
 

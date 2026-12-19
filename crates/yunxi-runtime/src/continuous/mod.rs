@@ -58,7 +58,9 @@ pub use dopamine_critic::{
 pub use hopfield_memory::{
     AssociativeTrainingPair, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM, HOPFIELD_LATENT,
     HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights, HopfieldRecallResult,
-    MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
+    MemoryRecallHit, MemoryRecallScope, MemoryTrace, MemoryWriteDecision,
+    assess_memory_write_worthiness, combine_context_and_text, format_relative_time_zh,
+    split_atomic_memory_clauses, text_to_semantic_16,
 };
 pub use initiative_net::{
     DMN_CROSS_ATTN_PARAM_COUNT, HAWKES_HEAD_PARAM_COUNT, INITIATIVE_HAWKES_H,

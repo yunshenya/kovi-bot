@@ -65,6 +65,8 @@ impl EmbeddingStorage {
     }
 }
 
+type SalientTokenSeq = Arc<Vec<(f32, Vec<f32>)>>;
+
 /// 基于 mmap safetensors + HF tokenizers 的纯 Rust 静态多语言词向量模型。
 pub struct StaticModelEmbedder {
     model_dir: String,
@@ -81,6 +83,7 @@ pub struct StaticModelEmbedder {
     jl_proj_16: Vec<f32>,
     normalize: bool,
     cache: RwLock<HashMap<u64, Arc<[f32]>>>,
+    token_cache: RwLock<HashMap<u64, SalientTokenSeq>>,
     total_encodes: AtomicU64,
     cache_hits: AtomicU64,
 }
@@ -296,6 +299,7 @@ impl StaticModelEmbedder {
             jl_proj_16,
             normalize,
             cache: RwLock::new(HashMap::new()),
+            token_cache: RwLock::new(HashMap::new()),
             total_encodes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
         })
@@ -461,6 +465,103 @@ impl StaticModelEmbedder {
             }
         }
         out
+    }
+
+    /// 提取用于 ColBERT Late Interaction（Token 级 MaxSim）的 `(SIF显著度权重, L2归一化全维向量)` 序列。
+    /// Model2Vec / potion-multilingual-128M 的词向量行范数原生内嵌了 SIF/Zipf 信息量，
+    /// 专有名词与核心实词天然权重更高，助词/标点权重自动被压低，零手工词表。
+    pub fn encode_salient_tokens_dense(&self, text: &str, max_tokens: usize) -> SalientTokenSeq {
+        let trimmed = text.trim();
+        let limit = max_tokens.clamp(1, 48);
+        if trimmed.is_empty() {
+            return Arc::new(Vec::new());
+        }
+        let cache_key = fnv1a_u64(trimmed.as_bytes()) ^ ((limit as u64).wrapping_mul(0x9e37_79b9));
+        if let Ok(guard) = self.token_cache.read()
+            && let Some(hit) = guard.get(&cache_key)
+        {
+            return Arc::clone(hit);
+        }
+
+        let mut out: Vec<(f32, Vec<f32>)> = Vec::new();
+        let mut opts = EncodeOptions::default();
+        opts.add_special_tokens = false;
+        let d = self.output_dim;
+        if let Ok(encodings) = self.tokenizer.encode(trimmed, &opts).wait()
+            && let Some(encoding) = encodings.first()
+        {
+            let bytes = self.storage.as_bytes();
+            for &id_u32 in encoding.ids() {
+                if out.len() >= limit {
+                    break;
+                }
+                let id = id_u32 as usize;
+                if id >= self.vocab_size {
+                    continue;
+                }
+                if let Some(tok_s) = self.tokenizer.id_to_token(id_u32) {
+                    let clean = tok_s.trim_matches(|c: char| {
+                        c.is_whitespace() || c == '▁' || c == 'Ġ' || c == '#'
+                    });
+                    if clean.is_empty() || is_low_info_token(clean) {
+                        continue;
+                    }
+                }
+                let mut vec_d = vec![0.0_f32; d];
+                self.accumulate_row(bytes, id, &mut vec_d);
+                let raw_norm = vec_d.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if raw_norm <= EPS {
+                    continue;
+                }
+                for v in &mut vec_d {
+                    *v /= raw_norm;
+                }
+                // Model2Vec 行范数反映词项 SIF 信息量，平方根平滑避免极端 outlier 主导
+                let weight = raw_norm.sqrt().clamp(0.25, 3.0);
+                out.push((weight, vec_d));
+            }
+        }
+
+        let arc = Arc::new(out);
+        if let Ok(mut guard) = self.token_cache.write() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(cache_key, Arc::clone(&arc));
+        }
+        arc
+    }
+
+    /// ColBERT 风格 Token 级加权 MaxSim 相似度：让查询中的核心实体词（如“猫”“茶”“水杯”“重庆”）
+    /// 逐一在记忆的所有子词中找到最佳语义对齐，彻底避免复合句平均池化导致的语义稀释。
+    pub fn colbert_maxsim(&self, query: &str, doc: &str) -> f64 {
+        let q_toks = self.encode_salient_tokens_dense(query, 24);
+        let d_toks = self.encode_salient_tokens_dense(doc, 40);
+        if q_toks.is_empty() || d_toks.is_empty() {
+            return self.cosine_similarity(query, doc);
+        }
+        let mut weighted_sum = 0.0_f64;
+        let mut weight_total = 0.0_f64;
+        for (qw, qv) in q_toks.iter() {
+            let mut best = -1.0_f64;
+            for (_, dv) in d_toks.iter() {
+                let mut dot = 0.0_f64;
+                for (&a, &b) in qv.iter().zip(dv.iter()) {
+                    dot += (a as f64) * (b as f64);
+                }
+                if dot > best {
+                    best = dot;
+                }
+            }
+            let w = (*qw) as f64;
+            weighted_sum += w * best.max(0.0);
+            weight_total += w;
+        }
+        if weight_total <= 1e-9 {
+            0.0
+        } else {
+            (weighted_sum / weight_total).clamp(0.0, 1.0)
+        }
     }
 
     /// 逐 Token 保留原始语序的 16 维静态向量序列（供 *Attention Is All You Need* Token 级多头自注意力使用）。
@@ -637,6 +738,80 @@ pub fn encode_semantic_tokens_16(text: &str, max_tokens: usize) -> Vec<[f32; 16]
         .take(limit)
         .map(|tok| countsketch_16(&tok))
         .collect()
+}
+
+/// 记忆检索专用多粒度神经相似度（ColBERT MaxSim + 全维句向量 + 中英文细粒度词元精配）：
+/// 解决复合句平均池化稀释实体、单字核心名词（如「猫」「茶」「杯」）双字重叠为 0 的漏召回瓶颈。
+pub fn memory_retrieval_similarity(query: &str, memory: &str) -> (f64, bool) {
+    let lex_bi = bm25_like_bigram_overlap(query, memory);
+    let lex_uni = content_char_and_word_overlap(query, memory);
+    let sparse = (0.55 * lex_bi + 0.45 * lex_uni).clamp(0.0, 1.0);
+    if let Some(emb) = global_embedder() {
+        let dense = emb.cosine_similarity(query, memory).max(0.0);
+        let maxsim = emb.colbert_maxsim(query, memory);
+        // 35% 全句语义（捕捉“水果”↔“芒果”泛化）+ 47% Token 级 ColBERT MaxSim（锁定实体词）+ 18% 稀疏精确锚点
+        let fused = (0.35 * dense + 0.47 * maxsim + 0.18 * sparse).clamp(0.0, 1.0);
+        (fused, true)
+    } else {
+        // 无静态模型时直接返回纯稀疏词元精配，避免与 Hopfield stored_key_16 中的 16 维 CountSketch 重复叠加哈希碰撞噪声
+        (sparse, false)
+    }
+}
+
+fn is_low_info_token(tok: &str) -> bool {
+    if tok.chars().all(|c| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        return true;
+    }
+    matches!(
+        tok,
+        "的" | "了" | "吗" | "呢" | "呀" | "啊" | "吧" | "哦" | "嘛" | "呗" | "么" | "啥"
+            | "我" | "你" | "他" | "她" | "它" | "咱" | "这" | "那" | "个" | "只" | "条"
+            | "是" | "在" | "有" | "就" | "都" | "也" | "还" | "很" | "挺" | "真" | "好"
+            | "来着" | "什么" | "怎么" | "哪个" | "哪" | "谁" | "一" | "一下" | "一个"
+            | "the" | "a" | "an" | "is" | "are" | "was" | "of" | "to" | "in" | "and" | "or"
+    )
+}
+
+/// 细粒度实词单字/英文词重叠（过滤高频虚词与标点，精准补足「三花猫↔猫」「乌龙茶↔茶」「水杯↔杯」单字实词匹配）。
+pub fn content_char_and_word_overlap(query: &str, doc: &str) -> f64 {
+    let extract = |s: &str| -> HashSet<String> {
+        let mut set = HashSet::new();
+        let mut ascii = String::new();
+        for ch in s.chars() {
+            if ch.is_ascii_alphanumeric() {
+                ascii.push(ch.to_ascii_lowercase());
+            } else {
+                if ascii.len() >= 2 && !is_low_info_token(&ascii) {
+                    set.insert(std::mem::take(&mut ascii));
+                } else {
+                    ascii.clear();
+                }
+                if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                    let s1 = ch.to_string();
+                    if !is_low_info_token(&s1) {
+                        set.insert(s1);
+                    }
+                }
+            }
+        }
+        if ascii.len() >= 2 && !is_low_info_token(&ascii) {
+            set.insert(ascii);
+        }
+        set
+    };
+    let qa = extract(query);
+    let db = extract(doc);
+    if qa.is_empty() || db.is_empty() {
+        return 0.0;
+    }
+    let inter = qa.intersection(&db).count() as f64;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    // 对查询侧实词覆盖率做饱和缩放（避免被极短词或极长句扭曲）
+    let q_cov = inter / (qa.len().max(1) as f64);
+    let d_cov = inter / (db.len().max(1) as f64);
+    (0.70 * q_cov + 0.30 * d_cov).clamp(0.0, 1.0)
 }
 
 /// 统一文本语义相似度：

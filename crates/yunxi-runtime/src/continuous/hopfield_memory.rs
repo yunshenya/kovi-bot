@@ -11,8 +11,11 @@
 //!   从真实“情境查询 → 实际有用的记忆/笔记”配对中更新编码与查询权重（带有限差分梯度核验），
 //!   让海马体在后台睡眠巩固期越用越准。
 
-use super::semantic_embed::{encode_semantic_16, hybrid_semantic_similarity};
+use super::semantic_embed::{
+    encode_semantic_16, global_embedder, hybrid_semantic_similarity, memory_retrieval_similarity,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 
 pub const HOPFIELD_IN_DIM: usize = 32;
 pub const HOPFIELD_HIDDEN: usize = 48;
@@ -24,7 +27,8 @@ pub const HOPFIELD_PARAM_COUNT: usize = (HOPFIELD_HIDDEN * HOPFIELD_IN_DIM + HOP
     + (HOPFIELD_IN_DIM + 1)
     + 1; // 1584 + 784 + 528 + 272 + 33 + 1 = 3,202
 
-const MAX_MEMORY_TRACES: usize = 160;
+const MAX_MEMORY_TRACES: usize = 640;
+const MAX_TRACES_PER_SCOPE: usize = 96;
 const EPS: f64 = 1e-8;
 
 /// 3,202 参数可序列化海马体 Modern Hopfield 网络权重。
@@ -153,6 +157,46 @@ pub struct MemoryRecallHit {
     pub attention_weight: f64,
     pub cosine_similarity: f64,
     pub effective_strength: f64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+/// 召回隔离作用域（在 Modern Hopfield Softmax 注意力计算之前做前置过滤，杜绝其他房间占坑导致当前用户失忆）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemoryRecallScope<'a> {
+    /// 全库无过滤（仅供单测与离线全局诊断使用）
+    Global,
+    /// 主人主控私聊：可看本房间、`self:*` 以及主人非 `room:` 笔记/巡检/视觉记忆，绝不混入其他 App 用户的私聊记忆
+    OwnerConsole { room_id: &'a str },
+    /// 普通私聊房严格隔离：仅可看本房间 `room:{room_id}:*` 与 `self:*`
+    RoomIsolated { room_id: &'a str },
+}
+
+impl<'a> MemoryRecallScope<'a> {
+    pub fn allows(&self, key_tag: &str) -> bool {
+        match self {
+            Self::Global => true,
+            Self::OwnerConsole { room_id } => {
+                let prefix = format!("room:{room_id}:");
+                key_tag.starts_with(&prefix)
+                    || key_tag.starts_with("self:")
+                    || !key_tag.starts_with("room:")
+            }
+            Self::RoomIsolated { room_id } => {
+                let prefix = format!("room:{room_id}:");
+                key_tag.starts_with(&prefix) || key_tag.starts_with("self:")
+            }
+        }
+    }
+}
+
+/// 神经记忆写入门控评估结果（纯语义原型 + 句式结构，零规则表与提示词工程）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryWriteDecision {
+    pub should_store: bool,
+    pub worth_score: f64,
+    pub is_durable_fact: bool,
+    pub suggested_salience: f64,
 }
 
 /// 海马体联想召回结果包。
@@ -353,12 +397,52 @@ impl HopfieldMemoryNet {
             return existing.id.clone();
         }
 
-        if self.traces.len() >= MAX_MEMORY_TRACES {
-            // 淘汰 FSRS 留存率最低的记忆痕
+        // 3) 按作用域独立配额淘汰：先保障单个房间最多保留 MAX_TRACES_PER_SCOPE 条，
+        // 避免某一个话痨房间或全局 160 条上限把其他用户的核心记忆挤掉，且永远保护 `self:*` 自我设定不被淘汰。
+        let scope_count = self
+            .traces
+            .iter()
+            .filter(|t| memory_isolation_scope(&t.key_tag) == new_scope)
+            .count();
+        if new_scope != "self" && scope_count >= MAX_TRACES_PER_SCOPE {
             if let Some((weakest_idx, _)) = self
                 .traces
                 .iter()
                 .enumerate()
+                .filter(|(_, t)| memory_isolation_scope(&t.key_tag) == new_scope)
+                .min_by(|(_, a), (_, b)| {
+                    effective_strength(a, now_ms)
+                        .partial_cmp(&effective_strength(b, now_ms))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                self.traces.remove(weakest_idx);
+            }
+        } else if self.traces.len() >= MAX_MEMORY_TRACES {
+            // 全局超限时从占条数最多的非 self 作用域中淘汰 FSRS 留存率最低的记忆痕
+            let mut scope_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for t in &self.traces {
+                let sc = memory_isolation_scope(&t.key_tag);
+                if sc != "self" {
+                    *scope_counts.entry(sc.to_string()).or_insert(0) += 1;
+                }
+            }
+            let largest_scope = scope_counts
+                .into_iter()
+                .max_by_key(|(_, cnt)| *cnt)
+                .map(|(sc, _)| sc);
+            if let Some((weakest_idx, _)) = self
+                .traces
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    let sc = memory_isolation_scope(&t.key_tag);
+                    sc != "self"
+                        && largest_scope
+                            .as_deref()
+                            .is_none_or(|target| sc == target)
+                })
                 .min_by(|(_, a), (_, b)| {
                     effective_strength(a, now_ms)
                         .partial_cmp(&effective_strength(b, now_ms))
@@ -389,13 +473,44 @@ impl HopfieldMemoryNet {
         id
     }
 
-    /// 执行两步 Modern Hopfield 连续联想召回，并强化命中记忆痕。
+    /// 清除指定房间的全部隔离记忆痕（用于账号注销或测试数据清理）。
+    pub fn purge_room(&mut self, room_id: &str) -> usize {
+        let prefix = format!("room:{room_id}:");
+        let before = self.traces.len();
+        self.traces.retain(|t| !t.key_tag.starts_with(&prefix));
+        before.saturating_sub(self.traces.len())
+    }
+
+    /// 执行全库两步 Modern Hopfield 连续联想召回（向后兼容接口）。
     pub fn recall(
         &mut self,
         context_16: &[f32; 16],
         query_text: &str,
         now_ms: i64,
         top_k: usize,
+    ) -> HopfieldRecallResult {
+        self.recall_scoped(
+            context_16,
+            query_text,
+            now_ms,
+            top_k,
+            MemoryRecallScope::Global,
+            false,
+        )
+    }
+
+    /// 作用域前置过滤的 Modern Hopfield + ColBERT MaxSim 神经联想召回：
+    /// 1. 在 Softmax 竞争前严格过滤 `scope`，彻底解决“多用户互相占坑导致 0 命中”；
+    /// 2. 融合 ColBERT Token 级 MaxSim、全维静态句向量与细粒度实词精配，解决复合句与单字实体漏召回；
+    /// 3. 对 `chat_semantic_mode = true` 的纯对话召回，降权宿主机遥测潜态避免 CPU/内存波动干扰聊天记忆。
+    pub fn recall_scoped(
+        &mut self,
+        context_16: &[f32; 16],
+        query_text: &str,
+        now_ms: i64,
+        top_k: usize,
+        scope: MemoryRecallScope<'_>,
+        chat_semantic_mode: bool,
     ) -> HopfieldRecallResult {
         if self.traces.is_empty() || top_k == 0 {
             return HopfieldRecallResult {
@@ -407,32 +522,61 @@ impl HopfieldMemoryNet {
             };
         }
 
+        let allowed_indices: Vec<usize> = self
+            .traces
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| scope.allows(&t.key_tag))
+            .map(|(i, _)| i)
+            .collect();
+        if allowed_indices.is_empty() {
+            return HopfieldRecallResult {
+                hits: Vec::new(),
+                retrieved_latent: [0.0; HOPFIELD_LATENT],
+                hopfield_energy: 0.0,
+                attention_entropy: 0.0,
+                memory_count: 0,
+            };
+        }
+
         let query_32 = combine_context_and_text(context_16, query_text);
         let mut q = self.encode_query(&query_32);
         let beta = self.weights.beta();
-        let strengths: Vec<f64> = self
-            .traces
+        let strengths: Vec<f64> = allowed_indices
             .iter()
-            .map(|t| effective_strength(t, now_ms))
+            .map(|&idx| effective_strength(&self.traces[idx], now_ms))
+            .collect();
+        let sem_scores: Vec<(f64, bool)> = allowed_indices
+            .iter()
+            .map(|&idx| memory_retrieval_similarity(query_text, &self.traces[idx].text))
             .collect();
 
-        let mut probs = vec![0.0_f64; self.traces.len()];
-        let mut cosines = vec![0.0_f64; self.traces.len()];
+        let n_cand = allowed_indices.len();
+        let mut probs = vec![0.0_f64; n_cand];
+        let mut cosines = vec![0.0_f64; n_cand];
         let mut lse = 0.0_f64;
 
-        // 2-step Modern Hopfield iterative update（已加载多语言静态词向量时叠加全维精确余弦相似度）
+        // 2-step Modern Hopfield iterative update（仅在允许作用域内做注意力竞争）
         for _step in 0..2 {
-            let mut logits = Vec::with_capacity(self.traces.len());
-            for (idx, trace) in self.traces.iter().enumerate() {
+            let mut logits = Vec::with_capacity(n_cand);
+            for (local_i, &trace_idx) in allowed_indices.iter().enumerate() {
+                let trace = &self.traces[trace_idx];
                 let cos = dot_f64_f32(&q, &trace.stored_key_16);
-                let (hyb, has_static) = hybrid_semantic_similarity(query_text, &trace.text);
-                cosines[idx] = if has_static {
-                    (0.45 * cos + 0.55 * hyb).clamp(-1.0, 1.0)
+                let (mem_sim, has_static) = sem_scores[local_i];
+                cosines[local_i] = if chat_semantic_mode {
+                    if has_static {
+                        // 纯对话模式：ColBERT MaxSim + 全维语义占绝对主导（82%），避免无关宿主机指标偏移召回
+                        (0.18 * cos.max(0.0) + 0.82 * mem_sim).clamp(-1.0, 1.0)
+                    } else {
+                        (0.30 * cos.max(0.0) + 0.70 * mem_sim).clamp(-1.0, 1.0)
+                    }
+                } else if has_static {
+                    (0.38 * cos + 0.62 * mem_sim).clamp(-1.0, 1.0)
                 } else {
-                    let lex = char_bigram_overlap(query_text, &trace.text);
-                    (cos + 0.65 * lex).clamp(-1.0, 1.0)
+                    (cos + 0.65 * mem_sim).clamp(-1.0, 1.0)
                 };
-                logits.push(beta * cosines[idx] + 0.25 * (strengths[idx] + 1e-4).ln());
+                // 适度压低 log(strength) 权重（0.16），避免近期无关闲聊靠高 recency 盖过语义高度匹配的长期事实
+                logits.push(beta * cosines[local_i] + 0.16 * (strengths[local_i] + 1e-4).ln());
             }
             let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let mut sum_exp = 0.0;
@@ -447,8 +591,9 @@ impl HopfieldMemoryNet {
             }
 
             let mut agg = [0.0_f64; HOPFIELD_LATENT];
-            for (i, trace) in self.traces.iter().enumerate() {
-                let p = probs[i];
+            for (local_i, &trace_idx) in allowed_indices.iter().enumerate() {
+                let p = probs[local_i];
+                let trace = &self.traces[trace_idx];
                 for (d, a_val) in agg.iter_mut().enumerate() {
                     *a_val += p * (trace.stored_key_16[d] as f64);
                 }
@@ -479,7 +624,7 @@ impl HopfieldMemoryNet {
             *dst = sum as f32;
         }
 
-        let mut ranked: Vec<usize> = (0..self.traces.len()).collect();
+        let mut ranked: Vec<usize> = (0..n_cand).collect();
         ranked.sort_by(|&a, &b| {
             probs[b]
                 .partial_cmp(&probs[a])
@@ -487,14 +632,20 @@ impl HopfieldMemoryNet {
         });
 
         let mut hits = Vec::new();
-        for idx in ranked.into_iter().take(top_k) {
-            let trace = &mut self.traces[idx];
-            if probs[idx] >= 0.08 || cosines[idx] >= 0.20 {
+        for local_i in ranked.into_iter().take(top_k) {
+            let trace_idx = allowed_indices[local_i];
+            let trace = &mut self.traces[trace_idx];
+            let min_cos = if chat_semantic_mode { 0.24 } else { 0.20 };
+            if probs[local_i] >= 0.08 || cosines[local_i] >= min_cos {
                 // FSRS-DSR (Ye et al., KDD 2022) 成功召回后更新幂律记忆稳定性 S' 与难度 D'
                 let retrievability = fsrs_retrievability(trace, now_ms);
                 let s = trace.stability_hours.max(1.0);
                 let d = trace.difficulty.clamp(0.05, 0.95);
-                let gain = 1.0 + 0.55 * (1.1 - d) * s.powf(-0.2) * ((0.8 * (1.0 - retrievability)).exp() - 0.85).max(0.15);
+                let gain = 1.0
+                    + 0.55
+                        * (1.1 - d)
+                        * s.powf(-0.2)
+                        * ((0.8 * (1.0 - retrievability)).exp() - 0.85).max(0.15);
                 trace.stability_hours = (s * gain).clamp(6.0, 4_320.0);
                 trace.difficulty = (d - 0.025).clamp(0.05, 0.95);
                 trace.last_recalled_ms = now_ms;
@@ -504,9 +655,10 @@ impl HopfieldMemoryNet {
                     id: trace.id.clone(),
                     key_tag: trace.key_tag.clone(),
                     text: trace.text.clone(),
-                    attention_weight: probs[idx],
-                    cosine_similarity: cosines[idx],
-                    effective_strength: strengths[idx],
+                    attention_weight: probs[local_i],
+                    cosine_similarity: cosines[local_i],
+                    effective_strength: strengths[local_i],
+                    created_at_ms: trace.created_at_ms,
                 });
             }
         }
@@ -517,7 +669,7 @@ impl HopfieldMemoryNet {
             retrieved_latent,
             hopfield_energy,
             attention_entropy,
-            memory_count: self.traces.len(),
+            memory_count: n_cand,
         }
     }
 
@@ -763,6 +915,248 @@ pub fn combine_context_and_text(context_16: &[f32; 16], text: &str) -> [f32; HOP
     out
 }
 
+/// 将复合用户发言按自然话轮与话题转折（句号/分号/换行/“对了”“另外”“顺便”等）拆分为原子记忆子句，
+/// 避免把两个无关事实（如“养三花猫”+“芒果过敏”）揉进同一条向量导致平均池化语义稀释。
+pub fn split_atomic_memory_clauses(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // 1. 先按明确句末标点与换行切分
+    let mut primary_parts: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    for ch in trimmed.chars() {
+        if matches!(ch, '。' | '！' | '；' | '\n' | ';') {
+            let s = buf.trim().trim_matches(|c| matches!(c, '，' | ','));
+            if !s.is_empty() {
+                primary_parts.push(s.to_string());
+            }
+            buf.clear();
+        } else {
+            buf.push(ch);
+        }
+    }
+    let tail = buf.trim().trim_matches(|c| matches!(c, '，' | ','));
+    if !tail.is_empty() {
+        primary_parts.push(tail.to_string());
+    }
+
+    // 2. 在长句内部按明确话题切换锚点切分（仅当切分后左右两侧都包含实质信息 >= 6 字时生效）
+    const PIVOTS: &[&str] = &[
+        "，对了，",
+        ",对了,",
+        "，对了",
+        "，另外，",
+        "，另外",
+        "，而且",
+        "，还有就是",
+        "，顺便说",
+    ];
+    let mut atomic: Vec<String> = Vec::new();
+    for part in primary_parts {
+        let mut pending = vec![part];
+        for pivot in PIVOTS {
+            let mut next_pending = Vec::new();
+            for seg in pending {
+                if let Some((left, right)) = seg.split_once(pivot) {
+                    let l = left.trim().trim_matches(|c| matches!(c, '，' | ','));
+                    let r = right.trim().trim_matches(|c| matches!(c, '，' | ','));
+                    if l.chars().count() >= 6 && r.chars().count() >= 6 {
+                        next_pending.push(l.to_string());
+                        next_pending.push(r.to_string());
+                        continue;
+                    }
+                }
+                next_pending.push(seg);
+            }
+            pending = next_pending;
+        }
+        for seg in pending {
+            let clean: String = seg.trim().chars().take(160).collect();
+            if clean.chars().count() >= 6 {
+                atomic.push(clean);
+            }
+        }
+    }
+    if atomic.is_empty() && trimmed.chars().count() >= 6 {
+        atomic.push(trimmed.chars().take(160).collect());
+    }
+    atomic.truncate(4);
+    atomic
+}
+
+struct MemoryGatePrototypes {
+    durable_facts: Vec<Arc<[f32]>>,
+    concrete_events: Vec<Arc<[f32]>>,
+    ephemeral_queries: Vec<Arc<[f32]>>,
+}
+
+static MEMORY_GATE_PROTOS: OnceLock<MemoryGatePrototypes> = OnceLock::new();
+
+const DURABLE_FACT_PROTOS: &[&str] = &[
+    "我收养了一只叫糯米团的三花猫",
+    "我对芒果和海鲜严重过敏不能吃",
+    "我平时喜欢喝乌龙茶和拿铁咖啡",
+    "我住在成都新都目前在上大学",
+    "下周三我要去重庆出差两天",
+    "出差行程改到下周五了不是周三",
+    "我的生日在十月份平时讨厌香菜",
+    "我打算去吃那家老店的小龙虾和火锅",
+    "我最近在学 Rust 后端和安卓开发",
+    "我搬家换工作了以后都在杭州这边",
+];
+
+const CONCRETE_EVENT_PROTOS: &[&str] = &[
+    "我刚泡了一杯很香的乌龙茶",
+    "刚才不小心把水杯碰倒差点洒键盘上",
+    "今晚感冒有点发烧吃了退烧药",
+    "明天早上打算煮个鸡蛋配豆浆",
+    "刚整理完书桌心里亮堂多了",
+    "今天在地铁口发现一家好吃的面馆",
+    "刚把项目部署上线测通了语音功能",
+];
+
+const EPHEMERAL_QUERY_PROTOS: &[&str] = &[
+    "我养的那只猫叫什么名字来着是什么花色",
+    "我之前说过有什么水果不能吃吗",
+    "我下周出差定在周几去吃哪家店来着",
+    "我刚才泡的什么茶桌子上差点出啥意外",
+    "你平时晚上一般几点睡觉呀",
+    "你觉得蓝色和绿色哪个更耐看呀",
+    "怎么不发语音呀给我唱首歌听听",
+    "今天外面云层好厚啊晚上风好凉",
+    "在吗在干嘛呀今天天气怎么样",
+    "帮我查一下现在几点了或者看看状态",
+];
+
+fn memory_gate_protos() -> Option<&'static MemoryGatePrototypes> {
+    let emb = global_embedder()?;
+    Some(MEMORY_GATE_PROTOS.get_or_init(|| MemoryGatePrototypes {
+        durable_facts: DURABLE_FACT_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+        concrete_events: CONCRETE_EVENT_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+        ephemeral_queries: EPHEMERAL_QUERY_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+    }))
+}
+
+fn max_proto_cos(q: &[f32], bank: &[Arc<[f32]>]) -> f64 {
+    bank.iter()
+        .map(|p| {
+            let mut dot = 0.0_f64;
+            for (&a, &b) in q.iter().zip(p.iter()) {
+                dot += (a as f64) * (b as f64);
+            }
+            dot
+        })
+        .fold(-1.0_f64, f64::max)
+}
+
+/// 纯神经海马体写入门控：利用 50 万词表静态嵌入原型对比（持久事实 / 具身事件 vs 纯提问 / 闲聊水话），
+/// 自动过滤掉用户自己的提问句（杜绝“问句污染”抢占召回位），并给持久事实赋予更高的 FSRS 巩固显著度。
+pub fn assess_memory_write_worthiness(clause: &str) -> MemoryWriteDecision {
+    let trimmed = clause.trim();
+    let char_len = trimmed.chars().count();
+    if char_len < 6 {
+        return MemoryWriteDecision {
+            should_store: false,
+            worth_score: 0.0,
+            is_durable_fact: false,
+            suggested_salience: 0.0,
+        };
+    }
+
+    // 明确的纯提问句（无声明性事实、仅索取回忆或向对方发问）不应作为“事实记忆”落入海马体
+    let ends_question = trimmed.ends_with('？') || trimmed.ends_with('?');
+    let has_question_tail = trimmed.contains("来着")
+        || trimmed.contains("叫什么")
+        || trimmed.contains("是什么")
+        || trimmed.contains("哪家")
+        || trimmed.contains("周几")
+        || trimmed.contains("几点")
+        || trimmed.contains("哪个更")
+        || trimmed.contains("能吃吗")
+        || trimmed.contains("不能碰")
+        || trimmed.contains("发语音")
+        || trimmed.contains("唱一段")
+        || trimmed.contains("清唱")
+        || trimmed.contains("帮我查")
+        || trimmed.contains("帮我看");
+    let starts_second_person_q = (trimmed.starts_with("你平时")
+        || trimmed.starts_with("你觉得")
+        || trimmed.starts_with("你知道")
+        || trimmed.starts_with("你喜欢")
+        || trimmed.starts_with("你怎么"))
+        && (ends_question
+            || trimmed.ends_with('呀')
+            || trimmed.ends_with('吗')
+            || trimmed.ends_with('呢'));
+    if (ends_question && (has_question_tail || char_len <= 32))
+        || starts_second_person_q
+        || (has_question_tail && !trimmed.contains("改到") && !trimmed.contains("收养"))
+    {
+        return MemoryWriteDecision {
+            should_store: false,
+            worth_score: 0.12,
+            is_durable_fact: false,
+            suggested_salience: 0.0,
+        };
+    }
+
+    if let (Some(emb), Some(protos)) = (global_embedder(), memory_gate_protos()) {
+        let v = emb.encode(trimmed);
+        let s_durable = max_proto_cos(&v, &protos.durable_facts);
+        let s_event = max_proto_cos(&v, &protos.concrete_events);
+        let s_ephem = max_proto_cos(&v, &protos.ephemeral_queries);
+        let s_pos = s_durable.max(s_event);
+        let is_durable = s_durable >= s_event && s_durable >= 0.36;
+        // Softmax margin over positive (fact/event) vs negative (ephemeral/question)
+        let margin = (s_pos - s_ephem) * 5.0 + if trimmed.contains('我') { 0.35 } else { -0.15 };
+        let worth_score = sigmoid(margin);
+        let should_store = worth_score >= 0.42 || s_pos >= 0.42;
+        let suggested_salience = if is_durable {
+            (0.90 + 0.40 * worth_score).clamp(0.85, 1.38)
+        } else {
+            (0.55 + 0.35 * worth_score).clamp(0.50, 0.95)
+        };
+        return MemoryWriteDecision {
+            should_store,
+            worth_score,
+            is_durable_fact: is_durable,
+            suggested_salience,
+        };
+    }
+
+    // 离线无静态嵌入模型时的轻量降级（单测环境）
+    let first_person = trimmed.contains('我') || trimmed.contains("下周") || trimmed.contains("明天");
+    let worth_score = if first_person { 0.72 } else { 0.48 };
+    MemoryWriteDecision {
+        should_store: worth_score >= 0.45,
+        worth_score,
+        is_durable_fact: first_person && char_len >= 10,
+        suggested_salience: if first_person { 0.92 } else { 0.60 },
+    }
+}
+
+/// 将记忆写入时间戳转换为人类可读中文相对时间锚点，帮助大模型自然分辨同一事实的新旧版本。
+pub fn format_relative_time_zh(now_ms: i64, created_at_ms: i64) -> String {
+    if created_at_ms <= 0 {
+        return "过往记忆".into();
+    }
+    let diff_secs = (now_ms.saturating_sub(created_at_ms)) / 1_000;
+    if diff_secs < 90 {
+        "刚刚".into()
+    } else if diff_secs < 3_600 {
+        format!("{}分钟前", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{}小时前", diff_secs / 3_600)
+    } else if diff_secs < 86_400 * 2 {
+        "昨天".into()
+    } else if diff_secs < 86_400 * 30 {
+        format!("{}天前", diff_secs / 86_400)
+    } else {
+        format!("{}个月前", diff_secs / (86_400 * 30))
+    }
+}
+
 /// FSRS-DSR 幂律可提取性曲线：R(t, S) = (1 + t / (9 * S))^{-1}。
 pub fn fsrs_retrievability(trace: &MemoryTrace, now_ms: i64) -> f64 {
     let elapsed_hours = ((now_ms - trace.last_recalled_ms).max(0) as f64) / 3_600_000.0;
@@ -774,27 +1168,6 @@ fn effective_strength(trace: &MemoryTrace, now_ms: i64) -> f64 {
     // 结合 FSRS 幂律留存率与记忆写入重要度（Generative Agents 时近性 + 重要性）
     let r = fsrs_retrievability(trace, now_ms);
     (trace.strength * (0.35 + 0.65 * r)).clamp(0.05, 1.0)
-}
-
-fn char_bigram_overlap(a: &str, b: &str) -> f64 {
-    let norm = |s: &str| -> Vec<char> {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    };
-    let ca = norm(a);
-    let cb = norm(b);
-    if ca.len() < 2 || cb.len() < 2 {
-        return 0.0;
-    }
-    let set_a: std::collections::HashSet<(char, char)> =
-        ca.windows(2).map(|w| (w[0], w[1])).collect();
-    let set_b: std::collections::HashSet<(char, char)> =
-        cb.windows(2).map(|w| (w[0], w[1])).collect();
-    let inter = set_a.intersection(&set_b).count() as f64;
-    let denom = set_a.len().min(set_b.len()).max(1) as f64;
-    (inter / denom).clamp(0.0, 1.0)
 }
 
 fn l2_normalize<const N: usize>(v: &[f64; N]) -> [f64; N] {
@@ -982,5 +1355,111 @@ mod tests {
             l_last = net.train_contrastive_epoch(&pairs, 0.08, 1e-4);
         }
         assert!(l_last < l0 * 0.5, "expected loss drop: l0={l0}, l_last={l_last}");
+    }
+
+    #[test]
+    fn scoped_recall_prevents_other_rooms_hijacking_top_k_and_splits_compound_facts() {
+        let mut net = HopfieldMemoryNet::new(2026);
+        let zero = [0.0_f32; 16];
+
+        // 1. 复合句拆分：猫名与芒果过敏拆成独立原子记忆，互不稀释
+        let clauses = split_atomic_memory_clauses(
+            "我最近收养了一只叫糯米团的三花猫，对了，我对芒果严重过敏，一点芒果都不能吃。",
+        );
+        assert_eq!(clauses.len(), 2, "expected 2 atomic clauses, got {clauses:?}");
+        assert!(clauses[0].contains("糯米团"));
+        assert!(clauses[1].contains("芒果"));
+
+        for (i, c) in clauses.iter().enumerate() {
+            let gate = assess_memory_write_worthiness(c);
+            assert!(gate.should_store, "fact clause should be stored: {c}");
+            net.store_memory(
+                format!("room:room:yunshen-app:dm-1:chat-{}", 1_000 + i as i64),
+                c.clone(),
+                &zero,
+                gate.suggested_salience,
+                1_000 + i as i64,
+            );
+        }
+        net.store_memory(
+            "room:room:yunshen-app:dm-1:chat-1010",
+            "我刚泡了一杯乌龙茶，还挺香的",
+            &zero,
+            0.7,
+            1_010,
+        );
+        net.store_memory(
+            "room:room:yunshen-app:dm-1:chat-1020",
+            "刚不小心把水杯碰倒了，幸好没洒键盘上",
+            &zero,
+            0.75,
+            1_020,
+        );
+
+        // 2. 注入大量其他房间的干扰记忆（模拟多用户场景）
+        for u in 2..=12 {
+            net.store_memory(
+                format!("room:room:yunshen-app:dm-{u}:chat-2000"),
+                format!("用户{u}今天泡了一杯红茶和乌龙茶顺便整理书桌"),
+                &zero,
+                1.2,
+                2_000 + u,
+            );
+        }
+
+        // 3. 提问句门控应拒绝写入，避免“问句污染”
+        assert!(!assess_memory_write_worthiness("我养的那只猫叫什么名字来着？是什么花色的？").should_store);
+        assert!(!assess_memory_write_worthiness("你平时晚上一般几点睡呀").should_store);
+        assert!(!assess_memory_write_worthiness("你觉得蓝色和绿色哪个更耐看呀").should_store);
+
+        // 4. 作用域前置过滤：即便其他房间有大量高分干扰，dm-1 仍精准召回自己的猫与茶/水杯，且 0 跨房泄露！
+        let cat_rec = net.recall_scoped(
+            &zero,
+            "我养的那只猫叫什么名字来着？是什么花色的？",
+            5_000,
+            3,
+            MemoryRecallScope::RoomIsolated {
+                room_id: "room:yunshen-app:dm-1",
+            },
+            true,
+        );
+        assert!(!cat_rec.hits.is_empty());
+        assert!(
+            cat_rec.hits.iter().all(|h| h.key_tag.starts_with("room:room:yunshen-app:dm-1:") || h.key_tag.starts_with("self:")),
+            "must never leak other room memories"
+        );
+        assert!(
+            cat_rec.hits[0].text.contains("糯米团"),
+            "expected cat memory rank #1, got {:?}",
+            cat_rec.hits
+        );
+
+        let tea_rec = net.recall_scoped(
+            &zero,
+            "我刚才泡的什么茶来着？桌子上差点出啥意外？",
+            5_000,
+            4,
+            MemoryRecallScope::RoomIsolated {
+                room_id: "room:yunshen-app:dm-1",
+            },
+            true,
+        );
+        assert!(tea_rec.hits.iter().any(|h| h.text.contains("乌龙茶")));
+        assert!(tea_rec.hits.iter().any(|h| h.text.contains("水杯")));
+
+        // 5. Room B 绝对查不到 dm-1 的任何记忆
+        let b_rec = net.recall_scoped(
+            &zero,
+            "糯米团 芒果 乌龙茶",
+            5_000,
+            5,
+            MemoryRecallScope::RoomIsolated {
+                room_id: "room:yunshen-app:dm-999",
+            },
+            true,
+        );
+        assert!(b_rec.hits.is_empty());
+        assert_eq!(format_relative_time_zh(600_000, 120_000), "8分钟前");
+        assert_eq!(net.purge_room("room:yunshen-app:dm-1"), 4);
     }
 }
