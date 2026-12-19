@@ -512,8 +512,12 @@ pub async fn decide_jarvis_turn(
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
                         if let Some(msg) = val.pointer("/choices/0/message")
-                            && let Some(outcome) =
-                                parse_native_openai_message(msg, ctx.space_id, allow_tools_wire)
+                            && let Some(outcome) = parse_native_openai_message(
+                                msg,
+                                ctx.space_id,
+                                allow_tools_wire,
+                                ctx.space_kind == SpaceKind::Group,
+                            )
                         {
                             // 若首次因 max_tokens 被截断成半截字（finish_reason=="length"）且仍是文本回复，再重试 1 次拿完整句
                             if attempt == 0
@@ -646,6 +650,7 @@ pub fn parse_native_openai_message(
     msg: &Value,
     space_id: &SpaceId,
     allow_tools: bool,
+    is_group: bool,
 ) -> Option<LlmTurnOutcome> {
     if allow_tools
         && let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array)
@@ -696,13 +701,24 @@ pub fn parse_native_openai_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
 
-    let lines: Vec<String> = content
+    let raw_lines: Vec<String> = content
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .take(2)
         .map(ToString::to_string)
         .collect();
+    if raw_lines.is_empty() {
+        return None;
+    }
+    // 私聊允许最多 6 个自然连发气泡，大群克制在 3 个以内；超出上限时折叠到末尾气泡，绝不静默丢字。
+    let max_bubbles = if is_group { 3 } else { 6 };
+    let lines: Vec<String> = if raw_lines.len() <= max_bubbles {
+        raw_lines
+    } else {
+        let mut folded = raw_lines[..max_bubbles - 1].to_vec();
+        folded.push(raw_lines[max_bubbles - 1..].join("\n"));
+        folded
+    };
     let (first, rest) = lines.split_first()?;
     Some(LlmTurnOutcome::Final(SocialReplyPlan {
         proposal: ThoughtProposal {
@@ -971,7 +987,7 @@ mod tests {
                 }
             }]
         });
-        match parse_native_openai_message(&native_tc, &sid, true) {
+        match parse_native_openai_message(&native_tc, &sid, true, false) {
             Some(LlmTurnOutcome::CallTools { invocations, .. }) => {
                 assert_eq!(invocations.len(), 1);
                 assert_eq!(invocations[0].call_id, "call_00_abc");
@@ -984,7 +1000,7 @@ mod tests {
             "role": "assistant",
             "content": "刚查了，CPU 5%，挺稳的"
         });
-        match parse_native_openai_message(&plain, &sid, true) {
+        match parse_native_openai_message(&plain, &sid, true, false) {
             Some(LlmTurnOutcome::Final(plan)) => {
                 assert!(matches!(
                     plan.proposal.external,
@@ -992,6 +1008,27 @@ mod tests {
                 ));
             }
             other => panic!("expected Final plain text, got {other:?}"),
+        }
+
+        let five_bubbles = json!({
+            "role": "assistant",
+            "content": "行，那来四句——\n一，成都今晚真冷\n二，操场风刮耳朵疼\n三，宿舍飘来泡面味\n四，快早点休息吧"
+        });
+        match parse_native_openai_message(&five_bubbles, &sid, false, false) {
+            Some(LlmTurnOutcome::Final(plan)) => {
+                assert_eq!(plan.extra_bubbles.len(), 4);
+                assert!(plan.extra_bubbles[3].contains("早点休息"));
+            }
+            other => panic!("expected 5-bubble DM Final, got {other:?}"),
+        }
+
+        let group_five = parse_native_openai_message(&five_bubbles, &sid, false, true);
+        match group_five {
+            Some(LlmTurnOutcome::Final(plan)) => {
+                assert_eq!(plan.extra_bubbles.len(), 2);
+                assert!(plan.extra_bubbles[1].contains("早点休息"), "must fold instead of dropping");
+            }
+            other => panic!("expected folded group Final, got {other:?}"),
         }
     }
 }
