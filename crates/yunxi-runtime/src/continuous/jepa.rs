@@ -540,6 +540,22 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                     "刚说话没人接茬，主动降温闭嘴",
                 );
             }
+            if f.crowd.address_class == super::social_crowd::CrowdAddressClass::ThirdPartyMention {
+                return HabitOutput::from_logits(
+                    [4.7, -1.8, -2.5, -3.0, -4.0, -2.8],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "群友只是第三人称转述提及，并未直呼自己，不误插话",
+                );
+            }
+            if f.crowd.speaking_share_throttled {
+                return HabitOutput::from_logits(
+                    [4.5, -1.5, -2.2, -3.0, -4.0, -2.6],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "近期群内发言份额已超公平阈值，主动收声留白",
+                );
+            }
             if f.latest_looks_dangling {
                 let mut out = HabitOutput::from_logits(
                     [-1.5, 4.6, -3.0, -2.5, -4.0, -1.8],
@@ -599,9 +615,11 @@ impl HabitPolicy for IntactJepaHabitPolicy {
             out.wait_ms = 8_000;
         }
         if top == HabitAction::React {
-            out.react_detail = Some((ReactKind::Sticker, "收到".into()));
             if f.window_has_reactable_cheer {
+                out.react_detail = Some((ReactKind::Sticker, "👏 开心鼓掌".into()));
                 out.cue_tag = Some("cheer".into());
+            } else {
+                out.react_detail = Some((ReactKind::Sticker, "👌 轻点头".into()));
             }
         }
         out

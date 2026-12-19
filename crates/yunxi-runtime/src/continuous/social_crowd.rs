@@ -515,7 +515,7 @@ impl SocialCrowdAnalyzer {
             } else if last.quoted_self {
                 CrowdAddressClass::DirectToSelf
             } else if last.mentioned_self {
-                if looks_like_third_party_mention(&last.text) {
+                if is_third_party_mention_text(&last.text, &["芸汐"]) {
                     CrowdAddressClass::ThirdPartyMention
                 } else {
                     CrowdAddressClass::DirectToSelf
@@ -601,23 +601,61 @@ impl SocialCrowdAnalyzer {
     }
 }
 
-/// 判定包含自己名字的群聊消息是否属于“第三人称转述/顺带提及”（而非直呼自己接话）：
-/// 如 “我刚问过芸汐她说…”、“芸汐之前查过这个”、“刚才让芸汐看了下” 且未以呼格开头/不带对她发问。
-fn looks_like_third_party_mention(text: &str) -> bool {
+/// 判定包含角色名的群聊消息是否属于“第三人称转述/顺带提及”（而非直呼自己接话）：
+/// 如 “我刚问过芸汐，她说…”、“芸汐之前查过这个”、“刚才让芸汐看了下” 且未以 `@` 呼叫或直接发问。
+pub fn is_third_party_mention_text(text: &str, name_aliases: &[&str]) -> bool {
     let t = text.trim();
-    if t.starts_with('@') || t.starts_with("芸汐") && (t.contains('?') || t.contains('？') || t.contains('帮') || t.contains('，') || t.contains(',')) {
+    if t.is_empty() {
         return false;
     }
-    let past_or_narrative = t.contains("刚才")
+    let lower = t.to_lowercase();
+    // 显式 @ 提及视为直接点名
+    if t.starts_with('@')
+        || name_aliases.iter().any(|a| {
+            let bare = a.trim().trim_start_matches('@').to_lowercase();
+            !bare.is_empty() && lower.contains(&format!("@{bare}"))
+        })
+    {
+        return false;
+    }
+    // 以角色名开头且紧跟呼格逗号/空格/发问/求助词 → 直接呼唤
+    let starts_with_direct_call = name_aliases.iter().any(|a| {
+        let bare = a.trim().trim_start_matches('@').to_lowercase();
+        if bare.is_empty() || !lower.starts_with(&bare) {
+            return false;
+        }
+        let rest = lower[bare.len()..].trim_start();
+        rest.starts_with(',')
+            || rest.starts_with('，')
+            || rest.starts_with('!')
+            || rest.starts_with('！')
+            || rest.starts_with('在')
+            || rest.starts_with('帮')
+            || rest.starts_with('看')
+            || rest.starts_with('你')
+            || t.contains('?')
+            || t.contains('？')
+    });
+    if starts_with_direct_call {
+        return false;
+    }
+
+    let narrative_cue = t.contains("刚才")
+        || t.contains("刚刚")
         || t.contains("之前")
         || t.contains("上次")
         || t.contains("说过")
         || t.contains("查过")
         || t.contains("问过")
-        || t.contains("told")
-        || t.contains("asked");
+        || t.contains("找过")
+        || t.contains("她说")
+        || t.contains("她刚")
+        || t.contains("她之前")
+        || lower.contains("she said")
+        || lower.contains("told me")
+        || lower.contains("asked ");
     let no_direct_question = !t.contains('?') && !t.contains('？');
-    past_or_narrative && no_direct_question
+    narrative_cue && no_direct_question
 }
 
 fn find_best_thread(

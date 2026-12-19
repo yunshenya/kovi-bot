@@ -133,5 +133,5 @@ pub use social_crowd::{
     ATMO_HEAD_PARAM_COUNT, ActiveThread, AtmosphereNeuralScores, CrowdAddressClass,
     CrowdAtmosphere, CrowdMessage, InnerThoughtCandidate, NeuralAtmosphereHead,
     SocialCrowdAnalyzer, extract_text_structural_features, is_low_value_filler_text,
-    shared_atmosphere_head,
+    is_third_party_mention_text, shared_atmosphere_head,
 };

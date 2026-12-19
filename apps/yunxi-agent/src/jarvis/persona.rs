@@ -49,7 +49,7 @@ impl PersonaConfig {
         std::fs::rename(tmp, path)
     }
 
-    /// 检查一段文本是否直呼了当前角色的任意名字或别名（零硬编码角色名）。
+    /// 检查一段文本是否出现当前角色的任意名字或别名（零硬编码角色名）。
     pub fn mentions_self(&self, text: &str) -> bool {
         let lower = text.to_lowercase();
         let dn = self.display_name.trim().to_lowercase();
@@ -61,6 +61,23 @@ impl PersonaConfig {
             !k.is_empty() && lower.contains(&k)
         })
     }
+
+    /// 检查一段文本是否是在**直接呼唤/点名**当前角色（自动排除“我刚问过芸汐她说…”这类第三人称转述）。
+    pub fn is_direct_address(&self, text: &str) -> bool {
+        if !self.mentions_self(text) {
+            return false;
+        }
+        let mut refs: Vec<&str> = Vec::with_capacity(self.aliases.len() + 1);
+        if !self.display_name.trim().is_empty() {
+            refs.push(self.display_name.trim());
+        }
+        for a in &self.aliases {
+            if !a.trim().is_empty() {
+                refs.push(a.trim());
+            }
+        }
+        !yunxi_runtime::continuous::is_third_party_mention_text(text, &refs)
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +88,9 @@ mod tests {
     fn dynamic_persona_mentions_self_without_hardcoded_name() {
         let mut p = PersonaConfig::default();
         assert!(p.mentions_self("@芸汐 在吗"));
+        assert!(p.is_direct_address("@芸汐 在吗"));
+        assert!(p.is_direct_address("芸汐，帮我查下磁盘"));
+        assert!(!p.is_direct_address("我刚才问过芸汐，她说今天服务器磁盘挺宽裕的"));
         assert!(!p.mentions_self("@星澜 在吗"));
 
         p.display_name = "星澜".into();

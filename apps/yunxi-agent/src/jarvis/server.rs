@@ -2419,7 +2419,7 @@ async fn api_room_message(
         let guard = state.inner.lock().await;
         let m_self = req
             .mentioned_self
-            .unwrap_or_else(|| guard.persona.mentions_self(&text) || has_image);
+            .unwrap_or_else(|| guard.persona.is_direct_address(&text) || has_image);
         if let Some(m) = guard.rooms.get(&room_id) {
             (m.is_group, m.member_count, m.title.clone(), m_self)
         } else {
@@ -2526,7 +2526,7 @@ async fn api_multimodal_audio(
     let now_ms = now_epoch_ms();
     let (is_group, member_count, title, mentioned, suggested_tts_rate) = {
         let mut guard = state.inner.lock().await;
-        let m_self = guard.persona.mentions_self(&transcript);
+        let m_self = guard.persona.is_direct_address(&transcript);
         let sig = audio_to_actor_signal(
             format!("audio:{sender_name}"),
             format!("{sender_name}(语音)"),
@@ -2895,7 +2895,7 @@ async fn api_platform_webhook(
         parse_platform_webhook(&platform, &payload).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     {
         let guard = state.inner.lock().await;
-        if guard.persona.mentions_self(&inbound.text) {
+        if guard.persona.is_direct_address(&inbound.text) {
             inbound.mentioned_self = true;
         }
     }
