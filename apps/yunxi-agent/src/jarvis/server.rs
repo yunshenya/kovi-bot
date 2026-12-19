@@ -538,6 +538,14 @@ impl JarvisAppState {
                         .social_cortex
                         .rebootstrap_with_current_embedder();
                 }
+                if !neural_suite.initiative.bootstrapped_with_static_embed
+                    || neural_suite.initiative.schema_version
+                        < yunxi_runtime::continuous::INITIATIVE_SCHEMA_VERSION
+                {
+                    neural_suite
+                        .initiative
+                        .rebootstrap_with_current_embedder();
+                }
                 break;
             }
         }

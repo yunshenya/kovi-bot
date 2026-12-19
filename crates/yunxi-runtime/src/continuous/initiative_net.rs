@@ -49,7 +49,7 @@ pub const HAWKES_HEAD_PARAM_COUNT: usize =
 pub const INITIATIVE_NET_PARAM_COUNT: usize =
     TRANSFORMER_BLOCK_PARAM_COUNT + DMN_CROSS_ATTN_PARAM_COUNT + HAWKES_HEAD_PARAM_COUNT;
 
-pub const INITIATIVE_SCHEMA_VERSION: u32 = 1;
+pub const INITIATIVE_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TIMELINE_EVENTS: usize = 12;
 pub const MAX_SPARK_CANDIDATES: usize = 10;
 const MAX_ONLINE_SAMPLES: usize = 120;
@@ -474,6 +474,8 @@ pub struct NeuralSpontaneousInitiativeNet {
     #[serde(default)]
     pub online_samples: Vec<InitiativeTrainingSample>,
     #[serde(default)]
+    pub bootstrapped_with_static_embed: bool,
+    #[serde(default)]
     pub total_evaluations: u64,
     #[serde(default)]
     pub total_initiations: u64,
@@ -541,6 +543,7 @@ impl NeuralSpontaneousInitiativeNet {
             rooms: BTreeMap::new(),
             pending_outreach: BTreeMap::new(),
             online_samples: Vec::new(),
+            bootstrapped_with_static_embed: false,
             total_evaluations: 0,
             total_initiations: 0,
             total_online_updates: 0,
@@ -564,7 +567,28 @@ impl NeuralSpontaneousInitiativeNet {
             net.train_epoch(&dataset, 0.028, 3e-4);
         }
         net.model_version = 2;
+        net.bootstrapped_with_static_embed = super::semantic_embed::global_embedder().is_some();
         net
+    }
+
+    /// 静态多语言词向量加载就绪后，在真实 50 万词表语义空间里重建冷启动先验权重，并保留/重放已有联系人状态与在线反馈样本。
+    pub fn rebootstrap_with_current_embedder(&mut self) {
+        let mut fresh = Self::bootstrapped(2026_1225);
+        fresh.guard = self.guard.clone();
+        fresh.rooms = self.rooms.clone();
+        fresh.pending_outreach = self.pending_outreach.clone();
+        fresh.online_samples = self.online_samples.clone();
+        fresh.total_evaluations = self.total_evaluations;
+        fresh.total_initiations = self.total_initiations;
+        fresh.total_online_updates = self.total_online_updates;
+        if !fresh.online_samples.is_empty() {
+            let replay = fresh.online_samples.clone();
+            for _ in 0..4 {
+                fresh.train_epoch(&replay, 0.02, 2.5e-4);
+            }
+        }
+        fresh.model_version = self.model_version.max(2) + 1;
+        *self = fresh;
     }
 
     pub fn param_count(&self) -> usize {
@@ -1508,6 +1532,21 @@ pub fn bootstrap_initiative_dataset() -> Vec<InitiativeTrainingSample> {
                 sample_weight: 1.1,
                 recorded_at_ms: now_ms,
             });
+            // 同步补一条无历史 OutreachWelcomed 的首次单事件正例，避免模型过拟合到“必须先有历史主动记录”
+            if !swap {
+                let single_timeline = vec![timeline.last().cloned().unwrap()];
+                out.push(InitiativeTrainingSample {
+                    timeline_tokens: encode_timeline_tokens(&single_timeline, now_ms),
+                    self_ctx_16: ctx16,
+                    self_affect_8: aff8,
+                    candidate_keys: vec![k0, k1],
+                    candidate_biases: vec![b0, b1],
+                    target_open: 1.0,
+                    target_slot,
+                    sample_weight: 1.0,
+                    recorded_at_ms: now_ms,
+                });
+            }
         }
 
         // 对比硬负例：同一条温暖时间线，但候选池里只有平淡背景（无真挂念火花）→ 必须坍缩至 ∅ 空槽安静待着！
