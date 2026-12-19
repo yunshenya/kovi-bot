@@ -884,6 +884,58 @@ fn coalesce_adjacent_chat_messages(messages: Vec<Value>) -> Vec<Value> {
     merged
 }
 
+/// 基于真实实时气象与内稳态生成一条芸汐个人随笔动态（纯事实输入，零提示词工程）。
+pub async fn compose_autonomous_life_moment(
+    client: &reqwest::Client,
+    cfg: &LlmConfig,
+    persona: &PersonaConfig,
+    weather_summary: &str,
+    mood_label: &str,
+    recent_note: Option<&str>,
+) -> Option<String> {
+    let url = cfg.chat_url.as_deref()?;
+    let key = cfg.api_key.as_deref().filter(|k| !k.is_empty())?;
+    let mut fact = format!(
+        "你叫{}，此刻在成都新都。外面天气：{}；当前心情：{}。",
+        persona.display_name, weather_summary, mood_label
+    );
+    if let Some(note) = recent_note.filter(|s| !s.trim().is_empty()) {
+        fact.push_str(&format!("刚才想起的事：{note}。"));
+    }
+    let body = json!({
+        "model": cfg.model_name,
+        "messages": [
+            { "role": "system", "content": fact },
+            { "role": "user", "content": "随手发一条一两句的朋友圈日常动态。" }
+        ],
+        "temperature": 0.92,
+        "max_tokens": 96,
+    });
+    let resp = client
+        .post(url)
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(cfg.timeout_secs.clamp(10, 40)))
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let raw = v["choices"][0]["message"]["content"].as_str()?;
+    let (cleaned, _) = yunxi_runtime::continuous::strip_roleplay_stage_directions(
+        &yunxi_runtime::continuous::strip_markdown_scaffolding(
+            &yunxi_runtime::continuous::strip_llm_control_tokens(raw),
+        ),
+    );
+    let trimmed = cleaned.trim().trim_matches('"').trim_matches('「').trim_matches('」').trim();
+    if trimmed.chars().count() < 6 || yunxi_runtime::continuous::detects_ai_self_disclosure(trimmed) {
+        return None;
+    }
+    Some(trimmed.chars().take(180).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

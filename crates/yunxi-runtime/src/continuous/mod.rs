@@ -10,6 +10,7 @@
 
 pub mod action;
 pub mod attention_core;
+pub mod circadian_ode_net;
 pub mod conformal;
 pub mod dopamine_critic;
 pub mod habit;
@@ -18,11 +19,14 @@ pub mod hopfield_memory;
 pub mod initiative_net;
 pub mod jepa;
 pub mod loop_engine;
+pub mod multimodal_affect_net;
 pub mod neural_expression;
 pub mod neural_router;
 pub mod online_opt;
 pub mod open_action_jepa;
 pub mod open_world_brain;
+pub mod prospective_net;
+pub mod relational_schema_net;
 pub mod replay_suite;
 pub mod scheduler;
 pub mod self_state;
@@ -45,6 +49,27 @@ pub use attention_core::{
     CrowdCrossAttentionRouter, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads,
     TransformerEncoderBlock, continuous_time_encoding, shared_crowd_cross_attention,
     sinusoidal_positional_encoding, sync_global_crowd_cross_attention,
+};
+pub use circadian_ode_net::{
+    CIRCADIAN_ODE_PARAM_COUNT, CircadianDriveInput, CircadianReadout, CircadianTrainingSample,
+    HOMEO_DRIVE_DIM, HOMEO_STATE_DIM, LivingStateVector, LocalWeatherSnapshot,
+    NeuralCircadianHomeostasisNet, bootstrap_circadian_dataset,
+};
+pub use multimodal_affect_net::{
+    AcousticProsodyFeatures, MM_AUD_IN_DIM, MM_TEXT_IN_DIM, MM_VIS_IN_DIM,
+    MULTIMODAL_AFFECT_PARAM_COUNT, MultimodalAffectOutput, MultimodalAffectSample,
+    NeuralMultimodalAffectFusionNet, VisionAffectFeatures, bootstrap_multimodal_affect_dataset,
+    encode_multimodal_text_20,
+};
+pub use prospective_net::{
+    NeuralProspectiveIntentNet, PROSPECTIVE_NET_PARAM_COUNT, PROSPECTIVE_SCHEMA_VERSION,
+    ProspectivePrediction, ProspectiveSlot, ProspectiveTrainingSample,
+    bootstrap_prospective_dataset, extract_prospective_aux,
+};
+pub use relational_schema_net::{
+    NeuralRelationalSchemaNet, RELATIONAL_SCHEMA_PARAM_COUNT, RelationalSchemaProfile,
+    RelationalSchemaSample, RoomInteractionStats, bootstrap_relational_schema_dataset,
+    encode_room_stats_8, encode_trace_for_schema,
 };
 pub use conformal::{
     AdaptiveConformalCalibrator, ConformalPredictionSet, ConformalStatus,

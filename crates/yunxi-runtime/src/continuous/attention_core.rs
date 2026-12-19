@@ -225,6 +225,38 @@ impl TransformerBlockGrads {
             pool_q: vec![0.0; ATTN_D_MODEL],
         }
     }
+
+    pub fn add_assign(&mut self, o: &Self) {
+        for (a, b) in self.w_q.iter_mut().zip(&o.w_q) { *a += *b; }
+        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) { *a += *b; }
+        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) { *a += *b; }
+        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) { *a += *b; }
+        for (a, b) in self.ln1_g.iter_mut().zip(&o.ln1_g) { *a += *b; }
+        for (a, b) in self.ln1_b.iter_mut().zip(&o.ln1_b) { *a += *b; }
+        for (a, b) in self.ff_w1.iter_mut().zip(&o.ff_w1) { *a += *b; }
+        for (a, b) in self.ff_b1.iter_mut().zip(&o.ff_b1) { *a += *b; }
+        for (a, b) in self.ff_w2.iter_mut().zip(&o.ff_w2) { *a += *b; }
+        for (a, b) in self.ff_b2.iter_mut().zip(&o.ff_b2) { *a += *b; }
+        for (a, b) in self.ln2_g.iter_mut().zip(&o.ln2_g) { *a += *b; }
+        for (a, b) in self.ln2_b.iter_mut().zip(&o.ln2_b) { *a += *b; }
+        for (a, b) in self.pool_q.iter_mut().zip(&o.pool_q) { *a += *b; }
+    }
+
+    pub fn scale(&mut self, factor: f64) {
+        for v in &mut self.w_q { *v *= factor; }
+        for v in &mut self.w_k { *v *= factor; }
+        for v in &mut self.w_v { *v *= factor; }
+        for v in &mut self.w_o { *v *= factor; }
+        for v in &mut self.ln1_g { *v *= factor; }
+        for v in &mut self.ln1_b { *v *= factor; }
+        for v in &mut self.ff_w1 { *v *= factor; }
+        for v in &mut self.ff_b1 { *v *= factor; }
+        for v in &mut self.ff_w2 { *v *= factor; }
+        for v in &mut self.ff_b2 { *v *= factor; }
+        for v in &mut self.ln2_g { *v *= factor; }
+        for v in &mut self.ln2_b { *v *= factor; }
+        for v in &mut self.pool_q { *v *= factor; }
+    }
 }
 
 #[derive(Clone, Debug)]

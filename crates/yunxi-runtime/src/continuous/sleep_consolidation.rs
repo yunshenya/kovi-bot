@@ -14,6 +14,10 @@ use std::time::Instant;
 use super::attention_core::{
     CROWD_CROSS_ATTN_PARAM_COUNT, CrowdCrossAttentionRouter, sync_global_crowd_cross_attention,
 };
+use super::circadian_ode_net::{
+    CIRCADIAN_ODE_PARAM_COUNT, CircadianReadout, LivingStateVector, LocalWeatherSnapshot,
+    NeuralCircadianHomeostasisNet,
+};
 use super::conformal::{
     AdaptiveConformalCalibrator, ConformalStatus, ENSEMBLE_PARAM_COUNT,
     EpistemicPredictorEnsemble, PropensityLogBuffer,
@@ -21,6 +25,9 @@ use super::conformal::{
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
 use super::initiative_net::{INITIATIVE_NET_PARAM_COUNT, NeuralSpontaneousInitiativeNet};
+use super::multimodal_affect_net::{
+    MULTIMODAL_AFFECT_PARAM_COUNT, MultimodalAffectOutput, NeuralMultimodalAffectFusionNet,
+};
 use super::neural_expression::{
     EXPRESSION_TOTAL_PARAMS, NATURALNESS_IN_DIM, NeuralNaturalnessCritic, NeuralProsodyNet,
     PreferenceDistillBuffer, extract_expression_features,
@@ -31,6 +38,8 @@ use super::neural_router::{
 };
 use super::online_opt::statistical_promotion_test;
 use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
+use super::prospective_net::{NeuralProspectiveIntentNet, PROSPECTIVE_NET_PARAM_COUNT};
+use super::relational_schema_net::{NeuralRelationalSchemaNet, RELATIONAL_SCHEMA_PARAM_COUNT};
 use super::semantic_embed::{SemanticEngineStatus, semantic_engine_status};
 use super::social_perception_net::{
     NeuralSocialCortex, SOCIAL_CORTEX_PARAM_COUNT, sync_global_social_cortex,
@@ -47,7 +56,11 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + TURN_EOU_PARAM_COUNT
     + SOCIAL_CORTEX_PARAM_COUNT
     + CROWD_CROSS_ATTN_PARAM_COUNT
-    + INITIATIVE_NET_PARAM_COUNT;
+    + INITIATIVE_NET_PARAM_COUNT
+    + PROSPECTIVE_NET_PARAM_COUNT
+    + CIRCADIAN_ODE_PARAM_COUNT
+    + MULTIMODAL_AFFECT_PARAM_COUNT
+    + RELATIONAL_SCHEMA_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -112,6 +125,24 @@ pub struct NeuralSuiteStatus {
     pub initiative_evaluations: u64,
     pub initiative_initiations: u64,
     pub initiative_online_updates: u64,
+    pub prospective_net_params: usize,
+    pub prospective_net_version: u64,
+    pub prospective_active_slots: usize,
+    pub prospective_tracked_total: u64,
+    pub circadian_ode_params: usize,
+    pub circadian_ode_version: u64,
+    pub circadian_living_state: LivingStateVector,
+    pub circadian_last_readout: Option<CircadianReadout>,
+    pub circadian_weather: LocalWeatherSnapshot,
+    pub multimodal_affect_params: usize,
+    pub multimodal_affect_version: u64,
+    pub multimodal_fusions_total: u64,
+    pub multimodal_mismatches_total: u64,
+    pub multimodal_last_output: Option<MultimodalAffectOutput>,
+    pub relational_schema_params: usize,
+    pub relational_schema_version: u64,
+    pub relational_rooms_profiled: usize,
+    pub relational_consolidations: u64,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -151,6 +182,14 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub initiative: NeuralSpontaneousInitiativeNet,
     #[serde(default)]
+    pub prospective: NeuralProspectiveIntentNet,
+    #[serde(default)]
+    pub circadian: NeuralCircadianHomeostasisNet,
+    #[serde(default)]
+    pub multimodal_affect: NeuralMultimodalAffectFusionNet,
+    #[serde(default)]
+    pub relational_schema: NeuralRelationalSchemaNet,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -179,6 +218,10 @@ impl NeuralBrainSuite {
             social_cortex: NeuralSocialCortex::from_shared_or_bootstrap(),
             crowd_cross_attn: CrowdCrossAttentionRouter::bootstrapped(seed.wrapping_add(181)),
             initiative: NeuralSpontaneousInitiativeNet::bootstrapped(seed.wrapping_add(211)),
+            prospective: NeuralProspectiveIntentNet::bootstrapped(seed.wrapping_add(223)),
+            circadian: NeuralCircadianHomeostasisNet::bootstrapped(seed.wrapping_add(239)),
+            multimodal_affect: NeuralMultimodalAffectFusionNet::bootstrapped(seed.wrapping_add(251)),
+            relational_schema: NeuralRelationalSchemaNet::bootstrapped(seed.wrapping_add(263)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -199,7 +242,11 @@ impl NeuralBrainSuite {
                 + self.turn_eou.param_count()
                 + self.social_cortex.param_count()
                 + self.crowd_cross_attn.param_count()
-                + self.initiative.param_count(),
+                + self.initiative.param_count()
+                + self.prospective.param_count()
+                + self.circadian.param_count()
+                + self.multimodal_affect.param_count()
+                + self.relational_schema.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -240,6 +287,24 @@ impl NeuralBrainSuite {
             initiative_evaluations: self.initiative.total_evaluations,
             initiative_initiations: self.initiative.total_initiations,
             initiative_online_updates: self.initiative.total_online_updates,
+            prospective_net_params: self.prospective.param_count(),
+            prospective_net_version: self.prospective.model_version,
+            prospective_active_slots: self.prospective.active_slot_count(),
+            prospective_tracked_total: self.prospective.total_slots_created,
+            circadian_ode_params: self.circadian.param_count(),
+            circadian_ode_version: self.circadian.model_version,
+            circadian_living_state: self.circadian.state,
+            circadian_last_readout: Some(self.circadian.last_readout),
+            circadian_weather: self.circadian.last_weather.clone(),
+            multimodal_affect_params: self.multimodal_affect.param_count(),
+            multimodal_affect_version: self.multimodal_affect.model_version,
+            multimodal_fusions_total: self.multimodal_affect.total_fusions,
+            multimodal_mismatches_total: self.multimodal_affect.total_mismatches_detected,
+            multimodal_last_output: self.multimodal_affect.last_output,
+            relational_schema_params: self.relational_schema.param_count(),
+            relational_schema_version: self.relational_schema.model_version,
+            relational_rooms_profiled: self.relational_schema.room_schemas.len(),
+            relational_consolidations: self.relational_schema.total_consolidations,
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -621,6 +686,134 @@ impl NeuralBrainSuite {
                 } else {
                     "默想自发社交网已收敛".into()
                 },
+            });
+        }
+
+        // 3g. 前瞻记忆网（#21 NeuralProspectiveIntentNet）在线校准样本巩固
+        if self.prospective.online_samples.len() >= 2 {
+            let samples = self.prospective.online_samples.clone();
+            let loss_before = self.prospective.eval_loss(&samples);
+            let mut cand = self.prospective.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..8 {
+                loss_after = cand.train_epoch(&samples, 0.02, 2e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.prospective = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_prospective_intent_net".into(),
+                samples_used: samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "前瞻记忆回访窗口损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.prospective.model_version
+                    )
+                } else {
+                    "前瞻记忆时间脉冲网已收敛".into()
+                },
+            });
+        }
+
+        // 3h. 液态生物节律 ODE（#22 NeuralCircadianHomeostasisNet）在线经验巩固
+        if self.circadian.online_samples.len() >= 2 {
+            let samples = self.circadian.online_samples.clone();
+            let loss_before = self.circadian.eval_loss(&samples);
+            let mut cand = self.circadian.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..8 {
+                loss_after = cand.train_epoch(&samples, 0.025, 1.5e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.circadian = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_circadian_homeostasis_net".into(),
+                samples_used: samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "液态节律 ODE 损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.circadian.model_version
+                    )
+                } else {
+                    "液态生物节律 ODE 已收敛".into()
+                },
+            });
+        }
+
+        // 3i. 跨模态情绪融合网（#23 NeuralMultimodalAffectFusionNet）在线样本巩固
+        if self.multimodal_affect.online_samples.len() >= 2 {
+            let samples = self.multimodal_affect.online_samples.clone();
+            let loss_before = self.multimodal_affect.eval_loss(&samples);
+            let mut cand = self.multimodal_affect.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..8 {
+                loss_after = cand.train_epoch(&samples, 0.025, 1.5e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.multimodal_affect = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_multimodal_affect_fusion_net".into(),
+                samples_used: samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "跨模态情绪融合损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.multimodal_affect.model_version
+                    )
+                } else {
+                    "跨模态情绪融合网已收敛".into()
+                },
+            });
+        }
+
+        // 3j. 互补学习系统关系图式网（#24 NeuralRelationalSchemaNet）睡眠期分房情景记忆归纳 + 权重巩固
+        let consolidated_rooms = self
+            .relational_schema
+            .consolidate_all_rooms(&self.hopfield.traces, now_ms);
+        if self.relational_schema.online_samples.len() >= 2 {
+            let samples = self.relational_schema.online_samples.clone();
+            let loss_before = self.relational_schema.eval_loss(&samples);
+            let mut cand = self.relational_schema.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..8 {
+                loss_after = cand.train_epoch(&samples, 0.025, 1.5e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.relational_schema = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_relational_schema_net".into(),
+                samples_used: samples.len() + consolidated_rooms,
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: format!(
+                    "归纳 {} 个隔离房间关系图式，图式权重损失 {:.4} -> {:.4}",
+                    consolidated_rooms, loss_before, loss_after
+                ),
+            });
+        } else if consolidated_rooms > 0 {
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_relational_schema_net".into(),
+                samples_used: consolidated_rooms,
+                metric_before: 0.0,
+                metric_after: 0.0,
+                promoted: true,
+                note: format!("CLS 睡眠期完成 {} 个隔离房间关系图式归纳", consolidated_rooms),
             });
         }
 

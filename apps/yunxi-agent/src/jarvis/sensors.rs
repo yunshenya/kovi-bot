@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
-use yunxi_runtime::continuous::HABIT_FEATURE_DIM;
+use yunxi_runtime::continuous::{HABIT_FEATURE_DIM, LocalWeatherSnapshot};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostMetrics {
@@ -462,6 +462,95 @@ pub fn encode_world_observation(
     ]
 }
 
+/// 成都新都区实时气象查询（Open-Meteo 免密钥公共接口，离线/超时自动静默降级）。
+pub async fn fetch_chengdu_weather(
+    client: &reqwest::Client,
+    now_ms: i64,
+) -> Option<LocalWeatherSnapshot> {
+    const URL: &str = "https://api.open-meteo.com/v1/forecast?latitude=30.823&longitude=104.159&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,cloud_cover,wind_speed_10m,is_day&timezone=Asia%2FShanghai";
+    let resp = client
+        .get(URL)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let cur = body.get("current")?;
+    let temperature_c = cur.get("temperature_2m")?.as_f64()?;
+    let apparent_temp_c = cur
+        .get("apparent_temperature")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(temperature_c);
+    let humidity_pct = cur
+        .get("relative_humidity_2m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(65.0);
+    let precipitation_mm = cur
+        .get("precipitation")
+        .and_then(|v| v.as_f64())
+        .or_else(|| cur.get("rain").and_then(|v| v.as_f64()))
+        .unwrap_or(0.0);
+    let cloud_cover_pct = cur
+        .get("cloud_cover")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(40.0);
+    let wind_speed_kmh = cur
+        .get("wind_speed_10m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(5.0);
+    let weather_code = cur
+        .get("weather_code")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    let is_day = cur
+        .get("is_day")
+        .and_then(|v| v.as_u64())
+        .map(|n| n != 0)
+        .unwrap_or(true);
+    let summary = format_wmo_weather_zh(weather_code, temperature_c, precipitation_mm);
+    Some(LocalWeatherSnapshot {
+        location: "成都新都".into(),
+        fetched_at_ms: now_ms,
+        temperature_c,
+        apparent_temp_c,
+        humidity_pct,
+        precipitation_mm,
+        cloud_cover_pct,
+        wind_speed_kmh,
+        weather_code,
+        is_day,
+        summary,
+    })
+}
+
+pub fn format_wmo_weather_zh(code: u16, temp_c: f64, rain_mm: f64) -> String {
+    let sky = match code {
+        0 => "晴朗",
+        1 => "大部晴朗",
+        2 => "多云",
+        3 => "阴天",
+        45 | 48 => "有雾",
+        51..=57 => "毛毛雨",
+        61 => "小雨",
+        63 => "中雨",
+        65 => "大雨",
+        66..=67 => "冻雨",
+        71..=77 => "降雪",
+        80..=82 => "阵雨",
+        95..=99 => "雷阵雨",
+        _ if rain_mm >= 0.5 => "有雨",
+        _ => "多云",
+    };
+    if rain_mm >= 0.3 {
+        format!("{sky}，{:.1}°C（降水 {:.1}mm）", temp_c, rain_mm)
+    } else {
+        format!("{sky}，{:.1}°C", temp_c)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +604,11 @@ mod tests {
         assert!(store.drain_due(20_000).is_empty());
         assert!(store.remove(&r.id));
         assert!(store.items.is_empty());
+    }
+
+    #[test]
+    fn wmo_weather_summary_formats_cleanly() {
+        assert_eq!(format_wmo_weather_zh(0, 18.4, 0.0), "晴朗，18.4°C");
+        assert!(format_wmo_weather_zh(61, 12.6, 1.4).contains("小雨"));
     }
 }

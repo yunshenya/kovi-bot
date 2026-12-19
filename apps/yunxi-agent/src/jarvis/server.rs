@@ -31,34 +31,36 @@ use yunxi_contracts::identity::{
     SpaceKind,
 };
 use yunxi_runtime::continuous::{
-    ATMO_HEAD_PARAM_COUNT, AgentSnapshot, ContinuousAgent, ContinuousConfig, CrowdAtmosphere,
-    CrowdMessage, ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction,
-    HabitFeatures, HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor,
+    ATMO_HEAD_PARAM_COUNT, AgentSnapshot, CircadianDriveInput, ContinuousAgent, ContinuousConfig,
+    CrowdAtmosphere, CrowdMessage, ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT,
+    HabitAction, HabitFeatures, HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor,
     InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent, IntactJepaHabitPolicy,
     IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights,
     LoopTraceEntry, MemoryRecallScope, MemorySparkCandidate, NeuralBrainSuite,
     OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain,
-    PerceptionEvent, SelfEvent, SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass,
-    ToolRoutePrediction, TriggerReason, WorldTransition, assess_memory_write_worthiness,
-    format_relative_time_zh, generate_social_crowd_transitions, social_awkward_risk_obs,
-    social_warm_goal_obs, split_atomic_memory_clauses, train_social_crowd_jepa,
+    PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent, SelfEvent, SetAttentionOutput,
+    SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction, TriggerReason, WorldTransition,
+    assess_memory_write_worthiness, format_relative_time_zh, generate_social_crowd_transitions,
+    social_awkward_risk_obs, social_warm_goal_obs, split_atomic_memory_clauses,
+    train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
 use super::llm::{
     DialogueTurn, LlmConfig, LlmTurnOutcome, NativeToolInvocation, ReplyContext, ToolRoundFeedback,
-    decide_jarvis_turn, describe_image_with_vlm,
+    compose_autonomous_life_moment, decide_jarvis_turn, describe_image_with_vlm,
 };
 use super::multimodal::{
     CameraLiveState, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MediaAttachment, MediaStore,
     MultimodalConfig, analyze_and_normalize_image, audio_to_actor_signal, call_stt_api,
     call_tts_api, call_yunxi_asr, call_yunxi_sing, call_yunxi_tts, decode_base64_media,
-    vision_to_actor_signal,
+    extract_wav_acoustic_features, vision_to_actor_signal, vision_to_affect_features,
 };
 use super::persona::PersonaConfig;
 use super::sensors::{
     HostAlertTracker, HostMetrics, ReminderItem, ReminderStore, SensorThresholds, UrlWatchStatus,
-    WorldSignal, collect_host_metrics, encode_world_observation, probe_urls_with_diff,
+    WorldSignal, collect_host_metrics, encode_world_observation, fetch_chengdu_weather,
+    probe_urls_with_diff,
 };
 use super::tools::{
     ApprovalStore, NoteStore, Tainted, ToolAccessTier, ToolCallRequest, ToolExecutionRecord,
@@ -270,6 +272,10 @@ pub struct JarvisInner {
     pub last_extra_bubbles: BTreeMap<String, Vec<String>>,
     /// 标记对应房间最新一条输入来自真实语音消息（供上下文客观标注）。
     pub pending_room_voice_input: BTreeMap<String, bool>,
+    /// 最近一轮跨模态声学/视觉客观补充提示（仅存在明显声文情绪反差时由 `#23` 写入并单轮消费）。
+    pub pending_room_multimodal_note: BTreeMap<String, String>,
+    /// 上一次向 Open-Meteo 刷新成都新都实时气象的时间戳。
+    pub last_weather_fetch_ms: i64,
     /// 最近一轮产出的真实语音/清唱气泡（供 `settle=true` 同步回执及重复文本去重使用）。
     pub last_voice_bubbles: BTreeMap<String, Vec<SentVoiceBubble>>,
 }
@@ -568,6 +574,13 @@ impl JarvisAppState {
                         .initiative
                         .rebootstrap_with_current_embedder();
                 }
+                if !neural_suite.prospective.bootstrapped_with_static_embed
+                    || neural_suite.prospective.schema_version < PROSPECTIVE_SCHEMA_VERSION
+                {
+                    neural_suite
+                        .prospective
+                        .rebootstrap_with_current_embedder();
+                }
                 break;
             }
         }
@@ -671,6 +684,8 @@ impl JarvisAppState {
             room_cancel_seq: BTreeMap::new(),
             last_extra_bubbles: BTreeMap::new(),
             pending_room_voice_input: BTreeMap::new(),
+            pending_room_multimodal_note: BTreeMap::new(),
+            last_weather_fetch_ms: 0,
             last_voice_bubbles: BTreeMap::new(),
         };
 
@@ -1684,25 +1699,71 @@ impl JarvisAppState {
             } else {
                 ToolAccessTier::None
             };
-            let input_was_voice = {
+            let (input_was_voice, multimodal_note, living_facts) = {
                 let mut guard = self.inner.lock().await;
                 guard.last_voice_bubbles.remove(&room_id_str);
-                guard
+                let was_voice = guard
                     .pending_room_voice_input
                     .remove(&room_id_str)
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                let mm_note = guard.pending_room_multimodal_note.remove(&room_id_str);
+                let mut facts: Vec<String> = Vec::new();
+                if guard.neural_suite.circadian.last_weather.fetched_at_ms > 0 {
+                    facts.push(format!(
+                        "此刻{}天气：{}",
+                        guard.neural_suite.circadian.last_weather.location,
+                        guard.neural_suite.circadian.last_weather.summary
+                    ));
+                }
+                let ro = guard.neural_suite.circadian.last_readout;
+                if ro.boundary_restraint >= 0.65 {
+                    facts.push("此刻心里还留着一点刚才摩擦的小委屈余温".into());
+                } else if ro.sleep_hold_prob >= 0.75 {
+                    facts.push("此刻夜深了有点犯困".into());
+                }
+                if space_kind == SpaceKind::DirectMessage
+                    && let Some(prof) = guard.neural_suite.relational_schema.profile_for_room(&room_id_str)
+                {
+                    let mut rel = format!(
+                        "与当前对话者熟悉度：{}（{:.2}）",
+                        prof.familiarity_stage_zh(),
+                        prof.familiarity_score
+                    );
+                    if !prof.top_stable_traits.is_empty() {
+                        rel.push_str(&format!(
+                            "；长期印象：{}",
+                            prof.top_stable_traits.join(" / ")
+                        ));
+                    }
+                    facts.push(rel);
+                }
+                (was_voice, mm_note, facts)
             };
-            let channel_capability_fact: Option<String> = match (voice_enabled, input_was_voice) {
-                (true, true) => Some(
+            let mut capability_parts: Vec<String> = Vec::new();
+            match (voice_enabled, input_was_voice) {
+                (true, true) => capability_parts.push(
                     "当前私聊支持发语音消息和清唱语音（工具 send_voice_message / sing_song）；对方刚发来的是一条语音消息（已转成文字）。"
                         .into(),
                 ),
-                (true, false) => Some(
+                (true, false) => capability_parts.push(
                     "当前私聊支持发语音消息和清唱语音（工具 send_voice_message / sing_song）。"
                         .into(),
                 ),
-                (false, true) => Some("对方刚发来的是一条语音消息（已转成文字）。".into()),
-                (false, false) => None,
+                (false, true) => {
+                    capability_parts.push("对方刚发来的是一条语音消息（已转成文字）。".into())
+                }
+                (false, false) => {}
+            }
+            if let Some(note) = multimodal_note {
+                capability_parts.push(note);
+            }
+            for f in living_facts {
+                capability_parts.push(f);
+            }
+            let channel_capability_fact: Option<String> = if capability_parts.is_empty() {
+                None
+            } else {
+                Some(capability_parts.join("\n"))
             };
             // 进入 Layer 2 思考前先发实时 thinking 信令，让客户端（如云深 App）立刻展示自然「正在输入…」
             self.emit_sse_rich(
@@ -1836,21 +1897,34 @@ impl JarvisAppState {
                 } else {
                     None
                 };
+                let circ_st = guard.neural_suite.circadian.state;
+                let circ_ro = guard.neural_suite.circadian.last_readout;
+                let rel_fam = guard
+                    .neural_suite
+                    .relational_schema
+                    .profile_for_room(&room_id_str)
+                    .map(|p| p.familiarity_score)
+                    .unwrap_or(guard.last_jepa_familiarity);
+                let effective_energy = (0.55 * energy + 0.45 * circ_st.wakefulness).clamp(0.05, 1.0);
+                let effective_valence =
+                    (0.55 * aff.valence + 0.45 * (circ_st.affect_valence * 2.0 - 1.0))
+                        .clamp(-1.0, 1.0);
+                let restraint_signal = if crowd_restraint_reason.is_some() {
+                    0.95
+                } else {
+                    (circ_ro.boundary_restraint * 0.85).clamp(0.05, 0.92)
+                };
                 let prosody_state_base = [
-                    energy,
-                    aff.valence,
+                    effective_energy,
+                    effective_valence,
                     aff.arousal,
-                    aff.curiosity_reserve,
+                    (0.5 * aff.curiosity_reserve + 0.5 * circ_st.curiosity_drive).clamp(0.0, 1.0),
                     (atmo.messages_per_minute / 20.0).clamp(0.0, 1.0),
                     is_group_f,
                     is_direct_f,
-                    guard.last_jepa_familiarity.clamp(0.0, 1.0),
-                    if crowd_restraint_reason.is_some() {
-                        0.95
-                    } else {
-                        0.05
-                    },
-                    0.0,
+                    rel_fam.clamp(0.0, 1.0),
+                    restraint_signal,
+                    circ_st.mild_friction.clamp(0.0, 1.0),
                 ];
                 (
                     hop_str,
@@ -3028,6 +3102,138 @@ impl JarvisAppState {
                 .step_continuous_loop(now_ms + 5_000, &joined, Some(CONSOLE_SPACE_ID))
                 .await;
         }
+
+        // 每 30 分钟（或首次启动时）采集成都新都实时气象并推进 #22 液态生物节律 ODE
+        let _ = self.refresh_living_state_and_weather(false, false).await;
+    }
+
+    /// 刷新成都新都实时气象、推进 `#22` 液态生物节律 ODE，并在分享欲高且冷却完毕时自主发布一条真实生活动态 SSE。
+    pub async fn refresh_living_state_and_weather(
+        &self,
+        force_weather_refresh: bool,
+        force_moment_preview: bool,
+    ) -> Value {
+        let now_ms = now_epoch_ms();
+        let should_fetch_weather = {
+            let guard = self.inner.lock().await;
+            let elapsed = now_ms.saturating_sub(guard.last_weather_fetch_ms);
+            self.llm_cfg.is_live_enabled()
+                && (force_weather_refresh || guard.last_weather_fetch_ms == 0 || elapsed >= 30 * 60_000)
+        };
+
+        let fetched_weather = if should_fetch_weather {
+            fetch_chengdu_weather(&self.http_client, now_ms).await
+        } else {
+            None
+        };
+
+        let (weather_snap, living_state, readout, should_compose_moment, persona_snap, mood_label, recent_note) = {
+            let mut guard = self.inner.lock().await;
+            let eval_now = now_ms + guard.sim_clock_offset_ms;
+            let mut weather_shift_novelty = 0.05_f64;
+            if let Some(w) = fetched_weather {
+                let prev = &guard.neural_suite.circadian.last_weather;
+                if prev.fetched_at_ms > 0 {
+                    let rain_flipped = (prev.precipitation_mm >= 0.3) != (w.precipitation_mm >= 0.3);
+                    let temp_delta = (w.temperature_c - prev.temperature_c).abs();
+                    let code_changed = prev.weather_code != w.weather_code;
+                    if rain_flipped || temp_delta >= 4.0 {
+                        weather_shift_novelty = 0.90;
+                    } else if code_changed || w.precipitation_mm >= 0.5 {
+                        weather_shift_novelty = 0.65;
+                    }
+                } else if w.precipitation_mm >= 0.5 {
+                    weather_shift_novelty = 0.72;
+                }
+                guard.neural_suite.circadian.last_weather = w;
+                guard.last_weather_fetch_ms = now_ms;
+            }
+            let w = guard.neural_suite.circadian.last_weather.clone();
+            let recent_chat_density = if now_ms.saturating_sub(guard.last_owner_active_ms) < 20 * 60_000 {
+                0.55
+            } else {
+                0.12
+            };
+            let ext_novelty = (guard.last_jepa_surprise * 0.4 + weather_shift_novelty * 0.6).clamp(0.0, 1.0);
+            let drive = CircadianDriveInput {
+                now_ms: eval_now,
+                weather_temp_c: w.temperature_c,
+                weather_rain_mm: w.precipitation_mm,
+                weather_cloud_pct: w.cloud_cover_pct,
+                weather_wind_kmh: w.wind_speed_kmh,
+                is_day: w.is_day,
+                weather_shift_novelty,
+                recent_chat_density,
+                peer_warmth: guard.neural_suite.critic.affect.valence * 0.5,
+                peer_friction: 0.0,
+                multimodal_arousal: guard.neural_suite.critic.affect.arousal,
+                external_feed_novelty: ext_novelty,
+            };
+            let (st, ro) = guard.neural_suite.circadian.step_dynamics(drive, None);
+            let cooldown_ok = now_ms.saturating_sub(guard.neural_suite.circadian.last_moment_post_ms)
+                >= 6 * 3_600_000;
+            let want_moment = self.llm_cfg.is_live_enabled()
+                && (force_moment_preview
+                    || (ro.post_moment_prob >= 0.72 && ro.sleep_hold_prob < 0.55 && cooldown_ok));
+            let (m_label, _, _, _, _) = guard.live_mood_snapshot(eval_now);
+            let ep_note = guard
+                .agent
+                .self_state
+                .episodes
+                .last()
+                .map(|e| e.summary.clone());
+            (
+                w,
+                st,
+                ro,
+                want_moment,
+                guard.persona.clone(),
+                m_label,
+                ep_note,
+            )
+        };
+
+        let mut published_moment: Option<String> = None;
+        if should_compose_moment
+            && let Some(moment_text) = compose_autonomous_life_moment(
+                &self.http_client,
+                &self.llm_cfg,
+                &persona_snap,
+                &weather_snap.summary,
+                &mood_label,
+                recent_note.as_deref(),
+            )
+            .await
+        {
+            if !force_moment_preview {
+                let mut guard = self.inner.lock().await;
+                guard.neural_suite.circadian.last_moment_post_ms = now_ms;
+                let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(now_ms);
+                self.emit_sse_rich(
+                    SseEventPayload {
+                        kind: "life_moment".into(),
+                        room_id: "public:life-moment".into(),
+                        sender_name: persona_snap.display_name.clone(),
+                        layer: "Layer1CircadianODE".into(),
+                        signal_kind: weather_snap.summary.clone(),
+                        text: moment_text.clone(),
+                        at_ms: now_ms,
+                    },
+                    Some(m_label),
+                    Some(m_note),
+                    None,
+                );
+            }
+            published_moment = Some(moment_text);
+        }
+
+        json!({
+            "ok": true,
+            "weather": weather_snap,
+            "living_state": living_state,
+            "readout": readout,
+            "moment_published": published_moment,
+        })
     }
 
     /// 执行一轮 DMN 默想自发社交评估（#20 NeuralSpontaneousInitiativeNet + INTACT-JEPA 反事实预演）：
@@ -3075,11 +3281,20 @@ impl JarvisAppState {
 
             let energy = guard.agent.self_state.energy_at(eval_now);
             let aff = guard.neural_suite.critic.affect;
+            let sleep_hold_prob = guard.neural_suite.circadian.last_readout.sleep_hold_prob;
 
             let mut to_trigger: Vec<(String, String, f64, InitiativeEvaluation)> = Vec::new();
             let mut reports: Vec<Value> = Vec::new();
 
             for rid in room_ids {
+                if !bypass_silence_gap && sleep_hold_prob >= 0.76 {
+                    reports.push(json!({
+                        "room_id": rid,
+                        "triggered": false,
+                        "deferred_reason": format!("液态生物节律 ODE 睡眠压高（sleep_hold_prob={sleep_hold_prob:.2}），深夜暂缓主动发消息"),
+                    }));
+                    continue;
+                }
                 let sparks = collect_room_sparks(&guard, &rid, eval_now);
                 // 针对当前具体私聊房提取真实社交特征向量做 INTACT-JEPA 反事实预演（绝不误传宿主机传感器零向量）
                 let jepa_net_gain = guard
@@ -3140,10 +3355,20 @@ impl JarvisAppState {
                 if eval.should_initiate
                     && let Some(spark_idx) = eval.best_spark_idx
                 {
+                    let spark_tag = sparks
+                        .get(spark_idx)
+                        .map(|s| s.key_tag.clone())
+                        .unwrap_or_default();
                     let spark_text = sparks
                         .get(spark_idx)
                         .map(|s| s.text.clone())
                         .unwrap_or_default();
+                    if spark_tag.starts_with("prospective:") {
+                        guard
+                            .neural_suite
+                            .prospective
+                            .mark_followed_up(&rid, &spark_tag, eval_now);
+                    }
                     let last_chat = guard
                         .neural_suite
                         .initiative
@@ -3302,6 +3527,49 @@ fn record_dm_user_interaction(
         },
     );
 
+    // #21 嘴侧前额叶前瞻记忆网：自动识别对方随口提到的未来待发生事件并挂载连续时间细胞槽位（或在线校准）
+    let _ = guard
+        .neural_suite
+        .prospective
+        .observe_room_message(room_id, trimmed, now_ms);
+
+    // #22 液态生物节律 ODE：由真实社交温暖/摩擦与当前气象推进 8 维连续活体潜状态
+    let w = guard.neural_suite.circadian.last_weather.clone();
+    let friction_drive = if is_annoyed { 0.88 } else { (sig.annoyed_noisy * 0.7).clamp(0.0, 0.75) };
+    let _ = guard.neural_suite.circadian.step_dynamics(
+        CircadianDriveInput {
+            now_ms,
+            weather_temp_c: w.temperature_c,
+            weather_rain_mm: w.precipitation_mm,
+            weather_cloud_pct: w.cloud_cover_pct,
+            weather_wind_kmh: w.wind_speed_kmh,
+            is_day: w.is_day,
+            weather_shift_novelty: 0.05,
+            recent_chat_density: 0.62,
+            peer_warmth: warmth,
+            peer_friction: friction_drive,
+            multimodal_arousal: (0.4 + warmth.abs() * 0.45).clamp(0.1, 1.0),
+            external_feed_novelty: 0.15,
+        },
+        Some(0.25),
+    );
+
+    // #24 互补学习系统关系图式网：累加该房间客观互动节奏并在里程碑处刷新隔离关系图式
+    guard.neural_suite.relational_schema.record_room_interaction(
+        room_id,
+        (warmth + 1.0) * 0.5,
+        friction_drive,
+        false,
+        now_ms,
+    );
+    let room_interactions = guard
+        .neural_suite
+        .relational_schema
+        .room_stats
+        .get(room_id)
+        .map(|s| s.interaction_count)
+        .unwrap_or(0);
+
     // 原子分句 + 神经写入门控：拆分复合句避免不同事实互相稀释，过滤纯提问句与无信息水话，
     // 仅把高价值事实/偏好/约定/具体事件按房间严格隔离固化进海马体（绝不混入宿主机遥测噪声）。
     let neutral_ctx = [0.0_f32; HABIT_FEATURE_DIM];
@@ -3323,6 +3591,13 @@ fn record_dm_user_interaction(
             now_ms,
         );
     }
+    if room_interactions == 1 || room_interactions.is_multiple_of(5) {
+        let traces_snapshot = guard.neural_suite.hopfield.traces.clone();
+        guard
+            .neural_suite
+            .relational_schema
+            .consolidate_room_from_traces(room_id, &traces_snapshot, now_ms);
+    }
 }
 
 /// 为指定私聊房收集严格隔离的 DMN 记忆/动态候选火花池（供 Stage 2 4 头交叉注意力与 ∅ 空槽竞争）。
@@ -3333,7 +3608,11 @@ fn collect_room_sparks(
 ) -> Vec<MemorySparkCandidate> {
     let is_owner_room = room_id == CONSOLE_SPACE_ID;
     let room_prefix = format!("room:{room_id}:");
-    let mut sparks: Vec<MemorySparkCandidate> = Vec::new();
+    // 优先合入 #21 前瞻记忆时间细胞已进入高斯激活窗口的待回访火花
+    let mut sparks: Vec<MemorySparkCandidate> = guard
+        .neural_suite
+        .prospective
+        .active_sparks_for_room(room_id, now_ms);
 
     for trace in guard.neural_suite.hopfield.traces.iter().rev() {
         let allowed = if is_owner_room {
@@ -3484,6 +3763,8 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/brain/feedback", post(api_brain_feedback))
         .route("/api/jarvis/brain/adapt", post(api_brain_adapt))
         .route("/api/jarvis/neural/status", get(api_neural_status))
+        .route("/api/jarvis/life/status", get(api_life_status))
+        .route("/api/jarvis/life/tick", post(api_life_tick))
         .route("/api/jarvis/neural/recall", post(api_neural_recall))
         .route("/api/jarvis/neural/sleep", post(api_neural_sleep))
         .route("/api/jarvis/neural/route", post(api_neural_route))
@@ -3522,6 +3803,7 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/jepa/train", post(api_train_jepa))
         .route("/api/jarvis/correction", post(api_owner_correction))
         // WP-R 全栈多模态路由（看图 / 语音 STT / 语音 TTS / 摄像头实时视觉流 / 安全媒体回显）
+        .route("/api/jarvis/multimodal/image", post(api_multimodal_image))
         .route("/api/jarvis/multimodal/audio", post(api_multimodal_audio))
         .route("/api/jarvis/multimodal/tts", post(api_multimodal_tts))
         .route(
@@ -3821,7 +4103,7 @@ async fn api_status(
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
         "last_initiative_eval": guard.last_initiative_eval,
-        "total_neural_networks": 20,
+        "total_neural_networks": 24,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -3915,7 +4197,9 @@ async fn api_companion_status(
         "energy": energy,
         "valence": valence,
         "arousal": arousal,
-        "total_neural_networks": 20,
+        "weather_summary": guard.neural_suite.circadian.last_weather.summary,
+        "sleep_hold_prob": guard.neural_suite.circadian.last_readout.sleep_hold_prob,
+        "total_neural_networks": 24,
     })))
 }
 
@@ -4180,8 +4464,10 @@ async fn api_room_message(
             height: Some(norm.features.height),
         };
 
-        // 把视觉帧送入 Set-Attention 与海马体记忆库，并暂存 data_url 给 Layer 2 多模态推理
-        {
+        // 把视觉帧送入 Set-Attention、#23 跨模态情绪融合网、#24 关系图式媒体计数与严格隔离海马体记忆库，
+        // 并暂存 data_url 给 Layer 2 多模态推理
+        let vis_affect = vision_to_affect_features(&norm.features, true);
+        let mm_vision_out = {
             let mut guard = state.inner.lock().await;
             let sig = vision_to_actor_signal(
                 format!("vision:{sender_name}"),
@@ -4191,13 +4477,24 @@ async fn api_room_message(
                 now_ms,
             );
             let sa = guard.neural_suite.set_attention.encode_signals(&[sig]);
-            let ctx16 = sa.fused_16;
             guard.last_set_attention = Some(sa);
+            let mm_out = guard
+                .neural_suite
+                .multimodal_affect
+                .fuse(&text, None, Some(vis_affect));
+            guard.neural_suite.relational_schema.record_room_interaction(
+                &room_id,
+                (mm_out.fused_valence + 1.0) * 0.5,
+                0.0,
+                true,
+                now_ms,
+            );
+            let neutral_ctx = [0.0_f32; HABIT_FEATURE_DIM];
             guard.neural_suite.hopfield.store_memory(
-                format!("vision-{now_ms}"),
+                format!("room:{room_id}:vision-{now_ms}"),
                 format!("图片记忆（{sender_name}发送）：{visual_desc} {}", text),
-                &ctx16,
-                0.75,
+                &neutral_ctx,
+                0.82,
                 now_ms,
             );
             guard
@@ -4210,7 +4507,8 @@ async fn api_room_message(
                 .entry(room_id.clone())
                 .or_default()
                 .push(norm.data_url);
-        }
+            mm_out
+        };
 
         if text.is_empty() {
             text = format!("[发送了一张图片：{visual_desc}]");
@@ -4222,6 +4520,7 @@ async fn api_room_message(
             "features": norm.features,
             "vlm_enabled": state.multimodal_cfg.vision.is_some(),
             "vlm_caption": vlm_caption,
+            "multimodal_affect": mm_vision_out,
         }));
     }
 
@@ -4307,8 +4606,50 @@ async fn api_room_message(
 }
 
 // ============================================================================
-// WP-R 全栈多模态 API Handlers（语音 STT / 语音 TTS / 实时摄像头流 / 媒体回显）
+// WP-R 全栈多模态 API Handlers（看图 / 语音 STT / 语音 TTS / 实时摄像头流 / 媒体回显）
 // ============================================================================
+
+#[derive(Deserialize)]
+struct MultimodalImageRequest {
+    room_id: Option<String>,
+    sender_id: Option<String>,
+    sender_name: Option<String>,
+    role: Option<String>,
+    platform: Option<String>,
+    is_group: Option<bool>,
+    room_title: Option<String>,
+    image_base64: String,
+    #[serde(default)]
+    caption: String,
+    settle: Option<bool>,
+}
+
+async fn api_multimodal_image(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<MultimodalImageRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    let room_id = req
+        .room_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| CONSOLE_SPACE_ID.into());
+    let forward = RoomMessageRequest {
+        sender_id: req.sender_id,
+        sender_name: req
+            .sender_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "朋友".into()),
+        role: req.role,
+        text: req.caption,
+        mentioned_self: Some(true),
+        platform: req.platform,
+        is_group: req.is_group.or(Some(false)),
+        room_title: req.room_title,
+        settle: req.settle,
+        image_base64: Some(req.image_base64),
+    };
+    api_room_message(State(state), headers, AxumPath(room_id), Json(forward)).await
+}
 
 #[derive(Deserialize)]
 struct MultimodalAudioRequest {
@@ -4350,7 +4691,8 @@ async fn api_multimodal_audio(
         .unwrap_or_else(|| "voice".into());
     let role = req.role.unwrap_or_else(|| "owner".into());
     let mime = req.mime_type.unwrap_or_else(|| "audio/wav".into());
-    let rms = req.rms_energy.unwrap_or(0.65).clamp(0.05, 1.0);
+    let mut rms = req.rms_energy.unwrap_or(0.65).clamp(0.05, 1.0);
+    let mut acoustic_prosody: Option<yunxi_runtime::continuous::AcousticProsodyFeatures> = None;
 
     let mut stt_source = "browser_transcript".to_string();
     let mut transcript = req
@@ -4359,12 +4701,15 @@ async fn api_multimodal_audio(
         .trim()
         .to_string();
 
-    // 若上传了原始音频，优先走本地 SenseVoice ASR（6120）或配置的 Whisper STT
+    // 若上传了原始音频，先做纯 Rust WAV DSP 声学韵律提取，再走本地 SenseVoice ASR（6120）或配置的 Whisper STT
     if let Some(ref b64) = req.audio_base64
         && !b64.trim().is_empty()
     {
         let raw_audio =
             decode_base64_media(b64, MAX_AUDIO_BYTES).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let extracted = extract_wav_acoustic_features(&raw_audio);
+        rms = extracted.rms_energy.max(0.10);
+        acoustic_prosody = Some(extracted);
         if let Some(ref ycfg) = state.multimodal_cfg.yunxi_speech {
             match call_yunxi_asr(&state.http_client, ycfg, &raw_audio).await {
                 Ok(t) => {
@@ -4423,7 +4768,7 @@ async fn api_multimodal_audio(
     }
 
     let now_ms = now_epoch_ms();
-    let (is_group, member_count, title, mentioned, suggested_tts_rate) = {
+    let (is_group, member_count, title, mentioned, suggested_tts_rate, mm_audio_affect) = {
         let mut guard = state.inner.lock().await;
         let m_self = guard.persona.is_direct_address(&transcript);
         let sig = audio_to_actor_signal(
@@ -4436,8 +4781,39 @@ async fn api_multimodal_audio(
         );
         let sa = guard.neural_suite.set_attention.encode_signals(&[sig]);
         guard.last_set_attention = Some(sa);
-        // 用大脑情感唤醒度动态映射自然语速（0.92..1.18）
-        let rate = (0.94 + guard.neural_suite.critic.affect.arousal * 0.22).clamp(0.90, 1.20);
+        let mm_out = guard
+            .neural_suite
+            .multimodal_affect
+            .fuse(&transcript, acoustic_prosody, None);
+        guard.neural_suite.relational_schema.record_room_interaction(
+            &room_id,
+            (mm_out.fused_valence + 1.0) * 0.5,
+            0.0,
+            true,
+            now_ms,
+        );
+        if let Some(ac) = acoustic_prosody
+            && (mm_out.text_voice_mismatch >= 0.55 || mm_out.comfort_need >= 0.72)
+        {
+            let factual = if mm_out.text_voice_mismatch >= 0.55 {
+                format!(
+                    "对方刚才的语音声学特征显示{}（文本与语调情绪差异度 {:.2}，可能需要被轻轻接住情绪）。",
+                    ac.factual_tone_label(),
+                    mm_out.text_voice_mismatch
+                )
+            } else {
+                format!(
+                    "对方刚才的语音声学特征显示{}。",
+                    ac.factual_tone_label()
+                )
+            };
+            guard
+                .pending_room_multimodal_note
+                .insert(room_id.clone(), factual);
+        }
+        // 用大脑情感唤醒度与 #23 跨模态唤醒度动态映射自然语速（0.90..1.20）
+        let fused_arousal = 0.5 * guard.neural_suite.critic.affect.arousal + 0.5 * mm_out.fused_arousal;
+        let rate = (0.94 + fused_arousal * 0.22).clamp(0.90, 1.20);
         guard
             .pending_room_voice_input
             .insert(room_id.clone(), true);
@@ -4460,9 +4836,10 @@ async fn api_multimodal_audio(
                 m.title.clone(),
                 m_self || !m.is_group,
                 rate,
+                mm_out,
             )
         } else {
-            (false, 2, room_id.clone(), true, rate)
+            (false, 2, room_id.clone(), true, rate, mm_out)
         }
     };
 
@@ -4496,6 +4873,8 @@ async fn api_multimodal_audio(
         obj.insert("transcript".into(), json!(transcript));
         obj.insert("stt_source".into(), json!(stt_source));
         obj.insert("suggested_tts_rate".into(), json!(suggested_tts_rate));
+        obj.insert("acoustic_prosody".into(), json!(acoustic_prosody));
+        obj.insert("multimodal_affect".into(), json!(mm_audio_affect));
     }
     Ok(Json(out))
 }
@@ -5148,7 +5527,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 20,
+        "total_neural_networks": 24,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -5171,6 +5550,10 @@ async fn api_neural_status(
             "neural_safety_ooc_net": suite.safety_ooc_params,
             "crowd_cross_attention_router": suite.crowd_cross_attn_params,
             "neural_spontaneous_initiative_net": suite.initiative_net_params,
+            "neural_prospective_intent_net": suite.prospective_net_params,
+            "neural_circadian_homeostasis_net": suite.circadian_ode_params,
+            "neural_multimodal_affect_fusion_net": suite.multimodal_affect_params,
+            "neural_relational_schema_net": suite.relational_schema_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -5182,6 +5565,44 @@ async fn api_neural_status(
         "last_turn_eou": guard.last_turn_eou,
         "last_initiative_eval": guard.last_initiative_eval,
     })))
+}
+
+async fn api_life_status(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    Ok(Json(json!({
+        "ok": true,
+        "weather": guard.neural_suite.circadian.last_weather,
+        "living_state": guard.neural_suite.circadian.state,
+        "circadian_readout": guard.neural_suite.circadian.last_readout,
+        "prospective_slots": guard.neural_suite.prospective.room_slots,
+        "multimodal_last_affect": guard.neural_suite.multimodal_affect.last_output,
+        "relational_schemas": guard.neural_suite.relational_schema.room_schemas,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct LifeTickRequest {
+    #[serde(default)]
+    force_weather_refresh: bool,
+    #[serde(default)]
+    force_moment_preview: bool,
+}
+
+async fn api_life_tick(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    payload: Option<Json<LifeTickRequest>>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let req = payload.map(|Json(r)| r).unwrap_or_default();
+    let res = state
+        .refresh_living_state_and_weather(req.force_weather_refresh, req.force_moment_preview)
+        .await;
+    Ok(Json(res))
 }
 
 async fn api_neural_export_dpo(
@@ -5392,12 +5813,15 @@ async fn api_purge_room_memory(
     if rid.is_empty() || rid == CONSOLE_SPACE_ID {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let removed = {
+    let (removed, removed_prospective, removed_schema) = {
         let mut guard = state.inner.lock().await;
         let n = guard.neural_suite.hopfield.purge_room(rid);
+        let p = guard.neural_suite.prospective.purge_room(rid);
+        let r = guard.neural_suite.relational_schema.purge_room(rid);
         guard.room_messages.remove(rid);
         guard.rooms.remove(rid);
         guard.neural_suite.initiative.rooms.remove(rid);
+        guard.pending_room_multimodal_note.remove(rid);
         let neural_path = state.state_dir.join("neural-suite.json");
         if let Ok(bytes) = serde_json::to_vec_pretty(&guard.neural_suite) {
             let tmp = neural_path.with_extension("json.tmp");
@@ -5405,12 +5829,14 @@ async fn api_purge_room_memory(
                 let _ = std::fs::rename(&tmp, &neural_path);
             }
         }
-        n
+        (n, p, r)
     };
     Ok(Json(json!({
         "ok": true,
         "room_id": rid,
         "purged_traces": removed,
+        "purged_prospective_slots": removed_prospective,
+        "purged_relational_schema": removed_schema,
     })))
 }
 
@@ -6057,6 +6483,14 @@ mod tests {
             explicit_token: Some(token.into()),
         };
         let state = JarvisAppState::initialize(&cfg).expect("init jarvis");
+        // 将仿真时钟对齐到白昼 14:00 CST，确保 24 小时任意时刻跑测试都不受深夜精力保护波动干扰
+        {
+            let mut guard = state.inner.lock().await;
+            let now_ms = now_epoch_ms();
+            let cst_secs = (now_ms.div_euclid(1_000) + 8 * 3_600).rem_euclid(86_400);
+            let target_secs = 14 * 3_600_i64;
+            guard.sim_clock_offset_ms = (target_secs - cst_secs) * 1_000;
+        }
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6502,7 +6936,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 20);
+        assert_eq!(n_status["total_neural_networks"], 24);
         assert!(n_status["total_neural_params"].as_u64().unwrap() > 40_000);
 
         let dpo_res: Value = client
@@ -6787,6 +7221,14 @@ mod tests {
             explicit_token: Some(token.into()),
         };
         let state = JarvisAppState::initialize(&cfg).expect("init jarvis");
+        // 将仿真时钟对齐到白昼 14:00 CST，确保 24 小时任意时刻跑测试都不受深夜精力保护波动干扰
+        {
+            let mut guard = state.inner.lock().await;
+            let now_ms = now_epoch_ms();
+            let cst_secs = (now_ms.div_euclid(1_000) + 8 * 3_600).rem_euclid(86_400);
+            let target_secs = 14 * 3_600_i64;
+            guard.sim_clock_offset_ms = (target_secs - cst_secs) * 1_000;
+        }
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6808,7 +7250,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comp["ok"], true);
-        assert_eq!(comp["total_neural_networks"], 20);
+        assert_eq!(comp["total_neural_networks"], 24);
         assert!(!comp["mood_label"].as_str().unwrap_or("").is_empty());
 
         // 2. 普通 App 用户私聊房：is_group=false 必须建为私聊而非 24 人群，且严禁执行宿主机工具
@@ -6929,6 +7371,14 @@ mod tests {
             explicit_token: Some(token.into()),
         };
         let state = JarvisAppState::initialize(&cfg).expect("init jarvis");
+        // 将仿真时钟对齐到白昼 14:00 CST，确保 24 小时任意时刻跑测试都不受深夜精力保护波动干扰
+        {
+            let mut guard = state.inner.lock().await;
+            let now_ms = now_epoch_ms();
+            let cst_secs = (now_ms.div_euclid(1_000) + 8 * 3_600).rem_euclid(86_400);
+            let target_secs = 14 * 3_600_i64;
+            guard.sim_clock_offset_ms = (target_secs - cst_secs) * 1_000;
+        }
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
