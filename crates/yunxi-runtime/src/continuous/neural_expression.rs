@@ -62,10 +62,16 @@ impl ProsodyControl {
         }
         let g = self.bubble_granularity.clamp(0.0, 1.0);
         if lines.len() == 1 {
-            // 高连发活力时，把单段过长（>=92字）的大段文字在自然句末一分为二，让对话更有呼吸感
+            // 由 #10 连续神经粒度驱动单段多句自然拆泡（零提示词工程，不需要靠 prompt 逼模型打换行）：
+            // - 吵闹大群/克制态（g < 0.48）：仅对超长段（>= 100 字）拆 2 泡，保持克制不刷屏；
+            // - 温和/活跃私聊（g >= 0.48）：按句末自然标点拆出连续多气泡，气泡预算随 g 连续映射（2..5 泡）。
             let only = &lines[0];
-            if g >= 0.72
-                && only.chars().count() >= 92
+            if g >= 0.48 {
+                let split = split_sentences_by_granularity(only, g);
+                if split.len() > 1 {
+                    return split;
+                }
+            } else if only.chars().count() >= 100
                 && let Some((head, tail)) = split_long_sentence_naturally(only)
             {
                 return vec![head, tail];
@@ -133,6 +139,106 @@ fn split_long_sentence_naturally(text: &str) -> Option<(String, String)> {
     } else {
         Some((head, tail))
     }
+}
+
+/// 由 `#10` 连续 `bubble_granularity` 驱动单行多句自然分泡（模仿真人 IM 聊天呼吸感，不拆引号内部与小数点）。
+fn split_sentences_by_granularity(text: &str, granularity: f64) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n < 16 {
+        return vec![text.to_string()];
+    }
+
+    let mut sentences: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        match ch {
+            '“' | '「' | '『' => in_quote = true,
+            '”' | '」' | '』' => in_quote = false,
+            '"' => in_quote = !in_quote,
+            _ => {}
+        }
+        let is_end_punct = !in_quote && matches!(ch, '。' | '！' | '？' | '!' | '?' | '～');
+        if is_end_punct {
+            // 吸收紧随其后的连续标点/闭引号/表情，不把“。”或“~”单独留到下一泡开头
+            let mut end = i;
+            while end + 1 < n
+                && matches!(
+                    chars[end + 1],
+                    '。' | '！' | '？' | '!' | '?' | '～' | '~' | '”' | '」' | '』' | '"' | '）' | ')'
+                )
+            {
+                end += 1;
+                if matches!(chars[end], '”' | '」' | '』') {
+                    in_quote = false;
+                }
+            }
+            while end + 1 < n && (chars[end + 1] as u32) >= 0x1F300 {
+                end += 1;
+            }
+            let seg: String = chars[start..=end].iter().collect::<String>().trim().to_string();
+            if !seg.is_empty() {
+                sentences.push(seg);
+            }
+            start = end + 1;
+            i = start;
+            continue;
+        }
+        i += 1;
+    }
+    if start < n {
+        let tail: String = chars[start..].iter().collect::<String>().trim().to_string();
+        if !tail.is_empty() {
+            sentences.push(tail);
+        }
+    }
+
+    if sentences.len() <= 1 {
+        return vec![text.to_string()];
+    }
+
+    // 合并极短零碎尾句（< 4 字如“嗯。”“哈。”），避免拆出支离破碎的单字泡
+    let mut merged: Vec<String> = Vec::with_capacity(sentences.len());
+    for seg in sentences {
+        if let Some(last) = merged.last_mut()
+            && (seg.chars().count() < 4 || last.chars().count() < 4)
+        {
+            last.push_str(&seg);
+        } else {
+            merged.push(seg);
+        }
+    }
+    if merged.len() <= 1 {
+        return vec![text.to_string()];
+    }
+
+    // 连续神经粒度 → 目标气泡数上限：
+    // g ∈ [0.48, 0.62) -> 2 泡；g ∈ [0.62, 0.95] -> 3..5 泡连续平滑增长
+    let target_cap = if granularity < 0.62 {
+        2usize
+    } else {
+        (3.0 + ((granularity - 0.62) / 0.28) * 2.0)
+            .round()
+            .clamp(3.0, 5.0) as usize
+    };
+    if merged.len() <= target_cap {
+        return merged;
+    }
+
+    // 超出神经目标泡数时，按句子顺序均匀归组（不丢任何一字）
+    let mut buckets: Vec<String> = Vec::with_capacity(target_cap);
+    let total = merged.len();
+    for b in 0..target_cap {
+        let lo = b * total / target_cap;
+        let hi = (b + 1) * total / target_cap;
+        if lo < hi {
+            buckets.push(merged[lo..hi].concat());
+        }
+    }
+    buckets
 }
 
 /// 261 参数纯 Rust 神经表达韵律控制器（10 -> 16 SiLU -> 5 Sigmoid）。
@@ -1237,6 +1343,14 @@ mod tests {
         assert_eq!(sleepy_dm.shape_output_bubbles(five.clone()).len(), 5);
         assert!(restrained_dm.shape_output_bubbles(five.clone()).len() <= 3);
         assert!(noisy_crowd.shape_output_bubbles(five).len() <= 2);
+
+        // 单行多句按 #10 连续神经粒度自然分泡：私聊拆成多泡呼吸感，吵闹大群保持 1 泡不刷屏
+        let four_in_one = vec![
+            "那我发四句喵。今天跟你聊得挺开心的喵。外面0.2度，被子记得盖好喵。晚安晚安，明天再聊喵。".into(),
+        ];
+        assert_eq!(lively_dm.shape_output_bubbles(four_in_one.clone()).len(), 4);
+        assert!(sleepy_dm.shape_output_bubbles(four_in_one.clone()).len() >= 3);
+        assert_eq!(noisy_crowd.shape_output_bubbles(four_in_one).len(), 1);
         let (mut p, mut m) = (pnet.clone(), pnet.clone());
         p.w1[13] += h;
         m.w1[13] -= h;

@@ -533,9 +533,13 @@ impl JarvisAppState {
             .ok()
             .and_then(|s| serde_json::from_str::<NeuralBrainSuite>(&s).ok())
             .unwrap_or_default();
-        // 从旧 14 维自然度权重无缝升级到 17 维，并将旧 3 输出韵律网平滑升级到含气泡节奏与打字节拍的 5 输出权重
+        // 从旧 14 维自然度权重无缝升级到 17 维，并将旧 3 输出韵律网平滑升级到含气泡节奏与打字节拍的 5 输出权重；
+        // 同时自检修复历史误预取自强化环导致的 #11 工具路由漂移。
         neural_suite.naturalness.ensure_current_schema();
         neural_suite.prosody.ensure_schema_upgraded();
+        if neural_suite.tool_router.ensure_unpoisoned() {
+            eprintln!("[yunxi-jarvis] detected drifted #11 tool_router weights, healed to clean bootstrap");
+        }
         // 启动时自动检测并挂载多语言静态词向量模型（优先环境变量，其次状态目录下 models/）
         let model_dir_candidates = [
             std::env::var("YUNXI_EMBEDDING_MODEL_DIR").ok().map(PathBuf::from),
@@ -1849,20 +1853,27 @@ impl JarvisAppState {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let policy_traces = guard.neural_suite.hopfield.select_policy_traces(
-                    if is_owner_turn {
-                        MemoryRecallScope::OwnerConsole {
-                            room_id: &room_id_str,
-                        }
-                    } else {
-                        MemoryRecallScope::RoomIsolated {
-                            room_id: &room_id_str,
-                        }
-                    },
-                    latest_text,
-                    now_ms,
-                    8,
-                );
+                let policy_traces: Vec<_> = guard
+                    .neural_suite
+                    .hopfield
+                    .select_policy_traces(
+                        if is_owner_turn {
+                            MemoryRecallScope::OwnerConsole {
+                                room_id: &room_id_str,
+                            }
+                        } else {
+                            MemoryRecallScope::RoomIsolated {
+                                room_id: &room_id_str,
+                            }
+                        },
+                        latest_text,
+                        now_ms,
+                        12,
+                    )
+                    .into_iter()
+                    .filter(|(t, _)| !t.key_tag.starts_with("curiosity-"))
+                    .take(8)
+                    .collect();
                 guard.last_hopfield_recall = Some(recall);
                 let descs = guard.open_tool_descriptors();
                 let open_pred = guard
@@ -2048,6 +2059,7 @@ impl JarvisAppState {
 
             let mut rounds: Vec<ToolRoundFeedback> = Vec::new();
             let mut executed_tool_names: Vec<String> = Vec::new();
+            let mut llm_called_tool_names: Vec<String> = Vec::new();
             let mut tainted_sources: Vec<String> = Vec::new();
 
             // 决策概率埋点（Dudík 2011 DR-OPE）：记录本轮双塔开放工具路由完整概率分布
@@ -2243,6 +2255,7 @@ impl JarvisAppState {
                                 )
                                 .await;
                             executed_tool_names.push(rec.tool.clone());
+                            llm_called_tool_names.push(rec.tool.clone());
                             let prompt_output = if is_untrusted_output_tool(&rec.tool) {
                                 if !tainted_sources.contains(&rec.tool) {
                                     tainted_sources.push(rec.tool.clone());
@@ -2266,10 +2279,10 @@ impl JarvisAppState {
                 }
             }
 
-            // 把本轮真实工具选择反哺进双塔开放路由与固定路由自蒸馏缓冲（供睡眠期进化）
+            // 把本轮「大模型真实主动调用」的工具选择反哺进双塔开放路由与固定路由自蒸馏缓冲（绝不拿猜测预取结果自蒸馏，杜绝正反馈漂移！）
             if allow_owner_tools {
                 let mut guard = self.inner.lock().await;
-                let primary_tool = executed_tool_names.first().map(String::as_str);
+                let primary_tool = llm_called_tool_names.first().map(String::as_str);
                 guard.neural_suite.tool_router.record_distill_sample(
                     &ctx16,
                     latest_text,

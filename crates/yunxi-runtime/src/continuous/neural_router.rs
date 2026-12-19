@@ -462,6 +462,36 @@ impl NeuralToolRouter {
         router
     }
 
+    /// 自检并修复历史误预取反馈环导致的路由漂移（例如日常闲聊被 99% 误判成 `inspect_host`）。
+    pub fn ensure_unpoisoned(&mut self) -> bool {
+        let zero_ctx = [0.0_f32; 16];
+        let casual_probes = ["你好呀", "你连发四句", "分开发", "马上睡觉了"];
+        let poisoned_probes = casual_probes
+            .iter()
+            .filter(|q| {
+                let x = combine_context_and_text(&zero_ctx, q);
+                let cache = self.forward_cache(&x);
+                cache.probs[ToolRouteClass::InspectHost as usize] >= 0.65
+            })
+            .count();
+        let host_ratio = if self.distill_buffer.len() >= 10 {
+            let host_cnt = self
+                .distill_buffer
+                .iter()
+                .filter(|s| s.target == ToolRouteClass::InspectHost)
+                .count();
+            (host_cnt as f64) / (self.distill_buffer.len() as f64)
+        } else {
+            0.0
+        };
+        if poisoned_probes >= 2 || host_ratio > 0.75 {
+            *self = Self::bootstrapped(2026_1218);
+            true
+        } else {
+            false
+        }
+    }
+
     fn forward_cache(&self, x: &[f32; ROUTER_IN_DIM]) -> RouterCache {
         let mut pre1 = [0.0_f64; ROUTER_H1];
         let mut h1 = [0.0_f64; ROUTER_H1];
