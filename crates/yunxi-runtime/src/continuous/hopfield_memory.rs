@@ -194,6 +194,19 @@ impl Default for HopfieldMemoryNet {
     }
 }
 
+/// 为 Mem0 写入去重提取严格隔离作用域：`room:<room_id>:<item>` 仅与同一房间去重，`self:*` 独立成域，绝不跨用户合并记忆。
+fn memory_isolation_scope(key_tag: &str) -> &str {
+    if key_tag.starts_with("room:")
+        && let Some((scope, _)) = key_tag.rsplit_once(':')
+    {
+        return scope;
+    }
+    if key_tag.starts_with("self:") {
+        return "self";
+    }
+    "global"
+}
+
 impl HopfieldMemoryNet {
     pub fn new(seed: u64) -> Self {
         Self {
@@ -315,11 +328,13 @@ impl HopfieldMemoryNet {
             return existing.id.clone();
         }
 
-        // 2) Mem0 (2504.19413): 写入前语义去重合并，若已有高度同义记忆则原地更新节省 160 条容量
+        // 2) Mem0 (2504.19413): 写入前仅在「同一隔离作用域」内做语义去重合并，严禁把不同用户的 room:* 记忆跨租户合并！
+        let new_scope = memory_isolation_scope(&key_tag);
         if let Some((best_idx, best_sim)) = self
             .traces
             .iter()
             .enumerate()
+            .filter(|(_, t)| memory_isolation_scope(&t.key_tag) == new_scope)
             .map(|(i, t)| (i, hybrid_semantic_similarity(&text, &t.text).0))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             && best_sim >= 0.84
