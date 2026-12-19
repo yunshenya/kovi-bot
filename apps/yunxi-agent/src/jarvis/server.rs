@@ -1760,21 +1760,22 @@ impl JarvisAppState {
                 let hop_str = if recall.hits.is_empty() {
                     String::new()
                 } else {
-                    // 按写入时间从早到晚排列并附带人类可读相对时间锚点，使事实更新（如改期/搬家）天然无歧义
+                    // 按写入时间从早到晚排列并明确标注主体归属（芸汐自身 vs 对方曾提到）与相对时间锚点，
+                    // 杜绝把芸汐自己的 self:* 背景（如成都新都）错当成对方的住址或经历，同时让新旧事实更新自然清晰。
                     let mut ordered = recall.hits.clone();
                     ordered.sort_by_key(|h| h.created_at_ms);
                     ordered
                         .iter()
                         .map(|h| {
-                            let time_anchor = if h.key_tag.starts_with("self:") {
-                                "自我记忆".to_string()
+                            if h.key_tag.starts_with("self:") {
+                                format!("- [芸汐自身背景] {}", h.text)
+                            } else if h.key_tag.starts_with("room:") {
+                                let time_anchor = format_relative_time_zh(now_ms, h.created_at_ms);
+                                format!("- [{time_anchor}·对方曾提到] {}", h.text)
                             } else {
-                                format_relative_time_zh(now_ms, h.created_at_ms)
-                            };
-                            format!(
-                                "- [{time_anchor}｜相关度{:.2}] {}",
-                                h.cosine_similarity, h.text
-                            )
+                                let time_anchor = format_relative_time_zh(now_ms, h.created_at_ms);
+                                format!("- [{time_anchor}·记录] {}", h.text)
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
