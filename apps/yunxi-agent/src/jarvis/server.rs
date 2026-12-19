@@ -34,11 +34,12 @@ use yunxi_runtime::continuous::{
     ATMO_HEAD_PARAM_COUNT, AgentSnapshot, ContinuousAgent, ContinuousConfig, CrowdAtmosphere,
     CrowdMessage, ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction,
     HabitFeatures, HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor,
-    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
-    IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry, NeuralBrainSuite,
-    OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain,
-    PerceptionEvent, SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction,
-    TriggerReason, WorldTransition, generate_social_crowd_transitions, social_awkward_risk_obs,
+    InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent, IntactJepaHabitPolicy,
+    IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights,
+    LoopTraceEntry, MemorySparkCandidate, NeuralBrainSuite, OnlineAdaptationOutcome,
+    OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain, PerceptionEvent, SelfEvent,
+    SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction, TriggerReason,
+    WorldTransition, generate_social_crowd_transitions, social_awkward_risk_obs,
     social_warm_goal_obs, train_social_crowd_jepa,
 };
 
@@ -214,6 +215,7 @@ pub struct JarvisInner {
     pub last_prosody: Option<yunxi_runtime::continuous::ProsodyControl>,
     pub last_naturalness: Option<f64>,
     pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
+    pub last_initiative_eval: Option<InitiativeEvaluation>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -606,6 +608,7 @@ impl JarvisAppState {
             last_prosody: None,
             last_naturalness: None,
             last_turn_eou: None,
+            last_initiative_eval: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -1357,8 +1360,8 @@ impl JarvisAppState {
                 continue;
             }
 
-            // 严格主人权限边界：只有主人私聊（CONSOLE_SPACE_ID）、主人主动提醒（GoalDue）或发言人明确为 owner
-            // 才能开启宿主机/工具调用、宿主机态势简报与主人私密工作笔记召回；外部 App 普通用户的私聊房完全隔离！
+            // 严格主人权限边界：只有主人主控私聊（CONSOLE_SPACE_ID）或发言人明确为 owner
+            // 才能开启宿主机/工具调用、宿主机态势简报与主人私密工作笔记召回；外部 App 普通用户的私聊房（含自发主动）完全隔离！
             let (is_owner_turn, cancel_seq_before, live_mood_label, live_status_note) = {
                 let guard = self.inner.lock().await;
                 let sender_is_owner = guard
@@ -1366,9 +1369,7 @@ impl JarvisAppState {
                     .get(&room_id_str)
                     .and_then(|dq| dq.iter().rev().find(|m| m.role != "yunxi"))
                     .is_some_and(|m| m.role == "owner");
-                let owner_turn = room_id_str == CONSOLE_SPACE_ID
-                    || matches!(prep.trigger, TriggerReason::GoalDue(_))
-                    || sender_is_owner;
+                let owner_turn = room_id_str == CONSOLE_SPACE_ID || sender_is_owner;
                 let cancel_seq = guard
                     .room_cancel_seq
                     .get(&room_id_str)
@@ -2182,6 +2183,19 @@ impl JarvisAppState {
                             text: text.clone(),
                             attachments: Vec::new(),
                         });
+                        if rid == CONSOLE_SPACE_ID || rid.starts_with("room:yunshen-app:dm-") {
+                            guard.neural_suite.initiative.record_event(
+                                &rid,
+                                InitiativeTimelineEvent {
+                                    at_ms: entry.at_ms,
+                                    kind: InitiativeEventKind::SelfMessage,
+                                    warmth: 0.35,
+                                    unfinished: false,
+                                    response_latency_min: 0.2,
+                                    text: text.chars().take(48).collect(),
+                                },
+                            );
+                        }
                         self.emit_sse_rich(
                             SseEventPayload {
                                 kind: "reply".into(),
@@ -2321,6 +2335,9 @@ impl JarvisAppState {
             );
             if inbound.sender_role == "owner" {
                 guard.last_owner_active_ms = base;
+            }
+            if !inbound.is_group || inbound.room_id == CONSOLE_SPACE_ID {
+                record_dm_user_interaction(&mut guard, &inbound.room_id, &inbound.text, base);
             }
             guard.last_input_hint = inbound.text.clone();
             let pending_atts = guard
@@ -2628,6 +2645,397 @@ impl JarvisAppState {
                 .await;
         }
     }
+
+    /// 执行一轮 DMN 默想自发社交评估（#20 NeuralSpontaneousInitiativeNet + INTACT-JEPA 反事实预演）：
+    /// - 先回收超过 6 小时未获回复的旧主动单（在线负反馈自学习，抬高空槽克制）；
+    /// - 遍历符合条件的私聊房（或指定单房），经 Layer 0 护栏 → 连续时间自注意力 → DMN 4 头交叉注意力+∅空槽
+    ///   → Hawkes 强度与泊松随机性 → INTACT-JEPA 预演；
+    /// - 仅当真实记忆/动态火花胜出且未被打扰预演否决时，才唤醒 Layer 2 发出自然短句并经 SSE 推给云深 App。
+    pub async fn run_spontaneous_initiative(
+        &self,
+        target_room: Option<&str>,
+        bypass_silence_gap: bool,
+        sample_u_override: Option<f64>,
+        dt_hours: f64,
+    ) -> Vec<Value> {
+        let now_ms = now_epoch_ms();
+        let (eval_now, candidates_to_trigger, reports) = {
+            let mut guard = self.inner.lock().await;
+            let eval_now = now_ms + guard.sim_clock_offset_ms;
+
+            // 1. 回收超期无回复主动单，自动拉高空槽偏置并写入在线经验
+            let expired = guard.neural_suite.initiative.expire_unanswered_outreach(eval_now);
+            if !expired.is_empty() {
+                guard.agent.self_state.mood.apply(&SelfEvent::ColdShouldered, eval_now);
+            }
+
+            let room_ids: Vec<String> = if let Some(rid) = target_room {
+                vec![rid.to_string()]
+            } else {
+                let mut ids: Vec<String> = vec![CONSOLE_SPACE_ID.to_string()];
+                for (rid, meta) in &guard.rooms {
+                    if !meta.is_group
+                        && rid.starts_with("room:yunshen-app:dm-")
+                        && !ids.contains(rid)
+                    {
+                        ids.push(rid.clone());
+                    }
+                }
+                for rid in guard.neural_suite.initiative.rooms.keys() {
+                    if rid.starts_with("room:yunshen-app:dm-") && !ids.contains(rid) {
+                        ids.push(rid.clone());
+                    }
+                }
+                ids
+            };
+
+            let energy = guard.agent.self_state.energy_at(eval_now);
+            let aff = guard.neural_suite.critic.affect;
+
+            let mut to_trigger: Vec<(String, String, f64, InitiativeEvaluation)> = Vec::new();
+            let mut reports: Vec<Value> = Vec::new();
+
+            for rid in room_ids {
+                let sparks = collect_room_sparks(&guard, &rid, eval_now);
+                // 针对当前具体私聊房提取真实社交特征向量做 INTACT-JEPA 反事实预演（绝不误传宿主机传感器零向量）
+                let jepa_net_gain = guard
+                    .agent
+                    .spaces
+                    .get(&SpaceId(rid.clone()))
+                    .and_then(|st| {
+                        if st.recent_lines.is_empty() {
+                            return None;
+                        }
+                        let feat = HabitFeatures::extract(
+                            st,
+                            &guard.agent.self_state,
+                            &guard.agent.relationships,
+                            eval_now,
+                            guard.agent.habit_policy.affinity_cues(),
+                        );
+                        guard.agent.habit_policy.awkward_latent.and_then(|z_awk| {
+                            guard
+                                .agent
+                                .habit_policy
+                                .model
+                                .evaluate_social_counterfactual(
+                                    &feat.dense_vector,
+                                    &guard.agent.habit_policy.goal_latent,
+                                    &z_awk,
+                                )
+                                .map(|c| c.speak_net_gain)
+                        })
+                    });
+                // 泊松随机值：混合当前毫秒时间戳、房间哈希与评估计数，消除整点打卡感
+                let sample_u = sample_u_override.unwrap_or_else(|| {
+                    let mut h: u64 = (eval_now as u64)
+                        ^ guard.neural_suite.initiative.total_evaluations.wrapping_mul(0x9e37_79b9);
+                    for b in rid.bytes() {
+                        h = h.wrapping_mul(6364136223846793005).wrapping_add(u64::from(b));
+                    }
+                    h ^= h >> 33;
+                    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                    ((h >> 11) as f64) / ((1u64 << 53) as f64)
+                });
+
+                let eval = guard.neural_suite.initiative.evaluate_room(
+                    &rid,
+                    eval_now,
+                    energy,
+                    aff.valence,
+                    aff.arousal,
+                    aff.curiosity_reserve,
+                    &sparks,
+                    dt_hours,
+                    sample_u,
+                    jepa_net_gain,
+                    bypass_silence_gap,
+                );
+                guard.last_initiative_eval = Some(eval.clone());
+
+                if eval.should_initiate
+                    && let Some(spark_idx) = eval.best_spark_idx
+                {
+                    let spark_text = sparks
+                        .get(spark_idx)
+                        .map(|s| s.text.clone())
+                        .unwrap_or_default();
+                    let last_chat = guard
+                        .neural_suite
+                        .initiative
+                        .rooms
+                        .get(&rid)
+                        .map(|r| r.last_user_activity_ms.max(r.last_self_message_ms))
+                        .unwrap_or(0);
+                    let hours_since = if last_chat > 0 {
+                        (eval_now.saturating_sub(last_chat) as f64) / 3_600_000.0
+                    } else {
+                        8.0
+                    };
+                    guard.neural_suite.initiative.mark_outreach_sent(
+                        &rid,
+                        eval_now,
+                        energy,
+                        aff.valence,
+                        aff.arousal,
+                        aff.curiosity_reserve,
+                        &sparks,
+                        spark_idx,
+                    );
+                    let space_id = guard.ensure_room(
+                        &rid,
+                        if rid == CONSOLE_SPACE_ID {
+                            "主人私聊"
+                        } else {
+                            rid.as_str()
+                        },
+                        if rid == CONSOLE_SPACE_ID {
+                            "web"
+                        } else {
+                            "yunshen-app"
+                        },
+                        PlatformKind::Workshop,
+                        false,
+                        2,
+                    );
+                    if let Some(st) = guard.agent.spaces.get_mut(&space_id) {
+                        st.unanswered_outreach_streak = 0;
+                    }
+                    let factual_anchor = format!(
+                        "[默想浮现] 突然想起对方之前提过或发过的事：{}（距上次对话约 {:.1} 小时）",
+                        truncate_chars(&spark_text, 120),
+                        hours_since
+                    );
+                    guard.agent.observe(PerceptionEvent::GoalDue {
+                        space_id,
+                        goal_summary: factual_anchor.clone(),
+                        occurred_at_ms: eval_now,
+                    });
+                    guard.record_brain(BrainDecisionEntry {
+                        at_ms: eval_now,
+                        room_id: rid.clone(),
+                        trigger_summary: truncate_chars(&spark_text, 32),
+                        decision: "默想自发开口（#20 DMN）".into(),
+                        layer: "Layer1InitiativeDMN".into(),
+                        speak_net_gain: jepa_net_gain,
+                        crowd_summary: format!(
+                            "α_∅={:.2}｜火花={:.2}｜λ={:.2}/h",
+                            eval.null_slot_prob, eval.best_spark_weight, eval.hawkes_intensity
+                        ),
+                        reason: eval.rationale.clone(),
+                    });
+                    to_trigger.push((rid.clone(), factual_anchor, hours_since, eval.clone()));
+                }
+
+                reports.push(json!({
+                    "room_id": rid,
+                    "triggered": eval.should_initiate,
+                    "evaluation": eval,
+                }));
+            }
+            (eval_now, to_trigger, reports)
+        };
+
+        for (rid, factual_anchor, _hours, _eval) in candidates_to_trigger {
+            let _ = self
+                .step_continuous_loop(eval_now + 600, &factual_anchor, Some(&rid))
+                .await;
+            let guard = self.inner.lock().await;
+            self.persist_snapshot_and_reminders(&guard, now_epoch_ms());
+        }
+
+        reports
+    }
+}
+
+/// 将私聊中的真实用户发言写入 `#20` 互动时间线、结算挂起的主动发起隐式反馈，并隔离沉淀进海马体记忆。
+fn record_dm_user_interaction(
+    guard: &mut JarvisInner,
+    room_id: &str,
+    text: &str,
+    now_ms: i64,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let sig = guard
+        .neural_suite
+        .social_cortex
+        .predict_social_signals(trimmed);
+    let is_annoyed = sig.annoyed_noisy >= 0.62 || sig.owner_correction >= 0.72;
+    let warmth = (sig.cheer * 0.8 + sig.friendly_ack * 0.4 - sig.annoyed_noisy * 0.9)
+        .clamp(-1.0, 1.0);
+    let unfinished = yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(trimmed)
+        || trimmed.contains("明天")
+        || trimmed.contains("待会")
+        || trimmed.contains("去忙")
+        || trimmed.contains("加班")
+        || trimmed.contains("感冒")
+        || trimmed.contains("发烧")
+        || trimmed.contains("考试")
+        || trimmed.contains("面试");
+
+    if let Some(reward) = guard
+        .neural_suite
+        .initiative
+        .observe_user_reply_feedback(room_id, trimmed, is_annoyed, now_ms)
+    {
+        let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
+        let surprise = guard.last_jepa_surprise;
+        let _ = guard.neural_suite.critic.observe_reward_and_step(
+            &ctx16,
+            &ctx16,
+            reward.clamp(-1.0, 1.0),
+            surprise,
+            reward >= 0.0,
+            now_ms,
+        );
+        if reward >= 0.4 {
+            guard
+                .agent
+                .self_state
+                .mood
+                .apply(&SelfEvent::OwnerWarmReply, now_ms);
+        } else if reward <= -0.9 {
+            guard
+                .agent
+                .self_state
+                .mood
+                .apply(&SelfEvent::ToldTooNoisy, now_ms);
+        }
+    }
+
+    guard.neural_suite.initiative.record_event(
+        room_id,
+        InitiativeTimelineEvent {
+            at_ms: now_ms,
+            kind: InitiativeEventKind::UserMessage,
+            warmth,
+            unfinished,
+            response_latency_min: 1.0,
+            text: trimmed.chars().take(64).collect(),
+        },
+    );
+
+    // 实质性私聊内容按房间隔离写入海马体，供日后 DMN 默想交叉注意力自然想起（绝不跨用户串台）
+    if trimmed.chars().count() >= 8 {
+        let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
+        let salience = (0.55
+            + warmth.abs() * 0.35
+            + if unfinished { 0.35 } else { 0.0 })
+        .clamp(0.45, 1.35);
+        guard.neural_suite.hopfield.store_memory(
+            format!("room:{room_id}:chat-{now_ms}"),
+            trimmed.chars().take(160).collect::<String>(),
+            &ctx16,
+            salience,
+            now_ms,
+        );
+    }
+}
+
+/// 为指定私聊房收集严格隔离的 DMN 记忆/动态候选火花池（供 Stage 2 4 头交叉注意力与 ∅ 空槽竞争）。
+fn collect_room_sparks(
+    guard: &JarvisInner,
+    room_id: &str,
+    now_ms: i64,
+) -> Vec<MemorySparkCandidate> {
+    let is_owner_room = room_id == CONSOLE_SPACE_ID;
+    let room_prefix = format!("room:{room_id}:");
+    let mut sparks: Vec<MemorySparkCandidate> = Vec::new();
+
+    for trace in guard.neural_suite.hopfield.traces.iter().rev() {
+        let allowed = if is_owner_room {
+            trace.key_tag.starts_with(&room_prefix)
+                || (!trace.key_tag.starts_with("room:")
+                    && !trace.key_tag.starts_with("curiosity-")
+                    && !trace.key_tag.starts_with("cam-"))
+        } else {
+            trace.key_tag.starts_with(&room_prefix) || trace.key_tag.starts_with("self:")
+        };
+        if !allowed {
+            continue;
+        }
+        let age_hours = (now_ms.saturating_sub(trace.created_at_ms) as f64) / 3_600_000.0;
+        if age_hours > 96.0 && !trace.key_tag.starts_with("self:") {
+            continue;
+        }
+        let is_self_bg = trace.key_tag.starts_with("self:");
+        let is_user_post = trace.key_tag.contains(":post-");
+        let sig = guard
+            .neural_suite
+            .social_cortex
+            .predict_social_signals(&trace.text);
+        let emo = (sig.cheer * 0.7 + sig.annoyed_noisy * 0.5 + (trace.strength - 0.5).max(0.0) * 0.5)
+            .clamp(0.05, 1.0);
+        let unfinished = !is_self_bg
+            && (trace.text.contains("明天")
+                || trace.text.contains("加班")
+                || trace.text.contains("感冒")
+                || trace.text.contains("发烧")
+                || trace.text.contains("考试")
+                || trace.text.contains("面试")
+                || trace.text.contains("待会")
+                || trace.text.contains("先去"));
+        let freshness = if is_self_bg {
+            0.18
+        } else {
+            (-age_hours.max(0.0) / 36.0).exp().clamp(0.10, 1.0)
+        };
+        let salience = if is_self_bg {
+            0.18
+        } else {
+            trace.strength.clamp(0.35, 1.35)
+        };
+        sparks.push(MemorySparkCandidate {
+            key_tag: trace.key_tag.clone(),
+            source_kind: if is_user_post {
+                "post"
+            } else if is_self_bg {
+                "self"
+            } else {
+                "hopfield"
+            }
+            .into(),
+            text: trace.text.clone(),
+            salience,
+            freshness,
+            emotional_intensity: if is_self_bg { 0.08 } else { emo },
+            unfinished_thread: unfinished,
+            is_user_post,
+            novelty: if trace.recall_count == 0 && !is_self_bg {
+                0.85
+            } else if is_self_bg {
+                0.10
+            } else {
+                (0.55 / (1.0 + trace.recall_count as f64)).clamp(0.15, 0.7)
+            },
+        });
+        if sparks.len() >= 10 {
+            break;
+        }
+    }
+
+    // 补充芸汐今日真实经历（仅当候选池尚未满且不是唯一来源时作为自然聊资）
+    if sparks.len() < 10 {
+        for ep in guard.agent.self_state.episodes.iter().rev().take(2) {
+            let age_hours = (now_ms.saturating_sub(ep.occurred_at_ms) as f64) / 3_600_000.0;
+            sparks.push(MemorySparkCandidate {
+                key_tag: format!("episode:{}", ep.occurred_at_ms),
+                source_kind: "episode".into(),
+                text: ep.summary.clone(),
+                salience: 0.42,
+                freshness: (-age_hours.max(0.0) / 24.0).exp().clamp(0.15, 0.85),
+                emotional_intensity: 0.30,
+                unfinished_thread: false,
+                is_user_post: false,
+                novelty: 0.50,
+            });
+        }
+    }
+
+    sparks
 }
 
 pub fn build_router(state: JarvisAppState) -> Router {
@@ -2652,6 +3060,14 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route(
             "/api/jarvis/rooms/{room_id}/cancel",
             post(api_room_cancel),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/observe-context",
+            post(api_room_observe_context),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/initiative-check",
+            post(api_room_initiative_check),
         )
         .route(
             "/api/jarvis/rooms/{room_id}/simulate-crowd",
@@ -2749,13 +3165,16 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
         let mut reminder_tick = tokio::time::interval(Duration::from_secs(2));
         let mut snap_tick = tokio::time::interval(Duration::from_secs(60));
         let mut sleep_tick = tokio::time::interval(Duration::from_secs(900));
+        let mut initiative_tick = tokio::time::interval(Duration::from_secs(1_080));
         loop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         reminder_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         snap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         sleep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // 跳过启动瞬间立刻触发的首次 sleep_tick
+        initiative_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 跳过启动瞬间立刻触发的首次 sleep_tick 与 initiative_tick
         sleep_tick.tick().await;
+        initiative_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -2892,6 +3311,13 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                         });
                     }
                 }
+                _ = initiative_tick.tick() => {
+                    // #20 DMN 默想自发社交心跳（每 18 分钟低频醒一次，绝大多数时刻空槽胜出 0 Token；
+                    // 仅当真实记忆/动态火花胜出且通过 Layer 0 + Hawkes 泊松 + JEPA 反事实预演才自然开口）
+                    let _ = bg_state
+                        .run_spontaneous_initiative(None, false, None, 0.30)
+                        .await;
+                }
             }
         }
     });
@@ -3000,7 +3426,8 @@ async fn api_status(
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
-        "total_neural_networks": 19,
+        "last_initiative_eval": guard.last_initiative_eval,
+        "total_neural_networks": 20,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -3094,7 +3521,121 @@ async fn api_companion_status(
         "energy": energy,
         "valence": valence,
         "arousal": arousal,
-        "total_neural_networks": 19,
+        "total_neural_networks": 20,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ObserveContextRequest {
+    source_kind: Option<String>,
+    tag: Option<String>,
+    text: String,
+    salience: Option<f64>,
+    warmth: Option<f64>,
+    unfinished: Option<bool>,
+}
+
+/// 静默向指定私聊房注入外部生活线索（如用户在云深 App 刚发的公开动态）：
+/// 仅隔离写入该房间海马体与 `#20` 时间线（0 LLM Token，不立刻发私聊，留待后续默想自然提起）。
+async fn api_room_observe_context(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+    Json(req): Json<ObserveContextRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let now_ms = now_epoch_ms();
+    let kind_str = req.source_kind.as_deref().unwrap_or("post").trim();
+    let tag_suffix = req
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{kind_str}-{now_ms}"));
+    let full_tag = format!("room:{room_id}:{tag_suffix}");
+    {
+        let mut guard = state.inner.lock().await;
+        let eval_now = now_ms + guard.sim_clock_offset_ms;
+        guard.ensure_room(
+            &room_id,
+            if room_id == CONSOLE_SPACE_ID {
+                "主人私聊"
+            } else {
+                room_id.as_str()
+            },
+            "yunshen-app",
+            PlatformKind::Workshop,
+            false,
+            2,
+        );
+        let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
+        let salience = req.salience.unwrap_or(0.95).clamp(0.25, 1.45);
+        guard.neural_suite.hopfield.store_memory(
+            full_tag.clone(),
+            text.chars().take(200).collect::<String>(),
+            &ctx16,
+            salience,
+            eval_now,
+        );
+        let ev_kind = if kind_str == "post" {
+            InitiativeEventKind::UserSocialPost
+        } else {
+            InitiativeEventKind::UserMessage
+        };
+        guard.neural_suite.initiative.record_event(
+            &room_id,
+            InitiativeTimelineEvent {
+                at_ms: eval_now,
+                kind: ev_kind,
+                warmth: req.warmth.unwrap_or(0.45).clamp(-1.0, 1.0),
+                unfinished: req.unfinished.unwrap_or(false),
+                response_latency_min: 1.0,
+                text: text.chars().take(64).collect(),
+            },
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "room_id": room_id,
+        "tag": full_tag,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct InitiativeCheckRequest {
+    bypass_silence_gap: Option<bool>,
+    sample_u: Option<f64>,
+    dt_hours: Option<f64>,
+}
+
+/// 按需对指定私聊房执行一次 `#20 NeuralSpontaneousInitiativeNet` 默想评估（用于久别打开会话或联调测试）。
+async fn api_room_initiative_check(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+    body: Option<Json<InitiativeCheckRequest>>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let reports = state
+        .run_spontaneous_initiative(
+            Some(&room_id),
+            req.bypass_silence_gap.unwrap_or(false),
+            req.sample_u,
+            req.dt_hours.unwrap_or(0.65),
+        )
+        .await;
+    let first = reports.into_iter().next().unwrap_or_else(|| json!({}));
+    Ok(Json(json!({
+        "ok": true,
+        "room_id": room_id,
+        "triggered": first.get("triggered").and_then(Value::as_bool).unwrap_or(false),
+        "evaluation": first.get("evaluation").cloned().unwrap_or(Value::Null),
     })))
 }
 
@@ -4139,7 +4680,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 19,
+        "total_neural_networks": 20,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -4161,6 +4702,7 @@ async fn api_neural_status(
             "neural_address_intent_net": suite.address_intent_params,
             "neural_safety_ooc_net": suite.safety_ooc_params,
             "crowd_cross_attention_router": suite.crowd_cross_attn_params,
+            "neural_spontaneous_initiative_net": suite.initiative_net_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -4170,6 +4712,7 @@ async fn api_neural_status(
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
+        "last_initiative_eval": guard.last_initiative_eval,
     })))
 }
 
@@ -4631,6 +5174,7 @@ async fn api_chat(
         let space_id = guard.console_space.id.clone();
         let owner = guard.owner_principal.clone();
         guard.last_owner_active_ms = now_ms;
+        record_dm_user_interaction(&mut guard, CONSOLE_SPACE_ID, &text, now_ms);
         guard.last_input_hint = text.clone();
         guard.record_room_message(ChatRecord {
             at_ms: now_ms,
@@ -5440,8 +5984,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 19);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 36_000);
+        assert_eq!(n_status["total_neural_networks"], 20);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 40_000);
 
         let dpo_res: Value = client
             .get(format!("{base}/api/jarvis/neural/export-dpo"))
@@ -5730,7 +6274,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comp["ok"], true);
-        assert_eq!(comp["total_neural_networks"], 19);
+        assert_eq!(comp["total_neural_networks"], 20);
         assert!(!comp["mood_label"].as_str().unwrap_or("").is_empty());
 
         // 2. 普通 App 用户私聊房：is_group=false 必须建为私聊而非 24 人群，且严禁执行宿主机工具
@@ -5826,6 +6370,152 @@ mod tests {
                     .and_then(|s| s.pending_due_at_ms)
                     .is_none(),
                 "cancel 后 pending_due_at_ms 必须立即清空"
+            );
+        }
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_spontaneous_dmn_initiative_context_sync_and_online_feedback() {
+        let dir = std::env::temp_dir().join(format!(
+            "yunxi_jarvis_initiative_test_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let token = "initiative-secret-token";
+        let cfg = JarvisConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            state_dir: dir.clone(),
+            config_dir: None,
+            poll_interval_secs: 60,
+            watch_urls: vec![],
+            watch_services: vec![],
+            explicit_token: Some(token.into()),
+        };
+        let state = JarvisAppState::initialize(&cfg).expect("init jarvis");
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        let dm_room = "room:yunshen-app:dm-77";
+
+        // 1. 静默注入云深 App 公开动态到该用户隔离海马体（0 LLM Token）
+        let obs: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/observe-context"))
+            .bearer_auth(token)
+            .json(&json!({
+                "source_kind": "post",
+                "tag": "post-101",
+                "text": "今晚发烧头晕还有明天的项目汇报，太累了",
+                "salience": 1.25,
+                "warmth": 0.5,
+                "unfinished": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(obs["ok"], true);
+        assert_eq!(obs["tag"], format!("room:{dm_room}:post-101"));
+
+        // 2. 触发 #20 DMN 默想评估：应选中该动态火花并主动发声，且严禁为非主人执行宿主机工具
+        let init1: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/initiative-check"))
+            .bearer_auth(token)
+            .json(&json!({
+                "bypass_silence_gap": true,
+                "sample_u": 0.05,
+                "dt_hours": 1.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init1["ok"], true);
+        assert_eq!(init1["triggered"], true, "高显著动态火花应触发默想主动开口: {init1}");
+        assert_eq!(
+            init1["evaluation"]["best_spark_tag"],
+            format!("room:{dm_room}:post-101")
+        );
+        {
+            let guard = state.inner.lock().await;
+            assert!(
+                guard.tool_log.is_empty(),
+                "非主人房自发主动绝不能调用宿主机工具"
+            );
+            assert!(
+                guard
+                    .room_messages
+                    .get(dm_room)
+                    .is_some_and(|dq| dq.iter().any(|m| m.role == "yunxi")),
+                "默想主动发起应真实产出芸汐消息"
+            );
+        }
+
+        // 3. 对方尚未回复前，立即再次检查必须被 Layer 0 护栏硬拦截（绝不连环发第二条）
+        let init2: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/initiative-check"))
+            .bearer_auth(token)
+            .json(&json!({
+                "bypass_silence_gap": true,
+                "sample_u": 0.01,
+                "dt_hours": 1.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init2["triggered"], false);
+        assert_eq!(init2["evaluation"]["allowed_by_layer0"], false);
+
+        // 4. 用户温暖回复后自动结算在线反馈并更新 #20 网络权重
+        let updates_before = {
+            let guard = state.inner.lock().await;
+            guard.neural_suite.initiative.total_online_updates
+        };
+        let _reply_res: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/messages"))
+            .bearer_auth(token)
+            .json(&json!({
+                "sender_id": "yunshen-app:77",
+                "sender_name": "小七",
+                "role": "familiar",
+                "is_group": false,
+                "text": "谢谢你记得呀，刚才吃了药好多了",
+                "settle": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        {
+            let guard = state.inner.lock().await;
+            assert_eq!(
+                guard.neural_suite.initiative.total_online_updates,
+                updates_before + 1,
+                "用户回复主动消息后应自动完成一次 #20 解析梯度在线更新"
+            );
+            assert!(
+                !guard
+                    .neural_suite
+                    .initiative
+                    .pending_outreach
+                    .contains_key(dm_room)
             );
         }
 

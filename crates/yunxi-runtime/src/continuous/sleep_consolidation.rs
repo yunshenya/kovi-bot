@@ -20,6 +20,7 @@ use super::conformal::{
 };
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
+use super::initiative_net::{INITIATIVE_NET_PARAM_COUNT, NeuralSpontaneousInitiativeNet};
 use super::neural_expression::{
     EXPRESSION_TOTAL_PARAMS, NATURALNESS_IN_DIM, NeuralNaturalnessCritic, NeuralProsodyNet,
     PreferenceDistillBuffer, extract_expression_features,
@@ -45,7 +46,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + ENSEMBLE_PARAM_COUNT
     + TURN_EOU_PARAM_COUNT
     + SOCIAL_CORTEX_PARAM_COUNT
-    + CROWD_CROSS_ATTN_PARAM_COUNT;
+    + CROWD_CROSS_ATTN_PARAM_COUNT
+    + INITIATIVE_NET_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -105,6 +107,11 @@ pub struct NeuralSuiteStatus {
     pub address_intent_params: usize,
     pub safety_ooc_params: usize,
     pub crowd_cross_attn_params: usize,
+    pub initiative_net_params: usize,
+    pub initiative_net_version: u64,
+    pub initiative_evaluations: u64,
+    pub initiative_initiations: u64,
+    pub initiative_online_updates: u64,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -142,6 +149,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub crowd_cross_attn: CrowdCrossAttentionRouter,
     #[serde(default)]
+    pub initiative: NeuralSpontaneousInitiativeNet,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -169,6 +178,7 @@ impl NeuralBrainSuite {
             turn_eou: NeuralTurnCompletionNet::bootstrapped(seed.wrapping_add(149)),
             social_cortex: NeuralSocialCortex::from_shared_or_bootstrap(),
             crowd_cross_attn: CrowdCrossAttentionRouter::bootstrapped(seed.wrapping_add(181)),
+            initiative: NeuralSpontaneousInitiativeNet::bootstrapped(seed.wrapping_add(211)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -188,7 +198,8 @@ impl NeuralBrainSuite {
                 + self.epistemic_ensemble.param_count()
                 + self.turn_eou.param_count()
                 + self.social_cortex.param_count()
-                + self.crowd_cross_attn.param_count(),
+                + self.crowd_cross_attn.param_count()
+                + self.initiative.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -224,6 +235,11 @@ impl NeuralBrainSuite {
             address_intent_params: self.social_cortex.address_intent.param_count(),
             safety_ooc_params: self.social_cortex.safety_ooc.param_count(),
             crowd_cross_attn_params: self.crowd_cross_attn.param_count(),
+            initiative_net_params: self.initiative.param_count(),
+            initiative_net_version: self.initiative.model_version,
+            initiative_evaluations: self.initiative.total_evaluations,
+            initiative_initiations: self.initiative.total_initiations,
+            initiative_online_updates: self.initiative.total_online_updates,
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -573,6 +589,37 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "社交情绪感知网已收敛".into()
+                },
+            });
+        }
+
+        // 3f. 默想自发社交网（#20 NeuralSpontaneousInitiativeNet）基于真实主动成败样本睡眠巩固
+        if self.initiative.online_samples.len() >= 2 {
+            let samples: Vec<_> = self.initiative.online_samples.clone();
+            let loss_before = self.initiative.eval_loss(&samples);
+            let mut cand = self.initiative.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..8 {
+                loss_after = cand.train_epoch(&samples, 0.022, 2.5e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                cand.model_version = cand.model_version.saturating_add(1);
+                self.initiative = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_spontaneous_initiative_net".into(),
+                samples_used: samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "默想自发社交损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.initiative.model_version
+                    )
+                } else {
+                    "默想自发社交网已收敛".into()
                 },
             });
         }

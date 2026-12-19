@@ -15,6 +15,7 @@ pub mod dopamine_critic;
 pub mod habit;
 pub mod habit_net;
 pub mod hopfield_memory;
+pub mod initiative_net;
 pub mod jepa;
 pub mod loop_engine;
 pub mod neural_expression;
@@ -58,6 +59,15 @@ pub use hopfield_memory::{
     AssociativeTrainingPair, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM, HOPFIELD_LATENT,
     HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights, HopfieldRecallResult,
     MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
+};
+pub use initiative_net::{
+    DMN_CROSS_ATTN_PARAM_COUNT, HAWKES_HEAD_PARAM_COUNT, INITIATIVE_HAWKES_H,
+    INITIATIVE_HAWKES_IN, INITIATIVE_NET_PARAM_COUNT, INITIATIVE_SCHEMA_VERSION,
+    INITIATIVE_SELF_AFFECT_DIM, InitiativeEvaluation, InitiativeEventKind, InitiativeGuardConfig,
+    InitiativeTimelineEvent, InitiativeTrainingSample, MemorySparkCandidate,
+    NeuralSpontaneousInitiativeNet, PendingOutreachTracker, RoomInitiativeState,
+    bootstrap_initiative_dataset, encode_self_initiative_state, encode_spark_candidate,
+    encode_timeline_tokens,
 };
 pub use neural_expression::{
     DpoPairRecord, EXPRESSION_TOTAL_PARAMS, ExpressionGateResult, IdentityProbeKind,
