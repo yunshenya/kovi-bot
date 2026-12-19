@@ -1951,15 +1951,25 @@ impl JarvisAppState {
                 )
             };
 
-            // 由双塔开放神经路由动态判定是否与宿主机/服务相关（仅主人通道可注入宿主机简报，防止非主人用户越权获知服务器状态）
+            // 由 #11 路由与双塔开放神经路由联合判定是否与宿主机/服务相关（高置信闲聊绝不注入宿主机 CPU/内存简报）
+            let closed_says_no_tool = route_pred
+                .as_ref()
+                .is_some_and(|p| p.predicted == ToolRouteClass::NoTool && p.confidence >= 0.72);
             let include_world_brief = is_owner_turn
-                && (open_route_pred.ranked.iter().any(|r| {
-                    matches!(r.name.as_str(), "inspect_host" | "inspect_service" | "restart_service")
-                        && r.similarity >= 0.30
-                }) || route_pred.as_ref().is_some_and(|p| {
-                    matches!(p.predicted, ToolRouteClass::InspectHost | ToolRouteClass::InspectService)
-                        && p.confidence >= 0.45
-                }));
+                && !closed_says_no_tool
+                && (route_pred.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.predicted,
+                        ToolRouteClass::InspectHost | ToolRouteClass::InspectService
+                    ) && p.confidence >= 0.45
+                }) || (open_route_pred.confidence >= 0.40
+                    && open_route_pred.selected_tool.as_deref().is_some_and(|t| {
+                        matches!(t, "inspect_host" | "inspect_service" | "restart_service")
+                            && open_route_pred
+                                .ranked
+                                .first()
+                                .is_some_and(|r| r.name == t && r.similarity >= 0.52)
+                    })));
 
             let mut rounds: Vec<ToolRoundFeedback> = Vec::new();
             let mut executed_tool_names: Vec<String> = Vec::new();
@@ -2004,9 +2014,6 @@ impl JarvisAppState {
 
             // 神经工具路由网高置信度只读预取：仅在允许工具调用（主人通道）且路由未明确判为纯闲聊时，
             // 预取真实只读体检/日志/笔记查询（绝不误执行 wait_context / schedule_self 等非只读/虚拟动作），省掉一轮 LLM 往返！
-            let closed_says_no_tool = route_pred
-                .as_ref()
-                .is_some_and(|p| p.predicted == ToolRouteClass::NoTool && p.confidence >= 0.72);
             let prefetch_tool: Option<(String, Value)> = if allow_owner_tools
                 && self.llm_cfg.is_live_enabled()
                 && !closed_says_no_tool
@@ -2021,11 +2028,19 @@ impl JarvisAppState {
                     };
                     Some((tool_name.clone(), args))
                 } else if open_route_pred.allow_speculative_prefetch
-                    && let Some(tool_name) = open_route_pred.prefetch_tools.first().filter(|t| {
+                    && open_route_pred.confidence >= 0.45
+                    && let Some(tool_name) = open_route_pred.selected_tool.as_deref().filter(|t| {
                         matches!(
-                            t.as_str(),
+                            *t,
                             "inspect_host" | "inspect_service" | "read_notes" | "list_reminders"
-                        )
+                        ) && open_route_pred
+                            .prefetch_tools
+                            .iter()
+                            .any(|pt| pt == t)
+                            && open_route_pred
+                                .ranked
+                                .first()
+                                .is_some_and(|r| r.name == *t && r.similarity >= 0.52)
                     })
                 {
                     let args = if tool_name == "inspect_service" {
@@ -2033,7 +2048,7 @@ impl JarvisAppState {
                     } else {
                         json!({})
                     };
-                    Some((tool_name.clone(), args))
+                    Some((tool_name.to_string(), args))
                 } else {
                     None
                 }
@@ -3521,6 +3536,19 @@ fn record_dm_user_interaction(
         .social_cortex
         .predict_social_signals(trimmed);
     let is_annoyed = sig.annoyed_noisy >= 0.62 || sig.owner_correction >= 0.72;
+    let is_do_not_reply = sig.do_not_reply >= 0.72;
+    if is_do_not_reply {
+        // 对方明确要求别回/准备休息：尊重免打扰 4 小时，不让 #20 DMN 主动打扰
+        let room_st = guard
+            .neural_suite
+            .initiative
+            .rooms
+            .entry(room_id.to_string())
+            .or_default();
+        room_st.suppressed_until_ms = room_st
+            .suppressed_until_ms
+            .max(now_ms + 4 * 3_600_000);
+    }
     let warmth = (sig.cheer * 0.8 + sig.friendly_ack * 0.4 - sig.annoyed_noisy * 0.9)
         .clamp(-1.0, 1.0);
     // 由 #21 前瞻记忆 Transformer 与 #14 话轮完结网联合判定未完结事件（彻底去除 8 词硬编码列表）
@@ -6333,7 +6361,7 @@ async fn api_owner_correction(
     guard
         .neural_suite
         .social_cortex
-        .record_online_social_feedback(&reason, [1.0, 0.3, 0.0, 0.0]);
+        .record_online_social_feedback(&reason, [1.0, 0.3, 0.0, 0.0, 0.0]);
     yunxi_runtime::continuous::sync_global_social_cortex(&guard.neural_suite.social_cortex);
     // 主人纠正时立即作为负样本沉淀进 DPO 缓冲并即时在线微调自然度评判网（零提示词纠偏）
     if let Some(last_yunxi) = guard.history.iter().rev().find(|m| m.role == "yunxi").cloned() {

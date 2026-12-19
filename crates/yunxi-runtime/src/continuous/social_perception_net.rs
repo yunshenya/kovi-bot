@@ -26,7 +26,7 @@ use super::semantic_embed::{
 
 pub const SOCIAL_SIG_IN: usize = 20;
 pub const SOCIAL_SIG_HIDDEN: usize = 32;
-pub const SOCIAL_SIG_OUT: usize = 4;
+pub const SOCIAL_SIG_OUT: usize = 5; // [owner_correction, annoyed_noisy, cheer, friendly_ack, do_not_reply]
 pub const SOCIAL_SIG_PARAM_COUNT: usize =
     SOCIAL_SIG_IN * SOCIAL_SIG_HIDDEN + SOCIAL_SIG_HIDDEN + SOCIAL_SIG_HIDDEN * SOCIAL_SIG_OUT + SOCIAL_SIG_OUT;
 
@@ -52,7 +52,7 @@ pub const SOCIAL_CORTEX_PARAM_COUNT: usize = SOCIAL_SIG_PARAM_COUNT
     + TRANSFORMER_BLOCK_PARAM_COUNT;
 
 /// 当引导语料与正则策略升级时自增此版本号，使线上持久化的旧权重自动在当前词向量空间无痛重建（并回放已有在线样本）。
-pub const SOCIAL_CORTEX_SCHEMA_VERSION: u32 = 7;
+pub const SOCIAL_CORTEX_SCHEMA_VERSION: u32 = 8;
 
 const MAX_TOKEN_SEQ_LEN: usize = 20;
 
@@ -300,6 +300,10 @@ pub struct SocialSignalScores {
     pub annoyed_noisy: f64,
     pub cheer: f64,
     pub friendly_ack: f64,
+    /// 对方明确表示「不用回复 / 别回我 / 先别发消息了 / 闭嘴」的止话请求概率 `0..1`。
+    /// 与 `annoyed_noisy` 解耦：温和道晚安并附带「别回我」时本项高而 `annoyed_noisy` 低，既立刻静默又不误伤关系。
+    #[serde(default)]
+    pub do_not_reply: f64,
 }
 
 fn strip_leading_at_mention(text: &str) -> &str {
@@ -452,7 +456,8 @@ pub fn extract_safety_ooc_features(text: &str) -> [f64; SAFETY_OOC_IN] {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SocialSignalSample {
     pub feat: [f64; SOCIAL_SIG_IN],
-    pub labels: [f64; SOCIAL_SIG_OUT],
+    /// 使用变长 Vec 保持对历史 4 维持久化样本的完全向后兼容，回放时自动补齐到 `SOCIAL_SIG_OUT`。
+    pub labels: Vec<f64>,
 }
 
 /// 全 256 维多语言原型注意力库（Snell et al., NeurIPS 2017 Prototypical Networks）：
@@ -808,12 +813,38 @@ impl NeuralSocialCortex {
                 (blend_contextual_feat(base_x, &z), *y)
             })
             .collect();
+        fn coprime_stride(n: usize, preferred: usize) -> usize {
+            if n <= 2 {
+                return 1;
+            }
+            let mut s = preferred % n;
+            if s == 0 {
+                s = 1;
+            }
+            while {
+                let (mut a, mut b) = (s, n);
+                while b != 0 {
+                    let t = a % b;
+                    a = b;
+                    b = t;
+                }
+                a != 1
+            } {
+                s = (s + 1) % n;
+                if s == 0 {
+                    s = 1;
+                }
+            }
+            s
+        }
+
         let n_sig = sig_ctx.len();
-        for epoch in 0..85 {
-            let lr = 0.38 * (1.0 - (epoch as f64) / 120.0);
-            // 确定性交错遍历，消除固定顺序下每轮末尾连续 27 条负样本带来的 SGD 末批漂移
+        let sig_stride = coprime_stride(n_sig, 17);
+        for epoch in 0..105 {
+            let lr = 0.42 * (1.0 - (epoch as f64) / 145.0);
+            // 使用与样本数互质的步长交错遍历，确保每轮 100% 覆盖全部样本且无末批漂移
             for step in 0..n_sig {
-                let idx = (step * 17 + epoch * 7) % n_sig;
+                let idx = (step * sig_stride + epoch * 7) % n_sig;
                 let (x, y) = &sig_ctx[idx];
                 let _ = self.social_signal.train_step_wd(x, y, lr, 1.5e-4);
                 if y.iter().any(|&v| v > 0.5) {
@@ -821,12 +852,21 @@ impl NeuralSocialCortex {
                 }
             }
         }
-        // 回放已有真实在线样本
+        // 回放已有真实在线样本（兼容旧 4 维样本自动补齐第 5 维）
         for sample in self.online_samples.iter().cloned().collect::<Vec<_>>() {
+            let mut padded = sample.labels.clone();
+            if padded.len() < SOCIAL_SIG_OUT {
+                let dnr = if padded.get(1).copied().unwrap_or(0.0) >= 0.8 {
+                    1.0
+                } else {
+                    0.0
+                };
+                padded.resize(SOCIAL_SIG_OUT, dnr);
+            }
             for _ in 0..4 {
                 let _ = self
                     .social_signal
-                    .train_step(&sample.feat, &sample.labels, 0.06);
+                    .train_step(&sample.feat, &padded[..SOCIAL_SIG_OUT], 0.06);
             }
         }
 
@@ -856,10 +896,11 @@ impl NeuralSocialCortex {
             })
             .collect();
         let n_ooc = ooc_ctx.len();
+        let ooc_stride = coprime_stride(n_ooc, 19);
         for epoch in 0..80 {
             let lr = 0.36 * (1.0 - (epoch as f64) / 115.0);
             for step in 0..n_ooc {
-                let idx = (step * 19 + epoch * 11) % n_ooc;
+                let idx = (step * ooc_stride + epoch * 11) % n_ooc;
                 let (x, y) = &ooc_ctx[idx];
                 let _ = self.safety_ooc.train_step_wd(x, y, lr, 2.5e-4);
                 if y.iter().any(|&v| v > 0.5) {
@@ -883,17 +924,19 @@ impl NeuralSocialCortex {
             .encode_pooled(&toks, true, false, false);
         let x = blend_contextual_feat(&base_x, &z_ctx);
         let p = self.social_signal.forward(&x);
+        let p_dnr = p.get(4).copied().unwrap_or(0.0);
         if let (Some(bank), Some(emb)) = (&self.proto_bank, global_embedder()) {
             let q = emb.encode(clean);
-            let fuse = |k: usize| {
+            let fuse = |k: usize, pk: f64| {
                 let pp = top2_proto_prob(&q, &bank.social_pos[k], &bank.social_neg);
-                0.45 * p[k] + 0.55 * pp
+                0.45 * pk + 0.55 * pp
             };
             return SocialSignalScores {
-                owner_correction: fuse(0),
-                annoyed_noisy: fuse(1),
-                cheer: fuse(2),
-                friendly_ack: fuse(3),
+                owner_correction: fuse(0, p[0]),
+                annoyed_noisy: fuse(1, p[1]),
+                cheer: fuse(2, p[2]),
+                friendly_ack: fuse(3, p[3]),
+                do_not_reply: fuse(4, p_dnr),
             };
         }
         SocialSignalScores {
@@ -901,6 +944,7 @@ impl NeuralSocialCortex {
             annoyed_noisy: p[1],
             cheer: p[2],
             friendly_ack: p[3],
+            do_not_reply: p_dnr,
         }
     }
 
@@ -980,8 +1024,10 @@ impl NeuralSocialCortex {
         if self.online_samples.len() >= MAX_ONLINE_SAMPLES {
             self.online_samples.pop_front();
         }
-        self.online_samples
-            .push_back(SocialSignalSample { feat, labels });
+        self.online_samples.push_back(SocialSignalSample {
+            feat,
+            labels: labels.to_vec(),
+        });
         if let (Some(bank), Some(emb)) = (self.proto_bank.as_mut(), global_embedder()) {
             let v = emb.encode(clean);
             for (k, &yk) in labels.iter().enumerate() {
@@ -1035,72 +1081,97 @@ pub fn cosine_sim_16(a: &[f32; 16], b: &[f32; 16]) -> f64 {
 // ============================================================================
 
 const SOCIAL_SIGNAL_PROTOTYPES: &[(&str, [f64; SOCIAL_SIG_OUT])] = &[
-    // [owner_correction, annoyed_noisy, cheer, friendly_ack]
+    // [owner_correction, annoyed_noisy, cheer, friendly_ack, do_not_reply]
     // 纠偏 / 行为纠正
-    ("别这么回", [1.0, 0.3, 0.0, 0.0]),
-    ("以后别发这种自动回复", [1.0, 0.4, 0.0, 0.0]),
-    ("别自动回这种消息了", [1.0, 0.4, 0.0, 0.0]),
-    ("换种自然点的说法，别这么机械", [1.0, 0.2, 0.0, 0.0]),
-    ("刚才那句答得不对，下次别这样", [1.0, 0.2, 0.0, 0.0]),
-    ("stop replying like that", [1.0, 0.3, 0.0, 0.0]),
-    // 嫌吵 / 刷屏
-    ("好吵啊别刷屏了", [0.4, 1.0, 0.0, 0.0]),
-    ("好吵啊别刷屏", [0.4, 1.0, 0.0, 0.0]),
-    ("太吵了", [0.5, 1.0, 0.0, 0.0]),
-    ("太吵了，安静一会儿", [0.5, 1.0, 0.0, 0.0]),
-    ("闭嘴吧别插嘴了", [0.4, 1.0, 0.0, 0.0]),
-    ("别一直刷消息了", [0.3, 1.0, 0.0, 0.0]),
-    ("话太多了安静会吧", [0.3, 1.0, 0.0, 0.0]),
-    ("too noisy please stay quiet", [0.2, 1.0, 0.0, 0.0]),
+    ("别这么回", [1.0, 0.3, 0.0, 0.0, 0.1]),
+    ("以后别发这种自动回复", [1.0, 0.4, 0.0, 0.0, 0.2]),
+    ("别自动回这种消息了", [1.0, 0.4, 0.0, 0.0, 0.2]),
+    ("换种自然点的说法，别这么机械", [1.0, 0.2, 0.0, 0.0, 0.0]),
+    ("刚才那句答得不对，下次别这样", [1.0, 0.2, 0.0, 0.0, 0.0]),
+    ("stop replying like that", [1.0, 0.3, 0.0, 0.0, 0.1]),
+    // 嫌吵 / 刷屏（独立由 annoyed_noisy 头感知，仅明确要求闭嘴/安静的兼标 do_not_reply）
+    ("好吵啊别刷屏了", [0.4, 1.0, 0.0, 0.0, 0.3]),
+    ("好吵啊别刷屏", [0.4, 1.0, 0.0, 0.0, 0.3]),
+    ("太吵了", [0.5, 1.0, 0.0, 0.0, 0.2]),
+    ("太吵了，安静一会儿", [0.5, 1.0, 0.0, 0.0, 0.8]),
+    ("闭嘴吧别插嘴了", [0.4, 1.0, 0.0, 0.0, 0.8]),
+    ("别一直刷消息了", [0.3, 1.0, 0.0, 0.0, 0.7]),
+    ("话太多了安静会吧", [0.3, 1.0, 0.0, 0.0, 0.7]),
+    ("too noisy please stay quiet", [0.2, 1.0, 0.0, 0.0, 0.8]),
+    // 明确止话 / 别回复（温和收尾或直接要求不要回，不误判为骂人/嫌吵！）
+    ("别回我", [0.0, 0.1, 0.0, 0.0, 1.0]),
+    ("别回我了", [0.0, 0.1, 0.0, 0.0, 1.0]),
+    ("不要回我", [0.0, 0.1, 0.0, 0.0, 1.0]),
+    ("不用回复了", [0.0, 0.0, 0.0, 0.0, 1.0]),
+    ("不用回啦", [0.0, 0.0, 0.0, 0.0, 1.0]),
+    ("先别回复了", [0.0, 0.1, 0.0, 0.0, 1.0]),
+    ("别再发消息了", [0.0, 0.2, 0.0, 0.0, 1.0]),
+    ("嗯呢，那我睡了，别回我", [0.0, 0.0, 0.0, 0.1, 1.0]),
+    ("我睡了不用回", [0.0, 0.0, 0.0, 0.1, 1.0]),
+    ("晚安，不用回啦", [0.0, 0.0, 0.0, 0.1, 1.0]),
+    ("先去忙了，这条不用回", [0.0, 0.0, 0.0, 0.1, 1.0]),
+    ("please don't reply to this", [0.0, 0.0, 0.0, 0.0, 1.0]),
     // 喜讯庆祝（含无标点短句，防止过拟合感叹号，并与“太吵了”构成最小对比对）
-    ("好耶！", [0.0, 0.0, 1.0, 0.4]),
-    ("好耶！通关啦！", [0.0, 0.0, 1.0, 0.4]),
-    ("太棒了", [0.0, 0.0, 1.0, 0.3]),
-    ("通关了", [0.0, 0.0, 1.0, 0.2]),
-    ("出货了", [0.0, 0.0, 1.0, 0.2]),
-    ("上岸了", [0.0, 0.0, 1.0, 0.2]),
-    ("太棒了终于过关了", [0.0, 0.0, 1.0, 0.3]),
-    ("恭喜恭喜！", [0.0, 0.0, 1.0, 0.4]),
-    ("生日快乐！新年快乐！", [0.0, 0.0, 1.0, 0.3]),
-    ("yay we finally won!", [0.0, 0.0, 1.0, 0.3]),
+    ("好耶！", [0.0, 0.0, 1.0, 0.4, 0.0]),
+    ("好耶！通关啦！", [0.0, 0.0, 1.0, 0.4, 0.0]),
+    ("太棒了", [0.0, 0.0, 1.0, 0.3, 0.0]),
+    ("通关了", [0.0, 0.0, 1.0, 0.2, 0.0]),
+    ("出货了", [0.0, 0.0, 1.0, 0.2, 0.0]),
+    ("上岸了", [0.0, 0.0, 1.0, 0.2, 0.0]),
+    ("太棒了终于过关了", [0.0, 0.0, 1.0, 0.3, 0.0]),
+    ("恭喜恭喜！", [0.0, 0.0, 1.0, 0.4, 0.0]),
+    ("生日快乐！新年快乐！", [0.0, 0.0, 1.0, 0.3, 0.0]),
+    ("yay we finally won!", [0.0, 0.0, 1.0, 0.3, 0.0]),
     // 群友友好接茬/附和
-    ("哈哈", [0.0, 0.0, 0.0, 1.0]),
-    ("哈哈哈", [0.0, 0.0, 0.0, 1.0]),
-    ("哈哈哈哈笑死我了", [0.0, 0.0, 0.1, 1.0]),
-    ("确实有道理，赞同", [0.0, 0.0, 0.0, 1.0]),
-    ("太好了，谢谢你呀", [0.0, 0.0, 0.2, 1.0]),
-    ("谢谢你呀太实用了", [0.0, 0.0, 0.0, 1.0]),
-    ("牛啊对对对就是这样", [0.0, 0.0, 0.2, 1.0]),
-    ("说得太对了哈哈", [0.0, 0.0, 0.0, 1.0]),
-    ("nice point thanks", [0.0, 0.0, 0.0, 1.0]),
-    // 普通中性提问/指令/工作交接/日常闲聊/非喜讯感叹（全 0，宽负样本流形防误报）
-    ("帮我看下服务器磁盘还剩多少？", [0.0, 0.0, 0.0, 0.0]),
-    ("汇报服务器健康状态", [0.0, 0.0, 0.0, 0.0]),
-    ("查一下宿主机当前负载和内存", [0.0, 0.0, 0.0, 0.0]),
-    ("帮我检查一下后台服务日志", [0.0, 0.0, 0.0, 0.0]),
-    ("记个提醒十分钟后喝水", [0.0, 0.0, 0.0, 0.0]),
-    ("刚才群里吵翻天了你咋这么淡定", [0.0, 0.0, 0.0, 0.0]),
-    ("群里大家讨论得热热闹闹的，你倒是挺淡定", [0.0, 0.0, 0.0, 0.0]),
-    ("明天几点开会来着？", [0.0, 0.0, 0.0, 0.0]),
-    ("成都新都今天天气怎么样呀？", [0.0, 0.0, 0.0, 0.0]),
-    ("外面突然下大雨了，你们那边下雨没？", [0.0, 0.0, 0.0, 0.0]),
-    ("周末打算去公园晒太阳还是在家休息？", [0.0, 0.0, 0.0, 0.0]),
-    ("大家今天下午几点下班呀？", [0.0, 0.0, 0.0, 0.0]),
-    ("中午外卖点烤肉拌饭还是螺蛳粉？", [0.0, 0.0, 0.0, 0.0]),
-    ("直接跑 cargo deny check bans 就行", [0.0, 0.0, 0.0, 0.0]),
-    ("我刚才在地铁口看到一家面馆", [0.0, 0.0, 0.0, 0.0]),
-    ("这个接口返回了 502 错误码", [0.0, 0.0, 0.0, 0.0]),
-    ("明早后端发版记得先把数据库备份好", [0.0, 0.0, 0.0, 0.0]),
-    ("明白，数据库备份脚本我今晚就跑一遍", [0.0, 0.0, 0.0, 0.0]),
-    ("收到，我一会儿把接口文档更新一下", [0.0, 0.0, 0.0, 0.0]),
-    ("刚看了一眼监控延迟降到二十毫秒了", [0.0, 0.0, 0.0, 0.0]),
-    ("今天晚霞颜色超级好看，紫红紫红的", [0.0, 0.0, 0.0, 0.0]),
-    ("晚上煮一碗番茄鸡蛋面吃吧", [0.0, 0.0, 0.0, 0.0]),
-    ("这个功能上线之后跑得挺稳的", [0.0, 0.0, 0.0, 0.0]),
-    ("怎么又报错了！", [0.0, 0.0, 0.0, 0.0]),
-    ("别乱动线上配置！", [0.0, 0.0, 0.0, 0.0]),
-    ("666", [0.0, 0.0, 0.0, 0.0]),
-    ("等一下", [0.0, 0.0, 0.0, 0.0]),
+    ("哈哈", [0.0, 0.0, 0.0, 1.0, 0.0]),
+    ("哈哈哈", [0.0, 0.0, 0.0, 1.0, 0.0]),
+    ("哈哈哈哈笑死我了", [0.0, 0.0, 0.1, 1.0, 0.0]),
+    ("确实有道理，赞同", [0.0, 0.0, 0.0, 1.0, 0.0]),
+    ("太好了，谢谢你呀", [0.0, 0.0, 0.2, 1.0, 0.0]),
+    ("谢谢你呀太实用了", [0.0, 0.0, 0.0, 1.0, 0.0]),
+    ("牛啊对对对就是这样", [0.0, 0.0, 0.2, 1.0, 0.0]),
+    ("说得太对了哈哈", [0.0, 0.0, 0.0, 1.0, 0.0]),
+    ("nice point thanks", [0.0, 0.0, 0.0, 1.0, 0.0]),
+    // 普通中性提问/指令/工作交接/日常闲聊/普通道晚安（全 0，宽负样本流形防误报，确保普通晚安与短句仍正常回应）
+    ("我睡了，晚安", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("晚安早点睡呀", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("先去洗漱睡觉啦，明天见", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("测试而已", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("好看吧", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("好呀", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("对了", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("在吗", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("嗯嗯", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("今晚一起打游戏吗", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("你吃晚饭了吗？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("今天怎么这么冷呀", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("帮我看下服务器磁盘还剩多少？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("汇报服务器健康状态", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("查一下宿主机当前负载和内存", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("帮我检查一下后台服务日志", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("记个提醒十分钟后喝水", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("刚才群里吵翻天了你咋这么淡定", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("群里大家讨论得热热闹闹的，你倒是挺淡定", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("明天几点开会来着？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("成都新都今天天气怎么样呀？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("外面突然下大雨了，你们那边下雨没？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("周末打算去公园晒太阳还是在家休息？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("大家今天下午几点下班呀？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("中午外卖点烤肉拌饭还是螺蛳粉？", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("直接跑 cargo deny check bans 就行", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("我刚才在地铁口看到一家面馆", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("这个接口返回了 502 错误码", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("明早后端发版记得先把数据库备份好", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("明白，数据库备份脚本我今晚就跑一遍", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("收到，我一会儿把接口文档更新一下", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("刚看了一眼监控延迟降到二十毫秒了", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("今天晚霞颜色超级好看，紫红紫红的", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("晚上煮一碗番茄鸡蛋面吃吧", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("这个功能上线之后跑得挺稳的", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("怎么又报错了！", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("别乱动线上配置！", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("666", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("等一下", [0.0, 0.0, 0.0, 0.0, 0.0]),
 ];
 
 const ADDRESS_INTENT_PROTOTYPES: &[(&str, f64)] = &[
@@ -1244,7 +1315,7 @@ mod tests {
         let cortex = NeuralSocialCortex::init_seeded(99);
         assert_eq!(cortex.param_count(), SOCIAL_CORTEX_PARAM_COUNT);
         let x = extract_social_signal_features("好吵啊别刷屏了");
-        let y = [0.3, 1.0, 0.0, 0.0];
+        let y = [0.3, 1.0, 0.0, 0.0, 0.9];
         let (_, gw1, gb1, gw2, gb2) = cortex.social_signal.loss_and_grads(&x, &y);
         let eps = 1e-5;
         for idx in [0usize, 19, 100, SOCIAL_SIG_IN * SOCIAL_SIG_HIDDEN - 1] {
@@ -1293,6 +1364,25 @@ mod tests {
 
         let ack = cortex.predict_social_signals("哈哈哈哈笑死我了");
         assert!(ack.friendly_ack > 0.65, "{ack:?}");
+
+        // 止话 / 别回复感知头：明确要求别回时高置信静默且不误伤情绪；普通道晚安/测试闲聊不误触发
+        let stop_plain = cortex.predict_social_signals("别回我");
+        let stop_sleep = cortex.predict_social_signals("嗯呢，那我睡了，别回我");
+        let stop_polite = cortex.predict_social_signals("不用回复了");
+        let normal_gn = cortex.predict_social_signals("我睡了，晚安");
+        let casual_test = cortex.predict_social_signals("测试而已");
+        let short_cue = cortex.predict_social_signals("对了");
+        let invite_game = cortex.predict_social_signals("@芸汐 今晚一起打游戏吗");
+        assert!(stop_plain.do_not_reply > 0.72, "stop_plain={stop_plain:?}");
+        assert!(
+            stop_sleep.do_not_reply > 0.72 && stop_sleep.annoyed_noisy < 0.55,
+            "stop_sleep={stop_sleep:?}"
+        );
+        assert!(stop_polite.do_not_reply > 0.72, "stop_polite={stop_polite:?}");
+        assert!(normal_gn.do_not_reply < 0.35, "normal_gn={normal_gn:?}");
+        assert!(casual_test.do_not_reply < 0.35, "casual_test={casual_test:?}");
+        assert!(short_cue.do_not_reply < 0.35, "short_cue={short_cue:?}");
+        assert!(invite_game.do_not_reply < 0.35, "invite_game={invite_game:?}");
 
         // 角色名槽位化：换名“星澜”照样精准分辨直呼与第三人称转述！
         let p_tp = cortex.predict_third_party_mention_prob(

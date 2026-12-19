@@ -473,10 +473,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         annoyed_noisy: 0.0,
                         cheer: 0.0,
                         friendly_ack: 0.0,
+                        do_not_reply: 0.0,
                     });
                 let is_owner_correction =
                     principal.role == PrincipalRole::Owner && social_sig.owner_correction >= 0.70;
                 let is_scolding = social_sig.annoyed_noisy >= 0.72;
+                let is_do_not_reply = social_sig.do_not_reply >= 0.72;
 
                 // 检测双向接话并更新跨空间关系熟络度（嫌吵/纠正绝不算友好接话）。
                 if !is_scolding
@@ -555,13 +557,16 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 }
 
                 // Layer 0 排期：前两类反射绕过最小间隔（≤1s）；
-                // 若在群聊里被明确嫌吵/刷屏且非直呼追问，立即收声退让，不因波动率拉高反把嫌吵句送进 Layer 2；
+                // 若对方明确表达止话/别回复（`#15 do_not_reply >= 0.60`，无论私聊还是群聊），
+                // 或在群聊里被明确嫌吵/刷屏且非直呼追问，立即收声退让（0 次大模型调用）；
                 // 若对方明显话只说了一半（如“芸汐，等一下那个路口……”且无问号），
                 // 不抢跑打断，让 Layer 1 先走 WaitMore 等对方把后半句说完。
                 let is_dangling_pause = super::scheduler::SemanticRuleGlance::looks_dangling(&text)
                     && !text.contains('?')
                     && !text.contains('？');
-                if is_scolding && !is_owner_dm && !mentioned_self && !quoted_self {
+                if is_do_not_reply
+                    || (is_scolding && !is_owner_dm && !mentioned_self && !quoted_self)
+                {
                     st.pending_due_at_ms = None;
                     st.pending_trigger = None;
                     st.advance_watermark();

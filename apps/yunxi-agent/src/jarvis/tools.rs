@@ -407,16 +407,42 @@ pub fn openai_voice_tools_schema() -> Vec<Value> {
     ]
 }
 
+/// 生成纯社交静默动作工具，使 Layer 2 在对方要求别回复或无需打扰时可直接选择不发消息，
+/// 彻底避免模型被迫把「决定不打扰」的内心旁白当聊天正文发出来。
+pub fn openai_stay_quiet_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "stay_quiet",
+            "description": "决定此刻保持安静、不向对方发送任何文字或语音消息。当对方明确说别回/不用回复/先别发消息、已准备睡觉无需打扰，或当前无需接话时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "可选内部原因简述（不会发送给对方）"
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// 按权限分层返回当前轮次可调用的原生 Function Calling Schema。
 pub fn openai_tools_schema_for_tier(tier: ToolAccessTier) -> Vec<Value> {
     match tier {
         ToolAccessTier::None => Vec::new(),
-        ToolAccessTier::VoiceOnly => openai_voice_tools_schema(),
+        ToolAccessTier::VoiceOnly => {
+            let mut tools = openai_voice_tools_schema();
+            tools.push(openai_stay_quiet_tool_schema());
+            tools
+        }
         ToolAccessTier::FullOwner { voice_enabled } => {
             let mut tools = openai_tools_schema();
             if voice_enabled {
                 tools.extend(openai_voice_tools_schema());
             }
+            tools.push(openai_stay_quiet_tool_schema());
             tools
         }
     }

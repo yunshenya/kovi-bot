@@ -291,6 +291,18 @@ pub async fn decide_jarvis_turn(
                 ),
             });
         }
+    } else if !is_goal_due && ctx.prosody.speak_willingness < 0.18 {
+        return LlmTurnOutcome::Final(SocialReplyPlan {
+            proposal: ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Silent,
+            },
+            extra_bubbles: vec![],
+            rationale: format!(
+                "神经表达控制器低意愿闭嘴（意愿 {:.2} < 0.18，未调用大模型）",
+                ctx.prosody.speak_willingness
+            ),
+        });
     }
 
     // 若本轮附带图片且配置了视觉模型，自动双模型路由至多模态视觉端点；否则走主文本模型（绝不给纯文本模型硬塞 image_url）
@@ -682,6 +694,24 @@ pub fn parse_native_openai_message(
                 },
             });
         }
+        if invocations.iter().any(|inv| inv.request.tool == "stay_quiet") {
+            let reason = invocations
+                .iter()
+                .find(|inv| inv.request.tool == "stay_quiet")
+                .and_then(|inv| inv.request.args.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("尊重对方边界保持安静");
+            return Some(LlmTurnOutcome::Final(SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Silent,
+                },
+                extra_bubbles: vec![],
+                rationale: format!("发声器官主动调用 stay_quiet（{reason}）"),
+            }));
+        }
         if !invocations.is_empty() {
             let reasoning_content = msg
                 .get("reasoning_content")
@@ -960,6 +990,38 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[1]["role"], "user");
         assert_eq!(out[1]["content"], "你帮\n我看看\n服务器\n现在\n怎么样了");
+    }
+
+    #[test]
+    fn parse_native_message_maps_stay_quiet_tool_directly_to_silent() {
+        let msg = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_q1",
+                "type": "function",
+                "function": {
+                    "name": "stay_quiet",
+                    "arguments": "{\"reason\":\"对方准备睡了并要求别回\"}"
+                }
+            }]
+        });
+        let prosody = yunxi_runtime::continuous::NeuralProsodyNet::default()
+            .compute_control(&[0.8, 0.2, 0.5, 0.5, 0.1, 0.0, 1.0, 0.8, 0.1, 0.0]);
+        let outcome = parse_native_openai_message(
+            &msg,
+            &SpaceId("space:jarvis:console".into()),
+            true,
+            &prosody,
+        )
+        .expect("should parse stay_quiet");
+        match outcome {
+            LlmTurnOutcome::Final(plan) => {
+                assert!(matches!(plan.proposal.external, ExternalAction::Silent));
+                assert!(plan.extra_bubbles.is_empty());
+            }
+            other => panic!("expected Final(Silent), got {other:?}"),
+        }
     }
 
     #[test]
