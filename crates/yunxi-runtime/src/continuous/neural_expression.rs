@@ -197,31 +197,35 @@ impl NeuralProsodyNet {
             ([0.72, 0.15, 0.45, 0.45, 0.30, 0.0, 1.0, 0.28, 0.18, 0.0], [0.48, 0.62, 0.92, 0.72, 0.62]),
             // 7. 深夜犯困熟人私聊 → 温和简短、放慢打字节拍，但仍保留自然分泡呼吸感
             ([0.28, 0.05, 0.22, 0.20, 0.15, 0.0, 1.0, 0.78, 0.20, 0.0], [0.40, 0.56, 0.88, 0.68, 0.26]),
-            // 8. 深夜犯困 + 较低熟度/轻微情绪偏低私聊 → 偏慢偏轻声，依然按自然气泡分段不硬糊
-            ([0.25, -0.20, 0.28, 0.15, 0.40, 0.0, 1.0, 0.25, 0.32, 0.0], [0.38, 0.52, 0.85, 0.64, 0.28]),
-            // 9. 明显委屈/高边界克制私聊 → 短句冷静、不讨好连发
-            ([0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0], [0.28, 0.42, 0.80, 0.28, 0.28]),
-            // 10. 私聊带工具回执 → 信息完整、稳健温度、清晰 2–4 泡
+            // 8. 深夜犯困 + 较低熟度/轻微情绪偏低私聊（非边界克制）→ 偏慢偏轻声，依然按自然气泡分段不硬糊
+            ([0.25, -0.20, 0.28, 0.15, 0.40, 0.0, 1.0, 0.25, 0.28, 0.0], [0.42, 0.56, 0.88, 0.68, 0.28]),
+            // 9. 深夜精力见底 + 情绪低落但无冒犯私聊 → 保留自然分泡呼吸感、明显放慢打字节奏
+            ([0.14, -0.40, 0.67, 0.44, 0.40, 0.0, 1.0, 0.25, 0.23, 0.0], [0.46, 0.56, 0.90, 0.68, 0.24]),
+            // 10. 深夜精力见底 + 熟人私聊 → 温柔慢打字、自然分泡不糊墙
+            ([0.18, -0.35, 0.50, 0.35, 0.25, 0.0, 1.0, 0.85, 0.18, 0.0], [0.50, 0.60, 0.92, 0.76, 0.26]),
+            // 11. 明显委屈/高边界克制私聊 → 短句冷静、不讨好连发
+            ([0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0], [0.28, 0.42, 0.80, 0.26, 0.28]),
+            // 12. 私聊带工具回执 → 信息完整、稳健温度、清晰 2–4 泡
             ([0.85, 0.20, 0.55, 0.65, 0.15, 0.0, 1.0, 0.95, 0.02, 1.0], [0.78, 0.32, 0.96, 0.52, 0.62]),
-            // 11. 熟人轻松小群闲聊 → 轻松 2–3 泡
+            // 13. 熟人轻松小群闲聊 → 轻松 2–3 泡
             ([0.80, 0.45, 0.60, 0.60, 0.35, 1.0, 0.0, 0.85, 0.02, 0.0], [0.28, 0.72, 0.65, 0.46, 0.72]),
-            // 12. 深夜群聊被直呼 → 简短 2 泡、慢拍
+            // 14. 深夜群聊被直呼 → 简短 2 泡、慢拍
             ([0.25, -0.10, 0.25, 0.20, 0.45, 1.0, 1.0, 0.55, 0.35, 0.0], [0.24, 0.48, 0.82, 0.30, 0.26]),
         ];
-        for _ in 0..340 {
+        for _ in 0..380 {
             for (x, y) in priors {
                 let _ = net.train_step(x, y, 0.18);
             }
         }
-        net.model_version = 3;
+        net.model_version = 4;
         net
     }
 
-    /// 兼容从旧版 3 输出或旧先验 v2 `neural-suite.json` 加载：自动平滑升级为全状态覆盖的 5 输出权重。
+    /// 兼容从旧版 3 输出或旧先验 v2/v3 `neural-suite.json` 加载：自动平滑升级为全状态覆盖的 5 输出权重。
     pub fn ensure_schema_upgraded(&mut self) {
         if self.b2.len() != PROSODY_OUT_DIM
             || self.w2.len() != PROSODY_OUT_DIM * PROSODY_HIDDEN
-            || self.model_version < 3
+            || self.model_version < 4
         {
             *self = Self::bootstrapped(2026_1221);
         }
@@ -1192,16 +1196,19 @@ mod tests {
 
         let trained = NeuralProsodyNet::bootstrapped(2026_1221);
         let lively_dm = trained.compute_control(&[0.85, 0.35, 0.60, 0.55, 0.15, 0.0, 1.0, 0.88, 0.05, 0.0]);
-        let sleepy_dm = trained.compute_control(&[0.25, -0.20, 0.28, 0.15, 0.40, 0.0, 1.0, 0.25, 0.32, 0.0]);
+        let sleepy_dm = trained.compute_control(&[0.14, -0.40, 0.67, 0.44, 0.40, 0.0, 1.0, 0.25, 0.23, 0.0]);
+        let restrained_dm = trained.compute_control(&[0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0]);
         let noisy_crowd = trained.compute_control(&[0.35, -0.15, 0.25, 0.25, 0.80, 1.0, 0.0, 0.35, 0.55, 0.0]);
         assert!(lively_dm.bubble_granularity > sleepy_dm.bubble_granularity + 0.12);
-        assert!(sleepy_dm.bubble_granularity >= 0.58, "sleepy_dm={sleepy_dm:?}");
+        assert!(sleepy_dm.bubble_granularity >= 0.60, "sleepy_dm={sleepy_dm:?}");
+        assert!(restrained_dm.bubble_granularity < 0.35, "restrained_dm={restrained_dm:?}");
         assert!(noisy_crowd.bubble_granularity < 0.25, "noisy_crowd={noisy_crowd:?}");
-        assert!(lively_dm.typing_pace > sleepy_dm.typing_pace + 0.35);
+        assert!(lively_dm.typing_pace > sleepy_dm.typing_pace + 0.40);
         assert!(lively_dm.bubble_delay_ms(16, 0, 7) < sleepy_dm.bubble_delay_ms(16, 0, 7));
         let five = vec!["一".into(), "二".into(), "三".into(), "四".into(), "五".into()];
         assert_eq!(lively_dm.shape_output_bubbles(five.clone()).len(), 5);
         assert_eq!(sleepy_dm.shape_output_bubbles(five.clone()).len(), 5);
+        assert!(restrained_dm.shape_output_bubbles(five.clone()).len() <= 3);
         assert!(noisy_crowd.shape_output_bubbles(five).len() <= 2);
         let (mut p, mut m) = (pnet.clone(), pnet.clone());
         p.w1[13] += h;

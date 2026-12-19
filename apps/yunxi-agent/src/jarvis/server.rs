@@ -1889,18 +1889,22 @@ impl JarvisAppState {
                 } else {
                     0.0
                 };
-                let crowd_restraint_reason: Option<&'static str> = if atmo.dyadic_crosstalk {
-                    Some("群内双人互聊中")
-                } else if atmo.latest_question_already_answered {
-                    Some("问题已由群友答完")
-                } else if atmo.address_class
-                    == yunxi_runtime::continuous::CrowdAddressClass::ThirdPartyMention
-                {
-                    Some("第三人称转述提及")
-                } else if atmo.speaking_share_throttled {
-                    Some("近期发言份额超公平阈值")
-                } else if atmo.self_recently_ignored {
-                    Some("刚说话无人接茬降温")
+                let crowd_restraint_reason: Option<&'static str> = if space_kind == SpaceKind::Group {
+                    if atmo.dyadic_crosstalk {
+                        Some("群内双人互聊中")
+                    } else if atmo.latest_question_already_answered {
+                        Some("问题已由群友答完")
+                    } else if atmo.address_class
+                        == yunxi_runtime::continuous::CrowdAddressClass::ThirdPartyMention
+                    {
+                        Some("第三人称转述提及")
+                    } else if atmo.speaking_share_throttled {
+                        Some("近期发言份额超公平阈值")
+                    } else if atmo.self_recently_ignored {
+                        Some("刚说话无人接茬降温")
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -5821,6 +5825,7 @@ async fn api_purge_room_memory(
         let r = guard.neural_suite.relational_schema.purge_room(rid);
         guard.room_messages.remove(rid);
         guard.rooms.remove(rid);
+        guard.agent.spaces.remove(&SpaceId(rid.to_string()));
         guard.neural_suite.initiative.rooms.remove(rid);
         guard.pending_room_multimodal_note.remove(rid);
         let neural_path = state.state_dir.join("neural-suite.json");
