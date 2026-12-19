@@ -1591,10 +1591,14 @@ impl JarvisAppState {
 
             let mut final_p_state = prosody_state_base;
             final_p_state[9] = if rounds.is_empty() { 0.0 } else { 1.0 };
-            let final_prosody = {
+            let mut final_prosody = {
                 let guard = self.inner.lock().await;
                 guard.neural_suite.prosody.compute_control(&final_p_state)
             };
+            // 工具调用产出具体数据时给足发声余量，避免像“状态挺稳的：”这样被短 token 截断半截
+            if !rounds.is_empty() {
+                final_prosody.max_tokens = final_prosody.max_tokens.max(220);
+            }
 
             let mut plan = match final_plan {
                 Some(p) => p,
@@ -1844,7 +1848,14 @@ impl JarvisAppState {
                     && matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
                 {
                     for b in plan.extra_bubbles {
-                        extra_bubbles_to_emit.push((room_id_str.clone(), b, commit_now + 350));
+                        let clean = yunxi_runtime::continuous::strip_markdown_scaffolding(&b);
+                        if !clean.is_empty() {
+                            extra_bubbles_to_emit.push((
+                                room_id_str.clone(),
+                                clean,
+                                commit_now + 350,
+                            ));
+                        }
                     }
                 }
                 all_entries.push(entry);
@@ -1856,6 +1867,7 @@ impl JarvisAppState {
             for entry in &all_entries {
                 let rid = entry.space_id.0.clone();
                 let layer = format!("{:?}", entry.decision_layer);
+                let is_proactive = matches!(entry.trigger, TriggerReason::GoalDue(_));
                 match &entry.outcome.accepted_external {
                     ExternalAction::Say { text, .. } => {
                         guard.record_room_message(ChatRecord {
@@ -1872,7 +1884,11 @@ impl JarvisAppState {
                             room_id: rid,
                             sender_name: "芸汐".into(),
                             layer,
-                            signal_kind: String::new(),
+                            signal_kind: if is_proactive {
+                                "proactive".into()
+                            } else {
+                                String::new()
+                            },
                             text: text.clone(),
                             at_ms: entry.at_ms,
                         });
@@ -1901,24 +1917,35 @@ impl JarvisAppState {
                     _ => {}
                 }
             }
-            for (rid, bubble, at_ms) in extra_bubbles_to_emit {
-                guard.record_room_message(ChatRecord {
-                    at_ms,
-                    room_id: rid.clone(),
-                    role: "yunxi".into(),
-                    sender_name: "芸汐".into(),
-                    layer: Some("Layer2Deliberation".into()),
-                    text: bubble.clone(),
-                    attachments: Vec::new(),
-                });
-                self.emit_sse(&SseEventPayload {
-                    kind: "reply".into(),
-                    room_id: rid,
-                    sender_name: "芸汐".into(),
-                    layer: "Layer2Deliberation".into(),
-                    signal_kind: "bubble".into(),
-                    text: bubble,
-                    at_ms,
+            if !extra_bubbles_to_emit.is_empty() {
+                let bubble_state = self.clone();
+                tokio::spawn(async move {
+                    for (rid, bubble, _) in extra_bubbles_to_emit {
+                        let delay_ms = (450 + bubble.chars().count() as u64 * 35).min(1_800);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let emit_ms = now_epoch_ms();
+                        {
+                            let mut guard = bubble_state.inner.lock().await;
+                            guard.record_room_message(ChatRecord {
+                                at_ms: emit_ms,
+                                room_id: rid.clone(),
+                                role: "yunxi".into(),
+                                sender_name: "芸汐".into(),
+                                layer: Some("Layer2Deliberation".into()),
+                                text: bubble.clone(),
+                                attachments: Vec::new(),
+                            });
+                        }
+                        bubble_state.emit_sse(&SseEventPayload {
+                            kind: "reply".into(),
+                            room_id: rid,
+                            sender_name: "芸汐".into(),
+                            layer: "Layer2Deliberation".into(),
+                            signal_kind: "bubble".into(),
+                            text: bubble,
+                            at_ms: emit_ms,
+                        });
+                    }
                 });
             }
         }
@@ -2035,6 +2062,7 @@ impl JarvisAppState {
 
         json!({
             "ok": true,
+            "queued": settle_advance_ms == 0,
             "room_id": inbound.room_id,
             "reply": reply,
             "reaction": reaction,
@@ -2150,6 +2178,11 @@ impl JarvisAppState {
 
             for sig in &signals {
                 let space_id = guard.console_space.id.clone();
+                if sig.urgent
+                    && let Some(st) = guard.agent.spaces.get_mut(&space_id)
+                {
+                    st.unanswered_outreach_streak = 0;
+                }
                 guard.agent.observe(PerceptionEvent::GoalDue {
                     space_id,
                     goal_summary: sig.summary.clone(),
@@ -2287,10 +2320,12 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
     let poll_secs = cfg.poll_interval_secs.max(3);
     let bg_handle = tokio::spawn(async move {
         bg_state.poll_world_once().await;
+        let mut loop_tick = tokio::time::interval(Duration::from_millis(400));
         let mut sensor_tick = tokio::time::interval(Duration::from_secs(poll_secs));
         let mut reminder_tick = tokio::time::interval(Duration::from_secs(2));
         let mut snap_tick = tokio::time::interval(Duration::from_secs(60));
         let mut sleep_tick = tokio::time::interval(Duration::from_secs(900));
+        loop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         reminder_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         snap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2300,23 +2335,54 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
 
         loop {
             tokio::select! {
+                _ = loop_tick.tick() => {
+                    // 真实挂钟连续环驱动：自动结算异步入队的攒窗消息与 WaitMore 到期房间，彻底摆脱一问一答
+                    let due_room = {
+                        let guard = bg_state.inner.lock().await;
+                        let eval_now = now_epoch_ms() + guard.sim_clock_offset_ms;
+                        guard
+                            .agent
+                            .spaces
+                            .iter()
+                            .find(|(_, st)| st.pending_due_at_ms.is_some_and(|due| due <= eval_now))
+                            .map(|(sid, st)| {
+                                let latest = st
+                                    .recent_lines
+                                    .iter()
+                                    .rev()
+                                    .find(|l| !l.is_self)
+                                    .map(|l| l.text.clone())
+                                    .unwrap_or_default();
+                                (sid.0.clone(), latest, eval_now)
+                            })
+                    };
+                    if let Some((room_id, latest_text, eval_now)) = due_room {
+                        let _ = bg_state
+                            .step_continuous_loop(eval_now, &latest_text, Some(&room_id))
+                            .await;
+                    }
+                }
                 _ = sensor_tick.tick() => {
                     bg_state.poll_world_once().await;
                 }
                 _ = reminder_tick.tick() => {
-                    let now_ms = now_epoch_ms();
-                    let due_signals = {
+                    let wall_now_ms = now_epoch_ms();
+                    let (due_signals, eval_now) = {
                         let mut guard = bg_state.inner.lock().await;
-                        let due = guard.reminders.drain_due(now_ms);
+                        let eval_now = wall_now_ms + guard.sim_clock_offset_ms;
+                        let due = guard.reminders.drain_due(wall_now_ms);
                         if !due.is_empty() {
                             let rem_path = bg_state.state_dir.join("reminders.json");
                             let _ = guard.reminders.save(&rem_path);
                             for sig in &due {
                                 let space_id = guard.console_space.id.clone();
+                                if let Some(st) = guard.agent.spaces.get_mut(&space_id) {
+                                    st.unanswered_outreach_streak = 0;
+                                }
                                 guard.agent.observe(PerceptionEvent::GoalDue {
                                     space_id,
                                     goal_summary: sig.summary.clone(),
-                                    occurred_at_ms: sig.occurred_at_ms,
+                                    occurred_at_ms: eval_now,
                                 });
                                 bg_state.emit_sse(&SseEventPayload {
                                     kind: "signal".into(),
@@ -2325,15 +2391,15 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                                     layer: "Reminder".into(),
                                     signal_kind: sig.kind.clone(),
                                     text: sig.summary.clone(),
-                                    at_ms: sig.occurred_at_ms,
+                                    at_ms: eval_now,
                                 });
                             }
                         }
-                        due
+                        (due, eval_now)
                     };
                     if !due_signals.is_empty() {
                         let summary = due_signals.iter().map(|s| s.summary.as_str()).collect::<Vec<_>>().join("；");
-                        let _ = bg_state.step_continuous_loop(now_ms + 5_000, &summary, Some(CONSOLE_SPACE_ID)).await;
+                        let _ = bg_state.step_continuous_loop(eval_now + 1_000, &summary, Some(CONSOLE_SPACE_ID)).await;
                     }
                 }
                 _ = snap_tick.tick() => {

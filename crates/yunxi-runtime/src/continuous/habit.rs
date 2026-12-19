@@ -170,9 +170,10 @@ impl HabitFeatures {
             }
         }
 
-        let latest_looks_dangling = unread
-            .last()
-            .is_some_and(|l| SemanticRuleGlance::looks_dangling(&l.text));
+        let latest_looks_dangling = unread.last().is_some_and(|l| {
+            SemanticRuleGlance::looks_dangling(&l.text)
+                && now_ms.saturating_sub(l.occurred_at_ms) < 18_000
+        });
 
         let recent_self_exchange = space_state
             .last_self_speak_ms

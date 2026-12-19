@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! QQ (OneBot / Kovi) → `yunxi-jarvis` 统一大脑纯收发桥接层。
+//! QQ (OneBot / Kovi) ↔ `yunxi-jarvis` 全双工异步桥接层。
 //!
-//! 职责单一：把 `kovi-bot` 作为纯收发躯壳，所有 QQ 群聊与私聊事件原样转发给
-//! `yunxi-jarvis`（`/api/jarvis/adapters/onebot/webhook`），统一复用：
-//! - Layer 0 反射硬规则 + Layer 1 INTACT-JEPA / 30人线程拆分 / 第三人称过滤 / 碎句等待 / 反套话冷处理
-//! - Layer 2 零提示词工程深思 + 群聊空气复评门控 + 统一海马体长期记忆
+//! 彻底告别「一问一答」同步模式：
+//! - **上行（异步入队）**：收到 QQ 群聊/私聊消息后以 `settle: false` 毫秒级投递给
+//!   `yunxi-jarvis` 连续环，由大脑在真实时间轴上自动攒窗合并连发碎句、等待未说完语句；
+//! - **下行（SSE 主动推送）**：常驻订阅 `/api/jarvis/events` SSE 实时流（断线自动重连），
+//!   大脑何时决定开口、分条短气泡、轻贴表情，或定时提醒到期/宿主机异常主动汇报，均由下行
+//!   分发器异步推回对应 QQ 群或主人私聊。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,8 +22,9 @@ use tracing::{info, warn};
 
 const DEFAULT_JARVIS_URL: &str = "http://127.0.0.1:7098";
 const ONEBOT_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
-const JARVIS_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+const JARVIS_INGEST_TIMEOUT: Duration = Duration::from_secs(10);
 const GROUP_META_TTL: Duration = Duration::from_secs(600);
+const CONSOLE_SPACE_ID: &str = "space:jarvis:console";
 
 #[derive(Clone, Debug)]
 struct BridgeConfig {
@@ -37,14 +40,25 @@ struct CachedGroupMeta {
 }
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SSE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static GROUP_META_CACHE: OnceLock<Mutex<HashMap<i64, CachedGroupMeta>>> = OnceLock::new();
+static LATEST_GROUP_MSG_ID: OnceLock<Mutex<HashMap<i64, i32>>> = OnceLock::new();
 
 fn http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(JARVIS_HTTP_TIMEOUT)
+            .timeout(JARVIS_INGEST_TIMEOUT)
             .build()
-            .expect("build reqwest client for jarvis bridge")
+            .expect("build reqwest client for jarvis ingest")
+    })
+}
+
+fn sse_client() -> &'static reqwest::Client {
+    SSE_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .expect("build reqwest client for jarvis sse")
     })
 }
 
@@ -52,10 +66,14 @@ fn group_cache() -> &'static Mutex<HashMap<i64, CachedGroupMeta>> {
     GROUP_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn latest_group_msg_cache() -> &'static Mutex<HashMap<i64, i32>> {
+    LATEST_GROUP_MSG_ID.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// 启动日志用的可读桥接目标说明（不含密钥）。
 pub(crate) fn status_summary() -> String {
     match resolve_config() {
-        Some(cfg) => format!("yunxi-jarvis 统一大脑桥接 ({})", cfg.url),
+        Some(cfg) => format!("yunxi-jarvis 全双工异步桥接 ({})", cfg.url),
         None => "未发现 jarvis.token（等待配置 YUNXI_JARVIS_TOKEN 或 runtime/jarvis/jarvis.token）"
             .into(),
     }
@@ -153,18 +171,6 @@ async fn send_onebot_api(bot: &RuntimeBot, action: &str, params: Value) -> Resul
         Ok(Err(_)) => Err(format!("{action} 响应通道关闭")),
         Err(_) => Err(format!("{action} 超时")),
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct JarvisWebhookReply {
-    #[serde(default)]
-    stayed_silent: bool,
-    #[serde(default)]
-    reply: Option<String>,
-    #[serde(default)]
-    reaction: Option<String>,
-    #[serde(default)]
-    brain_decision: Option<Value>,
 }
 
 /// 从 Kovi `Message` 中提取 OneBot v11 段数组、是否显式 `@self` 与首个引用消息 ID。
@@ -288,7 +294,7 @@ pub(crate) fn reaction_to_qq_emoji_id(reaction: &str) -> &'static str {
     }
 }
 
-/// 群聊入站：纯收发转发到 `yunxi-jarvis` 统一大脑，按大脑裁决决定闭嘴、贴表情或自然发言。
+/// 群聊上行：以 `settle: false` 异步投递至 `yunxi-jarvis` 真实时钟连续环，不阻塞等回复。
 pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event::GroupMsgEvent) {
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过群消息");
@@ -308,6 +314,10 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
         return;
     }
 
+    if let Ok(mut latest) = latest_group_msg_cache().lock() {
+        latest.insert(event.group_id, event.message_id);
+    }
+
     let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
     let (group_name, member_count) = resolve_group_meta(bot, event.group_id).await;
     let is_owner = is_bot_admin(bot, event.user_id);
@@ -325,75 +335,18 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
         "message": segments,
         "mentioned_self": at_self,
         "quoted_self": quoted_self,
+        "settle": false,
     });
 
-    match forward_to_jarvis(&cfg, &payload).await {
-        Ok(decision) => {
-            if let Some(react) = decision
-                .reaction
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let emoji_id = reaction_to_qq_emoji_id(react);
-                let _ = kovi::tokio::time::timeout(
-                    ONEBOT_HELPER_TIMEOUT,
-                    send_onebot_api(
-                        bot,
-                        "set_msg_emoji_like",
-                        json!({
-                            "message_id": event.message_id,
-                            "emoji_id": emoji_id,
-                        }),
-                    ),
-                )
-                .await;
-                info!(
-                    "[jarvis-bridge] QQ群={} 轻贴表情 reaction={} (emoji_id={})",
-                    event.group_id, react, emoji_id
-                );
-            }
-            if let Some(reply) = decision
-                .reply
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Err(err) = send_onebot_api(
-                    bot,
-                    "send_group_msg",
-                    json!({
-                        "group_id": event.group_id,
-                        "message": [{ "type": "text", "data": { "text": reply } }],
-                    }),
-                )
-                .await
-                {
-                    warn!(
-                        "[jarvis-bridge] QQ群={} 发送回复失败: {}",
-                        event.group_id, err
-                    );
-                }
-            } else if decision.stayed_silent {
-                let label = decision
-                    .brain_decision
-                    .as_ref()
-                    .and_then(|v| v.get("decision"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("安静闭嘴");
-                info!("[jarvis-bridge] QQ群={} 保持静默（{}）", event.group_id, label);
-            }
-        }
-        Err(err) => {
-            warn!(
-                "[jarvis-bridge] QQ群={} 转发 yunxi-jarvis 失败: {}",
-                event.group_id, err
-            );
-        }
+    if let Err(err) = enqueue_to_jarvis(&cfg, &payload).await {
+        warn!(
+            "[jarvis-bridge] QQ群={} 异步入队 yunxi-jarvis 失败: {}",
+            event.group_id, err
+        );
     }
 }
 
-/// 私聊入站：纯收发转发到 `yunxi-jarvis` 统一大脑。
+/// 私聊上行：以 `settle: false` 异步投递至 `yunxi-jarvis` 真实时钟连续环（支持连发合并与碎句等待）。
 pub(crate) async fn on_private_message(bot: &Arc<RuntimeBot>, event: &kovi::event::PrivateMsgEvent) {
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过私聊消息");
@@ -425,48 +378,18 @@ pub(crate) async fn on_private_message(bot: &Arc<RuntimeBot>, event: &kovi::even
         "message": segments,
         "mentioned_self": at_self,
         "quoted_self": quoted_self,
+        "settle": false,
     });
 
-    match forward_to_jarvis(&cfg, &payload).await {
-        Ok(decision) => {
-            if let Some(reply) = decision
-                .reply
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Err(err) = send_onebot_api(
-                    bot,
-                    "send_private_msg",
-                    json!({
-                        "user_id": event.user_id,
-                        "message": [{ "type": "text", "data": { "text": reply } }],
-                    }),
-                )
-                .await
-                {
-                    warn!(
-                        "[jarvis-bridge] QQ私聊={} 发送回复失败: {}",
-                        event.user_id, err
-                    );
-                }
-            } else if decision.stayed_silent {
-                info!("[jarvis-bridge] QQ私聊={} 碎句等待/静默", event.user_id);
-            }
-        }
-        Err(err) => {
-            warn!(
-                "[jarvis-bridge] QQ私聊={} 转发 yunxi-jarvis 失败: {}",
-                event.user_id, err
-            );
-        }
+    if let Err(err) = enqueue_to_jarvis(&cfg, &payload).await {
+        warn!(
+            "[jarvis-bridge] QQ私聊={} 异步入队 yunxi-jarvis 失败: {}",
+            event.user_id, err
+        );
     }
 }
 
-async fn forward_to_jarvis(
-    cfg: &BridgeConfig,
-    payload: &Value,
-) -> Result<JarvisWebhookReply, String> {
+async fn enqueue_to_jarvis(cfg: &BridgeConfig, payload: &Value) -> Result<(), String> {
     let endpoint = format!("{}/api/jarvis/adapters/onebot/webhook", cfg.url);
     let resp = http_client()
         .post(&endpoint)
@@ -483,9 +406,225 @@ async fn forward_to_jarvis(
             body.chars().take(160).collect::<String>()
         ));
     }
-    resp.json::<JarvisWebhookReply>()
-        .await
-        .map_err(|e| format!("响应 JSON 解析失败: {e}"))
+    Ok(())
+}
+
+// ============================================================================
+// 下行 SSE 实时分发器：异步接收回复、分条短气泡、贴表情与主动提醒/告警
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct JarvisSseEvent {
+    kind: String,
+    room_id: String,
+    #[serde(default)]
+    signal_kind: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutboundAction {
+    GroupText { group_id: i64, text: String },
+    PrivateText { user_id: i64, text: String },
+    OwnerProactive { text: String },
+    GroupEmoji { group_id: i64, emoji_id: &'static str },
+    Ignore,
+}
+
+fn classify_outbound_event(ev: &JarvisSseEvent) -> OutboundAction {
+    let text = ev.text.trim();
+    match ev.kind.as_str() {
+        "reply" => {
+            if text.is_empty() {
+                return OutboundAction::Ignore;
+            }
+            if let Some(gid) = ev
+                .room_id
+                .strip_prefix("qq:group:")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                OutboundAction::GroupText {
+                    group_id: gid,
+                    text: text.to_string(),
+                }
+            } else if let Some(uid) = ev
+                .room_id
+                .strip_prefix("qq:private:")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                OutboundAction::PrivateText {
+                    user_id: uid,
+                    text: text.to_string(),
+                }
+            } else if ev.room_id == CONSOLE_SPACE_ID && ev.signal_kind == "proactive" {
+                OutboundAction::OwnerProactive {
+                    text: text.to_string(),
+                }
+            } else {
+                OutboundAction::Ignore
+            }
+        }
+        "react" => {
+            if let Some(gid) = ev
+                .room_id
+                .strip_prefix("qq:group:")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                let cue = if ev.signal_kind.trim().is_empty() {
+                    text
+                } else {
+                    ev.signal_kind.trim()
+                };
+                OutboundAction::GroupEmoji {
+                    group_id: gid,
+                    emoji_id: reaction_to_qq_emoji_id(cue),
+                }
+            } else {
+                OutboundAction::Ignore
+            }
+        }
+        _ => OutboundAction::Ignore,
+    }
+}
+
+/// 启动常驻 SSE 下行分发任务：把 `yunxi-jarvis` 异步产生的回复、气泡、贴表情和主动提醒发回 QQ。
+pub(crate) fn spawn_sse_dispatcher(bot: Arc<RuntimeBot>) {
+    kovi::tokio::spawn(async move {
+        let mut backoff_secs = 1u64;
+        loop {
+            let Some(cfg) = resolve_config() else {
+                kovi::tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            };
+            let endpoint = format!("{}/api/jarvis/events", cfg.url);
+            match sse_client()
+                .get(&endpoint)
+                .bearer_auth(&cfg.token)
+                .send()
+                .await
+            {
+                Ok(mut resp) if resp.status().is_success() => {
+                    info!("[jarvis-bridge] 已接入 yunxi-jarvis 全双工 SSE 下行流 ({endpoint})");
+                    backoff_secs = 1;
+                    let mut buf = String::new();
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(bytes)) => {
+                                buf.push_str(&String::from_utf8_lossy(&bytes));
+                                while let Some(nl) = buf.find('\n') {
+                                    let line = buf[..nl].trim().to_string();
+                                    buf.drain(..=nl);
+                                    if let Some(json_str) = line.strip_prefix("data:")
+                                        && let Ok(ev) =
+                                            serde_json::from_str::<JarvisSseEvent>(json_str.trim())
+                                    {
+                                        dispatch_outbound_action(&bot, classify_outbound_event(&ev))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                warn!("[jarvis-bridge] SSE 下行流断开，{backoff_secs}s 后重连");
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "[jarvis-bridge] 读取 SSE 下行流失败 ({err})，{backoff_secs}s 后重连"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    warn!(
+                        "[jarvis-bridge] 订阅 SSE 下行流被拒绝 (HTTP {})，{backoff_secs}s 后重试",
+                        resp.status()
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "[jarvis-bridge] 连接 yunxi-jarvis SSE 失败 ({err})，{backoff_secs}s 后重试"
+                    );
+                }
+            }
+            kovi::tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(5);
+        }
+    });
+}
+
+async fn dispatch_outbound_action(bot: &RuntimeBot, action: OutboundAction) {
+    match action {
+        OutboundAction::GroupText { group_id, text } => {
+            if let Err(err) = send_onebot_api(
+                bot,
+                "send_group_msg",
+                json!({
+                    "group_id": group_id,
+                    "message": [{ "type": "text", "data": { "text": text } }],
+                }),
+            )
+            .await
+            {
+                warn!("[jarvis-bridge] QQ群={group_id} 异步发送失败: {err}");
+            }
+        }
+        OutboundAction::PrivateText { user_id, text } => {
+            if let Err(err) = send_onebot_api(
+                bot,
+                "send_private_msg",
+                json!({
+                    "user_id": user_id,
+                    "message": [{ "type": "text", "data": { "text": text } }],
+                }),
+            )
+            .await
+            {
+                warn!("[jarvis-bridge] QQ私聊={user_id} 异步发送失败: {err}");
+            }
+        }
+        OutboundAction::OwnerProactive { text } => {
+            if let Ok(admin_qq) = bot.get_main_admin()
+                && let Err(err) = send_onebot_api(
+                    bot,
+                    "send_private_msg",
+                    json!({
+                        "user_id": admin_qq,
+                        "message": [{ "type": "text", "data": { "text": text } }],
+                    }),
+                )
+                .await
+            {
+                warn!("[jarvis-bridge] 主动推送主人私聊={admin_qq} 失败: {err}");
+            }
+        }
+        OutboundAction::GroupEmoji { group_id, emoji_id } => {
+            let msg_id = latest_group_msg_cache()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&group_id).copied());
+            if let Some(mid) = msg_id {
+                let _ = kovi::tokio::time::timeout(
+                    ONEBOT_HELPER_TIMEOUT,
+                    send_onebot_api(
+                        bot,
+                        "set_msg_emoji_like",
+                        json!({
+                            "message_id": mid,
+                            "emoji_id": emoji_id,
+                        }),
+                    ),
+                )
+                .await;
+                info!(
+                    "[jarvis-bridge] QQ群={group_id} 异步轻贴表情 msg_id={mid} emoji_id={emoji_id}"
+                );
+            }
+        }
+        OutboundAction::Ignore => {}
+    }
 }
 
 #[cfg(test)]
@@ -510,5 +649,65 @@ mod tests {
         assert_eq!(reaction_to_qq_emoji_id("🎉"), "127881");
         assert_eq!(reaction_to_qq_emoji_id("👌 轻点头"), "128076");
         assert_eq!(reaction_to_qq_emoji_id("其他"), "128077");
+    }
+
+    #[test]
+    fn classifies_sse_outbound_events_for_qq_groups_dms_reactions_and_proactive_alerts() {
+        assert_eq!(
+            classify_outbound_event(&JarvisSseEvent {
+                kind: "reply".into(),
+                room_id: "qq:group:751966140".into(),
+                signal_kind: "bubble".into(),
+                text: "刚帮你看了一眼，挺稳的".into(),
+            }),
+            OutboundAction::GroupText {
+                group_id: 751966140,
+                text: "刚帮你看了一眼，挺稳的".into(),
+            }
+        );
+        assert_eq!(
+            classify_outbound_event(&JarvisSseEvent {
+                kind: "reply".into(),
+                room_id: "qq:private:123456".into(),
+                signal_kind: String::new(),
+                text: "在呢".into(),
+            }),
+            OutboundAction::PrivateText {
+                user_id: 123456,
+                text: "在呢".into(),
+            }
+        );
+        assert_eq!(
+            classify_outbound_event(&JarvisSseEvent {
+                kind: "reply".into(),
+                room_id: CONSOLE_SPACE_ID.into(),
+                signal_kind: "proactive".into(),
+                text: "提醒到点啦：十分钟后看末班车".into(),
+            }),
+            OutboundAction::OwnerProactive {
+                text: "提醒到点啦：十分钟后看末班车".into(),
+            }
+        );
+        assert_eq!(
+            classify_outbound_event(&JarvisSseEvent {
+                kind: "react".into(),
+                room_id: "qq:group:751966140".into(),
+                signal_kind: "👏 开心鼓掌".into(),
+                text: "[轻点表情 👏 开心鼓掌]".into(),
+            }),
+            OutboundAction::GroupEmoji {
+                group_id: 751966140,
+                emoji_id: "128079",
+            }
+        );
+        assert_eq!(
+            classify_outbound_event(&JarvisSseEvent {
+                kind: "reply".into(),
+                room_id: "room:crowd-lobby".into(),
+                signal_kind: String::new(),
+                text: "web only".into(),
+            }),
+            OutboundAction::Ignore
+        );
     }
 }

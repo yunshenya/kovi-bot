@@ -582,6 +582,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         };
                         st.pending_due_at_ms = Some(occurred_at_ms + debounce);
                         st.pending_trigger = None; // 到点先走 Layer 1 基底节习惯网
+                    } else {
+                        // 同一发言人在反射待发前紧接着补发第二句（如“芸汐”+“帮我看下磁盘”），
+                        // 顺延一小段防抖窗把连发消息自然合为一次思考与一次回复。
+                        st.pending_due_at_ms = Some(
+                            occurred_at_ms + self.cfg.scheduler.reflex_delay_ms.max(600),
+                        );
                     }
                 }
             }

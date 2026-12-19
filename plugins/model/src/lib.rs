@@ -23,6 +23,7 @@ async fn main() {
     spawn_health_redirect_server();
 
     let bot = PluginBuilder::get_runtime_bot();
+    jarvis_bridge::spawn_sse_dispatcher(Arc::clone(&bot));
     let group_bot = Arc::clone(&bot);
     let private_bot = Arc::clone(&bot);
 
