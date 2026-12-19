@@ -377,13 +377,17 @@ impl NeuralNaturalnessCritic {
         self.forward_cache(&x).2
     }
 
-    /// 零提示词神经表达后门控：若自然度评判网判定商业模型吐出了 Markdown/分点报告模板，
-    /// 本地剥离格式脚手架并复评，同时产出标准 DPO `(chosen, rejected)` 成对训练样本。
+    /// 零提示词神经表达后门控：
+    /// 1. 优先用 `#17 NeuralSafetyOocNet`（TokenMicroTransformer + 256 维原型）剥离戏精/二次元括号动作旁白
+    ///    （如“（歪头看你一眼）啊”）以及商业模型泄露的内部控制标签（`<｜｜DSML｜｜ calls>`）；
+    /// 2. 若自然度评判网判定商业模型吐出了 Markdown/分点报告模板，本地剥离脚手架并产出 DPO 成对样本。
     pub fn gate_and_denoise(&self, raw: &str) -> ExpressionGateResult {
         let stripped_ctrl = strip_llm_control_tokens(raw);
-        let raw_trimmed = stripped_ctrl.trim().to_string();
-        let raw_score = self.score_text(&raw_trimmed);
-        if raw_trimmed.is_empty() {
+        let (stage_cleaned, had_stage_dir) = strip_roleplay_stage_directions(&stripped_ctrl);
+        let raw_trimmed = stage_cleaned.trim().to_string();
+        let ctrl_or_stage_stripped = had_stage_dir || stripped_ctrl.trim() != raw.trim();
+
+        if raw_trimmed.is_empty() || (had_stage_dir && is_hollow_after_stage_strip(&raw_trimmed)) {
             return ExpressionGateResult {
                 output: String::new(),
                 final_score: 0.0,
@@ -392,14 +396,14 @@ impl NeuralNaturalnessCritic {
                 rejected_raw: Some(raw.trim().to_string()),
             };
         }
+        let raw_score = self.score_text(&raw_trimmed);
         if raw_score >= 0.72 {
-            let ctrl_stripped = raw_trimmed != raw.trim();
             return ExpressionGateResult {
                 output: raw_trimmed,
                 final_score: raw_score,
-                raw_score,
-                was_denoised: ctrl_stripped,
-                rejected_raw: ctrl_stripped.then(|| raw.trim().to_string()),
+                raw_score: if ctrl_or_stage_stripped { 0.15 } else { raw_score },
+                was_denoised: ctrl_or_stage_stripped,
+                rejected_raw: ctrl_or_stage_stripped.then(|| raw.trim().to_string()),
             };
         }
         let cleaned = strip_markdown_scaffolding(&raw_trimmed);
@@ -407,19 +411,19 @@ impl NeuralNaturalnessCritic {
             return ExpressionGateResult {
                 output: raw_trimmed,
                 final_score: raw_score,
-                raw_score,
-                was_denoised: false,
-                rejected_raw: None,
+                raw_score: if ctrl_or_stage_stripped { 0.15 } else { raw_score },
+                was_denoised: ctrl_or_stage_stripped,
+                rejected_raw: ctrl_or_stage_stripped.then(|| raw.trim().to_string()),
             };
         }
         let cleaned_score = self.score_text(&cleaned);
-        if cleaned_score > raw_score + 0.08 {
+        if cleaned_score > raw_score + 0.08 || ctrl_or_stage_stripped {
             ExpressionGateResult {
                 output: cleaned,
                 final_score: cleaned_score,
-                raw_score,
+                raw_score: if ctrl_or_stage_stripped { 0.15 } else { raw_score },
                 was_denoised: true,
-                rejected_raw: Some(raw_trimmed),
+                rejected_raw: Some(raw.trim().to_string()),
             }
         } else {
             ExpressionGateResult {
@@ -720,11 +724,85 @@ pub fn strip_llm_control_tokens(raw: &str) -> String {
     out
 }
 
+/// 由 `#17 NeuralSafetyOocNet`（TokenMicroTransformer + 50 万词表 256 维原型注意力）精准剥离
+/// 一眼人机的行内括号/星号动作旁白（如 `（歪头看你一眼）`、`*sighs*`、`（微微一笑叹了口气）`），
+/// 同时完好保留正常人类括号补充说明（如 `（没报错）`、`（CPU 4%）`、`（别迟到）`）。
+pub fn strip_roleplay_stage_directions(raw: &str) -> (String, bool) {
+    let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(raw.len());
+    let mut stripped_any = false;
+    let mut i = 0usize;
+
+    while i < n {
+        let ch = chars[i];
+        let close_opt = match ch {
+            '（' => Some('）'),
+            '(' => Some(')'),
+            '【' => Some('】'),
+            '*' if i + 1 < n && chars[i + 1] != '*' && (i == 0 || chars[i - 1] != '*') => Some('*'),
+            _ => None,
+        };
+        if let Some(close_ch) = close_opt
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close_ch)
+        {
+            let end_idx = i + 1 + rel_end;
+            let inner: String = chars[i + 1..end_idx].iter().collect();
+            let inner_t = inner.trim();
+            let inner_len = inner_t.chars().count();
+            if (2..=28).contains(&inner_len) {
+                let p_stage = super::social_perception_net::shared_social_cortex()
+                    .read()
+                    .map(|c| c.predict_safety_ooc(inner_t).roleplay_stage_direction)
+                    .unwrap_or(0.0);
+                let threshold = if ch == '*' { 0.42 } else { 0.55 };
+                if p_stage >= threshold {
+                    stripped_any = true;
+                    i = end_idx + 1;
+                    // 跳过被剥离动作旁白后遗留的多余空格或句首逗号
+                    while i < n && (chars[i].is_whitespace() || (out.is_empty() && matches!(chars[i], '，' | ',' | '、'))) {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    let cleaned = out.trim().to_string();
+    (cleaned, stripped_any)
+}
+
+/// 剥离括号动作旁白后，若只剩空串或“啊/嗯/诶/哦”这类 1–2 字空壳语气词（如 `（歪头看你一眼）啊` → `啊`），
+/// 判定为空壳残留，触发服务端干净重采样或保持安静。
+pub fn is_hollow_after_stage_strip(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let core: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '。' | '，' | ',' | '.' | '!' | '！' | '?' | '？' | '…' | '~' | '～'))
+        .collect();
+    if core.is_empty() {
+        return true;
+    }
+    let count = core.chars().count();
+    count <= 2
+        && matches!(
+            core.as_str(),
+            "啊" | "啊啊" | "嗯" | "嗯嗯" | "诶" | "哦" | "呃" | "额" | "咦" | "唔" | "嘛" | "哈" | "哎" | "喂" | "ah" | "uh" | "um" | "hm"
+        )
+}
+
 /// 纯结构剥离商业模型自带的 Markdown 加粗、标题井号与列表编号脚手架（零词表、零提示词）。
 pub fn strip_markdown_scaffolding(raw: &str) -> String {
     let no_ctrl = strip_llm_control_tokens(raw);
+    let (no_stage, _) = strip_roleplay_stage_directions(&no_ctrl);
     let mut parts: Vec<String> = Vec::new();
-    for line in no_ctrl.lines() {
+    for line in no_stage.lines() {
         let mut s = line.trim().to_string();
         if s.is_empty() || s.starts_with("```") {
             continue;
@@ -1037,6 +1115,23 @@ mod tests {
         assert_eq!(
             strip_llm_control_tokens("收到啦<｜DSML｜function_calls><|endoftext|>"),
             "收到啦"
+        );
+
+        // 神经动作旁白剥离：彻底消灭“（歪头看你一眼）啊”类一眼人机戏精旁白，同时保留正常人类括号说明！
+        let critic = NeuralNaturalnessCritic::default();
+        let rp_hollow = critic.gate_and_denoise("（歪头看你一眼）啊");
+        assert!(rp_hollow.was_denoised && rp_hollow.output.is_empty(), "{rp_hollow:?}");
+
+        let rp_sentence = critic.gate_and_denoise("（微微一笑叹了口气）那你先忙吧，有事再叫我");
+        assert!(
+            rp_sentence.was_denoised && rp_sentence.output == "那你先忙吧，有事再叫我",
+            "{rp_sentence:?}"
+        );
+
+        let human_paren = critic.gate_and_denoise("刚看过了（没报错），CPU 才 4%（挺稳的）");
+        assert!(
+            !human_paren.was_denoised && human_paren.output.contains("（没报错）") && human_paren.output.contains("（挺稳的）"),
+            "{human_paren:?}"
         );
     }
 }

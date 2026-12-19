@@ -1763,29 +1763,35 @@ impl JarvisAppState {
                 *text = chosen_text;
             }
 
-            // 用 385 参数神经自然度偏好网做零提示词后门控：若商业模型吐出 Markdown/报告脚手架或内部控制标签，
-            // 自动剥离脚手架并把 (prompt, chosen=自然版, rejected=模板版) 成对沉淀为标准 DPO 三元组！
+            // 用 385 参数神经自然度偏好网 + #17 戏精动作旁白神经检测做零提示词后门控：
+            // 剥离括号动作旁白（如“（歪头看你一眼）啊”）、内部控制标签及 Markdown 脚手架，并沉淀 DPO 负样本；
+            // 若剥离旁白后只剩空壳语气词，高温度干净重采样 1 次，仍不自然则转静默。
             let mut drop_empty_after_ctrl = false;
+            let mut hollow_stage_rejected: Option<String> = None;
             if let ExternalAction::Say { ref mut text, .. } = plan.proposal.external {
                 let mut guard = self.inner.lock().await;
                 let gate = guard.neural_suite.naturalness.gate_and_denoise(text);
                 guard.last_naturalness = Some(gate.final_score);
                 if gate.was_denoised {
-                    if let Some(rejected_raw) = gate.rejected_raw {
-                        guard.neural_suite.pref_buffer.record_dpo_pair(
-                            latest_text.to_string(),
-                            gate.output.clone(),
-                            rejected_raw.clone(),
-                            gate.final_score,
-                            gate.raw_score,
-                            "neural_expression_gate",
-                            now_ms,
-                        );
+                    if let Some(rejected_raw) = gate.rejected_raw.clone() {
+                        if !gate.output.trim().is_empty() {
+                            guard.neural_suite.pref_buffer.record_dpo_pair(
+                                latest_text.to_string(),
+                                gate.output.clone(),
+                                rejected_raw.clone(),
+                                gate.final_score,
+                                gate.raw_score,
+                                "neural_expression_gate",
+                                now_ms,
+                            );
+                        } else {
+                            hollow_stage_rejected = Some(rejected_raw.clone());
+                        }
                         guard.neural_suite.pref_buffer.record(
                             latest_text.to_string(),
                             rejected_raw,
                             gate.raw_score,
-                            -0.30,
+                            -0.45,
                             None,
                             now_ms,
                         );
@@ -1804,7 +1810,6 @@ impl JarvisAppState {
                         None,
                         now_ms,
                     );
-                    // KTO 非成对样本沉淀（基于自然度+具体性门控，绝不把主人回复长度当正向奖励）
                     guard.neural_suite.pref_buffer.record_kto(
                         latest_text.to_string(),
                         text.clone(),
@@ -1820,7 +1825,69 @@ impl JarvisAppState {
                 }
             }
             if drop_empty_after_ctrl {
-                plan.proposal.external = ExternalAction::Silent;
+                // 若因剥离戏精旁白导致变空壳且当前是直呼/私聊场景，干净重采样 1 次（零提示词工程）
+                let mut resampled: Option<String> = None;
+                if let Some(ref rej_raw) = hollow_stage_rejected
+                    && self.llm_cfg.is_live_enabled()
+                    && (prep.trigger.is_direct_reflex() || !matches!(space_kind, SpaceKind::Group))
+                {
+                    let mut retry_prosody = final_prosody;
+                    retry_prosody.temperature = 0.88;
+                    retry_prosody.max_tokens = 100;
+                    retry_prosody.speak_willingness = 1.0;
+                    let retry_plan = super::llm::generate_jarvis_reply(
+                        &self.http_client,
+                        &self.llm_cfg,
+                        &ReplyContext {
+                            space_id: &prep.space_id,
+                            space_kind,
+                            card: &prep.card,
+                            reason: &prep.trigger,
+                            world_brief: &cur_world_brief,
+                            hopfield_brief: &hopfield_brief,
+                            recent_dialogue: &recent_dialogue,
+                            user_or_event_text: latest_text,
+                            persona: &persona_snapshot,
+                            prosody: retry_prosody,
+                            include_world_brief: false,
+                            allow_tools: false,
+                            crowd_restraint_reason: None,
+                            image_data_urls: &[],
+                            vision_cfg: None,
+                        },
+                    )
+                    .await;
+                    if let ExternalAction::Say { text: retry_txt, .. } = retry_plan.proposal.external {
+                        let clean_ctrl = yunxi_runtime::continuous::strip_llm_control_tokens(&retry_txt);
+                        let (clean_stage, had_st) =
+                            yunxi_runtime::continuous::strip_roleplay_stage_directions(&clean_ctrl);
+                        if !clean_stage.trim().is_empty()
+                            && !(had_st
+                                && yunxi_runtime::continuous::is_hollow_after_stage_strip(&clean_stage))
+                            && !yunxi_runtime::continuous::detects_ai_self_disclosure(&clean_stage)
+                        {
+                            let mut guard = self.inner.lock().await;
+                            guard.neural_suite.pref_buffer.record_dpo_pair(
+                                latest_text.to_string(),
+                                clean_stage.clone(),
+                                rej_raw.clone(),
+                                0.86,
+                                0.08,
+                                "stage_direction_neural_guard",
+                                now_ms,
+                            );
+                            resampled = Some(clean_stage);
+                        }
+                    }
+                }
+                plan.proposal.external = match resampled {
+                    Some(text) => ExternalAction::Say {
+                        space_id: prep.space_id.clone(),
+                        text,
+                        reply_to: None,
+                    },
+                    None => ExternalAction::Silent,
+                };
             }
 
             let commit_now = now_epoch_ms().max(now_ms);

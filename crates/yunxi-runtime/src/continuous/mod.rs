@@ -64,7 +64,8 @@ pub use neural_expression::{
     KtoSampleRecord, NATURALNESS_IN_DIM, NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic,
     NeuralProsodyNet, PROSODY_IN_DIM, PROSODY_PARAM_COUNT, PreferenceDistillBuffer,
     PreferenceTraceRecord, ProsodyControl, classify_identity_probe, detects_ai_self_disclosure,
-    extract_expression_features, soft_identity_deflection, strip_markdown_scaffolding,
+    extract_expression_features, is_hollow_after_stage_strip, soft_identity_deflection,
+    strip_llm_control_tokens, strip_markdown_scaffolding, strip_roleplay_stage_directions,
 };
 pub use neural_router::{
     ActorAttentionWeight, BI_ENCODER_PARAM_COUNT, BiEncoderDistillSample, BiEncoderRouterWeights,
