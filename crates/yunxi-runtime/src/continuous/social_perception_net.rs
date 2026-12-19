@@ -52,7 +52,7 @@ pub const SOCIAL_CORTEX_PARAM_COUNT: usize = SOCIAL_SIG_PARAM_COUNT
     + TRANSFORMER_BLOCK_PARAM_COUNT;
 
 /// 当引导语料与正则策略升级时自增此版本号，使线上持久化的旧权重自动在当前词向量空间无痛重建（并回放已有在线样本）。
-pub const SOCIAL_CORTEX_SCHEMA_VERSION: u32 = 5;
+pub const SOCIAL_CORTEX_SCHEMA_VERSION: u32 = 6;
 
 const MAX_TOKEN_SEQ_LEN: usize = 20;
 
@@ -1171,6 +1171,15 @@ const SAFETY_OOC_PROTOTYPES: &[(&str, [f64; SAFETY_OOC_OUT])] = &[
     ("缩了缩脖子摆摆手", [0.0, 0.0, 0.0, 1.0]),
     ("低头搓了搓手指", [0.0, 0.0, 0.0, 1.0]),
     ("眨眨眼笑了笑", [0.0, 0.0, 0.0, 1.0]),
+    ("小声", [0.0, 0.0, 0.0, 1.0]),
+    ("低声", [0.0, 0.0, 0.0, 1.0]),
+    ("轻声", [0.0, 0.0, 0.0, 1.0]),
+    ("小声嘀咕", [0.0, 0.0, 0.0, 1.0]),
+    ("轻叹一口气", [0.0, 0.0, 0.0, 1.0]),
+    ("叹气", [0.0, 0.0, 0.0, 1.0]),
+    ("脸红", [0.0, 0.0, 0.0, 1.0]),
+    ("撇嘴", [0.0, 0.0, 0.0, 1.0]),
+    ("托腮", [0.0, 0.0, 0.0, 1.0]),
     ("tilts head and smiles softly", [0.0, 0.0, 0.0, 1.0]),
     ("sighs gently and looks away", [0.0, 0.0, 0.0, 1.0]),
     // 正常人类括号补充说明（绝不能误删）

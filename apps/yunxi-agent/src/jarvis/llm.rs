@@ -326,6 +326,12 @@ pub async fn decide_jarvis_turn(
         if !ctx.hopfield_brief.trim().is_empty() {
             fact_parts.push(format!("相关记忆：\n{}", ctx.hopfield_brief.trim()));
         }
+        if is_goal_due && !ctx.user_or_event_text.trim().is_empty() {
+            fact_parts.push(format!(
+                "当前状态：内部自主唤醒（并非对方刚发消息给你，而是你此刻想主动给对方发一句私聊）。\n触发事实：{}",
+                ctx.user_or_event_text.trim()
+            ));
+        }
         if (ctx.include_world_brief || is_goal_due) && !ctx.world_brief.trim().is_empty() {
             fact_parts.push(format!("宿主机状态：{}", ctx.world_brief.trim()));
         }
@@ -386,6 +392,11 @@ pub async fn decide_jarvis_turn(
                     }));
                 }
                 messages.push(json!({ "role": "user", "content": parts }));
+            } else if is_goal_due {
+                messages.push(json!({
+                    "role": "user",
+                    "content": "（内部主动发起信号：现在由你先给对方发一句自然短消息）"
+                }));
             } else {
                 messages.push(json!({
                     "role": "user",
@@ -429,9 +440,11 @@ pub async fn decide_jarvis_turn(
             }
         }
 
-        // 工具轮次保留充足 token 余量以防 thinking 模式截断原生 tool_calls JSON 参数；纯发声轮次由神经表达网物理控长
+        // 工具轮次保留充足 token 余量以防 thinking 模式截断原生 tool_calls JSON 参数；主动开口给够完整句余量
         let effective_max_tokens = if ctx.allow_tools {
             ctx.prosody.max_tokens.max(640)
+        } else if is_goal_due {
+            ctx.prosody.max_tokens.max(128)
         } else {
             ctx.prosody.max_tokens
         };

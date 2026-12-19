@@ -2802,7 +2802,7 @@ impl JarvisAppState {
                         st.unanswered_outreach_streak = 0;
                     }
                     let factual_anchor = format!(
-                        "[默想浮现] 突然想起对方之前提过或发过的事：{}（距上次对话约 {:.1} 小时）",
+                        "你看到或想起对方之前提过/发过的事：「{}」（距上次对话约 {:.1} 小时）",
                         truncate_chars(&spark_text, 120),
                         hours_since
                     );
