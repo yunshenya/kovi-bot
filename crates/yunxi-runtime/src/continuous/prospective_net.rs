@@ -36,7 +36,7 @@ pub const PROSPECTIVE_HEAD_PARAMS: usize = PROSPECTIVE_HIDDEN * PROSPECTIVE_IN_D
 pub const PROSPECTIVE_NET_PARAM_COUNT: usize =
     super::attention_core::TRANSFORMER_BLOCK_PARAM_COUNT + PROSPECTIVE_HEAD_PARAMS; // 2176 + 1060 = 3,236
 
-pub const PROSPECTIVE_SCHEMA_VERSION: u32 = 1;
+pub const PROSPECTIVE_SCHEMA_VERSION: u32 = 2;
 const MAX_SLOTS_PER_ROOM: usize = 16;
 const MAX_ONLINE_SAMPLES: usize = 128;
 
@@ -196,15 +196,21 @@ pub fn extract_prospective_aux(text: &str, now_ms: i64) -> [f64; PROSPECTIVE_AUX
         0.0
     };
 
+    // 相对过去/静态原型的对比语义边际，避免高维静态嵌入基线余弦淹没“未来 vs 过去/平淡”判别信号
+    let near_margin = ((sim_near - sim_flat * 0.85) * 2.2).clamp(-1.0, 1.5);
+    let next_margin = ((sim_next - sim_flat * 0.85) * 2.2).clamp(-1.0, 1.5);
+    let multi_margin = ((sim_multi - sim_flat * 0.85) * 2.2).clamp(-1.0, 1.5);
+    let flat_margin = ((sim_flat - sim_near.max(sim_next).max(sim_multi) * 0.85) * 2.2).clamp(-1.0, 1.5);
+
     [
         h_rad.sin(),
         h_rad.cos(),
         d_rad.sin(),
         d_rad.cos(),
-        sim_near,
-        sim_next,
-        sim_multi,
-        sim_flat,
+        near_margin,
+        next_margin,
+        multi_margin,
+        flat_margin,
         char_len_norm,
         is_question,
         has_first_person,
@@ -357,9 +363,9 @@ impl NeuralProspectiveIntentNet {
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_prospective_dataset();
-        for ep in 0..240 {
-            let lr = if ep < 120 { 0.11 } else { 0.05 };
-            net.train_epoch(&data, lr, 1e-4);
+        for ep in 0..220 {
+            let lr = if ep < 110 { 0.10 } else { 0.045 };
+            net.train_epoch(&data, lr, 1.2e-3);
         }
         net.model_version = 1;
         net.schema_version = PROSPECTIVE_SCHEMA_VERSION;
@@ -703,7 +709,8 @@ impl NeuralProspectiveIntentNet {
 
         let inv_n = 1.0 / (samples.len() as f64);
         acc_tf.scale(inv_n);
-        self.token_encoder.apply_grads(&acc_tf, lr * 0.45, weight_decay);
+        self.token_encoder
+            .apply_grads(&acc_tf, lr * 0.25, weight_decay * 3.0);
 
         let update = |w: &mut [f64], g: &[f64], wd: f64| {
             for (wi, &gi) in w.iter_mut().zip(g) {
@@ -732,11 +739,12 @@ pub fn bootstrap_prospective_dataset() -> Vec<ProspectiveTrainingSample> {
         ("明天要去医院复查一下胃镜结果", 1.0, 22.0, 0.94),
         ("明早八点赶高铁去深圳出差", 1.0, 18.0, 0.78),
         ("明天考科目三，祝我一把过", 1.0, 20.0, 0.88),
+        ("明天要和客户谈合作签合同有点忐忑", 1.0, 20.0, 0.88),
         ("下周五要去重庆出差两天，顺便去吃老甘家的小龙虾", 1.0, 96.0, 0.80),
         ("下周三毕业答辩，PPT 还没改完", 1.0, 72.0, 0.95),
         ("这周末打算回家看外婆，顺便带点水果", 1.0, 60.0, 0.76),
         ("过几天准备搬新家到西湖边", 1.0, 72.0, 0.82),
-        // 非前瞻事件（过去已发生 / 静态背景 / 纯提问 / 天气水话）
+        // 非前瞻事件（过去已发生 / 静态背景 / 纯提问 / 当下聊天指令 / 天气水话）
         ("昨天看了一部老电影挺感人的", 0.0, 1.0, 0.1),
         ("我最近收养了一只叫糯米团的三花猫", 0.0, 1.0, 0.1),
         ("我对芒果严重过敏一点不能吃", 0.0, 1.0, 0.1),
@@ -749,13 +757,14 @@ pub fn bootstrap_prospective_dataset() -> Vec<ProspectiveTrainingSample> {
         ("刚刚整理了下书桌舒服多了", 0.0, 1.0, 0.1),
         ("以前一直在成都高新区上班", 0.0, 1.0, 0.1),
         ("楼下便利店新出的饭团还挺好吃的", 0.0, 1.0, 0.1),
+        ("给我讲四句今晚的天气或者随便聊聊吧", 0.0, 1.0, 0.1),
     ];
     items
         .iter()
         .enumerate()
         .map(|(i, &(txt, fut, hours, stakes))| {
             // 正负样本覆盖相同昼夜时段，防止网络学到“按时钟小时数偷懒判正负”的伪相关
-            let hour_slot = ((i % 12) as i64) * 2;
+            let hour_slot = ((i % 13) as i64) * 2;
             ProspectiveTrainingSample {
                 text: txt.to_string(),
                 at_ms: base_ms + hour_slot * 3_600_000,
@@ -847,15 +856,19 @@ mod tests {
 
         let p_soon = net.predict("一会儿吃颗退烧药躺会儿，头好晕", t0);
         let p_tmr = net.predict("明天上午有个大汇报好紧张", t0);
+        let p_unseen = net.predict("我明天有个重要签约好紧张", t0);
         let p_week = net.predict("下周五要去重庆出差两天，顺便去吃老甘家的小龙虾", t0);
         let p_flat = net.predict("今天下午外面云层好厚啊", t0);
         let p_past = net.predict("昨天看了一部老电影挺感人的", t0);
+        let p_cmd = net.predict("连发四句话聊聊今晚的天气吧", t0);
 
         assert!(p_soon.future_prob > 0.65, "soon={p_soon:?}");
         assert!(p_tmr.future_prob > 0.70, "tmr={p_tmr:?}");
+        assert!(p_unseen.future_prob > 0.65, "unseen={p_unseen:?}");
         assert!(p_week.future_prob > 0.70, "week={p_week:?}");
         assert!(p_flat.future_prob < 0.35, "flat={p_flat:?}");
         assert!(p_past.future_prob < 0.35, "past={p_past:?}");
+        assert!(p_cmd.future_prob < 0.35, "cmd={p_cmd:?}");
         assert!(
             p_soon.predicted_horizon_hours < p_tmr.predicted_horizon_hours
                 && p_tmr.predicted_horizon_hours < p_week.predicted_horizon_hours,
