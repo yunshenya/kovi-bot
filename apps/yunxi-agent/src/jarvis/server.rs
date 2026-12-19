@@ -2713,6 +2713,59 @@ impl JarvisAppState {
                         false,
                         commit_now,
                     );
+
+                    // Daw (2005) 自蒸馏闭环（Layer 2 stay_quiet ↔ #15 NeuralSocialSignalNet）：
+                    // 仅在 #15 语义边界带内蒸馏，既让“这句话别回我”下次直走 Layer 0 零 token 秒闭嘴，
+                    // 又绝不把纯靠上下文沉默的普通晚安（do_not_reply < 0.25）误污染为止话句。
+                    let trimmed_u = latest_text.trim();
+                    if !is_goal_due_turn && trimmed_u.chars().count() <= 48 {
+                        let cur_sig = guard
+                            .neural_suite
+                            .social_cortex
+                            .predict_social_signals(trimmed_u);
+                        let is_llm_stay_quiet = plan.rationale.contains("stay_quiet")
+                            && res.as_ref().is_some_and(|e| {
+                                matches!(e.outcome.accepted_external, ExternalAction::Silent)
+                            });
+                        let is_llm_spoke = res.as_ref().is_some_and(|e| {
+                            matches!(e.outcome.accepted_external, ExternalAction::Say { .. })
+                        });
+                        if is_llm_stay_quiet
+                            && cur_sig.do_not_reply >= 0.25
+                            && cur_sig.do_not_reply < 0.72
+                        {
+                            guard.neural_suite.social_cortex.record_online_social_feedback(
+                                trimmed_u,
+                                [
+                                    cur_sig.owner_correction.clamp(0.0, 0.5),
+                                    cur_sig.annoyed_noisy.clamp(0.0, 0.5),
+                                    0.0,
+                                    0.0,
+                                    1.0,
+                                ],
+                            );
+                            yunxi_runtime::continuous::sync_global_social_cortex(
+                                &guard.neural_suite.social_cortex,
+                            );
+                        } else if is_llm_spoke
+                            && cur_sig.do_not_reply >= 0.35
+                            && cur_sig.do_not_reply < 0.72
+                        {
+                            guard.neural_suite.social_cortex.record_online_social_feedback(
+                                trimmed_u,
+                                [
+                                    cur_sig.owner_correction,
+                                    cur_sig.annoyed_noisy,
+                                    cur_sig.cheer,
+                                    cur_sig.friendly_ack,
+                                    0.0,
+                                ],
+                            );
+                            yunxi_runtime::continuous::sync_global_social_cortex(
+                                &guard.neural_suite.social_cortex,
+                            );
+                        }
+                    }
                 }
                 self.emit_sse(&SseEventPayload {
                     kind: "brain".into(),

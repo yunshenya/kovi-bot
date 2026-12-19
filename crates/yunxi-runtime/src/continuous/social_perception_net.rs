@@ -458,6 +458,9 @@ pub struct SocialSignalSample {
     pub feat: [f64; SOCIAL_SIG_IN],
     /// 使用变长 Vec 保持对历史 4 维持久化样本的完全向后兼容，回放时自动补齐到 `SOCIAL_SIG_OUT`。
     pub labels: Vec<f64>,
+    /// 原始文本（用于重启后重新水合 256 维在线自蒸馏原型库，消除重启失忆）。
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// 全 256 维多语言原型注意力库（Snell et al., NeurIPS 2017 Prototypical Networks）：
@@ -648,9 +651,32 @@ impl NeuralSocialCortex {
         }
     }
 
-    /// 当 256 维静态多语言嵌入器已挂载时，刷新全维原型注意力库（耗时 ~2ms，不写入 JSON）。
+    /// 当 256 维静态多语言嵌入器已挂载时，刷新全维原型注意力库并重放已持久化的在线自蒸馏原型（耗时 ~2ms，不写入 JSON）。
     pub fn refresh_proto_bank_256(&mut self) {
-        self.proto_bank = global_embedder().map(|emb| Proto256Bank::build_from_embedder(&emb));
+        self.proto_bank = global_embedder().map(|emb| {
+            let mut bank = Proto256Bank::build_from_embedder(&emb);
+            for sample in &self.online_samples {
+                let Some(ref raw_txt) = sample.text else {
+                    continue;
+                };
+                let clean = strip_leading_at_mention(raw_txt);
+                if clean.is_empty() {
+                    continue;
+                }
+                let v = emb.encode(clean);
+                let mut any_pos = false;
+                for (k, &yk) in sample.labels.iter().take(SOCIAL_SIG_OUT).enumerate() {
+                    if yk >= 0.65 && bank.social_pos[k].len() < 64 {
+                        bank.social_pos[k].push(Arc::clone(&v));
+                        any_pos = true;
+                    }
+                }
+                if !any_pos && bank.social_neg.len() < 96 {
+                    bank.social_neg.push(v);
+                }
+            }
+            bank
+        });
     }
 
     pub fn param_count(&self) -> usize {
@@ -1001,7 +1027,8 @@ impl NeuralSocialCortex {
         }
     }
 
-    /// 收到主人显式纠正反馈时在线微调社交情绪感知网（端到端同步微调 TokenTransformer 与 256 维在线原型）。
+    /// 收到主人显式纠正或 Layer 2 `stay_quiet` 自蒸馏反馈时，在线微调社交情绪感知网
+    /// （端到端同步微调 MLP、TokenTransformer 与 256 维在线原型库，并持久化文本以便重启复现）。
     pub fn record_online_social_feedback(&mut self, text: &str, labels: [f64; SOCIAL_SIG_OUT]) {
         let clean = strip_leading_at_mention(text);
         let base_x = extract_social_signal_features(text);
@@ -1012,7 +1039,10 @@ impl NeuralSocialCortex {
         let feat = blend_contextual_feat(&base_x, &cache.pooled);
         let (_, dx16) = self
             .social_signal
-            .train_step_and_dx16(&feat, &labels, 0.08, 1e-4);
+            .train_step_and_dx16(&feat, &labels, 0.12, 1e-4);
+        for _ in 0..2 {
+            let _ = self.social_signal.train_step_wd(&feat, &labels, 0.08, 1e-4);
+        }
         let mut dz = [0.0_f64; ATTN_D_MODEL];
         for d in 0..ATTN_D_MODEL {
             dz[d] = 0.25 * dx16[d];
@@ -1027,13 +1057,21 @@ impl NeuralSocialCortex {
         self.online_samples.push_back(SocialSignalSample {
             feat,
             labels: labels.to_vec(),
+            text: Some(clean.chars().take(96).collect()),
         });
-        if let (Some(bank), Some(emb)) = (self.proto_bank.as_mut(), global_embedder()) {
+        if self.proto_bank.is_none() && global_embedder().is_some() {
+            self.refresh_proto_bank_256();
+        } else if let (Some(bank), Some(emb)) = (self.proto_bank.as_mut(), global_embedder()) {
             let v = emb.encode(clean);
+            let mut any_pos = false;
             for (k, &yk) in labels.iter().enumerate() {
                 if yk >= 0.65 && bank.social_pos[k].len() < 64 {
                     bank.social_pos[k].push(Arc::clone(&v));
+                    any_pos = true;
                 }
+            }
+            if !any_pos && bank.social_neg.len() < 96 {
+                bank.social_neg.push(v);
             }
         }
     }
