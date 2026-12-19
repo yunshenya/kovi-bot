@@ -2715,8 +2715,10 @@ impl JarvisAppState {
                     );
 
                     // Daw (2005) 自蒸馏闭环（Layer 2 stay_quiet ↔ #15 NeuralSocialSignalNet）：
-                    // 仅在 #15 语义边界带内蒸馏，既让“这句话别回我”下次直走 Layer 0 零 token 秒闭嘴，
-                    // 又绝不把纯靠上下文沉默的普通晚安（do_not_reply < 0.25）误污染为止话句。
+                    // - 正常私聊中若此前房间并未处于勿扰锁定期，Layer 2 仍主动调用 `stay_quiet`，说明当前这句本身即为新止话表达，
+                    //   直接自蒸馏进 `#15`（含 256 维原型库与全局热同步）并加 4h DMN 勿扰锁，下次同类表达直走 Layer 0 零 token 秒闭嘴！
+                    // - 若房间刚因前一句「别回我」已处于勿扰锁定期（或群聊环境），则要求语义边界带 `>= 0.30` 才蒸馏，
+                    //   彻底防止把上下文跟随沉默的普通道晚安（如「我睡了，晚安」）误污染为止话句。
                     let trimmed_u = latest_text.trim();
                     if !is_goal_due_turn && trimmed_u.chars().count() <= 48 {
                         let cur_sig = guard
@@ -2730,15 +2732,23 @@ impl JarvisAppState {
                         let is_llm_spoke = res.as_ref().is_some_and(|e| {
                             matches!(e.outcome.accepted_external, ExternalAction::Say { .. })
                         });
-                        if is_llm_stay_quiet
-                            && cur_sig.do_not_reply >= 0.25
-                            && cur_sig.do_not_reply < 0.72
-                        {
+                        let room_already_suppressed = guard
+                            .neural_suite
+                            .initiative
+                            .rooms
+                            .get(&room_id_str)
+                            .is_some_and(|r| r.suppressed_until_ms > commit_now);
+                        let dm_intrinsic_stop = space_kind == SpaceKind::DirectMessage
+                            && !room_already_suppressed
+                            && cur_sig.do_not_reply < 0.72;
+                        let boundary_stop =
+                            cur_sig.do_not_reply >= 0.30 && cur_sig.do_not_reply < 0.72;
+                        if is_llm_stay_quiet && (dm_intrinsic_stop || boundary_stop) {
                             guard.neural_suite.social_cortex.record_online_social_feedback(
                                 trimmed_u,
                                 [
-                                    cur_sig.owner_correction.clamp(0.0, 0.5),
-                                    cur_sig.annoyed_noisy.clamp(0.0, 0.5),
+                                    cur_sig.owner_correction.clamp(0.0, 0.4),
+                                    cur_sig.annoyed_noisy.clamp(0.0, 0.4),
                                     0.0,
                                     0.0,
                                     1.0,
@@ -2747,6 +2757,15 @@ impl JarvisAppState {
                             yunxi_runtime::continuous::sync_global_social_cortex(
                                 &guard.neural_suite.social_cortex,
                             );
+                            let room_st = guard
+                                .neural_suite
+                                .initiative
+                                .rooms
+                                .entry(room_id_str.clone())
+                                .or_default();
+                            room_st.suppressed_until_ms = room_st
+                                .suppressed_until_ms
+                                .max(commit_now + 4 * 3_600_000);
                         } else if is_llm_spoke
                             && cur_sig.do_not_reply >= 0.35
                             && cur_sig.do_not_reply < 0.72
