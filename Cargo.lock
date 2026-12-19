@@ -4230,8 +4230,10 @@ name = "yunxi-agent"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-core",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

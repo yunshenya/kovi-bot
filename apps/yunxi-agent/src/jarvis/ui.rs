@@ -59,7 +59,17 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
   .msg.react { align-self: flex-start; background: #182722; border-color: #295948; font-size: 13px; }
   .msg.peer { align-self: flex-start; background: #131b2c; border-color: #263653; }
   .msg.alert { align-self: stretch; max-width: 100%; border-color: var(--warn); background: #261e12; }
-  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 3px; display:flex; align-items:center; gap:6px; justify-content:space-between; }
+  .msg img.att-img { max-width: 260px; max-height: 220px; border-radius: 8px; margin-top: 6px; border: 1px solid var(--border); cursor: pointer; display: block; }
+  .att-badge { display: inline-block; font-size: 11px; color: var(--accent); margin-top: 4px; }
+  .img-preview-bar { display: none; align-items: center; gap: 8px; padding: 6px 14px; background: var(--panel2); border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .img-preview-bar.show { display: flex; }
+  .img-preview-bar img { height: 46px; border-radius: 6px; border: 1px solid var(--border); }
+  .cam-video { width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #060911; max-height: 155px; object-fit: cover; display: none; margin-top: 6px; }
+  .cam-video.on { display: block; }
+  button.recording { background: #6b1d2a; border-color: #f26d6d; color: #fff; }
+  button.mini-tts { padding: 1px 6px; font-size: 11px; border-radius: 5px; background: transparent; border-color: var(--border); color: var(--muted); }
+  button.mini-tts:hover { color: var(--text); border-color: var(--accent); }
   .composer {
     display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border);
     background: var(--panel); flex-wrap: wrap;
@@ -101,8 +111,9 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
     <span class="pill"><span id="sseDot" class="dot"></span><span id="sseText">连接中</span></span>
     <span class="pill" id="llmPill">LLM: --</span>
   </div>
-  <div style="display:flex;gap:6px;align-items:center;">
-    <input id="tokenInput" type="password" placeholder="Jarvis Token" style="width:165px;padding:5px 8px;font-size:12px;" />
+  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+    <button id="ttsToggleBtn" class="secondary" onclick="toggleAutoTts()">🔇 语音播报:关</button>
+    <input id="tokenInput" type="password" placeholder="Jarvis Token" style="width:155px;padding:5px 8px;font-size:12px;" />
     <button class="secondary" onclick="saveToken()">连接</button>
     <button class="danger" onclick="sendCorrection()">纠正本群习惯</button>
   </div>
@@ -128,15 +139,23 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       </div>
     </div>
     <div id="feed"></div>
+    <div id="imgPreviewBar" class="img-preview-bar">
+      <img id="imgPreviewThumb" alt="预览" />
+      <span id="imgPreviewInfo">已选图片</span>
+      <button type="button" class="secondary" style="margin-left:auto;padding:3px 8px;font-size:11px;" onclick="clearPendingImage()">移除</button>
+    </div>
     <form class="composer" onsubmit="sendRoomMsg(event)">
-      <input id="senderName" value="小王" style="width:76px;" title="发言人昵称（可切不同群友）" />
+      <input id="senderName" value="小王" style="width:70px;" title="发言人昵称（可切不同群友）" />
       <select id="senderRole" title="与芸汐的熟络身份">
         <option value="familiar">熟人</option>
         <option value="owner">主人</option>
         <option value="stranger">陌生路人</option>
       </select>
-      <input id="chatInput" style="flex:1;min-width:160px;" placeholder="在当前群发句话试试（含 @芸汐 必答；普通话由她自己决定闭嘴还是接话）..." autocomplete="off" />
-      <button type="submit">发言</button>
+      <input id="imgFileInput" type="file" accept="image/*" style="display:none;" onchange="onImagePicked(event)" />
+      <button type="button" class="secondary" title="上传图片（也支持直接粘贴/拖拽图片）" onclick="document.getElementById('imgFileInput').click()">📷</button>
+      <button type="button" id="micBtn" class="secondary" title="点击开始/停止语音输入" onclick="toggleVoiceInput()">🎙️</button>
+      <input id="chatInput" style="flex:1;min-width:140px;" placeholder="发消息、直接 Ctrl+V 粘图，或点 🎙️ 说话..." autocomplete="off" />
+      <button type="submit">发送</button>
     </form>
   </section>
   <aside class="side-col">
@@ -145,7 +164,20 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       <div class="brain-list" id="brainList"></div>
     </div>
     <div class="card">
-      <h2>12 大纯 Rust 神经网络仪表盘（零提示词工程）</h2>
+      <h2>👁️ 多模态感官（看图 / 语音 / 实时摄像头）</h2>
+      <div class="kv" id="mmBox"></div>
+      <video id="camVideo" class="cam-video" autoplay playsinline muted></video>
+      <canvas id="camCanvas" style="display:none;"></canvas>
+      <div id="camTelemetry" style="margin-top:6px;font-size:11px;color:var(--muted);">摄像头待机：开启后每 3 秒送入纯 Rust 视觉编码器，静止 0 Token，突变才唤醒大脑。</div>
+      <div class="row" style="align-items:center;">
+        <button id="camBtn" class="accent" onclick="toggleCamera()">📹 开启摄像头感知</button>
+        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;">
+          <input id="camAutoReact" type="checkbox" checked /> 突变主动回应
+        </label>
+      </div>
+    </div>
+    <div class="card">
+      <h2>13 大纯 Rust 神经网络仪表盘（零提示词工程）</h2>
       <div class="kv" id="jepaBox"></div>
       <div id="hopfieldBox" style="margin-top:8px;font-size:11px;color:var(--muted);"></div>
       <div class="row">
@@ -182,6 +214,218 @@ document.getElementById('tokenInput').value = token;
 let currentRoom = 'room:crowd-lobby';
 let roomsCache = {};
 let es = null;
+let pendingImageDataUrl = null;
+let autoTtsEnabled = localStorage.getItem('jarvis_auto_tts') === '1';
+let lastSpokenAtMs = 0;
+let speechRec = null;
+let mediaRec = null;
+let mediaChunks = [];
+let isRecording = false;
+let camStream = null;
+let camTimer = null;
+
+function updateTtsBtn() {
+  const b = document.getElementById('ttsToggleBtn');
+  if (b) b.textContent = autoTtsEnabled ? '🔊 语音播报:开' : '🔇 语音播报:关';
+}
+updateTtsBtn();
+function toggleAutoTts() {
+  autoTtsEnabled = !autoTtsEnabled;
+  localStorage.setItem('jarvis_auto_tts', autoTtsEnabled ? '1' : '0');
+  updateTtsBtn();
+}
+async function speakText(text, rateOverride) {
+  if (!text || !text.trim() || !token) return;
+  try {
+    const res = await fetch('/api/jarvis/multimodal/tts', {
+      method: 'POST', headers: headers(),
+      body: JSON.stringify({ text, speed: rateOverride || null })
+    });
+    if (!res.ok) return;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.startsWith('audio/')) {
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      audio.play().catch(() => {});
+      return;
+    }
+    const data = await res.json();
+    if (data.mode === 'browser_speech_synthesis' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(data.text);
+      u.lang = data.lang || 'zh-CN';
+      u.rate = data.rate || 1.0;
+      u.pitch = data.pitch || 1.05;
+      window.speechSynthesis.speak(u);
+    }
+  } catch (_) {}
+}
+function setPendingImage(dataUrl, label) {
+  pendingImageDataUrl = dataUrl;
+  document.getElementById('imgPreviewThumb').src = dataUrl;
+  document.getElementById('imgPreviewInfo').textContent = label || '已附带图片（发送后由视觉引擎感知）';
+  document.getElementById('imgPreviewBar').classList.add('show');
+}
+function clearPendingImage() {
+  pendingImageDataUrl = null;
+  document.getElementById('imgPreviewBar').classList.remove('show');
+  document.getElementById('imgFileInput').value = '';
+}
+function loadImageFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  const reader = new FileReader();
+  reader.onload = () => setPendingImage(reader.result, `${file.name || '剪贴板图片'} (${Math.round(file.size/1024)} KB)`);
+  reader.readAsDataURL(file);
+}
+function onImagePicked(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  if (f) loadImageFile(f);
+}
+document.addEventListener('paste', (ev) => {
+  const items = ev.clipboardData?.items || [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      loadImageFile(it.getAsFile());
+      ev.preventDefault();
+      break;
+    }
+  }
+});
+document.addEventListener('dragover', (ev) => ev.preventDefault());
+document.addEventListener('drop', (ev) => {
+  ev.preventDefault();
+  const f = ev.dataTransfer?.files?.[0];
+  if (f && f.type.startsWith('image/')) loadImageFile(f);
+});
+async function toggleVoiceInput() {
+  const btn = document.getElementById('micBtn');
+  if (isRecording) {
+    isRecording = false;
+    btn.classList.remove('recording');
+    btn.textContent = '🎙️';
+    if (speechRec) { try { speechRec.stop(); } catch (_) {} }
+    if (mediaRec && mediaRec.state !== 'inactive') { try { mediaRec.stop(); } catch (_) {} }
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  isRecording = true;
+  btn.classList.add('recording');
+  btn.textContent = '⏹️';
+  let finalTranscript = '';
+  let audioB64 = null;
+  const sendVoicePayload = async () => {
+    if (!finalTranscript.trim() && !audioB64) return;
+    const sender_name = document.getElementById('senderName').value.trim() || '主人';
+    const role = document.getElementById('senderRole').value;
+    const res = await fetch('/api/jarvis/multimodal/audio', {
+      method: 'POST', headers: headers(),
+      body: JSON.stringify({
+        room_id: currentRoom, sender_name, role,
+        transcript: finalTranscript.trim() || null,
+        audio_base64: audioB64, mime_type: 'audio/webm', rms_energy: 0.72
+      })
+    });
+    if (res.ok) {
+      const out = await res.json();
+      if (autoTtsEnabled && out.reply) speakText(out.reply, out.suggested_tts_rate);
+    }
+    refreshAll();
+  };
+  if (SR) {
+    speechRec = new SR();
+    speechRec.lang = 'zh-CN';
+    speechRec.interimResults = false;
+    speechRec.onresult = (e) => {
+      finalTranscript = Array.from(e.results).map(r => r[0].transcript).join('');
+      document.getElementById('chatInput').value = finalTranscript;
+    };
+    speechRec.onend = () => {
+      isRecording = false;
+      btn.classList.remove('recording');
+      btn.textContent = '🎙️';
+      if (finalTranscript.trim()) {
+        document.getElementById('chatInput').value = '';
+        sendVoicePayload();
+      }
+    };
+    speechRec.onerror = () => {
+      isRecording = false;
+      btn.classList.remove('recording');
+      btn.textContent = '🎙️';
+    };
+    speechRec.start();
+  } else if (navigator.mediaDevices?.getUserMedia) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaChunks = [];
+      mediaRec = new MediaRecorder(stream);
+      mediaRec.ondataavailable = (e) => { if (e.data.size > 0) mediaChunks.push(e.data); };
+      mediaRec.onstop = () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(mediaChunks, { type: 'audio/webm' });
+        const reader = new FileReader();
+        reader.onload = () => { audioB64 = reader.result; sendVoicePayload(); };
+        reader.readAsDataURL(blob);
+      };
+      mediaRec.start();
+    } catch (_) {
+      isRecording = false;
+      btn.classList.remove('recording');
+      btn.textContent = '🎙️';
+      alert('无法访问麦克风，请检查浏览器 HTTPS 权限。');
+    }
+  } else {
+    isRecording = false;
+    btn.classList.remove('recording');
+    btn.textContent = '🎙️';
+    alert('当前浏览器不支持语音识别或麦克风接口。');
+  }
+}
+async function toggleCamera() {
+  const btn = document.getElementById('camBtn');
+  const video = document.getElementById('camVideo');
+  const info = document.getElementById('camTelemetry');
+  if (camStream) {
+    clearInterval(camTimer); camTimer = null;
+    camStream.getTracks().forEach(t => t.stop()); camStream = null;
+    video.classList.remove('on'); video.srcObject = null;
+    btn.textContent = '📹 开启摄像头感知';
+    info.textContent = '摄像头已关闭。';
+    return;
+  }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 480, height: 360 }, audio: false });
+    video.srcObject = camStream;
+    video.classList.add('on');
+    btn.textContent = '⏹️ 关闭摄像头';
+    info.textContent = '实时视觉感知运行中（每 3 秒送入纯 Rust 视觉编码器）...';
+    const sendFrame = async () => {
+      if (!camStream || !token || video.videoWidth === 0) return;
+      const canvas = document.getElementById('camCanvas');
+      canvas.width = 420;
+      canvas.height = Math.round(420 * (video.videoHeight / video.videoWidth));
+      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+      const b64 = canvas.toDataURL('image/jpeg', 0.72);
+      const auto_react = document.getElementById('camAutoReact').checked;
+      const res = await fetch('/api/jarvis/multimodal/camera-frame', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({ room_id: currentRoom, image_base64: b64, auto_react })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        const f = d.features || {};
+        info.textContent = `帧变化 ${((f.motion_score||0)*100).toFixed(1)}% · ${f.dominant_tone||'--'} · 动作=${d.brain_action_class} · 惊讶=${(d.jepa_surprise||0).toFixed(2)}${d.triggered ? ' [已唤醒]' : ' [静观0Token]'}`;
+        if (d.triggered) refreshAll();
+      }
+    };
+    camTimer = setInterval(sendFrame, 3000);
+    setTimeout(sendFrame, 700);
+  } catch (e) {
+    alert('无法打开摄像头：' + e.message);
+  }
+}
 
 function headers() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }; }
 function saveToken() {
@@ -204,11 +448,39 @@ function renderFeed() {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const layer = m.layer ? ` · ${m.layer}` : '';
-    meta.textContent = `${m.sender_name} (${m.role})${layer} · ${new Date(m.at_ms).toLocaleTimeString()}`;
+    const leftMeta = document.createElement('span');
+    leftMeta.textContent = `${m.sender_name} (${m.role})${layer} · ${new Date(m.at_ms).toLocaleTimeString()}`;
+    meta.appendChild(leftMeta);
+    if (m.role === 'yunxi' && !m.text.startsWith('[轻点表情')) {
+      const ttsBtn = document.createElement('button');
+      ttsBtn.type = 'button';
+      ttsBtn.className = 'mini-tts';
+      ttsBtn.textContent = '🔊';
+      ttsBtn.title = '朗读这句话';
+      ttsBtn.onclick = () => speakText(m.text);
+      meta.appendChild(ttsBtn);
+    }
     const body = document.createElement('div');
     body.textContent = m.text;
     div.appendChild(meta);
     div.appendChild(body);
+    for (const att of (m.attachments || [])) {
+      if (att.media_url) {
+        const img = document.createElement('img');
+        img.className = 'att-img';
+        const sep = att.media_url.includes('?') ? '&' : '?';
+        const fullUrl = `${att.media_url}${sep}token=${encodeURIComponent(token)}`;
+        img.src = fullUrl;
+        img.alt = att.summary || '图片';
+        img.onclick = () => window.open(fullUrl, '_blank');
+        div.appendChild(img);
+      } else if (att.summary) {
+        const badge = document.createElement('div');
+        badge.className = 'att-badge';
+        badge.textContent = att.summary;
+        div.appendChild(badge);
+      }
+    }
     feed.appendChild(div);
   }
   feed.scrollTop = feed.scrollHeight;
@@ -240,7 +512,16 @@ function connectSse() {
   es = new EventSource('/api/jarvis/events?token=' + encodeURIComponent(token));
   es.onopen = () => { dot.className = 'dot ok'; txt.textContent = 'SSE 在线'; };
   es.onerror = () => { dot.className = 'dot err'; txt.textContent = '重连中'; };
-  es.onmessage = () => { refreshAll(); };
+  es.onmessage = (ev) => {
+    try {
+      const p = JSON.parse(ev.data);
+      if (autoTtsEnabled && (p.kind === 'reply' || p.kind === 'vision_notice') && p.at_ms > lastSpokenAtMs) {
+        lastSpokenAtMs = p.at_ms;
+        speakText(p.text);
+      }
+    } catch (_) {}
+    refreshAll();
+  };
 }
 async function refreshAll() {
   if (!token) return;
@@ -267,6 +548,13 @@ async function refreshAll() {
   renderFeed();
   renderBrain(r.brain_log);
 
+  const mm = s.multimodal || {};
+  const cam = s.camera || {};
+  document.getElementById('mmBox').innerHTML = `
+    <span class="k">视觉看图</span><span>${mm.vision_vlm_enabled ? 'VLM 在线 · ' + mm.vision_model : '纯 Rust 视觉编码器（可配 JARVIS_VISION_*）'}</span>
+    <span class="k">语音识别 (STT)</span><span>${mm.stt_mode || 'browser_web_speech_api'}</span>
+    <span class="k">语音合成 (TTS)</span><span>${mm.tts_mode || 'browser_speech_synthesis'}</span>
+    <span class="k">摄像头累计帧 / 唤醒</span><span>${cam.frames_received ?? 0} 帧 · 显著唤醒 ${cam.salient_triggers ?? 0} 次</span>`;
   const ns = s.neural_suite || {};
   const aff = ns.critic_affect || { valence: 0, arousal: 0, energy: 0, curiosity_reserve: 0 };
   const routeTxt = s.last_open_route?.selected_tool
@@ -378,13 +666,15 @@ async function sendRoomMsg(ev) {
   ev.preventDefault();
   const input = document.getElementById('chatInput');
   const text = input.value.trim();
-  if (!text) return;
+  const image_base64 = pendingImageDataUrl;
+  if (!text && !image_base64) return;
   input.value = '';
+  clearPendingImage();
   const sender_name = document.getElementById('senderName').value.trim() || '群友';
   const role = document.getElementById('senderRole').value;
   await fetch('/api/jarvis/rooms/' + encodeURIComponent(currentRoom) + '/messages', {
     method: 'POST', headers: headers(),
-    body: JSON.stringify({ sender_name, role, text })
+    body: JSON.stringify({ sender_name, role, text, image_base64 })
   });
   refreshAll();
 }

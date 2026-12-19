@@ -5,6 +5,7 @@
 //! - **神经网络驱动参数**：`max_tokens`、`temperature` 与群聊开口意愿直接由 227 参数 `NeuralProsodyNet` 计算下发；
 //! - **纯事实上下文**：只传入真实对话历史、海马体联想到的真实往事与工具执行回执，绝不靠提示词催眠扮演。
 
+use super::multimodal::VisionEndpointConfig;
 use super::persona::PersonaConfig;
 use super::tools::{ToolCallRequest, openai_tools_schema};
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,52 @@ pub struct ReplyContext<'a> {
     pub prosody: ProsodyControl,
     pub include_world_brief: bool,
     pub allow_tools: bool,
+    /// 本轮附带的图片 data URL（`data:image/jpeg;base64,...`），非空且配置了视觉模型时走多模态 `image_url` 协议。
+    pub image_data_urls: &'a [String],
+    /// 可选独立多模态视觉模型端点（自动探测 `JARVIS_VISION_*` 或 `supports_vision=true` 的 profile）。
+    pub vision_cfg: Option<&'a VisionEndpointConfig>,
+}
+
+/// 专门调用多模态视觉模型提取客观画面语义摘要（供海马体跨模态记忆检索与摄像头实时观察使用）。
+pub async fn describe_image_with_vlm(
+    client: &reqwest::Client,
+    vcfg: &VisionEndpointConfig,
+    image_data_url: &str,
+    user_hint: &str,
+) -> Option<String> {
+    let prompt = if user_hint.trim().is_empty() {
+        "用一句简短自然的中文客观描述画面中的主体、环境与正在发生的事情。"
+    } else {
+        user_hint.trim()
+    };
+    let body = json!({
+        "model": vcfg.model_name,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": prompt },
+                { "type": "image_url", "image_url": { "url": image_data_url } }
+            ]
+        }],
+        "max_tokens": 160,
+        "temperature": 0.3
+    });
+    let resp = client
+        .post(&vcfg.chat_url)
+        .bearer_auth(&vcfg.api_key)
+        .timeout(Duration::from_secs(vcfg.timeout_secs))
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    val.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// 单步发声或原生 Function Calling 工具决策（零提示词工程）。
@@ -230,9 +277,31 @@ pub async fn decide_jarvis_turn(
         });
     }
 
-    if let (Some(url), Some(api_key)) = (&cfg.chat_url, &cfg.api_key)
+    // 若本轮附带图片且配置了视觉模型，自动双模型路由至多模态视觉端点；否则走主文本模型（绝不给纯文本模型硬塞 image_url）
+    let use_vision_wire = !ctx.image_data_urls.is_empty() && ctx.vision_cfg.is_some();
+    let target_endpoint: Option<(&str, &str, &str, u64)> = if use_vision_wire {
+        ctx.vision_cfg.map(|v| {
+            (
+                v.chat_url.as_str(),
+                v.api_key.as_str(),
+                v.model_name.as_str(),
+                v.timeout_secs,
+            )
+        })
+    } else if let (Some(url), Some(api_key)) = (&cfg.chat_url, &cfg.api_key)
         && !api_key.is_empty()
     {
+        Some((
+            url.as_str(),
+            api_key.as_str(),
+            cfg.model_name.as_str(),
+            cfg.timeout_secs,
+        ))
+    } else {
+        None
+    };
+
+    if let Some((url, api_key, model_name, timeout_secs)) = target_endpoint {
         let mut messages: Vec<Value> = Vec::new();
 
         // 仅注入客观事实上下文（名字、海马体联想到的真实往事、实时宿主机遥测），绝不写任何规则/禁令/格式提示词！
@@ -260,7 +329,8 @@ pub async fn decide_jarvis_turn(
             ctx.recent_dialogue
         };
         let mut appended_latest = false;
-        for turn in history_slice {
+        let last_hist_idx = history_slice.len().saturating_sub(1);
+        for (idx, turn) in history_slice.iter().enumerate() {
             if turn.is_self {
                 messages.push(json!({ "role": "assistant", "content": turn.text }));
             } else {
@@ -269,17 +339,45 @@ pub async fn decide_jarvis_turn(
                 } else {
                     turn.text.clone()
                 };
-                if turn.text == ctx.user_or_event_text {
+                let is_latest_turn = turn.text == ctx.user_or_event_text || idx == last_hist_idx;
+                if is_latest_turn {
                     appended_latest = true;
                 }
-                messages.push(json!({ "role": "user", "content": content }));
+                if is_latest_turn && use_vision_wire {
+                    let mut parts = vec![json!({ "type": "text", "text": content })];
+                    for img_url in ctx.image_data_urls.iter().take(3) {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": img_url }
+                        }));
+                    }
+                    messages.push(json!({ "role": "user", "content": parts }));
+                } else {
+                    messages.push(json!({ "role": "user", "content": content }));
+                }
             }
         }
-        if !appended_latest && !ctx.user_or_event_text.trim().is_empty() {
-            messages.push(json!({
-                "role": "user",
-                "content": ctx.user_or_event_text.trim()
-            }));
+        if !appended_latest && (!ctx.user_or_event_text.trim().is_empty() || use_vision_wire) {
+            if use_vision_wire {
+                let txt = if ctx.user_or_event_text.trim().is_empty() {
+                    "请看看这张图片".to_string()
+                } else {
+                    ctx.user_or_event_text.trim().to_string()
+                };
+                let mut parts = vec![json!({ "type": "text", "text": txt })];
+                for img_url in ctx.image_data_urls.iter().take(3) {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": img_url }
+                    }));
+                }
+                messages.push(json!({ "role": "user", "content": parts }));
+            } else {
+                messages.push(json!({
+                    "role": "user",
+                    "content": ctx.user_or_event_text.trim()
+                }));
+            }
         }
 
         // 按原生 OpenAI `assistant(tool_calls)` + `role:"tool"` 协议追加已完成工具轮次
@@ -320,12 +418,12 @@ pub async fn decide_jarvis_turn(
             ctx.prosody.max_tokens
         };
         let mut body = json!({
-            "model": cfg.model_name,
+            "model": model_name,
             "messages": messages,
             "max_tokens": effective_max_tokens,
             "temperature": ctx.prosody.temperature
         });
-        if ctx.allow_tools {
+        if ctx.allow_tools && !use_vision_wire {
             body["tools"] = json!(openai_tools_schema());
             body["tool_choice"] = json!("auto");
         }
@@ -333,7 +431,7 @@ pub async fn decide_jarvis_turn(
         let res = client
             .post(url)
             .bearer_auth(api_key)
-            .timeout(Duration::from_secs(cfg.timeout_secs))
+            .timeout(Duration::from_secs(timeout_secs))
             .json(&body)
             .send()
             .await;

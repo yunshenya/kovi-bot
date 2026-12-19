@@ -7,8 +7,10 @@ publish = false
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 chrono.workspace = true
 futures-core = "0.3"
+image.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

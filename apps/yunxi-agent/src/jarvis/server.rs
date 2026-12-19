@@ -45,7 +45,12 @@ use yunxi_runtime::continuous::{
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
 use super::llm::{
     DialogueTurn, LlmConfig, LlmTurnOutcome, NativeToolInvocation, ReplyContext, ToolRoundFeedback,
-    decide_jarvis_turn,
+    decide_jarvis_turn, describe_image_with_vlm,
+};
+use super::multimodal::{
+    CameraLiveState, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MediaAttachment, MediaStore,
+    MultimodalConfig, analyze_and_normalize_image, audio_to_actor_signal, call_stt_api,
+    call_tts_api, decode_base64_media, vision_to_actor_signal,
 };
 use super::persona::PersonaConfig;
 use super::sensors::{
@@ -102,6 +107,8 @@ pub struct ChatRecord {
     pub sender_name: String,
     pub layer: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<MediaAttachment>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +179,9 @@ pub struct JarvisInner {
     pub last_owner_active_ms: i64,
     pub last_input_hint: String,
     pub sim_clock_offset_ms: i64,
+    pub camera_state: CameraLiveState,
+    pub pending_room_images: BTreeMap<String, Vec<String>>,
+    pub pending_room_attachments: BTreeMap<String, Vec<MediaAttachment>>,
 }
 
 impl JarvisInner {
@@ -340,6 +350,8 @@ pub struct JarvisAppState {
     pub inner: Arc<Mutex<JarvisInner>>,
     pub auth_token: Arc<String>,
     pub llm_cfg: Arc<LlmConfig>,
+    pub multimodal_cfg: Arc<MultimodalConfig>,
+    pub media_store: MediaStore,
     pub http_client: reqwest::Client,
     pub state_dir: Arc<PathBuf>,
     pub sse_tx: broadcast::Sender<String>,
@@ -448,6 +460,8 @@ impl JarvisAppState {
         }
 
         let llm_cfg = LlmConfig::from_env_or_bot_conf(cfg.config_dir.as_deref());
+        let multimodal_cfg = MultimodalConfig::from_env_or_bot_conf(cfg.config_dir.as_deref());
+        let media_store = MediaStore::new(&cfg.state_dir);
         let http_client = reqwest::Client::builder()
             .user_agent("yunxi-jarvis/0.2")
             .build()?;
@@ -489,6 +503,9 @@ impl JarvisAppState {
             last_owner_active_ms: 0,
             last_input_hint: String::new(),
             sim_clock_offset_ms: 0,
+            camera_state: CameraLiveState::default(),
+            pending_room_images: BTreeMap::new(),
+            pending_room_attachments: BTreeMap::new(),
         };
 
         // 注册开箱即用的 3 个房间：30人大群大厅、技术闲聊群、主人私聊
@@ -523,6 +540,8 @@ impl JarvisAppState {
             inner: Arc::new(Mutex::new(inner)),
             auth_token: Arc::new(auth_token),
             llm_cfg: Arc::new(llm_cfg),
+            multimodal_cfg: Arc::new(multimodal_cfg),
+            media_store,
             http_client,
             state_dir: Arc::new(cfg.state_dir.clone()),
             sse_tx,
@@ -1310,6 +1329,14 @@ impl JarvisAppState {
                 });
             }
 
+            let turn_images: Vec<String> = {
+                let mut guard = self.inner.lock().await;
+                guard
+                    .pending_room_images
+                    .remove(&room_id_str)
+                    .unwrap_or_default()
+            };
+
             let mut final_plan = None;
 
             for _round in 0..MAX_TOOL_ROUNDS {
@@ -1338,6 +1365,8 @@ impl JarvisAppState {
                         prosody,
                         include_world_brief,
                         allow_tools,
+                        image_data_urls: &turn_images,
+                        vision_cfg: self.multimodal_cfg.vision.as_ref(),
                     },
                     &rounds,
                 )
@@ -1431,6 +1460,8 @@ impl JarvisAppState {
                         prosody: final_prosody,
                         include_world_brief,
                         allow_tools: false,
+                        image_data_urls: &turn_images,
+                        vision_cfg: self.multimodal_cfg.vision.as_ref(),
                     },
                     &rounds,
                 )
@@ -1453,6 +1484,8 @@ impl JarvisAppState {
                             prosody: final_prosody,
                             include_world_brief,
                             allow_tools: false,
+                            image_data_urls: &turn_images,
+                            vision_cfg: self.multimodal_cfg.vision.as_ref(),
                         },
                     )
                     .await,
@@ -1585,6 +1618,7 @@ impl JarvisAppState {
                             sender_name: "芸汐".into(),
                             layer: Some(layer.clone()),
                             text: text.clone(),
+                            attachments: Vec::new(),
                         });
                         self.emit_sse(&SseEventPayload {
                             kind: "reply".into(),
@@ -1605,6 +1639,7 @@ impl JarvisAppState {
                             sender_name: "芸汐".into(),
                             layer: Some(layer.clone()),
                             text: react_text.clone(),
+                            attachments: Vec::new(),
                         });
                         self.emit_sse(&SseEventPayload {
                             kind: "react".into(),
@@ -1627,6 +1662,7 @@ impl JarvisAppState {
                     sender_name: "芸汐".into(),
                     layer: Some("Layer2Deliberation".into()),
                     text: bubble.clone(),
+                    attachments: Vec::new(),
                 });
                 self.emit_sse(&SseEventPayload {
                     kind: "reply".into(),
@@ -1663,6 +1699,10 @@ impl JarvisAppState {
                 guard.last_owner_active_ms = base;
             }
             guard.last_input_hint = inbound.text.clone();
+            let pending_atts = guard
+                .pending_room_attachments
+                .remove(&inbound.room_id)
+                .unwrap_or_default();
             guard.record_room_message(ChatRecord {
                 at_ms: base,
                 room_id: inbound.room_id.clone(),
@@ -1670,6 +1710,7 @@ impl JarvisAppState {
                 sender_name: inbound.sender_name.clone(),
                 layer: None,
                 text: inbound.text.clone(),
+                attachments: pending_atts,
             });
             self.emit_sse(&SseEventPayload {
                 kind: "peer_msg".into(),
@@ -1966,6 +2007,15 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/sensors/urls", post(api_add_url))
         .route("/api/jarvis/jepa/train", post(api_train_jepa))
         .route("/api/jarvis/correction", post(api_owner_correction))
+        // WP-R 全栈多模态路由（看图 / 语音 STT / 语音 TTS / 摄像头实时视觉流 / 安全媒体回显）
+        .route("/api/jarvis/multimodal/audio", post(api_multimodal_audio))
+        .route("/api/jarvis/multimodal/tts", post(api_multimodal_tts))
+        .route(
+            "/api/jarvis/multimodal/camera-frame",
+            post(api_multimodal_camera_frame),
+        )
+        .route("/api/jarvis/media/{filename}", get(api_serve_media))
+        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -2163,6 +2213,8 @@ async fn api_status(
             "last_report": guard.last_jepa_report,
         },
         "open_world_brain": guard.open_brain.status(),
+        "multimodal": state.multimodal_cfg.capabilities(),
+        "camera": guard.camera_state,
         "persona": guard.persona,
         "neural_suite": guard.neural_suite.status(),
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -2251,10 +2303,13 @@ async fn api_create_room(
 struct RoomMessageRequest {
     sender_name: String,
     role: Option<String>,
+    #[serde(default)]
     text: String,
     mentioned_self: Option<bool>,
     /// 是否立即推进防抖窗口观察芸汐反应（默认 true，多条快速输入时可设为 false 攒窗）。
     settle: Option<bool>,
+    /// 可选图片 base64（支持 `data:image/...;base64,...` 或裸 base64），实现聊天直接发图/粘图。
+    image_base64: Option<String>,
 }
 
 async fn api_room_message(
@@ -2264,8 +2319,12 @@ async fn api_room_message(
     Json(req): Json<RoomMessageRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
-    let text = req.text.trim().to_string();
-    if text.is_empty() {
+    let mut text = req.text.trim().to_string();
+    let has_image = req
+        .image_base64
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if text.is_empty() && !has_image {
         return Err(StatusCode::BAD_REQUEST);
     }
     let sender_name = if req.sender_name.trim().is_empty() {
@@ -2274,11 +2333,93 @@ async fn api_room_message(
         req.sender_name.trim().to_string()
     };
     let role = req.role.unwrap_or_else(|| "familiar".into());
+
+    // 若消息附带图片：纯 Rust Vision Cortex 解码分析 + 存盘 + 注入 Set-Attention/OpenWorldBrain + 海马体记忆
+    let mut vision_meta: Option<Value> = None;
+    if let Some(ref b64) = req.image_base64
+        && !b64.trim().is_empty()
+    {
+        let raw_bytes =
+            decode_base64_media(b64, MAX_IMAGE_BYTES).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let norm = analyze_and_normalize_image(&raw_bytes, None, 1024)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let now_ms = now_epoch_ms();
+        let filename = state
+            .media_store
+            .save_jpeg("chat", now_ms, &norm.jpeg_bytes)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let media_url = format!("/api/jarvis/media/{filename}");
+
+        // 若配置了多模态 VLM，同时生成一句客观语义摘要供海马体跨模态检索
+        let vlm_caption = if let Some(ref vcfg) = state.multimodal_cfg.vision {
+            describe_image_with_vlm(&state.http_client, vcfg, &norm.data_url, &text).await
+        } else {
+            None
+        };
+        let visual_desc = match &vlm_caption {
+            Some(cap) => format!("{cap}（{}）", norm.features.visual_summary),
+            None => norm.features.visual_summary.clone(),
+        };
+
+        let att = MediaAttachment {
+            kind: "image".into(),
+            media_url: Some(media_url.clone()),
+            mime_type: "image/jpeg".into(),
+            summary: visual_desc.clone(),
+            width: Some(norm.features.width),
+            height: Some(norm.features.height),
+        };
+
+        // 把视觉帧送入 Set-Attention 与海马体记忆库，并暂存 data_url 给 Layer 2 多模态推理
+        {
+            let mut guard = state.inner.lock().await;
+            let sig = vision_to_actor_signal(
+                format!("vision:{sender_name}"),
+                format!("{sender_name}的画面"),
+                &norm.features,
+                true,
+                now_ms,
+            );
+            let sa = guard.neural_suite.set_attention.encode_signals(&[sig]);
+            let ctx16 = sa.fused_16;
+            guard.last_set_attention = Some(sa);
+            guard.neural_suite.hopfield.store_memory(
+                format!("vision-{now_ms}"),
+                format!("图片记忆（{sender_name}发送）：{visual_desc} {}", text),
+                &ctx16,
+                0.75,
+                now_ms,
+            );
+            guard
+                .pending_room_attachments
+                .entry(room_id.clone())
+                .or_default()
+                .push(att);
+            guard
+                .pending_room_images
+                .entry(room_id.clone())
+                .or_default()
+                .push(norm.data_url);
+        }
+
+        if text.is_empty() {
+            text = format!("[发送了一张图片：{visual_desc}]");
+        } else {
+            text = format!("{text}\n[附图视觉信息：{visual_desc}]");
+        }
+        vision_meta = Some(json!({
+            "media_url": media_url,
+            "features": norm.features,
+            "vlm_enabled": state.multimodal_cfg.vision.is_some(),
+            "vlm_caption": vlm_caption,
+        }));
+    }
+
     let (is_group, member_count, title, mentioned) = {
         let guard = state.inner.lock().await;
         let m_self = req
             .mentioned_self
-            .unwrap_or_else(|| guard.persona.mentions_self(&text));
+            .unwrap_or_else(|| guard.persona.mentions_self(&text) || has_image);
         if let Some(m) = guard.rooms.get(&room_id) {
             (m.is_group, m.member_count, m.title.clone(), m_self)
         } else {
@@ -2305,8 +2446,380 @@ async fn api_room_message(
         quoted_self: false,
         mc_danger: None,
     };
-    let out = state.ingest_normalized_message(inbound, settle_ms).await;
+    let mut out = state.ingest_normalized_message(inbound, settle_ms).await;
+    if let Some(vm) = vision_meta
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("vision".into(), vm);
+    }
     Ok(Json(out))
+}
+
+// ============================================================================
+// WP-R 全栈多模态 API Handlers（语音 STT / 语音 TTS / 实时摄像头流 / 媒体回显）
+// ============================================================================
+
+#[derive(Deserialize)]
+struct MultimodalAudioRequest {
+    room_id: Option<String>,
+    sender_name: Option<String>,
+    role: Option<String>,
+    audio_base64: Option<String>,
+    mime_type: Option<String>,
+    /// 浏览器 Web Speech API 实时转写文本（当未配置外部 Whisper API 时无缝使用）。
+    transcript: Option<String>,
+    rms_energy: Option<f64>,
+}
+
+async fn api_multimodal_audio(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<MultimodalAudioRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let room_id = req
+        .room_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| CONSOLE_SPACE_ID.into());
+    let sender_name = req
+        .sender_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "主人".into());
+    let role = req.role.unwrap_or_else(|| "owner".into());
+    let mime = req.mime_type.unwrap_or_else(|| "audio/webm".into());
+    let rms = req.rms_energy.unwrap_or(0.65).clamp(0.05, 1.0);
+
+    let mut stt_source = "browser_transcript".to_string();
+    let mut transcript = req
+        .transcript
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    // 若上传了原始音频且配置了云端/本地 Whisper 兼容 STT，优先使用后端高精度识别
+    if let Some(ref b64) = req.audio_base64
+        && !b64.trim().is_empty()
+    {
+        let raw_audio =
+            decode_base64_media(b64, MAX_AUDIO_BYTES).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Some(ref stt_cfg) = state.multimodal_cfg.stt {
+            match call_stt_api(&state.http_client, stt_cfg, &raw_audio, &mime).await {
+                Ok(t) => {
+                    transcript = t;
+                    stt_source = format!("api:{}", stt_cfg.model_name);
+                }
+                Err(e) if transcript.is_empty() => {
+                    return Ok(Json(json!({
+                        "ok": false,
+                        "error": format!("STT 识别失败且无浏览器转写兜底: {e}"),
+                    })));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    if transcript.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let now_ms = now_epoch_ms();
+    let (is_group, member_count, title, mentioned, suggested_tts_rate) = {
+        let mut guard = state.inner.lock().await;
+        let m_self = guard.persona.mentions_self(&transcript);
+        let sig = audio_to_actor_signal(
+            format!("audio:{sender_name}"),
+            format!("{sender_name}(语音)"),
+            &transcript,
+            rms,
+            m_self || room_id == CONSOLE_SPACE_ID,
+            now_ms,
+        );
+        let sa = guard.neural_suite.set_attention.encode_signals(&[sig]);
+        guard.last_set_attention = Some(sa);
+        // 用大脑情感唤醒度动态映射自然语速（0.92..1.18）
+        let rate = (0.94 + guard.neural_suite.critic.affect.arousal * 0.22).clamp(0.90, 1.20);
+        guard
+            .pending_room_attachments
+            .entry(room_id.clone())
+            .or_default()
+            .push(MediaAttachment {
+                kind: "audio".into(),
+                media_url: None,
+                mime_type: mime,
+                summary: format!("🎙️ 语音输入（{stt_source}）"),
+                width: None,
+                height: None,
+            });
+        if let Some(m) = guard.rooms.get(&room_id) {
+            (
+                m.is_group,
+                m.member_count,
+                m.title.clone(),
+                m_self || !m.is_group,
+                rate,
+            )
+        } else {
+            (false, 2, room_id.clone(), true, rate)
+        }
+    };
+
+    let inbound = NormalizedInbound {
+        platform_tag: "voice".into(),
+        platform_kind: PlatformKind::Workshop,
+        room_id,
+        room_title: title,
+        is_group,
+        member_count,
+        sender_id: format!("voice:{sender_name}"),
+        sender_name,
+        sender_role: role,
+        text: transcript.clone(),
+        mentioned_self: mentioned,
+        quoted_self: false,
+        mc_danger: None,
+    };
+    let mut out = state.ingest_normalized_message(inbound, 650).await;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("transcript".into(), json!(transcript));
+        obj.insert("stt_source".into(), json!(stt_source));
+        obj.insert("suggested_tts_rate".into(), json!(suggested_tts_rate));
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct MultimodalTtsRequest {
+    text: String,
+    speed: Option<f64>,
+}
+
+async fn api_multimodal_tts(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<MultimodalTtsRequest>,
+) -> Result<axum::response::Response, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let arousal = {
+        let guard = state.inner.lock().await;
+        guard.neural_suite.critic.affect.arousal
+    };
+    let speed = req
+        .speed
+        .unwrap_or_else(|| (0.95 + arousal * 0.18).clamp(0.88, 1.22));
+
+    if let Some(ref tts_cfg) = state.multimodal_cfg.tts
+        && let Ok((bytes, content_type)) =
+            call_tts_api(&state.http_client, tts_cfg, text, speed).await
+    {
+        return Ok((
+            [(axum::http::header::CONTENT_TYPE, content_type)],
+            bytes,
+        )
+            .into_response());
+    }
+
+    // 未配置外部 TTS API 时优雅降级为前端浏览器原生女声按神经韵律播报
+    Ok(Json(json!({
+        "ok": true,
+        "mode": "browser_speech_synthesis",
+        "text": text,
+        "lang": "zh-CN",
+        "rate": speed,
+        "pitch": 1.06,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct CameraFrameRequest {
+    room_id: Option<String>,
+    image_base64: String,
+    /// 若画面剧变且开启 auto_react，芸汐可自主观察发声（受 12s 冷却与 Layer 1 门控保护）。
+    auto_react: Option<bool>,
+}
+
+async fn api_multimodal_camera_frame(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(req): Json<CameraFrameRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let room_id = req
+        .room_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| CONSOLE_SPACE_ID.into());
+    let raw_bytes = decode_base64_media(&req.image_base64, MAX_IMAGE_BYTES)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let now_ms = now_epoch_ms();
+
+    let prev_grid = {
+        let guard = state.inner.lock().await;
+        guard.camera_state.prev_grid_64.clone()
+    };
+    let norm = analyze_and_normalize_image(&raw_bytes, prev_grid.as_deref(), 640)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let auto_react = req.auto_react.unwrap_or(false);
+    let motion = norm.features.motion_score;
+
+    // 毫秒级大脑感知：喂入 Set-Attention 与 OpenWorldBrain 决定“静观”还是“关注/开口”
+    let (triggered, decision_label, jepa_surprise, cool_down_ok) = {
+        let mut guard = state.inner.lock().await;
+        guard.camera_state.frames_received = guard.camera_state.frames_received.saturating_add(1);
+        guard.camera_state.last_frame_at_ms = now_ms;
+        guard.camera_state.last_motion_score = motion;
+        guard.camera_state.last_visual_summary = norm.features.visual_summary.clone();
+        guard.camera_state.prev_grid_64 = Some(norm.features.grid_64.clone());
+
+        let sig = vision_to_actor_signal(
+            "camera:live",
+            "实时摄像头画面",
+            &norm.features,
+            false,
+            now_ms,
+        );
+        let sa = guard
+            .neural_suite
+            .set_attention
+            .encode_signals(std::slice::from_ref(&sig));
+        let ctx16 = sa.fused_16;
+        guard.last_set_attention = Some(sa);
+
+        let open_obs = yunxi_contracts::embodiment::OpenObservation {
+            environment_id: format!("camera:{room_id}"),
+            at_ms: now_ms,
+            signals: vec![sig],
+            ambient_activity: motion.clamp(0.0, 1.0) as f32,
+            actor_count: 1,
+            novelty_hint: (motion * 2.5).clamp(0.0, 1.0) as f32,
+            self_energy: guard.neural_suite.critic.affect.energy as f32,
+            urgent_stimulus: motion >= 0.30,
+            safety_stop: false,
+            custom_channels: vec![
+                ("vision_motion".into(), motion as f32),
+                ("vision_luma".into(), norm.features.mean_luma as f32),
+                ("vision_edges".into(), norm.features.edge_density as f32),
+            ],
+        };
+        let brain_dec = guard.open_brain.perceive_and_decide(&open_obs, None);
+        let cool_down_ok = now_ms.saturating_sub(guard.camera_state.last_trigger_at_ms) >= 12_000;
+        let is_salient = motion >= 0.14 && cool_down_ok;
+        if is_salient {
+            guard.camera_state.salient_triggers =
+                guard.camera_state.salient_triggers.saturating_add(1);
+            guard.camera_state.last_trigger_at_ms = now_ms;
+            guard.neural_suite.hopfield.store_memory(
+                format!("cam-{now_ms}"),
+                format!("实时摄像头显著变化：{}", norm.features.visual_summary),
+                &ctx16,
+                (0.4 + motion * 2.0).clamp(0.3, 1.5),
+                now_ms,
+            );
+        }
+        (
+            is_salient,
+            format!("{:?}", brain_dec.action_class),
+            brain_dec.surprise,
+            cool_down_ok,
+        )
+    };
+
+    // 仅当画面显著变化且用户勾选 auto_react 时才存关键帧并触发反应，平时 0 LLM Token！
+    let mut vlm_observation: Option<String> = None;
+    let mut saved_url: Option<String> = None;
+    if triggered && auto_react {
+        if let Ok(fname) = state.media_store.save_jpeg("cam", now_ms, &norm.jpeg_bytes) {
+            saved_url = Some(format!("/api/jarvis/media/{fname}"));
+        }
+        if let Some(ref vcfg) = state.multimodal_cfg.vision {
+            vlm_observation = describe_image_with_vlm(
+                &state.http_client,
+                vcfg,
+                &norm.data_url,
+                "摄像头画面刚出现明显变化，用一句自然简短的话说说你看到了什么。",
+            )
+            .await;
+        }
+        let obs_text = vlm_observation.clone().unwrap_or_else(|| {
+            format!(
+                "注意到摄像头画面刚有明显变化（变化 {:.0}%，{}）。",
+                motion * 100.0,
+                norm.features.dominant_tone
+            )
+        });
+        let mut guard = state.inner.lock().await;
+        guard.record_room_message(ChatRecord {
+            at_ms: now_ms,
+            room_id: room_id.clone(),
+            role: "yunxi".into(),
+            sender_name: "芸汐".into(),
+            layer: Some("VisionCortexLive".into()),
+            text: obs_text.clone(),
+            attachments: saved_url
+                .clone()
+                .map(|u| {
+                    vec![MediaAttachment {
+                        kind: "camera_frame".into(),
+                        media_url: Some(u),
+                        mime_type: "image/jpeg".into(),
+                        summary: norm.features.visual_summary.clone(),
+                        width: Some(norm.features.width),
+                        height: Some(norm.features.height),
+                    }]
+                })
+                .unwrap_or_default(),
+        });
+        state.emit_sse(&SseEventPayload {
+            kind: "vision_notice".into(),
+            room_id,
+            sender_name: "芸汐".into(),
+            layer: "VisionCortexLive".into(),
+            signal_kind: decision_label.clone(),
+            text: obs_text,
+            at_ms: now_ms,
+        });
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "triggered": triggered,
+        "cool_down_ok": cool_down_ok,
+        "brain_action_class": decision_label,
+        "jepa_surprise": jepa_surprise,
+        "features": norm.features,
+        "media_url": saved_url,
+        "vlm_observation": vlm_observation,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    token: Option<String>,
+}
+
+async fn api_serve_media(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Query(q): Query<MediaQuery>,
+    AxumPath(filename): AxumPath<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    verify_auth(&headers, q.token.as_deref(), &state.auth_token)?;
+    let bytes = state
+        .media_store
+        .read_safe(&filename)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "image/jpeg"),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    ))
 }
 
 async fn api_simulate_crowd(
@@ -3185,6 +3698,7 @@ async fn api_chat(
             sender_name: "主人".into(),
             layer: None,
             text: text.clone(),
+            attachments: Vec::new(),
         });
         guard.agent.observe(PerceptionEvent::Message {
             space_id,
@@ -4104,6 +4618,127 @@ mod tests {
             .await;
         assert_eq!(tainted_blocked.status, "pending_approval");
         assert!(tainted_blocked.output_summary.contains("CaMeL"));
+
+        // WP-R 全栈多模态端到端测试：看图上传 + 媒体安全回显 + 语音 STT/TTS + 实时摄像头静观/唤醒
+        use base64::Engine as _;
+        let make_png_b64 = |r: u8, g: u8, b: u8| -> String {
+            let mut img = image::RgbImage::new(64, 48);
+            for px in img.pixels_mut() {
+                *px = image::Rgb([r, g, b]);
+            }
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(buf)
+            )
+        };
+        let dark_b64 = make_png_b64(18, 22, 28);
+        let warm_b64 = make_png_b64(235, 130, 45);
+
+        // 1) 带图消息上传 + 视觉编码 + 媒体端点鉴权读取
+        let img_msg: Value = client
+            .post(format!("{base}/api/jarvis/rooms/space:jarvis:console/messages"))
+            .bearer_auth(token)
+            .json(&json!({
+                "sender_name": "主人",
+                "role": "owner",
+                "text": "帮我看看这张图",
+                "image_base64": warm_b64
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let media_url = img_msg["vision"]["media_url"].as_str().unwrap();
+        assert!(media_url.starts_with("/api/jarvis/media/chat-"));
+        assert_eq!(img_msg["vision"]["features"]["width"], 64);
+        let media_ok = client
+            .get(format!("{base}{media_url}?token={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(media_ok.status(), StatusCode::OK);
+        let media_unauth = client
+            .get(format!("{base}{media_url}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(media_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) 语音输入 + TTS 神经韵律合成
+        let audio_res: Value = client
+            .post(format!("{base}/api/jarvis/multimodal/audio"))
+            .bearer_auth(token)
+            .json(&json!({
+                "room_id": CONSOLE_SPACE_ID,
+                "sender_name": "主人",
+                "role": "owner",
+                "transcript": "芸汐听得到我说话吗",
+                "rms_energy": 0.78
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(audio_res["transcript"], "芸汐听得到我说话吗");
+        assert!(audio_res["suggested_tts_rate"].as_f64().unwrap() >= 0.90);
+
+        let tts_res: Value = client
+            .post(format!("{base}/api/jarvis/multimodal/tts"))
+            .bearer_auth(token)
+            .json(&json!({ "text": "听得到呀，我在呢" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tts_res["ok"], true);
+        assert_eq!(tts_res["mode"], "browser_speech_synthesis");
+
+        // 3) 实时摄像头：连续静止画面 0 触发 → 画面剧变立即唤醒并保存关键帧
+        let cam1: Value = client
+            .post(format!("{base}/api/jarvis/multimodal/camera-frame"))
+            .bearer_auth(token)
+            .json(&json!({ "room_id": CONSOLE_SPACE_ID, "image_base64": dark_b64, "auto_react": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cam1["triggered"], false);
+        let cam2: Value = client
+            .post(format!("{base}/api/jarvis/multimodal/camera-frame"))
+            .bearer_auth(token)
+            .json(&json!({ "room_id": CONSOLE_SPACE_ID, "image_base64": dark_b64, "auto_react": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cam2["triggered"], false);
+        let cam3: Value = client
+            .post(format!("{base}/api/jarvis/multimodal/camera-frame"))
+            .bearer_auth(token)
+            .json(&json!({ "room_id": CONSOLE_SPACE_ID, "image_base64": warm_b64, "auto_react": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cam3["triggered"], true);
+        assert!(cam3["features"]["motion_score"].as_f64().unwrap() > 0.40);
+        assert!(cam3["media_url"].as_str().unwrap().starts_with("/api/jarvis/media/cam-"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
