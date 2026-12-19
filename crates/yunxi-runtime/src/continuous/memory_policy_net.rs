@@ -652,11 +652,14 @@ impl NeuralMemoryPolicyModulator {
         }
 
         // 2) One-Shot Neural Episodic Control 动作价值直接读出 + 神经策略偏置融合
-        let mut episodic_q_raw = [0.0_f64; MP_ACTION_SLOTS];
+        //    按结果槽位分别做注意力加权均值 × 置信饱和项，避免多条中性背景记忆（如 self:*）稀释单条强奖惩记忆痕！
+        let mut episodic_num = [0.0_f64; MP_ACTION_SLOTS];
+        let mut episodic_den = [0.0_f64; MP_ACTION_SLOTS];
         let mut nec_val_acc = 0.0;
         let mut nec_aro_acc = 0.0;
         let mut nec_w_acc = 0.0;
         let mut top_mem_idx: Option<(usize, f64)> = None;
+        let k_scale = (k_used.max(1) as f64).sqrt();
 
         for (i, (trace, rel)) in policy_traces.iter().take(k_used).enumerate() {
             let alpha_i = cache.avg_alpha_per_token[1 + i];
@@ -664,19 +667,27 @@ impl NeuralMemoryPolicyModulator {
             if top_mem_idx.is_none_or(|(_, best)| alpha_i > best) {
                 top_mem_idx = Some((i, alpha_i));
             }
-            nec_val_acc += w_i * trace.emotional_valence;
-            nec_aro_acc += w_i * trace.emotional_arousal;
-            nec_w_acc += w_i;
+            // 情绪显著度加权：中性 self:* 背景（valence=0）不稀释真实带情绪的往事体感
+            let som_w = w_i * (0.25 + trace.emotional_valence.abs() * 1.4);
+            nec_val_acc += som_w * trace.emotional_valence;
+            nec_aro_acc += som_w * trace.emotional_arousal;
+            nec_w_acc += som_w;
             if trace.outcome_observed
                 && let Some(slot) = trace.action_kind.policy_slot()
             {
-                episodic_q_raw[slot] += w_i * trace.outcome_reward;
+                let eff_w = w_i * k_scale;
+                episodic_num[slot] += eff_w * trace.outcome_reward;
+                episodic_den[slot] += eff_w;
             }
         }
 
         let mut episodic_q_deltas = [0.0_f64; MP_ACTION_SLOTS];
         for s in 0..MP_ACTION_SLOTS {
-            episodic_q_deltas[s] = (episodic_q_raw[s] * 2.2).tanh();
+            if episodic_den[s] > 1e-6 {
+                let mean_r = (episodic_num[s] / episodic_den[s]).clamp(-1.0, 1.0);
+                let conf = (episodic_den[s] / (episodic_den[s] + 0.14)).clamp(0.0, 1.0);
+                episodic_q_deltas[s] = (mean_r * conf * 1.35).tanh();
+            }
         }
         // 若历史 Speak 收到明显负反馈，自动反向增强 StayQuiet 偏置（反之亦然）
         if episodic_q_deltas[0] < -0.15 {
@@ -686,7 +697,7 @@ impl NeuralMemoryPolicyModulator {
         let mut action_biases = [0.0_f64; MP_ACTION_SLOTS];
         for s in 0..MP_ACTION_SLOTS {
             let net_b = cache.raw_out[PROSODY_HIDDEN * 2 + s].tanh() * film_scale;
-            action_biases[s] = (0.50 * net_b + 0.80 * episodic_q_deltas[s]).clamp(-1.0, 1.0);
+            action_biases[s] = (0.45 * net_b + 0.85 * episodic_q_deltas[s]).clamp(-1.0, 1.0);
         }
 
         // 3) Damasio 躯体标记：神经输出与回忆效价直接融合
@@ -1265,7 +1276,16 @@ mod tests {
         assert_eq!(cold.memory_confidence, 0.0);
         assert!(cold.send_voice_bias().abs() < 0.15, "cold={cold:?}");
 
-        // 2. 写入一次凌晨发语音被拒的负反馈记忆（One-Shot 情景控制）
+        // 2. 先写入 4 条中性背景记忆（模拟线上 self:* 背景），再写入 1 次凌晨发语音被拒负反馈（验证不被中性记忆稀释）
+        for idx in 0..4 {
+            hop.store_memory(
+                format!("self:bio-{idx}"),
+                format!("我平时在成都新都生活学习日常记录第{idx}条"),
+                &ctx,
+                0.5,
+                now - 100_000 + idx * 1_000,
+            );
+        }
         hop.store_episodic_memory(
             "room:r1:ep-voice",
             "凌晨在寝室别发语音，我室友睡了",
@@ -1286,12 +1306,12 @@ mod tests {
         );
         let mod_after = policy.modulate(&dm_state, None, 0.80, &traces);
         assert!(
-            mod_after.send_voice_bias() < -0.45,
-            "One-Shot 应立即压低发语音偏好: {mod_after:?}"
+            mod_after.send_voice_bias() < -0.50,
+            "多条背景记忆并存时 One-Shot 仍应强力压低发语音偏好: {mod_after:?}"
         );
         assert!(
-            mod_after.somatic_valence_delta < -0.05,
-            "应产生负向躯体效价提醒: {mod_after:?}"
+            mod_after.somatic_valence_delta < -0.08,
+            "应产生清晰负向躯体效价提醒: {mod_after:?}"
         );
     }
 }
