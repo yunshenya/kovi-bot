@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use yunxi_contracts::embodiment::{
     ACTION_EMBED_DIM, ActionAffordance, ActionCandidateScore, ActionClass, AffordanceConsequence,
-    EmbodimentCommand, EmbodimentManifest, OpenObservation, OutcomeFeedback,
+    EmbodimentCommand, EmbodimentManifest, ModalityKind, OpenObservation, OutcomeFeedback,
     default_action_profile,
 };
 
@@ -526,6 +526,43 @@ impl OpenWorldBrain {
                 ),
                 at_ms: obs.at_ms,
             };
+        }
+
+        // A3. 嘈杂/陌生环境里的纯非语言视觉指向（如远距离熟人招手微笑、眼神示意，无语音/文字提问且非紧急）：
+        // 优先低侵入非语言动作（OrientOrCue：挥手/点头/转向注视），不盲目抢占语音说话通道。
+        let directed_signals: Vec<_> = obs
+            .signals
+            .iter()
+            .filter(|s| !s.is_self && s.directed_at_self >= 0.55)
+            .collect();
+        let purely_nonverbal_visual = !directed_signals.is_empty()
+            && !obs.urgent_stimulus
+            && directed_signals
+                .iter()
+                .all(|s| s.modality == ModalityKind::VisionScene);
+        if purely_nonverbal_visual
+            && (familiarity < 0.48 || obs.ambient_activity >= 0.65 || in_correction_cooldown)
+        {
+            env.last_obs_vec = Some(proj.vec);
+            env.last_action = Some(HabitAction::React);
+            env.last_action_embed = Some(default_action_profile(ActionClass::OrientOrCue));
+            return build_command(
+                &self.manifest,
+                obs,
+                ActionClass::OrientOrCue,
+                None,
+                false,
+                proj.top_actor_id,
+                "Layer1NonVerbalCue",
+                surprise_ema,
+                familiarity,
+                speak_net_gain,
+                open_ranked.into_iter().take(4).collect(),
+                format!(
+                    "嘈杂/陌生环境收到纯视觉指向信号（directed={:.2}，喧闹度={:.2}），优先非语言轻回应（挥手/点头/转向）而不抢占语音通道",
+                    proj.max_directed_at_self, obs.ambient_activity
+                ),
+            );
         }
 
         // B. 陌生新环境 / 高波动率 / 主人纠正冷静期 → 自动收敛为谨慎观察，绝不盲目插嘴
@@ -1157,5 +1194,60 @@ fn blend_prototype(
                 *p = (1.0 - alpha) * *p + alpha * s;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunxi_contracts::embodiment::ActorSignal;
+
+    #[test]
+    fn noisy_street_pure_visual_wave_uses_nonverbal_orient_or_cue() {
+        let mut brain = OpenWorldBrain::with_default_social_jepa(
+            EmbodimentManifest::desktop_companion_robot("hw:glasses-test", "智能眼镜测试载体"),
+        );
+        let obs = OpenObservation {
+            environment_id: "env:physical:street_test".into(),
+            at_ms: 10_000,
+            ambient_activity: 0.88,
+            actor_count: 50,
+            novelty_hint: 0.70,
+            self_energy: 0.85,
+            urgent_stimulus: false,
+            safety_stop: false,
+            custom_channels: Vec::new(),
+            signals: vec![
+                ActorSignal {
+                    actor_id: "vendor_1".into(),
+                    actor_label: "摊主".into(),
+                    modality: ModalityKind::AudioSpeech,
+                    directed_at_self: 0.03,
+                    directed_at_other: None,
+                    intensity: 0.90,
+                    salience: 0.25,
+                    is_self: false,
+                    closed_loop: false,
+                    summary: Some("烤冷面现做！".into()),
+                    at_ms: 9_500,
+                },
+                ActorSignal {
+                    actor_id: "friend_1".into(),
+                    actor_label: "街角熟人".into(),
+                    modality: ModalityKind::VisionScene,
+                    directed_at_self: 0.72,
+                    directed_at_other: None,
+                    intensity: 0.45,
+                    salience: 0.75,
+                    is_self: false,
+                    closed_loop: false,
+                    summary: Some("熟人远距离微笑挥手".into()),
+                    at_ms: 10_000,
+                },
+            ],
+        };
+        let cmd = brain.perceive_and_decide(&obs, None);
+        assert_eq!(cmd.action_class, ActionClass::OrientOrCue);
+        assert_eq!(cmd.layer, "Layer1NonVerbalCue");
     }
 }

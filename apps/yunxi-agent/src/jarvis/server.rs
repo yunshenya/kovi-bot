@@ -2426,8 +2426,15 @@ async fn api_room_message(
             (true, 24, room_id.clone(), m_self)
         }
     };
+    let is_dangling_pause = yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&text)
+        && !text.contains('?')
+        && !text.contains('？');
     let settle_ms = if req.settle.unwrap_or(true) {
-        if mentioned || !is_group { 650 } else { 12_000 }
+        if (mentioned || !is_group) && !is_dangling_pause {
+            650
+        } else {
+            12_000
+        }
     } else {
         0
     };
@@ -2579,7 +2586,16 @@ async fn api_multimodal_audio(
         quoted_self: false,
         mc_danger: None,
     };
-    let mut out = state.ingest_normalized_message(inbound, 650).await;
+    let audio_settle_ms =
+        if yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&transcript)
+            && !transcript.contains('?')
+            && !transcript.contains('？')
+        {
+            12_000
+        } else {
+            650
+        };
+    let mut out = state.ingest_normalized_message(inbound, audio_settle_ms).await;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("transcript".into(), json!(transcript));
         obj.insert("stt_source".into(), json!(stt_source));
@@ -2899,7 +2915,11 @@ async fn api_platform_webhook(
             inbound.mentioned_self = true;
         }
     }
-    let settle_ms = if inbound.mentioned_self || !inbound.is_group {
+    let hook_dangling_pause =
+        yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&inbound.text)
+            && !inbound.text.contains('?')
+            && !inbound.text.contains('？');
+    let settle_ms = if (inbound.mentioned_self || !inbound.is_group) && !hook_dangling_pause {
         650
     } else {
         12_000

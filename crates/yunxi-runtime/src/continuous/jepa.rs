@@ -514,6 +514,18 @@ impl HabitPolicy for IntactJepaHabitPolicy {
         }
         let familiarity = f.estimate_familiarity();
 
+        // 群聊与私聊通用：尾句明显没说完（碎句/停顿），先等几秒不抢话。
+        if f.latest_looks_dangling {
+            let mut out = HabitOutput::from_logits(
+                [-1.5, 4.6, -3.0, -2.5, -4.0, -1.8],
+                familiarity,
+                Some(ConsequenceLevel::None),
+                "对方话还没说完（碎句连发），先等几秒",
+            );
+            out.wait_ms = 8_000;
+            return out;
+        }
+
         // 多人群聊强社交空气抑制：双人互聊/已被抢答/刚被冷落/纯水群词 → 毫秒级果断闭嘴，不浪费 LLM。
         if f.space_is_group {
             if f.crowd.dyadic_crosstalk {
@@ -555,16 +567,6 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                     Some(ConsequenceLevel::None),
                     "近期群内发言份额已超公平阈值，主动收声留白",
                 );
-            }
-            if f.latest_looks_dangling {
-                let mut out = HabitOutput::from_logits(
-                    [-1.5, 4.6, -3.0, -2.5, -4.0, -1.8],
-                    familiarity,
-                    Some(ConsequenceLevel::None),
-                    "对方话还没说完（碎句连发），先等几秒",
-                );
-                out.wait_ms = 8_000;
-                return out;
             }
             if f.window_all_low_value_filler {
                 return HabitOutput::from_logits(

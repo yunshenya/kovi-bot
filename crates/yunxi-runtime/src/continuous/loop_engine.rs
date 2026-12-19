@@ -546,18 +546,27 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         self.distillation.feedback_backfilled_total;
                 }
 
-                // Layer 0 排期：前两类反射绕过最小间隔（≤1s）；普通消息走防抖静默窗进 Layer 1。
-                if is_owner_dm {
+                // Layer 0 排期：前两类反射绕过最小间隔（≤1s）；
+                // 但若对方明显话只说了一半（如“芸汐，等一下那个路口……”且无问号），
+                // 不抢跑打断，让 Layer 1 先走 WaitMore 等对方把后半句说完。
+                let is_dangling_pause = super::scheduler::SemanticRuleGlance::looks_dangling(&text)
+                    && !text.contains('?')
+                    && !text.contains('？');
+                if is_owner_dm && !is_dangling_pause {
                     let due = occurred_at_ms + self.cfg.scheduler.reflex_delay_ms;
                     st.pending_due_at_ms = Some(due);
                     st.pending_trigger =
                         Some(TriggerReason::Reflex(ReflexKind::OwnerDirectMessage));
                     self.last_reflex_event_ms.insert(space_id, occurred_at_ms);
-                } else if mentioned_self || quoted_self {
+                } else if (mentioned_self || quoted_self) && !is_dangling_pause {
                     let due = occurred_at_ms + self.cfg.scheduler.reflex_delay_ms;
                     st.pending_due_at_ms = Some(due);
                     st.pending_trigger = Some(TriggerReason::Reflex(ReflexKind::DirectAddress));
                     self.last_reflex_event_ms.insert(space_id, occurred_at_ms);
+                } else if is_dangling_pause {
+                    st.pending_due_at_ms =
+                        Some(occurred_at_ms + self.cfg.scheduler.quiet_debounce_ms);
+                    st.pending_trigger = None; // 交 Layer 1 触发 WaitMore 静等补完
                 } else {
                     // 若已经有更急的反射待发，不降级覆盖。
                     let already_reflex = st
