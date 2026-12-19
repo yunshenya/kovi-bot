@@ -143,6 +143,65 @@ struct SseEventPayload {
     at_ms: i64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct SseWireEvent {
+    #[serde(flatten)]
+    base: SseEventPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mood: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_more: Option<bool>,
+}
+
+/// 将连续自我状态（MoodKind + 精力 + TD-Critic 神经情感效价/唤醒度）映射为自然中文心境标签与短状态语。
+fn describe_live_mood(
+    mood: yunxi_runtime::continuous::MoodKind,
+    energy: f64,
+    valence: f64,
+    arousal: f64,
+) -> (String, String) {
+    use yunxi_runtime::continuous::MoodKind;
+    if energy < 0.25 {
+        return (
+            "有点犯困".into(),
+            "精力见底了，说话慢一点也能听见。".into(),
+        );
+    }
+    match mood {
+        MoodKind::Happy => (
+            if arousal > 0.60 { "很开心" } else { "心情不错" }.into(),
+            "今天状态挺轻快的，想到什么都可以聊。".into(),
+        ),
+        MoodKind::Curious => (
+            "有点好奇".into(),
+            "刚留意到点有意思的东西，脑子正转着。".into(),
+        ),
+        MoodKind::Wistful => (
+            "安静放空".into(),
+            "有点慢半拍，待着听听歌也挺好。".into(),
+        ),
+        MoodKind::Tired => (
+            "有点累".into(),
+            "歇一会儿，消息还是会看的。".into(),
+        ),
+        MoodKind::Shy => (
+            "安静听着".into(),
+            "这会儿话不多，在旁边看着呢。".into(),
+        ),
+        MoodKind::Calm => {
+            if valence > 0.30 {
+                ("挺放松".into(), "状态稳稳的，刚好也有空。".into())
+            } else if arousal > 0.65 {
+                ("精神不错".into(), "在线呢，随时可以找我。".into())
+            } else {
+                ("平静".into(), "刚好在线，随便聊聊也行。".into())
+            }
+        }
+    }
+}
+
 pub struct JarvisInner {
     pub agent: ContinuousAgent<IntactJepaHabitPolicy>,
     pub open_brain: OpenWorldBrain,
@@ -185,6 +244,10 @@ pub struct JarvisInner {
     pub pending_room_attachments: BTreeMap<String, Vec<MediaAttachment>>,
     /// 每个发言人近期身份盘问/套提示词计数（10 分钟窗口，用于连续追问时直接冷处理闭嘴）。
     pub recent_identity_probes: BTreeMap<String, (u32, i64)>,
+    /// 每房间主动中止序号（客户端调用 `/rooms/{id}/cancel` 时递增，用于立即停掉在途思考或未发完碎句气泡）。
+    pub room_cancel_seq: BTreeMap<String, u64>,
+    /// 最近一轮同步结算产出的追加气泡（供 `settle=true` 调用方一次取回完整多气泡）。
+    pub last_extra_bubbles: BTreeMap<String, Vec<String>>,
 }
 
 impl JarvisInner {
@@ -239,6 +302,14 @@ impl JarvisInner {
             self.brain_log.pop_front();
         }
         self.brain_log.push_back(entry);
+    }
+
+    fn live_mood_snapshot(&self, now_ms: i64) -> (String, String, f64, f64, f64) {
+        let energy = self.agent.self_state.energy_at(now_ms);
+        let mood = self.agent.self_state.mood.dominant_mood(energy, now_ms);
+        let aff = self.neural_suite.critic.affect;
+        let (label, note) = describe_live_mood(mood, energy, aff.valence, aff.arousal);
+        (label, note, energy, aff.valence, aff.arousal)
     }
 
     fn record_tool_exec(&mut self, rec: ToolExecutionRecord) {
@@ -564,6 +635,8 @@ impl JarvisAppState {
             pending_room_images: BTreeMap::new(),
             pending_room_attachments: BTreeMap::new(),
             recent_identity_probes: BTreeMap::new(),
+            room_cancel_seq: BTreeMap::new(),
+            last_extra_bubbles: BTreeMap::new(),
         };
 
         // 注册开箱即用的 3 个房间：30人大群大厅、技术闲聊群、主人私聊
@@ -1064,6 +1137,24 @@ impl JarvisAppState {
         }
     }
 
+    fn emit_sse_rich(
+        &self,
+        base: SseEventPayload,
+        mood: Option<String>,
+        status_note: Option<String>,
+        has_more: Option<bool>,
+    ) {
+        let wire = SseWireEvent {
+            base,
+            mood,
+            status_note,
+            has_more,
+        };
+        if let Ok(text) = serde_json::to_string(&wire) {
+            let _ = self.sse_tx.send(text);
+        }
+    }
+
     /// 推进连续环：锁内执行 Layer 0 / Layer 1（读空气 + 社交 JEPA 反事实预演）；
     /// 需要 Layer 2 深思时在锁外异步调用大模型（支持自主闭嘴、轻表情、碎句气泡与翻篇吞回）。
     pub async fn step_continuous_loop(
@@ -1167,7 +1258,7 @@ impl JarvisAppState {
         };
 
         let mut all_entries = layer1_entries;
-        let mut extra_bubbles_to_emit: Vec<(String, String, i64)> = Vec::new();
+        let mut extra_bubbles_to_emit: Vec<(String, String, u64)> = Vec::new();
 
         for prep in prepared {
             let space_kind = prep.space.kind;
@@ -1266,12 +1357,52 @@ impl JarvisAppState {
                 continue;
             }
 
-            let allow_tools = space_kind == SpaceKind::DirectMessage
-                || matches!(
-                    prep.trigger,
-                    TriggerReason::Reflex(_) | TriggerReason::GoalDue(_)
-                );
-            let mut cur_world_brief = world_brief.clone();
+            // 严格主人权限边界：只有主人私聊（CONSOLE_SPACE_ID）、主人主动提醒（GoalDue）或发言人明确为 owner
+            // 才能开启宿主机/工具调用、宿主机态势简报与主人私密工作笔记召回；外部 App 普通用户的私聊房完全隔离！
+            let (is_owner_turn, cancel_seq_before, live_mood_label, live_status_note) = {
+                let guard = self.inner.lock().await;
+                let sender_is_owner = guard
+                    .room_messages
+                    .get(&room_id_str)
+                    .and_then(|dq| dq.iter().rev().find(|m| m.role != "yunxi"))
+                    .is_some_and(|m| m.role == "owner");
+                let owner_turn = room_id_str == CONSOLE_SPACE_ID
+                    || matches!(prep.trigger, TriggerReason::GoalDue(_))
+                    || sender_is_owner;
+                let cancel_seq = guard
+                    .room_cancel_seq
+                    .get(&room_id_str)
+                    .copied()
+                    .unwrap_or(0);
+                let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(now_ms);
+                (owner_turn, cancel_seq, m_label, m_note)
+            };
+            let allow_tools = is_owner_turn
+                && (space_kind == SpaceKind::DirectMessage
+                    || matches!(
+                        prep.trigger,
+                        TriggerReason::Reflex(_) | TriggerReason::GoalDue(_)
+                    ));
+            // 进入 Layer 2 思考前先发实时 thinking 信令，让客户端（如云深 App）立刻展示自然「正在输入…」
+            self.emit_sse_rich(
+                SseEventPayload {
+                    kind: "thinking".into(),
+                    room_id: room_id_str.clone(),
+                    sender_name: "芸汐".into(),
+                    layer: "Layer2Deliberation".into(),
+                    signal_kind: "typing".into(),
+                    text: String::new(),
+                    at_ms: now_ms,
+                },
+                Some(live_mood_label.clone()),
+                Some(live_status_note.clone()),
+                None,
+            );
+            let mut cur_world_brief = if is_owner_turn {
+                world_brief.clone()
+            } else {
+                String::new()
+            };
             let (
                 hopfield_brief,
                 ctx16,
@@ -1290,11 +1421,20 @@ impl JarvisAppState {
                     .neural_suite
                     .hopfield
                     .recall(&ctx16, latest_text, now_ms, 3);
-                let hop_str = if recall.hits.is_empty() {
+                let room_mem_prefix = format!("room:{room_id_str}:");
+                let filtered_hits: Vec<_> = recall
+                    .hits
+                    .iter()
+                    .filter(|h| {
+                        is_owner_turn
+                            || h.key_tag.starts_with("self:")
+                            || h.key_tag.starts_with(&room_mem_prefix)
+                    })
+                    .collect();
+                let hop_str = if filtered_hits.is_empty() {
                     String::new()
                 } else {
-                    recall
-                        .hits
+                    filtered_hits
                         .iter()
                         .map(|h| {
                             format!(
@@ -1391,14 +1531,15 @@ impl JarvisAppState {
                 )
             };
 
-            // 由双塔开放神经路由动态判定是否与宿主机/服务相关（彻底取代硬编码 contains("服务器") 等关键词列表）
-            let include_world_brief = open_route_pred.ranked.iter().any(|r| {
-                matches!(r.name.as_str(), "inspect_host" | "inspect_service" | "restart_service")
-                    && r.similarity >= 0.30
-            }) || route_pred.as_ref().is_some_and(|p| {
-                matches!(p.predicted, ToolRouteClass::InspectHost | ToolRouteClass::InspectService)
-                    && p.confidence >= 0.45
-            });
+            // 由双塔开放神经路由动态判定是否与宿主机/服务相关（仅主人通道可注入宿主机简报，防止非主人用户越权获知服务器状态）
+            let include_world_brief = is_owner_turn
+                && (open_route_pred.ranked.iter().any(|r| {
+                    matches!(r.name.as_str(), "inspect_host" | "inspect_service" | "restart_service")
+                        && r.similarity >= 0.30
+                }) || route_pred.as_ref().is_some_and(|p| {
+                    matches!(p.predicted, ToolRouteClass::InspectHost | ToolRouteClass::InspectService)
+                        && p.confidence >= 0.45
+                }));
 
             let mut rounds: Vec<ToolRoundFeedback> = Vec::new();
             let mut executed_tool_names: Vec<String> = Vec::new();
@@ -1441,8 +1582,8 @@ impl JarvisAppState {
                 );
             }
 
-            // 神经工具路由网高置信度只读预取：在调大模型之前先完成只读体检/日志/笔记查询，省掉一轮 LLM 往返！
-            let prefetch_tool: Option<(String, Value)> = if self.llm_cfg.is_live_enabled() {
+            // 神经工具路由网高置信度只读预取：仅在允许工具调用（主人通道）时预取只读体检/日志/笔记查询，省掉一轮 LLM 往返！
+            let prefetch_tool: Option<(String, Value)> = if allow_tools && self.llm_cfg.is_live_enabled() {
                 if let Some(ref pred) = route_pred
                     && pred.allow_speculative_prefetch
                     && let Some(ref tool_name) = pred.tool_name
@@ -1890,6 +2031,34 @@ impl JarvisAppState {
                 };
             }
 
+            // 若客户端在思考期间主动调用了 `/rooms/{id}/cancel`，静默放弃本轮提交并清除输入态。
+            let cancelled_mid_thought = {
+                let guard = self.inner.lock().await;
+                guard
+                    .room_cancel_seq
+                    .get(&room_id_str)
+                    .copied()
+                    .unwrap_or(0)
+                    != cancel_seq_before
+            };
+            if cancelled_mid_thought {
+                self.emit_sse_rich(
+                    SseEventPayload {
+                        kind: "typing_stop".into(),
+                        room_id: room_id_str.clone(),
+                        sender_name: "芸汐".into(),
+                        layer: "Layer2Deliberation".into(),
+                        signal_kind: "cancelled".into(),
+                        text: String::new(),
+                        at_ms: now_epoch_ms().max(now_ms),
+                    },
+                    Some(live_mood_label.clone()),
+                    Some(live_status_note.clone()),
+                    Some(false),
+                );
+                continue;
+            }
+
             let commit_now = now_epoch_ms().max(now_ms);
             let (committed, stale_dropped) = {
                 let mut guard = self.inner.lock().await;
@@ -1936,21 +2105,57 @@ impl JarvisAppState {
                     text: format!("{}｜{}", plan.rationale, crowd_sum),
                     at_ms: commit_now,
                 });
+                if dropped
+                    || res
+                        .as_ref()
+                        .is_none_or(|e| matches!(e.outcome.accepted_external, ExternalAction::Silent))
+                {
+                    let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(commit_now);
+                    self.emit_sse_rich(
+                        SseEventPayload {
+                            kind: "typing_stop".into(),
+                            room_id: room_id_str.clone(),
+                            sender_name: "芸汐".into(),
+                            layer: "Layer2Deliberation".into(),
+                            signal_kind: if dropped { "stale_dropped" } else { "silent" }.into(),
+                            text: String::new(),
+                            at_ms: commit_now,
+                        },
+                        Some(m_label),
+                        Some(m_note),
+                        Some(false),
+                    );
+                }
                 (res, dropped)
             };
             if let Some(entry) = committed {
+                let mut clean_room_extras: Vec<String> = Vec::new();
                 if !stale_dropped
                     && matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
                 {
                     for b in plan.extra_bubbles {
                         let clean = yunxi_runtime::continuous::strip_markdown_scaffolding(&b);
-                        if !clean.is_empty() {
+                        let (clean_stage, _) =
+                            yunxi_runtime::continuous::strip_roleplay_stage_directions(&clean);
+                        let final_b = clean_stage.trim().to_string();
+                        if !final_b.is_empty() {
+                            clean_room_extras.push(final_b.clone());
                             extra_bubbles_to_emit.push((
                                 room_id_str.clone(),
-                                clean,
-                                commit_now + 350,
+                                final_b,
+                                cancel_seq_before,
                             ));
                         }
+                    }
+                }
+                {
+                    let mut guard = self.inner.lock().await;
+                    if clean_room_extras.is_empty() {
+                        guard.last_extra_bubbles.remove(&room_id_str);
+                    } else {
+                        guard
+                            .last_extra_bubbles
+                            .insert(room_id_str.clone(), clean_room_extras);
                     }
                 }
                 all_entries.push(entry);
@@ -1959,10 +2164,13 @@ impl JarvisAppState {
 
         if !all_entries.is_empty() || !extra_bubbles_to_emit.is_empty() {
             let mut guard = self.inner.lock().await;
+            let eval_mood_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+            let (mood_label, status_note, _, _, _) = guard.live_mood_snapshot(eval_mood_ms);
             for entry in &all_entries {
                 let rid = entry.space_id.0.clone();
                 let layer = format!("{:?}", entry.decision_layer);
                 let is_proactive = matches!(entry.trigger, TriggerReason::GoalDue(_));
+                let has_more_for_room = extra_bubbles_to_emit.iter().any(|(r, _, _)| r == &rid);
                 match &entry.outcome.accepted_external {
                     ExternalAction::Say { text, .. } => {
                         guard.record_room_message(ChatRecord {
@@ -1974,19 +2182,24 @@ impl JarvisAppState {
                             text: text.clone(),
                             attachments: Vec::new(),
                         });
-                        self.emit_sse(&SseEventPayload {
-                            kind: "reply".into(),
-                            room_id: rid,
-                            sender_name: "芸汐".into(),
-                            layer,
-                            signal_kind: if is_proactive {
-                                "proactive".into()
-                            } else {
-                                String::new()
+                        self.emit_sse_rich(
+                            SseEventPayload {
+                                kind: "reply".into(),
+                                room_id: rid,
+                                sender_name: "芸汐".into(),
+                                layer,
+                                signal_kind: if is_proactive {
+                                    "proactive".into()
+                                } else {
+                                    String::new()
+                                },
+                                text: text.clone(),
+                                at_ms: entry.at_ms,
                             },
-                            text: text.clone(),
-                            at_ms: entry.at_ms,
-                        });
+                            Some(mood_label.clone()),
+                            Some(status_note.clone()),
+                            Some(has_more_for_room),
+                        );
                     }
                     ExternalAction::React { detail, .. } => {
                         let react_text = format!("[轻点表情 {detail}]");
@@ -1999,15 +2212,20 @@ impl JarvisAppState {
                             text: react_text.clone(),
                             attachments: Vec::new(),
                         });
-                        self.emit_sse(&SseEventPayload {
-                            kind: "react".into(),
-                            room_id: rid,
-                            sender_name: "芸汐".into(),
-                            layer,
-                            signal_kind: detail.clone(),
-                            text: react_text,
-                            at_ms: entry.at_ms,
-                        });
+                        self.emit_sse_rich(
+                            SseEventPayload {
+                                kind: "react".into(),
+                                room_id: rid,
+                                sender_name: "芸汐".into(),
+                                layer,
+                                signal_kind: detail.clone(),
+                                text: react_text,
+                                at_ms: entry.at_ms,
+                            },
+                            Some(mood_label.clone()),
+                            Some(status_note.clone()),
+                            Some(false),
+                        );
                     }
                     _ => {}
                 }
@@ -2015,31 +2233,68 @@ impl JarvisAppState {
             if !extra_bubbles_to_emit.is_empty() {
                 let bubble_state = self.clone();
                 tokio::spawn(async move {
-                    for (rid, bubble, _) in extra_bubbles_to_emit {
+                    let total = extra_bubbles_to_emit.len();
+                    for (idx, (rid, bubble, expected_cancel_seq)) in
+                        extra_bubbles_to_emit.iter().enumerate()
+                    {
                         let delay_ms = (450 + bubble.chars().count() as u64 * 35).min(1_800);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         let emit_ms = now_epoch_ms();
-                        {
+                        let (cancelled, m_label, m_note) = {
                             let mut guard = bubble_state.inner.lock().await;
-                            guard.record_room_message(ChatRecord {
-                                at_ms: emit_ms,
-                                room_id: rid.clone(),
-                                role: "yunxi".into(),
-                                sender_name: "芸汐".into(),
-                                layer: Some("Layer2Deliberation".into()),
-                                text: bubble.clone(),
-                                attachments: Vec::new(),
-                            });
+                            let cur_seq = guard.room_cancel_seq.get(rid).copied().unwrap_or(0);
+                            let (ml, mn, _, _, _) = guard.live_mood_snapshot(emit_ms);
+                            if cur_seq != *expected_cancel_seq {
+                                (true, ml, mn)
+                            } else {
+                                guard.record_room_message(ChatRecord {
+                                    at_ms: emit_ms,
+                                    room_id: rid.clone(),
+                                    role: "yunxi".into(),
+                                    sender_name: "芸汐".into(),
+                                    layer: Some("Layer2Deliberation".into()),
+                                    text: bubble.clone(),
+                                    attachments: Vec::new(),
+                                });
+                                (false, ml, mn)
+                            }
+                        };
+                        if cancelled {
+                            bubble_state.emit_sse_rich(
+                                SseEventPayload {
+                                    kind: "typing_stop".into(),
+                                    room_id: rid.clone(),
+                                    sender_name: "芸汐".into(),
+                                    layer: "Layer2Deliberation".into(),
+                                    signal_kind: "cancelled".into(),
+                                    text: String::new(),
+                                    at_ms: emit_ms,
+                                },
+                                Some(m_label),
+                                Some(m_note),
+                                Some(false),
+                            );
+                            continue;
                         }
-                        bubble_state.emit_sse(&SseEventPayload {
-                            kind: "reply".into(),
-                            room_id: rid,
-                            sender_name: "芸汐".into(),
-                            layer: "Layer2Deliberation".into(),
-                            signal_kind: "bubble".into(),
-                            text: bubble,
-                            at_ms: emit_ms,
-                        });
+                        let has_more_after = extra_bubbles_to_emit
+                            .iter()
+                            .skip(idx + 1)
+                            .any(|(r, _, _)| r == rid);
+                        let _ = total;
+                        bubble_state.emit_sse_rich(
+                            SseEventPayload {
+                                kind: "reply".into(),
+                                room_id: rid.clone(),
+                                sender_name: "芸汐".into(),
+                                layer: "Layer2Deliberation".into(),
+                                signal_kind: "bubble".into(),
+                                text: bubble.clone(),
+                                at_ms: emit_ms,
+                            },
+                            Some(m_label),
+                            Some(m_note),
+                            Some(has_more_after),
+                        );
                     }
                 });
             }
@@ -2187,24 +2442,34 @@ impl JarvisAppState {
             Vec::new()
         };
 
-        let (reply, reaction, atmosphere, last_brain) = {
-            let guard = self.inner.lock().await;
+        let (reply, bubbles, reaction, atmosphere, last_brain, mood_label, status_note) = {
+            let mut guard = self.inner.lock().await;
             let eval_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
             let atmo = guard.room_atmosphere(&inbound.room_id, eval_ms);
             let brain = guard.brain_log.back().cloned();
+            let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(eval_ms);
             let reply = entries
                 .iter()
                 .find_map(|e| match &e.outcome.accepted_external {
                     ExternalAction::Say { text, .. } => Some(text.clone()),
                     _ => None,
                 });
+            let extras = guard
+                .last_extra_bubbles
+                .remove(&inbound.room_id)
+                .unwrap_or_default();
+            let mut bubbles = Vec::new();
+            if let Some(ref first) = reply {
+                bubbles.push(first.clone());
+                bubbles.extend(extras);
+            }
             let react = entries
                 .iter()
                 .find_map(|e| match &e.outcome.accepted_external {
                     ExternalAction::React { detail, .. } => Some(detail.clone()),
                     _ => None,
                 });
-            (reply, react, atmo, brain)
+            (reply, bubbles, react, atmo, brain, m_label, m_note)
         };
 
         json!({
@@ -2212,8 +2477,11 @@ impl JarvisAppState {
             "queued": settle_advance_ms == 0,
             "room_id": inbound.room_id,
             "reply": reply,
+            "bubbles": bubbles,
             "reaction": reaction,
             "stayed_silent": reply.is_none() && reaction.is_none(),
+            "mood_label": mood_label,
+            "status_note": status_note,
             "atmosphere": atmosphere,
             "brain_decision": last_brain,
         })
@@ -2366,6 +2634,7 @@ pub fn build_router(state: JarvisAppState) -> Router {
     Router::new()
         .route("/", get(index_page))
         .route("/api/jarvis/status", get(api_status))
+        .route("/api/jarvis/companion/status", get(api_companion_status))
         .route("/api/jarvis/events", get(api_events))
         .route("/api/jarvis/chat", post(api_chat))
         .route(
@@ -2375,6 +2644,14 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route(
             "/api/jarvis/rooms/{room_id}/messages",
             post(api_room_message),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/typing",
+            post(api_room_typing),
+        )
+        .route(
+            "/api/jarvis/rooms/{room_id}/cancel",
+            post(api_room_cancel),
         )
         .route(
             "/api/jarvis/rooms/{room_id}/simulate-crowd",
@@ -2672,7 +2949,7 @@ async fn api_status(
     verify_auth(&headers, q.token.as_deref(), &state.auth_token)?;
     let guard = state.inner.lock().await;
     let now_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
-    let energy = guard.agent.self_state.energy_at(now_ms);
+    let (mood_label, status_note, energy, valence, arousal) = guard.live_mood_snapshot(now_ms);
     let mood = guard.agent.self_state.mood.dominant_mood(energy, now_ms);
     let urls: Vec<&UrlWatchStatus> = guard.url_statuses.values().collect();
     let jepa_w = guard.agent.habit_policy.model.weights();
@@ -2692,7 +2969,11 @@ async fn api_status(
         "brain_log": guard.brain_log,
         "self_state": {
             "mood": format!("{mood:?}"),
+            "mood_label": mood_label,
+            "status_note": status_note,
             "energy": energy,
+            "valence": valence,
+            "arousal": arousal,
             "working_notes": guard.agent.self_state.notes.len(),
             "episodes": guard.agent.self_state.episodes.len(),
         },
@@ -2795,13 +3076,111 @@ async fn api_create_room(
     Ok(Json(json!({ "ok": true, "room_id": room_id })))
 }
 
+/// 轻量只读伴侣状态接口：供外部应用（如云深 App）低延迟同步芸汐的真实神经情绪与精力，无需拉取完整历史。
+async fn api_companion_status(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, q.token.as_deref(), &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    let now_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+    let (mood_label, status_note, energy, valence, arousal) = guard.live_mood_snapshot(now_ms);
+    Ok(Json(json!({
+        "ok": true,
+        "live": state.llm_cfg.is_live_enabled(),
+        "mood_label": mood_label,
+        "status_note": status_note,
+        "energy": energy,
+        "valence": valence,
+        "arousal": arousal,
+        "total_neural_networks": 19,
+    })))
+}
+
+/// 通知芸汐对方正在打字：若当前房间有待结算的连发防抖窗口，平滑续延一小段（最多 2.8 秒），避免在对方话没打完时插嘴。
+async fn api_room_typing(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let extended = {
+        let mut guard = state.inner.lock().await;
+        let eval_now = now_epoch_ms() + guard.sim_clock_offset_ms;
+        let sid = SpaceId(room_id);
+        if let Some(st) = guard.agent.spaces.get_mut(&sid)
+            && let Some(due) = st.pending_due_at_ms
+            && due > eval_now - 300
+        {
+            let target = eval_now + 2_600;
+            if target > due {
+                st.pending_due_at_ms = Some(target);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    Ok(Json(json!({ "ok": true, "extended": extended })))
+}
+
+/// 主动中止该房间未结算的思考与尚未发完的追加气泡，并广播 `typing_stop`。
+async fn api_room_cancel(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    AxumPath(room_id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let (now_ms, seq, m_label, m_note) = {
+        let mut guard = state.inner.lock().await;
+        let now_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+        let seq = guard
+            .room_cancel_seq
+            .entry(room_id.clone())
+            .and_modify(|v| *v = v.wrapping_add(1).max(1))
+            .or_insert(1);
+        let seq_val = *seq;
+        let sid = SpaceId(room_id.clone());
+        if let Some(st) = guard.agent.spaces.get_mut(&sid) {
+            st.pending_due_at_ms = None;
+            st.pending_trigger = None;
+        }
+        guard.last_extra_bubbles.remove(&room_id);
+        let (ml, mn, _, _, _) = guard.live_mood_snapshot(now_ms);
+        (now_ms, seq_val, ml, mn)
+    };
+    state.emit_sse_rich(
+        SseEventPayload {
+            kind: "typing_stop".into(),
+            room_id,
+            sender_name: "芸汐".into(),
+            layer: "System".into(),
+            signal_kind: "cancelled".into(),
+            text: String::new(),
+            at_ms: now_ms,
+        },
+        Some(m_label),
+        Some(m_note),
+        Some(false),
+    );
+    Ok(Json(json!({ "ok": true, "cancel_seq": seq })))
+}
+
 #[derive(Deserialize)]
 struct RoomMessageRequest {
     sender_name: String,
+    sender_id: Option<String>,
     role: Option<String>,
     #[serde(default)]
     text: String,
     mentioned_self: Option<bool>,
+    /// 显式声明房间是否为群聊（不传时：已有房间沿用原配置，`space:jarvis:console` 默认私聊，其余默认群聊）。
+    is_group: Option<bool>,
+    room_title: Option<String>,
+    platform: Option<String>,
     /// 是否立即推进防抖窗口观察芸汐反应（默认 true，多条快速输入时可设为 false 攒窗）。
     settle: Option<bool>,
     /// 可选图片 base64（支持 `data:image/...;base64,...` 或裸 base64），实现聊天直接发图/粘图。
@@ -2913,13 +3292,33 @@ async fn api_room_message(
 
     let (is_group, member_count, title, mentioned) = {
         let guard = state.inner.lock().await;
-        let m_self = req
-            .mentioned_self
-            .unwrap_or_else(|| guard.persona.is_direct_address(&text) || has_image);
+        let is_console_dm = room_id == CONSOLE_SPACE_ID;
+        let m_self = req.mentioned_self.unwrap_or_else(|| {
+            is_console_dm
+                || req.is_group == Some(false)
+                || guard.persona.is_direct_address(&text)
+                || has_image
+        });
         if let Some(m) = guard.rooms.get(&room_id) {
             (m.is_group, m.member_count, m.title.clone(), m_self)
+        } else if is_console_dm || req.is_group == Some(false) {
+            let t = req
+                .room_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if is_console_dm { "主人私聊" } else { room_id.as_str() })
+                .to_string();
+            (false, 2, t, true)
         } else {
-            (true, 24, room_id.clone(), m_self)
+            let t = req
+                .room_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(room_id.as_str())
+                .to_string();
+            (true, 24, t, m_self)
         }
     };
     let is_dangling_pause = yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&text)
@@ -2934,14 +3333,28 @@ async fn api_room_message(
     } else {
         0
     };
+    let platform_tag = req
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("web")
+        .to_string();
+    let sender_id = req
+        .sender_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{platform_tag}:{sender_name}"));
     let inbound = NormalizedInbound {
-        platform_tag: "web".into(),
+        platform_tag,
         platform_kind: PlatformKind::Workshop,
         room_id,
         room_title: title,
         is_group,
         member_count,
-        sender_id: format!("web:{sender_name}"),
+        sender_id,
         sender_name,
         sender_role: role,
         text,
@@ -5273,6 +5686,148 @@ mod tests {
         assert_eq!(cam3["triggered"], true);
         assert!(cam3["features"]["motion_score"].as_f64().unwrap() > 0.40);
         assert!(cam3["media_url"].as_str().unwrap().starts_with("/api/jarvis/media/cam-"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_yunshen_app_bridge_isolation_typing_and_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "yunxi_jarvis_app_bridge_test_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let token = "app-bridge-secret-token";
+        let cfg = JarvisConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            state_dir: dir.clone(),
+            config_dir: None,
+            poll_interval_secs: 60,
+            watch_urls: vec![],
+            watch_services: vec![],
+            explicit_token: Some(token.into()),
+        };
+        let state = JarvisAppState::initialize(&cfg).expect("init jarvis");
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. 伴侣实时情绪接口返回 19 网络状态与自然心境
+        let comp: Value = client
+            .get(format!("{base}/api/jarvis/companion/status"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(comp["ok"], true);
+        assert_eq!(comp["total_neural_networks"], 19);
+        assert!(!comp["mood_label"].as_str().unwrap_or("").is_empty());
+
+        // 2. 普通 App 用户私聊房：is_group=false 必须建为私聊而非 24 人群，且严禁执行宿主机工具
+        let dm_room = "room:yunshen-app:dm-42";
+        let res: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/messages"))
+            .bearer_auth(token)
+            .json(&json!({
+                "sender_id": "yunshen-app:42",
+                "sender_name": "云深路人",
+                "role": "familiar",
+                "is_group": false,
+                "room_title": "云深App·云深路人",
+                "platform": "yunshen-app",
+                "text": "晚上好呀，今天有点累",
+                "settle": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert!(res["reply"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(!res["bubbles"].as_array().unwrap().is_empty());
+        {
+            let guard = state.inner.lock().await;
+            let meta = guard.rooms.get(dm_room).expect("dm room registered");
+            assert!(!meta.is_group, "App DM 房必须是私聊");
+            assert_eq!(meta.member_count, 2);
+            assert!(guard.tool_log.is_empty(), "非主人 App 用户绝不能触发宿主机工具");
+        }
+
+        // 3. 异步连发入队 + typing 续延 + cancel 主动中止
+        let queued: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/messages"))
+            .bearer_auth(token)
+            .json(&json!({
+                "sender_id": "yunshen-app:42",
+                "sender_name": "云深路人",
+                "role": "familiar",
+                "is_group": false,
+                "text": "对了",
+                "settle": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(queued["queued"], true);
+        let due_before = {
+            let guard = state.inner.lock().await;
+            guard
+                .agent
+                .spaces
+                .get(&SpaceId(dm_room.into()))
+                .and_then(|s| s.pending_due_at_ms)
+        };
+        assert!(due_before.is_some());
+
+        let typ: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/typing"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(typ["ok"], true);
+
+        let cancel: Value = client
+            .post(format!("{base}/api/jarvis/rooms/{dm_room}/cancel"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cancel["ok"], true);
+        assert!(cancel["cancel_seq"].as_u64().unwrap_or(0) >= 1);
+        {
+            let guard = state.inner.lock().await;
+            assert!(
+                guard
+                    .agent
+                    .spaces
+                    .get(&SpaceId(dm_room.into()))
+                    .and_then(|s| s.pending_due_at_ms)
+                    .is_none(),
+                "cancel 后 pending_due_at_ms 必须立即清空"
+            );
+        }
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
