@@ -16,19 +16,26 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
+use super::attention_core::{
+    ATTN_D_MODEL, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads, TransformerEncoderBlock,
+    continuous_time_encoding,
+};
 use super::hopfield_memory::text_to_semantic_16;
 
 pub const TURN_EOU_IN_DIM: usize = 24;
 pub const TURN_EOU_HIDDEN: usize = 36;
 pub const TURN_EOU_OUT_DIM: usize = 2;
-pub const TURN_EOU_PARAM_COUNT: usize = TURN_EOU_IN_DIM * TURN_EOU_HIDDEN
+pub const TURN_EOU_MLP_PARAM_COUNT: usize = TURN_EOU_IN_DIM * TURN_EOU_HIDDEN
     + TURN_EOU_HIDDEN
     + TURN_EOU_HIDDEN * TURN_EOU_OUT_DIM
     + TURN_EOU_OUT_DIM;
+pub const TURN_EOU_PARAM_COUNT: usize = TURN_EOU_MLP_PARAM_COUNT + TRANSFORMER_BLOCK_PARAM_COUNT;
+pub const TURN_EOU_SCHEMA_VERSION: u32 = 2;
 
 pub const MIN_WAIT_MS: f64 = 380.0;
 pub const MAX_WAIT_MS: f64 = 3_200.0;
 const BURST_CONTINUATION_WINDOW_MS: i64 = 4_800;
+const MAX_BURST_CHUNKS: usize = 8;
 const MAX_REPLAY_SAMPLES: usize = 512;
 const MAX_SPEAKER_PROFILES: usize = 256;
 
@@ -46,7 +53,7 @@ pub struct PendingTurnPrediction {
     pub predicted_wait_ms: u64,
 }
 
-/// 每个发言人的个性化打字节奏在线画像（EMA，自动适应极速连发与慢速手机打字）。
+/// 每个发言人的个性化打字节奏在线画像（EMA + 有序连发碎句轨迹，供因果自注意力 Transformer 逐片回看）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpeakerRhythmProfile {
     pub burst_gap_ema_ms: f64,
@@ -55,6 +62,8 @@ pub struct SpeakerRhythmProfile {
     pub observations: u64,
     #[serde(default)]
     pub pending: Option<PendingTurnPrediction>,
+    #[serde(default)]
+    pub burst_chunks: VecDeque<(String, i64)>,
 }
 
 impl Default for SpeakerRhythmProfile {
@@ -65,6 +74,7 @@ impl Default for SpeakerRhythmProfile {
             last_msg_at_ms: 0,
             observations: 0,
             pending: None,
+            burst_chunks: VecDeque::new(),
         }
     }
 }
@@ -162,9 +172,48 @@ pub fn extract_turn_eou_features(
     x
 }
 
-/// 974 参数纯 Rust 语义话轮完结预测网（24 → 36 tanh → 2 sigmoid）。
+/// 把有序连发碎句序列 `[(chunk_text, at_ms)]` 编码为带连续 Δt 正弦时间编码的 16 维序列张量。
+pub fn encode_burst_sequence_tokens(chunks: &[(String, i64)]) -> Vec<[f64; ATTN_D_MODEL]> {
+    if chunks.is_empty() {
+        return vec![[0.0_f64; ATTN_D_MODEL]];
+    }
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, (txt, ts))| {
+            let sem = text_to_semantic_16(txt.trim());
+            let dt_sec = if i == 0 {
+                0.0
+            } else {
+                ((*ts - chunks[i - 1].1).max(0) as f64) / 1_000.0
+            };
+            let te = continuous_time_encoding(dt_sec);
+            let mut v = [0.0_f64; ATTN_D_MODEL];
+            for d in 0..ATTN_D_MODEL {
+                v[d] = f64::from(sem[d]) + 0.25 * te[d];
+            }
+            v
+        })
+        .collect()
+}
+
+fn blend_causal_burst_feat(
+    base: &[f64; TURN_EOU_IN_DIM],
+    h_causal: &[f64; ATTN_D_MODEL],
+) -> [f64; TURN_EOU_IN_DIM] {
+    let mut out = *base;
+    for d in 0..ATTN_D_MODEL {
+        out[d] = 0.25 * h_causal[d] + 0.75 * base[d];
+    }
+    out
+}
+
+/// 3,150 参数纯 Rust 因果碎句 Transformer + 语义话轮完结预测网
+///（4 头 Masked Multi-Head Self-Attention + Δt 正弦编码 2,176 参数 + 24 → 36 tanh → 2 sigmoid 974 参数）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NeuralTurnCompletionNet {
+    #[serde(default)]
+    pub burst_transformer: TransformerEncoderBlock,
     pub w1: Vec<f64>,
     pub b1: Vec<f64>,
     pub w2: Vec<f64>,
@@ -175,6 +224,8 @@ pub struct NeuralTurnCompletionNet {
     /// 记录引导训练时是否已加载静态多语言词向量，避免词向量切换导致语义空间错位。
     #[serde(default)]
     pub bootstrapped_with_static_embed: bool,
+    #[serde(default)]
+    pub schema_version: u32,
     #[serde(default)]
     pub speaker_profiles: BTreeMap<String, SpeakerRhythmProfile>,
     #[serde(default)]
@@ -201,6 +252,7 @@ impl NeuralTurnCompletionNet {
             .collect();
         let b2 = vec![0.0; TURN_EOU_OUT_DIM];
         Self {
+            burst_transformer: TransformerEncoderBlock::init_seeded(seed.wrapping_add(59)),
             w1,
             b1,
             w2,
@@ -209,13 +261,18 @@ impl NeuralTurnCompletionNet {
             total_predictions: 0,
             total_online_updates: 0,
             bootstrapped_with_static_embed: false,
+            schema_version: TURN_EOU_SCHEMA_VERSION,
             speaker_profiles: BTreeMap::new(),
             replay_buffer: VecDeque::new(),
         }
     }
 
     pub fn param_count(&self) -> usize {
-        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+        self.burst_transformer.param_count()
+            + self.w1.len()
+            + self.b1.len()
+            + self.w2.len()
+            + self.b2.len()
     }
 
     /// 用当前全局词向量（如已挂载的 `potion-multilingual-128M`）做冷启动语义话轮完结预训练。
@@ -225,17 +282,62 @@ impl NeuralTurnCompletionNet {
         net
     }
 
-    /// 在静态多语言词向量加载后对齐语义空间（保留已采集的说话人节奏画像与真实样本）。
+    /// 在静态多语言词向量加载后对齐语义空间（联合端到端训练因果碎句 Transformer + 下游预测头，保留说话人画像）。
     pub fn rebootstrap_with_current_embedder(&mut self) {
         let fresh = Self::init_seeded(2026_1219);
+        self.burst_transformer = fresh.burst_transformer;
         self.w1 = fresh.w1;
         self.b1 = fresh.b1;
         self.w2 = fresh.w2;
         self.b2 = fresh.b2;
 
-        let dataset = synthetic_bootstrap_samples();
-        for epoch in 0..80 {
-            let lr = 0.08 * (1.0 - (epoch as f64) / 110.0);
+        let trajectories = synthetic_bootstrap_trajectories();
+        // Phase 1: 端到端联合反向传播训练 Causal Burst Transformer + 预测头（18 轮）
+        for epoch in 0..18 {
+            let lr_tf = 0.016 * (1.0 - (epoch as f64) / 26.0);
+            let lr_head = 0.08 * (1.0 - (epoch as f64) / 26.0);
+            let mut tf_grads = TransformerBlockGrads::zeros();
+            let mut acc = 0usize;
+            for (toks, base_feat, yc, yw) in &trajectories {
+                let cache = self
+                    .burst_transformer
+                    .forward_with_cache(toks, true, true, true);
+                let feat = blend_causal_burst_feat(base_feat, &cache.pooled);
+                let (_, dx16) = self.train_step_and_dx16(&feat, *yc, *yw, lr_head);
+                let mut dz = [0.0_f64; ATTN_D_MODEL];
+                for d in 0..ATTN_D_MODEL {
+                    dz[d] = 0.25 * dx16[d];
+                }
+                self.burst_transformer
+                    .backward_from_pooled_grad(&cache, &dz, &mut tf_grads);
+                acc += 1;
+                if acc >= 8 {
+                    self.burst_transformer.apply_grads(&tf_grads, lr_tf, 2e-4);
+                    tf_grads = TransformerBlockGrads::zeros();
+                    acc = 0;
+                }
+            }
+            if acc > 0 {
+                self.burst_transformer.apply_grads(&tf_grads, lr_tf, 2e-4);
+            }
+        }
+
+        // Phase 2: 缓存因果 Transformer 末态表示，精调预测头（65 轮）
+        let dataset: Vec<TurnCompletionSample> = trajectories
+            .iter()
+            .map(|(toks, base_feat, yc, yw)| {
+                let h = self
+                    .burst_transformer
+                    .encode_pooled(toks, true, true, true);
+                TurnCompletionSample {
+                    feat: blend_causal_burst_feat(base_feat, &h),
+                    y_complete: *yc,
+                    y_wait_norm: *yw,
+                }
+            })
+            .collect();
+        for epoch in 0..65 {
+            let lr = 0.08 * (1.0 - (epoch as f64) / 95.0);
             for sample in &dataset {
                 let _ = self.train_step(&sample.feat, sample.y_complete, sample.y_wait_norm, lr);
             }
@@ -250,6 +352,7 @@ impl NeuralTurnCompletionNet {
         self.model_version = self.model_version.max(1);
         self.bootstrapped_with_static_embed =
             super::semantic_embed::semantic_engine_status().backend == "static_model2vec_mmap";
+        self.schema_version = TURN_EOU_SCHEMA_VERSION;
     }
 
     pub fn forward(&self, x: &[f64; TURN_EOU_IN_DIM]) -> (f64, f64) {
@@ -368,6 +471,79 @@ impl NeuralTurnCompletionNet {
         loss
     }
 
+    fn train_step_and_dx16(
+        &mut self,
+        x: &[f64; TURN_EOU_IN_DIM],
+        y_complete: f64,
+        y_wait_norm: f64,
+        lr: f64,
+    ) -> (f64, [f64; ATTN_D_MODEL]) {
+        let mut h = [0.0_f64; TURN_EOU_HIDDEN];
+        for (j, hj) in h.iter_mut().enumerate() {
+            let mut sum = self.b1[j];
+            let base = j * TURN_EOU_IN_DIM;
+            for (i, &xi) in x.iter().enumerate() {
+                sum += self.w1[base + i] * xi;
+            }
+            *hj = sum.tanh();
+        }
+        let mut a2 = [0.0_f64; TURN_EOU_OUT_DIM];
+        for (k, ak) in a2.iter_mut().enumerate() {
+            let mut sum = self.b2[k];
+            let base = k * TURN_EOU_HIDDEN;
+            for (j, &hj) in h.iter().enumerate() {
+                sum += self.w2[base + j] * hj;
+            }
+            *ak = sigmoid(sum);
+        }
+        let yc = y_complete.clamp(0.0, 1.0);
+        let yw = y_wait_norm.clamp(0.0, 1.0);
+        let p = a2[0].clamp(1e-7, 1.0 - 1e-7);
+        let w = a2[1];
+        let loss = -(yc * p.ln() + (1.0 - yc) * (1.0 - p).ln()) + 0.4 * (w - yw) * (w - yw);
+        let dz2 = [a2[0] - yc, 0.8 * (w - yw) * w * (1.0 - w)];
+
+        let mut gw2 = vec![0.0; self.w2.len()];
+        let mut gb2 = vec![0.0; self.b2.len()];
+        let mut dh = [0.0_f64; TURN_EOU_HIDDEN];
+        for k in 0..TURN_EOU_OUT_DIM {
+            gb2[k] = dz2[k];
+            let base = k * TURN_EOU_HIDDEN;
+            for j in 0..TURN_EOU_HIDDEN {
+                gw2[base + j] = dz2[k] * h[j];
+                dh[j] += dz2[k] * self.w2[base + j];
+            }
+        }
+        let mut gw1 = vec![0.0; self.w1.len()];
+        let mut gb1 = vec![0.0; self.b1.len()];
+        let mut dx16 = [0.0_f64; ATTN_D_MODEL];
+        for j in 0..TURN_EOU_HIDDEN {
+            let dz1 = dh[j] * (1.0 - h[j] * h[j]);
+            gb1[j] = dz1;
+            let base = j * TURN_EOU_IN_DIM;
+            for (i, &xi) in x.iter().enumerate() {
+                gw1[base + i] = dz1 * xi;
+                if i < ATTN_D_MODEL {
+                    dx16[i] += dz1 * self.w1[base + i];
+                }
+            }
+        }
+        let wd = 1e-4;
+        for (wi, g) in self.w1.iter_mut().zip(&gw1) {
+            *wi -= lr * (g + wd * *wi);
+        }
+        for (bi, g) in self.b1.iter_mut().zip(&gb1) {
+            *bi -= lr * g;
+        }
+        for (wi, g) in self.w2.iter_mut().zip(&gw2) {
+            *wi -= lr * (g + wd * *wi);
+        }
+        for (bi, g) in self.b2.iter_mut().zip(&gb2) {
+            *bi -= lr * g;
+        }
+        (loss, dx16)
+    }
+
     fn push_replay(&mut self, sample: TurnCompletionSample) {
         if self.replay_buffer.len() >= MAX_REPLAY_SAMPLES {
             self.replay_buffer.pop_front();
@@ -425,7 +601,13 @@ impl NeuralTurnCompletionNet {
                 }
             } else {
                 prof.pending = None;
+                prof.burst_chunks.clear();
             }
+            if prof.burst_chunks.len() >= MAX_BURST_CHUNKS {
+                prof.burst_chunks.pop_front();
+            }
+            prof.burst_chunks
+                .push_back((latest_text.trim().to_string(), now_ms));
             prof.last_msg_at_ms = now_ms;
             prof.observations = prof.observations.saturating_add(1);
             (dt, interrupted, prof.clone())
@@ -439,13 +621,19 @@ impl NeuralTurnCompletionNet {
             online_updated = true;
         }
 
-        let feat = extract_turn_eou_features(
+        let base_feat = extract_turn_eou_features(
             latest_text,
             merged_text,
             inter_msg_dt_ms,
             same_speaker_streak,
             &profile_snapshot,
         );
+        let chunks_vec: Vec<(String, i64)> = profile_snapshot.burst_chunks.iter().cloned().collect();
+        let seq_toks = encode_burst_sequence_tokens(&chunks_vec);
+        let h_causal = self
+            .burst_transformer
+            .encode_pooled(&seq_toks, true, true, true);
+        let feat = blend_causal_burst_feat(&base_feat, &h_causal);
         let (p_complete, raw_wait_norm) = self.forward(&feat);
         self.total_predictions = self.total_predictions.saturating_add(1);
 
@@ -479,6 +667,7 @@ impl NeuralTurnCompletionNet {
             if was_single_bubble {
                 prof.burst_prob_ema = (0.90 * prof.burst_prob_ema + 0.10 * 0.0).clamp(0.05, 0.98);
             }
+            prof.burst_chunks.clear();
             prof.pending.take()
         });
         if let Some(prev) = pending {
@@ -495,7 +684,10 @@ impl NeuralTurnCompletionNet {
     }
 }
 
-fn synthetic_bootstrap_samples() -> Vec<TurnCompletionSample> {
+type BurstBootstrapRow = (Vec<[f64; ATTN_D_MODEL]>, [f64; TURN_EOU_IN_DIM], f64, f64);
+type BurstCaseSpec = (&'static [(&'static str, i64)], &'static str, Option<i64>);
+
+fn synthetic_bootstrap_trajectories() -> Vec<BurstBootstrapRow> {
     let default_prof = SpeakerRhythmProfile::default();
     let slow_burst_prof = SpeakerRhythmProfile {
         burst_gap_ema_ms: 1_050.0,
@@ -503,80 +695,135 @@ fn synthetic_bootstrap_samples() -> Vec<TurnCompletionSample> {
         last_msg_at_ms: 0,
         observations: 5,
         pending: None,
+        burst_chunks: VecDeque::new(),
     };
 
-    // 明显话未说完的半截语义碎句（中英双语）→ y_complete = 0.0, 较长等待
-    let incomplete_cases: &[(&str, &str, Option<i64>, usize)] = &[
-        ("你帮", "你帮", None, 1),
-        ("我看看", "你帮 我看看", Some(600), 2),
-        ("服务器", "你帮 我看看 服务器", Some(750), 3),
-        ("现在", "你帮 我看看 服务器 现在", Some(800), 4),
-        ("我想问", "我想问", None, 1),
-        ("帮我查", "帮我查", None, 1),
-        ("那个", "那个", None, 1),
-        ("等一下", "等一下", None, 1),
-        ("芸汐，等一下那个路口……", "芸汐，等一下那个路口……", None, 1),
-        ("就是", "刚才那个就是", Some(500), 2),
-        ("然后", "然后", Some(700), 2),
-        ("今天", "今天", None, 1),
-        ("刚刚", "刚刚", None, 1),
-        ("还有一件事", "还有一件事", None, 1),
-        ("我跟你说", "我跟你说", None, 1),
-        ("顺便问下", "顺便问下", Some(500), 2),
-        ("能帮我", "能帮我", None, 1),
-        ("关于那个", "关于那个", Some(600), 2),
-        ("could you", "could you", None, 1),
-        ("wait a sec", "wait a sec", None, 1),
-        ("check the", "could you check the", Some(700), 2),
+    // 明显话未说完的半截语义碎句轨迹（含多片连发序列，供因果自注意力学习主谓宾补全过程）
+    let incomplete_cases: &[BurstCaseSpec] = &[
+        (&[("你帮", 0)], "你帮", None),
+        (&[("你帮", 0), ("我看看", 600)], "你帮 我看看", Some(600)),
+        (
+            &[("你帮", 0), ("我看看", 600), ("服务器", 1_350)],
+            "你帮 我看看 服务器",
+            Some(750),
+        ),
+        (
+            &[("你帮", 0), ("我看看", 600), ("服务器", 1_350), ("现在", 2_150)],
+            "你帮 我看看 服务器 现在",
+            Some(800),
+        ),
+        (&[("我想问", 0)], "我想问", None),
+        (&[("我想问个事", 0), ("那个", 600)], "我想问个事 那个", Some(600)),
+        (&[("帮我查", 0)], "帮我查", None),
+        (&[("那个", 0)], "那个", None),
+        (&[("等一下", 0)], "等一下", None),
+        (&[("芸汐，等一下那个路口……", 0)], "芸汐，等一下那个路口……", None),
+        (&[("刚才那个", 0), ("就是", 500)], "刚才那个 就是", Some(500)),
+        (&[("我刚看到", 0), ("然后", 700)], "我刚看到 然后", Some(700)),
+        (&[("今天", 0)], "今天", None),
+        (&[("刚刚", 0)], "刚刚", None),
+        (&[("还有一件事", 0)], "还有一件事", None),
+        (&[("我跟你说", 0)], "我跟你说", None),
+        (&[("对了", 0), ("顺便问下", 500)], "对了 顺便问下", Some(500)),
+        (&[("能帮我", 0)], "能帮我", None),
+        (&[("关于那个", 0)], "关于那个", Some(600)),
+        (&[("could you", 0)], "could you", None),
+        (&[("wait a sec", 0)], "wait a sec", None),
+        (&[("could you", 0), ("check the", 700)], "could you check the", Some(700)),
     ];
 
-    // 语义完整、可直接回应的话轮（包含极短完整句如“在吗”“好的”“怎么样了”）→ y_complete = 1.0, 快速响应
-    let complete_cases: &[(&str, &str, Option<i64>, usize)] = &[
-        ("在吗", "在吗", None, 1),
-        ("在吗？", "在吗？", None, 1),
-        ("好的", "好的", None, 1),
-        ("行吧", "行吧", None, 1),
-        ("谢谢", "谢谢", None, 1),
-        ("吃啥", "吃啥", None, 1),
-        ("怎么样了", "你帮 我看看 服务器 现在 怎么样了", Some(700), 5),
-        ("怎么样了？", "你帮 我看看 服务器 现在 怎么样了？", Some(700), 5),
-        ("稳不稳", "宿主机现在稳不稳", Some(600), 3),
-        ("帮我看下服务器现在怎么样了", "帮我看下服务器现在怎么样了", None, 1),
-        ("帮我看一眼宿主机现在稳不稳？", "帮我看一眼宿主机现在稳不稳？", None, 1),
-        ("帮我记个提醒十分钟后喝水", "帮我记个提醒十分钟后喝水", None, 1),
-        ("内存占用高不高？", "刚刚想问下现在内存占用高不高？", Some(800), 2),
-        ("晚安", "晚安", None, 1),
-        ("哈哈好耶！", "哈哈好耶！", None, 1),
-        ("你平时住哪啊？", "你平时住哪啊？", None, 1),
-        ("没啥事了", "没啥事了", None, 1),
-        ("how is the server?", "how is the server?", None, 1),
-        ("looks good thanks!", "looks good thanks!", None, 1),
+    // 语义完整、可直接回应的话轮（包含单句与多片连发最终补全句）
+    let complete_cases: &[BurstCaseSpec] = &[
+        (&[("在吗", 0)], "在吗", None),
+        (&[("在吗？", 0)], "在吗？", None),
+        (&[("好的", 0)], "好的", None),
+        (&[("行吧", 0)], "行吧", None),
+        (&[("谢谢", 0)], "谢谢", None),
+        (&[("吃啥", 0)], "吃啥", None),
+        (
+            &[
+                ("你帮", 0),
+                ("我看看", 600),
+                ("服务器", 1_350),
+                ("现在", 2_150),
+                ("怎么样了", 2_850),
+            ],
+            "你帮 我看看 服务器 现在 怎么样了",
+            Some(700),
+        ),
+        (
+            &[
+                ("你帮", 0),
+                ("我看看", 600),
+                ("服务器", 1_350),
+                ("现在", 2_150),
+                ("怎么样了？", 2_850),
+            ],
+            "你帮 我看看 服务器 现在 怎么样了？",
+            Some(700),
+        ),
+        (
+            &[("我想问个事", 0), ("那个", 600), ("明天几点开会？", 1_400)],
+            "我想问个事 那个 明天几点开会？",
+            Some(800),
+        ),
+        (
+            &[("宿主机", 0), ("现在", 550), ("稳不稳", 1_150)],
+            "宿主机 现在 稳不稳",
+            Some(600),
+        ),
+        (&[("帮我看下服务器现在怎么样了", 0)], "帮我看下服务器现在怎么样了", None),
+        (&[("帮我看一眼宿主机现在稳不稳？", 0)], "帮我看一眼宿主机现在稳不稳？", None),
+        (&[("帮我记个提醒十分钟后喝水", 0)], "帮我记个提醒十分钟后喝水", None),
+        (
+            &[("刚刚想问下", 0), ("现在内存占用高不高？", 800)],
+            "刚刚想问下 现在内存占用高不高？",
+            Some(800),
+        ),
+        (&[("晚安", 0)], "晚安", None),
+        (&[("哈哈好耶！", 0)], "哈哈好耶！", None),
+        (&[("你平时住哪啊？", 0)], "你平时住哪啊？", None),
+        (&[("没啥事了", 0)], "没啥事了", None),
+        (&[("how is the server?", 0)], "how is the server?", None),
+        (&[("looks good thanks!", 0)], "looks good thanks!", None),
     ];
 
     let mut out = Vec::new();
-    for &(latest, merged, dt, streak) in incomplete_cases {
-        out.push(TurnCompletionSample {
-            feat: extract_turn_eou_features(latest, merged, dt, streak, &default_prof),
-            y_complete: 0.0,
-            y_wait_norm: wait_ms_to_norm(1_850.0),
-        });
-        out.push(TurnCompletionSample {
-            feat: extract_turn_eou_features(latest, merged, dt, streak, &slow_burst_prof),
-            y_complete: 0.0,
-            y_wait_norm: wait_ms_to_norm(2_200.0),
-        });
+    for &(chunks, merged, dt) in incomplete_cases {
+        let owned: Vec<(String, i64)> = chunks.iter().map(|&(s, t)| (s.to_string(), t)).collect();
+        let toks = encode_burst_sequence_tokens(&owned);
+        let latest = chunks.last().map(|c| c.0).unwrap_or(merged);
+        let streak = chunks.len().max(1);
+        out.push((
+            toks.clone(),
+            extract_turn_eou_features(latest, merged, dt, streak, &default_prof),
+            0.0,
+            wait_ms_to_norm(1_850.0),
+        ));
+        out.push((
+            toks,
+            extract_turn_eou_features(latest, merged, dt, streak, &slow_burst_prof),
+            0.0,
+            wait_ms_to_norm(2_200.0),
+        ));
     }
-    for &(latest, merged, dt, streak) in complete_cases {
-        out.push(TurnCompletionSample {
-            feat: extract_turn_eou_features(latest, merged, dt, streak, &default_prof),
-            y_complete: 1.0,
-            y_wait_norm: wait_ms_to_norm(480.0),
-        });
-        out.push(TurnCompletionSample {
-            feat: extract_turn_eou_features(latest, merged, dt, streak, &slow_burst_prof),
-            y_complete: 1.0,
-            y_wait_norm: wait_ms_to_norm(620.0),
-        });
+    for &(chunks, merged, dt) in complete_cases {
+        let owned: Vec<(String, i64)> = chunks.iter().map(|&(s, t)| (s.to_string(), t)).collect();
+        let toks = encode_burst_sequence_tokens(&owned);
+        let latest = chunks.last().map(|c| c.0).unwrap_or(merged);
+        let streak = chunks.len().max(1);
+        out.push((
+            toks.clone(),
+            extract_turn_eou_features(latest, merged, dt, streak, &default_prof),
+            1.0,
+            wait_ms_to_norm(480.0),
+        ));
+        out.push((
+            toks,
+            extract_turn_eou_features(latest, merged, dt, streak, &slow_burst_prof),
+            1.0,
+            wait_ms_to_norm(620.0),
+        ));
     }
     out
 }
@@ -683,5 +930,23 @@ mod tests {
             p5
         );
         assert!(net.total_online_updates >= 4);
+    }
+
+    #[test]
+    fn causal_burst_transformer_tracks_multi_chunk_trajectory() {
+        let mut net = NeuralTurnCompletionNet::default();
+        let p1 = net.observe_and_predict("u_c", "我想问个事", "我想问个事", 1, 20_000);
+        let p2 = net.observe_and_predict("u_c", "那个", "我想问个事 那个", 2, 20_600);
+        let p3 = net.observe_and_predict(
+            "u_c",
+            "明天几点开会？",
+            "我想问个事 那个 明天几点开会？",
+            3,
+            21_400,
+        );
+        assert!(
+            p1.p_complete < 0.45 && p2.p_complete < 0.45 && p3.p_complete > 0.70,
+            "expected progressive burst completion: p1={p1:?}, p2={p2:?}, p3={p3:?}"
+        );
     }
 }

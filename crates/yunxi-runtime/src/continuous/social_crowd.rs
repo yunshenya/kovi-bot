@@ -640,74 +640,113 @@ fn find_best_thread(
         return Some(idx);
     }
 
-    let mut best_idx: Option<usize> = None;
-    let mut best_score = 0.0_f64;
+    let mut active_indices: Vec<usize> = Vec::new();
+    let mut cand_keys: Vec<[f64; super::attention_core::ATTN_D_MODEL]> = Vec::new();
+
+    let is_peer_ans = !msg.is_self && looks_like_peer_answer(&msg.text) && !is_question_text(&msg.text);
+    let is_ack = !msg.is_self && is_friendly_ack(&msg.text);
 
     for (idx, th) in threads.iter().enumerate() {
         let dt = msg.at_ms.saturating_sub(th.last_at_ms);
         if dt > THREAD_WINDOW_MS {
             continue;
         }
-        let mut score = 0.0;
+        let mut key = [0.0_f64; super::attention_core::ATTN_D_MODEL];
+        let time_decay = (1.0 - (dt as f64 / (THREAD_WINDOW_MS as f64 * 2.0))).clamp(0.55, 1.0);
+        for (dst, &src) in key.iter_mut().zip(&th.centroid_16).take(12) {
+            *dst = f64::from(src) * time_decay;
+        }
+        // dim 12: 问答闭环槽（历史有开放提问 + 非提问者回答 + 25 秒内）
+        let qa_match = th.has_question
+            && !th.answered_by_peer
+            && is_peer_ans
+            && th.question_asker.as_deref() != Some(msg.speaker_id.as_str())
+            && dt <= 25_000;
+        key[12] = if qa_match { 1.0 } else { 0.0 };
 
-        // 显式点名线程中某位参与者（@昵称 或提到昵称）
-        for name in &th.participant_names {
-            if name.chars().count() >= 2 && msg.text.contains(name.as_str()) {
-                score += 3.0;
-            }
-        }
-        // 引用/直呼芸汐，优先归入包含芸汐的线程
-        if (msg.mentioned_self || msg.quoted_self) && th.involves_self {
-            score += 2.5;
-        }
-        // 话题词/中文双字重叠
+        // dim 13: 显式点名线程成员 或 互聊老成员延续
+        let named_member = th
+            .participant_names
+            .iter()
+            .any(|name| name.chars().count() >= 2 && msg.text.contains(name.as_str()));
+        let same_dyadic_member = th.participants.contains(&msg.speaker_id) && dt <= DYADIC_WINDOW_MS;
+        key[13] = if named_member {
+            1.2
+        } else if same_dyadic_member {
+            0.95
+        } else {
+            0.0
+        };
+
+        // dim 14: 涉及芸汐的线程对齐
+        key[14] = if th.involves_self { 1.0 } else { 0.0 };
+
+        // dim 15: 话题语义相似度 + 词面重叠 + 短时友好接茬亲和力
+        let mut lex_affinity = 0.0;
         if !msg_grams.is_empty() && !th.grams.is_empty() {
             let overlap = msg_grams.intersection(&th.grams).count() as f64;
             if overlap > 0.0 {
                 let jaccard = overlap / (msg_grams.len().min(th.grams.len()) as f64);
-                score += 2.0 * jaccard + 0.55 * overlap.min(4.0);
+                lex_affinity = (0.75 * jaccard + 0.25 * overlap.min(3.0)).clamp(0.0, 1.15);
             }
         }
-        // 神经多语言语义质心相似度（即使零字面重叠，如“MySQL死锁”与“加联合索引”，也能归入同一线程）
         let sem_sim = super::social_perception_net::cosine_sim_16(msg_sem, &th.centroid_16);
-        if sem_sim >= 0.35 {
-            score += 2.2 * (sem_sim - 0.25);
-        }
-        // 紧邻 10 秒内且由神经社交信号网识别为接茬/附和/互动回应（取代写死中文回怼词表）
-        if dt <= 10_000
-            && !msg.is_self
+        let sem_affinity = if sem_sim >= 0.35 {
+            ((sem_sim - 0.28) * 1.35).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ack_affinity = if dt <= 10_000
+            && is_ack
             && th
                 .messages
                 .last()
                 .is_some_and(|m| m.speaker_id != msg.speaker_id)
-            && is_friendly_ack(&msg.text)
         {
-            score += 0.55;
-        }
-        // 发言人本来就是该线程的 2 人互聊成员之一
-        if th.participants.contains(&msg.speaker_id) && dt <= DYADIC_WINDOW_MS {
-            score += 1.6;
-        }
-        // 紧邻提问后的实质性回答（无明确跨话题词且 25 秒内）
-        if th.has_question
-            && !th.answered_by_peer
-            && !msg.is_self
-            && th.question_asker.as_deref() != Some(msg.speaker_id.as_str())
-            && dt <= 25_000
-            && looks_like_peer_answer(&msg.text)
-            && !is_question_text(&msg.text)
-        {
-            score += 1.2;
-        }
-        // 轻微时间衰减
-        score *= 1.0 - (dt as f64 / (THREAD_WINDOW_MS as f64 * 2.0)).clamp(0.0, 0.45);
+            0.48
+        } else {
+            0.0
+        };
+        key[15] = (lex_affinity + sem_affinity + ack_affinity).clamp(0.0, 1.35) * time_decay;
 
-        if score > best_score && score >= 1.0 {
-            best_score = score;
-            best_idx = Some(idx);
-        }
+        active_indices.push(idx);
+        cand_keys.push(key);
     }
-    best_idx
+
+    if cand_keys.is_empty() {
+        return None;
+    }
+
+    // 附加 `∅` 新开线程空槽：若新消息与现有所有线程在语义/人物/问答上都弱相关，交叉注意力将把峰值分配给空槽
+    let null_slot_idx = cand_keys.len();
+    let mut null_key = [0.0_f64; super::attention_core::ATTN_D_MODEL];
+    null_key[15] = 0.42;
+    cand_keys.push(null_key);
+
+    let mut query = [0.0_f64; super::attention_core::ATTN_D_MODEL];
+    for d in 0..12 {
+        query[d] = f64::from(msg_sem[d]);
+    }
+    query[12] = if is_peer_ans { 1.0 } else { 0.0 };
+    query[13] = 1.0;
+    query[14] = if msg.mentioned_self || msg.quoted_self {
+        1.0
+    } else {
+        0.0
+    };
+    query[15] = 1.0;
+
+    // 由第 18 个纯 Rust 神经网络 `CrowdCrossAttentionRouter`（§3.2.3 4头多头交叉注意力）输出动态回复指向矩阵
+    let out = super::attention_core::shared_crowd_cross_attention()
+        .read()
+        .map(|router| router.route(&query, &cand_keys))
+        .ok()?;
+    let best = out.best_idx?;
+    if best == null_slot_idx {
+        None
+    } else {
+        active_indices.get(best).copied()
+    }
 }
 
 fn detect_self_recently_ignored(recent: &[&CrowdMessage], threads: &[ThreadWork]) -> bool {

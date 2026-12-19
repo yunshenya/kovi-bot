@@ -473,8 +473,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         friendly_ack: 0.0,
                     });
                 let is_owner_correction =
-                    principal.role == PrincipalRole::Owner && social_sig.owner_correction >= 0.62;
-                let is_scolding = social_sig.annoyed_noisy >= 0.68;
+                    principal.role == PrincipalRole::Owner && social_sig.owner_correction >= 0.70;
+                let is_scolding = social_sig.annoyed_noisy >= 0.72;
 
                 // 检测双向接话并更新跨空间关系熟络度（嫌吵/纠正绝不算友好接话）。
                 if !is_scolding

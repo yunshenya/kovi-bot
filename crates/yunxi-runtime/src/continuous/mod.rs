@@ -9,6 +9,7 @@
 //! - 跨重启状态快照与只读影子对拍器。
 
 pub mod action;
+pub mod attention_core;
 pub mod conformal;
 pub mod dopamine_critic;
 pub mod habit;
@@ -37,6 +38,12 @@ pub use action::{
     CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,
     ExternalAction, HardConstraintConfig, HardConstraintDispatcher, InMemoryCognitiveExecutor,
     InternalAction, ReactKind, ThoughtProposal,
+};
+pub use attention_core::{
+    ATTN_D_MODEL, CROWD_CROSS_ATTN_PARAM_COUNT, CrossAttentionRoutingOutput,
+    CrowdCrossAttentionRouter, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads,
+    TransformerEncoderBlock, continuous_time_encoding, shared_crowd_cross_attention,
+    sinusoidal_positional_encoding, sync_global_crowd_cross_attention,
 };
 pub use conformal::{
     AdaptiveConformalCalibrator, ConformalPredictionSet, ConformalStatus,
@@ -84,7 +91,8 @@ pub use social_perception_net::{
 };
 pub use turn_completion_net::{
     NeuralTurnCompletionNet, SpeakerRhythmProfile, TURN_EOU_IN_DIM, TURN_EOU_PARAM_COUNT,
-    TurnCompletionPrediction, TurnCompletionSample, extract_turn_eou_features,
+    TURN_EOU_SCHEMA_VERSION, TurnCompletionPrediction, TurnCompletionSample,
+    encode_burst_sequence_tokens, extract_turn_eou_features,
 };
 pub use habit::{
     ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,
@@ -136,9 +144,9 @@ pub use self_state::{
 };
 pub use semantic_embed::{
     EmbedDtype, SemanticEmbedError, SemanticEngineStatus, StaticModelEmbedder,
-    bm25_like_bigram_overlap, cosine_slice, countsketch_16, encode_semantic_16, global_embedder,
-    hybrid_semantic_similarity, install_global_embedder, semantic_engine_status,
-    try_load_global_embedder,
+    bm25_like_bigram_overlap, cosine_slice, countsketch_16, encode_semantic_16,
+    encode_semantic_tokens_16, global_embedder, hybrid_semantic_similarity,
+    install_global_embedder, semantic_engine_status, try_load_global_embedder,
 };
 pub use shadow::{ShadowComparisonReport, ShadowRunner, run_default_shadow_comparison};
 pub use situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};

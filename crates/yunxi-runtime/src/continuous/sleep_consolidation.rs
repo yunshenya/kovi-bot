@@ -11,6 +11,9 @@
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+use super::attention_core::{
+    CROWD_CROSS_ATTN_PARAM_COUNT, CrowdCrossAttentionRouter, sync_global_crowd_cross_attention,
+};
 use super::conformal::{
     AdaptiveConformalCalibrator, ConformalStatus, ENSEMBLE_PARAM_COUNT,
     EpistemicPredictorEnsemble, PropensityLogBuffer,
@@ -41,7 +44,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + EXPRESSION_TOTAL_PARAMS
     + ENSEMBLE_PARAM_COUNT
     + TURN_EOU_PARAM_COUNT
-    + SOCIAL_CORTEX_PARAM_COUNT;
+    + SOCIAL_CORTEX_PARAM_COUNT
+    + CROWD_CROSS_ATTN_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -96,9 +100,11 @@ pub struct NeuralSuiteStatus {
     pub turn_eou_version: u64,
     pub turn_eou_predictions: u64,
     pub turn_eou_online_updates: u64,
+    pub token_transformer_params: usize,
     pub social_signal_params: usize,
     pub address_intent_params: usize,
     pub safety_ooc_params: usize,
+    pub crowd_cross_attn_params: usize,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -134,6 +140,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub social_cortex: NeuralSocialCortex,
     #[serde(default)]
+    pub crowd_cross_attn: CrowdCrossAttentionRouter,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -160,6 +168,7 @@ impl NeuralBrainSuite {
             epistemic_ensemble: EpistemicPredictorEnsemble::new(seed.wrapping_add(131)),
             turn_eou: NeuralTurnCompletionNet::bootstrapped(seed.wrapping_add(149)),
             social_cortex: NeuralSocialCortex::from_shared_or_bootstrap(),
+            crowd_cross_attn: CrowdCrossAttentionRouter::bootstrapped(seed.wrapping_add(181)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -178,7 +187,8 @@ impl NeuralBrainSuite {
                 + self.naturalness.param_count()
                 + self.epistemic_ensemble.param_count()
                 + self.turn_eou.param_count()
-                + self.social_cortex.param_count(),
+                + self.social_cortex.param_count()
+                + self.crowd_cross_attn.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -209,9 +219,11 @@ impl NeuralBrainSuite {
             turn_eou_version: self.turn_eou.model_version,
             turn_eou_predictions: self.turn_eou.total_predictions,
             turn_eou_online_updates: self.turn_eou.total_online_updates,
+            token_transformer_params: self.social_cortex.token_transformer.param_count(),
             social_signal_params: self.social_cortex.social_signal.param_count(),
             address_intent_params: self.social_cortex.address_intent.param_count(),
             safety_ooc_params: self.social_cortex.safety_ooc.param_count(),
+            crowd_cross_attn_params: self.crowd_cross_attn.param_count(),
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -564,6 +576,9 @@ impl NeuralBrainSuite {
                 },
             });
         }
+
+        // 同步多头交叉注意力群聊路由网（保持全局读锁与套件一致）
+        sync_global_crowd_cross_attention(&self.crowd_cross_attn);
 
         // 4. 若开放世界大脑已攒够真实迁移样本，一并同步在线演化 INTACT-JEPA
         let open_brain_adapted = open_brain.and_then(|ob| {

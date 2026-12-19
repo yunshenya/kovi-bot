@@ -451,7 +451,10 @@ impl JarvisAppState {
                     st.output_dim,
                     st.dtype
                 );
-                if !neural_suite.turn_eou.bootstrapped_with_static_embed {
+                if !neural_suite.turn_eou.bootstrapped_with_static_embed
+                    || neural_suite.turn_eou.schema_version
+                        < yunxi_runtime::continuous::TURN_EOU_SCHEMA_VERSION
+                {
                     neural_suite.turn_eou.rebootstrap_with_current_embedder();
                 }
                 if !neural_suite.social_cortex.bootstrapped_with_static_embed
@@ -466,6 +469,9 @@ impl JarvisAppState {
             }
         }
         yunxi_runtime::continuous::sync_global_social_cortex(&neural_suite.social_cortex);
+        yunxi_runtime::continuous::sync_global_crowd_cross_attention(
+            &neural_suite.crowd_cross_attn,
+        );
         // 把持久化工作笔记同步索引进海马体 Modern Hopfield 记忆库
         let zero_ctx = [0.0_f32; 16];
         for note in notes.notes.values() {
@@ -2646,7 +2652,7 @@ async fn api_status(
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
-        "total_neural_networks": 17,
+        "total_neural_networks": 19,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -3653,7 +3659,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 17,
+        "total_neural_networks": 19,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -3670,9 +3676,11 @@ async fn api_neural_status(
             "neural_naturalness_critic": suite.naturalness_params,
             "epistemic_predictor_ensemble": suite.epistemic_ensemble_params,
             "neural_turn_completion_net": suite.turn_eou_params,
+            "token_micro_transformer": suite.token_transformer_params,
             "neural_social_signal_net": suite.social_signal_params,
             "neural_address_intent_net": suite.address_intent_params,
             "neural_safety_ooc_net": suite.safety_ooc_params,
+            "crowd_cross_attention_router": suite.crowd_cross_attn_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -4952,8 +4960,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 17);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 30_000);
+        assert_eq!(n_status["total_neural_networks"], 19);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 36_000);
 
         let dpo_res: Value = client
             .get(format!("{base}/api/jarvis/neural/export-dpo"))

@@ -462,6 +462,54 @@ impl StaticModelEmbedder {
         }
         out
     }
+
+    /// 逐 Token 保留原始语序的 16 维静态向量序列（供 *Attention Is All You Need* Token 级多头自注意力使用）。
+    /// 不做词袋均值池化，直接从 50 万词表 mmap 零拷贝查出每个子词向量并 JL 投影为 `[f32; 16]`。
+    pub fn encode_token_sequence_16(&self, text: &str, max_tokens: usize) -> Vec<[f32; 16]> {
+        let trimmed = text.trim();
+        let limit = max_tokens.clamp(1, 64);
+        if trimmed.is_empty() {
+            return vec![[0.0_f32; 16]];
+        }
+        let mut opts = EncodeOptions::default();
+        opts.add_special_tokens = false;
+        let mut seq = Vec::new();
+        let d = self.output_dim;
+        if let Ok(encodings) = self.tokenizer.encode(trimmed, &opts).wait()
+            && let Some(encoding) = encodings.first()
+        {
+            let bytes = self.storage.as_bytes();
+            let mut dense = vec![0.0_f32; d];
+            for &id_u32 in encoding.ids().iter().take(limit) {
+                let id = id_u32 as usize;
+                if id >= self.vocab_size {
+                    continue;
+                }
+                dense.fill(0.0);
+                self.accumulate_row(bytes, id, &mut dense);
+                let mut out = [0.0_f32; 16];
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let row = i * d;
+                    let mut sum = 0.0_f32;
+                    for (j, &x) in dense.iter().enumerate() {
+                        sum += self.jl_proj_16[row + j] * x;
+                    }
+                    *dst = sum;
+                }
+                let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if norm > EPS {
+                    for v in &mut out {
+                        *v /= norm;
+                    }
+                }
+                seq.push(out);
+            }
+        }
+        if seq.is_empty() {
+            seq.push(self.project_16(trimmed));
+        }
+        seq
+    }
 }
 
 /// 进程级全局静态嵌入器注册槽（支持运行期热替换，无模型时平滑降级 CountSketch）。
@@ -545,6 +593,50 @@ pub fn encode_semantic_16(text: &str) -> [f32; 16] {
     }
     FALLBACK_ENCODES.fetch_add(1, Ordering::Relaxed);
     countsketch_16(text)
+}
+
+/// 按原始词序输出逐 Token 16 维向量序列（不丢失词序，专供 Token 级多头自注意力 Transformer）：
+/// - 已挂载 `potion-multilingual-128M` 时直接走真实 50 万词表子词序列；
+/// - 未挂载模型时按顺序切分中文字块/英文词/标点与 `@SELF`/`SELF` 槽位，逐 Token 做 CountSketch 编码。
+pub fn encode_semantic_tokens_16(text: &str, max_tokens: usize) -> Vec<[f32; 16]> {
+    let limit = max_tokens.clamp(1, 64);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![[0.0_f32; 16]];
+    }
+    if let Some(emb) = global_embedder() {
+        let seq = emb.encode_token_sequence_16(trimmed, limit);
+        if !seq.is_empty() {
+            return seq;
+        }
+    }
+    FALLBACK_ENCODES.fetch_add(1, Ordering::Relaxed);
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '@' || ch == '_' || ch == '-' {
+            ascii_buf.push(ch);
+        } else {
+            if !ascii_buf.is_empty() {
+                tokens.push(std::mem::take(&mut ascii_buf));
+            }
+            if !ch.is_whitespace() {
+                tokens.push(ch.to_string());
+            }
+        }
+    }
+    if !ascii_buf.is_empty() {
+        tokens.push(ascii_buf);
+    }
+    if tokens.is_empty() {
+        return vec![countsketch_16(trimmed)];
+    }
+    // 合并相邻中文双字或保留单字/关键槽位（保留精确前后位置）
+    tokens
+        .into_iter()
+        .take(limit)
+        .map(|tok| countsketch_16(&tok))
+        .collect()
 }
 
 /// 统一文本语义相似度：
