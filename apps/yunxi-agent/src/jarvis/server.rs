@@ -32,17 +32,17 @@ use yunxi_contracts::identity::{
 };
 use yunxi_runtime::continuous::{
     ATMO_HEAD_PARAM_COUNT, AgentSnapshot, CircadianDriveInput, ContinuousAgent, ContinuousConfig,
-    CrowdAtmosphere, CrowdMessage, ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT,
-    HabitAction, HabitFeatures, HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor,
-    InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent, IntactJepaHabitPolicy,
-    IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights,
-    LoopTraceEntry, MemoryRecallScope, MemorySparkCandidate, NeuralBrainSuite,
-    OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain,
-    PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent, SelfEvent, SetAttentionOutput,
-    SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction, TriggerReason, WorldTransition,
-    assess_memory_write_worthiness, format_relative_time_zh, generate_social_crowd_transitions,
-    social_awkward_risk_obs, social_warm_goal_obs, split_atomic_memory_clauses,
-    train_social_crowd_jepa,
+    CrowdAtmosphere, CrowdMessage, EpisodicActionKind, ExternalAction, HABIT_FEATURE_DIM,
+    HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures, HabitPolicy, HopfieldRecallResult,
+    InMemoryCognitiveExecutor, InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent,
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
+    IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry, MemoryPolicyModulation,
+    MemoryRecallScope, MemorySparkCandidate, NeuralBrainSuite, OnlineAdaptationOutcome,
+    OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain, PROSPECTIVE_SCHEMA_VERSION,
+    PerceptionEvent, SelfEvent, SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass,
+    ToolRoutePrediction, TriggerReason, WorldTransition, assess_memory_write_worthiness,
+    format_relative_time_zh, generate_social_crowd_transitions, social_awkward_risk_obs,
+    social_warm_goal_obs, split_atomic_memory_clauses, train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
@@ -236,6 +236,7 @@ pub struct JarvisInner {
     pub last_naturalness: Option<f64>,
     pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
     pub last_initiative_eval: Option<InitiativeEvaluation>,
+    pub last_memory_modulation: Option<MemoryPolicyModulation>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -658,6 +659,7 @@ impl JarvisAppState {
             last_naturalness: None,
             last_turn_eou: None,
             last_initiative_eval: None,
+            last_memory_modulation: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -1699,13 +1701,6 @@ impl JarvisAppState {
                     ));
             let voice_enabled = self.multimodal_cfg.has_voice_output()
                 && space_kind == SpaceKind::DirectMessage;
-            let tool_tier = if allow_owner_tools {
-                ToolAccessTier::FullOwner { voice_enabled }
-            } else if voice_enabled {
-                ToolAccessTier::VoiceOnly
-            } else {
-                ToolAccessTier::None
-            };
             let (input_was_voice, multimodal_note, living_facts) = {
                 let mut guard = self.inner.lock().await;
                 guard.last_voice_bubbles.remove(&room_id_str);
@@ -1803,6 +1798,7 @@ impl JarvisAppState {
                 recent_dialogue,
                 prosody_state_base,
                 crowd_restraint_reason,
+                mem_modulation,
             ) = {
                 let mut guard = self.inner.lock().await;
                 let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
@@ -1828,9 +1824,14 @@ impl JarvisAppState {
                 let hop_str = if recall.hits.is_empty() {
                     String::new()
                 } else {
-                    // 按写入时间从早到晚排列并明确标注主体归属（芸汐自身 vs 对方曾提到）与相对时间锚点，
-                    // 杜绝把芸汐自己的 self:* 背景（如成都新都）错当成对方的住址或经历，同时让新旧事实更新自然清晰。
-                    let mut ordered = recall.hits.clone();
+                    // 按写入时间从早到晚排列并明确标注主体归属（芸汐自身 vs 对方曾提到）与相对时间锚点；
+                    // 过滤内部行为-后果情景痕（:ep-），它们专供 #25 神经网络交叉注意力消费，不污染文字上下文。
+                    let mut ordered: Vec<_> = recall
+                        .hits
+                        .iter()
+                        .filter(|h| !h.key_tag.contains(":ep-"))
+                        .cloned()
+                        .collect();
                     ordered.sort_by_key(|h| h.created_at_ms);
                     ordered
                         .iter()
@@ -1848,6 +1849,20 @@ impl JarvisAppState {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
+                let policy_traces = guard.neural_suite.hopfield.select_policy_traces(
+                    if is_owner_turn {
+                        MemoryRecallScope::OwnerConsole {
+                            room_id: &room_id_str,
+                        }
+                    } else {
+                        MemoryRecallScope::RoomIsolated {
+                            room_id: &room_id_str,
+                        }
+                    },
+                    latest_text,
+                    now_ms,
+                    8,
+                );
                 guard.last_hopfield_recall = Some(recall);
                 let descs = guard.open_tool_descriptors();
                 let open_pred = guard
@@ -1910,14 +1925,17 @@ impl JarvisAppState {
                 };
                 let circ_st = guard.neural_suite.circadian.state;
                 let circ_ro = guard.neural_suite.circadian.last_readout;
-                let rel_fam = guard
+                let rel_profile = guard
                     .neural_suite
                     .relational_schema
                     .profile_for_room(&room_id_str)
+                    .cloned();
+                let rel_fam = rel_profile
+                    .as_ref()
                     .map(|p| p.familiarity_score)
                     .unwrap_or(guard.last_jepa_familiarity);
                 let effective_energy = (0.55 * energy + 0.45 * circ_st.wakefulness).clamp(0.05, 1.0);
-                let effective_valence =
+                let raw_valence =
                     (0.55 * aff.valence + 0.45 * (circ_st.affect_valence * 2.0 - 1.0))
                         .clamp(-1.0, 1.0);
                 let restraint_signal = if crowd_restraint_reason.is_some() {
@@ -1925,10 +1943,52 @@ impl JarvisAppState {
                 } else {
                     (circ_ro.boundary_restraint * 0.85).clamp(0.05, 0.92)
                 };
+                let pre_mem_state = [
+                    effective_energy,
+                    raw_valence,
+                    aff.arousal,
+                    (0.5 * aff.curiosity_reserve + 0.5 * circ_st.curiosity_drive).clamp(0.0, 1.0),
+                    (atmo.messages_per_minute / 20.0).clamp(0.0, 1.0),
+                    is_group_f,
+                    is_direct_f,
+                    rel_fam.clamp(0.0, 1.0),
+                    restraint_signal,
+                    circ_st.mild_friction.clamp(0.0, 1.0),
+                ];
+                // #25 行为记忆交叉注意力 FiLM 调制网：
+                // 扫描本房间隔离记忆痕与关系图式，产出 Damasio 躯体情绪牵引、One-Shot 动作偏置与 #10 隐藏层 FiLM 门控。
+                let mem_mod = guard.neural_suite.memory_policy.modulate(
+                    &pre_mem_state,
+                    rel_profile.as_ref(),
+                    rel_fam,
+                    &policy_traces,
+                );
+                guard.last_memory_modulation = Some(mem_mod.clone());
+                // Damasio 躯体标记直连底层情绪：回忆本身真实牵动 #6 多巴胺效价与唤醒度（零文字硬演）
+                if mem_mod.memory_confidence >= 0.10 {
+                    guard.neural_suite.critic.affect.valence = (guard
+                        .neural_suite
+                        .critic
+                        .affect
+                        .valence
+                        + 0.25 * mem_mod.somatic_valence_delta)
+                        .clamp(-1.0, 1.0);
+                    guard.neural_suite.critic.affect.arousal = (guard
+                        .neural_suite
+                        .critic
+                        .affect
+                        .arousal
+                        + 0.25 * mem_mod.somatic_arousal_delta)
+                        .clamp(0.0, 1.0);
+                }
+                let effective_valence =
+                    (raw_valence + mem_mod.somatic_valence_delta).clamp(-1.0, 1.0);
+                let effective_arousal =
+                    (aff.arousal + mem_mod.somatic_arousal_delta).clamp(0.0, 1.0);
                 let prosody_state_base = [
                     effective_energy,
                     effective_valence,
-                    aff.arousal,
+                    effective_arousal,
                     (0.5 * aff.curiosity_reserve + 0.5 * circ_st.curiosity_drive).clamp(0.0, 1.0),
                     (atmo.messages_per_minute / 20.0).clamp(0.0, 1.0),
                     is_group_f,
@@ -1948,7 +2008,22 @@ impl JarvisAppState {
                     recent_dialogue,
                     prosody_state_base,
                     crowd_restraint_reason,
+                    mem_mod,
                 )
+            };
+
+            // One-Shot 神经情景动作门控：若 #25 记住类似场景下发语音曾招致明显负反馈（如“凌晨室友睡了别发语音”），
+            // 直接在动作空间收起语音工具权限（零提示词工程，行为由记忆直接驱动！）
+            let effective_voice_enabled =
+                voice_enabled && mem_modulation.send_voice_bias() > -0.45;
+            let tool_tier = if allow_owner_tools {
+                ToolAccessTier::FullOwner {
+                    voice_enabled: effective_voice_enabled,
+                }
+            } else if effective_voice_enabled {
+                ToolAccessTier::VoiceOnly
+            } else {
+                ToolAccessTier::None
             };
 
             // 由 #11 路由与双塔开放神经路由联合判定是否与宿主机/服务相关（高置信闲聊绝不注入宿主机 CPU/内存简报）
@@ -2017,6 +2092,7 @@ impl JarvisAppState {
             let prefetch_tool: Option<(String, Value)> = if allow_owner_tools
                 && self.llm_cfg.is_live_enabled()
                 && !closed_says_no_tool
+                && mem_modulation.use_tool_bias() > -0.45
             {
                 if let Some(ref pred) = route_pred
                     && pred.allow_speculative_prefetch
@@ -2110,7 +2186,14 @@ impl JarvisAppState {
                 p_state[9] = if rounds.is_empty() { 0.0 } else { 1.0 };
                 let prosody = {
                     let mut guard = self.inner.lock().await;
-                    let pc = guard.neural_suite.prosody.compute_control(&p_state);
+                    let mut pc = guard.neural_suite.prosody.compute_control_with_film(
+                        &p_state,
+                        &mem_modulation.film_gamma,
+                        &mem_modulation.film_beta,
+                    );
+                    let mem_speak_delta =
+                        (mem_modulation.speak_bias() - mem_modulation.stay_quiet_bias()) * 0.22;
+                    pc.speak_willingness = (pc.speak_willingness + mem_speak_delta).clamp(0.02, 0.99);
                     guard.last_prosody = Some(pc);
                     pc
                 };
@@ -2208,7 +2291,15 @@ impl JarvisAppState {
             final_p_state[9] = if rounds.is_empty() { 0.0 } else { 1.0 };
             let mut final_prosody = {
                 let guard = self.inner.lock().await;
-                guard.neural_suite.prosody.compute_control(&final_p_state)
+                let mut pc = guard.neural_suite.prosody.compute_control_with_film(
+                    &final_p_state,
+                    &mem_modulation.film_gamma,
+                    &mem_modulation.film_beta,
+                );
+                let mem_speak_delta =
+                    (mem_modulation.speak_bias() - mem_modulation.stay_quiet_bias()) * 0.22;
+                pc.speak_willingness = (pc.speak_willingness + mem_speak_delta).clamp(0.02, 0.99);
+                pc
             };
             // 工具调用产出具体数据时给足发声余量，避免像“状态挺稳的：”这样被短 token 截断半截
             if !rounds.is_empty() {
@@ -2551,6 +2642,7 @@ impl JarvisAppState {
             }
 
             let commit_now = now_epoch_ms().max(now_ms);
+            let is_goal_due_turn = matches!(prep.trigger, TriggerReason::GoalDue(_));
             let (committed, stale_dropped) = {
                 let mut guard = self.inner.lock().await;
                 let stale_before = guard.agent.metrics.stale_thoughts_superseded;
@@ -2587,6 +2679,41 @@ impl JarvisAppState {
                     crowd_summary: crowd_sum.clone(),
                     reason: plan.rationale.clone(),
                 });
+                // 将本轮真实行为写入海马体情景记忆痕（带当前躯体情绪与动作类别，等待后续用户反馈自动回填 reward）
+                if !dropped && !latest_text.trim().is_empty() {
+                    let action_kind = if executed_tool_names
+                        .iter()
+                        .any(|t| is_voice_expression_tool(t))
+                    {
+                        EpisodicActionKind::SendVoice
+                    } else if !executed_tool_names.is_empty() {
+                        EpisodicActionKind::UseTool
+                    } else if is_goal_due_turn {
+                        EpisodicActionKind::ProactiveOutreach
+                    } else if res
+                        .as_ref()
+                        .is_some_and(|e| matches!(e.outcome.accepted_external, ExternalAction::Silent))
+                    {
+                        EpisodicActionKind::StayQuiet
+                    } else {
+                        EpisodicActionKind::Speak
+                    };
+                    let ep_ctx = [0.0_f32; HABIT_FEATURE_DIM];
+                    let ep_text: String = latest_text.trim().chars().take(96).collect();
+                    let cur_aff = guard.neural_suite.critic.affect;
+                    guard.neural_suite.hopfield.store_episodic_memory(
+                        format!("room:{room_id_str}:ep-{commit_now}"),
+                        ep_text,
+                        &ep_ctx,
+                        0.45,
+                        cur_aff.valence,
+                        cur_aff.arousal,
+                        action_kind,
+                        0.0,
+                        false,
+                        commit_now,
+                    );
+                }
                 self.emit_sse(&SseEventPayload {
                     kind: "brain".into(),
                     room_id: room_id_str.clone(),
@@ -3400,22 +3527,67 @@ impl JarvisAppState {
                     ((h >> 11) as f64) / ((1u64 << 53) as f64)
                 });
 
-                let eval = guard.neural_suite.initiative.evaluate_room(
-                    &rid,
-                    eval_now,
+                // #25 行为记忆交叉注意力调制 DMN 主动找人：若过往该房间主动打扰曾获强负反馈，直接压制主动打扰
+                let dmn_rel_profile = guard
+                    .neural_suite
+                    .relational_schema
+                    .profile_for_room(&rid)
+                    .cloned();
+                let dmn_fam = dmn_rel_profile
+                    .as_ref()
+                    .map(|p| p.familiarity_score)
+                    .unwrap_or(0.55);
+                let dmn_scope = if rid == CONSOLE_SPACE_ID {
+                    MemoryRecallScope::OwnerConsole { room_id: &rid }
+                } else {
+                    MemoryRecallScope::RoomIsolated { room_id: &rid }
+                };
+                let spark_hint = sparks
+                    .first()
+                    .map(|s| s.text.as_str())
+                    .unwrap_or("主动打招呼关心近况");
+                let dmn_traces = guard
+                    .neural_suite
+                    .hopfield
+                    .select_policy_traces(dmn_scope, spark_hint, eval_now, 6);
+                let dmn_state_10 = [
                     energy,
                     aff.valence,
                     aff.arousal,
                     aff.curiosity_reserve,
+                    0.05,
+                    0.0,
+                    0.0,
+                    dmn_fam,
+                    guard.neural_suite.circadian.last_readout.boundary_restraint,
+                    0.0,
+                ];
+                let dmn_mem_mod = guard.neural_suite.memory_policy.modulate(
+                    &dmn_state_10,
+                    dmn_rel_profile.as_ref(),
+                    dmn_fam,
+                    &dmn_traces,
+                );
+                let adjusted_jepa_gain =
+                    jepa_net_gain.map(|g| g + dmn_mem_mod.proactive_outreach_bias() * 0.65);
+
+                let eval = guard.neural_suite.initiative.evaluate_room(
+                    &rid,
+                    eval_now,
+                    energy,
+                    (aff.valence + dmn_mem_mod.somatic_valence_delta).clamp(-1.0, 1.0),
+                    (aff.arousal + dmn_mem_mod.somatic_arousal_delta).clamp(0.0, 1.0),
+                    aff.curiosity_reserve,
                     &sparks,
                     dt_hours,
                     sample_u,
-                    jepa_net_gain,
+                    adjusted_jepa_gain,
                     bypass_silence_gap,
                 );
                 guard.last_initiative_eval = Some(eval.clone());
 
                 if eval.should_initiate
+                    && dmn_mem_mod.proactive_outreach_bias() > -0.55
                     && let Some(spark_idx) = eval.best_spark_idx
                 {
                     let spark_tag = sparks
@@ -3551,6 +3723,57 @@ fn record_dm_user_interaction(
     }
     let warmth = (sig.cheer * 0.8 + sig.friendly_ack * 0.4 - sig.annoyed_noisy * 0.9)
         .clamp(-1.0, 1.0);
+    // 事后真实社交反馈自动回填海马体情景行为痕并在线微调 #25（实现 One-Shot 记吃记打 + 持续演化）
+    let episodic_feedback: Option<(f64, f64, f64)> = if is_annoyed {
+        Some((-0.90, -0.70, 0.65))
+    } else if is_do_not_reply {
+        Some((-0.55, -0.15, 0.25))
+    } else if sig.cheer >= 0.60 || sig.friendly_ack >= 0.62 {
+        Some((0.75, 0.72, 0.62))
+    } else {
+        None
+    };
+    if let Some((fb_reward, fb_val, fb_aro)) = episodic_feedback
+        && let Some(updated_trace) = guard.neural_suite.hopfield.backfill_room_outcome(
+            room_id,
+            fb_reward,
+            fb_val,
+            fb_aro,
+            20 * 60_000,
+            now_ms,
+        )
+    {
+        let rel_prof = guard
+            .neural_suite
+            .relational_schema
+            .profile_for_room(room_id)
+            .cloned();
+        let fam = rel_prof
+            .as_ref()
+            .map(|p| p.familiarity_score)
+            .unwrap_or(0.65);
+        let energy_now = guard.agent.self_state.energy_at(now_ms);
+        let aff_now = guard.neural_suite.critic.affect;
+        let fb_state_10 = [
+            energy_now,
+            aff_now.valence,
+            aff_now.arousal,
+            aff_now.curiosity_reserve,
+            0.25,
+            0.0,
+            1.0,
+            fam,
+            guard.neural_suite.circadian.last_readout.boundary_restraint,
+            0.0,
+        ];
+        guard.neural_suite.memory_policy.observe_action_outcome(
+            &fb_state_10,
+            rel_prof.as_ref(),
+            fam,
+            &updated_trace,
+            fb_reward,
+        );
+    }
     // 由 #21 前瞻记忆 Transformer 与 #14 话轮完结网联合判定未完结事件（彻底去除 8 词硬编码列表）
     let prosp_pred = guard.neural_suite.prospective.predict(trimmed, now_ms);
     let eou_incomplete = guard
@@ -3657,11 +3880,17 @@ fn record_dm_user_interaction(
             + warmth.abs() * 0.20
             + if unfinished { 0.25 } else { 0.0 })
         .clamp(0.45, 1.45);
-        guard.neural_suite.hopfield.store_memory(
+        let somatic_aro = (0.30 + warmth.abs() * 0.50).clamp(0.15, 0.95);
+        guard.neural_suite.hopfield.store_episodic_memory(
             format!("room:{room_id}:chat-{now_ms}-{idx}"),
             clause,
             &neutral_ctx,
             salience,
+            warmth,
+            somatic_aro,
+            EpisodicActionKind::PassiveFact,
+            0.0,
+            false,
             now_ms,
         );
     }
@@ -3689,6 +3918,9 @@ fn collect_room_sparks(
         .active_sparks_for_room(room_id, now_ms);
 
     for trace in guard.neural_suite.hopfield.traces.iter().rev() {
+        if trace.key_tag.contains(":ep-") {
+            continue;
+        }
         let allowed = if is_owner_room {
             trace.key_tag.starts_with(&room_prefix)
                 || (!trace.key_tag.starts_with("room:")
@@ -4176,7 +4408,8 @@ async fn api_status(
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
         "last_initiative_eval": guard.last_initiative_eval,
-        "total_neural_networks": 24,
+        "last_memory_modulation": guard.last_memory_modulation,
+        "total_neural_networks": 25,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -4272,7 +4505,7 @@ async fn api_companion_status(
         "arousal": arousal,
         "weather_summary": guard.neural_suite.circadian.last_weather.summary,
         "sleep_hold_prob": guard.neural_suite.circadian.last_readout.sleep_hold_prob,
-        "total_neural_networks": 24,
+        "total_neural_networks": 25,
     })))
 }
 
@@ -5572,7 +5805,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 24,
+        "total_neural_networks": 25,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -5599,6 +5832,7 @@ async fn api_neural_status(
             "neural_circadian_homeostasis_net": suite.circadian_ode_params,
             "neural_multimodal_affect_fusion_net": suite.multimodal_affect_params,
             "neural_relational_schema_net": suite.relational_schema_params,
+            "neural_memory_policy_modulator": suite.memory_policy_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -5609,6 +5843,7 @@ async fn api_neural_status(
         "last_naturalness": guard.last_naturalness,
         "last_turn_eou": guard.last_turn_eou,
         "last_initiative_eval": guard.last_initiative_eval,
+        "last_memory_modulation": guard.last_memory_modulation,
     })))
 }
 
@@ -6351,6 +6586,7 @@ async fn api_owner_correction(
         .room_id
         .map(SpaceId)
         .unwrap_or_else(|| guard.console_space.id.clone());
+    let space_id_str = space_id.0.clone();
     guard.agent.observe(PerceptionEvent::OwnerCorrection {
         space_id: Some(space_id),
         cue_tag: None,
@@ -6363,6 +6599,76 @@ async fn api_owner_correction(
         .social_cortex
         .record_online_social_feedback(&reason, [1.0, 0.3, 0.0, 0.0, 0.0]);
     yunxi_runtime::continuous::sync_global_social_cortex(&guard.neural_suite.social_cortex);
+    // 将主人明确纠正写入高显著度海马体负反馈情景痕（纯语义原型识别被纠正行为通道，零关键词表），
+    // 并即时在线更新 #25 行为记忆 FiLM 调制网，实现 One-Shot 记吃记打！
+    {
+        use yunxi_runtime::continuous::semantic_embed::hybrid_semantic_similarity;
+        let sim_voice =
+            hybrid_semantic_similarity(&reason, "发语音条唱歌音频吵到别人别发语音").0;
+        let sim_tool =
+            hybrid_semantic_similarity(&reason, "乱查服务器监控报CPU内存调用工具").0;
+        let sim_outreach =
+            hybrid_semantic_similarity(&reason, "别主动发消息打扰休息勿扰").0;
+        let corrected_kind = if sim_voice >= 0.36 && sim_voice >= sim_tool && sim_voice >= sim_outreach {
+            EpisodicActionKind::SendVoice
+        } else if sim_tool >= 0.36 && sim_tool >= sim_outreach {
+            EpisodicActionKind::UseTool
+        } else if sim_outreach >= 0.36 {
+            EpisodicActionKind::ProactiveOutreach
+        } else {
+            EpisodicActionKind::Speak
+        };
+        let ep_ctx = [0.0_f32; HABIT_FEATURE_DIM];
+        let ep_id = guard.neural_suite.hopfield.store_episodic_memory(
+            format!("room:{space_id_str}:ep-corr-{now_ms}"),
+            reason.clone(),
+            &ep_ctx,
+            1.4,
+            -0.75,
+            0.65,
+            corrected_kind,
+            -0.95,
+            true,
+            now_ms,
+        );
+        if let Some(tr) = guard
+            .neural_suite
+            .hopfield
+            .traces
+            .iter()
+            .find(|t| t.id == ep_id)
+            .cloned()
+        {
+            let rel_prof = guard
+                .neural_suite
+                .relational_schema
+                .profile_for_room(&space_id_str)
+                .cloned();
+            let fam = rel_prof
+                .as_ref()
+                .map(|p| p.familiarity_score)
+                .unwrap_or(0.80);
+            let corr_state = [
+                guard.agent.self_state.energy_at(now_ms),
+                guard.neural_suite.critic.affect.valence,
+                guard.neural_suite.critic.affect.arousal,
+                guard.neural_suite.critic.affect.curiosity_reserve,
+                0.20,
+                0.0,
+                1.0,
+                fam,
+                0.65,
+                0.0,
+            ];
+            guard.neural_suite.memory_policy.observe_action_outcome(
+                &corr_state,
+                rel_prof.as_ref(),
+                fam,
+                &tr,
+                -0.95,
+            );
+        }
+    }
     // 主人纠正时立即作为负样本沉淀进 DPO 缓冲并即时在线微调自然度评判网（零提示词纠偏）
     if let Some(last_yunxi) = guard.history.iter().rev().find(|m| m.role == "yunxi").cloned() {
         let feat = yunxi_runtime::continuous::extract_expression_features(&last_yunxi.text);
@@ -6982,7 +7288,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 24);
+        assert_eq!(n_status["total_neural_networks"], 25);
         assert!(n_status["total_neural_params"].as_u64().unwrap() > 40_000);
 
         let dpo_res: Value = client
@@ -7296,7 +7602,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comp["ok"], true);
-        assert_eq!(comp["total_neural_networks"], 24);
+        assert_eq!(comp["total_neural_networks"], 25);
         assert!(!comp["mood_label"].as_str().unwrap_or("").is_empty());
 
         // 2. 普通 App 用户私聊房：is_group=false 必须建为私聊而非 24 人群，且严禁执行宿主机工具

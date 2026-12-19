@@ -37,6 +37,7 @@ use super::neural_router::{
     SET_ATTN_PARAM_COUNT, SetAttentionEncoder, bootstrap_router_dataset,
 };
 use super::online_opt::statistical_promotion_test;
+use super::memory_policy_net::{MEMORY_POLICY_PARAM_COUNT, NeuralMemoryPolicyModulator};
 use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
 use super::prospective_net::{NeuralProspectiveIntentNet, PROSPECTIVE_NET_PARAM_COUNT};
 use super::relational_schema_net::{NeuralRelationalSchemaNet, RELATIONAL_SCHEMA_PARAM_COUNT};
@@ -60,7 +61,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + PROSPECTIVE_NET_PARAM_COUNT
     + CIRCADIAN_ODE_PARAM_COUNT
     + MULTIMODAL_AFFECT_PARAM_COUNT
-    + RELATIONAL_SCHEMA_PARAM_COUNT;
+    + RELATIONAL_SCHEMA_PARAM_COUNT
+    + MEMORY_POLICY_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -143,6 +145,11 @@ pub struct NeuralSuiteStatus {
     pub relational_schema_version: u64,
     pub relational_rooms_profiled: usize,
     pub relational_consolidations: u64,
+    pub memory_policy_params: usize,
+    pub memory_policy_version: u64,
+    pub memory_policy_modulations: u64,
+    pub memory_policy_online_updates: u64,
+    pub memory_policy_sleep_replays: u64,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -190,6 +197,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub relational_schema: NeuralRelationalSchemaNet,
     #[serde(default)]
+    pub memory_policy: NeuralMemoryPolicyModulator,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -222,6 +231,7 @@ impl NeuralBrainSuite {
             circadian: NeuralCircadianHomeostasisNet::bootstrapped(seed.wrapping_add(239)),
             multimodal_affect: NeuralMultimodalAffectFusionNet::bootstrapped(seed.wrapping_add(251)),
             relational_schema: NeuralRelationalSchemaNet::bootstrapped(seed.wrapping_add(263)),
+            memory_policy: NeuralMemoryPolicyModulator::bootstrapped(seed.wrapping_add(277)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -246,7 +256,8 @@ impl NeuralBrainSuite {
                 + self.prospective.param_count()
                 + self.circadian.param_count()
                 + self.multimodal_affect.param_count()
-                + self.relational_schema.param_count(),
+                + self.relational_schema.param_count()
+                + self.memory_policy.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -305,6 +316,11 @@ impl NeuralBrainSuite {
             relational_schema_version: self.relational_schema.model_version,
             relational_rooms_profiled: self.relational_schema.room_schemas.len(),
             relational_consolidations: self.relational_schema.total_consolidations,
+            memory_policy_params: self.memory_policy.param_count(),
+            memory_policy_version: self.memory_policy.model_version,
+            memory_policy_modulations: self.memory_policy.total_modulations,
+            memory_policy_online_updates: self.memory_policy.total_online_updates,
+            memory_policy_sleep_replays: self.memory_policy.total_sleep_replays,
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -814,6 +830,42 @@ impl NeuralBrainSuite {
                 metric_after: 0.0,
                 promoted: true,
                 note: format!("CLS 睡眠期完成 {} 个隔离房间关系图式归纳", consolidated_rooms),
+            });
+        }
+
+        // 3k. 海马体尖波涟漪重放巩固（#5 情景记忆痕 → #25 行为记忆 FiLM 调制网 + #10 韵律长期直觉蒸馏）
+        let mp_batch = self
+            .memory_policy
+            .build_hopfield_replay_batch(&self.hopfield.traces);
+        if mp_batch.len() >= 2 {
+            let loss_before = self.memory_policy.eval_loss(&mp_batch);
+            let mut cand = self.memory_policy.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..10 {
+                loss_after = cand.train_epoch(&mp_batch, 0.024, 2.5e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                cand.total_sleep_replays = cand.total_sleep_replays.saturating_add(1);
+                self.memory_policy = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_memory_policy_modulator".into(),
+                samples_used: mp_batch.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "海马体尖波涟漪重放 {} 条经验，行为记忆调制损失 {:.4} -> {:.4}，热更新至 v{}",
+                        mp_batch.len(),
+                        loss_before,
+                        loss_after,
+                        self.memory_policy.model_version
+                    )
+                } else {
+                    "行为记忆 FiLM 调制网已收敛".into()
+                },
             });
         }
 

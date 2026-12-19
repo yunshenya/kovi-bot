@@ -128,7 +128,41 @@ fn default_fsrs_difficulty() -> f64 {
     0.45
 }
 
-/// 单条海马体情景记忆痕（Memory Trace，含 FSRS-DSR 稳定性与难度参数）。
+/// 情景记忆痕关联的行为类别（Damasio 躯体标记 + DeepMind Neural Episodic Control）：
+/// 让海马体不只记住「说过什么话」，还记住「当时做了什么动作以及结果是好是坏」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodicActionKind {
+    /// 纯事实/对话记忆（携带情绪效价与唤醒度，不绑定特定动作偏置）
+    #[default]
+    PassiveFact,
+    /// 主动开口文字回复
+    Speak,
+    /// 选择保持安静 / 尊重止话
+    StayQuiet,
+    /// 发送语音条或清唱
+    SendVoice,
+    /// 调用外部工具（巡检/搜网/提醒/笔记）
+    UseTool,
+    /// DMN 自发主动找人
+    ProactiveOutreach,
+}
+
+impl EpisodicActionKind {
+    /// 映射到 5 维行为偏置槽位 `[Speak, StayQuiet, SendVoice, UseTool, ProactiveOutreach]`。
+    pub fn policy_slot(self) -> Option<usize> {
+        match self {
+            Self::PassiveFact => None,
+            Self::Speak => Some(0),
+            Self::StayQuiet => Some(1),
+            Self::SendVoice => Some(2),
+            Self::UseTool => Some(3),
+            Self::ProactiveOutreach => Some(4),
+        }
+    }
+}
+
+/// 单条海马体情景记忆痕（Memory Trace，含 FSRS-DSR 稳定性与难度参数 + 躯体标记与行为后果）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryTrace {
     pub id: String,
@@ -147,6 +181,21 @@ pub struct MemoryTrace {
     /// FSRS 记忆难度 `[0.05, 0.95]`
     #[serde(default = "default_fsrs_difficulty")]
     pub difficulty: f64,
+    /// Damasio 躯体标记：记忆发生或回填时的情绪效价 `[-1.0, 1.0]`
+    #[serde(default)]
+    pub emotional_valence: f64,
+    /// Damasio 躯体标记：记忆发生或回填时的情绪唤醒度 `[0.0, 1.0]`
+    #[serde(default)]
+    pub emotional_arousal: f64,
+    /// 神经情景控制（NEC）：当时采取的行为类别
+    #[serde(default)]
+    pub action_kind: EpisodicActionKind,
+    /// 神经情景控制（NEC）：行为后的真实奖惩回执 `[-1.0, 1.0]`
+    #[serde(default)]
+    pub outcome_reward: f64,
+    /// 是否已收到真实事后反馈（为 true 时直接参与 One-Shot 行为偏置与睡眠重放）
+    #[serde(default)]
+    pub outcome_observed: bool,
 }
 
 /// 单条联想召回命中结果。
@@ -160,6 +209,16 @@ pub struct MemoryRecallHit {
     pub effective_strength: f64,
     #[serde(default)]
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub emotional_valence: f64,
+    #[serde(default)]
+    pub emotional_arousal: f64,
+    #[serde(default)]
+    pub action_kind: EpisodicActionKind,
+    #[serde(default)]
+    pub outcome_reward: f64,
+    #[serde(default)]
+    pub outcome_observed: bool,
 }
 
 /// 召回隔离作用域（在 Modern Hopfield Softmax 注意力计算之前做前置过滤，杜绝其他房间占坑导致当前用户失忆）。
@@ -470,8 +529,133 @@ impl HopfieldMemoryNet {
             recall_count: 0,
             stability_hours: init_stability,
             difficulty: init_difficulty,
+            emotional_valence: 0.0,
+            emotional_arousal: 0.25,
+            action_kind: EpisodicActionKind::PassiveFact,
+            outcome_reward: 0.0,
+            outcome_observed: false,
         });
         id
+    }
+
+    /// 写入带躯体标记（效价/唤醒度）与行为-后果标签的情景记忆痕，直接服务 One-Shot 情景控制与 `#25` 行为调制。
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_episodic_memory(
+        &mut self,
+        key_tag: impl Into<String>,
+        text: impl Into<String>,
+        context_16: &[f32; 16],
+        surprise: f64,
+        emotional_valence: f64,
+        emotional_arousal: f64,
+        action_kind: EpisodicActionKind,
+        outcome_reward: f64,
+        outcome_observed: bool,
+        now_ms: i64,
+    ) -> String {
+        let id = self.store_memory(key_tag, text, context_16, surprise, now_ms);
+        if let Some(t) = self.traces.iter_mut().find(|tr| tr.id == id) {
+            t.emotional_valence = emotional_valence.clamp(-1.0, 1.0);
+            t.emotional_arousal = emotional_arousal.clamp(0.0, 1.0);
+            t.action_kind = action_kind;
+            t.outcome_reward = outcome_reward.clamp(-1.0, 1.0);
+            t.outcome_observed = outcome_observed;
+            if outcome_observed && outcome_reward.abs() >= 0.45 {
+                // 杏仁核情绪显著度加成：强正/负体验获得更高的记忆巩固稳定性（记吃也记打）
+                let boost = 1.0 + 0.85 * outcome_reward.abs().clamp(0.0, 1.0);
+                t.stability_hours = (t.stability_hours * boost).clamp(12.0, 4_320.0);
+                t.strength = (t.strength + 0.12 * outcome_reward.abs()).clamp(0.1, 1.0);
+            }
+        }
+        id
+    }
+
+    /// 事后收到用户真实反馈（暖心回聊 / 嫌吵 / 止话 / 主人纠偏）时，自动回填到该房间最近一条情景行为记忆痕，
+    /// 形成完整的 `(情境, 动作, 后果, 躯体效价)` 闭环，供 `#25` 即时 One-Shot 偏置与夜间睡眠重放使用。
+    pub fn backfill_room_outcome(
+        &mut self,
+        room_id: &str,
+        outcome_reward: f64,
+        emotional_valence: f64,
+        emotional_arousal: f64,
+        max_age_ms: i64,
+        now_ms: i64,
+    ) -> Option<MemoryTrace> {
+        let prefix = format!("room:{room_id}:");
+        let idx = self
+            .traces
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| {
+                t.key_tag.starts_with(&prefix)
+                    && t.action_kind != EpisodicActionKind::PassiveFact
+                    && (now_ms - t.created_at_ms).abs() <= max_age_ms
+            })
+            .or_else(|| {
+                self.traces.iter().enumerate().rev().find(|(_, t)| {
+                    t.key_tag.starts_with(&prefix)
+                        && (now_ms - t.created_at_ms).abs() <= max_age_ms
+                })
+            })
+            .map(|(i, _)| i)?;
+        let trace = &mut self.traces[idx];
+        let clamped_r = outcome_reward.clamp(-1.0, 1.0);
+        if trace.outcome_observed {
+            trace.outcome_reward = (0.45 * trace.outcome_reward + 0.55 * clamped_r).clamp(-1.0, 1.0);
+        } else {
+            trace.outcome_reward = clamped_r;
+            trace.outcome_observed = true;
+        }
+        trace.emotional_valence =
+            (0.40 * trace.emotional_valence + 0.60 * emotional_valence.clamp(-1.0, 1.0))
+                .clamp(-1.0, 1.0);
+        trace.emotional_arousal =
+            (0.40 * trace.emotional_arousal + 0.60 * emotional_arousal.clamp(0.0, 1.0))
+                .clamp(0.0, 1.0);
+        // 强正/强负反馈强化记忆痕巩固
+        let salience_boost = 1.0 + 0.75 * clamped_r.abs();
+        trace.stability_hours = (trace.stability_hours * salience_boost).clamp(12.0, 4_320.0);
+        trace.strength = (trace.strength + 0.14 * clamped_r.abs()).clamp(0.1, 1.0);
+        trace.last_recalled_ms = now_ms;
+        Some(trace.clone())
+    }
+
+    /// 为 `#25` 行为记忆交叉注意力挑选当前隔离作用域内最相关的 Top-K 记忆痕（语义 + 强反馈情景并重）。
+    pub fn select_policy_traces(
+        &self,
+        scope: MemoryRecallScope<'_>,
+        query_text: &str,
+        now_ms: i64,
+        top_k: usize,
+    ) -> Vec<(MemoryTrace, f64)> {
+        if self.traces.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(usize, f64)> = self
+            .traces
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| scope.allows(&t.key_tag))
+            .map(|(idx, t)| {
+                let (sim, _) = memory_retrieval_similarity(query_text, &t.text);
+                let eff_s = effective_strength(t, now_ms);
+                let outcome_bonus = if t.outcome_observed {
+                    0.22 * t.outcome_reward.abs()
+                } else {
+                    0.0
+                };
+                let somatic_bonus = 0.08 * t.emotional_valence.abs();
+                let score = 0.68 * sim + 0.22 * eff_s + outcome_bonus + somatic_bonus;
+                (idx, score.clamp(0.0, 1.5))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+            .into_iter()
+            .take(top_k)
+            .map(|(idx, s)| (self.traces[idx].clone(), s))
+            .collect()
     }
 
     /// 清除指定房间的全部隔离记忆痕（用于账号注销或测试数据清理）。
@@ -660,6 +844,11 @@ impl HopfieldMemoryNet {
                     cosine_similarity: cosines[local_i],
                     effective_strength: strengths[local_i],
                     created_at_ms: trace.created_at_ms,
+                    emotional_valence: trace.emotional_valence,
+                    emotional_arousal: trace.emotional_arousal,
+                    action_kind: trace.action_kind,
+                    outcome_reward: trace.outcome_reward,
+                    outcome_observed: trace.outcome_observed,
                 });
             }
         }

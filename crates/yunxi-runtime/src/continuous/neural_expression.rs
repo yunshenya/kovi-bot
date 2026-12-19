@@ -236,9 +236,11 @@ impl NeuralProsodyNet {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn forward_cache(
+    fn forward_cache_with_film(
         &self,
         x: &[f64; PROSODY_IN_DIM],
+        film_gamma: &[f64; PROSODY_HIDDEN],
+        film_beta: &[f64; PROSODY_HIDDEN],
     ) -> (
         [f64; PROSODY_HIDDEN],
         [f64; PROSODY_HIDDEN],
@@ -254,7 +256,11 @@ impl NeuralProsodyNet {
             }
             pre1[i] = sum;
             let s = sigmoid(sum);
-            h1[i] = sum * s;
+            // Perez et al. (AAAI 2018) FiLM 隐藏层仿射条件调制：h' = (1 + gamma) * SiLU(z) + beta
+            let base_h = sum * s;
+            let g = film_gamma[i].clamp(-0.65, 0.65);
+            let b = film_beta[i].clamp(-0.55, 0.55);
+            h1[i] = (1.0 + g) * base_h + b;
         }
         let mut out = [0.0_f64; PROSODY_OUT_DIM];
         let avail_out = self.b2.len().min(PROSODY_OUT_DIM);
@@ -274,8 +280,29 @@ impl NeuralProsodyNet {
         (pre1, h1, out)
     }
 
+    fn forward_cache(
+        &self,
+        x: &[f64; PROSODY_IN_DIM],
+    ) -> (
+        [f64; PROSODY_HIDDEN],
+        [f64; PROSODY_HIDDEN],
+        [f64; PROSODY_OUT_DIM],
+    ) {
+        self.forward_cache_with_film(x, &[0.0; PROSODY_HIDDEN], &[0.0; PROSODY_HIDDEN])
+    }
+
     pub fn compute_control(&self, state_10: &[f64; PROSODY_IN_DIM]) -> ProsodyControl {
-        let (_, _, raw) = self.forward_cache(state_10);
+        self.compute_control_with_film(state_10, &[0.0; PROSODY_HIDDEN], &[0.0; PROSODY_HIDDEN])
+    }
+
+    /// 带 `#25` 行为记忆 FiLM 仿射调制的前向韵律控制：同一套权重随记忆与关系自然涌现千人千面语气与节奏。
+    pub fn compute_control_with_film(
+        &self,
+        state_10: &[f64; PROSODY_IN_DIM],
+        film_gamma: &[f64; PROSODY_HIDDEN],
+        film_beta: &[f64; PROSODY_HIDDEN],
+    ) -> ProsodyControl {
+        let (_, _, raw) = self.forward_cache_with_film(state_10, film_gamma, film_beta);
         let max_tokens = (56.0 + raw[0] * 224.0).round().clamp(48.0, 280.0) as u32;
         let temperature = (0.25 + raw[1] * 0.60).clamp(0.20, 0.90);
         ProsodyControl {

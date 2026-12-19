@@ -639,6 +639,9 @@ impl NeuralRelationalSchemaNet {
 
         let mut top_stable_traits = Vec::new();
         for (_, t) in &ranked_traits {
+            if t.key_tag.contains(":ep-") {
+                continue;
+            }
             let cleaned = t.text.trim();
             if cleaned.is_empty() || top_stable_traits.iter().any(|x: &String| x == cleaned) {
                 continue;

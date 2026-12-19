@@ -19,6 +19,7 @@ pub mod hopfield_memory;
 pub mod initiative_net;
 pub mod jepa;
 pub mod loop_engine;
+pub mod memory_policy_net;
 pub mod multimodal_affect_net;
 pub mod neural_expression;
 pub mod neural_router;
@@ -81,11 +82,17 @@ pub use dopamine_critic::{
     DopamineCriticNet, DopamineCriticWeights, DopamineEvaluation, DopamineExperience,
 };
 pub use hopfield_memory::{
-    AssociativeTrainingPair, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM, HOPFIELD_LATENT,
-    HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights, HopfieldRecallResult,
-    MemoryRecallHit, MemoryRecallScope, MemoryTrace, MemoryWriteDecision,
+    AssociativeTrainingPair, EpisodicActionKind, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM,
+    HOPFIELD_LATENT, HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights,
+    HopfieldRecallResult, MemoryRecallHit, MemoryRecallScope, MemoryTrace, MemoryWriteDecision,
     assess_memory_write_worthiness, combine_context_and_text, format_relative_time_zh,
     split_atomic_memory_clauses, text_to_semantic_16,
+};
+pub use memory_policy_net::{
+    MEMORY_POLICY_PARAM_COUNT, MP_ACTION_SLOTS, MP_D_MODEL, MP_MEM_IN, MP_QUERY_IN,
+    MemoryPolicyGrads, MemoryPolicyModulation, MemoryPolicySample, NeuralMemoryPolicyModulator,
+    bootstrap_memory_policy_dataset, build_policy_query_16, encode_policy_memory_token,
+    rel_traits_from_profile,
 };
 pub use initiative_net::{
     DMN_CROSS_ATTN_PARAM_COUNT, HAWKES_HEAD_PARAM_COUNT, INITIATIVE_HAWKES_H,
