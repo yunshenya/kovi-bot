@@ -535,6 +535,16 @@ impl TransformerEncoderBlock {
         d_pooled: &[f64; ATTN_D_MODEL],
         grads: &mut TransformerBlockGrads,
     ) {
+        let _ = self.backward_from_pooled_grad_with_input(cache, d_pooled, grads);
+    }
+
+    /// 从池化输出梯度 `d_pooled` 精确反向传播到全部 2,176 个 Transformer 参数，并返回对输入序列 `x_in` 的精确梯度。
+    pub fn backward_from_pooled_grad_with_input(
+        &self,
+        cache: &TransformerForwardCache,
+        d_pooled: &[f64; ATTN_D_MODEL],
+        grads: &mut TransformerBlockGrads,
+    ) -> Vec<[f64; ATTN_D_MODEL]> {
         let t_len = cache.x_in.len();
         let mut dh2 = vec![[0.0_f64; ATTN_D_MODEL]; t_len];
 
@@ -565,6 +575,17 @@ impl TransformerEncoderBlock {
                 }
             }
         }
+        self.backward_from_sequence_grad(cache, &dh2, grads)
+    }
+
+    /// 从每个位置的隐藏输出梯度 `dh2` 精确反向传播到全部 Transformer 参数，并返回对输入序列 `x_in` 的精确梯度。
+    pub fn backward_from_sequence_grad(
+        &self,
+        cache: &TransformerForwardCache,
+        dh2: &[[f64; ATTN_D_MODEL]],
+        grads: &mut TransformerBlockGrads,
+    ) -> Vec<[f64; ATTN_D_MODEL]> {
+        let t_len = cache.x_in.len();
 
         // Backward through LayerNorm 2 + Residual + FFN
         let mut dh1 = vec![[0.0_f64; ATTN_D_MODEL]; t_len];
@@ -606,6 +627,7 @@ impl TransformerEncoderBlock {
 
         // Backward through LayerNorm 1 + Residual + W_O
         let mut d_concat = vec![[0.0_f64; ATTN_D_MODEL]; t_len];
+        let mut dx_in = vec![[0.0_f64; ATTN_D_MODEL]; t_len];
         for i in 0..t_len {
             let d_res1 = layer_norm_backward(
                 &dh1[i],
@@ -615,6 +637,9 @@ impl TransformerEncoderBlock {
                 &mut grads.ln1_g,
                 &mut grads.ln1_b,
             );
+            for d in 0..ATTN_D_MODEL {
+                dx_in[i][d] += d_res1[d];
+            }
             d_concat[i] = mat_vec_16_backward(&self.w_o, &cache.concat[i], &d_res1, &mut grads.w_o);
         }
 
@@ -653,10 +678,14 @@ impl TransformerEncoderBlock {
         }
 
         for i in 0..t_len {
-            let _ = mat_vec_16_backward(&self.w_q, &cache.x_in[i], &dq[i], &mut grads.w_q);
-            let _ = mat_vec_16_backward(&self.w_k, &cache.x_in[i], &dk[i], &mut grads.w_k);
-            let _ = mat_vec_16_backward(&self.w_v, &cache.x_in[i], &dv[i], &mut grads.w_v);
+            let dx_q = mat_vec_16_backward(&self.w_q, &cache.x_in[i], &dq[i], &mut grads.w_q);
+            let dx_k = mat_vec_16_backward(&self.w_k, &cache.x_in[i], &dk[i], &mut grads.w_k);
+            let dx_v = mat_vec_16_backward(&self.w_v, &cache.x_in[i], &dv[i], &mut grads.w_v);
+            for d in 0..ATTN_D_MODEL {
+                dx_in[i][d] += dx_q[d] + dx_k[d] + dx_v[d];
+            }
         }
+        dx_in
     }
 
     pub fn apply_grads(&mut self, grads: &TransformerBlockGrads, lr: f64, wd: f64) {

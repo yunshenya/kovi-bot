@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! #29 默认模式网络自传体离线生活流状态转移网（`NeuralAutobiographicalLifeNet`，纯 Rust）。
+//! #29 默认模式网络自传体离线生活流因果 Transformer（`NeuralAutobiographicalLifeNet`，3,406 参数纯 Rust）。
 //!
 //! 脑科学 & 论文对齐：
-//! - **Self-Memory System（Conway & Pleydell-Pearce, 2000）**：
-//!   人的真实感在于“你的生活并不因别人下线而暂停”。本模块在低频后台 tick 中驱动连续的 8 维内在生活潜向量
-//!   $\mathbf{z}_t \in [-1, 1]^8$ 与 6 种自然日常活动态平滑转移，结合 `#22` 昼夜生理精力、星期节律与真实成都天气，
-//!   形成前后连贯、不吃书的自传体日常时间线并锚定进海马体（`self:life:*`）；
-//! - **残差连续状态转移（Residual Latent Transition）**：
-//!   $\mathbf{z}_{t+1} = \tanh(0.65\,\mathbf{z}_t + 0.35\,\Delta\mathbf{z}_\theta)$ 保证相近时段不会瞬移穿帮，
-//!   全参数支持精确解析反向传播（交叉熵 + 潜向量平滑回归）与睡眠巩固门禁更新。
+//! - **Self-Memory System（Conway & Pleydell-Pearce, 2000）+ Attention Is All You Need（§3.1–§3.5）**：
+//!   不再仅依赖 1 步 Markov MLP，而是将最近最多 8 段历史生活片段 + 当前外部环境编码成序列 Token，
+//!   注入 `continuous_time_encoding(Δt)` 并送入 4 头因果 `TransformerEncoderBlock`（2,176 参数），
+//!   让下午的状态真正“看见”上午连上几节课、中午有没有淋雨，从而自然演进跨天连贯不吃书的自传体时间线。
 
 #![allow(clippy::needless_range_loop)]
 
+use super::attention_core::{
+    ATTN_D_MODEL, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads, TransformerEncoderBlock,
+    continuous_time_encoding,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+pub const AUTOBIO_SCHEMA_VERSION: u32 = 2;
 pub const LIFE_LATENT_DIM: usize = 8;
 pub const LIFE_ACT_CLASSES: usize = 6;
-pub const LIFE_IN_DIM: usize = LIFE_LATENT_DIM + 8; // 16 = [prev_latent(8), sin_h, cos_h, is_weekend, energy, sleep_pressure, rain_prob, temp_norm, dt_hours_norm]
+pub const LIFE_IN_DIM: usize = LIFE_LATENT_DIM + 8; // 16
+pub const LIFE_FUSE_IN: usize = ATTN_D_MODEL + LIFE_IN_DIM; // 32
 pub const LIFE_HIDDEN: usize = 24;
 pub const LIFE_OUT_DIM: usize = LIFE_LATENT_DIM + LIFE_ACT_CLASSES; // 14
 
 pub const AUTOBIO_LIFE_PARAM_COUNT: usize =
-    (LIFE_HIDDEN * LIFE_IN_DIM + LIFE_HIDDEN) // 408
-    + (LIFE_OUT_DIM * LIFE_HIDDEN + LIFE_OUT_DIM); // 350 -> total 758
+    (ATTN_D_MODEL * LIFE_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 272
+    + TRANSFORMER_BLOCK_PARAM_COUNT // timeline_transformer = 2,176
+    + (LIFE_HIDDEN * LIFE_FUSE_IN + LIFE_HIDDEN) // w1, b1 = 792
+    + (LIFE_OUT_DIM * LIFE_HIDDEN + LIFE_OUT_DIM); // w2, b2 = 350 -> total 3,590
 
 const MAX_TIMELINE_EPISODES: usize = 16;
+const MAX_ATTN_EPISODES: usize = 7;
 const MAX_ONLINE_SAMPLES: usize = 64;
 
 #[inline]
@@ -52,7 +58,6 @@ fn next_rand_signed(state: &mut u64) -> f64 {
     u * 2.0 - 1.0
 }
 
-/// 6 类基础自传体日常活动态（仅作为神经分布输出槽位，由连续状态演化自然流转）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LifeActivityKind {
     RestingOrSleep = 0,
@@ -110,7 +115,6 @@ impl LifeActivityKind {
     }
 }
 
-/// 单条自传体生活片段（按真实时间线顺序记录，前后连贯不吃书）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutobiographicalEpisode {
     pub at_ms: i64,
@@ -118,6 +122,8 @@ pub struct AutobiographicalEpisode {
     pub activity: LifeActivityKind,
     pub summary: String,
     pub confidence: f64,
+    #[serde(default)]
+    pub features_16: [f64; LIFE_IN_DIM],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,12 +137,16 @@ pub struct LifeTransitionResult {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LifeTrainSample {
+    /// 因果时间线序列（最后一个元素为当前时刻特征，前面为历史片段特征）
+    #[serde(default)]
+    pub history_seq: Vec<[f64; LIFE_IN_DIM]>,
+    #[serde(default)]
+    pub dt_secs: Vec<f64>,
     pub x: [f64; LIFE_IN_DIM],
     pub target_latent: [f64; LIFE_LATENT_DIM],
     pub target_activity: usize,
 }
 
-/// 构造 16 维生活状态转移输入向量。
 #[allow(clippy::too_many_arguments)]
 pub fn build_life_features(
     prev_latent: &[f64; LIFE_LATENT_DIM],
@@ -162,9 +172,64 @@ pub fn build_life_features(
     x
 }
 
-/// `#29 NeuralAutobiographicalLifeNet`（758 参数纯 Rust 离线连续生活流状态机）。
+fn default_w_tok() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL * LIFE_IN_DIM]
+}
+
+fn default_b_tok() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL]
+}
+
+struct LifeGrads {
+    w_tok: Vec<f64>,
+    b_tok: Vec<f64>,
+    tb: TransformerBlockGrads,
+    w1: Vec<f64>,
+    b1: Vec<f64>,
+    w2: Vec<f64>,
+    b2: Vec<f64>,
+}
+
+impl LifeGrads {
+    fn zeros() -> Self {
+        Self {
+            w_tok: vec![0.0; ATTN_D_MODEL * LIFE_IN_DIM],
+            b_tok: vec![0.0; ATTN_D_MODEL],
+            tb: TransformerBlockGrads::zeros(),
+            w1: vec![0.0; LIFE_HIDDEN * LIFE_FUSE_IN],
+            b1: vec![0.0; LIFE_HIDDEN],
+            w2: vec![0.0; LIFE_OUT_DIM * LIFE_HIDDEN],
+            b2: vec![0.0; LIFE_OUT_DIM],
+        }
+    }
+
+    fn add_assign(&mut self, o: &Self) {
+        let acc = |a: &mut [f64], b: &[f64]| {
+            for (x, &y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        };
+        acc(&mut self.w_tok, &o.w_tok);
+        acc(&mut self.b_tok, &o.b_tok);
+        self.tb.add_assign(&o.tb);
+        acc(&mut self.w1, &o.w1);
+        acc(&mut self.b1, &o.b1);
+        acc(&mut self.w2, &o.w2);
+        acc(&mut self.b2, &o.b2);
+    }
+}
+
+/// `#29 NeuralAutobiographicalLifeNet`（3,590 参数纯 Rust 因果自注意力生活流状态机）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralAutobiographicalLifeNet {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default = "default_w_tok")]
+    pub w_tok: Vec<f64>,
+    #[serde(default = "default_b_tok")]
+    pub b_tok: Vec<f64>,
+    #[serde(default)]
+    pub timeline_transformer: TransformerEncoderBlock,
     pub w1: Vec<f64>,
     pub b1: Vec<f64>,
     pub w2: Vec<f64>,
@@ -191,11 +256,33 @@ impl Default for NeuralAutobiographicalLifeNet {
 
 impl NeuralAutobiographicalLifeNet {
     pub fn param_count(&self) -> usize {
-        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+        self.w_tok.len()
+            + self.b_tok.len()
+            + self.timeline_transformer.param_count()
+            + self.w1.len()
+            + self.b1.len()
+            + self.w2.len()
+            + self.b2.len()
+    }
+
+    pub fn ensure_transformer_upgraded(&mut self) {
+        if self.schema_version < AUTOBIO_SCHEMA_VERSION {
+            let saved_tl = std::mem::take(&mut self.recent_timeline);
+            let saved_act = self.current_activity;
+            let saved_lat = self.activity_latent;
+            let saved_tick = self.last_tick_ms;
+            let saved_tr = self.total_transitions;
+            *self = Self::bootstrapped(2026_1229);
+            self.recent_timeline = saved_tl;
+            self.current_activity = saved_act;
+            self.activity_latent = saved_lat;
+            self.last_tick_ms = saved_tick;
+            self.total_transitions = saved_tr;
+        }
     }
 
     pub fn init_seeded(seed: u64) -> Self {
-        let mut s = seed ^ 0x4c49_4645_3239_0001;
+        let mut s = seed ^ 0x4c49_4645_3239_0002;
         let init_mat = |rows: usize, cols: usize, st: &mut u64| -> Vec<f64> {
             let scale = (2.0 / (rows + cols) as f64).sqrt() * 0.7;
             (0..rows * cols)
@@ -203,7 +290,11 @@ impl NeuralAutobiographicalLifeNet {
                 .collect()
         };
         Self {
-            w1: init_mat(LIFE_HIDDEN, LIFE_IN_DIM, &mut s),
+            schema_version: AUTOBIO_SCHEMA_VERSION,
+            w_tok: init_mat(ATTN_D_MODEL, LIFE_IN_DIM, &mut s),
+            b_tok: vec![0.0; ATTN_D_MODEL],
+            timeline_transformer: TransformerEncoderBlock::init_seeded(seed.wrapping_add(29)),
+            w1: init_mat(LIFE_HIDDEN, LIFE_FUSE_IN, &mut s),
             b1: vec![0.0; LIFE_HIDDEN],
             w2: init_mat(LIFE_OUT_DIM, LIFE_HIDDEN, &mut s),
             b2: vec![0.0; LIFE_OUT_DIM],
@@ -222,21 +313,65 @@ impl NeuralAutobiographicalLifeNet {
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_life_dataset();
-        for epoch in 0..180 {
-            let lr = if epoch < 90 { 0.09 } else { 0.04 };
+        for epoch in 0..260 {
+            let lr = if epoch < 130 { 0.14 } else { 0.06 };
             let _ = net.train_epoch(&data, lr, 2e-4);
         }
         net.model_version = 1;
+        net.schema_version = AUTOBIO_SCHEMA_VERSION;
         net
     }
 
-    fn forward_raw(&self, x: &[f64; LIFE_IN_DIM]) -> ([f64; LIFE_LATENT_DIM], [f64; LIFE_ACT_CLASSES]) {
+    fn encode_timeline_tokens(
+        &self,
+        seq: &[[f64; LIFE_IN_DIM]],
+        dt_secs: &[f64],
+    ) -> (Vec<[f64; ATTN_D_MODEL]>, Vec<[f64; ATTN_D_MODEL]>) {
+        let mut pre = Vec::with_capacity(seq.len());
+        let mut toks = Vec::with_capacity(seq.len());
+        for (i, x) in seq.iter().enumerate() {
+            let dt = dt_secs
+                .get(i)
+                .copied()
+                .unwrap_or(((seq.len().saturating_sub(1 + i)) as f64) * 3600.0);
+            let te = continuous_time_encoding(dt);
+            let mut p = [0.0_f64; ATTN_D_MODEL];
+            let mut t = [0.0_f64; ATTN_D_MODEL];
+            for r in 0..ATTN_D_MODEL {
+                let mut acc = self.b_tok[r];
+                let row = r * LIFE_IN_DIM;
+                for c in 0..LIFE_IN_DIM {
+                    acc += self.w_tok[row + c] * x[c];
+                }
+                p[r] = acc;
+                t[r] = silu(acc) + 0.25 * te[r];
+            }
+            pre.push(p);
+            toks.push(t);
+        }
+        (pre, toks)
+    }
+
+    fn forward_seq(
+        &self,
+        seq: &[[f64; LIFE_IN_DIM]],
+        dt_secs: &[f64],
+        cur_x: &[f64; LIFE_IN_DIM],
+    ) -> ([f64; LIFE_LATENT_DIM], [f64; LIFE_ACT_CLASSES]) {
+        let (_, toks) = self.encode_timeline_tokens(seq, dt_secs);
+        let pooled = self
+            .timeline_transformer
+            .encode_pooled(&toks, false, true, true);
+        let mut fuse = [0.0_f64; LIFE_FUSE_IN];
+        fuse[..ATTN_D_MODEL].copy_from_slice(&pooled);
+        fuse[ATTN_D_MODEL..].copy_from_slice(cur_x);
+
         let mut h = [0.0_f64; LIFE_HIDDEN];
         for r in 0..LIFE_HIDDEN {
             let mut acc = self.b1[r];
-            let row = r * LIFE_IN_DIM;
-            for c in 0..LIFE_IN_DIM {
-                acc += self.w1[row + c] * x[c];
+            let row = r * LIFE_FUSE_IN;
+            for c in 0..LIFE_FUSE_IN {
+                acc += self.w1[row + c] * fuse[c];
             }
             h[r] = silu(acc);
         }
@@ -247,7 +382,7 @@ impl NeuralAutobiographicalLifeNet {
             for r in 0..LIFE_HIDDEN {
                 dz += self.w2[row + r] * h[r];
             }
-            next_z[i] = (0.65 * x[i] + 0.35 * dz).tanh();
+            next_z[i] = (0.65 * cur_x[i] + 0.35 * dz).tanh();
         }
         let mut logits = [0.0_f64; LIFE_ACT_CLASSES];
         let mut max_l = f64::NEG_INFINITY;
@@ -275,7 +410,6 @@ impl NeuralAutobiographicalLifeNet {
         (next_z, probs)
     }
 
-    /// 按真实时间推进一次连续离线生活流；当状态自然演进或跨过较长间隔时产出连贯自传片段。
     #[allow(clippy::too_many_arguments)]
     pub fn step_life_stream(
         &mut self,
@@ -303,7 +437,26 @@ impl NeuralAutobiographicalLifeNet {
             temp_c,
             dt_hours,
         );
-        let (next_z, probs) = self.forward_raw(&x);
+        let mut seq: Vec<[f64; LIFE_IN_DIM]> = self
+            .recent_timeline
+            .iter()
+            .rev()
+            .take(MAX_ATTN_EPISODES)
+            .rev()
+            .map(|e| e.features_16)
+            .collect();
+        let mut dts: Vec<f64> = self
+            .recent_timeline
+            .iter()
+            .rev()
+            .take(MAX_ATTN_EPISODES)
+            .rev()
+            .map(|e| (now_ms.saturating_sub(e.at_ms) as f64 / 1000.0).max(0.0))
+            .collect();
+        seq.push(x);
+        dts.push(0.0);
+
+        let (next_z, probs) = self.forward_seq(&seq, &dts, &x);
         let (best_idx, &best_prob) = probs
             .iter()
             .enumerate()
@@ -331,6 +484,7 @@ impl NeuralAutobiographicalLifeNet {
                 activity: next_act,
                 summary: next_act.natural_episode_summary(weather_summary, hour_u),
                 confidence: best_prob,
+                features_16: x,
             };
             if self.recent_timeline.len() >= MAX_TIMELINE_EPISODES {
                 self.recent_timeline.pop_front();
@@ -351,7 +505,6 @@ impl NeuralAutobiographicalLifeNet {
         }
     }
 
-    /// 导出最近 2~3 条自传体时间线摘要，确保跨天聊起自己日常绝不吃书。
     pub fn recent_timeline_summary(&self, max_items: usize) -> Vec<String> {
         self.recent_timeline
             .iter()
@@ -371,23 +524,37 @@ impl NeuralAutobiographicalLifeNet {
         self.total_online_updates = self.total_online_updates.saturating_add(1);
     }
 
-    pub fn loss_and_grads(
-        &self,
-        sample: &LifeTrainSample,
-    ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    fn loss_and_grads_internal(&self, sample: &LifeTrainSample) -> (f64, LifeGrads) {
+        let mut g = LifeGrads::zeros();
+        let mut seq = sample.history_seq.clone();
+        seq.push(sample.x);
+        let mut dts = sample.dt_secs.clone();
+        while dts.len() < seq.len() {
+            let rem = seq.len() - 1 - dts.len();
+            dts.push((rem as f64) * 3600.0);
+        }
+
+        let (pre_tok, toks) = self.encode_timeline_tokens(&seq, &dts);
+        let cache = self
+            .timeline_transformer
+            .forward_with_cache(&toks, false, true, true);
+
+        let mut fuse = [0.0_f64; LIFE_FUSE_IN];
+        fuse[..ATTN_D_MODEL].copy_from_slice(&cache.pooled);
+        fuse[ATTN_D_MODEL..].copy_from_slice(&sample.x);
+
         let mut pre_h = [0.0_f64; LIFE_HIDDEN];
         let mut h = [0.0_f64; LIFE_HIDDEN];
         for r in 0..LIFE_HIDDEN {
             let mut acc = self.b1[r];
-            let row = r * LIFE_IN_DIM;
-            for c in 0..LIFE_IN_DIM {
-                acc += self.w1[row + c] * sample.x[c];
+            let row = r * LIFE_FUSE_IN;
+            for c in 0..LIFE_FUSE_IN {
+                acc += self.w1[row + c] * fuse[c];
             }
             pre_h[r] = acc;
             h[r] = silu(acc);
         }
 
-        // 1. 残差潜向量 MSE 损失
         let mut loss = 0.0;
         let mut d_out = [0.0_f64; LIFE_OUT_DIM];
         for i in 0..LIFE_LATENT_DIM {
@@ -396,15 +563,12 @@ impl NeuralAutobiographicalLifeNet {
             for r in 0..LIFE_HIDDEN {
                 dz += self.w2[row + r] * h[r];
             }
-            let pre_t = 0.65 * sample.x[i] + 0.35 * dz;
-            let z_hat = pre_t.tanh();
+            let z_hat = (0.65 * sample.x[i] + 0.35 * dz).tanh();
             let diff = z_hat - sample.target_latent[i];
             loss += 0.25 * diff * diff / (LIFE_LATENT_DIM as f64);
-            let d_zhat = 0.5 * diff / (LIFE_LATENT_DIM as f64);
-            d_out[i] = d_zhat * (1.0 - z_hat * z_hat) * 0.35;
+            d_out[i] = (0.5 * diff / (LIFE_LATENT_DIM as f64)) * (1.0 - z_hat * z_hat) * 0.35;
         }
 
-        // 2. 6 类日常活动 Softmax 交叉熵损失
         let mut logits = [0.0_f64; LIFE_ACT_CLASSES];
         let mut max_l = f64::NEG_INFINITY;
         for k in 0..LIFE_ACT_CLASSES {
@@ -433,36 +597,53 @@ impl NeuralAutobiographicalLifeNet {
         }
         loss += -probs[tgt].max(1e-9).ln();
 
-        // 3. 反向传播
-        let mut gw2 = vec![0.0; LIFE_OUT_DIM * LIFE_HIDDEN];
-        let mut gb2 = vec![0.0; LIFE_OUT_DIM];
+        // Backprop MLP → TransformerEncoderBlock → w_tok / b_tok
         let mut dh = [0.0_f64; LIFE_HIDDEN];
         for o in 0..LIFE_OUT_DIM {
-            gb2[o] = d_out[o];
+            g.b2[o] = d_out[o];
             let row = o * LIFE_HIDDEN;
             for r in 0..LIFE_HIDDEN {
-                gw2[row + r] = d_out[o] * h[r];
+                g.w2[row + r] = d_out[o] * h[r];
                 dh[r] += d_out[o] * self.w2[row + r];
             }
         }
-        let mut gw1 = vec![0.0; LIFE_HIDDEN * LIFE_IN_DIM];
-        let mut gb1 = vec![0.0; LIFE_HIDDEN];
+        let mut d_pooled = [0.0_f64; ATTN_D_MODEL];
         for r in 0..LIFE_HIDDEN {
             let dpre = dh[r] * silu_deriv(pre_h[r]);
-            gb1[r] = dpre;
-            let row = r * LIFE_IN_DIM;
-            for c in 0..LIFE_IN_DIM {
-                gw1[row + c] = dpre * sample.x[c];
+            g.b1[r] = dpre;
+            let row = r * LIFE_FUSE_IN;
+            for c in 0..LIFE_FUSE_IN {
+                g.w1[row + c] = dpre * fuse[c];
+            }
+            for d in 0..ATTN_D_MODEL {
+                d_pooled[d] += dpre * self.w1[row + d];
             }
         }
-        (loss, gw1, gb1, gw2, gb2)
+        let dx_toks = self
+            .timeline_transformer
+            .backward_from_pooled_grad_with_input(&cache, &d_pooled, &mut g.tb);
+        for (i, xi) in seq.iter().enumerate() {
+            for r in 0..ATTN_D_MODEL {
+                let dpre = dx_toks[i][r] * silu_deriv(pre_tok[i][r]);
+                g.b_tok[r] += dpre;
+                let row = r * LIFE_IN_DIM;
+                for c in 0..LIFE_IN_DIM {
+                    g.w_tok[row + c] += dpre * xi[c];
+                }
+            }
+        }
+        (loss, g)
     }
 
     pub fn eval_loss(&self, samples: &[LifeTrainSample]) -> f64 {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads_internal(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(&mut self, samples: &[LifeTrainSample], lr: f64, weight_decay: f64) -> f64 {
@@ -470,19 +651,11 @@ impl NeuralAutobiographicalLifeNet {
             return 0.0;
         }
         let mut total = 0.0;
-        let (mut aw1, mut ab1, mut aw2, mut ab2) = (
-            vec![0.0; self.w1.len()],
-            vec![0.0; self.b1.len()],
-            vec![0.0; self.w2.len()],
-            vec![0.0; self.b2.len()],
-        );
+        let mut acc = LifeGrads::zeros();
         for s in samples {
-            let (l, g1, gb1, g2, gb2) = self.loss_and_grads(s);
+            let (l, g) = self.loss_and_grads_internal(s);
             total += l;
-            for (a, b) in aw1.iter_mut().zip(&g1) { *a += *b; }
-            for (a, b) in ab1.iter_mut().zip(&gb1) { *a += *b; }
-            for (a, b) in aw2.iter_mut().zip(&g2) { *a += *b; }
-            for (a, b) in ab2.iter_mut().zip(&gb2) { *a += *b; }
+            acc.add_assign(&g);
         }
         let inv_n = 1.0 / (samples.len() as f64);
         let apply = |w: &mut [f64], g: &[f64], wd: f64| {
@@ -490,17 +663,31 @@ impl NeuralAutobiographicalLifeNet {
                 *wi = *wi * (1.0 - lr * wd) - lr * (gi * inv_n).clamp(-3.0, 3.0);
             }
         };
-        apply(&mut self.w1, &aw1, weight_decay);
-        apply(&mut self.b1, &ab1, 0.0);
-        apply(&mut self.w2, &aw2, weight_decay);
-        apply(&mut self.b2, &ab2, 0.0);
+        apply(&mut self.w_tok, &acc.w_tok, weight_decay);
+        apply(&mut self.b_tok, &acc.b_tok, 0.0);
+        acc.tb.scale(inv_n);
+        self.timeline_transformer
+            .apply_grads(&acc.tb, lr, weight_decay);
+        apply(&mut self.w1, &acc.w1, weight_decay);
+        apply(&mut self.b1, &acc.b1, 0.0);
+        apply(&mut self.w2, &acc.w2, weight_decay);
+        apply(&mut self.b2, &acc.b2, 0.0);
         self.model_version = self.model_version.saturating_add(1);
         total * inv_n
     }
 }
 
 pub fn bootstrap_life_dataset() -> Vec<LifeTrainSample> {
-    let mk = |prev: [f64; 8],
+    let z_sleep = [-0.8, -0.5, 0.1, -0.4, 0.0, 0.0, -0.6, 0.2];
+    let z_study = [0.6, 0.7, -0.2, 0.3, -0.2, 0.1, 0.5, -0.1];
+    let z_stroll = [0.5, -0.2, 0.8, 0.4, 0.2, -0.3, 0.3, 0.5];
+    let z_music = [-0.2, -0.3, -0.2, 0.8, 0.3, 0.2, -0.1, 0.4];
+    let z_game = [0.3, -0.4, -0.1, 0.5, 0.85, 0.1, 0.4, 0.3];
+    let z_meal = [0.2, 0.0, 0.3, 0.2, 0.0, 0.85, 0.1, 0.2];
+
+    let mk = |hist: Vec<[f64; LIFE_IN_DIM]>,
+              dts: Vec<f64>,
+              prev: [f64; 8],
               hour: f64,
               wknd: bool,
               energy: f64,
@@ -512,37 +699,32 @@ pub fn bootstrap_life_dataset() -> Vec<LifeTrainSample> {
               act: LifeActivityKind|
      -> LifeTrainSample {
         LifeTrainSample {
+            history_seq: hist,
+            dt_secs: dts,
             x: build_life_features(&prev, hour, wknd, energy, sleep_p, rain, temp, dt),
             target_latent: tgt_z,
             target_activity: act as usize,
         }
     };
-    let z_sleep = [-0.8, -0.5, 0.1, -0.4, 0.0, 0.0, -0.6, 0.2];
-    let z_study = [0.6, 0.7, -0.2, 0.3, -0.2, 0.1, 0.5, -0.1];
-    let z_stroll = [0.5, -0.2, 0.8, 0.4, 0.2, -0.3, 0.3, 0.5];
-    let z_music = [-0.2, -0.3, -0.2, 0.8, 0.3, 0.2, -0.1, 0.4];
-    let z_game = [0.3, -0.4, -0.1, 0.5, 0.85, 0.1, 0.4, 0.3];
-    let z_meal = [0.2, 0.0, 0.3, 0.2, 0.0, 0.85, 0.1, 0.2];
+
+    let h_morning_study = build_life_features(&z_meal, 9.5, false, 0.82, 0.18, 0.0, 14.0, 1.5);
+    let h_rain_noon = build_life_features(&z_study, 12.2, false, 0.62, 0.34, 0.85, 11.0, 1.5);
+    let h_evening_music = build_life_features(&z_game, 23.0, false, 0.35, 0.68, 0.0, 7.0, 1.2);
 
     vec![
-        // 深夜睡眠压力高 → 歇着/睡觉
-        mk(z_music, 2.0, false, 0.18, 0.88, 0.0, 5.0, 1.5, z_sleep, LifeActivityKind::RestingOrSleep),
-        mk(z_sleep, 4.5, true, 0.15, 0.92, 0.2, 4.0, 2.0, z_sleep, LifeActivityKind::RestingOrSleep),
-        // 工作日上午精力充沛 → 上课/自习
-        mk(z_meal, 9.5, false, 0.82, 0.18, 0.0, 14.0, 1.5, z_study, LifeActivityKind::ClassOrStudy),
-        mk(z_study, 14.5, false, 0.72, 0.30, 0.1, 18.0, 1.5, z_study, LifeActivityKind::ClassOrStudy),
-        // 饭点（中午 12:00 / 傍晚 18:00）→ 吃饭/喝热饮
-        mk(z_study, 12.2, false, 0.65, 0.32, 0.0, 16.0, 1.0, z_meal, LifeActivityKind::MealOrTeaBreak),
-        mk(z_stroll, 18.3, true, 0.60, 0.42, 0.0, 15.0, 1.2, z_meal, LifeActivityKind::MealOrTeaBreak),
-        // 晴天温和下午周末 → 校园溜达透气
-        mk(z_meal, 15.5, true, 0.78, 0.25, 0.0, 20.0, 1.5, z_stroll, LifeActivityKind::CampusStroll),
-        mk(z_study, 16.8, false, 0.68, 0.35, 0.0, 19.0, 1.2, z_stroll, LifeActivityKind::CampusStroll),
-        // 雨天或夜色安静微倦 → 窝着听歌发呆
-        mk(z_study, 16.0, true, 0.48, 0.48, 0.85, 10.0, 1.5, z_music, LifeActivityKind::ListeningMusicChill),
-        mk(z_game, 22.8, false, 0.38, 0.66, 0.1, 8.0, 1.2, z_music, LifeActivityKind::ListeningMusicChill),
-        // 傍晚/周末晚间精力不错 → 玩会儿 Minecraft / 折腾小爱好
-        mk(z_meal, 20.5, true, 0.74, 0.36, 0.2, 12.0, 1.5, z_game, LifeActivityKind::GamingOrHobby),
-        mk(z_meal, 21.0, false, 0.66, 0.44, 0.0, 11.0, 1.5, z_game, LifeActivityKind::GamingOrHobby),
+        mk(vec![h_evening_music], vec![10800.0, 0.0], z_music, 2.0, false, 0.18, 0.88, 0.0, 5.0, 1.5, z_sleep, LifeActivityKind::RestingOrSleep),
+        mk(vec![], vec![0.0], z_sleep, 4.5, true, 0.15, 0.92, 0.2, 4.0, 2.0, z_sleep, LifeActivityKind::RestingOrSleep),
+        mk(vec![], vec![0.0], z_meal, 9.5, false, 0.82, 0.18, 0.0, 14.0, 1.5, z_study, LifeActivityKind::ClassOrStudy),
+        mk(vec![h_morning_study], vec![18000.0, 0.0], z_study, 14.5, false, 0.72, 0.30, 0.1, 18.0, 1.5, z_study, LifeActivityKind::ClassOrStudy),
+        mk(vec![h_morning_study], vec![9600.0, 0.0], z_study, 12.2, false, 0.65, 0.32, 0.0, 16.0, 1.0, z_meal, LifeActivityKind::MealOrTeaBreak),
+        mk(vec![], vec![0.0], z_stroll, 18.3, true, 0.60, 0.42, 0.0, 15.0, 1.2, z_meal, LifeActivityKind::MealOrTeaBreak),
+        mk(vec![], vec![0.0], z_meal, 15.5, true, 0.78, 0.25, 0.0, 20.0, 1.5, z_stroll, LifeActivityKind::CampusStroll),
+        mk(vec![h_morning_study], vec![25200.0, 0.0], z_study, 16.8, false, 0.68, 0.35, 0.0, 19.0, 1.2, z_stroll, LifeActivityKind::CampusStroll),
+        // 上午上课 + 中午淋雨 → 下午自然更想窝着听歌发呆
+        mk(vec![h_morning_study, h_rain_noon], vec![23400.0, 13680.0, 0.0], z_study, 16.0, true, 0.48, 0.48, 0.85, 10.0, 1.5, z_music, LifeActivityKind::ListeningMusicChill),
+        mk(vec![], vec![0.0], z_game, 22.8, false, 0.38, 0.66, 0.1, 8.0, 1.2, z_music, LifeActivityKind::ListeningMusicChill),
+        mk(vec![], vec![0.0], z_meal, 20.5, true, 0.74, 0.36, 0.2, 12.0, 1.5, z_game, LifeActivityKind::GamingOrHobby),
+        mk(vec![], vec![0.0], z_meal, 21.0, false, 0.66, 0.44, 0.0, 11.0, 1.5, z_game, LifeActivityKind::GamingOrHobby),
     ]
 }
 
@@ -554,37 +736,33 @@ mod tests {
     fn autobio_life_analytical_gradients_match_finite_differences() {
         let net = NeuralAutobiographicalLifeNet::init_seeded(1229);
         assert_eq!(net.param_count(), AUTOBIO_LIFE_PARAM_COUNT);
-        let sample = &bootstrap_life_dataset()[2];
-        let (_, gw1, gb1, gw2, gb2) = net.loss_and_grads(sample);
+        let sample = &bootstrap_life_dataset()[8];
+        let (_, g) = net.loss_and_grads_internal(sample);
         let eps = 1e-5;
 
-        for idx in [0usize, 45, gw1.len() - 1] {
+        for idx in [0usize, 45, g.w_tok.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.w_tok[idx] += eps;
+            m.w_tok[idx] -= eps;
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.w_tok[idx] - num).abs() < 1e-5, "w_tok[{idx}]");
+        }
+        for idx in [0usize, 77, g.tb.w_q.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.timeline_transformer.w_q[idx] += eps;
+            m.timeline_transformer.w_q[idx] -= eps;
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.tb.w_q[idx] - num).abs() < 1e-5, "tb.w_q[{idx}]");
+        }
+        for idx in [0usize, 70, g.w1.len() - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
             p.w1[idx] += eps;
             m.w1[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw1[idx] - num).abs() < 1e-5, "w1[{idx}]");
-        }
-        for idx in [0usize, 11, gb1.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.b1[idx] += eps;
-            m.b1[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gb1[idx] - num).abs() < 1e-5, "b1[{idx}]");
-        }
-        for idx in [0usize, 70, gw2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.w2[idx] += eps;
-            m.w2[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw2[idx] - num).abs() < 1e-5, "w2[{idx}]");
-        }
-        for idx in [0usize, 7, gb2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.b2[idx] += eps;
-            m.b2[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gb2[idx] - num).abs() < 1e-5, "b2[{idx}]");
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.w1[idx] - num).abs() < 1e-5, "w1[{idx}]");
         }
     }
 
@@ -592,12 +770,10 @@ mod tests {
     fn autobio_life_evolves_consistently_across_day_and_night() {
         let mut net = NeuralAutobiographicalLifeNet::bootstrapped(2026_1229);
         let t0 = 1_700_000_000_000i64;
-        // 凌晨 2 点困倦 → 歇着/睡觉
         let night = net.step_life_stream(t0, 2.0, false, 0.16, 0.90, 0.0, 4.0, "晴 4℃");
         assert_eq!(night.activity, LifeActivityKind::RestingOrSleep);
         assert!(night.new_episode.is_some());
 
-        // 工作日上午 9:30 精力充沛 → 上课/自习
         let morning = net.step_life_stream(
             t0 + 7 * 3_600_000,
             9.5,

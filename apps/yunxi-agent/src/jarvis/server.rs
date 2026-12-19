@@ -33,17 +33,18 @@ use yunxi_contracts::identity::{
 use yunxi_runtime::continuous::{
     ATMO_HEAD_PARAM_COUNT, AgentSnapshot, CerebellarTimingSampleOutput, CircadianDriveInput,
     ContinuousAgent, ContinuousConfig, CrowdAtmosphere, CrowdMessage, EpisodicActionKind,
-    ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures,
-    HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor, InitiativeEvaluation,
-    InitiativeEventKind, InitiativeTimelineEvent, IntactJepaHabitPolicy, IntactJepaModel,
-    IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry,
-    MemoryClarityTier, MemoryPolicyModulation, MemoryRecallScope, MemorySparkCandidate,
-    MentalStateBelief, NeuralBrainSuite, OnlineAdaptationOutcome, OpenToolDescriptor,
-    OpenToolRoutePrediction, OpenWorldBrain, PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent,
-    SelfEvent, SensorimotorTelemetry, SetAttentionOutput, SocialCrowdAnalyzer, TomTurnObservation,
-    ToolRouteClass, ToolRoutePrediction, TriggerReason, WorldTransition,
-    assess_memory_write_worthiness, build_cerebellar_timing_features, build_tom_context_features,
-    build_tom_turn_features, build_wm_gate_features, cosine_sim_16, format_relative_time_zh,
+    ExternalAction, GlobalWorkspaceBroadcast, GlobalWorkspaceInput, HABIT_FEATURE_DIM,
+    HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures, HabitPolicy, HopfieldRecallResult,
+    InMemoryCognitiveExecutor, InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent,
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
+    IntactJepaTrainer, IntactJepaWeights, LifeActivityKind, LoopTraceEntry, MemoryClarityTier,
+    MemoryPolicyModulation, MemoryRecallScope, MemorySparkCandidate, MentalStateBelief,
+    NeuralBrainSuite, OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction,
+    OpenWorldBrain, PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent, SelfEvent, SensorimotorTelemetry,
+    SetAttentionOutput, SocialCrowdAnalyzer, TomTurnObservation, ToolRouteClass,
+    ToolRoutePrediction, TriggerReason, WorldTransition, assess_memory_write_worthiness,
+    build_cerebellar_timing_features, build_tom_context_features, build_tom_turn_features,
+    build_wm_gate_features, cosine_sim_16, format_relative_time_zh,
     generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
     split_atomic_memory_clauses, text_to_semantic_16, train_social_crowd_jepa,
 };
@@ -242,6 +243,7 @@ pub struct JarvisInner {
     pub last_memory_modulation: Option<MemoryPolicyModulation>,
     pub last_cerebellar_timing: Option<CerebellarTimingSampleOutput>,
     pub last_tom_belief: Option<MentalStateBelief>,
+    pub last_global_workspace: Option<GlobalWorkspaceBroadcast>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -597,6 +599,7 @@ impl JarvisAppState {
                         .multimodal_affect
                         .rebootstrap_with_current_embedder();
                 }
+                neural_suite.ensure_all_transformers_upgraded();
                 break;
             }
         }
@@ -671,6 +674,7 @@ impl JarvisAppState {
             last_memory_modulation: None,
             last_cerebellar_timing: None,
             last_tom_belief: None,
+            last_global_workspace: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -1815,8 +1819,9 @@ impl JarvisAppState {
                 prosody_state_base,
                 crowd_restraint_reason,
                 mem_modulation,
-                tom_belief,
+                _tom_belief,
                 room_inertia,
+                gwt_broadcast,
                 neural_subtle_hints,
             ) = {
                 let mut guard = self.inner.lock().await;
@@ -1854,25 +1859,40 @@ impl JarvisAppState {
                         .cloned()
                         .collect();
                     ordered.sort_by_key(|h| h.created_at_ms);
+                    // 构造候选记忆集合输入，经 #30 Multi-Head Set Self-Attention 批量竞争与侧抑制
+                    let wm_batch: Vec<_> = ordered
+                        .iter()
+                        .map(|h| {
+                            let age_hours =
+                                (now_ms.saturating_sub(h.created_at_ms) as f64 / 3_600_000.0)
+                                    .max(0.0);
+                            let is_self_bg = h.key_tag.starts_with("self:");
+                            let is_room_hit = h.key_tag.starts_with("room:");
+                            build_wm_gate_features(
+                                h.cosine_similarity.max(h.attention_weight),
+                                h.effective_strength,
+                                h.emotional_valence.abs().max(h.emotional_arousal * 0.6),
+                                if h.outcome_observed { 2 } else { 1 },
+                                age_hours,
+                                if is_self_bg {
+                                    0.90
+                                } else {
+                                    h.effective_strength.clamp(0.25, 0.90)
+                                },
+                                is_room_hit,
+                                (1.0 - h.cosine_similarity.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                                energy_wm,
+                                arousal_wm,
+                            )
+                        })
+                        .collect();
+                    let decisions = guard.neural_suite.wm_gate.evaluate_batch(&wm_batch);
                     let mut gated_lines = Vec::new();
-                    for h in &ordered {
+                    for (h, dec) in ordered.iter().zip(decisions) {
                         let age_hours =
                             (now_ms.saturating_sub(h.created_at_ms) as f64 / 3_600_000.0).max(0.0);
                         let is_self_bg = h.key_tag.starts_with("self:");
                         let is_room_hit = h.key_tag.starts_with("room:");
-                        let x_wm = build_wm_gate_features(
-                            h.cosine_similarity.max(h.attention_weight),
-                            h.effective_strength,
-                            h.emotional_valence.abs().max(h.emotional_arousal * 0.6),
-                            if h.outcome_observed { 2 } else { 1 },
-                            age_hours,
-                            if is_self_bg { 0.90 } else { h.effective_strength.clamp(0.25, 0.90) },
-                            is_room_hit,
-                            (1.0 - h.cosine_similarity.clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                            energy_wm,
-                            arousal_wm,
-                        );
-                        let dec = guard.neural_suite.wm_gate.evaluate_trace(&x_wm);
                         // 核心自我背景或 2 小时内刚聊过的新鲜记忆不误丢；其余按 #30 清晰度分层呈现
                         if dec.clarity_tier == MemoryClarityTier::Faded
                             && !is_self_bg
@@ -2185,23 +2205,117 @@ impl JarvisAppState {
                         + 0.25 * mem_mod.somatic_arousal_delta)
                         .clamp(0.0, 1.0);
                 }
-                let effective_valence = (raw_valence
-                    + mem_mod.somatic_valence_delta
-                    + 0.30 * room_inertia.valence_inertia
-                    - 0.40 * room_inertia.hurt_residue)
-                    .clamp(-1.0, 1.0);
-                let effective_arousal =
-                    (aff.arousal + mem_mod.somatic_arousal_delta).clamp(0.0, 1.0);
+
+                // #32 全局工作空间 Transformer 总线（Global Workspace Self-Attention）：
+                // 将 8 大脑区实时状态投射为 8 个脑区 Token + [CLS]，通过 4 头自注意力动态竞争并广播统一全局调制，
+                // 彻底取代各脑区之间的手工线性加权公式！
+                let last_acc = guard.neural_suite.mood_inertia_acc.last_acc_readout;
+                let last_mm = guard.neural_suite.multimodal_affect.last_output;
+                let last_sm = guard.neural_suite.sensorimotor.last_reflex;
+                let life_act = guard.neural_suite.autobio_life.current_activity;
+                let gwt_input = GlobalWorkspaceInput {
+                    regions: [
+                        [
+                            circ_st.wakefulness,
+                            circ_st.sleep_pressure,
+                            circ_st.affect_valence,
+                            circ_st.curiosity_drive,
+                            circ_ro.boundary_restraint,
+                            circ_ro.sleep_hold_prob,
+                        ],
+                        [
+                            mem_mod.memory_confidence,
+                            mem_mod.somatic_valence_delta,
+                            mem_mod.somatic_arousal_delta,
+                            mem_mod.speak_bias(),
+                            mem_mod.stay_quiet_bias(),
+                            mem_mod.proactive_outreach_bias(),
+                        ],
+                        [
+                            tom_belief.busy_prob,
+                            tom_belief.subtext_masking,
+                            tom_belief.patience_reserve,
+                            tom_belief.space_need,
+                            tom_belief.prosody_granularity_scale - 1.0,
+                            tom_belief.initiative_restraint_bias,
+                        ],
+                        [
+                            room_inertia.valence_inertia,
+                            room_inertia.hurt_residue,
+                            room_inertia.awkward_residue,
+                            last_acc.map(|a| a.conflict_prob).unwrap_or(0.08),
+                            last_acc.map(|a| a.repair_impulse_prob).unwrap_or(0.05),
+                            incoming_friction,
+                        ],
+                        [
+                            rel_fam.clamp(0.0, 1.0),
+                            rel_profile
+                                .as_ref()
+                                .map(|p| p.playfulness_comfort)
+                                .unwrap_or(0.5),
+                            rel_profile
+                                .as_ref()
+                                .map(|p| p.trust_depth)
+                                .unwrap_or(0.5),
+                            rel_profile
+                                .as_ref()
+                                .map(|p| p.care_sensitivity)
+                                .unwrap_or(0.5),
+                            is_group_f,
+                            is_direct_f,
+                        ],
+                        [
+                            (life_act as usize as f64) / 5.0,
+                            (guard.neural_suite.autobio_life.continuity_hours / 6.0).clamp(0.0, 1.0),
+                            if life_act == LifeActivityKind::RestingOrSleep { 1.0 } else { 0.0 },
+                            if life_act == LifeActivityKind::ClassOrStudy { 1.0 } else { 0.0 },
+                            if matches!(
+                                life_act,
+                                LifeActivityKind::ListeningMusicChill
+                                    | LifeActivityKind::GamingOrHobby
+                            ) {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            guard.last_jepa_surprise.clamp(0.0, 1.0),
+                        ],
+                        [
+                            last_mm.map(|m| m.fused_valence).unwrap_or(raw_valence),
+                            last_mm.map(|m| m.fused_arousal).unwrap_or(aff.arousal),
+                            mm_mismatch,
+                            last_mm.map(|m| m.comfort_need).unwrap_or(0.15),
+                            aff.valence,
+                            aff.arousal,
+                        ],
+                        [
+                            last_sm.map(|s| s.barge_in_yield_prob).unwrap_or(0.05),
+                            last_sm.map(|s| s.backchannel_nod_prob).unwrap_or(0.35),
+                            last_sm.map(|s| s.orienting_reflex_prob).unwrap_or(0.10),
+                            last_sm.map(|s| s.interoceptive_fatigue_drive).unwrap_or(0.08),
+                            last_sm.map(|s| s.gaze_lock_strength).unwrap_or(0.65),
+                            last_sm.map(|s| s.motor_expressivity).unwrap_or(0.55),
+                        ],
+                    ],
+                };
+                let gwt_broadcast = guard.neural_suite.global_workspace.broadcast(&gwt_input);
+                guard.last_global_workspace = Some(gwt_broadcast.clone());
+
+                let gwt_restraint = if crowd_restraint_reason.is_some() {
+                    0.95
+                } else {
+                    gwt_broadcast.global_restraint
+                };
                 let prosody_state_base = [
-                    effective_energy,
-                    effective_valence,
-                    effective_arousal,
+                    gwt_broadcast.global_energy,
+                    gwt_broadcast.global_valence,
+                    gwt_broadcast.global_arousal,
                     (0.5 * aff.curiosity_reserve + 0.5 * circ_st.curiosity_drive).clamp(0.0, 1.0),
                     (atmo.messages_per_minute / 20.0).clamp(0.0, 1.0),
                     is_group_f,
                     is_direct_f,
                     rel_fam.clamp(0.0, 1.0),
-                    restraint_signal,
+                    gwt_restraint,
                     circ_st.mild_friction.max(room_inertia.hurt_residue).clamp(0.0, 1.0),
                 ];
                 (
@@ -2218,6 +2332,7 @@ impl JarvisAppState {
                     mem_mod,
                     tom_belief,
                     room_inertia,
+                    gwt_broadcast,
                     neural_subtle_hints,
                 )
             };
@@ -2412,13 +2527,13 @@ impl JarvisAppState {
                     let mem_speak_delta =
                         (mem_modulation.speak_bias() - mem_modulation.stay_quiet_bias()) * 0.22;
                     pc.speak_willingness = (pc.speak_willingness + mem_speak_delta).clamp(0.02, 0.99);
-                    // #27 心智理论 + #28 情绪惯性联合调制 #10 气泡拆分与语速（对方忙/想独处或自己还在委屈余震时自然收敛）
-                    pc.bubble_granularity = (pc.bubble_granularity
-                        * tom_belief.prosody_granularity_scale
-                        * (1.0 - 0.25 * room_inertia.hurt_residue))
-                        .clamp(0.05, 0.98);
-                    pc.typing_pace = (pc.typing_pace * (1.0 - 0.18 * room_inertia.hurt_residue))
+                    // 由 #32 全局工作空间 Transformer 总线直接广播统一韵律粒度增益（彻底取代手工脑区加权）
+                    pc.bubble_granularity =
+                        (pc.bubble_granularity * gwt_broadcast.prosody_granularity_gain)
+                            .clamp(0.05, 0.98);
+                    pc.typing_pace = (pc.typing_pace * (0.75 + 0.35 * gwt_broadcast.global_energy))
                         .clamp(0.08, 0.98);
+                    let _ = &room_inertia;
                     guard.last_prosody = Some(pc);
                     pc
                 };
@@ -3149,10 +3264,10 @@ impl JarvisAppState {
                         let acc_is_grp = guard.rooms.get(&rid).map(|r| r.is_group).unwrap_or(false);
                         let acc_en = guard.agent.self_state.energy_at(entry.at_ms);
                         let val_mis = (tom_sub * 0.6 + (1.0 - sem_align) * 0.4).clamp(0.0, 1.0);
-                        let acc_out = guard.neural_suite.mood_inertia_acc.audit_post_send(
+                        let acc_out = guard.neural_suite.mood_inertia_acc.audit_post_send_texts(
                             &rid,
-                            text.chars().count(),
-                            user_last_text.chars().count(),
+                            text,
+                            &user_last_text,
                             val_mis,
                             tom_sub,
                             nat_s,
@@ -4050,11 +4165,20 @@ impl JarvisAppState {
                     }));
                     continue;
                 }
+                let gwt_suppress = guard
+                    .neural_suite
+                    .global_workspace
+                    .last_broadcast
+                    .as_ref()
+                    .map(|g| g.initiative_suppression)
+                    .unwrap_or(0.25);
                 let tom_restraint = tom_room_belief
                     .map(|b| b.initiative_restraint_bias)
                     .unwrap_or(0.0);
-                let adjusted_jepa_gain = jepa_net_gain
-                    .map(|g| g + dmn_mem_mod.proactive_outreach_bias() * 0.65 - tom_restraint * 0.85);
+                let adjusted_jepa_gain = jepa_net_gain.map(|g| {
+                    g + dmn_mem_mod.proactive_outreach_bias() * 0.65
+                        - (0.5 * gwt_suppress + tom_restraint).clamp(0.0, 0.8) * 0.55
+                });
 
                 let eval = guard.neural_suite.initiative.evaluate_room(
                     &rid,
@@ -4900,7 +5024,8 @@ async fn api_status(
         "last_memory_modulation": guard.last_memory_modulation,
         "last_cerebellar_timing": guard.last_cerebellar_timing,
         "last_tom_belief": guard.last_tom_belief,
-        "total_neural_networks": 31,
+        "last_global_workspace": guard.last_global_workspace,
+        "total_neural_networks": 32,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -4996,7 +5121,7 @@ async fn api_companion_status(
         "arousal": arousal,
         "weather_summary": guard.neural_suite.circadian.last_weather.summary,
         "sleep_hold_prob": guard.neural_suite.circadian.last_readout.sleep_hold_prob,
-        "total_neural_networks": 31,
+        "total_neural_networks": 32,
     })))
 }
 
@@ -6296,7 +6421,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 31,
+        "total_neural_networks": 32,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -6330,6 +6455,7 @@ async fn api_neural_status(
             "neural_autobiographical_life_net": suite.autobio_life_params,
             "neural_working_memory_gate_net": suite.wm_gate_params,
             "neural_full_duplex_sensorimotor_net": suite.sensorimotor_params,
+            "neural_global_workspace_transformer": suite.global_workspace_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -6343,6 +6469,7 @@ async fn api_neural_status(
         "last_memory_modulation": guard.last_memory_modulation,
         "last_cerebellar_timing": guard.last_cerebellar_timing,
         "last_tom_belief": guard.last_tom_belief,
+        "last_global_workspace": guard.last_global_workspace,
     })))
 }
 
@@ -6415,7 +6542,10 @@ async fn api_embodiment_sensorimotor(
             is_group: req.is_group,
             mood_arousal: arousal,
         };
-        let reflex = guard.neural_suite.sensorimotor.step_reflex(&telemetry);
+        let reflex = guard
+            .neural_suite
+            .sensorimotor
+            .step_reflex_at(now_ms, &telemetry);
         let mut barge_in = false;
         let mut cancel_rid = None;
         if reflex.barge_in_yield_prob >= 0.58 {
@@ -7898,8 +8028,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 31);
-        assert!(n_status["total_neural_params"].as_u64().unwrap() > 57_000);
+        assert_eq!(n_status["total_neural_networks"], 32);
+        assert!(n_status["total_neural_params"].as_u64().unwrap() > 70_000);
 
         // #31 全双工感觉运动反射与硬件本体感受闭环接口校验
         let sm_barge: Value = client
@@ -8248,7 +8378,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comp["ok"], true);
-        assert_eq!(comp["total_neural_networks"], 31);
+        assert_eq!(comp["total_neural_networks"], 32);
         assert!(!comp["mood_label"].as_str().unwrap_or("").is_empty());
 
         // 2. 普通 App 用户私聊房：is_group=false 必须建为私聊而非 24 人群，且严禁执行宿主机工具

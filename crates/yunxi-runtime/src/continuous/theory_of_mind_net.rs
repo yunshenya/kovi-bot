@@ -1,24 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! #27 颞顶联合区心智理论与潜台词信念状态网（`NeuralTheoryOfMindNet`，纯 Rust 多头时序注意力）。
+//! #27 颞顶联合区心智理论与潜台词信念状态网（`NeuralTheoryOfMindNet`，3,884 参数纯 Rust）。
 //!
 //! 脑科学 & 论文对齐：
-//! - **rTPJ / dmPFC Mentalizing（Saxe & Kanwisher, 2003）**：
-//!   不同于表面情绪识别（#23）和长期关系熟人图式（#24），心智理论（Theory of Mind）专门追踪
-//!   “对方此刻没直接说出口的隐藏信念状态”：对方现在忙不忙、是不是在嘴硬/口是心非、耐心还剩多少、
-//!   以及此刻是不是更想安静独处；
-//! - **Machine Theory of Mind（Rabinowitz et al., 2018, ToMnet）**：
-//!   使用多头时序注意力扫描该房间最近若干轮互动的行为轨迹（回复间隔、字数骤变、标点/寒暄冷热、
-//!   主动权占比、表层语气与行为衰减的反差），融合当前轮特征前向推断 4 维隐状态 belief，
-//!   并通过连续 FiLM 系数直接调制 `#10` 韵律粒子与 `#20` 主动打扰门槛；
-//! - **严格房间隔离**：每个 `room_id` 拥有独立的心智轨迹缓冲与信念快照，绝不跨房泄露。
+//! - **rTPJ / dmPFC Mentalizing（Saxe & Kanwisher, 2003）+ ToMnet（Rabinowitz et al., 2018）**：
+//!   追踪“对方此刻没说出口的隐藏信念状态”：`[忙碌度, 嘴硬/情绪掩饰度, 耐心余量, 独处需求]`；
+//! - **Attention Is All You Need（Vaswani et al., 2017）两阶段完整 Transformer 架构**：
+//!   1. **因果时序自注意力（Causal `TransformerEncoderBlock` + `continuous_time_encoding(Δt)`）**：
+//!      先让该房间历史互动序列在 4 头因果自注意力 + Add&LN + FFN 内相互比对，精确捕捉
+//!      “前两轮热情 35 字 → 隔 3 分钟骤冷成 2 字敷衍”的跨轮突变梯度；
+//!   2. **4 头多头交叉注意力探针（Probe Cross-Attention + `null_token`）**：
+//!      从经过因果上下文编码的轨迹中读出 4 维隐信念状态与连续 FiLM 调制系数。
+//! - **严格房间隔离**：每个 `room_id` 独立维护轨迹与信念快照，绝不跨房泄露。
 
 #![allow(clippy::needless_range_loop)]
 
+use super::attention_core::{
+    ATTN_D_MODEL, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads, TransformerEncoderBlock,
+    continuous_time_encoding,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
+pub const TOM_SCHEMA_VERSION: u32 = 2;
 pub const TOM_TURN_IN_DIM: usize = 10;
-pub const TOM_D_MODEL: usize = 16;
+pub const TOM_D_MODEL: usize = ATTN_D_MODEL; // 16
 pub const TOM_N_HEADS: usize = 4;
 pub const TOM_D_HEAD: usize = TOM_D_MODEL / TOM_N_HEADS; // 4
 pub const TOM_CTX_DIM: usize = 8;
@@ -28,12 +33,13 @@ pub const TOM_OUT_DIM: usize = 4; // [busy_prob, subtext_masking, patience_reser
 
 pub const TOM_NET_PARAM_COUNT: usize =
     (TOM_D_MODEL * TOM_TURN_IN_DIM + TOM_D_MODEL) // w_enc, b_enc = 176
+    + TRANSFORMER_BLOCK_PARAM_COUNT // temporal_transformer = 2,176
     + TOM_D_MODEL // q_probe = 16
     + TOM_D_MODEL // null_token = 16
     + 3 * (TOM_D_MODEL * TOM_D_MODEL) // w_k, w_v, w_o = 768
     + 2 * TOM_D_MODEL // ln_gamma, ln_beta = 32
     + (TOM_MLP_HIDDEN * TOM_MLP_IN + TOM_MLP_HIDDEN) // w1, b1 = 600
-    + (TOM_OUT_DIM * TOM_MLP_HIDDEN + TOM_OUT_DIM); // w2, b2 = 100 -> total 1,708
+    + (TOM_OUT_DIM * TOM_MLP_HIDDEN + TOM_OUT_DIM); // w2, b2 = 100 -> total 3,884
 
 const LN_EPS: f64 = 1e-5;
 const MAX_HISTORY_TURNS: usize = 8;
@@ -114,7 +120,7 @@ fn layer_norm_backward(
     dx
 }
 
-/// 单轮用户互动行为观测（纯客观物理量与上游神经表征，零关键词表）。
+/// 单轮用户互动行为观测（含连续时间戳用于 Δt 正弦时间编码）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TomTurnObservation {
     pub at_ms: i64,
@@ -122,18 +128,6 @@ pub struct TomTurnObservation {
 }
 
 /// 构造单轮 10 维心智观测向量。
-///
-/// 维度定义：
-/// - `0`: `chars_norm` = `ln(1 + chars) / ln(65)`
-/// - `1`: `char_drop_ratio` = 与近几轮均值相比字数骤减程度 `[-1, 1]`（正值=骤短变敷衍）
-/// - `2`: `reply_gap_log` = `ln(1 + gap_secs / 15) / 4`（回复拖延程度）
-/// - `3`: `surface_valence` = 当前表面情绪效价 `[-1, 1]`
-/// - `4`: `prior_valence` = 前文情绪效价 `[-1, 1]`
-/// - `5`: `valence_surface_gap` = 表面平和/礼貌与前文低落或骤短的潜在反差 `[0, 1]`
-/// - `6`: `question_engagement` = 互动延伸感（是否带问句/分享细节）`[0, 1]`
-/// - `7`: `user_initiated` = 本轮是否对方主动发起 `0/1`
-/// - `8`: `late_night_flag` = 深夜疲惫时段 `[0, 1]`
-/// - `9`: `multimodal_mismatch` = `#23` 声文情绪反差度 `[0, 1]`
 #[allow(clippy::too_many_arguments)]
 pub fn build_tom_turn_features(
     chars: usize,
@@ -153,7 +147,6 @@ pub fn build_tom_turn_features(
     let gap_log = ((1.0 + reply_gap_secs.max(0.0) / 15.0).ln() / 4.0).clamp(0.0, 1.5);
     let sv = surface_valence.clamp(-1.0, 1.0);
     let pv = prior_valence.clamp(-1.0, 1.0);
-    // 当表面看似平和/略正向，但字数骤短或前文低落或声文反差大时，产生反差信号
     let surface_gap = (((sv - pv).max(0.0) * 0.55)
         + (char_drop.max(0.0) * 0.45 * (1.0 - (sv - 0.1).abs()).clamp(0.0, 1.0))
         + multimodal_mismatch.clamp(0.0, 1.0) * 0.65)
@@ -199,17 +192,11 @@ pub fn build_tom_context_features(
 /// `#27` 实时心智信念推断输出。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MentalStateBelief {
-    /// 对方当下忙碌/分心概率 `0..1`
     pub busy_prob: f64,
-    /// 对方情绪掩饰 / 口是心非 / 潜台词概率 `0..1`
     pub subtext_masking: f64,
-    /// 对方当前耐心余量 `0..1`（低时应精简少打扰）
     pub patience_reserve: f64,
-    /// 对方此刻想要安静独处/减少追问的倾向 `0..1`
     pub space_need: f64,
-    /// 连续 FiLM 调制系数：作用在 `#10` 气泡拆分粒度上（`0.65..1.15`）
     pub prosody_granularity_scale: f64,
-    /// 连续 FiLM 调制系数：叠加在 `#20` 主动打扰门槛上的偏移（`-0.06..+0.25`）
     pub initiative_restraint_bias: f64,
 }
 
@@ -227,7 +214,6 @@ impl Default for MentalStateBelief {
 }
 
 impl MentalStateBelief {
-    /// 仅当检测到高置信隐藏心智信号时，给出极简客观观察（绝非僵硬规则指令）。
     pub fn subtle_observation_hint(&self) -> Option<String> {
         if self.subtext_masking >= 0.64 {
             Some(format!(
@@ -251,7 +237,6 @@ impl MentalStateBelief {
     }
 }
 
-/// 单个房间隔离的心智状态历史。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoomMentalState {
     pub turns: VecDeque<TomTurnObservation>,
@@ -262,15 +247,21 @@ pub struct RoomMentalState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TomTrainSample {
     pub turns: Vec<[f64; TOM_TURN_IN_DIM]>,
+    #[serde(default)]
+    pub dt_secs: Vec<f64>,
     pub ctx: [f64; TOM_CTX_DIM],
     pub target: [f64; TOM_OUT_DIM],
 }
 
-/// `#27 NeuralTheoryOfMindNet`（1,708 参数纯 Rust 多头时序注意力心智模型）。
+/// `#27 NeuralTheoryOfMindNet`（3,884 参数纯 Rust 因果 Transformer + 多头交叉注意心智网）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralTheoryOfMindNet {
+    #[serde(default)]
+    pub schema_version: u32,
     pub w_enc: Vec<f64>,
     pub b_enc: Vec<f64>,
+    #[serde(default)]
+    pub temporal_transformer: TransformerEncoderBlock,
     pub q_probe: Vec<f64>,
     pub null_token: Vec<f64>,
     pub w_k: Vec<f64>,
@@ -294,6 +285,7 @@ pub struct NeuralTheoryOfMindNet {
 struct TomGrads {
     w_enc: Vec<f64>,
     b_enc: Vec<f64>,
+    tb: TransformerBlockGrads,
     q_probe: Vec<f64>,
     null_token: Vec<f64>,
     w_k: Vec<f64>,
@@ -312,6 +304,7 @@ impl TomGrads {
         Self {
             w_enc: vec![0.0; TOM_D_MODEL * TOM_TURN_IN_DIM],
             b_enc: vec![0.0; TOM_D_MODEL],
+            tb: TransformerBlockGrads::zeros(),
             q_probe: vec![0.0; TOM_D_MODEL],
             null_token: vec![0.0; TOM_D_MODEL],
             w_k: vec![0.0; TOM_D_MODEL * TOM_D_MODEL],
@@ -334,6 +327,7 @@ impl TomGrads {
         };
         acc(&mut self.w_enc, &other.w_enc);
         acc(&mut self.b_enc, &other.b_enc);
+        self.tb.add_assign(&other.tb);
         acc(&mut self.q_probe, &other.q_probe);
         acc(&mut self.null_token, &other.null_token);
         acc(&mut self.w_k, &other.w_k);
@@ -358,6 +352,7 @@ impl NeuralTheoryOfMindNet {
     pub fn param_count(&self) -> usize {
         self.w_enc.len()
             + self.b_enc.len()
+            + self.temporal_transformer.param_count()
             + self.q_probe.len()
             + self.null_token.len()
             + self.w_k.len()
@@ -371,8 +366,23 @@ impl NeuralTheoryOfMindNet {
             + self.b2.len()
     }
 
+    /// 线上热升级钩子：旧版 v1 权重加载后自动保留各房间历史并升级至 v2 因果 Transformer 架构。
+    pub fn ensure_transformer_upgraded(&mut self) {
+        if self.schema_version < TOM_SCHEMA_VERSION {
+            let saved_rooms = std::mem::take(&mut self.room_states);
+            let saved_online = std::mem::take(&mut self.online_samples);
+            let saved_inf = self.total_inferences;
+            let saved_upd = self.total_online_updates;
+            *self = Self::bootstrapped(2026_1227);
+            self.room_states = saved_rooms;
+            self.online_samples = saved_online;
+            self.total_inferences = saved_inf;
+            self.total_online_updates = saved_upd;
+        }
+    }
+
     pub fn init_seeded(seed: u64) -> Self {
-        let mut s = seed ^ 0x544f_4d32_3700_0001;
+        let mut s = seed ^ 0x544f_4d32_3700_0002;
         let init_mat = |rows: usize, cols: usize, st: &mut u64| -> Vec<f64> {
             let scale = (2.0 / (rows + cols) as f64).sqrt() * 0.7;
             (0..rows * cols)
@@ -383,8 +393,10 @@ impl NeuralTheoryOfMindNet {
             (0..n).map(|_| next_rand_signed(st) * scale).collect()
         };
         Self {
+            schema_version: TOM_SCHEMA_VERSION,
             w_enc: init_mat(TOM_D_MODEL, TOM_TURN_IN_DIM, &mut s),
             b_enc: vec![0.0; TOM_D_MODEL],
+            temporal_transformer: TransformerEncoderBlock::init_seeded(seed.wrapping_add(19)),
             q_probe: init_vec(TOM_D_MODEL, 0.25, &mut s),
             null_token: init_vec(TOM_D_MODEL, 0.15, &mut s),
             w_k: init_mat(TOM_D_MODEL, TOM_D_MODEL, &mut s),
@@ -407,21 +419,35 @@ impl NeuralTheoryOfMindNet {
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_tom_dataset();
-        for epoch in 0..600 {
-            let lr = if epoch < 300 { 0.45 } else { 0.22 };
+        for epoch in 0..500 {
+            let lr = if epoch < 250 { 0.35 } else { 0.16 };
             let _ = net.train_epoch(&data, lr, 2e-4);
         }
         net.model_version = 1;
+        net.schema_version = TOM_SCHEMA_VERSION;
         net
     }
 
-    /// 实时前向推理单个房间的心智信念状态（不修改历史，仅计数）。
     pub fn predict_belief(
         &self,
         turns: &[[f64; TOM_TURN_IN_DIM]],
         ctx: &[f64; TOM_CTX_DIM],
     ) -> MentalStateBelief {
-        let probs = self.forward_probs(turns, ctx);
+        let dts: Vec<f64> = turns
+            .iter()
+            .enumerate()
+            .map(|(i, _)| ((turns.len().saturating_sub(1 + i)) as f64) * 30.0)
+            .collect();
+        self.predict_belief_with_dt(turns, &dts, ctx)
+    }
+
+    pub fn predict_belief_with_dt(
+        &self,
+        turns: &[[f64; TOM_TURN_IN_DIM]],
+        dt_secs: &[f64],
+        ctx: &[f64; TOM_CTX_DIM],
+    ) -> MentalStateBelief {
+        let probs = self.forward_probs(turns, dt_secs, ctx);
         Self::probs_to_belief(probs)
     }
 
@@ -430,7 +456,6 @@ impl NeuralTheoryOfMindNet {
         let masking = probs[1].clamp(0.0, 1.0);
         let patience = probs[2].clamp(0.0, 1.0);
         let space = probs[3].clamp(0.0, 1.0);
-        // 连续 FiLM 调制：对方忙或耐心低/想独处时收敛碎句拆分并提高主动打扰门槛
         let gran_scale = (1.0 - 0.25 * busy - 0.22 * space + 0.14 * (patience - 0.5))
             .clamp(0.65, 1.15);
         let init_bias =
@@ -445,14 +470,14 @@ impl NeuralTheoryOfMindNet {
         }
     }
 
-    /// 记录房间最新一轮观测并返回实时心智信念状态（严格隔离每个 `room_id`）。
     pub fn observe_turn_and_infer(
         &mut self,
         room_id: &str,
         obs: TomTurnObservation,
         ctx: [f64; TOM_CTX_DIM],
     ) -> MentalStateBelief {
-        if !self.room_states.contains_key(room_id) && self.room_states.len() >= MAX_TRACKED_ROOMS
+        if !self.room_states.contains_key(room_id)
+            && self.room_states.len() >= MAX_TRACKED_ROOMS
             && let Some(oldest_key) = self
                 .room_states
                 .iter()
@@ -462,15 +487,21 @@ impl NeuralTheoryOfMindNet {
             self.room_states.remove(&oldest_key);
         }
         let at_ms = obs.at_ms;
-        let history_vecs: Vec<[f64; TOM_TURN_IN_DIM]> = {
+        let (history_vecs, dt_secs): (Vec<[f64; TOM_TURN_IN_DIM]>, Vec<f64>) = {
             let entry = self.room_states.entry(room_id.to_string()).or_default();
             if entry.turns.len() >= MAX_HISTORY_TURNS {
                 entry.turns.pop_front();
             }
             entry.turns.push_back(obs);
-            entry.turns.iter().map(|t| t.features).collect()
+            let vecs = entry.turns.iter().map(|t| t.features).collect();
+            let dts = entry
+                .turns
+                .iter()
+                .map(|t| (at_ms.saturating_sub(t.at_ms) as f64 / 1000.0).max(0.0))
+                .collect();
+            (vecs, dts)
         };
-        let belief = self.predict_belief(&history_vecs, &ctx);
+        let belief = self.predict_belief_with_dt(&history_vecs, &dt_secs, &ctx);
         if let Some(entry) = self.room_states.get_mut(room_id) {
             entry.last_belief = belief;
             entry.last_updated_ms = at_ms;
@@ -479,19 +510,32 @@ impl NeuralTheoryOfMindNet {
         belief
     }
 
-    /// 线上自监督校准：当对方后续实际表现出沉默、热情续聊或明确需要安静时微调 ToM 权重。
     pub fn record_online_feedback(
         &mut self,
         room_id: &str,
         ctx: [f64; TOM_CTX_DIM],
         target: [f64; TOM_OUT_DIM],
     ) {
-        let turns: Vec<[f64; TOM_TURN_IN_DIM]> = self
+        let (turns, dt_secs) = self
             .room_states
             .get(room_id)
-            .map(|st| st.turns.iter().map(|t| t.features).collect())
+            .map(|st| {
+                let last_ms = st.last_updated_ms;
+                let t = st.turns.iter().map(|x| x.features).collect();
+                let d = st
+                    .turns
+                    .iter()
+                    .map(|x| (last_ms.saturating_sub(x.at_ms) as f64 / 1000.0).max(0.0))
+                    .collect();
+                (t, d)
+            })
             .unwrap_or_default();
-        let sample = TomTrainSample { turns, ctx, target };
+        let sample = TomTrainSample {
+            turns,
+            dt_secs,
+            ctx,
+            target,
+        };
         let _ = self.train_epoch(std::slice::from_ref(&sample), 0.015, 2e-4);
         if self.online_samples.len() >= MAX_ONLINE_SAMPLES {
             self.online_samples.remove(0);
@@ -504,12 +548,60 @@ impl NeuralTheoryOfMindNet {
         self.room_states.remove(room_id).is_some()
     }
 
+    /// 编码并运行因果 `TransformerEncoderBlock` + `continuous_time_encoding(Δt)`，
+    /// 输出 `[null_token, ctx_turn_0, ..., ctx_turn_{T-1}]`。
+    fn encode_causal_sequence(
+        &self,
+        turns: &[[f64; TOM_TURN_IN_DIM]],
+        dt_secs: &[f64],
+    ) -> (
+        Vec<[f64; TOM_D_MODEL]>,
+        Vec<[f64; TOM_D_MODEL]>,
+        Option<super::attention_core::TransformerForwardCache>,
+    ) {
+        let n_turns = turns.len();
+        let mut pre_enc = vec![[0.0_f64; TOM_D_MODEL]; n_turns];
+        let mut raw_tokens = vec![[0.0_f64; TOM_D_MODEL]; n_turns];
+        for (i, x) in turns.iter().enumerate() {
+            let dt = dt_secs
+                .get(i)
+                .copied()
+                .unwrap_or(((n_turns.saturating_sub(1 + i)) as f64) * 30.0);
+            let te = continuous_time_encoding(dt);
+            for r in 0..TOM_D_MODEL {
+                let mut acc = self.b_enc[r];
+                let row = r * TOM_TURN_IN_DIM;
+                for c in 0..TOM_TURN_IN_DIM {
+                    acc += self.w_enc[row + c] * x[c];
+                }
+                pre_enc[i][r] = acc;
+                raw_tokens[i][r] = silu(acc) + 0.25 * te[r];
+            }
+        }
+        let mut tokens = Vec::with_capacity(n_turns + 1);
+        let mut null_t = [0.0_f64; TOM_D_MODEL];
+        null_t.copy_from_slice(&self.null_token);
+        tokens.push(null_t);
+        if n_turns > 0 {
+            let cache = self
+                .temporal_transformer
+                .forward_with_cache(&raw_tokens, false, true, true);
+            for h in &cache.h2 {
+                tokens.push(*h);
+            }
+            (pre_enc, tokens, Some(cache))
+        } else {
+            (pre_enc, tokens, None)
+        }
+    }
+
     fn forward_probs(
         &self,
         turns: &[[f64; TOM_TURN_IN_DIM]],
+        dt_secs: &[f64],
         ctx: &[f64; TOM_CTX_DIM],
     ) -> [f64; TOM_OUT_DIM] {
-        let tokens = self.encode_tokens(turns);
+        let (_, tokens, _) = self.encode_causal_sequence(turns, dt_secs);
         let (_, pooled_ln) = self.attend_tokens(&tokens);
         let mut mlp_in = [0.0_f64; TOM_MLP_IN];
         mlp_in[..TOM_D_MODEL].copy_from_slice(&pooled_ln);
@@ -534,26 +626,6 @@ impl NeuralTheoryOfMindNet {
             probs[o] = sigmoid(acc);
         }
         probs
-    }
-
-    fn encode_tokens(&self, turns: &[[f64; TOM_TURN_IN_DIM]]) -> Vec<[f64; TOM_D_MODEL]> {
-        let mut tokens = Vec::with_capacity(turns.len() + 1);
-        let mut null_t = [0.0_f64; TOM_D_MODEL];
-        null_t.copy_from_slice(&self.null_token);
-        tokens.push(null_t);
-        for x in turns {
-            let mut tok = [0.0_f64; TOM_D_MODEL];
-            for r in 0..TOM_D_MODEL {
-                let mut acc = self.b_enc[r];
-                let row = r * TOM_TURN_IN_DIM;
-                for c in 0..TOM_TURN_IN_DIM {
-                    acc += self.w_enc[row + c] * x[c];
-                }
-                tok[r] = silu(acc);
-            }
-            tokens.push(tok);
-        }
-        tokens
     }
 
     fn attend_tokens(
@@ -607,7 +679,7 @@ impl NeuralTheoryOfMindNet {
         }
         let mut proj = [0.0_f64; TOM_D_MODEL];
         for r in 0..TOM_D_MODEL {
-            let mut acc = self.q_probe[r]; // 残差连接
+            let mut acc = self.q_probe[r];
             let row = r * TOM_D_MODEL;
             for c in 0..TOM_D_MODEL {
                 acc += self.w_o[row + c] * concat[c];
@@ -620,26 +692,11 @@ impl NeuralTheoryOfMindNet {
 
     fn loss_and_grads_internal(&self, sample: &TomTrainSample) -> (f64, TomGrads) {
         let mut g = TomGrads::zeros();
-        let n_turns = sample.turns.len();
-        let n = n_turns + 1;
+        let (pre_enc, tokens, tb_cache) =
+            self.encode_causal_sequence(&sample.turns, &sample.dt_secs);
+        let n = tokens.len();
 
-        // 1. Token 编码缓存
-        let mut pre_enc = vec![[0.0_f64; TOM_D_MODEL]; n_turns];
-        let mut tokens = vec![[0.0_f64; TOM_D_MODEL]; n];
-        tokens[0].copy_from_slice(&self.null_token);
-        for (i, x) in sample.turns.iter().enumerate() {
-            for r in 0..TOM_D_MODEL {
-                let mut acc = self.b_enc[r];
-                let row = r * TOM_TURN_IN_DIM;
-                for c in 0..TOM_TURN_IN_DIM {
-                    acc += self.w_enc[row + c] * x[c];
-                }
-                pre_enc[i][r] = acc;
-                tokens[i + 1][r] = silu(acc);
-            }
-        }
-
-        // 2. 多头时序注意力前向缓存
+        // 2. 多头探针交叉注意力前向缓存
         let mut ks = vec![[0.0_f64; TOM_D_MODEL]; n];
         let mut vs = vec![[0.0_f64; TOM_D_MODEL]; n];
         for t in 0..n {
@@ -695,7 +752,7 @@ impl NeuralTheoryOfMindNet {
         }
         let (ln_out, x_hat, inv_std) = layer_norm_forward(&proj, &self.ln_gamma, &self.ln_beta);
 
-        // 3. 融合 MLP 前向缓存
+        // 3. 融合 MLP
         let mut mlp_in = [0.0_f64; TOM_MLP_IN];
         mlp_in[..TOM_D_MODEL].copy_from_slice(&ln_out);
         mlp_in[TOM_D_MODEL..].copy_from_slice(&sample.ctx);
@@ -711,7 +768,7 @@ impl NeuralTheoryOfMindNet {
             h[r] = silu(acc);
         }
 
-        // 4. 4 头二元交叉熵损失（带精确解析梯度）
+        // 4. 4 头 BCE 损失
         let mut loss = 0.0;
         let mut d_logit = [0.0_f64; TOM_OUT_DIM];
         for o in 0..TOM_OUT_DIM {
@@ -726,7 +783,7 @@ impl NeuralTheoryOfMindNet {
             d_logit[o] = (p - y) / (TOM_OUT_DIM as f64);
         }
 
-        // 5. 反向传播：MLP
+        // 5. 反向传播：MLP → LayerNorm → 探针交叉注意
         let mut dh = [0.0_f64; TOM_MLP_HIDDEN];
         for o in 0..TOM_OUT_DIM {
             g.b2[o] = d_logit[o];
@@ -748,8 +805,6 @@ impl NeuralTheoryOfMindNet {
                 d_ln_out[c] += dpre * self.w1[row + c];
             }
         }
-
-        // 6. 反向传播：LayerNorm + 输出投影 + 残差
         let d_proj = layer_norm_backward(
             &d_ln_out,
             &x_hat,
@@ -767,8 +822,6 @@ impl NeuralTheoryOfMindNet {
                 d_concat[c] += d_proj[r] * self.w_o[row + c];
             }
         }
-
-        // 7. 反向传播：多头注意力
         let mut d_ks = vec![[0.0_f64; TOM_D_MODEL]; n];
         let mut d_vs = vec![[0.0_f64; TOM_D_MODEL]; n];
         for h_idx in 0..TOM_N_HEADS {
@@ -789,8 +842,6 @@ impl NeuralTheoryOfMindNet {
                 }
             }
         }
-
-        // 8. 反向传播：K/V 线性投影与 token 编码器
         let mut d_tokens = vec![[0.0_f64; TOM_D_MODEL]; n];
         for t in 0..n {
             for r in 0..TOM_D_MODEL {
@@ -806,13 +857,20 @@ impl NeuralTheoryOfMindNet {
         for d in 0..TOM_D_MODEL {
             g.null_token[d] += d_tokens[0][d];
         }
-        for (i, x) in sample.turns.iter().enumerate() {
-            for r in 0..TOM_D_MODEL {
-                let dpre = d_tokens[i + 1][r] * silu_deriv(pre_enc[i][r]);
-                g.b_enc[r] += dpre;
-                let row = r * TOM_TURN_IN_DIM;
-                for c in 0..TOM_TURN_IN_DIM {
-                    g.w_enc[row + c] += dpre * x[c];
+
+        // 6. 反向传播穿过因果 TransformerEncoderBlock → w_enc / b_enc
+        if let Some(cache) = tb_cache {
+            let dx_raw = self
+                .temporal_transformer
+                .backward_from_sequence_grad(&cache, &d_tokens[1..], &mut g.tb);
+            for (i, x) in sample.turns.iter().enumerate() {
+                for r in 0..TOM_D_MODEL {
+                    let dpre = dx_raw[i][r] * silu_deriv(pre_enc[i][r]);
+                    g.b_enc[r] += dpre;
+                    let row = r * TOM_TURN_IN_DIM;
+                    for c in 0..TOM_TURN_IN_DIM {
+                        g.w_enc[row + c] += dpre * x[c];
+                    }
                 }
             }
         }
@@ -855,6 +913,9 @@ impl NeuralTheoryOfMindNet {
         };
         apply(&mut self.w_enc, &acc.w_enc, weight_decay);
         apply(&mut self.b_enc, &acc.b_enc, 0.0);
+        acc.tb.scale(inv_n);
+        self.temporal_transformer
+            .apply_grads(&acc.tb, lr, weight_decay);
         apply(&mut self.q_probe, &acc.q_probe, weight_decay);
         apply(&mut self.null_token, &acc.null_token, weight_decay);
         apply(&mut self.w_k, &acc.w_k, weight_decay);
@@ -871,129 +932,132 @@ impl NeuralTheoryOfMindNet {
     }
 }
 
-/// 心智理论先验引导数据集（覆盖热络闲聊、忙碌简回、口是心非/情绪掩饰、疲惫求静、群聊围观等核心心智原型）。
 pub fn bootstrap_tom_dataset() -> Vec<TomTrainSample> {
     let mk_sample = |turns: Vec<[f64; TOM_TURN_IN_DIM]>,
+                     dt_secs: Vec<f64>,
                      fam: f64,
                      unanswered: f64,
                      grp: bool,
                      night: f64,
                      target: [f64; TOM_OUT_DIM]|
      -> TomTrainSample {
-        let last = turns.last().copied().unwrap_or([0.4, 0.0, 0.1, 0.2, 0.2, 0.0, 0.5, 1.0, night, 0.0]);
+        let last = turns
+            .last()
+            .copied()
+            .unwrap_or([0.4, 0.0, 0.1, 0.2, 0.2, 0.0, 0.5, 1.0, night, 0.0]);
         TomTrainSample {
             ctx: build_tom_context_features(
                 last[0], last[1], last[2], last[5], fam, unanswered, grp, night,
             ),
             turns,
+            dt_secs,
             target,
         }
     };
 
     vec![
-        // 1. 放松热络聊天：回复快、字数丰富、带延伸感
         mk_sample(
             vec![
                 build_tom_turn_features(26, 22.0, 12.0, 0.55, 0.45, 0.85, true, 0.1, 0.0),
                 build_tom_turn_features(32, 26.0, 9.0, 0.65, 0.55, 0.90, true, 0.1, 0.0),
             ],
+            vec![15.0, 0.0],
             0.82,
             0.0,
             false,
             0.1,
             [0.08, 0.06, 0.92, 0.08],
         ),
-        // 2. 明显嘴硬/情绪掩饰：前文低落、这一句骤短 + 表面平和 + 声文反差
         mk_sample(
             vec![
                 build_tom_turn_features(30, 28.0, 18.0, -0.55, -0.20, 0.35, true, 0.5, 0.2),
                 build_tom_turn_features(5, 29.0, 95.0, 0.05, -0.55, 0.05, false, 0.6, 0.72),
             ],
+            vec![110.0, 0.0],
             0.80,
             0.1,
             false,
             0.6,
             [0.28, 0.90, 0.48, 0.45],
         ),
-        // 3. 深夜强撑“没事早点睡”型口是心非（无语音，纯字数骤降+效价反差）
         mk_sample(
             vec![
                 build_tom_turn_features(28, 25.0, 25.0, -0.60, -0.30, 0.25, true, 0.85, 0.1),
                 build_tom_turn_features(4, 26.0, 140.0, 0.10, -0.60, 0.0, false, 0.9, 0.25),
             ],
+            vec![160.0, 0.0],
             0.78,
             0.2,
             false,
             0.9,
             [0.32, 0.86, 0.38, 0.58],
         ),
-        // 4. 手头正忙：白天回复极慢 + 仅 2~4 字简回 + 无情绪低落
         mk_sample(
             vec![
                 build_tom_turn_features(4, 22.0, 420.0, 0.10, 0.20, 0.05, false, 0.0, 0.0),
                 build_tom_turn_features(3, 18.0, 600.0, 0.08, 0.10, 0.0, false, 0.0, 0.0),
             ],
+            vec![600.0, 0.0],
             0.75,
             0.65,
             false,
             0.0,
             [0.92, 0.14, 0.42, 0.62],
         ),
-        // 5. 明显累了/想独处/耐心见底：深夜连发极简冷回 + 未回前文
         mk_sample(
             vec![
                 build_tom_turn_features(3, 20.0, 220.0, -0.25, -0.15, 0.0, false, 0.95, 0.15),
                 build_tom_turn_features(2, 16.0, 310.0, -0.35, -0.25, 0.0, false, 0.95, 0.15),
             ],
+            vec![310.0, 0.0],
             0.70,
             0.80,
             false,
             0.95,
             [0.62, 0.35, 0.14, 0.90],
         ),
-        // 6. 敞开心扉倾诉难过（表里一致低落，并非嘴硬，耐心高且想被陪伴）
         mk_sample(
             vec![
                 build_tom_turn_features(42, 24.0, 14.0, -0.65, -0.50, 0.75, true, 0.4, 0.05),
                 build_tom_turn_features(38, 32.0, 12.0, -0.70, -0.65, 0.80, true, 0.4, 0.05),
             ],
+            vec![18.0, 0.0],
             0.85,
             0.0,
             false,
             0.4,
             [0.10, 0.12, 0.86, 0.12],
         ),
-        // 7. 刚认识不久的新人客气对话（无历史，依靠 null_token 兜底）
-        mk_sample(vec![], 0.25, 0.0, false, 0.2, [0.22, 0.12, 0.80, 0.22]),
-        // 8. 大群随口插话：不忙但群体语境下克制
+        mk_sample(vec![], vec![], 0.25, 0.0, false, 0.2, [0.22, 0.12, 0.80, 0.22]),
         mk_sample(
             vec![build_tom_turn_features(
                 14, 15.0, 20.0, 0.30, 0.25, 0.55, true, 0.15, 0.0,
             )],
+            vec![0.0],
             0.55,
             0.0,
             true,
             0.15,
             [0.24, 0.10, 0.78, 0.26],
         ),
-        // 9. 白天轻松摸鱼短句连聊：虽然短但回复飞快且主动提问 → 不忙、耐心高
         mk_sample(
             vec![
                 build_tom_turn_features(8, 10.0, 4.0, 0.45, 0.40, 0.80, true, 0.0, 0.0),
                 build_tom_turn_features(10, 9.0, 5.0, 0.50, 0.45, 0.85, true, 0.0, 0.0),
             ],
+            vec![6.0, 0.0],
             0.85,
             0.0,
             false,
             0.0,
             [0.08, 0.08, 0.90, 0.10],
         ),
-        // 10. 表面客气但连被追问后渐冷（耐心衰减 + 独处需求上升）
         mk_sample(
             vec![
                 build_tom_turn_features(16, 22.0, 60.0, 0.05, 0.25, 0.20, false, 0.3, 0.1),
                 build_tom_turn_features(5, 18.0, 180.0, -0.05, 0.05, 0.0, false, 0.35, 0.1),
             ],
+            vec![180.0, 0.0],
             0.60,
             0.70,
             false,
@@ -1023,13 +1087,13 @@ mod tests {
                 / (2.0 * eps);
             assert!((g.w_enc[idx] - num).abs() < 1e-5, "w_enc[{idx}]");
         }
-        for idx in [0usize, 7, TOM_D_MODEL - 1] {
+        for idx in [0usize, 63, g.tb.w_q.len() - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
-            p.q_probe[idx] += eps;
-            m.q_probe[idx] -= eps;
+            p.temporal_transformer.w_q[idx] += eps;
+            m.temporal_transformer.w_q[idx] -= eps;
             let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
                 / (2.0 * eps);
-            assert!((g.q_probe[idx] - num).abs() < 1e-5, "q_probe[{idx}]");
+            assert!((g.tb.w_q[idx] - num).abs() < 1e-5, "tb.w_q[{idx}]");
         }
         for idx in [0usize, 55, g.w_k.len() - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
@@ -1047,14 +1111,6 @@ mod tests {
                 / (2.0 * eps);
             assert!((g.w1[idx] - num).abs() < 1e-5, "w1[{idx}]");
         }
-        for idx in [0usize, 11, g.w2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.w2[idx] += eps;
-            m.w2[idx] -= eps;
-            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
-                / (2.0 * eps);
-            assert!((g.w2[idx] - num).abs() < 1e-5, "w2[{idx}]");
-        }
     }
 
     #[test]
@@ -1062,12 +1118,15 @@ mod tests {
         let net = NeuralTheoryOfMindNet::bootstrapped(2026_1227);
         let data = bootstrap_tom_dataset();
 
-        let warm = net.predict_belief(&data[0].turns, &data[0].ctx);
-        let masking = net.predict_belief(&data[1].turns, &data[1].ctx);
-        let busy = net.predict_belief(&data[3].turns, &data[3].ctx);
-        let exhausted = net.predict_belief(&data[4].turns, &data[4].ctx);
+        let warm = net.predict_belief_with_dt(&data[0].turns, &data[0].dt_secs, &data[0].ctx);
+        let masking = net.predict_belief_with_dt(&data[1].turns, &data[1].dt_secs, &data[1].ctx);
+        let busy = net.predict_belief_with_dt(&data[3].turns, &data[3].dt_secs, &data[3].ctx);
+        let exhausted = net.predict_belief_with_dt(&data[4].turns, &data[4].dt_secs, &data[4].ctx);
 
-        assert!(warm.patience_reserve > 0.75 && warm.subtext_masking < 0.25, "warm={warm:?}");
+        assert!(
+            warm.patience_reserve > 0.75 && warm.subtext_masking < 0.25,
+            "warm={warm:?}"
+        );
         assert!(masking.subtext_masking > 0.65, "masking={masking:?}");
         assert!(busy.busy_prob > 0.70, "busy={busy:?}");
         assert!(

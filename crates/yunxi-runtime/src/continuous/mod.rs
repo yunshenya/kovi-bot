@@ -15,6 +15,7 @@ pub mod cerebellar_timing_net;
 pub mod circadian_ode_net;
 pub mod conformal;
 pub mod dopamine_critic;
+pub mod global_workspace_net;
 pub mod habit;
 pub mod habit_net;
 pub mod hopfield_memory;
@@ -81,6 +82,11 @@ pub use theory_of_mind_net::{
     MentalStateBelief, NeuralTheoryOfMindNet, RoomMentalState, TOM_CTX_DIM, TOM_NET_PARAM_COUNT,
     TOM_OUT_DIM, TOM_TURN_IN_DIM, TomTrainSample, TomTurnObservation, bootstrap_tom_dataset,
     build_tom_context_features, build_tom_turn_features,
+};
+pub use global_workspace_net::{
+    GLOBAL_WORKSPACE_PARAM_COUNT, GWT_NUM_REGIONS, GWT_OUT_DIM, GWT_REGION_IN_DIM,
+    GWT_REGION_NAMES, GlobalWorkspaceBroadcast, GlobalWorkspaceInput, GlobalWorkspaceSample,
+    NeuralGlobalWorkspaceTransformer, bootstrap_global_workspace_dataset,
 };
 pub use working_memory_gate_net::{
     MemoryClarityTier, NeuralWorkingMemoryGateNet, WM_GATE_IN_DIM, WM_GATE_OUT_DIM,

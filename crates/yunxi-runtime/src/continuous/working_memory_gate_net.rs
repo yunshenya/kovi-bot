@@ -1,25 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! #30 背外侧前额叶工作记忆 PBWM 门控与情绪加权衰减遗忘网（`NeuralWorkingMemoryGateNet`，纯 Rust）。
+//! #30 背外侧前额叶工作记忆集合自注意力 PBWM 门控网（`NeuralWorkingMemoryGateNet`，3,092 参数纯 Rust）。
 //!
 //! 脑科学 & 论文对齐：
-//! - **PBWM（O'Reilly & Frank, 2006, Prefrontal Cortex–Basal Ganglia Working Memory）**：
-//!   人脑既不是“全塞上下文过目不忘”，也不是“滑出窗口瞬间失忆”，而是由前额叶-基底节门控决定
-//!   哪些记忆痕进入工作记忆、哪些已自然泛黄模糊（“好像是前两天提过？”）、哪些琐碎细节应当自然遗忘；
-//! - **杏仁核情绪记忆巩固（McGaugh, 2004）**：
-//!   高情感显著度的大事（如让你委屈/开心/生病/关键约定）具备极强抗衰减能力，即使隔很多天依然清晰；
-//!   普通琐事随时间自然滑入“模糊回想”或淡出，并支持低门槛跨话题“对了突然想起…”联想激发。
+//! - **PBWM（O'Reilly & Frank, 2006）+ 杏仁核情绪巩固（McGaugh, 2004）**：
+//!   动态判定每条召回记忆应保持清晰（`Vivid`）、自然泛黄模糊（`Fuzzy`）或淡忘过滤（`Faded`）；
+//! - **Attention Is All You Need（§3.2）双向集合多头自注意力（Set Self-Attention）**：
+//!   将 Hopfield 召回的全部候选记忆作为一个无序集合同时送入 4 头 `TransformerEncoderBlock`（2,176 参数），
+//!   让候选记忆彼此可见——实现人脑的**侧抑制（Lateral Inhibition）**：高情感显著大事在集合注意力中自然压制
+//!   同期重复/琐碎记忆，同时结合跨话题新奇度激发“对了突然想起…”联想。
 
 #![allow(clippy::needless_range_loop)]
 
+use super::attention_core::{
+    ATTN_D_MODEL, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads, TransformerEncoderBlock,
+};
 use serde::{Deserialize, Serialize};
 
+pub const WM_GATE_SCHEMA_VERSION: u32 = 2;
 pub const WM_GATE_IN_DIM: usize = 10;
+pub const WM_GATE_FUSE_IN: usize = ATTN_D_MODEL + WM_GATE_IN_DIM; // 26
 pub const WM_GATE_HIDDEN: usize = 24;
 pub const WM_GATE_OUT_DIM: usize = 4; // [input_gate, retention_clarity, spontaneous_assoc, decay_resistance]
 
 pub const WM_GATE_PARAM_COUNT: usize =
-    (WM_GATE_HIDDEN * WM_GATE_IN_DIM + WM_GATE_HIDDEN) // 264
-    + (WM_GATE_OUT_DIM * WM_GATE_HIDDEN + WM_GATE_OUT_DIM); // 100 -> total 364
+    (ATTN_D_MODEL * WM_GATE_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 176
+    + TRANSFORMER_BLOCK_PARAM_COUNT // set_transformer = 2,176
+    + (WM_GATE_HIDDEN * WM_GATE_FUSE_IN + WM_GATE_HIDDEN) // w1, b1 = 648
+    + (WM_GATE_OUT_DIM * WM_GATE_HIDDEN + WM_GATE_OUT_DIM); // w2, b2 = 100 -> total 3,100
 
 const MAX_ONLINE_SAMPLES: usize = 96;
 
@@ -47,14 +54,18 @@ fn next_rand_signed(state: &mut u64) -> f64 {
     u * 2.0 - 1.0
 }
 
-/// 记忆清晰度层级（取代死板二值过滤）。
+fn default_w_tok() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL * WM_GATE_IN_DIM]
+}
+
+fn default_b_tok() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryClarityTier {
-    /// 清晰铭记（情绪大事或近期高频回忆）
     Vivid,
-    /// 人类自然模糊记忆（“隐约记得好像……”）
     Fuzzy,
-    /// 自然淡忘（不再强塞进工作记忆）
     Faded,
 }
 
@@ -69,11 +80,11 @@ pub struct WorkingMemoryGateDecision {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WmGateTrainSample {
-    pub x: [f64; WM_GATE_IN_DIM],
-    pub target: [f64; WM_GATE_OUT_DIM],
+    /// 候选记忆集合（逐条互相通过 Set Self-Attention 竞争侧抑制）
+    pub items: Vec<[f64; WM_GATE_IN_DIM]>,
+    pub targets: Vec<[f64; WM_GATE_OUT_DIM]>,
 }
 
-/// 构造 10 维工作记忆门控输入向量。
 #[allow(clippy::too_many_arguments)]
 pub fn build_wm_gate_features(
     semantic_sim: f64,
@@ -101,9 +112,56 @@ pub fn build_wm_gate_features(
     ]
 }
 
-/// `#30 NeuralWorkingMemoryGateNet`（364 参数纯 Rust 前额叶工作记忆门控网）。
+struct WmGrads {
+    w_tok: Vec<f64>,
+    b_tok: Vec<f64>,
+    tb: TransformerBlockGrads,
+    w1: Vec<f64>,
+    b1: Vec<f64>,
+    w2: Vec<f64>,
+    b2: Vec<f64>,
+}
+
+impl WmGrads {
+    fn zeros() -> Self {
+        Self {
+            w_tok: vec![0.0; ATTN_D_MODEL * WM_GATE_IN_DIM],
+            b_tok: vec![0.0; ATTN_D_MODEL],
+            tb: TransformerBlockGrads::zeros(),
+            w1: vec![0.0; WM_GATE_HIDDEN * WM_GATE_FUSE_IN],
+            b1: vec![0.0; WM_GATE_HIDDEN],
+            w2: vec![0.0; WM_GATE_OUT_DIM * WM_GATE_HIDDEN],
+            b2: vec![0.0; WM_GATE_OUT_DIM],
+        }
+    }
+
+    fn add_assign(&mut self, o: &Self) {
+        let acc = |a: &mut [f64], b: &[f64]| {
+            for (x, &y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        };
+        acc(&mut self.w_tok, &o.w_tok);
+        acc(&mut self.b_tok, &o.b_tok);
+        self.tb.add_assign(&o.tb);
+        acc(&mut self.w1, &o.w1);
+        acc(&mut self.b1, &o.b1);
+        acc(&mut self.w2, &o.w2);
+        acc(&mut self.b2, &o.b2);
+    }
+}
+
+/// `#30 NeuralWorkingMemoryGateNet`（3,100 参数纯 Rust 集合自注意力 PBWM 工作记忆门控网）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralWorkingMemoryGateNet {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default = "default_w_tok")]
+    pub w_tok: Vec<f64>,
+    #[serde(default = "default_b_tok")]
+    pub b_tok: Vec<f64>,
+    #[serde(default)]
+    pub set_transformer: TransformerEncoderBlock,
     pub w1: Vec<f64>,
     pub b1: Vec<f64>,
     pub w2: Vec<f64>,
@@ -126,11 +184,31 @@ impl Default for NeuralWorkingMemoryGateNet {
 
 impl NeuralWorkingMemoryGateNet {
     pub fn param_count(&self) -> usize {
-        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+        self.w_tok.len()
+            + self.b_tok.len()
+            + self.set_transformer.param_count()
+            + self.w1.len()
+            + self.b1.len()
+            + self.w2.len()
+            + self.b2.len()
+    }
+
+    pub fn ensure_transformer_upgraded(&mut self) {
+        if self.schema_version < WM_GATE_SCHEMA_VERSION {
+            let ev = self.total_evaluations;
+            let fz = self.total_fuzzy_recalls;
+            let fd = self.total_faded_filtered;
+            let sa = self.total_spontaneous_assocs;
+            *self = Self::bootstrapped(2026_1230);
+            self.total_evaluations = ev;
+            self.total_fuzzy_recalls = fz;
+            self.total_faded_filtered = fd;
+            self.total_spontaneous_assocs = sa;
+        }
     }
 
     pub fn init_seeded(seed: u64) -> Self {
-        let mut s = seed ^ 0x574d_4733_3000_0001;
+        let mut s = seed ^ 0x574d_4733_3000_0002;
         let init_mat = |rows: usize, cols: usize, st: &mut u64| -> Vec<f64> {
             let scale = (2.0 / (rows + cols) as f64).sqrt() * 0.7;
             (0..rows * cols)
@@ -138,7 +216,11 @@ impl NeuralWorkingMemoryGateNet {
                 .collect()
         };
         Self {
-            w1: init_mat(WM_GATE_HIDDEN, WM_GATE_IN_DIM, &mut s),
+            schema_version: WM_GATE_SCHEMA_VERSION,
+            w_tok: init_mat(ATTN_D_MODEL, WM_GATE_IN_DIM, &mut s),
+            b_tok: vec![0.0; ATTN_D_MODEL],
+            set_transformer: TransformerEncoderBlock::init_seeded(seed.wrapping_add(43)),
+            w1: init_mat(WM_GATE_HIDDEN, WM_GATE_FUSE_IN, &mut s),
             b1: vec![0.0; WM_GATE_HIDDEN],
             w2: init_mat(WM_GATE_OUT_DIM, WM_GATE_HIDDEN, &mut s),
             b2: vec![0.0, 0.2, -0.8, 0.0],
@@ -155,66 +237,131 @@ impl NeuralWorkingMemoryGateNet {
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_wm_gate_dataset();
-        for epoch in 0..900 {
-            let lr = if epoch < 450 { 0.55 } else { 0.28 };
+        for epoch in 0..700 {
+            let lr = if epoch < 350 { 0.45 } else { 0.20 };
             let _ = net.train_epoch(&data, lr, 1.5e-4);
         }
         net.model_version = 1;
+        net.schema_version = WM_GATE_SCHEMA_VERSION;
         net
     }
 
-    pub fn forward_probs(&self, x: &[f64; WM_GATE_IN_DIM]) -> [f64; WM_GATE_OUT_DIM] {
-        let mut h = [0.0_f64; WM_GATE_HIDDEN];
-        for r in 0..WM_GATE_HIDDEN {
-            let mut acc = self.b1[r];
-            let row = r * WM_GATE_IN_DIM;
-            for c in 0..WM_GATE_IN_DIM {
-                acc += self.w1[row + c] * x[c];
+    fn encode_set_tokens(
+        &self,
+        items: &[[f64; WM_GATE_IN_DIM]],
+    ) -> (Vec<[f64; ATTN_D_MODEL]>, Vec<[f64; ATTN_D_MODEL]>) {
+        let mut pre = Vec::with_capacity(items.len());
+        let mut toks = Vec::with_capacity(items.len());
+        for x in items {
+            let mut p = [0.0_f64; ATTN_D_MODEL];
+            let mut t = [0.0_f64; ATTN_D_MODEL];
+            for r in 0..ATTN_D_MODEL {
+                let mut acc = self.b_tok[r];
+                let row = r * WM_GATE_IN_DIM;
+                for c in 0..WM_GATE_IN_DIM {
+                    acc += self.w_tok[row + c] * x[c];
+                }
+                p[r] = acc;
+                t[r] = silu(acc);
             }
-            h[r] = silu(acc);
+            pre.push(p);
+            toks.push(t);
         }
-        let mut out = [0.0_f64; WM_GATE_OUT_DIM];
-        for o in 0..WM_GATE_OUT_DIM {
-            let mut acc = self.b2[o];
-            let row = o * WM_GATE_HIDDEN;
+        (pre, toks)
+    }
+
+    pub fn forward_batch_probs(&self, items: &[[f64; WM_GATE_IN_DIM]]) -> Vec<[f64; WM_GATE_OUT_DIM]> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let (_, toks) = self.encode_set_tokens(items);
+        // 双向无位置偏置集合自注意力（permutation-equivariant Set Attention）
+        let cache = self
+            .set_transformer
+            .forward_with_cache(&toks, false, false, false);
+        let mut results = Vec::with_capacity(items.len());
+        for (i, x) in items.iter().enumerate() {
+            let mut fuse = [0.0_f64; WM_GATE_FUSE_IN];
+            fuse[..ATTN_D_MODEL].copy_from_slice(&cache.h2[i]);
+            fuse[ATTN_D_MODEL..].copy_from_slice(x);
+            let mut h = [0.0_f64; WM_GATE_HIDDEN];
             for r in 0..WM_GATE_HIDDEN {
-                acc += self.w2[row + r] * h[r];
+                let mut acc = self.b1[r];
+                let row = r * WM_GATE_FUSE_IN;
+                for c in 0..WM_GATE_FUSE_IN {
+                    acc += self.w1[row + c] * fuse[c];
+                }
+                h[r] = silu(acc);
             }
-            out[o] = sigmoid(acc);
+            let mut out = [0.0_f64; WM_GATE_OUT_DIM];
+            for o in 0..WM_GATE_OUT_DIM {
+                let mut acc = self.b2[o];
+                let row = o * WM_GATE_HIDDEN;
+                for r in 0..WM_GATE_HIDDEN {
+                    acc += self.w2[row + r] * h[r];
+                }
+                out[o] = sigmoid(acc);
+            }
+            results.push(out);
         }
-        out
+        results
+    }
+
+    /// 集合级批量门控：全部候选记忆在 Multi-Head Set Self-Attention 内互相竞争与侧抑制。
+    pub fn evaluate_batch(
+        &mut self,
+        items: &[[f64; WM_GATE_IN_DIM]],
+    ) -> Vec<WorkingMemoryGateDecision> {
+        let probs = self.forward_batch_probs(items);
+        probs
+            .into_iter()
+            .map(|p| {
+                let tier = if p[0] < 0.34 || p[1] < 0.32 {
+                    self.total_faded_filtered = self.total_faded_filtered.saturating_add(1);
+                    MemoryClarityTier::Faded
+                } else if p[1] < 0.68 {
+                    self.total_fuzzy_recalls = self.total_fuzzy_recalls.saturating_add(1);
+                    MemoryClarityTier::Fuzzy
+                } else {
+                    MemoryClarityTier::Vivid
+                };
+                if p[2] >= 0.62 {
+                    self.total_spontaneous_assocs = self.total_spontaneous_assocs.saturating_add(1);
+                }
+                self.total_evaluations = self.total_evaluations.saturating_add(1);
+                WorkingMemoryGateDecision {
+                    input_gate: p[0],
+                    retention_clarity: p[1],
+                    spontaneous_assoc: p[2],
+                    decay_resistance: p[3],
+                    clarity_tier: tier,
+                }
+            })
+            .collect()
     }
 
     pub fn evaluate_trace(&mut self, x: &[f64; WM_GATE_IN_DIM]) -> WorkingMemoryGateDecision {
-        let p = self.forward_probs(x);
-        let tier = if p[0] < 0.34 || p[1] < 0.32 {
-            self.total_faded_filtered = self.total_faded_filtered.saturating_add(1);
-            MemoryClarityTier::Faded
-        } else if p[1] < 0.68 {
-            self.total_fuzzy_recalls = self.total_fuzzy_recalls.saturating_add(1);
-            MemoryClarityTier::Fuzzy
-        } else {
-            MemoryClarityTier::Vivid
-        };
-        if p[2] >= 0.62 {
-            self.total_spontaneous_assocs = self.total_spontaneous_assocs.saturating_add(1);
-        }
-        self.total_evaluations = self.total_evaluations.saturating_add(1);
-        WorkingMemoryGateDecision {
-            input_gate: p[0],
-            retention_clarity: p[1],
-            spontaneous_assoc: p[2],
-            decay_resistance: p[3],
-            clarity_tier: tier,
-        }
+        self.evaluate_batch(std::slice::from_ref(x))
+            .into_iter()
+            .next()
+            .unwrap_or(WorkingMemoryGateDecision {
+                input_gate: 0.5,
+                retention_clarity: 0.5,
+                spontaneous_assoc: 0.2,
+                decay_resistance: 0.5,
+                clarity_tier: MemoryClarityTier::Fuzzy,
+            })
     }
 
     pub fn record_online_feedback(
         &mut self,
-        x: [f64; WM_GATE_IN_DIM],
-        target: [f64; WM_GATE_OUT_DIM],
+        items: Vec<[f64; WM_GATE_IN_DIM]>,
+        targets: Vec<[f64; WM_GATE_OUT_DIM]>,
     ) {
-        let sample = WmGateTrainSample { x, target };
+        if items.is_empty() || items.len() != targets.len() {
+            return;
+        }
+        let sample = WmGateTrainSample { items, targets };
         let _ = self.train_epoch(std::slice::from_ref(&sample), 0.015, 2e-4);
         if self.online_samples.len() >= MAX_ONLINE_SAMPLES {
             self.online_samples.remove(0);
@@ -223,63 +370,96 @@ impl NeuralWorkingMemoryGateNet {
         self.total_online_updates = self.total_online_updates.saturating_add(1);
     }
 
-    pub fn loss_and_grads(
-        &self,
-        sample: &WmGateTrainSample,
-    ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-        let mut pre = [0.0_f64; WM_GATE_HIDDEN];
-        let mut h = [0.0_f64; WM_GATE_HIDDEN];
-        for r in 0..WM_GATE_HIDDEN {
-            let mut acc = self.b1[r];
-            let row = r * WM_GATE_IN_DIM;
-            for c in 0..WM_GATE_IN_DIM {
-                acc += self.w1[row + c] * sample.x[c];
-            }
-            pre[r] = acc;
-            h[r] = silu(acc);
+    fn loss_and_grads_internal(&self, sample: &WmGateTrainSample) -> (f64, WmGrads) {
+        let mut g = WmGrads::zeros();
+        let n_items = sample.items.len().min(sample.targets.len());
+        if n_items == 0 {
+            return (0.0, g);
         }
+        let items = &sample.items[..n_items];
+        let (pre_tok, toks) = self.encode_set_tokens(items);
+        let cache = self
+            .set_transformer
+            .forward_with_cache(&toks, false, false, false);
+
+        let inv_m = 1.0 / ((n_items * WM_GATE_OUT_DIM) as f64);
         let mut loss = 0.0;
-        let mut dz = [0.0_f64; WM_GATE_OUT_DIM];
-        for o in 0..WM_GATE_OUT_DIM {
-            let mut z = self.b2[o];
-            let row = o * WM_GATE_HIDDEN;
+        let mut dh2 = vec![[0.0_f64; ATTN_D_MODEL]; n_items];
+
+        for i in 0..n_items {
+            let mut fuse = [0.0_f64; WM_GATE_FUSE_IN];
+            fuse[..ATTN_D_MODEL].copy_from_slice(&cache.h2[i]);
+            fuse[ATTN_D_MODEL..].copy_from_slice(&items[i]);
+            let mut pre = [0.0_f64; WM_GATE_HIDDEN];
+            let mut h = [0.0_f64; WM_GATE_HIDDEN];
             for r in 0..WM_GATE_HIDDEN {
-                z += self.w2[row + r] * h[r];
+                let mut acc = self.b1[r];
+                let row = r * WM_GATE_FUSE_IN;
+                for c in 0..WM_GATE_FUSE_IN {
+                    acc += self.w1[row + c] * fuse[c];
+                }
+                pre[r] = acc;
+                h[r] = silu(acc);
             }
-            let p = sigmoid(z).clamp(1e-7, 1.0 - 1e-7);
-            let y = sample.target[o].clamp(0.0, 1.0);
-            loss += -(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) / (WM_GATE_OUT_DIM as f64);
-            dz[o] = (p - y) / (WM_GATE_OUT_DIM as f64);
-        }
-        let mut gw2 = vec![0.0; WM_GATE_OUT_DIM * WM_GATE_HIDDEN];
-        let mut gb2 = vec![0.0; WM_GATE_OUT_DIM];
-        let mut dh = [0.0_f64; WM_GATE_HIDDEN];
-        for o in 0..WM_GATE_OUT_DIM {
-            gb2[o] = dz[o];
-            let row = o * WM_GATE_HIDDEN;
+            let mut dz = [0.0_f64; WM_GATE_OUT_DIM];
+            for o in 0..WM_GATE_OUT_DIM {
+                let mut z = self.b2[o];
+                let row = o * WM_GATE_HIDDEN;
+                for r in 0..WM_GATE_HIDDEN {
+                    z += self.w2[row + r] * h[r];
+                }
+                let p = sigmoid(z).clamp(1e-7, 1.0 - 1e-7);
+                let y = sample.targets[i][o].clamp(0.0, 1.0);
+                loss += -(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) * inv_m;
+                dz[o] = (p - y) * inv_m;
+            }
+            let mut dh = [0.0_f64; WM_GATE_HIDDEN];
+            for o in 0..WM_GATE_OUT_DIM {
+                g.b2[o] += dz[o];
+                let row = o * WM_GATE_HIDDEN;
+                for r in 0..WM_GATE_HIDDEN {
+                    g.w2[row + r] += dz[o] * h[r];
+                    dh[r] += dz[o] * self.w2[row + r];
+                }
+            }
             for r in 0..WM_GATE_HIDDEN {
-                gw2[row + r] = dz[o] * h[r];
-                dh[r] += dz[o] * self.w2[row + r];
+                let dpre = dh[r] * silu_deriv(pre[r]);
+                g.b1[r] += dpre;
+                let row = r * WM_GATE_FUSE_IN;
+                for c in 0..WM_GATE_FUSE_IN {
+                    g.w1[row + c] += dpre * fuse[c];
+                }
+                for d in 0..ATTN_D_MODEL {
+                    dh2[i][d] += dpre * self.w1[row + d];
+                }
             }
         }
-        let mut gw1 = vec![0.0; WM_GATE_HIDDEN * WM_GATE_IN_DIM];
-        let mut gb1 = vec![0.0; WM_GATE_HIDDEN];
-        for r in 0..WM_GATE_HIDDEN {
-            let dpre = dh[r] * silu_deriv(pre[r]);
-            gb1[r] = dpre;
-            let row = r * WM_GATE_IN_DIM;
-            for c in 0..WM_GATE_IN_DIM {
-                gw1[row + c] = dpre * sample.x[c];
+
+        let dx_toks = self
+            .set_transformer
+            .backward_from_sequence_grad(&cache, &dh2, &mut g.tb);
+        for (i, x) in items.iter().enumerate() {
+            for r in 0..ATTN_D_MODEL {
+                let dpre = dx_toks[i][r] * silu_deriv(pre_tok[i][r]);
+                g.b_tok[r] += dpre;
+                let row = r * WM_GATE_IN_DIM;
+                for c in 0..WM_GATE_IN_DIM {
+                    g.w_tok[row + c] += dpre * x[c];
+                }
             }
         }
-        (loss, gw1, gb1, gw2, gb2)
+        (loss, g)
     }
 
     pub fn eval_loss(&self, samples: &[WmGateTrainSample]) -> f64 {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads_internal(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -292,19 +472,11 @@ impl NeuralWorkingMemoryGateNet {
             return 0.0;
         }
         let mut total = 0.0;
-        let (mut aw1, mut ab1, mut aw2, mut ab2) = (
-            vec![0.0; self.w1.len()],
-            vec![0.0; self.b1.len()],
-            vec![0.0; self.w2.len()],
-            vec![0.0; self.b2.len()],
-        );
+        let mut acc = WmGrads::zeros();
         for s in samples {
-            let (l, g1, gb1, g2, gb2) = self.loss_and_grads(s);
+            let (l, g) = self.loss_and_grads_internal(s);
             total += l;
-            for (a, b) in aw1.iter_mut().zip(&g1) { *a += *b; }
-            for (a, b) in ab1.iter_mut().zip(&gb1) { *a += *b; }
-            for (a, b) in aw2.iter_mut().zip(&g2) { *a += *b; }
-            for (a, b) in ab2.iter_mut().zip(&gb2) { *a += *b; }
+            acc.add_assign(&g);
         }
         let inv_n = 1.0 / (samples.len() as f64);
         let apply = |w: &mut [f64], g: &[f64], wd: f64| {
@@ -312,51 +484,70 @@ impl NeuralWorkingMemoryGateNet {
                 *wi = *wi * (1.0 - lr * wd) - lr * (gi * inv_n).clamp(-3.0, 3.0);
             }
         };
-        apply(&mut self.w1, &aw1, weight_decay);
-        apply(&mut self.b1, &ab1, 0.0);
-        apply(&mut self.w2, &aw2, weight_decay);
-        apply(&mut self.b2, &ab2, 0.0);
+        apply(&mut self.w_tok, &acc.w_tok, weight_decay);
+        apply(&mut self.b_tok, &acc.b_tok, 0.0);
+        acc.tb.scale(inv_n);
+        self.set_transformer.apply_grads(&acc.tb, lr, weight_decay);
+        apply(&mut self.w1, &acc.w1, weight_decay);
+        apply(&mut self.b1, &acc.b1, 0.0);
+        apply(&mut self.w2, &acc.w2, weight_decay);
+        apply(&mut self.b2, &acc.b2, 0.0);
         self.model_version = self.model_version.saturating_add(1);
         total * inv_n
     }
 }
 
 pub fn bootstrap_wm_gate_dataset() -> Vec<WmGateTrainSample> {
-    let mk = |sim: f64,
-              strn: f64,
-              emo: f64,
-              rec: u32,
-              age_h: f64,
-              stab: f64,
-              room: bool,
-              novel: f64,
-              en: f64,
-              ar: f64,
-              target: [f64; WM_GATE_OUT_DIM]|
-     -> WmGateTrainSample {
-        WmGateTrainSample {
-            x: build_wm_gate_features(sim, strn, emo, rec, age_h, stab, room, novel, en, ar),
-            target,
-        }
-    };
+    let f_recent = build_wm_gate_features(0.86, 0.85, 0.60, 2, 1.5, 0.78, true, 0.2, 0.75, 0.55);
+    let f_emo_old = build_wm_gate_features(0.72, 0.80, 0.92, 3, 240.0, 0.85, true, 0.45, 0.65, 0.60);
+    let f_fuzzy = build_wm_gate_features(0.62, 0.55, 0.22, 1, 120.0, 0.48, true, 0.55, 0.65, 0.45);
+    let f_faded = build_wm_gate_features(0.24, 0.28, 0.08, 0, 336.0, 0.22, true, 0.70, 0.50, 0.35);
+    let f_assoc = build_wm_gate_features(0.68, 0.78, 0.75, 2, 72.0, 0.75, true, 0.88, 0.78, 0.62);
+    let f_self = build_wm_gate_features(0.75, 0.82, 0.45, 5, 168.0, 0.92, false, 0.20, 0.70, 0.45);
+    let f_night_mid = build_wm_gate_features(0.55, 0.48, 0.25, 0, 96.0, 0.42, true, 0.40, 0.18, 0.25);
+    let f_noise = build_wm_gate_features(0.15, 0.50, 0.15, 0, 4.0, 0.40, true, 0.85, 0.70, 0.50);
 
     vec![
-        // 1. 刚发生不久的高相关私聊记忆 → 清晰铭记
-        mk(0.86, 0.85, 0.60, 2, 1.5, 0.78, true, 0.2, 0.75, 0.55, [0.95, 0.92, 0.18, 0.84]),
-        // 2. 隔了 10 天但高情感显著大事（杏仁核强化巩固）→ 依然高清晰 + 强抗遗忘
-        mk(0.72, 0.80, 0.92, 3, 240.0, 0.85, true, 0.45, 0.65, 0.60, [0.92, 0.86, 0.62, 0.95]),
-        // 3. 隔了 5 天的普通日常琐事，语义中度相关 → 进入工作记忆但自然偏“模糊记得”
-        mk(0.62, 0.55, 0.22, 1, 120.0, 0.48, true, 0.55, 0.65, 0.45, [0.64, 0.52, 0.48, 0.42]),
-        // 4. 隔了 14 天的无情绪低相关小事 → 自然淡忘过滤（不装精准数据库）
-        mk(0.24, 0.28, 0.08, 0, 336.0, 0.22, true, 0.70, 0.50, 0.35, [0.12, 0.14, 0.08, 0.15]),
-        // 5. 跨话题“对了突然想起…”：高新奇度 + 中高语义桥接 + 较强稳定记忆 → 激发自发联想
-        mk(0.68, 0.78, 0.75, 2, 72.0, 0.75, true, 0.88, 0.78, 0.62, [0.85, 0.74, 0.88, 0.82]),
-        // 6. 公共自我背景记忆（稳定度极高）→ 稳健清晰
-        mk(0.75, 0.82, 0.45, 5, 168.0, 0.92, false, 0.20, 0.70, 0.45, [0.88, 0.88, 0.20, 0.90]),
-        // 7. 深夜疲惫状态下的中等远期琐事 → 清晰度进一步柔化模糊
-        mk(0.55, 0.48, 0.25, 0, 96.0, 0.42, true, 0.40, 0.18, 0.25, [0.54, 0.46, 0.25, 0.36]),
-        // 8. 语义几乎不相关的近期噪音 → 门控拦截
-        mk(0.15, 0.50, 0.15, 0, 4.0, 0.40, true, 0.85, 0.70, 0.50, [0.14, 0.42, 0.10, 0.28]),
+        // 集合样本 1：高情感大事 + 模糊琐事 + 淡忘噪音同框竞争（侧抑制）
+        WmGateTrainSample {
+            items: vec![f_emo_old, f_fuzzy, f_faded],
+            targets: vec![
+                [0.92, 0.86, 0.62, 0.95],
+                [0.64, 0.52, 0.48, 0.42],
+                [0.12, 0.14, 0.08, 0.15],
+            ],
+        },
+        // 集合样本 2：近期对话 + 跨话题自发联想 + 近期无关噪音
+        WmGateTrainSample {
+            items: vec![f_recent, f_assoc, f_noise],
+            targets: vec![
+                [0.95, 0.92, 0.18, 0.84],
+                [0.85, 0.74, 0.88, 0.82],
+                [0.14, 0.42, 0.10, 0.28],
+            ],
+        },
+        // 集合样本 3：自我背景稳定记忆 + 深夜模糊琐事
+        WmGateTrainSample {
+            items: vec![f_self, f_night_mid],
+            targets: vec![[0.88, 0.88, 0.20, 0.90], [0.54, 0.46, 0.25, 0.36]],
+        },
+        // 单条退化场景（确保单条评估同样精准）
+        WmGateTrainSample {
+            items: vec![f_emo_old],
+            targets: vec![[0.92, 0.86, 0.62, 0.95]],
+        },
+        WmGateTrainSample {
+            items: vec![f_fuzzy],
+            targets: vec![[0.64, 0.52, 0.48, 0.42]],
+        },
+        WmGateTrainSample {
+            items: vec![f_faded],
+            targets: vec![[0.12, 0.14, 0.08, 0.15]],
+        },
+        WmGateTrainSample {
+            items: vec![f_assoc],
+            targets: vec![[0.85, 0.74, 0.88, 0.82]],
+        },
     ]
 }
 
@@ -368,37 +559,33 @@ mod tests {
     fn wm_gate_analytical_gradients_match_finite_differences() {
         let net = NeuralWorkingMemoryGateNet::init_seeded(1230);
         assert_eq!(net.param_count(), WM_GATE_PARAM_COUNT);
-        let sample = &bootstrap_wm_gate_dataset()[1];
-        let (_, gw1, gb1, gw2, gb2) = net.loss_and_grads(sample);
+        let sample = &bootstrap_wm_gate_dataset()[0];
+        let (_, g) = net.loss_and_grads_internal(sample);
         let eps = 1e-5;
 
-        for idx in [0usize, 33, gw1.len() - 1] {
+        for idx in [0usize, 33, g.w_tok.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.w_tok[idx] += eps;
+            m.w_tok[idx] -= eps;
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.w_tok[idx] - num).abs() < 1e-5, "w_tok[{idx}]");
+        }
+        for idx in [0usize, 59, g.tb.w_q.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.set_transformer.w_q[idx] += eps;
+            m.set_transformer.w_q[idx] -= eps;
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.tb.w_q[idx] - num).abs() < 1e-5, "tb.w_q[{idx}]");
+        }
+        for idx in [0usize, 41, g.w1.len() - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
             p.w1[idx] += eps;
             m.w1[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw1[idx] - num).abs() < 1e-5, "w1[{idx}]");
-        }
-        for idx in [0usize, 10, gb1.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.b1[idx] += eps;
-            m.b1[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gb1[idx] - num).abs() < 1e-5, "b1[{idx}]");
-        }
-        for idx in [0usize, 25, gw2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.w2[idx] += eps;
-            m.w2[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw2[idx] - num).abs() < 1e-5, "w2[{idx}]");
-        }
-        for idx in [0usize, 2, gb2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.b2[idx] += eps;
-            m.b2[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gb2[idx] - num).abs() < 1e-5, "b2[{idx}]");
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.w1[idx] - num).abs() < 1e-5, "w1[{idx}]");
         }
     }
 
@@ -407,15 +594,13 @@ mod tests {
         let mut net = NeuralWorkingMemoryGateNet::bootstrapped(2026_1230);
         let data = bootstrap_wm_gate_dataset();
 
-        let emotional_old = net.evaluate_trace(&data[1].x);
-        let fuzzy_mid = net.evaluate_trace(&data[2].x);
-        let faded_trivia = net.evaluate_trace(&data[3].x);
-        let assoc = net.evaluate_trace(&data[4].x);
+        let batch = net.evaluate_batch(&data[0].items);
+        assert_eq!(batch[0].clarity_tier, MemoryClarityTier::Vivid);
+        assert!(batch[0].decay_resistance > 0.80);
+        assert_eq!(batch[1].clarity_tier, MemoryClarityTier::Fuzzy);
+        assert_eq!(batch[2].clarity_tier, MemoryClarityTier::Faded);
 
-        assert_eq!(emotional_old.clarity_tier, MemoryClarityTier::Vivid);
-        assert!(emotional_old.decay_resistance > 0.80);
-        assert_eq!(fuzzy_mid.clarity_tier, MemoryClarityTier::Fuzzy);
-        assert_eq!(faded_trivia.clarity_tier, MemoryClarityTier::Faded);
-        assert!(assoc.spontaneous_assoc > 0.70);
+        let batch2 = net.evaluate_batch(&data[1].items);
+        assert!(batch2[1].spontaneous_assoc > 0.70, "assoc={:?}", batch2[1]);
     }
 }

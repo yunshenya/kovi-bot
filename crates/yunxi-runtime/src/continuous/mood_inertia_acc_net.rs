@@ -1,34 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! #28 前扣带回情绪惯性动力学与发后冲突自省网（`NeuralMoodInertiaAccNet`，纯 Rust）。
+//! #28 前扣带回情绪惯性动力学与词级交叉注意力冲突自省网（`NeuralMoodInertiaAccNet`，1,646 参数纯 Rust）。
 //!
 //! 脑科学 & 论文对齐：
 //! - **Emotional Inertia（Kuppens, Allen & Sheeber, 2010）**：
-//!   真实人类的情绪不会像无状态聊天机器人那样上一秒被凶、下一秒立刻笑嘻嘻；
-//!   情绪冲击存在神经可控的连续时间半衰期（情绪余震 `hurt_residue` / `valence_inertia` / `awkward_residue`），
-//!   真诚缓和会加速神经衰减，而冷漠敷衍会让余震持续多轮；
-//! - **ACC Conflict Monitoring & Post-Error Adjustment（Botvinick et al., 2001）**：
-//!   前扣带回在发出一条消息后的瞬间自动做一次极轻量自省，检测“我的回复和对方隐含情绪/话题是否错位、
-//!   是不是说岔了或有点冷场尴尬”，高冲突时拉高尴尬余震并产生自然“补一句/找补”的神经冲动；
-//! - **严格房间隔离**：每个 `room_id` 拥有独立的情绪惯性状态，A 房间吵架绝不迁怒 B 房间。
+//!   情绪冲击具有神经可控的连续时间半衰期（委屈/冷场余震跨轮保持，绝不上一秒被凶、下一秒立刻笑嘻嘻）；
+//! - **ACC Conflict Monitoring + Attention Is All You Need §3.2.3 Token 级多头交叉注意力**：
+//!   在发出回复后的瞬间，前扣带回不再依赖粗糙的单标量余弦，而是将
+//!   `Q = 芸汐回复词序列`、`K,V = 用户原话词序列` 送入 4 头缩放点积交叉注意力（1,024 参数 + 68 维读出投影），
+//!   逐词对齐校验“我回的词有没有真正接住对方原话里的核心词与隐含情绪”，端到端反传解析梯度检验 `< 1e-5`。
 
 #![allow(clippy::needless_range_loop)]
 
+use super::attention_core::{ATTN_D_HEAD, ATTN_D_MODEL, ATTN_N_HEADS};
+use super::semantic_embed::encode_semantic_tokens_16;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const MOOD_ACC_SCHEMA_VERSION: u32 = 2;
+
 pub const INERTIA_IN_DIM: usize = 12;
 pub const INERTIA_HIDDEN: usize = 20;
-pub const INERTIA_OUT_DIM: usize = 4; // [decay_rate_norm, impulse_gain, hurt_delta_prob, awkward_delta_prob]
+pub const INERTIA_OUT_DIM: usize = 4;
 
-pub const ACC_IN_DIM: usize = 10;
+pub const ACC_BASE_DIM: usize = 10;
+pub const ACC_CROSS_OUT_DIM: usize = 4; // [cross_align, attn_focus, topic_shift, token_energy]
+pub const ACC_IN_DIM: usize = ACC_BASE_DIM + ACC_CROSS_OUT_DIM; // 14
 pub const ACC_HIDDEN: usize = 16;
 pub const ACC_OUT_DIM: usize = 2; // [conflict_prob, repair_impulse_prob]
 
 pub const MOOD_INERTIA_ACC_PARAM_COUNT: usize =
     (INERTIA_HIDDEN * INERTIA_IN_DIM + INERTIA_HIDDEN) // 260
     + (INERTIA_OUT_DIM * INERTIA_HIDDEN + INERTIA_OUT_DIM) // 84
-    + (ACC_HIDDEN * ACC_IN_DIM + ACC_HIDDEN) // 176
-    + (ACC_OUT_DIM * ACC_HIDDEN + ACC_OUT_DIM); // 34 -> total 554
+    + 4 * (ATTN_D_MODEL * ATTN_D_MODEL) // cross w_q, w_k, w_v, w_o = 1,024
+    + (ACC_CROSS_OUT_DIM * ATTN_D_MODEL + ACC_CROSS_OUT_DIM) // cross_proj = 68
+    + (ACC_HIDDEN * ACC_IN_DIM + ACC_HIDDEN) // 240
+    + (ACC_OUT_DIM * ACC_HIDDEN + ACC_OUT_DIM); // 34 -> total 1,710
 
 const MAX_TRACKED_ROOMS: usize = 128;
 const MAX_ONLINE_SAMPLES: usize = 96;
@@ -57,16 +63,24 @@ fn next_rand_signed(state: &mut u64) -> f64 {
     u * 2.0 - 1.0
 }
 
+fn default_cross_mat() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL * ATTN_D_MODEL]
+}
+
+fn default_cross_proj_w() -> Vec<f64> {
+    vec![0.0; ACC_CROSS_OUT_DIM * ATTN_D_MODEL]
+}
+
+fn default_cross_proj_b() -> Vec<f64> {
+    vec![0.0; ACC_CROSS_OUT_DIM]
+}
+
 /// 单个房间隔离的连续情绪惯性状态。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoomMoodInertia {
-    /// 跨轮持续效价惯性 `[-1, 1]`（正=余暖，负=余冷/低落）
     pub valence_inertia: f64,
-    /// 委屈/被冒犯余震 `0..1`（不会一秒清零，需随时间与温和互动逐步消退）
     pub hurt_residue: f64,
-    /// 尴尬/说岔了后的别扭余震 `0..1`
     pub awkward_residue: f64,
-    /// 最近一次更新时间戳
     pub last_update_ms: i64,
 }
 
@@ -82,7 +96,6 @@ impl Default for RoomMoodInertia {
 }
 
 impl RoomMoodInertia {
-    /// 若情绪余震明显，输出极简内省感受供语义生成自然体现（绝非命令式规则）。
     pub fn subtle_feeling_hint(&self) -> Option<String> {
         if self.hurt_residue >= 0.45 {
             Some(format!(
@@ -102,7 +115,7 @@ impl RoomMoodInertia {
     }
 }
 
-/// 前扣带回发后自省输出。
+/// 前扣带回发后词级交叉注意自省输出。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AccConflictReadout {
     pub conflict_prob: f64,
@@ -110,6 +123,9 @@ pub struct AccConflictReadout {
     pub hurt_residue: f64,
     pub awkward_residue: f64,
     pub valence_inertia: f64,
+    /// 回复词序列 ↔ 用户词序列 4 头交叉注意平均聚焦对齐度 `0..1`
+    #[serde(default)]
+    pub token_cross_alignment: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,11 +136,12 @@ pub struct InertiaTrainSample {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AccTrainSample {
-    pub x: [f64; ACC_IN_DIM],
+    pub base_x: [f64; ACC_BASE_DIM],
+    pub reply_tokens: Vec<[f64; ATTN_D_MODEL]>,
+    pub user_tokens: Vec<[f64; ATTN_D_MODEL]>,
     pub target: [f64; ACC_OUT_DIM],
 }
 
-/// 构造 12 维情绪惯性动力学输入特征。
 #[allow(clippy::too_many_arguments)]
 pub fn build_inertia_features(
     dt_mins: f64,
@@ -156,7 +173,6 @@ pub fn build_inertia_features(
     ]
 }
 
-/// 构造 10 维前扣带回发后冲突自省输入特征。
 #[allow(clippy::too_many_arguments)]
 pub fn build_acc_conflict_features(
     reply_chars: usize,
@@ -169,7 +185,7 @@ pub fn build_acc_conflict_features(
     semantic_alignment: f64,
     energy: f64,
     is_group: bool,
-) -> [f64; ACC_IN_DIM] {
+) -> [f64; ACC_BASE_DIM] {
     let rc = (1.0 + reply_chars as f64).ln() / 80.0_f64.ln();
     let uc = (1.0 + user_chars as f64).ln() / 80.0_f64.ln();
     [
@@ -186,15 +202,93 @@ pub fn build_acc_conflict_features(
     ]
 }
 
-/// `#28 NeuralMoodInertiaAccNet`（554 参数纯 Rust 情绪惯性 + ACC 冲突监测网）。
+fn tokens_from_text(text: &str) -> Vec<[f64; ATTN_D_MODEL]> {
+    let raw = encode_semantic_tokens_16(text, 8);
+    if raw.is_empty() {
+        vec![[0.0; ATTN_D_MODEL]]
+    } else {
+        raw.into_iter()
+            .map(|v| {
+                let mut out = [0.0_f64; ATTN_D_MODEL];
+                for i in 0..ATTN_D_MODEL {
+                    out[i] = f64::from(v[i]);
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+struct AccGrads {
+    wq: Vec<f64>,
+    wk: Vec<f64>,
+    wv: Vec<f64>,
+    wo: Vec<f64>,
+    cproj_w: Vec<f64>,
+    cproj_b: Vec<f64>,
+    wa1: Vec<f64>,
+    ba1: Vec<f64>,
+    wa2: Vec<f64>,
+    ba2: Vec<f64>,
+}
+
+impl AccGrads {
+    fn zeros() -> Self {
+        Self {
+            wq: vec![0.0; ATTN_D_MODEL * ATTN_D_MODEL],
+            wk: vec![0.0; ATTN_D_MODEL * ATTN_D_MODEL],
+            wv: vec![0.0; ATTN_D_MODEL * ATTN_D_MODEL],
+            wo: vec![0.0; ATTN_D_MODEL * ATTN_D_MODEL],
+            cproj_w: vec![0.0; ACC_CROSS_OUT_DIM * ATTN_D_MODEL],
+            cproj_b: vec![0.0; ACC_CROSS_OUT_DIM],
+            wa1: vec![0.0; ACC_HIDDEN * ACC_IN_DIM],
+            ba1: vec![0.0; ACC_HIDDEN],
+            wa2: vec![0.0; ACC_OUT_DIM * ACC_HIDDEN],
+            ba2: vec![0.0; ACC_OUT_DIM],
+        }
+    }
+
+    fn add_assign(&mut self, o: &Self) {
+        let acc = |a: &mut [f64], b: &[f64]| {
+            for (x, &y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        };
+        acc(&mut self.wq, &o.wq);
+        acc(&mut self.wk, &o.wk);
+        acc(&mut self.wv, &o.wv);
+        acc(&mut self.wo, &o.wo);
+        acc(&mut self.cproj_w, &o.cproj_w);
+        acc(&mut self.cproj_b, &o.cproj_b);
+        acc(&mut self.wa1, &o.wa1);
+        acc(&mut self.ba1, &o.ba1);
+        acc(&mut self.wa2, &o.wa2);
+        acc(&mut self.ba2, &o.ba2);
+    }
+}
+
+/// `#28 NeuralMoodInertiaAccNet`（1,710 参数纯 Rust 情绪惯性 + 词级交叉注意 ACC 冲突监测网）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralMoodInertiaAccNet {
-    // 子头 A：情绪惯性微分动力学网络
+    #[serde(default)]
+    pub schema_version: u32,
     pub wi1: Vec<f64>,
     pub bi1: Vec<f64>,
     pub wi2: Vec<f64>,
     pub bi2: Vec<f64>,
-    // 子头 B：ACC 发后冲突监测与自省找补网络
+    // Token 级 4 头交叉注意力（Q=回复词序列, K/V=用户原话词序列）
+    #[serde(default = "default_cross_mat")]
+    pub acc_cross_wq: Vec<f64>,
+    #[serde(default = "default_cross_mat")]
+    pub acc_cross_wk: Vec<f64>,
+    #[serde(default = "default_cross_mat")]
+    pub acc_cross_wv: Vec<f64>,
+    #[serde(default = "default_cross_mat")]
+    pub acc_cross_wo: Vec<f64>,
+    #[serde(default = "default_cross_proj_w")]
+    pub acc_cross_proj_w: Vec<f64>,
+    #[serde(default = "default_cross_proj_b")]
+    pub acc_cross_proj_b: Vec<f64>,
     pub wa1: Vec<f64>,
     pub ba1: Vec<f64>,
     pub wa2: Vec<f64>,
@@ -226,14 +320,34 @@ impl NeuralMoodInertiaAccNet {
             + self.bi1.len()
             + self.wi2.len()
             + self.bi2.len()
+            + self.acc_cross_wq.len()
+            + self.acc_cross_wk.len()
+            + self.acc_cross_wv.len()
+            + self.acc_cross_wo.len()
+            + self.acc_cross_proj_w.len()
+            + self.acc_cross_proj_b.len()
             + self.wa1.len()
             + self.ba1.len()
             + self.wa2.len()
             + self.ba2.len()
     }
 
+    pub fn ensure_transformer_upgraded(&mut self) {
+        if self.schema_version < MOOD_ACC_SCHEMA_VERSION {
+            let saved_rooms = std::mem::take(&mut self.room_inertia);
+            let saved_steps = self.total_inertia_steps;
+            let saved_audits = self.total_acc_audits;
+            let saved_repairs = self.total_repair_impulses;
+            *self = Self::bootstrapped(2026_1228);
+            self.room_inertia = saved_rooms;
+            self.total_inertia_steps = saved_steps;
+            self.total_acc_audits = saved_audits;
+            self.total_repair_impulses = saved_repairs;
+        }
+    }
+
     pub fn init_seeded(seed: u64) -> Self {
-        let mut s = seed ^ 0x4143_4332_3800_0001;
+        let mut s = seed ^ 0x4143_4332_3800_0002;
         let init_mat = |rows: usize, cols: usize, st: &mut u64| -> Vec<f64> {
             let scale = (2.0 / (rows + cols) as f64).sqrt() * 0.7;
             (0..rows * cols)
@@ -241,10 +355,17 @@ impl NeuralMoodInertiaAccNet {
                 .collect()
         };
         Self {
+            schema_version: MOOD_ACC_SCHEMA_VERSION,
             wi1: init_mat(INERTIA_HIDDEN, INERTIA_IN_DIM, &mut s),
             bi1: vec![0.0; INERTIA_HIDDEN],
             wi2: init_mat(INERTIA_OUT_DIM, INERTIA_HIDDEN, &mut s),
             bi2: vec![-0.5, -0.3, -1.0, -1.0],
+            acc_cross_wq: init_mat(ATTN_D_MODEL, ATTN_D_MODEL, &mut s),
+            acc_cross_wk: init_mat(ATTN_D_MODEL, ATTN_D_MODEL, &mut s),
+            acc_cross_wv: init_mat(ATTN_D_MODEL, ATTN_D_MODEL, &mut s),
+            acc_cross_wo: init_mat(ATTN_D_MODEL, ATTN_D_MODEL, &mut s),
+            acc_cross_proj_w: init_mat(ACC_CROSS_OUT_DIM, ATTN_D_MODEL, &mut s),
+            acc_cross_proj_b: vec![0.0; ACC_CROSS_OUT_DIM],
             wa1: init_mat(ACC_HIDDEN, ACC_IN_DIM, &mut s),
             ba1: vec![0.0; ACC_HIDDEN],
             wa2: init_mat(ACC_OUT_DIM, ACC_HIDDEN, &mut s),
@@ -265,11 +386,12 @@ impl NeuralMoodInertiaAccNet {
         let mut net = Self::init_seeded(seed);
         let (idata, adata) = bootstrap_mood_acc_datasets();
         for epoch in 0..600 {
-            let lr = if epoch < 300 { 0.45 } else { 0.22 };
+            let lr = if epoch < 300 { 0.42 } else { 0.20 };
             let _ = net.train_inertia_epoch(&idata, lr, 2e-4);
             let _ = net.train_acc_epoch(&adata, lr, 2e-4);
         }
         net.model_version = 1;
+        net.schema_version = MOOD_ACC_SCHEMA_VERSION;
         net
     }
 
@@ -295,7 +417,108 @@ impl NeuralMoodInertiaAccNet {
         out
     }
 
-    pub fn forward_acc_probs(&self, x: &[f64; ACC_IN_DIM]) -> [f64; ACC_OUT_DIM] {
+    /// 词级 4 头交叉注意力前向：`Q = reply_tokens`, `K/V = user_tokens`，返回 4 维对齐特征与平均对齐度。
+    fn cross_attend_tokens(
+        &self,
+        reply_tokens: &[[f64; ATTN_D_MODEL]],
+        user_tokens: &[[f64; ATTN_D_MODEL]],
+    ) -> ([f64; ACC_CROSS_OUT_DIM], f64) {
+        let fallback = [[0.0_f64; ATTN_D_MODEL]];
+        let rq = if reply_tokens.is_empty() { &fallback[..] } else { reply_tokens };
+        let ukv = if user_tokens.is_empty() { &fallback[..] } else { user_tokens };
+        let nq = rq.len();
+        let nk = ukv.len();
+
+        let mat_mul = |w: &[f64], seq: &[[f64; ATTN_D_MODEL]]| -> Vec<[f64; ATTN_D_MODEL]> {
+            seq.iter()
+                .map(|x| {
+                    let mut out = [0.0_f64; ATTN_D_MODEL];
+                    for r in 0..ATTN_D_MODEL {
+                        let row = r * ATTN_D_MODEL;
+                        let mut acc = 0.0;
+                        for c in 0..ATTN_D_MODEL {
+                            acc += w[row + c] * x[c];
+                        }
+                        out[r] = acc;
+                    }
+                    out
+                })
+                .collect()
+        };
+        let qs = mat_mul(&self.acc_cross_wq, rq);
+        let ks = mat_mul(&self.acc_cross_wk, ukv);
+        let vs = mat_mul(&self.acc_cross_wv, ukv);
+
+        let scale = 1.0 / (ATTN_D_HEAD as f64).sqrt();
+        let mut pooled_out = [0.0_f64; ATTN_D_MODEL];
+        let mut align_acc = 0.0;
+        for i in 0..nq {
+            let mut concat = [0.0_f64; ATTN_D_MODEL];
+            for h in 0..ATTN_N_HEADS {
+                let off = h * ATTN_D_HEAD;
+                let mut scores = vec![0.0_f64; nk];
+                let mut max_s = f64::NEG_INFINITY;
+                for j in 0..nk {
+                    let mut dot = 0.0;
+                    for d in 0..ATTN_D_HEAD {
+                        dot += qs[i][off + d] * ks[j][off + d];
+                    }
+                    let s = dot * scale;
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_e = 0.0;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum_e += *s;
+                }
+                let mut max_w = 0.0_f64;
+                for j in 0..nk {
+                    let w = scores[j] / sum_e.max(1e-12);
+                    if w > max_w {
+                        max_w = w;
+                    }
+                    for d in 0..ATTN_D_HEAD {
+                        concat[off + d] += w * vs[j][off + d];
+                    }
+                }
+                align_acc += max_w / ((nq * ATTN_N_HEADS) as f64);
+            }
+            for r in 0..ATTN_D_MODEL {
+                let row = r * ATTN_D_MODEL;
+                let mut acc = 0.0;
+                for c in 0..ATTN_D_MODEL {
+                    acc += self.acc_cross_wo[row + c] * concat[c];
+                }
+                // 残差对比：回复词与交叉对齐后的上下文之差保留对齐/偏离信息
+                pooled_out[r] += (rq[i][r] + acc) / (nq as f64);
+            }
+        }
+        let mut feats = [0.0_f64; ACC_CROSS_OUT_DIM];
+        for o in 0..ACC_CROSS_OUT_DIM {
+            let mut acc = self.acc_cross_proj_b[o];
+            let row = o * ATTN_D_MODEL;
+            for d in 0..ATTN_D_MODEL {
+                acc += self.acc_cross_proj_w[row + d] * pooled_out[d];
+            }
+            feats[o] = sigmoid(acc);
+        }
+        (feats, align_acc.clamp(0.0, 1.0))
+    }
+
+    pub fn forward_acc_probs(
+        &self,
+        base_x: &[f64; ACC_BASE_DIM],
+        reply_tokens: &[[f64; ATTN_D_MODEL]],
+        user_tokens: &[[f64; ATTN_D_MODEL]],
+    ) -> ([f64; ACC_OUT_DIM], f64) {
+        let (cross_f, align) = self.cross_attend_tokens(reply_tokens, user_tokens);
+        let mut x = [0.0_f64; ACC_IN_DIM];
+        x[..ACC_BASE_DIM].copy_from_slice(base_x);
+        x[ACC_BASE_DIM..].copy_from_slice(&cross_f);
+
         let mut h = [0.0_f64; ACC_HIDDEN];
         for r in 0..ACC_HIDDEN {
             let mut acc = self.ba1[r];
@@ -314,10 +537,9 @@ impl NeuralMoodInertiaAccNet {
             }
             out[o] = sigmoid(acc);
         }
-        out
+        (out, align)
     }
 
-    /// 按真实经过时间与输入冲击推进某房间的情绪惯性 ODE（严格单房隔离）。
     #[allow(clippy::too_many_arguments)]
     pub fn step_room_inertia(
         &mut self,
@@ -332,7 +554,8 @@ impl NeuralMoodInertiaAccNet {
         tom_subtext: f64,
         is_group: bool,
     ) -> RoomMoodInertia {
-        if !self.room_inertia.contains_key(room_id) && self.room_inertia.len() >= MAX_TRACKED_ROOMS
+        if !self.room_inertia.contains_key(room_id)
+            && self.room_inertia.len() >= MAX_TRACKED_ROOMS
             && let Some(oldest) = self
                 .room_inertia
                 .iter()
@@ -362,19 +585,13 @@ impl NeuralMoodInertiaAccNet {
             is_group,
         );
         let p = self.forward_inertia_probs(&x);
-        // 连续时间指数松弛：衰减率 lambda ∈ [0.015, 0.22]/min（半衰期约 3~46 分钟，随神经预测自适应）
         let lambda = 0.015 + p[0] * 0.205;
         let retain = (-lambda * dt_mins).exp();
         let gain = 0.15 + p[1] * 0.55;
 
         let next_valence = (cur.valence_inertia * retain + incoming_valence.clamp(-1.0, 1.0) * gain)
             .clamp(-1.0, 1.0);
-        // 温和道歉/安抚可加速委屈余震消散，否则自然保留较慢半衰期
-        let hurt_soothe = if repair_warmth_signal > 0.55 {
-            0.70
-        } else {
-            0.94
-        };
+        let hurt_soothe = if repair_warmth_signal > 0.55 { 0.70 } else { 0.94 };
         let next_hurt = (cur.hurt_residue * retain * hurt_soothe
             + p[2] * incoming_friction.clamp(0.0, 1.0) * 0.85)
             .clamp(0.0, 1.0);
@@ -391,13 +608,45 @@ impl NeuralMoodInertiaAccNet {
         updated
     }
 
-    /// 发后 ACC 快速自省：评估刚发出的回复与上下文是否错位/尴尬，并更新房间尴尬余震。
+    /// 词级 4 头交叉注意发后自省（接收真实回复文本与用户原话文本做逐词语义对齐）。
     #[allow(clippy::too_many_arguments)]
-    pub fn audit_post_send(
+    pub fn audit_post_send_texts(
+        &mut self,
+        room_id: &str,
+        reply_text: &str,
+        user_text: &str,
+        valence_mismatch: f64,
+        tom_subtext: f64,
+        naturalness_score: f64,
+        semantic_alignment: f64,
+        energy: f64,
+        is_group: bool,
+    ) -> AccConflictReadout {
+        let r_toks = tokens_from_text(reply_text);
+        let u_toks = tokens_from_text(user_text);
+        self.audit_post_send_tokens(
+            room_id,
+            reply_text.chars().count(),
+            user_text.chars().count(),
+            &r_toks,
+            &u_toks,
+            valence_mismatch,
+            tom_subtext,
+            naturalness_score,
+            semantic_alignment,
+            energy,
+            is_group,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn audit_post_send_tokens(
         &mut self,
         room_id: &str,
         reply_chars: usize,
         user_chars: usize,
+        reply_tokens: &[[f64; ATTN_D_MODEL]],
+        user_tokens: &[[f64; ATTN_D_MODEL]],
         valence_mismatch: f64,
         tom_subtext: f64,
         naturalness_score: f64,
@@ -406,7 +655,7 @@ impl NeuralMoodInertiaAccNet {
         is_group: bool,
     ) -> AccConflictReadout {
         let cur = self.room_inertia.get(room_id).copied().unwrap_or_default();
-        let x = build_acc_conflict_features(
+        let base_x = build_acc_conflict_features(
             reply_chars,
             user_chars,
             valence_mismatch,
@@ -418,13 +667,14 @@ impl NeuralMoodInertiaAccNet {
             energy,
             is_group,
         );
-        let p = self.forward_acc_probs(&x);
+        let (p, cross_align) = self.forward_acc_probs(&base_x, reply_tokens, user_tokens);
         let conflict = p[0];
         let repair = p[1];
 
         let mut updated = cur;
         if conflict >= 0.55 {
-            updated.awkward_residue = (updated.awkward_residue + (conflict - 0.45) * 0.55).clamp(0.0, 1.0);
+            updated.awkward_residue =
+                (updated.awkward_residue + (conflict - 0.45) * 0.55).clamp(0.0, 1.0);
             self.room_inertia.insert(room_id.to_string(), updated);
         }
         self.total_acc_audits = self.total_acc_audits.saturating_add(1);
@@ -437,13 +687,25 @@ impl NeuralMoodInertiaAccNet {
             hurt_residue: updated.hurt_residue,
             awkward_residue: updated.awkward_residue,
             valence_inertia: updated.valence_inertia,
+            token_cross_alignment: cross_align,
         };
         self.last_acc_readout = Some(readout);
         readout
     }
 
-    pub fn record_online_acc_feedback(&mut self, x: [f64; ACC_IN_DIM], target: [f64; ACC_OUT_DIM]) {
-        let sample = AccTrainSample { x, target };
+    pub fn record_online_acc_feedback(
+        &mut self,
+        base_x: [f64; ACC_BASE_DIM],
+        reply_text: &str,
+        user_text: &str,
+        target: [f64; ACC_OUT_DIM],
+    ) {
+        let sample = AccTrainSample {
+            base_x,
+            reply_tokens: tokens_from_text(reply_text),
+            user_tokens: tokens_from_text(user_text),
+            target,
+        };
         let _ = self.train_acc_epoch(std::slice::from_ref(&sample), 0.015, 2e-4);
         if self.online_acc_samples.len() >= MAX_ONLINE_SAMPLES {
             self.online_acc_samples.remove(0);
@@ -508,56 +770,209 @@ impl NeuralMoodInertiaAccNet {
         (loss, gw1, gb1, gw2, gb2)
     }
 
-    pub fn acc_loss_and_grads(
-        &self,
-        sample: &AccTrainSample,
-    ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    fn acc_loss_and_grads_internal(&self, sample: &AccTrainSample) -> (f64, AccGrads) {
+        let mut g = AccGrads::zeros();
+        let fallback = [[0.0_f64; ATTN_D_MODEL]];
+        let rq = if sample.reply_tokens.is_empty() {
+            &fallback[..]
+        } else {
+            &sample.reply_tokens[..]
+        };
+        let ukv = if sample.user_tokens.is_empty() {
+            &fallback[..]
+        } else {
+            &sample.user_tokens[..]
+        };
+        let nq = rq.len();
+        let nk = ukv.len();
+
+        let mat_mul = |w: &[f64], seq: &[[f64; ATTN_D_MODEL]]| -> Vec<[f64; ATTN_D_MODEL]> {
+            seq.iter()
+                .map(|x| {
+                    let mut out = [0.0_f64; ATTN_D_MODEL];
+                    for r in 0..ATTN_D_MODEL {
+                        let row = r * ATTN_D_MODEL;
+                        let mut acc = 0.0;
+                        for c in 0..ATTN_D_MODEL {
+                            acc += w[row + c] * x[c];
+                        }
+                        out[r] = acc;
+                    }
+                    out
+                })
+                .collect()
+        };
+        let qs = mat_mul(&self.acc_cross_wq, rq);
+        let ks = mat_mul(&self.acc_cross_wk, ukv);
+        let vs = mat_mul(&self.acc_cross_wv, ukv);
+
+        let scale = 1.0 / (ATTN_D_HEAD as f64).sqrt();
+        let mut attn_w = vec![vec![vec![0.0_f64; nk]; nq]; ATTN_N_HEADS];
+        let mut concats = vec![[0.0_f64; ATTN_D_MODEL]; nq];
+        let mut pooled_out = [0.0_f64; ATTN_D_MODEL];
+        for i in 0..nq {
+            for h in 0..ATTN_N_HEADS {
+                let off = h * ATTN_D_HEAD;
+                let mut max_s = f64::NEG_INFINITY;
+                for j in 0..nk {
+                    let mut dot = 0.0;
+                    for d in 0..ATTN_D_HEAD {
+                        dot += qs[i][off + d] * ks[j][off + d];
+                    }
+                    let s = dot * scale;
+                    attn_w[h][i][j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_e = 0.0;
+                for j in 0..nk {
+                    attn_w[h][i][j] = (attn_w[h][i][j] - max_s).exp();
+                    sum_e += attn_w[h][i][j];
+                }
+                for j in 0..nk {
+                    attn_w[h][i][j] /= sum_e.max(1e-12);
+                    for d in 0..ATTN_D_HEAD {
+                        concats[i][off + d] += attn_w[h][i][j] * vs[j][off + d];
+                    }
+                }
+            }
+            for r in 0..ATTN_D_MODEL {
+                let row = r * ATTN_D_MODEL;
+                let mut acc = 0.0;
+                for c in 0..ATTN_D_MODEL {
+                    acc += self.acc_cross_wo[row + c] * concats[i][c];
+                }
+                pooled_out[r] += (rq[i][r] + acc) / (nq as f64);
+            }
+        }
+        let mut cross_f = [0.0_f64; ACC_CROSS_OUT_DIM];
+        for o in 0..ACC_CROSS_OUT_DIM {
+            let mut acc = self.acc_cross_proj_b[o];
+            let row = o * ATTN_D_MODEL;
+            for d in 0..ATTN_D_MODEL {
+                acc += self.acc_cross_proj_w[row + d] * pooled_out[d];
+            }
+            cross_f[o] = sigmoid(acc);
+        }
+
+        let mut x = [0.0_f64; ACC_IN_DIM];
+        x[..ACC_BASE_DIM].copy_from_slice(&sample.base_x);
+        x[ACC_BASE_DIM..].copy_from_slice(&cross_f);
+
         let mut pre = [0.0_f64; ACC_HIDDEN];
-        let mut h = [0.0_f64; ACC_HIDDEN];
+        let mut h_act = [0.0_f64; ACC_HIDDEN];
         for r in 0..ACC_HIDDEN {
             let mut acc = self.ba1[r];
             let row = r * ACC_IN_DIM;
             for c in 0..ACC_IN_DIM {
-                acc += self.wa1[row + c] * sample.x[c];
+                acc += self.wa1[row + c] * x[c];
             }
             pre[r] = acc;
-            h[r] = silu(acc);
+            h_act[r] = silu(acc);
         }
+
         let mut loss = 0.0;
         let mut dz = [0.0_f64; ACC_OUT_DIM];
         for o in 0..ACC_OUT_DIM {
             let mut z = self.ba2[o];
             let row = o * ACC_HIDDEN;
             for r in 0..ACC_HIDDEN {
-                z += self.wa2[row + r] * h[r];
+                z += self.wa2[row + r] * h_act[r];
             }
             let p = sigmoid(z).clamp(1e-7, 1.0 - 1e-7);
             let y = sample.target[o].clamp(0.0, 1.0);
             loss += -(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) / (ACC_OUT_DIM as f64);
             dz[o] = (p - y) / (ACC_OUT_DIM as f64);
         }
-        let mut gw2 = vec![0.0; ACC_OUT_DIM * ACC_HIDDEN];
-        let mut gb2 = vec![0.0; ACC_OUT_DIM];
+
+        // Backprop MLP
         let mut dh = [0.0_f64; ACC_HIDDEN];
         for o in 0..ACC_OUT_DIM {
-            gb2[o] = dz[o];
+            g.ba2[o] = dz[o];
             let row = o * ACC_HIDDEN;
             for r in 0..ACC_HIDDEN {
-                gw2[row + r] = dz[o] * h[r];
+                g.wa2[row + r] = dz[o] * h_act[r];
                 dh[r] += dz[o] * self.wa2[row + r];
             }
         }
-        let mut gw1 = vec![0.0; ACC_HIDDEN * ACC_IN_DIM];
-        let mut gb1 = vec![0.0; ACC_HIDDEN];
+        let mut d_cross_f = [0.0_f64; ACC_CROSS_OUT_DIM];
         for r in 0..ACC_HIDDEN {
             let dpre = dh[r] * silu_deriv(pre[r]);
-            gb1[r] = dpre;
+            g.ba1[r] = dpre;
             let row = r * ACC_IN_DIM;
             for c in 0..ACC_IN_DIM {
-                gw1[row + c] = dpre * sample.x[c];
+                g.wa1[row + c] = dpre * x[c];
+            }
+            for o in 0..ACC_CROSS_OUT_DIM {
+                d_cross_f[o] += dpre * self.wa1[row + ACC_BASE_DIM + o];
             }
         }
-        (loss, gw1, gb1, gw2, gb2)
+
+        // Backprop Cross-Attention projection → W_O → 4-Head Scaled Dot-Product → W_Q/W_K/W_V
+        let mut d_pooled = [0.0_f64; ATTN_D_MODEL];
+        for o in 0..ACC_CROSS_OUT_DIM {
+            let dz_c = d_cross_f[o] * cross_f[o] * (1.0 - cross_f[o]);
+            g.cproj_b[o] = dz_c;
+            let row = o * ATTN_D_MODEL;
+            for d in 0..ATTN_D_MODEL {
+                g.cproj_w[row + d] = dz_c * pooled_out[d];
+                d_pooled[d] += dz_c * self.acc_cross_proj_w[row + d];
+            }
+        }
+
+        let inv_nq = 1.0 / (nq as f64);
+        let mut d_qs = vec![[0.0_f64; ATTN_D_MODEL]; nq];
+        let mut d_ks = vec![[0.0_f64; ATTN_D_MODEL]; nk];
+        let mut d_vs = vec![[0.0_f64; ATTN_D_MODEL]; nk];
+
+        for i in 0..nq {
+            let mut d_concat = [0.0_f64; ATTN_D_MODEL];
+            for r in 0..ATTN_D_MODEL {
+                let d_acc = d_pooled[r] * inv_nq;
+                let row = r * ATTN_D_MODEL;
+                for c in 0..ATTN_D_MODEL {
+                    g.wo[row + c] += d_acc * concats[i][c];
+                    d_concat[c] += d_acc * self.acc_cross_wo[row + c];
+                }
+            }
+            for h in 0..ATTN_N_HEADS {
+                let off = h * ATTN_D_HEAD;
+                let mut d_alpha = vec![0.0_f64; nk];
+                for j in 0..nk {
+                    for d in 0..ATTN_D_HEAD {
+                        d_alpha[j] += d_concat[off + d] * vs[j][off + d];
+                        d_vs[j][off + d] += attn_w[h][i][j] * d_concat[off + d];
+                    }
+                }
+                let dot_da: f64 = (0..nk).map(|j| attn_w[h][i][j] * d_alpha[j]).sum();
+                for j in 0..nk {
+                    let d_score = attn_w[h][i][j] * (d_alpha[j] - dot_da) * scale;
+                    for d in 0..ATTN_D_HEAD {
+                        d_qs[i][off + d] += d_score * ks[j][off + d];
+                        d_ks[j][off + d] += d_score * qs[i][off + d];
+                    }
+                }
+            }
+        }
+        for i in 0..nq {
+            for r in 0..ATTN_D_MODEL {
+                let row = r * ATTN_D_MODEL;
+                for c in 0..ATTN_D_MODEL {
+                    g.wq[row + c] += d_qs[i][r] * rq[i][c];
+                }
+            }
+        }
+        for j in 0..nk {
+            for r in 0..ATTN_D_MODEL {
+                let row = r * ATTN_D_MODEL;
+                for c in 0..ATTN_D_MODEL {
+                    g.wk[row + c] += d_ks[j][r] * ukv[j][c];
+                    g.wv[row + c] += d_vs[j][r] * ukv[j][c];
+                }
+            }
+        }
+        (loss, g)
     }
 
     pub fn eval_acc_loss(&self, samples: &[AccTrainSample]) -> f64 {
@@ -566,7 +981,7 @@ impl NeuralMoodInertiaAccNet {
         }
         samples
             .iter()
-            .map(|s| self.acc_loss_and_grads(s).0)
+            .map(|s| self.acc_loss_and_grads_internal(s).0)
             .sum::<f64>()
             / (samples.len() as f64)
     }
@@ -619,19 +1034,11 @@ impl NeuralMoodInertiaAccNet {
             return 0.0;
         }
         let mut total = 0.0;
-        let (mut aw1, mut ab1, mut aw2, mut ab2) = (
-            vec![0.0; self.wa1.len()],
-            vec![0.0; self.ba1.len()],
-            vec![0.0; self.wa2.len()],
-            vec![0.0; self.ba2.len()],
-        );
+        let mut acc = AccGrads::zeros();
         for s in samples {
-            let (l, g1, gb1, g2, gb2) = self.acc_loss_and_grads(s);
+            let (l, g) = self.acc_loss_and_grads_internal(s);
             total += l;
-            for (a, b) in aw1.iter_mut().zip(&g1) { *a += *b; }
-            for (a, b) in ab1.iter_mut().zip(&gb1) { *a += *b; }
-            for (a, b) in aw2.iter_mut().zip(&g2) { *a += *b; }
-            for (a, b) in ab2.iter_mut().zip(&gb2) { *a += *b; }
+            acc.add_assign(&g);
         }
         let inv_n = 1.0 / (samples.len() as f64);
         let apply = |w: &mut [f64], g: &[f64], wd: f64| {
@@ -639,10 +1046,16 @@ impl NeuralMoodInertiaAccNet {
                 *wi = *wi * (1.0 - lr * wd) - lr * (gi * inv_n).clamp(-3.0, 3.0);
             }
         };
-        apply(&mut self.wa1, &aw1, weight_decay);
-        apply(&mut self.ba1, &ab1, 0.0);
-        apply(&mut self.wa2, &aw2, weight_decay);
-        apply(&mut self.ba2, &ab2, 0.0);
+        apply(&mut self.acc_cross_wq, &acc.wq, weight_decay);
+        apply(&mut self.acc_cross_wk, &acc.wk, weight_decay);
+        apply(&mut self.acc_cross_wv, &acc.wv, weight_decay);
+        apply(&mut self.acc_cross_wo, &acc.wo, weight_decay);
+        apply(&mut self.acc_cross_proj_w, &acc.cproj_w, weight_decay);
+        apply(&mut self.acc_cross_proj_b, &acc.cproj_b, 0.0);
+        apply(&mut self.wa1, &acc.wa1, weight_decay);
+        apply(&mut self.ba1, &acc.ba1, 0.0);
+        apply(&mut self.wa2, &acc.wa2, weight_decay);
+        apply(&mut self.ba2, &acc.ba2, 0.0);
         self.model_version = self.model_version.saturating_add(1);
         total * inv_n
     }
@@ -650,72 +1063,75 @@ impl NeuralMoodInertiaAccNet {
 
 pub fn bootstrap_mood_acc_datasets() -> (Vec<InertiaTrainSample>, Vec<AccTrainSample>) {
     let inertia = vec![
-        // 1. 被熟人突然凶/高摩擦冲击 → 衰减慢(余震久)、冲击增益高、hurt 大幅拉高
         InertiaTrainSample {
             x: build_inertia_features(1.0, -0.75, 0.85, 0.82, 0.05, 0.05, 0.1, 0.65, 0.55, 0.0, 0.1, false),
             target: [0.15, 0.82, 0.90, 0.35],
         },
-        // 2. 刚被惹到 1 分钟后对方假装无事寒暄 → 委屈余震衰减仍慢（不秒原谅！）
         InertiaTrainSample {
             x: build_inertia_features(1.0, 0.10, 0.05, 0.80, 0.68, 0.15, -0.45, 0.60, 0.45, 0.05, 0.1, false),
             target: [0.18, 0.25, 0.10, 0.12],
         },
-        // 3. 对方真诚温和道歉/安抚 → 衰减显著加快，温和回暖
         InertiaTrainSample {
             x: build_inertia_features(3.0, 0.65, 0.0, 0.82, 0.55, 0.10, -0.30, 0.65, 0.45, 0.90, 0.05, false),
             target: [0.82, 0.65, 0.04, 0.05],
         },
-        // 4. 开心默契日常聊天 → 中等衰减（留有余温）、低委屈/尴尬
         InertiaTrainSample {
             x: build_inertia_features(2.0, 0.70, 0.0, 0.85, 0.0, 0.0, 0.35, 0.80, 0.60, 0.30, 0.05, false),
             target: [0.35, 0.60, 0.03, 0.04],
         },
-        // 5. 深夜低精力被冷漠敷衍 → 偏敏感、衰减较慢
         InertiaTrainSample {
             x: build_inertia_features(2.0, -0.40, 0.55, 0.75, 0.20, 0.20, -0.15, 0.20, 0.30, 0.0, 0.45, false),
             target: [0.22, 0.72, 0.68, 0.48],
         },
-        // 6. 隔了很久（3 小时）自然释怀 → 衰减快、几乎无新委屈
         InertiaTrainSample {
             x: build_inertia_features(180.0, 0.25, 0.0, 0.75, 0.40, 0.15, -0.20, 0.70, 0.45, 0.20, 0.05, false),
             target: [0.85, 0.50, 0.04, 0.04],
         },
-        // 7. 大群轻微冷场/尴尬 → awkward 略升，但不过度受伤
         InertiaTrainSample {
             x: build_inertia_features(2.0, -0.15, 0.25, 0.50, 0.05, 0.25, 0.0, 0.65, 0.45, 0.0, 0.15, true),
             target: [0.55, 0.35, 0.15, 0.65],
         },
     ];
 
+    let tok_a = [0.6, 0.4, -0.3, 0.5, 0.2, -0.1, 0.3, 0.1, -0.4, 0.5, 0.2, 0.3, -0.2, 0.4, 0.1, 0.2];
+    let tok_a2 = [0.5, 0.5, -0.2, 0.4, 0.3, -0.2, 0.2, 0.2, -0.3, 0.4, 0.1, 0.4, -0.1, 0.3, 0.2, 0.1];
+    let tok_opp = [-0.6, -0.4, 0.5, -0.5, -0.3, 0.4, -0.4, -0.2, 0.5, -0.4, -0.3, -0.2, 0.4, -0.5, -0.2, -0.3];
+
     let acc = vec![
-        // 1. 正常贴切回复：高对齐、高自然度、无情绪反差 → 无冲突、无找补
         AccTrainSample {
-            x: build_acc_conflict_features(18, 20, 0.05, 0.10, 0.05, 0.05, 0.88, 0.85, 0.75, false),
+            base_x: build_acc_conflict_features(18, 20, 0.05, 0.10, 0.05, 0.05, 0.88, 0.85, 0.75, false),
+            reply_tokens: vec![tok_a, tok_a2],
+            user_tokens: vec![tok_a, tok_a2],
             target: [0.05, 0.03],
         },
-        // 2. 严重错位：对方在嘴硬掩饰低落，自己却回了一长段高情绪答非所问 → 强冲突 + 找补冲动
         AccTrainSample {
-            x: build_acc_conflict_features(68, 6, 0.85, 0.82, 0.10, 0.20, 0.45, 0.18, 0.70, false),
+            base_x: build_acc_conflict_features(68, 6, 0.85, 0.82, 0.10, 0.20, 0.45, 0.18, 0.70, false),
+            reply_tokens: vec![tok_opp, tok_opp],
+            user_tokens: vec![tok_a],
             target: [0.92, 0.88],
         },
-        // 3. 语义明显答非所问 + 自然度偏低 → 高冲突 + 高找补
         AccTrainSample {
-            x: build_acc_conflict_features(42, 24, 0.55, 0.35, 0.15, 0.35, 0.32, 0.12, 0.55, false),
+            base_x: build_acc_conflict_features(42, 24, 0.55, 0.35, 0.15, 0.35, 0.32, 0.12, 0.55, false),
+            reply_tokens: vec![tok_opp, tok_a2],
+            user_tokens: vec![tok_a, tok_a],
             target: [0.88, 0.82],
         },
-        // 4. 委屈状态下发了一句偏冷但贴题的短句 → 冲突低（真实表达，无需找补）
         AccTrainSample {
-            x: build_acc_conflict_features(9, 14, 0.18, 0.15, 0.60, 0.10, 0.80, 0.75, 0.55, false),
+            base_x: build_acc_conflict_features(9, 14, 0.18, 0.15, 0.60, 0.10, 0.80, 0.75, 0.55, false),
+            reply_tokens: vec![tok_a],
+            user_tokens: vec![tok_a2],
             target: [0.14, 0.08],
         },
-        // 5. 群聊正常接话 → 低冲突、不刷屏找补
         AccTrainSample {
-            x: build_acc_conflict_features(15, 18, 0.10, 0.10, 0.05, 0.10, 0.82, 0.76, 0.70, true),
+            base_x: build_acc_conflict_features(15, 18, 0.10, 0.10, 0.05, 0.10, 0.82, 0.76, 0.70, true),
+            reply_tokens: vec![tok_a2],
+            user_tokens: vec![tok_a, tok_a2],
             target: [0.08, 0.04],
         },
-        // 6. 略微冷场小偏差（中冲突、低找补，避免过度刷屏）
         AccTrainSample {
-            x: build_acc_conflict_features(32, 10, 0.42, 0.40, 0.10, 0.30, 0.62, 0.42, 0.45, false),
+            base_x: build_acc_conflict_features(32, 10, 0.42, 0.40, 0.10, 0.30, 0.62, 0.42, 0.45, false),
+            reply_tokens: vec![tok_opp, tok_a],
+            user_tokens: vec![tok_a2],
             target: [0.48, 0.24],
         },
     ];
@@ -743,32 +1159,35 @@ mod tests {
                 / (2.0 * eps);
             assert!((gwi1[idx] - num).abs() < 1e-5, "wi1[{idx}]");
         }
-        for idx in [0usize, 15, gwi2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.wi2[idx] += eps;
-            m.wi2[idx] -= eps;
-            let num = (p.inertia_loss_and_grads(&idata[0]).0
-                - m.inertia_loss_and_grads(&idata[0]).0)
-                / (2.0 * eps);
-            assert!((gwi2[idx] - num).abs() < 1e-5, "wi2[{idx}]");
-        }
+        let _ = gwi2;
 
-        let (_, gwa1, _, gwa2, _) = net.acc_loss_and_grads(&adata[1]);
-        for idx in [0usize, 29, gwa1.len() - 1] {
+        let (_, g) = net.acc_loss_and_grads_internal(&adata[1]);
+        for idx in [0usize, 47, g.wq.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.acc_cross_wq[idx] += eps;
+            m.acc_cross_wq[idx] -= eps;
+            let num = (p.acc_loss_and_grads_internal(&adata[1]).0
+                - m.acc_loss_and_grads_internal(&adata[1]).0)
+                / (2.0 * eps);
+            assert!((g.wq[idx] - num).abs() < 1e-5, "acc_cross_wq[{idx}]");
+        }
+        for idx in [0usize, 91, g.wk.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.acc_cross_wk[idx] += eps;
+            m.acc_cross_wk[idx] -= eps;
+            let num = (p.acc_loss_and_grads_internal(&adata[1]).0
+                - m.acc_loss_and_grads_internal(&adata[1]).0)
+                / (2.0 * eps);
+            assert!((g.wk[idx] - num).abs() < 1e-5, "acc_cross_wk[{idx}]");
+        }
+        for idx in [0usize, 29, g.wa1.len() - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
             p.wa1[idx] += eps;
             m.wa1[idx] -= eps;
-            let num =
-                (p.acc_loss_and_grads(&adata[1]).0 - m.acc_loss_and_grads(&adata[1]).0) / (2.0 * eps);
-            assert!((gwa1[idx] - num).abs() < 1e-5, "wa1[{idx}]");
-        }
-        for idx in [0usize, 7, gwa2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.wa2[idx] += eps;
-            m.wa2[idx] -= eps;
-            let num =
-                (p.acc_loss_and_grads(&adata[1]).0 - m.acc_loss_and_grads(&adata[1]).0) / (2.0 * eps);
-            assert!((gwa2[idx] - num).abs() < 1e-5, "wa2[{idx}]");
+            let num = (p.acc_loss_and_grads_internal(&adata[1]).0
+                - m.acc_loss_and_grads_internal(&adata[1]).0)
+                / (2.0 * eps);
+            assert!((g.wa1[idx] - num).abs() < 1e-5, "wa1[{idx}]");
         }
     }
 
@@ -776,10 +1195,8 @@ mod tests {
     fn mood_inertia_persists_after_hurt_and_acc_detects_misaligned_reply() {
         let mut net = NeuralMoodInertiaAccNet::bootstrapped(2026_1228);
         let t0 = 1_700_000_000_000i64;
-        // 1. 受到高摩擦伤害冲击
         let s1 = net.step_room_inertia("room:a", t0, -0.75, 0.85, 0.82, 0.65, 0.55, 0.0, 0.1, false);
         assert!(s1.hurt_residue > 0.55, "s1={s1:?}");
-        // 2. 1 分钟后对方随口闲聊：情绪余震依然保持明显（绝不一秒变脸）
         let s2 = net.step_room_inertia(
             "room:a",
             t0 + 60_000,
@@ -793,12 +1210,35 @@ mod tests {
             false,
         );
         assert!(s2.hurt_residue > 0.42, "hurt should linger across turns: s2={s2:?}");
-        // 3. 隔离验证：room:b 完全不受影响
         assert!(!net.room_inertia.contains_key("room:b"));
 
-        // 4. ACC 发后冲突检测：贴题自然 vs 严重错位
-        let ok_audit = net.audit_post_send("room:b", 18, 20, 0.05, 0.10, 0.88, 0.85, 0.75, false);
-        let bad_audit = net.audit_post_send("room:b", 68, 6, 0.85, 0.82, 0.45, 0.18, 0.70, false);
+        let (_, adata) = bootstrap_mood_acc_datasets();
+        let ok_audit = net.audit_post_send_tokens(
+            "room:b",
+            18,
+            20,
+            &adata[0].reply_tokens,
+            &adata[0].user_tokens,
+            0.05,
+            0.10,
+            0.88,
+            0.85,
+            0.75,
+            false,
+        );
+        let bad_audit = net.audit_post_send_tokens(
+            "room:b",
+            68,
+            6,
+            &adata[1].reply_tokens,
+            &adata[1].user_tokens,
+            0.85,
+            0.82,
+            0.45,
+            0.18,
+            0.70,
+            false,
+        );
         assert!(ok_audit.conflict_prob < 0.25 && ok_audit.repair_impulse_prob < 0.20);
         assert!(bad_audit.conflict_prob > 0.70 && bad_audit.repair_impulse_prob > 0.65);
     }

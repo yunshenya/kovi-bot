@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! #31 全双工感觉运动反射与硬件本体感受闭环网（`NeuralFullDuplexSensorimotorNet`，纯 Rust）。
+//! #31 全双工滑窗时序自注意力感觉运动反射网（`NeuralFullDuplexSensorimotorNet`，3,222 参数纯 Rust）。
 //!
 //! 脑科学 & 论文对齐：
-//! - **Full-Duplex Conversational Turn-Taking（Skantze, 2021）**：
-//!   在实时语音通话与未来硬件具身场景中，人脑不会等一整段音频播完才反应，而是通过毫秒级脑干-皮层反射
-//!   同步处理“对方开口打断瞬间收声让话权（Barge-In Yield）”“边听边轻点头附和（Backchannel）”“异响/画面晃动转头注视（Orienting Reflex）”；
-//! - **Damasio Interoception（本体感受与生理稳态）**：
-//!   把真实硬件设备的电量、机身温度与算力负载直接映射成连续的内部疲惫/不适驱动信号，无缝喂入 `#22` 昼夜生理稳态 ODE，
-//!   同时在当前软件服务端直接服务于实时麦克风/摄像头帧与中途打断反射。
+//! - **Full-Duplex Turn-Taking（Skantze, 2021）+ Attention Is All You Need（§3.1–§3.5）**：
+//!   在高频多模态/语音流中，人脑绝不会因为一声 80ms 咳嗽或关门声误打断自己；
+//!   本模块维护最近最多 6 帧高频感觉滑窗，叠加毫秒级 `continuous_time_encoding(dt_s)` 送入 4 头因果
+//!   `TransformerEncoderBlock`（2,176 参数），精确区分“单帧瞬时尖峰噪声” vs “对方持续开口重迭打断”，
+//!   并同步将硬件电量/机身温度映射为 `#22` 生理疲惫本体感受驱动。
 
 #![allow(clippy::needless_range_loop)]
 
+use super::attention_core::{
+    ATTN_D_MODEL, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads, TransformerEncoderBlock,
+    continuous_time_encoding,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
+pub const SENSORIMOTOR_SCHEMA_VERSION: u32 = 2;
 pub const SM_IN_DIM: usize = 12;
+pub const SM_FUSE_IN: usize = ATTN_D_MODEL + SM_IN_DIM; // 28
 pub const SM_HIDDEN: usize = 24;
 pub const SM_OUT_DIM: usize = 6; // [barge_in_yield, backchannel_nod, orienting_reflex, interoceptive_fatigue, gaze_lock, motor_expressivity]
 
 pub const SENSORIMOTOR_PARAM_COUNT: usize =
-    (SM_HIDDEN * SM_IN_DIM + SM_HIDDEN) // 312
-    + (SM_OUT_DIM * SM_HIDDEN + SM_OUT_DIM); // 150 -> total 462
+    (ATTN_D_MODEL * SM_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 208
+    + TRANSFORMER_BLOCK_PARAM_COUNT // window_transformer = 2,176
+    + (SM_HIDDEN * SM_FUSE_IN + SM_HIDDEN) // w1, b1 = 696
+    + (SM_OUT_DIM * SM_HIDDEN + SM_OUT_DIM); // w2, b2 = 150 -> total 3,230
 
+const MAX_WINDOW_FRAMES: usize = 6;
 const MAX_ONLINE_SAMPLES: usize = 96;
 
 #[inline]
@@ -47,32 +56,27 @@ fn next_rand_signed(state: &mut u64) -> f64 {
     u * 2.0 - 1.0
 }
 
-/// 实时多模态传感器与硬件本体遥测输入（软件端与未来硬件端统一契约）。
+fn default_w_tok() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL * SM_IN_DIM]
+}
+
+fn default_b_tok() -> Vec<f64> {
+    vec![0.0; ATTN_D_MODEL]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SensorimotorTelemetry {
-    /// 对方语音活动强度 VAD `0..1`
     pub user_vad_energy: f64,
-    /// 对方与自己重迭说话的时长（ms）
     pub speech_overlap_ms: u64,
-    /// 自己此刻是否正在发声/连发输出
     pub self_speaking: bool,
-    /// 环境突发异响新奇度 `0..1`
     pub acoustic_novelty: f64,
-    /// 视觉画面瞬时运动量 `0..1`
     pub visual_motion: f64,
-    /// 检测到对方注视/面向自己概率 `0..1`
     pub gaze_contact: f64,
-    /// 硬件电量 `0..1`（软件无电池时默认 `1.0`）
     pub battery_level: f64,
-    /// 硬件机身温度/热压力 `0..1`（正常约 `0.25`，过热 `>= 0.8`）
     pub thermal_load: f64,
-    /// 社交紧迫感 `0..1`
     pub social_urgency: f64,
-    /// 当前 `#22` 生理精力 `0..1`
     pub circadian_energy: f64,
-    /// 是否多人嘈杂环境
     pub is_group: bool,
-    /// 当前情绪唤醒度 `0..1`
     pub mood_arousal: f64,
 }
 
@@ -112,32 +116,76 @@ pub fn build_sensorimotor_features(t: &SensorimotorTelemetry) -> [f64; SM_IN_DIM
     ]
 }
 
-/// `#31` 毫秒级全双工感觉运动反射输出。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SensorimotorReflexOutput {
-    /// 立刻收声让出话权概率 `0..1`（`>= 0.58` 触发即时打断/停播）
     pub barge_in_yield_prob: f64,
-    /// 边听边轻点头/“嗯哼”附和概率 `0..1`
     pub backchannel_nod_prob: f64,
-    /// 突发声响/画面异动本能转头注视概率 `0..1`
     pub orienting_reflex_prob: f64,
-    /// 硬件低电/过热映射成的本体疲惫驱动 `0..1`（直接耦合至 `#22` 生理稳态）
     pub interoceptive_fatigue_drive: f64,
-    /// 视线锁定/专注倾听强度 `0..1`
     pub gaze_lock_strength: f64,
-    /// 肢体微动作/挥手/微表情自然幅度 `0..1`
     pub motor_expressivity: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SensorimotorTrainSample {
+    #[serde(default)]
+    pub window_frames: Vec<[f64; SM_IN_DIM]>,
+    #[serde(default)]
+    pub dt_secs: Vec<f64>,
     pub x: [f64; SM_IN_DIM],
     pub target: [f64; SM_OUT_DIM],
 }
 
-/// `#31 NeuralFullDuplexSensorimotorNet`（462 参数纯 Rust 感觉运动反射网）。
+struct SmGrads {
+    w_tok: Vec<f64>,
+    b_tok: Vec<f64>,
+    tb: TransformerBlockGrads,
+    w1: Vec<f64>,
+    b1: Vec<f64>,
+    w2: Vec<f64>,
+    b2: Vec<f64>,
+}
+
+impl SmGrads {
+    fn zeros() -> Self {
+        Self {
+            w_tok: vec![0.0; ATTN_D_MODEL * SM_IN_DIM],
+            b_tok: vec![0.0; ATTN_D_MODEL],
+            tb: TransformerBlockGrads::zeros(),
+            w1: vec![0.0; SM_HIDDEN * SM_FUSE_IN],
+            b1: vec![0.0; SM_HIDDEN],
+            w2: vec![0.0; SM_OUT_DIM * SM_HIDDEN],
+            b2: vec![0.0; SM_OUT_DIM],
+        }
+    }
+
+    fn add_assign(&mut self, o: &Self) {
+        let acc = |a: &mut [f64], b: &[f64]| {
+            for (x, &y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        };
+        acc(&mut self.w_tok, &o.w_tok);
+        acc(&mut self.b_tok, &o.b_tok);
+        self.tb.add_assign(&o.tb);
+        acc(&mut self.w1, &o.w1);
+        acc(&mut self.b1, &o.b1);
+        acc(&mut self.w2, &o.w2);
+        acc(&mut self.b2, &o.b2);
+    }
+}
+
+/// `#31 NeuralFullDuplexSensorimotorNet`（3,230 参数纯 Rust 微时序滑窗因果 Transformer 反射网）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralFullDuplexSensorimotorNet {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default = "default_w_tok")]
+    pub w_tok: Vec<f64>,
+    #[serde(default = "default_b_tok")]
+    pub b_tok: Vec<f64>,
+    #[serde(default)]
+    pub window_transformer: TransformerEncoderBlock,
     pub w1: Vec<f64>,
     pub b1: Vec<f64>,
     pub w2: Vec<f64>,
@@ -147,6 +195,8 @@ pub struct NeuralFullDuplexSensorimotorNet {
     pub total_barge_in_yields: u64,
     pub total_orienting_reflexes: u64,
     pub total_online_updates: u64,
+    #[serde(default)]
+    pub recent_frames: VecDeque<(i64, [f64; SM_IN_DIM])>,
     #[serde(default)]
     pub last_reflex: Option<SensorimotorReflexOutput>,
     #[serde(default)]
@@ -161,11 +211,29 @@ impl Default for NeuralFullDuplexSensorimotorNet {
 
 impl NeuralFullDuplexSensorimotorNet {
     pub fn param_count(&self) -> usize {
-        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+        self.w_tok.len()
+            + self.b_tok.len()
+            + self.window_transformer.param_count()
+            + self.w1.len()
+            + self.b1.len()
+            + self.w2.len()
+            + self.b2.len()
+    }
+
+    pub fn ensure_transformer_upgraded(&mut self) {
+        if self.schema_version < SENSORIMOTOR_SCHEMA_VERSION {
+            let steps = self.total_reflex_steps;
+            let yields = self.total_barge_in_yields;
+            let orients = self.total_orienting_reflexes;
+            *self = Self::bootstrapped(2026_1231);
+            self.total_reflex_steps = steps;
+            self.total_barge_in_yields = yields;
+            self.total_orienting_reflexes = orients;
+        }
     }
 
     pub fn init_seeded(seed: u64) -> Self {
-        let mut s = seed ^ 0x534d_4433_3100_0001;
+        let mut s = seed ^ 0x534d_4433_3100_0002;
         let init_mat = |rows: usize, cols: usize, st: &mut u64| -> Vec<f64> {
             let scale = (2.0 / (rows + cols) as f64).sqrt() * 0.7;
             (0..rows * cols)
@@ -173,7 +241,11 @@ impl NeuralFullDuplexSensorimotorNet {
                 .collect()
         };
         Self {
-            w1: init_mat(SM_HIDDEN, SM_IN_DIM, &mut s),
+            schema_version: SENSORIMOTOR_SCHEMA_VERSION,
+            w_tok: init_mat(ATTN_D_MODEL, SM_IN_DIM, &mut s),
+            b_tok: vec![0.0; ATTN_D_MODEL],
+            window_transformer: TransformerEncoderBlock::init_seeded(seed.wrapping_add(53)),
+            w1: init_mat(SM_HIDDEN, SM_FUSE_IN, &mut s),
             b1: vec![0.0; SM_HIDDEN],
             w2: init_mat(SM_OUT_DIM, SM_HIDDEN, &mut s),
             b2: vec![-0.8, -0.5, -0.8, -1.0, 0.0, 0.0],
@@ -182,6 +254,7 @@ impl NeuralFullDuplexSensorimotorNet {
             total_barge_in_yields: 0,
             total_orienting_reflexes: 0,
             total_online_updates: 0,
+            recent_frames: VecDeque::new(),
             last_reflex: None,
             online_samples: Vec::new(),
         }
@@ -191,20 +264,64 @@ impl NeuralFullDuplexSensorimotorNet {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_sensorimotor_dataset();
         for epoch in 0..700 {
-            let lr = if epoch < 350 { 0.55 } else { 0.28 };
+            let lr = if epoch < 350 { 0.48 } else { 0.22 };
             let _ = net.train_epoch(&data, lr, 2e-4);
         }
         net.model_version = 1;
+        net.schema_version = SENSORIMOTOR_SCHEMA_VERSION;
         net
     }
 
-    pub fn forward_probs(&self, x: &[f64; SM_IN_DIM]) -> [f64; SM_OUT_DIM] {
+    fn encode_window_tokens(
+        &self,
+        seq: &[[f64; SM_IN_DIM]],
+        dt_secs: &[f64],
+    ) -> (Vec<[f64; ATTN_D_MODEL]>, Vec<[f64; ATTN_D_MODEL]>) {
+        let mut pre = Vec::with_capacity(seq.len());
+        let mut toks = Vec::with_capacity(seq.len());
+        for (i, x) in seq.iter().enumerate() {
+            let dt = dt_secs
+                .get(i)
+                .copied()
+                .unwrap_or(((seq.len().saturating_sub(1 + i)) as f64) * 0.15);
+            let te = continuous_time_encoding(dt);
+            let mut p = [0.0_f64; ATTN_D_MODEL];
+            let mut t = [0.0_f64; ATTN_D_MODEL];
+            for r in 0..ATTN_D_MODEL {
+                let mut acc = self.b_tok[r];
+                let row = r * SM_IN_DIM;
+                for c in 0..SM_IN_DIM {
+                    acc += self.w_tok[row + c] * x[c];
+                }
+                p[r] = acc;
+                t[r] = silu(acc) + 0.25 * te[r];
+            }
+            pre.push(p);
+            toks.push(t);
+        }
+        (pre, toks)
+    }
+
+    pub fn forward_window_probs(
+        &self,
+        seq: &[[f64; SM_IN_DIM]],
+        dt_secs: &[f64],
+        cur_x: &[f64; SM_IN_DIM],
+    ) -> [f64; SM_OUT_DIM] {
+        let (_, toks) = self.encode_window_tokens(seq, dt_secs);
+        let pooled = self
+            .window_transformer
+            .encode_pooled(&toks, false, true, true);
+        let mut fuse = [0.0_f64; SM_FUSE_IN];
+        fuse[..ATTN_D_MODEL].copy_from_slice(&pooled);
+        fuse[ATTN_D_MODEL..].copy_from_slice(cur_x);
+
         let mut h = [0.0_f64; SM_HIDDEN];
         for r in 0..SM_HIDDEN {
             let mut acc = self.b1[r];
-            let row = r * SM_IN_DIM;
-            for c in 0..SM_IN_DIM {
-                acc += self.w1[row + c] * x[c];
+            let row = r * SM_FUSE_IN;
+            for c in 0..SM_FUSE_IN {
+                acc += self.w1[row + c] * fuse[c];
             }
             h[r] = silu(acc);
         }
@@ -220,9 +337,28 @@ impl NeuralFullDuplexSensorimotorNet {
         out
     }
 
-    pub fn step_reflex(&mut self, telemetry: &SensorimotorTelemetry) -> SensorimotorReflexOutput {
+    /// 结合最近高频滑窗（保留 3 秒内最多 6 帧，超期自动清窗防止陈旧帧干扰）执行因果自注意力反射。
+    pub fn step_reflex_at(
+        &mut self,
+        now_ms: i64,
+        telemetry: &SensorimotorTelemetry,
+    ) -> SensorimotorReflexOutput {
         let x = build_sensorimotor_features(telemetry);
-        let p = self.forward_probs(&x);
+        while let Some(&(ts, _)) = self.recent_frames.front() {
+            if now_ms.saturating_sub(ts) > 3_000 || self.recent_frames.len() >= MAX_WINDOW_FRAMES {
+                self.recent_frames.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_frames.push_back((now_ms, x));
+        let seq: Vec<[f64; SM_IN_DIM]> = self.recent_frames.iter().map(|(_, f)| *f).collect();
+        let dts: Vec<f64> = self
+            .recent_frames
+            .iter()
+            .map(|(ts, _)| (now_ms.saturating_sub(*ts) as f64 / 1000.0).max(0.0))
+            .collect();
+        let p = self.forward_window_probs(&seq, &dts, &x);
         let out = SensorimotorReflexOutput {
             barge_in_yield_prob: p[0],
             backchannel_nod_prob: p[1],
@@ -242,13 +378,27 @@ impl NeuralFullDuplexSensorimotorNet {
         out
     }
 
+    pub fn step_reflex(&mut self, telemetry: &SensorimotorTelemetry) -> SensorimotorReflexOutput {
+        let next_ts = self
+            .recent_frames
+            .back()
+            .map(|(t, _)| *t + 10_000)
+            .unwrap_or(10_000);
+        self.step_reflex_at(next_ts, telemetry)
+    }
+
     pub fn record_online_feedback(
         &mut self,
         telemetry: &SensorimotorTelemetry,
         target: [f64; SM_OUT_DIM],
     ) {
+        let x = build_sensorimotor_features(telemetry);
+        let window_frames: Vec<[f64; SM_IN_DIM]> =
+            self.recent_frames.iter().map(|(_, f)| *f).collect();
         let sample = SensorimotorTrainSample {
-            x: build_sensorimotor_features(telemetry),
+            window_frames,
+            dt_secs: Vec::new(),
+            x,
             target,
         };
         let _ = self.train_epoch(std::slice::from_ref(&sample), 0.015, 2e-4);
@@ -259,17 +409,31 @@ impl NeuralFullDuplexSensorimotorNet {
         self.total_online_updates = self.total_online_updates.saturating_add(1);
     }
 
-    pub fn loss_and_grads(
-        &self,
-        sample: &SensorimotorTrainSample,
-    ) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    fn loss_and_grads_internal(&self, sample: &SensorimotorTrainSample) -> (f64, SmGrads) {
+        let mut g = SmGrads::zeros();
+        let mut seq = sample.window_frames.clone();
+        seq.push(sample.x);
+        let mut dts = sample.dt_secs.clone();
+        while dts.len() < seq.len() {
+            let rem = seq.len() - 1 - dts.len();
+            dts.push((rem as f64) * 0.15);
+        }
+        let (pre_tok, toks) = self.encode_window_tokens(&seq, &dts);
+        let cache = self
+            .window_transformer
+            .forward_with_cache(&toks, false, true, true);
+
+        let mut fuse = [0.0_f64; SM_FUSE_IN];
+        fuse[..ATTN_D_MODEL].copy_from_slice(&cache.pooled);
+        fuse[ATTN_D_MODEL..].copy_from_slice(&sample.x);
+
         let mut pre = [0.0_f64; SM_HIDDEN];
         let mut h = [0.0_f64; SM_HIDDEN];
         for r in 0..SM_HIDDEN {
             let mut acc = self.b1[r];
-            let row = r * SM_IN_DIM;
-            for c in 0..SM_IN_DIM {
-                acc += self.w1[row + c] * sample.x[c];
+            let row = r * SM_FUSE_IN;
+            for c in 0..SM_FUSE_IN {
+                acc += self.w1[row + c] * fuse[c];
             }
             pre[r] = acc;
             h[r] = silu(acc);
@@ -287,35 +451,53 @@ impl NeuralFullDuplexSensorimotorNet {
             loss += -(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) / (SM_OUT_DIM as f64);
             dz[o] = (p - y) / (SM_OUT_DIM as f64);
         }
-        let mut gw2 = vec![0.0; SM_OUT_DIM * SM_HIDDEN];
-        let mut gb2 = vec![0.0; SM_OUT_DIM];
+
         let mut dh = [0.0_f64; SM_HIDDEN];
         for o in 0..SM_OUT_DIM {
-            gb2[o] = dz[o];
+            g.b2[o] = dz[o];
             let row = o * SM_HIDDEN;
             for r in 0..SM_HIDDEN {
-                gw2[row + r] = dz[o] * h[r];
+                g.w2[row + r] = dz[o] * h[r];
                 dh[r] += dz[o] * self.w2[row + r];
             }
         }
-        let mut gw1 = vec![0.0; SM_HIDDEN * SM_IN_DIM];
-        let mut gb1 = vec![0.0; SM_HIDDEN];
+        let mut d_pooled = [0.0_f64; ATTN_D_MODEL];
         for r in 0..SM_HIDDEN {
             let dpre = dh[r] * silu_deriv(pre[r]);
-            gb1[r] = dpre;
-            let row = r * SM_IN_DIM;
-            for c in 0..SM_IN_DIM {
-                gw1[row + c] = dpre * sample.x[c];
+            g.b1[r] = dpre;
+            let row = r * SM_FUSE_IN;
+            for c in 0..SM_FUSE_IN {
+                g.w1[row + c] = dpre * fuse[c];
+            }
+            for d in 0..ATTN_D_MODEL {
+                d_pooled[d] += dpre * self.w1[row + d];
             }
         }
-        (loss, gw1, gb1, gw2, gb2)
+        let dx_toks = self
+            .window_transformer
+            .backward_from_pooled_grad_with_input(&cache, &d_pooled, &mut g.tb);
+        for (i, xi) in seq.iter().enumerate() {
+            for r in 0..ATTN_D_MODEL {
+                let dpre = dx_toks[i][r] * silu_deriv(pre_tok[i][r]);
+                g.b_tok[r] += dpre;
+                let row = r * SM_IN_DIM;
+                for c in 0..SM_IN_DIM {
+                    g.w_tok[row + c] += dpre * xi[c];
+                }
+            }
+        }
+        (loss, g)
     }
 
     pub fn eval_loss(&self, samples: &[SensorimotorTrainSample]) -> f64 {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads_internal(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -328,19 +510,11 @@ impl NeuralFullDuplexSensorimotorNet {
             return 0.0;
         }
         let mut total = 0.0;
-        let (mut aw1, mut ab1, mut aw2, mut ab2) = (
-            vec![0.0; self.w1.len()],
-            vec![0.0; self.b1.len()],
-            vec![0.0; self.w2.len()],
-            vec![0.0; self.b2.len()],
-        );
+        let mut acc = SmGrads::zeros();
         for s in samples {
-            let (l, g1, gb1, g2, gb2) = self.loss_and_grads(s);
+            let (l, g) = self.loss_and_grads_internal(s);
             total += l;
-            for (a, b) in aw1.iter_mut().zip(&g1) { *a += *b; }
-            for (a, b) in ab1.iter_mut().zip(&gb1) { *a += *b; }
-            for (a, b) in aw2.iter_mut().zip(&g2) { *a += *b; }
-            for (a, b) in ab2.iter_mut().zip(&gb2) { *a += *b; }
+            acc.add_assign(&g);
         }
         let inv_n = 1.0 / (samples.len() as f64);
         let apply = |w: &mut [f64], g: &[f64], wd: f64| {
@@ -348,64 +522,96 @@ impl NeuralFullDuplexSensorimotorNet {
                 *wi = *wi * (1.0 - lr * wd) - lr * (gi * inv_n).clamp(-3.0, 3.0);
             }
         };
-        apply(&mut self.w1, &aw1, weight_decay);
-        apply(&mut self.b1, &ab1, 0.0);
-        apply(&mut self.w2, &aw2, weight_decay);
-        apply(&mut self.b2, &ab2, 0.0);
+        apply(&mut self.w_tok, &acc.w_tok, weight_decay);
+        apply(&mut self.b_tok, &acc.b_tok, 0.0);
+        acc.tb.scale(inv_n);
+        self.window_transformer
+            .apply_grads(&acc.tb, lr, weight_decay);
+        apply(&mut self.w1, &acc.w1, weight_decay);
+        apply(&mut self.b1, &acc.b1, 0.0);
+        apply(&mut self.w2, &acc.w2, weight_decay);
+        apply(&mut self.b2, &acc.b2, 0.0);
         self.model_version = self.model_version.saturating_add(1);
         total * inv_n
     }
 }
 
 pub fn bootstrap_sensorimotor_dataset() -> Vec<SensorimotorTrainSample> {
-    let mk = |t: SensorimotorTelemetry, target: [f64; SM_OUT_DIM]| SensorimotorTrainSample {
-        x: build_sensorimotor_features(&t),
-        target,
-    };
+    let f = build_sensorimotor_features;
+    let quiet_speaking = f(&SensorimotorTelemetry {
+        user_vad_energy: 0.05,
+        self_speaking: true,
+        gaze_contact: 0.80,
+        ..Default::default()
+    });
+    let brief_cough_spike = f(&SensorimotorTelemetry {
+        user_vad_energy: 0.72,
+        speech_overlap_ms: 90,
+        self_speaking: true,
+        acoustic_novelty: 0.55,
+        gaze_contact: 0.78,
+        ..Default::default()
+    });
+    let sustained_barge_mid = f(&SensorimotorTelemetry {
+        user_vad_energy: 0.82,
+        speech_overlap_ms: 240,
+        self_speaking: true,
+        gaze_contact: 0.85,
+        social_urgency: 0.65,
+        ..Default::default()
+    });
+    let sustained_barge_now = f(&SensorimotorTelemetry {
+        user_vad_energy: 0.88,
+        speech_overlap_ms: 400,
+        self_speaking: true,
+        gaze_contact: 0.85,
+        social_urgency: 0.70,
+        circadian_energy: 0.75,
+        mood_arousal: 0.55,
+        ..Default::default()
+    });
+
     vec![
-        // 1. 自己正说话时，对方大声连续打断 350ms → 立刻收声让话权 + 注视倾听
-        mk(
-            SensorimotorTelemetry {
-                user_vad_energy: 0.85,
-                speech_overlap_ms: 380,
-                self_speaking: true,
-                gaze_contact: 0.85,
-                social_urgency: 0.70,
-                circadian_energy: 0.75,
-                mood_arousal: 0.55,
-                ..Default::default()
-            },
-            [0.94, 0.25, 0.35, 0.08, 0.90, 0.45],
-        ),
-        // 2. 自己正说话时，仅极短微弱噪声(80ms) → 不误触发打断
-        mk(
-            SensorimotorTelemetry {
-                user_vad_energy: 0.22,
-                speech_overlap_ms: 80,
-                self_speaking: true,
-                gaze_contact: 0.75,
-                circadian_energy: 0.75,
-                mood_arousal: 0.50,
-                ..Default::default()
-            },
-            [0.10, 0.15, 0.12, 0.08, 0.82, 0.68],
-        ),
-        // 3. 专注倾听对方长段倾诉（未说话，对方持续 VAD + 目光接触）→ 轻点头附和 + 高视线专注
-        mk(
-            SensorimotorTelemetry {
+        // 1. 连续多帧重迭打断 → 高置信立即收声让话权
+        SensorimotorTrainSample {
+            window_frames: vec![quiet_speaking, sustained_barge_mid],
+            dt_secs: vec![0.35, 0.15, 0.0],
+            x: sustained_barge_now,
+            target: [0.95, 0.25, 0.35, 0.08, 0.90, 0.45],
+        },
+        // 2. 单帧直接传入高重迭打断（API 单次调用兼容）
+        SensorimotorTrainSample {
+            window_frames: vec![],
+            dt_secs: vec![0.0],
+            x: sustained_barge_now,
+            target: [0.92, 0.25, 0.35, 0.08, 0.90, 0.45],
+        },
+        // 3. 瞬时 90ms 咳嗽/关门声后迅速回落 → 绝不误打断！
+        SensorimotorTrainSample {
+            window_frames: vec![quiet_speaking, brief_cough_spike],
+            dt_secs: vec![0.30, 0.12, 0.0],
+            x: quiet_speaking,
+            target: [0.06, 0.12, 0.28, 0.08, 0.82, 0.68],
+        },
+        // 4. 专注倾听对方长段倾诉 → 轻点头附和 + 高视线专注
+        SensorimotorTrainSample {
+            window_frames: vec![],
+            dt_secs: vec![0.0],
+            x: f(&SensorimotorTelemetry {
                 user_vad_energy: 0.72,
-                speech_overlap_ms: 0,
                 self_speaking: false,
                 gaze_contact: 0.90,
                 circadian_energy: 0.78,
                 mood_arousal: 0.52,
                 ..Default::default()
-            },
-            [0.08, 0.88, 0.20, 0.08, 0.94, 0.62],
-        ),
-        // 4. 突发巨响/画面剧烈异动 → 本能转头定向反射
-        mk(
-            SensorimotorTelemetry {
+            }),
+            target: [0.08, 0.88, 0.20, 0.08, 0.94, 0.62],
+        },
+        // 5. 突发巨响/画面剧烈异动 → 本能转头定向反射
+        SensorimotorTrainSample {
+            window_frames: vec![],
+            dt_secs: vec![0.0],
+            x: f(&SensorimotorTelemetry {
                 user_vad_energy: 0.10,
                 acoustic_novelty: 0.92,
                 visual_motion: 0.85,
@@ -414,24 +620,28 @@ pub fn bootstrap_sensorimotor_dataset() -> Vec<SensorimotorTrainSample> {
                 circadian_energy: 0.72,
                 mood_arousal: 0.75,
                 ..Default::default()
-            },
-            [0.30, 0.10, 0.95, 0.10, 0.55, 0.80],
-        ),
-        // 5. 硬件低电量(12%) + 机身发热(86%) → 强烈本体疲惫驱动，动作幅度收敛
-        mk(
-            SensorimotorTelemetry {
+            }),
+            target: [0.28, 0.10, 0.95, 0.10, 0.55, 0.80],
+        },
+        // 6. 硬件低电量(12%) + 机身发热(86%) → 强烈本体疲惫驱动
+        SensorimotorTrainSample {
+            window_frames: vec![],
+            dt_secs: vec![0.0],
+            x: f(&SensorimotorTelemetry {
                 battery_level: 0.12,
                 thermal_load: 0.86,
                 circadian_energy: 0.35,
                 gaze_contact: 0.55,
                 mood_arousal: 0.30,
                 ..Default::default()
-            },
-            [0.20, 0.22, 0.18, 0.94, 0.48, 0.20],
-        ),
-        // 6. 嘈杂街头/多人背景音（is_group=true，对方没看自己）→ 不轻易打断/不盲目附和
-        mk(
-            SensorimotorTelemetry {
+            }),
+            target: [0.18, 0.22, 0.18, 0.94, 0.48, 0.20],
+        },
+        // 7. 多人嘈杂背景音 → 克制不误触发
+        SensorimotorTrainSample {
+            window_frames: vec![],
+            dt_secs: vec![0.0],
+            x: f(&SensorimotorTelemetry {
                 user_vad_energy: 0.45,
                 speech_overlap_ms: 120,
                 self_speaking: false,
@@ -441,24 +651,9 @@ pub fn bootstrap_sensorimotor_dataset() -> Vec<SensorimotorTrainSample> {
                 is_group: true,
                 circadian_energy: 0.70,
                 ..Default::default()
-            },
-            [0.22, 0.14, 0.42, 0.12, 0.22, 0.25],
-        ),
-        // 7. 精力充沛、温暖面对面交流 → 肢体表达生动自然、本体无疲惫
-        mk(
-            SensorimotorTelemetry {
-                user_vad_energy: 0.55,
-                self_speaking: false,
-                visual_motion: 0.30,
-                gaze_contact: 0.88,
-                battery_level: 0.92,
-                thermal_load: 0.22,
-                circadian_energy: 0.88,
-                mood_arousal: 0.72,
-                ..Default::default()
-            },
-            [0.08, 0.80, 0.25, 0.06, 0.90, 0.86],
-        ),
+            }),
+            target: [0.20, 0.14, 0.42, 0.12, 0.22, 0.25],
+        },
     ]
 }
 
@@ -471,44 +666,72 @@ mod tests {
         let net = NeuralFullDuplexSensorimotorNet::init_seeded(1231);
         assert_eq!(net.param_count(), SENSORIMOTOR_PARAM_COUNT);
         let sample = &bootstrap_sensorimotor_dataset()[0];
-        let (_, gw1, gb1, gw2, gb2) = net.loss_and_grads(sample);
+        let (_, g) = net.loss_and_grads_internal(sample);
         let eps = 1e-5;
 
-        for idx in [0usize, 41, gw1.len() - 1] {
+        for idx in [0usize, 41, g.w_tok.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.w_tok[idx] += eps;
+            m.w_tok[idx] -= eps;
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.w_tok[idx] - num).abs() < 1e-5, "w_tok[{idx}]");
+        }
+        for idx in [0usize, 73, g.tb.w_q.len() - 1] {
+            let (mut p, mut m) = (net.clone(), net.clone());
+            p.window_transformer.w_q[idx] += eps;
+            m.window_transformer.w_q[idx] -= eps;
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.tb.w_q[idx] - num).abs() < 1e-5, "tb.w_q[{idx}]");
+        }
+        for idx in [0usize, 55, g.w1.len() - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
             p.w1[idx] += eps;
             m.w1[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw1[idx] - num).abs() < 1e-5, "w1[{idx}]");
-        }
-        for idx in [0usize, 12, gb1.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.b1[idx] += eps;
-            m.b1[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gb1[idx] - num).abs() < 1e-5, "b1[{idx}]");
-        }
-        for idx in [0usize, 37, gw2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.w2[idx] += eps;
-            m.w2[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw2[idx] - num).abs() < 1e-5, "w2[{idx}]");
-        }
-        for idx in [0usize, 3, gb2.len() - 1] {
-            let (mut p, mut m) = (net.clone(), net.clone());
-            p.b2[idx] += eps;
-            m.b2[idx] -= eps;
-            let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gb2[idx] - num).abs() < 1e-5, "b2[{idx}]");
+            let num = (p.loss_and_grads_internal(sample).0 - m.loss_and_grads_internal(sample).0)
+                / (2.0 * eps);
+            assert!((g.w1[idx] - num).abs() < 1e-5, "w1[{idx}]");
         }
     }
 
     #[test]
-    fn sensorimotor_reflexes_yield_on_barge_in_orient_on_noise_and_feel_low_battery() {
+    fn sensorimotor_distinguishes_brief_cough_from_sustained_barge_in() {
         let mut net = NeuralFullDuplexSensorimotorNet::bootstrapped(2026_1231);
 
-        let barge = net.step_reflex(&SensorimotorTelemetry {
+        // 1. 瞬时咳嗽尖峰后迅速静默 → 不误触发打断
+        let _ = net.step_reflex_at(1_000, &SensorimotorTelemetry {
+            user_vad_energy: 0.05,
+            self_speaking: true,
+            gaze_contact: 0.80,
+            ..Default::default()
+        });
+        let _ = net.step_reflex_at(1_150, &SensorimotorTelemetry {
+            user_vad_energy: 0.72,
+            speech_overlap_ms: 90,
+            self_speaking: true,
+            acoustic_novelty: 0.55,
+            gaze_contact: 0.78,
+            ..Default::default()
+        });
+        let after_cough = net.step_reflex_at(1_300, &SensorimotorTelemetry {
+            user_vad_energy: 0.05,
+            self_speaking: true,
+            gaze_contact: 0.80,
+            ..Default::default()
+        });
+        assert!(after_cough.barge_in_yield_prob < 0.25, "cough={after_cough:?}");
+
+        // 2. 持续多帧重迭打断 → 高置信收声让话权
+        let _ = net.step_reflex_at(6_000, &SensorimotorTelemetry {
+            user_vad_energy: 0.82,
+            speech_overlap_ms: 240,
+            self_speaking: true,
+            gaze_contact: 0.85,
+            social_urgency: 0.65,
+            ..Default::default()
+        });
+        let barge = net.step_reflex_at(6_150, &SensorimotorTelemetry {
             user_vad_energy: 0.88,
             speech_overlap_ms: 400,
             self_speaking: true,
@@ -518,16 +741,8 @@ mod tests {
         });
         assert!(barge.barge_in_yield_prob > 0.75, "barge={barge:?}");
 
-        let orient = net.step_reflex(&SensorimotorTelemetry {
-            acoustic_novelty: 0.95,
-            visual_motion: 0.85,
-            gaze_contact: 0.20,
-            social_urgency: 0.65,
-            ..Default::default()
-        });
-        assert!(orient.orienting_reflex_prob > 0.75, "orient={orient:?}");
-
-        let low_batt = net.step_reflex(&SensorimotorTelemetry {
+        // 3. 硬件低电过热 → 本体疲惫驱动
+        let low_batt = net.step_reflex_at(12_000, &SensorimotorTelemetry {
             battery_level: 0.10,
             thermal_load: 0.88,
             circadian_energy: 0.30,

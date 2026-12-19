@@ -44,6 +44,10 @@ use super::conformal::{
     EpistemicPredictorEnsemble, PropensityLogBuffer,
 };
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
+use super::global_workspace_net::{
+    GLOBAL_WORKSPACE_PARAM_COUNT, GlobalWorkspaceBroadcast, NeuralGlobalWorkspaceTransformer,
+    bootstrap_global_workspace_dataset,
+};
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
 use super::initiative_net::{INITIATIVE_NET_PARAM_COUNT, NeuralSpontaneousInitiativeNet};
 use super::multimodal_affect_net::{
@@ -89,7 +93,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + MOOD_INERTIA_ACC_PARAM_COUNT
     + AUTOBIO_LIFE_PARAM_COUNT
     + WM_GATE_PARAM_COUNT
-    + SENSORIMOTOR_PARAM_COUNT;
+    + SENSORIMOTOR_PARAM_COUNT
+    + GLOBAL_WORKSPACE_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -209,6 +214,10 @@ pub struct NeuralSuiteStatus {
     pub sensorimotor_barge_in_yields: u64,
     pub sensorimotor_orienting_reflexes: u64,
     pub sensorimotor_last_reflex: Option<SensorimotorReflexOutput>,
+    pub global_workspace_params: usize,
+    pub global_workspace_version: u64,
+    pub global_workspace_broadcasts: u64,
+    pub global_workspace_last_broadcast: Option<GlobalWorkspaceBroadcast>,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -270,6 +279,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub sensorimotor: NeuralFullDuplexSensorimotorNet,
     #[serde(default)]
+    pub global_workspace: NeuralGlobalWorkspaceTransformer,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -309,6 +320,7 @@ impl NeuralBrainSuite {
             autobio_life: NeuralAutobiographicalLifeNet::bootstrapped(seed.wrapping_add(313)),
             wm_gate: NeuralWorkingMemoryGateNet::bootstrapped(seed.wrapping_add(317)),
             sensorimotor: NeuralFullDuplexSensorimotorNet::bootstrapped(seed.wrapping_add(331)),
+            global_workspace: NeuralGlobalWorkspaceTransformer::bootstrapped(seed.wrapping_add(337)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -340,7 +352,8 @@ impl NeuralBrainSuite {
                 + self.mood_inertia_acc.param_count()
                 + self.autobio_life.param_count()
                 + self.wm_gate.param_count()
-                + self.sensorimotor.param_count(),
+                + self.sensorimotor.param_count()
+                + self.global_workspace.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -436,6 +449,10 @@ impl NeuralBrainSuite {
             sensorimotor_barge_in_yields: self.sensorimotor.total_barge_in_yields,
             sensorimotor_orienting_reflexes: self.sensorimotor.total_orienting_reflexes,
             sensorimotor_last_reflex: self.sensorimotor.last_reflex,
+            global_workspace_params: self.global_workspace.param_count(),
+            global_workspace_version: self.global_workspace.model_version,
+            global_workspace_broadcasts: self.global_workspace.total_broadcasts,
+            global_workspace_last_broadcast: self.global_workspace.last_broadcast.clone(),
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -446,6 +463,15 @@ impl NeuralBrainSuite {
             sleep_cycles: self.sleep_cycles,
             last_sleep_report: self.last_sleep_report.clone(),
         }
+    }
+
+    /// 统一检查并热升级所有含 Transformer 架构升级钩子的子网络（保留既有房间状态与历史记忆）。
+    pub fn ensure_all_transformers_upgraded(&mut self) {
+        self.theory_of_mind.ensure_transformer_upgraded();
+        self.mood_inertia_acc.ensure_transformer_upgraded();
+        self.autobio_life.ensure_transformer_upgraded();
+        self.wm_gate.ensure_transformer_upgraded();
+        self.sensorimotor.ensure_transformer_upgraded();
     }
 
     /// 执行一次完整的“睡眠巩固”离线经验重放（带防劣化验证门禁）。
@@ -1194,6 +1220,41 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "感觉运动反射网已收敛".into()
+                },
+            });
+        }
+
+        // 3r. #32 全局工作空间 Transformer 总线睡眠巩固
+        if self.global_workspace.online_samples.len() >= 2 {
+            let mut train_mix = bootstrap_global_workspace_dataset();
+            let mut eval_set = bootstrap_global_workspace_dataset();
+            eval_set.extend(self.global_workspace.online_samples.iter().cloned());
+            for _ in 0..2 {
+                train_mix.extend(self.global_workspace.online_samples.iter().cloned());
+            }
+            let loss_before = self.global_workspace.eval_loss(&eval_set);
+            let mut cand = self.global_workspace.clone();
+            for _ in 0..10 {
+                let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
+            }
+            let loss_after = cand.eval_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.global_workspace = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_global_workspace_transformer".into(),
+                samples_used: self.global_workspace.online_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "全局工作空间脑区注意力总线损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.global_workspace.model_version
+                    )
+                } else {
+                    "全局工作空间总线已收敛".into()
                 },
             });
         }
