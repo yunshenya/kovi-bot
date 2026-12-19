@@ -31,18 +31,19 @@ use yunxi_contracts::identity::{
     SpaceKind,
 };
 use yunxi_runtime::continuous::{
-    ATMO_HEAD_PARAM_COUNT, AgentSnapshot, CircadianDriveInput, ContinuousAgent, ContinuousConfig,
-    CrowdAtmosphere, CrowdMessage, EpisodicActionKind, ExternalAction, HABIT_FEATURE_DIM,
-    HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures, HabitPolicy, HopfieldRecallResult,
-    InMemoryCognitiveExecutor, InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent,
-    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
-    IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry, MemoryPolicyModulation,
-    MemoryRecallScope, MemorySparkCandidate, NeuralBrainSuite, OnlineAdaptationOutcome,
-    OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain, PROSPECTIVE_SCHEMA_VERSION,
-    PerceptionEvent, SelfEvent, SetAttentionOutput, SocialCrowdAnalyzer, ToolRouteClass,
-    ToolRoutePrediction, TriggerReason, WorldTransition, assess_memory_write_worthiness,
-    format_relative_time_zh, generate_social_crowd_transitions, social_awkward_risk_obs,
-    social_warm_goal_obs, split_atomic_memory_clauses, train_social_crowd_jepa,
+    ATMO_HEAD_PARAM_COUNT, AgentSnapshot, CerebellarTimingSampleOutput, CircadianDriveInput,
+    ContinuousAgent, ContinuousConfig, CrowdAtmosphere, CrowdMessage, EpisodicActionKind,
+    ExternalAction, HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures,
+    HabitPolicy, HopfieldRecallResult, InMemoryCognitiveExecutor, InitiativeEvaluation,
+    InitiativeEventKind, InitiativeTimelineEvent, IntactJepaHabitPolicy, IntactJepaModel,
+    IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LoopTraceEntry,
+    MemoryPolicyModulation, MemoryRecallScope, MemorySparkCandidate, NeuralBrainSuite,
+    OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction, OpenWorldBrain,
+    PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent, SelfEvent, SetAttentionOutput,
+    SocialCrowdAnalyzer, ToolRouteClass, ToolRoutePrediction, TriggerReason, WorldTransition,
+    assess_memory_write_worthiness, build_cerebellar_timing_features, format_relative_time_zh,
+    generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
+    split_atomic_memory_clauses, train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
@@ -237,6 +238,7 @@ pub struct JarvisInner {
     pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
     pub last_initiative_eval: Option<InitiativeEvaluation>,
     pub last_memory_modulation: Option<MemoryPolicyModulation>,
+    pub last_cerebellar_timing: Option<CerebellarTimingSampleOutput>,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -664,6 +666,7 @@ impl JarvisAppState {
             last_turn_eou: None,
             last_initiative_eval: None,
             last_memory_modulation: None,
+            last_cerebellar_timing: None,
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -2966,23 +2969,66 @@ impl JarvisAppState {
                 let bubble_state = self.clone();
                 tokio::spawn(async move {
                     let seed_base = now_epoch_ms() as u64;
+                    let mut cancelled_rooms = std::collections::BTreeSet::<String>::new();
                     for (idx, (rid, bubble, expected_cancel_seq, prosody, paced_ms)) in
                         extra_bubbles_to_emit.iter().enumerate()
                     {
-                        // 由 #10 NeuralProsodyNet + Weber-Fechner 生物标量计时驱动粗略拟人停顿（绝非死板秒表）
-                        let delay_ms = prosody.organic_paced_delay_ms(
-                            *paced_ms,
-                            bubble.chars().count(),
-                            idx,
-                            seed_base.wrapping_add(idx as u64 * 97),
-                        );
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if cancelled_rooms.contains(rid) {
+                            continue;
+                        }
+                        // 由 #26 NeuralCerebellarTimingNet（小脑节拍与异方差生物计时网）联合昼夜生理精力/唤醒度、
+                        // #10 语速、#24 熟人亲密度、文本长度与拍次实时前向推理采样拟人间隔（绝非死板秒表）
+                        let (x_cb, timing_out) = {
+                            let mut guard = bubble_state.inner.lock().await;
+                            let now_s = now_epoch_ms() + guard.sim_clock_offset_ms;
+                            let (_, _, energy, _, arousal) = guard.live_mood_snapshot(now_s);
+                            let is_group =
+                                guard.rooms.get(rid).map(|r| r.is_group).unwrap_or(false);
+                            let familiarity = guard
+                                .neural_suite
+                                .relational_schema
+                                .room_schemas
+                                .get(rid)
+                                .map(|s| s.familiarity_score.clamp(0.0, 1.0))
+                                .unwrap_or(0.65);
+                            let x_cb = build_cerebellar_timing_features(
+                                *paced_ms,
+                                prosody.typing_pace,
+                                energy,
+                                arousal,
+                                bubble.chars().count(),
+                                idx,
+                                familiarity,
+                                is_group,
+                            );
+                            let out = guard.neural_suite.cerebellar_timing.sample_delay(
+                                &x_cb,
+                                seed_base.wrapping_add(idx as u64 * 97),
+                            );
+                            guard.last_cerebellar_timing = Some(out);
+                            (x_cb, out)
+                        };
+                        tokio::time::sleep(Duration::from_millis(timing_out.delay_ms)).await;
                         let emit_ms = now_epoch_ms();
+                        let has_more_after = extra_bubbles_to_emit
+                            .iter()
+                            .skip(idx + 1)
+                            .any(|(r, _, _, _, _)| r == rid);
                         let (cancelled, m_label, m_note) = {
                             let mut guard = bubble_state.inner.lock().await;
                             let cur_seq = guard.room_cancel_seq.get(rid).copied().unwrap_or(0);
                             let (ml, mn, _, _, _) = guard.live_mood_snapshot(emit_ms);
                             if cur_seq != *expected_cancel_seq {
+                                // 在线小脑反馈：用户中途打断连发，轻微收紧节拍与离散度并记入睡眠巩固缓冲
+                                let preferred_secs = (timing_out.delay_ms as f64 / 1000.0) * 0.88;
+                                guard
+                                    .neural_suite
+                                    .cerebellar_timing
+                                    .record_online_timing_feedback(
+                                        x_cb,
+                                        preferred_secs,
+                                        (timing_out.predicted_sigma_log * 0.92).max(0.12),
+                                    );
                                 (true, ml, mn)
                             } else {
                                 guard.record_room_message(ChatRecord {
@@ -2994,10 +3040,24 @@ impl JarvisAppState {
                                     text: bubble.clone(),
                                     attachments: Vec::new(),
                                 });
+                                // 整段显式控时连发顺利无打断播完，小脑巩固当前自然节奏锚点
+                                if !has_more_after && paced_ms.is_some() {
+                                    let settled_secs =
+                                        timing_out.predicted_median_ms as f64 / 1000.0;
+                                    guard
+                                        .neural_suite
+                                        .cerebellar_timing
+                                        .record_online_timing_feedback(
+                                            x_cb,
+                                            settled_secs,
+                                            timing_out.predicted_sigma_log,
+                                        );
+                                }
                                 (false, ml, mn)
                             }
                         };
                         if cancelled {
+                            cancelled_rooms.insert(rid.clone());
                             bubble_state.emit_sse_rich(
                                 SseEventPayload {
                                     kind: "typing_stop".into(),
@@ -3014,10 +3074,6 @@ impl JarvisAppState {
                             );
                             continue;
                         }
-                        let has_more_after = extra_bubbles_to_emit
-                            .iter()
-                            .skip(idx + 1)
-                            .any(|(r, _, _, _, _)| r == rid);
                         bubble_state.emit_sse_rich(
                             SseEventPayload {
                                 kind: "reply".into(),
@@ -4509,7 +4565,8 @@ async fn api_status(
         "last_turn_eou": guard.last_turn_eou,
         "last_initiative_eval": guard.last_initiative_eval,
         "last_memory_modulation": guard.last_memory_modulation,
-        "total_neural_networks": 25,
+        "last_cerebellar_timing": guard.last_cerebellar_timing,
+        "total_neural_networks": 26,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -4605,7 +4662,7 @@ async fn api_companion_status(
         "arousal": arousal,
         "weather_summary": guard.neural_suite.circadian.last_weather.summary,
         "sleep_hold_prob": guard.neural_suite.circadian.last_readout.sleep_hold_prob,
-        "total_neural_networks": 25,
+        "total_neural_networks": 26,
     })))
 }
 
@@ -5905,7 +5962,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 25,
+        "total_neural_networks": 26,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -5933,6 +5990,7 @@ async fn api_neural_status(
             "neural_multimodal_affect_fusion_net": suite.multimodal_affect_params,
             "neural_relational_schema_net": suite.relational_schema_params,
             "neural_memory_policy_modulator": suite.memory_policy_params,
+            "neural_cerebellar_timing_net": suite.cerebellar_timing_params,
         },
         "suite": suite,
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -5944,6 +6002,7 @@ async fn api_neural_status(
         "last_turn_eou": guard.last_turn_eou,
         "last_initiative_eval": guard.last_initiative_eval,
         "last_memory_modulation": guard.last_memory_modulation,
+        "last_cerebellar_timing": guard.last_cerebellar_timing,
     })))
 }
 
@@ -7393,7 +7452,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 25);
+        assert_eq!(n_status["total_neural_networks"], 26);
         assert!(n_status["total_neural_params"].as_u64().unwrap() > 40_000);
 
         let dpo_res: Value = client
@@ -7707,7 +7766,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comp["ok"], true);
-        assert_eq!(comp["total_neural_networks"], 25);
+        assert_eq!(comp["total_neural_networks"], 26);
         assert!(!comp["mood_label"].as_str().unwrap_or("").is_empty());
 
         // 2. 普通 App 用户私聊房：is_group=false 必须建为私聊而非 24 人群，且严禁执行宿主机工具

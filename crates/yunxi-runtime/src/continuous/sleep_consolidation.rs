@@ -14,6 +14,9 @@ use std::time::Instant;
 use super::attention_core::{
     CROWD_CROSS_ATTN_PARAM_COUNT, CrowdCrossAttentionRouter, sync_global_crowd_cross_attention,
 };
+use super::cerebellar_timing_net::{
+    CEREBELLAR_PARAM_COUNT, NeuralCerebellarTimingNet, bootstrap_cerebellar_timing_dataset,
+};
 use super::circadian_ode_net::{
     CIRCADIAN_ODE_PARAM_COUNT, CircadianReadout, LivingStateVector, LocalWeatherSnapshot,
     NeuralCircadianHomeostasisNet,
@@ -62,7 +65,8 @@ pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + CIRCADIAN_ODE_PARAM_COUNT
     + MULTIMODAL_AFFECT_PARAM_COUNT
     + RELATIONAL_SCHEMA_PARAM_COUNT
-    + MEMORY_POLICY_PARAM_COUNT;
+    + MEMORY_POLICY_PARAM_COUNT
+    + CEREBELLAR_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -150,6 +154,10 @@ pub struct NeuralSuiteStatus {
     pub memory_policy_modulations: u64,
     pub memory_policy_online_updates: u64,
     pub memory_policy_sleep_replays: u64,
+    pub cerebellar_timing_params: usize,
+    pub cerebellar_timing_version: u64,
+    pub cerebellar_timing_samples_drawn: u64,
+    pub cerebellar_timing_online_updates: u64,
     pub social_cortex_online_samples: usize,
     pub social_cortex_static_embed: bool,
     pub conformal: ConformalStatus,
@@ -199,6 +207,8 @@ pub struct NeuralBrainSuite {
     #[serde(default)]
     pub memory_policy: NeuralMemoryPolicyModulator,
     #[serde(default)]
+    pub cerebellar_timing: NeuralCerebellarTimingNet,
+    #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
@@ -232,6 +242,7 @@ impl NeuralBrainSuite {
             multimodal_affect: NeuralMultimodalAffectFusionNet::bootstrapped(seed.wrapping_add(251)),
             relational_schema: NeuralRelationalSchemaNet::bootstrapped(seed.wrapping_add(263)),
             memory_policy: NeuralMemoryPolicyModulator::bootstrapped(seed.wrapping_add(277)),
+            cerebellar_timing: NeuralCerebellarTimingNet::bootstrapped(seed.wrapping_add(293)),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -257,7 +268,8 @@ impl NeuralBrainSuite {
                 + self.circadian.param_count()
                 + self.multimodal_affect.param_count()
                 + self.relational_schema.param_count()
-                + self.memory_policy.param_count(),
+                + self.memory_policy.param_count()
+                + self.cerebellar_timing.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -321,6 +333,10 @@ impl NeuralBrainSuite {
             memory_policy_modulations: self.memory_policy.total_modulations,
             memory_policy_online_updates: self.memory_policy.total_online_updates,
             memory_policy_sleep_replays: self.memory_policy.total_sleep_replays,
+            cerebellar_timing_params: self.cerebellar_timing.param_count(),
+            cerebellar_timing_version: self.cerebellar_timing.model_version,
+            cerebellar_timing_samples_drawn: self.cerebellar_timing.total_samples_drawn,
+            cerebellar_timing_online_updates: self.cerebellar_timing.total_online_updates,
             social_cortex_online_samples: self.social_cortex.online_samples.len(),
             social_cortex_static_embed: self.social_cortex.bootstrapped_with_static_embed,
             conformal: self.conformal.status(),
@@ -865,6 +881,44 @@ impl NeuralBrainSuite {
                     )
                 } else {
                     "行为记忆 FiLM 调制网已收敛".into()
+                },
+            });
+        }
+
+        // 3l. 小脑节拍与异方差生物计时网睡眠巩固（混合基线先验防遗忘 + 2x 线上节拍反馈）
+        if self.cerebellar_timing.online_samples.len() >= 2 {
+            let mut train_mix = bootstrap_cerebellar_timing_dataset();
+            let eval_set: Vec<_> = {
+                let mut e = bootstrap_cerebellar_timing_dataset();
+                e.extend(self.cerebellar_timing.online_samples.iter().cloned());
+                e
+            };
+            for _ in 0..2 {
+                train_mix.extend(self.cerebellar_timing.online_samples.iter().cloned());
+            }
+            let loss_before = self.cerebellar_timing.eval_loss(&eval_set);
+            let mut cand = self.cerebellar_timing.clone();
+            for _ in 0..10 {
+                let _ = cand.train_epoch(&train_mix, 0.02, 2e-4);
+            }
+            let loss_after = cand.eval_loss(&eval_set);
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.cerebellar_timing = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_cerebellar_timing_net".into(),
+                samples_used: self.cerebellar_timing.online_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "小脑节拍异方差 KL 损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.cerebellar_timing.model_version
+                    )
+                } else {
+                    "小脑节拍计时网已收敛".into()
                 },
             });
         }

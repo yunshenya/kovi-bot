@@ -10,6 +10,7 @@
 
 pub mod action;
 pub mod attention_core;
+pub mod cerebellar_timing_net;
 pub mod circadian_ode_net;
 pub mod conformal;
 pub mod dopamine_critic;
@@ -50,6 +51,11 @@ pub use attention_core::{
     CrowdCrossAttentionRouter, TRANSFORMER_BLOCK_PARAM_COUNT, TransformerBlockGrads,
     TransformerEncoderBlock, continuous_time_encoding, shared_crowd_cross_attention,
     sinusoidal_positional_encoding, sync_global_crowd_cross_attention,
+};
+pub use cerebellar_timing_net::{
+    CEREBELLAR_HIDDEN, CEREBELLAR_IN_DIM, CEREBELLAR_OUT_DIM, CEREBELLAR_PARAM_COUNT,
+    CerebellarTimingSampleOutput, CerebellarTimingTrainSample, NeuralCerebellarTimingNet,
+    bootstrap_cerebellar_timing_dataset, build_cerebellar_timing_features,
 };
 pub use circadian_ode_net::{
     CIRCADIAN_ODE_PARAM_COUNT, CircadianDriveInput, CircadianReadout, CircadianTrainingSample,
