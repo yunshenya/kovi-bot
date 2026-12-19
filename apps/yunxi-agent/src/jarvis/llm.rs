@@ -203,6 +203,8 @@ pub struct ReplyContext<'a> {
     pub prosody: ProsodyControl,
     pub include_world_brief: bool,
     pub allow_tools: bool,
+    /// 若群聊空气处于强克制态（双人互聊/已抢答/第三人称提及/份额节流/刚被冷落），非直呼复评直接静默。
+    pub crowd_restraint_reason: Option<&'a str>,
     /// 本轮附带的图片 data URL（`data:image/jpeg;base64,...`），非空且配置了视觉模型时走多模态 `image_url` 协议。
     pub image_data_urls: &'a [String],
     /// 可选独立多模态视觉模型端点（自动探测 `JARVIS_VISION_*` 或 `supports_vision=true` 的 profile）。
@@ -262,19 +264,31 @@ pub async fn decide_jarvis_turn(
     let is_direct = matches!(ctx.reason, TriggerReason::Reflex(_));
     let is_goal_due = matches!(ctx.reason, TriggerReason::GoalDue(_));
 
-    // 1. 神经网络直接掌握开口门控：群聊非直呼且神经表达意愿过低 → 0次大模型直接闭嘴！
-    if is_group && !is_direct && !is_goal_due && ctx.prosody.speak_willingness < 0.28 {
-        return LlmTurnOutcome::Final(SocialReplyPlan {
-            proposal: ThoughtProposal {
-                internal: vec![],
-                external: ExternalAction::Silent,
-            },
-            extra_bubbles: vec![],
-            rationale: format!(
-                "神经表达控制器门控闭嘴（意愿 {:.2} < 0.28，未调用大模型）",
-                ctx.prosody.speak_willingness
-            ),
-        });
+    // 1. 群聊非直呼空气强克制（含 Rule 4 随机抽检复评）或神经表达意愿过低 → 0次大模型直接闭嘴！
+    if is_group && !is_direct && !is_goal_due {
+        if let Some(restraint) = ctx.crowd_restraint_reason {
+            return LlmTurnOutcome::Final(SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Silent,
+                },
+                extra_bubbles: vec![],
+                rationale: format!("群聊空气复评闭嘴（{restraint}，未调用大模型）"),
+            });
+        }
+        if ctx.prosody.speak_willingness < 0.28 {
+            return LlmTurnOutcome::Final(SocialReplyPlan {
+                proposal: ThoughtProposal {
+                    internal: vec![],
+                    external: ExternalAction::Silent,
+                },
+                extra_bubbles: vec![],
+                rationale: format!(
+                    "神经表达控制器门控闭嘴（意愿 {:.2} < 0.28，未调用大模型）",
+                    ctx.prosody.speak_willingness
+                ),
+            });
+        }
     }
 
     // 若本轮附带图片且配置了视觉模型，自动双模型路由至多模态视觉端点；否则走主文本模型（绝不给纯文本模型硬塞 image_url）

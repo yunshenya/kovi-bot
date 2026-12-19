@@ -39,6 +39,7 @@ mod redis_store;
 // 本机语音服务客户端（ASR + TTS），通话与语音消息共用。
 mod speech;
 // surf 引擎的入站适配：唤醒后跑 agent loop，并经现有 OneBot 发送。
+mod jarvis_bridge;
 mod surf_agent;
 mod surf_entry;
 mod surf_memory;
@@ -369,9 +370,13 @@ async fn main() {
 
     let rollout = crate::config::get().surf_rollout().clone();
     let stage = rollout.stage().as_str();
-    info!("社交引擎: surf，灰度 stage={stage}（off 不接手）");
+    let use_jarvis_bridge = jarvis_bridge::is_enabled();
+    info!(
+        "QQ 大脑模式: {}（legacy surf stage={stage}）",
+        jarvis_bridge::status_summary()
+    );
     let pool = yunxi::database::pool_ref().expect("PostgreSQL 初始化后缺少连接池");
-    let enabled = rollout.tick_open();
+    let enabled = !use_jarvis_bridge && rollout.tick_open();
     prepare_surf_storage(enabled, std::time::Duration::from_secs(1), || async {
         if enabled {
             surf_entry::initialize_session(pool.clone()).await
@@ -412,13 +417,21 @@ async fn main() {
     PluginBuilder::on_group_msg(move |event| {
         let bot = Arc::clone(&group_bot);
         async move {
-            surf_entry::on_group_message(&bot, &event).await;
+            if jarvis_bridge::is_enabled() {
+                jarvis_bridge::on_group_message(&bot, &event).await;
+            } else {
+                surf_entry::on_group_message(&bot, &event).await;
+            }
         }
     });
     PluginBuilder::on_private_msg(move |event| {
         let bot = Arc::clone(&private_bot);
         async move {
-            surf_entry::on_private_message(&bot, &event).await;
+            if jarvis_bridge::is_enabled() {
+                jarvis_bridge::on_private_message(&bot, &event).await;
+            } else {
+                surf_entry::on_private_message(&bot, &event).await;
+            }
         }
     });
 
@@ -427,9 +440,11 @@ async fn main() {
         .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
     {
-        // surf 的 60 秒循环自己判断 stage；off 时在拿会话锁之前返回。
-        surf_entry::spawn_background(Arc::clone(&bot));
-        surf_entry::spawn_workshop_watch(Arc::clone(&bot));
+        if !use_jarvis_bridge {
+            // surf 的 60 秒循环自己判断 stage；off 时在拿会话锁之前返回。
+            surf_entry::spawn_background(Arc::clone(&bot));
+            surf_entry::spawn_workshop_watch(Arc::clone(&bot));
+        }
         // 通话链路默认关闭；关闭时 spawn 只打一行日志。
         qq_call::spawn(bot.get_main_admin().ok());
 

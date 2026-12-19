@@ -1130,6 +1130,7 @@ impl JarvisAppState {
                 default_svc,
                 recent_dialogue,
                 prosody_state_base,
+                crowd_restraint_reason,
             ) = {
                 let mut guard = self.inner.lock().await;
                 let ctx16 = guard.last_world_obs.unwrap_or([0.0; HABIT_FEATURE_DIM]);
@@ -1193,6 +1194,21 @@ impl JarvisAppState {
                 } else {
                     0.0
                 };
+                let crowd_restraint_reason: Option<&'static str> = if atmo.dyadic_crosstalk {
+                    Some("群内双人互聊中")
+                } else if atmo.latest_question_already_answered {
+                    Some("问题已由群友答完")
+                } else if atmo.address_class
+                    == yunxi_runtime::continuous::CrowdAddressClass::ThirdPartyMention
+                {
+                    Some("第三人称转述提及")
+                } else if atmo.speaking_share_throttled {
+                    Some("近期发言份额超公平阈值")
+                } else if atmo.self_recently_ignored {
+                    Some("刚说话无人接茬降温")
+                } else {
+                    None
+                };
                 let prosody_state_base = [
                     energy,
                     aff.valence,
@@ -1202,7 +1218,11 @@ impl JarvisAppState {
                     is_group_f,
                     is_direct_f,
                     guard.last_jepa_familiarity.clamp(0.0, 1.0),
-                    if atmo.self_recently_ignored { 0.7 } else { 0.05 },
+                    if crowd_restraint_reason.is_some() {
+                        0.95
+                    } else {
+                        0.05
+                    },
                     0.0,
                 ];
                 (
@@ -1215,6 +1235,7 @@ impl JarvisAppState {
                     guard.default_watched_service(),
                     recent_dialogue,
                     prosody_state_base,
+                    crowd_restraint_reason,
                 )
             };
 
@@ -1365,6 +1386,7 @@ impl JarvisAppState {
                         prosody,
                         include_world_brief,
                         allow_tools,
+                        crowd_restraint_reason,
                         image_data_urls: &turn_images,
                         vision_cfg: self.multimodal_cfg.vision.as_ref(),
                     },
@@ -1460,6 +1482,7 @@ impl JarvisAppState {
                         prosody: final_prosody,
                         include_world_brief,
                         allow_tools: false,
+                        crowd_restraint_reason,
                         image_data_urls: &turn_images,
                         vision_cfg: self.multimodal_cfg.vision.as_ref(),
                     },
@@ -1484,6 +1507,7 @@ impl JarvisAppState {
                             prosody: final_prosody,
                             include_world_brief,
                             allow_tools: false,
+                            crowd_restraint_reason,
                             image_data_urls: &turn_images,
                             vision_cfg: self.multimodal_cfg.vision.as_ref(),
                         },
@@ -2919,7 +2943,11 @@ async fn api_platform_webhook(
         yunxi_runtime::continuous::SemanticRuleGlance::looks_dangling(&inbound.text)
             && !inbound.text.contains('?')
             && !inbound.text.contains('？');
-    let settle_ms = if (inbound.mentioned_self || !inbound.is_group) && !hook_dangling_pause {
+    let settle_ms = if payload.get("settle").and_then(Value::as_bool) == Some(false) {
+        0
+    } else if (inbound.mentioned_self || inbound.quoted_self || !inbound.is_group)
+        && !hook_dangling_pause
+    {
         650
     } else {
         12_000

@@ -24,21 +24,198 @@ pub struct NormalizedInbound {
     pub mc_danger: Option<(u8, u8, bool)>,
 }
 
-/// 将 Discord / 飞书 / 钉钉 / 企业微信 / Minecraft 的原始 JSON 载荷归一化为统一入站事件。
+/// 将 OneBot(QQ) / Discord / 飞书 / 钉钉 / 企业微信 / Minecraft 的原始 JSON 载荷归一化为统一入站事件。
 pub fn parse_platform_webhook(
     platform: &str,
     payload: &Value,
 ) -> Result<NormalizedInbound, String> {
     match platform.to_lowercase().as_str() {
+        "onebot" | "qq" => parse_onebot(payload),
         "discord" => parse_discord(payload),
         "feishu" | "lark" => parse_feishu(payload),
         "dingtalk" => parse_dingtalk(payload),
         "wecom" | "wxwork" => parse_wecom(payload),
         "minecraft" | "mc" => parse_minecraft(payload),
         other => Err(format!(
-            "不支持的适配器平台 `{other}`（支持: discord, feishu, dingtalk, wecom, minecraft）"
+            "不支持的适配器平台 `{other}`（支持: onebot/qq, discord, feishu, dingtalk, wecom, minecraft）"
         )),
     }
+}
+
+/// 当外部平台未给出显式 `@` 标记时的文本直呼兜底（自动过滤“我刚问过芸汐，她说…”等第三人称转述）。
+fn fallback_text_direct_mention(text: &str) -> bool {
+    if text.contains("@芸汐") {
+        return true;
+    }
+    text.contains("芸汐") && !yunxi_runtime::continuous::is_third_party_mention_text(text, &["芸汐"])
+}
+
+fn json_id_to_string(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n.to_string());
+    }
+    v.as_u64().map(|n| n.to_string())
+}
+
+/// 解析 OneBot v11 / Kovi 桥接上报的 QQ 群聊或私聊事件。
+fn parse_onebot(v: &Value) -> Result<NormalizedInbound, String> {
+    let message_type = v
+        .get("message_type")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if v.get("group_id").and_then(json_id_to_string).is_some() {
+                "group"
+            } else {
+                "private"
+            }
+        });
+    let is_group = message_type != "private";
+
+    let self_id = v
+        .get("self_id")
+        .and_then(json_id_to_string)
+        .unwrap_or_default();
+    let user_id = v
+        .get("user_id")
+        .and_then(json_id_to_string)
+        .ok_or("onebot payload 缺少 user_id")?;
+    let group_id = v.get("group_id").and_then(json_id_to_string);
+    if is_group && group_id.is_none() {
+        return Err("onebot 群消息缺少 group_id".into());
+    }
+
+    let sender_name = v
+        .get("sender_name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            v.pointer("/sender/card")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            v.pointer("/sender/nickname")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(&user_id)
+        .trim()
+        .to_string();
+
+    // 从 OneBot message 段数组提取文本与显式 @self 标记（兼容 plain / raw_message）。
+    let mut seg_at_self = false;
+    let mut seg_has_image = false;
+    let mut seg_text = String::new();
+    if let Some(arr) = v.get("message").and_then(Value::as_array) {
+        for seg in arr {
+            let kind = seg.get("type").and_then(Value::as_str).unwrap_or("");
+            let data = seg.get("data").unwrap_or(&Value::Null);
+            match kind {
+                "text" => {
+                    if let Some(t) = data.get("text").and_then(Value::as_str) {
+                        seg_text.push_str(t);
+                    }
+                }
+                "at" => {
+                    if let Some(qq) = data.get("qq").and_then(json_id_to_string)
+                        && !self_id.is_empty()
+                        && qq == self_id
+                    {
+                        seg_at_self = true;
+                    }
+                }
+                "image" => {
+                    seg_has_image = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut text = v
+        .get("plain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            let trimmed = seg_text.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                v.get("raw_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            }
+        });
+    if text.is_empty() && seg_has_image {
+        text = "[图片]".into();
+    }
+    if text.is_empty() {
+        return Err("onebot payload 文本为空".into());
+    }
+
+    let mentioned_self = v
+        .get("mentioned_self")
+        .and_then(Value::as_bool)
+        .unwrap_or(seg_at_self)
+        || seg_at_self;
+    let quoted_self = v
+        .get("quoted_self")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let role = v
+        .get("role")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if v.get("is_owner").and_then(Value::as_bool).unwrap_or(false) {
+                "owner".into()
+            } else {
+                "familiar".into()
+            }
+        });
+
+    let (room_id, room_title, member_count) = if let Some(gid) = group_id.filter(|_| is_group) {
+        let title = v
+            .get("group_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("QQ群 {n} ({gid})"))
+            .unwrap_or_else(|| format!("QQ群 {gid}"));
+        let mc = v.get("member_count").and_then(Value::as_u64).unwrap_or(30) as u32;
+        (format!("qq:group:{gid}"), title, mc.max(3))
+    } else {
+        (
+            format!("qq:private:{user_id}"),
+            format!("QQ私聊 {sender_name}"),
+            2,
+        )
+    };
+
+    Ok(NormalizedInbound {
+        platform_tag: "qq".into(),
+        platform_kind: PlatformKind::Qq,
+        room_id,
+        room_title,
+        is_group,
+        member_count,
+        sender_id: format!("qq:{user_id}"),
+        sender_name,
+        sender_role: role,
+        text,
+        mentioned_self,
+        quoted_self,
+        mc_danger: None,
+    })
 }
 
 fn parse_discord(v: &Value) -> Result<NormalizedInbound, String> {
@@ -69,7 +246,7 @@ fn parse_discord(v: &Value) -> Result<NormalizedInbound, String> {
     let mentioned_self = v
         .get("mentioned_self")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| text.contains("@芸汐") || text.contains("芸汐"));
+        .unwrap_or_else(|| fallback_text_direct_mention(&text));
     let member_count = v.get("member_count").and_then(Value::as_u64).unwrap_or(28) as u32;
     let is_group = v
         .get("guild_id")
@@ -141,7 +318,7 @@ fn parse_feishu(v: &Value) -> Result<NormalizedInbound, String> {
     let mentioned_self = v
         .get("mentioned_self")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| text.contains("@芸汐") || text.contains("芸汐"));
+        .unwrap_or_else(|| fallback_text_direct_mention(&text));
     Ok(NormalizedInbound {
         platform_tag: "feishu".into(),
         platform_kind: PlatformKind::Workshop,
@@ -197,7 +374,7 @@ fn parse_dingtalk(v: &Value) -> Result<NormalizedInbound, String> {
     let mentioned_self = v
         .get("isInAtList")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| text.contains("@芸汐") || text.contains("芸汐"));
+        .unwrap_or_else(|| fallback_text_direct_mention(&text));
     Ok(NormalizedInbound {
         platform_tag: "dingtalk".into(),
         platform_kind: PlatformKind::Workshop,
@@ -261,7 +438,7 @@ fn parse_wecom(v: &Value) -> Result<NormalizedInbound, String> {
             .and_then(Value::as_str)
             .unwrap_or("peer")
             .to_string(),
-        mentioned_self: text.contains("@芸汐") || text.contains("芸汐"),
+        mentioned_self: fallback_text_direct_mention(&text),
         quoted_self: false,
         text,
         mc_danger: None,
@@ -310,7 +487,7 @@ fn parse_minecraft(v: &Value) -> Result<NormalizedInbound, String> {
             .and_then(Value::as_str)
             .unwrap_or("familiar")
             .to_string(),
-        mentioned_self: text.contains("@芸汐") || text.contains("芸汐"),
+        mentioned_self: fallback_text_direct_mention(&text),
         quoted_self: false,
         text,
         mc_danger,
@@ -497,5 +674,59 @@ mod tests {
         .unwrap();
         assert_eq!(mc.platform_kind, PlatformKind::Minecraft);
         assert_eq!(mc.mc_danger, Some((6, 14, true)));
+
+        // OneBot v11 QQ 群聊：显式 @ 机器人、第三人称转述不误触、私聊归类
+        let qq_at = parse_platform_webhook(
+            "onebot",
+            &json!({
+                "message_type": "group",
+                "self_id": 10001,
+                "group_id": 751966140,
+                "user_id": 4242,
+                "sender": { "card": "老王", "nickname": "王哥" },
+                "message": [
+                    { "type": "at", "data": { "qq": "10001" } },
+                    { "type": "text", "data": { "text": " 帮我看下服务器" } }
+                ],
+                "member_count": 48
+            }),
+        )
+        .unwrap();
+        assert_eq!(qq_at.platform_kind, PlatformKind::Qq);
+        assert_eq!(qq_at.room_id, "qq:group:751966140");
+        assert_eq!(qq_at.sender_name, "老王");
+        assert!(qq_at.mentioned_self);
+        assert!(qq_at.is_group);
+        assert_eq!(qq_at.member_count, 48);
+
+        let qq_third_party = parse_platform_webhook(
+            "qq",
+            &json!({
+                "message_type": "group",
+                "self_id": 10001,
+                "group_id": 751966140,
+                "user_id": 4243,
+                "sender": { "nickname": "小李" },
+                "plain": "我刚才问过芸汐，她说磁盘空间还挺宽裕的"
+            }),
+        )
+        .unwrap();
+        assert!(!qq_third_party.mentioned_self);
+
+        let qq_dm = parse_platform_webhook(
+            "onebot",
+            &json!({
+                "message_type": "private",
+                "self_id": 10001,
+                "user_id": 9999,
+                "is_owner": true,
+                "sender": { "nickname": "云深" },
+                "plain": "晚上吃啥"
+            }),
+        )
+        .unwrap();
+        assert!(!qq_dm.is_group);
+        assert_eq!(qq_dm.room_id, "qq:private:9999");
+        assert_eq!(qq_dm.sender_role, "owner");
     }
 }
