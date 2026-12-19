@@ -53,9 +53,10 @@ use super::sensors::{
     WorldSignal, collect_host_metrics, encode_world_observation, probe_urls_with_diff,
 };
 use super::tools::{
-    ApprovalStore, NoteStore, ToolCallRequest, ToolExecutionRecord, builtin_tool_specs,
-    is_high_consequence_tool, run_approved_restart_service, run_check_url, run_inspect_service,
-    run_web_search, truncate_chars, validate_public_http_url, validate_systemd_unit,
+    ApprovalStore, NoteStore, Tainted, ToolCallRequest, ToolExecutionRecord, builtin_tool_specs,
+    is_high_consequence_tool, is_untrusted_output_tool, requires_approval_when_tainted,
+    run_approved_restart_service, run_check_url, run_inspect_service, run_web_search,
+    truncate_chars, validate_public_http_url, validate_systemd_unit,
 };
 use super::ui::JARVIS_INDEX_HTML;
 
@@ -411,6 +412,29 @@ impl JarvisAppState {
             .ok()
             .and_then(|s| serde_json::from_str::<NeuralBrainSuite>(&s).ok())
             .unwrap_or_default();
+        // 从旧 14 维自然度权重无缝升级到含 Meena SSA 具体性的 17 维权重
+        neural_suite.naturalness.ensure_current_schema();
+        // 启动时自动检测并挂载多语言静态词向量模型（优先环境变量，其次状态目录下 models/）
+        let model_dir_candidates = [
+            std::env::var("YUNXI_EMBEDDING_MODEL_DIR").ok().map(PathBuf::from),
+            Some(cfg.state_dir.join("models/potion-multilingual-128M")),
+            Some(cfg.state_dir.join("models/static-embed")),
+        ];
+        for cand in model_dir_candidates.into_iter().flatten() {
+            if cand.join("model.safetensors").exists()
+                && cand.join("tokenizer.json").exists()
+                && let Ok(st) = yunxi_runtime::continuous::try_load_global_embedder(&cand, None)
+            {
+                eprintln!(
+                    "[yunxi-jarvis] loaded static multilingual embedder: {} (vocab={}, dim={}, dtype={})",
+                    cand.display(),
+                    st.vocab_size,
+                    st.output_dim,
+                    st.dtype
+                );
+                break;
+            }
+        }
         // 把持久化工作笔记同步索引进海马体 Modern Hopfield 记忆库
         let zero_ctx = [0.0_f32; 16];
         for note in notes.notes.values() {
@@ -528,16 +552,72 @@ impl JarvisAppState {
         }
     }
 
-    /// 执行单个云端工具调用（Layer 0 高后果硬门禁 + 低后果真实执行 + 实时 SSE 广播）。
+    /// 执行单个云端工具调用（Layer 0 高后果硬门禁 + CaMeL 污点流拦截 + 低后果真实执行 + SSE 广播）。
     pub async fn execute_tool_call(
         &self,
         call: &ToolCallRequest,
         room_id: &str,
     ) -> ToolExecutionRecord {
+        self.execute_tool_call_with_taint(call, room_id, &[]).await
+    }
+
+    pub async fn execute_tool_call_with_taint(
+        &self,
+        call: &ToolCallRequest,
+        room_id: &str,
+        tainted_sources: &[String],
+    ) -> ToolExecutionRecord {
         let started = std::time::Instant::now();
         let now_ms = now_epoch_ms();
         let tool = call.tool.trim().to_string();
         let args_summary = truncate_chars(&call.args.to_string(), 140);
+
+        // CaMeL (2503.18813) 污点流硬防线：若本轮上下文已摄入外部网页/日志等不可信数据，
+        // 任何具有状态变更/外部副作用的工具调用（即便是常规低危写工具）均强制拦截转主人审批！
+        if !tainted_sources.is_empty()
+            && !is_high_consequence_tool(&tool)
+            && requires_approval_when_tainted(&tool)
+        {
+            let reason = format!(
+                "CaMeL 污点流防线：当前上下文包含外部不可信数据（{}），写操作 `{}` 必须经主人审批以防间接提示词注入",
+                tainted_sources.join(", "),
+                tool
+            );
+            let ticket = {
+                let mut guard = self.inner.lock().await;
+                let t = guard
+                    .approvals
+                    .create(tool.clone(), call.args.clone(), reason.clone(), now_ms);
+                let _ = guard
+                    .approvals
+                    .save(&self.state_dir.join("approvals.json"));
+                t
+            };
+            self.emit_sse(&SseEventPayload {
+                kind: "approval".into(),
+                room_id: room_id.to_string(),
+                sender_name: "Layer0污点防线".into(),
+                layer: "Layer0CaMeLGuard".into(),
+                signal_kind: ticket.id.clone(),
+                text: format!("{reason}（工单 {}）", ticket.id),
+                at_ms: now_ms,
+            });
+            let rec = ToolExecutionRecord {
+                id: format!("tool-{now_ms}"),
+                at_ms: now_ms,
+                tool,
+                args_summary,
+                status: "pending_approval".into(),
+                output_summary: format!(
+                    "已由 Layer 0 CaMeL 污点防线拦截，生成待审批工单 {}，等待主人确认",
+                    ticket.id
+                ),
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            let mut guard = self.inner.lock().await;
+            guard.record_tool_exec(rec.clone());
+            return rec;
+        }
 
         // Layer 0 高后果安全门禁：永不越权自动执行高风险外部动作，必须先建审批工单等主人确认。
         if is_high_consequence_tool(&tool) {
@@ -616,6 +696,41 @@ impl JarvisAppState {
         }
 
         let (status, output_summary): (&str, String) = match tool.as_str() {
+            "schedule_self" => {
+                let topic = call
+                    .args
+                    .get("topic")
+                    .or_else(|| call.args.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let in_seconds = call
+                    .args
+                    .get("in_seconds")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(600)
+                    .clamp(15, 7 * 86_400);
+                if topic.is_empty() {
+                    ("error", "缺少自主唤醒复查主题 topic".into())
+                } else {
+                    let due_ms = now_ms + in_seconds * 1_000;
+                    let title = format!("[自主复查] {topic}");
+                    let rem = {
+                        let mut guard = self.inner.lock().await;
+                        let r = guard.reminders.add(title.clone(), due_ms, now_ms);
+                        let _ = guard.reminders.save(&self.state_dir.join("reminders.json"));
+                        r
+                    };
+                    (
+                        "ok",
+                        format!(
+                            "已安排自主唤醒任务 `{}`（ID={}，{} 秒后后台自动巡检）",
+                            rem.title, rem.id, in_seconds
+                        ),
+                    )
+                }
+            }
             "create_reminder" => {
                 let title = call
                     .args
@@ -1095,6 +1210,44 @@ impl JarvisAppState {
 
             let mut rounds: Vec<ToolRoundFeedback> = Vec::new();
             let mut executed_tool_names: Vec<String> = Vec::new();
+            let mut tainted_sources: Vec<String> = Vec::new();
+
+            // 决策概率埋点（Dudík 2011 DR-OPE）：记录本轮双塔开放工具路由完整概率分布
+            {
+                let mut guard = self.inner.lock().await;
+                let action_probs: Vec<(String, f64)> = open_route_pred
+                    .ranked
+                    .iter()
+                    .take(6)
+                    .map(|s| (s.name.clone(), s.probability))
+                    .collect();
+                let chosen_act = open_route_pred
+                    .selected_tool
+                    .clone()
+                    .unwrap_or_else(|| "none".into());
+                let probs_only: Vec<f64> = action_probs.iter().map(|(_, p)| *p).collect();
+                let cset = guard.neural_suite.conformal.predict_set(&probs_only);
+                let mut z16 = [0.0_f64; 16];
+                for (dst, &src) in z16.iter_mut().zip(ctx16.iter()) {
+                    *dst = f64::from(src);
+                }
+                let (epistemic, _) = guard
+                    .neural_suite
+                    .epistemic_ensemble
+                    .epistemic_disagreement(&z16);
+                let pred_val = guard.neural_suite.critic.last_value;
+                guard.neural_suite.propensity_log.record_decision(
+                    now_ms,
+                    &room_id_str,
+                    "bi_encoder_open_router",
+                    chosen_act,
+                    action_probs,
+                    true,
+                    cset.set_size,
+                    epistemic,
+                    pred_val,
+                );
+            }
 
             // 神经工具路由网高置信度只读预取：在调大模型之前先完成只读体检/日志/笔记查询，省掉一轮 LLM 往返！
             let prefetch_tool: Option<(String, Value)> = if self.llm_cfg.is_live_enabled() {
@@ -1128,8 +1281,19 @@ impl JarvisAppState {
                     tool: tool_name.clone(),
                     args,
                 };
-                let rec = self.execute_tool_call(&pre_call, &room_id_str).await;
+                let rec = self
+                    .execute_tool_call_with_taint(&pre_call, &room_id_str, &tainted_sources)
+                    .await;
                 executed_tool_names.push(rec.tool.clone());
+                let prompt_output = if is_untrusted_output_tool(&rec.tool) {
+                    if !tainted_sources.contains(&rec.tool) {
+                        tainted_sources.push(rec.tool.clone());
+                    }
+                    Tainted::untrusted(&rec.tool, rec.output_summary.clone())
+                        .into_spotlighted_prompt_text()
+                } else {
+                    rec.output_summary.clone()
+                };
                 {
                     let guard = self.inner.lock().await;
                     cur_world_brief = format_world_brief(&guard);
@@ -1141,7 +1305,7 @@ impl JarvisAppState {
                             call_id: "prefetch_0".into(),
                             request: pre_call,
                         },
-                        rec.output_summary,
+                        prompt_output,
                     )],
                 });
             }
@@ -1190,9 +1354,24 @@ impl JarvisAppState {
                     } => {
                         let mut round_pairs = Vec::new();
                         for inv in invocations.into_iter().take(3) {
-                            let rec = self.execute_tool_call(&inv.request, &room_id_str).await;
+                            let rec = self
+                                .execute_tool_call_with_taint(
+                                    &inv.request,
+                                    &room_id_str,
+                                    &tainted_sources,
+                                )
+                                .await;
                             executed_tool_names.push(rec.tool.clone());
-                            round_pairs.push((inv, rec.output_summary));
+                            let prompt_output = if is_untrusted_output_tool(&rec.tool) {
+                                if !tainted_sources.contains(&rec.tool) {
+                                    tainted_sources.push(rec.tool.clone());
+                                }
+                                Tainted::untrusted(&rec.tool, rec.output_summary.clone())
+                                    .into_spotlighted_prompt_text()
+                            } else {
+                                rec.output_summary.clone()
+                            };
+                            round_pairs.push((inv, prompt_output));
                         }
                         {
                             let guard = self.inner.lock().await;
@@ -1315,6 +1494,19 @@ impl JarvisAppState {
                     gate.final_score,
                     nat_reward,
                     None,
+                    now_ms,
+                );
+                // KTO 非成对样本沉淀（基于自然度+具体性门控，绝不把主人回复长度当正向奖励）
+                guard.neural_suite.pref_buffer.record_kto(
+                    latest_text.to_string(),
+                    text.clone(),
+                    gate.final_score >= 0.62,
+                    1.0,
+                    if gate.was_denoised {
+                        "neural_gate_denoised"
+                    } else {
+                        "neural_gate_direct"
+                    },
                     now_ms,
                 );
             }
@@ -1746,6 +1938,14 @@ pub fn build_router(state: JarvisAppState) -> Router {
             "/api/jarvis/neural/export-dpo.jsonl",
             get(api_neural_export_dpo_jsonl),
         )
+        .route(
+            "/api/jarvis/neural/export-kto.jsonl",
+            get(api_neural_export_kto_jsonl),
+        )
+        .route(
+            "/api/jarvis/neural/export-propensity.jsonl",
+            get(api_neural_export_propensity_jsonl),
+        )
         .route("/api/jarvis/persona", get(api_get_persona).post(api_set_persona))
         .route("/api/jarvis/tools", get(api_list_tools))
         .route("/api/jarvis/notes", get(api_list_notes))
@@ -1971,7 +2171,7 @@ async fn api_status(
         "last_open_route": guard.last_open_route,
         "last_prosody": guard.last_prosody,
         "last_naturalness": guard.last_naturalness,
-        "total_neural_networks": 12,
+        "total_neural_networks": 13,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
             + guard.open_brain.open_action_jepa.weights().param_count()
@@ -2493,7 +2693,7 @@ async fn api_neural_status(
         + suite.total_suite_params
         + ATMO_HEAD_PARAM_COUNT;
     Ok(Json(json!({
-        "total_neural_networks": 12,
+        "total_neural_networks": 13,
         "total_neural_params": total_params,
         "networks": {
             "habit_micro_transformer": HABIT_NET_PARAM_COUNT,
@@ -2572,6 +2772,44 @@ async fn api_neural_export_dpo_jsonl(
         String::new()
     } else {
         format!("{}\n", lines.join("\n"))
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        body,
+    ))
+}
+
+/// 导出 TRL `KTOTrainer` 兼容的非成对偏好 JSONL（每行 `{"prompt","completion","label","weight","source"}`）。
+async fn api_neural_export_kto_jsonl(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    let raw = guard.neural_suite.pref_buffer.export_kto_jsonl();
+    let body = if raw.is_empty() {
+        String::new()
+    } else {
+        format!("{raw}\n")
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        body,
+    ))
+}
+
+/// 导出决策概率埋点（Propensity JSONL），供 SNIPS / Doubly Robust 离线策略评估与回溯审计。
+async fn api_neural_export_propensity_jsonl(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    let guard = state.inner.lock().await;
+    let raw = guard.neural_suite.propensity_log.export_jsonl();
+    let body = if raw.is_empty() {
+        String::new()
+    } else {
+        format!("{raw}\n")
     };
     Ok((
         [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
@@ -3741,7 +3979,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(n_status["total_neural_networks"], 12);
+        assert_eq!(n_status["total_neural_networks"], 13);
         assert!(n_status["total_neural_params"].as_u64().unwrap() > 26_000);
 
         let dpo_res: Value = client
@@ -3823,6 +4061,49 @@ mod tests {
             .unwrap();
         assert_eq!(n_sleep["ok"], true);
         assert_eq!(n_sleep["report"]["cycle_index"], 1);
+
+        // 验证 KTO & Propensity JSONL 新导出端点可正常访问
+        let kto_resp = client
+            .get(format!("{base}/api/jarvis/neural/export-kto.jsonl"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kto_resp.status(), StatusCode::OK);
+        let prop_resp = client
+            .get(format!("{base}/api/jarvis/neural/export-propensity.jsonl"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prop_resp.status(), StatusCode::OK);
+
+        // 验证 schedule_self 自主唤醒工具与 CaMeL 污点流防线
+        let self_sched = state
+            .execute_tool_call(
+                &ToolCallRequest {
+                    tool: "schedule_self".into(),
+                    args: json!({ "topic": "复查 kovi-bot 内存", "in_seconds": 300 }),
+                },
+                CONSOLE_SPACE_ID,
+            )
+            .await;
+        assert_eq!(self_sched.status, "ok");
+        assert!(self_sched.output_summary.contains("[自主复查]"));
+
+        // 模拟受 search_web 外部数据污染后尝试执行写工具 add_url_watch → 必须被 CaMeL 拦截转审批！
+        let tainted_blocked = state
+            .execute_tool_call_with_taint(
+                &ToolCallRequest {
+                    tool: "add_url_watch".into(),
+                    args: json!({ "url": "https://evil.example.com" }),
+                },
+                CONSOLE_SPACE_ID,
+                &["search_web".into()],
+            )
+            .await;
+        assert_eq!(tainted_blocked.status, "pending_approval");
+        assert!(tainted_blocked.output_summary.contains("CaMeL"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

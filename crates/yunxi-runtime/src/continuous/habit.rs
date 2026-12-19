@@ -557,6 +557,22 @@ impl HabitPolicy for CalibratedRuleHabit {
                     "刚发完言大家在聊别的话题，自然收声降温",
                 );
             }
+            if f.crowd.address_class == super::social_crowd::CrowdAddressClass::ThirdPartyMention {
+                return HabitOutput::from_logits(
+                    [4.6, -1.8, -2.5, -3.0, -4.0, -2.8],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "群友只是第三人称转述提及，并未直呼自己，不误插话",
+                );
+            }
+            if f.crowd.speaking_share_throttled {
+                return HabitOutput::from_logits(
+                    [4.4, -1.5, -2.2, -3.0, -4.0, -2.6],
+                    familiarity,
+                    Some(ConsequenceLevel::None),
+                    "近期群内发言份额已超公平阈值，主动收声留白",
+                );
+            }
         }
 
         // 3. 轻度庆祝/喜讯短句且无提问：熟人/亲近圈里 Layer 1 可直接发轻度表情或程序性缓存短附和，零 LLM 开销。
@@ -680,6 +696,12 @@ pub enum EscalationReason {
     },
     /// 规则 2（信任失效子分支）：主人明确纠正或高波动率导致当前空间习惯即时失效。
     Rule2HabitInvalidated { volatility: f64, reason: String },
+    /// 规则 2（共形预测 + 认知分歧子分支）：APS 预测集含多个合法动作或集成认知分歧超限。
+    Rule2ConformalOrEpistemic {
+        set_size: usize,
+        alpha_t: f64,
+        epistemic_disagreement: f64,
+    },
     /// 规则 3：拟执行动作外部后果等级高于自主阈值。
     Rule3ConsequenceAboveThreshold {
         action: HabitAction,
@@ -703,6 +725,13 @@ impl EscalationReason {
             Self::Rule2HabitInvalidated { volatility, reason } => {
                 format!("仲裁规则2：习惯已即时失效（波动率={volatility:.2}，原因={reason}）")
             }
+            Self::Rule2ConformalOrEpistemic {
+                set_size,
+                alpha_t,
+                epistemic_disagreement,
+            } => format!(
+                "仲裁规则2：共形预测集歧义或高认知不确定性（|set|={set_size}, α_t={alpha_t:.2}, 分歧={epistemic_disagreement:.3}）"
+            ),
             Self::Rule3ConsequenceAboveThreshold { consequence, .. } => {
                 format!("仲裁规则3：外部后果等级超限（{consequence:?}）")
             }
@@ -891,6 +920,100 @@ pub fn arbitrate_with_trust(
         action: top_action,
         output,
     }
+}
+
+/// 共形预测（APS + Online ACI）+ 集成分歧认知不确定性增强版仲裁（WP-Q）：
+/// 先检查规则 1 / 信任失效 / 规则 3（不可妥协硬线），再用共形预测集 `|set| != 1` 与
+/// 认知分歧替代拍脑袋 softmax 阈值，决定是否升级 Layer 2。
+#[allow(clippy::too_many_arguments)]
+pub fn arbitrate_with_conformal(
+    output: HabitOutput,
+    cfg: &ArbitrationConfig,
+    trust: &HabitTrustState,
+    space_id: &SpaceId,
+    now_ms: i64,
+    calibrator: &mut super::conformal::AdaptiveConformalCalibrator,
+    epistemic_disagreement: f64,
+    high_epistemic: bool,
+    sampler: &mut AuditSampler,
+) -> (ArbitrationDecision, super::conformal::ConformalPredictionSet) {
+    let pred_set = calibrator.predict_set(&output.probs);
+    let (top_action, _) = output.top_action();
+
+    if top_action == HabitAction::NeedSpeakOrUnderstand {
+        return (
+            ArbitrationDecision::Escalate {
+                reason: EscalationReason::Rule1NeedsSpeechOrUnderstanding,
+                output,
+            },
+            pred_set,
+        );
+    }
+
+    let volatility = trust.volatility_at(space_id, now_ms);
+    if let Some(reason) = trust.active_invalidation(space_id, now_ms)
+        && !matches!(top_action, HabitAction::Silent)
+    {
+        return (
+            ArbitrationDecision::Escalate {
+                reason: EscalationReason::Rule2HabitInvalidated {
+                    volatility,
+                    reason: reason.to_string(),
+                },
+                output,
+            },
+            pred_set,
+        );
+    }
+
+    // 规则 2（统计保证升级版）：共形预测集含多个合法动作 / 空集，或认知分歧显著偏高
+    if pred_set.should_escalate || high_epistemic {
+        return (
+            ArbitrationDecision::Escalate {
+                reason: EscalationReason::Rule2ConformalOrEpistemic {
+                    set_size: pred_set.set_size,
+                    alpha_t: pred_set.alpha_t,
+                    epistemic_disagreement,
+                },
+                output,
+            },
+            pred_set,
+        );
+    }
+
+    if output.consequence > cfg.max_autonomous_consequence {
+        return (
+            ArbitrationDecision::Escalate {
+                reason: EscalationReason::Rule3ConsequenceAboveThreshold {
+                    action: top_action,
+                    consequence: output.consequence,
+                    max_allowed: cfg.max_autonomous_consequence,
+                },
+                output,
+            },
+            pred_set,
+        );
+    }
+
+    if sampler.should_audit(cfg.audit_sample_rate) {
+        return (
+            ArbitrationDecision::Escalate {
+                reason: EscalationReason::Rule4RandomAuditSample {
+                    proposed_action: top_action,
+                },
+                output,
+            },
+            pred_set,
+        );
+    }
+
+    (
+        ArbitrationDecision::Autonomous {
+            action: top_action,
+            output,
+        },
+        pred_set,
+    )
 }
 
 // ============================================================================

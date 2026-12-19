@@ -291,6 +291,115 @@ impl IntactJepaModel {
         (-0.85 * excess).exp().clamp(0.0, 1.0)
     }
 
+    /// DINO-WM (2411.04983): 在线适应期间冻结编码器 `E_psi`（保持惊讶度尺度零漂移），
+    /// 仅基于新环境转移微调前向预测器 `P_phi` 与意图算子 `I_theta`，并用 LeJEPA 校验防退化。
+    pub fn adapt_predictor_frozen_encoder(
+        &self,
+        transitions: &[WorldTransition],
+        epochs: usize,
+        lr: f64,
+    ) -> Option<(Self, f64, f64)> {
+        if transitions.len() < 4 {
+            return None;
+        }
+        let mut w = self.weights.clone();
+        let pairs: Vec<([f64; JEPA_LATENT_DIM], HabitAction, [f64; JEPA_LATENT_DIM])> = transitions
+            .iter()
+            .filter_map(|t| {
+                let zt = self.encode(&t.obs_t)?;
+                let zn = self.encode(&t.obs_next)?;
+                Some((zt, t.action, zn))
+            })
+            .collect();
+        if pairs.len() < 4 {
+            return None;
+        }
+        let eval_mse = |ww: &IntactJepaWeights| -> f64 {
+            let sum: f64 = pairs
+                .iter()
+                .map(|(zt, act, zn)| mse_16(&predict_forward(ww, zt, *act).z_pred, zn))
+                .sum();
+            sum / (pairs.len() as f64)
+        };
+        let mse_before = eval_mse(&w);
+        let mut opts = [
+            Adam::zeros(w.p_w1.len()),
+            Adam::zeros(w.p_b1.len()),
+            Adam::zeros(w.p_w2.len()),
+            Adam::zeros(w.p_b2.len()),
+            Adam::zeros(w.i_w1.len()),
+            Adam::zeros(w.i_b1.len()),
+            Adam::zeros(w.i_w2.len()),
+            Adam::zeros(w.i_b2.len()),
+        ];
+        let inv_n = 1.0 / (pairs.len() as f64);
+        let scale_pred = inv_n * (2.0 / (JEPA_LATENT_DIM as f64));
+        for step in 1..=epochs.max(1) {
+            let mut g = JepaGrads::zeros();
+            for (z_t, act, z_next) in &pairs {
+                let pc = predict_forward(&w, z_t, *act);
+                let mut d_z_pred = [0.0; JEPA_LATENT_DIM];
+                for i in 0..JEPA_LATENT_DIM {
+                    d_z_pred[i] = scale_pred * (pc.z_pred[i] - z_next[i]);
+                    g.p_b2[i] += d_z_pred[i];
+                }
+                let mut d_p_act = [0.0; JEPA_PRED_HIDDEN];
+                for (i, &dz) in d_z_pred.iter().enumerate() {
+                    let row = i * JEPA_PRED_HIDDEN;
+                    for (j, da) in d_p_act.iter_mut().enumerate() {
+                        g.p_w2[row + j] += dz * pc.act1[j];
+                        *da += dz * w.p_w2[row + j];
+                    }
+                }
+                for (j, &da) in d_p_act.iter().enumerate() {
+                    let dp = da * dsilu(pc.pre1[j]);
+                    g.p_b1[j] += dp;
+                    let row = j * JEPA_PRED_IN;
+                    for (k, &iv) in pc.inp.iter().enumerate() {
+                        g.p_w1[row + k] += dp * iv;
+                    }
+                }
+                let ic = intent_forward(&w, z_t, z_next);
+                let probs = softmax_6(ic.logits);
+                let mut d_logits = [0.0; HABIT_ACTION_COUNT];
+                for (k, (&p, dl)) in probs.iter().zip(d_logits.iter_mut()).enumerate() {
+                    let y = if k == act.index() { 1.0 } else { 0.0 };
+                    *dl = 0.6 * inv_n * (p - y);
+                    g.i_b2[k] += *dl;
+                }
+                let mut d_i_act = [0.0; JEPA_INTENT_HIDDEN];
+                for (k, &dl) in d_logits.iter().enumerate() {
+                    let row = k * JEPA_INTENT_HIDDEN;
+                    for (j, da) in d_i_act.iter_mut().enumerate() {
+                        g.i_w2[row + j] += dl * ic.act1[j];
+                        *da += dl * w.i_w2[row + j];
+                    }
+                }
+                for (j, &da) in d_i_act.iter().enumerate() {
+                    let dp = da * dsilu(ic.pre1[j]);
+                    g.i_b1[j] += dp;
+                    let row = j * JEPA_INTENT_IN;
+                    for (k, &iv) in ic.inp.iter().enumerate() {
+                        g.i_w1[row + k] += dp * iv;
+                    }
+                }
+            }
+            opts[0].step(&mut w.p_w1, &g.p_w1, lr, 1e-4, step);
+            opts[1].step(&mut w.p_b1, &g.p_b1, lr, 0.0, step);
+            opts[2].step(&mut w.p_w2, &g.p_w2, lr, 1e-4, step);
+            opts[3].step(&mut w.p_b2, &g.p_b2, lr, 0.0, step);
+            opts[4].step(&mut w.i_w1, &g.i_w1, lr, 1e-4, step);
+            opts[5].step(&mut w.i_b1, &g.i_b1, lr, 0.0, step);
+            opts[6].step(&mut w.i_w2, &g.i_w2, lr, 1e-4, step);
+            opts[7].step(&mut w.i_b2, &g.i_b2, lr, 0.0, step);
+        }
+        let mse_after = eval_mse(&w);
+        w.model_version = w.model_version.saturating_add(1);
+        w.seal_checksum();
+        let adapted = Self::from_weights(w).ok()?;
+        Some((adapted, mse_before, mse_after))
+    }
+
     /// **社交动力学反事实预演**：
     /// 在潜空间分别模拟此刻选择「沉默」「轻表情」「开口插话」后的下一群聊状态 $\hat{z}_{t+1}$，
     /// 对比它们离「融洽顺接态 $z_{\text{warm}}$」和「冷场嫌吵态 $z_{\text{awkward}}$」的距离，
@@ -847,6 +956,102 @@ impl IntactJepaTrainer {
     }
 }
 
+/// LeJEPA SIGReg 单超参各向同性高斯正则（Balestriero & LeCun 2025, arXiv:2511.08544）：
+/// 约束潜空间批量分布接近标准各向同性正态 $\mathcal{N}(0, I_d)$（均值=0，方差=1，非对角协方差=0），
+/// 只需单一超参 `lambda_sigreg` 取代 3 超参 VICReg，且使潜空间欧氏惊讶度等价于马氏距离。
+pub fn sigreg_isotropic_loss(zs: &[[f64; JEPA_LATENT_DIM]], lambda_sigreg: f64) -> f64 {
+    let b = zs.len();
+    if b < 2 || lambda_sigreg <= 0.0 {
+        return 0.0;
+    }
+    let bf = b as f64;
+    let d = JEPA_LATENT_DIM as f64;
+    let off_scale = 1.0 / ((JEPA_LATENT_DIM - 1) as f64);
+    let eps = 1e-4;
+    let mut mean = [0.0_f64; JEPA_LATENT_DIM];
+    for z in zs {
+        for i in 0..JEPA_LATENT_DIM {
+            mean[i] += z[i] / bf;
+        }
+    }
+    let mut mean_pen = 0.0;
+    for &m in &mean {
+        mean_pen += m * m;
+    }
+    let mut cov_pen = 0.0;
+    for i in 0..JEPA_LATENT_DIM {
+        for j in 0..JEPA_LATENT_DIM {
+            let mut cov = 0.0;
+            for z in zs {
+                cov += (z[i] - mean[i]) * (z[j] - mean[j]);
+            }
+            cov /= bf;
+            if i == j {
+                let std = (cov + eps).sqrt();
+                let diff = std - 1.0;
+                let w_std = if std < 1.0 { 3.0 } else { 1.0 };
+                cov_pen += w_std * diff * diff;
+            } else {
+                cov_pen += off_scale * cov * cov;
+            }
+        }
+    }
+    lambda_sigreg * (mean_pen + cov_pen) / d
+}
+
+/// LeJEPA SIGReg 精确解析梯度（关于每个潜向量 `z_n`，对角项用 std 无零点坍缩鞍点）。
+#[allow(clippy::needless_range_loop)]
+pub fn add_sigreg_grads(
+    zs: &[[f64; JEPA_LATENT_DIM]],
+    lambda_sigreg: f64,
+    d_z_batch: &mut [[f64; JEPA_LATENT_DIM]],
+) {
+    let b = zs.len();
+    if b < 2 || lambda_sigreg <= 0.0 {
+        return;
+    }
+    let bf = b as f64;
+    let d = JEPA_LATENT_DIM as f64;
+    let off_scale = 1.0 / ((JEPA_LATENT_DIM - 1) as f64);
+    let eps = 1e-4;
+    let mut mean = [0.0_f64; JEPA_LATENT_DIM];
+    for z in zs {
+        for i in 0..JEPA_LATENT_DIM {
+            mean[i] += z[i] / bf;
+        }
+    }
+    let mut diag_coeff = [0.0_f64; JEPA_LATENT_DIM];
+    let mut off_cov = [[0.0_f64; JEPA_LATENT_DIM]; JEPA_LATENT_DIM];
+    for i in 0..JEPA_LATENT_DIM {
+        for j in 0..JEPA_LATENT_DIM {
+            let mut cov = 0.0;
+            for z in zs {
+                cov += (z[i] - mean[i]) * (z[j] - mean[j]);
+            }
+            cov /= bf;
+            if i == j {
+                let std = (cov + eps).sqrt();
+                let w_std = if std < 1.0 { 3.0 } else { 1.0 };
+                diag_coeff[i] = 2.0 * w_std * (std - 1.0) / std;
+            } else {
+                off_cov[i][j] = off_scale * cov;
+            }
+        }
+    }
+    let base = lambda_sigreg / (d * bf);
+    for (n, z) in zs.iter().enumerate() {
+        for i in 0..JEPA_LATENT_DIM {
+            let mut sum = 2.0 * mean[i] + diag_coeff[i] * (z[i] - mean[i]);
+            for j in 0..JEPA_LATENT_DIM {
+                if i != j {
+                    sum += 4.0 * off_cov[i][j] * (z[j] - mean[j]);
+                }
+            }
+            d_z_batch[n][i] += base * sum;
+        }
+    }
+}
+
 /// 贾维斯服务器稳态目标观测原型（系统健康、无告警、无未读积压）。
 pub fn jarvis_healthy_goal_obs() -> [f32; HABIT_FEATURE_DIM] {
     [
@@ -1330,11 +1535,8 @@ fn batch_loss_only(
         zs.push(ec.z);
     }
 
-    let (var_loss, cov_loss) = vicreg_loss(&zs);
-    cfg.lambda_pred * (pred_loss / b)
-        + cfg.lambda_inv * (inv_loss / b)
-        + cfg.lambda_var * var_loss
-        + cfg.lambda_cov * cov_loss
+    let sigreg = sigreg_isotropic_loss(&zs, cfg.lambda_var);
+    cfg.lambda_pred * (pred_loss / b) + cfg.lambda_inv * (inv_loss / b) + sigreg
 }
 
 /// 联合解析反向传播：JEPA 前向 MSE + INTACT 物理意图 CE + VICReg 防坍缩（方差 + 协方差）。
@@ -1428,9 +1630,9 @@ fn batch_backward(
         }
     }
 
-    // 2. VICReg 防坍缩梯度（方差项 + 协方差项）叠加至 d_z_batch
+    // 2. LeJEPA SIGReg 单超参各向同性高斯防坍缩梯度（Balestriero & LeCun 2025）
     let zs: Vec<[f64; JEPA_LATENT_DIM]> = enc_caches.iter().map(|c| c.z).collect();
-    add_vicreg_grads(&zs, cfg.lambda_var, cfg.lambda_cov, &mut d_z_batch);
+    add_sigreg_grads(&zs, cfg.lambda_var, &mut d_z_batch);
 
     // 3. 反向穿过在线编码器 E_psi
     for (ec, dz) in enc_caches.iter().zip(&d_z_batch) {
@@ -1458,118 +1660,6 @@ fn batch_backward(
             for (k, &xv) in ec.x.iter().enumerate() {
                 g.e_w1[row + k] += dp * xv;
             }
-        }
-    }
-}
-
-#[cfg(test)]
-fn vicreg_loss(zs: &[[f64; JEPA_LATENT_DIM]]) -> (f64, f64) {
-    let n = zs.len();
-    if n < 2 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
-    let inv_n_minus_1 = 1.0 / ((n - 1) as f64);
-    let mut mean = [0.0f64; JEPA_LATENT_DIM];
-    for z in zs {
-        for (m, &v) in mean.iter_mut().zip(z) {
-            *m += v;
-        }
-    }
-    for m in &mut mean {
-        *m /= nf;
-    }
-
-    let gamma = 1.0;
-    let eps = 1e-4;
-    let mut var_loss = 0.0;
-    for j in 0..JEPA_LATENT_DIM {
-        let var: f64 = zs.iter().map(|z| (z[j] - mean[j]).powi(2)).sum::<f64>() * inv_n_minus_1;
-        let std = (var + eps).sqrt();
-        if std < gamma {
-            var_loss += gamma - std;
-        }
-    }
-    var_loss /= JEPA_LATENT_DIM as f64;
-
-    let mut cov_loss = 0.0;
-    for i in 0..JEPA_LATENT_DIM {
-        for j in 0..JEPA_LATENT_DIM {
-            if i == j {
-                continue;
-            }
-            let cov: f64 = zs
-                .iter()
-                .map(|z| (z[i] - mean[i]) * (z[j] - mean[j]))
-                .sum::<f64>()
-                * inv_n_minus_1;
-            cov_loss += cov * cov;
-        }
-    }
-    cov_loss /= JEPA_LATENT_DIM as f64;
-    (var_loss, cov_loss)
-}
-
-fn add_vicreg_grads(
-    zs: &[[f64; JEPA_LATENT_DIM]],
-    lambda_var: f64,
-    lambda_cov: f64,
-    d_z: &mut [[f64; JEPA_LATENT_DIM]],
-) {
-    let n = zs.len();
-    if n < 2 {
-        return;
-    }
-    let nf = n as f64;
-    let inv_n_minus_1 = 1.0 / ((n - 1) as f64);
-    let inv_d = 1.0 / (JEPA_LATENT_DIM as f64);
-    let mut mean = [0.0f64; JEPA_LATENT_DIM];
-    for z in zs {
-        for (m, &v) in mean.iter_mut().zip(z) {
-            *m += v;
-        }
-    }
-    for m in &mut mean {
-        *m /= nf;
-    }
-
-    // Variance hinge gradient: d(max(0, gamma - sqrt(var + eps)))/dz_{b,j}
-    let gamma = 1.0;
-    let eps = 1e-4;
-    for j in 0..JEPA_LATENT_DIM {
-        let var: f64 = zs.iter().map(|z| (z[j] - mean[j]).powi(2)).sum::<f64>() * inv_n_minus_1;
-        let std = (var + eps).sqrt();
-        if std < gamma {
-            let coeff = -lambda_var * inv_d * inv_n_minus_1 / std;
-            for (b, z) in zs.iter().enumerate() {
-                d_z[b][j] += coeff * (z[j] - mean[j]);
-            }
-        }
-    }
-
-    // Off-diagonal covariance gradient: L_cov = (1/D) * sum_{i!=j} cov_{ij}^2
-    let mut cov = [[0.0f64; JEPA_LATENT_DIM]; JEPA_LATENT_DIM];
-    for (i, row) in cov.iter_mut().enumerate() {
-        for (j, cell) in row.iter_mut().enumerate() {
-            if i != j {
-                *cell = zs
-                    .iter()
-                    .map(|z| (z[i] - mean[i]) * (z[j] - mean[j]))
-                    .sum::<f64>()
-                    * inv_n_minus_1;
-            }
-        }
-    }
-    let cov_coeff = lambda_cov * inv_d * 4.0 * inv_n_minus_1;
-    for (b, z) in zs.iter().enumerate() {
-        for i in 0..JEPA_LATENT_DIM {
-            let mut acc = 0.0;
-            for j in 0..JEPA_LATENT_DIM {
-                if i != j {
-                    acc += cov[i][j] * (z[j] - mean[j]);
-                }
-            }
-            d_z[b][i] += cov_coeff * acc;
         }
     }
 }

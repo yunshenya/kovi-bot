@@ -290,6 +290,51 @@ pub struct ActiveThread {
     pub turn_alternations: usize,
 }
 
+/// Speak-or-Stay-Silent (arXiv:2603.11409) 四分类空气指向：
+/// 重点把「被第三人称提及但没在叫她」从直呼中剥离，根治群聊误触发。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrowdAddressClass {
+    /// 明确直呼 / 引用 / 向自己发问
+    DirectToSelf,
+    /// 被第三人称提及（如“我刚问过芸汐”“她说…”），并非在叫她接话
+    ThirdPartyMention,
+    /// 面向全群的开放话题或未回答问题
+    #[default]
+    OpenFloor,
+    /// 双人互聊 / 已被抢答 / 旁人私下交流
+    PeerPrivateFlow,
+}
+
+/// Inner Thoughts (CHI 2025, arXiv:2501.00383) 带时间衰减的待发想法动机评估。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InnerThoughtCandidate {
+    pub topic_tag: String,
+    pub relevance: f64,
+    pub info_gap: f64,
+    pub expected_impact: f64,
+    pub urgency: f64,
+    pub created_at_ms: i64,
+    pub half_life_ms: i64,
+}
+
+impl InnerThoughtCandidate {
+    /// 计算时刻 `now_ms` 下的动态动机分；若已被群友抢答或已过期立即清零，替代固定防抖。
+    pub fn motivation_at(&self, now_ms: i64, answered_by_peer: bool) -> f64 {
+        if answered_by_peer {
+            return 0.0;
+        }
+        let elapsed = (now_ms - self.created_at_ms).max(0) as f64;
+        let hl = self.half_life_ms.max(2_000) as f64;
+        let decay = (-elapsed * std::f64::consts::LN_2 / hl).exp();
+        let base = 0.35 * self.relevance.clamp(0.0, 1.0)
+            + 0.25 * self.info_gap.clamp(0.0, 1.0)
+            + 0.20 * self.expected_impact.clamp(0.0, 1.0)
+            + 0.20 * self.urgency.clamp(0.0, 1.0);
+        (base * decay).clamp(0.0, 1.0)
+    }
+}
+
 /// 多人群聊空气快照：同时供 Layer 1（社交特征 + INTACT-JEPA）与 Layer 2（极简情境卡）使用。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CrowdAtmosphere {
@@ -300,6 +345,15 @@ pub struct CrowdAtmosphere {
     pub latest_question_already_answered: bool,
     pub self_recently_ignored: bool,
     pub open_invitation_for_self: bool,
+    /// Speak-or-Stay-Silent 4 类空气指向标签（识别第三人称提及）
+    #[serde(default)]
+    pub address_class: CrowdAddressClass,
+    /// Time-to-Talk (arXiv:2506.05309): 自己近期在群里的发言份额
+    #[serde(default)]
+    pub self_speaking_share: f64,
+    /// 发言份额超过公平阈值 `1.15 / (活跃人数 + 1)` 时自动节流降温
+    #[serde(default)]
+    pub speaking_share_throttled: bool,
     pub latest_thread_id: Option<usize>,
     pub focus_thread_summary: String,
     pub threads: Vec<ActiveThread>,
@@ -315,6 +369,9 @@ impl Default for CrowdAtmosphere {
             latest_question_already_answered: false,
             self_recently_ignored: false,
             open_invitation_for_self: false,
+            address_class: CrowdAddressClass::OpenFloor,
+            self_speaking_share: 0.0,
+            speaking_share_throttled: false,
             latest_thread_id: None,
             focus_thread_summary: "当前群内安静".into(),
             threads: Vec::new(),
@@ -440,7 +497,39 @@ impl SocialCrowdAnalyzer {
         // 检查芸汐最近一次发言后是否被群友无视/冷落（连续 >= 2 条其他人的消息都未接她的线程或未提她）
         let self_recently_ignored = detect_self_recently_ignored(&recent, &threads);
 
-        // 检查是否出现“自然接话窗口”：非双人互聊、没被冷落、问题未被抢答，且最新消息含兴趣线索或开放未答问题
+        // Time-to-Talk (arXiv:2506.05309): 统计近期发言份额，超过 1.15 / (活跃人数+1) 自动节流防刷屏
+        let self_msg_count = recent.iter().filter(|m| m.is_self).count();
+        let self_speaking_share = if recent.is_empty() {
+            0.0
+        } else {
+            self_msg_count as f64 / recent.len() as f64
+        };
+        let fair_share = 1.15 / ((unique_speakers.len() + 1) as f64);
+        let speaking_share_throttled =
+            unique_speakers.len() >= 3 && self_msg_count >= 2 && self_speaking_share > fair_share;
+
+        // Speak-or-Stay-Silent (arXiv:2603.11409) 四分类：识别「第三人称提及」vs「真正直呼」
+        let address_class = if let Some(last) = recent.last() {
+            if last.is_self {
+                CrowdAddressClass::PeerPrivateFlow
+            } else if last.quoted_self {
+                CrowdAddressClass::DirectToSelf
+            } else if last.mentioned_self {
+                if looks_like_third_party_mention(&last.text) {
+                    CrowdAddressClass::ThirdPartyMention
+                } else {
+                    CrowdAddressClass::DirectToSelf
+                }
+            } else if dyadic_crosstalk || latest_question_already_answered {
+                CrowdAddressClass::PeerPrivateFlow
+            } else {
+                CrowdAddressClass::OpenFloor
+            }
+        } else {
+            CrowdAddressClass::OpenFloor
+        };
+
+        // 检查是否出现“自然接话窗口”：非双人互聊、没被冷落、非第三人称提及、未超发言份额
         let open_invitation_for_self = latest_thread_idx.is_some_and(|idx| {
             let th = &threads[idx];
             let Some(last) = th.messages.last() else {
@@ -450,6 +539,8 @@ impl SocialCrowdAnalyzer {
                 || dyadic_crosstalk
                 || latest_question_already_answered
                 || self_recently_ignored
+                || speaking_share_throttled
+                || address_class == CrowdAddressClass::ThirdPartyMention
             {
                 return false;
             }
@@ -459,7 +550,7 @@ impl SocialCrowdAnalyzer {
                 .any(|c| !c.is_empty() && lower.contains(&c.to_lowercase()));
             let open_unanswered_q =
                 th.has_question && !th.answered_by_peer && th.messages.len() <= 2;
-            cue_hit || open_unanswered_q || last.mentioned_self || last.quoted_self
+            cue_hit || open_unanswered_q || address_class == CrowdAddressClass::DirectToSelf
         });
 
         let active_threads: Vec<ActiveThread> = threads
@@ -500,11 +591,33 @@ impl SocialCrowdAnalyzer {
             latest_question_already_answered,
             self_recently_ignored,
             open_invitation_for_self,
+            address_class,
+            self_speaking_share,
+            speaking_share_throttled,
             latest_thread_id: latest_thread_idx.map(|i| i + 1),
             focus_thread_summary,
             threads: active_threads,
         }
     }
+}
+
+/// 判定包含自己名字的群聊消息是否属于“第三人称转述/顺带提及”（而非直呼自己接话）：
+/// 如 “我刚问过芸汐她说…”、“芸汐之前查过这个”、“刚才让芸汐看了下” 且未以呼格开头/不带对她发问。
+fn looks_like_third_party_mention(text: &str) -> bool {
+    let t = text.trim();
+    if t.starts_with('@') || t.starts_with("芸汐") && (t.contains('?') || t.contains('？') || t.contains('帮') || t.contains('，') || t.contains(',')) {
+        return false;
+    }
+    let past_or_narrative = t.contains("刚才")
+        || t.contains("之前")
+        || t.contains("上次")
+        || t.contains("说过")
+        || t.contains("查过")
+        || t.contains("问过")
+        || t.contains("told")
+        || t.contains("asked");
+    let no_direct_question = !t.contains('?') && !t.contains('？');
+    past_or_narrative && no_direct_question
 }
 
 fn find_best_thread(

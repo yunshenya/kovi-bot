@@ -191,6 +191,11 @@ pub fn run_human_likeness_benchmark() -> BenchmarkReport {
         s53_neural_prosody_and_naturalness_control_without_prompt_rules(),
         s54_dpo_preference_distillation_and_sleep_evolution(),
         s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair(),
+        s56_conformal_aci_and_epistemic_ensemble_escalation(),
+        s57_fsrs_mem0_merge_and_titans_momentum_memory(),
+        s58_homeostatic_learning_progress_and_expectile_dopamine(),
+        s59_third_party_mention_speaking_share_and_inner_thoughts(),
+        s60_meena_specificity_anti_empty_shortcut_and_kto_export(),
     ];
     let total = scenarios.len();
     let passed = scenarios.iter().filter(|s| s.passed).count();
@@ -4192,6 +4197,227 @@ fn s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair() -> Scenari
     }
 }
 
+fn s56_conformal_aci_and_epistemic_ensemble_escalation() -> ScenarioResult {
+    use super::conformal::{AdaptiveConformalCalibrator, EpistemicPredictorEnsemble};
+
+    let mut cal = AdaptiveConformalCalibrator::new(0.10, 0.05);
+    let sharp = cal.predict_set(&[0.94, 0.02, 0.02, 0.02]);
+    let ambig = cal.predict_set(&[0.34, 0.31, 0.22, 0.13]);
+    let a0 = cal.current_alpha_t;
+    for _ in 0..6 {
+        cal.observe_ground_truth(&[0.88, 0.04, 0.04, 0.04], 3);
+    }
+    let a1 = cal.current_alpha_t;
+
+    let mut ens = EpistemicPredictorEnsemble::new(99);
+    let seen = [0.4_f64; 16];
+    let ood = [-2.2, 2.1, -1.9, 2.4, -2.0, 1.8, -1.6, 2.3, -1.8, 1.7, -2.1, 2.0, -1.9, 2.2, -2.0, 1.9];
+    for step in 0..80 {
+        let noise = if step % 2 == 0 { 0.25 } else { -0.25 };
+        ens.observe_transition(&seen, &[0.3 + noise; 16], 0.12);
+    }
+    let (dis_seen, _) = ens.epistemic_disagreement(&seen);
+    let (dis_ood, _) = ens.epistemic_disagreement(&ood);
+    let ok = !sharp.should_escalate
+        && ambig.should_escalate
+        && a1 < a0
+        && dis_ood > dis_seen * 3.0;
+    ScenarioResult {
+        id: "S56".into(),
+        title: "共形预测集与ACI自适应漂移校准及集成分歧区分认知与偶然不确定性".into(),
+        passed: ok,
+        detail: format!(
+            "sharp_set={}, ambig_set={}, alpha={:.3}->{:.3}, dis_seen={:.4}, dis_ood={:.4}",
+            sharp.set_size, ambig.set_size, a0, a1, dis_seen, dis_ood
+        ),
+    }
+}
+
+fn s57_fsrs_mem0_merge_and_titans_momentum_memory() -> ScenarioResult {
+    use super::hopfield_memory::{HopfieldMemoryNet, fsrs_retrievability};
+
+    let mut mem = HopfieldMemoryNet::new(77);
+    let ctx = [0.2_f32; 16];
+    mem.store_memory(
+        "note_a",
+        "上次服务器磁盘占满92%是workshop编译目录引起的",
+        &ctx,
+        0.9,
+        DAYTIME_MS,
+    );
+    // Mem0 合并式写入：高度相似记忆不再重复占槽
+    mem.store_memory(
+        "note_b_dup",
+        "上次服务器磁盘占满92%是workshop编译目录引起的，已清理释放35G",
+        &ctx,
+        0.8,
+        DAYTIME_MS + 60_000,
+    );
+    let merged_ok = mem.traces.len() == 1 && mem.merged_writes >= 1;
+    let s_before = mem.traces[0].stability_hours;
+    let r_24h = fsrs_retrievability(&mem.traces[0], DAYTIME_MS + 24 * 3_600_000);
+    let _ = mem.recall(&ctx, "服务器磁盘占满92%是怎么回事", DAYTIME_MS + 24 * 3_600_000, 1);
+    let s_after = mem.traces[0].stability_hours;
+    let ok = merged_ok && r_24h > 0.50 && r_24h < 1.0 && s_after > s_before && mem.surprise_momentum > 0.3;
+    ScenarioResult {
+        id: "S57".into(),
+        title: "海马体FSRS幂律遗忘曲线与Mem0语义合并写入及Titans动量惊讶巩固".into(),
+        passed: ok,
+        detail: format!(
+            "traces={}, merged={}, r_24h={:.3}, stability={:.1}h->{:.1}h, mom={:.2}",
+            mem.traces.len(),
+            mem.merged_writes,
+            r_24h,
+            s_before,
+            s_after,
+            mem.surprise_momentum
+        ),
+    }
+}
+
+fn s58_homeostatic_learning_progress_and_expectile_dopamine() -> ScenarioResult {
+    use super::dopamine_critic::DopamineCriticNet;
+
+    let mut critic = DopamineCriticNet::new(88);
+    let z = [0.3_f32; 16];
+    // 先遭遇新环境高意外度（1.2），再随着学习误差收敛到 0.20 → 产生显著正学习进步（slow EMA > fast EMA）
+    for i in 0..10 {
+        critic.observe_reward_and_step(&z, &z, 0.30, 1.20, true, DAYTIME_MS + i * 1_000);
+    }
+    for i in 0..8 {
+        let s = (1.0 - 0.11 * (i as f64)).max(0.15);
+        critic.observe_reward_and_step(&z, &z, 0.65, s, true, DAYTIME_MS + (10 + i) * 1_000);
+    }
+    let eval_lp = critic.evaluate_state(&z, 0.45, true);
+    let ok = eval_lp.learning_progress > 0.03
+        && eval_lp.value_spread > 0.0
+        && critic.expectile_values[4] >= critic.expectile_values[0];
+    ScenarioResult {
+        id: "S58".into(),
+        title: "多巴胺内稳态奖励、学习进步好奇心与5-Expectile分布式价值分布".into(),
+        passed: ok,
+        detail: format!(
+            "lp={:.3}, spread={:.3}, exp=[{:.2}..{:.2}], curiosity={:.2}",
+            eval_lp.learning_progress,
+            eval_lp.value_spread,
+            critic.expectile_values[0],
+            critic.expectile_values[4],
+            eval_lp.curiosity_drive
+        ),
+    }
+}
+
+fn s59_third_party_mention_speaking_share_and_inner_thoughts() -> ScenarioResult {
+    use super::social_crowd::{
+        CrowdAddressClass, CrowdMessage, InnerThoughtCandidate, SocialCrowdAnalyzer,
+    };
+
+    // 1) 第三人称提及不应触发接话窗口
+    let msgs_tp = vec![
+        CrowdMessage {
+            seq: 1,
+            speaker_id: "u1".into(),
+            speaker_name: "老王".into(),
+            text: "我刚才问过芸汐，她说服务器磁盘还挺稳的".into(),
+            mentioned_self: true,
+            quoted_self: false,
+            is_self: false,
+            at_ms: DAYTIME_MS,
+        },
+    ];
+    let atmo_tp = SocialCrowdAnalyzer::analyze(&msgs_tp, DAYTIME_MS + 1_000, &[]);
+
+    // 2) 发言份额过高触发 Time-to-Talk 节流
+    let msgs_share = vec![
+        CrowdMessage { seq: 1, speaker_id: "u1".into(), speaker_name: "甲".into(), text: "今天天气不错".into(), mentioned_self: false, quoted_self: false, is_self: false, at_ms: DAYTIME_MS },
+        CrowdMessage { seq: 2, speaker_id: "self".into(), speaker_name: "芸汐".into(), text: "是呀".into(), mentioned_self: false, quoted_self: false, is_self: true, at_ms: DAYTIME_MS + 2_000 },
+        CrowdMessage { seq: 3, speaker_id: "u2".into(), speaker_name: "乙".into(), text: "周末去哪玩".into(), mentioned_self: false, quoted_self: false, is_self: false, at_ms: DAYTIME_MS + 4_000 },
+        CrowdMessage { seq: 4, speaker_id: "self".into(), speaker_name: "芸汐".into(), text: "我也想去".into(), mentioned_self: false, quoted_self: false, is_self: true, at_ms: DAYTIME_MS + 6_000 },
+        CrowdMessage { seq: 5, speaker_id: "u3".into(), speaker_name: "丙".into(), text: "吃火锅去吧".into(), mentioned_self: false, quoted_self: false, is_self: false, at_ms: DAYTIME_MS + 8_000 },
+    ];
+    let atmo_share = SocialCrowdAnalyzer::analyze(&msgs_share, DAYTIME_MS + 10_000, &[]);
+
+    // 3) Inner Thoughts 动机衰减 & 被抢答清零
+    let thought = InnerThoughtCandidate {
+        topic_tag: "rust".into(),
+        relevance: 0.9,
+        info_gap: 0.8,
+        expected_impact: 0.7,
+        urgency: 0.6,
+        created_at_ms: DAYTIME_MS,
+        half_life_ms: 10_000,
+    };
+    let m0 = thought.motivation_at(DAYTIME_MS, false);
+    let m10 = thought.motivation_at(DAYTIME_MS + 10_000, false);
+    let m_ans = thought.motivation_at(DAYTIME_MS + 2_000, true);
+
+    let ok = atmo_tp.address_class == CrowdAddressClass::ThirdPartyMention
+        && !atmo_tp.open_invitation_for_self
+        && atmo_share.speaking_share_throttled
+        && m0 > 0.70
+        && (m10 - m0 * 0.5).abs() < 0.05
+        && m_ans == 0.0;
+    ScenarioResult {
+        id: "S59".into(),
+        title: "读空气四分类识别第三人称提及、Time-to-Talk发言份额节流与InnerThoughts动机衰减".into(),
+        passed: ok,
+        detail: format!(
+            "addr={:?}, throttled={} (share={:.2}), mot={:.2}->{:.2}/ans={:.2}",
+            atmo_tp.address_class,
+            atmo_share.speaking_share_throttled,
+            atmo_share.self_speaking_share,
+            m0,
+            m10,
+            m_ans
+        ),
+    }
+}
+
+fn s60_meena_specificity_anti_empty_shortcut_and_kto_export() -> ScenarioResult {
+    use super::neural_expression::{NeuralNaturalnessCritic, PreferenceDistillBuffer};
+
+    let critic = NeuralNaturalnessCritic::default();
+    let empty_shortcut = critic.score_text("已经查完了，两件事都办好了 👇");
+    let concrete_human = critic.score_text("刚查了，CPU 5.4%，磁盘剩 35G，kovi-bot 稳稳跑着");
+
+    let mut buf = PreferenceDistillBuffer::default();
+    buf.record_kto(
+        "帮我查下服务器和笔记".into(),
+        "刚查了，CPU 5.4%，磁盘剩 35G".into(),
+        true,
+        1.0,
+        "test",
+        DAYTIME_MS,
+    );
+    buf.record_kto(
+        "帮我查下服务器和笔记".into(),
+        "已经查完了，两件事都办好了 👇".into(),
+        false,
+        1.5,
+        "test_shortcut",
+        DAYTIME_MS + 1_000,
+    );
+    let kto_jsonl = buf.export_kto_jsonl();
+    let lines: Vec<&str> = kto_jsonl.lines().collect();
+
+    let ok = empty_shortcut < 0.45
+        && concrete_human > 0.75
+        && lines.len() == 2
+        && kto_jsonl.contains("\"label\":true")
+        && kto_jsonl.contains("\"label\":false");
+    ScenarioResult {
+        id: "S60".into(),
+        title: "Meena SSA具体性维度拦截空话悬空高分捷径并导出TRL标准KTO样本".into(),
+        passed: ok,
+        detail: format!(
+            "empty_shortcut={:.3}, concrete={:.3}, kto_lines={}",
+            empty_shortcut,
+            concrete_human,
+            lines.len()
+        ),
+    }
+}
+
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let mut pinned = Box::pin(fut);
     let waker = Waker::noop();
@@ -4207,12 +4433,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fifty_five_human_likeness_and_hard_constraint_scenarios_pass() {
+    fn all_sixty_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
             assert!(s.passed, "{} ({}) failed: {}", s.id, s.title, s.detail);
         }
-        assert_eq!(report.total, 55);
+        assert_eq!(report.total, 60);
         assert_eq!(report.failed, 0);
     }
 
@@ -4447,6 +4673,36 @@ mod tests {
     #[test]
     fn regression_s55_expression_gate_markdown_denoise_and_dpo_pair() {
         let s = s55_expression_gate_denoises_markdown_template_and_logs_dpo_pair();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s56_conformal_aci_and_epistemic_ensemble() {
+        let s = s56_conformal_aci_and_epistemic_ensemble_escalation();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s57_fsrs_mem0_and_titans_memory() {
+        let s = s57_fsrs_mem0_merge_and_titans_momentum_memory();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s58_homeostatic_learning_progress_and_expectile() {
+        let s = s58_homeostatic_learning_progress_and_expectile_dopamine();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s59_third_party_mention_and_speaking_share() {
+        let s = s59_third_party_mention_speaking_share_and_inner_thoughts();
+        assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn regression_s60_meena_specificity_and_kto_export() {
+        let s = s60_meena_specificity_anti_empty_shortcut_and_kto_export();
         assert!(s.passed, "{}", s.detail);
     }
 }

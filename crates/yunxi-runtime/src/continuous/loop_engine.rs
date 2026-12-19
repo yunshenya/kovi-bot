@@ -852,7 +852,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                                 }
                                 2
                             }
-                            EscalationReason::Rule2HabitInvalidated { .. } => {
+                            EscalationReason::Rule2HabitInvalidated { .. }
+                            | EscalationReason::Rule2ConformalOrEpistemic { .. } => {
                                 self.metrics.rule2_escalations += 1;
                                 2
                             }

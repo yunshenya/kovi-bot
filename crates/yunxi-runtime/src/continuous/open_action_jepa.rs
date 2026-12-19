@@ -263,6 +263,121 @@ impl OpenActionJepaModel {
         intent_forward(&self.weights, z_t, z_target).pred_action
     }
 
+    /// DINO-WM (2411.04983): 在线适应新动作动力学时冻结编码器 `E_psi`，仅微调前向预测器与连续动作意图头，
+    /// 保证惊讶度基准尺度完全不漂移。
+    pub fn adapt_predictor_frozen_encoder(
+        &self,
+        transitions: &[OpenActionTransition],
+        epochs: usize,
+        lr: f64,
+    ) -> Option<(Self, f64, f64)> {
+        if transitions.len() < 4 {
+            return None;
+        }
+        let mut w = self.weights.clone();
+        let pairs: Vec<([f64; JEPA_LATENT_DIM], [f64; ACTION_EMBED_DIM], [f64; JEPA_LATENT_DIM])> =
+            transitions
+                .iter()
+                .filter_map(|t| {
+                    let zt = self.encode(&t.obs_t)?;
+                    let zn = self.encode(&t.obs_next)?;
+                    let mut a = [0.0; ACTION_EMBED_DIM];
+                    for (dst, &src) in a.iter_mut().zip(&t.action_embed) {
+                        *dst = f64::from(src).clamp(0.0, 1.0);
+                    }
+                    Some((zt, a, zn))
+                })
+                .collect();
+        if pairs.len() < 4 {
+            return None;
+        }
+        let eval_mse = |ww: &OpenActionJepaWeights| -> f64 {
+            let sum: f64 = pairs
+                .iter()
+                .map(|(zt, a, zn)| mse_16(&predict_forward(ww, zt, a).z_pred, zn))
+                .sum();
+            sum / (pairs.len() as f64)
+        };
+        let mse_before = eval_mse(&w);
+        let mut opts = [
+            Adam::zeros(w.p_w1.len()),
+            Adam::zeros(w.p_b1.len()),
+            Adam::zeros(w.p_w2.len()),
+            Adam::zeros(w.p_b2.len()),
+            Adam::zeros(w.i_w1.len()),
+            Adam::zeros(w.i_b1.len()),
+            Adam::zeros(w.i_w2.len()),
+            Adam::zeros(w.i_b2.len()),
+        ];
+        let inv_n = 1.0 / (pairs.len() as f64);
+        let scale_pred = inv_n * (2.0 / (JEPA_LATENT_DIM as f64));
+        let scale_inv = 0.6 * inv_n * (2.0 / (ACTION_EMBED_DIM as f64));
+        for step in 1..=epochs.max(1) {
+            let mut g = OpenJepaGrads::zeros();
+            for (z_t, act, z_next) in &pairs {
+                let pc = predict_forward(&w, z_t, act);
+                let mut d_z_pred = [0.0; JEPA_LATENT_DIM];
+                for i in 0..JEPA_LATENT_DIM {
+                    d_z_pred[i] = scale_pred * (pc.z_pred[i] - z_next[i]);
+                    g.p_b2[i] += d_z_pred[i];
+                }
+                let mut d_p_act = [0.0; JEPA_PRED_HIDDEN];
+                for (i, &dz) in d_z_pred.iter().enumerate() {
+                    let row = i * JEPA_PRED_HIDDEN;
+                    for (j, da) in d_p_act.iter_mut().enumerate() {
+                        g.p_w2[row + j] += dz * pc.act1[j];
+                        *da += dz * w.p_w2[row + j];
+                    }
+                }
+                for (j, &da) in d_p_act.iter().enumerate() {
+                    let dp = da * dsilu(pc.pre1[j]);
+                    g.p_b1[j] += dp;
+                    let row = j * OPEN_PRED_IN;
+                    for (k, &iv) in pc.inp.iter().enumerate() {
+                        g.p_w1[row + k] += dp * iv;
+                    }
+                }
+                let ic = intent_forward(&w, z_t, z_next);
+                let mut d_raw = [0.0; ACTION_EMBED_DIM];
+                for k in 0..ACTION_EMBED_DIM {
+                    let p = ic.pred_action[k];
+                    let dr = scale_inv * (p - act[k]) * p * (1.0 - p);
+                    d_raw[k] = dr;
+                    g.i_b2[k] += dr;
+                }
+                let mut d_i_act = [0.0; JEPA_INTENT_HIDDEN];
+                for (k, &dr) in d_raw.iter().enumerate() {
+                    let row = k * JEPA_INTENT_HIDDEN;
+                    for (j, da) in d_i_act.iter_mut().enumerate() {
+                        g.i_w2[row + j] += dr * ic.act1[j];
+                        *da += dr * w.i_w2[row + j];
+                    }
+                }
+                for (j, &da) in d_i_act.iter().enumerate() {
+                    let dp = da * dsilu(ic.pre1[j]);
+                    g.i_b1[j] += dp;
+                    let row = j * JEPA_INTENT_IN;
+                    for (k, &iv) in ic.inp.iter().enumerate() {
+                        g.i_w1[row + k] += dp * iv;
+                    }
+                }
+            }
+            opts[0].step(&mut w.p_w1, &g.p_w1, lr, 1e-4, step);
+            opts[1].step(&mut w.p_b1, &g.p_b1, lr, 0.0, step);
+            opts[2].step(&mut w.p_w2, &g.p_w2, lr, 1e-4, step);
+            opts[3].step(&mut w.p_b2, &g.p_b2, lr, 0.0, step);
+            opts[4].step(&mut w.i_w1, &g.i_w1, lr, 1e-4, step);
+            opts[5].step(&mut w.i_b1, &g.i_b1, lr, 0.0, step);
+            opts[6].step(&mut w.i_w2, &g.i_w2, lr, 1e-4, step);
+            opts[7].step(&mut w.i_b2, &g.i_b2, lr, 0.0, step);
+        }
+        let mse_after = eval_mse(&w);
+        w.model_version = w.model_version.saturating_add(1);
+        w.seal_checksum();
+        let adapted = Self::from_weights(w).ok()?;
+        Some((adapted, mse_before, mse_after))
+    }
+
     /// 对当前身体动态注册的**任意数量开放动作**（搜索、挥手、调灯、拍照、静观、说话……）统一打分排序：
     /// - 结合零搜索意图匹配（$\hat{\mathbf{e}}_a$ 与候选 $\mathbf{e}_a$ 的负欧氏距离/余弦相似度）；
     /// - 结合前向预测器 $P_\phi(z_t, \mathbf{e}_a)$ 相对“保持静止”的反事实目标净收益；
@@ -1012,11 +1127,8 @@ fn batch_loss_only(
         inv_loss += mse_8(&ic.pred_action, act);
         zs.push(ec.z);
     }
-    let (var_loss, cov_loss) = vicreg_loss(&zs);
-    cfg.lambda_pred * (pred_loss / b)
-        + cfg.lambda_inv * (inv_loss / b)
-        + cfg.lambda_var * var_loss
-        + cfg.lambda_cov * cov_loss
+    let sigreg = super::jepa::sigreg_isotropic_loss(&zs, cfg.lambda_var);
+    cfg.lambda_pred * (pred_loss / b) + cfg.lambda_inv * (inv_loss / b) + sigreg
 }
 
 fn batch_backward(
@@ -1110,7 +1222,7 @@ fn batch_backward(
     }
 
     let zs: Vec<[f64; JEPA_LATENT_DIM]> = enc_caches.iter().map(|c| c.z).collect();
-    add_vicreg_grads(&zs, cfg.lambda_var, cfg.lambda_cov, &mut d_z_batch);
+    super::jepa::add_sigreg_grads(&zs, cfg.lambda_var, &mut d_z_batch);
 
     for (ec, dz) in enc_caches.iter().zip(&d_z_batch) {
         let d_raw = layer_norm_16_backward(
@@ -1137,107 +1249,6 @@ fn batch_backward(
             for (k, &xv) in ec.x.iter().enumerate() {
                 g.e_w1[row + k] += dp * xv;
             }
-        }
-    }
-}
-
-#[cfg(test)]
-fn vicreg_loss(zs: &[[f64; JEPA_LATENT_DIM]]) -> (f64, f64) {
-    let n = zs.len();
-    if n < 2 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
-    let inv_nm1 = 1.0 / ((n - 1) as f64);
-    let mut mean = [0.0f64; JEPA_LATENT_DIM];
-    for z in zs {
-        for (m, &v) in mean.iter_mut().zip(z) {
-            *m += v;
-        }
-    }
-    for m in &mut mean {
-        *m /= nf;
-    }
-    let mut var_loss = 0.0;
-    for j in 0..JEPA_LATENT_DIM {
-        let var: f64 = zs.iter().map(|z| (z[j] - mean[j]).powi(2)).sum::<f64>() * inv_nm1;
-        let std = (var + 1e-4).sqrt();
-        if std < 1.0 {
-            var_loss += 1.0 - std;
-        }
-    }
-    var_loss /= JEPA_LATENT_DIM as f64;
-    let mut cov_loss = 0.0;
-    for i in 0..JEPA_LATENT_DIM {
-        for j in 0..JEPA_LATENT_DIM {
-            if i != j {
-                let cov: f64 = zs
-                    .iter()
-                    .map(|z| (z[i] - mean[i]) * (z[j] - mean[j]))
-                    .sum::<f64>()
-                    * inv_nm1;
-                cov_loss += cov * cov;
-            }
-        }
-    }
-    cov_loss /= JEPA_LATENT_DIM as f64;
-    (var_loss, cov_loss)
-}
-
-fn add_vicreg_grads(
-    zs: &[[f64; JEPA_LATENT_DIM]],
-    lambda_var: f64,
-    lambda_cov: f64,
-    d_z: &mut [[f64; JEPA_LATENT_DIM]],
-) {
-    let n = zs.len();
-    if n < 2 {
-        return;
-    }
-    let nf = n as f64;
-    let inv_nm1 = 1.0 / ((n - 1) as f64);
-    let inv_d = 1.0 / (JEPA_LATENT_DIM as f64);
-    let mut mean = [0.0f64; JEPA_LATENT_DIM];
-    for z in zs {
-        for (m, &v) in mean.iter_mut().zip(z) {
-            *m += v;
-        }
-    }
-    for m in &mut mean {
-        *m /= nf;
-    }
-    for j in 0..JEPA_LATENT_DIM {
-        let var: f64 = zs.iter().map(|z| (z[j] - mean[j]).powi(2)).sum::<f64>() * inv_nm1;
-        let std = (var + 1e-4).sqrt();
-        if std < 1.0 {
-            let coeff = -lambda_var * inv_d * inv_nm1 / std;
-            for (b, z) in zs.iter().enumerate() {
-                d_z[b][j] += coeff * (z[j] - mean[j]);
-            }
-        }
-    }
-    let mut cov = [[0.0f64; JEPA_LATENT_DIM]; JEPA_LATENT_DIM];
-    for (i, row) in cov.iter_mut().enumerate() {
-        for (j, cell) in row.iter_mut().enumerate() {
-            if i != j {
-                *cell = zs
-                    .iter()
-                    .map(|z| (z[i] - mean[i]) * (z[j] - mean[j]))
-                    .sum::<f64>()
-                    * inv_nm1;
-            }
-        }
-    }
-    let cov_coeff = lambda_cov * inv_d * 4.0 * inv_nm1;
-    for (b, z) in zs.iter().enumerate() {
-        for i in 0..JEPA_LATENT_DIM {
-            let mut acc = 0.0;
-            for j in 0..JEPA_LATENT_DIM {
-                if i != j {
-                    acc += cov[i][j] * (z[j] - mean[j]);
-                }
-            }
-            d_z[b][i] += cov_coeff * acc;
         }
     }
 }

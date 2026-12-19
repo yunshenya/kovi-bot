@@ -9,6 +9,7 @@
 //! - 跨重启状态快照与只读影子对拍器。
 
 pub mod action;
+pub mod conformal;
 pub mod dopamine_critic;
 pub mod habit;
 pub mod habit_net;
@@ -17,11 +18,13 @@ pub mod jepa;
 pub mod loop_engine;
 pub mod neural_expression;
 pub mod neural_router;
+pub mod online_opt;
 pub mod open_action_jepa;
 pub mod open_world_brain;
 pub mod replay_suite;
 pub mod scheduler;
 pub mod self_state;
+pub mod semantic_embed;
 pub mod shadow;
 pub mod situation_card;
 pub mod sleep_consolidation;
@@ -33,6 +36,11 @@ pub use action::{
     ExternalAction, HardConstraintConfig, HardConstraintDispatcher, InMemoryCognitiveExecutor,
     InternalAction, ReactKind, ThoughtProposal,
 };
+pub use conformal::{
+    AdaptiveConformalCalibrator, ConformalPredictionSet, ConformalStatus,
+    DecisionPropensityRecord, ENSEMBLE_IN_DIM, ENSEMBLE_MEMBERS, ENSEMBLE_OUT_DIM,
+    ENSEMBLE_PARAM_COUNT, EpistemicPredictorEnsemble, OpeEvaluationReport, PropensityLogBuffer,
+};
 pub use dopamine_critic::{
     AFFECT_DIM, AffectiveVector, CRITIC_H1, CRITIC_H2, CRITIC_IN_DIM, CRITIC_PARAM_COUNT,
     DopamineCriticNet, DopamineCriticWeights, DopamineEvaluation, DopamineExperience,
@@ -43,10 +51,10 @@ pub use hopfield_memory::{
     MemoryRecallHit, MemoryTrace, combine_context_and_text, text_to_semantic_16,
 };
 pub use neural_expression::{
-    DpoPairRecord, EXPRESSION_TOTAL_PARAMS, ExpressionGateResult, NATURALNESS_IN_DIM,
-    NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic, NeuralProsodyNet, PROSODY_IN_DIM,
-    PROSODY_PARAM_COUNT, PreferenceDistillBuffer, PreferenceTraceRecord, ProsodyControl,
-    extract_expression_features, strip_markdown_scaffolding,
+    DpoPairRecord, EXPRESSION_TOTAL_PARAMS, ExpressionGateResult, KtoSampleRecord,
+    NATURALNESS_IN_DIM, NATURALNESS_PARAM_COUNT, NeuralNaturalnessCritic, NeuralProsodyNet,
+    PROSODY_IN_DIM, PROSODY_PARAM_COUNT, PreferenceDistillBuffer, PreferenceTraceRecord,
+    ProsodyControl, extract_expression_features, strip_markdown_scaffolding,
 };
 pub use neural_router::{
     ActorAttentionWeight, BI_ENCODER_PARAM_COUNT, BiEncoderDistillSample, BiEncoderRouterWeights,
@@ -55,6 +63,10 @@ pub use neural_router::{
     SET_ATTN_PARAM_COUNT, SET_D_MODEL, SIGNAL_FEAT_DIM, SetAttentionEncoder, SetAttentionOutput,
     SetAttentionWeights, ToolRouteClass, ToolRoutePrediction, ToolRouterWeights,
     bootstrap_router_dataset,
+};
+pub use online_opt::{
+    NeuronPlasticityTracker, PromotionTestResult, RedoStats, ScheduleFreeAdamW, greedy_model_soup,
+    statistical_promotion_test,
 };
 pub use sleep_consolidation::{
     ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
@@ -66,7 +78,8 @@ pub use habit::{
     HABIT_ACTION_COUNT, HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats,
     HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, MAX_TURN_SEQ, ProceduralCacheConfig,
     ProceduralEntry, ProceduralKind, ProceduralMemoryCache, SelfDistillationBuffer,
-    SelfDistillationSample, SpaceTrustRecord, TURN_TOKEN_DIM, arbitrate, arbitrate_with_trust,
+    SelfDistillationSample, SpaceTrustRecord, TURN_TOKEN_DIM, arbitrate, arbitrate_with_conformal,
+    arbitrate_with_trust,
 };
 pub use habit_net::{
     D_FF, D_HEAD, D_MODEL, EvalMetrics, HABIT_NET_PARAM_COUNT, HABIT_NET_SCHEMA_VERSION,
@@ -79,10 +92,10 @@ pub use jepa::{
     IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
     IntactJepaTrainer, IntactJepaWeights, JEPA_ENC_HIDDEN, JEPA_INTENT_HIDDEN, JEPA_INTENT_IN,
     JEPA_LATENT_DIM, JEPA_PARAM_COUNT, JEPA_PRED_HIDDEN, JEPA_PRED_IN, JEPA_SCHEMA_VERSION,
-    JepaError, SocialCounterfactual, WorldTransition, generate_jarvis_world_transitions,
-    generate_social_crowd_transitions, jarvis_anomaly_spike_obs, jarvis_healthy_goal_obs,
-    run_intact_jepa_benchmark, social_awkward_risk_obs, social_warm_goal_obs,
-    train_social_crowd_jepa,
+    JepaError, SocialCounterfactual, WorldTransition, add_sigreg_grads,
+    generate_jarvis_world_transitions, generate_social_crowd_transitions,
+    jarvis_anomaly_spike_obs, jarvis_healthy_goal_obs, run_intact_jepa_benchmark,
+    sigreg_isotropic_loss, social_awkward_risk_obs, social_warm_goal_obs, train_social_crowd_jepa,
 };
 pub use loop_engine::{
     AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
@@ -107,11 +120,18 @@ pub use scheduler::{
 pub use self_state::{
     AttentionFocus, EpisodeItem, GlobalSelfState, MoodInertia, MoodKind, SelfEvent, WorkingNote,
 };
+pub use semantic_embed::{
+    EmbedDtype, SemanticEmbedError, SemanticEngineStatus, StaticModelEmbedder,
+    bm25_like_bigram_overlap, cosine_slice, countsketch_16, encode_semantic_16, global_embedder,
+    hybrid_semantic_similarity, install_global_embedder, semantic_engine_status,
+    try_load_global_embedder,
+};
 pub use shadow::{ShadowComparisonReport, ShadowRunner, run_default_shadow_comparison};
 pub use situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};
 pub use snapshot::{AgentSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError};
 pub use social_crowd::{
-    ATMO_HEAD_PARAM_COUNT, ActiveThread, AtmosphereNeuralScores, CrowdAtmosphere, CrowdMessage,
-    NeuralAtmosphereHead, SocialCrowdAnalyzer, extract_text_structural_features,
-    is_low_value_filler_text, shared_atmosphere_head,
+    ATMO_HEAD_PARAM_COUNT, ActiveThread, AtmosphereNeuralScores, CrowdAddressClass,
+    CrowdAtmosphere, CrowdMessage, InnerThoughtCandidate, NeuralAtmosphereHead,
+    SocialCrowdAnalyzer, extract_text_structural_features, is_low_value_filler_text,
+    shared_atmosphere_head,
 };

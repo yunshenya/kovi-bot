@@ -22,8 +22,8 @@ import urllib.request
 from pathlib import Path
 
 
-def fetch_dpo_jsonl(base_url: str, token: str, out_path: Path) -> list[dict]:
-    url = base_url.rstrip("/") + "/api/jarvis/neural/export-dpo.jsonl"
+def fetch_jsonl(base_url: str, endpoint: str, token: str, out_path: Path) -> list[dict]:
+    url = base_url.rstrip("/") + endpoint
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read().decode("utf-8")
@@ -34,51 +34,45 @@ def fetch_dpo_jsonl(base_url: str, token: str, out_path: Path) -> list[dict]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train Yunxi LoRA+DPO adapter from live Jarvis DPO pairs")
+    parser = argparse.ArgumentParser(description="Train Yunxi LoRA + KTO/DPO adapter from live Jarvis data")
+    parser.add_argument("--method", choices=("kto", "dpo"), default="kto", help="偏好训练算法（推荐 kto，支持非成对与正负失衡样本）")
     parser.add_argument("--base-url", default="https://kovi.yunshen.life", help="Jarvis 服务地址")
     parser.add_argument("--token", default=os.environ.get("JARVIS_TOKEN", ""), help="Jarvis Bearer Token")
-    parser.add_argument("--dataset", default="./runtime/yunxi-dpo.jsonl", help="本地缓存的 DPO JSONL 路径")
-    parser.add_argument("--model", default="Qwen/Qwen2.5-3B-Instruct", help="开源基座模型 ID 或本地路径")
-    parser.add_argument("--output", default="./runtime/yunxi-lora-dpo", help="微调 LoRA 输出目录")
+    parser.add_argument("--dataset", default="./runtime/yunxi-pref.jsonl", help="本地缓存 JSONL 路径")
+    parser.add_argument("--model", default="Qwen/Qwen3-4B", help="开源基座模型 ID 或本地路径")
+    parser.add_argument("--output", default="./runtime/yunxi-lora-pref", help="微调 LoRA 输出目录")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=5e-5)
-    parser.add_argument("--dry-run", action="store_true", help="仅拉取并校验 DPO 数据集，不启动训练")
+    parser.add_argument("--dry-run", action="store_true", help="仅拉取并校验偏好数据集，不启动训练")
     args = parser.parse_args()
 
+    endpoint = "/api/jarvis/neural/export-kto.jsonl" if args.method == "kto" else "/api/jarvis/neural/export-dpo.jsonl"
     dataset_path = Path(args.dataset)
     if args.token:
-        rows = fetch_dpo_jsonl(args.base_url, args.token, dataset_path)
-        print(f"[yunxi-dpo] 已从 {args.base_url} 拉取 {len(rows)} 条标准 DPO 三元组 -> {dataset_path}")
+        rows = fetch_jsonl(args.base_url, endpoint, args.token, dataset_path)
+        print(f"[yunxi-{args.method}] 已从 {args.base_url}{endpoint} 拉取 {len(rows)} 条样本 -> {dataset_path}")
     elif dataset_path.exists():
         rows = [json.loads(l) for l in dataset_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-        print(f"[yunxi-dpo] 已读取本地数据集 {len(rows)} 条 -> {dataset_path}")
+        print(f"[yunxi-{args.method}] 已读取本地数据集 {len(rows)} 条 -> {dataset_path}")
     else:
         print("错误：请通过 --token 或环境变量 JARVIS_TOKEN 提供访问令牌，或提供本地 --dataset JSONL 文件。", file=sys.stderr)
         return 1
 
     if rows:
         sample = rows[-1]
-        print("[yunxi-dpo] 最新样本预览:")
-        print("  prompt  :", sample.get("prompt"))
-        print("  chosen  :", sample.get("chosen"))
-        print("  rejected:", sample.get("rejected"))
+        print(f"[yunxi-{args.method}] 最新样本预览:", json.dumps(sample, ensure_ascii=False))
 
     if args.dry_run:
         return 0
 
     if len(rows) < 4:
-        print(f"[yunxi-dpo] 当前仅有 {len(rows)} 条 DPO 三元组，建议至少积累 20+ 条后再启动 LoRA 微调。", file=sys.stderr)
+        print(f"[yunxi-{args.method}] 当前仅有 {len(rows)} 条样本，建议至少积累 20+ 条后再启动 LoRA 微调。", file=sys.stderr)
         return 2
 
     from datasets import Dataset
     from peft import LoraConfig
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from trl import DPOConfig, DPOTrainer
 
-    ds = Dataset.from_list([
-        {"prompt": r["prompt"], "chosen": r["chosen"], "rejected": r["rejected"]}
-        for r in rows
-    ])
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -92,27 +86,58 @@ def main() -> int:
         task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
     )
-    train_cfg = DPOConfig(
-        output_dir=args.output,
-        num_train_epochs=args.epochs,
-        per_device_train_batch_size=2,
-        gradient_accumulation_steps=4,
-        learning_rate=args.lr,
-        beta=0.1,
-        logging_steps=5,
-        save_strategy="epoch",
-        bf16=True,
-    )
-    trainer = DPOTrainer(
-        model=model,
-        args=train_cfg,
-        train_dataset=ds,
-        processing_class=tokenizer,
-        peft_config=peft_cfg,
-    )
+
+    if args.method == "kto":
+        from trl import KTOConfig, KTOTrainer
+        ds = Dataset.from_list([
+            {"prompt": r["prompt"], "completion": r["completion"], "label": bool(r["label"])}
+            for r in rows
+        ])
+        train_cfg = KTOConfig(
+            output_dir=args.output,
+            num_train_epochs=args.epochs,
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=4,
+            learning_rate=args.lr,
+            beta=0.1,
+            logging_steps=5,
+            save_strategy="epoch",
+            bf16=True,
+        )
+        trainer = KTOTrainer(
+            model=model,
+            args=train_cfg,
+            train_dataset=ds,
+            processing_class=tokenizer,
+            peft_config=peft_cfg,
+        )
+    else:
+        from trl import DPOConfig, DPOTrainer
+        ds = Dataset.from_list([
+            {"prompt": r["prompt"], "chosen": r["chosen"], "rejected": r["rejected"]}
+            for r in rows
+        ])
+        train_cfg = DPOConfig(
+            output_dir=args.output,
+            num_train_epochs=args.epochs,
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=4,
+            learning_rate=args.lr,
+            beta=0.1,
+            logging_steps=5,
+            save_strategy="epoch",
+            bf16=True,
+        )
+        trainer = DPOTrainer(
+            model=model,
+            args=train_cfg,
+            train_dataset=ds,
+            processing_class=tokenizer,
+            peft_config=peft_cfg,
+        )
     trainer.train()
     trainer.save_model(args.output)
-    print(f"[yunxi-dpo] LoRA + DPO 权重已保存至 {args.output}，可直接用 vLLM/Ollama 加载并通过 JARVIS_LLM_URL 接入！")
+    print(f"[yunxi-{args.method}] LoRA + {args.method.upper()} 权重已保存至 {args.output}！")
     return 0
 
 

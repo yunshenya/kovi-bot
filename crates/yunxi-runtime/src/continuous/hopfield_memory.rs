@@ -11,6 +11,7 @@
 //!   从真实“情境查询 → 实际有用的记忆/笔记”配对中更新编码与查询权重（带有限差分梯度核验），
 //!   让海马体在后台睡眠巩固期越用越准。
 
+use super::semantic_embed::{encode_semantic_16, hybrid_semantic_similarity};
 use serde::{Deserialize, Serialize};
 
 pub const HOPFIELD_IN_DIM: usize = 32;
@@ -114,7 +115,15 @@ impl HopfieldNetWeights {
     }
 }
 
-/// 单条海马体情景记忆痕（Memory Trace）。
+fn default_fsrs_stability() -> f64 {
+    24.0
+}
+
+fn default_fsrs_difficulty() -> f64 {
+    0.45
+}
+
+/// 单条海马体情景记忆痕（Memory Trace，含 FSRS-DSR 稳定性与难度参数）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryTrace {
     pub id: String,
@@ -127,6 +136,12 @@ pub struct MemoryTrace {
     pub created_at_ms: i64,
     pub last_recalled_ms: i64,
     pub recall_count: u32,
+    /// FSRS 记忆稳定性（小时，遗忘率降到 90% 的时间尺度）
+    #[serde(default = "default_fsrs_stability")]
+    pub stability_hours: f64,
+    /// FSRS 记忆难度 `[0.05, 0.95]`
+    #[serde(default = "default_fsrs_difficulty")]
+    pub difficulty: f64,
 }
 
 /// 单条联想召回命中结果。
@@ -158,13 +173,19 @@ pub struct AssociativeTrainingPair {
     pub negative_keys_32: Vec<[f32; HOPFIELD_IN_DIM]>,
 }
 
-/// 海马体联想记忆库 + Modern Hopfield 神经网络。
+/// 海马体联想记忆库 + Modern Hopfield 神经网络（融合 FSRS-DSR + Mem0 合并写入 + Titans 动量惊讶）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HopfieldMemoryNet {
     pub weights: HopfieldNetWeights,
     pub traces: Vec<MemoryTrace>,
     pub total_recalls: u64,
     pub total_consolidations: u64,
+    /// Titans (Google 2025): 动量惊讶状态，抑制单次偶发噪声触发高强度巩固
+    #[serde(default)]
+    pub surprise_momentum: f64,
+    /// Mem0: 写入前因高语义相似触发的原地合并次数
+    #[serde(default)]
+    pub merged_writes: u64,
 }
 
 impl Default for HopfieldMemoryNet {
@@ -180,6 +201,8 @@ impl HopfieldMemoryNet {
             traces: Vec::new(),
             total_recalls: 0,
             total_consolidations: 0,
+            surprise_momentum: 0.25,
+            merged_writes: 0,
         }
     }
 
@@ -263,14 +286,20 @@ impl HopfieldMemoryNet {
     ) -> String {
         let key_tag = key_tag.into();
         let text = text.into();
+        // Titans (Google 2025): 动量惊讶平滑单次瞬时噪声
+        self.surprise_momentum =
+            0.65 * self.surprise_momentum + 0.35 * surprise.clamp(0.0, 2.0);
+        let eff_surprise = 0.50 * surprise.clamp(0.0, 2.0) + 0.50 * self.surprise_momentum;
+
         let raw_32 = combine_context_and_text(context_16, &text);
         let k_f64 = self.encode_key(&raw_32);
         let mut stored_key_16 = [0.0_f32; HOPFIELD_LATENT];
         for (dst, &src) in stored_key_16.iter_mut().zip(k_f64.iter()) {
             *dst = src as f32;
         }
-        let strength = self.salience_gate(&raw_32, surprise);
+        let strength = self.salience_gate(&raw_32, eff_surprise);
 
+        // 1) 同 key_tag 原地更新并提升 FSRS 稳定性
         if let Some(existing) = self
             .traces
             .iter_mut()
@@ -280,13 +309,37 @@ impl HopfieldMemoryNet {
             existing.raw_32 = raw_32;
             existing.stored_key_16 = stored_key_16;
             existing.strength = (existing.strength.max(strength) + 0.08).clamp(0.1, 1.0);
-            existing.surprise_at_write = existing.surprise_at_write.max(surprise);
+            existing.surprise_at_write = existing.surprise_at_write.max(eff_surprise);
+            existing.stability_hours = (existing.stability_hours * 1.35).clamp(6.0, 4_320.0);
             existing.last_recalled_ms = now_ms;
             return existing.id.clone();
         }
 
+        // 2) Mem0 (2504.19413): 写入前语义去重合并，若已有高度同义记忆则原地更新节省 160 条容量
+        if let Some((best_idx, best_sim)) = self
+            .traces
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, hybrid_semantic_similarity(&text, &t.text).0))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            && best_sim >= 0.84
+        {
+            let existing = &mut self.traces[best_idx];
+            if text.chars().count() >= existing.text.chars().count() {
+                existing.text = text;
+            }
+            existing.raw_32 = raw_32;
+            existing.stored_key_16 = stored_key_16;
+            existing.strength = (existing.strength.max(strength) + 0.06).clamp(0.1, 1.0);
+            existing.stability_hours = (existing.stability_hours * 1.40).clamp(6.0, 4_320.0);
+            existing.difficulty = (existing.difficulty - 0.03).clamp(0.05, 0.95);
+            existing.last_recalled_ms = now_ms;
+            self.merged_writes = self.merged_writes.saturating_add(1);
+            return existing.id.clone();
+        }
+
         if self.traces.len() >= MAX_MEMORY_TRACES {
-            // 淘汰有效艾宾浩斯强度最低的记忆痕
+            // 淘汰 FSRS 留存率最低的记忆痕
             if let Some((weakest_idx, _)) = self
                 .traces
                 .iter()
@@ -301,6 +354,8 @@ impl HopfieldMemoryNet {
             }
         }
 
+        let init_stability = (12.0 + eff_surprise * 36.0 + strength * 18.0).clamp(8.0, 168.0);
+        let init_difficulty = (0.65 - 0.25 * strength).clamp(0.15, 0.85);
         let id = format!("hmem-{now_ms}-{}", self.traces.len() + 1);
         self.traces.push(MemoryTrace {
             id: id.clone(),
@@ -309,10 +364,12 @@ impl HopfieldMemoryNet {
             raw_32,
             stored_key_16,
             strength,
-            surprise_at_write: surprise,
+            surprise_at_write: eff_surprise,
             created_at_ms: now_ms,
             last_recalled_ms: now_ms,
             recall_count: 0,
+            stability_hours: init_stability,
+            difficulty: init_difficulty,
         });
         id
     }
@@ -348,13 +405,18 @@ impl HopfieldMemoryNet {
         let mut cosines = vec![0.0_f64; self.traces.len()];
         let mut lse = 0.0_f64;
 
-        // 2-step Modern Hopfield iterative update
+        // 2-step Modern Hopfield iterative update（已加载多语言静态词向量时叠加全维精确余弦相似度）
         for _step in 0..2 {
             let mut logits = Vec::with_capacity(self.traces.len());
             for (idx, trace) in self.traces.iter().enumerate() {
                 let cos = dot_f64_f32(&q, &trace.stored_key_16);
-                let lex = char_bigram_overlap(query_text, &trace.text);
-                cosines[idx] = (cos + 0.65 * lex).clamp(-1.0, 1.0);
+                let (hyb, has_static) = hybrid_semantic_similarity(query_text, &trace.text);
+                cosines[idx] = if has_static {
+                    (0.45 * cos + 0.55 * hyb).clamp(-1.0, 1.0)
+                } else {
+                    let lex = char_bigram_overlap(query_text, &trace.text);
+                    (cos + 0.65 * lex).clamp(-1.0, 1.0)
+                };
                 logits.push(beta * cosines[idx] + 0.25 * (strengths[idx] + 1e-4).ln());
             }
             let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -413,6 +475,13 @@ impl HopfieldMemoryNet {
         for idx in ranked.into_iter().take(top_k) {
             let trace = &mut self.traces[idx];
             if probs[idx] >= 0.08 || cosines[idx] >= 0.20 {
+                // FSRS-DSR (Ye et al., KDD 2022) 成功召回后更新幂律记忆稳定性 S' 与难度 D'
+                let retrievability = fsrs_retrievability(trace, now_ms);
+                let s = trace.stability_hours.max(1.0);
+                let d = trace.difficulty.clamp(0.05, 0.95);
+                let gain = 1.0 + 0.55 * (1.1 - d) * s.powf(-0.2) * ((0.8 * (1.0 - retrievability)).exp() - 0.85).max(0.15);
+                trace.stability_hours = (s * gain).clamp(6.0, 4_320.0);
+                trace.difficulty = (d - 0.025).clamp(0.05, 0.95);
                 trace.last_recalled_ms = now_ms;
                 trace.recall_count = trace.recall_count.saturating_add(1);
                 trace.strength = (trace.strength + 0.04).clamp(0.1, 1.0);
@@ -664,41 +733,10 @@ impl HopfieldGrads {
     }
 }
 
-/// 将任意中英文文本哈希投影为 16 维 L2 归一化子词向量（零外部词表/零硬编码关键词）。
+/// 将任意中英文文本投影为 16 维 L2 归一化语义向量：
+/// 已加载多语言静态词向量（如 `potion-multilingual-128M`）时走 JL 正交投影，否则自动降级为 CountSketch。
 pub fn text_to_semantic_16(text: &str) -> [f32; 16] {
-    let mut acc = [0.0_f64; 16];
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if chars.is_empty() {
-        return [0.0; 16];
-    }
-
-    let mut project_hash = |h: u64, weight: f64| {
-        // 标准 CountSketch 单桶符号哈希，最小化 16 维空间碰撞方差
-        let idx = (h as usize) & 15;
-        let sign = if ((h >> 8) & 1) == 0 { 1.0 } else { -1.0 };
-        acc[idx] += sign * weight;
-    };
-
-    for &ch in &chars {
-        project_hash(fnv1a_u64(&(ch as u32).to_le_bytes()), 0.85);
-    }
-    for win in chars.windows(2) {
-        let mut bytes = [0u8; 8];
-        bytes[..4].copy_from_slice(&(win[0] as u32).to_le_bytes());
-        bytes[4..].copy_from_slice(&(win[1] as u32).to_le_bytes());
-        project_hash(fnv1a_u64(&bytes), 1.40);
-    }
-
-    let norm = acc.iter().map(|v| v * v).sum::<f64>().sqrt().max(EPS);
-    let mut out = [0.0_f32; 16];
-    for (dst, &v) in out.iter_mut().zip(acc.iter()) {
-        *dst = (v / norm) as f32;
-    }
-    out
+    encode_semantic_16(text)
 }
 
 /// 拼接 16 维环境潜态 + 16 维文本语义投影 = 32 维海马体统一输入。
@@ -710,13 +748,17 @@ pub fn combine_context_and_text(context_16: &[f32; 16], text: &str) -> [f32; HOP
     out
 }
 
-fn effective_strength(trace: &MemoryTrace, now_ms: i64) -> f64 {
+/// FSRS-DSR 幂律可提取性曲线：R(t, S) = (1 + t / (9 * S))^{-1}。
+pub fn fsrs_retrievability(trace: &MemoryTrace, now_ms: i64) -> f64 {
     let elapsed_hours = ((now_ms - trace.last_recalled_ms).max(0) as f64) / 3_600_000.0;
-    // 艾宾浩斯巩固曲线：被召回次数越多、写入时意外度越高，半衰期越长
-    let half_life_hours =
-        12.0 + (trace.recall_count as f64) * 18.0 + trace.surprise_at_write.clamp(0.0, 2.0) * 24.0;
-    let decay = (-elapsed_hours / half_life_hours).exp();
-    (trace.strength * decay).clamp(0.05, 1.0)
+    let s = trace.stability_hours.max(1.0);
+    (1.0 + elapsed_hours / (9.0 * s)).powi(-1).clamp(0.05, 1.0)
+}
+
+fn effective_strength(trace: &MemoryTrace, now_ms: i64) -> f64 {
+    // 结合 FSRS 幂律留存率与记忆写入重要度（Generative Agents 时近性 + 重要性）
+    let r = fsrs_retrievability(trace, now_ms);
+    (trace.strength * (0.35 + 0.65 * r)).clamp(0.05, 1.0)
 }
 
 fn char_bigram_overlap(a: &str, b: &str) -> f64 {
@@ -738,20 +780,6 @@ fn char_bigram_overlap(a: &str, b: &str) -> f64 {
     let inter = set_a.intersection(&set_b).count() as f64;
     let denom = set_a.len().min(set_b.len()).max(1) as f64;
     (inter / denom).clamp(0.0, 1.0)
-}
-
-fn fnv1a_u64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    // SplitMix64 终态雪崩混合，确保短字节汉字/英文 n-gram 在低 4 位均匀散列无聚集碰撞
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
 }
 
 fn l2_normalize<const N: usize>(v: &[f64; N]) -> [f64; N] {

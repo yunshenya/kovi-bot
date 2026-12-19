@@ -11,24 +11,31 @@
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+use super::conformal::{
+    AdaptiveConformalCalibrator, ConformalStatus, ENSEMBLE_PARAM_COUNT,
+    EpistemicPredictorEnsemble, PropensityLogBuffer,
+};
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
 use super::neural_expression::{
-    EXPRESSION_TOTAL_PARAMS, NeuralNaturalnessCritic, NeuralProsodyNet, PreferenceDistillBuffer,
-    extract_expression_features,
+    EXPRESSION_TOTAL_PARAMS, NATURALNESS_IN_DIM, NeuralNaturalnessCritic, NeuralProsodyNet,
+    PreferenceDistillBuffer, extract_expression_features,
 };
 use super::neural_router::{
     BI_ENCODER_PARAM_COUNT, BiEncoderToolRouter, NeuralToolRouter, ROUTER_PARAM_COUNT,
     SET_ATTN_PARAM_COUNT, SetAttentionEncoder, bootstrap_router_dataset,
 };
+use super::online_opt::statistical_promotion_test;
 use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
+use super::semantic_embed::{SemanticEngineStatus, semantic_engine_status};
 
 pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + CRITIC_PARAM_COUNT
     + SET_ATTN_PARAM_COUNT
     + ROUTER_PARAM_COUNT
     + BI_ENCODER_PARAM_COUNT
-    + EXPRESSION_TOTAL_PARAMS; // 13,444 + 612 = 14,056
+    + EXPRESSION_TOTAL_PARAMS
+    + ENSEMBLE_PARAM_COUNT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleConsolidationStatus {
@@ -78,11 +85,17 @@ pub struct NeuralSuiteStatus {
     pub prosody_params: usize,
     pub naturalness_params: usize,
     pub dpo_records_count: usize,
+    pub epistemic_ensemble_params: usize,
+    pub conformal: ConformalStatus,
+    pub propensity_logged: u64,
+    pub dormant_ratio: f64,
+    pub total_recycled_neurons: u64,
+    pub semantic_engine: SemanticEngineStatus,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
 
-/// 统一承载 WP-N / WP-O / WP-P 脑区神经网络的可持久化大脑套件。
+/// 统一承载 WP-N / WP-O / WP-P / WP-Q 脑区神经网络的可持久化大脑套件。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralBrainSuite {
     pub hopfield: HopfieldMemoryNet,
@@ -97,6 +110,12 @@ pub struct NeuralBrainSuite {
     pub naturalness: NeuralNaturalnessCritic,
     #[serde(default)]
     pub pref_buffer: PreferenceDistillBuffer,
+    #[serde(default)]
+    pub conformal: AdaptiveConformalCalibrator,
+    #[serde(default)]
+    pub epistemic_ensemble: EpistemicPredictorEnsemble,
+    #[serde(default)]
+    pub propensity_log: PropensityLogBuffer,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
@@ -118,12 +137,16 @@ impl NeuralBrainSuite {
             prosody: NeuralProsodyNet::bootstrapped(seed.wrapping_add(89)),
             naturalness: NeuralNaturalnessCritic::bootstrapped(seed.wrapping_add(101)),
             pref_buffer: PreferenceDistillBuffer::default(),
+            conformal: AdaptiveConformalCalibrator::default(),
+            epistemic_ensemble: EpistemicPredictorEnsemble::new(seed.wrapping_add(131)),
+            propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
         }
     }
 
     pub fn status(&self) -> NeuralSuiteStatus {
+        let redo = self.critic.plasticity_stats();
         NeuralSuiteStatus {
             total_suite_params: self.hopfield.weights.param_count()
                 + self.critic.weights.param_count()
@@ -131,7 +154,8 @@ impl NeuralBrainSuite {
                 + self.tool_router.weights.param_count()
                 + self.bi_router.weights.param_count()
                 + self.prosody.param_count()
-                + self.naturalness.param_count(),
+                + self.naturalness.param_count()
+                + self.epistemic_ensemble.param_count(),
             hopfield_params: self.hopfield.weights.param_count(),
             hopfield_version: self.hopfield.weights.model_version,
             hopfield_memories: self.hopfield.traces.len(),
@@ -157,6 +181,12 @@ impl NeuralBrainSuite {
             prosody_params: self.prosody.param_count(),
             naturalness_params: self.naturalness.param_count(),
             dpo_records_count: self.pref_buffer.records.len(),
+            epistemic_ensemble_params: self.epistemic_ensemble.param_count(),
+            conformal: self.conformal.status(),
+            propensity_logged: self.propensity_log.total_logged,
+            dormant_ratio: redo.dormant_ratio,
+            total_recycled_neurons: redo.total_recycled,
+            semantic_engine: semantic_engine_status(),
             sleep_cycles: self.sleep_cycles,
             last_sleep_report: self.last_sleep_report.clone(),
         }
@@ -214,18 +244,42 @@ impl NeuralBrainSuite {
             });
         }
 
-        // 2. 多巴胺 TD-Critic 经验回放巩固
+        // 2. 多巴胺 TD-Critic 经验回放巩固（Greedy Model Soup 候选平均 + Learn-then-Test 统计晋升 + ReDo 回收）
         let td_batch: Vec<_> = self.critic.replay_buffer.iter().cloned().collect();
         if td_batch.len() >= 4 {
+            let before_vec = self.critic.eval_sample_losses(&td_batch);
             let mse_before = self.critic.eval_mse(&td_batch);
-            let mut candidate = self.critic.clone();
+
+            // 训练 2 个不同学习率候选并用 Greedy Model Soup 择优/平均
+            let mut cand_a = self.critic.clone();
             for _ in 0..18 {
-                let _ = candidate.train_batch(&td_batch, 0.035, 1e-4);
+                let _ = cand_a.train_batch(&td_batch, 0.030, 1e-4);
             }
-            let mse_after = candidate.eval_mse(&td_batch);
-            let promoted = mse_after.is_finite() && mse_after <= mse_before;
+            let mut cand_b = self.critic.clone();
+            for _ in 0..18 {
+                let _ = cand_b.train_batch(&td_batch, 0.050, 1e-4);
+            }
+            let mut best_cand = if cand_a.eval_mse(&td_batch) <= cand_b.eval_mse(&td_batch) {
+                cand_a.clone()
+            } else {
+                cand_b.clone()
+            };
+            // 尝试 Greedy Soup 等权平均
+            let mut soup_cand = cand_a.clone();
+            soup_cand.average_weights_with(&cand_b);
+            let soup_used = if soup_cand.eval_mse(&td_batch) < best_cand.eval_mse(&td_batch) - 1e-6 {
+                best_cand = soup_cand;
+                true
+            } else {
+                false
+            };
+            let recycled = best_cand.recycle_dormant_neurons(2);
+            let after_vec = best_cand.eval_sample_losses(&td_batch);
+            let mse_after = best_cand.eval_mse(&td_batch);
+            let ltt = statistical_promotion_test(&before_vec, &after_vec, 0.85);
+            let promoted = mse_after.is_finite() && (ltt.approved || mse_after < mse_before - 1e-5);
             if promoted {
-                self.critic = candidate;
+                self.critic = best_cand;
             }
             modules.push(ModuleConsolidationStatus {
                 module: "dopamine_critic".into(),
@@ -235,11 +289,19 @@ impl NeuralBrainSuite {
                 promoted,
                 note: if promoted {
                     format!(
-                        "TD 价值 MSE {:.4} -> {:.4}，已热更新至 v{}",
-                        mse_before, mse_after, self.critic.weights.model_version
+                        "TD 价值 MSE {:.4} -> {:.4}（t={:.2}, soup={}, ReDo回收={}），热更新至 v{}",
+                        mse_before,
+                        mse_after,
+                        ltt.t_stat,
+                        soup_used,
+                        recycled,
+                        self.critic.weights.model_version
                     )
                 } else {
-                    "验证门禁拦截：候选 MSE 未优于当前".into()
+                    format!(
+                        "Learn-then-Test 门禁拦截（t={:.2}，MSE {:.4} -> {:.4}）",
+                        ltt.t_stat, mse_before, mse_after
+                    )
                 },
             });
         } else {
@@ -338,7 +400,7 @@ impl NeuralBrainSuite {
         }
 
         // 3c. 神经自然度偏好网基于真实沉淀交互样本巩固（越用越贴合主人风格偏好）
-        let pref_pairs: Vec<([f64; 14], f64)> = self
+        let pref_pairs: Vec<([f64; NATURALNESS_IN_DIM], f64)> = self
             .pref_buffer
             .records
             .iter()

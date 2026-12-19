@@ -19,13 +19,13 @@ pub const PROSODY_OUT_DIM: usize = 3; // [len_scale, temp_scale, speak_willingne
 pub const PROSODY_PARAM_COUNT: usize = (PROSODY_HIDDEN * PROSODY_IN_DIM + PROSODY_HIDDEN)
     + (PROSODY_OUT_DIM * PROSODY_HIDDEN + PROSODY_OUT_DIM); // 176 + 51 = 227
 
-pub const NATURALNESS_IN_DIM: usize = 14;
+pub const NATURALNESS_IN_DIM: usize = 17;
 pub const NATURALNESS_HIDDEN: usize = 24;
 pub const NATURALNESS_PARAM_COUNT: usize =
     (NATURALNESS_HIDDEN * NATURALNESS_IN_DIM + NATURALNESS_HIDDEN)
-        + (NATURALNESS_HIDDEN + 1); // 360 + 25 = 385
+        + (NATURALNESS_HIDDEN + 1); // 432 + 25 = 457
 
-pub const EXPRESSION_TOTAL_PARAMS: usize = PROSODY_PARAM_COUNT + NATURALNESS_PARAM_COUNT; // 612
+pub const EXPRESSION_TOTAL_PARAMS: usize = PROSODY_PARAM_COUNT + NATURALNESS_PARAM_COUNT; // 684
 const MAX_PREF_RECORDS: usize = 256;
 
 /// 神经表达控制器输出：直接驱动底层语言发声器官的物理采样参数与开口门控。
@@ -192,7 +192,59 @@ impl NeuralProsodyNet {
         target: &[f64; PROSODY_OUT_DIM],
         lr: f64,
     ) -> f64 {
-        let (loss, gw1, gb1, gw2, gb2) = self.loss_and_grads(x, target);
+        self.train_step_asymmetric(x, target, lr, 1.0, 1.0)
+    }
+
+    /// When2Speak (arXiv:2605.05626) 非对称开口损失训练：
+    /// 对第 3 个输出（`speak_willingness`）施加非对称权重：误说（不该说却想说）代价通常高于漏说，可按性格调节。
+    #[allow(clippy::needless_range_loop)]
+    pub fn train_step_asymmetric(
+        &mut self,
+        x: &[f64; PROSODY_IN_DIM],
+        target: &[f64; PROSODY_OUT_DIM],
+        lr: f64,
+        false_speak_weight: f64,
+        missed_speak_weight: f64,
+    ) -> f64 {
+        let (pre1, h1, out) = self.forward_cache(x);
+        let mut loss = 0.0;
+        let mut dpre2 = [0.0_f64; PROSODY_OUT_DIM];
+        for i in 0..PROSODY_OUT_DIM {
+            let diff = out[i] - target[i];
+            let asym = if i == 2 {
+                if diff > 0.0 {
+                    false_speak_weight
+                } else {
+                    missed_speak_weight
+                }
+            } else {
+                1.0
+            };
+            loss += 0.5 * asym * diff * diff;
+            dpre2[i] = asym * diff * out[i] * (1.0 - out[i]);
+        }
+        let mut gw2 = vec![0.0; PROSODY_OUT_DIM * PROSODY_HIDDEN];
+        let mut gb2 = vec![0.0; PROSODY_OUT_DIM];
+        let mut dh1 = [0.0_f64; PROSODY_HIDDEN];
+        for i in 0..PROSODY_OUT_DIM {
+            gb2[i] = dpre2[i];
+            let row = i * PROSODY_HIDDEN;
+            for j in 0..PROSODY_HIDDEN {
+                gw2[row + j] = dpre2[i] * h1[j];
+                dh1[j] += dpre2[i] * self.w2[row + j];
+            }
+        }
+        let mut gw1 = vec![0.0; PROSODY_HIDDEN * PROSODY_IN_DIM];
+        let mut gb1 = vec![0.0; PROSODY_HIDDEN];
+        for i in 0..PROSODY_HIDDEN {
+            let s = sigmoid(pre1[i]);
+            let dpre1 = dh1[i] * s * (1.0 + pre1[i] * (1.0 - s));
+            gb1[i] = dpre1;
+            let row = i * PROSODY_IN_DIM;
+            for j in 0..PROSODY_IN_DIM {
+                gw1[row + j] = dpre1 * x[j];
+            }
+        }
         for (w, g) in self.w1.iter_mut().zip(&gw1) {
             *w -= lr * g.clamp(-3.0, 3.0);
         }
@@ -260,6 +312,12 @@ impl NeuralNaturalnessCritic {
             ("Sure, I checked the disk and it looks healthy at 41%.", 1.0),
             ("服务目前正常，但中途出现过一点波动", 1.0),
             ("刚刚看完了，提醒也帮你定好啦", 1.0),
+            // Meena SSA 具体性反例（堵死“空泛套话+悬空指代”反向捷径）
+            ("已经查完了，两件事都办好了 👇", 0.0),
+            ("好的，结果如下：", 0.0),
+            ("已经全部处理好了 👇", 0.0),
+            ("查完了，详情见下方：", 0.0),
+            ("Done, see below:", 0.0),
             ("**检查结果：服务目前正常，但中途出现过波动**", 0.0),
             ("**总结**：一切正常，提醒已创建。", 0.0),
             ("### 检查状态：正常", 0.0),
@@ -287,12 +345,14 @@ impl NeuralNaturalnessCritic {
         &self,
         x: &[f64; NATURALNESS_IN_DIM],
     ) -> ([f64; NATURALNESS_HIDDEN], [f64; NATURALNESS_HIDDEN], f64) {
+        // 兼容旧 14 维持久化快照：若维度不匹配，用安全前 14 维切片避免 panic
+        let eff_in = (self.w1.len() / NATURALNESS_HIDDEN).min(NATURALNESS_IN_DIM);
         let mut pre1 = [0.0_f64; NATURALNESS_HIDDEN];
         let mut h1 = [0.0_f64; NATURALNESS_HIDDEN];
         for i in 0..NATURALNESS_HIDDEN {
             let mut sum = self.b1[i];
-            let row = i * NATURALNESS_IN_DIM;
-            for j in 0..NATURALNESS_IN_DIM {
+            let row = i * eff_in;
+            for j in 0..eff_in {
                 sum += self.w1[row + j] * x[j];
             }
             pre1[i] = sum;
@@ -303,6 +363,13 @@ impl NeuralNaturalnessCritic {
             sum2 += self.w2[j] * h1[j];
         }
         (pre1, h1, sigmoid(sum2))
+    }
+
+    /// 确保权重维度与当前 `NATURALNESS_IN_DIM` 对齐（从旧 14 维 JSON 升级时无缝迁移）。
+    pub fn ensure_current_schema(&mut self) {
+        if self.w1.len() != NATURALNESS_HIDDEN * NATURALNESS_IN_DIM {
+            *self = Self::bootstrapped(2026_1225);
+        }
     }
 
     pub fn score_text(&self, text: &str) -> f64 {
@@ -452,6 +519,32 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
         0.0
     };
 
+    // Meena SSA 具体性特征（arXiv:2001.09977）：堵死“空泛结论/悬空引导高分”反向捷径
+    let digit_chars = chars.iter().filter(|c| c.is_ascii_digit()).count();
+    let ascii_ident_chars = chars
+        .iter()
+        .filter(|&&c| c.is_ascii_alphabetic() || c == '%' || c == '/')
+        .count();
+    let specificity_density =
+        ((digit_chars as f64 * 1.4 + ascii_ident_chars as f64 * 0.4 + (n.saturating_sub(8) as f64) * 0.12) / 14.0)
+            .clamp(0.0, 1.0);
+    let dangling_pointer = if trimmed.ends_with('👇')
+        || trimmed.ends_with('↓')
+        || trimmed.ends_with(':')
+        || trimmed.ends_with('：')
+        || trimmed.ends_with("如下")
+        || trimmed.ends_with("下方")
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let empty_shell_signal = if dangling_pointer > 0.5 && digit_chars == 0 && n <= 36 {
+        1.0
+    } else {
+        0.0
+    };
+
     [
         (nf / 120.0).clamp(0.0, 2.0),
         (line_count as f64 / 6.0).clamp(0.0, 2.0),
@@ -467,6 +560,9 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
         if n >= 90 { 1.0 } else { 0.0 },
         if bullet_lines >= 2 { 1.0 } else { 0.0 },
         if markdown_markers >= 1 { 1.0 } else { 0.0 },
+        specificity_density,
+        dangling_pointer,
+        empty_shell_signal,
     ]
 }
 
@@ -552,12 +648,29 @@ pub struct PreferenceTraceRecord {
     pub correction_note: Option<String>,
 }
 
-/// 持久化微调样本缓冲，支持导出标准 DPO / SFT JSONL 记录。
+/// 标准 KTO 非成对偏好记录（Ethayarajh et al., ICML 2024, arXiv:2402.01306）：
+/// 只需单条好/坏二值信号（不强求成对，容忍正负样本失衡），直接兼容 TRL `KTOTrainer`。
+/// 注意：严格遵守 Implicit Feedback from Deployment (2307.14117)，绝不把主人回复长度当正向奖励。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KtoSampleRecord {
+    pub id: String,
+    pub at_ms: i64,
+    pub prompt: String,
+    pub completion: String,
+    /// `true` = desirable（自然、具体、合拍），`false` = undesirable（模板腔、空话、被嫌吵或纠正）
+    pub label: bool,
+    pub weight: f64,
+    pub source: String,
+}
+
+/// 持久化微调样本缓冲，支持导出标准 DPO / KTO / SFT JSONL 记录。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PreferenceDistillBuffer {
     pub records: VecDeque<PreferenceTraceRecord>,
     #[serde(default)]
     pub dpo_pairs: VecDeque<DpoPairRecord>,
+    #[serde(default)]
+    pub kto_samples: VecDeque<KtoSampleRecord>,
     pub total_logged: u64,
 }
 
@@ -619,6 +732,69 @@ impl PreferenceDistillBuffer {
             rejected_score,
             source: source.into(),
         });
+    }
+
+    /// 记录一条 KTO 非成对二值偏好样本（适配正负失衡的主人纠正/隐式反馈流）。
+    pub fn record_kto(
+        &mut self,
+        prompt: String,
+        completion: String,
+        desirable: bool,
+        weight: f64,
+        source: impl Into<String>,
+        now_ms: i64,
+    ) {
+        if self.kto_samples.len() >= MAX_PREF_RECORDS {
+            self.kto_samples.pop_front();
+        }
+        self.total_logged = self.total_logged.saturating_add(1);
+        self.kto_samples.push_back(KtoSampleRecord {
+            id: format!("kto-{now_ms}-{}", self.total_logged),
+            at_ms: now_ms,
+            prompt,
+            completion,
+            label: desirable,
+            weight: weight.clamp(0.1, 3.0),
+            source: source.into(),
+        });
+    }
+
+    /// 导出标准 TRL `KTOTrainer` 兼容 JSONL（`{"prompt":..., "completion":..., "label": true/false}`）。
+    pub fn export_kto_jsonl(&self) -> String {
+        let mut lines = Vec::new();
+        for s in &self.kto_samples {
+            if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                "prompt": s.prompt,
+                "completion": s.completion,
+                "label": s.label,
+                "weight": s.weight,
+                "source": s.source,
+            })) {
+                lines.push(line);
+            }
+        }
+        // 同时将成对 DPO 样本展开为正负 KTO 样本，提高小样本利用率
+        for p in &self.dpo_pairs {
+            if let Ok(l1) = serde_json::to_string(&serde_json::json!({
+                "prompt": p.prompt,
+                "completion": p.chosen,
+                "label": true,
+                "weight": 1.0,
+                "source": format!("dpo_chosen:{}", p.source),
+            })) {
+                lines.push(l1);
+            }
+            if let Ok(l2) = serde_json::to_string(&serde_json::json!({
+                "prompt": p.prompt,
+                "completion": p.rejected,
+                "label": false,
+                "weight": 1.0,
+                "source": format!("dpo_rejected:{}", p.source),
+            })) {
+                lines.push(l2);
+            }
+        }
+        lines.join("\n")
     }
 }
 

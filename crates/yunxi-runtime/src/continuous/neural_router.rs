@@ -14,10 +14,11 @@
 //!    可在调大模型之前**微秒级预判并预取工具结果**，直接省掉一轮大模型往返延迟与 token。
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use yunxi_contracts::embodiment::{ActorSignal, ModalityKind};
 
 use super::hopfield_memory::{combine_context_and_text, text_to_semantic_16};
+use super::semantic_embed::hybrid_semantic_similarity;
 
 // ============================================================================
 // Part A: Set-Attention 多模态感知融合编码器 (2,144 params)
@@ -28,11 +29,18 @@ pub const SET_D_MODEL: usize = 16;
 pub const SET_NUM_HEADS: usize = 4;
 pub const SET_D_HEAD: usize = SET_D_MODEL / SET_NUM_HEADS; // 4
 pub const SET_D_FF: usize = 32;
+pub const GIFT_EDGE_TYPES: usize = 4; // [reply_to_self, replied_by_self, same_speaker, indirect_peer]
 pub const SET_ATTN_PARAM_COUNT: usize = (SET_D_MODEL * SIGNAL_FEAT_DIM + SET_D_MODEL) // 208
     + SET_D_MODEL // seed_q: 16
     + 3 * (SET_D_MODEL * SET_D_MODEL + SET_D_MODEL) // w_k/b_k, w_v/b_v, w_o/b_o: 816
     + (SET_D_FF * SET_D_MODEL + SET_D_FF + SET_D_MODEL * SET_D_FF + SET_D_MODEL) // ffn: 1072
-    + (2 * SET_D_MODEL); // layernorm: 32 -> total 2,144
+    + (2 * SET_D_MODEL) // layernorm: 32
+    + GIFT_EDGE_TYPES; // GIFT edge biases: 4 -> total 2,148
+
+fn default_gift_edge_bias() -> [f64; GIFT_EDGE_TYPES] {
+    // [直接回复/指向自己, 自己发出/自引用, 同说话人连续边, 间接旁观/指他人]
+    [0.95, -0.45, 0.25, -0.35]
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetAttentionWeights {
@@ -52,6 +60,9 @@ pub struct SetAttentionWeights {
     pub b_ff2: Vec<f64>,
     pub ln_gamma: Vec<f64>,
     pub ln_beta: Vec<f64>,
+    /// GIFT (ACL 2023, arXiv:2305.09360): 4 种图边类型注意力偏置标量（每层仅 +4 参数）
+    #[serde(default = "default_gift_edge_bias")]
+    pub gift_edge_bias: [f64; GIFT_EDGE_TYPES],
 }
 
 impl SetAttentionWeights {
@@ -92,6 +103,7 @@ impl SetAttentionWeights {
             b_ff2: vec![0.0; SET_D_MODEL],
             ln_gamma: vec![1.0; SET_D_MODEL],
             ln_beta: vec![0.0; SET_D_MODEL],
+            gift_edge_bias: default_gift_edge_bias(),
         }
     }
 
@@ -111,6 +123,7 @@ impl SetAttentionWeights {
             + self.b_ff2.len()
             + self.ln_gamma.len()
             + self.ln_beta.len()
+            + self.gift_edge_bias.len()
     }
 }
 
@@ -188,12 +201,23 @@ impl SetAttentionEncoder {
                 for d in 0..SET_D_HEAD {
                     dot += self.weights.seed_q[off + d] * keys[i][off + d];
                 }
-                // 加入显式显著度/指向偏置以稳定冷启动注意力排序
+                // 加入显式显著度/指向偏置 + GIFT 边类型偏置（ACL 2023，每层 +4 参数）
+                let edge_idx = if sig.directed_at_self >= 0.5 {
+                    0 // reply / directed to self
+                } else if sig.is_self {
+                    1 // self-emitted
+                } else if i > 0 && signals[i - 1].actor_id == sig.actor_id {
+                    2 // same-speaker continuation edge
+                } else {
+                    3 // indirect peer
+                };
+                let gift_bias = self.weights.gift_edge_bias[edge_idx];
                 let prior = 1.8 * (sig.directed_at_self as f64)
                     + 1.2 * (sig.salience as f64)
                     + 0.4 * (sig.intensity as f64)
                     - if sig.directed_at_other.is_some() { 0.8 } else { 0.0 }
-                    - if sig.is_self { 1.2 } else { 0.0 };
+                    - if sig.is_self { 1.2 } else { 0.0 }
+                    + gift_bias;
                 logits.push(dot * scale + prior);
             }
             let probs = softmax(&logits);
@@ -758,8 +782,13 @@ pub struct OpenToolDescriptor {
 pub struct OpenToolRouteScore {
     pub name: String,
     pub probability: f64,
+    #[serde(default)]
+    pub sigmoid_prob: f64,
     pub similarity: f64,
     pub readonly_safe: bool,
+    /// Speculative Actions 净收益估计（毫秒节省 - 工具成本）
+    #[serde(default)]
+    pub speculative_net_ms: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -767,6 +796,9 @@ pub struct OpenToolRoutePrediction {
     pub selected_tool: Option<String>,
     pub confidence: f64,
     pub allow_speculative_prefetch: bool,
+    /// TinyAgent ToolRAG 多标签只读并发预取清单（最多 2 个，经 Speculative Actions 成本模型过滤）
+    #[serde(default)]
+    pub prefetch_tools: Vec<String>,
     pub ranked: Vec<OpenToolRouteScore>,
 }
 
@@ -845,13 +877,19 @@ impl BiEncoderRouterWeights {
     }
 }
 
-/// 1,857 参数双塔开放工具路由网：彻底脱离固定 7 类枚举，支持动态热插拔任意新工具/硬件动作。
+/// 1,857 参数双塔开放工具路由网：彻底脱离固定 7 类枚举，支持动态热插拔任意新工具/硬件动作，
+/// 融合 ToolRet Hybrid 静态语义 + Tool2Vec 使用原型 EMA + TinyAgent 多标签预取与 Speculative Actions 成本门控。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BiEncoderToolRouter {
     pub weights: BiEncoderRouterWeights,
     pub distill_buffer: VecDeque<BiEncoderDistillSample>,
+    /// Tool2Vec (2409.02141): 每个工具由真实调用日志滑动平均演化出的 16 维使用原型
+    #[serde(default)]
+    pub usage_prototypes: BTreeMap<String, [f32; BI_ENCODER_LATENT]>,
     pub total_routes: u64,
     pub open_prefetches: u64,
+    #[serde(default)]
+    pub prefetch_hits: u64,
 }
 
 impl Default for BiEncoderToolRouter {
@@ -865,9 +903,15 @@ impl BiEncoderToolRouter {
         Self {
             weights: BiEncoderRouterWeights::init_seeded(seed),
             distill_buffer: VecDeque::new(),
+            usage_prototypes: BTreeMap::new(),
             total_routes: 0,
             open_prefetches: 0,
+            prefetch_hits: 0,
         }
+    }
+
+    pub fn record_prefetch_hit(&mut self) {
+        self.prefetch_hits = self.prefetch_hits.saturating_add(1);
     }
 
     fn encode_query_cache(
@@ -930,6 +974,7 @@ impl BiEncoderToolRouter {
                 selected_tool: None,
                 confidence: 1.0,
                 allow_speculative_prefetch: false,
+                prefetch_tools: Vec::new(),
                 ranked: Vec::new(),
             };
         }
@@ -939,28 +984,61 @@ impl BiEncoderToolRouter {
 
         let mut logits = Vec::with_capacity(candidates.len() + 1);
         let mut sims = Vec::with_capacity(candidates.len());
+        let mut sig_probs = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let combined = format!("{} {}", cand.name, cand.description);
-            let t16 = text_to_semantic_16(&combined);
+            let mut t16 = text_to_semantic_16(&combined);
+            // Tool2Vec: 若该工具已积累真实使用原型，以 0.70 描述 + 0.30 使用原型融合
+            if let Some(proto) = self.usage_prototypes.get(&cand.name) {
+                let mut norm_sq = 0.0_f32;
+                for (dst, &p) in t16.iter_mut().zip(proto.iter()) {
+                    *dst = 0.70 * *dst + 0.30 * p;
+                    norm_sq += *dst * *dst;
+                }
+                let n = norm_sq.sqrt().max(1e-6);
+                for dst in &mut t16 {
+                    *dst /= n;
+                }
+            }
             let (_, t_vec) = self.encode_tool_cache(&t16);
             let cos: f64 = q_vec.iter().zip(t_vec.iter()).map(|(a, b)| a * b).sum();
-            let lex = bi_char_bigram_overlap(query_text, &combined);
-            let sim = (cos + 0.70 * lex).clamp(-1.0, 1.0);
+            let (hyb, has_static) = hybrid_semantic_similarity(query_text, &combined);
+            let sim = if has_static {
+                (0.45 * cos + 0.55 * hyb).clamp(-1.0, 1.0)
+            } else {
+                let lex = bi_char_bigram_overlap(query_text, &combined);
+                (cos + 0.70 * lex).clamp(-1.0, 1.0)
+            };
             sims.push(sim);
             logits.push(beta * sim);
+            // TinyAgent ToolRAG 多标签独立 sigmoid 概率（门槛 0.32）
+            sig_probs.push(sigmoid(beta * (sim - 0.32)));
         }
         // 最后一个槽位表示“纯闲聊无需工具”中性基线（门槛相似度 ~ 0.24）
         logits.push(beta * 0.24);
         let probs = softmax(&logits);
 
+        // Speculative Actions 成本模型：预估节省一次 LLM 往返 RTT (~1400ms) vs 工具平均成本 (~260ms)
+        const SAVED_RTT_MS: f64 = 1400.0;
+        const READONLY_TOOL_COST_MS: f64 = 260.0;
         let mut ranked: Vec<OpenToolRouteScore> = candidates
             .iter()
             .enumerate()
-            .map(|(i, c)| OpenToolRouteScore {
-                name: c.name.clone(),
-                probability: probs[i],
-                similarity: sims[i],
-                readonly_safe: c.readonly_safe,
+            .map(|(i, c)| {
+                let sp = sig_probs[i];
+                let net_ms = if c.readonly_safe {
+                    sp * SAVED_RTT_MS - READONLY_TOOL_COST_MS
+                } else {
+                    -READONLY_TOOL_COST_MS
+                };
+                OpenToolRouteScore {
+                    name: c.name.clone(),
+                    probability: probs[i],
+                    sigmoid_prob: sp,
+                    similarity: sims[i],
+                    readonly_safe: c.readonly_safe,
+                    speculative_net_ms: net_ms,
+                }
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -970,12 +1048,25 @@ impl BiEncoderToolRouter {
         });
 
         let no_tool_prob = *probs.last().unwrap_or(&0.0);
+        let prefetch_tools: Vec<String> = ranked
+            .iter()
+            .filter(|s| {
+                s.readonly_safe
+                    && s.similarity >= 0.38
+                    && s.sigmoid_prob >= 0.55
+                    && s.speculative_net_ms > 180.0
+            })
+            .take(2)
+            .map(|s| s.name.clone())
+            .collect();
+
         let (selected_tool, confidence, allow_speculative_prefetch) =
             if let Some(top) = ranked.first()
                 && top.probability > no_tool_prob
                 && top.similarity >= 0.28
             {
-                let prefetch = top.readonly_safe && top.probability >= 0.42 && top.similarity >= 0.38;
+                let prefetch = !prefetch_tools.is_empty()
+                    || (top.readonly_safe && top.probability >= 0.42 && top.similarity >= 0.38);
                 if prefetch {
                     self.open_prefetches = self.open_prefetches.saturating_add(1);
                 }
@@ -988,6 +1079,7 @@ impl BiEncoderToolRouter {
             selected_tool,
             confidence,
             allow_speculative_prefetch,
+            prefetch_tools,
             ranked,
         }
     }
@@ -1005,6 +1097,21 @@ impl BiEncoderToolRouter {
             return;
         };
         let pos_16 = text_to_semantic_16(&format!("{} {}", pos.name, pos.description));
+        // Tool2Vec (2409.02141): 用真实查询语义滑动平均更新该工具的使用原型
+        let q_sem = text_to_semantic_16(query_text);
+        let entry = self
+            .usage_prototypes
+            .entry(chosen_tool_name.to_string())
+            .or_insert(q_sem);
+        let mut norm_sq = 0.0_f32;
+        for (e, &q) in entry.iter_mut().zip(q_sem.iter()) {
+            *e = 0.85 * *e + 0.15 * q;
+            norm_sq += *e * *e;
+        }
+        let n = norm_sq.sqrt().max(1e-6);
+        for e in entry.iter_mut() {
+            *e /= n;
+        }
         let negs: Vec<[f32; BI_ENCODER_LATENT]> = candidates
             .iter()
             .filter(|c| c.name != chosen_tool_name)

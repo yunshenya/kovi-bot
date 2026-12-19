@@ -281,8 +281,14 @@ async function refreshAll() {
   const natTxt = typeof s.last_naturalness === 'number'
     ? `${(s.last_naturalness*100).toFixed(0)}% · DPO样本 ${ns.dpo_records_count ?? 0} 条`
     : `DPO样本 ${ns.dpo_records_count ?? 0} 条`;
+  const sem = ns.semantic_engine || { backend: 'countsketch_fallback_16d', output_dim: 16, dtype: 'Hash16' };
+  const conf = ns.conformal || { current_alpha_t: 0.1, empirical_coverage: 0.9 };
+  const dormantPct = ((ns.dormant_ratio ?? 0) * 100).toFixed(1);
   document.getElementById('jepaBox').innerHTML = `
-    <span class="k">总神经网络 / 总参数</span><span>${s.total_neural_networks || 12} 个纯 Rust 网络 / ${(s.total_neural_params || 0).toLocaleString()} 参数</span>
+    <span class="k">总神经网络 / 总参数</span><span>${s.total_neural_networks || 13} 个纯 Rust 网络 / ${(s.total_neural_params || 0).toLocaleString()} 参数</span>
+    <span class="k">多语言静态词向量</span><span>${sem.backend} · ${sem.output_dim}d (${sem.dtype})</span>
+    <span class="k">共形 ACI / 概率埋点</span><span>α=${(conf.current_alpha_t ?? 0.1).toFixed(2)} · 覆盖=${((conf.empirical_coverage ?? 0.9)*100).toFixed(0)}% · 埋点 ${ns.propensity_logged ?? 0} 条</span>
+    <span class="k">可塑性 / ReDo 休眠比</span><span>休眠 ${dormantPct}% · 已回收 ${ns.total_recycled_neurons ?? 0} 个神经元</span>
     <span class="k">神经表达物理控制</span><span>${prosTxt}</span>
     <span class="k">自然度评判 / 权重沉淀</span><span>${natTxt}</span>
     <span class="k">海马体 Hopfield 记忆</span><span>${ns.hopfield_memories ?? 0} 条 · 召回 ${ns.hopfield_recalls ?? 0} 次 (v${ns.hopfield_version ?? 1})</span>

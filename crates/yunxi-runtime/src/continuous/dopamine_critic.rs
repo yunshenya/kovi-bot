@@ -11,8 +11,12 @@
 //! - **前脑岛神经内稳态情绪演化**：
 //!   用门控残差网络把多巴胺 RPE 与环境刺激平滑映射到连续 4 维内稳态 `[效价 valence, 唤醒度 arousal, 精力 energy, 探索欲 curiosity_reserve]`。
 
+use super::online_opt::{NeuronPlasticityTracker, RedoStats};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+
+const EXPECTILE_TAUS: [f64; 5] = [0.10, 0.30, 0.50, 0.70, 0.90];
+const HOMEOSTATIC_SETPOINT: [f64; AFFECT_DIM] = [0.35, 0.50, 0.85, 0.55];
 
 pub const CRITIC_IN_DIM: usize = 20; // 16-dim latent/obs + 4-dim affective state
 pub const CRITIC_H1: usize = 48;
@@ -137,18 +141,39 @@ pub struct DopamineExperience {
     pub at_ms: i64,
 }
 
-/// 单次多巴胺价值与好奇心评估输出。
+/// 单次多巴胺价值与好奇心评估输出（含 5-expectile 分布式价值带宽与学习进步指标）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DopamineEvaluation {
     pub value_estimate: f64,
     pub last_td_error: f64,
     pub curiosity_drive: f64,
+    /// 学习进步（Oudeyer 2007: slow_ema - fast_ema，免疫噪声电视）
+    #[serde(default)]
+    pub learning_progress: f64,
+    /// 5-expectile 分布式价值带宽（乐观分位 - 悲观分位）
+    #[serde(default)]
+    pub value_spread: f64,
+    /// 希望 / 担忧偏度（正=偏乐观希望，负=偏悲观担忧）
+    #[serde(default)]
+    pub optimism_bias: f64,
     pub should_proactively_explore: bool,
     pub affect: AffectiveVector,
     pub rationale: String,
 }
 
-/// 多巴胺 TD-Critic 引擎（含经验回放缓冲与连续内稳态）。
+fn default_plasticity() -> NeuronPlasticityTracker {
+    NeuronPlasticityTracker::new(CRITIC_H2, 2026_1225)
+}
+
+fn default_expectiles() -> [f64; 5] {
+    [-0.15, -0.05, 0.0, 0.05, 0.15]
+}
+
+fn default_elig() -> Vec<f64> {
+    vec![0.0; CRITIC_H2]
+}
+
+/// 多巴胺 TD-Critic 引擎（内稳态奖励 + 学习进步好奇心 + TD(λ) 资格迹 + 5-Expectile + ReDo 可塑性）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DopamineCriticNet {
     pub weights: DopamineCriticWeights,
@@ -158,6 +183,22 @@ pub struct DopamineCriticNet {
     pub last_curiosity: f64,
     pub replay_buffer: VecDeque<DopamineExperience>,
     pub total_td_updates: u64,
+    /// 学习进步慢/快 EMA（Oudeyer 2007，免疫噪声电视）
+    #[serde(default)]
+    pub surprise_ema_slow: f64,
+    #[serde(default)]
+    pub surprise_ema_fast: f64,
+    /// 5-expectile 分布式多巴胺价值分位头（Dabney 2020）
+    #[serde(default = "default_expectiles")]
+    pub expectile_values: [f64; 5],
+    /// True Online TD(λ) 资格迹（针对最后一层价值权重的在线延迟归因）
+    #[serde(default = "default_elig")]
+    pub eligibility_val: Vec<f64>,
+    #[serde(default)]
+    pub last_h2_for_trace: Vec<f64>,
+    /// ReDo / Continual Backprop 隐藏层可塑性追踪器
+    #[serde(default = "default_plasticity")]
+    pub plasticity: NeuronPlasticityTracker,
 }
 
 impl Default for DopamineCriticNet {
@@ -176,7 +217,61 @@ impl DopamineCriticNet {
             last_curiosity: 0.25,
             replay_buffer: VecDeque::new(),
             total_td_updates: 0,
+            surprise_ema_slow: 0.25,
+            surprise_ema_fast: 0.25,
+            expectile_values: default_expectiles(),
+            eligibility_val: default_elig(),
+            last_h2_for_trace: Vec::new(),
+            plasticity: NeuronPlasticityTracker::new(CRITIC_H2, seed.wrapping_add(503)),
         }
+    }
+
+    pub fn plasticity_stats(&self) -> RedoStats {
+        self.plasticity.stats()
+    }
+
+    /// ReDo 零扰动回收休眠神经元（维护 7×24 在线 TD 学习可塑性）。
+    pub fn recycle_dormant_neurons(&mut self, max_recycle: usize) -> usize {
+        self.plasticity.recycle_dormant_layer(
+            CRITIC_H1,
+            1,
+            &mut self.weights.w2,
+            &mut self.weights.b2,
+            &mut self.weights.w_val,
+            None,
+            None,
+            max_recycle,
+        )
+    }
+
+    /// 供 Greedy Model Soup 与另一个候选 Critic 等权融合。
+    pub fn average_weights_with(&mut self, other: &Self) {
+        let avg = |a: &mut [f64], b: &[f64]| {
+            for (x, &y) in a.iter_mut().zip(b.iter()) {
+                *x = 0.5 * (*x + y);
+            }
+        };
+        avg(&mut self.weights.w1, &other.weights.w1);
+        avg(&mut self.weights.b1, &other.weights.b1);
+        avg(&mut self.weights.w2, &other.weights.w2);
+        avg(&mut self.weights.b2, &other.weights.b2);
+        avg(&mut self.weights.w_val, &other.weights.w_val);
+        self.weights.b_val = 0.5 * (self.weights.b_val + other.weights.b_val);
+        avg(&mut self.weights.w_cur, &other.weights.w_cur);
+        self.weights.b_cur = 0.5 * (self.weights.b_cur + other.weights.b_cur);
+    }
+
+    /// 逐样本 TD 平方误差（供 Learn-then-Test 配对统计晋升检验使用）。
+    pub fn eval_sample_losses(&self, batch: &[DopamineExperience]) -> Vec<f64> {
+        batch
+            .iter()
+            .map(|e| {
+                let v = self.forward_cache(&e.state_20).value;
+                let next_v = self.forward_cache(&e.next_state_20).value;
+                let target = (e.reward + self.weights.gamma * next_v).clamp(-1.0, 1.0);
+                (v - target).powi(2)
+            })
+            .collect()
     }
 
     pub fn build_state_20(&self, latent_16: &[f32; 16]) -> [f32; CRITIC_IN_DIM] {
@@ -233,7 +328,7 @@ impl DopamineCriticNet {
         }
     }
 
-    /// 评估当前潜态的价值与内在好奇心（零副作用只读推理）。
+    /// 评估当前潜态的价值、学习进步好奇心与 5-expectile 分布式带宽（零副作用只读推理）。
     pub fn evaluate_state(
         &self,
         latent_16: &[f32; 16],
@@ -242,21 +337,35 @@ impl DopamineCriticNet {
     ) -> DopamineEvaluation {
         let s = self.build_state_20(latent_16);
         let cache = self.forward_cache(&s);
-        let surprise_bonus = jepa_surprise.clamp(0.0, 1.0) * if safe_to_explore { 1.0 } else { 0.0 };
+        // Oudeyer (2007) 学习进步：若意外度在可学习地收敛则有额外进步增益；若长期停滞高噪（噪声电视）则被衰减
+        let lp = (self.surprise_ema_slow - self.surprise_ema_fast).max(0.0);
+        let noisy_tv_damping = if self.surprise_ema_fast > 0.85 && lp < 0.01 {
+            0.55
+        } else {
+            1.0
+        };
+        let surprise_bonus =
+            (jepa_surprise.clamp(0.0, 1.0) * noisy_tv_damping + 0.35 * lp).clamp(0.0, 1.0)
+                * if safe_to_explore { 1.0 } else { 0.0 };
         let curiosity_drive = (0.55 * cache.curiosity + 0.45 * surprise_bonus)
             * if safe_to_explore { 1.0 } else { 0.15 };
         let should_explore =
             safe_to_explore && curiosity_drive >= 0.62 && self.affect.energy >= 0.30;
 
+        let value_spread = (self.expectile_values[4] - self.expectile_values[0]).max(0.0);
+        let optimism_bias = (self.expectile_values[4] - self.expectile_values[2])
+            - (self.expectile_values[2] - self.expectile_values[0]);
+
         let rationale = if should_explore {
             format!(
-                "多巴胺价值={:+.2}，内在好奇心={:.2}（JEPA意外度={:.2}且安全），触发自主探索驱动",
-                cache.value, curiosity_drive, jepa_surprise
+                "多巴胺价值={:+.2}（带宽={:.2}），好奇心={:.2}（进步={:+.2}, 意外={:.2}且安全），触发自主探索",
+                cache.value, value_spread, curiosity_drive, lp, jepa_surprise
             )
         } else {
             format!(
-                "多巴胺价值={:+.2}，好奇心={:.2}（安全={}，精力={:.0}%），保持稳态",
+                "多巴胺价值={:+.2}（带宽={:.2}），好奇心={:.2}（安全={}，精力={:.0}%），保持稳态",
                 cache.value,
+                value_spread,
                 curiosity_drive,
                 safe_to_explore,
                 self.affect.energy * 100.0
@@ -267,13 +376,17 @@ impl DopamineCriticNet {
             value_estimate: cache.value,
             last_td_error: self.last_td_error,
             curiosity_drive,
+            learning_progress: lp,
+            value_spread,
+            optimism_bias,
             should_proactively_explore: should_explore,
             affect: self.affect,
             rationale,
         }
     }
 
-    /// 观察一步真实世界转移与回报：计算多巴胺 RPE、演化神经内稳态、入库经验并做一步温和在线更新。
+    /// 观察一步真实世界转移与回报：
+    /// 合成内稳态强化学习奖励 + 学习进步更新 + 5-expectile 分布式多巴胺 + True Online TD(λ) 资格迹 + ReDo 激活监控。
     pub fn observe_reward_and_step(
         &mut self,
         prev_latent_16: &[f32; 16],
@@ -285,19 +398,50 @@ impl DopamineCriticNet {
     ) -> DopamineEvaluation {
         let s_t = self.build_state_20(prev_latent_16);
         let c_t = self.forward_cache(&s_t);
+        self.plasticity.observe_activations(&c_t.h2);
 
-        // 先用神经门控残差更新内稳态情感向量
+        // 内稳态强化学习（Keramati & Gutkin 2014）：比较演化前后距理想稳态的距离缩减量
+        let dist_before = homeostatic_distance(&self.affect);
         self.evolve_affect(&s_t, &c_t.h2, reward, jepa_surprise, safe_to_explore);
+        let dist_after = homeostatic_distance(&self.affect);
+        let homeo_reward = 0.25 * (dist_before - dist_after);
+        let effective_reward = (reward + homeo_reward).clamp(-1.0, 1.0);
+
+        // 学习进步双速 EMA 更新（Oudeyer 2007）
+        let clamped_s = jepa_surprise.clamp(0.0, 2.0);
+        self.surprise_ema_slow = 0.94 * self.surprise_ema_slow + 0.06 * clamped_s;
+        self.surprise_ema_fast = 0.75 * self.surprise_ema_fast + 0.25 * clamped_s;
 
         let s_next = self.build_state_20(next_latent_16);
         let c_next = self.forward_cache(&s_next);
-        let td_target = (reward + self.weights.gamma * c_next.value).clamp(-1.0, 1.0);
+        let td_target = (effective_reward + self.weights.gamma * c_next.value).clamp(-1.0, 1.0);
         let td_error = td_target - c_t.value;
         self.last_td_error = td_error;
         self.last_value = c_next.value;
 
-        let curiosity_target = if safe_to_explore && (jepa_surprise >= 0.25 || reward > 0.25) {
-            (0.45 + 0.55 * (jepa_surprise.clamp(0.0, 1.5) / 1.5)).clamp(0.0, 1.0)
+        // 5-Expectile 分布式多巴胺价值更新（Dabney et al., Nature 2020）
+        for (idx, &tau) in EXPECTILE_TAUS.iter().enumerate() {
+            let delta = td_target - self.expectile_values[idx];
+            let alpha = if delta >= 0.0 { 0.14 * tau } else { 0.14 * (1.0 - tau) };
+            self.expectile_values[idx] = (self.expectile_values[idx] + alpha * delta).clamp(-1.0, 1.0);
+        }
+
+        // True Online TD(λ) 资格迹更新（把跨越数轮/数小时的延迟反馈沿着资格迹归因回 w_val）
+        let lambda = 0.72;
+        if self.eligibility_val.len() != CRITIC_H2 {
+            self.eligibility_val = vec![0.0; CRITIC_H2];
+        }
+        let deriv_val = 1.0 - c_t.value * c_t.value;
+        for (j, trace) in self.eligibility_val.iter_mut().enumerate() {
+            *trace = (self.weights.gamma * lambda * *trace + c_t.h2[j] * deriv_val).clamp(-4.0, 4.0);
+            self.weights.w_val[j] += 0.008 * td_error.clamp(-1.5, 1.5) * *trace;
+        }
+
+        let lp = (self.surprise_ema_slow - self.surprise_ema_fast).max(0.0);
+        let curiosity_target = if safe_to_explore && (jepa_surprise >= 0.25 || reward > 0.25 || lp > 0.03) {
+            let noisy_tv = self.surprise_ema_fast > 0.85 && lp < 0.01;
+            let base = if noisy_tv { 0.30 } else { 0.45 };
+            (base + 0.50 * (jepa_surprise.clamp(0.0, 1.5) / 1.5) + 0.25 * lp).clamp(0.0, 1.0)
         } else {
             0.05
         };
@@ -305,7 +449,7 @@ impl DopamineCriticNet {
         let exp = DopamineExperience {
             state_20: s_t,
             next_state_20: s_next,
-            reward: reward.clamp(-1.0, 1.0),
+            reward: effective_reward,
             curiosity_target,
             at_ms: now_ms,
         };
@@ -546,6 +690,16 @@ impl CriticGrads {
         }
         self.b_cur += other.b_cur;
     }
+}
+
+fn homeostatic_distance(a: &AffectiveVector) -> f64 {
+    let arr = a.as_array();
+    let mut sq = 0.0;
+    for (v, sp) in arr.iter().zip(HOMEOSTATIC_SETPOINT.iter()) {
+        let d = v - sp;
+        sq += d * d;
+    }
+    sq.sqrt()
 }
 
 fn sigmoid(x: f64) -> f64 {
