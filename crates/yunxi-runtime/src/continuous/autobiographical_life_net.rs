@@ -33,6 +33,8 @@ pub const AUTOBIO_LIFE_PARAM_COUNT: usize =
 const MAX_TIMELINE_EPISODES: usize = 16;
 const MAX_ATTN_EPISODES: usize = 7;
 const MAX_ONLINE_SAMPLES: usize = 64;
+/// 真实人类日常活动最小步进间隔（25 分钟）：防止后台 15 秒传感器轮询导致生活流高频震荡。
+const MIN_LIFE_STEP_INTERVAL_MS: i64 = 25 * 60_000;
 
 #[inline]
 fn sigmoid(x: f64) -> f64 {
@@ -422,8 +424,23 @@ impl NeuralAutobiographicalLifeNet {
         temp_c: f64,
         weather_summary: &str,
     ) -> LifeTransitionResult {
+        // 最小步进节流（25 分钟）：人类不会在 15 秒内频繁切换“逛街/吃饭”，高频轮询直接保持当前状态
+        if self.last_tick_ms > 0
+            && now_ms >= self.last_tick_ms
+            && now_ms.saturating_sub(self.last_tick_ms) < MIN_LIFE_STEP_INTERVAL_MS
+        {
+            let mut probs = [0.0; LIFE_ACT_CLASSES];
+            probs[self.current_activity as usize] = 1.0;
+            return LifeTransitionResult {
+                activity: self.current_activity,
+                activity_probs: probs,
+                activity_changed: false,
+                continuity_hours: self.continuity_hours,
+                new_episode: None,
+            };
+        }
         let dt_hours = if self.last_tick_ms > 0 && now_ms > self.last_tick_ms {
-            ((now_ms - self.last_tick_ms) as f64 / 3_600_000.0).clamp(0.05, 12.0)
+            ((now_ms - self.last_tick_ms) as f64 / 3_600_000.0).clamp(0.25, 12.0)
         } else {
             1.0
         };
@@ -462,7 +479,19 @@ impl NeuralAutobiographicalLifeNet {
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap_or((3, &0.5));
-        let next_act = LifeActivityKind::from_idx(best_idx);
+        let candidate_act = LifeActivityKind::from_idx(best_idx);
+        let cur_prob = probs[self.current_activity as usize];
+        let effective_continuity = self.continuity_hours + dt_hours;
+        // 切换滞后门控（Hysteresis）：当前活动未持续满 45 分钟时，新活动需显著胜出才允许切换，杜绝边界抖动
+        let allow_switch = self.last_tick_ms == 0
+            || candidate_act == self.current_activity
+            || effective_continuity >= 0.75
+            || best_prob >= (cur_prob + 0.20).min(0.80);
+        let next_act = if allow_switch {
+            candidate_act
+        } else {
+            self.current_activity
+        };
         let changed = self.last_tick_ms == 0 || next_act != self.current_activity;
         self.activity_latent = next_z;
         if changed {
@@ -785,6 +814,23 @@ mod tests {
             "晴 15℃",
         );
         assert_eq!(morning.activity, LifeActivityKind::ClassOrStudy);
+        assert_eq!(net.recent_timeline.len(), 2);
+
+        // 高频 15 秒轮询绝不能抖动切态或刷爆时间线
+        for k in 1..=6 {
+            let rapid = net.step_life_stream(
+                t0 + 7 * 3_600_000 + k * 15_000,
+                9.52,
+                false,
+                0.84,
+                0.16,
+                0.0,
+                15.0,
+                "晴 15℃",
+            );
+            assert!(!rapid.activity_changed);
+            assert!(rapid.new_episode.is_none());
+        }
         assert_eq!(net.recent_timeline.len(), 2);
     }
 }

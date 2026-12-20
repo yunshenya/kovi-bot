@@ -1342,6 +1342,18 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 }
             }
 
+            // 一次性触发的目标在成功发出回复、被安全护栏拒收或已连续静默推进 2 次后自动收束，
+            // 彻底避免旧 `IdleOpenGoal` 每 30 分钟无限循环反复空转调用 LLM。
+            let goal_trigger_done = matches!(
+                prep.trigger,
+                TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+            ) && (matches!(outcome.accepted_external, ExternalAction::Say { .. })
+                || outcome.rejection.is_some()
+                || st.quiet_streak >= 2);
+            if goal_trigger_done {
+                st.open_goal = None;
+            }
+
             // 如果该空间仍有未结目标且没有新排期，自动续排下一次空闲推进。
             if st.open_goal.is_some() && st.pending_due_at_ms.is_none() {
                 let gap = st.next_idle_gap_ms(&self.cfg.scheduler);

@@ -472,6 +472,7 @@ impl NeuralBrainSuite {
         self.autobio_life.ensure_transformer_upgraded();
         self.wm_gate.ensure_transformer_upgraded();
         self.sensorimotor.ensure_transformer_upgraded();
+        self.global_workspace.ensure_transformer_upgraded();
     }
 
     /// 执行一次完整的“睡眠巩固”离线经验重放（带防劣化验证门禁）。
@@ -697,6 +698,7 @@ impl NeuralBrainSuite {
                 .map(|(x, y)| self.naturalness.loss_and_grads(x, *y).0)
                 .sum::<f64>()
                 / (pref_pairs.len() as f64);
+            let base_ver = self.naturalness.model_version;
             let mut cand = self.naturalness.clone();
             let mut loss_after = loss_before;
             for _ in 0..12 {
@@ -708,6 +710,7 @@ impl NeuralBrainSuite {
             }
             let promoted = loss_after.is_finite() && loss_after < loss_before;
             if promoted {
+                cand.model_version = base_ver.saturating_add(1);
                 self.naturalness = cand;
             }
             modules.push(ModuleConsolidationStatus {

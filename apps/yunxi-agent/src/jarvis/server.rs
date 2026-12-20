@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use yunxi_contracts::embodiment::{
     ActionAffordance, EmbodimentCommand, EmbodimentManifest, OpenObservation, OutcomeFeedback,
 };
@@ -282,6 +282,9 @@ pub struct JarvisInner {
     pub pending_room_voice_input: BTreeMap<String, bool>,
     /// 最近一轮跨模态声学/视觉客观补充提示（仅存在明显声文情绪反差时由 `#23` 写入并单轮消费）。
     pub pending_room_multimodal_note: BTreeMap<String, String>,
+    /// 单房隔离的 `#23` 跨模态融合情绪快照（带写入时间戳，超过 5 分钟自动失效，绝不跨房或陈旧污染 `#32`）。
+    pub room_multimodal_affect:
+        BTreeMap<String, (i64, yunxi_runtime::continuous::MultimodalAffectOutput)>,
     /// 上一次向 Open-Meteo 刷新成都新都实时气象的时间戳。
     pub last_weather_fetch_ms: i64,
     /// 最近一轮产出的真实语音/清唱气泡（供 `settle=true` 同步回执及重复文本去重使用）。
@@ -467,6 +470,7 @@ pub struct JarvisAppState {
     pub http_client: reqwest::Client,
     pub state_dir: Arc<PathBuf>,
     pub sse_tx: broadcast::Sender<String>,
+    pub shutdown_tx: watch::Sender<bool>,
 }
 
 impl JarvisAppState {
@@ -708,6 +712,7 @@ impl JarvisAppState {
             last_extra_bubbles: BTreeMap::new(),
             pending_room_voice_input: BTreeMap::new(),
             pending_room_multimodal_note: BTreeMap::new(),
+            room_multimodal_affect: BTreeMap::new(),
             last_weather_fetch_ms: 0,
             last_voice_bubbles: BTreeMap::new(),
         };
@@ -740,6 +745,7 @@ impl JarvisAppState {
             18,
         );
 
+        let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             auth_token: Arc::new(auth_token),
@@ -749,6 +755,7 @@ impl JarvisAppState {
             http_client,
             state_dir: Arc::new(cfg.state_dir.clone()),
             sse_tx,
+            shutdown_tx,
         })
     }
 
@@ -2069,10 +2076,13 @@ impl JarvisAppState {
                 } else {
                     0.05
                 };
-                let mm_mismatch = guard
-                    .neural_suite
-                    .multimodal_affect
-                    .last_output
+                // 仅使用本房间 5 分钟内新鲜的 `#23` 跨模态情绪，杜绝历史语音测试跨房或陈旧污染纯文本对话
+                let fresh_room_mm = guard
+                    .room_multimodal_affect
+                    .get(&room_id_str)
+                    .filter(|(ts, _)| now_ms.saturating_sub(*ts) <= 5 * 60_000)
+                    .map(|(_, m)| *m);
+                let mm_mismatch = fresh_room_mm
                     .map(|m| m.text_voice_mismatch)
                     .unwrap_or(0.0);
                 let prior_inertia = guard
@@ -2210,7 +2220,7 @@ impl JarvisAppState {
                 // 将 8 大脑区实时状态投射为 8 个脑区 Token + [CLS]，通过 4 头自注意力动态竞争并广播统一全局调制，
                 // 彻底取代各脑区之间的手工线性加权公式！
                 let last_acc = guard.neural_suite.mood_inertia_acc.last_acc_readout;
-                let last_mm = guard.neural_suite.multimodal_affect.last_output;
+                let last_mm = fresh_room_mm;
                 let last_sm = guard.neural_suite.sensorimotor.last_reflex;
                 let life_act = guard.neural_suite.autobio_life.current_activity;
                 let gwt_input = GlobalWorkspaceInput {
@@ -2281,11 +2291,13 @@ impl JarvisAppState {
                             guard.last_jepa_surprise.clamp(0.0, 1.0),
                         ],
                         [
-                            last_mm.map(|m| m.fused_valence).unwrap_or(raw_valence),
+                            last_mm.map(|m| m.fused_valence).unwrap_or(surface_val),
                             last_mm.map(|m| m.fused_arousal).unwrap_or(aff.arousal),
                             mm_mismatch,
-                            last_mm.map(|m| m.comfort_need).unwrap_or(0.15),
-                            aff.valence,
+                            last_mm
+                                .map(|m| m.comfort_need)
+                                .unwrap_or_else(|| (-surface_val).max(0.0) * 0.45),
+                            surface_val,
                             aff.arousal,
                         ],
                         [
@@ -4777,6 +4789,18 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                     let due_room = {
                         let mut guard = bg_state.inner.lock().await;
                         let eval_now = now_epoch_ms() + guard.sim_clock_offset_ms;
+                        // 先清理已失效或已触及未回退避的 `IdleOpenGoal`，彻底杜绝 30 分钟无限空转白烧 LLM Token
+                        for st in guard.agent.spaces.values_mut() {
+                            if st.pending_due_at_ms.is_some_and(|due| due <= eval_now)
+                                && matches!(st.pending_trigger, Some(TriggerReason::IdleOpenGoal))
+                                && st.unread_lines().is_empty()
+                                && (st.unanswered_outreach_streak >= 1 || st.open_goal.is_none())
+                            {
+                                st.pending_due_at_ms = None;
+                                st.pending_trigger = None;
+                                st.open_goal = None;
+                            }
+                        }
                         let found = guard
                             .agent
                             .spaces
@@ -4805,6 +4829,12 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
                                 let streak = merged_parts.len();
                                 let merged_text = if !merged_parts.is_empty() {
                                     merged_parts.join(" ")
+                                } else if matches!(
+                                    st.pending_trigger,
+                                    Some(TriggerReason::IdleOpenGoal)
+                                ) && let Some(goal) = st.open_goal.clone()
+                                {
+                                    goal
                                 } else {
                                     st.recent_lines
                                         .iter()
@@ -4920,7 +4950,8 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             wait_for_shutdown_signal().await;
-            eprintln!("[yunxi-jarvis] 收到退出信号，正在落盘连续态快照与提醒...");
+            eprintln!("[yunxi-jarvis] 收到退出信号，主动关闭 SSE 长连接并落盘连续态快照与提醒...");
+            let _ = shutdown_state.shutdown_tx.send(true);
             let guard = shutdown_state.inner.lock().await;
             shutdown_state.persist_snapshot_and_reminders(&guard, now_epoch_ms());
         })
@@ -5404,6 +5435,9 @@ async fn api_room_message(
                 .neural_suite
                 .multimodal_affect
                 .fuse(&text, None, Some(vis_affect));
+            guard
+                .room_multimodal_affect
+                .insert(room_id.clone(), (now_ms, mm_out));
             guard.neural_suite.relational_schema.record_room_interaction(
                 &room_id,
                 (mm_out.fused_valence + 1.0) * 0.5,
@@ -5696,6 +5730,9 @@ async fn api_multimodal_audio(
             .neural_suite
             .multimodal_affect
             .fuse(&transcript, acoustic_prosody, None);
+        guard
+            .room_multimodal_affect
+            .insert(room_id.clone(), (now_ms, mm_out));
         guard.neural_suite.relational_schema.record_room_interaction(
             &room_id,
             (mm_out.fused_valence + 1.0) * 0.5,
@@ -6836,6 +6873,7 @@ async fn api_purge_room_memory(
         guard.agent.spaces.remove(&SpaceId(rid.to_string()));
         guard.neural_suite.initiative.rooms.remove(rid);
         guard.pending_room_multimodal_note.remove(rid);
+        guard.room_multimodal_affect.remove(rid);
         let neural_path = state.state_dir.join("neural-suite.json");
         if let Ok(bytes) = serde_json::to_vec_pretty(&guard.neural_suite) {
             let tmp = neural_path.with_extension("json.tmp");
@@ -7083,6 +7121,7 @@ async fn api_events(
 ) -> Result<impl IntoResponse, StatusCode> {
     verify_auth(&headers, q.token.as_deref(), &state.auth_token)?;
     let mut rx_bcast = state.sse_tx.subscribe();
+    let mut rx_shutdown = state.shutdown_tx.subscribe();
     let (tx, rx) = mpsc::channel(128);
     let welcome = serde_json::to_string(&SseEventPayload {
         kind: "info".into(),
@@ -7097,15 +7136,27 @@ async fn api_events(
     let _ = tx.try_send(welcome);
 
     tokio::spawn(async move {
+        if *rx_shutdown.borrow() {
+            return;
+        }
         loop {
-            match rx_bcast.recv().await {
-                Ok(msg) => {
-                    if tx.send(msg).await.is_err() {
+            tokio::select! {
+                _ = rx_shutdown.changed() => {
+                    if *rx_shutdown.borrow() {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                res = rx_bcast.recv() => {
+                    match res {
+                        Ok(msg) => {
+                            if tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
         }
     });

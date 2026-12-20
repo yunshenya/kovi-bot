@@ -20,6 +20,7 @@ use super::attention_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub const GWT_SCHEMA_VERSION: u32 = 2;
 pub const GWT_NUM_REGIONS: usize = 8;
 pub const GWT_REGION_IN_DIM: usize = 6;
 pub const GWT_OUT_DIM: usize = 6; // [valence(-1..1), arousal, energy, restraint, granularity_norm, init_suppress]
@@ -155,6 +156,8 @@ impl GwtGrads {
 /// `#32 NeuralGlobalWorkspaceTransformer`（3,318 参数纯 Rust 全局工作空间脑区注意力总线）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralGlobalWorkspaceTransformer {
+    #[serde(default)]
+    pub schema_version: u32,
     pub w_reg: Vec<f64>,
     pub b_reg: Vec<f64>,
     pub region_embed: Vec<f64>,
@@ -188,11 +191,24 @@ impl NeuralGlobalWorkspaceTransformer {
             + self.b_out.len()
     }
 
+    pub fn ensure_transformer_upgraded(&mut self) {
+        if self.schema_version < GWT_SCHEMA_VERSION {
+            let saved_b = self.total_broadcasts;
+            let saved_u = self.total_online_updates;
+            let saved_online = std::mem::take(&mut self.online_samples);
+            *self = Self::bootstrapped(2026_1232);
+            self.total_broadcasts = saved_b;
+            self.total_online_updates = saved_u;
+            self.online_samples = saved_online;
+        }
+    }
+
     pub fn init_seeded(seed: u64) -> Self {
         let mut s = seed ^ 0x4757_5433_3200_0001;
         let sc_reg = (2.0 / (ATTN_D_MODEL + GWT_REGION_IN_DIM) as f64).sqrt() * 0.7;
         let sc_out = (2.0 / (GWT_OUT_DIM + ATTN_D_MODEL) as f64).sqrt() * 0.7;
         Self {
+            schema_version: GWT_SCHEMA_VERSION,
             w_reg: (0..GWT_NUM_REGIONS * ATTN_D_MODEL * GWT_REGION_IN_DIM)
                 .map(|_| next_rand_signed(&mut s) * sc_reg)
                 .collect(),
@@ -219,11 +235,12 @@ impl NeuralGlobalWorkspaceTransformer {
     pub fn bootstrapped(seed: u64) -> Self {
         let mut net = Self::init_seeded(seed);
         let data = bootstrap_global_workspace_dataset();
-        for epoch in 0..550 {
-            let lr = if epoch < 275 { 0.28 } else { 0.12 };
-            let _ = net.train_epoch(&data, lr, 2e-4);
+        for epoch in 0..750 {
+            let lr = if epoch < 380 { 0.32 } else { 0.14 };
+            let _ = net.train_epoch(&data, lr, 1.5e-4);
         }
         net.model_version = 1;
+        net.schema_version = GWT_SCHEMA_VERSION;
         net
     }
 
@@ -573,6 +590,38 @@ pub fn bootstrap_global_workspace_dataset() -> Vec<GlobalWorkspaceSample> {
                 ],
             },
             target: [-0.18, 0.48, 0.64, 0.24, 0.68, 0.22],
+        },
+        // 9. 普通白天平和日常纯文本聊天（无委屈、无声文反差、精力好）→ 保持自然轻微暖意（防负向漂移）
+        GlobalWorkspaceSample {
+            input: GlobalWorkspaceInput {
+                regions: [
+                    [0.88, 0.12, 0.52, 0.55, 0.25, 0.08],
+                    [0.50, 0.05, 0.05, 0.15, 0.0, 0.05],
+                    [0.15, 0.15, 0.82, 0.16, 0.0, 0.02],
+                    [0.05, 0.03, 0.05, 0.10, 0.06, 0.05],
+                    [0.70, 0.60, 0.68, 0.65, 0.0, 1.0],
+                    [0.80, 0.40, 0.0, 0.0, 0.5, 0.15],
+                    [0.15, 0.42, 0.0, 0.10, 0.12, 0.42],
+                    [0.05, 0.35, 0.10, 0.08, 0.65, 0.55],
+                ],
+            },
+            target: [0.22, 0.46, 0.84, 0.24, 0.72, 0.24],
+        },
+        // 10. 傍晚放松随便聊聊（中性偏暖、熟人互动）→ 自然温和不压抑
+        GlobalWorkspaceSample {
+            input: GlobalWorkspaceInput {
+                regions: [
+                    [0.65, 0.30, 0.56, 0.50, 0.22, 0.12],
+                    [0.45, 0.10, 0.08, 0.20, -0.05, 0.10],
+                    [0.12, 0.12, 0.85, 0.15, 0.04, 0.0],
+                    [0.18, 0.02, 0.04, 0.08, 0.04, 0.02],
+                    [0.80, 0.70, 0.75, 0.72, 0.0, 1.0],
+                    [0.60, 0.35, 0.0, 0.0, 1.0, 0.12],
+                    [0.25, 0.45, 0.0, 0.08, 0.22, 0.45],
+                    [0.05, 0.45, 0.10, 0.08, 0.72, 0.62],
+                ],
+            },
+            target: [0.32, 0.48, 0.68, 0.20, 0.76, 0.22],
         },
     ]
 }
