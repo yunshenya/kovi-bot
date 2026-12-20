@@ -20,7 +20,7 @@ use super::attention_core::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const GWT_SCHEMA_VERSION: u32 = 2;
+pub const GWT_SCHEMA_VERSION: u32 = 3;
 pub const GWT_NUM_REGIONS: usize = 8;
 pub const GWT_REGION_IN_DIM: usize = 6;
 pub const GWT_OUT_DIM: usize = 6; // [valence(-1..1), arousal, energy, restraint, granularity_norm, init_suppress]
@@ -365,11 +365,11 @@ impl NeuralGlobalWorkspaceTransformer {
                 z += self.w_out[row + d] * cache.pooled[d];
             }
             if o == 0 {
-                // 情绪效价使用 tanh + MSE
+                // 情绪效价使用 tanh + 加权 MSE（与 BCE 梯度量级对齐）
                 let yhat = z.tanh();
                 let diff = yhat - sample.target[0].clamp(-1.0, 1.0);
-                loss += 0.5 * diff * diff / (GWT_OUT_DIM as f64);
-                dz[0] = diff * (1.0 - yhat * yhat) / (GWT_OUT_DIM as f64);
+                loss += 1.2 * diff * diff / (GWT_OUT_DIM as f64);
+                dz[0] = 2.4 * diff * (1.0 - yhat * yhat) / (GWT_OUT_DIM as f64);
             } else {
                 // 其余 5 个 [0,1] 广播量使用平滑 BCE
                 let p = sigmoid(z).clamp(1e-7, 1.0 - 1e-7);
@@ -591,37 +591,53 @@ pub fn bootstrap_global_workspace_dataset() -> Vec<GlobalWorkspaceSample> {
             },
             target: [-0.18, 0.48, 0.64, 0.24, 0.68, 0.22],
         },
-        // 9. 普通白天平和日常纯文本聊天（无委屈、无声文反差、精力好）→ 保持自然轻微暖意（防负向漂移）
+        // 9. 普通白天平和日常纯文本私聊（高记忆召回置信度 0.88 但无负躯体标记、is_direct=0）→ 自然温和偏暖，杜绝虚假负漂移
         GlobalWorkspaceSample {
             input: GlobalWorkspaceInput {
                 regions: [
-                    [0.88, 0.12, 0.52, 0.55, 0.25, 0.08],
-                    [0.50, 0.05, 0.05, 0.15, 0.0, 0.05],
-                    [0.15, 0.15, 0.82, 0.16, 0.0, 0.02],
-                    [0.05, 0.03, 0.05, 0.10, 0.06, 0.05],
-                    [0.70, 0.60, 0.68, 0.65, 0.0, 1.0],
-                    [0.80, 0.40, 0.0, 0.0, 0.5, 0.15],
-                    [0.15, 0.42, 0.0, 0.10, 0.12, 0.42],
+                    [0.92, 0.10, 0.52, 0.55, 0.28, 0.06],
+                    [0.88, 0.02, 0.04, 0.05, 0.0, 0.05],
+                    [0.12, 0.16, 0.82, 0.15, 0.0, 0.02],
+                    [0.05, 0.02, 0.05, 0.10, 0.06, 0.03],
+                    [0.65, 0.55, 0.60, 0.58, 0.0, 0.0],
+                    [0.40, 0.25, 0.0, 0.0, 0.0, 0.12],
+                    [0.18, 0.42, 0.0, 0.05, 0.15, 0.42],
                     [0.05, 0.35, 0.10, 0.08, 0.65, 0.55],
                 ],
             },
-            target: [0.22, 0.46, 0.84, 0.24, 0.72, 0.24],
+            target: [0.24, 0.45, 0.86, 0.22, 0.72, 0.22],
         },
-        // 10. 傍晚放松随便聊聊（中性偏暖、熟人互动）→ 自然温和不压抑
+        // 10. 傍晚放松随便聊聊（高记忆置信度 0.85、中性偏暖、熟人私聊）→ 自然温和不压抑
         GlobalWorkspaceSample {
             input: GlobalWorkspaceInput {
                 regions: [
-                    [0.65, 0.30, 0.56, 0.50, 0.22, 0.12],
-                    [0.45, 0.10, 0.08, 0.20, -0.05, 0.10],
-                    [0.12, 0.12, 0.85, 0.15, 0.04, 0.0],
+                    [0.68, 0.28, 0.56, 0.50, 0.22, 0.12],
+                    [0.85, 0.12, 0.08, 0.20, -0.05, 0.10],
+                    [0.10, 0.12, 0.85, 0.14, 0.04, 0.0],
                     [0.18, 0.02, 0.04, 0.08, 0.04, 0.02],
-                    [0.80, 0.70, 0.75, 0.72, 0.0, 1.0],
+                    [0.80, 0.70, 0.75, 0.72, 0.0, 0.0],
                     [0.60, 0.35, 0.0, 0.0, 1.0, 0.12],
-                    [0.25, 0.45, 0.0, 0.08, 0.22, 0.45],
+                    [0.25, 0.45, 0.0, 0.05, 0.22, 0.45],
                     [0.05, 0.45, 0.10, 0.08, 0.72, 0.62],
                 ],
             },
-            target: [0.32, 0.48, 0.68, 0.20, 0.76, 0.22],
+            target: [0.34, 0.48, 0.70, 0.20, 0.76, 0.20],
+        },
+        // 11. 刚认识不久的新房温和打招呼（高自我背景置信度 0.86、中性效价、无委屈）→ 礼貌温和正效价
+        GlobalWorkspaceSample {
+            input: GlobalWorkspaceInput {
+                regions: [
+                    [0.85, 0.14, 0.50, 0.50, 0.30, 0.08],
+                    [0.86, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.15, 0.12, 0.80, 0.18, 0.0, 0.02],
+                    [0.0, 0.01, 0.02, 0.08, 0.05, 0.01],
+                    [0.50, 0.50, 0.50, 0.50, 0.0, 0.0],
+                    [0.40, 0.10, 0.0, 0.0, 0.0, 0.10],
+                    [0.12, 0.40, 0.0, 0.05, 0.12, 0.40],
+                    [0.05, 0.35, 0.10, 0.08, 0.65, 0.55],
+                ],
+            },
+            target: [0.18, 0.42, 0.82, 0.28, 0.68, 0.28],
         },
     ]
 }
@@ -688,5 +704,8 @@ mod tests {
         assert!(hurt_masked.global_valence < -0.35 && hurt_masked.global_restraint > 0.60);
         assert!(busy_space.initiative_suppression > 0.78 && busy_space.prosody_granularity_gain < 0.82);
         assert!(low_batt.global_energy < 0.35, "low_batt={low_batt:?}");
+        // 校验高自我背景置信度的普通纯文本私聊保持温和正向效价（绝不负漂移）
+        let calm_dm = net.broadcast(&data[8].input);
+        assert!(calm_dm.global_valence > 0.10 && calm_dm.global_energy > 0.70, "calm_dm={calm_dm:?}");
     }
 }
