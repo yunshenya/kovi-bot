@@ -6,7 +6,7 @@
 # 跨境走一趟，慢且不稳定。现在 GitHub Actions 只跑 CI，发布走这条本地通道；真正的
 # 切换、readiness 校验和失败回滚仍然是服务端那套逻辑，发布语义没有变。
 #
-# 发布包包含 kovi-bot 二进制、REVISION 和仅用于提示缺键的配置模板：
+# 发布包包含 kovi-bot 与 yunxi-agent、PAIR、REVISION 和仅用于提示缺键的配置模板：
 #   - .env / kovi.conf.toml / kovi.plugin.toml / bot.conf.toml 由服务端从上一版
 #     release 复制继承，本机不需要保存生产密钥；
 #   - KOVI_DEPLOY_REVISION 在服务端就地改写，readiness 文件因此仍能校验新版本。
@@ -45,7 +45,7 @@ usage() {
   --host <user@host>   发布目标，默认取 server-login 或环境变量 DEPLOY_HOST
   --port <n>           SSH 端口，默认 22
   --target <triple>    交叉编译目标，默认 x86_64-unknown-linux-gnu
-  --no-build           跳过编译，直接使用现有 target/<triple>/release/kovi-bot
+  --no-build           校验并复用最近一次本脚本构建的同版本双进程产物
   --require-clean      工作区有未提交改动时拒绝发布
   --install-service    同步 systemd 单元与 sudoers（需要交互输入服务器 sudo 密码）
   --password-auth      不用公钥，改为交互输入服务器密码（只需输一次，连接复用）
@@ -55,7 +55,7 @@ usage() {
 
 发布流程:
   1. git rev-parse HEAD 作为 revision（脏工作区追加 -dirty.<时间戳>）
-  2. cargo zigbuild --release --locked --target <triple>
+  2. cargo zigbuild -p kovi-bot -p yunxi-agent --release --locked --target <triple>
   3. 打包含二进制与 REVISION，scp 到 <app_dir>/incoming/
   4. 服务端解包、继承上一版配置、原子切换 current、重启并等待 readiness
   5. 未就绪则整体回滚到上一版 release，并保留最近 5 个 release
@@ -68,7 +68,11 @@ script_start="$(date +%s)"
 
 # ---------------------------------------------------------------- 参数解析
 config_file="$repo_root/server-login"
-if [ -f "$config_file" ]; then
+offline=0
+for option in "$@"; do
+  if [ "$option" = --dry-run ]; then offline=1; fi
+done
+if [ "$offline" = 0 ] && [ -f "$config_file" ]; then
   # shellcheck disable=SC1090
   set -a && . "$config_file" && set +a
 fi
@@ -150,6 +154,7 @@ done
 # ---------------------------------------------------------------- 预检
 step "预检"
 
+if [ "$dry_run" = 0 ]; then
 [ -n "$host" ] || die "没有配置发布目标。请在仓库根目录创建 server-login（已被 .gitignore 忽略）：
     DEPLOY_HOST=ubuntu@<服务器>
     DEPLOY_PORT=22
@@ -171,7 +176,14 @@ case "$port" in
 *[!0-9]* | "") die "端口必须是数字: $port" ;;
 esac
 
-for tool in git cargo ssh scp tar install; do
+  for tool in ssh scp; do command -v "$tool" >/dev/null || die "缺少命令 $tool"; done
+  info "目标: $host_user@$host_name:$port  发布目录 $REMOTE_APP_DIR"
+fi
+case "$target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+  *) die "不支持的 Linux 目标 $target" ;;
+esac
+for tool in git cargo tar install file; do
   command -v "$tool" >/dev/null 2>&1 || die "缺少命令 $tool"
 done
 if [ "$do_build" = 1 ]; then
@@ -188,7 +200,6 @@ else
   die "缺少 shasum 或 sha256sum，无法校验发布包"
 fi
 
-info "目标: $host_user@$host_name:$port  发布目录 $REMOTE_APP_DIR"
 info "交叉编译目标: $target"
 
 # SSH 连接复用：一次握手贯穿后面所有 ssh/scp；配 --password-auth 时也就只问一次密码。
@@ -197,7 +208,7 @@ control_path="$ctl_dir/master"
 work_dir=""
 
 cleanup_all() {
-  if [ -S "$control_path" ]; then
+  if [ "$dry_run" = 0 ] && [ -S "$control_path" ]; then
     ssh -O exit -o ControlPath="$control_path" -p "$port" "$host" >/dev/null 2>&1 || true
   fi
   rm -rf "$ctl_dir"
@@ -215,6 +226,7 @@ else
   ssh_opts+=(-o BatchMode=yes)
 fi
 
+if [ "$dry_run" = 0 ]; then
 ssh_ok=0
 if [ "$password_auth" = 1 ]; then
   ssh "${ssh_opts[@]}" -p "$port" "$host" true && ssh_ok=1 || ssh_ok=0
@@ -223,13 +235,11 @@ else
 fi
 if [ "$ssh_ok" = 1 ]; then
   info "SSH 登录正常"
-elif [ "$dry_run" = 1 ]; then
-  warn "无法登录 ${host}；--dry-run 继续，只做本地编译与打包"
-  warn "真要发布时先执行一次: ssh-copy-id -p $port ${host}（或用 --password-auth 输密码）"
 else
   die "无法登录 ${host}。两种办法：
     1) 装公钥（推荐，之后免密）: ssh-copy-id -p $port $host
     2) 每次输密码: $0 --password-auth"
+fi
 fi
 
 if [ "$do_build" = 0 ]; then
@@ -252,21 +262,9 @@ if [ -n "$pending" ]; then
     printf '%s\n' "$pending" >&2
     die "工作区有未提交改动，--require-clean 拒绝发布"
   fi
-  # 只有**已跟踪文件**的改动才会进二进制；未跟踪文件（新文档、临时脚本）不会。
-  # 服务端只接受 [0-9a-f.-] 的 revision，所以 -dirty 后缀只在真的改了被编译的
-  # 文件时才加：为几个未跟踪文件带上 -dirty，发布会被服务端判成"非法 revision"，
-  # 而我们又确实不需要先提交它们。
-  tracked_pending="$(git status --porcelain --untracked-files=no)"
-  if [ -n "$tracked_pending" ]; then
-    revision="$head_sha-dirty.$(date +%s)"
-    warn "工作区有未提交改动，revision 记为 $revision"
-    info "（这些改动会进二进制；要严格对齐提交请先 commit 或加 --require-clean）"
-    pending_count="$(printf '%s\n' "$tracked_pending" | wc -l | tr -d ' ')"
-    info "未提交条目（已跟踪）: $pending_count"
-  else
-    warn "工作区有未跟踪文件（不会进二进制，revision 仍用已提交的 HEAD）:"
-    printf '%s\n' "$pending" >&2
-  fi
+  # 新模块可能仍未跟踪。不要给带本地修改的产物标上干净的提交号。
+  revision="$head_sha-dirty.$(date +%s)"
+  warn "工作区有未提交改动，revision 记为 $revision"
 else
   info "工作区干净，revision = $revision"
 fi
@@ -274,45 +272,47 @@ fi
 # ---------------------------------------------------------------- 编译
 step "交叉编译 release 二进制"
 
-binary="target/$target/release/kovi-bot"
+release_dir="${CARGO_TARGET_DIR:-target}/$target/release"
 build_seconds=0
 if [ "$do_build" = 1 ]; then
   build_start="$(date +%s)"
-  cargo zigbuild --release --locked --target "$target"
+  cargo zigbuild --release --locked -p kovi-bot -p yunxi-agent --target "$target"
   build_seconds=$(( $(date +%s) - build_start ))
   info "编译耗时 ${build_seconds} 秒"
+elif [ -n "$pending" ]; then
+  die "无法证明脏工作区与复用产物一致，去掉 --no-build 后重新构建"
 fi
 
-[ -f "$binary" ] || die "找不到二进制 ${binary}（去掉 --no-build 再试）"
-if [ "$do_build" = 0 ]; then
-  binary_epoch="$(date -r "$binary" +%s 2>/dev/null || echo 0)"
-  head_epoch="$(git log -1 --format=%ct)"
-  info "复用产物时间: $(date -r "$binary" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 未知)"
-  info "HEAD 提交时间: $(git log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M:%S')"
-  if [ "$binary_epoch" -lt "$head_epoch" ]; then
-    warn "复用产物早于 HEAD 提交，可能不是这次代码编出来的；不确定就去掉 --no-build"
-  fi
+protocol="$(sed -nE 's/^pub const DELIVERY_PROTOCOL[[:space:]]*:[[:space:]]*u16[[:space:]]*=[[:space:]]*([0-9]+);.*/\1/p' crates/yunxi-contracts/src/delivery.rs)"
+[[ "$protocol" =~ ^[1-9][0-9]*$ ]] || die "无法确认投递协议版本"
+state_dir="$REMOTE_APP_DIR/shared/runtime/jarvis"
+
+for name in kovi-bot yunxi-agent; do
+  binary="$release_dir/$name"
+  [ -s "$binary" ] || die "缺少 $binary，请重新编译"
+  file_desc="$(file -b "$binary")"
+  case "$target:$file_desc" in
+    x86_64-*:*"ELF 64-bit LSB"*x86-64*|aarch64-*:*"ELF 64-bit LSB"*"ARM aarch64"*) ;;
+    *) die "$name 架构不符: $file_desc" ;;
+  esac
+  info "$name: $file_desc"
+done
+
+bridge_sha="$(sha256_of "$release_dir/kovi-bot")"
+agent_sha="$(sha256_of "$release_dir/yunxi-agent")"
+manifest="$(printf 'revision=%s\nprotocol=%s\nstate_dir=%s\nkovi-bot=%s\nyunxi-agent=%s\n' \
+  "$revision" "$protocol" "$state_dir" "$bridge_sha" "$agent_sha")"
+if [ "$do_build" = 1 ]; then
+  printf '%s\n' "$manifest" >"$release_dir/PAIR.$$"
+  mv -f "$release_dir/PAIR.$$" "$release_dir/PAIR"
+elif [ ! -f "$release_dir/PAIR" ] || [ "$manifest" != "$(cat "$release_dir/PAIR")" ]; then
+  die "双进程清单与版本、协议、状态目录或文件摘要不一致，请重新编译"
 fi
-file_desc="$(file -b "$binary")"
-case "$target" in
-x86_64-*)
-  case "$file_desc" in
-  *"ELF 64-bit LSB"*x86-64*) ;;
-  *) die "产物架构不符合预期: $file_desc" ;;
-  esac
-  ;;
-aarch64-*)
-  case "$file_desc" in
-  *"ELF 64-bit LSB"*"ARM aarch64"*) ;;
-  *) die "产物架构不符合预期: $file_desc" ;;
-  esac
-  ;;
-esac
-info "产物: $file_desc"
 
 # ---------------------------------------------------------------- 打包
 step "打包 release"
 
+mkdir -p "$repo_root/target"
 work_dir="$(mktemp -d "$repo_root/target/.kovi-deploy.XXXXXXXXXXXX")"
 # revision 标记源码，attempt 区分同一份源码的多次打包和发布。
 attempt="${work_dir##*.}"
@@ -321,18 +321,23 @@ staging_dir="$work_dir/release"
 archive="$work_dir/kovi-release-$revision.tar.gz"
 
 install -d -m 700 "$staging_dir"
-install -m 0755 "$binary" "$staging_dir/kovi-bot"
+for name in kovi-bot yunxi-agent; do
+  install -m 0755 "$release_dir/$name" "$staging_dir/$name"
+done
+test "$(sha256_of "$staging_dir/kovi-bot")" = "$bridge_sha" || die "打包时桥接产物变更"
+test "$(sha256_of "$staging_dir/yunxi-agent")" = "$agent_sha" || die "打包时大脑产物变更"
+printf '%s\n' "$manifest" >"$staging_dir/PAIR"
 printf '%s\n' "$revision" >"$staging_dir/REVISION"
 # 模板只是给服务端做“继承来的配置缺不缺新键”的提示用，解包后即删除（仓库公开文件，不含密钥）。
 install -m 0644 bot.conf.example.toml "$staging_dir/bot.conf.example.toml"
 # macOS 的 install/cp 会把 com.apple.provenance 之类的 xattr 一起带过去，Linux 端解包时
 # 会打印 "Ignoring unknown extended header keyword"；发布包里不需要本机元数据。
 if command -v xattr >/dev/null 2>&1; then
-  for staged in "$staging_dir/kovi-bot" "$staging_dir/REVISION" "$staging_dir/bot.conf.example.toml"; do
+  for staged in "$staging_dir"/*; do
     xattr -c "$staged" 2>/dev/null || true
   done
 fi
-tar -C "$staging_dir" -czf "$archive" .
+COPYFILE_DISABLE=1 tar -C "$staging_dir" -czf "$archive" .
 rm -rf "$staging_dir"
 
 archive_bytes="$(wc -c <"$archive" | tr -d ' ')"
@@ -360,17 +365,18 @@ if [ "$install_service_flag" = 1 ]; then
   remote_tmp="/tmp/kovi-bot-deploy-$revision.$attempt"
   ssh "${ssh_opts[@]}" -p "$port" "$host" "install -d -m 700 '$remote_tmp'"
   scp "${ssh_opts[@]}" -P "$port" \
-    .github/deploy/kovi-bot.service .github/deploy/kovi-bot.sudoers \
+    .github/deploy/kovi-bot.service deploy/yunxi-jarvis.service .github/deploy/kovi-bot.sudoers \
     "$host:$remote_tmp/"
   # sudo 需要终端输入密码，这里保留 -t 交互。
   ssh -t "${ssh_opts[@]}" -p "$port" "$host" "sudo bash -s" <<REMOTE
 set -euo pipefail
 visudo -cf "$remote_tmp/kovi-bot.sudoers"
 install -o root -g root -m 0644 "$remote_tmp/kovi-bot.service" /etc/systemd/system/kovi-bot.service
+install -o root -g root -m 0644 "$remote_tmp/yunxi-jarvis.service" /etc/systemd/system/yunxi-jarvis.service
 install -o root -g root -m 0440 "$remote_tmp/kovi-bot.sudoers" /etc/sudoers.d/kovi-bot-deploy
 visudo -cf /etc/sudoers.d/kovi-bot-deploy
 systemctl daemon-reload
-systemctl enable kovi-bot.service
+systemctl enable yunxi-jarvis.service kovi-bot.service
 rm -rf -- "$remote_tmp"
 REMOTE
 else
@@ -379,6 +385,11 @@ else
     'cat /etc/systemd/system/kovi-bot.service 2>/dev/null || true')"
   if [ -n "$remote_unit" ] && [ "$remote_unit" != "$(cat .github/deploy/kovi-bot.service)" ]; then
     warn "线上 systemd 单元与仓库内 .github/deploy/kovi-bot.service 不一致，需要时运行 --install-service"
+  fi
+  remote_agent="$(ssh "${ssh_opts[@]}" -p "$port" "$host" \
+    'cat /etc/systemd/system/yunxi-jarvis.service 2>/dev/null || true')"
+  if [ "$remote_agent" != "$(cat deploy/yunxi-jarvis.service)" ]; then
+    warn "请确认大脑 systemd 单元的状态目录与仓库一致，需要时运行 --install-service"
   fi
 fi
 
@@ -392,17 +403,18 @@ deploy_user="$2"
 test "$app_dir" = "/home/ubuntu/kovi-bot"
 test "$(id -un)" = "$deploy_user"
 install -d -m 0700 "$app_dir/incoming"
-install -d -m 0700 "$app_dir/runtime"
+install -d -m 0700 "$app_dir/runtime" "$app_dir/shared/runtime/jarvis"
 install -d -m 0750 "$app_dir/releases"
 # 清理一天前的失败残留，成功路径会在激活后删掉本次包。
 find "$app_dir/incoming" -mindepth 1 -maxdepth 1 -type f -name '*.tar.gz' -mtime +1 -delete
 echo "[deploy] 当前 release: $(readlink -f "$app_dir/current" 2>/dev/null || echo 无)"
 # 切换前先确认 sudo 免密 restart 还在（规则由 .github/deploy/kovi-bot.sudoers 安装）。
-if sudo -n -l /usr/bin/systemctl restart kovi-bot.service >/dev/null 2>&1; then
-  echo "[deploy] 免密 systemctl restart 可用"
-else
-  echo "[deploy] 警告: 无法确认免密 restart 规则；重启失败会自动回滚，需要时用 --install-service 同步" >&2
-fi
+command -v python3 >/dev/null
+command -v curl >/dev/null
+sudo -n -l /usr/bin/systemctl restart yunxi-jarvis.service kovi-bot.service >/dev/null || {
+  echo "缺少双服务重启权限，请先同步服务与 sudoers" >&2
+  exit 1
+}
 REMOTE
 
 upload_start="$(date +%s)"
@@ -477,7 +489,7 @@ make_service_read_only() {
   find "$target" -type d -exec chmod 0750 {} +
   find "$target" -type f -exec chmod 0640 {} +
   chmod 0600 "$target/.env"
-  chmod 0550 "$target/kovi-bot"
+  chmod 0550 "$target/kovi-bot" "$target/yunxi-agent"
   test -z "$(find "$target" ! -type l \( -perm -0020 -o -perm -0002 \) -print -quit)"
 }
 
@@ -505,40 +517,38 @@ prepare_release() {
   test -f "$archive" || { echo "缺少上传包: $archive" >&2; exit 1; }
   printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum --check -
   tar --no-same-owner -xzf "$archive" -C "$staging"
-  test -x "$staging/kovi-bot"
-  host_arch="$(uname -m)"
-  binary_format="$(file -b "$staging/kovi-bot")"
-  case "$host_arch" in
-    x86_64)
-      [[ "$binary_format" == *"ELF 64-bit LSB pie executable, x86-64"* ]] || {
-        echo "二进制架构与主机不符: host=$host_arch binary=$binary_format" >&2
-        exit 1
-      }
-      ;;
-    aarch64 | arm64)
-      [[ "$binary_format" == *"ELF 64-bit LSB pie executable, ARM aarch64"* ]] || {
-        echo "二进制架构与主机不符: host=$host_arch binary=$binary_format" >&2
-        exit 1
-      }
-      ;;
-    *)
-      echo "不支持的部署主机架构: $host_arch" >&2
-      exit 1
-      ;;
-  esac
   test "$(cat "$staging/REVISION")" = "$revision"
-
-  # 发布包只带二进制，运行配置从上一版 release 继承；找不到就退到最新的一个 release。
+  protocol="$(sed -nE 's/^protocol=([1-9][0-9]*)$/\1/p' "$staging/PAIR")"
+  [[ "$protocol" =~ ^[1-9][0-9]*$ ]]
+  state_dir="$app_dir/shared/runtime/jarvis"
+  test -d "$state_dir"
+  host_arch="$(uname -m)"
+  for name in kovi-bot yunxi-agent; do
+    test -x "$staging/$name" && test ! -L "$staging/$name" || exit 1
+    binary_format="$(file -b "$staging/$name")"
+    case "$host_arch:$binary_format" in
+      x86_64:*"ELF 64-bit LSB"*x86-64*|aarch64:*"ELF 64-bit LSB"*"ARM aarch64"*|arm64:*"ELF 64-bit LSB"*"ARM aarch64"*) ;;
+      *) echo "二进制架构与主机不符: $name host=$host_arch binary=$binary_format" >&2; exit 1 ;;
+    esac
+  done
+  bridge_sha="$(sha256sum "$staging/kovi-bot" | cut -d' ' -f1)"
+  agent_sha="$(sha256sum "$staging/yunxi-agent" | cut -d' ' -f1)"
+  expected="$(printf 'revision=%s\nprotocol=%s\nstate_dir=%s\nkovi-bot=%s\nyunxi-agent=%s\n' \
+    "$revision" "$protocol" "$state_dir" "$bridge_sha" "$agent_sha")"
+  test "$(cat "$staging/PAIR")" = "$expected" || { echo "双进程清单校验失败" >&2; exit 1; }
+  # 只能从实际的 current 继承。不要将某次失败的残留版本当成回退目标。
   inherit_from="$previous"
-  if test -z "$inherit_from" || ! test -d "$inherit_from"; then
-    inherit_from="$(find "$releases_dir" -mindepth 1 -maxdepth 1 -type d \
-      ! -name '*.tmp' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
-  fi
-  test -n "$inherit_from" && test -d "$inherit_from" || {
-    echo "没有可继承配置的历史 release。" >&2
-    echo "请先手工在服务器上准备 .env 与 *.toml（Actions 发布已按仓库策略禁用）。" >&2
-    exit 1
-  }
+  test -n "$previous" && test -x "$previous/kovi-bot" && test -x "$previous/yunxi-agent" &&
+    test -s "$previous/REVISION" || { echo "缺少可回滚的上一对程序，未切换" >&2; exit 1; }
+  for unit in kovi-bot.service yunxi-jarvis.service; do
+    cmd="$(systemctl show -p ExecStart --value "$unit")"
+    if test "$unit" = yunxi-jarvis.service; then
+      [[ "$cmd" == *"$app_dir/current/yunxi-agent jarvis "* && "$cmd " == *"--state-dir $state_dir "* ]] ||
+        { echo "大脑单元不匹配或状态目录错误" >&2; exit 1; }
+    else
+      [[ "$cmd " == *"$app_dir/current/kovi-bot "* ]] || { echo "桥接单元不匹配" >&2; exit 1; }
+    fi
+  done
   for name in .env kovi.conf.toml kovi.plugin.toml bot.conf.toml; do
     test -s "$inherit_from/$name" || { echo "上一版 release 缺少 $name" >&2; exit 1; }
     cp -p -- "$inherit_from/$name" "$staging/$name"
@@ -587,6 +597,7 @@ if test -n "$previous" && test -d "$previous"; then
   ensure_model_link "$previous"
 fi
 make_service_read_only "$release"
+test -x "$release/yunxi-agent"
 test -x "$release/kovi-bot"
 test "$(cat "$release/REVISION")" = "$revision"
 test -s "$release/.env"
@@ -595,37 +606,66 @@ test -s "$release/kovi.plugin.toml"
 test -L "$release/models"
 test "$(readlink "$release/models")" = "$app_dir/models"
 
-rm -f -- "$app_dir/current.next"
-ln -s "$release" "$app_dir/current.next"
-mv -Tf "$app_dir/current.next" "$app_dir/current"
-rm -f -- "$ready_file"
+switch_pair() {
+  local next="$1"
+  rm -f -- "$app_dir/current.next" "$ready_file" || return 1
+  ln -s "$next" "$app_dir/current.next" || return 1
+  mv -Tf "$app_dir/current.next" "$app_dir/current"
+}
 
-ready=0
-if sudo -n /usr/bin/systemctl restart kovi-bot.service; then
+check_pair() {
+  local target="$1" wanted="$2" version="$3"
+  systemctl is-active --quiet kovi-bot.service && systemctl is-active --quiet yunxi-jarvis.service || return 1
+  test -f "$ready_file" && grep -Fqx "$wanted" "$ready_file" || return 1
+  # 同一提交可有多次发布。通过 PID 对应的可执行文件再确认两边均已切换。
+  local unit pid name
+  for unit in kovi-bot.service yunxi-jarvis.service; do
+    pid="$(systemctl show -p MainPID --value "$unit")" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    name=kovi-bot
+    if test "$unit" = yunxi-jarvis.service; then name=yunxi-agent; fi
+    test "$(readlink -f "/proc/$pid/exe")" = "$target/$name" || return 1
+  done
+  curl --noproxy '*' --silent --show-error --fail --max-time 2 http://127.0.0.1:6098/healthz |
+    python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+ok = (report.get("revision") == sys.argv[1] and report.get("mode") == "qq"
+      and str(report.get("protocol")) == sys.argv[2]
+      and all(report.get(k) is True for k in ("ok", "listening", "authenticated_sse",
+                                              "compatible", "downlink", "onebot_online")))
+sys.exit(0 if ok else 1)
+' "$wanted" "$version"
+}
+
+restart_pair() {
+  local target="$1" wanted version
+  wanted="$(cat "$target/REVISION")" || return 1
+  sudo -n /usr/bin/systemctl restart yunxi-jarvis.service kovi-bot.service || return 1
+  # 旧单元没有新协议清单时也重启，但不能宣称回退验证通过。
+  version="$(sed -nE 's/^protocol=([1-9][0-9]*)$/\1/p' "$target/PAIR")" || return 1
+  [[ "$version" =~ ^[1-9][0-9]*$ ]] || return 1
   for _ in $(seq 1 90); do
-    if systemctl is-active --quiet kovi-bot.service &&
-      test -f "$ready_file" &&
-      grep -Fqx "$revision" "$ready_file"; then
-      ready=1
-      break
-    fi
+    if check_pair "$target" "$wanted" "$version"; then return 0; fi
     sleep 1
   done
-fi
+  return 1
+}
 
-if test "$ready" -ne 1; then
-  if test -n "$previous" && test -d "$previous"; then
-    rm -f -- "$app_dir/current.rollback"
-    ln -s "$previous" "$app_dir/current.rollback"
-    mv -Tf "$app_dir/current.rollback" "$app_dir/current"
-    rm -f -- "$ready_file"
-    sudo -n /usr/bin/systemctl restart kovi-bot.service || true
-    echo "[deploy] 新版本未就绪，已整体回滚到 $(basename "$previous")" >&2
+rollback() {
+  trap - HUP INT TERM
+  if switch_pair "$previous" && restart_pair "$previous"; then
+    echo "[deploy] 新版本未就绪，已回滚并验证双服务 $(basename "$previous")" >&2
   else
-    echo "[deploy] 新版本未就绪，且没有可回滚的上一版" >&2
+    echo "[deploy] 回滚未通过就绪验证，请人工检查两个服务及 current" >&2
   fi
   exit 1
-fi
+}
+
+trap rollback HUP INT TERM
+switch_pair "$release"
+restart_pair "$release" || rollback
+trap - HUP INT TERM
 
 mapfile -t old_releases < <(
   find "$releases_dir" -mindepth 1 -maxdepth 1 -type d \
@@ -647,11 +687,11 @@ REMOTE
 step "发布完成"
 
 ssh "${ssh_opts[@]}" -p "$port" "$host" \
-  "systemctl --no-pager --full -n 0 status kovi-bot.service; \
+  "systemctl --no-pager --full -n 0 status kovi-bot.service yunxi-jarvis.service; \
    printf '\n[diag] 本次启动以来的 WARN/ERROR 条数: '; \
    journalctl -u kovi-bot.service --since \"\$(systemctl show -p ActiveEnterTimestamp --value kovi-bot.service)\" --no-pager -o cat 2>/dev/null \
      | grep -ciE '${LOG_PROBLEM_GREP}' || true" || true
 
 info "revision: $revision"
 info "总耗时 $(( $(date +%s) - script_start )) 秒（编译 $(( ${build_seconds:-0} )) 秒 + 上传 ${upload_seconds} 秒，其余是服务端切换与 readiness）"
-info "回滚目标: $REMOTE_APP_DIR/releases/ 里的上一个 release（或把 current 指回去后重启）"
+info "回滚目标: $REMOTE_APP_DIR/releases/ 里的上一个 release（或把 current 指回去后同时重启大脑和桥接）"

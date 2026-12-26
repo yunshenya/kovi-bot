@@ -475,6 +475,7 @@ pub struct JarvisAppState {
     ingress_order: Arc<ingress::IngressOrder>,
     pub inner: Arc<Mutex<JarvisInner>>,
     pub auth_token: Arc<String>,
+    revision: Arc<String>,
     pub llm_cfg: Arc<LlmConfig>,
     usage: super::usage::Meter,
     audit_budget: Arc<Mutex<audit::Budget>>,
@@ -776,6 +777,7 @@ impl JarvisAppState {
         let state = Self {
             inner: Arc::new(Mutex::new(inner)),
             auth_token: Arc::new(auth_token),
+            revision: Arc::new(yunxi_contracts::delivery::deployment_revision()),
             llm_cfg: Arc::new(llm_cfg),
             usage: Default::default(),
             audit_budget: Default::default(),
@@ -4142,6 +4144,7 @@ pub fn build_router(state: JarvisAppState) -> Router {
         .route("/api/jarvis/status", get(api_status))
         .route("/api/jarvis/companion/status", get(api_companion_status))
         .route("/api/jarvis/events", get(api_events))
+        .route("/api/jarvis/bridge/probe", post(bridge_probe))
         .route("/api/jarvis/outbox", get(outbox::list))
         .route("/api/jarvis/outbox/claim", post(outbox::claim))
         .route("/api/jarvis/outbox/report", post(outbox::report))
@@ -4243,9 +4246,10 @@ pub fn build_router(state: JarvisAppState) -> Router {
 }
 
 pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::Error>> {
+    // 先独占端口，监听失败的第二个进程无权恢复或改写第一个进程的状态。
+    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     let state = JarvisAppState::initialize(&cfg)?;
     let router = build_router(state.clone());
-    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
     eprintln!(
@@ -4432,7 +4436,7 @@ async fn api_status(
     let inventory = guard.inventory(&guard.neural_suite.status());
     let jepa_w = guard.agent.habit_policy.model.weights();
     let lobby_atmo = guard.room_atmosphere(LOBBY_ROOM_ID, now_ms);
-    Ok(Json(json!({
+    let mut status = json!({
         "mode": "jarvis-headless-no-qq",
         "model_http":state.usage.summary(),
         "read_only_audit":{"sampled":guard.agent.metrics.rule4_audit_samples,
@@ -4500,7 +4504,10 @@ async fn api_status(
         "notes": guard.notes.notes.values().collect::<Vec<_>>(),
         "approvals":guard.approvals.tickets.iter().map(storage::describe).collect::<Vec<_>>(),
         "history":guard.room_messages.get(q.room_id.as_deref().unwrap_or(CONSOLE_SPACE_ID)).into_iter().flatten().collect::<Vec<_>>(),
-    })))
+    });
+    status["revision"] = json!(state.revision.as_str());
+    status["delivery_protocol"] = json!(yunxi_contracts::delivery::DELIVERY_PROTOCOL);
+    Ok(Json(status))
 }
 
 async fn api_list_rooms(
@@ -6518,6 +6525,38 @@ impl Stream for MpscSseStream {
     }
 }
 
+async fn bridge_probe(
+    State(state): State<JarvisAppState>,
+    headers: HeaderMap,
+    Json(probe): Json<yunxi_contracts::delivery::BridgeProbe>,
+) -> Result<Json<yunxi_contracts::delivery::BridgeProbe>, StatusCode> {
+    verify_auth(&headers, None, &state.auth_token)?;
+    if probe.protocol != yunxi_contracts::delivery::DELIVERY_PROTOCOL
+        || probe.revision != *state.revision
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    if probe.nonce.is_empty()
+        || probe.nonce.len() > 80
+        || !probe.nonce.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if state
+        .snapshot_write_failed
+        .load(std::sync::atomic::Ordering::Relaxed)
+        || *state.shutdown_tx.borrow()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let event = json!({"kind":"bridge_probe","room_id":"","signal_kind":probe.nonce});
+    state
+        .sse_tx
+        .send(event.to_string())
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(probe))
+}
+
 async fn api_events(
     State(state): State<JarvisAppState>,
     headers: HeaderMap,
@@ -6550,6 +6589,7 @@ async fn api_events(
                         break;
                     }
                 }
+                _ = tx.closed() => break,
                 res = rx_bcast.recv() => {
                     match res {
                         Ok(msg) => {

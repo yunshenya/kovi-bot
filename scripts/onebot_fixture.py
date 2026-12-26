@@ -1,0 +1,95 @@
+"""仅供进程回归使用的回环 OneBot 11 替身，支持 Kovi 的 /api 与 /event 两条连接。"""
+import base64
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+import time
+
+
+def send_json(stream, body):
+    data = json.dumps(body, ensure_ascii=False).encode()
+    if len(data) > 65535:
+        raise ValueError("unexpected fixture payload")
+    header = bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big")
+    stream.write(b"\x81" + header + data)
+
+
+def read_json(stream):
+    head = stream.read(2)
+    if not head or head[0] == 0x88:
+        return None
+    if head[0] != 0x81 or not head[1] & 128:
+        raise ValueError("expected one masked text frame")
+    n = head[1] & 127
+    if n == 126:
+        n = int.from_bytes(stream.read(2), "big")
+    elif n == 127:
+        raise ValueError("oversized fixture frame")
+    mask = stream.read(4)
+    return json.loads(bytes(value ^ mask[i % 4] for i, value in enumerate(stream.read(n))))
+
+
+class OneBot(ThreadingHTTPServer):
+    def __init__(self, token):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.token = token
+        self.sent = []
+        self.online = False
+        self.pending = None
+        self.connected = threading.Event()
+        self.login_seen = threading.Event()
+        self.stopping = threading.Event()
+
+    def private(self, text, mid):
+        event = dict(time=int(time.time()), post_type="message", message_type="private",
+                     self_id=905, message_id=mid, user_id=404, sub_type="friend", font=0,
+                     raw_message=text, sender=dict(user_id=404, nickname="测试"),
+                     message=[{"type": "text", "data": {"text": text}}])
+        send_json(self.pending, event)
+
+    def reply(self, req):
+        action = req["action"]
+        retcode = 0
+        if action == "get_status":
+            data = dict(online=self.online, good=True)
+        elif action == "get_login_info":
+            data = dict(user_id=905, nickname="测试机器人")
+            self.login_seen.set()
+        elif action.startswith("send_"):
+            self.sent.append(req)
+            data = dict(message_id=7000 + len(self.sent))
+            if "冲突回执" in json.dumps(req, ensure_ascii=False):
+                retcode = 1
+        else:
+            data = {}
+        return dict(status="ok", retcode=retcode, data=data, echo=req["echo"])
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path not in ("/event", "/api") or self.headers.get("Authorization") != f"Bearer {self.server.token}":
+            self.send_error(401)
+            return
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+        self.end_headers()
+        self.close_connection = True
+        if self.path == "/event":
+            self.server.pending = self.wfile
+            self.server.connected.set()
+            self.server.stopping.wait(timeout=150)
+        else:
+            try:
+                while request := read_json(self.rfile):
+                    send_json(self.wfile, self.server.reply(request))
+            except ConnectionError:
+                return

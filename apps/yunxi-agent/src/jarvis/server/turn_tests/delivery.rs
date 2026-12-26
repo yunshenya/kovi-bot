@@ -17,6 +17,7 @@ async fn claim(
             protocol: DELIVERY_PROTOCOL,
             channel: channel.into(),
             account: account.into(),
+            owner_ready: true,
         }),
     )
     .await
@@ -52,7 +53,13 @@ pub(in crate::jarvis::server) async fn acknowledge(
         let Some(a) = claim(state, h.clone(), channel, "905").await else {
             return;
         };
-        let _ = report(state, h.clone(), &a, Status::Confirmed, Some(mid))
+        // 点赞回执必须绑定原消息。新发文本才会得到新的平台消息 ID。
+        let receipt = if a.kind == "react" && a.room_id.starts_with("qq:group:") {
+            a.target_message_id.expect("群表情缺少原消息 ID")
+        } else {
+            mid
+        };
+        let _ = report(state, h.clone(), &a, Status::Confirmed, Some(receipt))
             .await
             .unwrap();
     }
@@ -154,6 +161,7 @@ async fn failed_claim_retry_revocation_and_erasure_do_not_leak() {
         protocol: DELIVERY_PROTOCOL,
         channel: "qq".into(),
         account: "905".into(),
+        owner_ready: true,
     };
     assert_eq!(
         outbox::claim(State(f.state.clone()), headers(), Json(req))
@@ -234,6 +242,19 @@ async fn planned_reaction_has_immutable_target_and_cancel_blocks_trailing_bubble
     let _ = submit(&f.state, next).await;
     let a = claim(&f.state, headers(), "qq", "905").await.unwrap();
     assert_eq!(a.target_message_id, Some(171));
+    assert_eq!(
+        report(&f.state, headers(), &a, Status::Confirmed, Some(172))
+            .await
+            .unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        report(&f.state, headers(), &a, Status::Failed, Some(171))
+            .await
+            .unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(items(&f.state).await[0]["status"], "submitted");
     let _ = report(&f.state, headers(), &a, Status::Failed, None)
         .await
         .unwrap();
@@ -287,6 +308,20 @@ async fn reminder_preserves_user_text_and_requires_owner_receipt() {
         assert!(!g.reminders.items[0].fired);
     }
     assert_eq!(items(&f.state).await.as_array().unwrap().len(), 1);
+    let without_owner = outbox::Claim {
+        protocol: DELIVERY_PROTOCOL,
+        channel: "qq".into(),
+        account: "905".into(),
+        owner_ready: false,
+    };
+    assert!(
+        outbox::claim(State(f.state.clone()), headers(), Json(without_owner))
+            .await
+            .unwrap()
+            .0
+            .is_none()
+    );
+    assert_eq!(items(&f.state).await[0]["attempt"], 0);
     let a = claim(&f.state, headers(), "qq", "905").await.unwrap();
     assert_eq!(a.text, title);
     assert_eq!(a.signal_kind, "reminder");
@@ -435,4 +470,57 @@ async fn failed_reminder_is_not_reissued_after_recovery_or_history_eviction() {
     recovered.enqueue_due(&mut g, now);
     drop(g);
     assert!(claim(&recovered, headers(), "qq", "905").await.is_none());
+}
+
+#[tokio::test]
+async fn bridge_challenge_needs_current_pair_and_live_subscriber() {
+    use yunxi_contracts::delivery::BridgeProbe;
+    let f = Fixture::with_training(None).await;
+    let s = &f.state;
+    let mut probe = BridgeProbe {
+        nonce: "010abcdef".into(),
+        protocol: DELIVERY_PROTOCOL,
+        revision: s.revision.to_string(),
+    };
+    let send = |h, p: &BridgeProbe| bridge_probe(State(s.clone()), h, Json(p.clone()));
+    assert_eq!(
+        send(HeaderMap::new(), &probe).await.unwrap_err(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(headers(), &probe).await.unwrap_err(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let mut rx = s.sse_tx.subscribe();
+    probe.protocol += 1;
+    assert_eq!(
+        send(headers(), &probe).await.unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    probe.protocol -= 1;
+    probe.revision.push('x');
+    assert_eq!(
+        send(headers(), &probe).await.unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    probe.revision.pop();
+    probe.nonce.push('g');
+    assert_eq!(
+        send(headers(), &probe).await.unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+    probe.nonce.pop();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(send(headers(), &probe).await.unwrap().0.nonce, probe.nonce);
+    let event: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+    assert_eq!(event["kind"], "bridge_probe");
+    assert_eq!(event["signal_kind"], probe.nonce);
+    assert!(items(s).await.as_array().unwrap().is_empty());
+    s.snapshot_write_failed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        send(headers(), &probe).await.unwrap_err(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(rx.try_recv().is_err());
 }

@@ -253,7 +253,7 @@ async fn private_ack_never_reaches_another_room() {
         &f.state,
         json!({
             "message_type":"group", "group_id":1202, "user_id":3003,
-            "sender_name":"小蓝", "plain":"通关了", "member_count":30, "settle":true
+            "message_id":-812, "sender_name":"小蓝", "plain":"通关了", "member_count":30, "settle":true
         }),
     )
     .await;
@@ -273,7 +273,7 @@ async fn private_ack_never_reaches_another_room() {
         &f.state,
         json!({
             "message_type":"group", "group_id":1203, "user_id":1101,
-            "sender_name":"小橘", "plain":"通关了", "member_count":30, "settle":true
+            "message_id":-813, "sender_name":"小橘", "plain":"通关了", "member_count":30, "settle":true
         }),
     )
     .await;

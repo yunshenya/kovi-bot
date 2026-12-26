@@ -1,7 +1,7 @@
 [Unit]
 Description=Kovi QQ Bot
-Wants=network-online.target postgresql.service redis-server.service
-After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target yunxi-jarvis.service
+After=network-online.target yunxi-jarvis.service
 # 不设重启速率上限：NapCat 容器升级/重启期间 OneBot 会长时间不可用，机器人应当
 # 一直重试到它回来，而不是在几分钟后放弃并停在 failed 状态。
 StartLimitIntervalSec=0
@@ -12,9 +12,10 @@ User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu/kovi-bot/current
 EnvironmentFile=/home/ubuntu/kovi-bot/current/.env
-# PostgreSQL's idempotent CREATE/ALTER IF NOT EXISTS notices are routine startup noise.
-# Keep warnings and errors visible while suppressing only SQLx's info-level notices.
-Environment=RUST_LOG=info,sqlx::postgres::notice=warn
+Environment=RUST_LOG=info
+Environment=KOVI_READY_FILE=/home/ubuntu/kovi-bot/runtime/ready
+Environment=KOVI_HEALTH_BIND=127.0.0.1:6098
+Environment=YUNXI_JARVIS_TOKEN_FILE=/home/ubuntu/kovi-bot/shared/runtime/jarvis/jarvis.token
 ExecStartPre=/usr/bin/rm -f /home/ubuntu/kovi-bot/runtime/ready
 ExecStart=/home/ubuntu/kovi-bot/current/kovi-bot
 # 必须是 always，不能是 on-failure：OneBot WebSocket 断开时机器人是**正常退出**
@@ -39,12 +40,7 @@ PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadOnlyPaths=/home/ubuntu/kovi-bot/current /home/ubuntu/kovi-bot/releases
-# runtime 是机器人自己的工作目录；桥的 runtime 目录用来写"接听授权名单"
-# （qq_call.caller_allowlist_file），NapCat 容器通过 bind mount 读同一份文件。
-# napcat-qq-call/voice 是语音消息的暂存目录（qq_voice.staging_dir）：机器人把
-# 合成好的 WAV 写在这里，NapCat 容器以同一个 bind mount 读走再上传，所以它必须
-# 可写——漏掉它时合成没报错、只在落盘处得到 EROFS，然后静默退回文字。
-ReadWritePaths=/home/ubuntu/kovi-bot/runtime /home/ubuntu/napcat-qq-call/bridge/runtime /home/ubuntu/napcat-qq-call/voice
+ReadWritePaths=/home/ubuntu/kovi-bot/runtime
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true

@@ -578,6 +578,7 @@ function connectSse() {
   es.onmessage = (ev) => {
     try {
       const p = JSON.parse(ev.data);
+      if (p.kind === "bridge_probe") return;
       enqueueSpeech(p);
       if (p.room_id === currentRoom || !roomsCache[p.room_id]) scheduleRoomRefresh();
     } catch (_) {}

@@ -2,8 +2,10 @@
 //! 先确认 OneBot 可用并预留本地发送槽，再领取一条持久动作。
 //! 仅补交回执；授权交接后即使超时也不重新发送正文。
 use super::*;
+use crate::health::Health;
 use kovi::{ApiReturn, bot::SendApi, types::ApiAndOneshot};
 use tokio::sync::{mpsc, oneshot};
+use yunxi_contracts::delivery::BridgeProbe;
 use yunxi_contracts::delivery::{
     DELIVERY_PROTOCOL, Delivery, DeliveryReport, DeliveryState as Status,
 };
@@ -51,7 +53,7 @@ fn request(a: &Delivery, owner: Option<i64>) -> Option<SendApi> {
         ),
         OutboundAction::OwnerProactive { text } => (
             "send_private_msg",
-            json!({"user_id":owner?,"message":message(text)}),
+            json!({"user_id":owner.filter(|id| *id>0)?,"message":message(text)}),
         ),
         OutboundAction::GroupEmoji { emoji_id, .. } => (
             "set_msg_emoji_like",
@@ -81,6 +83,15 @@ fn resolve(action: &Delivery, response: Option<ApiReturn>) -> DeliveryReport {
         .and_then(as_id)
         .and_then(|n| i32::try_from(n).ok())
         .filter(|id| *id != 0);
+    // 缺少 ID 对表情确认是合法的，显式给出的非法 ID 一律视为回执矛盾。
+    if resp
+        .data
+        .get("message_id")
+        .is_some_and(|value| !value.is_null())
+        && id.is_none()
+    {
+        return report;
+    }
     let like = action.kind == "react" && action.room_id.starts_with("qq:group:");
     if resp.status.eq_ignore_ascii_case("ok") && resp.retcode == 0 {
         // set_msg_emoji_like 只确认原消息上的互动，不会分配新的消息 ID。
@@ -156,7 +167,7 @@ async fn submit_report(cfg: &BridgeConfig, r: &DeliveryReport) -> Result<(), Str
 async fn drain(
     cfg: &BridgeConfig,
     api: &mpsc::Sender<ApiAndOneshot>,
-    account: &str,
+    health: &Health,
     owner: Option<i64>,
 ) -> Result<(), String> {
     for _ in 0..16 {
@@ -164,10 +175,15 @@ async fn drain(
             .await
             .map_err(|_| "发送队列繁忙")?
             .map_err(|_| "发送队列已关闭")?;
+        if !health.ready() {
+            break;
+        }
+        let Some(id) = health.account() else { break };
+        let account = id.to_string();
         let action = http_client()
             .post(format!("{}/api/jarvis/outbox/claim", cfg.url))
             .bearer_auth(&cfg.token)
-            .json(&json!({"protocol":DELIVERY_PROTOCOL,"channel":"qq","account":account}))
+            .json(&json!({"protocol":DELIVERY_PROTOCOL,"channel":"qq","account":account,"owner_ready":owner.is_some_and(|id| id > 0)}))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -191,39 +207,159 @@ async fn drain(
     Ok(())
 }
 
-async fn subscribe(cfg: &BridgeConfig, notify: &mpsc::Sender<()>) -> Result<(), String> {
-    let mut response = sse_client()
-        .get(format!("{}/api/jarvis/events", cfg.url))
-        .bearer_auth(&cfg.token)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+fn challenge(health: &Health) -> BridgeProbe {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let nonce = format!(
+        "{:08x}{ts:032x}{:016x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    BridgeProbe {
+        protocol: DELIVERY_PROTOCOL,
+        revision: health.revision.to_string(),
+        nonce,
+    }
+}
+
+async fn subscribe(
+    cfg: &BridgeConfig,
+    notify: &mpsc::Sender<()>,
+    health: &Health,
+) -> Result<(), String> {
+    let mut response = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        sse_client()
+            .get(format!("{}/api/jarvis/events", cfg.url))
+            .bearer_auth(&cfg.token)
+            .send(),
+    )
+    .await
+    .map_err(|_| "SSE 连接超时")?
+    .map_err(|e| e.to_string())?;
+    let stream = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+    if response.status() != reqwest::StatusCode::OK || !stream {
+        return Err(format!("SSE 握手失败 {}", response.status()));
+    }
+    health.subscribed();
     let mut lines = Lines::default();
-    let _ = notify.try_send(());
     loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(45), response.chunk())
+        let probe = challenge(health);
+        let echo = http_client()
+            .post(format!("{}/api/jarvis/bridge/probe", cfg.url))
+            .timeout(PROBE_TIMEOUT)
+            .bearer_auth(&cfg.token)
+            .json(&probe)
+            .send()
             .await
-            .map_err(|_| "SSE 心跳超时")?
-            .map_err(|e| e.to_string())?
-            .ok_or("SSE 断开")?;
-        let events = lines.feed(&chunk).map_err(|_| "SSE 行过长或 UTF-8 无效")?;
-        if events.iter().any(|ev| ev.kind == "delivery_ready") {
-            let _ = notify.try_send(());
+            .map_err(|e| e.to_string())?;
+        if echo.status() != reqwest::StatusCode::OK {
+            return Err(format!("大脑握手失败 {}", echo.status()));
+        }
+        let ack = echo
+            .json::<BridgeProbe>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if ack.protocol != probe.protocol
+            || ack.revision != probe.revision
+            || ack.nonce != probe.nonce
+        {
+            return Err("大脑握手回执不匹配".into());
+        }
+        health.compatible();
+        let mut returned = false;
+        let mut until = tokio::time::Instant::now() + PROBE_TIMEOUT;
+        loop {
+            let chunk = match tokio::time::timeout_at(until, response.chunk()).await {
+                Err(_) if returned => break,
+                Err(_) => return Err("SSE 回环超时".into()),
+                Ok(result) => result.map_err(|e| e.to_string())?.ok_or("SSE 断开")?,
+            };
+            for event in lines.feed(&chunk).map_err(|_| "SSE 行过长或 UTF-8 无效")? {
+                if !returned && event.kind == "bridge_probe" && event.signal_kind == probe.nonce {
+                    returned = true;
+                    health.returned();
+                    until = tokio::time::Instant::now() + PROBE_INTERVAL;
+                    let _ = notify.try_send(());
+                } else if returned && event.kind == "delivery_ready" {
+                    let _ = notify.try_send(());
+                }
+            }
+            // 持续有数据也必须定期重验，不能让旧的回环永久有效。
+            if tokio::time::Instant::now() >= until {
+                if returned {
+                    break;
+                }
+                return Err("SSE 回环超时".into());
+            }
         }
     }
 }
 
-pub(crate) fn spawn_sse_dispatcher(bot: Arc<RuntimeBot>) {
+fn online_account(status: &ApiReturn, login: &ApiReturn) -> Option<i64> {
+    for resp in [status, login] {
+        if !resp.status.eq_ignore_ascii_case("ok") || resp.retcode != 0 {
+            return None;
+        }
+    }
+    if status.data.get("online")?.as_bool() != Some(true) {
+        return None;
+    }
+    login
+        .data
+        .get("user_id")
+        .and_then(as_id)
+        .filter(|id| *id > 0)
+}
+
+async fn check_platform(bot: &RuntimeBot) -> Option<i64> {
+    let status = tokio::time::timeout(ONEBOT_HELPER_TIMEOUT, bot.get_status())
+        .await
+        .ok()?
+        .ok()?;
+    let login = tokio::time::timeout(ONEBOT_HELPER_TIMEOUT, bot.get_login_info())
+        .await
+        .ok()?
+        .ok()?;
+    online_account(&status, &login)
+}
+
+pub(crate) fn spawn_dispatcher(bot: Option<Arc<RuntimeBot>>, health: Health) {
     let (notify, mut wake) = mpsc::channel(1);
+    let health_sse = health.clone();
     tokio::spawn(async move {
         loop {
             if let Some(cfg) = resolve_config()
-                && let Err(e) = subscribe(&cfg, &notify).await
+                && let Err(e) = subscribe(&cfg, &notify, &health_sse).await
             {
+                health_sse.disconnect();
                 warn!("[jarvis-bridge] 订阅中断 {e}");
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    let Some(bot) = bot else { return };
+    let platform = health.clone();
+    let platform_bot = bot.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            platform.platform(check_platform(&platform_bot).await);
         }
     });
     tokio::spawn(async move {
@@ -234,33 +370,13 @@ pub(crate) fn spawn_sse_dispatcher(bot: Arc<RuntimeBot>) {
                 _=tick.tick()=>{},
                 item=wake.recv()=>if item.is_none(){return;},
             }
+            if !health.ready() {
+                continue;
+            }
             let Some(cfg) = resolve_config() else {
                 continue;
             };
-            let Ok(Ok(login)) =
-                tokio::time::timeout(ONEBOT_HELPER_TIMEOUT, bot.get_login_info()).await
-            else {
-                continue;
-            };
-            if !login.status.eq_ignore_ascii_case("ok") || login.retcode != 0 {
-                continue;
-            }
-            let Some(account) = login
-                .data
-                .get("user_id")
-                .and_then(as_id)
-                .filter(|id| *id > 0)
-            else {
-                continue;
-            };
-            if let Err(e) = drain(
-                &cfg,
-                &bot.api_tx,
-                &account.to_string(),
-                bot.get_main_admin().ok(),
-            )
-            .await
-            {
+            if let Err(e) = drain(&cfg, &bot.api_tx, &health, bot.get_main_admin().ok()).await {
                 warn!("[jarvis-bridge] 发件箱同步失败 {e}");
             }
         }
@@ -281,6 +397,34 @@ mod tests {
             signal_kind: String::new(),
             target_message_id: Some(71),
         }
+    }
+
+    #[test]
+    fn account_requires_consistent_login_and_online_status() {
+        let ok = |data| ApiReturn {
+            status: "ok".into(),
+            retcode: 0,
+            data,
+            echo: String::new(),
+        };
+        let status = ok(json!({"online":true}));
+        let login = ok(json!({"user_id":"902"}));
+        assert_eq!(online_account(&status, &login), Some(902));
+        for online in [json!(false), json!("true"), Value::Null] {
+            assert_eq!(online_account(&ok(json!({"online":online})), &login), None);
+        }
+        for user_id in [json!(0), json!(-2), Value::Null] {
+            assert_eq!(
+                online_account(&status, &ok(json!({"user_id":user_id}))),
+                None
+            );
+        }
+        let mut bad = ok(json!({"user_id":32}));
+        bad.retcode = 1;
+        assert_eq!(online_account(&status, &bad), None);
+        bad.retcode = 0;
+        bad.status = "failed".into();
+        assert_eq!(online_account(&status, &bad), None);
     }
 
     #[test]
@@ -322,6 +466,29 @@ mod tests {
             };
             assert_eq!(resolve(&a, Some(resp)).status, want, "{s} {c}");
         }
+    }
+
+    #[test]
+    fn malformed_emoji_receipts_and_unset_owner_never_confirm() {
+        let mut a = action();
+        a.room_id = "qq:group:1".into();
+        a.kind = "react".into();
+        for value in [json!(0), json!(false), json!("invalid"), json!(1i64 << 35)] {
+            for (status, retcode) in [("ok", 0), ("failed", 12)] {
+                let response = ApiReturn {
+                    status: status.into(),
+                    retcode,
+                    data: json!({"message_id":value}),
+                    echo: String::new(),
+                };
+                assert_eq!(resolve(&a, Some(response)).status, Status::Unknown);
+            }
+        }
+        a.room_id = CONSOLE_SPACE_ID.into();
+        a.signal_kind = "reminder".into();
+        a.kind = "reply".into();
+        assert!(request(&a, Some(0)).is_none());
+        assert!(request(&a, Some(-2)).is_none());
     }
 
     #[tokio::test]

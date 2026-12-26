@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""本机进程级门禁。只连回环端口，使用独立目录、离线模型和随机测试令牌。"""
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST = "127.0.0.1"
+BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path("target/debug").resolve()
+TOKEN = secrets.token_hex(24)
+
+
+def bind():
+    sock = socket.socket()
+    sock.bind((HOST, 0))
+    sock.listen(1)
+    return sock
+
+
+def read(port, path):
+    conn = http.client.HTTPConnection(HOST, port, timeout=2)
+    try:
+        conn.request("GET", path)
+        r = conn.getresponse()
+        return r.status, r.read()
+    finally:
+        conn.close()
+
+
+class Bridge(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.marker = self.root / "ready"
+        self.log = (self.root / "process.log").open("w+b")
+        self.addCleanup(self.log.close)
+        with bind() as brain, bind() as health:
+            self.brain = brain.getsockname()[1]
+            self.health = health.getsockname()[1]
+
+    def logs(self):
+        return (self.root / "process.log").read_text(errors="replace")[-1400:].replace(TOKEN, "***")
+
+    def start(self, name, *args, **env):
+        config = dict(PATH=os.environ["PATH"], HOME=str(self.root),
+                      JARVIS_TOKEN=TOKEN, JARVIS_LLM_OFFLINE="1",
+                      KOVI_HEALTH_BIND=f"{HOST}:{self.health}",
+                      KOVI_READY_FILE=str(self.marker),
+                      YUNXI_JARVIS_URL=f"http://{HOST}:{self.brain}",
+                      KOVI_DEPLOY_REVISION="test-pair")
+        config.update(env)
+        proc = subprocess.Popen([str(BIN / name), *args], cwd=self.root, env=config,
+                                stdout=self.log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop, proc)
+        return proc
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+
+    def expect(self, cond, reason, timeout=30):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                if cond():
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(.075)
+        self.fail(reason + "\n" + self.logs())
+
+    def ready(self, yes):
+        status, raw = read(self.health, "/healthz")
+        report = json.loads(raw)
+        if report["ok"] != yes or status != (200 if yes else 503):
+            return False
+        if self.marker.exists() != yes:
+            return False
+        if yes:
+            self.assertTrue(all(report[k] for k in ("listening", "authenticated_sse",
+                                                     "compatible", "downlink")))
+            self.assertEqual(report["revision"], "test-pair")
+            self.assertEqual(report["mode"], "headless")
+            self.assertIsNone(report["onebot_online"])
+            self.assertEqual(self.marker.read_text().strip(), report["revision"])
+        return True
+
+    def test_occupied_port_fails_before_ready(self):
+        self.marker.write_text("stale")
+        with bind() as occupied:
+            address = f"{HOST}:{occupied.getsockname()[1]}"
+            p = self.start("kovi-bot", "--headless", KOVI_HEALTH_BIND=address)
+            self.expect(lambda: p.poll() is not None, "occupied port did not stop startup", 5)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertFalse(self.marker.exists(), "stale marker remained on failed bind")
+
+    def test_missing_disconnect_and_restart(self):
+        bridge = self.start("kovi-bot", "--headless")
+        self.expect(lambda: read(self.health, "/livez")[0] == 200, "missing liveness")
+        self.assertTrue(self.ready(False), "absent brain reported ready")
+        self.assertEqual(read(self.health, "/jarvis/")[0], 404, "redirect cycle")
+        for _ in range(2):
+            agent = self.start("yunxi-agent", "jarvis", "--bind", f"{HOST}:{self.brain}",
+                               "--state-dir", "state", "--config-dir", ".", "--poll-secs", "3600")
+            self.expect(lambda: self.ready(True), "pair not ready", 120)
+            agent.terminate()
+            self.assertEqual(agent.wait(timeout=20), 0, self.logs())
+            self.expect(lambda: self.ready(False), "stale readiness after disconnect", 8)
+        bridge.send_signal(signal.SIGINT)
+        self.assertEqual(bridge.wait(timeout=10), 0, self.logs())
+
+    def test_real_bridge_offline_receipt_conflict_and_dedup(self):
+        from onebot_fixture import OneBot
+        server = OneBot(TOKEN)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.stopping.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        (self.root / "kovi.conf.toml").write_text(
+            '[config]\nmain_admin = 492\nadmins = []\ndebug = false\n'
+            f'[server]\nhost = "{HOST}"\nport = {server.server_port}\naccess_token = "{TOKEN}"\nsecure = false\n')
+        (self.root / "kovi.plugin.toml").write_text(
+            '[model]\nenable_on_startup = true\naccess_control = true\nlist_mode = "BlackList"\n'
+            '[model.access_list]\nfriends = []\ngroups = []\n')
+
+        def api(path, body=None):
+            conn = http.client.HTTPConnection(HOST, self.brain, timeout=4)
+            try:
+                conn.request("GET" if body is None else "POST", "/api/jarvis/" + path,
+                             None if body is None else json.dumps(body),
+                             {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200, path)
+                return json.loads(response.read())
+            finally:
+                conn.close()
+
+        def status():
+            return json.loads(read(self.health, "/healthz")[1])
+
+        def state_for(reminder):
+            return next((row for row in api("outbox")["items"] if row["reminder_id"] == reminder["id"]), {})
+
+        self.start("yunxi-agent", "jarvis", "--bind", f"{HOST}:{self.brain}", "--state-dir",
+                   "state", "--config-dir", ".", "--poll-secs", "3600")
+        bridge = self.start("kovi-bot")
+        self.assertTrue(server.connected.wait(12), self.logs())
+        self.assertTrue(server.login_seen.wait(10), self.logs())
+        self.expect(lambda: status()["downlink"], "bridge disconnected", 60)
+        self.assertFalse(status()["onebot_online"])
+        self.assertTrue(self.ready(False), "offline OneBot reported ready")
+        title = "  保留 **原文** 🌸  "
+        first = api("reminders", dict(title=title, due_at_ms=1))
+        self.expect(lambda: state_for(first).get("status") == "planned", "offline reminder not retained", 8)
+        self.assertFalse(server.sent, "claimed while offline")
+        self.assertFalse(api("reminders")[0]["fired"])
+        server.online = True
+        self.expect(lambda: read(self.health, "/healthz")[0] == 200, "missing QQ readiness", 12)
+        self.assertEqual(status()["mode"], "qq")
+        self.expect(lambda: state_for(first).get("status") == "confirmed", "missing confirmed receipt", 12)
+        self.assertEqual(state_for(first)["platform_message_id"], 7001)
+        self.assertTrue(api("reminders")[0]["fired"])
+        self.assertEqual(server.sent[0]["action"], "send_private_msg")
+        self.assertEqual(server.sent[0]["params"]["user_id"], 492)
+        self.assertEqual(server.sent[0]["params"]["message"], [dict(type="text", data=dict(text=title))])
+
+        second = api("reminders", dict(title="冲突回执", due_at_ms=2))
+        self.expect(lambda: state_for(second).get("status") == "unknown", "conflicting receipt not quarantined", 12)
+        self.assertFalse(next(r for r in api("reminders") if r["id"] == second["id"])["fired"])
+        self.assertEqual(state_for(second)["attempt"], 1)
+        text = "bluebird 你喜欢这个名字吗？"
+        for _ in range(2):
+            server.private(text, 718)
+        self.expect(lambda: any(r["room_id"] == "qq:private:404" and r["status"] == "confirmed"
+                                for r in api("outbox")["items"]), "no private reply", 30)
+        server.private(text, 718)
+        server.online = False
+        self.expect(lambda: self.ready(False), "login loss kept QQ ready", 10)
+        self.assertEqual([req["params"]["user_id"] for req in server.sent], [492, 492, 404])
+        self.assertEqual(state_for(second)["status"], "unknown")
+        self.assertIsNone(bridge.poll(), self.logs())
+
+    def test_unrelated_probe_cannot_grant_readiness(self):
+        # 模拟只有 SSE 连接、HTTP 回执正确却没有收到自身 nonce 的故障。
+        sent, finish = threading.Event(), threading.Event()
+        pending = []
+        echoes = []
+        self.addCleanup(finish.set)
+
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+                    self.send_error(401)
+                    return
+                pending.append(self.wfile)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                finish.wait(20)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path != "/api/jarvis/bridge/probe":
+                    self.send_error(403)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                data = dict(kind="bridge_probe", signal_kind="bad", room_id="")
+                echoes.append(json.loads(body)["nonce"])
+                pending[0].write(f"data: {json.dumps(data)}\n\n".encode())
+                sent.set()
+
+        with ThreadingHTTPServer((HOST, self.brain), Fake) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                self.start("kovi-bot", "--headless")
+                self.assertTrue(sent.wait(10), self.logs())
+                self.expect(lambda: json.loads(read(self.health, "/healthz")[1])["compatible"],
+                            "missing handshake", 4)
+                for _ in range(6):
+                    time.sleep(.1)
+                    self.assertTrue(self.ready(False), "unrelated nonce reported ready")
+                data = dict(kind="bridge_probe", signal_kind=echoes[0], room_id="")
+                pending[0].write(f"data: {json.dumps(data)}\n\n".encode())
+                self.expect(lambda: self.ready(True), "same stream did not accept the correct nonce", 3)
+            finally:
+                finish.set()
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

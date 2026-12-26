@@ -4,16 +4,15 @@
 //! 极简 QQ 收发躯壳：不再包含旧 Surf / Core 引擎，只负责将 OneBot 群聊/私聊事件转发给
 //! `yunxi-jarvis` 统一大脑，并保留本地 `/healthz` 探活与 `/` → `/jarvis/` 跳转。
 
+mod health;
 mod jarvis_bridge;
 mod qq_text;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::{Json, Router, response::Redirect, routing::get};
 use kovi::PluginBuilder;
-use serde_json::json;
-use tracing::{info, warn};
+use tracing::info;
 
 const DEFAULT_HEALTH_BIND: &str = "127.0.0.1:6098";
 
@@ -21,10 +20,9 @@ const DEFAULT_HEALTH_BIND: &str = "127.0.0.1:6098";
 async fn main() {
     clear_ready_marker();
     info!("QQ 桥接壳启动: {}", jarvis_bridge::status_summary());
-    spawn_health_redirect_server();
-
+    let health = health::listen(false).await.expect("无法绑定桥接探活端口");
     let bot = PluginBuilder::get_runtime_bot();
-    jarvis_bridge::spawn_sse_dispatcher(Arc::clone(&bot));
+    jarvis_bridge::spawn_dispatcher(Some(Arc::clone(&bot)), health);
     let group_bot = Arc::clone(&bot);
     let private_bot = Arc::clone(&bot);
 
@@ -41,14 +39,11 @@ async fn main() {
         }
     });
 
-    if let Err(err) = write_ready_marker() {
-        panic!("无法写入 readiness 标记: {err}");
-    }
-    info!("Kovi Bot 纯 OneBot→Jarvis 桥接壳已就绪");
+    info!("桥接监听已启动，等待鉴权、下行回环和 OneBot 在线确认");
 }
 
 /// 脱离 QQ / OneBot 的无头运行模式（`kovi-bot --headless` 或 `KOVI_NO_QQ=1`）：
-/// 仅保活本地 `/healthz` 与 `/` → `/jarvis/` 跳转，不连接 NapCat/OneBot。
+/// 验证真实大脑协议和 SSE 回环，不领取消息、不连接 OneBot。
 pub fn run_headless() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -56,45 +51,11 @@ pub fn run_headless() {
         .expect("创建 headless Tokio 运行时失败");
     rt.block_on(async {
         clear_ready_marker();
-        eprintln!(
-            "[kovi-bot] 无头模式就绪（纯 Jarvis 桥接壳，目标: {}）",
-            jarvis_bridge::status_summary()
-        );
-        spawn_health_redirect_server();
-        if let Err(err) = write_ready_marker() {
-            panic!("headless 初始化完成但无法写入 readiness 标记: {err}");
-        }
+        let health = health::listen(true).await.expect("无法绑定无头探活端口");
+        jarvis_bridge::spawn_dispatcher(None, health);
+        eprintln!("[kovi-bot] 无头监听已启动，等待大脑鉴权与回环确认");
         let _ = tokio::signal::ctrl_c().await;
-        eprintln!("[kovi-bot] 收到退出信号，正常停止");
-    });
-}
-
-fn spawn_health_redirect_server() {
-    let bind = std::env::var("KOVI_HEALTH_BIND")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_HEALTH_BIND.to_string());
-
-    tokio::spawn(async move {
-        let app = Router::new()
-            .route(
-                "/healthz",
-                get(|| async { Json(json!({ "ok": true, "mode": "yunxi-jarvis-bridge" })) }),
-            )
-            .route("/", get(|| async { Redirect::temporary("/jarvis/") }))
-            .fallback(|| async { Redirect::temporary("/jarvis/") });
-
-        match tokio::net::TcpListener::bind(&bind).await {
-            Ok(listener) => {
-                if let Err(err) = axum::serve(listener, app).await {
-                    warn!("[kovi-bot] 健康探活监听异常退出 ({bind}): {err}");
-                }
-            }
-            Err(err) => {
-                warn!("[kovi-bot] 绑定健康探活端口失败 ({bind}): {err}");
-            }
-        }
+        clear_ready_marker();
     });
 }
 
@@ -116,14 +77,6 @@ fn clear_ready_marker() {
             path.display()
         );
     }
-}
-
-fn write_ready_marker() -> std::io::Result<()> {
-    let Some(path) = ready_file_path() else {
-        return Ok(());
-    };
-    let revision = std::env::var("KOVI_DEPLOY_REVISION").unwrap_or_else(|_| "ready".to_string());
-    write_ready_marker_at(&path, revision.trim())
 }
 
 fn write_ready_marker_at(path: &Path, revision: &str) -> std::io::Result<()> {

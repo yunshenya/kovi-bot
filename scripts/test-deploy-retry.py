@@ -15,13 +15,38 @@ import unittest
 # 在当前 shell 内模拟服务。首个坏包重启成功但没有就绪标记。
 SERVICE = r"""
 sudo() {
-  [[ "$*" == "-n /usr/bin/systemctl restart kovi-bot.service" ]] || exit 91
+  [[ "$*" == "-n /usr/bin/systemctl restart yunxi-jarvis.service kovi-bot.service" ]] || exit 91
   readlink "$app_dir/current" >> "$app_dir/restarts"
   if ! grep -q broken "$app_dir/current/kovi-bot"; then
     cat "$app_dir/current/REVISION" > "$ready_file"
   fi
 }
-systemctl() { [[ "$*" == "is-active --quiet kovi-bot.service" ]]; }
+systemctl() {
+  case "$*" in
+    "show -p ExecStart --value kovi-bot.service") echo "$app_dir/current/kovi-bot" ;;
+    "show -p ExecStart --value yunxi-jarvis.service") echo "$app_dir/current/yunxi-agent jarvis --state-dir $app_dir/shared/runtime/jarvis" ;;
+    "show -p MainPID --value kovi-bot.service") echo 10 ;;
+    "show -p MainPID --value yunxi-jarvis.service") echo 11 ;;
+    "is-active --quiet kovi-bot.service") return 0 ;;
+    "is-active --quiet yunxi-jarvis.service") ! grep -q stopped "$app_dir/current/yunxi-agent" ;;
+    *) exit 94 ;;
+  esac
+}
+readlink() {
+  if [[ "$*" == "-f /proc/10/exe" ]]; then echo "$(command readlink "$app_dir/current")/kovi-bot"
+  elif [[ "$*" == "-f /proc/11/exe" ]]; then
+    if grep -q stale "$app_dir/current/yunxi-agent"; then echo "$app_dir/releases/base/yunxi-agent"
+    else echo "$(command readlink "$app_dir/current")/yunxi-agent"; fi
+  else command readlink "$@"
+  fi
+}
+curl() {
+  [[ "$*" == *"127.0.0.1:6098/healthz" ]] || exit 95
+  online=true
+  if grep -q offline "$app_dir/current/yunxi-agent"; then online=false; fi
+  echo '{"protocol":2,"revision":"'"$(cat "$app_dir/current/REVISION")"'","mode":"qq","ok":true,"listening":true,"authenticated_sse":true,"compatible":true,"downlink":true,"onebot_online":'"$online"'}'
+}
+seq() { echo 1; }
 sleep() { :; }
 file() { echo 'ELF 64-bit LSB pie executable, x86-64'; }
 uname() { echo x86_64; }
@@ -30,7 +55,7 @@ uname() { echo x86_64; }
 if [[ "$OSTYPE" == darwin* ]]; then
   sha256sum() { shasum -a 256 "$@"; }
   flock() { python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'; }
-  sed() { shift; command sed -i '' "$@"; }
+  sed() { if [[ "$1" = -i ]]; then shift; command sed -i '' "$@"; else command sed "$@"; fi; }
   mv() { shift; python3 -c 'import os,sys; os.replace(*sys.argv[1:])' "$@"; }
   # 夹具没有五个旧版本需要清理。
   find() { if [[ "$*" != *-printf* ]]; then command find "$@"; fi; }
@@ -67,13 +92,30 @@ class DeployRetry(unittest.TestCase):
             (self.previous / name).write_text("initial=1\n")
         (self.previous / "REVISION").write_text("base\n")
         (self.previous / "kovi-bot").write_text("base\n")
+        (self.previous / "yunxi-agent").write_text("base\n")
+        (self.previous / "kovi-bot").chmod(0o755)
+        (self.previous / "yunxi-agent").chmod(0o755)
+        self.state_dir = self.app / "shared/runtime/jarvis"
+        self.state_dir.mkdir(parents=True)
+        self.manifest(self.previous, self.state_dir, "base")
         self.current.symlink_to(self.previous)
 
-    def activate(self, attempt, contents, expected, corrupt=False):
+    def manifest(self, root, state_dir, revision):
+        rows = [f"revision={revision}", "protocol=2", f"state_dir={state_dir}"]
+        for name in ["kovi-bot", "yunxi-agent"]:
+            rows.append(f"{name}=" + hashlib.sha256((root / name).read_bytes()).hexdigest())
+        (root / "PAIR").write_text("\n".join(rows) + "\n")
+
+    def activate(self, attempt, contents, expected, corrupt=False, brain="agent", tamper=False):
         build = self.app / "build"
         (build / "REVISION").write_text(self.revision + "\n")
         (build / "kovi-bot").write_text(contents)
         (build / "kovi-bot").chmod(0o755)
+        (build / "yunxi-agent").write_text(brain)
+        (build / "yunxi-agent").chmod(0o755)
+        self.manifest(build, self.state_dir, self.revision)
+        if tamper:
+            (build / "yunxi-agent").write_text("different")
         archive = self.app / "incoming" / f"{self.revision}.{attempt}.tar.gz"
         with tarfile.open(archive, "w:gz") as package:
             package.add(build, arcname=".")
@@ -89,6 +131,31 @@ class DeployRetry(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result)
         self.assertFalse(archive.exists())
         self.assertFalse(list((self.app / "releases").glob("*.tmp")))
+        return result
+
+    def test_pair_integrity_and_rollback_prerequisites(self):
+        self.activate("mixed0000000", "valid", 1, tamper=True)
+        self.assertEqual(self.current.resolve(), self.previous)
+        self.assertFalse((self.app / "restarts").exists(), "mixed pair was activated")
+        (self.previous / "yunxi-agent").unlink()
+        self.activate("prior0000000", "valid", 1)
+        self.assertEqual(self.current.resolve(), self.previous)
+        self.assertFalse((self.app / "restarts").exists(), "missing rollback binary ignored")
+
+    def test_shadow_process_or_incomplete_health_rolls_back_both(self):
+        for idx, fault in enumerate(["stale", "stopped", "offline"]):
+            with self.subTest(fault=fault):
+                result = self.activate(f"badbrain{idx:04}", "valid", 1, brain=fault)
+                self.assertEqual(self.current.resolve(), self.previous)
+                self.assertIn("已回滚并验证双服务", result.stderr)
+                self.assertEqual((self.app / "restarts").read_text().splitlines()[-1], str(self.previous))
+
+    def test_rollback_is_not_successful_until_previous_pair_is_ready(self):
+        (self.previous / "yunxi-agent").write_text("offline")
+        result = self.activate("back00000000", "broken", 1)
+        self.assertIn("回滚未通过就绪验证", result.stderr)
+        self.assertNotIn("已回滚并验证双服务", result.stderr)
+        self.assertEqual(self.current.resolve(), self.previous)
 
     def test_retry_inherits_current_and_uses_new_archive(self):
         self.activate("first0000000", "broken", 1)
@@ -104,7 +171,7 @@ class DeployRetry(unittest.TestCase):
         self.assertEqual((self.current / "bot.conf.toml").read_text(), "fixed=1\n")
         self.assertEqual((self.current / "REVISION").read_text().strip(), self.revision)
         self.assertIn(f"KOVI_DEPLOY_REVISION={self.revision}\n", (self.current / ".env").read_text())
-        for name, mode in ((".", 0o750), ("kovi-bot", 0o550), (".env", 0o600), ("bot.conf.toml", 0o640)):
+        for name, mode in ((".", 0o750), ("kovi-bot", 0o550), ("yunxi-agent", 0o550), (".env", 0o600), ("bot.conf.toml", 0o640)):
             self.assertEqual((self.current / name).stat().st_mode & 0o777, mode, name)
         # 同一 revision 已在运行时再发失败，回滚必须回到这次成功的目录。
         success = self.current.resolve()
@@ -137,12 +204,16 @@ class DeployRetry(unittest.TestCase):
         target = self.app / "target"
         binary = target / "x86_64-unknown-linux-gnu" / "release" / "kovi-bot"
         binary.parent.mkdir(parents=True)
+        protocol = self.app / "crates/yunxi-contracts/src/delivery.rs"
+        protocol.parent.mkdir(parents=True)
+        protocol.write_text("pub const DELIVERY_PROTOCOL: u16 = 2;\n")
+        (binary.parent / "yunxi-agent").write_text("brain")
         archive = target / f"kovi-release-{self.revision}.tar.gz"
         for name, body in {
             "git": 'case "$1" in rev-parse) echo "$REVISION";; status) :;; log) echo 1;; *) exit 80;; esac',
             "cargo": "exit 81",
             "file": "echo 'ELF 64-bit LSB pie executable, x86-64'",
-            "ssh": "exit 0",
+            "ssh": 'echo login >> "$PWD/ssh-attempt"; exit 0',
             "scp": r'''
                 src="${@: -2:1}"
                 dst="${@: -1}"
@@ -157,6 +228,10 @@ class DeployRetry(unittest.TestCase):
 
         for flag, expected in [("", 84), ("--keep-archive", 84), ("--dry-run", 0)]:
             binary.write_text("binary " + flag)
+            self.manifest(binary.parent, "/home/ubuntu/kovi-bot/shared/runtime/jarvis", self.revision)
+            if flag == "--dry-run":
+                (self.app / "ssh-attempt").unlink()
+                (self.app / "server-login").write_text("exit 89\n")
             result = subprocess.run(
                 ["bash", scripts / "deploy-local.sh", "--no-build", "--host", "ubuntu@stub.invalid"]
                 + ([flag] if flag else []),
@@ -169,6 +244,16 @@ class DeployRetry(unittest.TestCase):
             if flag:
                 with tarfile.open(archive) as package:
                     self.assertEqual(package.extractfile("./kovi-bot").read(), binary.read_bytes())
+                    self.assertEqual(package.extractfile("./yunxi-agent").read(), b"brain")
+                    self.assertEqual(package.extractfile("./PAIR").read(), (binary.parent / "PAIR").read_bytes())
+            if flag == "--dry-run":
+                self.assertFalse((self.app / "ssh-attempt").exists(), "dry run attempted SSH")
+                (binary.parent / "yunxi-agent").write_text("stale contents")
+                stale = subprocess.run(["bash", scripts / "deploy-local.sh", "--no-build", "--dry-run"],
+                                       cwd=self.app, capture_output=True, text=True, timeout=15,
+                                       env={"PATH": f"{scripts}:{os.environ['PATH']}", "REVISION": self.revision})
+                self.assertEqual(stale.returncode, 1, stale)
+                self.assertIn("双进程清单", stale.stderr)
 
 
 if __name__ == "__main__":

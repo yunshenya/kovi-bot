@@ -11,6 +11,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=ubuntu
+Group=ubuntu
+UMask=0077
 WorkingDirectory=/home/ubuntu/kovi-bot/current
 EnvironmentFile=-/home/ubuntu/kovi-bot/shared/kovi-bot.env
 ExecStart=/home/ubuntu/kovi-bot/current/yunxi-agent jarvis \

@@ -245,6 +245,7 @@ impl Outbox {
             };
             row.status == Status::Planned
                 && req.channel == channel
+                && (action.room_id != CONSOLE_SPACE_ID || req.owner_ready)
                 && (action.account.is_empty() || action.account == req.account)
                 && row.parent.as_ref().is_none_or(|id| {
                     self.rows.iter().any(|prev| {
@@ -603,6 +604,9 @@ pub(super) struct Claim {
     pub protocol: u16,
     pub account: String,
     pub channel: String,
+    /// 不暴露主人账号。没有有效的主账号时，保留主人提醒，其他房间继续投递。
+    #[serde(default)]
+    pub owner_ready: bool,
 }
 
 pub(super) async fn claim(
@@ -663,7 +667,12 @@ pub(super) async fn report(
     {
         return Err(StatusCode::CONFLICT);
     }
-    if req.status == Status::Confirmed && req.platform_message_id.is_none_or(|id| id == 0) {
+    let group_like = row.action.kind == "react" && row.action.room_id.starts_with("qq:group:");
+    if (req.status == Status::Confirmed
+        && (req.platform_message_id.is_none_or(|id| id == 0)
+            || (group_like && req.platform_message_id != row.action.target_message_id)))
+        || (req.status != Status::Confirmed && req.platform_message_id.is_some())
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let reminder = row.reminder.clone();

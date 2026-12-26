@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kovi::RuntimeBot;
 mod delivery;
-pub(crate) use delivery::spawn_sse_dispatcher;
+pub(crate) use delivery::spawn_dispatcher;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -50,6 +50,7 @@ fn http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(JARVIS_INGEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build reqwest client for jarvis ingest")
     })
@@ -59,6 +60,7 @@ fn sse_client() -> &'static reqwest::Client {
     SSE_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build reqwest client for jarvis sse")
     })
@@ -97,7 +99,9 @@ pub(crate) fn status_summary() -> String {
 
 fn resolve_config() -> Option<BridgeConfig> {
     let url = std::env::var("YUNXI_JARVIS_URL").ok();
-    let token_env = std::env::var("YUNXI_JARVIS_TOKEN").ok();
+    let token_env = std::env::var("YUNXI_JARVIS_TOKEN")
+        .or_else(|_| std::env::var("JARVIS_TOKEN"))
+        .ok();
     let token_file = std::env::var("YUNXI_JARVIS_TOKEN_FILE").ok();
     resolve_config_from(url.as_deref(), token_env.as_deref(), token_file.as_deref())
 }
@@ -120,6 +124,16 @@ fn resolve_config_from(
         .trim_end_matches('/')
         .to_string();
 
+    let parsed = reqwest::Url::parse(&base).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
     Some(BridgeConfig { url: base, token })
 }
 
@@ -128,11 +142,14 @@ fn read_token_file(explicit: Option<&str>) -> Option<String> {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         candidates.push(PathBuf::from(p));
     }
-    candidates.push(PathBuf::from("runtime/jarvis/jarvis.token"));
-    candidates.push(PathBuf::from("../runtime/jarvis/jarvis.token"));
-    candidates.push(PathBuf::from(
-        "/home/ubuntu/kovi-bot/runtime/jarvis/jarvis.token",
-    ));
+    if candidates.is_empty() {
+        candidates.push(PathBuf::from("../shared/runtime/jarvis/jarvis.token"));
+        candidates.push(PathBuf::from("runtime/jarvis/jarvis.token"));
+        candidates.push(PathBuf::from("../runtime/jarvis/jarvis.token"));
+        candidates.push(PathBuf::from(
+            "/home/ubuntu/kovi-bot/shared/runtime/jarvis/jarvis.token",
+        ));
+    }
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let trimmed = raw.trim();
