@@ -642,7 +642,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 // 主人发来消息：清零主动私聊连续未回复计数，刷新全局注意力焦点。
                 let is_owner_dm = st.space.kind == SpaceKind::DirectMessage
                     && principal.role == PrincipalRole::Owner;
-                if is_owner_dm {
+                let is_do_not_reply = super::social_perception_net::explicit_stop_request(&text);
+                let complaint = super::social_perception_net::explicit_complaint(&text);
+                if is_do_not_reply {
+                    st.waiting_reply_from = None;
+                }
+                if is_owner_dm && !is_do_not_reply && !complaint {
                     st.unanswered_outreach_streak = 0;
                     self.self_state.focus = AttentionFocus::OwnerDm {
                         until_ms: occurred_at_ms + 3 * 60_000,
@@ -665,10 +670,10 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         friendly_ack: 0.0,
                         do_not_reply: 0.0,
                     });
-                let is_owner_correction =
-                    principal.role == PrincipalRole::Owner && social_sig.owner_correction >= 0.70;
-                let is_scolding = social_sig.annoyed_noisy >= 0.72;
-                let is_do_not_reply = social_sig.do_not_reply >= 0.72;
+                let is_owner_correction = principal.role == PrincipalRole::Owner
+                    && complaint
+                    && social_sig.owner_correction >= 0.70;
+                let is_scolding = complaint && social_sig.annoyed_noisy >= 0.72;
 
                 // 检测双向接话并更新跨空间关系熟络度（嫌吵/纠正绝不算友好接话）。
                 if !is_scolding
@@ -753,7 +758,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 }
 
                 // Layer 0 排期：前两类反射绕过最小间隔（≤1s）；
-                // 若对方明确表达止话/别回复（`#15 do_not_reply >= 0.60`，无论私聊还是群聊），
+                // 若对方明确表达止话/别回复（明确祈使句，无论私聊还是群聊），
                 // 或在群聊里被明确嫌吵/刷屏且非直呼追问，立即收声退让（0 次大模型调用）；
                 // 若对方明显话只说了一半（如“芸汐，等一下那个路口……”且无问号），
                 // 不抢跑打断，让 Layer 1 先走 WaitMore 等对方把后半句说完。
@@ -1015,7 +1020,23 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             return DueOutcome::None;
         };
         st.prune_hourly(now_ms);
-        let explicit_trigger = st.pending_trigger.take();
+        let mut explicit_trigger = st.pending_trigger.take();
+        if explicit_trigger.is_none()
+            && let Some(line) = st.unread_lines().last()
+            && super::scheduler::SemanticRuleGlance::looks_dangling(&line.text)
+            && now_ms.saturating_sub(line.occurred_at_ms) >= super::scheduler::FRAGMENT_WAIT_MS
+        {
+            if st.space.kind == SpaceKind::DirectMessage
+                && st
+                    .last_actor
+                    .as_ref()
+                    .is_some_and(|a| a.role == PrincipalRole::Owner)
+            {
+                explicit_trigger = Some(TriggerReason::Reflex(ReflexKind::OwnerDirectMessage));
+            } else if line.mentioned_self || line.quoted_self {
+                explicit_trigger = Some(TriggerReason::Reflex(ReflexKind::DirectAddress));
+            }
+        }
         st.pending_due_at_ms = None;
 
         let is_reflex = explicit_trigger
@@ -1205,7 +1226,24 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 let Some(st) = self.spaces.get_mut(space_id) else {
                     return DueOutcome::None;
                 };
-                st.pending_due_at_ms = Some(now_ms + output.wait_ms.clamp(2_000, 30_000) as i64);
+                let deadline = st.unread_lines().last().map_or(now_ms, |l| {
+                    l.occurred_at_ms
+                        .saturating_add(super::scheduler::FRAGMENT_WAIT_MS)
+                });
+                if now_ms >= deadline {
+                    let text = st.pending_message().0;
+                    st.advance_watermark();
+                    return DueOutcome::Glance {
+                        text,
+                        waiting: false,
+                        rationale: "等待补全已达上限".into(),
+                    };
+                }
+                st.pending_due_at_ms = Some(
+                    now_ms
+                        .saturating_add(output.wait_ms.clamp(2_000, 30_000) as i64)
+                        .min(deadline),
+                );
                 st.pending_trigger = None;
                 DueOutcome::Glance {
                     text: st.pending_message().0,
@@ -1256,9 +1294,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         now_ms,
                     );
                 }
-                let (kind, detail) = output
-                    .react_detail
-                    .unwrap_or((super::action::ReactKind::Sticker, "微笑".into()));
+                let Some((kind, detail)) = output.react_detail else {
+                    if let Some(st) = self.spaces.get_mut(space_id) {
+                        st.advance_watermark();
+                    }
+                    return DueOutcome::None;
+                };
                 let proposal = ThoughtProposal {
                     internal: Vec::new(),
                     external: ExternalAction::React {

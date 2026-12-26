@@ -169,6 +169,21 @@ pub struct RecentLine {
     pub quoted_self: bool,
 }
 
+impl RecentLine {
+    /// 名字可重复也可更改。没有身份的旧行只和自己相等。
+    pub fn speaker_key(&self) -> String {
+        if self.is_self {
+            return "self".into();
+        }
+        self.speaker_id
+            .as_ref()
+            .map(|id| format!("principal:{}", id.0))
+            .unwrap_or_else(|| format!("line:{}", self.seq))
+    }
+}
+
+pub const FRAGMENT_WAIT_MS: i64 = 18_000;
+
 /// 单个空间的现场状态（不含全局自我状态，绝不随时间无限增长）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceRuntimeState {
@@ -383,7 +398,10 @@ impl SemanticRuleGlance {
         if PREFIXES.iter().any(|p| t == *p || t.ends_with(p)) {
             return true;
         }
-        t.ends_with("...") || t.ends_with('…') || t.ends_with("——")
+        t.ends_with(['，', ',', '：', ':'])
+            || t.ends_with("...")
+            || t.ends_with('…')
+            || t.ends_with("——")
     }
 
     pub fn is_low_value_filler(text: &str) -> bool {

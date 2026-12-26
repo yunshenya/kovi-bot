@@ -136,6 +136,7 @@ fn config(dir: &Path) -> JarvisConfig {
 }
 
 pub(super) mod delivery;
+mod social;
 
 async fn send(state: &JarvisAppState, payload: Value) -> Value {
     let result = submit(state, payload).await;

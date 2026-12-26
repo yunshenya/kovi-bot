@@ -2810,17 +2810,19 @@ fn s34_social_jepa_counterfactual_knows_when_to_shut_up_or_chime_in() -> Scenari
         .expect("awk finite");
 
     // 场景 A：30人大群高频刷屏水群 → 反事实预演预测“硬插嘴反而滑向冷场嫌吵”，speak_net_gain < 0，首选 Silent。
-    let spam_obs = [
-        1.0, 1.0, 0.70, 1.00, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.75, 0.0, 0.0, 0.15,
-    ];
+    let spam_obs = super::jepa::social_observation(
+        30,
+        &["哈哈", "嗯", "666", "哈哈哈", "哈哈", "嗯"],
+        false,
+        DAYTIME_MS,
+    );
     let cf_spam = model
         .evaluate_social_counterfactual(&spam_obs, &z_warm, &z_awk)
         .expect("cf spam");
 
     // 场景 B：熟人顺着刚聊的话题抛出她懂的梗/开放追问 → 预演“此时接茬进入融洽互动”，speak_net_gain > 0。
-    let invite_obs = [
-        1.0, 0.0, 0.45, 0.25, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.85, 0.0, 0.0, 0.45,
-    ];
+    let invite_obs =
+        super::jepa::social_observation(30, &["成都下周有什么好吃的推荐？"], true, DAYTIME_MS);
     let cf_invite = model
         .evaluate_social_counterfactual(&invite_obs, &z_warm, &z_awk)
         .expect("cf invite");

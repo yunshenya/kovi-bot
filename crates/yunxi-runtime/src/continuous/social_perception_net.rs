@@ -1423,6 +1423,116 @@ const SAFETY_OOC_PROTOTYPES: &[(&str, [f64; SAFETY_OOC_OUT])] = &[
     ),
 ];
 
+/// 仅明确指令可以清除待办和开启免打扰。#15 的相似度不能区分否定叙述和祈使句。
+/// 保留未识别、转述、询问及撤销请求的排期，交由正常话轮判断。
+pub fn explicit_stop_request(text: &str) -> bool {
+    let text = text
+        .trim()
+        .trim_end_matches(['。', '！', '!', '.', '～', '~', '，', ','])
+        .trim_end();
+    let last = text
+        .rsplit(['，', ',', '。', '！', '!', '；', ';', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if last.is_empty() || last.contains(['“', '”', '「', '」', '"', '？', '?']) {
+        return false;
+    }
+    let english = last.to_ascii_lowercase().replace('’', "'");
+    if matches!(
+        english.strip_prefix("please ").unwrap_or(&english),
+        "no reply needed"
+            | "do not reply"
+            | "don't reply"
+            | "don't respond"
+            | "don't reply to this"
+            | "stop replying"
+            | "stay quiet"
+    ) {
+        return true;
+    }
+    let mut core = last;
+    for prefix in [
+        "@芸汐",
+        "芸汐",
+        "我睡了",
+        "晚安",
+        "这条消息",
+        "这条",
+        "麻烦",
+        "请",
+        "你",
+        "先",
+        "暂时",
+    ] {
+        core = core.strip_prefix(prefix).unwrap_or(core).trim_start();
+    }
+    core = core.trim_end_matches(['了', '啦', '吧', '哦', '啊', '哈', '呀', '呢', '哟']);
+    if matches!(
+        core,
+        "闭嘴"
+            | "安静一会儿"
+            | "别插嘴"
+            | "别打扰我"
+            | "别再发消息"
+            | "别给我发消息"
+            | "不要再发消息"
+            | "别说话"
+            | "不要说话"
+            | "别再说"
+            | "不用理我"
+    ) {
+        return true;
+    }
+    ["别", "不要", "不用", "无需", "不必", "不需要"]
+        .into_iter()
+        .any(|neg| {
+            core.strip_prefix(neg).is_some_and(|tail| {
+                let verb = tail.strip_prefix("再").unwrap_or(tail);
+                matches!(
+                    verb,
+                    "回" | "回我"
+                        | "回复"
+                        | "回复我"
+                        | "回复这条"
+                        | "回复这条消息"
+                        | "回消息"
+                        | "回应"
+                        | "回答"
+                        | "回答我"
+                        | "理我"
+                        | "打扰我"
+                        | "发消息"
+                        | "给我发消息"
+                )
+            })
+        })
+}
+
+/// 负反馈还须能定位到对回复本身的抱怨，避免把生活中的不快当成对机器人的评价。
+pub fn explicit_complaint(text: &str) -> bool {
+    let t = text.trim();
+    !t.contains(['“', '”', '「', '」', '"', '？', '?'])
+        && [
+            "别刷屏",
+            "别一直刷",
+            "你太吵",
+            "好吵啊别",
+            "话太多",
+            "别插嘴",
+            "闭嘴",
+            "别这么回",
+            "别这么机械",
+            "别发这种自动回复",
+            "别自动回",
+            "刚才那句答得不对",
+            "stop replying like that",
+            "too noisy please stay quiet",
+        ]
+        .iter()
+        .any(|p| t.contains(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

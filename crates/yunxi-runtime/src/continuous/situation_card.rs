@@ -110,7 +110,7 @@ pub fn render_situation_card(input: &CardInput<'_>) -> SituationCard {
             .iter()
             .map(|l| CrowdMessage {
                 seq: l.seq,
-                speaker_id: l.speaker.clone(),
+                speaker_id: l.speaker_key(),
                 speaker_name: l.speaker.clone(),
                 text: l.text.clone(),
                 mentioned_self: l.mentioned_self,

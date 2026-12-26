@@ -143,7 +143,7 @@ impl HabitFeatures {
         let mut window_has_substantive_text = false;
         let mut window_has_affinity_cue = false;
         let mut window_all_low_value_filler = !unread.is_empty();
-        let mut window_has_reactable_cheer = false;
+        let mut distress = false;
         let mut max_unread_chars = 0usize;
 
         for line in &unread {
@@ -165,14 +165,16 @@ impl HabitFeatures {
             if !SemanticRuleGlance::is_low_value_filler(trimmed) {
                 window_all_low_value_filler = false;
             }
-            if is_reactable_cheer(trimmed) {
-                window_has_reactable_cheer = true;
-            }
+            distress |= signals_distress(trimmed);
         }
+        // 表情始终会指向最后一条。不能让先前的喜讯覆盖后来的坏消息或疑问。
+        let window_has_reactable_cheer = !distress
+            && !window_has_question
+            && unread.last().is_some_and(|l| is_reactable_cheer(&l.text));
 
         let latest_looks_dangling = unread.last().is_some_and(|l| {
             SemanticRuleGlance::looks_dangling(&l.text)
-                && now_ms.saturating_sub(l.occurred_at_ms) < 18_000
+                && now_ms.saturating_sub(l.occurred_at_ms) < super::scheduler::FRAGMENT_WAIT_MS
         });
 
         let recent_self_exchange = space_state
@@ -210,14 +212,22 @@ impl HabitFeatures {
 
         let dense_vector = [
             f32::from(space_is_group),
-            f32::from(is_large_group),
+            if space_is_group {
+                ((member_count as f32 - 20.) / 60.).clamp(0., 1.)
+            } else {
+                0.
+            },
             (member_count_log / 8.0).clamp(0.0, 2.0) as f32,
             ((unread_count as f64) / 6.0).clamp(0.0, 4.0) as f32,
             f32::from(window_has_question),
             f32::from(window_has_substantive_text),
             f32::from(window_has_affinity_cue),
             f32::from(window_all_low_value_filler),
-            f32::from(window_has_reactable_cheer),
+            if distress {
+                -1.
+            } else {
+                f32::from(window_has_reactable_cheer)
+            },
             f32::from(latest_looks_dangling),
             f32::from(recent_self_exchange),
             familiarity_score as f32,
@@ -231,14 +241,14 @@ impl HabitFeatures {
         let total_recent = space_state.recent_lines.len();
         let skip = total_recent.saturating_sub(MAX_TURN_SEQ);
         let tail_lines: Vec<_> = space_state.recent_lines.iter().skip(skip).collect();
-        let last_speaker = tail_lines.last().map(|l| l.speaker.as_str());
+        let speakers: Vec<_> = tail_lines.iter().map(|line| line.speaker_key()).collect();
         let seq_len = tail_lines.len();
         let mut turn_sequence = Vec::with_capacity(seq_len.max(1));
         for (idx, line) in tail_lines.iter().enumerate() {
             let trimmed = line.text.trim();
             let char_len = trimmed.chars().count();
-            let same_prev = idx > 0 && tail_lines[idx - 1].speaker == line.speaker;
-            let same_last = last_speaker.is_some_and(|s| s == line.speaker.as_str());
+            let same_prev = idx > 0 && speakers[idx - 1] == speakers[idx];
+            let same_last = speakers.last() == Some(&speakers[idx]);
             let dt_sec = (now_ms.saturating_sub(line.occurred_at_ms).max(0) as f64) / 1000.0;
             let pos_ratio = if seq_len <= 1 {
                 1.0
@@ -258,7 +268,11 @@ impl HabitFeatures {
                         .any(|cue| !cue.is_empty() && trimmed.contains(cue.as_str())),
                 ),
                 f32::from(SemanticRuleGlance::is_low_value_filler(trimmed)),
-                f32::from(is_reactable_cheer(trimmed)),
+                if signals_distress(trimmed) {
+                    -1.
+                } else {
+                    f32::from(is_reactable_cheer(trimmed))
+                },
                 f32::from(SemanticRuleGlance::looks_dangling(trimmed)),
                 (dt_sec.ln_1p() / 8.0).clamp(0.0, 2.0) as f32,
                 pos_ratio,
@@ -272,7 +286,7 @@ impl HabitFeatures {
                 .iter()
                 .map(|l| CrowdMessage {
                     seq: l.seq,
-                    speaker_id: l.speaker.clone(),
+                    speaker_id: l.speaker_key(),
                     speaker_name: l.speaker.clone(),
                     text: l.text.clone(),
                     mentioned_self: l.mentioned_self,
@@ -339,15 +353,109 @@ impl HabitFeatures {
     }
 }
 
-/// 由 804 参数 `NeuralSocialSignalNet` 判定短句是否为值得轻贴表情的喜讯/庆祝（取代写死 `CHEERS` 词表）。
+/// 负值只用于抑制轻率表情，不作为对方拒绝联系的监督标签。
+fn signals_distress(s: &str) -> bool {
+    [
+        "难受",
+        "疼",
+        "痛",
+        "伤心",
+        "哭",
+        "难过",
+        "焦虑",
+        "害怕",
+        "失眠",
+        "生病",
+        "住院",
+        "去世",
+        "压抑",
+        "崩溃",
+        "失去",
+        "失业",
+        "分手",
+        "受伤",
+        "糟糕",
+        "抑郁",
+        "伤害",
+        "难熬",
+        "不舒服",
+        "救命",
+        "过世",
+        "自杀",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
+}
+
 fn is_reactable_cheer(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() || t.chars().count() > 28 {
+    let raw = text.trim();
+    let t = raw
+        .strip_prefix("@芸汐")
+        .unwrap_or(raw)
+        .trim_start()
+        .trim_end_matches(['。', '！', '!', '~', '～', '呀', '啊', '哈']);
+    if t.is_empty()
+        || t.chars().count() > 28
+        || signals_distress(t)
+        || t.contains([
+            '?', '？', '“', '”', '「', '」', '"', '，', ',', '。', '；', ';', '…',
+        ])
+        || [
+            "没",
+            "不",
+            "未",
+            "别",
+            "但是",
+            "可惜",
+            "却",
+            "吗",
+            "是否",
+            "如果",
+            "听说",
+            "要是",
+            "假如",
+            "差点",
+            "万一",
+            "要能",
+            "希望",
+            "据说",
+            "他说",
+            "她说",
+            "还以为",
+            "以为",
+            "可能",
+            "好像",
+            "想象",
+            "骗",
+            "反讽",
+        ]
+        .iter()
+        .any(|p| t.contains(p))
+    {
         return false;
     }
-    super::social_perception_net::shared_social_cortex()
-        .read()
-        .is_ok_and(|c| c.predict_social_signals(t).cheer >= 0.55)
+    // 可执行白名单只接受肯定喜讯。模型的高 cheer 预测本身不能授权公开发言。
+    matches!(
+        t,
+        "好耶" | "太棒了" | "恭喜恭喜" | "生日快乐" | "新年快乐" | "yay we finally won"
+    ) || [
+        "考试通过了",
+        "考试过了",
+        "考上了",
+        "通关了",
+        "通关啦",
+        "过关了",
+        "上岸了",
+        "出货了",
+        "获奖了",
+        "拿到录取通知书了",
+        "夺冠了",
+        "拿到冠军了",
+        "升职了",
+        "拿到驾照了",
+    ]
+    .iter()
+    .any(|p| t.ends_with(p))
 }
 
 /// Layer 1 基底节习惯网的完整输出：离散动作分布 + 自信度/熵 + 熟悉度 + 低后果载荷。

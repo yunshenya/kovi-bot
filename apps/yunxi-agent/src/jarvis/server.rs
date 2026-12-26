@@ -423,7 +423,7 @@ impl JarvisInner {
             .iter()
             .map(|l| CrowdMessage {
                 seq: l.seq,
-                speaker_id: l.speaker.clone(),
+                speaker_id: l.speaker_key(),
                 speaker_name: l.speaker.clone(),
                 text: l.text.clone(),
                 mentioned_self: self.persona.mentions_self(&l.text),
@@ -3498,18 +3498,11 @@ impl JarvisAppState {
             let mut guard = self.inner.lock().await;
             let eval_now = guard.clock(now_ms);
 
-            // 1. 回收超期无回复主动单，自动拉高空槽偏置并写入在线经验
-            let expired = guard
+            // 回收无回复的追踪单。已送达不代表已读，超时只结束观测。
+            guard
                 .neural_suite
                 .initiative
                 .expire_unanswered_outreach(eval_now);
-            if !expired.is_empty() {
-                guard
-                    .agent
-                    .self_state
-                    .mood
-                    .apply(&SelfEvent::ColdShouldered, eval_now);
-            }
 
             let room_ids: Vec<String> = if let Some(rid) = target_room {
                 vec![rid.to_string()]
@@ -3802,8 +3795,12 @@ fn record_dm_user_interaction(
         .neural_suite
         .social_cortex
         .predict_social_signals(trimmed);
-    let is_annoyed = sig.annoyed_noisy >= 0.62 || sig.owner_correction >= 0.72;
-    let is_do_not_reply = sig.do_not_reply >= 0.72;
+    use yunxi_runtime::continuous::social_perception_net::{
+        explicit_complaint, explicit_stop_request,
+    };
+    let is_annoyed =
+        explicit_complaint(trimmed) && (sig.annoyed_noisy >= 0.62 || sig.owner_correction >= 0.72);
+    let is_do_not_reply = explicit_stop_request(trimmed);
     if is_do_not_reply {
         // 对方明确要求别回/准备休息：尊重免打扰 4 小时，不让 #20 DMN 主动打扰
         let room_st = guard
@@ -3820,7 +3817,7 @@ fn record_dm_user_interaction(
     let episodic_feedback: Option<(f64, f64, f64)> = if is_annoyed {
         Some((-0.90, -0.70, 0.65))
     } else if is_do_not_reply {
-        Some((-0.55, -0.15, 0.25))
+        None
     } else if sig.cheer >= 0.60 || sig.friendly_ack >= 0.62 {
         Some((0.75, 0.72, 0.62))
     } else {
@@ -3830,7 +3827,8 @@ fn record_dm_user_interaction(
     let online = guard.allows_online(room_id);
     let allow_text = guard.allows_text_training(room_id);
     let episode = guard.last_learning_episode.remove(&sid);
-    if let Some((fb_reward, fb_val, fb_aro)) = episodic_feedback
+    if allow_text
+        && let Some((fb_reward, fb_val, fb_aro)) = episodic_feedback
         && let Some(updated_trace) = guard.neural_suite.hopfield.backfill_room_outcome(
             room_id,
             fb_reward,
@@ -3839,7 +3837,6 @@ fn record_dm_user_interaction(
             20 * 60_000,
             now_ms,
         )
-        && allow_text
         && episode.as_ref() == Some(&updated_trace.id)
     {
         let rel_prof = guard
@@ -3878,6 +3875,14 @@ fn record_dm_user_interaction(
     // last_turn_eou 是全局诊断读数。时间线和记忆只消费当前发言的预测。
     let unfinished = prosp_pred.future_prob >= 0.55 || eou_incomplete;
 
+    if is_do_not_reply && !is_annoyed {
+        // 温和收尾既不算热情回复，也不惩罚主动联系。
+        guard
+            .neural_suite
+            .initiative
+            .pending_outreach
+            .remove(room_id);
+    }
     if let Some(pending) = guard
         .neural_suite
         .initiative

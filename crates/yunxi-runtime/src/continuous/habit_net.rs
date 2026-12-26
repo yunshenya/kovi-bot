@@ -573,11 +573,9 @@ impl HabitPolicy for NeuralHabitNet {
         if top == HabitAction::WaitMore {
             out.wait_ms = 8_000;
         }
-        if top == HabitAction::React {
+        if top == HabitAction::React && f.window_has_reactable_cheer {
             out.react_detail = Some((ReactKind::Sticker, "鼓掌开心".into()));
-            if f.window_has_reactable_cheer {
-                out.cue_tag = Some("cheer".into());
-            }
+            out.cue_tag = Some("cheer".into());
         }
         out
     }

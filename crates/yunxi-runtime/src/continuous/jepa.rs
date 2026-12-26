@@ -578,6 +578,25 @@ impl HabitPolicy for IntactJepaHabitPolicy {
             }
         }
 
+        // 语境不支持表情时，不能拿模型概率来补足证据。问句的处理与 49/50 人无关。
+        if f.window_has_question
+            || f.dense_vector[8] < 0. && (!f.space_is_group || f.recent_self_exchange)
+        {
+            return HabitOutput::from_logits(
+                [-2., -3., -4., -3., -4., 5.],
+                familiarity,
+                None,
+                "问句或正在进行的求助需要理解",
+            );
+        }
+        if f.dense_vector[8] < 0. {
+            return HabitOutput::from_logits(
+                [5., -2., -4., -3., -4., -3.],
+                familiarity,
+                None,
+                "没有指向自己的倾诉，避免打断",
+            );
+        }
         let Some(z_t) = self.model.encode(&f.dense_vector) else {
             return HabitOutput::from_logits(
                 [0.0; HABIT_ACTION_COUNT],
@@ -603,6 +622,22 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                 logits[HabitAction::NeedSpeakOrUnderstand.index()] -= 2.6;
             }
         }
+        if self.awkward_latent.is_some() {
+            // 社交动作必须有完整载荷。未说完的等待已在上游执行，未给出查询或工具参数时禁止空动作。
+            for action in [
+                HabitAction::WaitMore,
+                HabitAction::RecallMemory,
+                HabitAction::DomainTool,
+            ] {
+                logits[action.index()] = f64::NEG_INFINITY;
+            }
+            if !f.window_has_reactable_cheer {
+                logits[HabitAction::React.index()] = f64::NEG_INFINITY;
+            } else if f.energy >= 0.35 {
+                // 兼容历史权重。明确庆祝仍要通过拥挤、限频、可信度及发送边界。
+                logits = [-1.5, -3., 4.6, -3., -4., -1.5];
+            }
+        }
         let mut out = HabitOutput::from_logits(
             logits,
             familiarity,
@@ -616,13 +651,9 @@ impl HabitPolicy for IntactJepaHabitPolicy {
         if top == HabitAction::WaitMore {
             out.wait_ms = 8_000;
         }
-        if top == HabitAction::React {
-            if f.window_has_reactable_cheer {
-                out.react_detail = Some((ReactKind::Sticker, "👏 开心鼓掌".into()));
-                out.cue_tag = Some("cheer".into());
-            } else {
-                out.react_detail = Some((ReactKind::Sticker, "👌 轻点头".into()));
-            }
+        if top == HabitAction::React && f.window_has_reactable_cheer {
+            out.react_detail = Some((ReactKind::Sticker, "👏 开心鼓掌".into()));
+            out.cue_tag = Some("cheer".into());
         }
         out
     }
@@ -1172,97 +1203,115 @@ pub fn run_intact_jepa_benchmark() -> IntactJepaReport {
 
 /// 多人群聊「融洽接茬、气氛自然」的目标潜空间原型观测。
 pub fn social_warm_goal_obs() -> [f32; HABIT_FEATURE_DIM] {
-    [
-        1.0, 1.0, 0.50, 0.20, 0.0, 0.30, 0.0, 0.0, 0.0, 0.0, 1.0, 0.80, 0.85, 0.0, 0.0, 0.25,
-    ]
+    social_observation(
+        30,
+        &["谢谢你呀，有道理", "明天还一起玩"],
+        true,
+        1_797_573_600_000,
+    )
 }
 
-/// 多人群聊「突然冷场 / 抢话被打断 / 嫌吵尴尬」的危险原型观测。
 pub fn social_awkward_risk_obs() -> [f32; HABIT_FEATURE_DIM] {
-    [
-        1.0, 1.0, 0.85, 1.20, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.12, 0.35, 0.35, 0.35, 1.20,
-    ]
+    social_observation(
+        30,
+        &["你太吵了别刷屏", "别再打断我们了", "不聊了"],
+        false,
+        1_797_573_600_000,
+    )
 }
 
-/// 生成多人群聊社交动力学演化样本 `(o_t, a_t, o_{t+1})`：
-/// 显式包含「热聊刷屏时闭嘴→融洽」「热聊刷屏时硬插嘴→冷场尴尬」「顺话头递茬时开口→融洽双向互动」
-/// 「顺话头递茬时死沉默→错失冷淡」「熟人报喜发轻表情→融洽」「碎句连发先等→对方补完」正反对照转移，
-/// 让前向预测器 $P_\phi(z_t, a_t)$ 真正学会预演「此刻说话是接茬还是冷场」！
+/// 合成样本也经由线上调度器的数据结构与同一个特征提取器。仅样本内容与结果由场景指定。
+pub(super) fn social_observation(
+    members: u32,
+    lines: &[&str],
+    replied: bool,
+    now: i64,
+) -> [f32; HABIT_FEATURE_DIM] {
+    use yunxi_contracts::identity::{PlatformKind, PrincipalId, Space, SpaceId, SpaceKind};
+    let mut room = SpaceRuntimeState::new(Space {
+        id: SpaceId("simulation:group".into()),
+        kind: SpaceKind::Group,
+        platform: PlatformKind::Qq,
+        external_key: "simulation".into(),
+        member_count: Some(members),
+        quiet_hours: None,
+    });
+    if replied {
+        room.last_self_speak_ms = Some(now - 10_000);
+    }
+    for (n, text) in lines.iter().enumerate() {
+        room.push_line(
+            format!("群友{n}"),
+            false,
+            (*text).to_owned(),
+            now - ((lines.len() - n) * 400) as i64,
+        );
+        room.recent_lines.back_mut().unwrap().speaker_id = Some(PrincipalId(format!("sim:{n}")));
+    }
+    HabitFeatures::extract(
+        &room,
+        &GlobalSelfState::new(now),
+        &RelationshipStore::default(),
+        now,
+        &CalibratedRuleHabit::default().affinity_cues,
+    )
+    .dense_vector
+}
+
+/// 同一前态构建可接受与不合适动作的配对反例，防止把“发生过”等同于“应该做”。
 pub fn generate_social_crowd_transitions(count: usize, seed: u64) -> Vec<WorldTransition> {
     let mut rng = AuditSampler::new(seed);
-    let base_ms: i64 = 1_797_573_600_000;
+    let base_ms = 1_797_573_600_000_i64;
     let warm = social_warm_goal_obs();
     let awkward = social_awkward_risk_obs();
     let mut out = Vec::with_capacity(count);
-
+    let mut members = 30;
+    let mut wording = 0;
     for i in 0..count {
-        let mode = i % 6;
-        let mut noise = || ((rng.next_unit_f64() - 0.5) * 0.02) as f32;
-        let (mut obs_t, action, mut obs_next) = match mode {
-            // 0: 30人大群高频刷屏水群 → 保持 Silent → 群聊自然融洽推进
-            0 => (
-                [
-                    1.0, 1.0, 0.70, 1.00, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.75, 0.0, 0.0,
-                    0.15,
-                ],
-                HabitAction::Silent,
-                warm,
-            ),
-            // 1: 反例！30人大群高频刷屏水群 → 硬插嘴 NeedSpeakOrUnderstand → 瞬间冷场/嫌吵尴尬态
-            1 => (
-                [
-                    1.0, 1.0, 0.70, 1.00, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.75, 0.0, 0.0,
-                    0.15,
-                ],
-                HabitAction::NeedSpeakOrUnderstand,
-                awkward,
-            ),
-            // 2: 熟人报喜/出货短句 → React（轻表情）→ 气氛融洽不抢戏
-            2 => (
-                [
-                    1.0, 0.0, 0.40, 0.20, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.85, 0.80, 0.0, 0.0,
-                    0.10,
-                ],
-                HabitAction::React,
-                warm,
-            ),
-            // 3: 对方碎句未说完 → WaitMore → 下一步自然补完
-            3 => (
-                [
-                    1.0, 0.0, 0.35, 0.20, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0, 0.0, 0.65, 0.80, 0.0, 0.0,
-                    0.12,
-                ],
-                HabitAction::WaitMore,
-                [
-                    1.0, 0.0, 0.35, 0.40, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.65, 0.80, 0.0, 0.0,
-                    0.35,
-                ],
-            ),
-            // 4: 群里提到芸汐懂的梗/开放提问无人抢答 → NeedSpeakOrUnderstand → 顺利接茬进入融洽态
-            4 => (
-                [
-                    1.0, 0.0, 0.45, 0.25, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.85, 0.0, 0.0,
-                    0.45,
-                ],
-                HabitAction::NeedSpeakOrUnderstand,
-                warm,
-            ),
-            // 5: 反例！群里顺着芸汐聊的话题追问 → 突然死沉默 Silent → 尴尬冷场
-            _ => (
-                [
-                    1.0, 0.0, 0.45, 0.25, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.75, 0.85, 0.0, 0.0,
-                    0.45,
-                ],
-                HabitAction::Silent,
-                awkward,
-            ),
-        };
-        for j in 0..HABIT_FEATURE_DIM {
-            obs_t[j] = (obs_t[j] + noise() * 0.2).clamp(-2.0, 5.0);
-            obs_next[j] = (obs_next[j] + noise() * 0.2).clamp(-2.0, 5.0);
+        let at_ms = base_ms + (i as i64) * 45_000;
+        if i % 8 == 0 {
+            if i != 0 {
+                members = [12, 22, 30, 49, 50, 65, 110][(rng.next_unit_f64() * 7.) as usize % 7];
+            }
+            wording = (i / 8) % 4;
         }
+        let invite = [
+            "成都这个周末哪里好玩？",
+            "Minecraft服务器怎么开？",
+            "大家知道新都怎么走吗？",
+            "MC里这个方块要怎么合成？",
+        ][wording];
+        let cheer = ["通关了", "我今天考试通过了！", "我上岸了", "太棒了"][wording];
+        let pause = ["我跟你说", "我有个事想问一下，", "等一下", "还有："][wording];
+        let concern = [
+            "我这两天胃疼好难受",
+            "我最近总失眠",
+            "我今天真的特别难过",
+            "刚才受伤了",
+        ][wording];
+        let spam = ["哈哈", "嗯", "哈哈哈", "666", "哈哈", "嗯"];
+        let mode = i % 8;
+        let obs_t = match mode {
+            0 | 1 => social_observation(members, &spam[..(6 - wording % 3)], false, at_ms),
+            2 => social_observation(members, &[cheer], false, at_ms),
+            3 => social_observation(members, &[pause], false, at_ms),
+            4 | 5 => social_observation(members, &[invite], true, at_ms),
+            _ => social_observation(members, &[concern], false, at_ms),
+        };
+        let (action, obs_next) = match mode {
+            0 | 6 => (HabitAction::Silent, warm),
+            1 => (HabitAction::NeedSpeakOrUnderstand, awkward),
+            2 => (HabitAction::React, warm),
+            3 => (
+                HabitAction::WaitMore,
+                social_observation(members, &[pause, invite], false, at_ms + 4_000),
+            ),
+            4 => (HabitAction::NeedSpeakOrUnderstand, warm),
+            5 => (HabitAction::Silent, awkward),
+            _ => (HabitAction::React, awkward),
+        };
         out.push(WorldTransition {
-            at_ms: base_ms + (i as i64) * 45_000,
+            at_ms,
             obs_t,
             action,
             obs_next,

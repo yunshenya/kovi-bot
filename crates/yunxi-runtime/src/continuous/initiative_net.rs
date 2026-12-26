@@ -1394,7 +1394,7 @@ impl NeuralSpontaneousInitiativeNet {
         Some(reward)
     }
 
-    /// 扫描超过 `ignore_timeout_ms`（默认 6 小时）仍未获回复的主动发起，自动结算为冷处理负反馈并抬高空槽克制。
+    /// 只结束观测窗，保留已有频率限制。超时缺失反馈，不等于已读或拒绝。
     pub fn expire_unanswered_outreach(&mut self, now_ms: i64) -> Vec<String> {
         let expired_rooms: Vec<String> = self
             .pending_outreach
@@ -1404,37 +1404,7 @@ impl NeuralSpontaneousInitiativeNet {
             .collect();
 
         for rid in &expired_rooms {
-            if let Some(tracker) = self.pending_outreach.remove(rid) {
-                if tracker.training_allowed {
-                    let sample = InitiativeTrainingSample {
-                        timeline_tokens: tracker.timeline_tokens,
-                        self_ctx_16: tracker.self_ctx_16,
-                        self_affect_8: tracker.self_affect_8,
-                        candidate_keys: tracker.candidate_keys,
-                        candidate_biases: tracker.candidate_biases,
-                        target_open: 0.0,
-                        target_slot: 0,
-                        sample_weight: 1.25,
-                        recorded_at_ms: now_ms,
-                    };
-                    let (_, grads) = self.loss_and_grads(&sample);
-                    self.apply_grads(&grads, 0.036, 2.5e-4);
-                    self.total_online_updates = self.total_online_updates.saturating_add(1);
-                    self.model_version = self.model_version.saturating_add(1);
-                    self.push_online_sample(sample);
-                }
-                self.record_event(
-                    rid,
-                    InitiativeTimelineEvent {
-                        at_ms: now_ms,
-                        kind: InitiativeEventKind::OutreachIgnored,
-                        warmth: -0.7,
-                        unfinished: false,
-                        response_latency_min: 360.0,
-                        text: tracker.spark_text,
-                    },
-                );
-            }
+            self.pending_outreach.remove(rid);
         }
         expired_rooms
     }
@@ -2011,10 +1981,11 @@ mod tests {
         assert!(!ev_double.allowed_by_layer0);
         assert!(!ev_double.should_initiate);
 
-        // 6 小时无人回复自动结算为冷处理负反馈，并在线更新网络权值
+        // 6 小时无人回复只结束观测，不为缺失反馈赋值
         let before_updates = net.total_online_updates;
         let expired = net.expire_unanswered_outreach(afternoon_ms + 7 * 3_600_000);
         assert_eq!(expired, vec![room.to_string()]);
-        assert_eq!(net.total_online_updates, before_updates + 1);
+        assert_eq!(net.total_online_updates, before_updates);
+        assert!(net.pending_outreach.is_empty());
     }
 }
