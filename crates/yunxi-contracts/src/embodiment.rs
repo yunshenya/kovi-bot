@@ -385,6 +385,9 @@ pub struct ActionCandidateScore {
 /// 大脑下发给当前身体的统一动作指令。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbodimentCommand {
+    /// 反馈必须回传原始决定 ID 和执行结果，不能靠最新环境猜测。
+    #[serde(default)]
+    pub decision_id: String,
     pub environment_id: String,
     pub embodiment_id: String,
     pub affordance_id: String,

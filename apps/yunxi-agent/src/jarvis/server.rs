@@ -34,20 +34,19 @@ use yunxi_runtime::continuous::{
     ATMO_HEAD_PARAM_COUNT, AgentSnapshot, CerebellarTimingSampleOutput, CircadianDriveInput,
     ContinuousAgent, ContinuousConfig, CrowdAtmosphere, CrowdMessage, DistillationSource,
     EpisodicActionKind, ExternalAction, GlobalWorkspaceBroadcast, GlobalWorkspaceInput,
-    HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitAction, HabitFeatures, HabitPolicy,
-    HopfieldRecallResult, InMemoryCognitiveExecutor, InitiativeEvaluation, InitiativeEventKind,
-    InitiativeTimelineEvent, IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport,
-    IntactJepaTrainConfig, IntactJepaTrainer, IntactJepaWeights, LifeActivityKind, LoopTraceEntry,
-    MemoryClarityTier, MemoryPolicyModulation, MemoryRecallScope, MemorySparkCandidate,
-    MentalStateBelief, NeuralBrainSuite, OnlineAdaptationOutcome, OpenToolDescriptor,
-    OpenToolRoutePrediction, OpenWorldBrain, PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent,
-    PreferenceDistillBuffer, SelfEvent, SensorimotorTelemetry, SetAttentionOutput,
-    SocialCrowdAnalyzer, TomTurnObservation, ToolRouteClass, ToolRoutePrediction, TriggerReason,
-    WorldTransition, assess_memory_write_worthiness, build_cerebellar_timing_features,
-    build_tom_context_features, build_tom_turn_features, build_wm_gate_features, cosine_sim_16,
-    format_relative_time_zh, generate_social_crowd_transitions, social_awkward_risk_obs,
-    social_warm_goal_obs, split_atomic_memory_clauses, text_to_semantic_16,
-    train_social_crowd_jepa,
+    HABIT_FEATURE_DIM, HABIT_NET_PARAM_COUNT, HabitFeatures, HabitPolicy, HopfieldRecallResult,
+    InMemoryCognitiveExecutor, InitiativeEvaluation, InitiativeEventKind, InitiativeTimelineEvent,
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
+    IntactJepaTrainer, IntactJepaWeights, LifeActivityKind, LoopTraceEntry, MemoryClarityTier,
+    MemoryPolicyModulation, MemoryRecallScope, MemorySparkCandidate, MentalStateBelief,
+    NeuralBrainSuite, OnlineAdaptationOutcome, OpenToolDescriptor, OpenToolRoutePrediction,
+    OpenWorldBrain, PROSPECTIVE_SCHEMA_VERSION, PerceptionEvent, PreferenceDistillBuffer,
+    SelfEvent, SensorimotorTelemetry, SetAttentionOutput, SocialCrowdAnalyzer, TomTurnObservation,
+    ToolRouteClass, ToolRoutePrediction, TriggerReason, assess_memory_write_worthiness,
+    build_cerebellar_timing_features, build_tom_context_features, build_tom_turn_features,
+    build_wm_gate_features, cosine_sim_16, format_relative_time_zh,
+    generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
+    split_atomic_memory_clauses, text_to_semantic_16, train_social_crowd_jepa,
 };
 
 use super::adapters::{NormalizedInbound, parse_platform_webhook, thirty_person_crowd_script};
@@ -89,7 +88,6 @@ use turns::{Batch, InputMedia, PendingMedia, Receipt, Receipts, Turn, TurnFence}
 const CONSOLE_SPACE_ID: &str = "space:jarvis:console";
 const LOBBY_ROOM_ID: &str = "room:crowd-lobby";
 const DEV_ROOM_ID: &str = "room:dev-group";
-const MAX_WORLD_TRANSITIONS: usize = 512;
 const MAX_CHAT_HISTORY: usize = 120;
 const MAX_BRAIN_LOG: usize = 80;
 const MAX_TOOL_LOG: usize = 80;
@@ -254,6 +252,13 @@ pub struct JarvisInner {
     pub last_cerebellar_timing: Option<CerebellarTimingSampleOutput>,
     pub last_tom_belief: Option<MentalStateBelief>,
     pub last_global_workspace: Option<GlobalWorkspaceBroadcast>,
+    workspace_by_room: BTreeMap<
+        String,
+        (
+            GlobalWorkspaceBroadcast,
+            yunxi_runtime::continuous::workspace_comparison::Advice,
+        ),
+    >,
     pub last_curiosity_explore_ms: i64,
     pub console_space: Space,
     pub rooms: BTreeMap<String, RoomMeta>,
@@ -275,7 +280,7 @@ pub struct JarvisInner {
     pub last_jepa_surprise: f64,
     pub last_jepa_familiarity: f64,
     pub last_jepa_report: Option<IntactJepaReport>,
-    pub collected_transitions: VecDeque<WorldTransition>,
+    pub candidate_report: Option<IntactJepaReport>,
     pub history: VecDeque<ChatRecord>,
     pub last_owner_active_ms: i64,
     /// 只在进程内持有可用于反馈的本房间提交 ID。旧快照中的数据不能补领许可。
@@ -681,6 +686,7 @@ impl JarvisAppState {
             last_cerebellar_timing: None,
             last_tom_belief: None,
             last_global_workspace: None,
+            workspace_by_room: BTreeMap::new(),
             last_curiosity_explore_ms: 0,
             console_space,
             rooms: BTreeMap::new(),
@@ -702,7 +708,7 @@ impl JarvisAppState {
             last_jepa_surprise: 0.0,
             last_jepa_familiarity: 1.0,
             last_jepa_report: initial_report,
-            collected_transitions: VecDeque::new(),
+            candidate_report: read_candidate_report(&cfg.state_dir)?,
             history: VecDeque::new(),
             last_owner_active_ms: 0,
             last_preference_id: BTreeMap::new(),
@@ -2057,6 +2063,15 @@ impl JarvisAppState {
                 };
                 let gwt_broadcast = guard.neural_suite.global_workspace.broadcast(&gwt_input);
                 guard.last_global_workspace = Some(gwt_broadcast.clone());
+                let advice = yunxi_runtime::continuous::workspace_comparison::compare(
+                    &gwt_input,
+                    &gwt_broadcast,
+                    guard.neural_suite.global_workspace.model_version,
+                    now_ms,
+                );
+                guard
+                    .workspace_by_room
+                    .insert(room_id_str.clone(), (gwt_broadcast.clone(), advice));
 
                 let gwt_restraint = if crowd_restraint_reason.is_some() {
                     0.95
@@ -3222,32 +3237,8 @@ impl JarvisAppState {
                 signals.len(),
                 owner_recent,
             );
-            let inferred_action = if signals.iter().any(|s| s.urgent) {
-                HabitAction::NeedSpeakOrUnderstand
-            } else if !signals.is_empty() {
-                HabitAction::DomainTool
-            } else {
-                HabitAction::Silent
-            };
-
+            // 传感器只提供前后观测。没有已执行动作与反馈的对应关系，不能据告警臆造训练转移。
             if let Some(prev_obs) = guard.last_world_obs {
-                let jepa = &guard.agent.habit_policy.model;
-                if let (Some(z_prev), Some(z_now)) = (jepa.encode(&prev_obs), jepa.encode(&obs_now))
-                {
-                    let surprise = jepa.prediction_surprise(&z_prev, inferred_action, &z_now);
-                    let fam = jepa.familiarity_from_surprise(surprise);
-                    guard.last_jepa_surprise = surprise;
-                    guard.last_jepa_familiarity = fam;
-                }
-                if guard.collected_transitions.len() >= MAX_WORLD_TRANSITIONS {
-                    guard.collected_transitions.pop_front();
-                }
-                guard.collected_transitions.push_back(WorldTransition {
-                    at_ms: now_ms,
-                    obs_t: prev_obs,
-                    action: inferred_action,
-                    obs_next: obs_now,
-                });
                 // 更新多巴胺 TD-Critic 价值网与内在好奇心驱动
                 let has_urgent = signals.iter().any(|s| s.urgent);
                 let world_reward = if has_urgent { -0.60 } else { 0.15 };
@@ -3654,12 +3645,12 @@ impl JarvisAppState {
                     continue;
                 }
                 let gwt_suppress = guard
-                    .neural_suite
-                    .global_workspace
-                    .last_broadcast
-                    .as_ref()
-                    .map(|g| g.initiative_suppression)
-                    .unwrap_or(0.25);
+                    .workspace_by_room
+                    .get(&rid)
+                    .filter(|(_, advice)| {
+                        (0..=3_600_000).contains(&eval_now.saturating_sub(advice.at_ms))
+                    })
+                    .map_or(0.25, |(network, _)| network.initiative_suppression);
                 let tom_restraint = tom_room_belief
                     .map(|b| b.initiative_restraint_bias)
                     .unwrap_or(0.0);
@@ -4414,6 +4405,9 @@ async fn api_status(
     let (mood_label, status_note, energy, valence, arousal) = guard.live_mood_snapshot(now_ms);
     let mood = guard.agent.self_state.mood.dominant_mood(energy, now_ms);
     let urls: Vec<&UrlWatchStatus> = guard.url_statuses.values().collect();
+    let workspace = guard
+        .workspace_by_room
+        .get(q.room_id.as_deref().unwrap_or(CONSOLE_SPACE_ID));
     let jepa_w = guard.agent.habit_policy.model.weights();
     let lobby_atmo = guard.room_atmosphere(LOBBY_ROOM_ID, now_ms);
     Ok(Json(json!({
@@ -4447,7 +4441,9 @@ async fn api_status(
             "normal_surprise_p90": jepa_w.normal_surprise_p90,
             "last_surprise": guard.last_jepa_surprise,
             "last_familiarity": guard.last_jepa_familiarity,
-            "collected_transitions": guard.collected_transitions.len(),
+            "observation_schema":guard.agent.habit_policy.model.weights().observation_schema,
+            "candidate":guard.candidate_report,
+            "last_independent_acceptance":Value::Null,
             "social_counterfactual_enabled": guard.agent.habit_policy.awkward_latent.is_some(),
             "last_report": guard.last_jepa_report,
         },
@@ -4467,7 +4463,8 @@ async fn api_status(
         "last_memory_modulation": guard.last_memory_modulation,
         "last_cerebellar_timing": guard.last_cerebellar_timing,
         "last_tom_belief": guard.last_tom_belief,
-        "last_global_workspace": guard.last_global_workspace,
+        "last_global_workspace": workspace.map(|(active,_)|active),
+        "workspace_comparison": workspace.map(|(_,advice)|advice),
         "total_neural_networks": 32,
         "total_neural_params": HABIT_NET_PARAM_COUNT
             + jepa_w.param_count()
@@ -5791,6 +5788,10 @@ async fn api_brain_observe(
 #[derive(Deserialize)]
 struct OpenFeedbackRequest {
     next_observation: OpenObservation,
+    #[serde(default)]
+    decision_id: String,
+    #[serde(default)]
+    execution_succeeded: bool,
     feedback: OutcomeFeedback,
     auto_adapt: Option<bool>,
 }
@@ -5803,10 +5804,22 @@ async fn api_brain_feedback(
     verify_auth(&headers, None, &state.auth_token)?;
     let (recorded, adaptation) = {
         let mut guard = state.inner.lock().await;
-        let rec = guard
+        let valid = guard
             .open_brain
-            .observe_outcome(&req.next_observation, req.feedback);
-        let adapt = if req.auto_adapt.unwrap_or(false)
+            .environments
+            .get(&req.next_observation.environment_id)
+            .is_some_and(|env| {
+                !req.decision_id.is_empty()
+                    && env.decision_id == req.decision_id
+                    && env.awaiting_outcome
+            });
+        let rec = valid
+            && req.execution_succeeded
+            && guard
+                .open_brain
+                .observe_outcome(&req.next_observation, req.feedback);
+        let adapt = if rec
+            && req.auto_adapt.unwrap_or(false)
             && guard.open_brain.online_transitions.len()
                 >= guard.open_brain.min_transitions_to_adapt
         {
@@ -5843,7 +5856,7 @@ struct OpenActRequest {
     action_args: Value,
 }
 
-/// 开放世界端到端「感知 → 连续动作 JEPA 决策 → 云端执行器真实派发 → 结果自动回灌 JEPA」闭环。
+/// 执行结果和真实后态分开确认。只有下一次观察才能提供后态。
 async fn api_brain_act(
     State(state): State<JarvisAppState>,
     headers: HeaderMap,
@@ -5903,24 +5916,20 @@ async fn api_brain_act(
 
     if let Some(call) = builtin_call {
         let exec_rec = state.execute_tool_call(&call, &cmd.environment_id).await;
-        let feedback = match exec_rec.status.as_str() {
-            "ok" => OutcomeFeedback::PositiveEngagement,
-            "pending_approval" => OutcomeFeedback::NeutralContinuation,
-            _ => OutcomeFeedback::NegativeOrInterrupted,
-        };
-        let mut next_obs = req.observation.clone();
-        next_obs.at_ms = now_epoch_ms().max(req.observation.at_ms + 500);
-        next_obs.novelty_hint = (req.observation.novelty_hint * 0.4).clamp(0.0, 1.0);
-        let feedback_recorded = {
-            let mut guard = state.inner.lock().await;
-            guard.open_brain.observe_outcome(&next_obs, feedback)
-        };
+        if exec_rec.status != "ok" {
+            let mut g = state.inner.lock().await;
+            if let Some(env) = g.open_brain.environments.get_mut(&cmd.environment_id)
+                && env.decision_id == cmd.decision_id
+            {
+                env.awaiting_outcome = false;
+            }
+        }
         return Ok(Json(json!({
             "ok": true,
             "dispatched_to": "cloud_builtin_executor",
             "command": cmd,
             "execution": exec_rec,
-            "feedback_recorded": feedback_recorded,
+            "feedback_recorded": false,
         })));
     }
 
@@ -6694,40 +6703,62 @@ async fn api_train_jepa(
     headers: HeaderMap,
 ) -> Result<Json<IntactJepaReport>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
-    let (mut dataset, next_ver) = {
-        let guard = state.inner.lock().await;
-        let mut all = generate_social_crowd_transitions(240, 2026_1218);
-        all.extend(guard.collected_transitions.iter().cloned());
-        let next_ver = guard.agent.habit_policy.model.weights().model_version + 1;
-        (all, next_ver)
+    let (base_checksum, version) = {
+        let g = state.inner.lock().await;
+        let weights = g.agent.habit_policy.model.weights();
+        (weights.checksum, weights.model_version)
     };
-    dataset.sort_by_key(|t| t.at_ms);
-
-    let cfg = IntactJepaTrainConfig {
-        model_version: next_ver,
-        ..IntactJepaTrainConfig::default()
+    let (model, report) = tokio::task::spawn_blocking(move || {
+        let rows = generate_social_crowd_transitions(240, 2026_1218);
+        let cfg = IntactJepaTrainConfig {
+            model_version: version.saturating_add(1),
+            ..Default::default()
+        };
+        IntactJepaTrainer::train(&rows, &cfg)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut guard = state.inner.lock().await;
+    if guard.agent.habit_policy.model.weights().checksum != base_checksum {
+        return Err(StatusCode::CONFLICT);
+    }
+    let candidate = SocialCandidate {
+        base_checksum,
+        created_at_ms: now_epoch_ms(),
+        report: report.clone(),
+        weights: model.weights().clone(),
     };
-    let (model, report) =
-        tokio::task::spawn_blocking(move || IntactJepaTrainer::train(&dataset, &cfg))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let jepa_path = state.state_dir.join("jepa-weights.json");
-    if let Ok(bytes) = serde_json::to_vec_pretty(model.weights()) {
-        let tmp = jepa_path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(tmp, jepa_path);
-        }
-    }
-
-    let policy =
-        IntactJepaHabitPolicy::new_social(model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    {
-        let mut guard = state.inner.lock().await;
-        guard.agent.habit_policy = policy;
-        guard.last_jepa_report = Some(report.clone());
-    }
+    storage::save_json(&state.state_dir.join("jepa-candidate.json"), &candidate)
+        .map_err(storage::http_error)?;
+    guard.candidate_report = Some(report.clone());
     Ok(Json(report))
+}
+
+#[derive(Serialize, Deserialize)]
+struct SocialCandidate {
+    base_checksum: u64,
+    created_at_ms: i64,
+    report: IntactJepaReport,
+    weights: IntactJepaWeights,
+}
+
+fn read_candidate_report(
+    dir: &Path,
+) -> Result<Option<IntactJepaReport>, Box<dyn std::error::Error>> {
+    let Some(saved) = checkpoint::read_json::<SocialCandidate>(&dir.join("jepa-candidate.json"))?
+    else {
+        return Ok(None);
+    };
+    saved.weights.validate()?;
+    if saved.weights.observation_schema
+        != yunxi_runtime::continuous::jepa::ObservationSchema::SocialV2
+        || saved.report.weights_checksum != saved.weights.checksum
+        || !saved.report.candidate_only
+    {
+        return Err("社交候选与报告不一致".into());
+    }
+    Ok(Some(saved.report))
 }
 
 #[derive(Deserialize)]
@@ -6906,7 +6937,8 @@ fn load_or_bootstrap_social_jepa(
         }
         return Ok((model, None));
     }
-    let (model, report) = train_social_crowd_jepa(2026_1218);
+    let (model, mut report) = train_social_crowd_jepa(2026_1218);
+    report.candidate_only = false;
     storage::save_json(path, model.weights())?;
     Ok((model, Some(report)))
 }
@@ -7509,7 +7541,8 @@ mod tests {
         assert_eq!(act_out["ok"], true);
         assert_eq!(act_out["dispatched_to"], "cloud_builtin_executor");
         assert_eq!(act_out["execution"]["status"], "ok");
-        assert_eq!(act_out["feedback_recorded"], true);
+        assert_eq!(act_out["feedback_recorded"], false);
+        assert!(act_out["command"]["decision_id"].is_string());
 
         // 12. WP-N 7大神经网络套件 API：总览、海马体联想召回、工具路由预测、手动睡眠巩固
         let n_status: Value = client

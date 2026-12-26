@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 芸汐（Yunxi）统一大脑主入口：
 //! - `yunxi-agent jarvis [...]`：常驻三层脑科学多模态与开放世界服务
-//! - `yunxi-agent loop --benchmark | --shadow | --train-habit | --train-jepa`：离线基准与自监督训练
+//! - `yunxi-agent loop --benchmark | --shadow | --train-habit | --train-jepa | --compare-workspace`：离线基准与自监督训练
 
 mod jarvis;
 
@@ -11,7 +11,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const HELP: &str = "\
 yunxi-agent jarvis [--bind 127.0.0.1:7098] [--state-dir ./runtime/jarvis] [--config-dir ./] [--poll-secs 15] [--watch-url URL]... [--watch-service UNIT]... [--token TOKEN]
-yunxi-agent loop --benchmark | --shadow | --train-habit | --train-jepa";
+yunxi-agent loop --benchmark | --shadow | --train-habit | --train-jepa | --compare-workspace";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -43,6 +43,9 @@ async fn main() -> Result<()> {
                     let report = yunxi_runtime::continuous::run_default_shadow_comparison();
                     serde_json::to_value(report)?
                 }
+                (Some("--compare-workspace"), None) => serde_json::to_value(
+                    yunxi_runtime::continuous::workspace_comparison::benchmark(),
+                )?,
                 (Some("--train-habit"), None) => {
                     let report = yunxi_runtime::continuous::run_habit_training_pipeline();
                     serde_json::to_value(report)?

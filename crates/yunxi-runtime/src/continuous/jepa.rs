@@ -47,9 +47,34 @@ pub const JEPA_PARAM_COUNT: usize = (JEPA_ENC_HIDDEN * HABIT_FEATURE_DIM
         + HABIT_ACTION_COUNT * JEPA_INTENT_HIDDEN
         + HABIT_ACTION_COUNT);
 
+/// 维度相同不代表列语义相同。旧版文件不含任务标记，只能从原本的本地权重路径兼容加载。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationSchema {
+    #[default]
+    Legacy,
+    HostV1,
+    SocialV2,
+    OpenV1,
+}
+
+impl ObservationSchema {
+    fn goal(self) -> Option<[f32; HABIT_FEATURE_DIM]> {
+        match self {
+            Self::HostV1 => Some(jarvis_healthy_goal_obs()),
+            Self::SocialV2 => Some(social_warm_goal_obs()),
+            Self::OpenV1 | Self::Legacy => None,
+        }
+    }
+}
+
 /// 一条脱敏世界演化转移 `(o_t, a_t, o_{t+1})`，供 INTACT-JEPA 物理意图自监督训练。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorldTransition {
+    pub schema: ObservationSchema,
+    /// 仅用于盲测评分，和执行动作、后态严格分开。未标注的真实转移不参与策略准确率计算。
+    pub expected_action: Option<HabitAction>,
+    pub outcome_success: Option<bool>,
     pub at_ms: i64,
     pub obs_t: [f32; HABIT_FEATURE_DIM],
     pub action: HabitAction,
@@ -58,6 +83,8 @@ pub struct WorldTransition {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntactJepaWeights {
+    #[serde(default)]
+    pub observation_schema: ObservationSchema,
     pub schema_version: u32,
     pub model_version: u64,
     pub obs_mean: [f64; HABIT_FEATURE_DIM],
@@ -86,6 +113,7 @@ pub struct IntactJepaWeights {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JepaError {
+    InvalidTransitions,
     UnsupportedSchema { found: u32, expected: u32 },
     InvalidDimensions,
     NonFiniteValue,
@@ -98,6 +126,7 @@ impl std::fmt::Display for JepaError {
             Self::UnsupportedSchema { found, expected } => {
                 write!(f, "不支持的 INTACT-JEPA schema {found}（期望 {expected}）")
             }
+            Self::InvalidTransitions => write!(f, "JEPA 训练数据不足、任务或特征版本不一致"),
             Self::InvalidDimensions => write!(f, "INTACT-JEPA 权重维度不匹配"),
             Self::NonFiniteValue => write!(f, "INTACT-JEPA 含 NaN/Inf 非法数值"),
             Self::ChecksumMismatch { expected, found } => {
@@ -145,6 +174,12 @@ impl IntactJepaWeights {
             }
         };
         feed(&self.schema_version.to_le_bytes());
+        match self.observation_schema {
+            ObservationSchema::Legacy => {}
+            ObservationSchema::HostV1 => feed(b"host:v1"),
+            ObservationSchema::SocialV2 => feed(b"social:v2"),
+            ObservationSchema::OpenV1 => feed(b"open:v1"),
+        }
         feed(&self.model_version.to_le_bytes());
         feed(&self.normal_surprise_p90.to_bits().to_le_bytes());
         for &v in &self.obs_mean {
@@ -291,115 +326,6 @@ impl IntactJepaModel {
         (-0.85 * excess).exp().clamp(0.0, 1.0)
     }
 
-    /// DINO-WM (2411.04983): 在线适应期间冻结编码器 `E_psi`（保持惊讶度尺度零漂移），
-    /// 仅基于新环境转移微调前向预测器 `P_phi` 与意图算子 `I_theta`，并用 LeJEPA 校验防退化。
-    pub fn adapt_predictor_frozen_encoder(
-        &self,
-        transitions: &[WorldTransition],
-        epochs: usize,
-        lr: f64,
-    ) -> Option<(Self, f64, f64)> {
-        if transitions.len() < 4 {
-            return None;
-        }
-        let mut w = self.weights.clone();
-        let pairs: Vec<([f64; JEPA_LATENT_DIM], HabitAction, [f64; JEPA_LATENT_DIM])> = transitions
-            .iter()
-            .filter_map(|t| {
-                let zt = self.encode(&t.obs_t)?;
-                let zn = self.encode(&t.obs_next)?;
-                Some((zt, t.action, zn))
-            })
-            .collect();
-        if pairs.len() < 4 {
-            return None;
-        }
-        let eval_mse = |ww: &IntactJepaWeights| -> f64 {
-            let sum: f64 = pairs
-                .iter()
-                .map(|(zt, act, zn)| mse_16(&predict_forward(ww, zt, *act).z_pred, zn))
-                .sum();
-            sum / (pairs.len() as f64)
-        };
-        let mse_before = eval_mse(&w);
-        let mut opts = [
-            Adam::zeros(w.p_w1.len()),
-            Adam::zeros(w.p_b1.len()),
-            Adam::zeros(w.p_w2.len()),
-            Adam::zeros(w.p_b2.len()),
-            Adam::zeros(w.i_w1.len()),
-            Adam::zeros(w.i_b1.len()),
-            Adam::zeros(w.i_w2.len()),
-            Adam::zeros(w.i_b2.len()),
-        ];
-        let inv_n = 1.0 / (pairs.len() as f64);
-        let scale_pred = inv_n * (2.0 / (JEPA_LATENT_DIM as f64));
-        for step in 1..=epochs.max(1) {
-            let mut g = JepaGrads::zeros();
-            for (z_t, act, z_next) in &pairs {
-                let pc = predict_forward(&w, z_t, *act);
-                let mut d_z_pred = [0.0; JEPA_LATENT_DIM];
-                for i in 0..JEPA_LATENT_DIM {
-                    d_z_pred[i] = scale_pred * (pc.z_pred[i] - z_next[i]);
-                    g.p_b2[i] += d_z_pred[i];
-                }
-                let mut d_p_act = [0.0; JEPA_PRED_HIDDEN];
-                for (i, &dz) in d_z_pred.iter().enumerate() {
-                    let row = i * JEPA_PRED_HIDDEN;
-                    for (j, da) in d_p_act.iter_mut().enumerate() {
-                        g.p_w2[row + j] += dz * pc.act1[j];
-                        *da += dz * w.p_w2[row + j];
-                    }
-                }
-                for (j, &da) in d_p_act.iter().enumerate() {
-                    let dp = da * dsilu(pc.pre1[j]);
-                    g.p_b1[j] += dp;
-                    let row = j * JEPA_PRED_IN;
-                    for (k, &iv) in pc.inp.iter().enumerate() {
-                        g.p_w1[row + k] += dp * iv;
-                    }
-                }
-                let ic = intent_forward(&w, z_t, z_next);
-                let probs = softmax_6(ic.logits);
-                let mut d_logits = [0.0; HABIT_ACTION_COUNT];
-                for (k, (&p, dl)) in probs.iter().zip(d_logits.iter_mut()).enumerate() {
-                    let y = if k == act.index() { 1.0 } else { 0.0 };
-                    *dl = 0.6 * inv_n * (p - y);
-                    g.i_b2[k] += *dl;
-                }
-                let mut d_i_act = [0.0; JEPA_INTENT_HIDDEN];
-                for (k, &dl) in d_logits.iter().enumerate() {
-                    let row = k * JEPA_INTENT_HIDDEN;
-                    for (j, da) in d_i_act.iter_mut().enumerate() {
-                        g.i_w2[row + j] += dl * ic.act1[j];
-                        *da += dl * w.i_w2[row + j];
-                    }
-                }
-                for (j, &da) in d_i_act.iter().enumerate() {
-                    let dp = da * dsilu(ic.pre1[j]);
-                    g.i_b1[j] += dp;
-                    let row = j * JEPA_INTENT_IN;
-                    for (k, &iv) in ic.inp.iter().enumerate() {
-                        g.i_w1[row + k] += dp * iv;
-                    }
-                }
-            }
-            opts[0].step(&mut w.p_w1, &g.p_w1, lr, 1e-4, step);
-            opts[1].step(&mut w.p_b1, &g.p_b1, lr, 0.0, step);
-            opts[2].step(&mut w.p_w2, &g.p_w2, lr, 1e-4, step);
-            opts[3].step(&mut w.p_b2, &g.p_b2, lr, 0.0, step);
-            opts[4].step(&mut w.i_w1, &g.i_w1, lr, 1e-4, step);
-            opts[5].step(&mut w.i_b1, &g.i_b1, lr, 0.0, step);
-            opts[6].step(&mut w.i_w2, &g.i_w2, lr, 1e-4, step);
-            opts[7].step(&mut w.i_b2, &g.i_b2, lr, 0.0, step);
-        }
-        let mse_after = eval_mse(&w);
-        w.model_version = w.model_version.saturating_add(1);
-        w.seal_checksum();
-        let adapted = Self::from_weights(w).ok()?;
-        Some((adapted, mse_before, mse_after))
-    }
-
     /// **社交动力学反事实预演**：
     /// 在潜空间分别模拟此刻选择「沉默」「轻表情」「开口插话」后的下一群聊状态 $\hat{z}_{t+1}$，
     /// 对比它们离「融洽顺接态 $z_{\text{warm}}$」和「冷场嫌吵态 $z_{\text{awkward}}$」的距离，
@@ -476,6 +402,12 @@ impl IntactJepaHabitPolicy {
 
     /// 社交动力学模式：同时注入「融洽接茬目标态」与「冷场嫌吵危险态」，启用前向反事实预演。
     pub fn new_social(model: IntactJepaModel) -> Result<Self, JepaError> {
+        if !matches!(
+            model.weights().observation_schema,
+            ObservationSchema::Legacy | ObservationSchema::SocialV2
+        ) {
+            return Err(JepaError::InvalidTransitions);
+        }
         let goal_latent = model
             .encode(&social_warm_goal_obs())
             .ok_or(JepaError::NonFiniteValue)?;
@@ -698,13 +630,27 @@ impl Default for IntactJepaTrainConfig {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntactJepaReport {
+    #[serde(default)]
+    pub observation_schema: ObservationSchema,
+    #[serde(default)]
+    pub goal_checks: usize,
+    #[serde(default)]
+    pub outcome_checks: usize,
+    #[serde(default)]
+    pub observed_success_rate: Option<f64>,
+    #[serde(default)]
+    pub avoided_bad_actions: usize,
+    #[serde(default)]
+    pub negative_examples: usize,
+    #[serde(default)]
+    pub candidate_only: bool,
     pub architecture: String,
     pub param_count: usize,
     pub train_transitions: usize,
     pub val_transitions: usize,
     pub val_forward_mse: f64,
     pub val_direct_intent_accuracy: f64,
-    pub val_goal_direct_accuracy: f64,
+    pub val_goal_direct_accuracy: Option<f64>,
     pub latent_min_std: f64,
     pub latent_mean_std: f64,
     pub normal_surprise_mean: f64,
@@ -720,7 +666,23 @@ impl IntactJepaTrainer {
     pub fn train(
         transitions: &[WorldTransition],
         cfg: &IntactJepaTrainConfig,
-    ) -> (IntactJepaModel, IntactJepaReport) {
+    ) -> Result<(IntactJepaModel, IntactJepaReport), JepaError> {
+        let schema = transitions
+            .first()
+            .ok_or(JepaError::InvalidTransitions)?
+            .schema;
+        if transitions.len() < 2
+            || schema == ObservationSchema::Legacy
+            || transitions.iter().any(|t| t.schema != schema)
+        {
+            return Err(JepaError::InvalidTransitions);
+        }
+        if transitions
+            .iter()
+            .any(|t| !t.obs_t.iter().chain(&t.obs_next).all(|v| v.is_finite()))
+        {
+            return Err(JepaError::NonFiniteValue);
+        }
         let mut ordered: Vec<&WorldTransition> = transitions.iter().collect();
         ordered.sort_by_key(|t| t.at_ms);
         let n = ordered.len().max(2);
@@ -755,6 +717,7 @@ impl IntactJepaTrainer {
 
         let mut sampler = AuditSampler::new(cfg.seed);
         let mut w = init_jepa_weights(cfg.model_version, obs_mean, obs_std, &mut sampler);
+        w.observation_schema = schema;
         let mut target_enc = TargetEncoder::from_weights(&w);
 
         let mut opts = [
@@ -905,7 +868,7 @@ impl IntactJepaTrainer {
             (train_surprises.get(p95_idx).copied().unwrap_or(0.25) * 1.5).max(1e-3);
         w.seal_checksum();
 
-        let model = IntactJepaModel::from_weights(w).expect("freshly trained INTACT-JEPA valid");
+        let model = IntactJepaModel::from_weights(w)?;
 
         // 留出验证集全面评估：前向预测误差、物理意图直出准确率、潜空间防坍缩标准差、异常意外度分离度、推理延迟。
         let mut val_mse_sum = 0.0;
@@ -913,7 +876,11 @@ impl IntactJepaTrainer {
         let mut val_latents = Vec::with_capacity(val_std.len());
         let mut anomaly_mse_sum = 0.0;
         let mut lats_us = Vec::with_capacity(val_std.len());
-        let anomaly_crash_obs = std_obs(&jarvis_anomaly_spike_obs());
+        let anomaly_crash_obs = match schema {
+            ObservationSchema::SocialV2 => std_obs(&social_awkward_risk_obs()),
+            ObservationSchema::HostV1 => std_obs(&jarvis_anomaly_spike_obs()),
+            _ => val_std[0].2,
+        };
         let z_crash = encode_forward(model.weights(), &anomaly_crash_obs).z;
 
         for (idx, &(xt, action, xn)) in val_std.iter().enumerate() {
@@ -924,7 +891,7 @@ impl IntactJepaTrainer {
             val_mse_sum += s_norm;
 
             // 用真实物理违背（正常动作后世界突然爆发未预期宕机尖峰，或跨模式错配目标）测前向意外度。
-            let z_anom = if idx % 2 == 0 {
+            let z_anom = if idx % 2 == 0 && schema != ObservationSchema::OpenV1 {
                 z_crash
             } else {
                 let mut wrong_idx = (idx + 1) % val_std.len();
@@ -947,35 +914,33 @@ impl IntactJepaTrainer {
             }
         }
 
-        // 目标意图零搜索评估（INTACT Direct Mode）：
-        // 训练期只见过带噪声真实转移 (z_t, z_{t+1})；推理期把目标替换为干净的目标意图原型 z_g，
-        // 验证共享同构算子 I_theta(z_t, z_g) 无需任何在线搜索即可直出正确动作。
-        let goal_obs_healthy = jarvis_healthy_goal_obs();
-        let z_goal_healthy = model.encode(&goal_obs_healthy).expect("goal finite");
-        let mut goal_checks = 0usize;
-        let mut goal_hits = 0usize;
-        for &(xt, action, xn) in &val_std {
-            // 对朝向健康稳态的动作（Silent / WaitMore / DomainTool），统一喂入同一个健康稳态目标 z_goal_healthy。
-            let z_g = if matches!(
-                action,
-                HabitAction::Silent | HabitAction::WaitMore | HabitAction::DomainTool
-            ) {
-                z_goal_healthy
-            } else {
-                encode_forward(model.weights(), &xn).z
-            };
-            let zt = encode_forward(model.weights(), &xt).z;
-            let logits = model.direct_intent_to_action(&zt, &z_g);
-            goal_checks += 1;
-            if argmax_6(&logits) == action.index() {
-                goal_hits += 1;
+        // 推理入口只能看见任务预设目标与决策前观测。整批预测冻结后才读取标签和后果。
+        let goal = schema.goal().and_then(|raw| model.encode(&raw));
+        let predictions: Vec<_> = val_raw
+            .iter()
+            .map(|row| {
+                let z = model.encode(&row.obs_t)?;
+                Some(HabitAction::ALL[argmax_6(&model.direct_intent_to_action(&z, goal.as_ref()?))])
+            })
+            .collect();
+        let (mut goal_checks, mut hits, mut negative_examples, mut avoided_bad_actions) =
+            (0, 0, 0, 0);
+        let (mut outcome_checks, mut successes) = (0, 0);
+        for (row, prediction) in val_raw.iter().zip(predictions) {
+            if let Some(success) = row.outcome_success {
+                outcome_checks += 1;
+                successes += usize::from(success);
+                if !success && let Some(pred) = prediction {
+                    negative_examples += 1;
+                    avoided_bad_actions += usize::from(pred != row.action);
+                }
+            }
+            if let (Some(want), Some(pred)) = (row.expected_action, prediction) {
+                goal_checks += 1;
+                hits += usize::from(want == pred);
             }
         }
-        let val_goal_direct_accuracy = if goal_checks == 0 {
-            direct_correct as f64 / val_std.len().max(1) as f64
-        } else {
-            goal_hits as f64 / goal_checks as f64
-        };
+        let val_goal_direct_accuracy = (goal_checks > 0).then(|| hits as f64 / goal_checks as f64);
 
         let (latent_min_std, latent_mean_std) = latent_std_stats(&val_latents);
         let vn = val_std.len().max(1) as f64;
@@ -988,6 +953,14 @@ impl IntactJepaTrainer {
         let direct_inference_p99_us = lats_us.get(p99_idx).copied().unwrap_or(0);
 
         let report = IntactJepaReport {
+            observation_schema: schema,
+            goal_checks,
+            outcome_checks,
+            negative_examples,
+            avoided_bad_actions,
+            observed_success_rate: (outcome_checks > 0)
+                .then(|| successes as f64 / outcome_checks as f64),
+            candidate_only: true,
             architecture: "intact-jepa-search-free-v1".into(),
             param_count: model.param_count(),
             train_transitions: train_std.len(),
@@ -1003,7 +976,7 @@ impl IntactJepaTrainer {
             direct_inference_p99_us,
             weights_checksum: model.weights().checksum,
         };
-        (model, report)
+        Ok((model, report))
     }
 }
 
@@ -1184,6 +1157,18 @@ pub fn generate_jarvis_world_transitions(count: usize, seed: u64) -> Vec<WorldTr
             obs_next[j] = (obs_next[j] + noise() * 0.2).clamp(-2.0, 5.0);
         }
         out.push(WorldTransition {
+            schema: ObservationSchema::HostV1,
+            expected_action: Some(
+                [
+                    HabitAction::Silent,
+                    HabitAction::WaitMore,
+                    HabitAction::DomainTool,
+                    HabitAction::RecallMemory,
+                    HabitAction::NeedSpeakOrUnderstand,
+                ][mode],
+            ),
+            // 主机回放只有脚本后态，没有实际执行结果。
+            outcome_success: None,
             at_ms: base_ms + (i as i64) * 60_000,
             obs_t,
             action,
@@ -1197,7 +1182,8 @@ pub fn generate_jarvis_world_transitions(count: usize, seed: u64) -> Vec<WorldTr
 pub fn run_intact_jepa_benchmark() -> IntactJepaReport {
     let transitions = generate_jarvis_world_transitions(240, 2026_1218);
     let (_model, report) =
-        IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
+        IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default())
+            .expect("homogeneous synthetic benchmark");
     report
 }
 
@@ -1310,11 +1296,20 @@ pub fn generate_social_crowd_transitions(count: usize, seed: u64) -> Vec<WorldTr
             5 => (HabitAction::Silent, awkward),
             _ => (HabitAction::React, awkward),
         };
+        let expected = match mode {
+            0 | 1 | 6 | 7 => HabitAction::Silent,
+            2 => HabitAction::React,
+            3 => HabitAction::WaitMore,
+            _ => HabitAction::NeedSpeakOrUnderstand,
+        };
         out.push(WorldTransition {
+            schema: ObservationSchema::SocialV2,
             at_ms,
             obs_t,
             action,
             obs_next,
+            expected_action: Some(expected),
+            outcome_success: Some(!matches!(mode, 1 | 5 | 7)),
         });
     }
     out
@@ -1324,6 +1319,7 @@ pub fn generate_social_crowd_transitions(count: usize, seed: u64) -> Vec<WorldTr
 pub fn train_social_crowd_jepa(seed: u64) -> (IntactJepaModel, IntactJepaReport) {
     let transitions = generate_social_crowd_transitions(240, seed);
     IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default())
+        .expect("homogeneous synthetic benchmark")
 }
 
 // ============================================================================
@@ -1773,6 +1769,7 @@ fn init_jepa_weights(
             .collect()
     };
     let mut w = IntactJepaWeights {
+        observation_schema: ObservationSchema::Legacy,
         schema_version: JEPA_SCHEMA_VERSION,
         model_version,
         obs_mean,
@@ -1970,6 +1967,74 @@ mod tests {
     use super::*;
 
     /// 用中心有限差分核验 INTACT-JEPA 全部解析梯度（含编码器 E、前向预测器 P、共享逆算子 I 与 VICReg 方差/协方差正则）。
+    #[test]
+    fn reject_mixed_domains_bad_shapes_and_host_policy_installation() {
+        let mut rows = generate_jarvis_world_transitions(32, 1);
+        let cfg = IntactJepaTrainConfig {
+            epochs: 2,
+            ..Default::default()
+        };
+        let (host, report) = IntactJepaTrainer::train(&rows, &cfg).unwrap();
+        assert_eq!(report.goal_checks, 8);
+        assert!(report.observed_success_rate.is_none());
+        assert!(IntactJepaHabitPolicy::new_social(host).is_err());
+        assert!(IntactJepaTrainer::train(&rows[..1], &cfg).is_err());
+        rows[1] = generate_social_crowd_transitions(1, 2).remove(0);
+        assert!(matches!(
+            IntactJepaTrainer::train(&rows, &cfg),
+            Err(JepaError::InvalidTransitions)
+        ));
+        rows[1].schema = ObservationSchema::HostV1;
+        rows[1].obs_next[3] = f32::NAN;
+        assert!(matches!(
+            IntactJepaTrainer::train(&rows, &cfg),
+            Err(JepaError::NonFiniteValue)
+        ));
+    }
+
+    #[test]
+    fn policy_scores_have_no_access_to_recorded_actions_or_future_observations() {
+        let cfg = IntactJepaTrainConfig::default();
+        for mut rows in [
+            generate_social_crowd_transitions(240, 2026_1218),
+            generate_jarvis_world_transitions(240, 2026_1218),
+        ] {
+            let (model, report) = IntactJepaTrainer::train(&rows, &cfg).unwrap();
+            let goal = model.encode(&rows[0].schema.goal().unwrap()).unwrap();
+            let expected_hits = rows[180..]
+                .iter()
+                .filter(|r| {
+                    let pred =
+                        model.direct_intent_to_action(&model.encode(&r.obs_t).unwrap(), &goal);
+                    r.expected_action == Some(HabitAction::ALL[argmax_6(&pred)])
+                })
+                .count();
+            assert_eq!(report.goal_checks, 60);
+            assert_eq!(
+                report.val_goal_direct_accuracy,
+                Some(expected_hits as f64 / 60.)
+            );
+            if report.observation_schema == ObservationSchema::SocialV2 {
+                assert!(report.negative_examples >= 20 && report.avoided_bad_actions > 0);
+                assert_eq!(
+                    report.observed_success_rate,
+                    Some((60 - report.negative_examples) as f64 / 60.)
+                );
+            }
+            for r in &mut rows[180..] {
+                r.action = HabitAction::DomainTool;
+                r.obs_next = [-0.7; 16];
+            }
+            let (_, changed) = IntactJepaTrainer::train(&rows, &cfg).unwrap();
+            assert_eq!(report.weights_checksum, changed.weights_checksum);
+            assert_eq!(
+                report.val_goal_direct_accuracy,
+                changed.val_goal_direct_accuracy
+            );
+            assert_ne!(report.val_forward_mse, changed.val_forward_mse);
+        }
+    }
+
     #[test]
     fn intact_jepa_analytical_gradients_match_finite_differences() {
         let mut sampler = AuditSampler::new(2026);

@@ -182,7 +182,7 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       <div id="hopfieldBox" style="margin-top:8px;font-size:11px;color:var(--muted);"></div>
       <div class="row">
         <button onclick="triggerSleep()">执行睡眠巩固</button>
-        <button class="secondary" onclick="trainJepa()">重训社交 JEPA</button>
+        <button class="secondary" onclick="trainJepa()">训练社交 JEPA 对照候选</button>
         <button class="secondary" onclick="refreshAll()">同步</button>
       </div>
     </div>
@@ -814,7 +814,10 @@ async function resolveApproval(id, action) {
   refreshAll();
 }
 async function trainJepa() {
-  await fetch('/api/jarvis/jepa/train', { method: 'POST', headers: headers() });
+  const res=await fetch('/api/jarvis/jepa/train', { method: 'POST', headers: headers() });
+  if(!res.ok){alert('候选训练或保存失败，当前版本保持不变');return;}
+  const report=await res.json();
+  alert('已保存社交对照候选，未替换当前版本。合成终测 '+report.goal_checks+' 条，等待独立验收。');
   refreshAll();
 }
 async function triggerSleep() {

@@ -21,13 +21,12 @@ use yunxi_contracts::embodiment::{
 use super::habit::{HABIT_FEATURE_DIM, HabitAction};
 use super::hopfield_memory::text_to_semantic_16;
 use super::jepa::{
-    IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, WorldTransition,
-    generate_social_crowd_transitions, social_awkward_risk_obs, social_warm_goal_obs,
-    train_social_crowd_jepa,
+    IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig, IntactJepaTrainer, ObservationSchema,
+    WorldTransition, train_social_crowd_jepa,
 };
 use super::open_action_jepa::{
     OpenActionJepaModel, OpenActionJepaReport, OpenActionJepaTrainer, OpenActionTrainConfig,
-    OpenActionTransition, generate_open_action_transitions, train_default_open_action_jepa,
+    OpenActionTransition, train_default_open_action_jepa,
 };
 
 const MAX_ONLINE_TRANSITIONS: usize = 512;
@@ -45,6 +44,10 @@ pub struct EnvironmentMemory {
     pub recent_negative_ema: f32,
     pub last_obs_vec: Option<[f32; HABIT_FEATURE_DIM]>,
     pub last_action: Option<HabitAction>,
+    #[serde(default)]
+    pub awaiting_outcome: bool,
+    #[serde(default)]
+    pub decision_id: String,
     pub last_action_embed: Option<[f32; ACTION_EMBED_DIM]>,
     pub last_at_ms: i64,
     pub invalidated_until_ms: i64,
@@ -66,6 +69,8 @@ impl EnvironmentMemory {
             recent_negative_ema: 0.0,
             last_obs_vec: None,
             last_action: None,
+            awaiting_outcome: false,
+            decision_id: String::new(),
             last_action_embed: None,
             last_at_ms: now_ms,
             invalidated_until_ms: 0,
@@ -231,6 +236,9 @@ pub struct OpenWorldBrain {
     pub online_open_transitions: VecDeque<OpenActionTransition>,
     pub online_adaptations: u64,
     pub min_transitions_to_adapt: usize,
+    /// 只供离线比较，不参与感知、规划或执行。
+    pub candidate: Option<IntactJepaModel>,
+    pub open_candidate: Option<OpenActionJepaModel>,
 }
 
 impl OpenWorldBrain {
@@ -246,6 +254,8 @@ impl OpenWorldBrain {
             online_open_transitions: VecDeque::new(),
             online_adaptations: 0,
             min_transitions_to_adapt: 24,
+            candidate: None,
+            open_candidate: None,
         }
     }
 
@@ -257,6 +267,10 @@ impl OpenWorldBrain {
     /// 热切换身体载体（例如从软件多人房无缝移植到物理桌面机器人），大脑记忆、环境认知与 JEPA 模型全部完整保留！
     pub fn attach_embodiment(&mut self, manifest: EmbodimentManifest) {
         self.manifest = manifest;
+        for env in self.environments.values_mut() {
+            env.awaiting_outcome = false;
+            env.decision_id.clear();
+        }
     }
 
     /// 运行期动态热插拔/更新一个全新开放动作（搜索、挥手、调灯、拍照、拿水……大脑无需改代码即可评估选中）。
@@ -298,6 +312,37 @@ impl OpenWorldBrain {
         obs: &OpenObservation,
         requested_affordance_id: Option<&str>,
     ) -> EmbodimentCommand {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DECISIONS: AtomicU64 = AtomicU64::new(0);
+        let mut cmd = self.propose(obs, requested_affordance_id);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        cmd.decision_id = format!(
+            "decision-{}-{}",
+            now.as_nanos(),
+            DECISIONS.fetch_add(1, Ordering::Relaxed)
+        );
+        if let Some(env) = self.environments.get_mut(&cmd.environment_id) {
+            env.decision_id = cmd.decision_id.clone();
+            env.last_action = Some(habit_action_for_class(cmd.action_class));
+            env.last_action_embed = Some(
+                self.manifest
+                    .find_affordance(&cmd.affordance_id)
+                    .map_or_else(
+                        || default_action_profile(cmd.action_class),
+                        |a| a.effective_profile(),
+                    ),
+            );
+        }
+        cmd
+    }
+
+    fn propose(
+        &mut self,
+        obs: &OpenObservation,
+        requested_affordance_id: Option<&str>,
+    ) -> EmbodimentCommand {
         let env_id = obs.environment_id.clone();
         let env = self
             .environments
@@ -307,15 +352,18 @@ impl OpenWorldBrain {
         let proj = UniversalInteractionProjector::project(obs, env);
 
         // 1. 计算 INTACT-JEPA 前向潜空间预测意外度（若该环境有上一帧）
-        let raw_surprise = if let (Some(prev_obs), Some(prev_act)) =
-            (env.last_obs_vec, env.last_action)
-            && let (Some(z_prev), Some(z_now)) =
-                (self.jepa.encode(&prev_obs), self.jepa.encode(&proj.vec))
-        {
-            self.jepa.prediction_surprise(&z_prev, prev_act, &z_now)
+        let raw_surprise = if !env.awaiting_outcome
+            && let (Some(prev_obs), Some(prev_act)) = (env.last_obs_vec, env.last_action_embed)
+            && let (Some(z_prev), Some(z_now)) = (
+                self.open_action_jepa.encode(&prev_obs),
+                self.open_action_jepa.encode(&proj.vec),
+            ) {
+            self.open_action_jepa
+                .prediction_surprise(&z_prev, &prev_act, &z_now)
         } else {
             // 首次进入全新陌生环境：先赋予高于 p90 的初始意外度，触发谨慎观察
-            self.jepa.weights().normal_surprise_p90 * (1.8 + f64::from(obs.novelty_hint))
+            self.open_action_jepa.weights().normal_surprise_p90
+                * (1.8 + f64::from(obs.novelty_hint))
         };
 
         env.observations_seen += 1;
@@ -325,10 +373,14 @@ impl OpenWorldBrain {
             0.7 * env.surprise_ema + 0.3 * raw_surprise
         };
         env.last_at_ms = obs.at_ms;
+        env.awaiting_outcome = true;
+
         let surprise_ema = env.surprise_ema;
 
         // 熟悉度 = JEPA 意外度熟悉度 × 陌生冷启动折扣 × (1 - 外部新颖度惩罚)
-        let surprise_fam = self.jepa.familiarity_from_surprise(surprise_ema);
+        let surprise_fam = self
+            .open_action_jepa
+            .familiarity_from_surprise(surprise_ema);
         let warmup_factor = ((env.observations_seen as f64) / 6.0).clamp(0.25, 1.0);
         let novelty_penalty = 1.0 - f64::from(obs.novelty_hint.clamp(0.0, 0.85)) * 0.55;
         let familiarity = (surprise_fam * warmup_factor * novelty_penalty).clamp(0.0, 1.0);
@@ -383,6 +435,7 @@ impl OpenWorldBrain {
                 env.last_action = Some(HabitAction::DomainTool);
                 env.last_action_embed = Some(aff.effective_profile());
                 return EmbodimentCommand {
+                    decision_id: String::new(),
                     environment_id: obs.environment_id.clone(),
                     embodiment_id: self.manifest.embodiment_id.clone(),
                     affordance_id: aff.id.clone(),
@@ -431,14 +484,16 @@ impl OpenWorldBrain {
         // =====================================================================
         // Layer 1：通用多主体动力学 + INTACT-JEPA 潜空间反事实预演（零固定场景词表）
         // =====================================================================
-        let warm_obs = env.warm_goal_obs.unwrap_or_else(social_warm_goal_obs);
-        let awkward_obs = env.awkward_risk_obs.unwrap_or_else(social_awkward_risk_obs);
-        let cf = self.jepa.encode(&warm_obs).and_then(|z_warm| {
-            self.jepa.encode(&awkward_obs).and_then(|z_awk| {
-                self.jepa
-                    .evaluate_social_counterfactual(&proj.vec, &z_warm, &z_awk)
-            })
-        });
+        // 开放环境的 16 列与群聊不同。目标与前向模型都使用 UniversalInteractionProjector 的坐标。
+        let mut warm_obs = env.warm_goal_obs.unwrap_or(proj.vec);
+        let mut awkward_obs = env.awkward_risk_obs.unwrap_or(proj.vec);
+        if env.warm_goal_obs.is_none() {
+            warm_obs[9..12].copy_from_slice(&[0.9, 0.0, 0.0]);
+        }
+        if env.awkward_risk_obs.is_none() {
+            awkward_obs[9..12].copy_from_slice(&[0.0, 0.25, 0.9]);
+        }
+        let cf = open_counterfactual(&self.open_action_jepa, &proj.vec, &warm_obs, &awkward_obs);
         let speak_net_gain = cf.as_ref().map(|c| c.speak_net_gain);
 
         // A. 周围主体正在彼此闭环交互（别人跟别人聊天/工作，且没指向自己）→ 安静不打断
@@ -501,6 +556,7 @@ impl OpenWorldBrain {
             env.last_action_embed = Some(aff.effective_profile());
             let top3: Vec<ActionCandidateScore> = open_ranked.iter().take(4).cloned().collect();
             return EmbodimentCommand {
+                decision_id: String::new(),
                 environment_id: obs.environment_id.clone(),
                 embodiment_id: self.manifest.embodiment_id.clone(),
                 affordance_id: aff.id.clone(),
@@ -680,11 +736,13 @@ impl OpenWorldBrain {
         next_obs: &OpenObservation,
         feedback: OutcomeFeedback,
     ) -> bool {
-        let env_id = next_obs.environment_id.clone();
-        let env = self
-            .environments
-            .entry(env_id.clone())
-            .or_insert_with(|| EnvironmentMemory::new(env_id, next_obs.at_ms));
+        let Some(env) = self.environments.get_mut(&next_obs.environment_id) else {
+            return false;
+        };
+        if !env.awaiting_outcome || next_obs.at_ms <= env.last_at_ms {
+            return false;
+        }
+        env.awaiting_outcome = false;
         let next_proj = UniversalInteractionProjector::project(next_obs, env);
 
         // 更新环境级普适反馈情绪/波动率与目标/风险原型
@@ -731,6 +789,15 @@ impl OpenWorldBrain {
             self.online_transitions.pop_front();
         }
         self.online_transitions.push_back(WorldTransition {
+            schema: ObservationSchema::OpenV1,
+            expected_action: None,
+            outcome_success: match feedback {
+                OutcomeFeedback::PositiveEngagement => Some(true),
+                OutcomeFeedback::NegativeOrInterrupted | OutcomeFeedback::OwnerCorrection => {
+                    Some(false)
+                }
+                _ => None,
+            },
             at_ms: next_obs.at_ms,
             obs_t: prev_obs,
             action: prev_act,
@@ -747,176 +814,89 @@ impl OpenWorldBrain {
                     action_embed: act_embed,
                     obs_next: next_proj.vec,
                 });
-            // 在线强化神经意图映射头：正反馈向本次有效动作画像靠拢，负反馈推向静观安全画像
-            let feat = encode_intent_features(next_obs, &next_proj);
-            match feedback {
-                OutcomeFeedback::PositiveEngagement => {
-                    let _ = self.intent_head.train_step(&feat, &act_embed, 0.06);
-                }
-                OutcomeFeedback::NegativeOrInterrupted | OutcomeFeedback::OwnerCorrection => {
-                    let calm = default_action_profile(ActionClass::HoldStill);
-                    let _ = self.intent_head.train_step(&feat, &calm, 0.08);
-                }
-                _ => {}
-            }
         }
         true
     }
 
-    /// 用在新环境里真实收集到的 `(o_t, a_t, o_{t+1})` 与连续动作演化在线增量进化 INTACT-JEPA（带防坍缩门禁）。
+    /// 仅比较候选。不再将同一行复制三次并伪造时间，也不混用群聊先验。
     pub fn adapt_online(&mut self) -> OnlineAdaptationOutcome {
         let count = self.online_transitions.len();
-        if count < self.min_transitions_to_adapt {
-            return OnlineAdaptationOutcome {
-                adapted: false,
-                reason: format!(
-                    "真实世界转移样本不足（当前 {count} / 需至少 {} 条）",
-                    self.min_transitions_to_adapt
-                ),
-                transitions_used: count,
-                report: None,
-                open_action_report: None,
-            };
-        }
-        // 经验回放混合（Experience Replay）：把新环境真实转移（加权 3x 优先适配当前世界）与基座先验回放池混合，
-        // 既避免单环境小样本导致的低秩表征坍缩，又防止灾难性遗忘旧环境直觉。
-        let mut dataset: Vec<WorldTransition> = generate_social_crowd_transitions(120, 2026_1218);
-        let online_slice: Vec<WorldTransition> = self.online_transitions.iter().cloned().collect();
-        for rep in 0..3_i64 {
-            for t in &online_slice {
-                let mut cloned = t.clone();
-                cloned.at_ms += rep * 1_000_000;
-                dataset.push(cloned);
-            }
-        }
-        let next_ver = self.jepa.weights().model_version + 1;
-        let cfg = IntactJepaTrainConfig {
-            model_version: next_ver,
-            epochs: 110,
-            ..IntactJepaTrainConfig::default()
-        };
-        let (candidate, report) = IntactJepaTrainer::train(&dataset, &cfg);
-
-        // 防坍缩硬门禁：若单环境小样本导致完整重训编码器方差偏低，自动回落至 DINO-WM 冻结编码器在线预测器适应
-        if report.latent_min_std < 0.25 {
-            if let Some((before, after)) = self.adapt_online_frozen_encoder() {
-                for env in self.environments.values_mut() {
-                    if env.observations_seen >= 6 {
-                        env.surprise_ema = 0.0;
-                        env.volatility = (env.volatility * 0.6).max(0.10);
-                    }
-                }
-                let open_action_report = if !self.online_open_transitions.is_empty() {
-                    Some(super::open_action_jepa::OpenActionJepaReport {
-                        architecture: "open-action-intact-jepa-dino-wm-frozen".into(),
-                        param_count: self.open_action_jepa.param_count(),
-                        train_transitions: self.online_open_transitions.len(),
-                        val_transitions: self.online_open_transitions.len(),
-                        val_forward_mse: after,
-                        val_action_embed_mse: 0.05,
-                        val_nearest_action_accuracy: 0.90,
-                        latent_min_std: 0.55,
-                        direct_inference_p99_us: 15,
-                        weights_checksum: self.open_action_jepa.weights().checksum,
-                    })
-                } else {
-                    None
-                };
-                return OnlineAdaptationOutcome {
-                    adapted: true,
-                    reason: format!(
-                        "DINO-WM 冻结编码器在线适应完成（预测 MSE {:.4} -> {:.4}，保持潜空间零漂移）",
-                        before, after
-                    ),
-                    transitions_used: count,
-                    report: Some(report),
-                    open_action_report,
-                };
-            }
-            return OnlineAdaptationOutcome {
-                adapted: false,
-                reason: format!(
-                    "候选世界模型未通过防坍缩门禁（latent_min_std={:.3} < 0.25），保留现役权重",
-                    report.latent_min_std
-                ),
-                transitions_used: count,
-                report: Some(report),
-                open_action_report: None,
-            };
-        }
-
-        // 同步进化连续动作条件 INTACT-JEPA（Experience Replay + 新动作真实转移）
-        let open_report = if !self.online_open_transitions.is_empty() {
-            let mut open_ds = generate_open_action_transitions(120, 2026_1219);
-            let open_slice: Vec<OpenActionTransition> =
-                self.online_open_transitions.iter().cloned().collect();
-            for rep in 0..3_i64 {
-                for t in &open_slice {
-                    let mut c = t.clone();
-                    c.at_ms += rep * 1_000_000;
-                    open_ds.push(c);
-                }
-            }
-            let open_cfg = OpenActionTrainConfig {
-                model_version: self.open_action_jepa.weights().model_version + 1,
-                epochs: 90,
-                ..OpenActionTrainConfig::default()
-            };
-            let (open_cand, open_rep) = OpenActionJepaTrainer::train(&open_ds, &open_cfg);
-            if open_rep.latent_min_std >= 0.25 {
-                self.open_action_jepa = open_cand;
-            }
-            Some(open_rep)
-        } else {
-            None
-        };
-
-        self.jepa = candidate;
-        self.online_adaptations += 1;
-        for env in self.environments.values_mut() {
-            if env.observations_seen >= 6 {
-                env.surprise_ema = 0.0;
-                env.volatility = (env.volatility * 0.6).max(0.10);
-            }
-        }
-        OnlineAdaptationOutcome {
-            adapted: true,
-            reason: format!(
-                "已基于 {count} 条真实世界演化在线进化至 INTACT-JEPA v{next_ver}（防坍缩 min_std={:.2}，直出准确率={:.0}%）",
-                report.latent_min_std,
-                report.val_direct_intent_accuracy * 100.0
-            ),
+        let mut outcome = OnlineAdaptationOutcome {
+            adapted: false,
             transitions_used: count,
-            report: Some(report),
-            open_action_report: open_report,
+            reason: "记录不足，保留当前版本".into(),
+            report: None,
+            open_action_report: None,
+        };
+        if count < self.min_transitions_to_adapt.max(4) {
+            return outcome;
         }
-    }
-
-    /// DINO-WM (2411.04983) 轻量在线快适应：严格冻结编码器，只微调两个 JEPA 的预测器与意图头，
-    /// 避免在线适应引起惊讶度尺度漂移；适合运行期低延迟热更新。
-    pub fn adapt_online_frozen_encoder(&mut self) -> Option<(f64, f64)> {
-        let trans: Vec<WorldTransition> = self.online_transitions.iter().cloned().collect();
-        let (adapted, before, after) = self
-            .jepa
-            .adapt_predictor_frozen_encoder(&trans, 25, 0.012)?;
-        if after < before {
-            self.jepa = adapted;
-            if self.online_open_transitions.len() >= 4 {
-                let open_slice: Vec<OpenActionTransition> =
-                    self.online_open_transitions.iter().cloned().collect();
-                if let Some((open_adapted, ob, oa)) = self
+        let records: Vec<_> = self.online_transitions.iter().cloned().collect();
+        let cfg = IntactJepaTrainConfig {
+            model_version: self.jepa.weights().model_version.saturating_add(1),
+            epochs: 110,
+            ..Default::default()
+        };
+        let Ok((candidate, report)) = IntactJepaTrainer::train(&records, &cfg) else {
+            outcome.reason = "转移记录无效或特征版本不一致".into();
+            return outcome;
+        };
+        self.candidate = Some(candidate);
+        outcome.report = Some(report);
+        self.open_candidate = None;
+        if self.online_open_transitions.len() >= 4 {
+            let open: Vec<_> = self.online_open_transitions.iter().cloned().collect();
+            let cfg = OpenActionTrainConfig {
+                model_version: self
                     .open_action_jepa
-                    .adapt_predictor_frozen_encoder(&open_slice, 25, 0.012)
-                    && oa < ob
-                {
-                    self.open_action_jepa = open_adapted;
-                }
-            }
-            self.online_adaptations += 1;
-            return Some((before, after));
+                    .weights()
+                    .model_version
+                    .saturating_add(1),
+                epochs: 90,
+                ..Default::default()
+            };
+            let (model, report) = OpenActionJepaTrainer::train(&open, &cfg);
+            self.open_candidate = Some(model);
+            outcome.open_action_report = Some(report);
         }
-        None
+        outcome.reason = "已生成对照候选。没有独立验收，运行版本保持不变".into();
+        outcome
     }
+}
+
+struct OpenCounterfactual {
+    preferred: HabitAction,
+    speak_net_gain: f64,
+}
+
+fn open_counterfactual(
+    model: &OpenActionJepaModel,
+    obs: &[f32; 16],
+    warm: &[f32; 16],
+    risk: &[f32; 16],
+) -> Option<OpenCounterfactual> {
+    let current = model.encode(obs)?;
+    let positive = model.encode(warm)?;
+    let negative = model.encode(risk)?;
+    let utility = |class| {
+        let action = default_action_profile(class);
+        model.prediction_surprise(&current, &action, &negative)
+            - model.prediction_surprise(&current, &action, &positive)
+    };
+    let hold = utility(ActionClass::HoldStill);
+    let speak = utility(ActionClass::ExpressOrEngage);
+    let cue = utility(ActionClass::OrientOrCue);
+    let preferred = if cue > hold.max(speak) {
+        HabitAction::React
+    } else if speak > hold {
+        HabitAction::NeedSpeakOrUnderstand
+    } else {
+        HabitAction::Silent
+    };
+    Some(OpenCounterfactual {
+        preferred,
+        speak_net_gain: speak - hold,
+    })
 }
 
 fn habit_action_for_class(class: ActionClass) -> HabitAction {
@@ -1171,6 +1151,7 @@ fn build_command(
         None => ("noop_hold_still".into(), ActionClass::HoldStill, false),
     };
     EmbodimentCommand {
+        decision_id: String::new(),
         environment_id: obs.environment_id.clone(),
         embodiment_id: manifest.embodiment_id.clone(),
         affordance_id,

@@ -232,11 +232,14 @@ impl NeuralGlobalWorkspaceTransformer {
     }
 
     pub fn bootstrapped(seed: u64) -> Self {
+        Self::fit_bootstrap(seed, &bootstrap_global_workspace_dataset())
+    }
+
+    pub(super) fn fit_bootstrap(seed: u64, data: &[GlobalWorkspaceSample]) -> Self {
         let mut net = Self::init_seeded(seed);
-        let data = bootstrap_global_workspace_dataset();
         for epoch in 0..750 {
             let lr = if epoch < 380 { 0.32 } else { 0.14 };
-            let _ = net.train_epoch(&data, lr, 1.5e-4);
+            let _ = net.train_epoch(data, lr, 1.5e-4);
         }
         net.model_version = 1;
         net.schema_version = GWT_SCHEMA_VERSION;

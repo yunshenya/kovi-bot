@@ -46,6 +46,7 @@ pub mod social_perception_net;
 pub mod theory_of_mind_net;
 pub mod turn_completion_net;
 pub mod working_memory_gate_net;
+pub mod workspace_comparison;
 
 pub use action::{
     CognitiveExecutor, CognitiveStep, DispatchOutcome, DispatchRejection, EvidenceItem,

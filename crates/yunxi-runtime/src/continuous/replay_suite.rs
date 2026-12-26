@@ -2200,7 +2200,7 @@ fn s26_neural_habit_net_speed_ood_and_fail_closed() -> ScenarioResult {
     let Some(weights) = outcome.weights.clone() else {
         return ScenarioResult {
             id: "S26".into(),
-            title: "纯 Rust 2,582 参数习惯网亚毫秒推理 + OOD 识别 + 篡改/NaN 拒载".into(),
+            title: "纯 Rust 2,630 参数习惯网亚毫秒推理 + OOD 识别 + 篡改/NaN 拒载".into(),
             passed: false,
             detail: format!("unexpected rejection: {:?}", outcome.verdict),
         };
@@ -2257,7 +2257,7 @@ fn s26_neural_habit_net_speed_ood_and_fail_closed() -> ScenarioResult {
         && nan_input_safe;
     ScenarioResult {
         id: "S26".into(),
-        title: "纯 Rust 2,582 参数习惯网亚毫秒推理 + OOD 识别 + 篡改/NaN 拒载".into(),
+        title: "纯 Rust 2,630 参数习惯网亚毫秒推理 + OOD 识别 + 篡改/NaN 拒载".into(),
         passed: ok,
         detail: format!(
             "params={}, p99_us={p99_us}, in_fam={in_dist_fam:.2}, ood_fam={ood_fam:.2}, nan_rej={nan_rejected}, tamper_rej={tamper_rejected}",
@@ -2298,18 +2298,24 @@ fn s27_distillation_promotion_gate_hotswap_and_rollback() -> ScenarioResult {
             .unwrap_or(true)
         && !hybrid.is_neural_active();
 
-    // Part B：完整 240 条含规则盲区样本 → 候选项留出 Brier 显著优于基线 ≥ 5% 且 NLL 更低 → 门禁放行并热切换。
+    // Part B：合成比较即使胜过规则也不能热切换。另用显式授权夹具检验原有切换与回滚。
     let promoted_outcome = HabitDistillTrainer::train_and_evaluate(
         &dataset,
         &baseline,
         &HabitTrainConfig::default(),
         &PromotionGateConfig::default(),
     );
-    let promoted = promoted_outcome.verdict == PromotionVerdict::Promoted
+    let mut accepted_fixture = promoted_outcome.clone();
+    accepted_fixture.verdict = PromotionVerdict::Promoted;
+    let promoted = promoted_outcome.verdict == PromotionVerdict::ComparisonOnly
+        && !hybrid
+            .promote_if_passed(&promoted_outcome, HabitRolloutMode::NeuralPrimary)
+            .unwrap_or(true)
+        && !hybrid.is_neural_active()
         && promoted_outcome.relative_brier_gain >= 0.05
         && promoted_outcome.candidate_val.nll < promoted_outcome.baseline_val.nll
         && hybrid
-            .promote_if_passed(&promoted_outcome, HabitRolloutMode::NeuralPrimary)
+            .promote_if_passed(&accepted_fixture, HabitRolloutMode::NeuralPrimary)
             .unwrap_or(false)
         && hybrid.is_neural_active();
 
@@ -2341,7 +2347,7 @@ fn s27_distillation_promotion_gate_hotswap_and_rollback() -> ScenarioResult {
     let ok = tiny_rejected && promoted && neural_silent_ok && rollback_ok;
     ScenarioResult {
         id: "S27".into(),
-        title: "自蒸馏训练门禁（劣质拒升 / 胜过规则晋升热切换 + 一键回滚）".into(),
+        title: "离线成绩只作对照，独立测试授权后的热切换及回滚".into(),
         passed: ok,
         detail: format!(
             "tiny_rej={tiny_rejected}, promoted={promoted}, brier_gain={:.1}%, neural_run={neural_silent_ok}, rollback={rollback_ok}",
@@ -2371,7 +2377,7 @@ fn s28_negative_feedback_reshapes_neural_habit_policy() -> ScenarioResult {
     };
     let net = NeuralHabitNet::from_weights(weights).expect("valid");
 
-    let noisy_samples: Vec<_> = dataset
+    let noisy_samples: Vec<_> = dataset[dataset.len() - outcome.val_samples..]
         .iter()
         .filter(|s| s.feedback == DistillationFeedback::ToldTooNoisy)
         .collect();
@@ -2467,13 +2473,16 @@ fn s29_causal_self_attention_disambiguates_identical_bag_different_order() -> Sc
 
 fn s30_intact_jepa_search_free_training_anticollapse_and_fail_closed() -> ScenarioResult {
     let transitions = generate_jarvis_world_transitions(240, 2026_1218);
-    let (model, report) = IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
+    let (model, report) =
+        IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default()).unwrap();
 
     let param_ok =
         report.param_count == JEPA_PARAM_COUNT && model.param_count() == JEPA_PARAM_COUNT;
     let anti_collapse_ok = report.latent_min_std >= 0.35 && report.latent_mean_std >= 0.55;
-    let direct_acc_ok =
-        report.val_direct_intent_accuracy >= 0.85 && report.val_goal_direct_accuracy >= 0.80;
+    let direct_acc_ok = report.val_direct_intent_accuracy >= 0.85
+        && report
+            .val_goal_direct_accuracy
+            .is_some_and(|score| score >= 0.80);
     let speed_ok = report.direct_inference_p99_us < 1_000;
 
     // 校验和篡改 + NaN 注入必须 fail-closed 拒载。
@@ -2507,7 +2516,7 @@ fn s30_intact_jepa_search_free_training_anticollapse_and_fail_closed() -> Scenar
             report.param_count,
             report.latent_min_std,
             report.val_direct_intent_accuracy,
-            report.val_goal_direct_accuracy,
+            report.val_goal_direct_accuracy.unwrap_or_default(),
             report.direct_inference_p99_us
         ),
     }
@@ -2515,7 +2524,8 @@ fn s30_intact_jepa_search_free_training_anticollapse_and_fail_closed() -> Scenar
 
 fn s31_intact_jepa_surprise_anomaly_and_layer0_unoverridable() -> ScenarioResult {
     let transitions = generate_jarvis_world_transitions(240, 2026_1218);
-    let (model, report) = IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default());
+    let (model, report) =
+        IntactJepaTrainer::train(&transitions, &IntactJepaTrainConfig::default()).unwrap();
 
     let surprise_sep_ok = report.surprise_separation_ratio >= 2.0
         && report.anomaly_surprise_mean > report.normal_surprise_mean;
@@ -3308,9 +3318,17 @@ fn s39_online_self_supervised_jepa_adapts_to_brand_new_environment() -> Scenario
         .map_or(0.0, |e| e.surprise_ema);
     let ver_before = brain.jepa.weights().model_version;
     let outcome = brain.adapt_online();
-    let adapted_ok = outcome.adapted
-        && brain.online_adaptations == 1
-        && brain.jepa.weights().model_version == ver_before + 1;
+    let adapted_ok = !outcome.adapted
+        && brain.online_adaptations == 0
+        && brain.jepa.weights().model_version == ver_before
+        && brain
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.weights().model_version == ver_before + 1)
+        && outcome.report.as_ref().is_some_and(|r| {
+            r.train_transitions + r.val_transitions == brain.online_transitions.len()
+                && r.goal_checks == 0
+        });
 
     // 进化后在该环境再次感知两拍：已记住该环境目标/风险原型且实测潜空间意外度较适应前显著下降。
     let _ = brain.perceive_and_decide(&mk_obs(DAYTIME_MS + 490_000, 0.10, true, 0.80, 0.05), None);
@@ -3325,8 +3343,7 @@ fn s39_online_self_supervised_jepa_adapts_to_brand_new_environment() -> Scenario
     let ok = adapted_ok && learned_both_protos && surprise_dropped && still_respects_others;
     ScenarioResult {
         id: "S39".into(),
-        title: "未知新环境在线自监督进化：无规则冷启动→收集真实反馈→INTACT-JEPA 自适应降意外度"
-            .into(),
+        title: "开放环境只用实际转移拟合对照候选，运行版本保持不变".into(),
         passed: ok,
         detail: format!(
             "adapted={adapted_ok}, protos={learned_both_protos}, surprise={before_adapt_surprise:.3}->{:.3}, quiet_other={still_respects_others}",
@@ -3639,16 +3656,21 @@ fn s44_online_adaptation_updates_continuous_open_action_jepa() -> ScenarioResult
 
     let ver_before = brain.open_action_jepa.weights().model_version;
     let outcome = brain.adapt_online();
-    let open_evolved = outcome.adapted
-        && brain.open_action_jepa.weights().model_version == ver_before + 1
-        && outcome
-            .open_action_report
+    let open_evolved = !outcome.adapted
+        && brain.open_action_jepa.weights().model_version == ver_before
+        && brain
+            .open_candidate
             .as_ref()
-            .is_some_and(|r| r.latent_min_std >= 0.25 && r.param_count == OPEN_JEPA_PARAM_COUNT);
+            .is_some_and(|c| c.weights().model_version == ver_before + 1)
+        && outcome.open_action_report.as_ref().is_some_and(|r| {
+            r.val_forward_mse.is_finite()
+                && r.train_transitions + r.val_transitions == brain.online_open_transitions.len()
+                && r.param_count == OPEN_JEPA_PARAM_COUNT
+        });
 
     ScenarioResult {
         id: "S44".into(),
-        title: "连续动作 INTACT-JEPA 在线自监督同步进化（含搜索/挥手真实转移回放）".into(),
+        title: "连续动作 INTACT-JEPA 只生成候选，逐条核对转移计数".into(),
         passed: open_evolved,
         detail: format!(
             "adapted={}, open_ver={}->{}, open_transitions={}",

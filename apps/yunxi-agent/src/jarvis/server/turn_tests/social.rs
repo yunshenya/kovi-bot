@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
+use yunxi_runtime::continuous::HabitAction;
 
 fn group(id: u64, text: &str, members: u32) -> Value {
     json!({"user_id":51,"sender_name":"小蓝","message_type":"group","group_id":id,"member_count":members,"plain":text,"settle":false})

@@ -1198,32 +1198,6 @@ impl NeuralSpontaneousInitiativeNet {
         }
     }
 
-    /// 实际发出一条自发主动消息后调用：记录防骚扰冷却并挂起 6 小时隐式反馈追踪单。
-    #[allow(clippy::too_many_arguments)]
-    pub fn mark_outreach_sent(
-        &mut self,
-        room_id: &str,
-        now_ms: i64,
-        energy: f64,
-        valence: f64,
-        arousal: f64,
-        curiosity: f64,
-        sparks: &[MemorySparkCandidate],
-        chosen_spark_idx: usize,
-    ) {
-        let plan = self.plan_outreach(
-            room_id,
-            now_ms,
-            energy,
-            valence,
-            arousal,
-            curiosity,
-            sparks,
-            chosen_spark_idx,
-        );
-        self.confirm_outreach(plan, now_ms);
-    }
-
     /// 冻结决策时刻的输入，不写冷却、未回复计数或训练追踪单。
     #[allow(clippy::too_many_arguments)]
     pub fn plan_outreach(
@@ -1955,7 +1929,7 @@ mod tests {
         );
 
         // 发出一次后立即触发 Layer 0 防连发锁，绝不追发第二条
-        net.mark_outreach_sent(
+        let plan = net.plan_outreach(
             room,
             afternoon_ms,
             0.80,
@@ -1965,6 +1939,7 @@ mod tests {
             &sparks_meaningful,
             1,
         );
+        net.confirm_outreach(plan, afternoon_ms);
         let ev_double = net.evaluate_room(
             room,
             afternoon_ms + 3_600_000,

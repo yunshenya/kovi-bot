@@ -45,7 +45,7 @@ fn loop_shadow_comparison_runs_cleanly_in_standalone_process() {
 }
 
 #[test]
-fn loop_train_habit_promotes_neural_net_in_standalone_process() {
+fn loop_train_habit_keeps_synthetic_candidate_for_comparison() {
     let output = Command::new(env!("CARGO_BIN_EXE_yunxi-agent"))
         .env_clear()
         .args(["loop", "--train-habit"])
@@ -62,8 +62,12 @@ fn loop_train_habit_promotes_neural_net_in_standalone_process() {
         "causal-multi-head-self-attention-v2"
     );
     assert_eq!(report["num_heads"], 4);
-    assert_eq!(report["neural_promoted"], true);
-    assert_eq!(report["verdict"], "promoted");
+    assert_eq!(report["neural_promoted"], false);
+    assert_eq!(report["verdict"], "comparison_only");
+    assert_eq!(report["train_samples"], 144);
+    assert_eq!(report["calibration_samples"], 36);
+    assert_eq!(report["val_samples"], 60);
+    assert_eq!(report["group_counts"], serde_json::json!([4, 2, 2]));
     assert!(report["param_count"].as_u64().unwrap_or(0) >= 2_500);
     assert!(report["relative_brier_gain"].as_f64().unwrap_or(0.0) >= 0.05);
     assert!(report["inference_p99_us"].as_u64().unwrap_or(9_999) < 2_000);

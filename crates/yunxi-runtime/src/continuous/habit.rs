@@ -1537,6 +1537,12 @@ pub struct SelfDistillationSample {
     pub sample_id: u64,
     pub at_ms: i64,
     pub space_tag_hash: u64,
+    /// 只有明确记录情境与参与者分组的离线数据才可用于隔离评估。
+    /// 不从原文、昵称或线上账号反推缺失分组。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_group: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_group: Option<u64>,
     pub source: DistillationSource,
     pub feature_vector: [f32; HABIT_FEATURE_DIM],
     #[serde(default)]
@@ -1590,6 +1596,8 @@ impl SelfDistillationBuffer {
             sample_id: id,
             at_ms,
             space_tag_hash: hash_space_tag(&space_id.0),
+            scene_group: None,
+            participant_group: None,
             source,
             feature_vector,
             turn_sequence: Vec::new(),

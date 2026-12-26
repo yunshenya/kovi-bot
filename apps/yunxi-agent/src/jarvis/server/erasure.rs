@@ -30,6 +30,10 @@ impl JarvisInner {
         self.last_preference_id.remove(&sid);
         self.last_learning_episode.remove(&sid);
         self.room_multimodal_affect.remove(rid);
+        self.workspace_by_room.remove(rid);
+        self.last_global_workspace = None;
+        self.neural_suite.global_workspace.last_broadcast = None;
+        self.open_brain.environments.remove(rid);
         self.recent_identity_probes
             .retain(|k, _| !k.starts_with(&format!("{rid}:p:")));
         self.reminders

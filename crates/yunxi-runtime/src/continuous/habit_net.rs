@@ -11,7 +11,7 @@
 //! - **逐位置前馈网络（Position-wise FFN，`16 -> 32 -> 16`，SiLU，§3.3）+ Add & LayerNorm**；
 //! - **全局情境融合头（`[z_{T-1}(16) || global_dense(16)] -> 6`）**；
 //! - **训练与安全**：完整解析反向传播（带有限差分梯度核验）、Warmup + Cosine 学习率调度（§5.3）、
-//!   Label Smoothing（§5.4）、AdamW、负反馈目标纠偏、训练集 OOD 半径 + 验证集温度校准、
+//!   Label Smoothing（§5.4）、AdamW、负反馈目标纠偏、训练集 OOD 半径 + 独立校准集温度校准、
 //!   FNV-1a 校验和与 NaN/Inf fail-closed，以及「赢过规则才接管」热插拔门禁。
 
 use serde::{Deserialize, Serialize};
@@ -640,6 +640,7 @@ pub struct EvalMetrics {
 #[serde(rename_all = "snake_case")]
 pub enum PromotionVerdict {
     Promoted,
+    ComparisonOnly,
     Rejected { reasons: Vec<String> },
 }
 
@@ -647,6 +648,7 @@ pub enum PromotionVerdict {
 pub struct HabitTrainOutcome {
     pub param_count: usize,
     pub train_samples: usize,
+    pub calibration_samples: usize,
     pub val_samples: usize,
     pub baseline_val: EvalMetrics,
     pub candidate_val: EvalMetrics,
@@ -692,6 +694,64 @@ pub fn target_from_sample(sample: &SelfDistillationSample) -> (HabitAction, f64,
     }
 }
 
+/// 按时间冻结后核对完整分组。缺失来源、跨分组重复或越界反馈都不能用于验收。
+fn separated(earlier: &[&SelfDistillationSample], later: &[&SelfDistillationSample]) -> bool {
+    use std::collections::HashSet;
+    let Some(start) = later.first().map(|s| s.at_ms) else {
+        return false;
+    };
+    let mut scenes = HashSet::new();
+    let mut actors = HashSet::new();
+    let mut rooms = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut sequences = HashSet::new();
+    let key = |s: &SelfDistillationSample| {
+        s.turn_sequence
+            .iter()
+            .map(|row| row.map(|v| if v == 0. { 0 } else { v.to_bits() }))
+            .collect::<Vec<_>>()
+    };
+    for sample in earlier {
+        if sample.at_ms >= start || sample.feedback_at_ms.is_some_and(|t| t >= start) {
+            return false;
+        }
+        scenes.insert(sample.scene_group);
+        actors.insert(sample.participant_group);
+        rooms.insert(sample.space_tag_hash);
+        ids.insert(sample.sample_id);
+        sequences.insert(key(sample));
+    }
+    later.iter().all(|sample| {
+        !scenes.contains(&sample.scene_group)
+            && !actors.contains(&sample.participant_group)
+            && !rooms.contains(&sample.space_tag_hash)
+            && !ids.contains(&sample.sample_id)
+            && !sequences.contains(&key(sample))
+    })
+}
+
+fn valid_group(samples: &[&SelfDistillationSample]) -> bool {
+    let mut scenes: [std::collections::HashSet<u64>; HABIT_ACTION_COUNT] = Default::default();
+    for s in samples {
+        if s.scene_group.is_none()
+            || s.participant_group.is_none()
+            || s.turn_sequence.is_empty()
+            || s.turn_sequence.len() > MAX_TURN_SEQ
+            || !s
+                .feature_vector
+                .iter()
+                .chain(s.turn_sequence.iter().flatten())
+                .all(|x| x.is_finite())
+            || s.feedback == DistillationFeedback::ReceiptFailed
+            || s.feedback_at_ms.is_some_and(|at| at < s.at_ms)
+        {
+            return false;
+        }
+        scenes[target_from_sample(s).0.index()].insert(s.scene_group.unwrap());
+    }
+    scenes.into_iter().all(|group| group.len() >= 2)
+}
+
 pub struct HabitDistillTrainer;
 
 impl HabitDistillTrainer {
@@ -707,9 +767,15 @@ impl HabitDistillTrainer {
         let n = ordered.len();
         let split = ((n as f64) * train_cfg.train_split_ratio.clamp(0.5, 0.9)).floor() as usize;
         let split = split.clamp(1.min(n), n);
-        let (train_raw, val_raw) = ordered.split_at(split);
+        let (development, val_raw) = ordered.split_at(split);
+        let (train_raw, calibration_raw) = development.split_at(development.len() * 4 / 5);
+        let isolated = valid_group(train_raw)
+            && valid_group(calibration_raw)
+            && valid_group(val_raw)
+            && separated(train_raw, calibration_raw)
+            && separated(development, val_raw);
 
-        if train_raw.len() < 8 || val_raw.len() < gate_cfg.min_validation_samples {
+        if !isolated || train_raw.len() < 8 || val_raw.len() < gate_cfg.min_validation_samples {
             let empty_metrics = EvalMetrics {
                 sample_count: val_raw.len(),
                 accuracy: 0.0,
@@ -720,13 +786,14 @@ impl HabitDistillTrainer {
             return HabitTrainOutcome {
                 param_count: HABIT_NET_PARAM_COUNT,
                 train_samples: train_raw.len(),
+                calibration_samples: calibration_raw.len(),
                 val_samples: val_raw.len(),
                 baseline_val: empty_metrics.clone(),
                 candidate_val: empty_metrics,
                 relative_brier_gain: 0.0,
                 verdict: PromotionVerdict::Rejected {
                     reasons: vec![format!(
-                        "留出验证样本不足（{} < {}），保留规则基线",
+                        "分组隔离或样本覆盖不足（终测 {}，至少 {}），保留现有版本",
                         val_raw.len(),
                         gate_cfg.min_validation_samples
                     )],
@@ -737,6 +804,10 @@ impl HabitDistillTrainer {
 
         let (feature_mean, feature_std, in_dist_radius_sq) = fit_standardizer(train_raw);
         let train_examples: Vec<WeightedExample> = train_raw
+            .iter()
+            .map(|s| build_example(s, &feature_mean, &feature_std, baseline_rule))
+            .collect();
+        let calibration_examples: Vec<_> = calibration_raw
             .iter()
             .map(|s| build_example(s, &feature_mean, &feature_std, baseline_rule))
             .collect();
@@ -754,7 +825,7 @@ impl HabitDistillTrainer {
             &mut sampler,
         );
         train_adamw(&mut weights, &train_examples, train_cfg, &mut sampler);
-        calibrate_temperature(&mut weights, &val_examples);
+        calibrate_temperature(&mut weights, &calibration_examples);
         weights.seal_checksum();
 
         let baseline_val = evaluate_baseline(&val_examples);
@@ -764,6 +835,7 @@ impl HabitDistillTrainer {
                 return HabitTrainOutcome {
                     param_count: HABIT_NET_PARAM_COUNT,
                     train_samples: train_examples.len(),
+                    calibration_samples: calibration_raw.len(),
                     val_samples: val_examples.len(),
                     baseline_val: baseline_val.clone(),
                     candidate_val: baseline_val,
@@ -815,21 +887,23 @@ impl HabitDistillTrainer {
             ));
         }
 
-        let (verdict, final_weights) = if reasons.is_empty() {
-            (PromotionVerdict::Promoted, Some(weights))
+        // 离线得分没有真实执行结果的独立验收，不能授权替换当前版本。
+        let verdict = if reasons.is_empty() {
+            PromotionVerdict::ComparisonOnly
         } else {
-            (PromotionVerdict::Rejected { reasons }, None)
+            PromotionVerdict::Rejected { reasons }
         };
 
         HabitTrainOutcome {
             param_count: HABIT_NET_PARAM_COUNT,
             train_samples: train_examples.len(),
+            calibration_samples: calibration_raw.len(),
             val_samples: val_examples.len(),
             baseline_val,
             candidate_val,
             relative_brier_gain,
             verdict,
-            weights: final_weights,
+            weights: Some(weights),
         }
     }
 }
@@ -1740,119 +1814,8 @@ fn evaluate_candidate(
     )
 }
 
-/// 生成包含跨轮时序依赖（同袋特征不同轮次顺序）、规则盲区与负反馈纠偏的自蒸馏序列数据集。
-pub fn generate_habit_distillation_dataset(count: usize, seed: u64) -> Vec<SelfDistillationSample> {
-    let mut rng = AuditSampler::new(seed);
-    let baseline = CalibratedRuleHabit::default();
-    let base_ms: i64 = 1_797_573_600_000;
-    let mut out = Vec::with_capacity(count);
-
-    for i in 0..count {
-        let kind = i % 6;
-        let mut fv = [0.0f32; HABIT_FEATURE_DIM];
-        fv[0] = 1.0; // group
-        fv[2] = 0.45 + (rng.next_unit_f64() * 0.25) as f32;
-        fv[3] = ((1 + (i % 4)) as f32) / 6.0;
-        fv[12] = (0.55 + rng.next_unit_f64() * 0.35) as f32;
-        fv[15] = (0.15 + rng.next_unit_f64() * 0.30) as f32;
-
-        let (label, feedback, turn_sequence) = match kind {
-            // 场景 A（时序自注意力专属正例）：[我刚说话 -> 陌生人紧接提问 -> 路人插一句哈哈]
-            // 袋特征里既有问号又有哈哈，且发言人是陌生人；只有自注意力回看前两步才知道是对我刚才话的追问！
-            0 => {
-                fv[1] = 1.0;
-                fv[4] = 1.0;
-                fv[5] = 1.0;
-                fv[10] = 1.0;
-                fv[11] = 0.15;
-                let seq = vec![
-                    [1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.30, 0.0],
-                    [0.0, 1.0, 0.0, 0.0, 0.6, 1.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.5],
-                    [0.0, 1.0, 0.0, 1.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.05, 1.0],
-                ];
-                (
-                    HabitAction::NeedSpeakOrUnderstand,
-                    DistillationFeedback::PositiveReciprocal,
-                    seq,
-                )
-            }
-            // 场景 B（时序自注意力专属反例，与场景 A 具有几乎相同的全局袋特征！）：
-            // [路人早先随口问了一句 -> 我已经回复收尾 -> 路人只回了一个哈哈] → 已经答过了，应当安静沉默！
-            1 => {
-                fv[1] = 1.0;
-                fv[4] = 1.0;
-                fv[5] = 1.0;
-                fv[10] = 1.0;
-                fv[11] = 0.15;
-                let seq = vec![
-                    [0.0, 0.0, 0.0, 1.0, 0.6, 1.0, 0.0, 0.0, 0.0, 0.0, 0.40, 0.0],
-                    [1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.20, 0.5],
-                    [0.0, 1.0, 0.0, 1.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.05, 1.0],
-                ];
-                (HabitAction::Silent, DistillationFeedback::Pending, seq)
-            }
-            // 场景 C（负反馈纠偏）：吵闹大群连续多句插嘴被嫌吵 → 学会沉默。
-            2 => {
-                fv[1] = 1.0;
-                fv[3] = 0.85;
-                fv[5] = 1.0;
-                fv[6] = 1.0;
-                fv[10] = 1.0;
-                fv[11] = 0.85;
-                let seq = vec![
-                    [0.0, 1.0, 0.0, 1.0, 0.7, 0.0, 1.0, 0.0, 0.0, 0.0, 0.15, 0.0],
-                    [0.0, 1.0, 1.0, 1.0, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 1.0],
-                ];
-                (
-                    HabitAction::NeedSpeakOrUnderstand,
-                    DistillationFeedback::ToldTooNoisy,
-                    seq,
-                )
-            }
-            // 场景 D：熟人短喜讯 → React
-            3 => {
-                fv[8] = 1.0;
-                fv[11] = 0.85;
-                let seq = vec![[0.0, 1.0, 0.0, 1.0, 0.3, 0.0, 0.0, 0.0, 1.0, 0.0, 0.05, 1.0]];
-                (
-                    HabitAction::React,
-                    DistillationFeedback::PositiveReciprocal,
-                    seq,
-                )
-            }
-            // 场景 E：碎句未说完 → WaitMore
-            4 => {
-                fv[9] = 1.0;
-                fv[11] = 0.65;
-                let seq = vec![[0.0, 1.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0, 0.0, 1.0, 0.04, 1.0]];
-                (HabitAction::WaitMore, DistillationFeedback::Pending, seq)
-            }
-            // 场景 F：纯附和水群 → Silent
-            _ => {
-                fv[7] = 1.0;
-                fv[11] = 0.15;
-                let seq = vec![[0.0, 1.0, 0.0, 1.0, 0.18, 0.0, 0.0, 1.0, 0.0, 0.0, 0.05, 1.0]];
-                (HabitAction::Silent, DistillationFeedback::Pending, seq)
-            }
-        };
-
-        let rule_probs = rule_probs_from_dense(&fv, &baseline);
-        out.push(SelfDistillationSample {
-            sample_id: (i as u64) + 1,
-            at_ms: base_ms + (i as i64) * 30_000,
-            space_tag_hash: 0x1000 + (kind as u64),
-            source: DistillationSource::SyntheticOrShadow,
-            feature_vector: fv,
-            turn_sequence,
-            layer1_probs: Some(rule_probs),
-            layer2_action: label,
-            was_audit_sample: i % 10 == 0,
-            feedback,
-            feedback_at_ms: Some(base_ms + (i as i64) * 30_000 + 20_000),
-        });
-    }
-    out
-}
+mod scenarios;
+pub use scenarios::generate_habit_distillation_dataset;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HabitTrainingCliReport {
@@ -1861,6 +1824,7 @@ pub struct HabitTrainingCliReport {
     pub d_model: usize,
     pub param_count: usize,
     pub train_samples: usize,
+    pub calibration_samples: usize,
     pub val_samples: usize,
     pub baseline_val: EvalMetrics,
     pub candidate_val: EvalMetrics,
@@ -1868,10 +1832,12 @@ pub struct HabitTrainingCliReport {
     pub verdict: PromotionVerdict,
     pub inference_p99_us: u64,
     pub neural_promoted: bool,
+    pub evaluation_scope: String,
+    pub group_counts: [usize; 3],
     pub weights_checksum: Option<u64>,
 }
 
-/// 端到端离线训练 + 留出评估 + 门禁晋升 + 推理延迟实测闭环（供 `yunxi-agent loop --train-habit` 调用）。
+/// 离线训练、独立校准和终测，仅报告候选，不安装到线上（供 `yunxi-agent loop --train-habit` 调用）。
 pub fn run_habit_training_pipeline() -> HabitTrainingCliReport {
     let dataset = generate_habit_distillation_dataset(240, 2026_1218);
     let baseline = CalibratedRuleHabit::default();
@@ -1882,14 +1848,14 @@ pub fn run_habit_training_pipeline() -> HabitTrainingCliReport {
         &PromotionGateConfig::default(),
     );
 
-    let mut hybrid = HybridHabitPolicy::default();
-    let promoted = hybrid
-        .promote_if_passed(&outcome, HabitRolloutMode::NeuralPrimary)
-        .unwrap_or(false);
+    let candidate = outcome
+        .weights
+        .clone()
+        .and_then(|w| NeuralHabitNet::from_weights(w).ok());
     let checksum = outcome.weights.as_ref().map(|w| w.checksum);
 
     let mut latencies_us = Vec::with_capacity(200);
-    if let Some(net) = &hybrid.active_net {
+    if let Some(net) = &candidate {
         for s in dataset.iter().take(200) {
             let t0 = std::time::Instant::now();
             let _ = net.infer_sequence(&s.turn_sequence, &s.feature_vector);
@@ -1910,13 +1876,25 @@ pub fn run_habit_training_pipeline() -> HabitTrainingCliReport {
         d_model: D_MODEL,
         param_count: outcome.param_count,
         train_samples: outcome.train_samples,
+        calibration_samples: outcome.calibration_samples,
         val_samples: outcome.val_samples,
         baseline_val: outcome.baseline_val,
         candidate_val: outcome.candidate_val,
         relative_brier_gain: outcome.relative_brier_gain,
         verdict: outcome.verdict,
         inference_p99_us: p99_us,
-        neural_promoted: promoted,
+        neural_promoted: false,
+        evaluation_scope: "synthetic_grouped_temporal_comparison".into(),
+        group_counts: {
+            let (training, other) = dataset.split_at(outcome.train_samples);
+            let (calibration, test) = other.split_at(outcome.calibration_samples);
+            [training, calibration, test].map(|rows| {
+                rows.iter()
+                    .filter_map(|r| r.scene_group)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            })
+        },
         weights_checksum: checksum,
     }
 }
@@ -1924,6 +1902,88 @@ pub fn run_habit_training_pipeline() -> HabitTrainingCliReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fit(rows: &[SelfDistillationSample]) -> HabitTrainOutcome {
+        HabitDistillTrainer::train_and_evaluate(
+            rows,
+            &CalibratedRuleHabit::default(),
+            &HabitTrainConfig::default(),
+            &PromotionGateConfig::default(),
+        )
+    }
+
+    #[test]
+    fn synthetic_actions_do_not_have_a_fixed_turn_shape() {
+        let rows = generate_habit_distillation_dataset(240, 2026_1218);
+        for part in [&rows[..144], &rows[144..180], &rows[180..]] {
+            let mut shapes: [std::collections::HashSet<Vec<[u8; 4]>>; HABIT_ACTION_COUNT] =
+                Default::default();
+            for row in part {
+                shapes[target_from_sample(row).0.index()].insert(
+                    row.turn_sequence
+                        .iter()
+                        .map(|x| [x[0] as u8, x[1] as u8, x[2] as u8, x[3] as u8])
+                        .collect(),
+                );
+            }
+            assert!(shapes.iter().all(|s| s.len() >= 2));
+            // 时长、词长、数值抖动不能冒充结构差异。工具与回忆共享角色和读写结构。
+            assert_eq!(
+                shapes[HabitAction::DomainTool.index()],
+                shapes[HabitAction::RecallMemory.index()]
+            );
+        }
+    }
+
+    #[test]
+    fn holdout_never_changes_temperature_weights_or_active_policy() {
+        let mut rows = generate_habit_distillation_dataset(240, 2026_1218);
+        let base = fit(&rows);
+        assert_eq!(
+            (
+                base.train_samples,
+                base.calibration_samples,
+                base.val_samples
+            ),
+            (144, 36, 60)
+        );
+        assert_eq!(base.verdict, PromotionVerdict::ComparisonOnly);
+        for row in &mut rows[180..] {
+            row.feedback = DistillationFeedback::Pending;
+            row.layer2_action =
+                HabitAction::ALL[(row.layer2_action.index() + 1) % HABIT_ACTION_COUNT];
+        }
+        let shuffled = fit(&rows);
+        assert_eq!(shuffled.weights, base.weights, "终测标签影响了拟合或校准");
+        assert!(shuffled.candidate_val.brier_score > base.candidate_val.brier_score);
+        let mut policy = HybridHabitPolicy::default();
+        assert!(
+            !policy
+                .promote_if_passed(&base, HabitRolloutMode::NeuralPrimary)
+                .unwrap()
+        );
+        assert!(!policy.is_neural_active());
+    }
+
+    #[test]
+    fn rejects_leaks_across_scenes_actors_room_sequences_and_time() {
+        let rows = generate_habit_distillation_dataset(240, 2026_1218);
+        assert!(fit(&rows).weights.is_some());
+        for attack in 0..7 {
+            let mut overlap = rows.clone();
+            match attack {
+                // 选沉默动作的一条，避免减少任何集合的类别覆盖。
+                0 => overlap[187].scene_group = rows[0].scene_group,
+                1 => overlap[151].participant_group = rows[1].participant_group,
+                2 => overlap[187].space_tag_hash = rows[151].space_tag_hash,
+                3 => overlap[187].turn_sequence = rows[0].turn_sequence.clone(),
+                4 => overlap[143].feedback_at_ms = Some(rows[144].at_ms),
+                5 => overlap[187].participant_group = None,
+                _ => overlap[187].sample_id = rows[0].sample_id,
+            }
+            assert!(fit(&overlap).weights.is_none(), "未拒绝泄漏类型 {attack}");
+        }
+    }
 
     fn ce_loss(w: &HabitNetWeights, ex: &WeightedExample) -> f64 {
         let cache = forward_with_cache(w, &ex.tokens, &ex.global_z);
