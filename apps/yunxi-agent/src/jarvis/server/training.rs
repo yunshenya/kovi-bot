@@ -116,10 +116,13 @@ impl JarvisInner {
     }
 
     /// 纠正只关联本房间最近一轮实际接受的回答。重启、撤权、缓存淘汰时均不猜测。
-    pub(super) fn correct_preference(&mut self, space: &SpaceId, reason: String, now_ms: i64) {
-        let Some(id) = self.last_preference_id.remove(space) else {
-            return;
-        };
+    pub(super) fn correct_preference(
+        &mut self,
+        space: &SpaceId,
+        id: String,
+        reason: String,
+        now_ms: i64,
+    ) {
         let consent = &self.agent.cfg.distillation_consent;
         if !consent.allows_content(space) {
             return;

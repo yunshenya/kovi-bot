@@ -50,8 +50,19 @@ struct Seen {
     until: i64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct FeedbackTarget {
+    pub id: String,
+    pub preference: Option<String>,
+    pub sample: Option<u64>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Inbox {
+    #[serde(default)]
+    pub media: BTreeMap<String, std::collections::BTreeSet<String>>,
+    #[serde(default)]
+    pub feedback: BTreeMap<String, FeedbackTarget>,
     sequence: u64,
     seen: VecDeque<Seen>,
     pub targets: BTreeMap<String, Origin>,

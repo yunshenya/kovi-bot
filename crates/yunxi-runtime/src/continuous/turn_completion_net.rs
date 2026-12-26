@@ -41,6 +41,8 @@ const MAX_SPEAKER_PROFILES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnCompletionSample {
+    #[serde(default)]
+    pub source_profile: Option<String>,
     pub feat: [f64; TURN_EOU_IN_DIM],
     pub y_complete: f64,
     pub y_wait_norm: f64,
@@ -328,6 +330,7 @@ impl NeuralTurnCompletionNet {
             .map(|(toks, base_feat, yc, yw)| {
                 let h = self.burst_transformer.encode_pooled(toks, true, true, true);
                 TurnCompletionSample {
+                    source_profile: None,
                     feat: blend_causal_burst_feat(base_feat, &h),
                     y_complete: *yc,
                     y_wait_norm: *yw,
@@ -592,6 +595,7 @@ impl NeuralTurnCompletionNet {
                     // 目标等待时长应稳稳覆盖该用户真实句间间隔（实际间隔 + 550ms 缓冲）
                     let target_wait = wait_ms_to_norm((actual_dt as f64) + 550.0);
                     interrupted = Some(TurnCompletionSample {
+                        source_profile: Some(speaker_id.into()),
                         feat: prev.feat,
                         y_complete: 0.0,
                         y_wait_norm: target_wait.max(0.25),
@@ -715,6 +719,7 @@ impl NeuralTurnCompletionNet {
         if let Some(prev) = pending {
             let target_wait = if was_single_bubble { 0.10 } else { 0.18 };
             let sample = TurnCompletionSample {
+                source_profile: Some(speaker_id.into()),
                 feat: prev.feat,
                 y_complete: 1.0,
                 y_wait_norm: target_wait,

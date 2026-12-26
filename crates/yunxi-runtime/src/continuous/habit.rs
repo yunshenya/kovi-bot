@@ -1451,6 +1451,12 @@ pub struct SelfDistillationBuffer {
 }
 
 impl SelfDistillationBuffer {
+    pub fn purge_space(&mut self, space: &SpaceId) {
+        let hash = hash_space_tag(&space.0);
+        self.samples.retain(|s| s.space_tag_hash != hash);
+        self.latest_by_space.remove(space);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,

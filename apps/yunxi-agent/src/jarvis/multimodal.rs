@@ -1044,17 +1044,27 @@ impl MediaStore {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .take(16)
             .collect();
-        let filename = format!(
-            "{}-{now_ms}-{}.{ext}",
-            if safe_prefix.is_empty() {
-                "media"
-            } else {
-                &safe_prefix
-            },
-            bytes.len()
-        );
-        let path = self.dir.join(&filename);
-        std::fs::write(&path, bytes).map_err(|e| format!("写入媒体失败: {e}"))?;
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let prefix = if safe_prefix.is_empty() {
+            "media"
+        } else {
+            &safe_prefix
+        };
+        let filename = loop {
+            let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("{prefix}-{now_ms}-{seq}.{ext}");
+            match std::fs::File::create_new(self.dir.join(&name)) {
+                Ok(mut file) => {
+                    if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+                        let _ = self.remove_safe(&name);
+                        return Err(format!("写入媒体失败: {error}"));
+                    }
+                    break name;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("创建媒体失败: {e}")),
+            }
+        };
         self.prune_old_files();
         Ok(filename)
     }
@@ -1076,8 +1086,23 @@ impl MediaStore {
         }
     }
 
+    pub fn remove_safe(&self, name: &str) -> std::io::Result<()> {
+        Self::check_name(name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        match std::fs::remove_file(self.dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// 严格校验文件名防路径穿越，读取受管媒体文件字节。
     pub fn read_safe(&self, filename: &str) -> Result<Vec<u8>, String> {
+        Self::check_name(filename)?;
+        let path = self.dir.join(filename);
+        std::fs::read(&path).map_err(|e| format!("读取媒体失败: {e}"))
+    }
+
+    fn check_name(filename: &str) -> Result<(), String> {
         if filename.is_empty()
             || filename.len() > 80
             || filename.contains("..")
@@ -1089,8 +1114,7 @@ impl MediaStore {
         {
             return Err("非法媒体文件名".into());
         }
-        let path = self.dir.join(filename);
-        std::fs::read(&path).map_err(|e| format!("读取媒体失败: {e}"))
+        Ok(())
     }
 
     fn prune_old_files(&self) {

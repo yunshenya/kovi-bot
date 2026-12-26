@@ -305,6 +305,22 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
         }
     }
 
+    pub fn purge_space(&mut self, id: &SpaceId) {
+        self.spaces.remove(id);
+        self.memories.remove(id);
+        self.last_reflex_event_ms.remove(id);
+        self.grants.purge_space(id);
+        self.relationships.purge_space(id);
+        self.self_state
+            .notes
+            .retain(|n| n.space_id.as_ref() != Some(id));
+        self.trace.retain(|t| &t.space_id != id);
+        self.audit_log.retain(|t| &t.space_id != id);
+        self.procedural_cache.purge_space(id);
+        self.habit_trust.spaces.remove(id);
+        self.distillation.purge_space(id);
+    }
+
     pub fn register_space(&mut self, space: Space) {
         self.spaces
             .entry(space.id.clone())

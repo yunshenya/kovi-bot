@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 const FILES: [&str; 2] = ["jarvis-snapshot.json", "neural-suite.json"];
 const JOURNAL: &str = "jarvis-checkpoint.pending";
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| {
             io::Error::new(
@@ -46,7 +46,7 @@ pub(super) fn load(dir: &Path) -> io::Result<(Option<AgentSnapshot>, Option<Neur
     ))
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -54,7 +54,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn stage(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()

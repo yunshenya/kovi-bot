@@ -486,10 +486,14 @@ fn all_permissions(rid: &str) -> Value {
 }
 
 async fn correct(state: &JarvisAppState, rid: &str) {
+    let reply_id = state.inner.lock().await.room_messages[rid]
+        .back()
+        .map(|m| m.id.clone());
     let _ = api_owner_correction(
         State(state.clone()),
         headers(),
         Json(CorrectionRequest {
+            reply_id,
             room_id: Some(rid.into()),
             reason: Some("纠正这一句".into()),
         }),
@@ -1247,3 +1251,5 @@ async fn dismissed_or_budget_limited_images_do_not_follow_the_next_turn() {
 }
 
 mod ingress;
+
+mod erasure;

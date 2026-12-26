@@ -46,6 +46,8 @@ pub struct UrlWatchStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderItem {
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub id: String,
     pub title: String,
     pub due_at_ms: i64,
@@ -375,6 +377,7 @@ impl ReminderStore {
     pub fn add(&mut self, title: String, due_at_ms: i64, now_ms: i64) -> ReminderItem {
         self.next_seq += 1;
         let item = ReminderItem {
+            room_id: None,
             id: format!("rem-{}-{}", now_ms, self.next_seq),
             title,
             due_at_ms,

@@ -207,6 +207,10 @@ pub struct GrantLedger {
 }
 
 impl GrantLedger {
+    pub fn purge_space(&mut self, space: &SpaceId) {
+        self.grants.retain(|g| g.space_id.as_ref() != Some(space));
+    }
+
     pub fn issue(&mut self, grant: Grant) {
         self.grants.push(grant);
     }
@@ -455,6 +459,14 @@ pub struct RelationshipStore {
 }
 
 impl RelationshipStore {
+    pub fn purge_space(&mut self, space: &SpaceId) {
+        self.by_principal.retain(|_, r| {
+            let was_here = r.shared_spaces.contains(space);
+            r.shared_spaces.retain(|s| s != space);
+            !was_here || !r.shared_spaces.is_empty()
+        });
+    }
+
     pub fn get(&self, id: &PrincipalId) -> Option<&Relationship> {
         self.by_principal.get(id)
     }

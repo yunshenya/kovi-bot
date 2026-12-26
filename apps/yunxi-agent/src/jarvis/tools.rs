@@ -123,6 +123,8 @@ pub struct ToolCallRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolExecutionRecord {
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub id: String,
     pub at_ms: i64,
     pub tool: String,
@@ -187,6 +189,8 @@ impl NoteStore {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApprovalTicket {
+    #[serde(default)]
+    pub room_id: Option<String>,
     pub id: String,
     pub created_at_ms: i64,
     pub tool: String,
@@ -230,6 +234,7 @@ impl ApprovalStore {
     ) -> ApprovalTicket {
         let id = format!("apr-{now_ms}-{}", self.tickets.len() + 1);
         let ticket = ApprovalTicket {
+            room_id: None,
             id,
             created_at_ms: now_ms,
             tool,

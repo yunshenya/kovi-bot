@@ -77,6 +77,7 @@ use super::tools::{
 use super::ui::JARVIS_INDEX_HTML;
 
 mod checkpoint;
+mod erasure;
 mod ingress;
 mod training;
 mod turns;
@@ -329,6 +330,19 @@ impl JarvisInner {
     fn record_room_message(&mut self, mut rec: ChatRecord) {
         if rec.id.is_empty() {
             rec.id = self.inbox.next_id();
+        }
+        for att in &rec.attachments {
+            if let Some(name) = att
+                .media_url
+                .as_deref()
+                .and_then(|s| s.strip_prefix("/api/jarvis/media/"))
+            {
+                self.inbox
+                    .media
+                    .entry(rec.room_id.clone())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
         }
         let entry = self.room_messages.entry(rec.room_id.clone()).or_default();
         if entry.len() >= MAX_CHAT_HISTORY {
@@ -706,7 +720,7 @@ impl JarvisAppState {
         );
 
         let (shutdown_tx, _) = watch::channel(false);
-        Ok(Self {
+        let state = Self {
             inner: Arc::new(Mutex::new(inner)),
             auth_token: Arc::new(auth_token),
             llm_cfg: Arc::new(llm_cfg),
@@ -718,7 +732,9 @@ impl JarvisAppState {
             shutdown_tx,
             snapshot_write_failed: Arc::default(),
             ingress_order: Arc::default(),
-        })
+        };
+        state.recover_erasure()?;
+        Ok(state)
     }
 
     /// 执行单个云端工具调用（Layer 0 高后果硬门禁 + CaMeL 污点流拦截 + 低后果真实执行 + SSE 广播）。
@@ -781,6 +797,7 @@ impl JarvisAppState {
                 || fence.is_some_and(|turn| !turn.is_direct_message()))
         {
             let rec = ToolExecutionRecord {
+                room_id: Some(room_id.to_string()),
                 id: format!("tool-{now_ms}"),
                 at_ms: now_ms,
                 tool,
@@ -809,6 +826,9 @@ impl JarvisAppState {
                     guard
                         .approvals
                         .create(tool.clone(), call.args.clone(), reason.clone(), now_ms);
+                if let Some(row) = guard.approvals.tickets.last_mut() {
+                    row.room_id = Some(room_id.to_owned());
+                }
                 let _ = guard.approvals.save(&self.state_dir.join("approvals.json"));
                 t
             };
@@ -822,6 +842,7 @@ impl JarvisAppState {
                 at_ms: now_ms,
             });
             let rec = ToolExecutionRecord {
+                room_id: Some(room_id.to_string()),
                 id: format!("tool-{now_ms}"),
                 at_ms: now_ms,
                 tool,
@@ -862,6 +883,9 @@ impl JarvisAppState {
                                     reason,
                                     now_ms,
                                 );
+                                if let Some(row) = guard.approvals.tickets.last_mut() {
+                                    row.room_id = Some(room_id.to_owned());
+                                }
                                 let _ =
                                     guard.approvals.save(&self.state_dir.join("approvals.json"));
                                 t
@@ -895,6 +919,7 @@ impl JarvisAppState {
                 ),
             };
             let rec = ToolExecutionRecord {
+                room_id: Some(room_id.to_string()),
                 id: format!("tool-{now_ms}"),
                 at_ms: now_ms,
                 tool,
@@ -930,6 +955,9 @@ impl JarvisAppState {
                     let title = format!("[自主复查] {topic}");
                     let rem = {
                         let r = guard.reminders.add(title.clone(), due_ms, now_ms);
+                        if let Some(row) = guard.reminders.items.last_mut() {
+                            row.room_id = Some(room_id.to_owned());
+                        }
                         let _ = guard.reminders.save(&self.state_dir.join("reminders.json"));
                         r
                     };
@@ -966,6 +994,9 @@ impl JarvisAppState {
                 let due_at_ms = now_ms + in_seconds * 1_000;
                 let item = {
                     let item = guard.reminders.add(title.clone(), due_at_ms, now_ms);
+                    if let Some(row) = guard.reminders.items.last_mut() {
+                        row.room_id = Some(room_id.to_owned());
+                    }
                     let _ = guard.reminders.save(&self.state_dir.join("reminders.json"));
                     item
                 };
@@ -1390,6 +1421,7 @@ impl JarvisAppState {
         };
 
         let rec = ToolExecutionRecord {
+            room_id: Some(room_id.to_string()),
             id: format!("tool-{now_ms}-{}", started.elapsed().subsec_micros()),
             at_ms: now_ms,
             tool: tool.clone(),
@@ -1439,6 +1471,7 @@ impl JarvisAppState {
         if fence.is_some_and(|f| !f.current(&guard)) {
             // 外部查询/合成已经发出，不能宣称撤回。只记状态，不落盘媒体或广播迟到内容。
             guard.record_tool_exec(ToolExecutionRecord {
+                room_id: fence.map(|f| f.space.0.clone()),
                 id: format!("tool-{now_ms}"),
                 at_ms: now_ms,
                 tool: tool.into(),
@@ -3356,6 +3389,7 @@ impl JarvisAppState {
         };
         let Receipt {
             reply,
+            reply_id,
             reaction,
             voices: voice_bubbles,
             brain: last_brain,
@@ -3379,6 +3413,7 @@ impl JarvisAppState {
             "room_id": inbound.room_id,
             "reply": reply,
             "bubbles": bubbles,
+            "reply_id": reply_id,
             "voice_bubbles": voice_bubbles,
             "reaction": reaction,
             "stayed_silent": reply.is_none() && reaction.is_none() && voice_bubbles.is_empty(),
@@ -4834,7 +4869,7 @@ async fn api_room_observe_context(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{kind_str}-{now_ms}"));
-    let full_tag = format!("room:{room_id}:{tag_suffix}");
+    let full_tag = format!("room:{room_id}:{}", tag_suffix.replace(':', "_"));
     {
         let mut guard = state.inner.lock().await;
         let eval_now = now_ms + guard.sim_clock_offset_ms;
@@ -6542,37 +6577,11 @@ async fn api_purge_room_memory(
     if rid.is_empty() || rid == CONSOLE_SPACE_ID {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let (removed, removed_prospective, removed_schema, removed_tom, removed_inertia) = {
-        let mut guard = state.inner.lock().await;
-        guard.cancel_turn(rid);
-        let n = guard.neural_suite.hopfield.purge_room(rid);
-        let p = guard.neural_suite.prospective.purge_room(rid);
-        let r = guard.neural_suite.relational_schema.purge_room(rid);
-        let tom = guard.neural_suite.theory_of_mind.purge_room(rid);
-        let ine = guard.neural_suite.mood_inertia_acc.purge_room(rid);
-        guard.room_messages.remove(rid);
-        guard.rooms.remove(rid);
-        let space_id = SpaceId(rid.to_owned());
-        guard.last_preference_id.remove(&space_id);
-        guard.last_learning_episode.remove(&space_id);
-        guard.neural_suite.initiative.pending_outreach.remove(rid);
-        guard.agent.procedural_cache.purge_space(&space_id);
-        guard.agent.spaces.remove(&space_id);
-        guard.neural_suite.initiative.rooms.remove(rid);
-        guard.room_multimodal_affect.remove(rid);
-        guard.clear_pending_media(rid);
-        state.persist_for_api(&guard, now_epoch_ms())?;
-        (n, p, r, tom, ine)
-    };
-    Ok(Json(json!({
-        "ok": true,
-        "room_id": rid,
-        "purged_traces": removed,
-        "purged_prospective_slots": removed_prospective,
-        "purged_relational_schema": removed_schema,
-        "purged_tom_state": removed_tom,
-        "purged_mood_inertia": removed_inertia,
-    })))
+    let mut guard = state.inner.lock().await;
+    state.purge(&mut guard, rid).map(Json).map_err(|e| {
+        eprintln!("房间清理未完成: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 #[derive(Deserialize)]
@@ -6911,6 +6920,7 @@ async fn api_chat(
     Ok(Json(json!({
         "ok": true,
         "reply": receipt.reply,
+        "reply_id":receipt.reply_id,
         "traces": receipt.traces,
         "tool_calls": receipt.tools,
     })))
@@ -7035,6 +7045,7 @@ async fn api_train_jepa(
 
 #[derive(Deserialize)]
 struct CorrectionRequest {
+    reply_id: Option<String>,
     room_id: Option<String>,
     reason: Option<String>,
 }
@@ -7055,12 +7066,49 @@ async fn api_owner_correction(
         .map(SpaceId)
         .unwrap_or_else(|| guard.console_space.id.clone());
     let space_id_str = space_id.0.clone();
+    let matched = guard
+        .inbox
+        .feedback
+        .get(&space_id_str)
+        .filter(|target| Some(&target.id) == req.reply_id.as_ref())
+        .cloned();
+    let Some(target) = matched else {
+        // 无目标的一般反馈仍可要求本房少插话，不可推断哪一条回复需要负奖励。
+        let ttl = guard.agent.cfg.owner_correction_cooldown_ms;
+        guard
+            .agent
+            .habit_trust
+            .invalidate_immediately(Some(&space_id), reason, ttl, now_ms);
+        guard.agent.metrics.habit_invalidations += 1;
+        state.persist_for_api(&guard, now_ms)?;
+        return Ok(Json(
+            json!({"ok":true,"matched":false,"habit_invalidations":guard.agent.metrics.habit_invalidations}),
+        ));
+    };
+    guard.inbox.feedback.remove(&space_id_str);
+    let newer = guard
+        .agent
+        .distillation
+        .latest_by_space
+        .get(&space_id)
+        .copied()
+        .filter(|(id, _)| Some(*id) != target.sample);
+    if newer.is_some() {
+        guard.agent.distillation.latest_by_space.remove(&space_id);
+    }
     guard.agent.observe(PerceptionEvent::OwnerCorrection {
         space_id: Some(space_id.clone()),
         cue_tag: None,
         reason: reason.clone(),
         occurred_at_ms: now_ms,
     });
+    if let Some(other) = newer {
+        guard
+            .agent
+            .distillation
+            .latest_by_space
+            .insert(space_id.clone(), other);
+    }
     let allow_learning = guard.allows_text_training(&space_id_str);
     if allow_learning {
         // 主人纠正时同步微调 #15 社交情绪感知网并热更新到全局皮层（零提示词在线纠偏）
@@ -7139,11 +7187,13 @@ async fn api_owner_correction(
             );
         }
     }
-    guard.correct_preference(&space_id, reason, now_ms);
+    if let Some(id) = target.preference {
+        guard.correct_preference(&space_id, id, reason, now_ms);
+    }
     state.persist_for_api(&guard, now_ms)?;
     Ok(Json(json!({
         "ok": true,
-        "habit_invalidations": guard.agent.metrics.habit_invalidations,
+        "matched":true, "habit_invalidations": guard.agent.metrics.habit_invalidations,
     })))
 }
 

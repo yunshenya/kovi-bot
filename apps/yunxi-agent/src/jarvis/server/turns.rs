@@ -82,6 +82,7 @@ pub(super) struct Turn {
 #[derive(Default)]
 pub(super) struct Receipt {
     pub reply: Option<String>,
+    pub reply_id: Option<String>,
     pub reaction: Option<String>,
     pub brain: Option<BrainDecisionEntry>,
     pub extras: Vec<String>,
@@ -415,8 +416,23 @@ impl JarvisAppState {
         match &entry.outcome.accepted_external {
             ExternalAction::Say { text, .. } => {
                 receipt.reply = Some(text.clone());
+                let reply_id = guard.inbox.next_id();
+                receipt.reply_id = Some(reply_id.clone());
+                guard.inbox.feedback.insert(
+                    rid.clone(),
+                    ingress::FeedbackTarget {
+                        id: reply_id.clone(),
+                        preference: guard.last_preference_id.remove(&entry.space_id),
+                        sample: guard
+                            .agent
+                            .distillation
+                            .latest_by_space
+                            .get(&entry.space_id)
+                            .map(|p| p.0),
+                    },
+                );
                 guard.record_room_message(ChatRecord {
-                    id: String::new(),
+                    id: reply_id,
                     at_ms: entry.at_ms,
                     room_id: rid.clone(),
                     role: "yunxi".into(),

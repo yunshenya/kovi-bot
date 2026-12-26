@@ -237,14 +237,14 @@ impl<'a> MemoryRecallScope<'a> {
         match self {
             Self::Global => true,
             Self::OwnerConsole { room_id } => {
-                let prefix = format!("room:{room_id}:");
-                key_tag.starts_with(&prefix)
+                let scope = format!("room:{room_id}");
+                memory_isolation_scope(key_tag) == scope
                     || key_tag.starts_with("self:")
                     || !key_tag.starts_with("room:")
             }
             Self::RoomIsolated { room_id } => {
-                let prefix = format!("room:{room_id}:");
-                key_tag.starts_with(&prefix) || key_tag.starts_with("self:")
+                let scope = format!("room:{room_id}");
+                memory_isolation_scope(key_tag) == scope || key_tag.starts_with("self:")
             }
         }
     }
@@ -656,9 +656,10 @@ impl HopfieldMemoryNet {
 
     /// 清除指定房间的全部隔离记忆痕（用于账号注销或测试数据清理）。
     pub fn purge_room(&mut self, room_id: &str) -> usize {
-        let prefix = format!("room:{room_id}:");
+        let scope = format!("room:{room_id}");
         let before = self.traces.len();
-        self.traces.retain(|t| !t.key_tag.starts_with(&prefix));
+        self.traces
+            .retain(|t| memory_isolation_scope(&t.key_tag) != scope);
         before.saturating_sub(self.traces.len())
     }
 
