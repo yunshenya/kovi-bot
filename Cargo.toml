@@ -42,3 +42,10 @@ incremental = false
 [profile.test]
 debug = 1
 incremental = false
+
+# 回放和每个独立的服务夹具都训练小网络。仅加速测试用的数值运算，
+# 保留调试断言与整数溢出检查，release 产物单独验收。
+[profile.test.package.yunxi-runtime]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
