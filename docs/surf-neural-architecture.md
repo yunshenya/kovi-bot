@@ -34,22 +34,22 @@
 
 ### 1.1 哪些已经在运行
 
-下文 `S/` 指 [plugins/surf/src](../plugins/surf/src)，`H/` 指 [plugins/model/src](../plugins/model/src)。表中函数名用于定位，优先于会随版本漂移的行号。
+下文 `S/` 指 [plugins/surf/src](https://github.com/yunshenya/kovi-bot/tree/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src)，`H/` 指 [plugins/model/src](../plugins/model/src)。表中函数名用于定位，优先于会随版本漂移的行号。
 
 | 实际路径 | 已有职责 | 设计的插入位置 |
 |---|---|---|
-| [H/surf_entry.rs](../plugins/model/src/surf_entry.rs) 的 `on_group_message / on_private_message → dispatch → ingest` | 消息路由、同会话语音顺序、转写、引用和群信息查询 | 最早只取内存到达时钟，准入后才生成训练记录 |
-| [S/pg/session.rs](../plugins/surf/src/pg/session.rs) 的 `Session::handle` → [S/inbound.rs](../plugins/surf/src/inbound.rs) 的 `Host::handle_message` | 会话合法性、命令、暂停、入列、防抖、社交计数、唤醒 | 在各判断之前冻结它当时可见的特征，允许未唤醒样本出现 |
+| [H/surf_entry.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/surf_entry.rs) 的 `on_group_message / on_private_message → dispatch → ingest` | 消息路由、同会话语音顺序、转写、引用和群信息查询 | 最早只取内存到达时钟，准入后才生成训练记录 |
+| [S/pg/session.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pg/session.rs) 的 `Session::handle` → [S/inbound.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/inbound.rs) 的 `Host::handle_message` | 会话合法性、命令、暂停、入列、防抖、社交计数、唤醒 | 在各判断之前冻结它当时可见的特征，允许未唤醒样本出现 |
 | `choose_wake → trigger → schedule → pump → fire` | 分群、软抽签、硬直呼、延迟合批、冷却与额度复查 | 分开记录抽签、排队、合并、真正进入模型回合，不推定会发言 |
-| `H/surf_entry.rs::drive_chain` → [S/agent.rs](../plugins/surf/src/agent.rs) | `begin_run / prep_turn` 准备请求，锁外调用 `GatewayCompleter`，`absorb_completion` 消化结果 | 为同一轮的多个模型步骤和工具调用分配独立标识 |
-| [S/chat_turns.rs](../plugins/surf/src/chat_turns.rs) → [S/turn_policy.rs](../plugins/surf/src/turn_policy.rs) | 只用本轮实展消息和宿主来源决定发言方式与能力 | 对已允许的选择打分，禁止利用记忆或模型判断扩大权限 |
-| [S/tools.rs](../plugins/surf/src/tools.rs)、[S/outbound.rs](../plugins/surf/src/outbound.rs) → [H/surf_agent.rs](../plugins/model/src/surf_agent.rs) | 工具权限、等待恢复、发言节奏、图片限制、OneBot 发出与回执 | 分别观察请求、实际执行、最终可见结果和后续反馈 |
-| `H/surf_entry.rs::background_once` → [S/loops.rs](../plugins/surf/src/loops.rs)、[S/plan.rs](../plugins/surf/src/plan.rs) | 主动联系、计划执行、深记忆蒸馏与维护 | 按各自候选集做排序，分别评价时机、完成度和证据 |
+| `H/surf_entry.rs::drive_chain` → [S/agent.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/agent.rs) | `begin_run / prep_turn` 准备请求，锁外调用 `GatewayCompleter`，`absorb_completion` 消化结果 | 为同一轮的多个模型步骤和工具调用分配独立标识 |
+| [S/chat_turns.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/chat_turns.rs) → [S/turn_policy.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/turn_policy.rs) | 只用本轮实展消息和宿主来源决定发言方式与能力 | 对已允许的选择打分，禁止利用记忆或模型判断扩大权限 |
+| [S/tools.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/tools.rs)、[S/outbound.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/outbound.rs) → [H/surf_agent.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/surf_agent.rs) | 工具权限、等待恢复、发言节奏、图片限制、OneBot 发出与回执 | 分别观察请求、实际执行、最终可见结果和后续反馈 |
+| `H/surf_entry.rs::background_once` → [S/loops.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/loops.rs)、[S/plan.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/plan.rs) | 主动联系、计划执行、深记忆蒸馏与维护 | 按各自候选集做排序，分别评价时机、完成度和证据 |
 
 **三条容易误判的边界**
 
-1. `plugins/surf` 是当前 QQ 社交引擎。`yunxi-core` 仍为宿主提供图片限额等类型，并支撑历史接口和独立 CLI。[旧顾问接口](../crates/yunxi-core/src/neuro_advisor.rs)依赖旧回放和规划类型，没有接入现在的 Surf。可以借鉴“只取决策时特征”和“无建议时沿用原行为”，不把整个旧循环挂回来，也不删它。
-2. [本机嵌入服务](../tools/embed-service/service.py)已有 `/healthz`、`/v1/embed` 与可选 `/v1/rerank`。旧归档客户端位于 [H/yunxi/embedding.rs](../plugins/model/src/yunxi/embedding.rs)。Surf 目前的深记忆主要使用词面、重要性和新近度。服务文件存在不能证明线上正在调用，接入前须单独探测。
+1. `plugins/surf` 是当前 QQ 社交引擎。`yunxi-core` 仍为宿主提供图片限额等类型，并支撑历史接口和独立 CLI。[旧顾问接口](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/crates/yunxi-core/src/neuro_advisor.rs)依赖旧回放和规划类型，没有接入现在的 Surf。可以借鉴“只取决策时特征”和“无建议时沿用原行为”，不把整个旧循环挂回来，也不删它。
+2. [本机嵌入服务](../tools/embed-service/service.py)已有 `/healthz`、`/v1/embed` 与可选 `/v1/rerank`。旧归档客户端位于 [H/yunxi/embedding.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/yunxi/embedding.rs)。Surf 目前的深记忆主要使用词面、重要性和新近度。服务文件存在不能证明线上正在调用，接入前须单独探测。
 3. 语音已用识别和合成，深记忆已用大模型提取。保留这些能力。新的小模型集中解决何时调用、用哪些材料、是否适合采用、怎样度量效果。旧 `[model.intrinsic]` 的开关不作为新模型入口。
 
 ### 1.2 三种不同的“判断正确”
@@ -139,11 +139,11 @@ flowchart TB
 
 - **预测与模型**　指向用四分类，区分问芸汐、问其他成员、公开讨论、证据不足。意图用独立多标签头，区分询问、补充、纠正、结束、求助、分享。先用 @、引用归属、称呼命中、说话人切换和回复间隔做逻辑回归。获准后增加冻结中文向量和一层 64 维 MLP。
 - **数据与训练**　从真实入站按群规模、是否叫名、是否 @ 他人、是否被规则唤醒分层取样。只给标注员看当时已到的上下文。强指向规则可生成弱标签，保留“提到机器人却在问别人”等困难例。指向用交叉熵，意图逐项用二元交叉熵，未标项不算损失。
-- **验证与接入**　报告宏平均 F1、问她的召回、问别人却被认作问她的比例、弃权率。重点检查引用他人、同名和多方对话。接在 [S/wake_trigger.rs](../plugins/surf/src/wake_trigger.rs) 的 `AddressMatcher` 判据旁，只为普通候选提供特征。明确直呼仍归原规则。
+- **验证与接入**　报告宏平均 F1、问她的召回、问别人却被认作问她的比例、弃权率。重点检查引用他人、同名和多方对话。接在 [S/wake_trigger.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/wake_trigger.rs) 的 `AddressMatcher` 判据旁，只为普通候选提供特征。明确直呼仍归原规则。
 
 #### T02 · 要不要等同一人把话说完 · P0
 
-- **预测与模型**　输出未来 0.5、1、2、4、8 秒的同人续发分布和他人抢先发言的竞争概率。基线为 [S/debounce.rs](../plugins/surf/src/debounce.rs) 的 `natural / observe` 与按形状分组的经验频率。训练离散时间风险网络，见第 4 节。
+- **预测与模型**　输出未来 0.5、1、2、4、8 秒的同人续发分布和他人抢先发言的竞争概率。基线为 [S/debounce.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/debounce.rs) 的 `natural / observe` 与按形状分组的经验频率。训练离散时间风险网络，见第 4 节。
 - **数据与训练**　每次可观察的消息到达产生一行，关联下一次真实到达。特征取同人间隔、换人、半句、裸图、表情、消息长度、批内位置、活动度。机器先插入、采集掉线或观察期未满时标明删失。对已知时间段最大化事件似然。
 - **验证与接入**　看分时 Brier 分数、合批完整度、提前截断和直接回应延时。在 `record_inbound → debounce::observe → schedule` 比较两个截止时间。首轮只影响可选的普通群消息，保护紧急上限和已排定时刻。
 
@@ -151,7 +151,7 @@ flowchart TB
 
 - **预测与模型**　区分“值得回应、可回可不回、宜沉默、上下文不足”。先用可解释线性分类，再比较带会话状态的 MLP。独立预测打断风险，不将问句概率当成发言概率。
 - **数据与训练**　覆盖小群和大群两条概率路径、未抽中和抽中但后续未发出的情况。用人工前缀判断做主监督，明确被提醒“不要插话”等作为单独风险任务。后验接话仅作辅助目标。按采样率加权，较高代价放在误打断上。
-- **验证与接入**　与现有 `trigger` 加 [S/reply_budget.rs](../plugins/surf/src/reply_budget.rs) 和 [S/pacing.rs](../plugins/surf/src/pacing.rs) 比较同等发言量下的误插与漏答。首个灰度只轻降概率分支，不改 `question / directAddress / followUp` 等独立分支。硬触发差异要求为零。
+- **验证与接入**　与现有 `trigger` 加 [S/reply_budget.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/reply_budget.rs) 和 [S/pacing.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pacing.rs) 比较同等发言量下的误插与漏答。首个灰度只轻降概率分支，不改 `question / directAddress / followUp` 等独立分支。硬触发差异要求为零。
 
 #### T04 · 模型回合已开始，继续等还是收尾 · P1
 
@@ -165,9 +165,9 @@ flowchart TB
 
 #### T05 · 互动节奏、情绪表达和关系变化 · P1
 
-- **预测与模型**　用同会话单向 GRU 加三个头预测后续定向接话、对方偏好的回复长度档、此时适合的表达语气。语气标签采用“平实、轻松、安慰、认真、无法确定”。每个头独立校准。对照为 [S/social_state.rs](../plugins/surf/src/social_state.rs) 的衰减计数。
+- **预测与模型**　用同会话单向 GRU 加三个头预测后续定向接话、对方偏好的回复长度档、此时适合的表达语气。语气标签采用“平实、轻松、安慰、认真、无法确定”。每个头独立校准。对照为 [S/social_state.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/social_state.rs) 的衰减计数。
 - **数据与训练**　`on_sent` 和 `on_inbound` 已把成功发出后 5 分钟内同人真实定向接话至多计一次。只用它监督续接。长度和语气来自同前缀不同回复的盲选、明确“说短点”等反馈。对各头缺失标签分别掩码。新会话仅用全局先验。
-- **验证与接入**　按新旧会话、群和私聊分别报校准、风格盲选胜率、重复表达率。接在 `soft_factor` 和 [S/persona_layers.rs](../plugins/surf/src/persona_layers.rs) 相关表达选择前，首次只作观察。沿用最多 24 位近期参与者、60 天有效期等原边界，学习缓存另取更短时限。不把跨群行为、围观或昵称用作关系证据。
+- **验证与接入**　按新旧会话、群和私聊分别报校准、风格盲选胜率、重复表达率。接在 `soft_factor` 和 [S/persona_layers.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/persona_layers.rs) 相关表达选择前，首次只作观察。沿用最多 24 位近期参与者、60 天有效期等原边界，学习缓存另取更短时限。不把跨群行为、围观或昵称用作关系证据。
 
 #### T06 · 短期上下文选哪些消息 · P1
 
@@ -179,11 +179,11 @@ flowchart TB
 
 - **预测与模型**　输出“值得留作事实、仅当作短期上下文、跳过、需核查”及 7 天内再被独立提到的概率。用内容类别、来源、不同证据次数、时间跨度和可选语义向量训练分类与复用两个头。对照现有记忆卡筛选与蒸馏器给出的重要度。
 - **数据与训练**　从获准的原始窗口与现有候选分别抽样，包含未提取片段。人工复核偏好、一次性安排、否定、引述和敏感内容。以新到的独立证据、明确纠正为延迟标签。机器人复述或同条消息反复蒸馏均不算再次确认。7 天不足的样本不当负例。
-- **验证与接入**　在 `inbound::note_inbox` 对应卡片入口、[H/surf_memory.rs](../plugins/model/src/surf_memory.rs) 的 `extract` 前后分开观察。考核每百条写入的无用率、关键事实漏记、应当短期保留的内容被长期保存率。初期只给复核列表排序，不能自动多存信息。
+- **验证与接入**　在 `inbound::note_inbox` 对应卡片入口、[H/surf_memory.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/surf_memory.rs) 的 `extract` 前后分开观察。考核每百条写入的无用率、关键事实漏记、应当短期保留的内容被长期保存率。初期只给复核列表排序，不能自动多存信息。
 
 #### T08 · 事实有无证据，是否重复或已被纠正 · P1
 
-- **预测与模型**　用 [S/deep_memory.rs](../plugins/surf/src/deep_memory.rs) 的 `validate / plan_fact` 建立基线。将合法新事实与同归属旧事实配对，冻结中文编码器，用距离、差值、实体一致性和时间间隔训练“重复、更新、冲突、无关”分类器。困难样本足够时再比较交叉编码器。
+- **预测与模型**　用 [S/deep_memory.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/deep_memory.rs) 的 `validate / plan_fact` 建立基线。将合法新事实与同归属旧事实配对，冻结中文编码器，用距离、差值、实体一致性和时间间隔训练“重复、更新、冲突、无关”分类器。困难样本足够时再比较交叉编码器。
 - **数据与训练**　人工标注同一人先后更改偏好、相似名称不同人、转述、计划变更、旧事实重述。构造只改否定词、日期、主体的对照样本，用独立真实例验收。原文命中只说明有出处，不能自动证明归属和结论正确。
 - **验证与接入**　`submit_memory → validate → apply_distill` 之间给已验证候选附加复核建议。看冲突召回、误合并率、无依据事实率。必须保留窗口内序号和原文引用、排除纯机器人自证、同域归属、事务提交和检查点推进。模型无权修改原事实或跳过校验。
 
@@ -197,7 +197,7 @@ flowchart TB
 
 - **预测与模型**　用 1、7、30 天的离散风险模型预测再次被需要的时间，输入为证据新近度、复用、用户确认、来源、记忆类别、冲突标记。基线为现有卡片衰减和折叠顺序。
 - **数据与训练**　以过去某次维护前的状态为起点，使用未来的独立提及和明确检索需求。模型主动注入后产生的自我重复另记，撤销、无观察和窗口结束分开处理。每个记忆在同一窗口只计一次。
-- **验证与接入**　对 [S/memory_fold.rs](../plugins/surf/src/memory_fold.rs) 和 `Session::start_memory_maintenance / finish_memory_maintenance` 做只读回放，比较固定预算下的有效召回和误压低率。模型只调整可见顺序。置顶、归档、法定或用户指定保留边界、删除、并发快照检查由原机制执行。没有足够长的获准观察期就不训练长窗口头。
+- **验证与接入**　对 [S/memory_fold.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/memory_fold.rs) 和 `Session::start_memory_maintenance / finish_memory_maintenance` 做只读回放，比较固定预算下的有效召回和误压低率。模型只调整可见顺序。置顶、归档、法定或用户指定保留边界、删除、并发快照检查由原机制执行。没有足够长的获准观察期就不训练长窗口头。
 
 #### T11 · 人物画像、群内表达卡和黑话 · P2
 
@@ -219,17 +219,17 @@ flowchart TB
 
 - **预测与模型**　对已有只读搜索结果做问题与片段重排，另用结构化分位数回归预测下一步响应耗时、输入和输出 token。基线为已有结果顺序及按请求类型统计的中位数。先使用 T09 的通用排序形式，搜索与记忆分开训练。
 - **数据与训练**　用脱敏、获准或公开测试题，对每个片段标支持、无关、矛盾。用真实用量及耗时分别训练中位数和 P95 分位数头，估算 token 单列，超时样本知道的是下界。不同服务商、模型版本、视觉请求、工具步数分层。
-- **验证与接入**　从 [S/search.rs](../plugins/surf/src/search.rs) 的合法结果、`agent::account_tool` 和 `GatewayCompleter::complete` 前后取值。比较受支持答案比例、来源遗漏、每个完成任务的成本、P95 覆盖率。只压缩可选片段，不改变 URL 检查、预算上限、真实扣费和工具返回的非指令属性。多模型路由必须先有同题配对评测与允许使用的端点清单，首版沿用现有端点。
+- **验证与接入**　从 [S/search.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/search.rs) 的合法结果、`agent::account_tool` 和 `GatewayCompleter::complete` 前后取值。比较受支持答案比例、来源遗漏、每个完成任务的成本、P95 覆盖率。只压缩可选片段，不改变 URL 检查、预算上限、真实扣费和工具返回的非指令属性。多模型路由必须先有同题配对评测与允许使用的端点清单，首版沿用现有端点。
 
 #### T14 · 语言生成、人格和表达风格 · P2
 
-- **预测与模型**　保留当前生成器和 [Surf 提示词](../plugins/surf/assets/presets/qq-chat-v2.txt)。先学“短答、展开、澄清、暂不回应”的偏好与用词风格，比较固定模板、有限风格选择和可选的 [LoRA 适配](https://arxiv.org/abs/2106.09685)。不假设在线提供商允许访问权重。
+- **预测与模型**　保留当前生成器和 [Surf 提示词](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/assets/presets/qq-chat-v2.txt)。先学“短答、展开、澄清、暂不回应”的偏好与用词风格，比较固定模板、有限风格选择和可选的 [LoRA 适配](https://arxiv.org/abs/2106.09685)。不假设在线提供商允许访问权重。
 - **数据与训练**　使用许可明确的对话、人工改写、成对盲选与拒答反例。保留群聊和私聊分组，剔除工具实参、身份信息和未经许可的他人原话。只在有可训练权重、许可和基线质量足够的独立底模上做监督微调，损失仅落在目标助手文本。工具协议单列回归，不能把工具结果训练成模型自己说的话。
 - **验证与接入**　离线对同一前缀盲比语言自然度、冗余、忠实性、群私聊区分、工具可用性和提示泄漏。评估候选使用相同的 `CompletionRequest` 形态，仅使用假工具。首版不新增常驻提示段，不复制线上请求到额外服务。真正启用适配模型须单独审批和端点回滚方案。
 
 #### T15 · 图片、表情与文字发送节奏 · P1
 
-- **预测与模型**　图像分支先预测是否需要看图，以消息种类、引用关系、已有描述和可用视觉能力做二分类。表情分支以 [S/sticker.rs](../plugins/surf/src/sticker.rs) 的 `rank_stickers` 为基线，用语境、标签、相似度、重复使用和“无表情”候选做排序。文字节奏按字数、气泡数和对话模式做分位数预测。三者各自评估。
+- **预测与模型**　图像分支先预测是否需要看图，以消息种类、引用关系、已有描述和可用视觉能力做二分类。表情分支以 [S/sticker.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/sticker.rs) 的 `rank_stickers` 为基线，用语境、标签、相似度、重复使用和“无表情”候选做排序。文字节奏按字数、气泡数和对话模式做分位数预测。三者各自评估。
 - **数据与训练**　用合成图或有权使用的素材标注“须看图才能答”、适配表情及无表情的偏好，避免直接收集用户图片。时机取盲评的可接受区间和明确嫌慢反馈。当前 `typing::delay_ms` 自己生成的延时仅是对照。多模态升级只在合法图片与文本配对足够时训练图文对比投影。
 - **验证与接入**　`H/surf_agent.rs` 的图片准备、`tools::maybe_auto_send_sticker / send_sticker`、`outbound::pace_text` 各取一个独立观察点。检查必要图遗漏率、无图乱答、表情误用率、同图重复率、首个气泡耗时。视觉开关、下载与尺寸限制、表情可发送性、群消息间隔和撤回回执不变。撤回更正、代发和提醒单列，不能将一次更正算成两次优质回复。
 
@@ -237,7 +237,7 @@ flowchart TB
 
 - **预测与模型**　语音条延续现有转写。电话保留能量 VAD、可用的整段语音复核、ASR 和 TTS。对软打断的短窗口用小型因果一维卷积网络，区分插话、附和、回声或噪声、证据不足。只试用能量、持续帧、播放状态等获准特征，文本预览另行许可。
 - **数据与训练**　先用脚本化双人对话和授权测试音频，逐段标人声起止、真实打断及播放进度。按说话人、会话和设备拆分，增加回声、弱网、噪声与重叠说话。使用类别加权交叉熵，逐帧损失按语段归一。默认不录存真实通话和声纹。
-- **验证与接入**　在 [H/qq_call/vad.rs](../plugins/model/src/qq_call/vad.rs)、[H/qq_call/session.rs](../plugins/model/src/qq_call/session.rs) 的 `classify_preview / BargeSignal` 和 `drive_call_turn` 旁验证。报每小时误打断、真实插话漏检、停播延时、首音延时和转写错误。硬打断、挂断、音频播放及回声保护照旧。生成过一句话不代表对方听完了它。
+- **验证与接入**　在 [H/qq_call/vad.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/qq_call/vad.rs)、[H/qq_call/session.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/qq_call/session.rs) 的 `classify_preview / BargeSignal` 和 `drive_call_turn` 旁验证。报每小时误打断、真实插话漏检、停播延时、首音延时和转写错误。硬打断、挂断、音频播放及回声保护照旧。生成过一句话不代表对方听完了它。
 
 <a id="initiative"></a>
 
@@ -247,13 +247,13 @@ flowchart TB
 
 - **预测与模型**　分开训练群内冷场接话风险和主人私聊可打扰性。前者为是否适合的分类头，后者为“现在联系、推迟、放弃”及候选话题排序。候选很少时优先用分组频率和带正则的逻辑回归。单一主人数据不足时维持规则。
 - **数据与训练**　群聊只用本群真实近期话题和允许的念头。私聊只用经现有过滤的材料、目标、待续和种子。对候选含“不发”做盲评。记录发起来源、退避、发送、用户先开口、明确回应或拒绝。30 分钟内明确接续作弱信号，24 小时主动负反馈另评，不把未回复解释成厌恶。
-- **验证与接入**　`pacing::poll_proactive` 的随机值同时决定下次间隔和本次抽签，禁止重抽。主人侧在 `loops::scan_purpose → purpose_engine::select_purpose` 内对过滤后的候选观察，`settle_purpose` 另记执行结果。用每百次主动的明确打扰、盲评有效主题、合格机会覆盖和发送总量对照。保持群内时段及频率上限。主人侧保留 [outreach](../plugins/surf/src/outreach.rs) 的 1、2 次未回应退避和 3 次静默，提醒与用户主动来信不在该策略内。
+- **验证与接入**　`pacing::poll_proactive` 的随机值同时决定下次间隔和本次抽签，禁止重抽。主人侧在 `loops::scan_purpose → purpose_engine::select_purpose` 内对过滤后的候选观察，`settle_purpose` 另记执行结果。用每百次主动的明确打扰、盲评有效主题、合格机会覆盖和发送总量对照。保持群内时段及频率上限。主人侧保留 [outreach](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/outreach.rs) 的 1、2 次未回应退避和 3 次静默，提醒与用户主动来信不在该策略内。
 
 #### T18 · 自查、任务安排、执行验证和经历 · P2
 
 - **预测与模型**　以类别、剩余时间、忙闲、所需能力、近期同类失败和资源估计为输入，用分类头预测超时和实际可完成性。对同一批合法可选活动学习偏好排序，保留“不排新事”。没有有效候选就不打分。
 - **数据与训练**　以计划 ID、运行 UUID 和尝试号关联 `mark_running`、动作回执、`settle_verify` 和中断恢复。普通任务用规定验证结果，自主活动用当前运行、指定工具、同作用域的确认成果。未开始、被抢占、工具不可用与判据失败分列，只有观察完整的结果进入监督损失。
-- **验证与接入**　`plan::next_task`、`note_activity` 和 `H/surf_entry.rs::finish_plan_turn` 旁记录。区分 `is_autonomous`，单看 `source=self` 不够。以同等预算的真实完成率、超时校准和中断重复执行率验证。用户任务、提醒、固定日程、工坊通知、续火花对象和命令验证保持原顺序及控制权。游戏 tick 沿用最多一次动作。模型分数不生成 [经历](../plugins/surf/src/experiences.rs)。
+- **验证与接入**　`plan::next_task`、`note_activity` 和 `H/surf_entry.rs::finish_plan_turn` 旁记录。区分 `is_autonomous`，单看 `source=self` 不够。以同等预算的真实完成率、超时校准和中断重复执行率验证。用户任务、提醒、固定日程、工坊通知、续火花对象和命令验证保持原顺序及控制权。游戏 tick 沿用最多一次动作。模型分数不生成 [经历](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/experiences.rs)。
 
 #### T19 · 回复质量与长期反馈 · P1
 
@@ -273,7 +273,7 @@ flowchart TB
 
 ### 4.1 区分入站、判断和反馈三个时间点
 
-现有 [接入层](../plugins/model/src/surf_entry.rs)可能先等语音转写、查引用和群信息，[防抖入口](../plugins/surf/src/inbound.rs)目前把 `received_at` 和 `now` 都传成处理时的 `now`。直接相减会把网络拥堵学成用户停顿。
+现有 [接入层](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/surf_entry.rs)可能先等语音转写、查引用和群信息，[防抖入口](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/inbound.rs)目前把 `received_at` 和 `now` 都传成处理时的 `now`。直接相减会把网络拥堵学成用户停顿。
 
 - `arrived_at` 是宿主收到事件的本地时间。只在内存随事件传递，未经允许不落盘。跨线程耗时用同进程单调时钟。
 - `cutoff_at` 是此处能实际执行判断的时点。每个预测点有自己的特征截止时刻。特征同时满足事件已到达、处理结果已可见。历史补读、转写完成时间和群信息回包都要有可见时间。
@@ -286,7 +286,7 @@ flowchart TB
 
 | 槽位 | 顺序固定的 8 个量 | 生成规则 |
 |---|---|---|
-| 01–08 消息 | 群聊标记、@自己、@他人、引用自己、叫名命中、文本字符数、半句提示、裸图标记 | 纯表情和其他媒体按已有形状分层评测。由当前已解析消息计算。半句用 [S/v2_wait.rs](../plugins/surf/src/v2_wait.rs) 的 `looks_like_unfinished` 在此刻重算 |
+| 01–08 消息 | 群聊标记、@自己、@他人、引用自己、叫名命中、文本字符数、半句提示、裸图标记 | 纯表情和其他媒体按已有形状分层评测。由当前已解析消息计算。半句用 [S/v2_wait.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/v2_wait.rs) 的 `looks_like_unfinished` 在此刻重算 |
 | 09–16 节奏 | 距上一条到达、距上次同人到达、距最近自己成功发言、上一条是否同人、近 10 秒条数、近 60 秒条数、近 60 秒说话人数、当前批次年龄 | 只在同域内计数，时间按毫秒，计数窗口明确不含当前条，批次年龄以本条前快照为准 |
 | 17–24 负担 | 当前批次此前条数、未读量、近一小时成功发言数、最近软插话间隔、群档位、发言负担、同人短期兴趣、同人往来强度 | 保留原值来源和切点。T02 用本条到来前的状态，T03 可用 `on_inbound` 之后的状态，禁止共用错误时间点的向量 |
 | 25–32 环境 | 本地小时正弦、本地小时余弦、周末、预处理耗时、当前会话忙、已有待醒、待醒剩余时长、当前说话人近期短答占比 | 忙、待醒和时限可能带有旧策略信息。分别训练含这些量与去掉它们的版本，若只学会复制旧策略则舍弃 |
@@ -320,7 +320,7 @@ flowchart TB
 | 上文被截断，只看到“行吧” | 证据不足 | 弃权，不能强行标为沉默负例 |
 
 - **小群路径**　`Host::trigger` 先合入 `reply_budget::factor` 与 `social_state::soft_factor`，再执行 `interject_blocked`。`evaluate_wake_trigger_v2` 中靠前的规则可能已经命中，只有走到概率分支才发生一次抽签。
-- **大群路径**　普通触发器、大群可用的跟话和直呼补充判断之后，还有单独的低频概率分支。当前上界为 0.02。普通群和大群各有间隔限制，当前每群未点名概率插话上限均为滑动一小时 1 次，见 [S/constants.rs](../plugins/surf/src/constants.rs)。零概率不可复活。
+- **大群路径**　普通触发器、大群可用的跟话和直呼补充判断之后，还有单独的低频概率分支。当前上界为 0.02。普通群和大群各有间隔限制，当前每群未点名概率插话上限均为滑动一小时 1 次，见 [S/constants.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/constants.rs)。零概率不可复活。
 - **影子比较**　记录是否到达抽签、当时有效概率、该次抽签结果、后续实际命中原因与 `fire` 结果。预测在抽签时已就绪才复用同一个随机数比较阈值，另存两次比较的命中位和策略版本，不增加随机调用、不落随机值或种子。纯异步预测到达较晚时只比较概率和期望频数，不得声称精确复现了该次抽签。小群概率未命中后还可能进入跟话路径，离线要继续执行剩余判断，不能直接标成不会唤醒。
 - **首次有限控制**　只在既有的随机资格内使用 `p候选 = p原 × (1 − 0.2 × r)`。`r` 为已校准且通过置信度检查的“不宜插话”风险，范围 0 到 1。0.2 是待验证的最大相对降幅。例如原概率 0.02，风险 0.75，候选为 0.017。单次概率阈值只会降低或保持。小群抽中后原本可能被 `closureCooldown` 拦下，抽不中却可能继续走 `followUp`，所以总唤醒量未必下降。首次排除收尾跟话窗口，影子仅在局部副本检查跟话资格，不写真实 `followUpAt`。证据不足沿用原值。分别报告实际 `fire`、发言量、漏答和合格机会覆盖。
 
@@ -342,7 +342,7 @@ sequenceDiagram
     F->>F: 续发标签已知，合适性待盲评
 ```
 
-图中假设首条的判断时间与到达时间均为 0，T02 才以 1.3 秒同人先发结算。实际标签使用第二条到达与第一条判断时刻之差。T01/T03 只看各自截止前的数据，不能借第二条为第一条补齐意图。若群聊两条合成一轮，仍遵守 [群聊普通回合一条出站上限](../plugins/surf/src/token_guard.rs)。另一个私聊若允许发出两个气泡，T19 只评价一次完整可见回答，T20 可有两次独立投递记录。若原规则始终没唤醒，T02 依然有标签，但没有“如果回答用户是否满意”的事实。
+图中假设首条的判断时间与到达时间均为 0，T02 才以 1.3 秒同人先发结算。实际标签使用第二条到达与第一条判断时刻之差。T01/T03 只看各自截止前的数据，不能借第二条为第一条补齐意图。若群聊两条合成一轮，仍遵守 [群聊普通回合一条出站上限](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/token_guard.rs)。另一个私聊若允许发出两个气泡，T19 只评价一次完整可见回答，T20 可有两次独立投递记录。若原规则始终没唤醒，T02 依然有标签，但没有“如果回答用户是否满意”的事实。
 
 <a id="data"></a>
 
@@ -350,18 +350,18 @@ sequenceDiagram
 
 ### 5.1 盘点现有数据，先确认缺口
 
-表结构依据 [Surf 迁移目录](../plugins/surf/migrations)，字段语义再对照实际写入函数。上线前需另做经过授权的数量和缺失率盘点。当前方案不假设旧表仍存在、所有服务在线或某个群已经允许训练。
+表结构依据 [Surf 迁移目录](https://github.com/yunshenya/kovi-bot/tree/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/migrations)，字段语义再对照实际写入函数。上线前需另做经过授权的数量和缺失率盘点。当前方案不假设旧表仍存在、所有服务在线或某个群已经允许训练。
 
 | 现有材料 | 可利用的部分 | 限制与补采 |
 |---|---|---|
-| `surf_conversations.runtime`、[S/social.rs](../plugins/surf/src/social.rs) | 当前状态、时间、序号、同人关系、是否历史补读、媒体标记 | 覆盖式快照。常规入列的近期和未读上限为 100 和 30，导出上限另为 200 和 100，文本有截断。混有会话令牌等内容，禁止整行导出。须新增决策前事件 |
-| `agent::record_turn` 的 `modelTurns` | 工具名称、模型完成原因的有限统计 | 最近 40 条，含原文。[会话保存](../plugins/surf/src/pg/session.rs)的 `save_conversation` 会把完整状态写入 `runtime`，成功刷库后该字段可持久化。`session_id` 由会话 key 派生，多轮复用，不能当轮次主键。模型产出与用户看到的内容不同 |
-| `surf_audit_events` 的 `tool-calls / sends / gate-events` | 工具与投递故障分布，部分停止原因 | 缺可靠的完整关联键。不得按时间最近强行拼接。参数、错误正文、详情均不进入训练行。现有 [stream 约束](../plugins/surf/migrations/20261103000003_surf_audit_sends.sql)不能接收任意学习事件 |
+| `surf_conversations.runtime`、[S/social.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/social.rs) | 当前状态、时间、序号、同人关系、是否历史补读、媒体标记 | 覆盖式快照。常规入列的近期和未读上限为 100 和 30，导出上限另为 200 和 100，文本有截断。混有会话令牌等内容，禁止整行导出。须新增决策前事件 |
+| `agent::record_turn` 的 `modelTurns` | 工具名称、模型完成原因的有限统计 | 最近 40 条，含原文。[会话保存](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pg/session.rs)的 `save_conversation` 会把完整状态写入 `runtime`，成功刷库后该字段可持久化。`session_id` 由会话 key 派生，多轮复用，不能当轮次主键。模型产出与用户看到的内容不同 |
+| `surf_audit_events` 的 `tool-calls / sends / gate-events` | 工具与投递故障分布，部分停止原因 | 缺可靠的完整关联键。不得按时间最近强行拼接。参数、错误正文、详情均不进入训练行。现有 [stream 约束](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/migrations/20261103000003_surf_audit_sends.sql)不能接收任意学习事件 |
 | `surf_token_ledger / surf_token_daily` | 真实与估算用量、时间和成本基线 | 日汇总不能反推每个动作收益，估算值不充当提供商实报。须新增请求级关联 |
 | `surf_memory_facts / surf_style_cards / surf_distill_checkpoints` | 同域证据、新近度、事实与表达卡、处理水位 | 当前值可能含后来强化。必须保存决策时版本或当时提取的有限特征，不能用今天的 `mentions` 给过去打分 |
-| `surf_memory_files / surf_memory_records` 及档案 | 经许可的叙事性记忆、维护前后候选 | 平台 `scope` 不能唯一标出聊天会话。先按 [conversation_scope](../plugins/surf/src/memory_card.rs) 和来源过滤。默认不训练共享或来源不明的内容 |
+| `surf_memory_files / surf_memory_records` 及档案 | 经许可的叙事性记忆、维护前后候选 | 平台 `scope` 不能唯一标出聊天会话。先按 [conversation_scope](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/memory_card.rs) 和来源过滤。默认不训练共享或来源不明的内容 |
 | `surf_purpose_state / surf_plans`、活动回执 | 可用素材、当前任务状态、执行核验和有限经历 | 前者是角色级状态，后者是可更新记录。取同域过滤后的候选和当次运行事件。经历只保留类别与时间，不补查工具正文 |
-| [历史导出](../plugins/model/src/admin/corpus_api.rs) 与 [人格管线](../scripts/persona-pipeline.sh) | 参考上下文去重、离线教师示范、LoRA 和盲评组织方式 | `/api/corpus/export` 读取历史 `yunxi_dialogue_samples` 的 `core_turn` 样本。Surf 没有持续写入。旧挖掘器识别旧前缀，教师依赖历史人格并会产生外部请求费用。不能直接接作新训练集 |
+| [历史导出](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/admin/corpus_api.rs) 与 [人格管线](../scripts/persona-pipeline.sh) | 参考上下文去重、离线教师示范、LoRA 和盲评组织方式 | `/api/corpus/export` 读取历史 `yunxi_dialogue_samples` 的 `core_turn` 样本。Surf 没有持续写入。旧挖掘器识别旧前缀，教师依赖历史人格并会产生外部请求费用。不能直接接作新训练集 |
 | 合成轨迹、现有 Rust 固定用例、授权测试对话 | 无需先采真人数据即可验证消息顺序、错误分支、权限和特征重算 | 测试夹具只验证机制。合成分数不能代替真实群聊效果，冻结回归集不得拿来训练 |
 
 **缺少的关键数据**是每次选择前有哪些候选、哪些根本不允许、实际选了什么、随后发生了什么。`qq_report_feedback` 由模型调用，不能视为用户主动点赞。`importance`、`confidence`、`mentions`、主动状态里的“已生成”也都不是满意度。

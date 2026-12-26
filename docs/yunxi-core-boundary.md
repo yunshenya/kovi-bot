@@ -3,7 +3,7 @@
 > **状态：** 设计快照 · 2026-09-15 写、2026-09-20 复核 · 保存旧版认知循环的迁移决策
 >
 > QQ 当前只运行 [Surf](surf-rollout.md)。下文的旧适配器和部分模块已经移除。
-> 执行器和 CLI 仍使用的事件预期类型见 [executive/expectation.rs](../crates/yunxi-core/src/executive/expectation.rs)。
+> 执行器和 CLI 仍使用的事件预期类型见 [executive/expectation.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/crates/yunxi-core/src/executive/expectation.rs)。
 
 **与其它文档的关系：**
 

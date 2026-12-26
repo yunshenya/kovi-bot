@@ -29,7 +29,7 @@
 
 ### 1.1 现有主链与耦合点
 
-下文 `H/` 指 [plugins/model/src](../plugins/model/src)，`S/` 指 [plugins/surf/src](../plugins/surf/src)。以入口与调用者为准。旧[个人贾维斯路线图](jarvis-roadmap.md)保留长期愿景，涉及旧引擎的接入假设需要重新核对。
+下文 `H/` 指 [plugins/model/src](../plugins/model/src)，`S/` 指 [plugins/surf/src](https://github.com/yunshenya/kovi-bot/tree/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src)。以入口与调用者为准。旧[个人贾维斯路线图](jarvis-roadmap.md)保留长期愿景，涉及旧引擎的接入假设需要重新核对。
 
 ```mermaid
 flowchart TD
@@ -50,13 +50,13 @@ flowchart TD
 | 现有位置 | 已有机制 | 拆分时的关键问题 |
 |---|---|---|
 | [主入口](../src/main.rs)与 [H/lib.rs](../plugins/model/src/lib.rs) | 配好端点时先等 OneBot，再启动插件、安装提供器、初始化数据库、名单、消息入口和后台 | QQ 不可用会影响整套服务的启动。独立进程必须有自己的启动、配置、健康检查和停止流程 |
-| [H/surf_entry.rs](../plugins/model/src/surf_entry.rs) 的 `dispatch → ingest_in_order → ingest` | 同会话语音顺序、转写、引用与成员信息、主人识别 | 保留协议细节与原始到达顺序。查不到引用归属要能表达未知 |
-| [S/runtime.rs](../plugins/surf/src/runtime.rs) 的 `InboundMessage`、[S/inbound.rs](../plugins/surf/src/inbound.rs) | 群与私聊数字键、OneBot 消息段、入列、唤醒、冷却和预算 | [Surf](../plugins/surf/Cargo.toml) 已无 Kovi 直接依赖，数据和行为仍有 QQ 语义。通用任务不能再伪装成私聊 |
-| `session_slot / DriveSlot / drive_chain` 与 [S/agent.rs](../plugins/surf/src/agent.rs) | 会话占用、准备、锁外补全与部分查询、回锁恢复、过期检查 | 锁与等待通知只在单进程内有效。工具执行及后台旁路要逐个核查，不能仅把模型请求改成远程调用 |
-| [S/turn_policy.rs](../plugins/surf/src/turn_policy.rs)、[S/tools.rs](../plugins/surf/src/tools.rs) | 本轮展示的消息决定发言方式，工具受角色、来源和模式约束，发布识别本轮最新主人私聊 | 已有规则是迁移基线。其他渠道绑定了同一个人，也不能自然继承 QQ 发布授权 |
-| [S/qq_port.rs](../plugins/surf/src/qq_port.rs) 与 [H/surf_agent.rs](../plugins/model/src/surf_agent.rs) | 查询、发送、撤回、语音、拨号、空间，与模型网关同在宿主接线 | 不同操作的成功凭据不同。消息号、撤回结果、空间动态 ID 分开表示 |
-| [S/pg/session.rs](../plugins/surf/src/pg/session.rs) 与 [S/pg/plan.rs](../plugins/surf/src/pg/plan.rs) | 会话快照、计划、唤醒、记忆维护、台账和角色状态 | `Session::open` 会迁移和恢复，可能写入。会话快照整份更新，计划批量写回。不能用两个实例同时打开生产库做对照 |
-| `spawn_background / background_once`、[S/loops.rs](../plugins/surf/src/loops.rs) 与 [S/plan.rs](../plugins/surf/src/plan.rs) | 后台一轮完成再等约 60 秒。群主动、主人动机、提醒、自查、任务各有筛选和结算 | 保留已有语义。将定时与恢复交给独立调度器，让聊天只成为触发源之一 |
+| [H/surf_entry.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/surf_entry.rs) 的 `dispatch → ingest_in_order → ingest` | 同会话语音顺序、转写、引用与成员信息、主人识别 | 保留协议细节与原始到达顺序。查不到引用归属要能表达未知 |
+| [S/runtime.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/runtime.rs) 的 `InboundMessage`、[S/inbound.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/inbound.rs) | 群与私聊数字键、OneBot 消息段、入列、唤醒、冷却和预算 | [Surf](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/Cargo.toml) 已无 Kovi 直接依赖，数据和行为仍有 QQ 语义。通用任务不能再伪装成私聊 |
+| `session_slot / DriveSlot / drive_chain` 与 [S/agent.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/agent.rs) | 会话占用、准备、锁外补全与部分查询、回锁恢复、过期检查 | 锁与等待通知只在单进程内有效。工具执行及后台旁路要逐个核查，不能仅把模型请求改成远程调用 |
+| [S/turn_policy.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/turn_policy.rs)、[S/tools.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/tools.rs) | 本轮展示的消息决定发言方式，工具受角色、来源和模式约束，发布识别本轮最新主人私聊 | 已有规则是迁移基线。其他渠道绑定了同一个人，也不能自然继承 QQ 发布授权 |
+| [S/qq_port.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/qq_port.rs) 与 [H/surf_agent.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/surf_agent.rs) | 查询、发送、撤回、语音、拨号、空间，与模型网关同在宿主接线 | 不同操作的成功凭据不同。消息号、撤回结果、空间动态 ID 分开表示 |
+| [S/pg/session.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pg/session.rs) 与 [S/pg/plan.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pg/plan.rs) | 会话快照、计划、唤醒、记忆维护、台账和角色状态 | `Session::open` 会迁移和恢复，可能写入。会话快照整份更新，计划批量写回。不能用两个实例同时打开生产库做对照 |
+| `spawn_background / background_once`、[S/loops.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/loops.rs) 与 [S/plan.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/plan.rs) | 后台一轮完成再等约 60 秒。群主动、主人动机、提醒、自查、任务各有筛选和结算 | 保留已有语义。将定时与恢复交给独立调度器，让聊天只成为触发源之一 |
 
 ### 1.2 现有资产的去向
 
@@ -64,8 +64,8 @@ flowchart TD
 |---|---|
 | `plugins/surf` | 先完整保留为 QQ 互动策略。逐步提取时钟、目标、回合机制与记忆接口。群聊节奏、表情、戳一戳、引用和 QQ 礼仪留在专用层 |
 | `plugins/model` | 过渡期同时充当旧宿主与 QQ 网关。按能力搬出通用模型、工具与调度。最终只保留 Kovi 接线、渠道适配和确实依赖它的功能 |
-| [yunxi-core](../crates/yunxi-core/src) | 保留现有消费者与历史功能。复用类型要逐项核实语义和依赖。旧 [TurnDecisionAdvisor](../crates/yunxi-core/src/neuro_advisor.rs) 依赖另一套规划与回放对象，暂不接回主路径 |
-| [yunxi-cli](../apps/yunxi-cli/src) | 仍是使用旧 `CoreHost` 和模拟环境的独立入口。新建面向常驻程序的本地控制客户端，避免产生第二个持有真实记忆的实例 |
+| [yunxi-core](https://github.com/yunshenya/kovi-bot/tree/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/crates/yunxi-core/src) | 保留现有消费者与历史功能。复用类型要逐项核实语义和依赖。旧 [TurnDecisionAdvisor](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/crates/yunxi-core/src/neuro_advisor.rs) 依赖另一套规划与回放对象，暂不接回主路径 |
+| [yunxi-cli](https://github.com/yunshenya/kovi-bot/tree/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/apps/yunxi-cli/src) | 仍是使用旧 `CoreHost` 和模拟环境的独立入口。新建面向常驻程序的本地控制客户端，避免产生第二个持有真实记忆的实例 |
 | [上一份神经网络设计](surf-neural-architecture.md) | 沿用 T01–T20 的定义、实验和失效处理。本文指定独立进程里的所有者，并增加四项长期目标实验 |
 
 **优先顺序**　先明确谁持有状态、谁有权执行、谁提供证据。再把进程分开。最后按实验结果把适合学习的判断交给模型。换一个更强的模型可以提高候选方案质量，仍需要程序在两次推理之间保存承诺。
@@ -148,7 +148,7 @@ flowchart TB
 | 路由 | `endpoint_id + account_ref + recipient_ref + route_version` | 确定外发目的地、可用性、可显示内容与回执等级 |
 | 执行权 | `grant_id + policy_epoch` | 限具体发起者、用途、操作、对象、时间、次数、外发范围和费用 |
 
-把 `group:<id>`、`private:<id>` 放在 QQ 映射表中，补齐原接入账号和角色后生成不透明内部 ID。缺少账号归属的旧数据先隔离。旧 [direct 键](../plugins/model/src/yunxi/qq.rs)与 Surf 私聊键分别登记。沿用 [主与管的区分](../plugins/surf/src/admin_identity.rs)。跨渠道绑定通过双方已认证会话展示短期一次性配对请求、用户确认用途和范围、服务端登记版本完成。换设备须重新证明持有。撤销立即使旧路由、未发授权与派生缓存失效。
+把 `group:<id>`、`private:<id>` 放在 QQ 映射表中，补齐原接入账号和角色后生成不透明内部 ID。缺少账号归属的旧数据先隔离。旧 [direct 键](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/yunxi/qq.rs)与 Surf 私聊键分别登记。沿用 [主与管的区分](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/admin_identity.rs)。跨渠道绑定通过双方已认证会话展示短期一次性配对请求、用户确认用途和范围、服务端登记版本完成。换设备须重新证明持有。撤销立即使旧路由、未发授权与派生缓存失效。
 
 同一人不代表同一受众。主人在桌面说“继续昨天的报告”，只有已共享的目标摘要和明确选中的产物能跨端读取。私聊原文、群友内容和其他项目记忆默认留在原域。确认跨端展示时也要检查锁屏、公共屏幕与可见人群。
 
@@ -180,7 +180,7 @@ flowchart TB
 | 程序性记忆 | 审核过的技能、适用环境、前置条件、失败模式、回退版本 | 禁用后立即退出候选，失效的依赖触发复验 |
 | 短期互动状态 | 忙闲、刚被打断、话题残留、近期主动次数和用户明确情绪表达 | 按会话衰减或重置。推断的亲密度不能变成权限或联系理由 |
 
-继承 [深记忆校验](../plugins/surf/src/deep_memory.rs)和 [PG 证据存储](../plugins/surf/src/pg/memory_deep.rs)的引用检查与事务推进。仍在候选域内先检索再重排。世界状态只引用必要事实，避免复制整份聊天。重置会话、撤回一项偏好、解绑设备、删除历史和退出训练是五种不同请求，分别显示影响对象与完成凭据。
+继承 [深记忆校验](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/deep_memory.rs)和 [PG 证据存储](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pg/memory_deep.rs)的引用检查与事务推进。仍在候选域内先检索再重排。世界状态只引用必要事实，避免复制整份聊天。重置会话、撤回一项偏好、解绑设备、删除历史和退出训练是五种不同请求，分别显示影响对象与完成凭据。
 
 <a id="agency"></a>
 
@@ -188,7 +188,7 @@ flowchart TB
 
 ### 4.1 动机先生成候选，承诺再进入计划
 
-现有 [群聊主动机制](../plugins/surf/src/pacing.rs)、[主人动机](../plugins/surf/src/purpose_engine.rs)、[未回应退避](../plugins/surf/src/outreach.rs)和[自我调度](self-scheduling.md)解决了部分主动性。`scan_purpose` 的主人私聊前提、`seed_checkins` 的固定时段，以及 `wake_prompt` 要求模型查看计划并选事做，都适合作为第一批拆分对象。
+现有 [群聊主动机制](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pacing.rs)、[主人动机](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/purpose_engine.rs)、[未回应退避](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/outreach.rs)和[自我调度](self-scheduling.md)解决了部分主动性。`scan_purpose` 的主人私聊前提、`seed_checkins` 的固定时段，以及 `wake_prompt` 要求模型查看计划并选事做，都适合作为第一批拆分对象。
 
 | 候选来源 | 触发与所需证据 | 可以自行推进到哪里 |
 |---|---|---|
@@ -292,7 +292,7 @@ stateDiagram-v2
 | 你突然来问别的事 | 抢占探索、保存样例摘要和下一步。恢复前检查时效与预算 | 继续、缩小范围或者等有新证据再研究 |
 | 未见样本验收通过 | 记录适用范围与复测时间。没有对外任务就不新增提醒 | 将方法整理成候选技能，或只保留一条可检索的经验 |
 
-建议将优先级、兴趣与能力信心分开存。兴趣来自允许的主题、重复出现的未解问题和用户明确反馈，随闲置衰减。能力信心只由对应版本的独立试验更新。对长期没有进展的题目延长冷却，主动失败不产生无限的新研究任务。已有 [自查逻辑](../plugins/surf/src/plan.rs) 仍只允许规定的一次性探索或游戏。扩展到上述练习时须新增独立的合成工作区和执行范围。
+建议将优先级、兴趣与能力信心分开存。兴趣来自允许的主题、重复出现的未解问题和用户明确反馈，随闲置衰减。能力信心只由对应版本的独立试验更新。对长期没有进展的题目延长冷却，主动失败不产生无限的新研究任务。已有 [自查逻辑](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/plan.rs) 仍只允许规定的一次性探索或游戏。扩展到上述练习时须新增独立的合成工作区和执行范围。
 
 <a id="skills"></a>
 
@@ -355,7 +355,7 @@ flowchart LR
 5. **分级固化。** 对只引用已批准原语、效果不扩大、通过校验的组合，可在预授范围内存成个人配方，每次仍走实时授权。新可执行代码先只在隔离环境里使用。需要常驻加载、联网或新增授权时，提交候选版本、来源、差异、测试、依赖、失效条件与回退版本，由可信维护入口批准。
 6. **证明真的学会。** 间隔一段时间，在不同输入、不同顺序或更新的接口版本上复测。比较独立完成率、首次成功耗时和错误分类。退化就隔离该版本及依赖它的组合，已完成的真实动作不倒放。
 
-**对现有工坊的具体判断。** [S/workshop_chat.rs](../plugins/surf/src/workshop_chat.rs) 通过 [workshopd](../workshop/workshopd.py) 调用[编码代理](../workshop/agent.py)。`agent_run` 的 `plan` 模式给出只读提示和运行上限，不能由此证明写入与命令执行已被隔离。`workshop_watch_once` 报告工作结束，任务是否通过仍需验收。[历史沙箱构想](self-improvement-sandbox.md)可作参考。首次自主研习不接 `computer_run`、任意验证命令、[工坊发布脚本](../scripts/workshop/chat-deploy.sh)或生产仓库。改进自身程序时只交付隔离补丁和评测报告。
+**对现有工坊的具体判断。** [S/workshop_chat.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/workshop_chat.rs) 通过 [workshopd](../workshop/workshopd.py) 调用[编码代理](../workshop/agent.py)。`agent_run` 的 `plan` 模式给出只读提示和运行上限，不能由此证明写入与命令执行已被隔离。`workshop_watch_once` 报告工作结束，任务是否通过仍需验收。[历史沙箱构想](self-improvement-sandbox.md)可作参考。首次自主研习不接 `computer_run`、任意验证命令、[工坊发布脚本](../scripts/workshop/chat-deploy.sh)或生产仓库。改进自身程序时只交付隔离补丁和评测报告。
 
 <a id="scenarios"></a>
 
@@ -495,7 +495,7 @@ flowchart LR
 | 明确纠错、拒绝、偏好修改 | 更新指定偏好、生成反例、复核错误策略 | 将一个作用域的习惯默认扩展到所有场合 |
 | 既有规则、大模型建议和自动评分 | 生成困难样例、筛选复核项、形成低权重辅助监督 | 唯一测试真值或权限证据 |
 
-原 [experiences.rs](../plugins/surf/src/experiences.rs) 只保留同会话最近 14 天、至多 24 项的类别和时间。它能说明发生过一次活动，无法重建当时全部候选或训练长期规划器。旧 `surf_audit_events`、账本、聊天快照同样缺少完整的未选择项。新字段从获准观察起积累，不能倒推补齐。
+原 [experiences.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/experiences.rs) 只保留同会话最近 14 天、至多 24 项的类别和时间。它能说明发生过一次活动，无法重建当时全部候选或训练长期规划器。旧 `surf_audit_events`、账本、聊天快照同样缺少完整的未选择项。新字段从获准观察起积累，不能倒推补齐。
 
 ### 8.2 首轮从哪两个方向并行验证
 
@@ -563,7 +563,7 @@ sequenceDiagram
 
 **动作身份。** “同一报告的首次提醒”有一个跨渠道的业务键，和工具名、路线版本及模型版本无关。程序移动到新路线时，在同一业务键下替换尚未派发或已证明确实未生效的动作。新动作重新检查目的地与参数，不能继承原动作的一次性批准。一次动作的受控重试保留动作 ID，另发尝试 ID。分段发言每段有子键，前段成功后不能因后段失败而全量重发。
 
-**回执强度。** 未派发、已登记、已提交、平台接受、设备已展示、本人已确认、明确未生效、结果未知是不同事实。按能力声明支持的等级记录。只有存在相应凭据才提升结论。[H/host/transport.rs](../plugins/model/src/host/transport.rs) 的 `is_indeterminate()` 在 `transport_result` 中会进入 `Failed` 的描述文本。新接口须在折叠前捕获结构化未知。旧 `Failed` 无法还原时保守处理。撤回有独立结果，拨号受理不代表接通，接通不代表听完。
+**回执强度。** 未派发、已登记、已提交、平台接受、设备已展示、本人已确认、明确未生效、结果未知是不同事实。按能力声明支持的等级记录。只有存在相应凭据才提升结论。[H/host/transport.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/host/transport.rs) 的 `is_indeterminate()` 在 `transport_result` 中会进入 `Failed` 的描述文本。新接口须在折叠前捕获结构化未知。旧 `Failed` 无法还原时保守处理。撤回有独立结果，拨号受理不代表接通，接通不代表听完。
 
 **崩溃窗口。** 数据库事务不能和任意外部设备同时提交。执行器登记后、触发操作前后崩溃都可能留下同一条未决记录。支持设备幂等查询就核对原键，否则等待回执或本人核查。只自动重传事件、查询和可证明安全的请求。系统不承诺外部动作严格只发生一次。宁可报告结果未知，也不能用重发来消除不确定性。
 
@@ -582,7 +582,7 @@ sequenceDiagram
 - **会话内有序，慢操作在锁外。** 按 `conversation_id` 串行提交，维护单个驱动权。沿用 `TurnPrep::NeedCompletion / NeedQuery / Parked / CorrectTypo / Done` 的拆分思路，将会阻塞的网络、文件和工坊调用逐项改为登记、释放锁、执行、核验恢复。取消时不丢未读。
 - **全局资源有唯一所有者。** 角色预算、主动退避、学习许可、日程和技能版本由运行时统一管理。每次动作先预占，结算以实际账单为准，未知费用单列。通话与私聊延续同一互动顺序，游戏保留独立可见域。不能靠克隆一个 Session 解决并发。
 - **调度按时限区分。** 控制事件优先，输入交互和已承诺日程保留独立容量，后台探索独立限流。用最近到期时间唤醒，保留低频扫漏。拥塞时先舍弃影子采样，再暂停探索，已确认接收的用户任务不可静默丢失。
-- **保留原恢复语义。** [计划模块](../plugins/surf/src/plan.rs)里的 `mark_running` 生成运行 UUID。已中断自查滚到下次，普通运行中任务阻塞待核。有效 `verifying` 只续验证，缺标识或命令转人工。`is_autonomous` 看自查和明确标志，不能仅凭 `source=self`。`note_activity` 要求同域、同运行、指定工具的真实回执。
+- **保留原恢复语义。** [计划模块](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/plan.rs)里的 `mark_running` 生成运行 UUID。已中断自查滚到下次，普通运行中任务阻塞待核。有效 `verifying` 只续验证，缺标识或命令转人工。`is_autonomous` 看自查和明确标志，不能仅凭 `source=self`。`note_activity` 要求同域、同运行、指定工具的真实回执。
 - **兼容层不能假装已有原子性。** 现有 `save_background` 等多次写入和外部工具调用不构成上述事务。迁移时先将关键状态变更汇集到一次提交，未能纳入的副作用必须有独立登记和对账，做到之前不得开放独立生产写入。
 
 <a id="migration"></a>
@@ -594,16 +594,16 @@ sequenceDiagram
 | 当前路径与函数 | 先在原进程做什么 | 独立后的归属 |
 |---|---|---|
 | [src/main.rs](../src/main.rs)、[H/lib.rs](../plugins/model/src/lib.rs) 的 `main` | 分离渠道启动、提供器装配、存储恢复、后台、管理端和就绪检查 | 原程序只为 QQ 等待 OneBot。新程序独立启动，后台和管理端不依赖 `RuntimeBot` |
-| `H/surf_entry.rs::on_group_message / on_private_message / ingest`、[语音条](../plugins/model/src/qq_record.rs) | 分出原事件时钟、语音顺序、引用和账户归属。保留 Kovi 名单先验过滤 | 网关负责协议事实。运行时接收事件，兼容层在内部构造旧 `InboundMessage` |
-| [S/pg/session.rs](../plugins/surf/src/pg/session.rs) 的 `handle` 与 `S/inbound.rs` | 原路径先接同一入站接口，比较 `Drop / Ingest / Blocked / Wake / Held` 和实际写入 | Surf 社交策略。其他渠道使用自身事件类型，不能传假 QQ 号 |
-| `drive_chain / resume_after_query / waiters` 和 [S/agent.rs](../plugins/surf/src/agent.rs) | 分离准备、执行、恢复和单轮驱动。保留新未读使旧建议失效 | 运行时持有驱动与检查点，Surf 决定本轮互动方式 |
-| `H/surf_agent.rs::GatewayCompleter`、[模型切换](../plugins/model/src/host/llm/failover.rs) | 分出通用补全、用量、端点选择与 QQ 消息格式。解除 `apply_profile` 对[后台模型 API](../plugins/model/src/admin/model_api.rs) 的直接回调 | 独立模型网关。只允许一个配置写入者，运行时记录真实生效版本 |
-| `KoviPort / read_onebot / deliver_onebot`、[S/outbound.rs](../plugins/surf/src/outbound.rs) | 先保留调用形状，以结构化查询、动作和回执代替直接调用。节奏决策与最终平台限流分别保留 | 网关只执行核准动作。实际回执返回后，运行时更新历史、额度和纠错状态 |
+| `H/surf_entry.rs::on_group_message / on_private_message / ingest`、[语音条](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/qq_record.rs) | 分出原事件时钟、语音顺序、引用和账户归属。保留 Kovi 名单先验过滤 | 网关负责协议事实。运行时接收事件，兼容层在内部构造旧 `InboundMessage` |
+| [S/pg/session.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/pg/session.rs) 的 `handle` 与 `S/inbound.rs` | 原路径先接同一入站接口，比较 `Drop / Ingest / Blocked / Wake / Held` 和实际写入 | Surf 社交策略。其他渠道使用自身事件类型，不能传假 QQ 号 |
+| `drive_chain / resume_after_query / waiters` 和 [S/agent.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/agent.rs) | 分离准备、执行、恢复和单轮驱动。保留新未读使旧建议失效 | 运行时持有驱动与检查点，Surf 决定本轮互动方式 |
+| `H/surf_agent.rs::GatewayCompleter`、[模型切换](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/host/llm/failover.rs) | 分出通用补全、用量、端点选择与 QQ 消息格式。解除 `apply_profile` 对[后台模型 API](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/admin/model_api.rs) 的直接回调 | 独立模型网关。只允许一个配置写入者，运行时记录真实生效版本 |
+| `KoviPort / read_onebot / deliver_onebot`、[S/outbound.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/outbound.rs) | 先保留调用形状，以结构化查询、动作和回执代替直接调用。节奏决策与最终平台限流分别保留 | 网关只执行核准动作。实际回执返回后，运行时更新历史、额度和纠错状态 |
 | `notify_provider_outage / notify_interrupted_plans / deliver_login_qr / deliver_spark_report` | 查找正常工具链以外的外发，按类型补独立目的地、授权、去重和敏感标记 | 授权后统一经执行器外发。登录材料只在原受控路径短时展示，禁止跨端转发和学习 |
-| `spawn_background / background_once / spawn_workshop_watch`、[S/schedule.rs](../plugins/surf/src/schedule.rs) | 先拆可单测的一次运行，逐项标定时钟、依赖、恢复和结算。自查、问候、续火花、提醒、watch 分开 | 独立调度器拥有唯一时钟与任务领取权。QQ 日程仍受原阶段限制 |
-| [通话](../plugins/model/src/qq_call/session.rs)与 `inject_game_event / inject_tick` | 通话沿用私聊顺序和挂断限制。游戏取独立身份和事件来源，保留访客及 tick 限制 | 音频实时环留设备，调度与策略交运行时。游戏停止借主人私聊标识，不能借主人私聊权限 |
-| [H/host](../plugins/model/src/host)、[S/tools.rs](../plugins/surf/src/tools.rs) | 把注册的搜索、MC、续火花、情报、博客及工坊逐一列入能力清单，消除隐藏的全局执行入口 | 可独立测试的提供器。每项有模式、输入范围、回执、退出策略 |
-| [后台](../plugins/model/src/admin/mod.rs)与[名单更新](../plugins/model/src/admin/access_api.rs) | 区分依赖 bot 的 OneBot 信息、QQ 管理员、MC 回调和公共管理功能，保留现有认证 | 控制端写入一次版本化命令，运行时和网关回报各自实际生效版本，不一致时收紧权限 |
+| `spawn_background / background_once / spawn_workshop_watch`、[S/schedule.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/schedule.rs) | 先拆可单测的一次运行，逐项标定时钟、依赖、恢复和结算。自查、问候、续火花、提醒、watch 分开 | 独立调度器拥有唯一时钟与任务领取权。QQ 日程仍受原阶段限制 |
+| [通话](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/qq_call/session.rs)与 `inject_game_event / inject_tick` | 通话沿用私聊顺序和挂断限制。游戏取独立身份和事件来源，保留访客及 tick 限制 | 音频实时环留设备，调度与策略交运行时。游戏停止借主人私聊标识，不能借主人私聊权限 |
+| [H/host](https://github.com/yunshenya/kovi-bot/tree/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/host)、[S/tools.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/tools.rs) | 把注册的搜索、MC、续火花、情报、博客及工坊逐一列入能力清单，消除隐藏的全局执行入口 | 可独立测试的提供器。每项有模式、输入范围、回执、退出策略 |
+| [后台](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/admin/mod.rs)与[名单更新](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/admin/access_api.rs) | 区分依赖 bot 的 OneBot 信息、QQ 管理员、MC 回调和公共管理功能，保留现有认证 | 控制端写入一次版本化命令，运行时和网关回报各自实际生效版本，不一致时收紧权限 |
 
 ### 10.2 两条进度线
 
@@ -634,13 +634,13 @@ sequenceDiagram
 | 记忆记录、档案、卡片、深记忆及蒸馏进度 | 保留 `character_id + scope_key` 的来源隔离。每个域建立受控引用，核对证据与检查点后再重建可重算索引 | 引用能回溯、无跨域命中、无重复归档。会话重置不得让旧窗口重新蒸馏 |
 | `surf_purpose_state`、模式、问候、Spark、节奏与费用 | 先识别按角色持久化和单例的差别。迁移期以整个部署内的共享状态为交接单位 | 未回应次数、上次成功、下一日程、日界、预算、未决登录与已经执行的外部事项 |
 | 工坊任务、外部产物和已有执行凭据 | 保留原工作区和 job 引用，检查仍有无真实作业，孤立项只读待核 | 任务结束、验证通过、已通知分别核对。通知不能重复生成 |
-| 历史 `yunxi_*`、CLI 本地状态与旧模型 | [默认关闭的旧存储](../plugins/model/src/yunxi/mod.rs)维持原设置。另有明确需求再按授权导入 | 首次切换不启用旧库，不合并两份身份，不因新架构删除任何历史模块 |
+| 历史 `yunxi_*`、CLI 本地状态与旧模型 | [默认关闭的旧存储](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/model/src/yunxi/mod.rs)维持原设置。另有明确需求再按授权导入 | 首次切换不启用旧库，不合并两份身份，不因新架构删除任何历史模块 |
 
 每次预演输出按域计数、标识集合差异、关键状态摘要、未知项、归属不明项和最长恢复时间。核对具体运行与执行凭据，不能只比行数。回滚窗口内保持原格式可读。新功能无法由旧版本表达的状态放在独立扩展中，退回时冻结并显示清单。淘汰旧格式是另一个待审批阶段。
 
 ### 10.4 防止两个芸汐同时行动
 
-**影子期。** 用隔离库、模拟时钟、固定随机序列、`Scripted` 补全及 [MapPort / NoQq](../plugins/surf/src/qq_port.rs) 回放。还需替换全局提供器、工坊套接字、文件写入、计划验证与后台通知，进程没有生产凭据。禁用额外在线补全。生产 `Session::open` 可能补归档、保存表情索引、恢复中断任务并创建自查。禁止影子实例调用它打开真实生产数据。影子产出只进入差异报告。
+**影子期。** 用隔离库、模拟时钟、固定随机序列、`Scripted` 补全及 [MapPort / NoQq](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/qq_port.rs) 回放。还需替换全局提供器、工坊套接字、文件写入、计划验证与后台通知，进程没有生产凭据。禁用额外在线补全。生产 `Session::open` 可能补归档、保存表情索引、恢复中断任务并创建自查。禁止影子实例调用它打开真实生产数据。影子产出只进入差异报告。
 
 **切换单位。** 第一版以共享同一组角色状态、单例和预算的整个部署交接。单群适合预测器灰度，无法单独保障角色状态的唯一写入。先发布一个理解交接协议且能拒绝过时代次的兼容版本，原始无代次检查的二进制不能充当热备。
 

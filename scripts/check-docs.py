@@ -29,8 +29,7 @@
     scripts/check-docs.py --list     # 打印每份文档的状态类别与日期，不判定
     scripts/check-docs.py --quiet    # 只打印失败项
 
-为什么不在 CI 里：加一道门禁会让"新文档没写横幅"直接变红，影响的是所有会话。
-2026-09-20 这一轮只把它写进 `docs/README.md` 的文档纪律，是否上门禁由用户决定。
+工作流与本机 CI 均执行本检查，历史代码的链接请固定到移除前的版本。
 """
 
 from __future__ import annotations

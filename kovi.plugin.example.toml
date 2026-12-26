@@ -1,8 +1,7 @@
 [model]
 enable_on_startup = true
 # 黑名单：名单里的好友和群进不来；空名单 = 全部放行。
-# 运行时插件会强制把模式改成 BlackList，并用数据库 surf_block_list 整份替换下面两张表，
-# 所以这里的 access_list 只是框架的初始值、不再生效；名单请在后台「访问」页维护。
+# 由 Kovi 插件访问控制读取以下名单。部署前确认账户、模式与允许的收发范围。
 access_control = true
 list_mode = "BlackList"
 

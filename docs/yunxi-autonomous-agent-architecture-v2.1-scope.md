@@ -97,7 +97,7 @@
 | 空闲思考 | 仅在该空间有未结目标或未过期便签时，至多每 30 分钟一次 |
 | 连续三次思考无新信息 | 空闲间隔放宽至 3–5 分钟 |
 
-**旧 Surf 的去向。** 回合控制冻结并在验收后整体替换（先在 WP-0 修掉生产全局锁卡顿）。工具与分发校验、出站节奏与发送、[deep_memory.rs](../plugins/surf/src/deep_memory.rs) 与 PG 存储、QQ 端口、表情、[admin_identity.rs](../plugins/surf/src/admin_identity.rs) 作为库保留并逐项核对后接入。
+**旧 Surf 的去向。** 回合控制冻结并在验收后整体替换（先在 WP-0 修掉生产全局锁卡顿）。工具与分发校验、出站节奏与发送、[deep_memory.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/deep_memory.rs) 与 PG 存储、QQ 端口、表情、[admin_identity.rs](https://github.com/yunshenya/kovi-bot/blob/a3cf78b92d6e9cf90ce2625ca04366d50e11edf8/plugins/surf/src/admin_identity.rs) 作为库保留并逐项核对后接入。
 
 **验收（硬底线 + 人味盲测）。** 在回放事件流上逐项核对：① 硬约束零违规；② 被直呼首答时延 P95 不劣于回合制；③ 发言密度、被嫌吵次数、必要回应漏失不劣于回合制；④ 无人说话时后台目标照常推进；⑤ 情境卡 token 不随运行时长增长；⑥ **15 场景人味回放对照集**（热聊插话、碎句连发、冷场、被冷落、深夜犯困、MC 遇事分享、陌生人/熟人/主人差异化、代次围栏拦截）逐项通过。
 

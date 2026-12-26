@@ -1,25 +1,18 @@
 # docs/ 文档地图
 
-> **状态：** 现状 · 2026-11-03 清理 · 本文件只做指路与状态声明，不复制内容；契约以代码为准
-
-**契约是代码**：`crates/yunxi-core/src` 与 `plugins/model/src`。这里的文档是某一时刻的快照、
-某一轮的设计意图，或某个专题的记录。
-
-**2026-11-03 清理**：legacy 社交引擎退役后，删掉了 62 个条目（106 个文件）已经失去对象的文档——被删功能的
-专题文档（QQ 通话/唱歌、提醒、agent runs、proactive、静默门控、consent、self-tune、
-persona handoff、memory writeback、关键词/指令清单、turngate、聊天实验等）、历史评审/巡检
-记录，以及 yunxi-* v1–v10 / mindnet / executive / world model / cortex 等设计快照。
-它们仍可从 git 历史里查到；本目录只保留仍然描述今天的系统、或仍在用的操作与取证文档。
+> **状态：** 现状 · 2026-12-27 · 本页保留历史索引。运行入口与部署契约以当前源码和工作流为准。
 
 ## 0. 先读这几份
 
-| 想知道 | 读 | 为什么是它 |
-|---|---|---|
-| 旧版认知循环为何这样划分 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 迁移到 Core 时的设计取舍，保留供历史对照 |
-| 消息怎么进出、怎么排障 | [`surf-rollout.md`](surf-rollout.md) | 唯一引擎是 surf；灰度阶段、运行开关、发送失败排查 |
-| 管理后台怎么用 | [`admin-dashboard.md`](admin-dashboard.md) | 配置、记忆、任务与真值维护 |
-| 记忆检索是什么口径 | [`memory-retrieval-quality.md`](memory-retrieval-quality.md) | 语义相关 + 地板 + 预算的现状 |
-| 她现在记得什么 | [`deep-memory.md`](deep-memory.md) | 事实/画像/表达卡、写入与注入路径 |
+| 想知道 | 读 |
+|---|---|
+| 目前怎样接入 QQ、暂停发送和核对回执 | [项目首页](../README.md) |
+| 双进程部署与恢复 | [本地发布说明](../.github/deploy/README.md) |
+| 哪些测试会运行 | [CI 工作流](../.github/workflows/ci.yml) |
+| 动作状态、领取与回执 | [投递协议](../crates/yunxi-contracts/src/delivery.rs) 和 [发件箱](../apps/yunxi-agent/src/jarvis/server/outbox.rs) |
+| 评估与候选 | [离线实验读者](../scripts/ci-yunxi-lab.py) 和 [运行网络清单](../apps/yunxi-agent/src/jarvis/server/inventory.rs) |
+
+下面保留原有文档在编写时的分类。涉及已退役的 Surf、旧 Core、旧数据库后台的内容用于历史对照。旧代码链接固定到删除前的版本，不能据此操作当前服务。
 
 ## 1. 状态词表（`> **状态：** <类别> · <日期> · <一句话>`）
 
@@ -57,7 +50,7 @@ persona handoff、memory writeback、关键词/指令清单、turngate、聊天�
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
-| [`surf-rollout.md`](surf-rollout.md) | 运维 | surf 灰度阶段、`[surf]` 开关、发送失败排查 |
+| [`surf-rollout.md`](surf-rollout.md) | 历史归档 | 旧 Surf 灰度阶段，当前停发见项目首页 |
 | [`admin-dashboard.md`](admin-dashboard.md) | 运维 | 管理后台使用说明 |
 | [`legacy-yunxi-retirement.md`](legacy-yunxi-retirement.md) | 运维 | `yunxi_*` 数据面下线证据、部署状态与恢复方式 |
 | [`admin-dashboard-ui-reference.md`](admin-dashboard-ui-reference.md) | 设计快照 | 后台 UI 的外部调研取证 |
