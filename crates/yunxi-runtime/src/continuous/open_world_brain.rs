@@ -855,7 +855,10 @@ impl OpenWorldBrain {
                 epochs: 90,
                 ..Default::default()
             };
-            let (model, report) = OpenActionJepaTrainer::train(&open, &cfg);
+            let Ok((model, report)) = OpenActionJepaTrainer::train(&open, &cfg) else {
+                outcome.reason = "连续动作转移无效，仅保留离散对照候选".into();
+                return outcome;
+            };
             self.open_candidate = Some(model);
             outcome.open_action_report = Some(report);
         }

@@ -368,10 +368,22 @@ impl OpenActionJepaTrainer {
     pub fn train(
         transitions: &[OpenActionTransition],
         cfg: &OpenActionTrainConfig,
-    ) -> (OpenActionJepaModel, OpenActionJepaReport) {
+    ) -> Result<(OpenActionJepaModel, OpenActionJepaReport), JepaError> {
+        if transitions.len() < 2 {
+            return Err(JepaError::InvalidTransitions);
+        }
+        if transitions.iter().any(|row| {
+            !row.obs_t
+                .iter()
+                .chain(&row.action_embed)
+                .chain(&row.obs_next)
+                .all(|feature| feature.is_finite())
+        }) {
+            return Err(JepaError::NonFiniteValue);
+        }
         let mut ordered: Vec<&OpenActionTransition> = transitions.iter().collect();
         ordered.sort_by_key(|t| t.at_ms);
-        let n = ordered.len().max(2);
+        let n = ordered.len();
         let split = ((n as f64) * 0.75).floor() as usize;
         let split = split.clamp(1, n - 1);
         let (train_raw, val_raw) = ordered.split_at(split);
@@ -566,7 +578,7 @@ impl OpenActionJepaTrainer {
         w.normal_surprise_p90 = (train_surprises.get(p95).copied().unwrap_or(0.25) * 1.5).max(1e-3);
         w.seal_checksum();
 
-        let model = OpenActionJepaModel::from_weights(w).expect("valid open action JEPA");
+        let model = OpenActionJepaModel::from_weights(w)?;
 
         // 留出验证评估：前向预测 MSE + 连续动作嵌入 MSE + 最近原型动作匹配准确率 + 防坍缩标准差 + P99 延迟
         let prototypes = canonical_open_action_prototypes();
@@ -611,7 +623,7 @@ impl OpenActionJepaTrainer {
             direct_inference_p99_us,
             weights_checksum: model.weights().checksum,
         };
-        (model, report)
+        Ok((model, report))
     }
 }
 
@@ -729,6 +741,7 @@ pub fn generate_open_action_transitions(count: usize, seed: u64) -> Vec<OpenActi
 pub fn train_default_open_action_jepa(seed: u64) -> (OpenActionJepaModel, OpenActionJepaReport) {
     let data = generate_open_action_transitions(240, seed);
     OpenActionJepaTrainer::train(&data, &OpenActionTrainConfig::default())
+        .expect("valid synthetic open-action transitions")
 }
 
 // ============================================================================
@@ -1351,6 +1364,31 @@ fn latent_std_stats(zs: &[[f64; JEPA_LATENT_DIM]]) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_open_transitions_before_training_or_sampling() {
+        let rows = generate_open_action_transitions(4, 7);
+        let cfg = OpenActionTrainConfig::default();
+        for count in [0, 1] {
+            assert!(matches!(
+                OpenActionJepaTrainer::train(&rows[..count], &cfg),
+                Err(JepaError::InvalidTransitions)
+            ));
+        }
+        for field in 0..3 {
+            let mut bad = rows.clone();
+            let row = bad.last_mut().unwrap();
+            match field {
+                0 => row.obs_t[0] = f32::INFINITY,
+                1 => row.action_embed[0] = f32::NAN,
+                _ => row.obs_next[0] = f32::NEG_INFINITY,
+            }
+            assert!(matches!(
+                OpenActionJepaTrainer::train(&bad, &cfg),
+                Err(JepaError::NonFiniteValue)
+            ));
+        }
+    }
 
     #[test]
     fn open_action_jepa_analytical_gradients_match_finite_differences() {
