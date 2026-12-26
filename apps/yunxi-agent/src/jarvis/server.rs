@@ -773,6 +773,8 @@ impl JarvisAppState {
             18,
         );
 
+        inner.restore_room_index(service.room_index)?;
+
         let (shutdown_tx, _) = watch::channel(false);
         let state = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -4571,6 +4573,11 @@ async fn api_create_room(
         format!("room:{id}")
     };
     let mut guard = state.inner.lock().await;
+    if guard.rooms.contains_key(&room_id) {
+        return Ok(Json(json!({ "ok": true, "room_id": room_id })));
+    }
+    let space_id = SpaceId(room_id.clone());
+    let already_registered = guard.agent.spaces.contains_key(&space_id);
     let members = req.member_count.unwrap_or(20).max(2);
     guard.ensure_room(
         &room_id,
@@ -4580,6 +4587,13 @@ async fn api_create_room(
         members > 2,
         members,
     );
+    if let Err(err) = state.persist_cancel_for_api(&guard, now_epoch_ms()) {
+        guard.rooms.remove(&room_id);
+        if !already_registered {
+            guard.agent.spaces.remove(&space_id);
+        }
+        return Err(err);
+    }
     Ok(Json(json!({ "ok": true, "room_id": room_id })))
 }
 

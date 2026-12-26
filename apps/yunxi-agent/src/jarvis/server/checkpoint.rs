@@ -29,6 +29,8 @@ pub(super) struct SavedService {
     pub inbox: ingress::Inbox,
     #[serde(default)]
     pub outbox: outbox::Outbox,
+    #[serde(default)]
+    pub room_index: BTreeMap<String, RoomMeta>,
 }
 #[derive(Serialize)]
 struct RuntimeFile<'a> {
@@ -36,6 +38,7 @@ struct RuntimeFile<'a> {
     agent: AgentSnapshot,
     inbox: &'a ingress::Inbox,
     outbox: &'a outbox::Outbox,
+    room_index: &'a BTreeMap<String, RoomMeta>,
 }
 pub(super) fn read_service(dir: &Path) -> io::Result<SavedService> {
     Ok(read_json(&dir.join(FILES[0]))?.unwrap_or_default())
@@ -109,6 +112,49 @@ fn stage_pair(dir: &Path, pair: [&[u8]; 2]) -> io::Result<()> {
     sync_dir(dir)
 }
 
+impl JarvisInner {
+    /// 运行时空间是唯一来源。旧快照可缺少索引，不从全局历史推断房间或补发事件。
+    pub(super) fn restore_room_index(
+        &mut self,
+        mut saved: BTreeMap<String, RoomMeta>,
+    ) -> io::Result<()> {
+        for (id, state) in &self.agent.spaces {
+            if self.rooms.contains_key(&id.0) {
+                continue;
+            }
+            let space = &state.space;
+            let group = space.kind == SpaceKind::Group;
+            let meta = saved.remove(&id.0).unwrap_or_else(|| RoomMeta {
+                id: id.0.clone(),
+                title: id.0.clone(),
+                platform: match space.platform {
+                    PlatformKind::Qq => "qq",
+                    PlatformKind::Minecraft => "minecraft",
+                    PlatformKind::VoiceCall => "voice_call",
+                    PlatformKind::LocalCli => "local_cli",
+                    PlatformKind::Workshop => id
+                        .0
+                        .split(':')
+                        .next()
+                        .filter(|tag| matches!(*tag, "discord" | "dingtalk" | "wecom" | "feishu"))
+                        .unwrap_or("web"),
+                }
+                .into(),
+                is_group: group,
+                member_count: space.member_count.unwrap_or(2),
+            });
+            if space.id != *id || meta.id != id.0 || meta.is_group != group {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "房间索引和运行时空间不一致",
+                ));
+            }
+            self.rooms.insert(id.0.clone(), meta);
+        }
+        Ok(())
+    }
+}
+
 impl JarvisAppState {
     /// 由持有 inner 锁的单一写入者调用。配置和提醒仍使用各自的原子文件。
     pub(super) fn persist_snapshot_and_reminders(
@@ -156,6 +202,7 @@ impl JarvisAppState {
             agent: guard.agent.export_snapshot(now_ms),
             inbox: &guard.inbox,
             outbox: &guard.outbox,
+            room_index: &guard.rooms,
         })?;
         let neural = serde_json::to_vec_pretty(&guard.neural_suite)?;
         if include_auxiliary {

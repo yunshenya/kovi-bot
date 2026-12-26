@@ -224,3 +224,76 @@ fn bounded_approval_history_never_evicts_unresolved_tickets() {
     assert_eq!(store.tickets.len(), 80);
     assert_eq!(store.tickets[0].id, "apr-1000-1");
 }
+
+#[tokio::test]
+async fn room_creation_requires_a_checkpoint_and_recovers_only_live_rooms() {
+    let f = Fixture::new().await;
+    let dir = &f.state.state_dir;
+    let create = || {
+        api_create_room(
+            State(f.state.clone()),
+            headers(),
+            Json(CreateRoomRequest {
+                id: "recovered".into(),
+                title: "自建房间".into(),
+                member_count: Some(31),
+            }),
+        )
+    };
+    let blocked = dir.join("jarvis-snapshot.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(
+        create().await.unwrap_err(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let id = "room:recovered";
+    {
+        let g = f.state.inner.lock().await;
+        assert!(!g.rooms.contains_key(id));
+        assert!(!g.agent.spaces.contains_key(&SpaceId(id.into())));
+    }
+    std::fs::remove_dir(blocked).unwrap();
+    assert_eq!(create().await.unwrap().0["room_id"], id);
+    let restored = JarvisAppState::initialize(&config(dir)).unwrap();
+    let list = api_list_rooms(
+        State(restored.clone()),
+        headers(),
+        Query(TokenQuery {
+            room_id: Some(id.into()),
+            after: Some("old-cursor".into()),
+            token: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let row = list["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["meta"]["id"] == id)
+        .unwrap();
+    assert_eq!(row["meta"]["title"], "自建房间");
+    assert_eq!(row["meta"]["member_count"], 31);
+    assert_eq!(row["messages"], json!([]));
+    assert_eq!(row["reset"], true);
+    let file = dir.join("jarvis-snapshot.json");
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let index = snapshot
+        .as_object_mut()
+        .unwrap()
+        .remove("room_index")
+        .unwrap();
+    assert!(index[id].get("messages").is_none());
+    std::fs::write(&file, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let legacy = JarvisAppState::initialize(&config(dir)).unwrap();
+    let g = legacy.inner.lock().await;
+    assert_eq!(g.rooms[id].member_count, 31);
+    assert_eq!(g.rooms[id].title, id);
+    assert_eq!(g.rooms[id].platform, "web");
+    drop(g);
+    snapshot["room_index"] = index;
+    snapshot["room_index"][id]["id"] = json!("room:wrong");
+    std::fs::write(&file, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    assert!(JarvisAppState::initialize(&config(dir)).is_err());
+}

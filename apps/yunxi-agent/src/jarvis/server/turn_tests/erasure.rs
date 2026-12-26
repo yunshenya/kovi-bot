@@ -94,6 +94,8 @@ async fn room_erasure_covers_snapshots_samples_history_media_and_peers() {
     let recovered = s.inner.lock().await;
     assert!(!recovered.agent.spaces.contains_key(&SpaceId(room.into())));
     assert!(recovered.agent.spaces.contains_key(&SpaceId(other.into())));
+    assert!(!recovered.rooms.contains_key(room));
+    assert!(recovered.rooms.contains_key(other));
     assert!(recovered.neural_suite.pref_buffer.kto_samples.is_empty());
     assert!(recovered.agent.distillation.samples.is_empty());
     assert!(recovered.neural_suite.turn_eou.speaker_profiles.is_empty());
