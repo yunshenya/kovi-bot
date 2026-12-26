@@ -19,6 +19,7 @@ pub mod global_workspace_net;
 pub mod habit;
 pub mod habit_net;
 pub mod hopfield_memory;
+mod inference_latency;
 pub mod initiative_net;
 pub mod jepa;
 pub mod loop_engine;

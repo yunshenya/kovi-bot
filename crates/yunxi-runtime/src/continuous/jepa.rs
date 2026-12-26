@@ -875,7 +875,7 @@ impl IntactJepaTrainer {
         let mut direct_correct = 0usize;
         let mut val_latents = Vec::with_capacity(val_std.len());
         let mut anomaly_mse_sum = 0.0;
-        let mut lats_us = Vec::with_capacity(val_std.len());
+        let mut inference_pairs = Vec::with_capacity(val_std.len());
         let anomaly_crash_obs = match schema {
             ObservationSchema::SocialV2 => std_obs(&social_awkward_risk_obs()),
             ObservationSchema::HostV1 => std_obs(&jarvis_anomaly_spike_obs()),
@@ -906,9 +906,8 @@ impl IntactJepaTrainer {
             };
             anomaly_mse_sum += model.prediction_surprise(&zt, action, &z_anom);
 
-            let t0 = std::time::Instant::now();
+            inference_pairs.push((zt, zn));
             let logits = model.direct_intent_to_action(&zt, &zn);
-            lats_us.push(t0.elapsed().as_micros() as u64);
             if argmax_6(&logits) == action.index() {
                 direct_correct += 1;
             }
@@ -948,10 +947,10 @@ impl IntactJepaTrainer {
         let anomaly_surprise_mean = anomaly_mse_sum / vn;
         let surprise_separation_ratio = anomaly_surprise_mean / normal_surprise_mean.max(1e-6);
 
-        lats_us.sort_unstable();
-        let p99_idx = ((lats_us.len() * 99).div_ceil(100)).saturating_sub(1);
-        let direct_inference_p99_us = lats_us.get(p99_idx).copied().unwrap_or(0);
-
+        let direct_inference_p99_us =
+            super::inference_latency::p99_us(&inference_pairs, |(z, target)| {
+                model.direct_intent_to_action(z, target)
+            });
         let report = IntactJepaReport {
             observation_schema: schema,
             goal_checks,

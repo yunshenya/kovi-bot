@@ -2217,17 +2217,13 @@ fn s26_neural_habit_net_speed_ood_and_fail_closed() -> ScenarioResult {
     let net = NeuralHabitNet::from_weights(weights.clone()).expect("valid weights");
 
     // 1. 正常分布内样本推理应返回高熟悉度且单次 P99 远小于 2ms。
-    let mut lats = Vec::with_capacity(100);
+    let p99_us = super::inference_latency::p99_us(&dataset, |s| net.infer_dense(&s.feature_vector));
     let mut in_dist_fam = 0.0;
     for s in dataset.iter().take(100) {
-        let t0 = std::time::Instant::now();
         let (_, fam) = net.infer_dense(&s.feature_vector).expect("finite");
-        lats.push(t0.elapsed().as_micros() as u64);
         in_dist_fam += fam;
     }
     in_dist_fam /= 100.0;
-    lats.sort_unstable();
-    let p99_us = lats[98];
 
     // 2. 极端 OOD 分布外特征（超长刷屏 + 异常极端值）熟悉度必须显著跌破 0.30。
     let ood_vec = [9.0f32; HABIT_FEATURE_DIM];

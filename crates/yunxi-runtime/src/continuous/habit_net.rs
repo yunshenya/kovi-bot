@@ -1854,21 +1854,11 @@ pub fn run_habit_training_pipeline() -> HabitTrainingCliReport {
         .and_then(|w| NeuralHabitNet::from_weights(w).ok());
     let checksum = outcome.weights.as_ref().map(|w| w.checksum);
 
-    let mut latencies_us = Vec::with_capacity(200);
-    if let Some(net) = &candidate {
-        for s in dataset.iter().take(200) {
-            let t0 = std::time::Instant::now();
-            let _ = net.infer_sequence(&s.turn_sequence, &s.feature_vector);
-            latencies_us.push(t0.elapsed().as_micros() as u64);
-        }
-    }
-    latencies_us.sort_unstable();
-    let p99_us = if latencies_us.is_empty() {
-        0
-    } else {
-        let idx = ((latencies_us.len() * 99).div_ceil(100)).saturating_sub(1);
-        latencies_us[idx]
-    };
+    let p99_us = candidate.as_ref().map_or(0, |net| {
+        super::inference_latency::p99_us(&dataset, |s| {
+            net.infer_sequence(&s.turn_sequence, &s.feature_vector)
+        })
+    });
 
     HabitTrainingCliReport {
         architecture: "causal-multi-head-self-attention-v2".into(),

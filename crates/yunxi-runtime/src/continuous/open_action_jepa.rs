@@ -574,7 +574,7 @@ impl OpenActionJepaTrainer {
         let mut act_mse_sum = 0.0;
         let mut nearest_hits = 0usize;
         let mut val_latents = Vec::with_capacity(val_std.len());
-        let mut lats_us = Vec::with_capacity(val_std.len());
+        let mut inference_pairs = Vec::with_capacity(val_std.len());
 
         for &(xt, act, xn) in &val_std {
             let zt = encode_forward(model.weights(), &xt).z;
@@ -583,9 +583,8 @@ impl OpenActionJepaTrainer {
             let pred_z = predict_forward(model.weights(), &zt, &act).z_pred;
             fwd_mse_sum += mse_16(&pred_z, &zn);
 
-            let t0 = std::time::Instant::now();
+            inference_pairs.push((zt, zn));
             let pred_a = model.direct_intent_action_embed(&zt, &zn);
-            lats_us.push(t0.elapsed().as_micros() as u64);
             act_mse_sum += mse_8(&pred_a, &act);
 
             let true_proto = nearest_prototype_idx(&act, &prototypes);
@@ -596,10 +595,10 @@ impl OpenActionJepaTrainer {
         }
         let vn = val_std.len().max(1) as f64;
         let (latent_min_std, _) = latent_std_stats(&val_latents);
-        lats_us.sort_unstable();
-        let p99_idx = ((lats_us.len() * 99).div_ceil(100)).saturating_sub(1);
-        let direct_inference_p99_us = lats_us.get(p99_idx).copied().unwrap_or(0);
-
+        let direct_inference_p99_us =
+            super::inference_latency::p99_us(&inference_pairs, |(z, target)| {
+                model.direct_intent_action_embed(z, target)
+            });
         let report = OpenActionJepaReport {
             architecture: "open-action-intact-jepa-v1".into(),
             param_count: model.param_count(),
