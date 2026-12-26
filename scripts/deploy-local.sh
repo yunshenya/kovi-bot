@@ -183,7 +183,7 @@ case "$target" in
   x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
   *) die "不支持的 Linux 目标 $target" ;;
 esac
-for tool in git cargo tar install file; do
+for tool in git cargo python3 install file; do
   command -v "$tool" >/dev/null 2>&1 || die "缺少命令 $tool"
 done
 if [ "$do_build" = 1 ]; then
@@ -330,14 +330,26 @@ printf '%s\n' "$manifest" >"$staging_dir/PAIR"
 printf '%s\n' "$revision" >"$staging_dir/REVISION"
 # 模板只是给服务端做“继承来的配置缺不缺新键”的提示用，解包后即删除（仓库公开文件，不含密钥）。
 install -m 0644 bot.conf.example.toml "$staging_dir/bot.conf.example.toml"
-# macOS 的 install/cp 会把 com.apple.provenance 之类的 xattr 一起带过去，Linux 端解包时
-# 会打印 "Ignoring unknown extended header keyword"；发布包里不需要本机元数据。
-if command -v xattr >/dev/null 2>&1; then
-  for staged in "$staging_dir"/*; do
-    xattr -c "$staged" 2>/dev/null || true
-  done
-fi
-COPYFILE_DISABLE=1 tar -C "$staging_dir" -czf "$archive" .
+# 只从白名单文件读取内容。重新构造 USTAR 头，避免携带本机属主、时间和 macOS 扩展属性。
+python3 -I - "$staging_dir" "$archive" <<'PY_ARCHIVE'
+import gzip
+import os
+from pathlib import Path
+import sys
+import tarfile
+
+staging = Path(sys.argv[1])
+programs = ("kovi-bot", "yunxi-agent")
+with open(sys.argv[2], "xb") as output, gzip.GzipFile(
+    fileobj=output, filename="", mode="wb", compresslevel=6, mtime=0
+) as compressed, tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as package:
+    for name in (*programs, "PAIR", "REVISION", "bot.conf.example.toml"):
+        with (staging / name).open("rb") as source:
+            entry = tarfile.TarInfo("./" + name)
+            entry.size = os.fstat(source.fileno()).st_size
+            entry.mode = 0o755 if name in programs else 0o644
+            package.addfile(entry, source)
+PY_ARCHIVE
 rm -rf "$staging_dir"
 
 archive_bytes="$(wc -c <"$archive" | tr -d ' ')"

@@ -4,14 +4,14 @@
 
 ## 离线验包
 
-准备 Rust Linux 目标、cargo-zigbuild 和 Zig。下列命令不读取 `server-login`、不登录远程主机，也不切换服务。
+准备 Rust Linux 目标、cargo-zigbuild、Zig 和本机 Python 3 标准库。下列命令不读取 `server-login`、不登录远程主机，也不切换服务。
 
 ```bash
 ./scripts/deploy-local.sh --dry-run
 ./scripts/deploy-local.sh --help
 ```
 
-本地归档在 `target/kovi-release-*.tar.gz`，包含 `kovi-bot`、`yunxi-agent`、`REVISION`、`PAIR` 和仅用于缺键提示的 `bot.conf.example.toml`。PAIR 记录协议、状态目录和两个程序的 SHA-256。未提交改动会产生 dirty 版本。只有干净工作区且清单与两个文件都一致才允许 `--no-build`。
+本地归档在 `target/kovi-release-*.tar.gz`，包含 `kovi-bot`、`yunxi-agent`、`REVISION`、`PAIR` 和仅用于缺键提示的 `bot.conf.example.toml`。打包时逐项读取这五个文件，用固定时间、属主和权限创建归档，不附加扩展属性。同一打包环境下，五个文件内容相同即可重现压缩包摘要。PAIR 记录协议、状态目录和两个程序的 SHA-256。未提交改动会产生 dirty 版本。只有干净工作区且清单与两个文件都一致才允许 `--no-build`。
 
 ## 上线前核对
 

@@ -241,7 +241,7 @@ ssh() {
         self.assertIn('visudo -cf "$src/kovi-bot.sudoers"', args[3])
         self.assertIn("systemctl enable yunxi-jarvis.service kovi-bot.service", args[3])
 
-    def test_no_build_repackages_locally_and_cleans_failed_upload(self):
+    def local_packaging_fixture(self):
         # 只复制脚本，隔离仓库的 server-login、二进制和打包目录。所有联网命令均为桩。
         scripts = self.app / "scripts"
         scripts.mkdir()
@@ -273,6 +273,49 @@ ssh() {
             stub.write_text("#!/bin/bash\n" + body + "\n")
             stub.chmod(0o755)
 
+        return scripts, target, binary, archive
+
+    def test_pair_archive_is_reproducible_without_host_metadata(self):
+        scripts, _, binary, archive = self.local_packaging_fixture()
+        binary.write_bytes(b"fixed bridge")
+        self.manifest(binary.parent, "/home/ubuntu/kovi-bot/shared/runtime/jarvis", self.revision)
+        # 未列入发布清单的文件即使出现在暂存目录里也不应离开本机。
+        install = scripts / "install"
+        install.write_text(
+            "#!/bin/bash\nset -e\n"
+            + shlex.quote(shutil.which("install")) + ' "$@"\n'
+            + 'if [[ "$1" == -d ]]; then echo "local only" > "${!#}/.DS_Store"; fi\n'
+        )
+        install.chmod(0o755)
+        programs = {"kovi-bot", "yunxi-agent"}
+        expected = programs | {"PAIR", "REVISION", "bot.conf.example.toml"}
+        outputs = []
+        for mask in (0o022, 0o077):
+            result = subprocess.run(
+                ["bash", scripts / "deploy-local.sh", "--no-build", "--dry-run"],
+                cwd=self.app, capture_output=True, text=True, timeout=15, umask=mask,
+                env={"PATH": f"{scripts}:{os.environ['PATH']}", "REVISION": self.revision},
+            )
+            self.assertEqual(result.returncode, 0, result)
+            data = archive.read_bytes()
+            outputs.append(data)
+            self.assertEqual(data[:8], b"\x1f\x8b\x08" + bytes(5), "gzip 含本机时间或文件名")
+            with tarfile.open(archive) as package:
+                members = package.getmembers()
+                self.assertCountEqual([entry.name for entry in members], ["./" + name for name in expected])
+                for entry in members:
+                    self.assertTrue(entry.isfile())
+                    self.assertEqual(entry.mode, 0o755 if entry.name[2:] in programs else 0o644)
+                    self.assertEqual((entry.uid, entry.gid, entry.uname, entry.gname), (0, 0, "", ""))
+                    self.assertEqual(entry.mtime, 0)
+                    self.assertFalse(entry.pax_headers)
+                self.assertEqual(package.extractfile("./REVISION").read(), (self.revision + "\n").encode())
+                self.assertEqual(package.extractfile("./bot.conf.example.toml").read(), b"example=1\n")
+        self.assertEqual(outputs[0], outputs[1], "相同内容的归档不一致")
+        self.assertFalse((self.app / "ssh-attempt").exists())
+
+    def test_no_build_repackages_locally_and_cleans_failed_upload(self):
+        scripts, target, binary, archive = self.local_packaging_fixture()
         for flag, expected in [("", 84), ("--keep-archive", 84), ("--dry-run", 0)]:
             binary.write_text("binary " + flag)
             self.manifest(binary.parent, "/home/ubuntu/kovi-bot/shared/runtime/jarvis", self.revision)
