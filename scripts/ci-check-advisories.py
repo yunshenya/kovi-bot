@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +88,23 @@ def self_test(packages):
     rejects("额外告警", verify_report, report)
 
 
+def fetch_report():
+    # 只重试下载公告库时的临时网络错误。报告已产生、命令异常或重试耗尽时直接失败。
+    for delay in (0, 2, 5):
+        if delay:
+            print(f"{delay} 秒后重新获取 RustSec 公告库", file=sys.stderr)
+            time.sleep(delay)
+        result = subprocess.run(["cargo", "audit", "--json"], cwd=ROOT, capture_output=True, text=True)
+        sys.stderr.write(result.stderr)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        transient = ("couldn't fetch advisory database" in result.stderr
+                     and "error sending request for url" in result.stderr)
+        if result.stdout.strip() or not transient:
+            break
+    result.check_returncode()
+
+
 def main():
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     verify_lock(packages)
@@ -100,7 +118,7 @@ def main():
     if len(sys.argv) != 1:
         raise SystemExit("usage: ci-check-advisories.py [--self-test]")
     # 先看未过滤结果，防止同一编号的公告转为漏洞后仍被 --ignore 隐藏。
-    verify_report(json.loads(subprocess.check_output(["cargo", "audit", "--json"], cwd=ROOT)))
+    verify_report(fetch_report())
     args = ["cargo", "audit", "--deny", "warnings", "--no-fetch"]
     for advisory in ALLOWED:
         args.extend(["--ignore", advisory])

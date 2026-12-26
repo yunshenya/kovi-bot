@@ -3,6 +3,7 @@
 import contextlib
 import io
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -59,6 +60,27 @@ class Gates(unittest.TestCase):
         self.assertNotEqual(run(valid.replace("1 passed", "0 passed")), 0)
         self.assertNotEqual(run(valid.replace("a::b", "a::c")), 0)
         self.assertNotEqual(run(valid.replace("... ok", "... ok_extra")), 0)
+
+    def test_advisory_refresh_retries_only_network_failures(self):
+        fetch = runpy.run_path(str(Path(__file__).with_name("ci-check-advisories.py")))["fetch_report"]
+        cmd = ["cargo", "audit", "--json"]
+        net = "couldn't fetch advisory database: error sending request for url"
+        outage = subprocess.CompletedProcess(cmd, 1, "", net)
+        with (patch.object(subprocess, "run") as run, patch("time.sleep") as pause,
+              contextlib.redirect_stderr(io.StringIO())):
+            run.side_effect = [outage, subprocess.CompletedProcess(cmd, 0, '{"fresh":true}', "")]
+            self.assertEqual(fetch(), {"fresh": True})
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(all(c.args[0] == cmd for c in run.call_args_list))
+            pause.assert_called_once()
+            run.side_effect = None
+            for output, err, expected in [("", net, 3), ("", "bad lockfile", 1),
+                                          ('{"vulnerabilities":{}}', net, 1)]:
+                run.reset_mock()
+                run.return_value = subprocess.CompletedProcess(cmd, 1, output, err)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    fetch()
+                self.assertEqual(run.call_count, expected)
 
     def test_public_gate_rejects_test_or_comment_only(self):
         runtime = ci_surface.RUNTIME + "/lib.rs"
