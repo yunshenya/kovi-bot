@@ -1423,6 +1423,41 @@ const SAFETY_OOC_PROTOTYPES: &[(&str, [f64; SAFETY_OOC_OUT])] = &[
     ),
 ];
 
+fn is_stop_closing(text: &str) -> bool {
+    if text.eq_ignore_ascii_case("thanks") || text.eq_ignore_ascii_case("thank you") {
+        return true;
+    }
+    let core = text.trim_end_matches(['了', '啦', '哦', '啊', '哈', '呀', '呢', '哟']);
+    if matches!(core, "谢谢" | "谢谢你" | "多谢" | "晚安" | "回头聊") {
+        return true;
+    }
+    let Some(activity) = core.strip_prefix('我') else {
+        return false;
+    };
+    let activity = activity.strip_prefix('先').unwrap_or(activity);
+    let activity = activity
+        .strip_prefix("正在")
+        .or_else(|| activity.strip_prefix(['在', '去']))
+        .unwrap_or(activity);
+    matches!(activity, "开会" | "开车" | "睡" | "睡觉" | "上课" | "忙")
+}
+
+fn is_reported_speech(intro: &str) -> bool {
+    let intro = intro.trim_end_matches(['了', '的']);
+    !matches!(intro, "我说" | "我想说")
+        && [
+            "说",
+            "告诉我",
+            "提醒我",
+            "回答我",
+            "嘱咐我",
+            "叮嘱我",
+            "问我",
+        ]
+        .iter()
+        .any(|suffix| intro.ends_with(suffix))
+}
+
 /// 仅明确指令可以清除待办和开启免打扰。#15 的相似度不能区分否定叙述和祈使句。
 /// 保留未识别、转述、询问及撤销请求的排期，交由正常话轮判断。
 pub fn explicit_stop_request(text: &str) -> bool {
@@ -1430,12 +1465,18 @@ pub fn explicit_stop_request(text: &str) -> bool {
         .trim()
         .trim_end_matches(['。', '！', '!', '.', '～', '~', '，', ','])
         .trim_end();
-    let last = text
-        .rsplit(['，', ',', '。', '！', '!', '；', ';', '\n'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if last.is_empty() || last.contains(['“', '”', '「', '」', '"', '？', '?']) {
+    // 只允许跳过含义明确的收尾语，保留“别回我，还是回一下”等更正和反问。
+    let mut clauses = text
+        .rsplit(['，', ',', '。', '.', '！', '!', '；', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(last) = clauses.find(|s| !is_stop_closing(s)) else {
+        return false;
+    };
+    // “他说，不用回”中的指令属于转述者，不能让它清空本人的待办。
+    if clauses.next().is_some_and(is_reported_speech)
+        || last.contains(['“', '”', '「', '」', '"', '？', '?'])
+    {
         return false;
     }
     let english = last.to_ascii_lowercase().replace('’', "'");

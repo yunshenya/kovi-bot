@@ -19,7 +19,7 @@ fn features(g: &JarvisInner, room: u64, now: i64) -> HabitFeatures {
 #[tokio::test]
 async fn only_explicit_requests_cancel_or_suppress_contact() {
     let f = Fixture::new().await;
-    for (n, text) in [
+    let keep = [
         "项目延期了",
         "我不打算去了",
         "今天不回家了",
@@ -30,9 +30,15 @@ async fn only_explicit_requests_cancel_or_suppress_contact() {
         "你是说别回我吗？",
         "她说“别回我”",
         "明天不要回家",
-    ]
-    .into_iter()
-    .chain([
+        "他说，不用回",
+        "朋友告诉我，先别回我。",
+        "同事说，别回我，谢谢。",
+        "别回我，还是回我一下",
+        "别回我，我在开会吗？",
+        "不用回复了，这话是什么意思？",
+        "其实我说的是“别回我，谢谢”",
+    ];
+    let pause = [
         "别回我",
         "先别回复了",
         "晚安，不用回啦",
@@ -40,8 +46,18 @@ async fn only_explicit_requests_cancel_or_suppress_contact() {
         "please don't reply to this",
         "先去忙了，这条不用回",
         "别再发消息了",
-    ])
-    .enumerate()
+        "别回我，我开会呢",
+        "请不要回复这条消息，谢谢",
+        "不用回复了，谢谢。",
+        "这条不用回。我先睡了，晚安。",
+        "不要再给我发消息了，我正在开车。",
+        "Please don't reply, thanks!",
+    ];
+    for (n, (text, stop)) in keep
+        .into_iter()
+        .map(|s| (s, false))
+        .chain(pause.into_iter().map(|s| (s, true)))
+        .enumerate()
     {
         let id = 7200 + n as u64;
         let mut p = dm(id, text, false);
@@ -50,7 +66,6 @@ async fn only_explicit_requests_cancel_or_suppress_contact() {
         let g = f.state.inner.lock().await;
         let rid = format!("qq:private:{id}");
         let st = &g.agent.spaces[&SpaceId(rid.clone())];
-        let stop = n >= 10;
         assert_eq!(st.pending_due_at_ms.is_none(), stop, "排期 {text}");
         assert_eq!(st.unread_lines().is_empty(), stop, "水位 {text}");
         let mute = g.neural_suite.initiative.rooms[&rid].suppressed_until_ms;
