@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -100,7 +99,12 @@ pub fn is_untrusted_output_tool(tool: &str) -> bool {
 pub fn requires_approval_when_tainted(tool: &str) -> bool {
     matches!(
         tool,
-        "restart_service" | "add_url_watch" | "delete_reminder" | "create_reminder" | "save_note"
+        "restart_service"
+            | "add_url_watch"
+            | "delete_reminder"
+            | "create_reminder"
+            | "save_note"
+            | "schedule_self"
     )
 }
 
@@ -148,23 +152,6 @@ pub struct NoteStore {
 }
 
 impl NoteStore {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(tmp, path)
-    }
-
     pub fn upsert(&mut self, key: String, content: String, now_ms: i64) -> WorkingNote {
         let note = WorkingNote {
             key: key.clone(),
@@ -190,13 +177,15 @@ impl NoteStore {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApprovalTicket {
     #[serde(default)]
+    pub execution_id: Option<String>,
+    #[serde(default)]
     pub room_id: Option<String>,
     pub id: String,
     pub created_at_ms: i64,
     pub tool: String,
     pub args: Value,
     pub reason: String,
-    /// `"pending"` | `"executed"` | `"rejected"` | `"failed"`
+    /// pending | executing | unknown | executed | rejected | failed
     pub status: String,
     pub resolved_at_ms: Option<i64>,
     pub execution_result: Option<String>,
@@ -204,52 +193,52 @@ pub struct ApprovalTicket {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ApprovalStore {
+    #[serde(default)]
+    next_seq: u64,
     pub tickets: Vec<ApprovalTicket>,
 }
 
 impl ApprovalStore {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(tmp, path)
-    }
-
     pub fn create(
         &mut self,
+        room: &str,
         tool: String,
         args: Value,
         reason: String,
         now_ms: i64,
-    ) -> ApprovalTicket {
-        let id = format!("apr-{now_ms}-{}", self.tickets.len() + 1);
+    ) -> std::io::Result<ApprovalTicket> {
+        if self.tickets.len() >= 80 {
+            let ix = self
+                .tickets
+                .iter()
+                .position(|t| matches!(t.status.as_str(), "executed" | "rejected" | "failed"))
+                .ok_or_else(|| std::io::Error::other("审批队列已满，请先处理未结工单"))?;
+            self.tickets.remove(ix);
+        }
+        let id = loop {
+            self.next_seq = self
+                .next_seq
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("审批序号已用尽"))?;
+            let id = format!("apr-{now_ms}-{}", self.next_seq);
+            if self.tickets.iter().all(|t| t.id != id) {
+                break id;
+            }
+        };
         let ticket = ApprovalTicket {
-            room_id: None,
+            room_id: Some(room.into()),
             id,
             created_at_ms: now_ms,
             tool,
             args,
             reason,
+            execution_id: None,
             status: "pending".into(),
             resolved_at_ms: None,
             execution_result: None,
         };
         self.tickets.push(ticket.clone());
-        if self.tickets.len() > 80 {
-            let drain_n = self.tickets.len() - 80;
-            self.tickets.drain(0..drain_n);
-        }
-        ticket
+        Ok(ticket)
     }
 }
 
@@ -1013,7 +1002,7 @@ pub async fn run_approved_restart_service(
         ));
     }
     if !cfg!(target_os = "linux") {
-        return Ok(format!("非 Linux 环境模拟批准完成：已记录重启 `{unit}`"));
+        return Err("当前平台未提供 systemd 重启能力，未执行".into());
     }
     let out = tokio::process::Command::new("sudo")
         .args(["-n", "systemctl", "restart", &unit])

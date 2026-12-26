@@ -735,7 +735,8 @@ async function refreshAll() {
   for (const tk of [...(s.approvals || [])].reverse().slice(0, 6)) {
     const li = document.createElement('li');
     const sp = document.createElement('span');
-    sp.textContent = `[${tk.status}] ${tk.tool}: ${tk.reason}`;
+    sp.textContent = '[' + tk.status + '] ' + tk.tool + ' · ' + tk.impact + ' · ' +
+      JSON.stringify(tk.args) + ' · ' + (tk.execution_result || tk.reason);
     li.appendChild(sp);
     if (tk.status === 'pending') {
       const wrap = document.createElement('span');
@@ -748,7 +749,7 @@ async function refreshAll() {
       noBtn.className = 'secondary';
       noBtn.textContent = '拒绝';
       noBtn.onclick = () => resolveApproval(tk.id, 'reject');
-      wrap.appendChild(okBtn);
+      if (tk.can_approve) wrap.appendChild(okBtn);
       wrap.appendChild(noBtn);
       li.appendChild(wrap);
     }
@@ -792,16 +793,24 @@ async function addReminder() {
   const title = document.getElementById('remTitle').value.trim();
   const in_seconds = parseInt(document.getElementById('remSecs').value, 10) || 60;
   if (!title) return;
-  await fetch('/api/jarvis/reminders', { method: 'POST', headers: headers(), body: JSON.stringify({ title, in_seconds }) });
+  const res = await fetch('/api/jarvis/reminders', { method: 'POST', headers: headers(), body: JSON.stringify({ title, in_seconds }) });
+  if (!res.ok) { alert('提醒保存失败'); return; }
   document.getElementById('remTitle').value = '';
   refreshAll();
 }
 async function delReminder(id) {
-  await fetch('/api/jarvis/reminders/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
+  const res = await fetch('/api/jarvis/reminders/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
+  if (!res.ok || !(await res.json()).removed) alert('未能删除提醒，请核对状态');
   refreshAll();
 }
 async function resolveApproval(id, action) {
-  await fetch('/api/jarvis/approvals/' + encodeURIComponent(id) + '/' + action, { method: 'POST', headers: headers() });
+  const res = await fetch('/api/jarvis/approvals/' + encodeURIComponent(id) + '/' + action, { method: 'POST', headers: headers() });
+  if (!res.ok) {
+    alert('审批未完成，请刷新核对工单状态。' + await res.text());
+  } else {
+    const out = await res.json();
+    if (!out.ok) alert(out.ticket?.execution_result || '工具执行未成功');
+  }
   refreshAll();
 }
 async function trainJepa() {

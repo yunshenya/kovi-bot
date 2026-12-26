@@ -870,6 +870,7 @@ async fn tool_claims_are_once_per_turn_and_block_late_approvals() {
     assert_eq!(g.approvals.tickets.len(), 1);
     assert_eq!(
         ApprovalStore::load(&f.state.state_dir.join("approvals.json"))
+            .unwrap()
             .tickets
             .len(),
         1
@@ -1276,3 +1277,5 @@ async fn dismissed_or_budget_limited_images_do_not_follow_the_next_turn() {
 mod ingress;
 
 mod erasure;
+
+mod stores;

@@ -5,7 +5,6 @@
 //! 可随时通过 `POST /api/jarvis/persona` 在线改名、加昵称、调性格底色，零重编译即时生效。
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonaConfig {
@@ -31,24 +30,6 @@ impl Default for PersonaConfig {
 }
 
 impl PersonaConfig {
-    pub fn load_or_default(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .filter(|p| !p.display_name.trim().is_empty())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(tmp, path)
-    }
-
     /// 检查一段文本是否出现当前角色的任意名字或别名（零硬编码角色名）。
     pub fn mentions_self(&self, text: &str) -> bool {
         let lower = text.to_lowercase();

@@ -6,7 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
 use yunxi_runtime::continuous::{HABIT_FEATURE_DIM, LocalWeatherSnapshot};
@@ -359,24 +358,6 @@ pub struct ReminderStore {
 }
 
 impl ReminderStore {
-    pub fn load_or_default(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let data = serde_json::to_vec_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, path)
-    }
-
     pub fn add(&mut self, title: String, due_at_ms: i64, now_ms: i64) -> ReminderItem {
         self.next_seq += 1;
         let item = ReminderItem {
