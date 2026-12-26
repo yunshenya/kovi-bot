@@ -621,12 +621,61 @@ impl NeuralTurnCompletionNet {
             online_updated = true;
         }
 
-        let base_feat = extract_turn_eou_features(
+        let (feat, mut prediction) = self.predict_with_profile(
             latest_text,
             merged_text,
             inter_msg_dt_ms,
             same_speaker_streak,
             &profile_snapshot,
+        );
+        prediction.online_updated = online_updated;
+        self.total_predictions = self.total_predictions.saturating_add(1);
+        if let Some(prof) = self.speaker_profiles.get_mut(speaker_id) {
+            prof.pending = Some(PendingTurnPrediction {
+                feat,
+                predicted_at_ms: now_ms,
+                predicted_wait_ms: prediction.predicted_wait_ms,
+            });
+        }
+        prediction
+    }
+
+    /// 未获学习许可时只用当前输入推理，不留原文、待标注样本或个性化画像。
+    pub fn predict_only(
+        &self,
+        latest_text: &str,
+        merged_text: &str,
+        same_speaker_streak: usize,
+        now_ms: i64,
+    ) -> TurnCompletionPrediction {
+        let mut profile = SpeakerRhythmProfile::default();
+        profile
+            .burst_chunks
+            .push_back((latest_text.trim().to_string(), now_ms));
+        self.predict_with_profile(
+            latest_text,
+            merged_text,
+            None,
+            same_speaker_streak,
+            &profile,
+        )
+        .1
+    }
+
+    fn predict_with_profile(
+        &self,
+        latest_text: &str,
+        merged_text: &str,
+        inter_msg_dt_ms: Option<i64>,
+        same_speaker_streak: usize,
+        profile_snapshot: &SpeakerRhythmProfile,
+    ) -> ([f64; TURN_EOU_IN_DIM], TurnCompletionPrediction) {
+        let base_feat = extract_turn_eou_features(
+            latest_text,
+            merged_text,
+            inter_msg_dt_ms,
+            same_speaker_streak,
+            profile_snapshot,
         );
         let chunks_vec: Vec<(String, i64)> = profile_snapshot.burst_chunks.iter().cloned().collect();
         let seq_toks = encode_burst_sequence_tokens(&chunks_vec);
@@ -635,7 +684,6 @@ impl NeuralTurnCompletionNet {
             .encode_pooled(&seq_toks, true, true, true);
         let feat = blend_causal_burst_feat(&base_feat, &h_causal);
         let (p_complete, raw_wait_norm) = self.forward(&feat);
-        self.total_predictions = self.total_predictions.saturating_add(1);
 
         // 若神经网络预测对方还在继续输入（p_complete < 0.55），平滑融合该用户的真实连发节奏下限
         let mut predicted_wait_ms = norm_to_wait_ms(raw_wait_norm);
@@ -645,20 +693,15 @@ impl NeuralTurnCompletionNet {
             predicted_wait_ms = predicted_wait_ms.max(rhythm_floor);
         }
 
-        if let Some(prof) = self.speaker_profiles.get_mut(speaker_id) {
-            prof.pending = Some(PendingTurnPrediction {
-                feat,
-                predicted_at_ms: now_ms,
+        (
+            feat,
+            TurnCompletionPrediction {
+                p_complete,
                 predicted_wait_ms,
-            });
-        }
-
-        TurnCompletionPrediction {
-            p_complete,
-            predicted_wait_ms,
-            likely_continuing: p_complete < 0.52,
-            online_updated,
-        }
+                likely_continuing: p_complete < 0.52,
+                online_updated: false,
+            },
+        )
     }
 
     /// 话轮真正落定（等待期满且该发言人没有补发下一句）时调用：自动沉淀 `y_complete = 1.0` 正样本。

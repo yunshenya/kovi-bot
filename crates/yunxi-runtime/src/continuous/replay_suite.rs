@@ -1872,15 +1872,21 @@ fn s23_procedural_cache_short_ack_cooldown_and_hourly_cap() -> ScenarioResult {
 
     // 4. 再加入 2 条她自己的历史短附和，测试每小时上限=2：第 2 次缓存直出命中，第 3 次被上限拦住回落表情。
     let _ = agent.procedural_cache.learn_from_self_output(
+        &g.id,
+        &peer.id,
         "cheer",
         ProceduralKind::ShortAck,
         "恭喜呀！",
+        DAYTIME_MS,
         &agent.cfg.procedural_cache,
     );
     let _ = agent.procedural_cache.learn_from_self_output(
+        &g.id,
+        &peer.id,
         "cheer",
         ProceduralKind::ShortAck,
         "真厉害～",
+        DAYTIME_MS,
         &agent.cfg.procedural_cache,
     );
     agent.observe(PerceptionEvent::Message {
@@ -1943,9 +1949,12 @@ fn s24_owner_correction_immediate_invalidation_and_volatility() -> ScenarioResul
         rel.record_reciprocal_exchange(&g.id, false, 0.12, DAYTIME_MS - 500_000 + k * 20_000);
     }
     let _ = agent.procedural_cache.learn_from_self_output(
+        &g.id,
+        &peer.id,
         "cheer",
         ProceduralKind::ShortAck,
         "好棒呀！",
+        DAYTIME_MS,
         &agent.cfg.procedural_cache,
     );
 

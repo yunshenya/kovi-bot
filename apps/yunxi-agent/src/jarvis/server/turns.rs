@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 在同一临界区内认领到期工单和输入。同步调用不读全局最后一条消息、工具或决策。
+use super::*;
+use yunxi_runtime::continuous::loop_engine::{DueOutcome, PreparedThought};
+
+/// 只随认领的工单传递。房间重建、换代、插话、取消或权限改变都会使它失效。
+#[derive(Clone)]
+pub(super) struct TurnFence {
+    pub space: SpaceId,
+    seq: u64,
+    version: u64,
+    generation: u64,
+    kind: SpaceKind,
+    actor: Option<(PrincipalId, PrincipalRole)>,
+    direct: bool,
+}
+
+impl TurnFence {
+    pub(super) fn new(prep: &PreparedThought, seq: u64) -> Self {
+        Self {
+            space: prep.space_id.clone(),
+            seq,
+            version: prep.started_event_version,
+            generation: prep.generation,
+            kind: prep.space.kind,
+            actor: prep.last_actor.as_ref().map(|a| (a.id.clone(), a.role)),
+            direct: prep.trigger.is_direct_reflex(),
+        }
+    }
+
+    pub(super) fn current(&self, guard: &JarvisInner) -> bool {
+        guard.cancel_seq(&self.space.0) == self.seq
+            && !guard.agent.halted
+            && guard.agent.generation == self.generation
+            && guard.agent.fence.verify_write(self.generation).is_ok()
+            && guard.agent.spaces.get(&self.space).is_some_and(|st| {
+                st.event_version == self.version
+                    && st.space.kind == self.kind
+                    && st.last_actor.as_ref().map(|a| (&a.id, a.role))
+                        == self.actor.as_ref().map(|(id, role)| (id, *role))
+            })
+    }
+
+    pub(super) fn is_direct_message(&self) -> bool {
+        self.kind == SpaceKind::DirectMessage
+    }
+
+    pub(super) fn allows_owner_tools(&self) -> bool {
+        self.kind == SpaceKind::DirectMessage
+            && (self.space.0 == CONSOLE_SPACE_ID
+                || self.direct
+                    && self
+                        .actor
+                        .as_ref()
+                        .is_some_and(|(_, r)| *r == PrincipalRole::Owner))
+    }
+}
+
+/// 附件从入口和所属消息一起交给调度器，避免其他请求在两次加锁之间拿走附件。
+pub(super) enum InputMedia {
+    Image(MediaAttachment, String),
+    Voice(MediaAttachment, Option<String>),
+}
+
+#[derive(Default)]
+pub(super) struct PendingMedia {
+    sender: String,
+    images: Vec<String>,
+    voice: bool,
+    note: Option<String>,
+}
+
+pub(super) struct Turn {
+    pub prep: PreparedThought,
+    pub seq: u64,
+    pub dialogue: Vec<DialogueTurn>,
+    pub images: Vec<String>,
+    pub voice: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Receipt {
+    pub reply: Option<String>,
+    pub reaction: Option<String>,
+    pub brain: Option<BrainDecisionEntry>,
+    pub extras: Vec<String>,
+    pub voices: Vec<SentVoiceBubble>,
+    pub tools: Vec<ToolExecutionRecord>,
+    // 每轮持有唯一的可变回执。模型重试相同调用只读第一次执行的结果。
+    claims: BTreeMap<String, (ToolCallRequest, ToolExecutionRecord)>,
+    pub traces: usize,
+}
+
+pub(super) type Receipts = BTreeMap<String, Receipt>;
+
+pub(super) struct Batch {
+    pub now_ms: i64,
+    pub turns: Vec<Turn>,
+    pub receipts: Receipts,
+    pub world_brief: String,
+}
+
+impl JarvisInner {
+    pub(super) fn cancel_seq(&self, room: &str) -> u64 {
+        self.room_cancel_seq.get(room).copied().unwrap_or_default()
+    }
+
+    pub(super) fn record_decision(&mut self, receipt: &mut Receipt, entry: BrainDecisionEntry) {
+        self.record_brain(entry.clone());
+        receipt.brain = Some(entry);
+    }
+
+    pub(super) fn receive_media(
+        &mut self,
+        inbound: &NormalizedInbound,
+        media: Option<InputMedia>,
+    ) -> Vec<MediaAttachment> {
+        let rid = &inbound.room_id;
+        if self
+            .pending_media
+            .get(rid)
+            .is_some_and(|m| m.sender != inbound.sender_id)
+        {
+            self.clear_pending_media(rid);
+        }
+        let Some(media) = media else {
+            return Vec::new();
+        };
+        let pending = self
+            .pending_media
+            .entry(rid.clone())
+            .or_insert_with(|| PendingMedia {
+                sender: inbound.sender_id.clone(),
+                ..Default::default()
+            });
+        let attachment = match media {
+            InputMedia::Image(att, data) => {
+                if pending.images.len() >= 2 {
+                    pending.images.remove(0);
+                }
+                pending.images.push(data);
+                att
+            }
+            InputMedia::Voice(att, note) => {
+                pending.voice = true;
+                pending.note = note;
+                att
+            }
+        };
+        vec![attachment]
+    }
+
+    fn take_turn(&mut self, prep: PreparedThought) -> Turn {
+        let rid = &prep.space_id.0;
+        let dialogue = self
+            .room_messages
+            .get(rid)
+            .map(|dq| {
+                dq.iter()
+                    .skip(dq.len().saturating_sub(8))
+                    .map(|m| DialogueTurn {
+                        is_self: m.role == "yunxi",
+                        speaker: m.sender_name.clone(),
+                        text: m.text.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let media =
+            self.pending_media
+                .remove(rid)
+                .filter(|m| {
+                    !matches!(
+                        prep.trigger,
+                        TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+                    ) && prep.last_actor.as_ref().is_some_and(|actor| {
+                        actor.bindings.iter().any(|b| b.external_id == m.sender)
+                    })
+                })
+                .unwrap_or_default();
+        Turn {
+            seq: self.cancel_seq(rid),
+            dialogue,
+            images: media.images,
+            voice: media.voice,
+            note: media.note,
+            prep,
+        }
+    }
+
+    pub(super) fn complete_rhythm(&mut self, space: &SpaceId) {
+        if self.allows_text_training(&space.0)
+            && let Some(st) = self.agent.spaces.get(space)
+            && let Some(account) = st.last_actor.as_ref().and_then(|a| a.bindings.first())
+        {
+            let key = rhythm_key(&space.0, &account.external_id);
+            let net = &mut self.neural_suite.turn_eou;
+            let single = net
+                .speaker_profiles
+                .get(&key)
+                .is_some_and(|p| p.burst_chunks.len() <= 1);
+            net.confirm_turn_completed(&key, single);
+        }
+    }
+
+    pub(super) fn advance_cancel(&mut self, rid: &str) -> u64 {
+        let next = self.cancel_seq(rid).wrapping_add(1).max(1);
+        self.room_cancel_seq.insert(rid.to_owned(), next);
+        next
+    }
+
+    pub(super) fn cancel_turn(&mut self, rid: &str) -> u64 {
+        let next = self.advance_cancel(rid);
+        let space = SpaceId(rid.to_owned());
+        if let Some(st) = self.agent.spaces.get_mut(&space) {
+            st.pending_due_at_ms = None;
+            st.pending_trigger = None;
+            st.advance_watermark();
+            if let Some(account) = st.last_actor.as_ref().and_then(|a| a.bindings.first())
+                && let Some(profile) = self
+                    .neural_suite
+                    .turn_eou
+                    .speaker_profiles
+                    .get_mut(&rhythm_key(rid, &account.external_id))
+            {
+                profile.pending = None;
+                profile.burst_chunks.clear();
+            }
+        }
+        self.clear_pending_media(rid);
+        next
+    }
+
+    pub(super) fn clear_pending_media(&mut self, rid: &str) {
+        self.pending_media.remove(rid);
+    }
+}
+
+pub(super) fn rhythm_key(room: &str, speaker: &str) -> String {
+    format!("{}:{room}{speaker}", room.len())
+}
+
+impl JarvisAppState {
+    pub(super) async fn lock_turn(
+        &self,
+        fence: &TurnFence,
+    ) -> Option<tokio::sync::MutexGuard<'_, JarvisInner>> {
+        let guard = self.inner.lock().await;
+        fence.current(&guard).then_some(guard)
+    }
+
+    pub(super) async fn invoke(
+        &self,
+        fence: &TurnFence,
+        inv: &NativeToolInvocation,
+        tainted: &[String],
+        receipt: &mut Receipt,
+    ) -> Option<ToolExecutionRecord> {
+        let call = &inv.request;
+        let key = inv.call_id.clone();
+        if let Some((previous, record)) = receipt.claims.get(&key) {
+            let _guard = self.lock_turn(fence).await?;
+            if previous.tool == call.tool && previous.args == call.args {
+                return Some(record.clone());
+            }
+            let mut conflict = record.clone();
+            conflict.status = "error".into();
+            conflict.tool = call.tool.clone();
+            conflict.output_summary = "同一调用 ID 的参数发生改变，已拒绝重复执行".into();
+            return Some(conflict);
+        }
+        let record = self
+            .execute_for_turn(
+                call,
+                &fence.space.0,
+                tainted,
+                fence.allows_owner_tools(),
+                receipt,
+                Some(fence),
+            )
+            .await?;
+        receipt.claims.insert(key, (call.clone(), record.clone()));
+        receipt.tools.push(record.clone());
+        Some(record)
+    }
+
+    pub(super) fn prepare_signals(
+        &self,
+        guard: &mut JarvisInner,
+        signals: &[WorldSignal],
+        now_ms: i64,
+        advance_ms: i64,
+    ) -> Option<Batch> {
+        if signals.is_empty() {
+            return None;
+        }
+        let space_id = guard.console_space.id.clone();
+        if signals.iter().any(|s| s.urgent)
+            && let Some(st) = guard.agent.spaces.get_mut(&space_id)
+        {
+            st.unanswered_outreach_streak = 0;
+        }
+        let summary = signals
+            .iter()
+            .map(|s| s.summary.as_str())
+            .collect::<Vec<_>>()
+            .join("；");
+        guard.agent.observe(PerceptionEvent::GoalDue {
+            space_id,
+            goal_summary: summary,
+            occurred_at_ms: now_ms,
+        });
+        Some(self.prepare_batch(guard, now_ms + advance_ms))
+    }
+
+    /// 同步入口在入队的锁内取走本轮结果，不能让后台 tick 抢先认领该次输入。
+    pub(super) fn prepare_batch(&self, guard: &mut JarvisInner, now_ms: i64) -> Batch {
+        let outcomes = guard
+            .agent
+            .prepare_due_turns(now_ms, &InMemoryCognitiveExecutor::default());
+        let mut batch = Batch {
+            now_ms,
+            turns: Vec::new(),
+            receipts: BTreeMap::new(),
+            world_brief: format_world_brief(guard),
+        };
+        for (space, outcome) in outcomes {
+            if matches!(
+                outcome,
+                DueOutcome::Layer1Executed(_) | DueOutcome::Glance { waiting: false, .. }
+            ) {
+                guard.complete_rhythm(&space);
+            }
+            match outcome {
+                DueOutcome::None => {
+                    // 预算用尽会结案，最小思考间隔则只是顺延。只保留仍在排队的附件。
+                    if guard
+                        .agent
+                        .spaces
+                        .get(&space)
+                        .is_none_or(|st| st.pending_due_at_ms.is_none())
+                    {
+                        guard.clear_pending_media(&space.0);
+                    }
+                }
+                DueOutcome::Layer1Executed(e) => {
+                    let rid = space.0;
+                    guard.clear_pending_media(&rid);
+                    self.publish_entry(guard, batch.receipts.entry(rid).or_default(), &e);
+                }
+                DueOutcome::Escalate(prep) => batch.turns.push(guard.take_turn(*prep)),
+                DueOutcome::Glance {
+                    text,
+                    waiting,
+                    rationale,
+                } => {
+                    let rid = space.0;
+                    if !waiting {
+                        guard.clear_pending_media(&rid);
+                    }
+                    let entry = BrainDecisionEntry {
+                        at_ms: now_ms,
+                        room_id: rid.clone(),
+                        trigger_summary: text.chars().take(32).collect(),
+                        decision: if waiting {
+                            "先等几秒（碎句未完）"
+                        } else {
+                            "安静闭嘴（0 token）"
+                        }
+                        .into(),
+                        layer: "Layer1Habit".into(),
+                        speak_net_gain: None,
+                        crowd_summary: guard.room_atmosphere(&rid, now_ms).focus_thread_summary,
+                        reason: rationale,
+                    };
+                    self.emit_sse(&SseEventPayload {
+                        kind: "brain".into(),
+                        room_id: rid.clone(),
+                        sender_name: "芸汐脑内".into(),
+                        layer: entry.layer.clone(),
+                        signal_kind: entry.decision.clone(),
+                        text: format!("{}（{}）", entry.reason, entry.crowd_summary),
+                        at_ms: now_ms,
+                    });
+                    guard.record_decision(batch.receipts.entry(rid).or_default(), entry);
+                }
+            }
+        }
+        batch
+    }
+}
+
+impl JarvisAppState {
+    /// 在提交这条决定的同一个临界区落对话、发布 SSE、生成本房回执。
+    pub(super) fn publish_entry(
+        &self,
+        guard: &mut JarvisInner,
+        receipt: &mut Receipt,
+        entry: &LoopTraceEntry,
+    ) {
+        let eval_mood_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+        let (mood_label, status_note, _, _, _) = guard.live_mood_snapshot(eval_mood_ms);
+        let rid = entry.space_id.0.clone();
+        receipt.traces += 1;
+        let layer = format!("{:?}", entry.decision_layer);
+        let is_proactive = matches!(entry.trigger, TriggerReason::GoalDue(_));
+        let has_more_for_room = !receipt.extras.is_empty();
+        match &entry.outcome.accepted_external {
+            ExternalAction::Say { text, .. } => {
+                receipt.reply = Some(text.clone());
+                guard.record_room_message(ChatRecord {
+                    at_ms: entry.at_ms,
+                    room_id: rid.clone(),
+                    role: "yunxi".into(),
+                    sender_name: "芸汐".into(),
+                    layer: Some(layer.clone()),
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                });
+                if rid == CONSOLE_SPACE_ID || rid.starts_with("room:yunshen-app:dm-") {
+                    guard.neural_suite.initiative.record_event(
+                        &rid,
+                        InitiativeTimelineEvent {
+                            at_ms: entry.at_ms,
+                            kind: InitiativeEventKind::SelfMessage,
+                            warmth: 0.35,
+                            unfinished: false,
+                            response_latency_min: 0.2,
+                            text: text.chars().take(48).collect(),
+                        },
+                    );
+                }
+                // #28 前扣带回发后快速冲突自省（ACC Post-Send Audit）：评估回复是否答非所问或情绪错位
+                let user_last_text = guard
+                    .room_messages
+                    .get(&rid)
+                    .and_then(|dq| dq.iter().rev().find(|m| m.role != "yunxi"))
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default();
+                let sem_align = if user_last_text.is_empty() {
+                    0.75
+                } else {
+                    cosine_sim_16(
+                        &text_to_semantic_16(&user_last_text),
+                        &text_to_semantic_16(text),
+                    )
+                    .clamp(0.0, 1.0)
+                };
+                let tom_sub = guard
+                    .neural_suite
+                    .theory_of_mind
+                    .room_states
+                    .get(&rid)
+                    .map(|s| s.last_belief.subtext_masking)
+                    .unwrap_or(0.15);
+                // 复用短句和重采样也以本轮实际发出的文本为准。
+                let nat_s = guard
+                    .neural_suite
+                    .naturalness
+                    .gate_and_denoise(text)
+                    .final_score;
+                guard.last_naturalness = Some(nat_s);
+                let acc_is_grp = guard.rooms.get(&rid).map(|r| r.is_group).unwrap_or(false);
+                let acc_en = guard.agent.self_state.energy_at(entry.at_ms);
+                let val_mis = (tom_sub * 0.6 + (1.0 - sem_align) * 0.4).clamp(0.0, 1.0);
+                let acc_out = guard.neural_suite.mood_inertia_acc.audit_post_send_texts(
+                    &rid,
+                    text,
+                    &user_last_text,
+                    val_mis,
+                    tom_sub,
+                    nat_s,
+                    sem_align,
+                    acc_en,
+                    acc_is_grp,
+                );
+                if acc_out.conflict_prob >= 0.65 {
+                    self.emit_sse(&SseEventPayload {
+                        kind: "brain".into(),
+                        room_id: rid.clone(),
+                        sender_name: "芸汐脑内".into(),
+                        layer: "Layer2AccAudit".into(),
+                        signal_kind: "acc_conflict".into(),
+                        text: format!(
+                            "ACC 发后自省：冲突={:.0}% 找补冲动={:.0}% 尴尬余震={:.0}%",
+                            acc_out.conflict_prob * 100.0,
+                            acc_out.repair_impulse_prob * 100.0,
+                            acc_out.awkward_residue * 100.0
+                        ),
+                        at_ms: entry.at_ms,
+                    });
+                }
+                self.emit_sse_rich(
+                    SseEventPayload {
+                        kind: "reply".into(),
+                        room_id: rid,
+                        sender_name: "芸汐".into(),
+                        layer,
+                        signal_kind: if is_proactive {
+                            "proactive".into()
+                        } else {
+                            String::new()
+                        },
+                        text: text.clone(),
+                        at_ms: entry.at_ms,
+                    },
+                    Some(mood_label.clone()),
+                    Some(status_note.clone()),
+                    Some(has_more_for_room),
+                );
+            }
+            ExternalAction::React { detail, .. } => {
+                receipt.reaction = Some(detail.clone());
+                let react_text = format!("[轻点表情 {detail}]");
+                guard.record_room_message(ChatRecord {
+                    at_ms: entry.at_ms,
+                    room_id: rid.clone(),
+                    role: "yunxi".into(),
+                    sender_name: "芸汐".into(),
+                    layer: Some(layer.clone()),
+                    text: react_text.clone(),
+                    attachments: Vec::new(),
+                });
+                self.emit_sse_rich(
+                    SseEventPayload {
+                        kind: "react".into(),
+                        room_id: rid,
+                        sender_name: "芸汐".into(),
+                        layer,
+                        signal_kind: detail.clone(),
+                        text: react_text,
+                        at_ms: entry.at_ms,
+                    },
+                    Some(mood_label.clone()),
+                    Some(status_note.clone()),
+                    Some(false),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// 每个房间单独排发送节奏，等待期间不持有锁。
+    pub(super) fn spawn_bubbles(
+        &self,
+        fence: TurnFence,
+        bubbles: Vec<String>,
+        prosody: yunxi_runtime::continuous::ProsodyControl,
+        paced_ms: Option<u64>,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let seed_base = now_epoch_ms() as u64;
+            let rid = &fence.space.0;
+            for (idx, bubble) in bubbles.iter().enumerate() {
+                // 由 #26 NeuralCerebellarTimingNet（小脑节拍与异方差生物计时网）联合昼夜生理精力/唤醒度、
+                // #10 语速、#24 熟人亲密度、文本长度与拍次实时前向推理采样拟人间隔（绝非死板秒表）
+                let (x_cb, timing_out) = {
+                    let Some(mut guard) = state.lock_turn(&fence).await else {
+                        return;
+                    };
+                    let now_s = now_epoch_ms() + guard.sim_clock_offset_ms;
+                    let (_, _, energy, _, arousal) = guard.live_mood_snapshot(now_s);
+                    let is_group = guard.rooms.get(rid).map(|r| r.is_group).unwrap_or(false);
+                    let familiarity = guard
+                        .neural_suite
+                        .relational_schema
+                        .room_schemas
+                        .get(rid)
+                        .map(|s| s.familiarity_score.clamp(0.0, 1.0))
+                        .unwrap_or(0.65);
+                    let x_cb = build_cerebellar_timing_features(
+                        paced_ms,
+                        prosody.typing_pace,
+                        energy,
+                        arousal,
+                        bubble.chars().count(),
+                        idx,
+                        familiarity,
+                        is_group,
+                    );
+                    let out = guard
+                        .neural_suite
+                        .cerebellar_timing
+                        .sample_delay(&x_cb, seed_base.wrapping_add(idx as u64 * 97));
+                    guard.last_cerebellar_timing = Some(out);
+                    (x_cb, out)
+                };
+                tokio::time::sleep(Duration::from_millis(timing_out.delay_ms)).await;
+                let emit_ms = now_epoch_ms();
+                let has_more_after = idx + 1 < bubbles.len();
+                let Some(mut guard) = state.lock_turn(&fence).await else {
+                    return;
+                };
+                let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(emit_ms);
+                guard.record_room_message(ChatRecord {
+                    at_ms: emit_ms,
+                    room_id: rid.clone(),
+                    role: "yunxi".into(),
+                    sender_name: "芸汐".into(),
+                    layer: Some("Layer2Deliberation".into()),
+                    text: bubble.clone(),
+                    attachments: Vec::new(),
+                });
+                // 整段显式控时连发顺利无打断播完，小脑巩固当前自然节奏锚点
+                if !has_more_after && paced_ms.is_some() && guard.allows_online(rid) {
+                    let settled_secs = timing_out.predicted_median_ms as f64 / 1000.0;
+                    guard
+                        .neural_suite
+                        .cerebellar_timing
+                        .record_online_timing_feedback(
+                            x_cb,
+                            settled_secs,
+                            timing_out.predicted_sigma_log,
+                        );
+                }
+                state.emit_sse_rich(
+                    SseEventPayload {
+                        kind: "reply".into(),
+                        room_id: rid.clone(),
+                        sender_name: "芸汐".into(),
+                        layer: "Layer2Deliberation".into(),
+                        signal_kind: "bubble".into(),
+                        text: bubble.clone(),
+                        at_ms: emit_ms,
+                    },
+                    Some(m_label),
+                    Some(m_note),
+                    Some(has_more_after),
+                );
+            }
+        });
+    }
+}

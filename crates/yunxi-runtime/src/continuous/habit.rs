@@ -14,7 +14,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use yunxi_contracts::identity::{
-    FamiliarityTier, GrantScope, PrincipalRole, RelationshipStore, SpaceId, SpaceKind,
+    FamiliarityTier, GrantScope, PrincipalId, PrincipalRole, RelationshipStore, SpaceId, SpaceKind,
 };
 
 use super::action::{ExternalAction, InternalAction, ReactKind, is_stage_direction_or_tool_leak};
@@ -1026,6 +1026,14 @@ pub enum ProceduralKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProceduralEntry {
     pub id: u64,
+    /// 旧快照没有来源，保留记录但不允许被命中。
+    #[serde(default)]
+    pub source_space: Option<SpaceId>,
+    #[serde(default)]
+    pub source_speaker: Option<PrincipalId>,
+    /// 仅新的、通过校验的生成结果可刷新寿命，缓存命中不续期。
+    #[serde(default)]
+    pub learned_at_ms: Option<i64>,
     pub cue_tag: String,
     pub kind: ProceduralKind,
     pub content: String,
@@ -1035,7 +1043,10 @@ pub struct ProceduralEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProceduralCacheConfig {
+    /// 同房同人的短附和最长复用时间。缺来源、过期或时钟倒退均回落普通动作。
+    pub entry_ttl_ms: i64,
     /// 是否允许 Layer 1 直接发出历史缓存短附和（2026-12-18 拍板：表情 + 历史缓存固定短附和）。
     pub allow_cached_short_ack: bool,
     /// 允许沉淀进程序性记忆的最大字符数（确保仅为短附和，不缓存长文本/新内容）。
@@ -1049,6 +1060,7 @@ pub struct ProceduralCacheConfig {
 impl Default for ProceduralCacheConfig {
     fn default() -> Self {
         Self {
+            entry_ttl_ms: 24 * HOUR_MS,
             allow_cached_short_ack: true,
             max_cached_chars: 12,
             max_cached_outputs_per_space_per_hour: 2,
@@ -1065,16 +1077,22 @@ pub struct ProceduralMemoryCache {
     /// 每空间最近 1 小时内使用缓存直出的时间戳。
     pub space_usage_timestamps: BTreeMap<SpaceId, VecDeque<i64>>,
     /// `(space_id, entry_id) -> last_used_ms`，避免同群短期复读同一句。
-    pub space_entry_last_used: BTreeMap<(SpaceId, u64), i64>,
+    // JSON 不能编码复合对象键。旧版唯一可写出的空表 {} 仍能直接加载。
+    #[serde(default)]
+    pub space_entry_last_used: BTreeMap<SpaceId, BTreeMap<u64, i64>>,
 }
 
 impl ProceduralMemoryCache {
     /// 从芸汐自己过去真实发出的输出中沉淀短附和或表情；拒绝长句、问句、URL 与舞台说明。
+    #[allow(clippy::too_many_arguments)]
     pub fn learn_from_self_output(
         &mut self,
+        space_id: &SpaceId,
+        speaker_id: &PrincipalId,
         cue_tag: &str,
         kind: ProceduralKind,
         content: &str,
+        now_ms: i64,
         cfg: &ProceduralCacheConfig,
     ) -> bool {
         let trimmed = content.trim();
@@ -1089,25 +1107,49 @@ impl ProceduralMemoryCache {
         {
             return false;
         }
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.cue_tag == cue_tag && e.kind == kind && e.content == trimmed)
-        {
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.source_space.as_ref() == Some(space_id)
+                && e.source_speaker.as_ref() == Some(speaker_id)
+                && e.cue_tag == cue_tag
+                && e.kind == kind
+                && e.content == trimmed
+        }) {
             // 若曾被主人明确纠正作废，不静默复活。
-            return !existing.invalidated;
+            if existing.invalidated {
+                return false;
+            }
+            existing.learned_at_ms = Some(now_ms);
+            return true;
         }
         if self.entries.len() >= MAX_PROCEDURAL_ENTRIES {
-            // 优先淘汰已失效或最久未用的条目。
-            if let Some(pos) = self.entries.iter().position(|e| e.invalidated) {
-                self.entries.remove(pos);
-            } else {
-                self.entries.remove(0);
+            // 优先淘汰已失效、无来源或过期的条目。
+            let pos = self
+                .entries
+                .iter()
+                .position(|e| {
+                    e.invalidated
+                        || e.source_space.is_none()
+                        || e.source_speaker.is_none()
+                        || e.learned_at_ms
+                            .is_none_or(|at| now_ms.saturating_sub(at) >= cfg.entry_ttl_ms)
+                })
+                .unwrap_or(0);
+            let evicted = self.entries.remove(pos);
+            if let Some(room) = evicted.source_space
+                && let Some(cooldowns) = self.space_entry_last_used.get_mut(&room)
+            {
+                cooldowns.remove(&evicted.id);
+                if cooldowns.is_empty() {
+                    self.space_entry_last_used.remove(&room);
+                }
             }
         }
         self.next_id = self.next_id.saturating_add(1);
         self.entries.push(ProceduralEntry {
             id: self.next_id,
+            source_space: Some(space_id.clone()),
+            source_speaker: Some(speaker_id.clone()),
+            learned_at_ms: Some(now_ms),
             cue_tag: cue_tag.to_string(),
             kind,
             content: trimmed.to_string(),
@@ -1123,25 +1165,26 @@ impl ProceduralMemoryCache {
         &mut self,
         cue_tag: &str,
         space_id: &SpaceId,
+        speaker_id: &PrincipalId,
         now_ms: i64,
         cfg: &ProceduralCacheConfig,
     ) -> Option<ProceduralEntry> {
         if !cfg.allow_cached_short_ack {
             return None;
         }
-        let history = self
-            .space_usage_timestamps
-            .entry(space_id.clone())
-            .or_default();
-        while let Some(&front) = history.front() {
-            if now_ms.saturating_sub(front) >= HOUR_MS {
-                history.pop_front();
-            } else {
-                break;
-            }
-        }
-        if history.len() as u32 >= cfg.max_cached_outputs_per_space_per_hour {
+        if cfg.max_cached_outputs_per_space_per_hour == 0 {
             return None;
+        }
+        if let Some(history) = self.space_usage_timestamps.get_mut(space_id) {
+            while history
+                .front()
+                .is_some_and(|t| now_ms.saturating_sub(*t) >= HOUR_MS)
+            {
+                history.pop_front();
+            }
+            if history.len() as u32 >= cfg.max_cached_outputs_per_space_per_hour {
+                return None;
+            }
         }
 
         // 选择匹配 cue_tag 且最久未用、不在防重复冷却期内的条目。
@@ -1151,11 +1194,17 @@ impl ProceduralMemoryCache {
             .enumerate()
             .filter(|(_, e)| {
                 !e.invalidated
+                    && e.learned_at_ms.is_some_and(|at| {
+                        now_ms >= at && now_ms.saturating_sub(at) < cfg.entry_ttl_ms
+                    })
+                    && e.source_space.as_ref() == Some(space_id)
+                    && e.source_speaker.as_ref() == Some(speaker_id)
                     && e.kind == ProceduralKind::ShortAck
                     && e.cue_tag == cue_tag
                     && self
                         .space_entry_last_used
-                        .get(&(space_id.clone(), e.id))
+                        .get(space_id)
+                        .and_then(|cooldowns| cooldowns.get(&e.id))
                         .is_none_or(|&t| now_ms.saturating_sub(t) >= cfg.entry_repeat_cooldown_ms)
             })
             .min_by_key(|(_, e)| (e.last_used_ms.unwrap_or(i64::MIN), e.usage_count))
@@ -1170,15 +1219,28 @@ impl ProceduralMemoryCache {
             .or_default()
             .push_back(now_ms);
         self.space_entry_last_used
-            .insert((space_id.clone(), cloned.id), now_ms);
+            .entry(space_id.clone())
+            .or_default()
+            .insert(cloned.id, now_ms);
         Some(cloned)
     }
 
+    /// 擦除房间时一并清理可复用的文字与限频记录。
+    pub fn purge_space(&mut self, space: &SpaceId) {
+        self.entries
+            .retain(|e| e.source_space.as_ref() != Some(space));
+        self.space_usage_timestamps.remove(space);
+        self.space_entry_last_used.remove(space);
+    }
+
     /// 主人纠正或被嫌吵时，立即令指定线索（或全部短附和）缓存失效。
-    pub fn invalidate(&mut self, cue_tag: Option<&str>) -> usize {
+    pub fn invalidate(&mut self, space: Option<&SpaceId>, cue_tag: Option<&str>) -> usize {
         let mut count = 0usize;
         for e in &mut self.entries {
-            if !e.invalidated && cue_tag.is_none_or(|tag| e.cue_tag == tag) {
+            if !e.invalidated
+                && space.is_none_or(|s| e.source_space.as_ref() == Some(s))
+                && cue_tag.is_none_or(|tag| e.cue_tag == tag)
+            {
                 e.invalidated = true;
                 count += 1;
             }
@@ -1298,9 +1360,17 @@ pub enum DistillationSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DistillationConsent {
     pub allow_synthetic_and_shadow: bool,
+    /// 结构化蒸馏与决策概率采集许可，不包含正文或在线学习。
     pub allowed_live_spaces: BTreeSet<SpaceId>,
+    /// 正文偏好（SFT / KTO / DPO）存储许可。
+    pub allowed_content_spaces: BTreeSet<SpaceId>,
+    /// 允许在线更新和回放，含正文的训练还须有正文许可。
+    pub allowed_online_spaces: BTreeSet<SpaceId>,
+    /// 导出还要检查对应的采集许可和样本来源。
+    pub allowed_export_spaces: BTreeSet<SpaceId>,
 }
 
 impl Default for DistillationConsent {
@@ -1308,11 +1378,30 @@ impl Default for DistillationConsent {
         Self {
             allow_synthetic_and_shadow: true,
             allowed_live_spaces: BTreeSet::new(),
+            allowed_content_spaces: BTreeSet::new(),
+            allowed_online_spaces: BTreeSet::new(),
+            allowed_export_spaces: BTreeSet::new(),
         }
     }
 }
 
 impl DistillationConsent {
+    pub fn allows_content(&self, space: &SpaceId) -> bool {
+        self.allowed_content_spaces.contains(space)
+    }
+
+    pub fn allows_online(&self, space: &SpaceId) -> bool {
+        self.allowed_online_spaces.contains(space)
+    }
+
+    pub fn allows_text_training(&self, space: &SpaceId) -> bool {
+        self.allows_content(space) && self.allows_online(space)
+    }
+
+    pub fn allows_export(&self, space: &SpaceId) -> bool {
+        self.allowed_export_spaces.contains(space)
+    }
+
     pub fn allows(&self, source: DistillationSource, space_id: &SpaceId) -> bool {
         match source {
             DistillationSource::SyntheticOrShadow => self.allow_synthetic_and_shadow,
@@ -1434,7 +1523,12 @@ impl SelfDistillationBuffer {
         space_id: &SpaceId,
         feedback: DistillationFeedback,
         now_ms: i64,
+        source: DistillationSource,
+        consent: &DistillationConsent,
     ) -> bool {
+        if !consent.allows(source, space_id) {
+            return false;
+        }
         let Some(&(sample_id, recorded_at)) = self.latest_by_space.get(space_id) else {
             return false;
         };
@@ -1445,7 +1539,7 @@ impl SelfDistillationBuffer {
             .samples
             .iter_mut()
             .rev()
-            .find(|s| s.sample_id == sample_id)
+            .find(|s| s.sample_id == sample_id && s.source == source)
         {
             // 负面纠正可覆盖先前的 Pending/Positive，正面只覆盖 Pending。
             let can_update = sample.feedback == DistillationFeedback::Pending

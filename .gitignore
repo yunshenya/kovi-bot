@@ -16,6 +16,9 @@ AGENTS.md
 # 备份一起忽略；模型档案里更是每套端点各一把密钥，同样绝不入库。
 bot.conf.override.toml
 bot.conf.override.toml.bak.*
+# 每个部署独立管理训练授权，可能含真实账号及群号。
+jarvis-training.json
+jarvis-training.json.bak.*
 model_profiles.toml
 model_profiles.toml.bak.*
 .yunxi-admin-token

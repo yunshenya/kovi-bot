@@ -249,6 +249,9 @@ pub struct ProspectivePrediction {
 /// 挂在房间里的单个待回访前瞻记忆槽位（严格按房间隔离）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProspectiveSlot {
+    /// 待回访只代表运行记忆。正文校准要求创建时和反馈时都允许训练。
+    #[serde(default)]
+    pub training_allowed: bool,
     pub id: String,
     pub room_id: String,
     pub summary: String,
@@ -449,6 +452,16 @@ impl NeuralProspectiveIntentNet {
         text: &str,
         now_ms: i64,
     ) -> Option<ProspectiveSlot> {
+        self.observe_room_message_with_learning(room_id, text, now_ms, true)
+    }
+
+    pub fn observe_room_message_with_learning(
+        &mut self,
+        room_id: &str,
+        text: &str,
+        now_ms: i64,
+        training_allowed: bool,
+    ) -> Option<ProspectiveSlot> {
         let trimmed = text.trim();
         if trimmed.chars().count() < 6 {
             return None;
@@ -470,6 +483,9 @@ impl NeuralProspectiveIntentNet {
                 if sim >= 0.44 {
                     slot.followed_up = true;
                     slot.followed_up_at_ms = Some(now_ms);
+                    if !training_allowed || !slot.training_allowed {
+                        break;
+                    }
                     calibrated = Some((
                         slot.summary.clone(),
                         slot.created_at_ms,
@@ -509,12 +525,14 @@ impl NeuralProspectiveIntentNet {
             existing.summary = trimmed.chars().take(120).collect();
             existing.created_at_ms = now_ms;
             existing.mu_log_hours = pred.mu_log_hours;
+            existing.training_allowed &= training_allowed;
             existing.sigma_log_hours = pred.sigma_log_hours;
             existing.emotional_stakes = existing.emotional_stakes.max(pred.emotional_stakes);
             return Some(existing.clone());
         }
 
         let slot = ProspectiveSlot {
+            training_allowed,
             id: format!("prosp-{now_ms}-{}", slots.len() + 1),
             room_id: room_id.to_string(),
             summary: trimmed.chars().take(120).collect(),

@@ -158,6 +158,9 @@ pub struct RecentLine {
     pub seq: u64,
     pub occurred_at_ms: i64,
     pub speaker: String,
+    /// 仅真实发言行有稳定主体。旧快照和系统行不参与跨行归并。
+    #[serde(default)]
+    pub speaker_id: Option<yunxi_contracts::identity::PrincipalId>,
     pub is_self: bool,
     pub text: String,
     #[serde(default)]
@@ -235,6 +238,7 @@ impl SpaceRuntimeState {
             seq,
             occurred_at_ms,
             speaker,
+            speaker_id: None,
             is_self,
             text,
             mentioned_self,
@@ -269,6 +273,26 @@ impl SpaceRuntimeState {
             .iter()
             .filter(|l| !l.is_self && l.seq > self.seen_watermark)
             .collect()
+    }
+
+    /// 只合并本房间最后一位发言人的连续未读片段，绝不用显示名猜身份。
+    pub fn pending_message(&self) -> (String, usize) {
+        let mut lines = self
+            .recent_lines
+            .iter()
+            .rev()
+            .take_while(|l| !l.is_self && l.seq > self.seen_watermark);
+        let Some(last) = lines.next() else {
+            return (String::new(), 0);
+        };
+        let mut parts = vec![last.text.trim()];
+        if let Some(id) = &last.speaker_id {
+            for line in lines.take_while(|l| l.speaker_id.as_ref() == Some(id)) {
+                parts.push(line.text.trim());
+            }
+        }
+        parts.reverse();
+        (parts.join(" "), parts.len())
     }
 
     pub fn advance_watermark(&mut self) {

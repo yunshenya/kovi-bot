@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use yunxi_contracts::embodiment::{ActorSignal, ModalityKind};
+use yunxi_contracts::identity::SpaceId;
 
 use super::hopfield_memory::{combine_context_and_text, text_to_semantic_16};
 use super::semantic_embed::hybrid_semantic_similarity;
@@ -414,6 +415,9 @@ impl ToolRouterWeights {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RouterDistillSample {
+    /// 由服务在获准提交时写入。离线或旧版未标记样本不进入实时训练和导出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_space: Option<SpaceId>,
     pub input_32: [f32; ROUTER_IN_DIM],
     pub target: ToolRouteClass,
     pub at_ms: i64,
@@ -576,10 +580,22 @@ impl NeuralToolRouter {
         actual_tool_name: Option<&str>,
         now_ms: i64,
     ) {
+        self.record_distill_sample_in(None, context_16, text, actual_tool_name, now_ms);
+    }
+
+    pub fn record_distill_sample_in(
+        &mut self,
+        live_space: Option<&SpaceId>,
+        context_16: &[f32; 16],
+        text: &str,
+        actual_tool_name: Option<&str>,
+        now_ms: i64,
+    ) {
         let target = actual_tool_name
             .map(ToolRouteClass::from_tool_name)
             .unwrap_or(ToolRouteClass::NoTool);
         let sample = RouterDistillSample {
+            live_space: live_space.cloned(),
             input_32: combine_context_and_text(context_16, text),
             target,
             at_ms: now_ms,
@@ -767,6 +783,7 @@ pub fn bootstrap_router_dataset() -> Vec<RouterDistillSample> {
         .iter()
         .enumerate()
         .map(|(i, (text, cls))| RouterDistillSample {
+            live_space: None,
             input_32: combine_context_and_text(&ctx_zero, text),
             target: *cls,
             at_ms: (i as i64) * 1_000,
@@ -834,6 +851,9 @@ pub struct OpenToolRoutePrediction {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BiEncoderDistillSample {
+    /// 由服务在获准提交时写入。离线或旧版未标记样本不进入实时训练和导出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_space: Option<SpaceId>,
     pub query_32: [f32; BI_ENCODER_Q_IN],
     pub positive_tool_16: [f32; BI_ENCODER_LATENT],
     pub negative_tools_16: Vec<[f32; BI_ENCODER_LATENT]>,
@@ -1123,6 +1143,25 @@ impl BiEncoderToolRouter {
         candidates: &[OpenToolDescriptor],
         now_ms: i64,
     ) {
+        self.record_open_distill_in(
+            None,
+            context_16,
+            query_text,
+            chosen_tool_name,
+            candidates,
+            now_ms,
+        );
+    }
+
+    pub fn record_open_distill_in(
+        &mut self,
+        live_space: Option<&SpaceId>,
+        context_16: &[f32; 16],
+        query_text: &str,
+        chosen_tool_name: &str,
+        candidates: &[OpenToolDescriptor],
+        now_ms: i64,
+    ) {
         let Some(pos) = candidates.iter().find(|c| c.name == chosen_tool_name) else {
             return;
         };
@@ -1152,6 +1191,7 @@ impl BiEncoderToolRouter {
             return;
         }
         let sample = BiEncoderDistillSample {
+            live_space: live_space.cloned(),
             query_32: combine_context_and_text(context_16, query_text),
             positive_tool_16: pos_16,
             negative_tools_16: negs,

@@ -13,8 +13,10 @@
 //!    3 个独立初始化的轻量潜态预测头，通过头间预测方差单独刻画**认知不确定性（Epistemic）**，
 //!    避免把用户本身随机（偶然不确定性 Aleatoric）误判成 OOD 新场景而频繁惊动大模型。
 
+use super::habit::DistillationConsent;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use yunxi_contracts::identity::SpaceId;
 
 const MAX_PROPENSITY_RECORDS: usize = 512;
 const MAX_CONFORMAL_WINDOW: usize = 200;
@@ -33,6 +35,8 @@ pub const ENSEMBLE_PARAM_COUNT: usize =
 /// 单次决策的完整概率分布记录（离线策略评估 OPE 的不可替代原料）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionPropensityRecord {
+    #[serde(default)]
+    pub live_approved: bool,
     pub id: String,
     pub at_ms: i64,
     pub space_id: String,
@@ -94,6 +98,7 @@ impl PropensityLogBuffer {
             self.records.pop_front();
         }
         self.records.push_back(DecisionPropensityRecord {
+            live_approved: false,
             id: id.clone(),
             at_ms,
             space_id: space_id.into(),
@@ -122,6 +127,20 @@ impl PropensityLogBuffer {
             return true;
         }
         false
+    }
+
+    pub fn export_live_jsonl(&self, consent: &DistillationConsent) -> String {
+        self.records
+            .iter()
+            .filter(|r| {
+                let space = SpaceId(r.space_id.clone());
+                r.live_approved
+                    && consent.allowed_live_spaces.contains(&space)
+                    && consent.allows_export(&space)
+            })
+            .filter_map(|r| serde_json::to_string(r).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// 导出标准 JSONL 供离线分析或回放审计。

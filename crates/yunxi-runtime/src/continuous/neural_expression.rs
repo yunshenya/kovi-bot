@@ -10,8 +10,10 @@
 //!   3. `PreferenceDistillBuffer`：把真实交互、自然度评分与主人纠正自动沉淀为标准 SFT / DPO 微调样本流，
 //!      让表达性格最终能够直接长进本地/开源模型权重里，彻底告别提示词工程。
 
+use super::habit::DistillationConsent;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use yunxi_contracts::identity::SpaceId;
 
 pub const PROSODY_IN_DIM: usize = 10;
 pub const PROSODY_HIDDEN: usize = 16;
@@ -1167,6 +1169,9 @@ pub fn strip_markdown_scaffolding(raw: &str) -> String {
 /// 标准 DPO 成对偏好三元组（直接兼容 TRL / Unsloth / LLaMA-Factory LoRA 微调）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DpoPairRecord {
+    /// 由服务在获准提交时写入。离线或旧版未标记样本不进入实时训练和导出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_space: Option<SpaceId>,
     pub id: String,
     pub at_ms: i64,
     pub prompt: String,
@@ -1180,6 +1185,9 @@ pub struct DpoPairRecord {
 /// 沉淀的 SFT / DPO 权重微调样本（用于后续直接训练开源模型权重，彻底脱离提示词工程）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreferenceTraceRecord {
+    /// 由服务在获准提交时写入。离线或旧版未标记样本不进入实时训练和导出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_space: Option<SpaceId>,
     pub id: String,
     pub at_ms: i64,
     pub prompt: String,
@@ -1196,6 +1204,9 @@ pub struct PreferenceTraceRecord {
 /// 注意：严格遵守 Implicit Feedback from Deployment (2307.14117)，绝不把主人回复长度当正向奖励。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KtoSampleRecord {
+    /// 由服务在获准提交时写入。离线或旧版未标记样本不进入实时训练和导出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_space: Option<SpaceId>,
     pub id: String,
     pub at_ms: i64,
     pub prompt: String,
@@ -1217,7 +1228,66 @@ pub struct PreferenceDistillBuffer {
     pub total_logged: u64,
 }
 
+fn push_bounded<T>(rows: &mut VecDeque<T>, row: T) {
+    if rows.len() >= MAX_PREF_RECORDS {
+        rows.pop_front();
+    }
+    rows.push_back(row);
+}
+
 impl PreferenceDistillBuffer {
+    /// 一轮的候选结果只保存在栈上的临时缓冲。通过执行与许可检查后才分配持久 ID。
+    pub fn commit_live(&mut self, space: &SpaceId, consent: &DistillationConsent, pending: Self) {
+        if !consent.allows_content(space) {
+            return;
+        }
+        for mut row in pending.records {
+            row.live_space = Some(space.clone());
+            row.id = self.next_id("pref", row.at_ms);
+            push_bounded(&mut self.records, row);
+        }
+        for mut row in pending.dpo_pairs {
+            row.live_space = Some(space.clone());
+            row.id = self.next_id("dpo", row.at_ms);
+            push_bounded(&mut self.dpo_pairs, row);
+        }
+        for mut row in pending.kto_samples {
+            row.live_space = Some(space.clone());
+            row.id = self.next_id("kto", row.at_ms);
+            push_bounded(&mut self.kto_samples, row);
+        }
+    }
+
+    /// 导出时再次检查当前许可。移除内部空间标记，避免把账号带入训练文件。
+    pub fn for_export(&self, consent: &DistillationConsent) -> Self {
+        let allowed = |id: &Option<SpaceId>| {
+            id.as_ref()
+                .is_some_and(|s| consent.allows_content(s) && consent.allows_export(s))
+        };
+        let mut out = Self::default();
+        for row in self.records.iter().filter(|r| allowed(&r.live_space)) {
+            let mut row = row.clone();
+            row.live_space = None;
+            out.records.push_back(row);
+        }
+        for row in self.dpo_pairs.iter().filter(|r| allowed(&r.live_space)) {
+            let mut row = row.clone();
+            row.live_space = None;
+            out.dpo_pairs.push_back(row);
+        }
+        for row in self.kto_samples.iter().filter(|r| allowed(&r.live_space)) {
+            let mut row = row.clone();
+            row.live_space = None;
+            out.kto_samples.push_back(row);
+        }
+        out
+    }
+
+    fn next_id(&mut self, prefix: &str, at_ms: i64) -> String {
+        self.total_logged = self.total_logged.saturating_add(1);
+        format!("{prefix}-{at_ms}-{}", self.total_logged)
+    }
+
     pub fn record(
         &mut self,
         prompt: String,
@@ -1234,20 +1304,21 @@ impl PreferenceDistillBuffer {
         } else {
             "dpo_rejected"
         };
-        if self.records.len() >= MAX_PREF_RECORDS {
-            self.records.pop_front();
-        }
-        self.total_logged = self.total_logged.saturating_add(1);
-        self.records.push_back(PreferenceTraceRecord {
-            id: format!("pref-{now_ms}-{}", self.total_logged),
-            at_ms: now_ms,
-            prompt,
-            response,
-            naturalness_score,
-            reward,
-            kind: kind.into(),
-            correction_note,
-        });
+        let id = self.next_id("pref", now_ms);
+        push_bounded(
+            &mut self.records,
+            PreferenceTraceRecord {
+                live_space: None,
+                id,
+                at_ms: now_ms,
+                prompt,
+                response,
+                naturalness_score,
+                reward,
+                kind: kind.into(),
+                correction_note,
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1261,20 +1332,21 @@ impl PreferenceDistillBuffer {
         source: impl Into<String>,
         now_ms: i64,
     ) {
-        if self.dpo_pairs.len() >= MAX_PREF_RECORDS {
-            self.dpo_pairs.pop_front();
-        }
-        self.total_logged = self.total_logged.saturating_add(1);
-        self.dpo_pairs.push_back(DpoPairRecord {
-            id: format!("dpo-{now_ms}-{}", self.total_logged),
-            at_ms: now_ms,
-            prompt,
-            chosen,
-            rejected,
-            chosen_score,
-            rejected_score,
-            source: source.into(),
-        });
+        let id = self.next_id("dpo", now_ms);
+        push_bounded(
+            &mut self.dpo_pairs,
+            DpoPairRecord {
+                live_space: None,
+                id,
+                at_ms: now_ms,
+                prompt,
+                chosen,
+                rejected,
+                chosen_score,
+                rejected_score,
+                source: source.into(),
+            },
+        );
     }
 
     /// 记录一条 KTO 非成对二值偏好样本（适配正负失衡的主人纠正/隐式反馈流）。
@@ -1287,19 +1359,20 @@ impl PreferenceDistillBuffer {
         source: impl Into<String>,
         now_ms: i64,
     ) {
-        if self.kto_samples.len() >= MAX_PREF_RECORDS {
-            self.kto_samples.pop_front();
-        }
-        self.total_logged = self.total_logged.saturating_add(1);
-        self.kto_samples.push_back(KtoSampleRecord {
-            id: format!("kto-{now_ms}-{}", self.total_logged),
-            at_ms: now_ms,
-            prompt,
-            completion,
-            label: desirable,
-            weight: weight.clamp(0.1, 3.0),
-            source: source.into(),
-        });
+        let id = self.next_id("kto", now_ms);
+        push_bounded(
+            &mut self.kto_samples,
+            KtoSampleRecord {
+                live_space: None,
+                id,
+                at_ms: now_ms,
+                prompt,
+                completion,
+                label: desirable,
+                weight: weight.clamp(0.1, 3.0),
+                source: source.into(),
+            },
+        );
     }
 
     /// 导出标准 TRL `KTOTrainer` 兼容 JSONL（`{"prompt":..., "completion":..., "label": true/false}`）。

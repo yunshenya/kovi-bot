@@ -8,8 +8,10 @@
 use super::multimodal::VisionEndpointConfig;
 use super::persona::PersonaConfig;
 use super::tools::{ToolAccessTier, ToolCallRequest, openai_tools_schema_for_tier};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 use yunxi_contracts::identity::{SpaceId, SpaceKind};
@@ -383,7 +385,8 @@ pub async fn decide_jarvis_turn(
                 } else {
                     turn.text.clone()
                 };
-                let is_latest_turn = turn.text == ctx.user_or_event_text || idx == last_hist_idx;
+                // 相同的文字可来自不同事件甚至不同发言人，图片只属于当前输入。
+                let is_latest_turn = idx == last_hist_idx && !is_goal_due;
                 if is_latest_turn {
                     appended_latest = true;
                 }
@@ -678,12 +681,6 @@ pub fn parse_native_openai_message(
     {
         let mut invocations = Vec::new();
         for (idx, tc) in tc_arr.iter().take(3).enumerate() {
-            let call_id = tc
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("call_auto_{idx}"));
             let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) else {
                 continue;
             };
@@ -694,6 +691,17 @@ pub fn parse_native_openai_message(
                 Some(v @ Value::Object(_)) => v.clone(),
                 _ => json!({}),
             };
+            // 原生 ID 的前缀没有特殊含义。仅缺失 ID 时，按位置和实际参数生成可重试的 ID。
+            let call_id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let key = format!("{}\n{args_val}", name.trim());
+                    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(key));
+                    format!("call_auto_{idx}_{digest}")
+                });
             invocations.push(NativeToolInvocation {
                 call_id,
                 request: ToolCallRequest {

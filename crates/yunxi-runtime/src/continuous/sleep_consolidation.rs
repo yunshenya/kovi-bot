@@ -8,6 +8,7 @@
 //! - **验证门禁热切换（Validation-Gated Promotion）**：
 //!   每个子网络必须证明“巩固后损失下降 / 准确率不退化”才允许原子替换线上权重，杜绝灾难性遗忘或越训越傻。
 
+use super::habit::DistillationConsent;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -598,137 +599,7 @@ impl NeuralBrainSuite {
             });
         }
 
-        // 3. 神经工具路由网自蒸馏巩固（混合基线防遗忘 + 3x 真实线上样本）
-        let real_samples: Vec<_> = self.tool_router.distill_buffer.iter().cloned().collect();
-        if !real_samples.is_empty() {
-            let mut train_mix = bootstrap_router_dataset();
-            let eval_set = {
-                let mut e = bootstrap_router_dataset();
-                e.extend(real_samples.iter().cloned());
-                e
-            };
-            for _ in 0..3 {
-                train_mix.extend(real_samples.iter().cloned());
-            }
-            let acc_before = self.tool_router.eval_accuracy(&eval_set);
-            let mut candidate = self.tool_router.clone();
-            for _ in 0..30 {
-                let _ = candidate.train_epoch(&train_mix, 0.10, 1e-4);
-            }
-            let acc_after = candidate.eval_accuracy(&eval_set);
-            let promoted = acc_after.is_finite() && acc_after >= acc_before;
-            if promoted {
-                self.tool_router = candidate;
-            }
-            modules.push(ModuleConsolidationStatus {
-                module: "neural_tool_router".into(),
-                samples_used: real_samples.len(),
-                metric_before: acc_before,
-                metric_after: acc_after,
-                promoted,
-                note: if promoted {
-                    format!(
-                        "混合准确率 {:.1}% -> {:.1}%，已热更新至 v{}",
-                        acc_before * 100.0,
-                        acc_after * 100.0,
-                        self.tool_router.weights.model_version
-                    )
-                } else {
-                    "验证门禁拦截：候选准确率低于当前".into()
-                },
-            });
-        } else {
-            modules.push(ModuleConsolidationStatus {
-                module: "neural_tool_router".into(),
-                samples_used: 0,
-                metric_before: 1.0,
-                metric_after: 1.0,
-                promoted: false,
-                note: "暂无新增线上自蒸馏样本".into(),
-            });
-        }
-
-        // 3b. 双塔开放工具路由对比自蒸馏巩固（支持任意动态新工具）
-        let bi_samples: Vec<_> = self.bi_router.distill_buffer.iter().cloned().collect();
-        if !bi_samples.is_empty() {
-            let loss_before: f64 = bi_samples
-                .iter()
-                .map(|s| self.bi_router.contrastive_loss_and_grads(s).0)
-                .sum::<f64>()
-                / (bi_samples.len() as f64);
-            let mut candidate = self.bi_router.clone();
-            let mut loss_after = loss_before;
-            for _ in 0..15 {
-                loss_after = candidate.train_epoch(&bi_samples, 0.06, 1e-4);
-            }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
-                self.bi_router = candidate;
-            }
-            modules.push(ModuleConsolidationStatus {
-                module: "bi_encoder_open_router".into(),
-                samples_used: bi_samples.len(),
-                metric_before: loss_before,
-                metric_after: loss_after,
-                promoted,
-                note: if promoted {
-                    format!(
-                        "双塔开放路由对比损失 {:.4} -> {:.4}，热更新至 v{}",
-                        loss_before, loss_after, self.bi_router.weights.model_version
-                    )
-                } else {
-                    "双塔路由已收敛".into()
-                },
-            });
-        }
-
-        // 3c. 神经自然度偏好网基于真实沉淀交互样本巩固（越用越贴合主人风格偏好）
-        let pref_pairs: Vec<([f64; NATURALNESS_IN_DIM], f64)> = self
-            .pref_buffer
-            .records
-            .iter()
-            .map(|r| {
-                let y = if r.kind == "sft_positive" { 1.0 } else { 0.0 };
-                (extract_expression_features(&r.response), y)
-            })
-            .collect();
-        if pref_pairs.len() >= 2 {
-            let loss_before: f64 = pref_pairs
-                .iter()
-                .map(|(x, y)| self.naturalness.loss_and_grads(x, *y).0)
-                .sum::<f64>()
-                / (pref_pairs.len() as f64);
-            let base_ver = self.naturalness.model_version;
-            let mut cand = self.naturalness.clone();
-            let mut loss_after = loss_before;
-            for _ in 0..12 {
-                let mut sum = 0.0;
-                for (x, y) in &pref_pairs {
-                    sum += cand.train_step(x, *y, 0.06);
-                }
-                loss_after = sum / (pref_pairs.len() as f64);
-            }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
-                cand.model_version = base_ver.saturating_add(1);
-                self.naturalness = cand;
-            }
-            modules.push(ModuleConsolidationStatus {
-                module: "neural_naturalness_critic".into(),
-                samples_used: pref_pairs.len(),
-                metric_before: loss_before,
-                metric_after: loss_after,
-                promoted,
-                note: if promoted {
-                    format!(
-                        "自然度偏好损失 {:.4} -> {:.4}，热更新至 v{}",
-                        loss_before, loss_after, self.naturalness.model_version
-                    )
-                } else {
-                    "自然度评判网已收敛".into()
-                },
-            });
-        }
+        self.consolidate_distillation(&mut modules, None);
 
         // 3d. 语义话轮完结预测网（VAP / Semantic EOU）睡眠巩固
         if self.turn_eou.replay_buffer.len() >= 4 {
@@ -1274,6 +1145,190 @@ impl NeuralBrainSuite {
             }
         });
 
+        self.finish_sleep(now_ms, started, modules, open_brain_adapted)
+    }
+
+    /// 在线服务只重放有逐条来源并仍获许可的样本。无来源的旧缓冲、运行记忆和
+    /// 离线实验数据保留在快照中，不从它们重新构造训练样本。
+    pub fn run_live_sleep_consolidation(
+        &mut self,
+        consent: &DistillationConsent,
+        now_ms: i64,
+    ) -> SleepConsolidationReport {
+        let started = Instant::now();
+        let mut modules = Vec::new();
+        self.consolidate_distillation(&mut modules, Some(consent));
+        self.finish_sleep(now_ms, started, modules, None)
+    }
+
+    fn consolidate_distillation(
+        &mut self,
+        modules: &mut Vec<ModuleConsolidationStatus>,
+        live: Option<&DistillationConsent>,
+    ) {
+        // 3. 神经工具路由网自蒸馏巩固（混合基线防遗忘 + 3x 真实线上样本）
+        let real_samples: Vec<_> = self
+            .tool_router
+            .distill_buffer
+            .iter()
+            .filter(|s| {
+                live.is_none_or(|c| s.live_space.as_ref().is_some_and(|id| c.allows_online(id)))
+            })
+            .cloned()
+            .collect();
+        if !real_samples.is_empty() {
+            let mut train_mix = bootstrap_router_dataset();
+            let eval_set = {
+                let mut e = bootstrap_router_dataset();
+                e.extend(real_samples.iter().cloned());
+                e
+            };
+            for _ in 0..3 {
+                train_mix.extend(real_samples.iter().cloned());
+            }
+            let acc_before = self.tool_router.eval_accuracy(&eval_set);
+            let mut candidate = self.tool_router.clone();
+            for _ in 0..30 {
+                let _ = candidate.train_epoch(&train_mix, 0.10, 1e-4);
+            }
+            let acc_after = candidate.eval_accuracy(&eval_set);
+            let promoted = acc_after.is_finite() && acc_after >= acc_before;
+            if promoted {
+                self.tool_router = candidate;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_tool_router".into(),
+                samples_used: real_samples.len(),
+                metric_before: acc_before,
+                metric_after: acc_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "混合准确率 {:.1}% -> {:.1}%，已热更新至 v{}",
+                        acc_before * 100.0,
+                        acc_after * 100.0,
+                        self.tool_router.weights.model_version
+                    )
+                } else {
+                    "验证门禁拦截：候选准确率低于当前".into()
+                },
+            });
+        } else {
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_tool_router".into(),
+                samples_used: 0,
+                metric_before: 1.0,
+                metric_after: 1.0,
+                promoted: false,
+                note: "暂无新增线上自蒸馏样本".into(),
+            });
+        }
+
+        // 3b. 双塔开放工具路由对比自蒸馏巩固（支持任意动态新工具）
+        let bi_samples: Vec<_> = self
+            .bi_router
+            .distill_buffer
+            .iter()
+            .filter(|s| {
+                live.is_none_or(|c| s.live_space.as_ref().is_some_and(|id| c.allows_online(id)))
+            })
+            .cloned()
+            .collect();
+        if !bi_samples.is_empty() {
+            let loss_before: f64 = bi_samples
+                .iter()
+                .map(|s| self.bi_router.contrastive_loss_and_grads(s).0)
+                .sum::<f64>()
+                / (bi_samples.len() as f64);
+            let mut candidate = self.bi_router.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..15 {
+                loss_after = candidate.train_epoch(&bi_samples, 0.06, 1e-4);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                self.bi_router = candidate;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "bi_encoder_open_router".into(),
+                samples_used: bi_samples.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "双塔开放路由对比损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.bi_router.weights.model_version
+                    )
+                } else {
+                    "双塔路由已收敛".into()
+                },
+            });
+        }
+
+        // 3c. 神经自然度偏好网基于真实沉淀交互样本巩固（越用越贴合主人风格偏好）
+        let pref_pairs: Vec<([f64; NATURALNESS_IN_DIM], f64)> = self
+            .pref_buffer
+            .records
+            .iter()
+            .filter(|r| {
+                live.is_none_or(|c| {
+                    r.live_space
+                        .as_ref()
+                        .is_some_and(|id| c.allows_text_training(id))
+                })
+            })
+            .map(|r| {
+                let y = if r.kind == "sft_positive" { 1.0 } else { 0.0 };
+                (extract_expression_features(&r.response), y)
+            })
+            .collect();
+        if pref_pairs.len() >= 2 {
+            let loss_before: f64 = pref_pairs
+                .iter()
+                .map(|(x, y)| self.naturalness.loss_and_grads(x, *y).0)
+                .sum::<f64>()
+                / (pref_pairs.len() as f64);
+            let base_ver = self.naturalness.model_version;
+            let mut cand = self.naturalness.clone();
+            let mut loss_after = loss_before;
+            for _ in 0..12 {
+                let mut sum = 0.0;
+                for (x, y) in &pref_pairs {
+                    sum += cand.train_step(x, *y, 0.06);
+                }
+                loss_after = sum / (pref_pairs.len() as f64);
+            }
+            let promoted = loss_after.is_finite() && loss_after < loss_before;
+            if promoted {
+                cand.model_version = base_ver.saturating_add(1);
+                self.naturalness = cand;
+            }
+            modules.push(ModuleConsolidationStatus {
+                module: "neural_naturalness_critic".into(),
+                samples_used: pref_pairs.len(),
+                metric_before: loss_before,
+                metric_after: loss_after,
+                promoted,
+                note: if promoted {
+                    format!(
+                        "自然度偏好损失 {:.4} -> {:.4}，热更新至 v{}",
+                        loss_before, loss_after, self.naturalness.model_version
+                    )
+                } else {
+                    "自然度评判网已收敛".into()
+                },
+            });
+        }
+    }
+
+    fn finish_sleep(
+        &mut self,
+        now_ms: i64,
+        started: Instant,
+        modules: Vec<ModuleConsolidationStatus>,
+        open_brain_adapted: Option<OnlineAdaptationOutcome>,
+    ) -> SleepConsolidationReport {
         self.sleep_cycles = self.sleep_cycles.saturating_add(1);
         let promoted_cnt = modules.iter().filter(|m| m.promoted).count();
         let summary = format!(

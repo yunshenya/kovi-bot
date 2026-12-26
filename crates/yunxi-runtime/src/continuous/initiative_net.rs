@@ -172,6 +172,9 @@ pub struct RoomInitiativeState {
 /// 发出自发主动消息后挂起的异步反馈追踪单（用于 0 打扰隐式在线强化学习）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingOutreachTracker {
+    /// 运行时仍结算防打扰节流。只有创建和结算均获准时才能更新权重。
+    #[serde(default)]
+    pub training_allowed: bool,
     pub room_id: String,
     pub sent_at_ms: i64,
     pub spark_tag: String,
@@ -1247,6 +1250,7 @@ impl NeuralSpontaneousInitiativeNet {
         self.pending_outreach.insert(
             room_id.to_string(),
             PendingOutreachTracker {
+                training_allowed: true,
                 room_id: room_id.to_string(),
                 sent_at_ms: now_ms,
                 spark_tag,
@@ -1320,22 +1324,24 @@ impl NeuralSpontaneousInitiativeNet {
             )
         };
 
-        let sample = InitiativeTrainingSample {
-            timeline_tokens: tracker.timeline_tokens,
-            self_ctx_16: tracker.self_ctx_16,
-            self_affect_8: tracker.self_affect_8,
-            candidate_keys: tracker.candidate_keys,
-            candidate_biases: tracker.candidate_biases,
-            target_open,
-            target_slot,
-            sample_weight: weight,
-            recorded_at_ms: now_ms,
-        };
-        let (_, grads) = self.loss_and_grads(&sample);
-        self.apply_grads(&grads, lr, 2.5e-4);
-        self.total_online_updates = self.total_online_updates.saturating_add(1);
-        self.model_version = self.model_version.saturating_add(1);
-        self.push_online_sample(sample);
+        if tracker.training_allowed {
+            let sample = InitiativeTrainingSample {
+                timeline_tokens: tracker.timeline_tokens,
+                self_ctx_16: tracker.self_ctx_16,
+                self_affect_8: tracker.self_affect_8,
+                candidate_keys: tracker.candidate_keys,
+                candidate_biases: tracker.candidate_biases,
+                target_open,
+                target_slot,
+                sample_weight: weight,
+                recorded_at_ms: now_ms,
+            };
+            let (_, grads) = self.loss_and_grads(&sample);
+            self.apply_grads(&grads, lr, 2.5e-4);
+            self.total_online_updates = self.total_online_updates.saturating_add(1);
+            self.model_version = self.model_version.saturating_add(1);
+            self.push_online_sample(sample);
+        }
         self.record_event(
             room_id,
             InitiativeTimelineEvent {
@@ -1361,22 +1367,24 @@ impl NeuralSpontaneousInitiativeNet {
 
         for rid in &expired_rooms {
             if let Some(tracker) = self.pending_outreach.remove(rid) {
-                let sample = InitiativeTrainingSample {
-                    timeline_tokens: tracker.timeline_tokens,
-                    self_ctx_16: tracker.self_ctx_16,
-                    self_affect_8: tracker.self_affect_8,
-                    candidate_keys: tracker.candidate_keys,
-                    candidate_biases: tracker.candidate_biases,
-                    target_open: 0.0,
-                    target_slot: 0,
-                    sample_weight: 1.25,
-                    recorded_at_ms: now_ms,
-                };
-                let (_, grads) = self.loss_and_grads(&sample);
-                self.apply_grads(&grads, 0.036, 2.5e-4);
-                self.total_online_updates = self.total_online_updates.saturating_add(1);
-                self.model_version = self.model_version.saturating_add(1);
-                self.push_online_sample(sample);
+                if tracker.training_allowed {
+                    let sample = InitiativeTrainingSample {
+                        timeline_tokens: tracker.timeline_tokens,
+                        self_ctx_16: tracker.self_ctx_16,
+                        self_affect_8: tracker.self_affect_8,
+                        candidate_keys: tracker.candidate_keys,
+                        candidate_biases: tracker.candidate_biases,
+                        target_open: 0.0,
+                        target_slot: 0,
+                        sample_weight: 1.25,
+                        recorded_at_ms: now_ms,
+                    };
+                    let (_, grads) = self.loss_and_grads(&sample);
+                    self.apply_grads(&grads, 0.036, 2.5e-4);
+                    self.total_online_updates = self.total_online_updates.saturating_add(1);
+                    self.model_version = self.model_version.saturating_add(1);
+                    self.push_online_sample(sample);
+                }
                 self.record_event(
                     rid,
                     InitiativeTimelineEvent {

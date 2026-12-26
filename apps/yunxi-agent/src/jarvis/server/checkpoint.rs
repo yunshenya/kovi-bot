@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 两份快照均准备好并持久化提交标记后再发布。崩溃可发生在任一 rename 之间。
+//! 仅接受固定文件名，启动和下次写入前完成中断的提交，不用默认状态覆盖坏数据。
+use super::*;
+use std::fs;
+use std::io::{self, Write};
+use std::sync::atomic::Ordering;
+
+const FILES: [&str; 2] = ["jarvis-snapshot.json", "neural-suite.json"];
+const JOURNAL: &str = "jarvis-checkpoint.pending";
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn load(dir: &Path) -> io::Result<(Option<AgentSnapshot>, Option<NeuralBrainSuite>)> {
+    recover(dir)?;
+    Ok((
+        read_json(&dir.join(FILES[0]))?,
+        read_json(&dir.join(FILES[1]))?,
+    ))
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn recover(dir: &Path) -> io::Result<()> {
+    let Some(expected) = read_json::<[[u8; 32]; 2]>(&dir.join(JOURNAL))? else {
+        return Ok(());
+    };
+    for (name, hash) in FILES.iter().zip(expected) {
+        let dest = dir.join(name);
+        let tmp = dest.with_extension("json.tmp");
+        let source = if tmp.try_exists()? { &tmp } else { &dest };
+        if digest(&fs::read(source)?) != hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("未完成的快照校验失败: {name}"),
+            ));
+        }
+    }
+    publish(dir)
+}
+
+fn publish(dir: &Path) -> io::Result<()> {
+    for name in FILES {
+        let dest = dir.join(name);
+        let tmp = dest.with_extension("json.tmp");
+        if tmp.try_exists()? {
+            fs::rename(tmp, dest)?;
+        }
+    }
+    sync_dir(dir)?;
+    fs::remove_file(dir.join(JOURNAL))?;
+    sync_dir(dir)
+}
+
+fn stage_pair(dir: &Path, pair: [&[u8]; 2]) -> io::Result<()> {
+    for (name, bytes) in FILES.iter().zip(pair) {
+        stage(&dir.join(name).with_extension("json.tmp"), bytes)?;
+    }
+    let tmp = dir.join("jarvis-checkpoint.pending.tmp");
+    stage(&tmp, &serde_json::to_vec(&pair.map(digest))?)?;
+    sync_dir(dir)?;
+    fs::rename(tmp, dir.join(JOURNAL))?;
+    sync_dir(dir)
+}
+
+impl JarvisAppState {
+    /// 由持有 inner 锁的单一写入者调用。配置和提醒仍使用各自的原子文件。
+    pub(super) fn persist_snapshot_and_reminders(
+        &self,
+        guard: &JarvisInner,
+        now_ms: i64,
+    ) -> io::Result<()> {
+        self.save_state(guard, now_ms, true)
+    }
+
+    /// 成功响应必须覆盖已有的排队快照。取消不应创建笔记、审批等无关文件。
+    pub(super) fn persist_cancel_for_api(
+        &self,
+        guard: &JarvisInner,
+        now_ms: i64,
+    ) -> Result<(), StatusCode> {
+        self.save_state(guard, now_ms, false)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    fn save_state(
+        &self,
+        guard: &JarvisInner,
+        now_ms: i64,
+        include_auxiliary: bool,
+    ) -> io::Result<()> {
+        let result = self.write_checkpoint(guard, now_ms, include_auxiliary);
+        self.snapshot_write_failed
+            .store(result.is_err(), Ordering::Relaxed);
+        if let Err(err) = &result {
+            eprintln!("[yunxi-jarvis] 保存运行状态失败，保留上次快照或待恢复提交: {err}");
+        }
+        result
+    }
+
+    fn write_checkpoint(
+        &self,
+        guard: &JarvisInner,
+        now_ms: i64,
+        include_auxiliary: bool,
+    ) -> io::Result<()> {
+        let dir = &self.state_dir;
+        recover(dir)?;
+        let runtime = serde_json::to_vec_pretty(&guard.agent.export_snapshot(now_ms))?;
+        let neural = serde_json::to_vec_pretty(&guard.neural_suite)?;
+        if include_auxiliary {
+            guard.reminders.save(&dir.join("reminders.json"))?;
+            guard.notes.save(&dir.join("notes.json"))?;
+            guard.approvals.save(&dir.join("approvals.json"))?;
+            guard.persona.save(&dir.join("persona.json"))?;
+        }
+        stage_pair(dir, [&runtime, &neural])?;
+        publish(dir)
+    }
+
+    pub(super) fn persist_for_api(
+        &self,
+        guard: &JarvisInner,
+        now_ms: i64,
+    ) -> Result<(), StatusCode> {
+        self.persist_snapshot_and_reminders(guard, now_ms)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_pair_finishes_or_rejects_corruption() {
+        let root = std::env::temp_dir().join(format!(
+            "yunxi-checkpoint-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        fs::create_dir(&root).unwrap();
+        let snap = root.join(FILES[0]);
+        let neural = root.join(FILES[1]);
+        fs::write(&neural, b"old").unwrap();
+        let data: [&[u8]; 2] = [b"snapshot", b"suite"];
+        stage_pair(&root, data).unwrap();
+        fs::rename(snap.with_extension("json.tmp"), &snap).unwrap();
+        recover(&root).unwrap();
+        assert_eq!(fs::read(&neural).unwrap(), b"suite");
+        assert_eq!(fs::read(&snap).unwrap(), b"snapshot");
+        assert!(!root.join(JOURNAL).exists());
+        recover(&root).unwrap();
+
+        stage_pair(&root, [b"next", b"next-suite"]).unwrap();
+        fs::write(neural.with_extension("json.tmp"), b"truncated").unwrap();
+        assert_eq!(
+            recover(&root).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&snap).unwrap(), b"snapshot");
+        assert!(root.join(JOURNAL).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

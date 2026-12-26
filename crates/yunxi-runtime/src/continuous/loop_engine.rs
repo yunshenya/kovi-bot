@@ -211,6 +211,11 @@ pub struct PreparedThought {
     pub space: Space,
     pub last_actor: Option<Principal>,
     pub started_event_version: u64,
+    /// 与工单一起冻结。提交水位不得覆盖锁外推理期间新到的消息。
+    #[serde(default)]
+    pub through_seq: u64,
+    #[serde(default)]
+    pub input_text: String,
     pub started_at_ms: i64,
     pub trigger: TriggerReason,
     pub card: SituationCard,
@@ -393,13 +398,17 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     self.cfg.owner_correction_cooldown_ms,
                     occurred_at_ms,
                 );
-                let _ = self.procedural_cache.invalidate(cue_tag.as_deref());
+                let _ = self
+                    .procedural_cache
+                    .invalidate(space_id.as_ref(), cue_tag.as_deref());
                 self.metrics.habit_invalidations += 1;
                 if let Some(sid) = &space_id {
                     let _ = self.distillation.backfill_feedback(
                         sid,
                         DistillationFeedback::OwnerCorrected,
                         occurred_at_ms,
+                        self.cfg.distillation_source,
+                        &self.cfg.distillation_consent,
                     );
                     self.metrics.distillation_feedback_backfilled =
                         self.distillation.feedback_backfilled_total;
@@ -445,6 +454,9 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 );
                 if principal.role == PrincipalRole::SelfActor {
                     return;
+                }
+                if let Some(line) = st.recent_lines.back_mut() {
+                    line.speaker_id = Some(principal.id.clone());
                 }
                 st.event_version = st.event_version.saturating_add(1);
                 st.note_peer(principal.clone());
@@ -507,6 +519,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         &space_id,
                         DistillationFeedback::PositiveReciprocal,
                         occurred_at_ms,
+                        self.cfg.distillation_source,
+                        &self.cfg.distillation_consent,
                     );
                     self.metrics.distillation_feedback_backfilled =
                         self.distillation.feedback_backfilled_total;
@@ -521,12 +535,14 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         self.cfg.owner_correction_cooldown_ms,
                         occurred_at_ms,
                     );
-                    let _ = self.procedural_cache.invalidate(None);
+                    let _ = self.procedural_cache.invalidate(Some(&space_id), None);
                     self.metrics.habit_invalidations += 1;
                     let _ = self.distillation.backfill_feedback(
                         &space_id,
                         DistillationFeedback::OwnerCorrected,
                         occurred_at_ms,
+                        self.cfg.distillation_source,
+                        &self.cfg.distillation_consent,
                     );
                     self.metrics.distillation_feedback_backfilled =
                         self.distillation.feedback_backfilled_total;
@@ -546,11 +562,13 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     rel.record_cold_shoulder(0.45, occurred_at_ms);
                     self.habit_trust
                         .bump_volatility(&space_id, 0.50, occurred_at_ms);
-                    let _ = self.procedural_cache.invalidate(None);
+                    let _ = self.procedural_cache.invalidate(Some(&space_id), None);
                     let _ = self.distillation.backfill_feedback(
                         &space_id,
                         DistillationFeedback::ToldTooNoisy,
                         occurred_at_ms,
+                        self.cfg.distillation_source,
+                        &self.cfg.distillation_consent,
                     );
                     self.metrics.distillation_feedback_backfilled =
                         self.distillation.feedback_backfilled_total;
@@ -673,6 +691,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         &space_id,
                         DistillationFeedback::ReceiptFailed,
                         occurred_at_ms,
+                        self.cfg.distillation_source,
+                        &self.cfg.distillation_consent,
                     );
                     self.metrics.distillation_feedback_backfilled =
                         self.distillation.feedback_backfilled_total;
@@ -767,8 +787,26 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
         now_ms: i64,
         executor: &E,
     ) -> (Vec<LoopTraceEntry>, Vec<PreparedThought>) {
+        let mut layer1_entries = Vec::new();
+        let mut prepared = Vec::new();
+        for (_, outcome) in self.prepare_due_turns(now_ms, executor) {
+            match outcome {
+                DueOutcome::None | DueOutcome::Glance { .. } => {}
+                DueOutcome::Layer1Executed(entry) => layer1_entries.push(*entry),
+                DueOutcome::Escalate(prep) => prepared.push(*prep),
+            }
+        }
+        (layer1_entries, prepared)
+    }
+
+    /// 保留每个空间的实际仲裁结果，包括没有外部动作的等待与沉默。
+    pub fn prepare_due_turns<E: CognitiveExecutor>(
+        &mut self,
+        now_ms: i64,
+        executor: &E,
+    ) -> Vec<(SpaceId, DueOutcome)> {
         if self.halted {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         self.self_state.prune_notes(now_ms);
         let due_spaces: Vec<SpaceId> = self
@@ -781,16 +819,13 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             })
             .collect();
 
-        let mut layer1_entries = Vec::new();
-        let mut prepared = Vec::new();
-        for space_id in due_spaces {
-            match self.evaluate_due_space(&space_id, now_ms, executor) {
-                DueOutcome::None => {}
-                DueOutcome::Layer1Executed(entry) => layer1_entries.push(*entry),
-                DueOutcome::Escalate(prep) => prepared.push(*prep),
-            }
-        }
-        (layer1_entries, prepared)
+        due_spaces
+            .into_iter()
+            .map(|id| {
+                let outcome = self.evaluate_due_space(&id, now_ms, executor);
+                (id, outcome)
+            })
+            .collect()
     }
 
     fn evaluate_due_space<E: CognitiveExecutor>(
@@ -946,6 +981,14 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             space,
             last_actor,
             started_event_version,
+            through_seq: st.next_seq.saturating_sub(1),
+            input_text: match &trigger {
+                TriggerReason::GoalDue(text)
+                | TriggerReason::McStateDiff(text)
+                | TriggerReason::ActionReceipt(text) => text.clone(),
+                TriggerReason::IdleOpenGoal => st.open_goal.clone().unwrap_or_default(),
+                _ => st.pending_message().0,
+            },
             started_at_ms: now_ms,
             trigger,
             card,
@@ -969,19 +1012,29 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
         match action {
             HabitAction::Silent => {
                 self.metrics.glances_ignored += 1;
-                if let Some(st) = self.spaces.get_mut(space_id) {
-                    st.advance_watermark();
+                let Some(st) = self.spaces.get_mut(space_id) else {
+                    return DueOutcome::None;
+                };
+                let text = st.pending_message().0;
+                st.advance_watermark();
+                DueOutcome::Glance {
+                    text,
+                    waiting: false,
+                    rationale: output.rationale,
                 }
-                DueOutcome::None
             }
             HabitAction::WaitMore => {
                 self.metrics.glances_waited += 1;
-                if let Some(st) = self.spaces.get_mut(space_id) {
-                    st.pending_due_at_ms =
-                        Some(now_ms + (output.wait_ms.clamp(2_000, 30_000) as i64));
-                    st.pending_trigger = None;
+                let Some(st) = self.spaces.get_mut(space_id) else {
+                    return DueOutcome::None;
+                };
+                st.pending_due_at_ms = Some(now_ms + output.wait_ms.clamp(2_000, 30_000) as i64);
+                st.pending_trigger = None;
+                DueOutcome::Glance {
+                    text: st.pending_message().0,
+                    waiting: true,
+                    rationale: output.rationale,
                 }
-                DueOutcome::None
             }
             HabitAction::RecallMemory => {
                 self.metrics.layer1_recalls += 1;
@@ -998,9 +1051,14 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 // 已拍板（2026-12-18）：若程序性记忆中有芸汐自己过去发过的匹配短附和，且未超单群每小时上限与防重复冷却，
                 // 可直接由 Layer 1 挑出（绝不生成新文本），否则回落至轻度表情；两者均必须经过 Layer 0 硬约束校验。
                 if let Some(tag) = output.cue_tag.as_deref()
+                    && let Some(actor) = self
+                        .spaces
+                        .get(space_id)
+                        .and_then(|st| st.last_actor.as_ref())
                     && let Some(entry) = self.procedural_cache.pick_short_ack(
                         tag,
                         space_id,
+                        &actor.id,
                         now_ms,
                         &self.cfg.procedural_cache,
                     )
@@ -1286,7 +1344,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             let st = self.spaces.get_mut(&prep.space_id)?;
             st.last_think_at_ms = Some(now_ms);
             st.think_timestamps.push_back(now_ms);
-            st.advance_watermark();
+            st.seen_watermark = st.seen_watermark.max(prep.through_seq);
 
             match &outcome.accepted_external {
                 ExternalAction::Say { text, .. } => {
@@ -1364,11 +1422,19 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             // 1) 从芸汐自己经 Layer 2 发出且通过 Layer 0 的短附和自动沉淀程序性记忆（不生成新文本）。
             if let ExternalAction::Say { text, .. } = &outcome.accepted_external
                 && let Some(tag) = prep.cue_tag.as_deref()
+                && let Some(actor) = prep.last_actor.as_ref()
+                && !matches!(
+                    prep.trigger,
+                    TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+                )
             {
                 let _ = self.procedural_cache.learn_from_self_output(
+                    &prep.space_id,
+                    &actor.id,
                     tag,
                     ProceduralKind::ShortAck,
                     text,
+                    now_ms,
                     &self.cfg.procedural_cache,
                 );
             }
@@ -1445,8 +1511,13 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
     }
 }
 
-enum DueOutcome {
+pub enum DueOutcome {
     None,
+    Glance {
+        text: String,
+        waiting: bool,
+        rationale: String,
+    },
     Layer1Executed(Box<LoopTraceEntry>),
     Escalate(Box<PreparedThought>),
 }
