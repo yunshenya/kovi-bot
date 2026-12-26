@@ -10,6 +10,7 @@ pub mod sensors;
 pub mod server;
 pub mod tools;
 pub mod ui;
+pub mod usage;
 
 use server::{JarvisConfig, serve_jarvis};
 use std::path::PathBuf;

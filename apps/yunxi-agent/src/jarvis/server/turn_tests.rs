@@ -67,6 +67,20 @@ impl Fixture {
                 async move {
                     let query = body["messages"].to_string();
                     m.requests.lock().await.push(body);
+                    if query.contains("只读复评") {
+                        return Json(json!({"choices":[{"message":{"role":"assistant","content":"need_speak_or_understand"},"finish_reason":"stop"}]}));
+                    }
+                    if query.contains("ledger_probe") {
+                        let sequence=m.requests.lock().await.len();
+                        return Json(match sequence {
+                            1=>json!({"choices":[{"message":{"role":"assistant","content":"正在处理中"},"finish_reason":"length"}],
+                                "usage":{"prompt_tokens":21,"completion_tokens":4}}),
+                            2=>json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{
+                                "id":"ledger-call","type":"function","function":{"name":"read_notes","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+                            _=>json!({"choices":[{"message":{"role":"assistant","content":"存好啦。"},"finish_reason":"stop"}],
+                                "usage":{"input_tokens":32,"output_tokens":3}})
+                        });
+                    }
                     let text = if query.contains("好耶！") {
                         "恭喜小橘呀！"
                     } else if query.contains("bluebird") {

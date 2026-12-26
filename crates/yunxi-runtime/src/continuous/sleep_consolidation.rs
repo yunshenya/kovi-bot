@@ -5,16 +5,13 @@
 //! - **海马体-新皮层睡眠重放（Hippocampal-Neocortical Sleep Consolidation）**：
 //!   在低负载空闲期或手动触发时，统一使用白天积累的真实经历、多巴胺回报、工具自蒸馏样本和 JEPA 转移，
 //!   在后台离线克隆候选权重做联合巩固微调；
-//! - **验证门禁热切换（Validation-Gated Promotion）**：
-//!   每个子网络必须证明“巩固后损失下降 / 准确率不退化”才允许原子替换线上权重，杜绝灾难性遗忘或越训越傻。
+//! - 按授权回放只在独立副本上训练。训练指标用于候选对照，不能替代冻结后的独立验收。
 
 use super::habit::DistillationConsent;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-use super::attention_core::{
-    CROWD_CROSS_ATTN_PARAM_COUNT, CrowdCrossAttentionRouter, sync_global_crowd_cross_attention,
-};
+use super::attention_core::{CROWD_CROSS_ATTN_PARAM_COUNT, CrowdCrossAttentionRouter};
 use super::autobiographical_life_net::{
     AUTOBIO_LIFE_PARAM_COUNT, LifeActivityKind, NeuralAutobiographicalLifeNet,
     bootstrap_life_dataset,
@@ -62,9 +59,7 @@ use super::sensorimotor_duplex_net::{
     NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SensorimotorReflexOutput,
     bootstrap_sensorimotor_dataset,
 };
-use super::social_perception_net::{
-    NeuralSocialCortex, SOCIAL_CORTEX_PARAM_COUNT, sync_global_social_cortex,
-};
+use super::social_perception_net::{NeuralSocialCortex, SOCIAL_CORTEX_PARAM_COUNT};
 use super::theory_of_mind_net::{
     NeuralTheoryOfMindNet, TOM_NET_PARAM_COUNT, bootstrap_tom_dataset,
 };
@@ -104,6 +99,8 @@ pub struct ModuleConsolidationStatus {
     pub metric_before: f64,
     pub metric_after: f64,
     pub promoted: bool,
+    #[serde(default)]
+    pub replay_improved: bool,
     pub note: String,
 }
 
@@ -231,6 +228,19 @@ pub struct NeuralSuiteStatus {
 }
 
 /// 统一承载 WP-N / WP-O / WP-P / WP-Q 脑区神经网络的可持久化大脑套件。
+/// 保存本轮合格的对照权重，不复制任何消息、上下文或训练缓冲。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SleepCandidates {
+    pub cycle: u64,
+    pub router: Option<super::neural_router::ToolRouterWeights>,
+    pub bi_router: Option<super::neural_router::BiEncoderRouterWeights>,
+    pub naturalness: Option<NeuralNaturalnessCritic>,
+    pub critic: Option<super::dopamine_critic::DopamineCriticWeights>,
+    pub base_versions: [u64; 4],
+    pub online_sources: Vec<yunxi_contracts::identity::SpaceId>,
+    pub text_sources: Vec<yunxi_contracts::identity::SpaceId>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NeuralBrainSuite {
     pub hopfield: HopfieldMemoryNet,
@@ -283,6 +293,8 @@ pub struct NeuralBrainSuite {
     pub global_workspace: NeuralGlobalWorkspaceTransformer,
     #[serde(default)]
     pub propensity_log: PropensityLogBuffer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_candidates: Option<Box<SleepCandidates>>,
     pub sleep_cycles: u64,
     pub last_sleep_report: Option<SleepConsolidationReport>,
 }
@@ -328,6 +340,7 @@ impl NeuralBrainSuite {
             ),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
+            sleep_candidates: None,
             last_sleep_report: None,
         }
     }
@@ -480,15 +493,23 @@ impl NeuralBrainSuite {
         self.global_workspace.ensure_transformer_upgraded();
     }
 
-    /// 执行一次完整的“睡眠巩固”离线经验重放（带防劣化验证门禁）。
+    /// 离线重放也使用与线上相同的候选隔离边界。
     pub fn run_sleep_consolidation(
         &mut self,
         open_brain: Option<&mut OpenWorldBrain>,
         now_ms: i64,
     ) -> SleepConsolidationReport {
         let started = Instant::now();
-        let mut modules = Vec::new();
+        let mut draft = self.clone();
+        let modules = draft.fit_offline(now_ms);
+        let open = open_brain
+            .filter(|ob| ob.online_transitions.len() >= ob.min_transitions_to_adapt)
+            .map(OpenWorldBrain::adapt_online);
+        self.finish_sleep(now_ms, started, modules, open, draft, None)
+    }
 
+    fn fit_offline(&mut self, now_ms: i64) -> Vec<ModuleConsolidationStatus> {
+        let mut modules = Vec::new();
         // 1. 海马体 Modern Hopfield 对比重放巩固
         let hop_pairs = self.hopfield.build_self_supervised_pairs();
         if hop_pairs.len() >= 2 {
@@ -502,8 +523,8 @@ impl NeuralBrainSuite {
             for _ in 0..12 {
                 after_loss = candidate.train_contrastive_epoch(&hop_pairs, 0.05, 1e-4);
             }
-            let promoted = after_loss.is_finite() && after_loss < before_loss;
-            if promoted {
+            let replay_improved = after_loss.is_finite() && after_loss < before_loss;
+            if replay_improved {
                 self.hopfield = candidate;
             }
             modules.push(ModuleConsolidationStatus {
@@ -511,10 +532,11 @@ impl NeuralBrainSuite {
                 samples_used: hop_pairs.len(),
                 metric_before: before_loss,
                 metric_after: after_loss,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "联想对比损失 {:.4} -> {:.4}，已热更新至 v{}",
+                        "联想对比损失 {:.4} -> {:.4}，对照候选 v{}",
                         before_loss, after_loss, self.hopfield.weights.model_version
                     )
                 } else {
@@ -528,70 +550,58 @@ impl NeuralBrainSuite {
                 metric_before: 0.0,
                 metric_after: 0.0,
                 promoted: false,
+                replay_improved: false,
                 note: "记忆痕不足 2 条，跳过对比巩固".into(),
             });
         }
 
-        // 2. 多巴胺 TD-Critic 经验回放巩固（Greedy Model Soup 候选平均 + Learn-then-Test 统计晋升 + ReDo 回收）
-        let td_batch: Vec<_> = self.critic.replay_buffer.iter().cloned().collect();
-        if td_batch.len() >= 4 {
-            let before_vec = self.critic.eval_sample_losses(&td_batch);
-            let mse_before = self.critic.eval_mse(&td_batch);
-
-            // 训练 2 个不同学习率候选并用 Greedy Model Soup 择优/平均
-            let mut cand_a = self.critic.clone();
+        // 优化、模型平均的选择、样本内回放诊断按时间分开。最后一段仍来自回放，
+        // 可能已用于过往在线学习，因此不得宣称独立验收或据此晋升。
+        let mut td_batch: Vec<_> = self.critic.replay_buffer.iter().cloned().collect();
+        td_batch.sort_by_key(|s| s.at_ms);
+        if td_batch.len() >= 8 {
+            let n = td_batch.len();
+            let (development, diagnostic) = td_batch.split_at(n * 3 / 4);
+            let (fit, selection) = development.split_at(n / 2);
+            let mut a = self.critic.clone();
+            let mut b = self.critic.clone();
             for _ in 0..18 {
-                let _ = cand_a.train_batch(&td_batch, 0.030, 1e-4);
+                a.train_batch(fit, 0.030, 1e-4);
+                b.train_batch(fit, 0.050, 1e-4);
             }
-            let mut cand_b = self.critic.clone();
-            for _ in 0..18 {
-                let _ = cand_b.train_batch(&td_batch, 0.050, 1e-4);
-            }
-            let mut best_cand = if cand_a.eval_mse(&td_batch) <= cand_b.eval_mse(&td_batch) {
-                cand_a.clone()
-            } else {
-                cand_b.clone()
-            };
-            // 尝试 Greedy Soup 等权平均
-            let mut soup_cand = cand_a.clone();
-            soup_cand.average_weights_with(&cand_b);
-            let soup_used = if soup_cand.eval_mse(&td_batch) < best_cand.eval_mse(&td_batch) - 1e-6
-            {
-                best_cand = soup_cand;
-                true
-            } else {
-                false
-            };
-            let recycled = best_cand.recycle_dormant_neurons(2);
-            let after_vec = best_cand.eval_sample_losses(&td_batch);
-            let mse_after = best_cand.eval_mse(&td_batch);
-            let ltt = statistical_promotion_test(&before_vec, &after_vec, 0.85);
-            let promoted = mse_after.is_finite() && (ltt.approved || mse_after < mse_before - 1e-5);
-            if promoted {
-                self.critic = best_cand;
+            let mut average = a.clone();
+            average.average_weights_with(&b);
+            let mut best = [a, b, average]
+                .into_iter()
+                .min_by(|x, y| x.eval_mse(selection).total_cmp(&y.eval_mse(selection)))
+                .unwrap();
+            best.recycle_dormant_neurons(2);
+            let before_vec = self.critic.eval_sample_losses(diagnostic);
+            let after_vec = best.eval_sample_losses(diagnostic);
+            let stat = statistical_promotion_test(&before_vec, &after_vec, 0.85);
+            let mse_before = self.critic.eval_mse(diagnostic);
+            let mse_after = best.eval_mse(diagnostic);
+            let replay_improved = stat.approved
+                && mse_after.is_finite()
+                && mse_after < mse_before
+                && fit.last().unwrap().at_ms < selection[0].at_ms
+                && selection.last().unwrap().at_ms < diagnostic[0].at_ms;
+            if replay_improved {
+                self.critic = best;
             }
             modules.push(ModuleConsolidationStatus {
                 module: "dopamine_critic".into(),
-                samples_used: td_batch.len(),
+                samples_used: n,
                 metric_before: mse_before,
                 metric_after: mse_after,
-                promoted,
-                note: if promoted {
-                    format!(
-                        "TD 价值 MSE {:.4} -> {:.4}（t={:.2}, soup={}, ReDo回收={}），热更新至 v{}",
-                        mse_before,
-                        mse_after,
-                        ltt.t_stat,
-                        soup_used,
-                        recycled,
-                        self.critic.weights.model_version
-                    )
-                } else {
-                    format!(
-                        "Learn-then-Test 门禁拦截（t={:.2}，MSE {:.4} -> {:.4}）",
-                        ltt.t_stat, mse_before, mse_after
-                    )
-                },
+                promoted: false,
+                replay_improved,
+                note: format!(
+                    "回放拟合 {} 条、择模 {} 条、诊断 {} 条，未独立验收",
+                    fit.len(),
+                    selection.len(),
+                    diagnostic.len()
+                ),
             });
         } else {
             modules.push(ModuleConsolidationStatus {
@@ -600,7 +610,8 @@ impl NeuralBrainSuite {
                 metric_before: 0.0,
                 metric_after: 0.0,
                 promoted: false,
-                note: "TD 经验不足 4 条，跳过巩固".into(),
+                replay_improved: false,
+                note: "TD 经验不足 8 条，跳过巩固".into(),
             });
         }
 
@@ -627,8 +638,8 @@ impl NeuralBrainSuite {
                 }
                 loss_after = sum / (samples.len() as f64);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 cand.model_version = cand.model_version.saturating_add(1);
                 self.turn_eou = cand;
             }
@@ -637,10 +648,11 @@ impl NeuralBrainSuite {
                 samples_used: samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "语义话轮完结损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "语义话轮完结损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.turn_eou.model_version
                     )
                 } else {
@@ -671,21 +683,21 @@ impl NeuralBrainSuite {
                 }
                 loss_after = sum / (samples.len() as f64);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 cand.model_version = cand.model_version.saturating_add(1);
                 self.social_cortex.social_signal = cand;
-                sync_global_social_cortex(&self.social_cortex);
             }
             modules.push(ModuleConsolidationStatus {
                 module: "neural_social_signal_net".into(),
                 samples_used: samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "社交情绪感知损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "社交情绪感知损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.social_cortex.social_signal.model_version
                     )
                 } else {
@@ -703,8 +715,8 @@ impl NeuralBrainSuite {
             for _ in 0..8 {
                 loss_after = cand.train_epoch(&samples, 0.022, 2.5e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 cand.model_version = cand.model_version.saturating_add(1);
                 self.initiative = cand;
             }
@@ -713,10 +725,11 @@ impl NeuralBrainSuite {
                 samples_used: samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "默想自发社交损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "默想自发社交损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.initiative.model_version
                     )
                 } else {
@@ -734,8 +747,8 @@ impl NeuralBrainSuite {
             for _ in 0..8 {
                 loss_after = cand.train_epoch(&samples, 0.02, 2e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.prospective = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -743,10 +756,11 @@ impl NeuralBrainSuite {
                 samples_used: samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "前瞻记忆回访窗口损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "前瞻记忆回访窗口损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.prospective.model_version
                     )
                 } else {
@@ -764,8 +778,8 @@ impl NeuralBrainSuite {
             for _ in 0..8 {
                 loss_after = cand.train_epoch(&samples, 0.025, 1.5e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.circadian = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -773,10 +787,11 @@ impl NeuralBrainSuite {
                 samples_used: samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "液态节律 ODE 损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "液态节律 ODE 损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.circadian.model_version
                     )
                 } else {
@@ -794,8 +809,8 @@ impl NeuralBrainSuite {
             for _ in 0..8 {
                 loss_after = cand.train_epoch(&samples, 0.025, 1.5e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.multimodal_affect = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -803,10 +818,11 @@ impl NeuralBrainSuite {
                 samples_used: samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "跨模态情绪融合损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "跨模态情绪融合损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.multimodal_affect.model_version
                     )
                 } else {
@@ -827,8 +843,8 @@ impl NeuralBrainSuite {
             for _ in 0..8 {
                 loss_after = cand.train_epoch(&samples, 0.025, 1.5e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.relational_schema = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -836,7 +852,8 @@ impl NeuralBrainSuite {
                 samples_used: samples.len() + consolidated_rooms,
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
+                promoted: false,
+                replay_improved,
                 note: format!(
                     "归纳 {} 个隔离房间关系图式，图式权重损失 {:.4} -> {:.4}",
                     consolidated_rooms, loss_before, loss_after
@@ -848,7 +865,8 @@ impl NeuralBrainSuite {
                 samples_used: consolidated_rooms,
                 metric_before: 0.0,
                 metric_after: 0.0,
-                promoted: true,
+                promoted: false,
+                replay_improved: false,
                 note: format!(
                     "CLS 睡眠期完成 {} 个隔离房间关系图式归纳",
                     consolidated_rooms
@@ -867,8 +885,8 @@ impl NeuralBrainSuite {
             for _ in 0..10 {
                 loss_after = cand.train_epoch(&mp_batch, 0.024, 2.5e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 cand.total_sleep_replays = cand.total_sleep_replays.saturating_add(1);
                 self.memory_policy = cand;
             }
@@ -877,10 +895,10 @@ impl NeuralBrainSuite {
                 samples_used: mp_batch.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted:false,replay_improved,
+                note: if replay_improved {
                     format!(
-                        "海马体尖波涟漪重放 {} 条经验，行为记忆调制损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "海马体尖波涟漪重放 {} 条经验，行为记忆调制损失 {:.4} -> {:.4}，对照候选 v{}",
                         mp_batch.len(),
                         loss_before,
                         loss_after,
@@ -895,7 +913,7 @@ impl NeuralBrainSuite {
         // 3l. 小脑节拍与异方差生物计时网睡眠巩固（混合基线先验防遗忘 + 2x 线上节拍反馈）
         if self.cerebellar_timing.online_samples.len() >= 2 {
             let mut train_mix = bootstrap_cerebellar_timing_dataset();
-            let eval_set: Vec<_> = {
+            let replay_set: Vec<_> = {
                 let mut e = bootstrap_cerebellar_timing_dataset();
                 e.extend(self.cerebellar_timing.online_samples.iter().cloned());
                 e
@@ -903,14 +921,14 @@ impl NeuralBrainSuite {
             for _ in 0..2 {
                 train_mix.extend(self.cerebellar_timing.online_samples.iter().cloned());
             }
-            let loss_before = self.cerebellar_timing.eval_loss(&eval_set);
+            let loss_before = self.cerebellar_timing.eval_loss(&replay_set);
             let mut cand = self.cerebellar_timing.clone();
             for _ in 0..10 {
                 let _ = cand.train_epoch(&train_mix, 0.02, 2e-4);
             }
-            let loss_after = cand.eval_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.cerebellar_timing = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -918,10 +936,11 @@ impl NeuralBrainSuite {
                 samples_used: self.cerebellar_timing.online_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "小脑节拍异方差 KL 损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "小脑节拍异方差 KL 损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.cerebellar_timing.model_version
                     )
                 } else {
@@ -933,19 +952,19 @@ impl NeuralBrainSuite {
         // 3m. #27 心智理论网（TPJ ToMnet）睡眠巩固
         if self.theory_of_mind.online_samples.len() >= 2 {
             let mut train_mix = bootstrap_tom_dataset();
-            let mut eval_set = bootstrap_tom_dataset();
-            eval_set.extend(self.theory_of_mind.online_samples.iter().cloned());
+            let mut replay_set = bootstrap_tom_dataset();
+            replay_set.extend(self.theory_of_mind.online_samples.iter().cloned());
             for _ in 0..2 {
                 train_mix.extend(self.theory_of_mind.online_samples.iter().cloned());
             }
-            let loss_before = self.theory_of_mind.eval_loss(&eval_set);
+            let loss_before = self.theory_of_mind.eval_loss(&replay_set);
             let mut cand = self.theory_of_mind.clone();
             for _ in 0..10 {
                 let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
             }
-            let loss_after = cand.eval_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.theory_of_mind = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -953,10 +972,11 @@ impl NeuralBrainSuite {
                 samples_used: self.theory_of_mind.online_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "心智理论潜台词损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "心智理论潜台词损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.theory_of_mind.model_version
                     )
                 } else {
@@ -969,19 +989,19 @@ impl NeuralBrainSuite {
         if self.mood_inertia_acc.online_acc_samples.len() >= 2 {
             let (_, base_acc) = bootstrap_mood_acc_datasets();
             let mut train_mix = base_acc.clone();
-            let mut eval_set = base_acc;
-            eval_set.extend(self.mood_inertia_acc.online_acc_samples.iter().cloned());
+            let mut replay_set = base_acc;
+            replay_set.extend(self.mood_inertia_acc.online_acc_samples.iter().cloned());
             for _ in 0..2 {
                 train_mix.extend(self.mood_inertia_acc.online_acc_samples.iter().cloned());
             }
-            let loss_before = self.mood_inertia_acc.eval_acc_loss(&eval_set);
+            let loss_before = self.mood_inertia_acc.eval_acc_loss(&replay_set);
             let mut cand = self.mood_inertia_acc.clone();
             for _ in 0..10 {
                 let _ = cand.train_acc_epoch(&train_mix, 0.025, 2e-4);
             }
-            let loss_after = cand.eval_acc_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_acc_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.mood_inertia_acc = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -989,10 +1009,11 @@ impl NeuralBrainSuite {
                 samples_used: self.mood_inertia_acc.online_acc_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "ACC 冲突自省损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "ACC 冲突自省损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.mood_inertia_acc.model_version
                     )
                 } else {
@@ -1004,19 +1025,19 @@ impl NeuralBrainSuite {
         // 3o. #29 离线自传体连续生活流网睡眠巩固
         if self.autobio_life.online_samples.len() >= 2 {
             let mut train_mix = bootstrap_life_dataset();
-            let mut eval_set = bootstrap_life_dataset();
-            eval_set.extend(self.autobio_life.online_samples.iter().cloned());
+            let mut replay_set = bootstrap_life_dataset();
+            replay_set.extend(self.autobio_life.online_samples.iter().cloned());
             for _ in 0..2 {
                 train_mix.extend(self.autobio_life.online_samples.iter().cloned());
             }
-            let loss_before = self.autobio_life.eval_loss(&eval_set);
+            let loss_before = self.autobio_life.eval_loss(&replay_set);
             let mut cand = self.autobio_life.clone();
             for _ in 0..10 {
                 let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
             }
-            let loss_after = cand.eval_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.autobio_life = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -1024,10 +1045,11 @@ impl NeuralBrainSuite {
                 samples_used: self.autobio_life.online_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "离线自传生活流转移损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "离线自传生活流转移损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.autobio_life.model_version
                     )
                 } else {
@@ -1039,19 +1061,19 @@ impl NeuralBrainSuite {
         // 3p. #30 前额叶工作记忆 PBWM 门控网睡眠巩固
         if self.wm_gate.online_samples.len() >= 2 {
             let mut train_mix = bootstrap_wm_gate_dataset();
-            let mut eval_set = bootstrap_wm_gate_dataset();
-            eval_set.extend(self.wm_gate.online_samples.iter().cloned());
+            let mut replay_set = bootstrap_wm_gate_dataset();
+            replay_set.extend(self.wm_gate.online_samples.iter().cloned());
             for _ in 0..2 {
                 train_mix.extend(self.wm_gate.online_samples.iter().cloned());
             }
-            let loss_before = self.wm_gate.eval_loss(&eval_set);
+            let loss_before = self.wm_gate.eval_loss(&replay_set);
             let mut cand = self.wm_gate.clone();
             for _ in 0..10 {
                 let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
             }
-            let loss_after = cand.eval_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.wm_gate = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -1059,10 +1081,11 @@ impl NeuralBrainSuite {
                 samples_used: self.wm_gate.online_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "工作记忆门控损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "工作记忆门控损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.wm_gate.model_version
                     )
                 } else {
@@ -1074,19 +1097,19 @@ impl NeuralBrainSuite {
         // 3q. #31 全双工感觉运动反射网睡眠巩固
         if self.sensorimotor.online_samples.len() >= 2 {
             let mut train_mix = bootstrap_sensorimotor_dataset();
-            let mut eval_set = bootstrap_sensorimotor_dataset();
-            eval_set.extend(self.sensorimotor.online_samples.iter().cloned());
+            let mut replay_set = bootstrap_sensorimotor_dataset();
+            replay_set.extend(self.sensorimotor.online_samples.iter().cloned());
             for _ in 0..2 {
                 train_mix.extend(self.sensorimotor.online_samples.iter().cloned());
             }
-            let loss_before = self.sensorimotor.eval_loss(&eval_set);
+            let loss_before = self.sensorimotor.eval_loss(&replay_set);
             let mut cand = self.sensorimotor.clone();
             for _ in 0..10 {
                 let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
             }
-            let loss_after = cand.eval_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.sensorimotor = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -1094,10 +1117,11 @@ impl NeuralBrainSuite {
                 samples_used: self.sensorimotor.online_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "感觉运动反射损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "感觉运动反射损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.sensorimotor.model_version
                     )
                 } else {
@@ -1109,19 +1133,19 @@ impl NeuralBrainSuite {
         // 3r. #32 全局工作空间 Transformer 总线睡眠巩固
         if self.global_workspace.online_samples.len() >= 2 {
             let mut train_mix = bootstrap_global_workspace_dataset();
-            let mut eval_set = bootstrap_global_workspace_dataset();
-            eval_set.extend(self.global_workspace.online_samples.iter().cloned());
+            let mut replay_set = bootstrap_global_workspace_dataset();
+            replay_set.extend(self.global_workspace.online_samples.iter().cloned());
             for _ in 0..2 {
                 train_mix.extend(self.global_workspace.online_samples.iter().cloned());
             }
-            let loss_before = self.global_workspace.eval_loss(&eval_set);
+            let loss_before = self.global_workspace.eval_loss(&replay_set);
             let mut cand = self.global_workspace.clone();
             for _ in 0..10 {
                 let _ = cand.train_epoch(&train_mix, 0.025, 2e-4);
             }
-            let loss_after = cand.eval_loss(&eval_set);
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let loss_after = cand.eval_loss(&replay_set);
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.global_workspace = cand;
             }
             modules.push(ModuleConsolidationStatus {
@@ -1129,10 +1153,11 @@ impl NeuralBrainSuite {
                 samples_used: self.global_workspace.online_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "全局工作空间脑区注意力总线损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "全局工作空间脑区注意力总线损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.global_workspace.model_version
                     )
                 } else {
@@ -1141,19 +1166,7 @@ impl NeuralBrainSuite {
             });
         }
 
-        // 同步多头交叉注意力群聊路由网（保持全局读锁与套件一致）
-        sync_global_crowd_cross_attention(&self.crowd_cross_attn);
-
-        // 4. 若开放世界大脑已攒够真实迁移样本，一并同步在线演化 INTACT-JEPA
-        let open_brain_adapted = open_brain.and_then(|ob| {
-            if ob.online_transitions.len() >= ob.min_transitions_to_adapt {
-                Some(ob.adapt_online())
-            } else {
-                None
-            }
-        });
-
-        self.finish_sleep(now_ms, started, modules, open_brain_adapted)
+        modules
     }
 
     /// 在线服务只重放有逐条来源并仍获许可的样本。无来源的旧缓冲、运行记忆和
@@ -1165,8 +1178,9 @@ impl NeuralBrainSuite {
     ) -> SleepConsolidationReport {
         let started = Instant::now();
         let mut modules = Vec::new();
-        self.consolidate_distillation(&mut modules, Some(consent));
-        self.finish_sleep(now_ms, started, modules, None)
+        let mut draft = self.clone();
+        draft.consolidate_distillation(&mut modules, Some(consent));
+        self.finish_sleep(now_ms, started, modules, None, draft, Some(consent))
     }
 
     fn consolidate_distillation(
@@ -1186,7 +1200,7 @@ impl NeuralBrainSuite {
             .collect();
         if !real_samples.is_empty() {
             let mut train_mix = bootstrap_router_dataset();
-            let eval_set = {
+            let replay_set = {
                 let mut e = bootstrap_router_dataset();
                 e.extend(real_samples.iter().cloned());
                 e
@@ -1194,14 +1208,14 @@ impl NeuralBrainSuite {
             for _ in 0..3 {
                 train_mix.extend(real_samples.iter().cloned());
             }
-            let acc_before = self.tool_router.eval_accuracy(&eval_set);
+            let acc_before = self.tool_router.eval_accuracy(&replay_set);
             let mut candidate = self.tool_router.clone();
             for _ in 0..30 {
                 let _ = candidate.train_epoch(&train_mix, 0.10, 1e-4);
             }
-            let acc_after = candidate.eval_accuracy(&eval_set);
-            let promoted = acc_after.is_finite() && acc_after >= acc_before;
-            if promoted {
+            let acc_after = candidate.eval_accuracy(&replay_set);
+            let replay_improved = acc_after.is_finite() && acc_after >= acc_before;
+            if replay_improved {
                 self.tool_router = candidate;
             }
             modules.push(ModuleConsolidationStatus {
@@ -1209,16 +1223,17 @@ impl NeuralBrainSuite {
                 samples_used: real_samples.len(),
                 metric_before: acc_before,
                 metric_after: acc_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "混合准确率 {:.1}% -> {:.1}%，已热更新至 v{}",
+                        "混合准确率 {:.1}% -> {:.1}%，对照候选 v{}",
                         acc_before * 100.0,
                         acc_after * 100.0,
                         self.tool_router.weights.model_version
                     )
                 } else {
-                    "验证门禁拦截：候选准确率低于当前".into()
+                    "回放准确率降低，丢弃该候选".into()
                 },
             });
         } else {
@@ -1228,6 +1243,7 @@ impl NeuralBrainSuite {
                 metric_before: 1.0,
                 metric_after: 1.0,
                 promoted: false,
+                replay_improved: false,
                 note: "暂无新增线上自蒸馏样本".into(),
             });
         }
@@ -1253,8 +1269,8 @@ impl NeuralBrainSuite {
             for _ in 0..15 {
                 loss_after = candidate.train_epoch(&bi_samples, 0.06, 1e-4);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 self.bi_router = candidate;
             }
             modules.push(ModuleConsolidationStatus {
@@ -1262,10 +1278,11 @@ impl NeuralBrainSuite {
                 samples_used: bi_samples.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "双塔开放路由对比损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "双塔开放路由对比损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.bi_router.weights.model_version
                     )
                 } else {
@@ -1307,8 +1324,8 @@ impl NeuralBrainSuite {
                 }
                 loss_after = sum / (pref_pairs.len() as f64);
             }
-            let promoted = loss_after.is_finite() && loss_after < loss_before;
-            if promoted {
+            let replay_improved = loss_after.is_finite() && loss_after < loss_before;
+            if replay_improved {
                 cand.model_version = base_ver.saturating_add(1);
                 self.naturalness = cand;
             }
@@ -1317,10 +1334,11 @@ impl NeuralBrainSuite {
                 samples_used: pref_pairs.len(),
                 metric_before: loss_before,
                 metric_after: loss_after,
-                promoted,
-                note: if promoted {
+                promoted: false,
+                replay_improved,
+                note: if replay_improved {
                     format!(
-                        "自然度偏好损失 {:.4} -> {:.4}，热更新至 v{}",
+                        "自然度偏好损失 {:.4} -> {:.4}，对照候选 v{}",
                         loss_before, loss_after, self.naturalness.model_version
                     )
                 } else {
@@ -1336,14 +1354,48 @@ impl NeuralBrainSuite {
         started: Instant,
         modules: Vec<ModuleConsolidationStatus>,
         open_brain_adapted: Option<OnlineAdaptationOutcome>,
+        draft: Self,
+        live: Option<&DistillationConsent>,
     ) -> SleepConsolidationReport {
         self.sleep_cycles = self.sleep_cycles.saturating_add(1);
-        let promoted_cnt = modules.iter().filter(|m| m.promoted).count();
+        let keep = |name: &str| {
+            modules
+                .iter()
+                .any(|m| m.module == name && m.replay_improved)
+        };
+        let candidates = SleepCandidates {
+            cycle: self.sleep_cycles,
+            base_versions: [
+                self.tool_router.weights.model_version,
+                self.bi_router.weights.model_version,
+                self.naturalness.model_version,
+                self.critic.weights.model_version,
+            ],
+            online_sources: live
+                .map(|c| c.allowed_online_spaces.iter().cloned().collect())
+                .unwrap_or_default(),
+            text_sources: live
+                .map(|c| {
+                    c.allowed_content_spaces
+                        .intersection(&c.allowed_online_spaces)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            router: keep("neural_tool_router").then_some(draft.tool_router.weights),
+            bi_router: keep("bi_encoder_open_router").then_some(draft.bi_router.weights),
+            naturalness: keep("neural_naturalness_critic").then_some(draft.naturalness),
+            critic: keep("dopamine_critic").then_some(draft.critic.weights),
+        };
+        let saved = candidates.router.is_some()
+            || candidates.bi_router.is_some()
+            || candidates.naturalness.is_some()
+            || candidates.critic.is_some();
+        self.sleep_candidates = saved.then(|| Box::new(candidates));
         let summary = format!(
-            "第 {} 轮睡眠巩固完成：{} 个子网通过验证门禁并热切换权重（耗时 {}ms）",
+            "第 {} 轮回放完成，{} 组指标改善。尚无独立验收，现役权重保持不变。",
             self.sleep_cycles,
-            promoted_cnt,
-            started.elapsed().as_millis()
+            modules.iter().filter(|m| m.replay_improved).count()
         );
         let report = SleepConsolidationReport {
             cycle_index: self.sleep_cycles,
@@ -1422,9 +1474,17 @@ mod tests {
             16_000,
         );
 
+        let before = serde_json::to_value(&suite).unwrap();
         let report = suite.run_sleep_consolidation(None, 20_000);
         assert_eq!(report.cycle_index, 1);
         assert_eq!(report.modules.len(), 3);
-        assert!(report.modules.iter().any(|m| m.promoted));
+        assert!(report.modules.iter().all(|m| !m.promoted));
+        assert!(suite.sleep_candidates.is_some());
+        let after = serde_json::to_value(&suite).unwrap();
+        for (key, value) in before.as_object().unwrap() {
+            if key != "sleep_cycles" && key != "last_sleep_report" && key != "sleep_candidates" {
+                assert_eq!(value, &after[key], "现役 {key} 被训练覆盖");
+            }
+        }
     }
 }

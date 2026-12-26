@@ -148,3 +148,203 @@ async fn workspace_ridge_is_read_only_and_scoped_to_the_broadcast() {
         assert_eq!(res["last_global_workspace"].is_object(), visible);
     }
 }
+
+#[tokio::test]
+async fn sleep_candidates_survive_restart_without_altering_serving_models() {
+    let room = "qq:private:840";
+    let f = Fixture::with_training(Some(all_permissions(room))).await;
+    let (before, expected) = {
+        let mut g = f.state.inner.lock().await;
+        let now = now_epoch_ms();
+        let sid = SpaceId(room.into());
+        g.neural_suite.tool_router.record_distill_sample_in(
+            Some(&sid),
+            &[0.1; 16],
+            "帮我检查下宿主机内存情况",
+            Some("inspect_host"),
+            now,
+        );
+        let before = serde_json::to_vec(&g.neural_suite.tool_router.weights).unwrap();
+        let report = g.sleep(now);
+        assert!(report.modules.iter().all(|m| !m.promoted));
+        let candidates = g.neural_suite.sleep_candidates.as_ref().unwrap();
+        assert!(candidates.router.is_some());
+        assert_eq!(
+            before,
+            serde_json::to_vec(&g.neural_suite.tool_router.weights).unwrap()
+        );
+        let expected = serde_json::to_vec(candidates).unwrap();
+        assert!(!String::from_utf8_lossy(&expected).contains("宿主机内存情况"));
+        f.state.persist_for_api(&g, now).unwrap();
+        (before, expected)
+    };
+    let restored = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    let g = restored.inner.lock().await;
+    assert_eq!(
+        before,
+        serde_json::to_vec(&g.neural_suite.tool_router.weights).unwrap()
+    );
+    assert_eq!(
+        expected,
+        serde_json::to_vec(g.neural_suite.sleep_candidates.as_ref().unwrap()).unwrap()
+    );
+    drop(g);
+    std::fs::write(f.state.state_dir.join("jarvis-training.json"), b"{}").unwrap();
+    let revoked = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    assert!(
+        revoked
+            .inner
+            .lock()
+            .await
+            .neural_suite
+            .sleep_candidates
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn http_attempts_and_executed_tools_are_measurements_not_policy_probabilities() {
+    let f = Fixture::with_training(Some(all_permissions("qq:private:196"))).await;
+    let mut p = dm(196, "帮我看一下 ledger_probe，好吗？", true);
+    p["is_owner"] = json!(true);
+    let _ = send(&f.state, p).await;
+    let evidence = f.state.usage.summary();
+    let requests = f.model.requests.lock().await;
+    assert_eq!(requests.len(), 3, "{evidence}");
+    assert!(requests[2]["messages"].to_string().contains("ledger-call"));
+    let totals = &evidence["totals"];
+    assert_eq!(totals["attempts"], 3);
+    assert_eq!(totals["failed"], 1);
+    assert_eq!(totals["input_tokens"], 53);
+    assert_eq!(totals["output_tokens"], 7);
+    assert_eq!(totals["missing_input"], 1);
+    assert_eq!(totals["missing_output"], 1);
+    let recent = evidence["recent"].as_array().unwrap();
+    assert_eq!(recent[0]["outcome"], "truncated");
+    assert_eq!(recent[2]["purpose"], "tool_followup");
+    assert_eq!(
+        recent
+            .iter()
+            .map(|r| r["call"].as_u64().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert!(recent.iter().all(|r| r["turn"] == recent[0]["turn"]));
+    assert!(!evidence.to_string().contains("ledger_probe"));
+    let g = f.state.inner.lock().await;
+    let log = &g.neural_suite.propensity_log;
+    assert_eq!(log.records.len(), 1);
+    let row = log.records.back().unwrap();
+    assert_eq!(row.turn, recent[0]["turn"].as_u64());
+    assert!(row.escalated_to_llm && !row.ranking_scores.is_empty());
+    assert!(row.action_probs.is_empty() && row.chosen_propensity.is_none());
+    assert_eq!(row.chosen_action, "read_notes");
+    assert_eq!(row.execution_status.as_deref(), Some("ok"));
+    assert!(row.execution_id.is_some());
+    assert_eq!(
+        row.execution_id.as_deref(),
+        g.tool_log
+            .iter()
+            .find(|r| r.tool == "read_notes" && Some(r.id.as_str()) == row.execution_id.as_deref())
+            .map(|x| x.id.as_str())
+    );
+    assert_eq!(row.observed_reward, Some(1.));
+    assert!(log.evaluate_policy(|_, _| 1.).is_none());
+}
+
+#[tokio::test]
+async fn local_tool_choice_waits_for_its_own_persisted_ticket_receipt() {
+    let f = Fixture::with_training(Some(all_permissions(CONSOLE_SPACE_ID))).await;
+    let s = &f.state;
+    let mut ids = Vec::new();
+    for key in ["a", "b"] {
+        let call = ToolCallRequest {
+            tool: "save_note".into(),
+            args: json!({"key":key,"content":"value"}),
+        };
+        let rec = s
+            .execute_tool_call_with_taint(&call, CONSOLE_SPACE_ID, &["search_web".into()], true)
+            .await;
+        assert_eq!(rec.status, "pending_approval");
+        ids.push(rec.id.clone());
+        let mut g = s.inner.lock().await;
+        let pred = g.neural_suite.bi_router.route(&[0.; 16], "", &[]);
+        g.record_tool_choices(
+            CONSOLE_SPACE_ID,
+            &pred,
+            &[0.; 16],
+            &[rec],
+            &s.usage.turn(),
+            now_epoch_ms(),
+        );
+        let row = g.neural_suite.propensity_log.records.back().unwrap();
+        assert!(row.observed_reward.is_none() && !row.escalated_to_llm);
+    }
+    let _ = storage::approve(State(s.clone()), headers(), AxumPath(ids[0].clone()))
+        .await
+        .unwrap();
+    let g = s.inner.lock().await;
+    let rows = &g.neural_suite.propensity_log.records;
+    assert_eq!(rows[0].observed_reward, Some(1.));
+    assert_eq!(rows[0].execution_status.as_deref(), Some("executed"));
+    assert_eq!(rows[1].observed_reward, None);
+    assert_eq!(s.usage.summary()["totals"]["attempts"], 0);
+}
+
+#[tokio::test]
+async fn inventory_only_counts_loaded_networks_and_measured_service_calls() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let before = api_neural_status(State(s.clone()), headers())
+        .await
+        .unwrap()
+        .0;
+    let _ = send(s, dm(195, "bluebird 这个名字怎么样？", true)).await;
+    let status = api_neural_status(State(s.clone()), headers())
+        .await
+        .unwrap()
+        .0;
+    let models = status["networks"].as_object().unwrap();
+    assert_eq!(status["total_neural_networks"], models.len());
+    assert!(!models.contains_key("habit_micro_transformer"));
+    assert_eq!(
+        status["total_neural_params"],
+        models.values().map(|p| p.as_u64().unwrap()).sum::<u64>()
+    );
+    let activity = &status["activity"];
+    let ws = "neural_global_workspace_transformer";
+    assert_eq!(before["activity"][ws]["service_calls"], 0);
+    assert_eq!(activity[ws]["service_calls"], 1);
+    assert_eq!(
+        activity[ws]["version"],
+        status["suite"]["global_workspace_version"]
+    );
+    assert_eq!(
+        activity[ws]["supervision"],
+        "bootstrap_no_live_label_provider"
+    );
+    assert!(activity[ws]["last_independent_validation_ms"].is_null());
+    assert!(activity[ws]["changed_final_action"].is_null());
+    assert_eq!(activity["neural_turn_completion_net"]["service_calls"], 1);
+    assert_eq!(
+        activity["neural_turn_completion_net"]["changed_schedule"],
+        0
+    );
+    assert_eq!(activity["neural_tool_router"]["service_calls"], 0);
+    let query = TokenQuery {
+        token: None,
+        room_id: None,
+        after: None,
+    };
+    let main = api_status(State(s.clone()), headers(), Query(query))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        main["total_neural_networks"],
+        status["total_neural_networks"]
+    );
+    assert_eq!(main["total_neural_params"], status["total_neural_params"]);
+    assert!(main["jepa"]["last_surprise"].is_null() && main["jepa"]["last_familiarity"].is_null());
+}

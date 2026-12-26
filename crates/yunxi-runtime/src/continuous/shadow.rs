@@ -23,6 +23,8 @@ use super::situation_card::SituationCard;
 /// 影子对拍量化报告。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShadowComparisonReport {
+    /// 脚本重放估算每次深思恰好调用一次。实际服务的请求数和用量由 HTTP 层单独记录。
+    pub estimate_only: bool,
     pub total_events: u64,
     pub legacy_estimated_llm_calls: u64,
     pub continuous_llm_calls: u64,
@@ -39,7 +41,7 @@ pub struct ShadowComparisonReport {
     pub rule1_escalations: u64,
     pub rule2_escalations: u64,
     pub rule3_escalations: u64,
-    pub rule4_audit_escalations: u64,
+    pub rule4_audit_samples: u64,
     pub audit_samples: u64,
     pub audit_agreement_rate: Option<f64>,
     pub drift_alert: bool,
@@ -91,6 +93,7 @@ impl<P: HabitPolicy> ShadowRunner<P> {
         };
         ShadowComparisonReport {
             total_events: m.events_observed,
+            estimate_only: true,
             legacy_estimated_llm_calls: self.legacy_estimated_llm_calls,
             continuous_llm_calls: m.thoughts_run,
             llm_call_reduction_ratio: reduction,
@@ -106,7 +109,7 @@ impl<P: HabitPolicy> ShadowRunner<P> {
             rule1_escalations: m.rule1_escalations,
             rule2_escalations: m.rule2_escalations,
             rule3_escalations: m.rule3_escalations,
-            rule4_audit_escalations: m.rule4_audit_escalations,
+            rule4_audit_samples: m.rule4_audit_samples,
             audit_samples: self.agent.audit_stats.total_samples,
             audit_agreement_rate: self.agent.audit_stats.agreement_rate(),
             drift_alert: self.agent.drift_alert(),
@@ -288,7 +291,7 @@ mod tests {
         );
         assert!(report.layer1_reacts >= 1, "expected autonomous L1 react");
         assert!(report.rule1_escalations >= 1, "expected Rule 1 escalation");
-        assert!(report.rule4_audit_escalations >= 1, "expected Rule 4 audit");
+        assert!(report.rule4_audit_samples >= 1, "expected Rule 4 audit");
         // 3 小时内小群每小时非点名上限 4 次，最多 12 次外发，绝不超配额。
         assert!(
             report.external_speaks + report.external_reacts <= 18,

@@ -422,6 +422,10 @@ impl JarvisAppState {
                 }
             }
         }
+        // 业务提交和事件发布已经结束。复评不等待网络，也不持有业务锁调用模型。
+        for sample in guard.agent.take_audits() {
+            self.submit_audit(guard, sample);
+        }
         batch
     }
 }

@@ -8,6 +8,7 @@
 use super::multimodal::VisionEndpointConfig;
 use super::persona::PersonaConfig;
 use super::tools::{ToolAccessTier, ToolCallRequest, openai_tools_schema_for_tier};
+use super::usage::{Meter, TurnUsage};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,6 +196,7 @@ pub struct DialogueTurn {
 
 /// 语言发声器官调用上下文（纯客观事实 + 神经表达控制器物理参数，零提示词工程）。
 pub struct ReplyContext<'a> {
+    pub usage: &'a TurnUsage,
     pub space_id: &'a SpaceId,
     pub space_kind: SpaceKind,
     #[allow(dead_code)]
@@ -220,6 +222,7 @@ pub struct ReplyContext<'a> {
 
 /// 专门调用多模态视觉模型提取客观画面语义摘要（供海马体跨模态记忆检索与摄像头实时观察使用）。
 pub async fn describe_image_with_vlm(
+    meter: &Meter,
     client: &reqwest::Client,
     vcfg: &VisionEndpointConfig,
     image_data_url: &str,
@@ -242,22 +245,24 @@ pub async fn describe_image_with_vlm(
         "max_tokens": 160,
         "temperature": 0.3
     });
-    let resp = client
-        .post(&vcfg.chat_url)
-        .bearer_auth(&vcfg.api_key)
-        .timeout(Duration::from_secs(vcfg.timeout_secs))
-        .json(&body)
-        .send()
+    let mut attempt = meter.turn().attempt("vision_describe");
+    let val = attempt
+        .send(
+            client
+                .post(&vcfg.chat_url)
+                .bearer_auth(&vcfg.api_key)
+                .timeout(Duration::from_secs(vcfg.timeout_secs))
+                .json(&body),
+        )
         .await
         .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let val: Value = resp.json().await.ok()?;
-    val.pointer("/choices/0/message/content")
+    let text = val
+        .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    attempt.finish(if text.is_some() { "ok" } else { "empty" });
+    text.map(str::to_string)
 }
 
 /// 单步发声或原生 Function Calling 工具决策（零提示词工程）。
@@ -513,80 +518,80 @@ pub async fn decide_jarvis_turn(
                 }
                 retry_body
             };
-            let res = client
-                .post(url)
-                .bearer_auth(api_key)
-                .timeout(Duration::from_secs(timeout_secs))
-                .json(&req_body)
-                .send()
-                .await;
-
-            match res {
-                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                    Ok(val) => {
-                        let finish_reason = val
-                            .pointer("/choices/0/finish_reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let reasoning_tokens = val
-                            .pointer("/usage/completion_tokens_details/reasoning_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        if let Some(msg) = val.pointer("/choices/0/message")
-                            && let Some(outcome) = parse_native_openai_message(
-                                msg,
-                                ctx.space_id,
-                                allow_tools_wire,
-                                &ctx.prosody,
-                            )
+            let mut counter = ctx.usage.attempt(if use_vision_wire {
+                "vision_chat"
+            } else if prior_rounds.is_empty() {
+                "chat"
+            } else {
+                "tool_followup"
+            });
+            match counter
+                .send(
+                    client
+                        .post(url)
+                        .bearer_auth(api_key)
+                        .timeout(Duration::from_secs(timeout_secs))
+                        .json(&req_body),
+                )
+                .await
+            {
+                Ok(val) => {
+                    let finish_reason = val
+                        .pointer("/choices/0/finish_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let reasoning_tokens = val
+                        .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if let Some(msg) = val.pointer("/choices/0/message")
+                        && let Some(outcome) = parse_native_openai_message(
+                            msg,
+                            ctx.space_id,
+                            allow_tools_wire,
+                            &ctx.prosody,
+                        )
+                    {
+                        // 若首次因 max_tokens 被截断成半截字（finish_reason=="length"）且仍是文本回复，再重试 1 次拿完整句
+                        if attempt == 0
+                            && finish_reason == "length"
+                            && matches!(outcome, LlmTurnOutcome::Final(_))
                         {
-                            // 若首次因 max_tokens 被截断成半截字（finish_reason=="length"）且仍是文本回复，再重试 1 次拿完整句
-                            if attempt == 0
-                                && finish_reason == "length"
-                                && matches!(outcome, LlmTurnOutcome::Final(_))
-                            {
-                                eprintln!(
-                                    "[yunxi-jarvis][llm] warn: model={model_name} effective_max_tokens={effective_max_tokens} reasoning_tokens={reasoning_tokens} length_truncated, retrying"
-                                );
-                                last_fail_reason = format!(
-                                    "length_truncated(reasoning_tokens={reasoning_tokens})"
-                                );
-                                continue;
-                            }
-                            return outcome;
+                            eprintln!(
+                                "[yunxi-jarvis][llm] warn: model={model_name} effective_max_tokens={effective_max_tokens} reasoning_tokens={reasoning_tokens} length_truncated, retrying"
+                            );
+                            counter.finish("truncated");
+                            last_fail_reason =
+                                format!("length_truncated(reasoning_tokens={reasoning_tokens})");
+                            continue;
                         }
-                        last_fail_reason = format!(
-                            "empty_content(finish={finish_reason}, reasoning_tokens={reasoning_tokens})"
-                        );
-                        eprintln!(
-                            "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} finish={finish_reason} reasoning_tokens={reasoning_tokens} empty_or_unparsed"
-                        );
+                        counter.finish(if finish_reason == "length" {
+                            "truncated"
+                        } else {
+                            "ok"
+                        });
+                        return outcome;
                     }
-                    Err(e) => {
-                        last_fail_reason = format!("json_decode:{e}");
-                        eprintln!(
-                            "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} json_decode_err={e}"
-                        );
-                    }
-                },
-                Ok(resp) => {
-                    let status = resp.status();
-                    let err_body = resp.text().await.unwrap_or_default();
-                    let snippet: String = err_body.chars().take(180).collect();
-                    last_fail_reason = format!("http_{status}:{snippet}");
-                    eprintln!(
-                        "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} http={status} body={snippet}"
+                    counter.finish("empty");
+                    last_fail_reason = format!(
+                        "empty_content(finish={finish_reason}, reasoning_tokens={reasoning_tokens})"
                     );
-                    if status.as_u16() == 400 && is_deepseek && attempt == 0 {
-                        // 某些代理网关若不识别 thinking 字段，重试时去掉该字段
-                        body.as_object_mut().map(|m| m.remove("thinking"));
-                    }
+                    eprintln!(
+                        "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} finish={finish_reason} reasoning_tokens={reasoning_tokens} empty_or_unparsed"
+                    );
                 }
-                Err(e) => {
-                    last_fail_reason = format!("transport:{e}");
+                Err(kind) => {
+                    last_fail_reason = kind.to_owned();
                     eprintln!(
-                        "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} transport_err={e}"
+                        "[yunxi-jarvis][llm] attempt={attempt} model={model_name} result={kind}"
                     );
+                    if kind == "http_400"
+                        && is_deepseek
+                        && attempt == 0
+                        && let Some(map) = body.as_object_mut()
+                    {
+                        map.remove("thinking");
+                    }
                 }
             }
         }
@@ -1007,6 +1012,7 @@ fn coalesce_adjacent_chat_messages(messages: Vec<Value>) -> Vec<Value> {
 
 /// 基于真实实时气象与内稳态生成一条芸汐个人随笔动态（纯事实输入，零提示词工程）。
 pub async fn compose_autonomous_life_moment(
+    meter: &Meter,
     client: &reqwest::Client,
     cfg: &LlmConfig,
     persona: &PersonaConfig,
@@ -1032,19 +1038,21 @@ pub async fn compose_autonomous_life_moment(
         "temperature": 0.92,
         "max_tokens": 96,
     });
-    let resp = client
-        .post(url)
-        .bearer_auth(key)
-        .timeout(Duration::from_secs(cfg.timeout_secs.clamp(10, 40)))
-        .json(&body)
-        .send()
+    let mut attempt = meter.turn().attempt("life_moment");
+    let v = attempt
+        .send(
+            client
+                .post(url)
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(cfg.timeout_secs.clamp(10, 40)))
+                .json(&body),
+        )
         .await
         .ok()?;
-    if !resp.status().is_success() {
+    let Some(raw) = v["choices"][0]["message"]["content"].as_str() else {
+        attempt.finish("empty");
         return None;
-    }
-    let v: Value = resp.json().await.ok()?;
-    let raw = v["choices"][0]["message"]["content"].as_str()?;
+    };
     let (cleaned, _) = yunxi_runtime::continuous::strip_roleplay_stage_directions(
         &yunxi_runtime::continuous::strip_markdown_scaffolding(
             &yunxi_runtime::continuous::strip_llm_control_tokens(raw),
@@ -1058,8 +1066,10 @@ pub async fn compose_autonomous_life_moment(
         .trim();
     if trimmed.chars().count() < 6 || yunxi_runtime::continuous::detects_ai_self_disclosure(trimmed)
     {
+        attempt.finish("discarded");
         return None;
     }
+    attempt.finish("ok");
     Some(trimmed.chars().take(180).collect())
 }
 

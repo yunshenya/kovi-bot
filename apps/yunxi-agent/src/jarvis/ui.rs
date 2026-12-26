@@ -648,6 +648,8 @@ async function refreshAll() {
     <span class="k">语音识别 (STT)</span><span>${mm.stt_mode || 'browser_web_speech_api'}</span>
     <span class="k">语音合成 (TTS)</span><span>${mm.tts_mode || 'browser_speech_synthesis'}</span>
     <span class="k">摄像头累计帧 / 唤醒</span><span>${cam.frames_received ?? 0} 帧 · 显著唤醒 ${cam.salient_triggers ?? 0} 次</span>`;
+  const cost = s.model_http?.totals || {};
+  const ratio = x => typeof x === 'number' ? (x * 100).toFixed(1) + '%' : '未知';
   const ns = s.neural_suite || {};
   const aff = ns.critic_affect || { valence: 0, arousal: 0, energy: 0, curiosity_reserve: 0 };
   const routeTxt = s.last_open_route?.selected_tool
@@ -663,12 +665,15 @@ async function refreshAll() {
     ? `${(s.last_naturalness*100).toFixed(0)}% · DPO样本 ${ns.dpo_records_count ?? 0} 条`
     : `DPO样本 ${ns.dpo_records_count ?? 0} 条`;
   const sem = ns.semantic_engine || { backend: 'countsketch_fallback_16d', output_dim: 16, dtype: 'Hash16' };
-  const conf = ns.conformal || { current_alpha_t: 0.1, empirical_coverage: 0.9 };
+  const conf = ns.conformal || {};
   const dormantPct = ((ns.dormant_ratio ?? 0) * 100).toFixed(1);
   document.getElementById('jepaBox').innerHTML = `
-    <span class="k">总神经网络 / 总参数</span><span>${s.total_neural_networks || 19} 个纯 Rust 网络 / ${(s.total_neural_params || 0).toLocaleString()} 参数</span>
+    <span class="k">服务模型 / 参数</span><span>${s.total_neural_networks ?? "未知"} 个 / ${s.total_neural_params?.toLocaleString() ?? "未知"} 参数</span>
+    <span class="k">模型调用（进程内近 24 小时）</span><span>尝试 ${cost.attempts ?? '未知'} 次 · 失败 ${cost.failed ?? '未知'} 次 · 取消 ${cost.abandoned ?? '未知'} 次</span>
+    <span class="k">已报告 token</span><span>输入 ${cost.input_tokens ?? '未知'}（缺 ${cost.missing_input ?? '未知'} 次）· 输出 ${cost.output_tokens ?? '未知'}（缺 ${cost.missing_output ?? '未知'} 次）</span>
+    <span class="k">只读复评</span><span>${s.read_only_audit?.reviewed ?? '未知'} 次 · 模型一致率 ${ratio(s.read_only_audit?.agreement)}</span>
     <span class="k">多语言静态词向量</span><span>${sem.backend} · ${sem.output_dim}d (${sem.dtype})</span>
-    <span class="k">共形 ACI / 概率埋点</span><span>α=${(conf.current_alpha_t ?? 0.1).toFixed(2)} · 覆盖=${((conf.empirical_coverage ?? 0.9)*100).toFixed(0)}% · 埋点 ${ns.propensity_logged ?? 0} 条</span>
+    <span class="k">共形诊断 / 决策记录</span><span>α=${conf.current_alpha_t?.toFixed(2) ?? '未知'} · 覆盖=${ratio(conf.empirical_coverage)} · 埋点 ${ns.propensity_logged ?? 0} 条</span>
     <span class="k">可塑性 / ReDo 休眠比</span><span>休眠 ${dormantPct}% · 已回收 ${ns.total_recycled_neurons ?? 0} 个神经元</span>
     <span class="k">神经表达物理控制</span><span>${prosTxt}</span>
     <span class="k">自然度评判 / 权重沉淀</span><span>${natTxt}</span>

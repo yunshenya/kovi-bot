@@ -812,8 +812,6 @@ pub enum EscalationReason {
         consequence: ConsequenceLevel,
         max_allowed: ConsequenceLevel,
     },
-    /// 规则 4：随机抽检 5%–10% 习惯决定交 Layer 2 复评，防习惯过时。
-    Rule4RandomAuditSample { proposed_action: HabitAction },
 }
 
 impl EscalationReason {
@@ -839,9 +837,6 @@ impl EscalationReason {
             Self::Rule3ConsequenceAboveThreshold { consequence, .. } => {
                 format!("仲裁规则3：外部后果等级超限（{consequence:?}）")
             }
-            Self::Rule4RandomAuditSample { proposed_action } => {
-                format!("仲裁规则4：随机抽检复评（L1拟选 {proposed_action:?}）")
-            }
         }
     }
 }
@@ -850,6 +845,9 @@ impl EscalationReason {
 pub enum ArbitrationDecision {
     /// Layer 1 自主执行（毫秒级，0 LLM token）。
     Autonomous {
+        /// 业务照常提交。此位只允许事后生成一份独立的只读复评快照。
+        #[serde(default)]
+        audit_requested: bool,
         action: HabitAction,
         output: HabitOutput,
     },
@@ -940,7 +938,7 @@ impl AuditSampler {
     }
 }
 
-/// 严格按 4 条仲裁规则裁决 Layer 1 输出是否升级 Layer 2（使用默认零波动信任态）。
+/// 按前三条规则裁决是否升级，第四条只抽样（使用默认零波动信任态）。
 pub fn arbitrate(
     output: HabitOutput,
     cfg: &ArbitrationConfig,
@@ -1010,17 +1008,8 @@ pub fn arbitrate_with_trust(
         };
     }
 
-    // 规则 4：随机抽 5%–10% 习惯决定交大模型复评（防习惯过时）。
-    if sampler.should_audit(cfg.audit_sample_rate) {
-        return ArbitrationDecision::Escalate {
-            reason: EscalationReason::Rule4RandomAuditSample {
-                proposed_action: top_action,
-            },
-            output,
-        };
-    }
-
     ArbitrationDecision::Autonomous {
+        audit_requested: sampler.should_audit(cfg.audit_sample_rate),
         action: top_action,
         output,
     }
@@ -1102,20 +1091,9 @@ pub fn arbitrate_with_conformal(
         );
     }
 
-    if sampler.should_audit(cfg.audit_sample_rate) {
-        return (
-            ArbitrationDecision::Escalate {
-                reason: EscalationReason::Rule4RandomAuditSample {
-                    proposed_action: top_action,
-                },
-                output,
-            },
-            pred_set,
-        );
-    }
-
     (
         ArbitrationDecision::Autonomous {
+            audit_requested: sampler.should_audit(cfg.audit_sample_rate),
             action: top_action,
             output,
         },
@@ -1756,10 +1734,9 @@ mod tests {
         let out4 = HabitOutput::from_logits([5.0, -2.0, -2.0, -2.0, -3.0, -2.0], 0.95, None, "r4");
         assert!(matches!(
             arbitrate(out4, &cfg_audit, &mut sampler),
-            ArbitrationDecision::Escalate {
-                reason: EscalationReason::Rule4RandomAuditSample {
-                    proposed_action: HabitAction::Silent
-                },
+            ArbitrationDecision::Autonomous {
+                audit_requested: true,
+                action: HabitAction::Silent,
                 ..
             }
         ));

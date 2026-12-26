@@ -52,6 +52,7 @@ impl JarvisInner {
         self.last_open_route = None;
         self.last_turn_eou = None;
         let suite = &mut self.neural_suite;
+        suite.sleep_candidates = None;
         suite.initiative.pending_outreach.remove(rid);
         suite.initiative.rooms.remove(rid);
         let prefix = turns::rhythm_key(rid, "");

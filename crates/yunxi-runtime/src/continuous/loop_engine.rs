@@ -176,7 +176,8 @@ pub struct LoopMetrics {
     pub rule1_escalations: u64,
     pub rule2_escalations: u64,
     pub rule3_escalations: u64,
-    pub rule4_audit_escalations: u64,
+    #[serde(default, alias = "rule4_audit_escalations")]
+    pub rule4_audit_samples: u64,
     pub glances_ignored: u64,
     pub glances_waited: u64,
     pub thoughts_run: u64,
@@ -204,6 +205,8 @@ impl LoopMetrics {
 /// 规则 4 抽检复评所需的上下文快照。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingAuditContext {
+    pub space_id: SpaceId,
+    pub at_ms: i64,
     pub proposed_action: HabitAction,
     pub habit_confidence: f64,
     pub habit_familiarity: f64,
@@ -231,7 +234,6 @@ pub struct PreparedThought {
     pub turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
     pub layer1_probs: Option<[f64; HABIT_ACTION_COUNT]>,
     pub cue_tag: Option<String>,
-    pub audit_context: Option<PendingAuditContext>,
 }
 
 /// 跨越平台回执边界的最小上下文。不保存情境卡、证据、正文或模型草稿。
@@ -269,6 +271,8 @@ pub struct ContinuousAgent<P: HabitPolicy = CalibratedRuleHabit> {
     pub audit_sampler: AuditSampler,
     pub audit_stats: HabitAuditStats,
     pub audit_log: VecDeque<HabitAuditRecord>,
+    // 临时队列至多 32 条，只含匿名结构特征。绝不加入业务快照、记忆、训练或恢复重试。
+    pending_audits: VecDeque<PendingAuditContext>,
     pub halted: bool,
     pub halt_reason: Option<String>,
     pub trace: Vec<LoopTraceEntry>,
@@ -320,6 +324,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             audit_sampler,
             audit_stats: HabitAuditStats::default(),
             audit_log: VecDeque::new(),
+            pending_audits: VecDeque::new(),
             halted: false,
             halt_reason: None,
             trace: Vec::new(),
@@ -467,6 +472,37 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
         Some(id)
     }
 
+    pub fn take_audits(&mut self) -> VecDeque<PendingAuditContext> {
+        std::mem::take(&mut self.pending_audits)
+    }
+
+    /// 记录独立的动作分类，不得改变业务信任、排期、时钟或策略。
+    pub fn finish_audit(&mut self, audit: PendingAuditContext, llm_action: HabitAction) {
+        if !self
+            .cfg
+            .distillation_consent
+            .allows(self.cfg.distillation_source, &audit.space_id)
+            || !self.spaces.contains_key(&audit.space_id)
+        {
+            return;
+        }
+        let agreed = llm_action == audit.proposed_action;
+        self.audit_stats.record(agreed);
+        if self.audit_log.len() >= MAX_AUDIT_LOG_ENTRIES {
+            self.audit_log.pop_front();
+        }
+        self.audit_log.push_back(HabitAuditRecord {
+            at_ms: audit.at_ms,
+            space_id: audit.space_id,
+            habit_action: audit.proposed_action,
+            habit_confidence: audit.habit_confidence,
+            habit_familiarity: audit.habit_familiarity,
+            llm_action,
+            agreed,
+            feature_vector: audit.feature_vector,
+        });
+    }
+
     pub fn purge_space(&mut self, id: &SpaceId) {
         self.spaces.remove(id);
         self.memories.remove(id);
@@ -478,6 +514,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             .retain(|n| n.space_id.as_ref() != Some(id));
         self.trace.retain(|t| &t.space_id != id);
         self.audit_log.retain(|t| &t.space_id != id);
+        self.pending_audits.retain(|v| &v.space_id != id);
         self.procedural_cache.purge_space(id);
         self.habit_trust.spaces.remove(id);
         self.distillation.purge_space(id);
@@ -1073,7 +1110,6 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             .then(|| "cheer".to_string());
 
         // 若没有显式反射/目标触发，则运行 Layer 1 基底节习惯网 + 带波动率/失效感知的 4 条仲裁规则。
-        let mut audit_context = None;
         let mut layer1_probs = None;
         let mut cue_tag = default_cue_tag;
         let trigger = match explicit_trigger {
@@ -1100,10 +1136,37 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     now_ms,
                     &mut self.audit_sampler,
                 ) {
-                    ArbitrationDecision::Autonomous { action, output } => {
+                    ArbitrationDecision::Autonomous {
+                        action,
+                        output,
+                        audit_requested,
+                    } => {
                         self.metrics.layer1_autonomous += 1;
-                        return self
+                        let audit = (audit_requested
+                            && self
+                                .cfg
+                                .distillation_consent
+                                .allows(self.cfg.distillation_source, space_id))
+                        .then(|| PendingAuditContext {
+                            at_ms: now_ms,
+                            space_id: space_id.clone(),
+                            proposed_action: action,
+                            habit_confidence: output.confidence(),
+                            habit_familiarity: output.familiarity,
+                            feature_vector: features.dense_vector,
+                        });
+                        let result = self
                             .execute_layer1_autonomous(space_id, action, output, now_ms, executor);
+                        if let Some(job) = audit
+                            && !matches!(&result, DueOutcome::None)
+                            && !matches!(&result,DueOutcome::Layer1Executed(e) if e.outcome.rejection.is_some())
+                        {
+                            self.metrics.rule4_audit_samples += 1;
+                            if self.pending_audits.len() < 32 {
+                                self.pending_audits.push_back(job);
+                            }
+                        }
+                        return result;
                     }
                     ArbitrationDecision::Escalate { reason, output } => {
                         let rule_num = match &reason {
@@ -1126,16 +1189,6 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                             EscalationReason::Rule3ConsequenceAboveThreshold { .. } => {
                                 self.metrics.rule3_escalations += 1;
                                 3
-                            }
-                            EscalationReason::Rule4RandomAuditSample { proposed_action } => {
-                                self.metrics.rule4_audit_escalations += 1;
-                                audit_context = Some(PendingAuditContext {
-                                    proposed_action: *proposed_action,
-                                    habit_confidence: output.confidence(),
-                                    habit_familiarity: output.familiarity,
-                                    feature_vector: features.dense_vector,
-                                });
-                                4
                             }
                         };
                         TriggerReason::HabitEscalated {
@@ -1194,7 +1247,6 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             turn_sequence: features.turn_sequence,
             layer1_probs,
             cue_tag,
-            audit_context,
         }))
     }
 
@@ -1672,7 +1724,6 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 &outcome.accepted_internal,
                 &outcome.accepted_external,
             );
-            let was_audit = prep.audit_context.is_some();
             if !deferred
                 && outcome.rejection.is_none()
                 && self
@@ -1685,38 +1736,12 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         prep.turn_sequence,
                         prep.layer1_probs,
                         llm_action,
-                        was_audit,
+                        false,
                         now_ms,
                     )
                     .is_some()
             {
                 self.metrics.distillation_samples_recorded += 1;
-            }
-
-            // 3) 规则 4 随机抽检复评落账：比对 L1 拟选动作 vs L2 复评结果，同步驱动波动率与漂移统计。
-            if let Some(audit) = prep.audit_context {
-                let agreed = llm_action == audit.proposed_action;
-                self.audit_stats.record(agreed);
-                if agreed {
-                    self.habit_trust
-                        .calm_volatility(&prep.space_id, 0.88, now_ms);
-                } else {
-                    self.habit_trust
-                        .bump_volatility(&prep.space_id, 0.30, now_ms);
-                }
-                if self.audit_log.len() >= MAX_AUDIT_LOG_ENTRIES {
-                    self.audit_log.pop_front();
-                }
-                self.audit_log.push_back(HabitAuditRecord {
-                    at_ms: now_ms,
-                    space_id: prep.space_id.clone(),
-                    habit_action: audit.proposed_action,
-                    habit_confidence: audit.habit_confidence,
-                    habit_familiarity: audit.habit_familiarity,
-                    llm_action,
-                    agreed,
-                    feature_vector: audit.feature_vector,
-                });
             }
         }
 

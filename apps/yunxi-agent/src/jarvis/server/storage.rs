@@ -170,7 +170,7 @@ impl JarvisAppState {
                     note.key.clone(),
                     note.content.clone(),
                     &ctx,
-                    g.last_jepa_surprise.max(0.55),
+                    g.last_jepa_surprise.unwrap_or_default().max(0.55),
                     now,
                 );
                 Ok(format!(
@@ -327,7 +327,22 @@ pub(super) fn finish_ticket(
         t.status = "unknown".into();
         t.execution_result = Some("执行后未能保存回执，等待对账".into());
     }
-    saved.map_err(storage_error)
+    let updated = saved.map_err(storage_error)?;
+    if claim.room_id.as_ref().is_some_and(|r| {
+        g.agent
+            .cfg
+            .distillation_consent
+            .allowed_live_spaces
+            .contains(&SpaceId(r.clone()))
+    }) {
+        g.neural_suite
+            .propensity_log
+            .observe_tool_result(&claim.id, status);
+        state
+            .persist_snapshot_and_reminders(g, now_epoch_ms())
+            .map_err(storage_error)?;
+    }
+    Ok(updated)
 }
 
 pub(super) async fn approve(

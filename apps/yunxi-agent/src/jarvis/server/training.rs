@@ -70,6 +70,81 @@ pub(super) fn rebootstrap(suite: &mut NeuralBrainSuite) {
 }
 
 impl JarvisInner {
+    /// 开放路由只给模型候选分数。真正选工具的是本轮模型或本地规则，
+    /// 未知其随机机制，因此不构造选择概率，也不把预取结果算进自主选择。
+    pub(super) fn record_tool_choices(
+        &mut self,
+        room: &str,
+        ranking: &OpenToolRoutePrediction,
+        context: &[f32; 16],
+        tools: &[ToolExecutionRecord],
+        usage: &crate::jarvis::usage::TurnUsage,
+        now: i64,
+    ) {
+        let scores: Vec<_> = ranking
+            .ranked
+            .iter()
+            .map(|s| (s.name.clone(), s.probability))
+            .collect();
+        let probs: Vec<_> = scores.iter().map(|(_, p)| *p).collect();
+        let suite = &mut self.neural_suite;
+        let set = suite.conformal.predict_set(&probs);
+        self.activity.observe(Observed::Epistemic);
+        let (uncertainty, _) = suite
+            .epistemic_ensemble
+            .epistemic_disagreement(&context.map(f64::from));
+        for i in 0..tools.len().max(1) {
+            let tool = tools.get(i);
+            let chosen = tool.map_or(
+                if usage.requests() > 0 && !usage.has_response() {
+                    "unknown"
+                } else {
+                    "none"
+                },
+                |t| &t.tool,
+            );
+            let actual_model = usage.requests() > 0;
+            let log = &mut suite.propensity_log;
+            log.record_decision(
+                now,
+                room,
+                if actual_model {
+                    "model_tool_selection"
+                } else {
+                    "local_turn"
+                },
+                chosen,
+                Vec::new(),
+                actual_model,
+                set.set_size,
+                uncertainty,
+                suite.critic.last_value,
+            );
+            if let Some(row) = log.records.back_mut() {
+                row.live_approved = true;
+                row.turn = Some(usage.turn);
+                row.ranking_scores = scores.clone();
+                if let Some(t) = tool {
+                    row.execution_id = Some(t.id.clone());
+                    row.execution_status = Some(t.status.clone());
+                    // 工单在最后一轮思考完成前就可能被批准，回看同一个 ID 的持久回执。
+                    let status = if t.status == "pending_approval" {
+                        self.approvals
+                            .tickets
+                            .iter()
+                            .find(|ticket| {
+                                ticket.id == t.id && ticket.room_id.as_deref() == Some(room)
+                            })
+                            .map_or(t.status.as_str(), |ticket| ticket.status.as_str())
+                    } else {
+                        &t.status
+                    };
+                    log.observe_tool_result(&t.id, status);
+                }
+            }
+        }
+    }
+
     pub(super) fn allows_online(&self, rid: &str) -> bool {
         self.agent
             .cfg

@@ -206,3 +206,63 @@ async fn synthetic_social_rows_use_runtime_extractor() {
     assert_eq!(sample[6].obs_t[8], -1.);
     assert_eq!(sample[3].obs_t[9], 1.);
 }
+
+#[tokio::test]
+async fn sampled_business_commits_before_bounded_anonymous_review() {
+    let f = Fixture::with_training(Some(all_permissions("qq:group:7160"))).await;
+    let s = &f.state;
+    let sid = SpaceId("qq:group:7160".into());
+    s.inner.lock().await.agent.cfg.arbitration.audit_sample_rate = 1.;
+    submit(s, group(7160, "我今天考试通过了！", 30)).await;
+    let (before, at) = {
+        let mut g = s.inner.lock().await;
+        let at = g.agent.spaces[&sid].pending_due_at_ms.unwrap();
+        let batch = s.prepare_batch(&mut g, at);
+        assert!(batch.turns.is_empty());
+        assert!(batch.receipts[&sid.0].reaction.is_some());
+        assert_eq!(g.agent.audit_stats.total_samples, 0);
+        (g.agent.export_snapshot(at), at)
+    };
+    async fn join(s: &JarvisAppState) {
+        tokio::time::timeout(Duration::from_secs(10), s.audit_budget.lock())
+            .await
+            .map(drop)
+            .unwrap();
+    }
+    join(s).await;
+    let mut after = s.inner.lock().await.agent.export_snapshot(at);
+    assert_eq!(after.audit_stats.disagreements, 1);
+    after.audit_stats = Default::default();
+    assert_eq!(before, after);
+    let v = f.model.requests.lock().await[0].clone();
+    assert!(
+        v["tools"].is_null() && !v.to_string().contains("考试") && !v.to_string().contains(&sid.0)
+    );
+    assert_eq!(
+        serde_json::from_str::<Vec<f32>>(v["messages"][1]["content"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(s.usage.summary()["by_purpose"]["audit"]["attempts"], 1);
+    for _ in 0..=audit::LIMIT {
+        {
+            let g = s.inner.lock().await;
+            let row = &g.agent.audit_log[0];
+            s.submit_audit(
+                &g,
+                yunxi_runtime::continuous::PendingAuditContext {
+                    space_id: sid.clone(),
+                    at_ms: at,
+                    feature_vector: row.feature_vector,
+                    proposed_action: row.habit_action,
+                    habit_confidence: row.habit_confidence,
+                    habit_familiarity: row.habit_familiarity,
+                },
+            );
+        }
+        join(s).await;
+    }
+    assert_eq!(f.model.requests.lock().await.len(), audit::LIMIT);
+    assert_eq!(s.inner.lock().await.agent.metrics.thoughts_run, 0);
+}

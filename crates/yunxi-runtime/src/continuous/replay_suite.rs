@@ -1457,15 +1457,21 @@ fn s20_four_arbitration_rules_and_drift_alert() -> ScenarioResult {
             occurred_at_ms: t,
         });
         agent4.advance_to(t + 2_500, &mut disagree);
+        // 独立复评器反对原决定，但不能说话或改变下一次业务决策。
+        for sample in agent4.take_audits() {
+            agent4.finish_audit(sample, HabitAction::NeedSpeakOrUnderstand);
+        }
     }
 
-    let r4_hits = agent4.metrics.rule4_audit_escalations;
+    let r4_hits = agent4.metrics.rule4_audit_samples;
     let r4_in_band = (6..=30).contains(&r4_hits);
     let ok = agent.metrics.rule1_escalations == 1
         && agent.metrics.rule2_escalations == 1
         && agent3.metrics.rule3_escalations == 1
         && r4_in_band
         && agent4.audit_stats.total_samples == r4_hits
+        && agent4.metrics.thoughts_run == 0
+        && agent4.metrics.external_speaks == 0
         && agent4.drift_alert();
     ScenarioResult {
         id: "S20".into(),
@@ -3885,14 +3891,15 @@ fn s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates() -> Scenario
     );
 
     let report = suite.run_sleep_consolidation(None, DAYTIME_MS + 20_000);
-    let promoted_any = report.modules.iter().any(|m| m.promoted);
+    let candidates_only =
+        suite.sleep_candidates.is_some() && report.modules.iter().all(|m| !m.promoted);
     let ok = suite.status().total_suite_params == NEURAL_SUITE_PARAM_COUNT
         && report.cycle_index == 1
         && report.modules.len() == 3
-        && promoted_any;
+        && candidates_only;
     ScenarioResult {
         id: "S48".into(),
-        title: "空闲期睡眠巩固联合重放与验证门禁防劣化热更新".into(),
+        title: "睡眠巩固回放仅生成对照候选".into(),
         passed: ok,
         detail: format!(
             "suite_params={}, summary={}",
@@ -4103,19 +4110,19 @@ fn s52_memory_driven_affinity_and_ten_network_sleep_consolidation() -> ScenarioR
         DAYTIME_MS,
     );
     let report = suite.run_sleep_consolidation(None, DAYTIME_MS + 5_000);
-    let bi_promoted = report
+    let bi_candidate = report
         .modules
         .iter()
-        .any(|m| m.module == "bi_encoder_open_router" && m.promoted);
-    let ok = suite.status().total_suite_params == NEURAL_SUITE_PARAM_COUNT && bi_promoted;
+        .any(|m| m.module == "bi_encoder_open_router" && m.replay_improved && !m.promoted);
+    let ok = suite.status().total_suite_params == NEURAL_SUITE_PARAM_COUNT && bi_candidate;
     ScenarioResult {
         id: "S52".into(),
-        title: "双塔开放路由睡眠巩固进化与 10 大神经网络完整闭环".into(),
+        title: "双塔开放路由睡眠回放候选不替换现役版本".into(),
         passed: ok,
         detail: format!(
-            "suite_params={}, bi_promoted={}, summary={}",
+            "suite_params={}, bi_candidate={}, summary={}",
             suite.status().total_suite_params,
-            bi_promoted,
+            bi_candidate,
             report.summary
         ),
     }
@@ -4554,6 +4561,70 @@ mod tests {
     fn regression_s19_layer1_autonomous_and_layer0_guard() {
         let s = s19_layer1_autonomous_low_consequence_respects_layer0();
         assert!(s.passed, "{}", s.detail);
+    }
+
+    #[test]
+    fn audit_disagreement_changes_only_diagnostics_even_across_subsequent_turns() {
+        fn run(
+            rate: f64,
+        ) -> (
+            super::super::snapshot::AgentSnapshot,
+            Vec<super::super::LoopTraceEntry>,
+            u64,
+            u64,
+        ) {
+            let mut cfg = ContinuousConfig::default();
+            cfg.arbitration.audit_sample_rate = rate;
+            let mut agent = ContinuousAgent::new(AgentId("agent:audit".into()), 1, DAYTIME_MS, cfg);
+            let room = group_space("group:audit", 30);
+            agent.register_space(room.clone());
+            let mut thinker = ScriptedThinker::default();
+            for (i, text) in [
+                "哈哈",
+                "嗯",
+                "我有个事想问，",
+                "哈哈",
+                "今天拿到第一名啦！",
+                "现在几点？",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let t = DAYTIME_MS + i as i64 * 30_000;
+                agent.observe(PerceptionEvent::Message {
+                    space_id: room.id.clone(),
+                    principal: principal("p:b", PrincipalRole::Peer, "朋友", "84001"),
+                    text: text.to_string(),
+                    mentioned_self: i == 5,
+                    quoted_self: false,
+                    has_media: false,
+                    occurred_at_ms: t,
+                });
+                agent.advance_to(t + 4_000, &mut thinker);
+                for sample in agent.take_audits() {
+                    assert_ne!(sample.proposed_action, HabitAction::NeedSpeakOrUnderstand);
+                    agent.finish_audit(sample, HabitAction::NeedSpeakOrUnderstand);
+                }
+            }
+            let mut snapshot = agent.export_snapshot(DAYTIME_MS + 180_000);
+            let reviews = std::mem::take(&mut snapshot.audit_stats);
+            (
+                snapshot,
+                agent.trace,
+                agent.metrics.thoughts_run,
+                reviews.disagreements,
+            )
+        }
+        let (before, actions, thoughts, none) = run(0.);
+        let (after, observed, actual, reviews) = run(1.);
+        assert_eq!(none, 0);
+        assert!(reviews >= 2 && thoughts > 0);
+        assert_eq!(actions, observed);
+        assert_eq!(thoughts, actual);
+        assert_eq!(
+            before, after,
+            "含时钟、信任、记忆、水位与蒸馏缓冲的完整业务快照"
+        );
     }
 
     #[test]

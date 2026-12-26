@@ -35,7 +35,7 @@ pub const ENSEMBLE_PARAM_COUNT: usize = ENSEMBLE_MEMBERS
 // 1. 决策概率埋点与 SNIPS / DR 离线策略评估
 // ============================================================================
 
-/// 单次决策的完整概率分布记录（离线策略评估 OPE 的不可替代原料）。
+/// 候选排序分数、实际选择和日志策略的采样概率是三种不同的证据。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionPropensityRecord {
     #[serde(default)]
@@ -46,7 +46,19 @@ pub struct DecisionPropensityRecord {
     pub policy_name: String,
     pub chosen_action: String,
     pub action_probs: Vec<(String, f64)>,
-    pub chosen_propensity: f64,
+    #[serde(default)]
+    pub chosen_propensity: Option<f64>,
+    // 旧记录曾把 top-k 分数或默认 1 当作采样概率，不能自动采信。
+    #[serde(default)]
+    pub verified_distribution: bool,
+    #[serde(default)]
+    pub ranking_scores: Vec<(String, f64)>,
+    #[serde(default)]
+    pub execution_id: Option<String>,
+    #[serde(default)]
+    pub execution_status: Option<String>,
+    #[serde(default)]
+    pub turn: Option<u64>,
     pub escalated_to_llm: bool,
     pub conformal_set_size: usize,
     pub epistemic_uncertainty: f64,
@@ -74,6 +86,24 @@ pub struct PropensityLogBuffer {
     pub total_logged: u64,
 }
 
+fn verified_probability(probs: &[(String, f64)], chosen: &str) -> Option<f64> {
+    let mut unique = std::collections::HashSet::new();
+    let mut sum = 0.;
+    for (name, p) in probs {
+        if name.is_empty() || !unique.insert(name) || !(0.0..=1.0).contains(p) {
+            return None;
+        }
+        sum += p;
+    }
+    if (sum - 1.).abs() > 1e-6 {
+        return None;
+    }
+    probs
+        .iter()
+        .find(|(n, p)| n == chosen && *p > 0.)
+        .map(|x| x.1)
+}
+
 impl PropensityLogBuffer {
     #[allow(clippy::too_many_arguments)]
     pub fn record_decision(
@@ -89,12 +119,7 @@ impl PropensityLogBuffer {
         predicted_reward: f64,
     ) -> String {
         let chosen = chosen_action.into();
-        let chosen_propensity = action_probs
-            .iter()
-            .find(|(a, _)| a == &chosen)
-            .map(|(_, p)| *p)
-            .unwrap_or(1.0)
-            .clamp(1e-3, 1.0);
+        let chosen_propensity = verified_probability(&action_probs, &chosen);
         self.total_logged = self.total_logged.saturating_add(1);
         let id = format!("prop-{at_ms}-{}", self.total_logged);
         if self.records.len() >= MAX_PROPENSITY_RECORDS {
@@ -109,6 +134,11 @@ impl PropensityLogBuffer {
             chosen_action: chosen,
             action_probs,
             chosen_propensity,
+            verified_distribution: chosen_propensity.is_some(),
+            ranking_scores: Vec::new(),
+            execution_id: None,
+            execution_status: None,
+            turn: None,
             escalated_to_llm,
             conformal_set_size,
             epistemic_uncertainty,
@@ -118,18 +148,46 @@ impl PropensityLogBuffer {
         id
     }
 
-    /// 收到后续真实反馈（主人互动/嫌吵/工具成败）后回填最近一条匹配空间的决策回报。
-    pub fn backfill_reward(&mut self, space_id: &str, reward: f64) -> bool {
-        if let Some(rec) = self
-            .records
-            .iter_mut()
-            .rev()
-            .find(|r| r.space_id == space_id && r.observed_reward.is_none())
+    /// 精确按决定 ID 回填一次。不得给同一空间的另一次选择赋奖。
+    pub fn backfill_reward(&mut self, id: &str, reward: f64) -> bool {
+        if reward.is_finite()
+            && let Some(row) = self
+                .records
+                .iter_mut()
+                .find(|r| r.id == id && r.observed_reward.is_none())
         {
-            rec.observed_reward = Some(reward.clamp(-2.0, 2.0));
+            row.observed_reward = Some(reward.clamp(-2., 2.));
             return true;
         }
         false
+    }
+
+    /// 执行工单可能晚于下一轮对话完成。待审批、结果不明及用户未回复都没有回报标签。
+    pub fn observe_tool_result(&mut self, execution_id: &str, status: &str) -> bool {
+        let reward = match status {
+            "ok" | "executed" => 1.0,
+            "error" | "failed" => -1.0,
+            _ => return false,
+        };
+        let Some(row) = self.records.iter_mut().find(|r| {
+            r.execution_id.as_deref() == Some(execution_id) && r.observed_reward.is_none()
+        }) else {
+            return false;
+        };
+        row.execution_status = Some(status.to_owned());
+        let id = row.id.clone();
+        self.backfill_reward(&id, reward)
+    }
+
+    pub fn quarantine_legacy_scores(&mut self) {
+        for row in &mut self.records {
+            if !row.verified_distribution {
+                row.chosen_propensity = None;
+                if !row.action_probs.is_empty() {
+                    row.ranking_scores = std::mem::take(&mut row.action_probs);
+                }
+            }
+        }
     }
 
     pub fn export_live_jsonl(&self, consent: &DistillationConsent) -> String {
@@ -156,24 +214,14 @@ impl PropensityLogBuffer {
     }
 
     /// 用 SNIPS 与 Doubly Robust (Dudík 2011) 评估任意候选策略 `eval_prob(record, action) -> prob`。
-    pub fn evaluate_policy<F>(&self, eval_prob: F) -> OpeEvaluationReport
+    pub fn evaluate_policy<F>(&self, eval_prob: F) -> Option<OpeEvaluationReport>
     where
         F: Fn(&DecisionPropensityRecord, &str) -> f64,
     {
-        let labeled: Vec<&DecisionPropensityRecord> = self
-            .records
-            .iter()
-            .filter(|r| r.observed_reward.is_some())
-            .collect();
+        let labeled = &self.records;
+        // 禁止只拿有标签的子集报告完整策略收益。日志、支持集或回报任一未知时放弃。
         if labeled.is_empty() {
-            return OpeEvaluationReport {
-                sample_count: 0,
-                logging_mean_reward: 0.0,
-                snips_estimate: 0.0,
-                doubly_robust_estimate: 0.0,
-                effective_sample_size: 0.0,
-                dr_lower_ci95: 0.0,
-            };
+            return None;
         }
 
         let mut log_sum = 0.0;
@@ -182,13 +230,35 @@ impl PropensityLogBuffer {
         let mut snips_num = 0.0;
         let mut dr_vals = Vec::with_capacity(labeled.len());
 
-        for rec in &labeled {
-            let r = rec.observed_reward.unwrap_or(0.0);
+        for rec in labeled {
+            let r = rec.observed_reward?;
+            if !r.is_finite() || !rec.predicted_reward.is_finite() || !rec.verified_distribution {
+                return None;
+            }
+            let pi_b = verified_probability(&rec.action_probs, &rec.chosen_action)?;
+            if rec.chosen_propensity != Some(pi_b) {
+                return None;
+            }
+            let mut total = 0.;
+            let mut pi_e = 0.;
+            for (action, logging) in &rec.action_probs {
+                let p = eval_prob(rec, action);
+                if !(0.0..=1.).contains(&p) || (*logging == 0. && p > 0.) {
+                    return None;
+                }
+                total += p;
+                if action == &rec.chosen_action {
+                    pi_e = p;
+                }
+            }
+            if (total - 1.).abs() > 1e-6 {
+                return None;
+            }
             log_sum += r;
-            let pi_e = eval_prob(rec, &rec.chosen_action).clamp(0.0, 1.0);
-            let pi_b = rec.chosen_propensity.clamp(0.02, 1.0);
-            // 权重截断（clipped IPS）抑制极端方差
-            let w = (pi_e / pi_b).clamp(0.0, 10.0);
+            let w = pi_e / pi_b;
+            if !w.is_finite() {
+                return None;
+            }
             w_sum += w;
             w_sq_sum += w * w;
             snips_num += w * r;
@@ -200,7 +270,10 @@ impl PropensityLogBuffer {
 
         let n = labeled.len() as f64;
         let logging_mean_reward = log_sum / n;
-        let snips_estimate = if w_sum > 1e-9 { snips_num / w_sum } else { 0.0 };
+        if w_sum <= 1e-9 || !w_sq_sum.is_finite() {
+            return None;
+        }
+        let snips_estimate = snips_num / w_sum;
         let dr_mean = dr_vals.iter().sum::<f64>() / n;
         let dr_var = if labeled.len() > 1 {
             dr_vals.iter().map(|v| (v - dr_mean).powi(2)).sum::<f64>() / (n - 1.0)
@@ -214,14 +287,14 @@ impl PropensityLogBuffer {
             0.0
         };
 
-        OpeEvaluationReport {
+        Some(OpeEvaluationReport {
             sample_count: labeled.len(),
             logging_mean_reward,
             snips_estimate,
             doubly_robust_estimate: dr_mean,
             effective_sample_size: ess,
             dr_lower_ci95: dr_mean - 1.96 * dr_se,
-        }
+        })
     }
 }
 
@@ -643,18 +716,61 @@ mod tests {
     }
 
     #[test]
+    fn missing_propensities_stale_ids_or_incomplete_support_cannot_estimate_reward() {
+        let mut b = PropensityLogBuffer::default();
+        let prior = b.record_decision(
+            1,
+            "room",
+            "tool",
+            "not-ranked",
+            vec![("x".into(), 1.)],
+            true,
+            1,
+            0.,
+            0.,
+        );
+        let next = b.record_decision(
+            1,
+            "room",
+            "tool",
+            "x",
+            vec![("x".into(), 1.)],
+            true,
+            1,
+            0.,
+            0.,
+        );
+        assert_eq!(b.records[0].chosen_propensity, None);
+        assert!(b.backfill_reward(&prior, -0.7));
+        assert!(!b.backfill_reward(&prior, 0.2));
+        assert_eq!(b.records[1].observed_reward, None);
+        assert!(b.backfill_reward(&next, 1.));
+        assert!(b.evaluate_policy(|_, _| 1.).is_none());
+        b.records.pop_front();
+        assert!(b.evaluate_policy(|_, _| 0.2).is_none());
+        assert!(b.evaluate_policy(|_, _| 1.).is_some());
+        b.records[0].verified_distribution = false;
+        assert!(b.evaluate_policy(|_, _| 1.).is_none());
+        b.quarantine_legacy_scores();
+        assert_eq!(b.records[0].chosen_propensity, None);
+    }
+
+    #[test]
     fn propensity_log_computes_snips_and_doubly_robust_ope() {
         let mut buf = PropensityLogBuffer::default();
         for i in 0..20 {
             let act = if i % 2 == 0 { "silent" } else { "speak" };
             let probs = vec![("silent".into(), 0.5), ("speak".into(), 0.5)];
-            buf.record_decision(i * 1000, "room-1", "habit", act, probs, false, 1, 0.02, 0.2);
+            let id =
+                buf.record_decision(i * 1000, "room-1", "habit", act, probs, false, 1, 0.02, 0.2);
             let r = if act == "silent" { 0.8 } else { -0.4 };
-            assert!(buf.backfill_reward("room-1", r));
+            assert!(buf.backfill_reward(&id, r));
         }
 
         // 候选策略总是选 silent（真实回报 0.8）
-        let rep = buf.evaluate_policy(|_, a| if a == "silent" { 1.0 } else { 0.0 });
+        let rep = buf
+            .evaluate_policy(|_, a| if a == "silent" { 1.0 } else { 0.0 })
+            .unwrap();
         assert_eq!(rep.sample_count, 20);
         assert!((rep.logging_mean_reward - 0.2).abs() < 1e-6);
         assert!(rep.snips_estimate > 0.75);

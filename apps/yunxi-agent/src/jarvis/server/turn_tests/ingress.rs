@@ -211,6 +211,11 @@ async fn cancelled_vision_writes_no_file_or_memory() {
     assert_eq!(out["cancelled"], true);
     let g = f.state.inner.lock().await;
     assert!(!g.room_messages.contains_key(room));
+    let evidence = f.state.usage.summary();
+    let vision = &evidence["by_purpose"]["vision_describe"];
+    assert_eq!(vision["attempts"], 1);
+    assert_eq!(vision["missing_input"], 1);
+    assert!(vision["input_tokens"].is_null());
     assert!(!g.room_multimodal_affect.contains_key(room));
     assert!(
         g.neural_suite
