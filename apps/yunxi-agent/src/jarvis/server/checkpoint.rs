@@ -27,12 +27,15 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Resu
 pub(super) struct SavedService {
     #[serde(default)]
     pub inbox: ingress::Inbox,
+    #[serde(default)]
+    pub outbox: outbox::Outbox,
 }
 #[derive(Serialize)]
 struct RuntimeFile<'a> {
     #[serde(flatten)]
     agent: AgentSnapshot,
     inbox: &'a ingress::Inbox,
+    outbox: &'a outbox::Outbox,
 }
 pub(super) fn read_service(dir: &Path) -> io::Result<SavedService> {
     Ok(read_json(&dir.join(FILES[0]))?.unwrap_or_default())
@@ -152,6 +155,7 @@ impl JarvisAppState {
         let runtime = serde_json::to_vec_pretty(&RuntimeFile {
             agent: guard.agent.export_snapshot(now_ms),
             inbox: &guard.inbox,
+            outbox: &guard.outbox,
         })?;
         let neural = serde_json::to_vec_pretty(&guard.neural_suite)?;
         if include_auxiliary {

@@ -172,6 +172,8 @@ pub struct RoomInitiativeState {
 /// 发出自发主动消息后挂起的异步反馈追踪单（用于 0 打扰隐式在线强化学习）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingOutreachTracker {
+    #[serde(default)]
+    pub delivery_id: Option<String>,
     /// 运行时仍结算防打扰节流。只有创建和结算均获准时才能更新权重。
     #[serde(default)]
     pub training_allowed: bool,
@@ -1209,8 +1211,34 @@ impl NeuralSpontaneousInitiativeNet {
         sparks: &[MemorySparkCandidate],
         chosen_spark_idx: usize,
     ) {
-        self.total_initiations = self.total_initiations.saturating_add(1);
-        let room_state = self.rooms.entry(room_id.to_string()).or_default();
+        let plan = self.plan_outreach(
+            room_id,
+            now_ms,
+            energy,
+            valence,
+            arousal,
+            curiosity,
+            sparks,
+            chosen_spark_idx,
+        );
+        self.confirm_outreach(plan, now_ms);
+    }
+
+    /// 冻结决策时刻的输入，不写冷却、未回复计数或训练追踪单。
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_outreach(
+        &self,
+        room_id: &str,
+        now_ms: i64,
+        energy: f64,
+        valence: f64,
+        arousal: f64,
+        curiosity: f64,
+        sparks: &[MemorySparkCandidate],
+        chosen_spark_idx: usize,
+    ) -> PendingOutreachTracker {
+        let empty = RoomInitiativeState::default();
+        let room_state = self.rooms.get(room_id).unwrap_or(&empty);
         let last_chat = room_state
             .last_user_activity_ms
             .max(room_state.last_self_message_ms);
@@ -1237,6 +1265,30 @@ impl NeuralSpontaneousInitiativeNet {
             cand_biases.push(b);
         }
 
+        let (spark_tag, spark_text) = sparks
+            .get(chosen_spark_idx)
+            .map(|s| (s.key_tag.clone(), s.text.clone()))
+            .unwrap_or_else(|| ("memory".into(), String::new()));
+
+        PendingOutreachTracker {
+            delivery_id: None,
+            training_allowed: true,
+            room_id: room_id.to_string(),
+            sent_at_ms: now_ms,
+            spark_tag,
+            spark_text,
+            chosen_slot: (chosen_spark_idx + 1).min(cand_keys.len()),
+            timeline_tokens,
+            self_ctx_16,
+            self_affect_8,
+            candidate_keys: cand_keys,
+            candidate_biases: cand_biases,
+        }
+    }
+
+    pub fn confirm_outreach(&mut self, mut plan: PendingOutreachTracker, now_ms: i64) {
+        self.total_initiations = self.total_initiations.saturating_add(1);
+        let room_state = self.rooms.entry(plan.room_id.clone()).or_default();
         room_state.last_outreach_ms = now_ms;
         room_state.last_self_message_ms = now_ms;
         room_state.unanswered_outreach_streak =
@@ -1247,27 +1299,8 @@ impl NeuralSpontaneousInitiativeNet {
             .retain(|&ts| ts >= cutoff);
         room_state.outreach_timestamps_24h.push(now_ms);
 
-        let (spark_tag, spark_text) = sparks
-            .get(chosen_spark_idx)
-            .map(|s| (s.key_tag.clone(), s.text.clone()))
-            .unwrap_or_else(|| ("memory".into(), String::new()));
-
-        self.pending_outreach.insert(
-            room_id.to_string(),
-            PendingOutreachTracker {
-                training_allowed: true,
-                room_id: room_id.to_string(),
-                sent_at_ms: now_ms,
-                spark_tag,
-                spark_text,
-                chosen_slot: (chosen_spark_idx + 1).min(cand_keys.len()),
-                timeline_tokens,
-                self_ctx_16,
-                self_affect_8,
-                candidate_keys: cand_keys,
-                candidate_biases: cand_biases,
-            },
-        );
+        plan.sent_at_ms = now_ms;
+        self.pending_outreach.insert(plan.room_id.clone(), plan);
     }
 
     /// 收到对方回复后，自动结算该房间挂起的主动发起追踪单并做一步在线解析梯度更新。

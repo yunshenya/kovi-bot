@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use yunxi_contracts::delivery::{
+    DELIVERY_PROTOCOL, Delivery, DeliveryReport, DeliveryState as Status,
+};
+
+async fn claim(
+    state: &JarvisAppState,
+    h: HeaderMap,
+    channel: &str,
+    account: &str,
+) -> Option<Delivery> {
+    outbox::claim(
+        State(state.clone()),
+        h,
+        Json(outbox::Claim {
+            protocol: DELIVERY_PROTOCOL,
+            channel: channel.into(),
+            account: account.into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0
+}
+async fn report(
+    state: &JarvisAppState,
+    h: HeaderMap,
+    a: &Delivery,
+    status: Status,
+    mid: Option<i32>,
+) -> Result<Json<Value>, StatusCode> {
+    outbox::report(
+        State(state.clone()),
+        h,
+        Json(DeliveryReport {
+            id: a.id.clone(),
+            attempt: a.attempt,
+            status,
+            platform_message_id: mid,
+            detail: "fixture".into(),
+        }),
+    )
+    .await
+}
+pub(in crate::jarvis::server) async fn acknowledge(
+    state: &JarvisAppState,
+    h: HeaderMap,
+    channel: &str,
+) {
+    for mid in 1..=32 {
+        let Some(a) = claim(state, h.clone(), channel, "905").await else {
+            return;
+        };
+        let _ = report(state, h.clone(), &a, Status::Confirmed, Some(mid))
+            .await
+            .unwrap();
+    }
+    panic!("unexpected unbounded delivery loop");
+}
+
+async fn items(state: &JarvisAppState) -> Value {
+    outbox::list(State(state.clone()), headers())
+        .await
+        .unwrap()
+        .0["items"]
+        .clone()
+}
+
+#[tokio::test]
+async fn delivery_survives_disconnect_and_unknown_is_never_resent() {
+    let rid = "qq:private:404";
+    let f = Fixture::with_training(Some(all_permissions(rid))).await;
+    let mut input = dm(404, "bluebird 你喜欢这个名字吗？", true);
+    input["message_id"] = json!(83);
+    input["self_id"] = json!(905);
+    let result = submit(&f.state, input).await;
+    assert_eq!(result["delivery_pending"], true);
+    {
+        let g = f.state.inner.lock().await;
+        assert_eq!(g.agent.metrics.external_speaks, 0);
+        assert!(g.neural_suite.pref_buffer.records.is_empty());
+        assert!(g.agent.distillation.latest_by_space.is_empty());
+        assert!(g.history.iter().all(|m| m.role != "yunxi"));
+    }
+    let state = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    assert!(claim(&state, headers(), "qq", "another").await.is_none());
+    let (a, b) = tokio::join!(
+        claim(&state, headers(), "qq", "905"),
+        claim(&state, headers(), "qq", "905")
+    );
+    assert_ne!(a.is_some(), b.is_some());
+    let action = a.or(b).unwrap();
+    assert_eq!(action.id, result["reply_id"]);
+    let state = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    assert_eq!(items(&state).await[0]["status"], "unknown");
+    assert!(claim(&state, headers(), "qq", "905").await.is_none());
+    let mut wrong = action.clone();
+    wrong.attempt += 1;
+    assert_eq!(
+        report(&state, headers(), &wrong, Status::Confirmed, Some(901))
+            .await
+            .unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        report(&state, headers(), &action, Status::Confirmed, None)
+            .await
+            .is_err()
+    );
+    let mut events = state.sse_tx.subscribe();
+    for _ in 0..2 {
+        let _ = report(&state, headers(), &action, Status::Confirmed, Some(901))
+            .await
+            .unwrap();
+    }
+    assert!(
+        report(&state, headers(), &action, Status::Failed, None)
+            .await
+            .is_err()
+    );
+    let mut replies = 0;
+    while let Ok(raw) = events.try_recv() {
+        let ev: Value = serde_json::from_str(&raw).unwrap();
+        if ev["kind"] == "reply" {
+            replies += 1;
+        }
+    }
+    assert_eq!(replies, 1);
+    let g = state.inner.lock().await;
+    assert_eq!(g.agent.metrics.external_speaks, 1);
+    assert_eq!(g.room_messages[rid].len(), 1);
+    assert_eq!(g.room_messages[rid][0].id, action.id);
+    assert_eq!(g.neural_suite.pref_buffer.records.len(), 1);
+    assert_eq!(g.neural_suite.pref_buffer.kto_samples.len(), 1);
+    assert_eq!(g.agent.distillation.latest_by_space.len(), 1);
+    drop(g);
+    let state = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    assert!(claim(&state, headers(), "qq", "905").await.is_none());
+    assert_eq!(items(&state).await[0]["platform_message_id"], 901);
+    let g = state.inner.lock().await;
+    assert_eq!(g.neural_suite.pref_buffer.records.len(), 1);
+    assert_eq!(g.neural_suite.pref_buffer.kto_samples.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_claim_retry_revocation_and_erasure_do_not_leak() {
+    let rid = "qq:private:405";
+    let f = Fixture::with_training(Some(all_permissions(rid))).await;
+    let _ = submit(&f.state, dm(405, "bluebird 你觉得呢？", true)).await;
+    let tmp = f.state.state_dir.join("jarvis-snapshot.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let req = outbox::Claim {
+        protocol: DELIVERY_PROTOCOL,
+        channel: "qq".into(),
+        account: "905".into(),
+    };
+    assert_eq!(
+        outbox::claim(State(f.state.clone()), headers(), Json(req))
+            .await
+            .unwrap_err(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    std::fs::remove_dir(tmp).unwrap();
+    let a = claim(&f.state, headers(), "qq", "905").await.unwrap();
+    let _ = report(&f.state, headers(), &a, Status::Unknown, None)
+        .await
+        .unwrap();
+    assert!(claim(&f.state, headers(), "qq", "905").await.is_none());
+    {
+        let mut g = f.state.inner.lock().await;
+        g.agent.cfg.distillation_consent = Default::default();
+    }
+    let _ = report(&f.state, headers(), &a, Status::Confirmed, Some(11))
+        .await
+        .unwrap();
+    {
+        let g = f.state.inner.lock().await;
+        assert!(g.neural_suite.pref_buffer.records.is_empty());
+        assert!(g.agent.distillation.latest_by_space.is_empty());
+    }
+    let _ = submit(&f.state, dm(405, "yellowdog 你喜欢吗？", true)).await;
+    let late = claim(&f.state, headers(), "qq", "905").await.unwrap();
+    let _ = api_purge_room_memory(State(f.state.clone()), headers(), AxumPath(rid.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        report(&f.state, headers(), &late, Status::Confirmed, Some(12))
+            .await
+            .unwrap_err(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(items(&f.state).await, json!([]));
+    let state = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    assert_eq!(items(&state).await, json!([]));
+}
+
+#[tokio::test]
+async fn planned_reaction_has_immutable_target_and_cancel_blocks_trailing_bubbles() {
+    use yunxi_runtime::continuous::{DecisionLayer, DispatchOutcome, ReactKind};
+    let f = Fixture::new().await;
+    let room = "qq:group:303";
+    let input = json!({"message_type":"group","self_id":905,"group_id":303,"message_id":171,"user_id":3,"plain":"考试通过了！","settle":false});
+    let _ = submit(&f.state, input.clone()).await;
+    let sid = SpaceId(room.into());
+    let mut entry = LoopTraceEntry {
+        space_id: sid.clone(),
+        at_ms: now_epoch_ms(),
+        decision_layer: DecisionLayer::Layer1Habit,
+        trigger: TriggerReason::GlanceEngaged("test".into()),
+        card_chars: 0,
+        card_preview: String::new(),
+        reflex_latency_ms: None,
+        evidence_used: vec![],
+        outcome: DispatchOutcome {
+            rejection: None,
+            accepted_internal: vec![],
+            dropped_internal_count: 0,
+            accepted_external: ExternalAction::React {
+                space_id: sid.clone(),
+                kind: ReactKind::Sticker,
+                detail: "🎉".into(),
+            },
+        },
+    };
+    {
+        let mut g = f.state.inner.lock().await;
+        f.state
+            .publish_entry(&mut g, &mut Receipt::default(), &entry);
+    }
+    let mut next = input;
+    next["message_id"] = json!(172);
+    next["user_id"] = json!(4);
+    let _ = submit(&f.state, next).await;
+    let a = claim(&f.state, headers(), "qq", "905").await.unwrap();
+    assert_eq!(a.target_message_id, Some(171));
+    let _ = report(&f.state, headers(), &a, Status::Failed, None)
+        .await
+        .unwrap();
+    {
+        let mut g = f.state.inner.lock().await;
+        assert_eq!(g.agent.metrics.external_reacts, 0);
+        let mut r = Receipt::default();
+        r.extras.push("第二条".into());
+        entry.outcome.accepted_external = ExternalAction::Say {
+            space_id: sid,
+            text: "第一条".into(),
+            reply_to: None,
+        };
+        f.state.publish_entry(&mut g, &mut r, &entry);
+    }
+    let first = claim(&f.state, headers(), "qq", "905").await.unwrap();
+    assert_eq!(first.text, "第一条");
+    assert!(claim(&f.state, headers(), "qq", "905").await.is_none());
+    cancel(&f.state, room).await;
+    let _ = report(&f.state, headers(), &first, Status::Confirmed, Some(12))
+        .await
+        .unwrap();
+    assert_eq!(items(&f.state).await[0]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn reminder_preserves_user_text_and_requires_owner_receipt() {
+    let f = Fixture::new().await;
+    let title = "  [自主复查] **确认** 2*3*4=24  ";
+    let now = now_epoch_ms();
+    let item = api_add_reminder(
+        State(f.state.clone()),
+        headers(),
+        Json(AddReminderRequest {
+            title: title.into(),
+            due_at_ms: Some(now),
+            in_seconds: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    {
+        let mut g = f.state.inner.lock().await;
+        let r = g.reminders.add("[自主复查] 自主观察".into(), now, now);
+        g.reminders.items.last_mut().unwrap().review = Some(true);
+        let due = f.state.enqueue_due(&mut g, now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].summary, r.title);
+        let _ = f.state.enqueue_due(&mut g, now);
+        assert!(!g.reminders.items[0].fired);
+    }
+    assert_eq!(items(&f.state).await.as_array().unwrap().len(), 1);
+    let a = claim(&f.state, headers(), "qq", "905").await.unwrap();
+    assert_eq!(a.text, title);
+    assert_eq!(a.signal_kind, "reminder");
+    assert_eq!(a.room_id, CONSOLE_SPACE_ID);
+    let _ = report(&f.state, headers(), &a, Status::Unknown, None)
+        .await
+        .unwrap();
+    assert!(!f.state.inner.lock().await.reminders.items[0].fired);
+    let old = std::fs::read(f.state.state_dir.join("reminders.json")).unwrap();
+    let _ = report(&f.state, headers(), &a, Status::Confirmed, Some(93))
+        .await
+        .unwrap();
+    assert!(f.state.inner.lock().await.reminders.items[0].fired);
+    // 模拟发件箱落盘后、独立提醒文件改名前进程退出。
+    std::fs::write(f.state.state_dir.join("reminders.json"), old).unwrap();
+    let state = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
+    let g = state.inner.lock().await;
+    assert!(g.reminders.items.iter().any(|i| i.id == item.id && i.fired));
+    drop(g);
+    assert!(claim(&state, headers(), "qq", "905").await.is_none());
+}

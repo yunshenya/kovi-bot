@@ -46,6 +46,9 @@ pub struct UrlWatchStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderItem {
+    /// 旧版本把用途编码在标题，新增提醒显式标注，用户原文不参与路由。
+    #[serde(default)]
+    pub review: Option<bool>,
     #[serde(default)]
     pub room_id: Option<String>,
     pub id: String,
@@ -377,6 +380,7 @@ impl ReminderStore {
     pub fn add(&mut self, title: String, due_at_ms: i64, now_ms: i64) -> ReminderItem {
         self.next_seq += 1;
         let item = ReminderItem {
+            review: Some(false),
             room_id: None,
             id: format!("rem-{}-{}", now_ms, self.next_seq),
             title,
@@ -395,22 +399,11 @@ impl ReminderStore {
         self.items.len() != before
     }
 
-    /// 扫描已到期但尚未触发的提醒，标记为已触发并返回 `WorldSignal`。
-    pub fn drain_due(&mut self, now_ms: i64) -> Vec<WorldSignal> {
-        let mut due = Vec::new();
-        for item in &mut self.items {
-            if !item.fired && item.due_at_ms <= now_ms {
-                item.fired = true;
-                item.fired_at_ms = Some(now_ms);
-                due.push(WorldSignal {
-                    kind: "reminder_due".into(),
-                    summary: format!("定时提醒到期：{}", item.title),
-                    urgent: true,
-                    occurred_at_ms: now_ms,
-                });
-            }
-        }
-        due
+    /// 扫描不改变完成状态。普通提醒只有平台确认后才更新 fired。
+    pub fn due(&self, now_ms: i64) -> impl Iterator<Item = &ReminderItem> {
+        self.items
+            .iter()
+            .filter(move |item| !item.fired && item.due_at_ms <= now_ms)
     }
 }
 
@@ -597,14 +590,14 @@ mod tests {
     }
 
     #[test]
-    fn reminder_store_fires_once_at_due_time() {
+    fn reminder_store_stays_due_until_confirmed() {
         let mut store = ReminderStore::default();
         let r = store.add("核对数据库备份".into(), 10_000, 1_000);
-        assert!(store.drain_due(9_999).is_empty());
-        let fired = store.drain_due(10_000);
-        assert_eq!(fired.len(), 1);
-        assert!(fired[0].summary.contains("核对数据库备份"));
-        assert!(store.drain_due(20_000).is_empty());
+        assert!(store.due(9_999).next().is_none());
+        assert_eq!(store.due(10_000).next(), Some(&r));
+        assert_eq!(store.due(20_000).next(), Some(&r));
+        store.items[0].fired = true;
+        assert!(store.due(20_000).next().is_none());
         assert!(store.remove(&r.id));
         assert!(store.items.is_empty());
     }

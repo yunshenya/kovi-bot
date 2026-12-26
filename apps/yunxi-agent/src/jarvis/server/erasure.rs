@@ -17,6 +17,8 @@ impl JarvisInner {
     fn erase_room(&mut self, rid: &str) -> Value {
         self.cancel_turn(rid);
         let sid = SpaceId(rid.to_owned());
+        self.outbox.erase_room(rid);
+        self.initiative_plans.remove(rid);
         self.inbox.targets.remove(rid);
         self.inbox.media.remove(rid);
         self.inbox.feedback.remove(rid);

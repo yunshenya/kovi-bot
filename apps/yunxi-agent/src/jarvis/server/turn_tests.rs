@@ -135,7 +135,15 @@ fn config(dir: &Path) -> JarvisConfig {
     }
 }
 
+pub(super) mod delivery;
+
 async fn send(state: &JarvisAppState, payload: Value) -> Value {
+    let result = submit(state, payload).await;
+    delivery::acknowledge(state, headers(), "qq").await;
+    result
+}
+
+async fn submit(state: &JarvisAppState, payload: Value) -> Value {
     api_platform_webhook(
         State(state.clone()),
         headers(),
@@ -921,7 +929,17 @@ async fn cancel_during_synthesis_cannot_publish_or_save_audio() {
         }),
         ..Default::default()
     });
-    let fence = owner_turn(&f, 503).await;
+    let mut incoming = parse_platform_webhook("onebot", &dm(503, "你好呀？", false)).unwrap();
+    incoming.room_id = "room:yunshen-app:dm-503".into();
+    incoming.platform_tag = "yunshen-app".into();
+    incoming.platform_kind = PlatformKind::Workshop;
+    let _ = f.state.ingest_normalized_message(incoming, 0).await;
+    let fence = {
+        let mut g = f.state.inner.lock().await;
+        let now = now_epoch_ms() + g.sim_clock_offset_ms + 5000;
+        let turn = f.state.prepare_batch(&mut g, now).turns.pop().unwrap();
+        TurnFence::new(&turn.prep, turn.seq)
+    };
     let mut rx = f.state.sse_tx.subscribe();
     let state = f.state.clone();
     let job = tokio::spawn(async move {
@@ -933,9 +951,12 @@ async fn cancel_during_synthesis_cannot_publish_or_save_audio() {
     tokio::time::timeout(Duration::from_secs(6), f.model.started.notified())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), cancel(&f.state, "qq:private:503"))
-        .await
-        .expect("外部合成期间取消不能被锁阻塞");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        cancel(&f.state, "room:yunshen-app:dm-503"),
+    )
+    .await
+    .expect("外部合成期间取消不能被锁阻塞");
     f.model.release.notify_one();
     let (result, receipt) = job.await.unwrap();
     assert!(result.is_none());
@@ -955,7 +976,7 @@ async fn cancel_during_synthesis_cannot_publish_or_save_audio() {
     let g = f.state.inner.lock().await;
     assert_eq!(g.tool_log.back().unwrap().status, "result_discarded");
     assert!(
-        g.room_messages["qq:private:503"]
+        g.room_messages["room:yunshen-app:dm-503"]
             .iter()
             .all(|m| m.role != "yunxi")
     );
@@ -981,6 +1002,7 @@ async fn console_receipt_excludes_other_rooms_tools_and_reply() {
         State(f.state.clone()),
         headers(),
         Json(ChatRequest {
+            message_id: None,
             text: "yellowdog 这个名字好听吗？".into(),
         }),
     )
@@ -988,6 +1010,7 @@ async fn console_receipt_excludes_other_rooms_tools_and_reply() {
     .unwrap()
     .0;
     assert_eq!(res["reply"], "这是二号的回应。");
+    delivery::acknowledge(&f.state, headers(), "qq").await;
     assert_eq!(res["traces"], 1);
     assert_eq!(res["tool_calls"], json!([]));
     let g = f.state.inner.lock().await;

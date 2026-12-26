@@ -81,6 +81,11 @@ pub(super) struct Turn {
 
 #[derive(Default)]
 pub(super) struct Receipt {
+    pub pending: outbox::Pending,
+    pub delivery_pending: bool,
+    pub pace_ms: Option<u64>,
+    pub delivery_failed: bool,
+    pub sample: Option<u64>,
     pub reply: Option<String>,
     pub reply_id: Option<String>,
     pub reaction: Option<String>,
@@ -103,6 +108,20 @@ pub(super) struct Batch {
 }
 
 impl JarvisInner {
+    pub(super) fn clock(&self, wall: i64) -> i64 {
+        #[cfg(test)]
+        let wall = wall.saturating_add(self.sim_clock_offset_ms);
+        wall
+    }
+
+    pub(super) fn close_debounce(&mut self, scope: &SpaceId, now: i64) {
+        if let Some(st) = self.agent.spaces.get_mut(scope)
+            && st.pending_due_at_ms.is_some()
+        {
+            st.pending_due_at_ms = Some(now);
+        }
+    }
+
     pub(super) fn cancel_seq(&self, room: &str) -> u64 {
         self.room_cancel_seq.get(room).copied().unwrap_or_default()
     }
@@ -211,6 +230,8 @@ impl JarvisInner {
     }
 
     pub(super) fn advance_cancel(&mut self, rid: &str) -> u64 {
+        self.outbox.cancel_room(rid);
+        self.initiative_plans.remove(rid);
         let next = self.cancel_seq(rid).wrapping_add(1).max(1);
         self.room_cancel_seq.insert(rid.to_owned(), next);
         next
@@ -297,17 +318,11 @@ impl JarvisAppState {
         guard: &mut JarvisInner,
         signals: &[WorldSignal],
         now_ms: i64,
-        advance_ms: i64,
     ) -> Option<Batch> {
         if signals.is_empty() {
             return None;
         }
         let space_id = guard.console_space.id.clone();
-        if signals.iter().any(|s| s.urgent)
-            && let Some(st) = guard.agent.spaces.get_mut(&space_id)
-        {
-            st.unanswered_outreach_streak = 0;
-        }
         let summary = signals
             .iter()
             .map(|s| s.summary.as_str())
@@ -318,7 +333,20 @@ impl JarvisAppState {
             goal_summary: summary,
             occurred_at_ms: now_ms,
         });
-        Some(self.prepare_batch(guard, now_ms + advance_ms))
+        if signals.iter().any(|s| s.kind == "review_due") {
+            guard
+                .outbox
+                .accept_reviews(&mut guard.reminders, now_epoch_ms());
+            if self.persist_cancel_for_api(guard, now_ms).is_err() {
+                return None;
+            }
+        }
+        Some(self.prepare_now(guard, &SpaceId(CONSOLE_SPACE_ID.into()), now_ms))
+    }
+
+    pub(super) fn prepare_now(&self, g: &mut JarvisInner, scope: &SpaceId, now: i64) -> Batch {
+        g.close_debounce(scope, now);
+        self.prepare_batch(g, now)
     }
 
     /// 同步入口在入队的锁内取走本轮结果，不能让后台 tick 抢先认领该次输入。
@@ -406,7 +434,43 @@ impl JarvisAppState {
         receipt: &mut Receipt,
         entry: &LoopTraceEntry,
     ) {
-        let eval_mood_ms = now_epoch_ms() + guard.sim_clock_offset_ms;
+        if matches!(
+            entry.trigger,
+            TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+        ) && !matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
+        {
+            guard.initiative_plans.remove(&entry.space_id.0);
+        }
+        if guard
+            .agent
+            .spaces
+            .get(&entry.space_id)
+            .is_some_and(|st| guard.agent.awaits_receipt(&st.space, &entry.trigger))
+            && matches!(
+                entry.outcome.accepted_external,
+                ExternalAction::Say { .. } | ExternalAction::React { .. }
+            )
+        {
+            self.queue_action(guard, receipt, entry);
+            return;
+        }
+        receipt.sample = guard
+            .agent
+            .distillation
+            .latest_by_space
+            .get(&entry.space_id)
+            .filter(|p| p.1 == entry.at_ms)
+            .map(|p| p.0);
+        self.publish_confirmed(guard, receipt, entry);
+    }
+
+    pub(super) fn publish_confirmed(
+        &self,
+        guard: &mut JarvisInner,
+        receipt: &mut Receipt,
+        entry: &LoopTraceEntry,
+    ) {
+        let eval_mood_ms = guard.clock(now_epoch_ms());
         let (mood_label, status_note, _, _, _) = guard.live_mood_snapshot(eval_mood_ms);
         let rid = entry.space_id.0.clone();
         receipt.traces += 1;
@@ -416,19 +480,17 @@ impl JarvisAppState {
         match &entry.outcome.accepted_external {
             ExternalAction::Say { text, .. } => {
                 receipt.reply = Some(text.clone());
-                let reply_id = guard.inbox.next_id();
+                let reply_id = receipt
+                    .reply_id
+                    .clone()
+                    .unwrap_or_else(|| guard.inbox.next_id());
                 receipt.reply_id = Some(reply_id.clone());
                 guard.inbox.feedback.insert(
                     rid.clone(),
                     ingress::FeedbackTarget {
                         id: reply_id.clone(),
                         preference: guard.last_preference_id.remove(&entry.space_id),
-                        sample: guard
-                            .agent
-                            .distillation
-                            .latest_by_space
-                            .get(&entry.space_id)
-                            .map(|p| p.0),
+                        sample: receipt.sample,
                     },
                 );
                 guard.record_room_message(ChatRecord {
@@ -514,7 +576,7 @@ impl JarvisAppState {
                         at_ms: entry.at_ms,
                     });
                 }
-                self.emit_sse_rich(
+                self.emit_rich_id(
                     SseEventPayload {
                         kind: "reply".into(),
                         room_id: rid,
@@ -531,13 +593,14 @@ impl JarvisAppState {
                     Some(mood_label.clone()),
                     Some(status_note.clone()),
                     Some(has_more_for_room),
+                    receipt.reply_id.as_deref(),
                 );
             }
             ExternalAction::React { detail, .. } => {
                 receipt.reaction = Some(detail.clone());
                 let react_text = format!("[轻点表情 {detail}]");
                 guard.record_room_message(ChatRecord {
-                    id: String::new(),
+                    id: receipt.reply_id.clone().unwrap_or_default(),
                     at_ms: entry.at_ms,
                     room_id: rid.clone(),
                     role: "yunxi".into(),
@@ -584,7 +647,7 @@ impl JarvisAppState {
                     let Some(mut guard) = state.lock_turn(&fence).await else {
                         return;
                     };
-                    let now_s = now_epoch_ms() + guard.sim_clock_offset_ms;
+                    let now_s = guard.clock(now_epoch_ms());
                     let (_, _, energy, _, arousal) = guard.live_mood_snapshot(now_s);
                     let is_group = guard.rooms.get(rid).map(|r| r.is_group).unwrap_or(false);
                     let familiarity = guard
@@ -618,8 +681,9 @@ impl JarvisAppState {
                     return;
                 };
                 let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(emit_ms);
+                let id = guard.inbox.next_id();
                 guard.record_room_message(ChatRecord {
-                    id: String::new(),
+                    id: id.clone(),
                     at_ms: emit_ms,
                     room_id: rid.clone(),
                     role: "yunxi".into(),
@@ -640,7 +704,7 @@ impl JarvisAppState {
                             timing_out.predicted_sigma_log,
                         );
                 }
-                state.emit_sse_rich(
+                state.emit_rich_id(
                     SseEventPayload {
                         kind: "reply".into(),
                         room_id: rid.clone(),
@@ -653,6 +717,7 @@ impl JarvisAppState {
                     Some(m_label),
                     Some(m_note),
                     Some(has_more_after),
+                    Some(&id),
                 );
             }
         });

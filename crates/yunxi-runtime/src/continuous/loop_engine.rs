@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use yunxi_contracts::identity::{
-    AgentId, GenerationFence, GrantLedger, PlatformKind, Principal, PrincipalRole,
+    AgentId, GenerationFence, GrantLedger, PlatformKind, Principal, PrincipalId, PrincipalRole,
     RelationshipStore, Space, SpaceId, SpaceKind,
 };
 
@@ -111,6 +111,11 @@ impl Thinker for ScriptedThinker {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContinuousConfig {
+    /// 使用真实平台时，动作到达目标平台后才累计发言、冷落和学习证据。
+    #[serde(default)]
+    pub ack_platform: Option<PlatformKind>,
+    #[serde(default)]
+    pub ack_outreach: bool,
     pub scheduler: SchedulerConfig,
     pub constraints: HardConstraintConfig,
     pub arbitration: ArbitrationConfig,
@@ -129,6 +134,8 @@ impl Default for ContinuousConfig {
     fn default() -> Self {
         Self {
             scheduler: SchedulerConfig::default(),
+            ack_platform: None,
+            ack_outreach: false,
             constraints: HardConstraintConfig::default(),
             arbitration: ArbitrationConfig::default(),
             procedural_cache: ProceduralCacheConfig::default(),
@@ -227,6 +234,23 @@ pub struct PreparedThought {
     pub audit_context: Option<PendingAuditContext>,
 }
 
+/// 跨越平台回执边界的最小上下文。不保存情境卡、证据、正文或模型草稿。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliveryEvidence {
+    actor: Option<PrincipalId>,
+    version: u64,
+    cue_tag: Option<String>,
+    sample: Option<DeliverySample>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeliverySample {
+    feature_vector: [f32; HABIT_FEATURE_DIM],
+    sequence: Vec<[f32; TURN_TOKEN_DIM]>,
+    probs: Option<[f64; HABIT_ACTION_COUNT]>,
+    action: HabitAction,
+}
+
 pub struct ContinuousAgent<P: HabitPolicy = CalibratedRuleHabit> {
     pub agent_id: AgentId,
     pub generation: u64,
@@ -303,6 +327,144 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             recent_event_fingerprints: VecDeque::new(),
             last_reflex_event_ms: BTreeMap::new(),
         }
+    }
+
+    pub fn awaits_receipt(&self, space: &Space, trigger: &TriggerReason) -> bool {
+        self.cfg.ack_platform == Some(space.platform)
+            || (self.cfg.ack_outreach
+                && space.kind == SpaceKind::DirectMessage
+                && matches!(
+                    trigger,
+                    TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+                ))
+    }
+
+    pub fn delivery_evidence(
+        &self,
+        prep: &PreparedThought,
+        proposal: &ThoughtProposal,
+    ) -> Option<DeliveryEvidence> {
+        if !self.awaits_receipt(&prep.space, &prep.trigger)
+            || !matches!(
+                proposal.external,
+                ExternalAction::Say { .. } | ExternalAction::React { .. }
+            )
+        {
+            return None;
+        }
+        let allowed = self
+            .cfg
+            .distillation_consent
+            .allows(self.cfg.distillation_source, &prep.space_id);
+        Some(DeliveryEvidence {
+            actor: prep.last_actor.as_ref().map(|a| a.id.clone()),
+            version: prep.started_event_version,
+            cue_tag: if matches!(
+                prep.trigger,
+                TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+            ) {
+                None
+            } else {
+                prep.cue_tag.clone()
+            },
+            sample: allowed.then(|| DeliverySample {
+                feature_vector: prep.feature_vector,
+                sequence: prep.turn_sequence.clone(),
+                probs: prep.layer1_probs,
+                action: HabitAction::from_layer2_outcome(&proposal.internal, &proposal.external),
+            }),
+        })
+    }
+
+    /// 只由持久发件箱首次结算调用。迟到回执不接管后续轮次的等待对象或反馈样本。
+    pub fn confirm_delivery(
+        &mut self,
+        entry: &LoopTraceEntry,
+        evidence: Option<DeliveryEvidence>,
+    ) -> Option<u64> {
+        let space = &entry.space_id;
+        let st = self.spaces.get_mut(space)?;
+        let now = entry.at_ms;
+        let layer1 = entry.decision_layer == DecisionLayer::Layer1Habit;
+        let direct = entry.trigger.is_direct_reflex();
+        let current = evidence
+            .as_ref()
+            .is_none_or(|e| e.version == st.event_version);
+        match &entry.outcome.accepted_external {
+            ExternalAction::Say { text, .. } => {
+                self.metrics.external_speaks += 1;
+                if layer1 {
+                    self.metrics.layer1_cached_acks += 1;
+                }
+                st.push_line("芸汐".into(), true, text.clone(), now);
+                if current {
+                    st.quiet_streak = 0;
+                    if let Some(ev) = evidence.as_ref() {
+                        st.waiting_reply_from = ev.actor.clone();
+                        if let (Some(actor), Some(tag)) = (&ev.actor, &ev.cue_tag) {
+                            let _ = self.procedural_cache.learn_from_self_output(
+                                space,
+                                actor,
+                                tag,
+                                ProceduralKind::ShortAck,
+                                text,
+                                now,
+                                &self.cfg.procedural_cache,
+                            );
+                        }
+                    }
+                    if st.space.kind == SpaceKind::DirectMessage
+                        && matches!(
+                            entry.trigger,
+                            TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+                        )
+                    {
+                        st.unanswered_outreach_streak =
+                            st.unanswered_outreach_streak.saturating_add(1);
+                    }
+                    if direct && let Some(ms) = self.last_reflex_event_ms.remove(space) {
+                        self.metrics
+                            .reflex_latencies_ms
+                            .push(now.saturating_sub(ms).max(0));
+                    }
+                }
+                if !layer1 {
+                    self.self_state.apply_event(
+                        SelfEvent::SpokeExternally {
+                            chars: text.chars().count(),
+                        },
+                        st.space.platform,
+                        now,
+                    );
+                }
+            }
+            ExternalAction::React { detail, .. } => {
+                self.metrics.external_reacts += 1;
+                if layer1 {
+                    self.metrics.layer1_reacts += 1;
+                }
+                st.push_line("芸汐".into(), true, format!("[互动:{detail}]"), now);
+            }
+            _ => return None,
+        }
+        st.last_self_speak_ms = Some(now);
+        if st.space.kind == SpaceKind::Group && !direct {
+            st.unaddressed_speak_timestamps.push_back(now);
+        }
+        let sample = evidence.filter(|_| current)?.sample?;
+        let id = self.distillation.record_with_sequence(
+            space,
+            self.cfg.distillation_source,
+            &self.cfg.distillation_consent,
+            sample.feature_vector,
+            sample.sequence,
+            sample.probs,
+            sample.action,
+            false,
+            now,
+        )?;
+        self.metrics.distillation_samples_recorded += 1;
+        Some(id)
     }
 
     pub fn purge_space(&mut self, id: &SpaceId) {
@@ -1179,7 +1341,9 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             self.metrics.internal_actions_executed += outcome.accepted_internal.len() as u64;
             if let Some(st) = self.spaces.get_mut(space_id) {
                 st.advance_watermark();
+                let deferred = self.cfg.ack_platform == Some(space.platform);
                 match &outcome.accepted_external {
+                    ExternalAction::Say { .. } | ExternalAction::React { .. } if deferred => {}
                     ExternalAction::Say { text, .. } => {
                         self.metrics.layer1_cached_acks += 1;
                         self.metrics.external_speaks += 1;
@@ -1356,12 +1520,18 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
             ) && prep.space.kind == SpaceKind::DirectMessage;
 
+            let deferred = self.awaits_receipt(&prep.space, &prep.trigger)
+                && matches!(
+                    outcome.accepted_external,
+                    ExternalAction::Say { .. } | ExternalAction::React { .. }
+                );
             let st = self.spaces.get_mut(&prep.space_id)?;
             st.last_think_at_ms = Some(now_ms);
             st.think_timestamps.push_back(now_ms);
             st.seen_watermark = st.seen_watermark.max(prep.through_seq);
 
             match &outcome.accepted_external {
+                ExternalAction::Say { .. } | ExternalAction::React { .. } if deferred => {}
                 ExternalAction::Say { text, .. } => {
                     self.metrics.external_speaks += 1;
                     st.push_line("芸汐".into(), true, text.clone(), now_ms);
@@ -1436,7 +1606,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             }
 
             // 1) 从芸汐自己经 Layer 2 发出且通过 Layer 0 的短附和自动沉淀程序性记忆（不生成新文本）。
-            if let ExternalAction::Say { text, .. } = &outcome.accepted_external
+            if !deferred
+                && let ExternalAction::Say { text, .. } = &outcome.accepted_external
                 && let Some(tag) = prep.cue_tag.as_deref()
                 && let Some(actor) = prep.last_actor.as_ref()
                 && !matches!(
@@ -1461,20 +1632,22 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 &outcome.accepted_external,
             );
             let was_audit = prep.audit_context.is_some();
-            if self
-                .distillation
-                .record_with_sequence(
-                    &prep.space_id,
-                    self.cfg.distillation_source,
-                    &self.cfg.distillation_consent,
-                    prep.feature_vector,
-                    prep.turn_sequence,
-                    prep.layer1_probs,
-                    llm_action,
-                    was_audit,
-                    now_ms,
-                )
-                .is_some()
+            if !deferred
+                && outcome.rejection.is_none()
+                && self
+                    .distillation
+                    .record_with_sequence(
+                        &prep.space_id,
+                        self.cfg.distillation_source,
+                        &self.cfg.distillation_consent,
+                        prep.feature_vector,
+                        prep.turn_sequence,
+                        prep.layer1_probs,
+                        llm_action,
+                        was_audit,
+                        now_ms,
+                    )
+                    .is_some()
             {
                 self.metrics.distillation_samples_recorded += 1;
             }

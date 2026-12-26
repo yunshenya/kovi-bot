@@ -174,3 +174,155 @@ async fn cold_start_and_rhythm_do_not_invent_or_mix_evidence() {
         .map_or(0., |r| r.exchanges_decayed);
     assert!(observed <= 2.);
 }
+
+#[tokio::test]
+async fn cancelled_vision_writes_no_file_or_memory() {
+    use crate::jarvis::multimodal::VisionEndpointConfig;
+    use base64::Engine;
+    let mut f = Fixture::new().await;
+    let room = "room:cancel-picture";
+    f.state.multimodal_cfg = Arc::new(MultimodalConfig {
+        vision: Some(VisionEndpointConfig {
+            chat_url: f.state.llm_cfg.chat_url.clone().unwrap(),
+            model_name: "vision".into(),
+            api_key: "fixture".into(),
+            source: "test".into(),
+            timeout_secs: 10,
+        }),
+        ..Default::default()
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(5, 6)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let raw = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    let data = json!({"image_base64":raw,"caption":"停在这里","room_id":room,"message_id":"pic-1","settle":false});
+    let job = tokio::spawn(api_multimodal_image(
+        State(f.state.clone()),
+        headers(),
+        Json(serde_json::from_value(data).unwrap()),
+    ));
+    tokio::time::timeout(Duration::from_secs(8), f.model.started.notified())
+        .await
+        .unwrap();
+    cancel(&f.state, room).await;
+    f.model.release.notify_one();
+    let out = job.await.unwrap().unwrap().0;
+    assert_eq!(out["cancelled"], true);
+    let g = f.state.inner.lock().await;
+    assert!(!g.room_messages.contains_key(room));
+    assert!(!g.room_multimodal_affect.contains_key(room));
+    assert!(
+        g.neural_suite
+            .hopfield
+            .traces
+            .iter()
+            .all(|t| !t.key_tag.contains(room))
+    );
+    assert_eq!(
+        std::fs::read_dir(f.state.state_dir.join("media"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn audio_reply_and_stream_share_id_and_retries_do_no_work() {
+    let f = Fixture::new().await;
+    let mut stream = f.state.sse_tx.subscribe();
+    let data =
+        json!({"message_id":11,"room_id":"room:voice","transcript":"bluebird 你觉得怎么样？"});
+    let mut first = String::new();
+    for retry in [false, true] {
+        let out = api_multimodal_audio(
+            State(f.state.clone()),
+            headers(),
+            Json(serde_json::from_value(data.clone()).unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+        if retry {
+            assert_eq!(out["duplicate"], true);
+        } else {
+            first = out["reply_id"].as_str().unwrap().into();
+        }
+    }
+    let mut replies = Vec::new();
+    while let Ok(raw) = stream.try_recv() {
+        let p: Value = serde_json::from_str(&raw).unwrap();
+        assert!(p["event_id"].is_string());
+        if p["kind"] == "reply" {
+            replies.push(p["event_id"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(replies, vec![first]);
+    assert_eq!(f.model.requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn synchronous_settlement_keeps_other_deadlines_and_room_cursor() {
+    let f = Fixture::new().await;
+    let _ = submit(&f.state, dm(941, "bluebird 你觉得这个名字呢？", false)).await;
+    let other = SpaceId("qq:private:941".into());
+    let (due, offset) = {
+        let mut g = f.state.inner.lock().await;
+        let due = g.clock(now_epoch_ms()) + 2_500;
+        g.agent.spaces.get_mut(&other).unwrap().pending_due_at_ms = Some(due);
+        (due, g.sim_clock_offset_ms)
+    };
+    let mut msg = parse_platform_webhook("onebot", &dm(942, "yellowdog 怎么样？", true)).unwrap();
+    msg.platform_kind = PlatformKind::Workshop;
+    msg.room_id = "room:local".into();
+    let out = f.state.ingest_normalized_message(msg, 9_000).await;
+    assert!(out["reply"].is_string());
+    {
+        let g = f.state.inner.lock().await;
+        assert_eq!(g.sim_clock_offset_ms, offset);
+        assert_eq!(g.agent.spaces[&other].pending_due_at_ms, Some(due));
+    }
+    assert_eq!(f.model.requests.lock().await.len(), 1);
+    let query = |after| TokenQuery {
+        room_id: Some("room:local".into()),
+        after,
+        token: None,
+    };
+    let first = api_list_rooms(State(f.state.clone()), headers(), Query(query(None)))
+        .await
+        .unwrap()
+        .0;
+    let rooms = first["rooms"].as_array().unwrap();
+    assert!(
+        rooms
+            .iter()
+            .filter(|r| r["meta"]["id"] != "room:local")
+            .all(|r| r.get("messages").is_none())
+    );
+    let msg = &rooms
+        .iter()
+        .find(|r| r["meta"]["id"] == "room:local")
+        .unwrap()["messages"];
+    assert_eq!(msg.as_array().unwrap().len(), 2);
+    let second = api_list_rooms(
+        State(f.state.clone()),
+        headers(),
+        Query(query(Some(msg[0]["id"].as_str().unwrap().into()))),
+    )
+    .await
+    .unwrap()
+    .0;
+    let tail = second["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["meta"]["id"] == "room:local")
+        .unwrap();
+    assert_eq!(tail["messages"], json!([msg[1]]));
+    assert_eq!(tail["reset"], false);
+    let status = api_status(State(f.state.clone()), headers(), Query(query(None)))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(status["history"], *msg);
+}

@@ -212,11 +212,14 @@ if (location.hash.startsWith('#token=')) {
 }
 document.getElementById('tokenInput').value = token;
 let currentRoom = 'room:crowd-lobby';
-let roomsCache = {};
+let roomsCache = Object.create(null);
 let es = null;
 let pendingImageDataUrl = null;
 let autoTtsEnabled = localStorage.getItem('jarvis_auto_tts') === '1';
-let lastSpokenAtMs = 0;
+const spokenIds = new Set();
+let playbackEpoch = 0, playback = Promise.resolve(), stopAudio = null, ttsRequest = null;
+let refreshTimer = null, roomVersion = 0, statusVersion = 0;
+let refreshBusy = false, refreshAgain = false;
 let speechRec = null;
 let mediaRec = null;
 let mediaChunks = [];
@@ -231,13 +234,49 @@ function updateTtsBtn() {
 updateTtsBtn();
 function toggleAutoTts() {
   autoTtsEnabled = !autoTtsEnabled;
+  if (!autoTtsEnabled) stopPlayback();
   localStorage.setItem('jarvis_auto_tts', autoTtsEnabled ? '1' : '0');
   updateTtsBtn();
 }
-async function speakText(text, rateOverride) {
-  if (!text || !text.trim() || !token) return;
+function stopPlayback() {
+  playbackEpoch++;
+  if (ttsRequest) ttsRequest.abort();
+  if (stopAudio) stopAudio();
+  playback = Promise.resolve();
+}
+function changeRoom(id) {
+  if (currentRoom === id) return;
+  stopPlayback();
+  currentRoom = id;
+  roomVersion++;
+  statusVersion++;
+  renderFeed();
+}
+function enqueueSpeech(p) {
+  if (!autoTtsEnabled || p.room_id !== currentRoom || !p.event_id || !p.text) return;
+  if (p.kind !== 'reply' && p.kind !== 'vision_notice') return;
+  const key = JSON.stringify([p.room_id, p.event_id]);
+  if (spokenIds.has(key)) return;
+  spokenIds.add(key);
+  if (spokenIds.size > 512) spokenIds.delete(spokenIds.values().next().value);
+  speakText(p.text, p.suggested_tts_rate);
+}
+function messageId() {
+  return globalThis.crypto?.randomUUID?.() || String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+}
+function speakText(text, rateOverride) {
+  const epoch = playbackEpoch;
+  playback = playback.then(() => playSpeech(text, rateOverride, epoch)).catch(() => {});
+  return playback;
+}
+async function playSpeech(text, rateOverride, epoch) {
+  if (epoch !== playbackEpoch || !text || !text.trim() || !token) return;
+  const controller = new AbortController();
+  ttsRequest = controller;
+  const timeout = setTimeout(() => controller.abort(), 30000);
   try {
     const res = await fetch('/api/jarvis/multimodal/tts', {
+      signal: controller.signal,
       method: 'POST', headers: headers(),
       body: JSON.stringify({ text, speed: rateOverride || null })
     });
@@ -245,22 +284,35 @@ async function speakText(text, rateOverride) {
     const ct = res.headers.get('content-type') || '';
     if (ct.startsWith('audio/')) {
       const blob = await res.blob();
+      if (epoch !== playbackEpoch) return;
       const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.onended = () => URL.revokeObjectURL(url);
-      audio.play().catch(() => {});
+      try {
+        const audio = new Audio(url);
+        await new Promise((done) => {
+          stopAudio = () => { audio.pause(); done(); };
+          audio.onended = audio.onerror = done;
+          audio.play().catch(done);
+        });
+      } finally { URL.revokeObjectURL(url); }
       return;
     }
     const data = await res.json();
     if (data.mode === 'browser_speech_synthesis' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+      if (epoch !== playbackEpoch) return;
       const u = new SpeechSynthesisUtterance(data.text);
       u.lang = data.lang || 'zh-CN';
       u.rate = data.rate || 1.0;
       u.pitch = data.pitch || 1.05;
-      window.speechSynthesis.speak(u);
+      await new Promise((done) => {
+        stopAudio = () => { window.speechSynthesis.cancel(); done(); };
+        u.onend = u.onerror = done;
+        window.speechSynthesis.speak(u);
+      });
     }
-  } catch (_) {}
+  } finally {
+    clearTimeout(timeout);
+    if (ttsRequest === controller) { ttsRequest = null; stopAudio = null; }
+  }
 }
 function setPendingImage(dataUrl, label) {
   pendingImageDataUrl = dataUrl;
@@ -315,6 +367,7 @@ async function toggleVoiceInput() {
   btn.textContent = '⏹️';
   let finalTranscript = '';
   let audioB64 = null;
+  const recordingRoom = currentRoom, recordingId = messageId();
   const sendVoicePayload = async () => {
     if (!finalTranscript.trim() && !audioB64) return;
     const sender_name = document.getElementById('senderName').value.trim() || '主人';
@@ -322,14 +375,14 @@ async function toggleVoiceInput() {
     const res = await fetch('/api/jarvis/multimodal/audio', {
       method: 'POST', headers: headers(),
       body: JSON.stringify({
-        room_id: currentRoom, sender_name, role,
+        room_id: recordingRoom, message_id: recordingId, sender_name, role,
         transcript: finalTranscript.trim() || null,
         audio_base64: audioB64, mime_type: 'audio/webm', rms_energy: 0.72
       })
     });
     if (res.ok) {
       const out = await res.json();
-      if (autoTtsEnabled && out.reply) speakText(out.reply, out.suggested_tts_rate);
+      enqueueSpeech({ room_id: recordingRoom, event_id: out.reply_id, kind: 'reply', text: out.reply, suggested_tts_rate: out.suggested_tts_rate });
     }
     refreshAll();
   };
@@ -429,6 +482,12 @@ async function toggleCamera() {
 
 function headers() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }; }
 function saveToken() {
+  stopPlayback();
+  spokenIds.clear();
+  roomsCache = Object.create(null);
+  roomVersion++;
+  statusVersion++;
+  renderFeed();
   token = document.getElementById('tokenInput').value.trim();
   localStorage.setItem('jarvis_token', token);
   connectSse();
@@ -515,39 +574,73 @@ function connectSse() {
   es.onmessage = (ev) => {
     try {
       const p = JSON.parse(ev.data);
-      if (autoTtsEnabled && (p.kind === 'reply' || p.kind === 'vision_notice') && p.at_ms > lastSpokenAtMs) {
-        lastSpokenAtMs = p.at_ms;
-        speakText(p.text);
-      }
+      enqueueSpeech(p);
+      if (p.room_id === currentRoom || !roomsCache[p.room_id]) scheduleRoomRefresh();
     } catch (_) {}
-    refreshAll();
   };
 }
-async function refreshAll() {
+function scheduleRoomRefresh() {
+  if (refreshTimer !== null) return;
+  if (refreshBusy) { refreshAgain = true; return; }
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    refreshBusy = true;
+    try { await refreshRooms(); } catch (_) {}
+    finally {
+      refreshBusy = false;
+      if (refreshAgain) { refreshAgain = false; scheduleRoomRefresh(); }
+    }
+  }, 100);
+}
+async function refreshRooms() {
   if (!token) return;
-  const [stRes, rmRes] = await Promise.all([
-    fetch('/api/jarvis/status', { headers: headers() }),
-    fetch('/api/jarvis/rooms', { headers: headers() }),
-  ]);
-  if (!stRes.ok || !rmRes.ok) return;
-  const s = await stRes.json();
-  const r = await rmRes.json();
-  document.getElementById('llmPill').textContent = 'LLM: ' + s.llm.model_name + (s.llm.live ? ' (在线)' : ' (活人离线兜底)');
-  roomsCache = {};
+  const room = currentRoom, version = ++roomVersion;
+  const previous = roomsCache[room]?.messages || [];
+  const query = new URLSearchParams({room_id: room});
+  if (previous.length) query.set('after', previous.at(-1).id);
+  const res = await fetch('/api/jarvis/rooms?' + query, {headers: headers()});
+  if (!res.ok) return;
+  const r = await res.json();
+  if (room !== currentRoom || version !== roomVersion) return;
+  const next = Object.create(null);
   const rl = document.getElementById('roomList');
   rl.innerHTML = '';
   for (const item of r.rooms) {
-    roomsCache[item.meta.id] = item;
+    if (item.meta.id === room && !item.reset) {
+      item.messages = previous.concat(item.messages || []).slice(-120);
+    }
+    next[item.meta.id] = item;
     const btn = document.createElement('button');
     btn.className = 'room-btn' + (item.meta.id === currentRoom ? ' active' : '');
-    btn.onclick = () => { currentRoom = item.meta.id; refreshAll(); };
-    btn.innerHTML = `<span>${item.meta.title}</span><span class="room-sub">${item.meta.platform} · ${item.meta.member_count}人 · ${(item.messages||[]).length}条</span>`;
+    btn.onclick = () => { changeRoom(item.meta.id); refreshAll(); };
+    const label = document.createElement('span');
+    label.textContent = item.meta.title;
+    const count = document.createElement('span');
+    count.className = 'room-sub';
+    count.textContent = item.meta.platform + ' · ' + item.meta.member_count + '人 · ' + item.count + '条';
+    btn.append(label, count);
     rl.appendChild(btn);
   }
-  if (!roomsCache[currentRoom] && r.rooms.length > 0) currentRoom = r.rooms[0].meta.id;
+  roomsCache = next;
+  if (!roomsCache[room] && r.rooms.length > 0) {
+    changeRoom(r.rooms[0].meta.id);
+    scheduleRoomRefresh();
+    return;
+  }
   renderFeed();
   renderBrain(r.brain_log);
-
+}
+async function refreshAll() {
+  if (!token) return;
+  const room = currentRoom, version = ++statusVersion;
+  const [stRes] = await Promise.all([
+    fetch('/api/jarvis/status?room_id=' + encodeURIComponent(room), { headers: headers() }),
+    refreshRooms()
+  ]);
+  if (!stRes.ok) return;
+  const s = await stRes.json();
+  if (version !== statusVersion || room !== currentRoom) return;
+  document.getElementById('llmPill').textContent = 'LLM: ' + s.llm.model_name + (s.llm.live ? ' (在线)' : ' (活人离线兜底)');
   const mm = s.multimodal || {};
   const cam = s.camera || {};
   document.getElementById('mmBox').innerHTML = `
@@ -674,13 +767,13 @@ async function sendRoomMsg(ev) {
   const role = document.getElementById('senderRole').value;
   await fetch('/api/jarvis/rooms/' + encodeURIComponent(currentRoom) + '/messages', {
     method: 'POST', headers: headers(),
-    body: JSON.stringify({ sender_name, role, text, image_base64 })
+    body: JSON.stringify({ message_id: messageId(), sender_name, role, text, image_base64 })
   });
   refreshAll();
 }
 async function simulateCrowd() {
   const target = currentRoom.startsWith('room:') ? currentRoom : 'room:crowd-lobby';
-  currentRoom = target;
+  changeRoom(target);
   await fetch('/api/jarvis/rooms/' + encodeURIComponent(target) + '/simulate-crowd', {
     method: 'POST', headers: headers()
   });
@@ -692,7 +785,7 @@ async function createRoom() {
   const id = 'room:' + Date.now();
   await fetch('/api/jarvis/rooms', { method: 'POST', headers: headers(), body: JSON.stringify({ id, title, member_count: 25 }) });
   document.getElementById('newRoomTitle').value = '';
-  currentRoom = id;
+  changeRoom(id);
   refreshAll();
 }
 async function addReminder() {
@@ -720,7 +813,10 @@ async function triggerSleep() {
   refreshAll();
 }
 async function sendCorrection() {
-  await fetch('/api/jarvis/correction', { method: 'POST', headers: headers(), body: JSON.stringify({ room_id: currentRoom, reason: '主人通过群聊控制台纠正并失效本群自主习惯' }) });
+  const target = [...(roomsCache[currentRoom]?.messages || [])].reverse().find(m => m.role === 'yunxi' && !m.text.startsWith('[轻点表情'));
+  if (!target?.id) { alert('本房间没有可纠正的回复'); return; }
+  const res = await fetch('/api/jarvis/correction', { method: 'POST', headers: headers(), body: JSON.stringify({ room_id: currentRoom, reply_id: target.id, reason: '主人通过控制台纠正本房间回复' }) });
+  if (!res.ok || !(await res.json()).matched) alert('回复已过期或已处理，未生成纠正样本');
   refreshAll();
 }
 connectSse();

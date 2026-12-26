@@ -23,6 +23,12 @@ fn id(v: Option<&Value>) -> Option<String> {
 }
 
 impl Origin {
+    pub fn web(message_id: Option<&Value>) -> Self {
+        Self {
+            message_id: id(message_id),
+            ..Default::default()
+        }
+    }
     pub fn parse(payload: &Value) -> Self {
         let account = id(payload.get("self_id"))
             .or_else(|| id(payload.get("bot_id")))
@@ -132,8 +138,11 @@ impl JarvisInner {
     pub fn invalidate_ingress(&mut self, room: &str) {
         *self.ingress_epochs.entry(room.to_string()).or_default() += 1;
     }
+    pub(super) fn accepting(&self, room: &str, admission: &Admission) -> bool {
+        self.ingress_epoch(room) == admission.epoch
+    }
     pub(super) fn admit(&mut self, room: &str, admission: Admission) -> Option<String> {
-        if self.ingress_epoch(room) != admission.epoch {
+        if !self.accepting(room, &admission) {
             return None;
         }
         Some(self.inbox.accept(room, admission, now_epoch_ms()))
@@ -146,19 +155,33 @@ impl JarvisAppState {
         origin: Origin,
         media_key: &str,
     ) -> Result<Admission, Value> {
-        let room = &msg.room_id;
+        self.reserve_event(
+            &msg.room_id,
+            &msg.platform_tag,
+            origin,
+            (
+                &msg.sender_id,
+                &msg.text,
+                msg.mentioned_self,
+                msg.quoted_self,
+                media_key,
+            ),
+        )
+        .await
+    }
+
+    pub(super) async fn reserve_event(
+        &self,
+        room: &str,
+        platform: &str,
+        origin: Origin,
+        fingerprint: impl Serialize,
+    ) -> Result<Admission, Value> {
         let epoch = self.inner.lock().await.ingress_epoch(room);
         let position = self.ingress_order.enter(room).await;
-        // 稳定 ID 不依赖显示名、正文或附件下载结果。无 ID 时才计算短期内容指纹。
-        let fallback = origin.message_id.is_none().then_some((
-            &msg.sender_id,
-            &msg.text,
-            msg.mentioned_self,
-            msg.quoted_self,
-            media_key,
-        ));
+        let fallback = origin.message_id.is_none().then_some(fingerprint);
         let bytes = serde_json::to_vec(&(
-            &msg.platform_tag,
+            platform,
             &origin.account,
             room,
             &origin.message_id,

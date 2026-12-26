@@ -1434,6 +1434,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "yunxi-contracts",
 ]
 
 [[package]]
