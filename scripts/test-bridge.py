@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
 
 HOST = "127.0.0.1"
 BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path("target/debug").resolve()
@@ -128,6 +129,90 @@ class Bridge(unittest.TestCase):
         bridge.send_signal(signal.SIGINT)
         self.assertEqual(bridge.wait(timeout=10), 0, self.logs())
 
+    def api(self, path, body=None, *, method=None, expected=200):
+        conn = http.client.HTTPConnection(HOST, self.brain, timeout=15)
+        try:
+            conn.request(method or ("GET" if body is None else "POST"), "/api/jarvis/" + path,
+                         None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, expected, path)
+            data = response.read()
+            return json.loads(data) if data and expected == 200 else None
+        finally:
+            conn.close()
+
+    def test_crash_between_claim_and_receipt_never_reissues_or_loses_neighbor(self):
+        # 不启动 QQ 客户端。并发调用真实 HTTP 接口，SIGKILL 仅发给本夹具创建的进程。
+        def boot():
+            agent = self.start("yunxi-agent", "jarvis", "--bind", f"{HOST}:{self.brain}",
+                               "--state-dir", "state", "--config-dir", ".", "--poll-secs", "3600")
+            self.expect(lambda: self.api("outbox")["protocol"] == 2, "brain not ready", 90)
+            return agent
+
+        def burst(path, body):
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                return list(pool.map(lambda _: self.api(path, body), range(16)))
+
+        agent = boot()
+        webhook = "adapters/onebot/webhook"
+        packet = dict(message_type="private", user_id=494, self_id=905, message_id=-43011,
+                      plain="别回我", settle=False)
+        replies = burst(webhook, packet)
+        self.assertEqual(sum(r.get("queued") is True for r in replies), 1, "duplicate accepted")
+        self.assertEqual(sum(r.get("duplicate") is True for r in replies), 15)
+        self.assertTrue(self.api(webhook, dict(packet, message_id=-43012))["queued"])
+        self.assertTrue(self.api(webhook, dict(packet, user_id=495, plain="请别回我"))["queued"])
+
+        title = "  原文 2*3*4=24 **提醒** 🌸  "
+        reminder = self.api("reminders", dict(title=title, due_at_ms=1))
+
+        def row():
+            return next((r for r in self.api("outbox")["items"] if r["reminder_id"] == reminder["id"]), {})
+
+        def fired():
+            return next(r["fired"] for r in self.api("reminders") if r["id"] == reminder["id"])
+
+        self.expect(lambda: row().get("status") == "planned", "not planned")
+        claim = dict(protocol=2, channel="qq", account="905", owner_ready=True)
+        self.assertIsNone(self.api("outbox/claim", dict(claim, owner_ready=False)))
+        winners = [r for r in burst("outbox/claim", claim) if r]
+        self.assertEqual(len(winners), 1, "claim not exclusive")
+        job = winners[0]
+        self.assertEqual(job["text"], title)
+        self.assertFalse(fired())
+        self.assertEqual(row()["status"], "submitted")
+        agent.kill()
+        agent.wait(timeout=10)
+
+        agent = boot()
+        self.assertEqual(row()["status"], "unknown", "lost uncertainty on restart")
+        self.assertTrue(self.api(webhook, packet)["duplicate"])
+        self.assertFalse(any(burst("outbox/claim", claim)))
+        receipt = dict(id=job["id"], attempt=job["attempt"], status="confirmed",
+                       platform_message_id=-407, detail="fixture")
+        report = "outbox/report"
+        self.api(report, dict(receipt, attempt=job["attempt"] + 1), expected=409)
+        self.api(report, dict(receipt, platform_message_id=0), expected=400)
+        self.api(report, dict(receipt, status="failed"), expected=400)
+        self.assertFalse(fired())
+        for _ in range(2):
+            self.assertTrue(self.api(report, receipt)["ok"])
+        self.api(report, dict(receipt, platform_message_id=-408), expected=409)
+        self.assertTrue(self.api("rooms/qq:private:494/memory", method="DELETE")["ok"])
+        agent.kill()
+        agent.wait(timeout=10)
+
+        boot()
+        self.assertTrue(fired())
+        self.assertEqual(row()["status"], "confirmed")
+        self.assertEqual(row()["attempt"], 1)
+        self.assertEqual(row()["platform_message_id"], -407)
+        self.assertFalse(any(burst("outbox/claim", claim)))
+        rooms = {r["meta"]["id"] for r in self.api("rooms")["rooms"]}
+        self.assertNotIn("qq:private:494", rooms)
+        self.assertIn("qq:private:495", rooms, "neighbor missing after restart")
+
     def test_real_bridge_offline_receipt_conflict_and_dedup(self):
         from onebot_fixture import OneBot
         server = OneBot(TOKEN)
@@ -142,17 +227,7 @@ class Bridge(unittest.TestCase):
             '[model]\nenable_on_startup = true\naccess_control = true\nlist_mode = "BlackList"\n'
             '[model.access_list]\nfriends = []\ngroups = []\n')
 
-        def api(path, body=None):
-            conn = http.client.HTTPConnection(HOST, self.brain, timeout=4)
-            try:
-                conn.request("GET" if body is None else "POST", "/api/jarvis/" + path,
-                             None if body is None else json.dumps(body),
-                             {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"})
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200, path)
-                return json.loads(response.read())
-            finally:
-                conn.close()
+        api = self.api
 
         def status():
             return json.loads(read(self.health, "/healthz")[1])
