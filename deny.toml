@@ -7,13 +7,11 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "all"
 ignore = [
-    # chrono / chrono-tz 只是 unmaintained（informational），没有任何已知漏洞，而且
-    # 两条公告对**所有版本**生效（patched = []），0.4.45 / 0.10.4 已是 crates.io 最新版。
-    # chrono 还是 kovi、sqlx-core/sqlx-postgres 0.8.6（DateTime 绑定）、croner 的传递依赖，
-    # 不换掉 sqlx 就清不掉；我们自己的代码只用它记时间。上游迁到 jiff/time 时再复查。
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (informational, all versions affected; 0.4.45 is the latest published). Transitive dependency of sqlx-core/sqlx-postgres 0.8.6, kovi 0.12.7 and croner. Revisit when those upstreams migrate to jiff/time." },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained (informational, all versions affected; 0.10.4 is the latest published) and only provides IANA tables for chrono. Revisit together with RUSTSEC-2026-0543." },
+    # 仅限维护状态。scripts/ci-check-advisories.py 先核对锁文件、引入链和未过滤的公告。
+    { id = "RUSTSEC-2026-0543", reason = "Existing unmaintained chrono 0.4.45 via kovi and the runtime. Reassess on version or advisory change." },
+    { id = "RUSTSEC-2025-0057", reason = "Only crates.io fxhash 0.2.1 via tokenizers / tk-encode / ptr_hash. The CI guard pins provenance and rejects any other warning or vulnerability." },
 ]
 
 [licenses]

@@ -51,6 +51,7 @@ window="${2:-24 hours}"
 # 标签 2 行（正 2 / 负 0）。改坏了这里就红。
 if [ "${1:-}" = "--self-test" ]; then
   self_db="${KOVI_SELFTEST_DB:-kovi_citation_selftest_$$}"
+  [[ "$self_db" =~ ^[a-z_][a-z_0-9]{0,62}$ ]] || { echo "无效的自检库名" >&2; exit 2; }
   # **一切都走 `DATABASE_URL`，并且用 SQL 建库而不是 `createdb`**。
   #
   # 为什么：第一版用 `createdb`（不带参数），CI 上它连的是 **Unix socket**
@@ -60,9 +61,13 @@ if [ "${1:-}" = "--self-test" ]; then
   # 本机给了开发库），拿它当管理连接最稳。
   admin_url="${DATABASE_URL:-postgresql://$(whoami)@127.0.0.1:5432/postgres}"
   self_url="${admin_url%/*}/$self_db"
-  psql "$admin_url" -q -c "CREATE DATABASE $self_db" \
-    || { echo "自检需要能建库的连接（当前：${admin_url}）" >&2; exit 2; }
-  trap 'psql "${admin_url}" -q -c "DROP DATABASE IF EXISTS ${self_db}" >/dev/null 2>&1' EXIT
+  psql -X "$admin_url" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE $self_db" \
+    || { echo "自检需要能建库的连接和空闲库名" >&2; exit 2; }
+  if [ "${KOVI_KEEP_SELFTEST_DB:-0}" = 1 ]; then
+    echo "[ci] 保留本次自检库 $self_db"
+  else
+    trap 'psql -X "$admin_url" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE $self_db" >/dev/null || exit 1' EXIT
+  fi
   psql "$self_url" -q -v ON_ERROR_STOP=1 <<'FIXTURE'
 create table yunxi_wire_audits (occurred_at timestamptz, event_id uuid, memory_ids uuid[]);
 create table yunxi_dialogue_samples (turn_id text, reply text, occurred_at timestamptz);

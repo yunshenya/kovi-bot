@@ -6,7 +6,4 @@
 #
 # 格式：`用例全名<TAB>理由`。# 开头与空行跳过（本文件本身只有注释与下面的条目）。
 #
-# 只收 `-p model --lib` 这个 target 里的用例：那是真库门禁逐条按名字跑的那个 target。
-# 仓里另有 3 条 #[ignore] 在别的 target（yunxi-core 的两条大权重用例、boundary_integration
-# 的那条 Redis 用例，后者**已经在 CI 里**），范围说明见脚本的文档。
-host::browser::tests::renders_script_generated_text_over_proxy	要真实 Chrome/Chromium 走完"代理→渲染→--dump-dom"整条链路；CI runner 的 Chrome 版本、沙箱与网络由镜像决定，接进门禁等于让环境替每次改动投票。本机手动跑（命令见用例注释），代理拒绝与正文抽取另有单测在 CI 里跑。
+# 范围为全工作区的全部目标。当前没有需要跳过的用例。

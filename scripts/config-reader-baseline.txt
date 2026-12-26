@@ -1,20 +1,5 @@
-# 零读者的配置字段（`scripts/ci-check-config-readers.py` 的基线）。
-# 不接受新增无消费者配置键；已有兼容字段必须写明保留理由。
-# 删除字段或接入消费者后，必须同步收紧本基线。
-# 2026-11-21：以下 traffic 旧字段仅供已部署 TOML 的 serde 往返与后台保存兼容；
-# Surf 不读取它们。本轮删除了无消费者访问器和退役校验，没有新增配置字段。
-cooldown_secs (plugins/model/src/config/traffic.rs)
-global_limit (plugins/model/src/config/traffic.rs)
-max_input_chars (plugins/model/src/config/traffic.rs)
-max_pending_turns (plugins/model/src/config/traffic.rs)
-per_user_limit (plugins/model/src/config/traffic.rs)
-turn_deadline_secs (plugins/model/src/config/traffic.rs)
-turn_reclaim_secs (plugins/model/src/config/traffic.rs)
-turn_stall_secs (plugins/model/src/config/traffic.rs)
-window_drain_sweep_secs (plugins/model/src/config/traffic.rs)
-window_secs (plugins/model/src/config/traffic.rs)
-window_stall_secs (plugins/model/src/config/traffic.rs)
-# 旧 TOML 已有的两个布尔开关。内置推理退出后只由 serde 原样读写，
-# 保留它们以便管理后台仍能保存旧文件，图片限额继续由 Surf 读取。
-startup_self_test (plugins/model/src/config/cognitive_model.rs)
-strong_to_intrinsic (plugins/model/src/config/cognitive_model.rs)
+# d7aa8270 已有的三处配置声明。训练器的协方差系数与旧人设风格字段未被读取。
+# 保留配置兼容性，不宣称它们能影响当前服务。新增字段必须接入生产读者。
+IntactJepaTrainConfig.lambda_cov @ crates/yunxi-runtime/src/continuous/jepa.rs
+OpenActionTrainConfig.lambda_cov @ crates/yunxi-runtime/src/continuous/open_action_jepa.rs
+PersonaConfig.style_rules @ apps/yunxi-agent/src/jarvis/persona.rs

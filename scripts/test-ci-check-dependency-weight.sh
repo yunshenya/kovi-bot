@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 checker = Path(sys.argv[1])
-packages = ("yunxi-core", "yunxi-cli", "kovi-bot")
+packages = ("yunxi-contracts", "yunxi-runtime", "yunxi-agent", "model", "kovi-bot")
 
 with tempfile.TemporaryDirectory(prefix="dependency-weight-test-") as directory:
     fixture = Path(directory)
@@ -26,7 +26,7 @@ if len(args) != len(expected):
     sys.exit("unexpected cargo arguments: " + repr(args))
 package = args[2]
 expected[2] = package
-if args != expected or package not in ("yunxi-core", "yunxi-cli", "kovi-bot"):
+if args != expected or package not in ("yunxi-contracts", "yunxi-runtime", "yunxi-agent", "model", "kovi-bot"):
     sys.exit("unexpected cargo arguments: " + repr(args))
 fixture = Path(os.environ["KOVI_WEIGHT_FIXTURE"])
 with (fixture / "calls").open("a") as calls:
@@ -45,7 +45,9 @@ sys.exit(int((fixture / (package + ".status")).read_text()))
         global passed
         for current in packages:
             tree = f"{current} v0.1.0\nserde v1.0.0\n"
-            if current == "kovi-bot":
+            if current in ("yunxi-agent", "yunxi-runtime"):
+                tree += "tokenizers v1.0.0\n"
+            if current == "yunxi-agent":
                 tree += "image v0.25.0\n"
             if current == package:
                 if dependency:
@@ -66,7 +68,7 @@ sys.exit(int((fixture / (package + ".status")).read_text()))
                 raise SystemExit(f"[FAIL] {name}: {reason}\n{output}")
 
         if package is None:
-            require(result.returncode == 0, "合法默认依赖与宿主 image 应通过")
+            require(result.returncode == 0, "合法默认依赖与大脑 image 应通过")
             expected_calls = list(packages)
             for current in packages:
                 require(f"[OK] {current}" in output, f"未确认 {current} 的检查结果")
@@ -85,11 +87,12 @@ sys.exit(int((fixture / (package + ".status")).read_text()))
         passed += 1
         print(f"[OK] {name}")
 
-    run_case("轻量依赖通过，QQ 宿主允许 image")
+    run_case("桥接轻量，大脑允许 image 与 tokenizers")
     for package in packages:
-        for dependency in ("candle-core", "tokenizers"):
-            run_case(f"{package} 拒绝 {dependency}", package, dependency)
-        if package != "kovi-bot":
+        run_case(f"{package} 拒绝 candle-core", package, "candle-core")
+        if package not in ("yunxi-runtime", "yunxi-agent"):
+            run_case(f"{package} 拒绝 tokenizers", package, "tokenizers")
+        if package != "yunxi-agent":
             run_case(f"{package} 拒绝 image", package, "image")
         run_case(f"{package} 读取失败即拒绝（即使有部分输出）", package, status=42)
         run_case(f"{package} 空依赖树即拒绝", package, empty=True)

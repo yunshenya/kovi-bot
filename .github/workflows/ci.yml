@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   rust:
@@ -23,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     # Every trigger, including a push to main: formatting, light static checks,
     # Clippy, and workspace unit tests.
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,7 +37,9 @@ jobs:
         run: ruby scripts/check-workflow.rb
 
       - name: Verify the workflow gate itself
-        run: ./scripts/test-check-workflow.sh
+        run: |
+          ./scripts/test-check-workflow.sh
+          python3 -B scripts/test-ci-gates.py
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
@@ -70,14 +73,15 @@ jobs:
         shell: bash
         run: |
           # Standalone Yunxi packages must stay free of platform and database dependencies.
-          for package in yunxi-core yunxi-cli yunxi-agent yunxi-contracts yunxi-runtime yunxi-lab; do
+          set -eo pipefail
+          for package in yunxi-agent yunxi-contracts yunxi-runtime; do
             forbidden="$({
               cargo tree -p "$package" --locked --edges normal --prefix none --format '{p}' |
                 awk -v package="$package" '{
                   name = tolower($1)
                   if (name ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/ ||
-                      (package == "yunxi-runtime" && name == "yunxi-lab") ||
-                      (package == "yunxi-lab" && name == "yunxi-runtime")) print
+                      (package == "yunxi-contracts" && name ~ /^yunxi-(agent|runtime)$/) ||
+                      (package == "yunxi-runtime" && name == "yunxi-agent")) print
                 }'
             })"
             if [[ -n "$forbidden" ]]; then
@@ -103,8 +107,14 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
-      - name: Check synthetic Yunxi experiments and training records
-        run: python3 -B scripts/ci-yunxi-lab.py
+      - name: Test browser room and SSE behavior
+        run: node scripts/test-jarvis-ui.mjs
+
+      - name: Build and check offline experiments and their independent readers
+        run: |
+          cargo build --release --workspace --locked
+          python3 -B scripts/ci-yunxi-lab.py
+          python3 -B scripts/test-bridge.py "${CARGO_TARGET_DIR:-target}/release"
 
       # 抖音续火花 sidecar 的 HTTP 契约测试：不开浏览器、不需要账号，
       # 只依赖标准库。没有这一步，tools/ 下的测试会静默腐烂。
@@ -119,7 +129,7 @@ jobs:
     # Pull requests and manual runs. A push to main skips this job.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Allow time for database contracts, opt-in backends, and a cold release build.
+    # Named regression gates, PostgreSQL citation fixture and cold release build.
     timeout-minutes: 45
     services:
       postgres:
@@ -132,15 +142,6 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U kovi_test -d kovi_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -157,148 +158,74 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      # 门禁自检：下面这些步骤是**按测试名**跑单个用例的，一旦测试被删/改名而这里没
-      # 跟着改，那个 job 就会报"一条测试都没跑"（2026-09-16 真发生过，而且人工核对
-      # 用的正则漏掉了列表块的最后一行）。所以先花几秒把全部门禁名向 cargo 核对一遍
-      # ——`cargo test -- --list` 是编译器自己产出的权威列表，不靠正则猜。
       - name: Verify CI gate test names exist
         run: ./scripts/ci-check-gate-names.sh
 
-      # Plugin mount used to panic here: Kovi's logger is already installed, and
-      # `tracing_subscriber::...init()` also takes the `log` logger slot.
-      # `cargo test --workspace` runs this binary, but a named gate is what
-      # keeps the coverage from disappearing if the test is renamed.
-      - name: Run plugin tracing init regression test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh plugin_tracing_init_survives_an_existing_log_logger
-          cargo test -p model --test tracing_init --locked
-          plugin_tracing_init_survives_an_existing_log_logger -- --exact
-
-      # SSRF 边界（`image_security`）在这一层没有第二条网：放行私网 / 本机 / 十进制 IP /
-      # 带凭据的 URL 都只由这一条用例盯。所以它必须按名字跑，且必须由
-      # `ci-assert-tests-ran.sh` 断言"真的跑了"——`cargo test <名字>` 在名字失效时
-      # 跑 0 个测试、以退出码 0 结束，那种绿等于覆盖没了（AGENTS.md §1.0.1）。
-      - name: Run SSRF boundary tests
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh image_security::tests::rejects_non_public_or_ambiguous_image_urls
-          cargo test -p model --lib --locked
-          image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
-
-      - name: Run deterministic concurrency tests
-        run: cargo test -p model --features integration-tests --test boundary_integration --locked
-
-      # 表情包素材库的端到端：真配置 + 真目录 + 真字节，钉住"她到底会发出去哪几个
-      # 字节"（image 段 + `base64://`）。同样需要改进程级配置，所以也单独跑一次。
-      - name: Run sticker admin API test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh admin::sticker_api::tests::sticker_api_round_trips_over_http
-          cargo test -p model --lib --locked
-          admin::sticker_api::tests::sticker_api_round_trips_over_http
-          -- --ignored --exact
-
-      - name: Run black-box Redis readiness test
-        env:
-          REDIS_URL: redis://127.0.0.1:6379/15
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh redis_health_is_ready_through_the_black_box_api
-          cargo test -p model --features integration-tests --test boundary_integration --locked
-          redis_health_is_ready_through_the_black_box_api -- --ignored --exact
-
-      # 发布闸门的三值语义：`inconclusive`（安静期，门禁诚实地说"窗口里没有可判的
-      # 东西"）不是失败。混成"非 pass"时，闸门会长期红着，还谎报"有失败判定"。
-      # 这条用例必须用真库、按名字跑：`cargo test <名字>` 在名字失效时跑 0 条、
-      # 以退出码 0 结束，那种绿等于覆盖没了。
-      - name: Run release gate integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures
-          cargo test -p model --lib --locked
-          yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures -- --ignored --exact
-
-      - name: Verify concurrent group ingest during stalled OneBot queries
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh surf_entry::tests::stalled_member_query_allows_other_groups_and_rejects_stale_turns
-          cargo test -p model --lib --locked
-          surf_entry::tests::stalled_member_query_allows_other_groups_and_rejects_stale_turns -- --ignored --exact
-
-      - name: Recover plans and spark state on session startup
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh surf_entry::tests::startup_recovers_spark_and_pending_plan_work_once
-          cargo test -p model --lib --locked
-          surf_entry::tests::startup_recovers_spark_and_pending_plan_work_once -- --ignored --exact
-
-      - name: Run asset identity and activation integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::asset_store::tests::asset_identity_and_activation_are_atomic
-          cargo test -p model --lib --locked
-          yunxi::asset_store::tests::asset_identity_and_activation_are_atomic -- --ignored --exact
-
-      # 记忆引用对拍的自检（夹具）。这条路径在真机上要等"有注入键 + 有语料回复"的轮次
-      # 攒够才跑得到，而"写好了但没跑过"已经害过两次（§9.130/§9.131 那两个 bug 就是这么藏的）。
-      #
-      # 它自己建一个一次性库（`kovi_citation_selftest_$$`）再删掉。CI 的 postgres service
-      # 用 `POSTGRES_USER: kovi_test`，按 postgres 官方镜像的既定行为那个角色是超级用户
-      # （能建库）——**这一条就用 CI 自己来验**：建不了库这一步会红，而红得越早越好。
-      - name: Run memory citation self-test (fixture)
-        # **必须显式给 DATABASE_URL**：其他步骤都有这一段，而自检要**建一个一次性库**，
-        # 拿的就是这个连接（第一版漏了它 ⇒ 回落到 `postgresql://runner@…/postgres`
-        # ⇒ `connection to server … failed`，2026-09-23 那次 CI 红就是这个）。
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        # `bash -x` + `2>&1`：**让 CI 自己说它死在哪一行**。
-        # 前三次红的日志里只有 `exit code 2`、没有脚本的任何输出（0.5 秒就退出），
-        # 而本地同样命令有提示语——猜不如让它把 trace 打出来。
-        #
-        # **`set -o pipefail` 不能省**：第一版是 `bash -x … | tail -40`，而管道取的是
-        # **tail** 的退出码 ⇒ 脚本失败这一步照样"通过"（那次 CI 是绿的，而 trace 里
-        # 明明白白写着 `out='没有目标主机…'`）。**绿在错误的原因上比红更坏**。
-        run: |
-          set -o pipefail
-          bash -x ./scripts/verify-memory-citation.sh --self-test 2>&1 | tail -40
-
-      # surf（P3）：surf_* 迁移与 Postgres 存储契约都对真库跑；SURF_REQUIRE_DB=1 让
-      # "没有库就跳过"在 CI 里变成失败，而不是静默变绿。
-      - name: Run surf Postgres store tests
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: ./scripts/ci-surf-postgres.sh
-
-      # **每条 `#[ignore]` 必须有门禁，或者有写下来的理由**（2026-09-26）。
-      #
-      # 数了一遍才发现：`-p model --lib` 有 103 条 `#[ignore]`，CI 只点名了 75 条，
-      # **28 条从来没跑过**——里面有整组擦除用例、gag 账本、幂等初始化、执行层与心智
-      # 存储的契约。`cargo test --workspace` 不会跑 `#[ignore]`，所以"写了测试"与
-      # "有了门禁"是两件事，而后者只能靠 CI 按名字点（AGENTS §1.0 记的两次事故是
-      # 同一个形状：没有门禁的测试等于没有测试）。
-      #
-      # 判据两边都从现成的东西抽，不手写：名单从 `cargo test -- --ignored --list` 抽，
-      # "登记过"从本 workflow 抽（`ci-db-gate-names.py --coverage`）。剩下的必须出现在
-      # `scripts/ignored-test-exemptions.txt` 里且理由非空；清单里**已经不再是被忽略
-      # 用例**的条目同样报错——清单自己也会腐坏。
       - name: Verify every ignored test is wired or exempt
         run: python3 scripts/ci-check-ignored-tests.py
 
-      - name: Run Redis cross-runtime reconnect test
+      - name: Run named boundary and recovery tests
+        shell: bash
+        run: |
+          set -eo pipefail
+          ./scripts/ci-assert-tests-ran.sh jarvis::tools::tests::ssrf_guard_blocks_private_and_metadata_urls \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::tools::tests::ssrf_guard_blocks_private_and_metadata_urls -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::onebot_image::tests::only_https_qq_cdn_without_credentials_or_custom_ports \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::onebot_image::tests::only_https_qq_cdn_without_credentials_or_custom_ports -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::ingress::synchronous_settlement_keeps_other_deadlines_and_room_cursor \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::ingress::synchronous_settlement_keeps_other_deadlines_and_room_cursor -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::acknowledged_cancel_survives_restart_without_cancelling_other_rooms \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::acknowledged_cancel_survives_restart_without_cancelling_other_rooms -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::batch_owns_inputs_replies_and_memory \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::batch_owns_inputs_replies_and_memory -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::repeated_caption_attaches_media_to_its_own_event_once \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::repeated_caption_attaches_media_to_its_own_event_once -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::ingress::retransmission_cannot_cancel_the_only_reply \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::ingress::retransmission_cannot_cancel_the_only_reply -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::ingress::ordered_preprocessing_does_not_block_other_rooms_or_resurrect_cancelled_input \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::ingress::ordered_preprocessing_does_not_block_other_rooms_or_resurrect_cancelled_input -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::erasure::interrupted_room_erasure_finishes_before_serving \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::erasure::interrupted_room_erasure_finishes_before_serving -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::delivery::delivery_survives_disconnect_and_unknown_is_never_resent \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::delivery::delivery_survives_disconnect_and_unknown_is_never_resent -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::delivery::reminder_preserves_user_text_and_requires_owner_receipt \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::delivery::reminder_preserves_user_text_and_requires_owner_receipt -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::stores::approval_writes_the_validated_operation_exactly_once \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::stores::approval_writes_the_validated_operation_exactly_once -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::learning::sleep_candidates_survive_restart_without_altering_serving_models \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::learning::sleep_candidates_survive_restart_without_altering_serving_models -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::learning::http_attempts_and_executed_tools_are_measurements_not_policy_probabilities \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::learning::http_attempts_and_executed_tools_are_measurements_not_policy_probabilities -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::delivery::bridge_challenge_needs_current_pair_and_live_subscriber \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::delivery::bridge_challenge_needs_current_pair_and_live_subscriber -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis_bridge::delivery::tests::complete_utf8_lines_survive_every_chunk_boundary \
+            cargo test -p model --lib --locked jarvis_bridge::delivery::tests::complete_utf8_lines_survive_every_chunk_boundary -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis_bridge::delivery::tests::requires_consistent_platform_evidence \
+            cargo test -p model --lib --locked jarvis_bridge::delivery::tests::requires_consistent_platform_evidence -- --exact
+          ./scripts/ci-assert-tests-ran.sh health::tests::qq_readiness_needs_fresh_platform_and_returned_sse_probe \
+            cargo test -p model --lib --locked health::tests::qq_readiness_needs_fresh_platform_and_returned_sse_probe -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::habit_net::tests::holdout_never_changes_temperature_weights_or_active_policy \
+            cargo test -p yunxi-runtime --lib --locked continuous::habit_net::tests::holdout_never_changes_temperature_weights_or_active_policy -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::jepa::tests::reject_mixed_domains_bad_shapes_and_host_policy_installation \
+            cargo test -p yunxi-runtime --lib --locked continuous::jepa::tests::reject_mixed_domains_bad_shapes_and_host_policy_installation -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::replay_suite::tests::audit_disagreement_changes_only_diagnostics_even_across_subsequent_turns \
+            cargo test -p yunxi-runtime --lib --locked continuous::replay_suite::tests::audit_disagreement_changes_only_diagnostics_even_across_subsequent_turns -- --exact
+
+      - name: Run memory citation self-test (fixture)
         env:
-          REDIS_URL: redis://127.0.0.1:6379/15
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh redis_store::tests::redis_health_reconnects_across_tokio_runtimes
-          cargo test -p model --lib --locked
-          redis_store::tests::redis_health_reconnects_across_tokio_runtimes -- --ignored --exact
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: bash ./scripts/verify-memory-citation.sh --self-test
+
+      - name: Build both release binaries
+        run: cargo build --workspace --release --locked
 
       - name: Verify generated build output is bounded
+        shell: bash
         run: |
-          test "$(du -sm target | awk '{print $1}')" -lt 16384
-
-      - name: Build release binary
-        run: cargo build --release --locked
+          set -eo pipefail
+          size="$(du -sm "${CARGO_TARGET_DIR:-target}" | awk '{print $1}')"
+          test "$size" -gt 0
+          test "$size" -lt 16384
 
   supply-chain:
     name: Dependencies and secrets
@@ -328,15 +255,8 @@ jobs:
       - name: Scan tracked files for secrets
         run: ripsecrets --strict-ignore .
 
-      - name: Check advisories
-        # Ignores match deny.toml.
-        # chrono/chrono-tz: unmaintained-only advisories covering every version (latest
-        # published is 0.4.45 / 0.10.4), and chrono is a transitive dependency of sqlx,
-        # kovi and croner, so no in-repo upgrade can clear them (RUSTSEC-2026-0543/0555).
-        run: >-
-          cargo audit --deny warnings
-          --ignore RUSTSEC-2026-0543
-          --ignore RUSTSEC-2026-0555
+      - name: Check advisories and exact exceptions
+        run: python3 -B scripts/ci-check-advisories.py
 
       - name: Check licenses, sources, and dependency policy
-        run: cargo deny --all-features check
+        run: cargo deny --workspace --all-features check

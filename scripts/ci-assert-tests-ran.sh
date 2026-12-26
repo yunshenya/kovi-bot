@@ -16,9 +16,9 @@
 #   scripts/ci-assert-tests-ran.sh <测试名> <要执行的命令...>
 # 例：
 #   scripts/ci-assert-tests-ran.sh \
-#     image_security::tests::rejects_non_public_or_ambiguous_image_urls \
-#     cargo test -p model --lib --locked \
-#     image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
+#     jarvis::onebot_image::tests::only_https_qq_cdn_without_credentials_or_custom_ports \
+#     cargo test -p yunxi-agent --bin yunxi-agent --locked \
+#     jarvis::onebot_image::tests::only_https_qq_cdn_without_credentials_or_custom_ports -- --exact
 set -uo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -70,6 +70,6 @@ if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' <<<"$output"; then
     fail "一条测试都没跑：名字过期或过滤词打错了，这个门禁等于没有。"
 fi
 
-if ! grep -qF "test $name ... ok" <<<"$output"; then
+if ! grep -qxF "test $name ... ok" <<<"$output"; then
     fail "跑过的测试里没有 ${name}（可能被改名，或过滤词匹配到了别的测试）。"
 fi
