@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -193,6 +194,52 @@ class DeployRetry(unittest.TestCase):
         self.assertEqual(other.read_text(), "other")
         self.assertEqual(self.current.resolve(), self.previous)
         self.assertFalse((self.app / "restarts").exists())
+
+    def test_unit_install_keeps_standard_input_for_terminal(self):
+        # 仅读取脚本的安装分支。隔离传输和提权，不执行任何服务或安装命令。
+        source = Path(__file__).with_name("deploy-local.sh").read_text()
+        part = source.split('if [ "$install_service_flag" = 1 ]; then\n', 1)[1].split("\nelse\n", 1)[0]
+        stub = r"""
+set -euo pipefail
+ssh_opts=(-o BatchMode=yes)
+host=ubuntu@stub.invalid
+port=22
+step() { :; }
+die() { echo "$1" >&2; exit 1; }
+scp() { printf '%s\n' "$@" > sent; }
+ssh() {
+  case "${!#}" in
+    mktemp*) printf '%s\n' "$REMOTE_DIR" ;;
+    sudo*)
+      [[ "$1" == -t ]] || exit 86
+      read -r line
+      [[ "$line" == local-terminal ]] || exit 87
+      printf '%s' "${!#}" > command ;;
+    cd*) : ;;
+    *) exit 88 ;;
+  esac
+}
+"""
+        directory = "/tmp/kovi-bot-deploy.0123456789ab"
+
+        def capture(path):
+            return subprocess.run(["bash", "-c", stub + part], cwd=self.app, text=True,
+                                  input="local-terminal\n", capture_output=True, timeout=10,
+                                  env={"PATH": os.environ["PATH"], "REMOTE_DIR": path})
+
+        self.assertNotEqual(capture("/unexpected").returncode, 0)
+        self.assertFalse((self.app / "sent").exists())
+        result = capture(directory)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.app / "sent").read_text().splitlines()[-4:], [
+            ".github/deploy/kovi-bot.service", "deploy/yunxi-jarvis.service",
+            ".github/deploy/kovi-bot.sudoers", "ubuntu@stub.invalid:" + directory + "/"])
+        args = shlex.split((self.app / "command").read_text())
+        self.assertEqual(args[:3], ["sudo", "bash", "-c"])
+        self.assertEqual(args[4:], ["install-units", directory])
+        subprocess.run(["bash", "-n", "-c", args[3]], check=True)
+        self.assertIn('visudo -cf "$src/kovi-bot.sudoers"', args[3])
+        self.assertIn("systemctl enable yunxi-jarvis.service kovi-bot.service", args[3])
 
     def test_no_build_repackages_locally_and_cleans_failed_upload(self):
         # 只复制脚本，隔离仓库的 server-login、二进制和打包目录。所有联网命令均为桩。

@@ -362,23 +362,29 @@ fi
 # ---------------------------------------------------------------- 可选：同步服务文件
 if [ "$install_service_flag" = 1 ]; then
   step "同步 systemd 单元与 sudo 规则（需要 sudo 密码）"
-  remote_tmp="/tmp/kovi-bot-deploy-$revision.$attempt"
-  ssh "${ssh_opts[@]}" -p "$port" "$host" "install -d -m 700 '$remote_tmp'"
+  remote_tmp="$(ssh -n "${ssh_opts[@]}" -p "$port" "$host" 'mktemp -d /tmp/kovi-bot-deploy.XXXXXXXXXXXX')"
+  [[ "$remote_tmp" =~ ^/tmp/kovi-bot-deploy\.[a-zA-Z0-9]{12}$ ]] || die "远端临时目录异常"
   scp "${ssh_opts[@]}" -P "$port" \
     .github/deploy/kovi-bot.service deploy/yunxi-jarvis.service .github/deploy/kovi-bot.sudoers \
     "$host:$remote_tmp/"
-  # sudo 需要终端输入密码，这里保留 -t 交互。
-  ssh -t "${ssh_opts[@]}" -p "$port" "$host" "sudo bash -s" <<REMOTE
+  # 将安装脚本作为单个命令参数传递。ssh -t 的标准输入必须留给交互式 sudo。
+  install_command="$(cat <<'INSTALL_UNITS'
 set -euo pipefail
-visudo -cf "$remote_tmp/kovi-bot.sudoers"
-install -o root -g root -m 0644 "$remote_tmp/kovi-bot.service" /etc/systemd/system/kovi-bot.service
-install -o root -g root -m 0644 "$remote_tmp/yunxi-jarvis.service" /etc/systemd/system/yunxi-jarvis.service
-install -o root -g root -m 0440 "$remote_tmp/kovi-bot.sudoers" /etc/sudoers.d/kovi-bot-deploy
+src="$1"
+visudo -cf "$src/kovi-bot.sudoers"
+install -o root -g root -m 0644 "$src/kovi-bot.service" /etc/systemd/system/kovi-bot.service
+install -o root -g root -m 0644 "$src/yunxi-jarvis.service" /etc/systemd/system/yunxi-jarvis.service
+install -o root -g root -m 0440 "$src/kovi-bot.sudoers" /etc/sudoers.d/kovi-bot-deploy
 visudo -cf /etc/sudoers.d/kovi-bot-deploy
 systemctl daemon-reload
 systemctl enable yunxi-jarvis.service kovi-bot.service
-rm -rf -- "$remote_tmp"
-REMOTE
+INSTALL_UNITS
+)"
+  [[ "$install_command" != *"'"* ]] || die "安装脚本含不可直接引用的单引号"
+  ssh -t "${ssh_opts[@]}" -p "$port" "$host" \
+    "sudo bash -c '$install_command' install-units '$remote_tmp'"
+  ssh -n "${ssh_opts[@]}" -p "$port" "$host" \
+    "cd '$remote_tmp' && rm -f kovi-bot.service yunxi-jarvis.service kovi-bot.sudoers && rmdir '$remote_tmp'"
 else
   # 单元文件漂移只提示，不擅自改；需要时用 --install-service。文件是 0644，普通用户可读。
   remote_unit="$(ssh "${ssh_opts[@]}" -p "$port" "$host" \
