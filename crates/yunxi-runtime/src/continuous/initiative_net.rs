@@ -802,8 +802,12 @@ impl NeuralSpontaneousInitiativeNet {
         d_c_spark.copy_from_slice(&d_hawkes_in[ATTN_D_MODEL..(2 * ATTN_D_MODEL)]);
 
         // Stage 2 Backward: DMN Cross-Attention
-        let d_concat_v =
-            mat_vec_16_backward(&self.dmn_w_o, &cache.concat_v, &d_c_spark, &mut grads.dmn_w_o);
+        let d_concat_v = mat_vec_16_backward(
+            &self.dmn_w_o,
+            &cache.concat_v,
+            &d_c_spark,
+            &mut grads.dmn_w_o,
+        );
 
         let mut d_q_proj = [0.0_f64; ATTN_D_MODEL];
         let mut d_k_proj = vec![[0.0_f64; ATTN_D_MODEL]; total_slots];
@@ -862,8 +866,12 @@ impl NeuralSpontaneousInitiativeNet {
         }
 
         for j in 0..total_slots {
-            let d_slot_k =
-                mat_vec_16_backward(&self.dmn_w_k, &cache.slots[j], &d_k_proj[j], &mut grads.dmn_w_k);
+            let d_slot_k = mat_vec_16_backward(
+                &self.dmn_w_k,
+                &cache.slots[j],
+                &d_k_proj[j],
+                &mut grads.dmn_w_k,
+            );
             if j == 0 {
                 for d in 0..ATTN_D_MODEL {
                     grads.null_key[d] += d_slot_k[d];
@@ -879,8 +887,11 @@ impl NeuralSpontaneousInitiativeNet {
         }
 
         // Stage 1 Backward: Rhythm TransformerEncoderBlock (all 2,176 params)
-        self.rhythm_encoder
-            .backward_from_pooled_grad(&cache.rhythm_cache, &d_q_rhythm, &mut grads.rhythm);
+        self.rhythm_encoder.backward_from_pooled_grad(
+            &cache.rhythm_cache,
+            &d_q_rhythm,
+            &mut grads.rhythm,
+        );
 
         (loss, grads)
     }
@@ -910,12 +921,7 @@ impl NeuralSpontaneousInitiativeNet {
         self.hawkes_b2 -= lr * grads.hawkes_b2.clamp(-4.0, 4.0);
     }
 
-    pub fn train_epoch(
-        &mut self,
-        samples: &[InitiativeTrainingSample],
-        lr: f64,
-        wd: f64,
-    ) -> f64 {
+    pub fn train_epoch(&mut self, samples: &[InitiativeTrainingSample], lr: f64, wd: f64) -> f64 {
         if samples.is_empty() {
             return 0.0;
         }
@@ -990,11 +996,7 @@ impl NeuralSpontaneousInitiativeNet {
     }
 
     /// 记录一次外部互动事件（消息、动态、或芸汐发声），自动维护每个人的连续时间线。
-    pub fn record_event(
-        &mut self,
-        room_id: &str,
-        event: InitiativeTimelineEvent,
-    ) {
+    pub fn record_event(&mut self, room_id: &str, event: InitiativeTimelineEvent) {
         let entry = self.rooms.entry(room_id.to_string()).or_default();
         match event.kind {
             InitiativeEventKind::UserMessage => {
@@ -1141,11 +1143,12 @@ impl NeuralSpontaneousInitiativeNet {
         let should_initiate = spark_beats_null
             && !jepa_veto
             && cache.open_prob >= 0.42
-            && sample_u.clamp(0.0, 0.9999) < window_trigger_prob.max(if bypass_silence_gap {
-                cache.open_prob
-            } else {
-                0.0
-            });
+            && sample_u.clamp(0.0, 0.9999)
+                < window_trigger_prob.max(if bypass_silence_gap {
+                    cache.open_prob
+                } else {
+                    0.0
+                });
 
         let rationale = if jepa_veto {
             format!(
@@ -1239,7 +1242,9 @@ impl NeuralSpontaneousInitiativeNet {
         room_state.unanswered_outreach_streak =
             room_state.unanswered_outreach_streak.saturating_add(1);
         let cutoff = now_ms.saturating_sub(86_400_000);
-        room_state.outreach_timestamps_24h.retain(|&ts| ts >= cutoff);
+        room_state
+            .outreach_timestamps_24h
+            .retain(|&ts| ts >= cutoff);
         room_state.outreach_timestamps_24h.push(now_ms);
 
         let (spark_tag, spark_text) = sparks
@@ -1469,8 +1474,10 @@ pub fn bootstrap_initiative_dataset() -> Vec<InitiativeTrainingSample> {
         ),
     ];
 
-    for (idx, &(strong_txt, weak_txt, hours_gap, energy, valence, curiosity, unfinished, is_post)) in
-        positive_cases.iter().enumerate()
+    for (
+        idx,
+        &(strong_txt, weak_txt, hours_gap, energy, valence, curiosity, unfinished, is_post),
+    ) in positive_cases.iter().enumerate()
     {
         let now_ms = day_base_ms + (idx as i64) * 3_600_000;
         let timeline = vec![
@@ -1527,8 +1534,9 @@ pub fn bootstrap_initiative_dataset() -> Vec<InitiativeTrainingSample> {
             };
             let (k0, b0) = encode_spark_candidate(&c0);
             let (k1, b1) = encode_spark_candidate(&c1);
-            let (ctx16, aff8) =
-                encode_self_initiative_state(now_ms, energy, valence, 0.52, curiosity, hours_gap, 0);
+            let (ctx16, aff8) = encode_self_initiative_state(
+                now_ms, energy, valence, 0.52, curiosity, hours_gap, 0,
+            );
             out.push(InitiativeTrainingSample {
                 timeline_tokens: encode_timeline_tokens(&timeline, now_ms),
                 self_ctx_16: ctx16,
@@ -1761,16 +1769,76 @@ mod tests {
             );
         };
 
-        check_scalar(&mut net, |n| n.null_bias, |n, v| n.null_bias = v, grads.null_bias, "null_bias");
-        check_scalar(&mut net, |n| n.hawkes_b2, |n, v| n.hawkes_b2 = v, grads.hawkes_b2, "hawkes_b2");
-        check_scalar(&mut net, |n| n.null_key[3], |n, v| n.null_key[3] = v, grads.null_key[3], "null_key[3]");
-        check_scalar(&mut net, |n| n.head_gate[1], |n, v| n.head_gate[1] = v, grads.head_gate[1], "head_gate[1]");
-        check_scalar(&mut net, |n| n.dmn_w_q[19], |n, v| n.dmn_w_q[19] = v, grads.dmn_w_q[19], "dmn_w_q[19]");
-        check_scalar(&mut net, |n| n.dmn_w_k[42], |n, v| n.dmn_w_k[42] = v, grads.dmn_w_k[42], "dmn_w_k[42]");
-        check_scalar(&mut net, |n| n.dmn_w_v[87], |n, v| n.dmn_w_v[87] = v, grads.dmn_w_v[87], "dmn_w_v[87]");
-        check_scalar(&mut net, |n| n.dmn_w_o[101], |n, v| n.dmn_w_o[101] = v, grads.dmn_w_o[101], "dmn_w_o[101]");
-        check_scalar(&mut net, |n| n.hawkes_w1[25], |n, v| n.hawkes_w1[25] = v, grads.hawkes_w1[25], "hawkes_w1[25]");
-        check_scalar(&mut net, |n| n.hawkes_w2[7], |n, v| n.hawkes_w2[7] = v, grads.hawkes_w2[7], "hawkes_w2[7]");
+        check_scalar(
+            &mut net,
+            |n| n.null_bias,
+            |n, v| n.null_bias = v,
+            grads.null_bias,
+            "null_bias",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.hawkes_b2,
+            |n, v| n.hawkes_b2 = v,
+            grads.hawkes_b2,
+            "hawkes_b2",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.null_key[3],
+            |n, v| n.null_key[3] = v,
+            grads.null_key[3],
+            "null_key[3]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.head_gate[1],
+            |n, v| n.head_gate[1] = v,
+            grads.head_gate[1],
+            "head_gate[1]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.dmn_w_q[19],
+            |n, v| n.dmn_w_q[19] = v,
+            grads.dmn_w_q[19],
+            "dmn_w_q[19]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.dmn_w_k[42],
+            |n, v| n.dmn_w_k[42] = v,
+            grads.dmn_w_k[42],
+            "dmn_w_k[42]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.dmn_w_v[87],
+            |n, v| n.dmn_w_v[87] = v,
+            grads.dmn_w_v[87],
+            "dmn_w_v[87]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.dmn_w_o[101],
+            |n, v| n.dmn_w_o[101] = v,
+            grads.dmn_w_o[101],
+            "dmn_w_o[101]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.hawkes_w1[25],
+            |n, v| n.hawkes_w1[25] = v,
+            grads.hawkes_w1[25],
+            "hawkes_w1[25]",
+        );
+        check_scalar(
+            &mut net,
+            |n| n.hawkes_w2[7],
+            |n, v| n.hawkes_w2[7] = v,
+            grads.hawkes_w2[7],
+            "hawkes_w2[7]",
+        );
         check_scalar(
             &mut net,
             |n| n.rhythm_encoder.w_q[14],
@@ -1884,7 +1952,16 @@ mod tests {
         );
 
         // 发出一次后立即触发 Layer 0 防连发锁，绝不追发第二条
-        net.mark_outreach_sent(room, afternoon_ms, 0.80, 0.35, 0.50, 0.65, &sparks_meaningful, 1);
+        net.mark_outreach_sent(
+            room,
+            afternoon_ms,
+            0.80,
+            0.35,
+            0.50,
+            0.65,
+            &sparks_meaningful,
+            1,
+        );
         let ev_double = net.evaluate_room(
             room,
             afternoon_ms + 3_600_000,

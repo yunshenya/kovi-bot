@@ -344,9 +344,9 @@ impl DopamineCriticNet {
         } else {
             1.0
         };
-        let surprise_bonus =
-            (jepa_surprise.clamp(0.0, 1.0) * noisy_tv_damping + 0.35 * lp).clamp(0.0, 1.0)
-                * if safe_to_explore { 1.0 } else { 0.0 };
+        let surprise_bonus = (jepa_surprise.clamp(0.0, 1.0) * noisy_tv_damping + 0.35 * lp)
+            .clamp(0.0, 1.0)
+            * if safe_to_explore { 1.0 } else { 0.0 };
         let curiosity_drive = (0.55 * cache.curiosity + 0.45 * surprise_bonus)
             * if safe_to_explore { 1.0 } else { 0.15 };
         let should_explore =
@@ -422,8 +422,13 @@ impl DopamineCriticNet {
         // 5-Expectile 分布式多巴胺价值更新（Dabney et al., Nature 2020）
         for (idx, &tau) in EXPECTILE_TAUS.iter().enumerate() {
             let delta = td_target - self.expectile_values[idx];
-            let alpha = if delta >= 0.0 { 0.14 * tau } else { 0.14 * (1.0 - tau) };
-            self.expectile_values[idx] = (self.expectile_values[idx] + alpha * delta).clamp(-1.0, 1.0);
+            let alpha = if delta >= 0.0 {
+                0.14 * tau
+            } else {
+                0.14 * (1.0 - tau)
+            };
+            self.expectile_values[idx] =
+                (self.expectile_values[idx] + alpha * delta).clamp(-1.0, 1.0);
         }
 
         // True Online TD(λ) 资格迹更新（把跨越数轮/数小时的延迟反馈沿着资格迹归因回 w_val）
@@ -433,18 +438,20 @@ impl DopamineCriticNet {
         }
         let deriv_val = 1.0 - c_t.value * c_t.value;
         for (j, trace) in self.eligibility_val.iter_mut().enumerate() {
-            *trace = (self.weights.gamma * lambda * *trace + c_t.h2[j] * deriv_val).clamp(-4.0, 4.0);
+            *trace =
+                (self.weights.gamma * lambda * *trace + c_t.h2[j] * deriv_val).clamp(-4.0, 4.0);
             self.weights.w_val[j] += 0.008 * td_error.clamp(-1.5, 1.5) * *trace;
         }
 
         let lp = (self.surprise_ema_slow - self.surprise_ema_fast).max(0.0);
-        let curiosity_target = if safe_to_explore && (jepa_surprise >= 0.25 || reward > 0.25 || lp > 0.03) {
-            let noisy_tv = self.surprise_ema_fast > 0.85 && lp < 0.01;
-            let base = if noisy_tv { 0.30 } else { 0.45 };
-            (base + 0.50 * (jepa_surprise.clamp(0.0, 1.5) / 1.5) + 0.25 * lp).clamp(0.0, 1.0)
-        } else {
-            0.05
-        };
+        let curiosity_target =
+            if safe_to_explore && (jepa_surprise >= 0.25 || reward > 0.25 || lp > 0.03) {
+                let noisy_tv = self.surprise_ema_fast > 0.85 && lp < 0.01;
+                let base = if noisy_tv { 0.30 } else { 0.45 };
+                (base + 0.50 * (jepa_surprise.clamp(0.0, 1.5) / 1.5) + 0.25 * lp).clamp(0.0, 1.0)
+            } else {
+                0.05
+            };
 
         let exp = DopamineExperience {
             state_20: s_t,
@@ -528,7 +535,8 @@ impl DopamineCriticNet {
         let val_err = c.value - value_target;
         let val_loss = 0.5 * val_err * val_err;
         let cur_p = c.curiosity.clamp(1e-7, 1.0 - 1e-7);
-        let cur_loss = -(curiosity_target * cur_p.ln() + (1.0 - curiosity_target) * (1.0 - cur_p).ln());
+        let cur_loss =
+            -(curiosity_target * cur_p.ln() + (1.0 - curiosity_target) * (1.0 - cur_p).ln());
         let total_loss = val_loss + 0.35 * cur_loss;
 
         let draw_val = val_err * (1.0 - c.value * c.value);
@@ -567,12 +575,7 @@ impl DopamineCriticNet {
     }
 
     /// 批量 TD + Curiosity 训练一步（用于在线步进和后台睡眠重放巩固）。
-    pub fn train_batch(
-        &mut self,
-        batch: &[DopamineExperience],
-        lr: f64,
-        weight_decay: f64,
-    ) -> f64 {
+    pub fn train_batch(&mut self, batch: &[DopamineExperience], lr: f64, weight_decay: f64) -> f64 {
         if batch.is_empty() {
             return 0.0;
         }
@@ -726,7 +729,10 @@ impl Lcg {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         self.0
     }
     fn next_f64(&mut self) -> f64 {

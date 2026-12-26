@@ -22,8 +22,7 @@ pub const WM_GATE_FUSE_IN: usize = ATTN_D_MODEL + WM_GATE_IN_DIM; // 26
 pub const WM_GATE_HIDDEN: usize = 24;
 pub const WM_GATE_OUT_DIM: usize = 4; // [input_gate, retention_clarity, spontaneous_assoc, decay_resistance]
 
-pub const WM_GATE_PARAM_COUNT: usize =
-    (ATTN_D_MODEL * WM_GATE_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 176
+pub const WM_GATE_PARAM_COUNT: usize = (ATTN_D_MODEL * WM_GATE_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 176
     + TRANSFORMER_BLOCK_PARAM_COUNT // set_transformer = 2,176
     + (WM_GATE_HIDDEN * WM_GATE_FUSE_IN + WM_GATE_HIDDEN) // w1, b1 = 648
     + (WM_GATE_OUT_DIM * WM_GATE_HIDDEN + WM_GATE_OUT_DIM); // w2, b2 = 100 -> total 3,100
@@ -270,7 +269,10 @@ impl NeuralWorkingMemoryGateNet {
         (pre, toks)
     }
 
-    pub fn forward_batch_probs(&self, items: &[[f64; WM_GATE_IN_DIM]]) -> Vec<[f64; WM_GATE_OUT_DIM]> {
+    pub fn forward_batch_probs(
+        &self,
+        items: &[[f64; WM_GATE_IN_DIM]],
+    ) -> Vec<[f64; WM_GATE_OUT_DIM]> {
         if items.is_empty() {
             return Vec::new();
         }
@@ -499,12 +501,14 @@ impl NeuralWorkingMemoryGateNet {
 
 pub fn bootstrap_wm_gate_dataset() -> Vec<WmGateTrainSample> {
     let f_recent = build_wm_gate_features(0.86, 0.85, 0.60, 2, 1.5, 0.78, true, 0.2, 0.75, 0.55);
-    let f_emo_old = build_wm_gate_features(0.72, 0.80, 0.92, 3, 240.0, 0.85, true, 0.45, 0.65, 0.60);
+    let f_emo_old =
+        build_wm_gate_features(0.72, 0.80, 0.92, 3, 240.0, 0.85, true, 0.45, 0.65, 0.60);
     let f_fuzzy = build_wm_gate_features(0.62, 0.55, 0.22, 1, 120.0, 0.48, true, 0.55, 0.65, 0.45);
     let f_faded = build_wm_gate_features(0.24, 0.28, 0.08, 0, 336.0, 0.22, true, 0.70, 0.50, 0.35);
     let f_assoc = build_wm_gate_features(0.68, 0.78, 0.75, 2, 72.0, 0.75, true, 0.88, 0.78, 0.62);
     let f_self = build_wm_gate_features(0.75, 0.82, 0.45, 5, 168.0, 0.92, false, 0.20, 0.70, 0.45);
-    let f_night_mid = build_wm_gate_features(0.55, 0.48, 0.25, 0, 96.0, 0.42, true, 0.40, 0.18, 0.25);
+    let f_night_mid =
+        build_wm_gate_features(0.55, 0.48, 0.25, 0, 96.0, 0.42, true, 0.40, 0.18, 0.25);
     let f_noise = build_wm_gate_features(0.15, 0.50, 0.15, 0, 4.0, 0.40, true, 0.85, 0.70, 0.50);
 
     vec![

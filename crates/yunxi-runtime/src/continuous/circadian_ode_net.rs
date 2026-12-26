@@ -32,8 +32,7 @@ pub const HOMEO_TAU_PARAMS: usize = HOMEO_TAU_HIDDEN * HOMEO_IN_DIM
     + HOMEO_TAU_HIDDEN
     + HOMEO_STATE_DIM * HOMEO_TAU_HIDDEN
     + HOMEO_STATE_DIM; // 480 + 20 + 160 + 8 = 668
-pub const HOMEO_READOUT_PARAMS: usize =
-    HOMEO_READOUT_DIM * HOMEO_STATE_DIM + HOMEO_READOUT_DIM; // 32 + 4 = 36
+pub const HOMEO_READOUT_PARAMS: usize = HOMEO_READOUT_DIM * HOMEO_STATE_DIM + HOMEO_READOUT_DIM; // 32 + 4 = 36
 pub const CIRCADIAN_ODE_PARAM_COUNT: usize =
     HOMEO_EQ_PARAMS + HOMEO_TAU_PARAMS + HOMEO_READOUT_PARAMS; // 1,504
 
@@ -57,11 +56,7 @@ fn silu_deriv(x: f64) -> f64 {
 
 #[inline]
 fn softplus(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 fn next_rand_signed(state: &mut u64) -> f64 {
@@ -577,7 +572,11 @@ impl NeuralCircadianHomeostasisNet {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -649,16 +648,36 @@ impl CircadianOdeGrads {
     }
 
     fn add_assign(&mut self, o: &Self) {
-        for (a, b) in self.w_eq1.iter_mut().zip(&o.w_eq1) { *a += *b; }
-        for (a, b) in self.b_eq1.iter_mut().zip(&o.b_eq1) { *a += *b; }
-        for (a, b) in self.w_eq2.iter_mut().zip(&o.w_eq2) { *a += *b; }
-        for (a, b) in self.b_eq2.iter_mut().zip(&o.b_eq2) { *a += *b; }
-        for (a, b) in self.w_tau1.iter_mut().zip(&o.w_tau1) { *a += *b; }
-        for (a, b) in self.b_tau1.iter_mut().zip(&o.b_tau1) { *a += *b; }
-        for (a, b) in self.w_tau2.iter_mut().zip(&o.w_tau2) { *a += *b; }
-        for (a, b) in self.b_tau2.iter_mut().zip(&o.b_tau2) { *a += *b; }
-        for (a, b) in self.w_out.iter_mut().zip(&o.w_out) { *a += *b; }
-        for (a, b) in self.b_out.iter_mut().zip(&o.b_out) { *a += *b; }
+        for (a, b) in self.w_eq1.iter_mut().zip(&o.w_eq1) {
+            *a += *b;
+        }
+        for (a, b) in self.b_eq1.iter_mut().zip(&o.b_eq1) {
+            *a += *b;
+        }
+        for (a, b) in self.w_eq2.iter_mut().zip(&o.w_eq2) {
+            *a += *b;
+        }
+        for (a, b) in self.b_eq2.iter_mut().zip(&o.b_eq2) {
+            *a += *b;
+        }
+        for (a, b) in self.w_tau1.iter_mut().zip(&o.w_tau1) {
+            *a += *b;
+        }
+        for (a, b) in self.b_tau1.iter_mut().zip(&o.b_tau1) {
+            *a += *b;
+        }
+        for (a, b) in self.w_tau2.iter_mut().zip(&o.w_tau2) {
+            *a += *b;
+        }
+        for (a, b) in self.b_tau2.iter_mut().zip(&o.b_tau2) {
+            *a += *b;
+        }
+        for (a, b) in self.w_out.iter_mut().zip(&o.w_out) {
+            *a += *b;
+        }
+        for (a, b) in self.b_out.iter_mut().zip(&o.b_out) {
+            *a += *b;
+        }
     }
 }
 

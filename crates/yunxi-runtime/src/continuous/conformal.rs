@@ -25,8 +25,11 @@ pub const ENSEMBLE_IN_DIM: usize = 16;
 pub const ENSEMBLE_HIDDEN: usize = 12;
 pub const ENSEMBLE_OUT_DIM: usize = 16;
 /// 每个成员 `12*16 + 12 + 16*12 + 16 = 412` 参数，3 个成员共 `1,236` 参数。
-pub const ENSEMBLE_PARAM_COUNT: usize =
-    ENSEMBLE_MEMBERS * (ENSEMBLE_HIDDEN * ENSEMBLE_IN_DIM + ENSEMBLE_HIDDEN + ENSEMBLE_OUT_DIM * ENSEMBLE_HIDDEN + ENSEMBLE_OUT_DIM);
+pub const ENSEMBLE_PARAM_COUNT: usize = ENSEMBLE_MEMBERS
+    * (ENSEMBLE_HIDDEN * ENSEMBLE_IN_DIM
+        + ENSEMBLE_HIDDEN
+        + ENSEMBLE_OUT_DIM * ENSEMBLE_HIDDEN
+        + ENSEMBLE_OUT_DIM);
 
 // ============================================================================
 // 1. 决策概率埋点与 SNIPS / DR 离线策略评估
@@ -200,11 +203,7 @@ impl PropensityLogBuffer {
         let snips_estimate = if w_sum > 1e-9 { snips_num / w_sum } else { 0.0 };
         let dr_mean = dr_vals.iter().sum::<f64>() / n;
         let dr_var = if labeled.len() > 1 {
-            dr_vals
-                .iter()
-                .map(|v| (v - dr_mean).powi(2))
-                .sum::<f64>()
-                / (n - 1.0)
+            dr_vals.iter().map(|v| (v - dr_mean).powi(2)).sum::<f64>() / (n - 1.0)
         } else {
             0.0
         };
@@ -299,8 +298,7 @@ impl AdaptiveConformalCalibrator {
         let mut sorted: Vec<f64> = self.nonconformity_scores.iter().copied().collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
         let n = sorted.len();
-        let level = (((n as f64 + 1.0) * (1.0 - self.current_alpha_t)).ceil() as usize)
-            .clamp(1, n);
+        let level = (((n as f64 + 1.0) * (1.0 - self.current_alpha_t)).ceil() as usize).clamp(1, n);
         sorted[level - 1].clamp(0.05, 0.999)
     }
 
@@ -450,7 +448,10 @@ impl EnsembleHead {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn forward(&self, x: &[f64; ENSEMBLE_IN_DIM]) -> ([f64; ENSEMBLE_HIDDEN], [f64; ENSEMBLE_OUT_DIM]) {
+    fn forward(
+        &self,
+        x: &[f64; ENSEMBLE_IN_DIM],
+    ) -> ([f64; ENSEMBLE_HIDDEN], [f64; ENSEMBLE_OUT_DIM]) {
         let mut h = [0.0_f64; ENSEMBLE_HIDDEN];
         for i in 0..ENSEMBLE_HIDDEN {
             let mut sum = self.b1[i];
@@ -473,7 +474,12 @@ impl EnsembleHead {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn train_step(&mut self, x: &[f64; ENSEMBLE_IN_DIM], target: &[f64; ENSEMBLE_OUT_DIM], lr: f64) -> f64 {
+    fn train_step(
+        &mut self,
+        x: &[f64; ENSEMBLE_IN_DIM],
+        target: &[f64; ENSEMBLE_OUT_DIM],
+        lr: f64,
+    ) -> f64 {
         let (h, y) = self.forward(x);
         let mut loss = 0.0;
         let mut dy = [0.0_f64; ENSEMBLE_OUT_DIM];
@@ -542,7 +548,8 @@ impl EpistemicPredictorEnsemble {
         if self.heads.len() < 2 {
             return (0.0, 1.0);
         }
-        let preds: Vec<[f64; ENSEMBLE_OUT_DIM]> = self.heads.iter().map(|h| h.forward(z_in).1).collect();
+        let preds: Vec<[f64; ENSEMBLE_OUT_DIM]> =
+            self.heads.iter().map(|h| h.forward(z_in).1).collect();
         let m = preds.len() as f64;
         let mut var_sum = 0.0;
         for d in 0..ENSEMBLE_OUT_DIM {
@@ -615,7 +622,10 @@ mod tests {
     fn epistemic_ensemble_separates_seen_noisy_state_from_unseen_ood_state() {
         let mut ens = EpistemicPredictorEnsemble::new(42);
         let seen_z = [0.5_f64; ENSEMBLE_IN_DIM];
-        let ood_z = [-2.5_f64, 2.0, -1.8, 2.2, -2.0, 1.9, -1.5, 2.1, -1.7, 1.6, -2.2, 2.4, -1.9, 1.8, -2.1, 2.3];
+        let ood_z = [
+            -2.5_f64, 2.0, -1.8, 2.2, -2.0, 1.9, -1.5, 2.1, -1.7, 1.6, -2.2, 2.4, -1.9, 1.8, -2.1,
+            2.3,
+        ];
 
         // 在 seen_z 上反复观测带随机正负噪声的目标（高偶然不确定性，但条件均值 = 0.2）
         for step in 0..120 {

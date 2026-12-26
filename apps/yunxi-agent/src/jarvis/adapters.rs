@@ -47,7 +47,8 @@ fn fallback_text_direct_mention(text: &str) -> bool {
     if text.contains("@芸汐") {
         return true;
     }
-    text.contains("芸汐") && !yunxi_runtime::continuous::is_third_party_mention_text(text, &["芸汐"])
+    text.contains("芸汐")
+        && !yunxi_runtime::continuous::is_third_party_mention_text(text, &["芸汐"])
 }
 
 fn json_id_to_string(v: &Value) -> Option<String> {

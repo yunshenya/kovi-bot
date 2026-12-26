@@ -58,77 +58,79 @@ pub use attention_core::{
     TransformerEncoderBlock, continuous_time_encoding, shared_crowd_cross_attention,
     sinusoidal_positional_encoding, sync_global_crowd_cross_attention,
 };
-pub use cerebellar_timing_net::{
-    CEREBELLAR_HIDDEN, CEREBELLAR_IN_DIM, CEREBELLAR_OUT_DIM, CEREBELLAR_PARAM_COUNT,
-    CerebellarTimingSampleOutput, CerebellarTimingTrainSample, NeuralCerebellarTimingNet,
-    bootstrap_cerebellar_timing_dataset, build_cerebellar_timing_features,
-};
 pub use autobiographical_life_net::{
     AUTOBIO_LIFE_PARAM_COUNT, AutobiographicalEpisode, LIFE_ACT_CLASSES, LIFE_IN_DIM,
     LIFE_LATENT_DIM, LifeActivityKind, LifeTrainSample, LifeTransitionResult,
     NeuralAutobiographicalLifeNet, bootstrap_life_dataset, build_life_features,
 };
-pub use mood_inertia_acc_net::{
-    ACC_IN_DIM, ACC_OUT_DIM, AccConflictReadout, AccTrainSample, INERTIA_IN_DIM, INERTIA_OUT_DIM,
-    InertiaTrainSample, MOOD_INERTIA_ACC_PARAM_COUNT, NeuralMoodInertiaAccNet, RoomMoodInertia,
-    bootstrap_mood_acc_datasets, build_acc_conflict_features, build_inertia_features,
-};
-pub use sensorimotor_duplex_net::{
-    NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SM_IN_DIM, SM_OUT_DIM,
-    SensorimotorReflexOutput, SensorimotorTelemetry, SensorimotorTrainSample,
-    bootstrap_sensorimotor_dataset, build_sensorimotor_features,
-};
-pub use theory_of_mind_net::{
-    MentalStateBelief, NeuralTheoryOfMindNet, RoomMentalState, TOM_CTX_DIM, TOM_NET_PARAM_COUNT,
-    TOM_OUT_DIM, TOM_TURN_IN_DIM, TomTrainSample, TomTurnObservation, bootstrap_tom_dataset,
-    build_tom_context_features, build_tom_turn_features,
-};
-pub use global_workspace_net::{
-    GLOBAL_WORKSPACE_PARAM_COUNT, GWT_NUM_REGIONS, GWT_OUT_DIM, GWT_REGION_IN_DIM,
-    GWT_REGION_NAMES, GlobalWorkspaceBroadcast, GlobalWorkspaceInput, GlobalWorkspaceSample,
-    NeuralGlobalWorkspaceTransformer, bootstrap_global_workspace_dataset,
-};
-pub use working_memory_gate_net::{
-    MemoryClarityTier, NeuralWorkingMemoryGateNet, WM_GATE_IN_DIM, WM_GATE_OUT_DIM,
-    WM_GATE_PARAM_COUNT, WmGateTrainSample, WorkingMemoryGateDecision, bootstrap_wm_gate_dataset,
-    build_wm_gate_features,
+pub use cerebellar_timing_net::{
+    CEREBELLAR_HIDDEN, CEREBELLAR_IN_DIM, CEREBELLAR_OUT_DIM, CEREBELLAR_PARAM_COUNT,
+    CerebellarTimingSampleOutput, CerebellarTimingTrainSample, NeuralCerebellarTimingNet,
+    bootstrap_cerebellar_timing_dataset, build_cerebellar_timing_features,
 };
 pub use circadian_ode_net::{
     CIRCADIAN_ODE_PARAM_COUNT, CircadianDriveInput, CircadianReadout, CircadianTrainingSample,
     HOMEO_DRIVE_DIM, HOMEO_STATE_DIM, LivingStateVector, LocalWeatherSnapshot,
     NeuralCircadianHomeostasisNet, bootstrap_circadian_dataset,
 };
-pub use multimodal_affect_net::{
-    AcousticProsodyFeatures, MM_AUD_IN_DIM, MM_TEXT_IN_DIM, MM_VIS_IN_DIM,
-    MULTIMODAL_AFFECT_PARAM_COUNT, MultimodalAffectOutput, MultimodalAffectSample,
-    NeuralMultimodalAffectFusionNet, VisionAffectFeatures, bootstrap_multimodal_affect_dataset,
-    encode_multimodal_text_20,
-};
-pub use prospective_net::{
-    NeuralProspectiveIntentNet, PROSPECTIVE_NET_PARAM_COUNT, PROSPECTIVE_SCHEMA_VERSION,
-    ProspectivePrediction, ProspectiveSlot, ProspectiveTrainingSample,
-    bootstrap_prospective_dataset, extract_prospective_aux,
-};
-pub use relational_schema_net::{
-    NeuralRelationalSchemaNet, RELATIONAL_SCHEMA_PARAM_COUNT, RelationalSchemaProfile,
-    RelationalSchemaSample, RoomInteractionStats, bootstrap_relational_schema_dataset,
-    encode_room_stats_8, encode_trace_for_schema,
-};
 pub use conformal::{
-    AdaptiveConformalCalibrator, ConformalPredictionSet, ConformalStatus,
-    DecisionPropensityRecord, ENSEMBLE_IN_DIM, ENSEMBLE_MEMBERS, ENSEMBLE_OUT_DIM,
-    ENSEMBLE_PARAM_COUNT, EpistemicPredictorEnsemble, OpeEvaluationReport, PropensityLogBuffer,
+    AdaptiveConformalCalibrator, ConformalPredictionSet, ConformalStatus, DecisionPropensityRecord,
+    ENSEMBLE_IN_DIM, ENSEMBLE_MEMBERS, ENSEMBLE_OUT_DIM, ENSEMBLE_PARAM_COUNT,
+    EpistemicPredictorEnsemble, OpeEvaluationReport, PropensityLogBuffer,
 };
 pub use dopamine_critic::{
     AFFECT_DIM, AffectiveVector, CRITIC_H1, CRITIC_H2, CRITIC_IN_DIM, CRITIC_PARAM_COUNT,
     DopamineCriticNet, DopamineCriticWeights, DopamineEvaluation, DopamineExperience,
 };
+pub use global_workspace_net::{
+    GLOBAL_WORKSPACE_PARAM_COUNT, GWT_NUM_REGIONS, GWT_OUT_DIM, GWT_REGION_IN_DIM,
+    GWT_REGION_NAMES, GlobalWorkspaceBroadcast, GlobalWorkspaceInput, GlobalWorkspaceSample,
+    NeuralGlobalWorkspaceTransformer, bootstrap_global_workspace_dataset,
+};
+pub use habit::{
+    ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,
+    DistillationConsent, DistillationFeedback, DistillationSource, EscalationReason,
+    HABIT_ACTION_COUNT, HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats,
+    HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, MAX_TURN_SEQ, ProceduralCacheConfig,
+    ProceduralEntry, ProceduralKind, ProceduralMemoryCache, SelfDistillationBuffer,
+    SelfDistillationSample, SpaceTrustRecord, TURN_TOKEN_DIM, arbitrate, arbitrate_with_conformal,
+    arbitrate_with_trust,
+};
+pub use habit_net::{
+    D_FF, D_HEAD, D_MODEL, EvalMetrics, HABIT_NET_PARAM_COUNT, HABIT_NET_SCHEMA_VERSION,
+    HabitDistillTrainer, HabitNetError, HabitNetWeights, HabitRolloutMode, HabitTrainConfig,
+    HabitTrainOutcome, HabitTrainingCliReport, HybridHabitPolicy, NUM_HEADS, NeuralHabitNet,
+    PromotionGateConfig, PromotionVerdict, generate_habit_distillation_dataset,
+    run_habit_training_pipeline, sinusoidal_pe, target_from_sample,
+};
 pub use hopfield_memory::{
-    AssociativeTrainingPair, EpisodicActionKind, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM,
-    HOPFIELD_LATENT, HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights,
-    HopfieldRecallResult, MemoryRecallHit, MemoryRecallScope, MemoryTrace, MemoryWriteDecision,
+    AssociativeTrainingPair, EpisodicActionKind, HOPFIELD_HIDDEN, HOPFIELD_IN_DIM, HOPFIELD_LATENT,
+    HOPFIELD_PARAM_COUNT, HopfieldMemoryNet, HopfieldNetWeights, HopfieldRecallResult,
+    MemoryRecallHit, MemoryRecallScope, MemoryTrace, MemoryWriteDecision,
     assess_memory_write_worthiness, combine_context_and_text, format_relative_time_zh,
     split_atomic_memory_clauses, text_to_semantic_16,
+};
+pub use initiative_net::{
+    DMN_CROSS_ATTN_PARAM_COUNT, HAWKES_HEAD_PARAM_COUNT, INITIATIVE_HAWKES_H, INITIATIVE_HAWKES_IN,
+    INITIATIVE_NET_PARAM_COUNT, INITIATIVE_SCHEMA_VERSION, INITIATIVE_SELF_AFFECT_DIM,
+    InitiativeEvaluation, InitiativeEventKind, InitiativeGuardConfig, InitiativeTimelineEvent,
+    InitiativeTrainingSample, MemorySparkCandidate, NeuralSpontaneousInitiativeNet,
+    PendingOutreachTracker, RoomInitiativeState, bootstrap_initiative_dataset,
+    encode_self_initiative_state, encode_spark_candidate, encode_timeline_tokens,
+};
+pub use jepa::{
+    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
+    IntactJepaTrainer, IntactJepaWeights, JEPA_ENC_HIDDEN, JEPA_INTENT_HIDDEN, JEPA_INTENT_IN,
+    JEPA_LATENT_DIM, JEPA_PARAM_COUNT, JEPA_PRED_HIDDEN, JEPA_PRED_IN, JEPA_SCHEMA_VERSION,
+    JepaError, SocialCounterfactual, WorldTransition, add_sigreg_grads,
+    generate_jarvis_world_transitions, generate_social_crowd_transitions, jarvis_anomaly_spike_obs,
+    jarvis_healthy_goal_obs, run_intact_jepa_benchmark, sigreg_isotropic_loss,
+    social_awkward_risk_obs, social_warm_goal_obs, train_social_crowd_jepa,
+};
+pub use loop_engine::{
+    AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
+    LoopTraceEntry, MultiStepThinker, PendingAuditContext, PreparedThought, ScriptedThinker,
+    Thinker,
 };
 pub use memory_policy_net::{
     MEMORY_POLICY_PARAM_COUNT, MP_ACTION_SLOTS, MP_D_MODEL, MP_MEM_IN, MP_QUERY_IN,
@@ -136,14 +138,16 @@ pub use memory_policy_net::{
     bootstrap_memory_policy_dataset, build_policy_query_16, encode_policy_memory_token,
     rel_traits_from_profile,
 };
-pub use initiative_net::{
-    DMN_CROSS_ATTN_PARAM_COUNT, HAWKES_HEAD_PARAM_COUNT, INITIATIVE_HAWKES_H,
-    INITIATIVE_HAWKES_IN, INITIATIVE_NET_PARAM_COUNT, INITIATIVE_SCHEMA_VERSION,
-    INITIATIVE_SELF_AFFECT_DIM, InitiativeEvaluation, InitiativeEventKind, InitiativeGuardConfig,
-    InitiativeTimelineEvent, InitiativeTrainingSample, MemorySparkCandidate,
-    NeuralSpontaneousInitiativeNet, PendingOutreachTracker, RoomInitiativeState,
-    bootstrap_initiative_dataset, encode_self_initiative_state, encode_spark_candidate,
-    encode_timeline_tokens,
+pub use mood_inertia_acc_net::{
+    ACC_IN_DIM, ACC_OUT_DIM, AccConflictReadout, AccTrainSample, INERTIA_IN_DIM, INERTIA_OUT_DIM,
+    InertiaTrainSample, MOOD_INERTIA_ACC_PARAM_COUNT, NeuralMoodInertiaAccNet, RoomMoodInertia,
+    bootstrap_mood_acc_datasets, build_acc_conflict_features, build_inertia_features,
+};
+pub use multimodal_affect_net::{
+    AcousticProsodyFeatures, MM_AUD_IN_DIM, MM_TEXT_IN_DIM, MM_VIS_IN_DIM,
+    MULTIMODAL_AFFECT_PARAM_COUNT, MultimodalAffectOutput, MultimodalAffectSample,
+    NeuralMultimodalAffectFusionNet, VisionAffectFeatures, bootstrap_multimodal_affect_dataset,
+    encode_multimodal_text_20,
 };
 pub use neural_expression::{
     DpoPairRecord, EXPRESSION_TOTAL_PARAMS, ExpressionGateResult, IdentityProbeKind,
@@ -165,52 +169,6 @@ pub use online_opt::{
     NeuronPlasticityTracker, PromotionTestResult, RedoStats, ScheduleFreeAdamW, greedy_model_soup,
     statistical_promotion_test,
 };
-pub use sleep_consolidation::{
-    ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
-    SleepConsolidationReport,
-};
-pub use social_perception_net::{
-    ADDR_INTENT_PARAM_COUNT, DenseBinaryMlp, NeuralSocialCortex, SAFETY_OOC_PARAM_COUNT,
-    SOCIAL_CORTEX_PARAM_COUNT, SOCIAL_CORTEX_SCHEMA_VERSION, SOCIAL_SIG_PARAM_COUNT,
-    SafetyOocScores, SocialSignalSample, SocialSignalScores, cosine_sim_16,
-    extract_address_intent_features, extract_safety_ooc_features, extract_social_signal_features,
-    shared_social_cortex, sync_global_social_cortex,
-};
-pub use turn_completion_net::{
-    NeuralTurnCompletionNet, SpeakerRhythmProfile, TURN_EOU_IN_DIM, TURN_EOU_PARAM_COUNT,
-    TURN_EOU_SCHEMA_VERSION, TurnCompletionPrediction, TurnCompletionSample,
-    encode_burst_sequence_tokens, extract_turn_eou_features,
-};
-pub use habit::{
-    ArbitrationConfig, ArbitrationDecision, AuditSampler, CalibratedRuleHabit, ConsequenceLevel,
-    DistillationConsent, DistillationFeedback, DistillationSource, EscalationReason,
-    HABIT_ACTION_COUNT, HABIT_FEATURE_DIM, HabitAction, HabitAuditRecord, HabitAuditStats,
-    HabitFeatures, HabitOutput, HabitPolicy, HabitTrustState, MAX_TURN_SEQ, ProceduralCacheConfig,
-    ProceduralEntry, ProceduralKind, ProceduralMemoryCache, SelfDistillationBuffer,
-    SelfDistillationSample, SpaceTrustRecord, TURN_TOKEN_DIM, arbitrate, arbitrate_with_conformal,
-    arbitrate_with_trust,
-};
-pub use habit_net::{
-    D_FF, D_HEAD, D_MODEL, EvalMetrics, HABIT_NET_PARAM_COUNT, HABIT_NET_SCHEMA_VERSION,
-    HabitDistillTrainer, HabitNetError, HabitNetWeights, HabitRolloutMode, HabitTrainConfig,
-    HabitTrainOutcome, HabitTrainingCliReport, HybridHabitPolicy, NUM_HEADS, NeuralHabitNet,
-    PromotionGateConfig, PromotionVerdict, generate_habit_distillation_dataset,
-    run_habit_training_pipeline, sinusoidal_pe, target_from_sample,
-};
-pub use jepa::{
-    IntactJepaHabitPolicy, IntactJepaModel, IntactJepaReport, IntactJepaTrainConfig,
-    IntactJepaTrainer, IntactJepaWeights, JEPA_ENC_HIDDEN, JEPA_INTENT_HIDDEN, JEPA_INTENT_IN,
-    JEPA_LATENT_DIM, JEPA_PARAM_COUNT, JEPA_PRED_HIDDEN, JEPA_PRED_IN, JEPA_SCHEMA_VERSION,
-    JepaError, SocialCounterfactual, WorldTransition, add_sigreg_grads,
-    generate_jarvis_world_transitions, generate_social_crowd_transitions,
-    jarvis_anomaly_spike_obs, jarvis_healthy_goal_obs, run_intact_jepa_benchmark,
-    sigreg_isotropic_loss, social_awkward_risk_obs, social_warm_goal_obs, train_social_crowd_jepa,
-};
-pub use loop_engine::{
-    AsyncMultiStepThinker, ContinuousAgent, ContinuousConfig, DecisionLayer, LoopMetrics,
-    LoopTraceEntry, MultiStepThinker, PendingAuditContext, PreparedThought, ScriptedThinker,
-    Thinker,
-};
 pub use open_action_jepa::{
     OPEN_JEPA_PARAM_COUNT, OPEN_JEPA_SCHEMA_VERSION, OPEN_PRED_IN, OpenActionJepaModel,
     OpenActionJepaReport, OpenActionJepaTrainer, OpenActionJepaWeights, OpenActionTrainConfig,
@@ -220,6 +178,16 @@ pub use open_world_brain::{
     BrainStatusSummary, EnvironmentMemory, EnvironmentStatus, INTENT_HEAD_IN,
     INTENT_HEAD_PARAM_COUNT, NeuralIntentProfileHead, OnlineAdaptationOutcome, OpenWorldBrain,
     ProjectedObservation, UniversalInteractionProjector, encode_intent_features,
+};
+pub use prospective_net::{
+    NeuralProspectiveIntentNet, PROSPECTIVE_NET_PARAM_COUNT, PROSPECTIVE_SCHEMA_VERSION,
+    ProspectivePrediction, ProspectiveSlot, ProspectiveTrainingSample,
+    bootstrap_prospective_dataset, extract_prospective_aux,
+};
+pub use relational_schema_net::{
+    NeuralRelationalSchemaNet, RELATIONAL_SCHEMA_PARAM_COUNT, RelationalSchemaProfile,
+    RelationalSchemaSample, RoomInteractionStats, bootstrap_relational_schema_dataset,
+    encode_room_stats_8, encode_trace_for_schema,
 };
 pub use replay_suite::{BenchmarkReport, ScenarioResult, run_human_likeness_benchmark};
 pub use scheduler::{
@@ -235,12 +203,43 @@ pub use semantic_embed::{
     encode_semantic_tokens_16, global_embedder, hybrid_semantic_similarity,
     install_global_embedder, semantic_engine_status, try_load_global_embedder,
 };
+pub use sensorimotor_duplex_net::{
+    NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SM_IN_DIM, SM_OUT_DIM,
+    SensorimotorReflexOutput, SensorimotorTelemetry, SensorimotorTrainSample,
+    bootstrap_sensorimotor_dataset, build_sensorimotor_features,
+};
 pub use shadow::{ShadowComparisonReport, ShadowRunner, run_default_shadow_comparison};
 pub use situation_card::{CardInput, MemoryBlurb, SituationCard, render_situation_card};
+pub use sleep_consolidation::{
+    ModuleConsolidationStatus, NEURAL_SUITE_PARAM_COUNT, NeuralBrainSuite, NeuralSuiteStatus,
+    SleepConsolidationReport,
+};
 pub use snapshot::{AgentSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotError};
 pub use social_crowd::{
     ATMO_HEAD_PARAM_COUNT, ActiveThread, AtmosphereNeuralScores, CrowdAddressClass,
     CrowdAtmosphere, CrowdMessage, InnerThoughtCandidate, NeuralAtmosphereHead,
     SocialCrowdAnalyzer, extract_text_structural_features, is_low_value_filler_text,
     is_third_party_mention_text, shared_atmosphere_head,
+};
+pub use social_perception_net::{
+    ADDR_INTENT_PARAM_COUNT, DenseBinaryMlp, NeuralSocialCortex, SAFETY_OOC_PARAM_COUNT,
+    SOCIAL_CORTEX_PARAM_COUNT, SOCIAL_CORTEX_SCHEMA_VERSION, SOCIAL_SIG_PARAM_COUNT,
+    SafetyOocScores, SocialSignalSample, SocialSignalScores, cosine_sim_16,
+    extract_address_intent_features, extract_safety_ooc_features, extract_social_signal_features,
+    shared_social_cortex, sync_global_social_cortex,
+};
+pub use theory_of_mind_net::{
+    MentalStateBelief, NeuralTheoryOfMindNet, RoomMentalState, TOM_CTX_DIM, TOM_NET_PARAM_COUNT,
+    TOM_OUT_DIM, TOM_TURN_IN_DIM, TomTrainSample, TomTurnObservation, bootstrap_tom_dataset,
+    build_tom_context_features, build_tom_turn_features,
+};
+pub use turn_completion_net::{
+    NeuralTurnCompletionNet, SpeakerRhythmProfile, TURN_EOU_IN_DIM, TURN_EOU_PARAM_COUNT,
+    TURN_EOU_SCHEMA_VERSION, TurnCompletionPrediction, TurnCompletionSample,
+    encode_burst_sequence_tokens, extract_turn_eou_features,
+};
+pub use working_memory_gate_net::{
+    MemoryClarityTier, NeuralWorkingMemoryGateNet, WM_GATE_IN_DIM, WM_GATE_OUT_DIM,
+    WM_GATE_PARAM_COUNT, WmGateTrainSample, WorkingMemoryGateDecision, bootstrap_wm_gate_dataset,
+    build_wm_gate_features,
 };

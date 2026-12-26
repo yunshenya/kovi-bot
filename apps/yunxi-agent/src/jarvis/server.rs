@@ -195,32 +195,25 @@ fn describe_live_mood(
 ) -> (String, String) {
     use yunxi_runtime::continuous::MoodKind;
     if energy < 0.25 {
-        return (
-            "有点犯困".into(),
-            "精力见底了，说话慢一点也能听见。".into(),
-        );
+        return ("有点犯困".into(), "精力见底了，说话慢一点也能听见。".into());
     }
     match mood {
         MoodKind::Happy => (
-            if arousal > 0.60 { "很开心" } else { "心情不错" }.into(),
+            if arousal > 0.60 {
+                "很开心"
+            } else {
+                "心情不错"
+            }
+            .into(),
             "今天状态挺轻快的，想到什么都可以聊。".into(),
         ),
         MoodKind::Curious => (
             "有点好奇".into(),
             "刚留意到点有意思的东西，脑子正转着。".into(),
         ),
-        MoodKind::Wistful => (
-            "安静放空".into(),
-            "有点慢半拍，待着听听歌也挺好。".into(),
-        ),
-        MoodKind::Tired => (
-            "有点累".into(),
-            "歇一会儿，消息还是会看的。".into(),
-        ),
-        MoodKind::Shy => (
-            "安静听着".into(),
-            "这会儿话不多，在旁边看着呢。".into(),
-        ),
+        MoodKind::Wistful => ("安静放空".into(), "有点慢半拍，待着听听歌也挺好。".into()),
+        MoodKind::Tired => ("有点累".into(), "歇一会儿，消息还是会看的。".into()),
+        MoodKind::Shy => ("安静听着".into(), "这会儿话不多，在旁边看着呢。".into()),
         MoodKind::Calm => {
             if valence > 0.30 {
                 ("挺放松".into(), "状态稳稳的，刚好也有空。".into())
@@ -549,7 +542,9 @@ impl JarvisAppState {
         // 旧样本不能参与新权重选择，也不能因路由自检而丢失。
         let retained = std::mem::take(&mut neural_suite.tool_router.distill_buffer);
         if neural_suite.tool_router.ensure_unpoisoned() {
-            eprintln!("[yunxi-jarvis] detected drifted #11 tool_router weights, healed to clean bootstrap");
+            eprintln!(
+                "[yunxi-jarvis] detected drifted #11 tool_router weights, healed to clean bootstrap"
+            );
         }
         neural_suite.tool_router.distill_buffer = retained;
         for (rid, pending) in &mut neural_suite.initiative.pending_outreach {
@@ -560,7 +555,9 @@ impl JarvisAppState {
         }
         // 启动时自动检测并挂载多语言静态词向量模型（优先环境变量，其次状态目录下 models/）
         let model_dir_candidates = [
-            std::env::var("YUNXI_EMBEDDING_MODEL_DIR").ok().map(PathBuf::from),
+            std::env::var("YUNXI_EMBEDDING_MODEL_DIR")
+                .ok()
+                .map(PathBuf::from),
             Some(cfg.state_dir.join("models/potion-multilingual-128M")),
             Some(cfg.state_dir.join("models/static-embed")),
         ];
@@ -870,9 +867,8 @@ impl JarvisAppState {
                                     reason,
                                     now_ms,
                                 );
-                                let _ = guard
-                                    .approvals
-                                    .save(&self.state_dir.join("approvals.json"));
+                                let _ =
+                                    guard.approvals.save(&self.state_dir.join("approvals.json"));
                                 t
                             };
                             self.emit_sse(&SseEventPayload {
@@ -1039,11 +1035,7 @@ impl JarvisAppState {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let limit = call
-                    .args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(4) as usize;
+                let limit = call.args.get("limit").and_then(Value::as_u64).unwrap_or(4) as usize;
                 drop(guard);
                 let result = run_web_search(&self.http_client, query, limit).await;
                 guard = self
@@ -1113,11 +1105,7 @@ impl JarvisAppState {
                     .get("unit")
                     .and_then(Value::as_str)
                     .unwrap_or(default_unit.as_str());
-                let lines = call
-                    .args
-                    .get("lines")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(8) as usize;
+                let lines = call.args.get("lines").and_then(Value::as_u64).unwrap_or(8) as usize;
                 drop(guard);
                 let result = run_inspect_service(unit, lines).await;
                 guard = self
@@ -1161,7 +1149,11 @@ impl JarvisAppState {
                     );
                     (
                         "ok",
-                        format!("已保存工作笔记并写入海马体联想记忆 [{}]：{}", note.key, truncate_chars(&note.content, 100)),
+                        format!(
+                            "已保存工作笔记并写入海马体联想记忆 [{}]：{}",
+                            note.key,
+                            truncate_chars(&note.content, 100)
+                        ),
                     )
                 }
             }
@@ -1203,9 +1195,19 @@ impl JarvisAppState {
                                 .await
                                 .map(|(bytes, ct)| {
                                     let ext = if ct.contains("wav") { "wav" } else { "mp3" };
-                                    let est_ms =
-                                        (spoken_text.chars().count() as u32 * 240).clamp(1200, 30_000);
-                                    (bytes, est_ms, ext, if ext == "wav" { "audio/wav" } else { "audio/mpeg" }, tcfg.model_name.clone())
+                                    let est_ms = (spoken_text.chars().count() as u32 * 240)
+                                        .clamp(1200, 30_000);
+                                    (
+                                        bytes,
+                                        est_ms,
+                                        ext,
+                                        if ext == "wav" {
+                                            "audio/wav"
+                                        } else {
+                                            "audio/mpeg"
+                                        },
+                                        tcfg.model_name.clone(),
+                                    )
                                 })
                         } else {
                             Err("当前未启用后端语音合成服务".into())
@@ -1215,7 +1217,10 @@ impl JarvisAppState {
                         .await?;
                     match synth {
                         Ok((audio_bytes, dur_ms, ext, mime, engine)) => {
-                            match self.media_store.save_audio("voice", now_ms, ext, &audio_bytes) {
+                            match self
+                                .media_store
+                                .save_audio("voice", now_ms, ext, &audio_bytes)
+                            {
                                 Ok(filename) => {
                                     let media_url = format!("/api/jarvis/media/{filename}");
                                     let bubble = SentVoiceBubble {
@@ -1295,7 +1300,10 @@ impl JarvisAppState {
                     let cleaned = gate
                         .output
                         .chars()
-                        .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?'))
+                        .filter(|c| {
+                            !c.is_whitespace()
+                                && !matches!(c, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?')
+                        })
                         .take(40)
                         .collect::<String>();
                     let (ml, mn, _, _, _) = guard.live_mood_snapshot(now_ms);
@@ -1312,7 +1320,10 @@ impl JarvisAppState {
                         .await?;
                     match result {
                         Ok((wav_bytes, dur_ms, used_tpl)) => {
-                            match self.media_store.save_audio("sing", now_ms, "wav", &wav_bytes) {
+                            match self
+                                .media_store
+                                .save_audio("sing", now_ms, "wav", &wav_bytes)
+                            {
                                 Ok(filename) => {
                                     let media_url = format!("/api/jarvis/media/{filename}");
                                     let caption = format!("🎵 {clean_lyrics}");
@@ -1628,8 +1639,8 @@ impl JarvisAppState {
             let allow_owner_tools = is_owner_turn;
             let (live_mood_label, live_status_note, ..) =
                 self.inner.lock().await.live_mood_snapshot(now_ms);
-            let voice_enabled = self.multimodal_cfg.has_voice_output()
-                && space_kind == SpaceKind::DirectMessage;
+            let voice_enabled =
+                self.multimodal_cfg.has_voice_output() && space_kind == SpaceKind::DirectMessage;
             let living_facts = {
                 let Some(guard) = self.lock_turn(&fence).await else {
                     continue 'turns;
@@ -1649,7 +1660,10 @@ impl JarvisAppState {
                     facts.push("此刻夜深了有点犯困".into());
                 }
                 if space_kind == SpaceKind::DirectMessage
-                    && let Some(prof) = guard.neural_suite.relational_schema.profile_for_room(&room_id_str)
+                    && let Some(prof) = guard
+                        .neural_suite
+                        .relational_schema
+                        .profile_for_room(&room_id_str)
                 {
                     let mut rel = format!(
                         "与当前对话者熟悉度：{}（{:.2}）",
@@ -1774,9 +1788,9 @@ impl JarvisAppState {
                     let wm_batch: Vec<_> = ordered
                         .iter()
                         .map(|h| {
-                            let age_hours =
-                                (now_ms.saturating_sub(h.created_at_ms) as f64 / 3_600_000.0)
-                                    .max(0.0);
+                            let age_hours = (now_ms.saturating_sub(h.created_at_ms) as f64
+                                / 3_600_000.0)
+                                .max(0.0);
                             let is_self_bg = h.key_tag.starts_with("self:");
                             let is_room_hit = h.key_tag.starts_with("room:");
                             build_wm_gate_features(
@@ -1816,22 +1830,16 @@ impl JarvisAppState {
                         } else if is_room_hit {
                             let time_anchor = format_relative_time_zh(now_ms, h.created_at_ms);
                             if dec.spontaneous_assoc >= 0.68 && age_hours >= 12.0 {
-                                gated_lines.push(format!(
-                                    "- [突然联想到·{time_anchor}] {}",
-                                    h.text
-                                ));
+                                gated_lines
+                                    .push(format!("- [突然联想到·{time_anchor}] {}", h.text));
                             } else if dec.clarity_tier == MemoryClarityTier::Fuzzy
                                 && age_hours >= 24.0
                             {
-                                gated_lines.push(format!(
-                                    "- [隐约模糊记得·{time_anchor}] {}",
-                                    h.text
-                                ));
+                                gated_lines
+                                    .push(format!("- [隐约模糊记得·{time_anchor}] {}", h.text));
                             } else {
-                                gated_lines.push(format!(
-                                    "- [{time_anchor}·对方曾提到] {}",
-                                    h.text
-                                ));
+                                gated_lines
+                                    .push(format!("- [{time_anchor}·对方曾提到] {}", h.text));
                             }
                         } else {
                             let time_anchor = format_relative_time_zh(now_ms, h.created_at_ms);
@@ -1878,13 +1886,18 @@ impl JarvisAppState {
                 let atmo = guard.room_atmosphere(&room_id_str, now_ms);
                 let energy = guard.agent.self_state.energy_at(now_ms);
                 let aff = guard.neural_suite.critic.affect;
-                let is_group_f = if space_kind == SpaceKind::Group { 1.0 } else { 0.0 };
+                let is_group_f = if space_kind == SpaceKind::Group {
+                    1.0
+                } else {
+                    0.0
+                };
                 let is_direct_f = if matches!(prep.trigger, TriggerReason::Reflex(_)) {
                     1.0
                 } else {
                     0.0
                 };
-                let crowd_restraint_reason: Option<&'static str> = if space_kind == SpaceKind::Group {
+                let crowd_restraint_reason: Option<&'static str> = if space_kind == SpaceKind::Group
+                {
                     if atmo.dyadic_crosstalk {
                         Some("群内双人互聊中")
                     } else if atmo.latest_question_already_answered {
@@ -1914,10 +1927,11 @@ impl JarvisAppState {
                     .as_ref()
                     .map(|p| p.familiarity_score)
                     .unwrap_or(guard.last_jepa_familiarity);
-                let effective_energy = (0.55 * energy + 0.45 * circ_st.wakefulness).clamp(0.05, 1.0);
-                let raw_valence =
-                    (0.55 * aff.valence + 0.45 * (circ_st.affect_valence * 2.0 - 1.0))
-                        .clamp(-1.0, 1.0);
+                let effective_energy =
+                    (0.55 * energy + 0.45 * circ_st.wakefulness).clamp(0.05, 1.0);
+                let raw_valence = (0.55 * aff.valence
+                    + 0.45 * (circ_st.affect_valence * 2.0 - 1.0))
+                    .clamp(-1.0, 1.0);
 
                 // #27 颞顶联合区心智理论网（TPJ ToMnet）：从本房间近期互动节奏与表面反差推断隐藏心智状态
                 let (avg_prev_chars, reply_gap_secs, unanswered_ratio) = guard
@@ -1943,8 +1957,8 @@ impl JarvisAppState {
                             .find(|m| m.role == "yunxi")
                             .map(|m| m.at_ms)
                             .unwrap_or(now_ms - 15_000);
-                        let gap_s =
-                            (now_ms.saturating_sub(last_yunxi_ms) as f64 / 1000.0).clamp(0.0, 3600.0);
+                        let gap_s = (now_ms.saturating_sub(last_yunxi_ms) as f64 / 1000.0)
+                            .clamp(0.0, 3600.0);
                         let trailing_yunxi = dq
                             .iter()
                             .rev()
@@ -1968,9 +1982,7 @@ impl JarvisAppState {
                     .get(&room_id_str)
                     .filter(|(ts, _)| now_ms.saturating_sub(*ts) <= 5 * 60_000)
                     .map(|(_, m)| *m);
-                let mm_mismatch = fresh_room_mm
-                    .map(|m| m.text_voice_mismatch)
-                    .unwrap_or(0.0);
+                let mm_mismatch = fresh_room_mm.map(|m| m.text_voice_mismatch).unwrap_or(0.0);
                 let prior_inertia = guard
                     .neural_suite
                     .mood_inertia_acc
@@ -2026,8 +2038,7 @@ impl JarvisAppState {
                 // #28 前扣带回情绪惯性动力学（Emotional Inertia ODE）：按真实经过时间演进跨轮情绪余震
                 let incoming_friction =
                     (soc_sig.annoyed_noisy * 0.85 + (-surface_val).max(0.0) * 0.45).clamp(0.0, 1.0);
-                let repair_warmth =
-                    (warm_sig * 0.80 + surface_val.max(0.0) * 0.40).clamp(0.0, 1.0);
+                let repair_warmth = (warm_sig * 0.80 + surface_val.max(0.0) * 0.40).clamp(0.0, 1.0);
                 let room_inertia = guard.neural_suite.mood_inertia_acc.step_room_inertia(
                     &room_id_str,
                     now_ms,
@@ -2051,10 +2062,8 @@ impl JarvisAppState {
                 }
                 let life_lines = guard.neural_suite.autobio_life.recent_timeline_summary(2);
                 if !life_lines.is_empty() {
-                    neural_subtle_hints.push(format!(
-                        "芸汐今日连续生活轨迹：{}",
-                        life_lines.join(" → ")
-                    ));
+                    neural_subtle_hints
+                        .push(format!("芸汐今日连续生活轨迹：{}", life_lines.join(" → ")));
                 }
 
                 let restraint_signal = if crowd_restraint_reason.is_some() {
@@ -2073,7 +2082,10 @@ impl JarvisAppState {
                     is_direct_f,
                     rel_fam.clamp(0.0, 1.0),
                     restraint_signal,
-                    circ_st.mild_friction.max(room_inertia.hurt_residue).clamp(0.0, 1.0),
+                    circ_st
+                        .mild_friction
+                        .max(room_inertia.hurt_residue)
+                        .clamp(0.0, 1.0),
                 ];
                 // #25 行为记忆交叉注意力 FiLM 调制网：
                 // 扫描本房间隔离记忆痕与关系图式，产出 Damasio 躯体情绪牵引、One-Shot 动作偏置与 #10 隐藏层 FiLM 门控。
@@ -2086,20 +2098,14 @@ impl JarvisAppState {
                 guard.last_memory_modulation = Some(mem_mod.clone());
                 // Damasio 躯体标记直连底层情绪：回忆本身真实牵动 #6 多巴胺效价与唤醒度（零文字硬演）
                 if mem_mod.memory_confidence >= 0.10 {
-                    guard.neural_suite.critic.affect.valence = (guard
-                        .neural_suite
-                        .critic
-                        .affect
-                        .valence
-                        + 0.25 * mem_mod.somatic_valence_delta)
-                        .clamp(-1.0, 1.0);
-                    guard.neural_suite.critic.affect.arousal = (guard
-                        .neural_suite
-                        .critic
-                        .affect
-                        .arousal
-                        + 0.25 * mem_mod.somatic_arousal_delta)
-                        .clamp(0.0, 1.0);
+                    guard.neural_suite.critic.affect.valence =
+                        (guard.neural_suite.critic.affect.valence
+                            + 0.25 * mem_mod.somatic_valence_delta)
+                            .clamp(-1.0, 1.0);
+                    guard.neural_suite.critic.affect.arousal =
+                        (guard.neural_suite.critic.affect.arousal
+                            + 0.25 * mem_mod.somatic_arousal_delta)
+                            .clamp(0.0, 1.0);
                 }
 
                 // #32 全局工作空间 Transformer 总线（Global Workspace Self-Attention）：
@@ -2149,10 +2155,7 @@ impl JarvisAppState {
                                 .as_ref()
                                 .map(|p| p.playfulness_comfort)
                                 .unwrap_or(0.5),
-                            rel_profile
-                                .as_ref()
-                                .map(|p| p.trust_depth)
-                                .unwrap_or(0.5),
+                            rel_profile.as_ref().map(|p| p.trust_depth).unwrap_or(0.5),
                             rel_profile
                                 .as_ref()
                                 .map(|p| p.care_sensitivity)
@@ -2162,9 +2165,18 @@ impl JarvisAppState {
                         ],
                         [
                             (life_act as usize as f64) / 5.0,
-                            (guard.neural_suite.autobio_life.continuity_hours / 6.0).clamp(0.0, 1.0),
-                            if life_act == LifeActivityKind::RestingOrSleep { 1.0 } else { 0.0 },
-                            if life_act == LifeActivityKind::ClassOrStudy { 1.0 } else { 0.0 },
+                            (guard.neural_suite.autobio_life.continuity_hours / 6.0)
+                                .clamp(0.0, 1.0),
+                            if life_act == LifeActivityKind::RestingOrSleep {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            if life_act == LifeActivityKind::ClassOrStudy {
+                                1.0
+                            } else {
+                                0.0
+                            },
                             if matches!(
                                 life_act,
                                 LifeActivityKind::ListeningMusicChill
@@ -2190,7 +2202,9 @@ impl JarvisAppState {
                             last_sm.map(|s| s.barge_in_yield_prob).unwrap_or(0.05),
                             last_sm.map(|s| s.backchannel_nod_prob).unwrap_or(0.35),
                             last_sm.map(|s| s.orienting_reflex_prob).unwrap_or(0.10),
-                            last_sm.map(|s| s.interoceptive_fatigue_drive).unwrap_or(0.08),
+                            last_sm
+                                .map(|s| s.interoceptive_fatigue_drive)
+                                .unwrap_or(0.08),
                             last_sm.map(|s| s.gaze_lock_strength).unwrap_or(0.65),
                             last_sm.map(|s| s.motor_expressivity).unwrap_or(0.55),
                         ],
@@ -2214,7 +2228,10 @@ impl JarvisAppState {
                     is_direct_f,
                     rel_fam.clamp(0.0, 1.0),
                     gwt_restraint,
-                    circ_st.mild_friction.max(room_inertia.hurt_residue).clamp(0.0, 1.0),
+                    circ_st
+                        .mild_friction
+                        .max(room_inertia.hurt_residue)
+                        .clamp(0.0, 1.0),
                 ];
                 (
                     hop_str,
@@ -2243,8 +2260,7 @@ impl JarvisAppState {
 
             // One-Shot 神经情景动作门控：若 #25 记住类似场景下发语音曾招致明显负反馈（如“凌晨室友睡了别发语音”），
             // 直接在动作空间收起语音工具权限（零提示词工程，行为由记忆直接驱动！）
-            let effective_voice_enabled =
-                voice_enabled && mem_modulation.send_voice_bias() > -0.45;
+            let effective_voice_enabled = voice_enabled && mem_modulation.send_voice_bias() > -0.45;
             let tool_tier = if allow_owner_tools {
                 ToolAccessTier::FullOwner {
                     voice_enabled: effective_voice_enabled,
@@ -2292,7 +2308,9 @@ impl JarvisAppState {
                     && let Some(ref tool_name) = pred.tool_name
                 {
                     let args = match pred.predicted {
-                        ToolRouteClass::InspectService => json!({ "unit": default_svc, "lines": 8 }),
+                        ToolRouteClass::InspectService => {
+                            json!({ "unit": default_svc, "lines": 8 })
+                        }
                         _ => json!({}),
                     };
                     Some((tool_name.clone(), args))
@@ -2302,10 +2320,7 @@ impl JarvisAppState {
                         matches!(
                             *t,
                             "inspect_host" | "inspect_service" | "read_notes" | "list_reminders"
-                        ) && open_route_pred
-                            .prefetch_tools
-                            .iter()
-                            .any(|pt| pt == t)
+                        ) && open_route_pred.prefetch_tools.iter().any(|pt| pt == t)
                             && open_route_pred
                                 .ranked
                                 .first()
@@ -2378,11 +2393,12 @@ impl JarvisAppState {
                     );
                     let mem_speak_delta =
                         (mem_modulation.speak_bias() - mem_modulation.stay_quiet_bias()) * 0.22;
-                    pc.speak_willingness = (pc.speak_willingness + mem_speak_delta).clamp(0.02, 0.99);
+                    pc.speak_willingness =
+                        (pc.speak_willingness + mem_speak_delta).clamp(0.02, 0.99);
                     // 由 #32 全局工作空间 Transformer 总线直接广播统一韵律粒度增益（彻底取代手工脑区加权）
-                    pc.bubble_granularity =
-                        (pc.bubble_granularity * gwt_broadcast.prosody_granularity_gain)
-                            .clamp(0.05, 0.98);
+                    pc.bubble_granularity = (pc.bubble_granularity
+                        * gwt_broadcast.prosody_granularity_gain)
+                        .clamp(0.05, 0.98);
                     pc.typing_pace = (pc.typing_pace * (0.75 + 0.35 * gwt_broadcast.global_energy))
                         .clamp(0.08, 0.98);
                     let _ = &room_inertia;
@@ -2607,7 +2623,9 @@ impl JarvisAppState {
                         },
                     )
                     .await;
-                    if let ExternalAction::Say { text: retry_txt, .. } = retry_plan.proposal.external
+                    if let ExternalAction::Say {
+                        text: retry_txt, ..
+                    } = retry_plan.proposal.external
                         && !retry_txt.trim().is_empty()
                         && !yunxi_runtime::continuous::detects_ai_self_disclosure(&retry_txt)
                     {
@@ -2679,7 +2697,11 @@ impl JarvisAppState {
                 if text.trim().is_empty() {
                     drop_empty_after_ctrl = true;
                 } else {
-                    let nat_reward = if gate.final_score >= 0.60 { 0.35 } else { -0.25 };
+                    let nat_reward = if gate.final_score >= 0.60 {
+                        0.35
+                    } else {
+                        -0.25
+                    };
                     feedback.record(
                         latest_text.to_string(),
                         text.clone(),
@@ -2736,13 +2758,19 @@ impl JarvisAppState {
                         },
                     )
                     .await;
-                    if let ExternalAction::Say { text: retry_txt, .. } = retry_plan.proposal.external {
-                        let clean_ctrl = yunxi_runtime::continuous::strip_llm_control_tokens(&retry_txt);
+                    if let ExternalAction::Say {
+                        text: retry_txt, ..
+                    } = retry_plan.proposal.external
+                    {
+                        let clean_ctrl =
+                            yunxi_runtime::continuous::strip_llm_control_tokens(&retry_txt);
                         let (clean_stage, had_st) =
                             yunxi_runtime::continuous::strip_roleplay_stage_directions(&clean_ctrl);
                         if !clean_stage.trim().is_empty()
                             && !(had_st
-                                && yunxi_runtime::continuous::is_hollow_after_stage_strip(&clean_stage))
+                                && yunxi_runtime::continuous::is_hollow_after_stage_strip(
+                                    &clean_stage,
+                                ))
                             && !yunxi_runtime::continuous::detects_ai_self_disclosure(&clean_stage)
                         {
                             feedback.record_dpo_pair(
@@ -2775,7 +2803,22 @@ impl JarvisAppState {
                 if !sent_voices.is_empty() {
                     let norm = |s: &str| -> String {
                         s.chars()
-                            .filter(|c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '？' | '～' | '~' | ',' | '.' | '!' | '?' | '🎵'))
+                            .filter(|c| {
+                                !c.is_whitespace()
+                                    && !matches!(
+                                        c,
+                                        '，' | '。'
+                                            | '！'
+                                            | '？'
+                                            | '～'
+                                            | '~'
+                                            | ','
+                                            | '.'
+                                            | '!'
+                                            | '?'
+                                            | '🎵'
+                                    )
+                            })
                             .collect()
                     };
                     let tn = norm(text);
@@ -2942,10 +2985,9 @@ impl JarvisAppState {
                         EpisodicActionKind::UseTool
                     } else if is_goal_due_turn {
                         EpisodicActionKind::ProactiveOutreach
-                    } else if res
-                        .as_ref()
-                        .is_some_and(|e| matches!(e.outcome.accepted_external, ExternalAction::Silent))
-                    {
+                    } else if res.as_ref().is_some_and(|e| {
+                        matches!(e.outcome.accepted_external, ExternalAction::Silent)
+                    }) {
                         EpisodicActionKind::StayQuiet
                     } else {
                         EpisodicActionKind::Speak
@@ -3032,16 +3074,19 @@ impl JarvisAppState {
                             && cur_sig.do_not_reply >= 0.35
                             && cur_sig.do_not_reply < 0.72
                         {
-                            guard.neural_suite.social_cortex.record_online_social_feedback(
-                                trimmed_u,
-                                [
-                                    cur_sig.owner_correction,
-                                    cur_sig.annoyed_noisy,
-                                    cur_sig.cheer,
-                                    cur_sig.friendly_ack,
-                                    0.0,
-                                ],
-                            );
+                            guard
+                                .neural_suite
+                                .social_cortex
+                                .record_online_social_feedback(
+                                    trimmed_u,
+                                    [
+                                        cur_sig.owner_correction,
+                                        cur_sig.annoyed_noisy,
+                                        cur_sig.cheer,
+                                        cur_sig.friendly_ack,
+                                        0.0,
+                                    ],
+                                );
                             yunxi_runtime::continuous::sync_global_social_cortex(
                                 &guard.neural_suite.social_cortex,
                             );
@@ -3058,9 +3103,9 @@ impl JarvisAppState {
                     at_ms: commit_now,
                 });
                 if dropped
-                    || res
-                        .as_ref()
-                        .is_none_or(|e| matches!(e.outcome.accepted_external, ExternalAction::Silent))
+                    || res.as_ref().is_none_or(|e| {
+                        matches!(e.outcome.accepted_external, ExternalAction::Silent)
+                    })
                 {
                     let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(commit_now);
                     self.emit_sse_rich(
@@ -3457,7 +3502,9 @@ impl JarvisAppState {
             let guard = self.inner.lock().await;
             let elapsed = now_ms.saturating_sub(guard.last_weather_fetch_ms);
             self.llm_cfg.is_live_enabled()
-                && (force_weather_refresh || guard.last_weather_fetch_ms == 0 || elapsed >= 30 * 60_000)
+                && (force_weather_refresh
+                    || guard.last_weather_fetch_ms == 0
+                    || elapsed >= 30 * 60_000)
         };
 
         let fetched_weather = if should_fetch_weather {
@@ -3482,7 +3529,8 @@ impl JarvisAppState {
             if let Some(w) = fetched_weather {
                 let prev = &guard.neural_suite.circadian.last_weather;
                 if prev.fetched_at_ms > 0 {
-                    let rain_flipped = (prev.precipitation_mm >= 0.3) != (w.precipitation_mm >= 0.3);
+                    let rain_flipped =
+                        (prev.precipitation_mm >= 0.3) != (w.precipitation_mm >= 0.3);
                     let temp_delta = (w.temperature_c - prev.temperature_c).abs();
                     let code_changed = prev.weather_code != w.weather_code;
                     if rain_flipped || temp_delta >= 4.0 {
@@ -3497,12 +3545,14 @@ impl JarvisAppState {
                 guard.last_weather_fetch_ms = now_ms;
             }
             let w = guard.neural_suite.circadian.last_weather.clone();
-            let recent_chat_density = if now_ms.saturating_sub(guard.last_owner_active_ms) < 20 * 60_000 {
-                0.55
-            } else {
-                0.12
-            };
-            let ext_novelty = (guard.last_jepa_surprise * 0.4 + weather_shift_novelty * 0.6).clamp(0.0, 1.0);
+            let recent_chat_density =
+                if now_ms.saturating_sub(guard.last_owner_active_ms) < 20 * 60_000 {
+                    0.55
+                } else {
+                    0.12
+                };
+            let ext_novelty =
+                (guard.last_jepa_surprise * 0.4 + weather_shift_novelty * 0.6).clamp(0.0, 1.0);
             let drive = CircadianDriveInput {
                 now_ms: eval_now,
                 weather_temp_c: w.temperature_c,
@@ -3549,7 +3599,8 @@ impl JarvisAppState {
                     eval_now,
                 );
             }
-            let cooldown_ok = now_ms.saturating_sub(guard.neural_suite.circadian.last_moment_post_ms)
+            let cooldown_ok = now_ms
+                .saturating_sub(guard.neural_suite.circadian.last_moment_post_ms)
                 >= 6 * 3_600_000;
             let want_moment = self.llm_cfg.is_live_enabled()
                 && (force_moment_preview
@@ -3641,9 +3692,16 @@ impl JarvisAppState {
             let eval_now = now_ms + guard.sim_clock_offset_ms;
 
             // 1. 回收超期无回复主动单，自动拉高空槽偏置并写入在线经验
-            let expired = guard.neural_suite.initiative.expire_unanswered_outreach(eval_now);
+            let expired = guard
+                .neural_suite
+                .initiative
+                .expire_unanswered_outreach(eval_now);
             if !expired.is_empty() {
-                guard.agent.self_state.mood.apply(&SelfEvent::ColdShouldered, eval_now);
+                guard
+                    .agent
+                    .self_state
+                    .mood
+                    .apply(&SelfEvent::ColdShouldered, eval_now);
             }
 
             let room_ids: Vec<String> = if let Some(rid) = target_room {
@@ -3715,9 +3773,15 @@ impl JarvisAppState {
                 // 泊松随机值：混合当前毫秒时间戳、房间哈希与评估计数，消除整点打卡感
                 let sample_u = sample_u_override.unwrap_or_else(|| {
                     let mut h: u64 = (eval_now as u64)
-                        ^ guard.neural_suite.initiative.total_evaluations.wrapping_mul(0x9e37_79b9);
+                        ^ guard
+                            .neural_suite
+                            .initiative
+                            .total_evaluations
+                            .wrapping_mul(0x9e37_79b9);
                     for b in rid.bytes() {
-                        h = h.wrapping_mul(6364136223846793005).wrapping_add(u64::from(b));
+                        h = h
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(u64::from(b));
                     }
                     h ^= h >> 33;
                     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -3951,12 +4015,10 @@ fn record_dm_user_interaction(
             .rooms
             .entry(room_id.to_string())
             .or_default();
-        room_st.suppressed_until_ms = room_st
-            .suppressed_until_ms
-            .max(now_ms + 4 * 3_600_000);
+        room_st.suppressed_until_ms = room_st.suppressed_until_ms.max(now_ms + 4 * 3_600_000);
     }
-    let warmth = (sig.cheer * 0.8 + sig.friendly_ack * 0.4 - sig.annoyed_noisy * 0.9)
-        .clamp(-1.0, 1.0);
+    let warmth =
+        (sig.cheer * 0.8 + sig.friendly_ack * 0.4 - sig.annoyed_noisy * 0.9).clamp(-1.0, 1.0);
     // 事后真实社交反馈自动回填海马体情景行为痕并在线微调 #25（实现 One-Shot 记吃记打 + 持续演化）
     let episodic_feedback: Option<(f64, f64, f64)> = if is_annoyed {
         Some((-0.90, -0.70, 0.65))
@@ -4079,7 +4141,11 @@ fn record_dm_user_interaction(
 
     // #22 液态生物节律 ODE：由真实社交温暖/摩擦与当前气象推进 8 维连续活体潜状态
     let w = guard.neural_suite.circadian.last_weather.clone();
-    let friction_drive = if is_annoyed { 0.88 } else { (sig.annoyed_noisy * 0.7).clamp(0.0, 0.75) };
+    let friction_drive = if is_annoyed {
+        0.88
+    } else {
+        (sig.annoyed_noisy * 0.7).clamp(0.0, 0.75)
+    };
     let _ = guard.neural_suite.circadian.step_dynamics(
         CircadianDriveInput {
             now_ms,
@@ -4099,13 +4165,10 @@ fn record_dm_user_interaction(
     );
 
     // #24 互补学习系统关系图式网：累加该房间客观互动节奏并在里程碑处刷新隔离关系图式
-    guard.neural_suite.relational_schema.record_room_interaction(
-        room_id,
-        (warmth + 1.0) * 0.5,
-        friction_drive,
-        false,
-        now_ms,
-    );
+    guard
+        .neural_suite
+        .relational_schema
+        .record_room_interaction(room_id, (warmth + 1.0) * 0.5, friction_drive, false, now_ms);
     let room_interactions = guard
         .neural_suite
         .relational_schema
@@ -4123,10 +4186,9 @@ fn record_dm_user_interaction(
         if !gate.should_store {
             continue;
         }
-        let salience = (gate.suggested_salience
-            + warmth.abs() * 0.20
-            + if unfinished { 0.25 } else { 0.0 })
-        .clamp(0.45, 1.45);
+        let salience =
+            (gate.suggested_salience + warmth.abs() * 0.20 + if unfinished { 0.25 } else { 0.0 })
+                .clamp(0.45, 1.45);
         let somatic_aro = (0.30 + warmth.abs() * 0.50).clamp(0.15, 0.95);
         guard.neural_suite.hopfield.store_episodic_memory(
             format!("room:{room_id}:chat-{now_ms}-{idx}"),
@@ -4189,8 +4251,9 @@ fn collect_room_sparks(
             .neural_suite
             .social_cortex
             .predict_social_signals(&trace.text);
-        let emo = (sig.cheer * 0.7 + sig.annoyed_noisy * 0.5 + (trace.strength - 0.5).max(0.0) * 0.5)
-            .clamp(0.05, 1.0);
+        let emo =
+            (sig.cheer * 0.7 + sig.annoyed_noisy * 0.5 + (trace.strength - 0.5).max(0.0) * 0.5)
+                .clamp(0.05, 1.0);
         // 由 #21 前瞻记忆网连续预测是否仍存在待跟进的未完结事项（去除 8 词硬编码）
         let unfinished = !is_self_bg
             && guard
@@ -4274,14 +4337,8 @@ pub fn build_router(state: JarvisAppState) -> Router {
             "/api/jarvis/rooms/{room_id}/messages",
             post(api_room_message),
         )
-        .route(
-            "/api/jarvis/rooms/{room_id}/typing",
-            post(api_room_typing),
-        )
-        .route(
-            "/api/jarvis/rooms/{room_id}/cancel",
-            post(api_room_cancel),
-        )
+        .route("/api/jarvis/rooms/{room_id}/typing", post(api_room_typing))
+        .route("/api/jarvis/rooms/{room_id}/cancel", post(api_room_cancel))
         .route(
             "/api/jarvis/rooms/{room_id}/observe-context",
             post(api_room_observe_context),
@@ -4338,7 +4395,10 @@ pub fn build_router(state: JarvisAppState) -> Router {
             "/api/jarvis/neural/export-propensity.jsonl",
             get(api_neural_export_propensity_jsonl),
         )
-        .route("/api/jarvis/persona", get(api_get_persona).post(api_set_persona))
+        .route(
+            "/api/jarvis/persona",
+            get(api_get_persona).post(api_set_persona),
+        )
         .route("/api/jarvis/tools", get(api_list_tools))
         .route("/api/jarvis/notes", get(api_list_notes))
         .route("/api/jarvis/approvals", get(api_list_approvals))
@@ -4346,10 +4406,7 @@ pub fn build_router(state: JarvisAppState) -> Router {
             "/api/jarvis/approvals/{id}/approve",
             post(api_approve_ticket),
         )
-        .route(
-            "/api/jarvis/approvals/{id}/reject",
-            post(api_reject_ticket),
-        )
+        .route("/api/jarvis/approvals/{id}/reject", post(api_reject_ticket))
         .route(
             "/api/jarvis/reminders",
             get(api_list_reminders).post(api_add_reminder),
@@ -4994,13 +5051,16 @@ async fn api_room_message(
             guard
                 .room_multimodal_affect
                 .insert(room_id.clone(), (now_ms, mm_out));
-            guard.neural_suite.relational_schema.record_room_interaction(
-                &room_id,
-                (mm_out.fused_valence + 1.0) * 0.5,
-                0.0,
-                true,
-                now_ms,
-            );
+            guard
+                .neural_suite
+                .relational_schema
+                .record_room_interaction(
+                    &room_id,
+                    (mm_out.fused_valence + 1.0) * 0.5,
+                    0.0,
+                    true,
+                    now_ms,
+                );
             let neutral_ctx = [0.0_f32; HABIT_FEATURE_DIM];
             guard.neural_suite.hopfield.store_memory(
                 format!("room:{room_id}:vision-{now_ms}"),
@@ -5044,7 +5104,11 @@ async fn api_room_message(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(if is_console_dm { "主人私聊" } else { room_id.as_str() })
+                .unwrap_or(if is_console_dm {
+                    "主人私聊"
+                } else {
+                    room_id.as_str()
+                })
                 .to_string();
             (false, 2, t, true)
         } else {
@@ -5187,11 +5251,7 @@ async fn api_multimodal_audio(
     let mut acoustic_prosody: Option<yunxi_runtime::continuous::AcousticProsodyFeatures> = None;
 
     let mut stt_source = "browser_transcript".to_string();
-    let mut transcript = req
-        .transcript
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let mut transcript = req.transcript.unwrap_or_default().trim().to_string();
 
     // 若上传了原始音频，先做纯 Rust WAV DSP 声学韵律提取，再走本地 SenseVoice ASR（6120）或配置的 Whisper STT
     if let Some(ref b64) = req.audio_base64
@@ -5281,13 +5341,16 @@ async fn api_multimodal_audio(
         guard
             .room_multimodal_affect
             .insert(room_id.clone(), (now_ms, mm_out));
-        guard.neural_suite.relational_schema.record_room_interaction(
-            &room_id,
-            (mm_out.fused_valence + 1.0) * 0.5,
-            0.0,
-            true,
-            now_ms,
-        );
+        guard
+            .neural_suite
+            .relational_schema
+            .record_room_interaction(
+                &room_id,
+                (mm_out.fused_valence + 1.0) * 0.5,
+                0.0,
+                true,
+                now_ms,
+            );
         if let Some(ac) = acoustic_prosody
             && (mm_out.text_voice_mismatch >= 0.55 || mm_out.comfort_need >= 0.72)
         {
@@ -5298,10 +5361,7 @@ async fn api_multimodal_audio(
                     mm_out.text_voice_mismatch
                 )
             } else {
-                format!(
-                    "对方刚才的语音声学特征显示{}。",
-                    ac.factual_tone_label()
-                )
+                format!("对方刚才的语音声学特征显示{}。", ac.factual_tone_label())
             };
             voice_note = Some(factual);
         }
@@ -5413,11 +5473,7 @@ async fn api_multimodal_tts(
         && let Ok((bytes, content_type)) =
             call_tts_api(&state.http_client, tts_cfg, text, speed).await
     {
-        return Ok((
-            [(axum::http::header::CONTENT_TYPE, content_type)],
-            bytes,
-        )
-            .into_response());
+        return Ok(([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response());
     }
 
     // 未配置外部 TTS API 时优雅降级为前端浏览器原生女声按神经韵律播报
@@ -6245,7 +6301,10 @@ async fn api_neural_export_dpo_jsonl(
         format!("{}\n", lines.join("\n"))
     };
     Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-ndjson; charset=utf-8",
+        )],
         body,
     ))
 }
@@ -6264,7 +6323,10 @@ async fn api_neural_export_kto_jsonl(
         format!("{raw}\n")
     };
     Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-ndjson; charset=utf-8",
+        )],
         body,
     ))
 }
@@ -6286,7 +6348,10 @@ async fn api_neural_export_propensity_jsonl(
         format!("{raw}\n")
     };
     Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-ndjson; charset=utf-8",
+        )],
         body,
     ))
 }
@@ -6580,7 +6645,9 @@ async fn api_approve_ticket(
             }
         }
         let cloned = ticket.clone();
-        let _ = guard.approvals.save(&state.state_dir.join("approvals.json"));
+        let _ = guard
+            .approvals
+            .save(&state.state_dir.join("approvals.json"));
         cloned
     };
 
@@ -6625,7 +6692,9 @@ async fn api_reject_ticket(
         ticket.resolved_at_ms = Some(now_ms);
         ticket.execution_result = Some("主人已拒绝执行".into());
         let cloned = ticket.clone();
-        let _ = guard.approvals.save(&state.state_dir.join("approvals.json"));
+        let _ = guard
+            .approvals
+            .save(&state.state_dir.join("approvals.json"));
         cloned
     };
     Ok(Json(json!({
@@ -6928,21 +6997,19 @@ async fn api_owner_correction(
     // 并即时在线更新 #25 行为记忆 FiLM 调制网，实现 One-Shot 记吃记打！
     {
         use yunxi_runtime::continuous::semantic_embed::hybrid_semantic_similarity;
-        let sim_voice =
-            hybrid_semantic_similarity(&reason, "发语音条唱歌音频吵到别人别发语音").0;
-        let sim_tool =
-            hybrid_semantic_similarity(&reason, "乱查服务器监控报CPU内存调用工具").0;
-        let sim_outreach =
-            hybrid_semantic_similarity(&reason, "别主动发消息打扰休息勿扰").0;
-        let corrected_kind = if sim_voice >= 0.36 && sim_voice >= sim_tool && sim_voice >= sim_outreach {
-            EpisodicActionKind::SendVoice
-        } else if sim_tool >= 0.36 && sim_tool >= sim_outreach {
-            EpisodicActionKind::UseTool
-        } else if sim_outreach >= 0.36 {
-            EpisodicActionKind::ProactiveOutreach
-        } else {
-            EpisodicActionKind::Speak
-        };
+        let sim_voice = hybrid_semantic_similarity(&reason, "发语音条唱歌音频吵到别人别发语音").0;
+        let sim_tool = hybrid_semantic_similarity(&reason, "乱查服务器监控报CPU内存调用工具").0;
+        let sim_outreach = hybrid_semantic_similarity(&reason, "别主动发消息打扰休息勿扰").0;
+        let corrected_kind =
+            if sim_voice >= 0.36 && sim_voice >= sim_tool && sim_voice >= sim_outreach {
+                EpisodicActionKind::SendVoice
+            } else if sim_tool >= 0.36 && sim_tool >= sim_outreach {
+                EpisodicActionKind::UseTool
+            } else if sim_outreach >= 0.36 {
+                EpisodicActionKind::ProactiveOutreach
+            } else {
+                EpisodicActionKind::Speak
+            };
         let ep_ctx = [0.0_f32; HABIT_FEATURE_DIM];
         let ep_id = guard.neural_suite.hopfield.store_episodic_memory(
             format!("room:{space_id_str}:ep-corr-{now_ms}"),
@@ -7491,9 +7558,21 @@ mod tests {
             .unwrap();
         assert_eq!(act_chat["ok"], true);
         let calls = act_chat["tool_calls"].as_array().unwrap();
-        assert!(calls.iter().any(|c| c["tool"] == "create_reminder" && c["status"] == "ok"));
-        assert!(calls.iter().any(|c| c["tool"] == "save_note" && c["status"] == "ok"));
-        assert!(calls.iter().any(|c| c["tool"] == "restart_service" && c["status"] == "pending_approval"));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c["tool"] == "create_reminder" && c["status"] == "ok")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c["tool"] == "save_note" && c["status"] == "ok")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c["tool"] == "restart_service" && c["status"] == "pending_approval")
+        );
 
         // 验证提醒与笔记真正写入了持久状态
         let rems_after: Vec<ReminderItem> = client
@@ -7784,7 +7863,11 @@ mod tests {
             )
             .await;
         assert_eq!(non_owner_blocked.status, "error");
-        assert!(non_owner_blocked.output_summary.contains("Layer 0 权限隔离"));
+        assert!(
+            non_owner_blocked
+                .output_summary
+                .contains("Layer 0 权限隔离")
+        );
 
         // WP-R 全栈多模态端到端测试：看图上传 + 媒体安全回显 + 语音 STT/TTS + 实时摄像头静观/唤醒
         use base64::Engine as _;
@@ -7807,7 +7890,9 @@ mod tests {
 
         // 1) 带图消息上传 + 视觉编码 + 媒体端点鉴权读取
         let img_msg: Value = client
-            .post(format!("{base}/api/jarvis/rooms/space:jarvis:console/messages"))
+            .post(format!(
+                "{base}/api/jarvis/rooms/space:jarvis:console/messages"
+            ))
             .bearer_auth(token)
             .json(&json!({
                 "sender_name": "主人",
@@ -7905,7 +7990,12 @@ mod tests {
             .unwrap();
         assert_eq!(cam3["triggered"], true);
         assert!(cam3["features"]["motion_score"].as_f64().unwrap() > 0.40);
-        assert!(cam3["media_url"].as_str().unwrap().starts_with("/api/jarvis/media/cam-"));
+        assert!(
+            cam3["media_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/jarvis/media/cam-")
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -7990,7 +8080,10 @@ mod tests {
             let meta = guard.rooms.get(dm_room).expect("dm room registered");
             assert!(!meta.is_group, "App DM 房必须是私聊");
             assert_eq!(meta.member_count, 2);
-            assert!(guard.tool_log.is_empty(), "非主人 App 用户绝不能触发宿主机工具");
+            assert!(
+                guard.tool_log.is_empty(),
+                "非主人 App 用户绝不能触发宿主机工具"
+            );
         }
 
         // 3. 异步连发入队 + typing 续延 + cancel 主动中止
@@ -8127,7 +8220,9 @@ mod tests {
 
         // 2. 触发 #20 DMN 默想评估：应选中该动态火花并主动发声，且严禁为非主人执行宿主机工具
         let init1: Value = client
-            .post(format!("{base}/api/jarvis/rooms/{dm_room}/initiative-check"))
+            .post(format!(
+                "{base}/api/jarvis/rooms/{dm_room}/initiative-check"
+            ))
             .bearer_auth(token)
             .json(&json!({
                 "bypass_silence_gap": true,
@@ -8141,7 +8236,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(init1["ok"], true);
-        assert_eq!(init1["triggered"], true, "高显著动态火花应触发默想主动开口: {init1}");
+        assert_eq!(
+            init1["triggered"], true,
+            "高显著动态火花应触发默想主动开口: {init1}"
+        );
         assert_eq!(
             init1["evaluation"]["best_spark_tag"],
             format!("room:{dm_room}:post-101")
@@ -8163,7 +8261,9 @@ mod tests {
 
         // 3. 对方尚未回复前，立即再次检查必须被 Layer 0 护栏硬拦截（绝不连环发第二条）
         let init2: Value = client
-            .post(format!("{base}/api/jarvis/rooms/{dm_room}/initiative-check"))
+            .post(format!(
+                "{base}/api/jarvis/rooms/{dm_room}/initiative-check"
+            ))
             .bearer_auth(token)
             .json(&json!({
                 "bypass_silence_gap": true,

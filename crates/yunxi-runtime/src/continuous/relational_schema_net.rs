@@ -28,8 +28,7 @@ pub const REL_MLP_IN_DIM: usize = REL_D_MODEL + REL_STATS_DIM; // 24
 pub const REL_MLP_HIDDEN: usize = 24;
 pub const REL_OUT_DIM: usize = REL_D_MODEL + 4; // 20 = [latent_16, familiarity, playfulness, trust, care]
 
-pub const RELATIONAL_SCHEMA_PARAM_COUNT: usize =
-    (REL_D_MODEL * REL_MEM_IN_DIM + REL_D_MODEL) // w_mem, b_mem = 336
+pub const RELATIONAL_SCHEMA_PARAM_COUNT: usize = (REL_D_MODEL * REL_MEM_IN_DIM + REL_D_MODEL) // w_mem, b_mem = 336
     + (REL_N_PROBES * REL_D_MODEL) // q_probes = 64
     + REL_D_MODEL // null_token = 16
     + 3 * (REL_D_MODEL * REL_D_MODEL) // w_k, w_v, w_o = 768
@@ -274,19 +273,45 @@ impl RelGrads {
     }
 
     fn add_assign(&mut self, o: &Self) {
-        for (a, b) in self.w_mem.iter_mut().zip(&o.w_mem) { *a += *b; }
-        for (a, b) in self.b_mem.iter_mut().zip(&o.b_mem) { *a += *b; }
-        for (a, b) in self.q_probes.iter_mut().zip(&o.q_probes) { *a += *b; }
-        for (a, b) in self.null_token.iter_mut().zip(&o.null_token) { *a += *b; }
-        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) { *a += *b; }
-        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) { *a += *b; }
-        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) { *a += *b; }
-        for (a, b) in self.ln_gamma.iter_mut().zip(&o.ln_gamma) { *a += *b; }
-        for (a, b) in self.ln_beta.iter_mut().zip(&o.ln_beta) { *a += *b; }
-        for (a, b) in self.w1.iter_mut().zip(&o.w1) { *a += *b; }
-        for (a, b) in self.b1.iter_mut().zip(&o.b1) { *a += *b; }
-        for (a, b) in self.w2.iter_mut().zip(&o.w2) { *a += *b; }
-        for (a, b) in self.b2.iter_mut().zip(&o.b2) { *a += *b; }
+        for (a, b) in self.w_mem.iter_mut().zip(&o.w_mem) {
+            *a += *b;
+        }
+        for (a, b) in self.b_mem.iter_mut().zip(&o.b_mem) {
+            *a += *b;
+        }
+        for (a, b) in self.q_probes.iter_mut().zip(&o.q_probes) {
+            *a += *b;
+        }
+        for (a, b) in self.null_token.iter_mut().zip(&o.null_token) {
+            *a += *b;
+        }
+        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) {
+            *a += *b;
+        }
+        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) {
+            *a += *b;
+        }
+        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) {
+            *a += *b;
+        }
+        for (a, b) in self.ln_gamma.iter_mut().zip(&o.ln_gamma) {
+            *a += *b;
+        }
+        for (a, b) in self.ln_beta.iter_mut().zip(&o.ln_beta) {
+            *a += *b;
+        }
+        for (a, b) in self.w1.iter_mut().zip(&o.w1) {
+            *a += *b;
+        }
+        for (a, b) in self.b1.iter_mut().zip(&o.b1) {
+            *a += *b;
+        }
+        for (a, b) in self.w2.iter_mut().zip(&o.w2) {
+            *a += *b;
+        }
+        for (a, b) in self.b2.iter_mut().zip(&o.b2) {
+            *a += *b;
+        }
     }
 }
 
@@ -611,11 +636,7 @@ impl NeuralRelationalSchemaNet {
         });
         room_traces.truncate(MAX_TRACES_PER_ROOM_ATTN);
 
-        let stats = self
-            .room_stats
-            .get(room_id)
-            .cloned()
-            .unwrap_or_default();
+        let stats = self.room_stats.get(room_id).cloned().unwrap_or_default();
         let mem_inputs: Vec<[f64; REL_MEM_IN_DIM]> = room_traces
             .iter()
             .map(|t| encode_trace_for_schema(t, now_ms))
@@ -658,7 +679,11 @@ impl NeuralRelationalSchemaNet {
             .map(|(idx, &t)| {
                 let attn = cache.memory_importance.get(idx).copied().unwrap_or(0.0);
                 let recall_boost = ((t.recall_count as f64).ln_1p() / 3.0).clamp(0.0, 1.0);
-                let visual_boost = if t.key_tag.contains(":vision-") { 0.35 } else { 0.0 };
+                let visual_boost = if t.key_tag.contains(":vision-") {
+                    0.35
+                } else {
+                    0.0
+                };
                 (attn + recall_boost * 0.9 + visual_boost, t)
             })
             .collect();
@@ -691,17 +716,14 @@ impl NeuralRelationalSchemaNet {
             top_stable_traits,
             shared_anchor_memories,
         };
-        self.room_schemas.insert(room_id.to_string(), profile.clone());
+        self.room_schemas
+            .insert(room_id.to_string(), profile.clone());
         self.total_consolidations = self.total_consolidations.saturating_add(1);
         profile
     }
 
     /// 睡眠期对所有活跃私聊房间逐一做严格隔离的关系图式巩固。
-    pub fn consolidate_all_rooms(
-        &mut self,
-        all_traces: &[MemoryTrace],
-        now_ms: i64,
-    ) -> usize {
+    pub fn consolidate_all_rooms(&mut self, all_traces: &[MemoryTrace], now_ms: i64) -> usize {
         let mut rooms: Vec<String> = self.room_stats.keys().cloned().collect();
         for t in all_traces {
             if let Some(rest) = t.key_tag.strip_prefix("room:")
@@ -858,7 +880,11 @@ impl NeuralRelationalSchemaNet {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -983,8 +1009,8 @@ pub fn bootstrap_relational_schema_dataset() -> Vec<RelationalSchemaSample> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::hopfield_memory::HopfieldMemoryNet;
+    use super::*;
 
     #[test]
     fn relational_schema_analytical_gradients_match_finite_differences() {
@@ -1054,7 +1080,8 @@ mod tests {
 
         // 房间 A：刚认识的陌生人
         net.record_room_interaction("room:app:dm-new", 0.5, 0.0, false, now_ms);
-        let prof_new = net.consolidate_room_from_traces("room:app:dm-new", &hopfield.traces, now_ms);
+        let prof_new =
+            net.consolidate_room_from_traces("room:app:dm-new", &hopfield.traces, now_ms);
 
         // 房间 B：相处 40 天的老友，拥有多条高稳定度记忆与共享瞬间
         for i in 0..35 {
@@ -1105,7 +1132,8 @@ mod tests {
             t.stability_hours = 480.0;
             t.recall_count = 6;
         }
-        let prof_old = net.consolidate_room_from_traces("room:app:dm-old", &hopfield.traces, now_ms);
+        let prof_old =
+            net.consolidate_room_from_traces("room:app:dm-old", &hopfield.traces, now_ms);
         let prof_new_after =
             net.consolidate_room_from_traces("room:app:dm-new", &hopfield.traces, now_ms);
 

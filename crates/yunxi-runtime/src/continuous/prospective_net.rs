@@ -58,11 +58,7 @@ fn silu_deriv(x: f64) -> f64 {
 
 #[inline]
 fn softplus(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 fn next_rand_signed(state: &mut u64) -> f64 {
@@ -200,7 +196,8 @@ pub fn extract_prospective_aux(text: &str, now_ms: i64) -> [f64; PROSPECTIVE_AUX
     let near_margin = ((sim_near - sim_flat * 0.85) * 2.2).clamp(-1.0, 1.5);
     let next_margin = ((sim_next - sim_flat * 0.85) * 2.2).clamp(-1.0, 1.5);
     let multi_margin = ((sim_multi - sim_flat * 0.85) * 2.2).clamp(-1.0, 1.5);
-    let flat_margin = ((sim_flat - sim_near.max(sim_next).max(sim_multi) * 0.85) * 2.2).clamp(-1.0, 1.5);
+    let flat_margin =
+        ((sim_flat - sim_near.max(sim_next).max(sim_multi) * 0.85) * 2.2).clamp(-1.0, 1.5);
 
     [
         h_rad.sin(),
@@ -397,7 +394,14 @@ impl NeuralProspectiveIntentNet {
         *self = fresh;
     }
 
-    fn forward_from_input(&self, x: &[f64; PROSPECTIVE_IN_DIM]) -> ([f64; PROSPECTIVE_HIDDEN], [f64; PROSPECTIVE_HIDDEN], [f64; PROSPECTIVE_OUT_DIM]) {
+    fn forward_from_input(
+        &self,
+        x: &[f64; PROSPECTIVE_IN_DIM],
+    ) -> (
+        [f64; PROSPECTIVE_HIDDEN],
+        [f64; PROSPECTIVE_HIDDEN],
+        [f64; PROSPECTIVE_OUT_DIM],
+    ) {
         let mut pre = [0.0_f64; PROSPECTIVE_HIDDEN];
         let mut h = [0.0_f64; PROSPECTIVE_HIDDEN];
         for r in 0..PROSPECTIVE_HIDDEN {
@@ -519,9 +523,10 @@ impl NeuralProspectiveIntentNet {
         }
         let slots = self.room_slots.entry(room_id.to_string()).or_default();
         // 同房间高相似未来事件原地更新（如“周三去重庆”改口“周五去重庆”）
-        if let Some(existing) = slots.iter_mut().find(|s| {
-            !s.followed_up && memory_retrieval_similarity(trimmed, &s.summary).0 >= 0.56
-        }) {
+        if let Some(existing) = slots
+            .iter_mut()
+            .find(|s| !s.followed_up && memory_retrieval_similarity(trimmed, &s.summary).0 >= 0.56)
+        {
             existing.summary = trimmed.chars().take(120).collect();
             existing.created_at_ms = now_ms;
             existing.mu_log_hours = pred.mu_log_hours;
@@ -566,7 +571,10 @@ impl NeuralProspectiveIntentNet {
 
     /// 清理指定房间的全部前瞻记忆槽位。
     pub fn purge_room(&mut self, room_id: &str) -> usize {
-        self.room_slots.remove(room_id).map(|v| v.len()).unwrap_or(0)
+        self.room_slots
+            .remove(room_id)
+            .map(|v| v.len())
+            .unwrap_or(0)
     }
 
     /// 为 `#20 DMN` 交叉注意力收集当前房间进入高斯时间脉冲激活区的前瞻记忆火花。
@@ -583,7 +591,10 @@ impl NeuralProspectiveIntentNet {
                 out.push(MemorySparkCandidate {
                     key_tag: format!("prospective:{}", slot.id),
                     source_kind: "prospective_intent".into(),
-                    text: format!("之前对方提到过即将发生的事（该关心进展了）：{}", slot.summary),
+                    text: format!(
+                        "之前对方提到过即将发生的事（该关心进展了）：{}",
+                        slot.summary
+                    ),
                     salience: (0.72 + 0.55 * act).clamp(0.5, 1.0),
                     freshness,
                     emotional_intensity: (0.45 + 0.48 * slot.emotional_stakes).clamp(0.3, 1.0),
@@ -613,9 +624,18 @@ impl NeuralProspectiveIntentNet {
     pub fn loss_and_grads(
         &self,
         sample: &ProspectiveTrainingSample,
-    ) -> (f64, TransformerBlockGrads, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    ) -> (
+        f64,
+        TransformerBlockGrads,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+    ) {
         let toks = encode_token_seq(&sample.text);
-        let tf_cache = self.token_encoder.forward_with_cache(&toks, true, false, false);
+        let tf_cache = self
+            .token_encoder
+            .forward_with_cache(&toks, true, false, false);
         let aux = extract_prospective_aux(&sample.text, sample.at_ms);
         let mut x = [0.0_f64; PROSPECTIVE_IN_DIM];
         x[..ATTN_D_MODEL].copy_from_slice(&tf_cache.pooled);
@@ -644,7 +664,8 @@ impl NeuralProspectiveIntentNet {
 
             let p_stake = sigmoid(out[3]);
             let ys = sample.target_stakes.clamp(0.0, 1.0);
-            loss_stake = 0.45 * -(ys * (p_stake + 1e-9).ln() + (1.0 - ys) * (1.0 - p_stake + 1e-9).ln());
+            loss_stake =
+                0.45 * -(ys * (p_stake + 1e-9).ln() + (1.0 - ys) * (1.0 - p_stake + 1e-9).ln());
             dout[3] = 0.45 * (p_stake - ys);
         }
 
@@ -688,7 +709,11 @@ impl NeuralProspectiveIntentNet {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -758,7 +783,12 @@ pub fn bootstrap_prospective_dataset() -> Vec<ProspectiveTrainingSample> {
         ("明早八点赶高铁去深圳出差", 1.0, 18.0, 0.78),
         ("明天考科目三，祝我一把过", 1.0, 20.0, 0.88),
         ("明天要和客户谈合作签合同有点忐忑", 1.0, 20.0, 0.88),
-        ("下周五要去重庆出差两天，顺便去吃老甘家的小龙虾", 1.0, 96.0, 0.80),
+        (
+            "下周五要去重庆出差两天，顺便去吃老甘家的小龙虾",
+            1.0,
+            96.0,
+            0.80,
+        ),
         ("下周三毕业答辩，PPT 还没改完", 1.0, 72.0, 0.95),
         ("这周末打算回家看外婆，顺便带点水果", 1.0, 60.0, 0.76),
         ("过几天准备搬新家到西湖边", 1.0, 72.0, 0.82),
@@ -900,7 +930,10 @@ mod tests {
         let slot = net
             .observe_room_message("room:test:1", "明天上午有个大汇报好紧张", t0)
             .expect("should register prospective slot");
-        assert!(net.active_sparks_for_room("room:test:1", t0 + 5 * 60_000).is_empty());
+        assert!(
+            net.active_sparks_for_room("room:test:1", t0 + 5 * 60_000)
+                .is_empty()
+        );
         let peak_ms = t0 + (slot.mu_log_hours.exp() * 3_600_000.0) as i64;
         let sparks = net.active_sparks_for_room("room:test:1", peak_ms);
         assert_eq!(sparks.len(), 1);

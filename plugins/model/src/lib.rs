@@ -110,7 +110,10 @@ fn clear_ready_marker() {
     if let Err(error) = std::fs::remove_file(&path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("[WARN] 清理旧 readiness 标记失败 ({}): {error}", path.display());
+        eprintln!(
+            "[WARN] 清理旧 readiness 标记失败 ({}): {error}",
+            path.display()
+        );
     }
 }
 

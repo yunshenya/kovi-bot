@@ -23,8 +23,7 @@ pub const SM_FUSE_IN: usize = ATTN_D_MODEL + SM_IN_DIM; // 28
 pub const SM_HIDDEN: usize = 24;
 pub const SM_OUT_DIM: usize = 6; // [barge_in_yield, backchannel_nod, orienting_reflex, interoceptive_fatigue, gaze_lock, motor_expressivity]
 
-pub const SENSORIMOTOR_PARAM_COUNT: usize =
-    (ATTN_D_MODEL * SM_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 208
+pub const SENSORIMOTOR_PARAM_COUNT: usize = (ATTN_D_MODEL * SM_IN_DIM + ATTN_D_MODEL) // w_tok, b_tok = 208
     + TRANSFORMER_BLOCK_PARAM_COUNT // window_transformer = 2,176
     + (SM_HIDDEN * SM_FUSE_IN + SM_HIDDEN) // w1, b1 = 696
     + (SM_OUT_DIM * SM_HIDDEN + SM_OUT_DIM); // w2, b2 = 150 -> total 3,230
@@ -700,54 +699,75 @@ mod tests {
         let mut net = NeuralFullDuplexSensorimotorNet::bootstrapped(2026_1231);
 
         // 1. 瞬时咳嗽尖峰后迅速静默 → 不误触发打断
-        let _ = net.step_reflex_at(1_000, &SensorimotorTelemetry {
-            user_vad_energy: 0.05,
-            self_speaking: true,
-            gaze_contact: 0.80,
-            ..Default::default()
-        });
-        let _ = net.step_reflex_at(1_150, &SensorimotorTelemetry {
-            user_vad_energy: 0.72,
-            speech_overlap_ms: 90,
-            self_speaking: true,
-            acoustic_novelty: 0.55,
-            gaze_contact: 0.78,
-            ..Default::default()
-        });
-        let after_cough = net.step_reflex_at(1_300, &SensorimotorTelemetry {
-            user_vad_energy: 0.05,
-            self_speaking: true,
-            gaze_contact: 0.80,
-            ..Default::default()
-        });
-        assert!(after_cough.barge_in_yield_prob < 0.25, "cough={after_cough:?}");
+        let _ = net.step_reflex_at(
+            1_000,
+            &SensorimotorTelemetry {
+                user_vad_energy: 0.05,
+                self_speaking: true,
+                gaze_contact: 0.80,
+                ..Default::default()
+            },
+        );
+        let _ = net.step_reflex_at(
+            1_150,
+            &SensorimotorTelemetry {
+                user_vad_energy: 0.72,
+                speech_overlap_ms: 90,
+                self_speaking: true,
+                acoustic_novelty: 0.55,
+                gaze_contact: 0.78,
+                ..Default::default()
+            },
+        );
+        let after_cough = net.step_reflex_at(
+            1_300,
+            &SensorimotorTelemetry {
+                user_vad_energy: 0.05,
+                self_speaking: true,
+                gaze_contact: 0.80,
+                ..Default::default()
+            },
+        );
+        assert!(
+            after_cough.barge_in_yield_prob < 0.25,
+            "cough={after_cough:?}"
+        );
 
         // 2. 持续多帧重迭打断 → 高置信收声让话权
-        let _ = net.step_reflex_at(6_000, &SensorimotorTelemetry {
-            user_vad_energy: 0.82,
-            speech_overlap_ms: 240,
-            self_speaking: true,
-            gaze_contact: 0.85,
-            social_urgency: 0.65,
-            ..Default::default()
-        });
-        let barge = net.step_reflex_at(6_150, &SensorimotorTelemetry {
-            user_vad_energy: 0.88,
-            speech_overlap_ms: 400,
-            self_speaking: true,
-            gaze_contact: 0.85,
-            social_urgency: 0.70,
-            ..Default::default()
-        });
+        let _ = net.step_reflex_at(
+            6_000,
+            &SensorimotorTelemetry {
+                user_vad_energy: 0.82,
+                speech_overlap_ms: 240,
+                self_speaking: true,
+                gaze_contact: 0.85,
+                social_urgency: 0.65,
+                ..Default::default()
+            },
+        );
+        let barge = net.step_reflex_at(
+            6_150,
+            &SensorimotorTelemetry {
+                user_vad_energy: 0.88,
+                speech_overlap_ms: 400,
+                self_speaking: true,
+                gaze_contact: 0.85,
+                social_urgency: 0.70,
+                ..Default::default()
+            },
+        );
         assert!(barge.barge_in_yield_prob > 0.75, "barge={barge:?}");
 
         // 3. 硬件低电过热 → 本体疲惫驱动
-        let low_batt = net.step_reflex_at(12_000, &SensorimotorTelemetry {
-            battery_level: 0.10,
-            thermal_load: 0.88,
-            circadian_energy: 0.30,
-            ..Default::default()
-        });
+        let low_batt = net.step_reflex_at(
+            12_000,
+            &SensorimotorTelemetry {
+                battery_level: 0.10,
+                thermal_load: 0.88,
+                circadian_energy: 0.30,
+                ..Default::default()
+            },
+        );
         assert!(low_batt.interoceptive_fatigue_drive > 0.75 && low_batt.motor_expressivity < 0.40);
     }
 }

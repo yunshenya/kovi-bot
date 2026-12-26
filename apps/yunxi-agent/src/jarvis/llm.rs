@@ -710,7 +710,10 @@ pub fn parse_native_openai_message(
                 },
             });
         }
-        if invocations.iter().any(|inv| inv.request.tool == "stay_quiet") {
+        if invocations
+            .iter()
+            .any(|inv| inv.request.tool == "stay_quiet")
+        {
             let reason = invocations
                 .iter()
                 .find(|inv| inv.request.tool == "stay_quiet")
@@ -956,8 +959,14 @@ fn coalesce_adjacent_chat_messages(messages: Vec<Value>) -> Vec<Value> {
             .and_then(|m| m.get("role").and_then(Value::as_str))
             .is_some_and(|r| r == cur_role && matches!(r, "user" | "assistant"));
         if prev_same && let Some(prev) = merged.last_mut() {
-            let prev_str = prev.get("content").and_then(Value::as_str).map(ToString::to_string);
-            let cur_str = msg.get("content").and_then(Value::as_str).map(ToString::to_string);
+            let prev_str = prev
+                .get("content")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let cur_str = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             match (prev_str, cur_str) {
                 (Some(a), Some(b)) => {
                     let combined = if a.is_empty() {
@@ -1040,8 +1049,14 @@ pub async fn compose_autonomous_life_moment(
             &yunxi_runtime::continuous::strip_llm_control_tokens(raw),
         ),
     );
-    let trimmed = cleaned.trim().trim_matches('"').trim_matches('「').trim_matches('」').trim();
-    if trimmed.chars().count() < 6 || yunxi_runtime::continuous::detects_ai_self_disclosure(trimmed) {
+    let trimmed = cleaned
+        .trim()
+        .trim_matches('"')
+        .trim_matches('「')
+        .trim_matches('」')
+        .trim();
+    if trimmed.chars().count() < 6 || yunxi_runtime::continuous::detects_ai_self_disclosure(trimmed)
+    {
         return None;
     }
     Some(trimmed.chars().take(180).collect())

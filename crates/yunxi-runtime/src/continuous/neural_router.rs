@@ -216,7 +216,11 @@ impl SetAttentionEncoder {
                 let prior = 1.8 * (sig.directed_at_self as f64)
                     + 1.2 * (sig.salience as f64)
                     + 0.4 * (sig.intensity as f64)
-                    - if sig.directed_at_other.is_some() { 0.8 } else { 0.0 }
+                    - if sig.directed_at_other.is_some() {
+                        0.8
+                    } else {
+                        0.0
+                    }
                     - if sig.is_self { 1.2 } else { 0.0 }
                     + gift_bias;
                 logits.push(dot * scale + prior);
@@ -294,7 +298,11 @@ fn signal_to_vec12(sig: &ActorSignal) -> [f64; SIGNAL_FEAT_DIM] {
         ModalityKind::SystemTelemetry | ModalityKind::Custom(_) => v[5] = 1.0,
     }
     v[6] = sig.directed_at_self.clamp(0.0, 1.0) as f64;
-    v[7] = if sig.directed_at_other.is_some() { 1.0 } else { 0.0 };
+    v[7] = if sig.directed_at_other.is_some() {
+        1.0
+    } else {
+        0.0
+    };
     v[8] = sig.intensity.clamp(0.0, 1.0) as f64;
     v[9] = sig.salience.clamp(0.0, 1.0) as f64;
     v[10] = if sig.is_self { 1.0 } else { 0.0 };
@@ -561,8 +569,7 @@ impl NeuralToolRouter {
             }
         }
         let predicted = ToolRouteClass::ALL[best_idx];
-        let allow_speculative_prefetch =
-            predicted.is_safe_readonly_prefetch() && best_p >= 0.65;
+        let allow_speculative_prefetch = predicted.is_safe_readonly_prefetch() && best_p >= 0.65;
         ToolRoutePrediction {
             predicted,
             tool_name: predicted.as_tool_name().map(ToString::to_string),
@@ -757,16 +764,34 @@ pub fn bootstrap_router_dataset() -> Vec<RouterDistillSample> {
         ("帮我看看服务器磁盘和CPU负载", ToolRouteClass::InspectHost),
         ("即时体检一下机器健康状态", ToolRouteClass::InspectHost),
         ("查下服务器内存占用和磁盘空间", ToolRouteClass::InspectHost),
-        ("查一下 kovi-bot.service 最近日志报错没", ToolRouteClass::InspectService),
-        ("看看 nginx 服务状态和最近几行日志", ToolRouteClass::InspectService),
-        ("帮我排查一下 systemd 服务日志异常", ToolRouteClass::InspectService),
-        ("看下 kovi-bot 服务日志运行正常吗", ToolRouteClass::InspectService),
-        ("帮我联网搜一下 Rust 最新版本特性", ToolRouteClass::SearchWeb),
+        (
+            "查一下 kovi-bot.service 最近日志报错没",
+            ToolRouteClass::InspectService,
+        ),
+        (
+            "看看 nginx 服务状态和最近几行日志",
+            ToolRouteClass::InspectService,
+        ),
+        (
+            "帮我排查一下 systemd 服务日志异常",
+            ToolRouteClass::InspectService,
+        ),
+        (
+            "看下 kovi-bot 服务日志运行正常吗",
+            ToolRouteClass::InspectService,
+        ),
+        (
+            "帮我联网搜一下 Rust 最新版本特性",
+            ToolRouteClass::SearchWeb,
+        ),
         ("上网查一下今天的新闻和开源动态", ToolRouteClass::SearchWeb),
         ("搜索一下 Tokio 异步框架文档", ToolRouteClass::SearchWeb),
         ("联网查一下最新科技资讯", ToolRouteClass::SearchWeb),
         ("10分钟后提醒我喝水", ToolRouteClass::CreateReminder),
-        ("建一个定时提醒明天早上九点开会", ToolRouteClass::CreateReminder),
+        (
+            "建一个定时提醒明天早上九点开会",
+            ToolRouteClass::CreateReminder,
+        ),
         ("定个闹钟半小时后复查服务器", ToolRouteClass::CreateReminder),
         ("5分钟后记得提醒我起身活动", ToolRouteClass::CreateReminder),
         ("帮我把这条重点记到你的工作笔记里", ToolRouteClass::SaveNote),
@@ -1110,20 +1135,20 @@ impl BiEncoderToolRouter {
             .map(|s| s.name.clone())
             .collect();
 
-        let (selected_tool, confidence, allow_speculative_prefetch) =
-            if let Some(top) = ranked.first()
-                && top.probability > no_tool_prob
-                && top.similarity >= 0.28
-            {
-                let prefetch = !prefetch_tools.is_empty()
-                    || (top.readonly_safe && top.probability >= 0.42 && top.similarity >= 0.38);
-                if prefetch {
-                    self.open_prefetches = self.open_prefetches.saturating_add(1);
-                }
-                (Some(top.name.clone()), top.probability, prefetch)
-            } else {
-                (None, no_tool_prob, false)
-            };
+        let (selected_tool, confidence, allow_speculative_prefetch) = if let Some(top) =
+            ranked.first()
+            && top.probability > no_tool_prob
+            && top.similarity >= 0.28
+        {
+            let prefetch = !prefetch_tools.is_empty()
+                || (top.readonly_safe && top.probability >= 0.42 && top.similarity >= 0.38);
+            if prefetch {
+                self.open_prefetches = self.open_prefetches.saturating_add(1);
+            }
+            (Some(top.name.clone()), top.probability, prefetch)
+        } else {
+            (None, no_tool_prob, false)
+        };
 
         OpenToolRoutePrediction {
             selected_tool,
@@ -1300,7 +1325,8 @@ impl BiEncoderToolRouter {
         apply(&mut self.weights.b_q2, &acc.b_q2, 0.0);
         apply(&mut self.weights.w_t, &acc.w_t, decay);
         apply(&mut self.weights.b_t, &acc.b_t, 0.0);
-        self.weights.beta_raw = (self.weights.beta_raw - lr * (acc.beta_raw * inv_n).clamp(-2.0, 2.0)).clamp(-1.0, 4.0);
+        self.weights.beta_raw =
+            (self.weights.beta_raw - lr * (acc.beta_raw * inv_n).clamp(-2.0, 2.0)).clamp(-1.0, 4.0);
         self.weights.model_version = self.weights.model_version.saturating_add(1);
         total_loss * inv_n
     }
@@ -1364,7 +1390,11 @@ fn l2_norm_16(v: &[f64; 16]) -> [f64; 16] {
 
 fn l2_norm_16_backward(raw: &[f64; 16], normed: &[f64; 16], dnormed: &[f64; 16]) -> [f64; 16] {
     let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-8);
-    let dot: f64 = normed.iter().zip(dnormed.iter()).map(|(y, dy)| y * dy).sum();
+    let dot: f64 = normed
+        .iter()
+        .zip(dnormed.iter())
+        .map(|(y, dy)| y * dy)
+        .sum();
     let mut out = [0.0_f64; 16];
     for i in 0..16 {
         out[i] = (dnormed[i] - normed[i] * dot) / norm;
@@ -1438,7 +1468,10 @@ impl Lcg {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         self.0
     }
     fn next_f64(&mut self) -> f64 {

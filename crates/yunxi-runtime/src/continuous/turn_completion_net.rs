@@ -326,9 +326,7 @@ impl NeuralTurnCompletionNet {
         let dataset: Vec<TurnCompletionSample> = trajectories
             .iter()
             .map(|(toks, base_feat, yc, yw)| {
-                let h = self
-                    .burst_transformer
-                    .encode_pooled(toks, true, true, true);
+                let h = self.burst_transformer.encode_pooled(toks, true, true, true);
                 TurnCompletionSample {
                     feat: blend_causal_burst_feat(base_feat, &h),
                     y_complete: *yc,
@@ -677,7 +675,8 @@ impl NeuralTurnCompletionNet {
             same_speaker_streak,
             profile_snapshot,
         );
-        let chunks_vec: Vec<(String, i64)> = profile_snapshot.burst_chunks.iter().cloned().collect();
+        let chunks_vec: Vec<(String, i64)> =
+            profile_snapshot.burst_chunks.iter().cloned().collect();
         let seq_toks = encode_burst_sequence_tokens(&chunks_vec);
         let h_causal = self
             .burst_transformer
@@ -751,28 +750,57 @@ fn synthetic_bootstrap_trajectories() -> Vec<BurstBootstrapRow> {
             Some(750),
         ),
         (
-            &[("你帮", 0), ("我看看", 600), ("服务器", 1_350), ("现在", 2_150)],
+            &[
+                ("你帮", 0),
+                ("我看看", 600),
+                ("服务器", 1_350),
+                ("现在", 2_150),
+            ],
             "你帮 我看看 服务器 现在",
             Some(800),
         ),
         (&[("我想问", 0)], "我想问", None),
-        (&[("我想问个事", 0), ("那个", 600)], "我想问个事 那个", Some(600)),
+        (
+            &[("我想问个事", 0), ("那个", 600)],
+            "我想问个事 那个",
+            Some(600),
+        ),
         (&[("帮我查", 0)], "帮我查", None),
         (&[("那个", 0)], "那个", None),
         (&[("等一下", 0)], "等一下", None),
-        (&[("芸汐，等一下那个路口……", 0)], "芸汐，等一下那个路口……", None),
-        (&[("刚才那个", 0), ("就是", 500)], "刚才那个 就是", Some(500)),
-        (&[("我刚看到", 0), ("然后", 700)], "我刚看到 然后", Some(700)),
+        (
+            &[("芸汐，等一下那个路口……", 0)],
+            "芸汐，等一下那个路口……",
+            None,
+        ),
+        (
+            &[("刚才那个", 0), ("就是", 500)],
+            "刚才那个 就是",
+            Some(500),
+        ),
+        (
+            &[("我刚看到", 0), ("然后", 700)],
+            "我刚看到 然后",
+            Some(700),
+        ),
         (&[("今天", 0)], "今天", None),
         (&[("刚刚", 0)], "刚刚", None),
         (&[("还有一件事", 0)], "还有一件事", None),
         (&[("我跟你说", 0)], "我跟你说", None),
-        (&[("对了", 0), ("顺便问下", 500)], "对了 顺便问下", Some(500)),
+        (
+            &[("对了", 0), ("顺便问下", 500)],
+            "对了 顺便问下",
+            Some(500),
+        ),
         (&[("能帮我", 0)], "能帮我", None),
         (&[("关于那个", 0)], "关于那个", Some(600)),
         (&[("could you", 0)], "could you", None),
         (&[("wait a sec", 0)], "wait a sec", None),
-        (&[("could you", 0), ("check the", 700)], "could you check the", Some(700)),
+        (
+            &[("could you", 0), ("check the", 700)],
+            "could you check the",
+            Some(700),
+        ),
     ];
 
     // 语义完整、可直接回应的话轮（包含单句与多片连发最终补全句）
@@ -815,9 +843,21 @@ fn synthetic_bootstrap_trajectories() -> Vec<BurstBootstrapRow> {
             "宿主机 现在 稳不稳",
             Some(600),
         ),
-        (&[("帮我看下服务器现在怎么样了", 0)], "帮我看下服务器现在怎么样了", None),
-        (&[("帮我看一眼宿主机现在稳不稳？", 0)], "帮我看一眼宿主机现在稳不稳？", None),
-        (&[("帮我记个提醒十分钟后喝水", 0)], "帮我记个提醒十分钟后喝水", None),
+        (
+            &[("帮我看下服务器现在怎么样了", 0)],
+            "帮我看下服务器现在怎么样了",
+            None,
+        ),
+        (
+            &[("帮我看一眼宿主机现在稳不稳？", 0)],
+            "帮我看一眼宿主机现在稳不稳？",
+            None,
+        ),
+        (
+            &[("帮我记个提醒十分钟后喝水", 0)],
+            "帮我记个提醒十分钟后喝水",
+            None,
+        ),
         (
             &[("刚刚想问下", 0), ("现在内存占用高不高？", 800)],
             "刚刚想问下 现在内存占用高不高？",

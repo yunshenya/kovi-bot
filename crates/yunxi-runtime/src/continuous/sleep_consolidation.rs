@@ -22,27 +22,13 @@ use super::autobiographical_life_net::{
 use super::cerebellar_timing_net::{
     CEREBELLAR_PARAM_COUNT, NeuralCerebellarTimingNet, bootstrap_cerebellar_timing_dataset,
 };
-use super::mood_inertia_acc_net::{
-    AccConflictReadout, MOOD_INERTIA_ACC_PARAM_COUNT, NeuralMoodInertiaAccNet,
-    bootstrap_mood_acc_datasets,
-};
-use super::sensorimotor_duplex_net::{
-    NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SensorimotorReflexOutput,
-    bootstrap_sensorimotor_dataset,
-};
-use super::theory_of_mind_net::{
-    NeuralTheoryOfMindNet, TOM_NET_PARAM_COUNT, bootstrap_tom_dataset,
-};
-use super::working_memory_gate_net::{
-    NeuralWorkingMemoryGateNet, WM_GATE_PARAM_COUNT, bootstrap_wm_gate_dataset,
-};
 use super::circadian_ode_net::{
     CIRCADIAN_ODE_PARAM_COUNT, CircadianReadout, LivingStateVector, LocalWeatherSnapshot,
     NeuralCircadianHomeostasisNet,
 };
 use super::conformal::{
-    AdaptiveConformalCalibrator, ConformalStatus, ENSEMBLE_PARAM_COUNT,
-    EpistemicPredictorEnsemble, PropensityLogBuffer,
+    AdaptiveConformalCalibrator, ConformalStatus, ENSEMBLE_PARAM_COUNT, EpistemicPredictorEnsemble,
+    PropensityLogBuffer,
 };
 use super::dopamine_critic::{CRITIC_PARAM_COUNT, DopamineCriticNet};
 use super::global_workspace_net::{
@@ -51,6 +37,11 @@ use super::global_workspace_net::{
 };
 use super::hopfield_memory::{HOPFIELD_PARAM_COUNT, HopfieldMemoryNet};
 use super::initiative_net::{INITIATIVE_NET_PARAM_COUNT, NeuralSpontaneousInitiativeNet};
+use super::memory_policy_net::{MEMORY_POLICY_PARAM_COUNT, NeuralMemoryPolicyModulator};
+use super::mood_inertia_acc_net::{
+    AccConflictReadout, MOOD_INERTIA_ACC_PARAM_COUNT, NeuralMoodInertiaAccNet,
+    bootstrap_mood_acc_datasets,
+};
 use super::multimodal_affect_net::{
     MULTIMODAL_AFFECT_PARAM_COUNT, MultimodalAffectOutput, NeuralMultimodalAffectFusionNet,
 };
@@ -63,15 +54,24 @@ use super::neural_router::{
     SET_ATTN_PARAM_COUNT, SetAttentionEncoder, bootstrap_router_dataset,
 };
 use super::online_opt::statistical_promotion_test;
-use super::memory_policy_net::{MEMORY_POLICY_PARAM_COUNT, NeuralMemoryPolicyModulator};
 use super::open_world_brain::{INTENT_HEAD_PARAM_COUNT, OnlineAdaptationOutcome, OpenWorldBrain};
 use super::prospective_net::{NeuralProspectiveIntentNet, PROSPECTIVE_NET_PARAM_COUNT};
 use super::relational_schema_net::{NeuralRelationalSchemaNet, RELATIONAL_SCHEMA_PARAM_COUNT};
 use super::semantic_embed::{SemanticEngineStatus, semantic_engine_status};
+use super::sensorimotor_duplex_net::{
+    NeuralFullDuplexSensorimotorNet, SENSORIMOTOR_PARAM_COUNT, SensorimotorReflexOutput,
+    bootstrap_sensorimotor_dataset,
+};
 use super::social_perception_net::{
     NeuralSocialCortex, SOCIAL_CORTEX_PARAM_COUNT, sync_global_social_cortex,
 };
+use super::theory_of_mind_net::{
+    NeuralTheoryOfMindNet, TOM_NET_PARAM_COUNT, bootstrap_tom_dataset,
+};
 use super::turn_completion_net::{NeuralTurnCompletionNet, TURN_EOU_PARAM_COUNT};
+use super::working_memory_gate_net::{
+    NeuralWorkingMemoryGateNet, WM_GATE_PARAM_COUNT, bootstrap_wm_gate_dataset,
+};
 
 pub const NEURAL_SUITE_PARAM_COUNT: usize = HOPFIELD_PARAM_COUNT
     + CRITIC_PARAM_COUNT
@@ -312,7 +312,9 @@ impl NeuralBrainSuite {
             initiative: NeuralSpontaneousInitiativeNet::bootstrapped(seed.wrapping_add(211)),
             prospective: NeuralProspectiveIntentNet::bootstrapped(seed.wrapping_add(223)),
             circadian: NeuralCircadianHomeostasisNet::bootstrapped(seed.wrapping_add(239)),
-            multimodal_affect: NeuralMultimodalAffectFusionNet::bootstrapped(seed.wrapping_add(251)),
+            multimodal_affect: NeuralMultimodalAffectFusionNet::bootstrapped(
+                seed.wrapping_add(251),
+            ),
             relational_schema: NeuralRelationalSchemaNet::bootstrapped(seed.wrapping_add(263)),
             memory_policy: NeuralMemoryPolicyModulator::bootstrapped(seed.wrapping_add(277)),
             cerebellar_timing: NeuralCerebellarTimingNet::bootstrapped(seed.wrapping_add(293)),
@@ -321,7 +323,9 @@ impl NeuralBrainSuite {
             autobio_life: NeuralAutobiographicalLifeNet::bootstrapped(seed.wrapping_add(313)),
             wm_gate: NeuralWorkingMemoryGateNet::bootstrapped(seed.wrapping_add(317)),
             sensorimotor: NeuralFullDuplexSensorimotorNet::bootstrapped(seed.wrapping_add(331)),
-            global_workspace: NeuralGlobalWorkspaceTransformer::bootstrapped(seed.wrapping_add(337)),
+            global_workspace: NeuralGlobalWorkspaceTransformer::bootstrapped(
+                seed.wrapping_add(337),
+            ),
             propensity_log: PropensityLogBuffer::default(),
             sleep_cycles: 0,
             last_sleep_report: None,
@@ -551,7 +555,8 @@ impl NeuralBrainSuite {
             // 尝试 Greedy Soup 等权平均
             let mut soup_cand = cand_a.clone();
             soup_cand.average_weights_with(&cand_b);
-            let soup_used = if soup_cand.eval_mse(&td_batch) < best_cand.eval_mse(&td_batch) - 1e-6 {
+            let soup_used = if soup_cand.eval_mse(&td_batch) < best_cand.eval_mse(&td_batch) - 1e-6
+            {
                 best_cand = soup_cand;
                 true
             } else {
@@ -844,7 +849,10 @@ impl NeuralBrainSuite {
                 metric_before: 0.0,
                 metric_after: 0.0,
                 promoted: true,
-                note: format!("CLS 睡眠期完成 {} 个隔离房间关系图式归纳", consolidated_rooms),
+                note: format!(
+                    "CLS 睡眠期完成 {} 个隔离房间关系图式归纳",
+                    consolidated_rooms
+                ),
             });
         }
 
@@ -1361,30 +1369,58 @@ mod tests {
 
         let ctx_a = [0.3_f32; 16];
         let ctx_b = [-0.3_f32; 16];
-        suite
-            .hopfield
-            .store_memory("ops_disk", "清理workshop目录释放30G磁盘", &ctx_a, 0.8, 1_000);
-        suite
-            .hopfield
-            .store_memory("pref_drink", "主人晚上喜欢喝温水不喝冰咖啡", &ctx_b, 0.6, 2_000);
-        suite
-            .hopfield
-            .store_memory("rust_perf", "纯Rust无GC零拷贝推理微秒级", &ctx_a, 0.7, 3_000);
+        suite.hopfield.store_memory(
+            "ops_disk",
+            "清理workshop目录释放30G磁盘",
+            &ctx_a,
+            0.8,
+            1_000,
+        );
+        suite.hopfield.store_memory(
+            "pref_drink",
+            "主人晚上喜欢喝温水不喝冰咖啡",
+            &ctx_b,
+            0.6,
+            2_000,
+        );
+        suite.hopfield.store_memory(
+            "rust_perf",
+            "纯Rust无GC零拷贝推理微秒级",
+            &ctx_a,
+            0.7,
+            3_000,
+        );
 
         for i in 0..8 {
-            suite
-                .critic
-                .observe_reward_and_step(&ctx_a, &ctx_a, 0.75, 0.6, true, 4_000 + i * 1_000);
-            suite
-                .critic
-                .observe_reward_and_step(&ctx_b, &ctx_b, -0.7, 0.1, false, 4_500 + i * 1_000);
+            suite.critic.observe_reward_and_step(
+                &ctx_a,
+                &ctx_a,
+                0.75,
+                0.6,
+                true,
+                4_000 + i * 1_000,
+            );
+            suite.critic.observe_reward_and_step(
+                &ctx_b,
+                &ctx_b,
+                -0.7,
+                0.1,
+                false,
+                4_500 + i * 1_000,
+            );
         }
-        suite
-            .tool_router
-            .record_distill_sample(&ctx_a, "帮我瞅瞅今天磁盘还剩几成", Some("inspect_host"), 15_000);
-        suite
-            .tool_router
-            .record_distill_sample(&ctx_b, "搜一下最新开源模型榜单", Some("search_web"), 16_000);
+        suite.tool_router.record_distill_sample(
+            &ctx_a,
+            "帮我瞅瞅今天磁盘还剩几成",
+            Some("inspect_host"),
+            15_000,
+        );
+        suite.tool_router.record_distill_sample(
+            &ctx_b,
+            "搜一下最新开源模型榜单",
+            Some("search_web"),
+            16_000,
+        );
 
         let report = suite.run_sleep_consolidation(None, 20_000);
         assert_eq!(report.cycle_index, 1);

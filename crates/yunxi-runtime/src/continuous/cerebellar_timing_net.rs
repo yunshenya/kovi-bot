@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 pub const CEREBELLAR_IN_DIM: usize = 10;
 pub const CEREBELLAR_HIDDEN: usize = 20;
 pub const CEREBELLAR_OUT_DIM: usize = 2; // [delta_mu_log_secs, sigma_raw]
-pub const CEREBELLAR_PARAM_COUNT: usize =
-    (CEREBELLAR_HIDDEN * CEREBELLAR_IN_DIM + CEREBELLAR_HIDDEN)
-        + (CEREBELLAR_OUT_DIM * CEREBELLAR_HIDDEN + CEREBELLAR_OUT_DIM); // 200 + 20 + 40 + 2 = 262
+pub const CEREBELLAR_PARAM_COUNT: usize = (CEREBELLAR_HIDDEN * CEREBELLAR_IN_DIM
+    + CEREBELLAR_HIDDEN)
+    + (CEREBELLAR_OUT_DIM * CEREBELLAR_HIDDEN + CEREBELLAR_OUT_DIM); // 200 + 20 + 40 + 2 = 262
 
 const MAX_ONLINE_SAMPLES: usize = 128;
 
@@ -233,9 +233,10 @@ impl NeuralCerebellarTimingNet {
         };
 
         // 确定性 Box-Muller 标准正态采样 z ~ N(0, 1)，截断在 [-2.1, 2.1] 杜绝极端异常延迟
-        let mut s1 = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(self.total_samples_drawn.wrapping_mul(1_442_695_040_888_963_407));
+        let mut s1 = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(
+            self.total_samples_drawn
+                .wrapping_mul(1_442_695_040_888_963_407),
+        );
         s1 ^= s1 >> 33;
         let mut s2 = s1
             .wrapping_mul(0xff51_afd7_ed55_8ccd)
@@ -243,7 +244,8 @@ impl NeuralCerebellarTimingNet {
         s2 ^= s2 >> 33;
         let u1 = (((s1 & 0xFFFF_FFFF) as f64 + 1.0) / 4_294_967_297.0).clamp(1e-6, 1.0 - 1e-6);
         let u2 = ((s2 & 0xFFFF_FFFF) as f64) / 4_294_967_296.0;
-        let z = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()).clamp(-2.1, 2.1);
+        let z =
+            ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()).clamp(-2.1, 2.1);
 
         let median_ms = (mu_log.clamp(-1.4, 3.6).exp() * 1_000.0)
             .round()
@@ -313,7 +315,11 @@ impl NeuralCerebellarTimingNet {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -424,23 +430,122 @@ pub fn bootstrap_cerebellar_timing_dataset() -> Vec<CerebellarTimingTrainSample>
         mk(None, 0.28, 0.25, 0.30, 18, 1, 0.50, true, 1.40, 0.18),
         // --- 模式 B：显式粗略控时节拍（has_target = 1，例如「大概两秒发一次」）---
         // 1s 目标 · 精神轻快短句 → ~0.95s, sigma 0.18
-        mk(Some(1_000), 0.82, 0.85, 0.60, 10, 0, 0.85, false, 0.95, 0.18),
+        mk(
+            Some(1_000),
+            0.82,
+            0.85,
+            0.60,
+            10,
+            0,
+            0.85,
+            false,
+            0.95,
+            0.18,
+        ),
         // 1s 目标 · 犯困中句 → ~1.18s, sigma 0.22
-        mk(Some(1_000), 0.28, 0.20, 0.30, 20, 2, 0.75, false, 1.18, 0.22),
+        mk(
+            Some(1_000),
+            0.28,
+            0.20,
+            0.30,
+            20,
+            2,
+            0.75,
+            false,
+            1.18,
+            0.22,
+        ),
         // 2s 目标 · 精神轻快短句 → ~1.88s, sigma 0.18
-        mk(Some(2_000), 0.84, 0.85, 0.62, 10, 1, 0.85, false, 1.88, 0.18),
+        mk(
+            Some(2_000),
+            0.84,
+            0.85,
+            0.62,
+            10,
+            1,
+            0.85,
+            false,
+            1.88,
+            0.18,
+        ),
         // 2s 目标 · 正常中句 → ~2.05s, sigma 0.20
-        mk(Some(2_000), 0.55, 0.60, 0.45, 18, 3, 0.75, false, 2.05, 0.20),
+        mk(
+            Some(2_000),
+            0.55,
+            0.60,
+            0.45,
+            18,
+            3,
+            0.75,
+            false,
+            2.05,
+            0.20,
+        ),
         // 2s 目标 · 深夜犯困短句 → ~2.12s, sigma 0.22
-        mk(Some(2_000), 0.28, 0.18, 0.35, 12, 0, 0.80, false, 2.12, 0.22),
+        mk(
+            Some(2_000),
+            0.28,
+            0.18,
+            0.35,
+            12,
+            0,
+            0.80,
+            false,
+            2.12,
+            0.22,
+        ),
         // 2s 目标 · 深夜犯困长句后半段（第 7 拍）→ ~2.38s, sigma 0.24
-        mk(Some(2_000), 0.24, 0.15, 0.30, 32, 7, 0.78, false, 2.38, 0.24),
+        mk(
+            Some(2_000),
+            0.24,
+            0.15,
+            0.30,
+            32,
+            7,
+            0.78,
+            false,
+            2.38,
+            0.24,
+        ),
         // 5s 目标 · 活跃中句 → ~4.85s, sigma 0.20
-        mk(Some(5_000), 0.78, 0.80, 0.55, 16, 2, 0.82, false, 4.85, 0.20),
+        mk(
+            Some(5_000),
+            0.78,
+            0.80,
+            0.55,
+            16,
+            2,
+            0.82,
+            false,
+            4.85,
+            0.20,
+        ),
         // 5s 目标 · 深夜犯困 → ~5.35s, sigma 0.23
-        mk(Some(5_000), 0.25, 0.20, 0.30, 20, 5, 0.75, false, 5.35, 0.23),
+        mk(
+            Some(5_000),
+            0.25,
+            0.20,
+            0.30,
+            20,
+            5,
+            0.75,
+            false,
+            5.35,
+            0.23,
+        ),
         // 10s 目标 · 正常 → ~10.1s, sigma 0.21
-        mk(Some(10_000), 0.60, 0.65, 0.45, 16, 2, 0.80, false, 10.10, 0.21),
+        mk(
+            Some(10_000),
+            0.60,
+            0.65,
+            0.45,
+            16,
+            2,
+            0.80,
+            false,
+            10.10,
+            0.21,
+        ),
     ]
 }
 
@@ -461,7 +566,11 @@ mod tests {
             p.w1[idx] += eps;
             m.w1[idx] -= eps;
             let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw1[idx] - num).abs() < 1e-5, "w1[{idx}]: {} vs {num}", gw1[idx]);
+            assert!(
+                (gw1[idx] - num).abs() < 1e-5,
+                "w1[{idx}]: {} vs {num}",
+                gw1[idx]
+            );
         }
         for idx in [0usize, 9, CEREBELLAR_HIDDEN - 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
@@ -475,7 +584,11 @@ mod tests {
             p.w2[idx] += eps;
             m.w2[idx] -= eps;
             let num = (p.loss_and_grads(sample).0 - m.loss_and_grads(sample).0) / (2.0 * eps);
-            assert!((gw2[idx] - num).abs() < 1e-5, "w2[{idx}]: {} vs {num}", gw2[idx]);
+            assert!(
+                (gw2[idx] - num).abs() < 1e-5,
+                "w2[{idx}]: {} vs {num}",
+                gw2[idx]
+            );
         }
         for idx in [0usize, 1] {
             let (mut p, mut m) = (net.clone(), net.clone());
@@ -496,8 +609,26 @@ mod tests {
         let mut lively_med = 0u64;
         let mut sleepy_med = 0u64;
         for beat in 0..10 {
-            let xl = build_cerebellar_timing_features(Some(2_000), 0.84, 0.85, 0.62, 12, beat, 0.85, false);
-            let xs = build_cerebellar_timing_features(Some(2_000), 0.24, 0.16, 0.30, 26, beat, 0.78, false);
+            let xl = build_cerebellar_timing_features(
+                Some(2_000),
+                0.84,
+                0.85,
+                0.62,
+                12,
+                beat,
+                0.85,
+                false,
+            );
+            let xs = build_cerebellar_timing_features(
+                Some(2_000),
+                0.24,
+                0.16,
+                0.30,
+                26,
+                beat,
+                0.78,
+                false,
+            );
             let ol = net.sample_delay(&xl, 777 + beat as u64 * 31);
             let os = net.sample_delay(&xs, 777 + beat as u64 * 31);
             lively_delays.push(ol.delay_ms);
@@ -507,7 +638,10 @@ mod tests {
             assert!(ol.predicted_sigma_log >= 0.12 && ol.predicted_sigma_log <= 0.35);
         }
         let spread = lively_delays.iter().max().unwrap() - lively_delays.iter().min().unwrap();
-        assert!(spread >= 250, "小脑节拍应呈现真实生物起伏: {lively_delays:?}");
+        assert!(
+            spread >= 250,
+            "小脑节拍应呈现真实生物起伏: {lively_delays:?}"
+        );
         assert!(
             sleepy_med > lively_med + 120,
             "犯困长句中位数应慢于精神轻快短句: sleepy={sleepy_med}ms lively={lively_med}ms"

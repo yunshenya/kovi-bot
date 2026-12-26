@@ -13,9 +13,8 @@ use std::sync::OnceLock;
 pub const ATMO_HEAD_IN: usize = 12;
 pub const ATMO_HEAD_HIDDEN: usize = 16;
 pub const ATMO_HEAD_OUT: usize = 3; // [filler_prob, substantive_answer_prob, question_prob]
-pub const ATMO_HEAD_PARAM_COUNT: usize =
-    (ATMO_HEAD_HIDDEN * ATMO_HEAD_IN + ATMO_HEAD_HIDDEN)
-        + (ATMO_HEAD_OUT * ATMO_HEAD_HIDDEN + ATMO_HEAD_OUT); // 208 + 51 = 259
+pub const ATMO_HEAD_PARAM_COUNT: usize = (ATMO_HEAD_HIDDEN * ATMO_HEAD_IN + ATMO_HEAD_HIDDEN)
+    + (ATMO_HEAD_OUT * ATMO_HEAD_HIDDEN + ATMO_HEAD_OUT); // 208 + 51 = 259
 
 /// 259 参数纯 Rust 语言无关神经空气判别头（零硬编码中文水群/解答词表）。
 /// 仅从任意语言消息的字符熵、重复率、符号密度、句长与标点结构输出 `[水群概率, 实质解答概率, 提问概率]`。
@@ -85,18 +84,45 @@ impl NeuralAtmosphereHead {
             ("通关了", [0.0, 0.0, 0.0]),
             ("下班了", [0.0, 0.0, 0.0]),
             ("出货了", [0.0, 0.0, 0.0]),
-            ("这个可以先检查配置文件里的端口映射，再重启服务看下日志输出。", [0.0, 1.0, 0.0]),
-            ("Check the port binding in nginx.conf and reload the daemon directly.", [0.0, 1.0, 0.0]),
-            ("直接把缓存目录清掉，大概能腾出三十个G的磁盘空间。", [0.0, 1.0, 0.0]),
-            ("把版本升到最新之后就能编译通过了，亲测有效。", [0.0, 1.0, 0.0]),
-            ("Try running cargo check with --all-targets, it fixes the mismatch.", [0.0, 1.0, 0.0]),
-            ("这个报错一般是因为依赖版本冲突，锁文件删掉重跑就行。", [0.0, 1.0, 0.0]),
-            ("直接跑 cargo check 或者清理 target 目录就行", [0.0, 1.0, 0.0]),
-            ("run git status and check port 8080 binding", [0.0, 1.0, 0.0]),
+            (
+                "这个可以先检查配置文件里的端口映射，再重启服务看下日志输出。",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "Check the port binding in nginx.conf and reload the daemon directly.",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "直接把缓存目录清掉，大概能腾出三十个G的磁盘空间。",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "把版本升到最新之后就能编译通过了，亲测有效。",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "Try running cargo check with --all-targets, it fixes the mismatch.",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "这个报错一般是因为依赖版本冲突，锁文件删掉重跑就行。",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "直接跑 cargo check 或者清理 target 目录就行",
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                "run git status and check port 8080 binding",
+                [0.0, 1.0, 0.0],
+            ),
             ("先看下配置文件里的超时参数改大一点", [0.0, 1.0, 0.0]),
             ("晚上去桂湖老巷子那家牛油锅底挺香的", [0.0, 1.0, 0.0]),
             ("这附近晚上去哪里吃饭比较合适？", [0.0, 0.0, 1.0]),
-            ("How do I fix this compiler error on Linux?", [0.0, 0.0, 1.0]),
+            (
+                "How do I fix this compiler error on Linux?",
+                [0.0, 0.0, 1.0],
+            ),
             ("有人知道这个端口为什么连不上吗？", [0.0, 0.0, 1.0]),
             ("What time does the meeting start?", [0.0, 0.0, 1.0]),
         ];
@@ -110,7 +136,14 @@ impl NeuralAtmosphereHead {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn forward_cache(&self, x: &[f64; ATMO_HEAD_IN]) -> ([f64; ATMO_HEAD_HIDDEN], [f64; ATMO_HEAD_HIDDEN], [f64; ATMO_HEAD_OUT]) {
+    fn forward_cache(
+        &self,
+        x: &[f64; ATMO_HEAD_IN],
+    ) -> (
+        [f64; ATMO_HEAD_HIDDEN],
+        [f64; ATMO_HEAD_HIDDEN],
+        [f64; ATMO_HEAD_OUT],
+    ) {
         let mut pre1 = [0.0_f64; ATMO_HEAD_HIDDEN];
         let mut h1 = [0.0_f64; ATMO_HEAD_HIDDEN];
         for i in 0..ATMO_HEAD_HIDDEN {
@@ -146,7 +179,12 @@ impl NeuralAtmosphereHead {
     }
 
     #[allow(clippy::needless_range_loop)]
-    pub fn train_step(&mut self, x: &[f64; ATMO_HEAD_IN], target: &[f64; ATMO_HEAD_OUT], lr: f64) -> f64 {
+    pub fn train_step(
+        &mut self,
+        x: &[f64; ATMO_HEAD_IN],
+        target: &[f64; ATMO_HEAD_OUT],
+        lr: f64,
+    ) -> f64 {
         let (pre1, h1, out) = self.forward_cache(x);
         let mut loss = 0.0;
         let mut dpre2 = [0.0_f64; ATMO_HEAD_OUT];
@@ -643,7 +681,8 @@ fn find_best_thread(
     let mut active_indices: Vec<usize> = Vec::new();
     let mut cand_keys: Vec<[f64; super::attention_core::ATTN_D_MODEL]> = Vec::new();
 
-    let is_peer_ans = !msg.is_self && looks_like_peer_answer(&msg.text) && !is_question_text(&msg.text);
+    let is_peer_ans =
+        !msg.is_self && looks_like_peer_answer(&msg.text) && !is_question_text(&msg.text);
     let is_ack = !msg.is_self && is_friendly_ack(&msg.text);
 
     for (idx, th) in threads.iter().enumerate() {
@@ -669,7 +708,8 @@ fn find_best_thread(
             .participant_names
             .iter()
             .any(|name| name.chars().count() >= 2 && msg.text.contains(name.as_str()));
-        let same_dyadic_member = th.participants.contains(&msg.speaker_id) && dt <= DYADIC_WINDOW_MS;
+        let same_dyadic_member =
+            th.participants.contains(&msg.speaker_id) && dt <= DYADIC_WINDOW_MS;
         key[13] = if named_member {
             1.2
         } else if same_dyadic_member {

@@ -192,7 +192,9 @@ impl NeuronPlasticityTracker {
             .act_ema
             .iter()
             .enumerate()
-            .filter(|&(i, &v)| self.ages[i] >= self.maturity_steps && (v / mean) < self.dormant_threshold)
+            .filter(|&(i, &v)| {
+                self.ages[i] >= self.maturity_steps && (v / mean) < self.dormant_threshold
+            })
             .map(|(i, &v)| (i, v / mean))
             .collect();
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -293,11 +295,7 @@ pub fn statistical_promotion_test(
             sample_count: n,
         };
     }
-    let var = diffs
-        .iter()
-        .map(|d| (d - mean_imp).powi(2))
-        .sum::<f64>()
-        / (nf - 1.0);
+    let var = diffs.iter().map(|d| (d - mean_imp).powi(2)).sum::<f64>() / (nf - 1.0);
     let se = (var / nf).sqrt();
     let t_stat = if se < 1e-12 {
         if mean_imp > 1e-9 { 10.0 } else { 0.0 }
@@ -368,7 +366,10 @@ mod tests {
             opt.step_update(&mut params, &grads, 5.0);
         }
         for (p, t) in params.iter().zip(&target) {
-            assert!((p - t).abs() < 0.08, "expected convergence near {t}, got {p}");
+            assert!(
+                (p - t).abs() < 0.08,
+                "expected convergence near {t}, got {p}"
+            );
         }
     }
 
@@ -390,8 +391,9 @@ mod tests {
         assert_eq!(st.dormant_count, 1);
         assert!((st.dormant_ratio - 1.0 / 6.0).abs() < 1e-6);
 
-        let recycled =
-            tracker.recycle_dormant_layer(in_dim, out_dim, &mut w_in, &mut b_in, &mut w_out, None, None, 2);
+        let recycled = tracker.recycle_dormant_layer(
+            in_dim, out_dim, &mut w_in, &mut b_in, &mut w_out, None, None, 2,
+        );
         assert_eq!(recycled, 1);
         // 0 号神经元的出边必须置 0，确保重置瞬间零输出扰动
         assert_eq!(w_out[0], 0.0);

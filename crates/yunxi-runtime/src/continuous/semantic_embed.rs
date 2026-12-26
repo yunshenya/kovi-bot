@@ -402,12 +402,8 @@ impl StaticModelEmbedder {
                 let start = self.tensor_offset + row * self.native_dim * 4;
                 for (j, dst) in acc.iter_mut().enumerate().take(out_d) {
                     let off = start + j * 4;
-                    let val = f32::from_le_bytes([
-                        raw[off],
-                        raw[off + 1],
-                        raw[off + 2],
-                        raw[off + 3],
-                    ]);
+                    let val =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                     *dst += val;
                 }
             }
@@ -759,16 +755,67 @@ pub fn memory_retrieval_similarity(query: &str, memory: &str) -> (f64, bool) {
 }
 
 fn is_low_info_token(tok: &str) -> bool {
-    if tok.chars().all(|c| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+    if tok
+        .chars()
+        .all(|c| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c))
+    {
         return true;
     }
     matches!(
         tok,
-        "的" | "了" | "吗" | "呢" | "呀" | "啊" | "吧" | "哦" | "嘛" | "呗" | "么" | "啥"
-            | "我" | "你" | "他" | "她" | "它" | "咱" | "这" | "那" | "个" | "只" | "条"
-            | "是" | "在" | "有" | "就" | "都" | "也" | "还" | "很" | "挺" | "真" | "好"
-            | "来着" | "什么" | "怎么" | "哪个" | "哪" | "谁" | "一" | "一下" | "一个"
-            | "the" | "a" | "an" | "is" | "are" | "was" | "of" | "to" | "in" | "and" | "or"
+        "的" | "了"
+            | "吗"
+            | "呢"
+            | "呀"
+            | "啊"
+            | "吧"
+            | "哦"
+            | "嘛"
+            | "呗"
+            | "么"
+            | "啥"
+            | "我"
+            | "你"
+            | "他"
+            | "她"
+            | "它"
+            | "咱"
+            | "这"
+            | "那"
+            | "个"
+            | "只"
+            | "条"
+            | "是"
+            | "在"
+            | "有"
+            | "就"
+            | "都"
+            | "也"
+            | "还"
+            | "很"
+            | "挺"
+            | "真"
+            | "好"
+            | "来着"
+            | "什么"
+            | "怎么"
+            | "哪个"
+            | "哪"
+            | "谁"
+            | "一"
+            | "一下"
+            | "一个"
+            | "the"
+            | "a"
+            | "an"
+            | "is"
+            | "are"
+            | "was"
+            | "of"
+            | "to"
+            | "in"
+            | "and"
+            | "or"
     )
 }
 
@@ -1085,8 +1132,14 @@ mod tests {
         let emb = StaticModelEmbedder::from_bytes("test-f32", &tok, st_bytes, None, true).unwrap();
         let sim_syn = emb.cosine_similarity("拉肚子", "肠胃不舒服");
         let sim_diff = emb.cosine_similarity("拉肚子", "火锅");
-        assert!(sim_syn > 0.95, "synonym similarity should be high: {sim_syn}");
-        assert!(sim_diff.abs() < 0.05, "unrelated similarity should be low: {sim_diff}");
+        assert!(
+            sim_syn > 0.95,
+            "synonym similarity should be high: {sim_syn}"
+        );
+        assert!(
+            sim_diff.abs() < 0.05,
+            "unrelated similarity should be low: {sim_diff}"
+        );
 
         // 验证 16 维 JL 投影也保持同义词高相似度
         let p1 = emb.project_16("拉肚子");
@@ -1126,6 +1179,9 @@ mod tests {
         let q_sim_syn = q_emb.cosine_similarity("服务器", "主机负载");
         let q_sim_diff = q_emb.cosine_similarity("服务器", "火锅");
         assert!(q_sim_syn > 0.95, "i8 synonym similarity: {q_sim_syn}");
-        assert!(q_sim_diff.abs() < 0.05, "i8 unrelated similarity: {q_sim_diff}");
+        assert!(
+            q_sim_diff.abs() < 0.05,
+            "i8 unrelated similarity: {q_sim_diff}"
+        );
     }
 }

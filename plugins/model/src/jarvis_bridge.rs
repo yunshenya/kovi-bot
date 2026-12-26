@@ -132,7 +132,9 @@ fn read_token_file(explicit: Option<&str>) -> Option<String> {
 pub(crate) fn usable_member_name(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2066}'..='\u{2069}' | '\u{202A}'..='\u{202E}'))
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{2066}'..='\u{2069}' | '\u{202A}'..='\u{202E}')
+        })
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.chars().count() > 36 {
@@ -305,7 +307,13 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
         .card
         .as_deref()
         .and_then(usable_member_name)
-        .or_else(|| event.sender.nickname.as_deref().and_then(usable_member_name))
+        .or_else(|| {
+            event
+                .sender
+                .nickname
+                .as_deref()
+                .and_then(usable_member_name)
+        })
         .unwrap_or_else(|| event.user_id.to_string());
 
     let plain = event.borrow_text().unwrap_or_default().trim().to_string();
@@ -347,7 +355,10 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
 }
 
 /// 私聊上行：以 `settle: false` 异步投递至 `yunxi-jarvis` 真实时钟连续环（支持连发合并与碎句等待）。
-pub(crate) async fn on_private_message(bot: &Arc<RuntimeBot>, event: &kovi::event::PrivateMsgEvent) {
+pub(crate) async fn on_private_message(
+    bot: &Arc<RuntimeBot>,
+    event: &kovi::event::PrivateMsgEvent,
+) {
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过私聊消息");
         return;
@@ -425,10 +436,21 @@ struct JarvisSseEvent {
 
 #[derive(Debug, PartialEq, Eq)]
 enum OutboundAction {
-    GroupText { group_id: i64, text: String },
-    PrivateText { user_id: i64, text: String },
-    OwnerProactive { text: String },
-    GroupEmoji { group_id: i64, emoji_id: &'static str },
+    GroupText {
+        group_id: i64,
+        text: String,
+    },
+    PrivateText {
+        user_id: i64,
+        text: String,
+    },
+    OwnerProactive {
+        text: String,
+    },
+    GroupEmoji {
+        group_id: i64,
+        emoji_id: &'static str,
+    },
     Ignore,
 }
 
@@ -519,8 +541,11 @@ pub(crate) fn spawn_sse_dispatcher(bot: Arc<RuntimeBot>) {
                                         && let Ok(ev) =
                                             serde_json::from_str::<JarvisSseEvent>(json_str.trim())
                                     {
-                                        dispatch_outbound_action(&bot, classify_outbound_event(&ev))
-                                            .await;
+                                        dispatch_outbound_action(
+                                            &bot,
+                                            classify_outbound_event(&ev),
+                                        )
+                                        .await;
                                     }
                                 }
                             }

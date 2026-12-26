@@ -28,8 +28,7 @@ pub const ACC_IN_DIM: usize = ACC_BASE_DIM + ACC_CROSS_OUT_DIM; // 14
 pub const ACC_HIDDEN: usize = 16;
 pub const ACC_OUT_DIM: usize = 2; // [conflict_prob, repair_impulse_prob]
 
-pub const MOOD_INERTIA_ACC_PARAM_COUNT: usize =
-    (INERTIA_HIDDEN * INERTIA_IN_DIM + INERTIA_HIDDEN) // 260
+pub const MOOD_INERTIA_ACC_PARAM_COUNT: usize = (INERTIA_HIDDEN * INERTIA_IN_DIM + INERTIA_HIDDEN) // 260
     + (INERTIA_OUT_DIM * INERTIA_HIDDEN + INERTIA_OUT_DIM) // 84
     + 4 * (ATTN_D_MODEL * ATTN_D_MODEL) // cross w_q, w_k, w_v, w_o = 1,024
     + (ACC_CROSS_OUT_DIM * ATTN_D_MODEL + ACC_CROSS_OUT_DIM) // cross_proj = 68
@@ -424,8 +423,16 @@ impl NeuralMoodInertiaAccNet {
         user_tokens: &[[f64; ATTN_D_MODEL]],
     ) -> ([f64; ACC_CROSS_OUT_DIM], f64) {
         let fallback = [[0.0_f64; ATTN_D_MODEL]];
-        let rq = if reply_tokens.is_empty() { &fallback[..] } else { reply_tokens };
-        let ukv = if user_tokens.is_empty() { &fallback[..] } else { user_tokens };
+        let rq = if reply_tokens.is_empty() {
+            &fallback[..]
+        } else {
+            reply_tokens
+        };
+        let ukv = if user_tokens.is_empty() {
+            &fallback[..]
+        } else {
+            user_tokens
+        };
         let nq = rq.len();
         let nk = ukv.len();
 
@@ -589,9 +596,14 @@ impl NeuralMoodInertiaAccNet {
         let retain = (-lambda * dt_mins).exp();
         let gain = 0.15 + p[1] * 0.55;
 
-        let next_valence = (cur.valence_inertia * retain + incoming_valence.clamp(-1.0, 1.0) * gain)
+        let next_valence = (cur.valence_inertia * retain
+            + incoming_valence.clamp(-1.0, 1.0) * gain)
             .clamp(-1.0, 1.0);
-        let hurt_soothe = if repair_warmth_signal > 0.55 { 0.70 } else { 0.94 };
+        let hurt_soothe = if repair_warmth_signal > 0.55 {
+            0.70
+        } else {
+            0.94
+        };
         let next_hurt = (cur.hurt_residue * retain * hurt_soothe
             + p[2] * incoming_friction.clamp(0.0, 1.0) * 0.85)
             .clamp(0.0, 1.0);
@@ -1005,10 +1017,18 @@ impl NeuralMoodInertiaAccNet {
         for s in samples {
             let (l, g1, gb1, g2, gb2) = self.inertia_loss_and_grads(s);
             total += l;
-            for (a, b) in aw1.iter_mut().zip(&g1) { *a += *b; }
-            for (a, b) in ab1.iter_mut().zip(&gb1) { *a += *b; }
-            for (a, b) in aw2.iter_mut().zip(&g2) { *a += *b; }
-            for (a, b) in ab2.iter_mut().zip(&gb2) { *a += *b; }
+            for (a, b) in aw1.iter_mut().zip(&g1) {
+                *a += *b;
+            }
+            for (a, b) in ab1.iter_mut().zip(&gb1) {
+                *a += *b;
+            }
+            for (a, b) in aw2.iter_mut().zip(&g2) {
+                *a += *b;
+            }
+            for (a, b) in ab2.iter_mut().zip(&gb2) {
+                *a += *b;
+            }
         }
         let inv_n = 1.0 / (samples.len() as f64);
         let apply = |w: &mut [f64], g: &[f64], wd: f64| {
@@ -1064,72 +1084,104 @@ impl NeuralMoodInertiaAccNet {
 pub fn bootstrap_mood_acc_datasets() -> (Vec<InertiaTrainSample>, Vec<AccTrainSample>) {
     let inertia = vec![
         InertiaTrainSample {
-            x: build_inertia_features(1.0, -0.75, 0.85, 0.82, 0.05, 0.05, 0.1, 0.65, 0.55, 0.0, 0.1, false),
+            x: build_inertia_features(
+                1.0, -0.75, 0.85, 0.82, 0.05, 0.05, 0.1, 0.65, 0.55, 0.0, 0.1, false,
+            ),
             target: [0.15, 0.82, 0.90, 0.35],
         },
         InertiaTrainSample {
-            x: build_inertia_features(1.0, 0.10, 0.05, 0.80, 0.68, 0.15, -0.45, 0.60, 0.45, 0.05, 0.1, false),
+            x: build_inertia_features(
+                1.0, 0.10, 0.05, 0.80, 0.68, 0.15, -0.45, 0.60, 0.45, 0.05, 0.1, false,
+            ),
             target: [0.18, 0.25, 0.10, 0.12],
         },
         InertiaTrainSample {
-            x: build_inertia_features(3.0, 0.65, 0.0, 0.82, 0.55, 0.10, -0.30, 0.65, 0.45, 0.90, 0.05, false),
+            x: build_inertia_features(
+                3.0, 0.65, 0.0, 0.82, 0.55, 0.10, -0.30, 0.65, 0.45, 0.90, 0.05, false,
+            ),
             target: [0.82, 0.65, 0.04, 0.05],
         },
         InertiaTrainSample {
-            x: build_inertia_features(2.0, 0.70, 0.0, 0.85, 0.0, 0.0, 0.35, 0.80, 0.60, 0.30, 0.05, false),
+            x: build_inertia_features(
+                2.0, 0.70, 0.0, 0.85, 0.0, 0.0, 0.35, 0.80, 0.60, 0.30, 0.05, false,
+            ),
             target: [0.35, 0.60, 0.03, 0.04],
         },
         InertiaTrainSample {
-            x: build_inertia_features(2.0, -0.40, 0.55, 0.75, 0.20, 0.20, -0.15, 0.20, 0.30, 0.0, 0.45, false),
+            x: build_inertia_features(
+                2.0, -0.40, 0.55, 0.75, 0.20, 0.20, -0.15, 0.20, 0.30, 0.0, 0.45, false,
+            ),
             target: [0.22, 0.72, 0.68, 0.48],
         },
         InertiaTrainSample {
-            x: build_inertia_features(180.0, 0.25, 0.0, 0.75, 0.40, 0.15, -0.20, 0.70, 0.45, 0.20, 0.05, false),
+            x: build_inertia_features(
+                180.0, 0.25, 0.0, 0.75, 0.40, 0.15, -0.20, 0.70, 0.45, 0.20, 0.05, false,
+            ),
             target: [0.85, 0.50, 0.04, 0.04],
         },
         InertiaTrainSample {
-            x: build_inertia_features(2.0, -0.15, 0.25, 0.50, 0.05, 0.25, 0.0, 0.65, 0.45, 0.0, 0.15, true),
+            x: build_inertia_features(
+                2.0, -0.15, 0.25, 0.50, 0.05, 0.25, 0.0, 0.65, 0.45, 0.0, 0.15, true,
+            ),
             target: [0.55, 0.35, 0.15, 0.65],
         },
     ];
 
-    let tok_a = [0.6, 0.4, -0.3, 0.5, 0.2, -0.1, 0.3, 0.1, -0.4, 0.5, 0.2, 0.3, -0.2, 0.4, 0.1, 0.2];
-    let tok_a2 = [0.5, 0.5, -0.2, 0.4, 0.3, -0.2, 0.2, 0.2, -0.3, 0.4, 0.1, 0.4, -0.1, 0.3, 0.2, 0.1];
-    let tok_opp = [-0.6, -0.4, 0.5, -0.5, -0.3, 0.4, -0.4, -0.2, 0.5, -0.4, -0.3, -0.2, 0.4, -0.5, -0.2, -0.3];
+    let tok_a = [
+        0.6, 0.4, -0.3, 0.5, 0.2, -0.1, 0.3, 0.1, -0.4, 0.5, 0.2, 0.3, -0.2, 0.4, 0.1, 0.2,
+    ];
+    let tok_a2 = [
+        0.5, 0.5, -0.2, 0.4, 0.3, -0.2, 0.2, 0.2, -0.3, 0.4, 0.1, 0.4, -0.1, 0.3, 0.2, 0.1,
+    ];
+    let tok_opp = [
+        -0.6, -0.4, 0.5, -0.5, -0.3, 0.4, -0.4, -0.2, 0.5, -0.4, -0.3, -0.2, 0.4, -0.5, -0.2, -0.3,
+    ];
 
     let acc = vec![
         AccTrainSample {
-            base_x: build_acc_conflict_features(18, 20, 0.05, 0.10, 0.05, 0.05, 0.88, 0.85, 0.75, false),
+            base_x: build_acc_conflict_features(
+                18, 20, 0.05, 0.10, 0.05, 0.05, 0.88, 0.85, 0.75, false,
+            ),
             reply_tokens: vec![tok_a, tok_a2],
             user_tokens: vec![tok_a, tok_a2],
             target: [0.05, 0.03],
         },
         AccTrainSample {
-            base_x: build_acc_conflict_features(68, 6, 0.85, 0.82, 0.10, 0.20, 0.45, 0.18, 0.70, false),
+            base_x: build_acc_conflict_features(
+                68, 6, 0.85, 0.82, 0.10, 0.20, 0.45, 0.18, 0.70, false,
+            ),
             reply_tokens: vec![tok_opp, tok_opp],
             user_tokens: vec![tok_a],
             target: [0.92, 0.88],
         },
         AccTrainSample {
-            base_x: build_acc_conflict_features(42, 24, 0.55, 0.35, 0.15, 0.35, 0.32, 0.12, 0.55, false),
+            base_x: build_acc_conflict_features(
+                42, 24, 0.55, 0.35, 0.15, 0.35, 0.32, 0.12, 0.55, false,
+            ),
             reply_tokens: vec![tok_opp, tok_a2],
             user_tokens: vec![tok_a, tok_a],
             target: [0.88, 0.82],
         },
         AccTrainSample {
-            base_x: build_acc_conflict_features(9, 14, 0.18, 0.15, 0.60, 0.10, 0.80, 0.75, 0.55, false),
+            base_x: build_acc_conflict_features(
+                9, 14, 0.18, 0.15, 0.60, 0.10, 0.80, 0.75, 0.55, false,
+            ),
             reply_tokens: vec![tok_a],
             user_tokens: vec![tok_a2],
             target: [0.14, 0.08],
         },
         AccTrainSample {
-            base_x: build_acc_conflict_features(15, 18, 0.10, 0.10, 0.05, 0.10, 0.82, 0.76, 0.70, true),
+            base_x: build_acc_conflict_features(
+                15, 18, 0.10, 0.10, 0.05, 0.10, 0.82, 0.76, 0.70, true,
+            ),
             reply_tokens: vec![tok_a2],
             user_tokens: vec![tok_a, tok_a2],
             target: [0.08, 0.04],
         },
         AccTrainSample {
-            base_x: build_acc_conflict_features(32, 10, 0.42, 0.40, 0.10, 0.30, 0.62, 0.42, 0.45, false),
+            base_x: build_acc_conflict_features(
+                32, 10, 0.42, 0.40, 0.10, 0.30, 0.62, 0.42, 0.45, false,
+            ),
             reply_tokens: vec![tok_opp, tok_a],
             user_tokens: vec![tok_a2],
             target: [0.48, 0.24],
@@ -1195,7 +1247,8 @@ mod tests {
     fn mood_inertia_persists_after_hurt_and_acc_detects_misaligned_reply() {
         let mut net = NeuralMoodInertiaAccNet::bootstrapped(2026_1228);
         let t0 = 1_700_000_000_000i64;
-        let s1 = net.step_room_inertia("room:a", t0, -0.75, 0.85, 0.82, 0.65, 0.55, 0.0, 0.1, false);
+        let s1 =
+            net.step_room_inertia("room:a", t0, -0.75, 0.85, 0.82, 0.65, 0.55, 0.0, 0.1, false);
         assert!(s1.hurt_residue > 0.55, "s1={s1:?}");
         let s2 = net.step_room_inertia(
             "room:a",
@@ -1209,7 +1262,10 @@ mod tests {
             0.1,
             false,
         );
-        assert!(s2.hurt_residue > 0.42, "hurt should linger across turns: s2={s2:?}");
+        assert!(
+            s2.hurt_residue > 0.42,
+            "hurt should linger across turns: s2={s2:?}"
+        );
         assert!(!net.room_inertia.contains_key("room:b"));
 
         let (_, adata) = bootstrap_mood_acc_datasets();

@@ -28,8 +28,7 @@ pub const MM_READOUT_IN_DIM: usize = MM_D_MODEL * 2 + 2; // 34 = [fused_16, diff
 pub const MM_READOUT_HIDDEN: usize = 24;
 pub const MM_OUT_DIM: usize = 4; // [valence, arousal, mismatch, comfort_need]
 
-pub const MULTIMODAL_AFFECT_PARAM_COUNT: usize =
-    (MM_D_MODEL * MM_TEXT_IN_DIM + MM_D_MODEL) // w_txt, b_txt = 336
+pub const MULTIMODAL_AFFECT_PARAM_COUNT: usize = (MM_D_MODEL * MM_TEXT_IN_DIM + MM_D_MODEL) // w_txt, b_txt = 336
     + (MM_D_MODEL * MM_AUD_IN_DIM + MM_D_MODEL) // w_aud, b_aud = 208
     + (MM_D_MODEL * MM_VIS_IN_DIM + MM_D_MODEL) // w_vis, b_vis = 208
     + 4 * (MM_D_MODEL * MM_D_MODEL) // w_q, w_k, w_v, w_o = 1,024
@@ -462,22 +461,54 @@ impl FusionGrads {
     }
 
     fn add_assign(&mut self, o: &Self) {
-        for (a, b) in self.w_txt.iter_mut().zip(&o.w_txt) { *a += *b; }
-        for (a, b) in self.b_txt.iter_mut().zip(&o.b_txt) { *a += *b; }
-        for (a, b) in self.w_aud.iter_mut().zip(&o.w_aud) { *a += *b; }
-        for (a, b) in self.b_aud.iter_mut().zip(&o.b_aud) { *a += *b; }
-        for (a, b) in self.w_vis.iter_mut().zip(&o.w_vis) { *a += *b; }
-        for (a, b) in self.b_vis.iter_mut().zip(&o.b_vis) { *a += *b; }
-        for (a, b) in self.w_q.iter_mut().zip(&o.w_q) { *a += *b; }
-        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) { *a += *b; }
-        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) { *a += *b; }
-        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) { *a += *b; }
-        for (a, b) in self.ln_gamma.iter_mut().zip(&o.ln_gamma) { *a += *b; }
-        for (a, b) in self.ln_beta.iter_mut().zip(&o.ln_beta) { *a += *b; }
-        for (a, b) in self.w1.iter_mut().zip(&o.w1) { *a += *b; }
-        for (a, b) in self.b1.iter_mut().zip(&o.b1) { *a += *b; }
-        for (a, b) in self.w2.iter_mut().zip(&o.w2) { *a += *b; }
-        for (a, b) in self.b2.iter_mut().zip(&o.b2) { *a += *b; }
+        for (a, b) in self.w_txt.iter_mut().zip(&o.w_txt) {
+            *a += *b;
+        }
+        for (a, b) in self.b_txt.iter_mut().zip(&o.b_txt) {
+            *a += *b;
+        }
+        for (a, b) in self.w_aud.iter_mut().zip(&o.w_aud) {
+            *a += *b;
+        }
+        for (a, b) in self.b_aud.iter_mut().zip(&o.b_aud) {
+            *a += *b;
+        }
+        for (a, b) in self.w_vis.iter_mut().zip(&o.w_vis) {
+            *a += *b;
+        }
+        for (a, b) in self.b_vis.iter_mut().zip(&o.b_vis) {
+            *a += *b;
+        }
+        for (a, b) in self.w_q.iter_mut().zip(&o.w_q) {
+            *a += *b;
+        }
+        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) {
+            *a += *b;
+        }
+        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) {
+            *a += *b;
+        }
+        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) {
+            *a += *b;
+        }
+        for (a, b) in self.ln_gamma.iter_mut().zip(&o.ln_gamma) {
+            *a += *b;
+        }
+        for (a, b) in self.ln_beta.iter_mut().zip(&o.ln_beta) {
+            *a += *b;
+        }
+        for (a, b) in self.w1.iter_mut().zip(&o.w1) {
+            *a += *b;
+        }
+        for (a, b) in self.b1.iter_mut().zip(&o.b1) {
+            *a += *b;
+        }
+        for (a, b) in self.w2.iter_mut().zip(&o.w2) {
+            *a += *b;
+        }
+        for (a, b) in self.b2.iter_mut().zip(&o.b2) {
+            *a += *b;
+        }
     }
 }
 
@@ -944,7 +975,11 @@ impl NeuralMultimodalAffectFusionNet {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(

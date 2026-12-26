@@ -25,8 +25,7 @@ pub const GWT_NUM_REGIONS: usize = 8;
 pub const GWT_REGION_IN_DIM: usize = 6;
 pub const GWT_OUT_DIM: usize = 6; // [valence(-1..1), arousal, energy, restraint, granularity_norm, init_suppress]
 
-pub const GLOBAL_WORKSPACE_PARAM_COUNT: usize =
-    GWT_NUM_REGIONS * (ATTN_D_MODEL * GWT_REGION_IN_DIM + ATTN_D_MODEL) // w_reg, b_reg = 896
+pub const GLOBAL_WORKSPACE_PARAM_COUNT: usize = GWT_NUM_REGIONS * (ATTN_D_MODEL * GWT_REGION_IN_DIM + ATTN_D_MODEL) // w_reg, b_reg = 896
     + GWT_NUM_REGIONS * ATTN_D_MODEL // region_embed = 128
     + ATTN_D_MODEL // cls_token = 16
     + TRANSFORMER_BLOCK_PARAM_COUNT // 2,176
@@ -452,7 +451,8 @@ impl NeuralGlobalWorkspaceTransformer {
         apply(&mut self.region_embed, &acc.region_embed, weight_decay);
         apply(&mut self.cls_token, &acc.cls_token, weight_decay);
         acc.tb.scale(inv_n);
-        self.workspace_transformer.apply_grads(&acc.tb, lr, weight_decay);
+        self.workspace_transformer
+            .apply_grads(&acc.tb, lr, weight_decay);
         apply(&mut self.w_out, &acc.w_out, weight_decay);
         apply(&mut self.b_out, &acc.b_out, 0.0);
         self.model_version = self.model_version.saturating_add(1);
@@ -467,14 +467,14 @@ pub fn bootstrap_global_workspace_dataset() -> Vec<GlobalWorkspaceSample> {
         GlobalWorkspaceSample {
             input: GlobalWorkspaceInput {
                 regions: [
-                    [0.85, 0.15, 0.72, 0.70, 0.12, 0.05], // circadian
+                    [0.85, 0.15, 0.72, 0.70, 0.12, 0.05],  // circadian
                     [0.65, 0.25, 0.15, 0.45, -0.20, 0.30], // wm
                     [0.10, 0.08, 0.90, 0.10, 0.08, -0.04], // tom
-                    [0.45, 0.02, 0.02, 0.05, 0.03, 0.02], // mood_acc
-                    [0.85, 0.80, 0.82, 0.75, 0.0, 1.0], // rel
-                    [0.60, 0.30, 0.0, 0.0, 1.0, 0.30], // life
-                    [0.65, 0.68, 0.05, 0.10, 0.55, 0.62], // mm
-                    [0.05, 0.60, 0.15, 0.08, 0.85, 0.80], // sm
+                    [0.45, 0.02, 0.02, 0.05, 0.03, 0.02],  // mood_acc
+                    [0.85, 0.80, 0.82, 0.75, 0.0, 1.0],    // rel
+                    [0.60, 0.30, 0.0, 0.0, 1.0, 0.30],     // life
+                    [0.65, 0.68, 0.05, 0.10, 0.55, 0.62],  // mm
+                    [0.05, 0.60, 0.15, 0.08, 0.85, 0.80],  // sm
                 ],
             },
             target: [0.68, 0.68, 0.86, 0.12, 0.88, 0.10],
@@ -702,10 +702,15 @@ mod tests {
         assert!((sum_attn - 1.0).abs() < 1e-6);
         assert!(lively.global_valence > 0.45 && lively.global_energy > 0.72);
         assert!(hurt_masked.global_valence < -0.35 && hurt_masked.global_restraint > 0.60);
-        assert!(busy_space.initiative_suppression > 0.78 && busy_space.prosody_granularity_gain < 0.82);
+        assert!(
+            busy_space.initiative_suppression > 0.78 && busy_space.prosody_granularity_gain < 0.82
+        );
         assert!(low_batt.global_energy < 0.35, "low_batt={low_batt:?}");
         // 校验高自我背景置信度的普通纯文本私聊保持温和正向效价（绝不负漂移）
         let calm_dm = net.broadcast(&data[8].input);
-        assert!(calm_dm.global_valence > 0.10 && calm_dm.global_energy > 0.70, "calm_dm={calm_dm:?}");
+        assert!(
+            calm_dm.global_valence > 0.10 && calm_dm.global_energy > 0.70,
+            "calm_dm={calm_dm:?}"
+        );
     }
 }

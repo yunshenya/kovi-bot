@@ -142,7 +142,9 @@ impl MultimodalConfig {
                 .vision
                 .as_ref()
                 .map(|v| v.model_name.clone())
-                .unwrap_or_else(|| "rust-vision-cortex (配置 JARVIS_VISION_* 解锁 VLM 识图)".into()),
+                .unwrap_or_else(|| {
+                    "rust-vision-cortex (配置 JARVIS_VISION_* 解锁 VLM 识图)".into()
+                }),
             vision_source: self
                 .vision
                 .as_ref()
@@ -338,7 +340,11 @@ fn load_yunxi_speech_config(config_dir: Option<&Path>) -> Option<YunxiSpeechConf
             let mut tts_primary: Option<String> = None;
             let mut asr_url: Option<String> = None;
             // 递归扫描 bot.conf.toml 任意嵌套层级（如 [plugins.qq_voice] / [voice]）中的 tts_url / asr_url
-            fn scan_toml_speech(v: &toml::Value, tts_p: &mut Option<String>, asr: &mut Option<String>) {
+            fn scan_toml_speech(
+                v: &toml::Value,
+                tts_p: &mut Option<String>,
+                asr: &mut Option<String>,
+            ) {
                 if let Some(tbl) = v.as_table() {
                     if let Some(u) = tbl.get("tts_url").and_then(toml::Value::as_str)
                         && u.contains(":6130")
@@ -468,10 +474,7 @@ pub fn decode_base64_media(raw: &str, max_bytes: usize) -> Result<Vec<u8>, Strin
         .decode(clean.as_bytes())
         .map_err(|e| format!("base64 解码失败: {e}"))?;
     if bytes.len() > max_bytes {
-        return Err(format!(
-            "媒体体积 {} 字节超出上限 {max_bytes}",
-            bytes.len()
-        ));
+        return Err(format!("媒体体积 {} 字节超出上限 {max_bytes}", bytes.len()));
     }
     Ok(bytes)
 }
@@ -665,7 +668,11 @@ pub fn vision_to_actor_signal(
         actor_id: actor_id.into(),
         actor_label: actor_label.into(),
         modality: ModalityKind::VisionScene,
-        directed_at_self: if explicit_upload { 1.0 } else { (feat.motion_score * 3.0).clamp(0.0, 0.9) as f32 },
+        directed_at_self: if explicit_upload {
+            1.0
+        } else {
+            (feat.motion_score * 3.0).clamp(0.0, 0.9) as f32
+        },
         directed_at_other: None,
         intensity: intensity as f32,
         salience: salience as f32,
@@ -695,7 +702,11 @@ pub fn vision_to_affect_features(
     } else {
         0.45
     };
-    let aspect_landscape = if feat.width >= feat.height { 0.80 } else { 0.25 };
+    let aspect_landscape = if feat.width >= feat.height {
+        0.80
+    } else {
+        0.25
+    };
     let night_scene = (1.0 - (feat.mean_luma / 0.35)).clamp(0.0, 1.0);
     let vibrant_color = (feat.mean_saturation * 0.75 + feat.contrast * 0.35).clamp(0.0, 1.0);
     let detail_richness = (feat.edge_density * 4.0).clamp(0.0, 1.0);
@@ -740,8 +751,8 @@ pub fn extract_wav_acoustic_features(wav_bytes: &[u8]) -> AcousticProsodyFeature
         let data_start = pos + 8;
         let data_end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
         if id == b"fmt " && data_end >= data_start + 16 {
-            channels = u16::from_le_bytes([wav_bytes[data_start + 2], wav_bytes[data_start + 3]])
-                .max(1);
+            channels =
+                u16::from_le_bytes([wav_bytes[data_start + 2], wav_bytes[data_start + 3]]).max(1);
             sample_rate = u32::from_le_bytes([
                 wav_bytes[data_start + 4],
                 wav_bytes[data_start + 5],
@@ -918,13 +929,15 @@ pub fn extract_wav_acoustic_features(wav_bytes: &[u8]) -> AcousticProsodyFeature
             .sum::<f64>()
             / (f0_vals.len() as f64))
             .sqrt();
-        (((m - 90.0) / 280.0).clamp(0.0, 1.0), (s / 65.0).clamp(0.0, 1.0))
+        (
+            ((m - 90.0) / 280.0).clamp(0.0, 1.0),
+            (s / 65.0).clamp(0.0, 1.0),
+        )
     };
 
-    let breathy_low_energy = ((1.0 - rms_energy) * 0.45
-        + pause_ratio * 0.35
-        + (1.0 - pitch_f0_std) * 0.20)
-        .clamp(0.0, 1.0);
+    let breathy_low_energy =
+        ((1.0 - rms_energy) * 0.45 + pause_ratio * 0.35 + (1.0 - pitch_f0_std) * 0.20)
+            .clamp(0.0, 1.0);
 
     AcousticProsodyFeatures {
         rms_energy,
@@ -1018,7 +1031,11 @@ impl MediaStore {
             .collect();
         let filename = format!(
             "{}-{now_ms}-{}.{ext}",
-            if safe_prefix.is_empty() { "media" } else { &safe_prefix },
+            if safe_prefix.is_empty() {
+                "media"
+            } else {
+                &safe_prefix
+            },
             bytes.len()
         );
         let path = self.dir.join(&filename);
@@ -1145,10 +1162,7 @@ pub async fn call_stt_api(
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("STT 请求失败: {e}"))?;
+    let resp = req.send().await.map_err(|e| format!("STT 请求失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("STT 返回 HTTP {}", resp.status()));
     }
@@ -1167,7 +1181,8 @@ pub async fn call_stt_api(
 pub fn pcm16_mono_to_wav(raw: &[u8], fallback_sample_rate: u32) -> (Vec<u8>, u32) {
     let rate = fallback_sample_rate.clamp(8_000, 48_000);
     if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
-        let hdr_rate = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]).clamp(8_000, 48_000);
+        let hdr_rate =
+            u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]).clamp(8_000, 48_000);
         let channels = u16::from_le_bytes([raw[22], raw[23]]).max(1) as u64;
         let bits = u16::from_le_bytes([raw[34], raw[35]]).max(8) as u64;
         let bytes_per_sec = (hdr_rate as u64) * channels * (bits / 8);
@@ -1240,7 +1255,10 @@ pub async fn call_yunxi_tts(
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().await.unwrap_or_default();
-            last_err = format!("{engine} 返回 HTTP {status}: {}", err_txt.chars().take(120).collect::<String>());
+            last_err = format!(
+                "{engine} 返回 HTTP {status}: {}",
+                err_txt.chars().take(120).collect::<String>()
+            );
             eprintln!("[yunxi-jarvis][tts] warn: engine={engine} http={status}");
             continue;
         }
@@ -1381,10 +1399,7 @@ pub async fn call_tts_api(
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("TTS 请求失败: {e}"))?;
+    let resp = req.send().await.map_err(|e| format!("TTS 请求失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("TTS 返回 HTTP {}", resp.status()));
     }
@@ -1492,7 +1507,8 @@ mod tests {
             let t = i as f64 / sr as f64;
             let env = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * 4.5 * t).sin().abs();
             let f0 = 260.0 + 45.0 * (2.0 * std::f64::consts::PI * 2.0 * t).sin();
-            let sample = (0.28 * env * (2.0 * std::f64::consts::PI * f0 * t).sin() * 32_767.0) as i16;
+            let sample =
+                (0.28 * env * (2.0 * std::f64::consts::PI * f0 * t).sin() * 32_767.0) as i16;
             bright_pcm.extend_from_slice(&sample.to_le_bytes());
         }
         let (bright_wav, _) = pcm16_mono_to_wav(&bright_pcm, sr as u32);

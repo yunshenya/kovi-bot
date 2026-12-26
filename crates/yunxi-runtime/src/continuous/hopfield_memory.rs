@@ -404,8 +404,7 @@ impl HopfieldMemoryNet {
         let key_tag = key_tag.into();
         let text = text.into();
         // Titans (Google 2025): 动量惊讶平滑单次瞬时噪声
-        self.surprise_momentum =
-            0.65 * self.surprise_momentum + 0.35 * surprise.clamp(0.0, 2.0);
+        self.surprise_momentum = 0.65 * self.surprise_momentum + 0.35 * surprise.clamp(0.0, 2.0);
         let eff_surprise = 0.50 * surprise.clamp(0.0, 2.0) + 0.50 * self.surprise_momentum;
 
         let raw_32 = combine_context_and_text(context_16, &text);
@@ -498,10 +497,7 @@ impl HopfieldMemoryNet {
                 .enumerate()
                 .filter(|(_, t)| {
                     let sc = memory_isolation_scope(&t.key_tag);
-                    sc != "self"
-                        && largest_scope
-                            .as_deref()
-                            .is_none_or(|target| sc == target)
+                    sc != "self" && largest_scope.as_deref().is_none_or(|target| sc == target)
                 })
                 .min_by(|(_, a), (_, b)| {
                     effective_strength(a, now_ms)
@@ -594,25 +590,25 @@ impl HopfieldMemoryNet {
             })
             .or_else(|| {
                 self.traces.iter().enumerate().rev().find(|(_, t)| {
-                    t.key_tag.starts_with(&prefix)
-                        && (now_ms - t.created_at_ms).abs() <= max_age_ms
+                    t.key_tag.starts_with(&prefix) && (now_ms - t.created_at_ms).abs() <= max_age_ms
                 })
             })
             .map(|(i, _)| i)?;
         let trace = &mut self.traces[idx];
         let clamped_r = outcome_reward.clamp(-1.0, 1.0);
         if trace.outcome_observed {
-            trace.outcome_reward = (0.45 * trace.outcome_reward + 0.55 * clamped_r).clamp(-1.0, 1.0);
+            trace.outcome_reward =
+                (0.45 * trace.outcome_reward + 0.55 * clamped_r).clamp(-1.0, 1.0);
         } else {
             trace.outcome_reward = clamped_r;
             trace.outcome_observed = true;
         }
-        trace.emotional_valence =
-            (0.40 * trace.emotional_valence + 0.60 * emotional_valence.clamp(-1.0, 1.0))
-                .clamp(-1.0, 1.0);
-        trace.emotional_arousal =
-            (0.40 * trace.emotional_arousal + 0.60 * emotional_arousal.clamp(0.0, 1.0))
-                .clamp(0.0, 1.0);
+        trace.emotional_valence = (0.40 * trace.emotional_valence
+            + 0.60 * emotional_valence.clamp(-1.0, 1.0))
+        .clamp(-1.0, 1.0);
+        trace.emotional_arousal = (0.40 * trace.emotional_arousal
+            + 0.60 * emotional_arousal.clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
         // 强正/强负反馈强化记忆痕巩固
         let salience_boost = 1.0 + 0.75 * clamped_r.abs();
         trace.stability_hours = (trace.stability_hours * salience_boost).clamp(12.0, 4_320.0);
@@ -1222,10 +1218,18 @@ const EPHEMERAL_QUERY_PROTOS: &[&str] = &[
 
 fn memory_gate_protos() -> Option<&'static MemoryGatePrototypes> {
     let emb = global_embedder()?;
-    Some(MEMORY_GATE_PROTOS.get_or_init(|| MemoryGatePrototypes {
-        durable_facts: DURABLE_FACT_PROTOS.iter().map(|s| emb.encode(s)).collect(),
-        concrete_events: CONCRETE_EVENT_PROTOS.iter().map(|s| emb.encode(s)).collect(),
-        ephemeral_queries: EPHEMERAL_QUERY_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+    Some(MEMORY_GATE_PROTOS.get_or_init(|| {
+        MemoryGatePrototypes {
+            durable_facts: DURABLE_FACT_PROTOS.iter().map(|s| emb.encode(s)).collect(),
+            concrete_events: CONCRETE_EVENT_PROTOS
+                .iter()
+                .map(|s| emb.encode(s))
+                .collect(),
+            ephemeral_queries: EPHEMERAL_QUERY_PROTOS
+                .iter()
+                .map(|s| emb.encode(s))
+                .collect(),
+        }
     }))
 }
 
@@ -1288,7 +1292,8 @@ pub fn assess_memory_write_worthiness(clause: &str) -> MemoryWriteDecision {
     let worth_score = sigmoid(margin);
     let pure_query_reject =
         (ends_question && s_pos <= s_ephem + 0.12) || (s_ephem >= s_pos + 0.08 && s_ephem >= 0.35);
-    let should_store = !pure_query_reject && (worth_score >= 0.45 || (s_pos >= 0.44 && !ends_question));
+    let should_store =
+        !pure_query_reject && (worth_score >= 0.45 || (s_pos >= 0.44 && !ends_question));
     let suggested_salience = if is_durable {
         (0.90 + 0.40 * worth_score).clamp(0.85, 1.38)
     } else {
@@ -1381,11 +1386,7 @@ fn sigmoid(x: f64) -> f64 {
 }
 
 fn softplus(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 struct Lcg(u64);
@@ -1394,7 +1395,10 @@ impl Lcg {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         self.0
     }
     fn next_f64(&mut self) -> f64 {
@@ -1520,7 +1524,10 @@ mod tests {
         for _ in 0..25 {
             l_last = net.train_contrastive_epoch(&pairs, 0.08, 1e-4);
         }
-        assert!(l_last < l0 * 0.5, "expected loss drop: l0={l0}, l_last={l_last}");
+        assert!(
+            l_last < l0 * 0.5,
+            "expected loss drop: l0={l0}, l_last={l_last}"
+        );
     }
 
     #[test]
@@ -1532,7 +1539,11 @@ mod tests {
         let clauses = split_atomic_memory_clauses(
             "我最近收养了一只叫糯米团的三花猫，对了，我对芒果严重过敏，一点芒果都不能吃。",
         );
-        assert_eq!(clauses.len(), 2, "expected 2 atomic clauses, got {clauses:?}");
+        assert_eq!(
+            clauses.len(),
+            2,
+            "expected 2 atomic clauses, got {clauses:?}"
+        );
         assert!(clauses[0].contains("糯米团"));
         assert!(clauses[1].contains("芒果"));
 
@@ -1574,7 +1585,10 @@ mod tests {
         }
 
         // 3. 提问句门控应拒绝写入，避免“问句污染”
-        assert!(!assess_memory_write_worthiness("我养的那只猫叫什么名字来着？是什么花色的？").should_store);
+        assert!(
+            !assess_memory_write_worthiness("我养的那只猫叫什么名字来着？是什么花色的？")
+                .should_store
+        );
         assert!(!assess_memory_write_worthiness("你平时晚上一般几点睡呀").should_store);
         assert!(!assess_memory_write_worthiness("你觉得蓝色和绿色哪个更耐看呀").should_store);
 
@@ -1591,7 +1605,11 @@ mod tests {
         );
         assert!(!cat_rec.hits.is_empty());
         assert!(
-            cat_rec.hits.iter().all(|h| h.key_tag.starts_with("room:room:yunshen-app:dm-1:") || h.key_tag.starts_with("self:")),
+            cat_rec
+                .hits
+                .iter()
+                .all(|h| h.key_tag.starts_with("room:room:yunshen-app:dm-1:")
+                    || h.key_tag.starts_with("self:")),
             "must never leak other room memories"
         );
         assert!(

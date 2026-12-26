@@ -275,19 +275,22 @@ impl OpenActionJepaModel {
             return None;
         }
         let mut w = self.weights.clone();
-        let pairs: Vec<([f64; JEPA_LATENT_DIM], [f64; ACTION_EMBED_DIM], [f64; JEPA_LATENT_DIM])> =
-            transitions
-                .iter()
-                .filter_map(|t| {
-                    let zt = self.encode(&t.obs_t)?;
-                    let zn = self.encode(&t.obs_next)?;
-                    let mut a = [0.0; ACTION_EMBED_DIM];
-                    for (dst, &src) in a.iter_mut().zip(&t.action_embed) {
-                        *dst = f64::from(src).clamp(0.0, 1.0);
-                    }
-                    Some((zt, a, zn))
-                })
-                .collect();
+        let pairs: Vec<(
+            [f64; JEPA_LATENT_DIM],
+            [f64; ACTION_EMBED_DIM],
+            [f64; JEPA_LATENT_DIM],
+        )> = transitions
+            .iter()
+            .filter_map(|t| {
+                let zt = self.encode(&t.obs_t)?;
+                let zn = self.encode(&t.obs_next)?;
+                let mut a = [0.0; ACTION_EMBED_DIM];
+                for (dst, &src) in a.iter_mut().zip(&t.action_embed) {
+                    *dst = f64::from(src).clamp(0.0, 1.0);
+                }
+                Some((zt, a, zn))
+            })
+            .collect();
         if pairs.len() < 4 {
             return None;
         }

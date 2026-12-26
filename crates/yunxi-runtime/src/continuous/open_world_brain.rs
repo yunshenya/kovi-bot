@@ -471,10 +471,7 @@ impl OpenWorldBrain {
         // A2. 开放动作意图匹配（零硬编码通道名！由 800 参数神经意图头从多模态几何与连续通道特征端到端预测 8 维动作画像，
         //     再由连续动作 INTACT-JEPA 对任意热插拔动作统一排序！）
         let intent_feat = encode_intent_features(obs, &proj);
-        let has_open_drive = obs
-            .custom_channels
-            .iter()
-            .any(|(_, v)| v.abs() >= 0.55);
+        let has_open_drive = obs.custom_channels.iter().any(|(_, v)| v.abs() >= 0.55);
         let desired_hint = has_open_drive.then(|| self.intent_head.predict(&intent_feat));
         let open_ranked = if let (Some(zw), Some(zr)) = (
             self.open_action_jepa.encode(&warm_obs),
@@ -899,15 +896,17 @@ impl OpenWorldBrain {
     /// 避免在线适应引起惊讶度尺度漂移；适合运行期低延迟热更新。
     pub fn adapt_online_frozen_encoder(&mut self) -> Option<(f64, f64)> {
         let trans: Vec<WorldTransition> = self.online_transitions.iter().cloned().collect();
-        let (adapted, before, after) = self.jepa.adapt_predictor_frozen_encoder(&trans, 25, 0.012)?;
+        let (adapted, before, after) = self
+            .jepa
+            .adapt_predictor_frozen_encoder(&trans, 25, 0.012)?;
         if after < before {
             self.jepa = adapted;
             if self.online_open_transitions.len() >= 4 {
                 let open_slice: Vec<OpenActionTransition> =
                     self.online_open_transitions.iter().cloned().collect();
-                if let Some((open_adapted, ob, oa)) =
-                    self.open_action_jepa
-                        .adapt_predictor_frozen_encoder(&open_slice, 25, 0.012)
+                if let Some((open_adapted, ob, oa)) = self
+                    .open_action_jepa
+                    .adapt_predictor_frozen_encoder(&open_slice, 25, 0.012)
                     && oa < ob
                 {
                     self.open_action_jepa = open_adapted;
@@ -933,9 +932,9 @@ fn habit_action_for_class(class: ActionClass) -> HabitAction {
 
 pub const INTENT_HEAD_IN: usize = 24;
 pub const INTENT_HEAD_HIDDEN: usize = 24;
-pub const INTENT_HEAD_PARAM_COUNT: usize =
-    (INTENT_HEAD_HIDDEN * INTENT_HEAD_IN + INTENT_HEAD_HIDDEN)
-        + (ACTION_EMBED_DIM * INTENT_HEAD_HIDDEN + ACTION_EMBED_DIM); // 600 + 200 = 800
+pub const INTENT_HEAD_PARAM_COUNT: usize = (INTENT_HEAD_HIDDEN * INTENT_HEAD_IN
+    + INTENT_HEAD_HIDDEN)
+    + (ACTION_EMBED_DIM * INTENT_HEAD_HIDDEN + ACTION_EMBED_DIM); // 600 + 200 = 800
 
 /// 800 参数纯 Rust 神经意图映射头（24 -> 24 SiLU -> 8 Sigmoid），零硬编码通道名。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1016,7 +1015,14 @@ impl NeuralIntentProfileHead {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn forward_cache(&self, x: &[f32; INTENT_HEAD_IN]) -> ([f64; INTENT_HEAD_HIDDEN], [f64; INTENT_HEAD_HIDDEN], [f64; ACTION_EMBED_DIM]) {
+    fn forward_cache(
+        &self,
+        x: &[f32; INTENT_HEAD_IN],
+    ) -> (
+        [f64; INTENT_HEAD_HIDDEN],
+        [f64; INTENT_HEAD_HIDDEN],
+        [f64; ACTION_EMBED_DIM],
+    ) {
         let mut pre1 = [0.0_f64; INTENT_HEAD_HIDDEN];
         let mut h1 = [0.0_f64; INTENT_HEAD_HIDDEN];
         for i in 0..INTENT_HEAD_HIDDEN {

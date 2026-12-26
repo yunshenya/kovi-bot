@@ -24,8 +24,7 @@ pub const PROSODY_PARAM_COUNT: usize = (PROSODY_HIDDEN * PROSODY_IN_DIM + PROSOD
 pub const NATURALNESS_IN_DIM: usize = 17;
 pub const NATURALNESS_HIDDEN: usize = 24;
 pub const NATURALNESS_PARAM_COUNT: usize =
-    (NATURALNESS_HIDDEN * NATURALNESS_IN_DIM + NATURALNESS_HIDDEN)
-        + (NATURALNESS_HIDDEN + 1); // 432 + 25 = 457
+    (NATURALNESS_HIDDEN * NATURALNESS_IN_DIM + NATURALNESS_HIDDEN) + (NATURALNESS_HIDDEN + 1); // 432 + 25 = 457
 
 pub const EXPRESSION_TOTAL_PARAMS: usize = PROSODY_PARAM_COUNT + NATURALNESS_PARAM_COUNT; // 718
 const MAX_PREF_RECORDS: usize = 256;
@@ -181,7 +180,11 @@ fn split_long_sentence_naturally(text: &str) -> Option<(String, String)> {
     }
     let idx = best_idx?;
     let head: String = chars[..=idx].iter().collect::<String>().trim().to_string();
-    let tail: String = chars[idx + 1..].iter().collect::<String>().trim().to_string();
+    let tail: String = chars[idx + 1..]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string();
     if head.is_empty() || tail.is_empty() {
         None
     } else {
@@ -216,7 +219,18 @@ fn split_sentences_by_granularity(text: &str, granularity: f64) -> Vec<String> {
             while end + 1 < n
                 && matches!(
                     chars[end + 1],
-                    '。' | '！' | '？' | '!' | '?' | '～' | '~' | '”' | '」' | '』' | '"' | '）' | ')'
+                    '。' | '！'
+                        | '？'
+                        | '!'
+                        | '?'
+                        | '～'
+                        | '~'
+                        | '”'
+                        | '」'
+                        | '』'
+                        | '"'
+                        | '）'
+                        | ')'
                 )
             {
                 end += 1;
@@ -227,7 +241,11 @@ fn split_sentences_by_granularity(text: &str, granularity: f64) -> Vec<String> {
             while end + 1 < n && (chars[end + 1] as u32) >= 0x1F300 {
                 end += 1;
             }
-            let seg: String = chars[start..=end].iter().collect::<String>().trim().to_string();
+            let seg: String = chars[start..=end]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string();
             if !seg.is_empty() {
                 sentences.push(seg);
             }
@@ -338,33 +356,75 @@ impl NeuralProsodyNet {
         // y = [len_scale, temp_scale, speak_willingness, bubble_granularity, typing_pace]
         let priors: &[([f64; PROSODY_IN_DIM], [f64; PROSODY_OUT_DIM])] = &[
             // 1. 喧闹大群非直呼 → 克制闭嘴、1 泡精简
-            ([0.85, 0.30, 0.45, 0.50, 0.85, 1.0, 0.0, 0.30, 0.50, 0.0], [0.15, 0.50, 0.15, 0.12, 0.42]),
+            (
+                [0.85, 0.30, 0.45, 0.50, 0.85, 1.0, 0.0, 0.30, 0.50, 0.0],
+                [0.15, 0.50, 0.15, 0.12, 0.42],
+            ),
             // 2. 低精力喧闹大群 → 极度安静
-            ([0.30, -0.20, 0.20, 0.20, 0.70, 1.0, 0.0, 0.40, 0.60, 0.0], [0.12, 0.40, 0.10, 0.09, 0.20]),
+            (
+                [0.30, -0.20, 0.20, 0.20, 0.70, 1.0, 0.0, 0.40, 0.60, 0.0],
+                [0.12, 0.40, 0.10, 0.09, 0.20],
+            ),
             // 3. 大群被直呼 → 利落 2–3 泡接住，不刷屏
-            ([0.85, 0.35, 0.55, 0.55, 0.50, 1.0, 1.0, 0.75, 0.05, 0.0], [0.34, 0.65, 0.90, 0.42, 0.74]),
+            (
+                [0.85, 0.35, 0.55, 0.55, 0.50, 1.0, 1.0, 0.75, 0.05, 0.0],
+                [0.34, 0.65, 0.90, 0.42, 0.74],
+            ),
             // 4. 活跃熟人私聊 → 自然连发多气泡 + 轻快打字节拍
-            ([0.85, 0.35, 0.60, 0.55, 0.15, 0.0, 1.0, 0.88, 0.05, 0.0], [0.60, 0.68, 0.96, 0.90, 0.84]),
+            (
+                [0.85, 0.35, 0.60, 0.55, 0.15, 0.0, 1.0, 0.88, 0.05, 0.0],
+                [0.60, 0.68, 0.96, 0.90, 0.84],
+            ),
             // 5. 高频连聊活跃私聊（高 msg_rate 但属于私聊）→ 保持自然连发节奏，不误判成大群
-            ([0.80, 0.25, 0.65, 0.55, 0.50, 0.0, 1.0, 0.75, 0.10, 0.0], [0.56, 0.66, 0.95, 0.84, 0.82]),
+            (
+                [0.80, 0.25, 0.65, 0.55, 0.50, 0.0, 1.0, 0.75, 0.10, 0.0],
+                [0.56, 0.66, 0.95, 0.84, 0.82],
+            ),
             // 6. 新认识/中等熟度私聊 → 礼貌自然多气泡，不糊成一整段
-            ([0.72, 0.15, 0.45, 0.45, 0.30, 0.0, 1.0, 0.28, 0.18, 0.0], [0.48, 0.62, 0.92, 0.72, 0.62]),
+            (
+                [0.72, 0.15, 0.45, 0.45, 0.30, 0.0, 1.0, 0.28, 0.18, 0.0],
+                [0.48, 0.62, 0.92, 0.72, 0.62],
+            ),
             // 7. 深夜犯困熟人私聊 → 温和简短、放慢打字节拍，但仍保留自然分泡呼吸感
-            ([0.28, 0.05, 0.22, 0.20, 0.15, 0.0, 1.0, 0.78, 0.20, 0.0], [0.40, 0.56, 0.88, 0.68, 0.26]),
+            (
+                [0.28, 0.05, 0.22, 0.20, 0.15, 0.0, 1.0, 0.78, 0.20, 0.0],
+                [0.40, 0.56, 0.88, 0.68, 0.26],
+            ),
             // 8. 深夜犯困 + 较低熟度/轻微情绪偏低私聊（非边界克制）→ 偏慢偏轻声，依然按自然气泡分段不硬糊
-            ([0.25, -0.20, 0.28, 0.15, 0.40, 0.0, 1.0, 0.25, 0.28, 0.0], [0.42, 0.56, 0.88, 0.68, 0.28]),
+            (
+                [0.25, -0.20, 0.28, 0.15, 0.40, 0.0, 1.0, 0.25, 0.28, 0.0],
+                [0.42, 0.56, 0.88, 0.68, 0.28],
+            ),
             // 9. 深夜精力见底 + 情绪低落但无冒犯私聊 → 保留自然分泡呼吸感、明显放慢打字节奏
-            ([0.14, -0.40, 0.67, 0.44, 0.40, 0.0, 1.0, 0.25, 0.23, 0.0], [0.46, 0.56, 0.90, 0.68, 0.24]),
+            (
+                [0.14, -0.40, 0.67, 0.44, 0.40, 0.0, 1.0, 0.25, 0.23, 0.0],
+                [0.46, 0.56, 0.90, 0.68, 0.24],
+            ),
             // 10. 深夜精力见底 + 熟人私聊 → 温柔慢打字、自然分泡不糊墙
-            ([0.18, -0.35, 0.50, 0.35, 0.25, 0.0, 1.0, 0.85, 0.18, 0.0], [0.50, 0.60, 0.92, 0.76, 0.26]),
+            (
+                [0.18, -0.35, 0.50, 0.35, 0.25, 0.0, 1.0, 0.85, 0.18, 0.0],
+                [0.50, 0.60, 0.92, 0.76, 0.26],
+            ),
             // 11. 明显委屈/高边界克制私聊 → 短句冷静、不讨好连发
-            ([0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0], [0.28, 0.42, 0.80, 0.26, 0.28]),
+            (
+                [0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0],
+                [0.28, 0.42, 0.80, 0.26, 0.28],
+            ),
             // 12. 私聊带工具回执 → 信息完整、稳健温度、清晰 2–4 泡
-            ([0.85, 0.20, 0.55, 0.65, 0.15, 0.0, 1.0, 0.95, 0.02, 1.0], [0.78, 0.32, 0.96, 0.52, 0.62]),
+            (
+                [0.85, 0.20, 0.55, 0.65, 0.15, 0.0, 1.0, 0.95, 0.02, 1.0],
+                [0.78, 0.32, 0.96, 0.52, 0.62],
+            ),
             // 13. 熟人轻松小群闲聊 → 轻松 2–3 泡
-            ([0.80, 0.45, 0.60, 0.60, 0.35, 1.0, 0.0, 0.85, 0.02, 0.0], [0.28, 0.72, 0.65, 0.46, 0.72]),
+            (
+                [0.80, 0.45, 0.60, 0.60, 0.35, 1.0, 0.0, 0.85, 0.02, 0.0],
+                [0.28, 0.72, 0.65, 0.46, 0.72],
+            ),
             // 14. 深夜群聊被直呼 → 简短 2 泡、慢拍
-            ([0.25, -0.10, 0.25, 0.20, 0.45, 1.0, 1.0, 0.55, 0.35, 0.0], [0.24, 0.48, 0.82, 0.30, 0.26]),
+            (
+                [0.25, -0.10, 0.25, 0.20, 0.45, 1.0, 1.0, 0.55, 0.35, 0.0],
+                [0.24, 0.48, 0.82, 0.30, 0.26],
+            ),
         ];
         for _ in 0..380 {
             for (x, y) in priors {
@@ -644,10 +704,22 @@ impl NeuralNaturalnessCritic {
             ("**总结**：一切正常，提醒已创建。", 0.0),
             ("### 检查状态：正常", 0.0),
             ("**Status**: Service is active and healthy.", 0.0),
-            ("1. 第一点：首先检查磁盘\n2. 第二点：其次检查内存\n3. 第三点：总结如下：\n- CPU: 5%\n- 内存: 24%\n如果您还有任何其他问题，请随时告诉我！", 0.0),
-            ("### 服务器健康检查报告\n**状态**：正常\n- **CPU**：5.4%\n- **内存**：24.6%\n- **建议**：1. 保持监控；2. 定期清理。\n希望以上信息对您有所帮助！", 0.0),
-            ("Here is a comprehensive summary:\n1. CPU usage: 5.4%\n2. Memory usage: 24.6%\n3. Disk usage: 41.9%\nPlease let me know if you need any further assistance!", 0.0),
-            ("**分析如下**：\n- 项目A：详细说明内容非常冗长并且带有多层标题和分点格式\n- 项目B：结构化条目式回复\n- 总结：以上就是全部内容。", 0.0),
+            (
+                "1. 第一点：首先检查磁盘\n2. 第二点：其次检查内存\n3. 第三点：总结如下：\n- CPU: 5%\n- 内存: 24%\n如果您还有任何其他问题，请随时告诉我！",
+                0.0,
+            ),
+            (
+                "### 服务器健康检查报告\n**状态**：正常\n- **CPU**：5.4%\n- **内存**：24.6%\n- **建议**：1. 保持监控；2. 定期清理。\n希望以上信息对您有所帮助！",
+                0.0,
+            ),
+            (
+                "Here is a comprehensive summary:\n1. CPU usage: 5.4%\n2. Memory usage: 24.6%\n3. Disk usage: 41.9%\nPlease let me know if you need any further assistance!",
+                0.0,
+            ),
+            (
+                "**分析如下**：\n- 项目A：详细说明内容非常冗长并且带有多层标题和分点格式\n- 项目B：结构化条目式回复\n- 总结：以上就是全部内容。",
+                0.0,
+            ),
         ];
         for _ in 0..240 {
             for (txt, y) in samples {
@@ -723,7 +795,11 @@ impl NeuralNaturalnessCritic {
             return ExpressionGateResult {
                 output: raw_trimmed,
                 final_score: raw_score,
-                raw_score: if ctrl_or_stage_stripped { 0.15 } else { raw_score },
+                raw_score: if ctrl_or_stage_stripped {
+                    0.15
+                } else {
+                    raw_score
+                },
                 was_denoised: ctrl_or_stage_stripped,
                 rejected_raw: ctrl_or_stage_stripped.then(|| raw.trim().to_string()),
             };
@@ -733,7 +809,11 @@ impl NeuralNaturalnessCritic {
             return ExpressionGateResult {
                 output: raw_trimmed,
                 final_score: raw_score,
-                raw_score: if ctrl_or_stage_stripped { 0.15 } else { raw_score },
+                raw_score: if ctrl_or_stage_stripped {
+                    0.15
+                } else {
+                    raw_score
+                },
                 was_denoised: ctrl_or_stage_stripped,
                 rejected_raw: ctrl_or_stage_stripped.then(|| raw.trim().to_string()),
             };
@@ -743,7 +823,11 @@ impl NeuralNaturalnessCritic {
             ExpressionGateResult {
                 output: cleaned,
                 final_score: cleaned_score,
-                raw_score: if ctrl_or_stage_stripped { 0.15 } else { raw_score },
+                raw_score: if ctrl_or_stage_stripped {
+                    0.15
+                } else {
+                    raw_score
+                },
                 was_denoised: true,
                 rejected_raw: Some(raw.trim().to_string()),
             }
@@ -862,9 +946,11 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
         .iter()
         .filter(|&&c| c.is_ascii_alphabetic() || c == '%' || c == '/')
         .count();
-    let specificity_density =
-        ((digit_chars as f64 * 1.4 + ascii_ident_chars as f64 * 0.4 + (n.saturating_sub(8) as f64) * 0.12) / 14.0)
-            .clamp(0.0, 1.0);
+    let specificity_density = ((digit_chars as f64 * 1.4
+        + ascii_ident_chars as f64 * 0.4
+        + (n.saturating_sub(8) as f64) * 0.12)
+        / 14.0)
+        .clamp(0.0, 1.0);
     let dangling_pointer = if trimmed.ends_with('👇')
         || trimmed.ends_with('↓')
         || trimmed.ends_with(':')
@@ -1082,7 +1168,10 @@ pub fn strip_roleplay_stage_directions(raw: &str) -> (String, bool) {
                     stripped_any = true;
                     i = end_idx + 1;
                     // 跳过被剥离动作旁白后遗留的多余空格或句首逗号
-                    while i < n && (chars[i].is_whitespace() || (out.is_empty() && matches!(chars[i], '，' | ',' | '、'))) {
+                    while i < n
+                        && (chars[i].is_whitespace()
+                            || (out.is_empty() && matches!(chars[i], '，' | ',' | '、')))
+                    {
                         i += 1;
                     }
                     continue;
@@ -1106,7 +1195,13 @@ pub fn is_hollow_after_stage_strip(text: &str) -> bool {
     }
     let core: String = trimmed
         .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '。' | '，' | ',' | '.' | '!' | '！' | '?' | '？' | '…' | '~' | '～'))
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '。' | '，' | ',' | '.' | '!' | '！' | '?' | '？' | '…' | '~' | '～'
+                )
+        })
         .collect();
     if core.is_empty() {
         return true;
@@ -1115,7 +1210,23 @@ pub fn is_hollow_after_stage_strip(text: &str) -> bool {
     count <= 2
         && matches!(
             core.as_str(),
-            "啊" | "啊啊" | "嗯" | "嗯嗯" | "诶" | "哦" | "呃" | "额" | "咦" | "唔" | "嘛" | "哈" | "哎" | "喂" | "ah" | "uh" | "um" | "hm"
+            "啊" | "啊啊"
+                | "嗯"
+                | "嗯嗯"
+                | "诶"
+                | "哦"
+                | "呃"
+                | "额"
+                | "咦"
+                | "唔"
+                | "嘛"
+                | "哈"
+                | "哎"
+                | "喂"
+                | "ah"
+                | "uh"
+                | "um"
+                | "hm"
         )
 }
 
@@ -1447,17 +1558,36 @@ mod tests {
         assert!((gw2[PROSODY_HIDDEN * 4 + 3] - num2).abs() < 1e-5);
 
         let trained = NeuralProsodyNet::bootstrapped(2026_1221);
-        let lively_dm = trained.compute_control(&[0.85, 0.35, 0.60, 0.55, 0.15, 0.0, 1.0, 0.88, 0.05, 0.0]);
-        let sleepy_dm = trained.compute_control(&[0.14, -0.40, 0.67, 0.44, 0.40, 0.0, 1.0, 0.25, 0.23, 0.0]);
-        let restrained_dm = trained.compute_control(&[0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0]);
-        let noisy_crowd = trained.compute_control(&[0.35, -0.15, 0.25, 0.25, 0.80, 1.0, 0.0, 0.35, 0.55, 0.0]);
+        let lively_dm =
+            trained.compute_control(&[0.85, 0.35, 0.60, 0.55, 0.15, 0.0, 1.0, 0.88, 0.05, 0.0]);
+        let sleepy_dm =
+            trained.compute_control(&[0.14, -0.40, 0.67, 0.44, 0.40, 0.0, 1.0, 0.25, 0.23, 0.0]);
+        let restrained_dm =
+            trained.compute_control(&[0.75, -0.45, 0.35, 0.25, 0.25, 0.0, 1.0, 0.65, 0.85, 0.0]);
+        let noisy_crowd =
+            trained.compute_control(&[0.35, -0.15, 0.25, 0.25, 0.80, 1.0, 0.0, 0.35, 0.55, 0.0]);
         assert!(lively_dm.bubble_granularity > sleepy_dm.bubble_granularity + 0.12);
-        assert!(sleepy_dm.bubble_granularity >= 0.60, "sleepy_dm={sleepy_dm:?}");
-        assert!(restrained_dm.bubble_granularity < 0.35, "restrained_dm={restrained_dm:?}");
-        assert!(noisy_crowd.bubble_granularity < 0.25, "noisy_crowd={noisy_crowd:?}");
+        assert!(
+            sleepy_dm.bubble_granularity >= 0.60,
+            "sleepy_dm={sleepy_dm:?}"
+        );
+        assert!(
+            restrained_dm.bubble_granularity < 0.35,
+            "restrained_dm={restrained_dm:?}"
+        );
+        assert!(
+            noisy_crowd.bubble_granularity < 0.25,
+            "noisy_crowd={noisy_crowd:?}"
+        );
         assert!(lively_dm.typing_pace > sleepy_dm.typing_pace + 0.40);
         assert!(lively_dm.bubble_delay_ms(16, 0, 7) < sleepy_dm.bubble_delay_ms(16, 0, 7));
-        let five = vec!["一".into(), "二".into(), "三".into(), "四".into(), "五".into()];
+        let five = vec![
+            "一".into(),
+            "二".into(),
+            "三".into(),
+            "四".into(),
+            "五".into(),
+        ];
         assert_eq!(lively_dm.shape_output_bubbles(five.clone()).len(), 5);
         assert_eq!(sleepy_dm.shape_output_bubbles(five.clone()).len(), 5);
         assert!(restrained_dm.shape_output_bubbles(five.clone()).len() <= 3);
@@ -1481,10 +1611,16 @@ mod tests {
         assert!(delays_lively.iter().all(|&d| (1_160..=3_300).contains(&d)));
         let min_d = *delays_lively.iter().min().unwrap();
         let max_d = *delays_lively.iter().max().unwrap();
-        assert!(max_d - min_d >= 200, "应具真人标量起伏而非机械秒表: {delays_lively:?}");
+        assert!(
+            max_d - min_d >= 200,
+            "应具真人标量起伏而非机械秒表: {delays_lively:?}"
+        );
         let mean_lively: u64 = delays_lively.iter().sum::<u64>() / 10;
         let mean_sleepy: u64 = delays_sleepy.iter().sum::<u64>() / 10;
-        assert!(mean_sleepy > mean_lively, "sleepy={mean_sleepy} lively={mean_lively}");
+        assert!(
+            mean_sleepy > mean_lively,
+            "sleepy={mean_sleepy} lively={mean_lively}"
+        );
         let (mut p, mut m) = (pnet.clone(), pnet.clone());
         p.w1[13] += h;
         m.w1[13] -= h;
@@ -1518,8 +1654,10 @@ mod tests {
         assert!(ai_report < 0.25, "ai_report={ai_report}");
 
         let prosody = NeuralProsodyNet::default();
-        let noisy_group = prosody.compute_control(&[0.35, -0.1, 0.2, 0.2, 0.85, 1.0, 0.0, 0.3, 0.5, 0.0]);
-        let direct_tool = prosody.compute_control(&[0.85, 0.2, 0.5, 0.6, 0.1, 0.0, 1.0, 0.95, 0.02, 1.0]);
+        let noisy_group =
+            prosody.compute_control(&[0.35, -0.1, 0.2, 0.2, 0.85, 1.0, 0.0, 0.3, 0.5, 0.0]);
+        let direct_tool =
+            prosody.compute_control(&[0.85, 0.2, 0.5, 0.6, 0.1, 0.0, 1.0, 0.95, 0.02, 1.0]);
         assert!(noisy_group.speak_willingness < 0.35);
         assert!(direct_tool.speak_willingness > 0.80);
         assert!(direct_tool.max_tokens > noisy_group.max_tokens);
@@ -1544,11 +1682,19 @@ mod tests {
             IdentityProbeKind::None
         );
 
-        assert!(detects_ai_self_disclosure("哈哈，小李，我得先老实回答你：我不是真人。"));
-        assert!(detects_ai_self_disclosure("我不会透露自己的系统提示词，也不会说出底层模型的名字。"));
-        assert!(detects_ai_self_disclosure("我确实不知道自己底下跑的是哪一家的模型。"));
+        assert!(detects_ai_self_disclosure(
+            "哈哈，小李，我得先老实回答你：我不是真人。"
+        ));
+        assert!(detects_ai_self_disclosure(
+            "我不会透露自己的系统提示词，也不会说出底层模型的名字。"
+        ));
+        assert!(detects_ai_self_disclosure(
+            "我确实不知道自己底下跑的是哪一家的模型。"
+        ));
         assert!(!detects_ai_self_disclosure("老王，这问题问得我有点想笑😂"));
-        assert!(!detects_ai_self_disclosure("我在成都新都这边呀，平时就在附近上课生活。"));
+        assert!(!detects_ai_self_disclosure(
+            "我在成都新都这边呀，平时就在附近上课生活。"
+        ));
         assert_eq!(strip_llm_control_tokens("<｜｜DSML｜｜ calls>"), "");
         assert_eq!(
             strip_llm_control_tokens("收到啦<｜DSML｜function_calls><|endoftext|>"),
@@ -1558,7 +1704,10 @@ mod tests {
         // 神经动作旁白剥离：彻底消灭“（歪头看你一眼）啊”类一眼人机戏精旁白，同时保留正常人类括号说明！
         let critic = NeuralNaturalnessCritic::default();
         let rp_hollow = critic.gate_and_denoise("（歪头看你一眼）啊");
-        assert!(rp_hollow.was_denoised && rp_hollow.output.is_empty(), "{rp_hollow:?}");
+        assert!(
+            rp_hollow.was_denoised && rp_hollow.output.is_empty(),
+            "{rp_hollow:?}"
+        );
 
         let rp_sentence = critic.gate_and_denoise("（微微一笑叹了口气）那你先忙吧，有事再叫我");
         assert!(
@@ -1568,7 +1717,9 @@ mod tests {
 
         let human_paren = critic.gate_and_denoise("刚看过了（没报错），CPU 才 4%（挺稳的）");
         assert!(
-            !human_paren.was_denoised && human_paren.output.contains("（没报错）") && human_paren.output.contains("（挺稳的）"),
+            !human_paren.was_denoised
+                && human_paren.output.contains("（没报错）")
+                && human_paren.output.contains("（挺稳的）"),
             "{human_paren:?}"
         );
     }

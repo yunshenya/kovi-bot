@@ -227,35 +227,87 @@ impl TransformerBlockGrads {
     }
 
     pub fn add_assign(&mut self, o: &Self) {
-        for (a, b) in self.w_q.iter_mut().zip(&o.w_q) { *a += *b; }
-        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) { *a += *b; }
-        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) { *a += *b; }
-        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) { *a += *b; }
-        for (a, b) in self.ln1_g.iter_mut().zip(&o.ln1_g) { *a += *b; }
-        for (a, b) in self.ln1_b.iter_mut().zip(&o.ln1_b) { *a += *b; }
-        for (a, b) in self.ff_w1.iter_mut().zip(&o.ff_w1) { *a += *b; }
-        for (a, b) in self.ff_b1.iter_mut().zip(&o.ff_b1) { *a += *b; }
-        for (a, b) in self.ff_w2.iter_mut().zip(&o.ff_w2) { *a += *b; }
-        for (a, b) in self.ff_b2.iter_mut().zip(&o.ff_b2) { *a += *b; }
-        for (a, b) in self.ln2_g.iter_mut().zip(&o.ln2_g) { *a += *b; }
-        for (a, b) in self.ln2_b.iter_mut().zip(&o.ln2_b) { *a += *b; }
-        for (a, b) in self.pool_q.iter_mut().zip(&o.pool_q) { *a += *b; }
+        for (a, b) in self.w_q.iter_mut().zip(&o.w_q) {
+            *a += *b;
+        }
+        for (a, b) in self.w_k.iter_mut().zip(&o.w_k) {
+            *a += *b;
+        }
+        for (a, b) in self.w_v.iter_mut().zip(&o.w_v) {
+            *a += *b;
+        }
+        for (a, b) in self.w_o.iter_mut().zip(&o.w_o) {
+            *a += *b;
+        }
+        for (a, b) in self.ln1_g.iter_mut().zip(&o.ln1_g) {
+            *a += *b;
+        }
+        for (a, b) in self.ln1_b.iter_mut().zip(&o.ln1_b) {
+            *a += *b;
+        }
+        for (a, b) in self.ff_w1.iter_mut().zip(&o.ff_w1) {
+            *a += *b;
+        }
+        for (a, b) in self.ff_b1.iter_mut().zip(&o.ff_b1) {
+            *a += *b;
+        }
+        for (a, b) in self.ff_w2.iter_mut().zip(&o.ff_w2) {
+            *a += *b;
+        }
+        for (a, b) in self.ff_b2.iter_mut().zip(&o.ff_b2) {
+            *a += *b;
+        }
+        for (a, b) in self.ln2_g.iter_mut().zip(&o.ln2_g) {
+            *a += *b;
+        }
+        for (a, b) in self.ln2_b.iter_mut().zip(&o.ln2_b) {
+            *a += *b;
+        }
+        for (a, b) in self.pool_q.iter_mut().zip(&o.pool_q) {
+            *a += *b;
+        }
     }
 
     pub fn scale(&mut self, factor: f64) {
-        for v in &mut self.w_q { *v *= factor; }
-        for v in &mut self.w_k { *v *= factor; }
-        for v in &mut self.w_v { *v *= factor; }
-        for v in &mut self.w_o { *v *= factor; }
-        for v in &mut self.ln1_g { *v *= factor; }
-        for v in &mut self.ln1_b { *v *= factor; }
-        for v in &mut self.ff_w1 { *v *= factor; }
-        for v in &mut self.ff_b1 { *v *= factor; }
-        for v in &mut self.ff_w2 { *v *= factor; }
-        for v in &mut self.ff_b2 { *v *= factor; }
-        for v in &mut self.ln2_g { *v *= factor; }
-        for v in &mut self.ln2_b { *v *= factor; }
-        for v in &mut self.pool_q { *v *= factor; }
+        for v in &mut self.w_q {
+            *v *= factor;
+        }
+        for v in &mut self.w_k {
+            *v *= factor;
+        }
+        for v in &mut self.w_v {
+            *v *= factor;
+        }
+        for v in &mut self.w_o {
+            *v *= factor;
+        }
+        for v in &mut self.ln1_g {
+            *v *= factor;
+        }
+        for v in &mut self.ln1_b {
+            *v *= factor;
+        }
+        for v in &mut self.ff_w1 {
+            *v *= factor;
+        }
+        for v in &mut self.ff_b1 {
+            *v *= factor;
+        }
+        for v in &mut self.ff_w2 {
+            *v *= factor;
+        }
+        for v in &mut self.ff_b2 {
+            *v *= factor;
+        }
+        for v in &mut self.ln2_g {
+            *v *= factor;
+        }
+        for v in &mut self.ln2_b {
+            *v *= factor;
+        }
+        for v in &mut self.pool_q {
+            *v *= factor;
+        }
     }
 }
 
@@ -1330,7 +1382,12 @@ pub fn sync_global_crowd_cross_attention(router: &CrowdCrossAttentionRouter) {
 mod tests {
     use super::*;
 
-    fn scalar_obj(block: &TransformerEncoderBlock, seq: &[[f64; ATTN_D_MODEL]], causal: bool, last: bool) -> f64 {
+    fn scalar_obj(
+        block: &TransformerEncoderBlock,
+        seq: &[[f64; ATTN_D_MODEL]],
+        causal: bool,
+        last: bool,
+    ) -> f64 {
         let p = block.encode_pooled(seq, true, causal, last);
         p.iter()
             .enumerate()
@@ -1343,9 +1400,18 @@ mod tests {
         let block = TransformerEncoderBlock::init_seeded(77);
         assert_eq!(block.param_count(), TRANSFORMER_BLOCK_PARAM_COUNT);
         let seq = vec![
-            [0.2, -0.3, 0.5, 0.1, -0.4, 0.6, -0.1, 0.2, 0.3, -0.2, 0.4, -0.5, 0.1, 0.2, -0.3, 0.4],
-            [-0.4, 0.5, -0.2, 0.3, 0.6, -0.1, 0.4, -0.3, -0.2, 0.5, -0.1, 0.3, 0.2, -0.4, 0.5, -0.2],
-            [0.3, 0.1, -0.4, -0.2, 0.2, 0.5, -0.3, 0.4, 0.1, -0.5, 0.2, 0.4, -0.3, 0.1, 0.2, -0.4],
+            [
+                0.2, -0.3, 0.5, 0.1, -0.4, 0.6, -0.1, 0.2, 0.3, -0.2, 0.4, -0.5, 0.1, 0.2, -0.3,
+                0.4,
+            ],
+            [
+                -0.4, 0.5, -0.2, 0.3, 0.6, -0.1, 0.4, -0.3, -0.2, 0.5, -0.1, 0.3, 0.2, -0.4, 0.5,
+                -0.2,
+            ],
+            [
+                0.3, 0.1, -0.4, -0.2, 0.2, 0.5, -0.3, 0.4, 0.1, -0.5, 0.2, 0.4, -0.3, 0.1, 0.2,
+                -0.4,
+            ],
         ];
         let mut d_pooled = [0.0_f64; ATTN_D_MODEL];
         for (i, d) in d_pooled.iter_mut().enumerate() {
@@ -1401,7 +1467,11 @@ mod tests {
     #[test]
     fn causal_attention_mask_strictly_blocks_future_token_leakage() {
         let block = TransformerEncoderBlock::init_seeded(123);
-        let seq_a = vec![[0.3; ATTN_D_MODEL], [-0.4; ATTN_D_MODEL], [0.1; ATTN_D_MODEL]];
+        let seq_a = vec![
+            [0.3; ATTN_D_MODEL],
+            [-0.4; ATTN_D_MODEL],
+            [0.1; ATTN_D_MODEL],
+        ];
         let mut seq_b = seq_a.clone();
         seq_b[2] = [9.0; ATTN_D_MODEL]; // 剧烈篡改未来第 3 个 token
 
@@ -1421,11 +1491,20 @@ mod tests {
     fn cross_attention_router_analytical_gradients_match_finite_differences() {
         let router = CrowdCrossAttentionRouter::init_seeded(88);
         assert_eq!(router.param_count(), CROWD_CROSS_ATTN_PARAM_COUNT);
-        let q = [0.2, -0.1, 0.4, 0.3, -0.5, 0.2, 0.1, -0.3, 0.6, -0.2, 0.3, -0.1, 0.8, 0.0, 0.2, 0.9];
+        let q = [
+            0.2, -0.1, 0.4, 0.3, -0.5, 0.2, 0.1, -0.3, 0.6, -0.2, 0.3, -0.1, 0.8, 0.0, 0.2, 0.9,
+        ];
         let cands = vec![
-            [-0.3, 0.4, -0.2, 0.1, 0.5, -0.3, 0.2, 0.4, -0.1, 0.3, -0.4, 0.2, 0.0, 0.0, 0.0, 0.5],
-            [0.25, -0.15, 0.38, 0.28, -0.48, 0.22, 0.12, -0.28, 0.55, -0.18, 0.28, -0.08, 0.9, 0.0, 0.2, 0.85],
-            [0.1, 0.2, 0.1, -0.5, 0.1, 0.4, -0.6, 0.1, -0.2, 0.5, 0.1, -0.3, 0.0, 0.8, 0.0, 0.3],
+            [
+                -0.3, 0.4, -0.2, 0.1, 0.5, -0.3, 0.2, 0.4, -0.1, 0.3, -0.4, 0.2, 0.0, 0.0, 0.0, 0.5,
+            ],
+            [
+                0.25, -0.15, 0.38, 0.28, -0.48, 0.22, 0.12, -0.28, 0.55, -0.18, 0.28, -0.08, 0.9,
+                0.0, 0.2, 0.85,
+            ],
+            [
+                0.1, 0.2, 0.1, -0.5, 0.1, 0.4, -0.6, 0.1, -0.2, 0.5, 0.1, -0.3, 0.0, 0.8, 0.0, 0.3,
+            ],
         ];
         let (_, g) = router.loss_and_grads(&q, &cands, 1, 1.0);
         let eps = 1e-5;
@@ -1469,8 +1548,7 @@ mod tests {
         let mut m = router.clone();
         p.qa_b += eps;
         m.qa_b -= eps;
-        let num = (p.loss_and_grads(&q, &cands, 1, 1.0).0
-            - m.loss_and_grads(&q, &cands, 1, 1.0).0)
+        let num = (p.loss_and_grads(&q, &cands, 1, 1.0).0 - m.loss_and_grads(&q, &cands, 1, 1.0).0)
             / (2.0 * eps);
         assert!((g.qa_b - num).abs() < 1e-5);
     }

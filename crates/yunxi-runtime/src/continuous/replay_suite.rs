@@ -3836,12 +3836,22 @@ fn s48_sleep_consolidation_jointly_evolves_neural_suite_with_gates() -> Scenario
         .hopfield
         .store_memory("m2", "主人偏好温水与新都火锅", &b, 0.40, DAYTIME_MS + 1_000);
     for i in 0..8_i64 {
-        suite
-            .critic
-            .observe_reward_and_step(&a, &a, 0.80, 0.70, true, DAYTIME_MS + 2_000 + i * 500);
-        suite
-            .critic
-            .observe_reward_and_step(&b, &b, -0.75, 0.10, false, DAYTIME_MS + 2_250 + i * 500);
+        suite.critic.observe_reward_and_step(
+            &a,
+            &a,
+            0.80,
+            0.70,
+            true,
+            DAYTIME_MS + 2_000 + i * 500,
+        );
+        suite.critic.observe_reward_and_step(
+            &b,
+            &b,
+            -0.75,
+            0.10,
+            false,
+            DAYTIME_MS + 2_250 + i * 500,
+        );
     }
     suite.tool_router.record_distill_sample(
         &a,
@@ -3875,7 +3885,8 @@ fn s49_zero_hardcoded_channel_names_via_neural_intent_head() -> ScenarioResult {
         ModalityKind, OpenObservation,
     };
 
-    let mut robot = EmbodimentManifest::desktop_companion_robot("body:deskbot-wpo", "去硬编码物理伴侣");
+    let mut robot =
+        EmbodimentManifest::desktop_companion_robot("body:deskbot-wpo", "去硬编码物理伴侣");
     robot.register_affordance(ActionAffordance {
         id: "dim_ambient_lights".into(),
         action_class: ActionClass::ExecuteAffordance,
@@ -4220,17 +4231,16 @@ fn s56_conformal_aci_and_epistemic_ensemble_escalation() -> ScenarioResult {
 
     let mut ens = EpistemicPredictorEnsemble::new(99);
     let seen = [0.4_f64; 16];
-    let ood = [-2.2, 2.1, -1.9, 2.4, -2.0, 1.8, -1.6, 2.3, -1.8, 1.7, -2.1, 2.0, -1.9, 2.2, -2.0, 1.9];
+    let ood = [
+        -2.2, 2.1, -1.9, 2.4, -2.0, 1.8, -1.6, 2.3, -1.8, 1.7, -2.1, 2.0, -1.9, 2.2, -2.0, 1.9,
+    ];
     for step in 0..80 {
         let noise = if step % 2 == 0 { 0.25 } else { -0.25 };
         ens.observe_transition(&seen, &[0.3 + noise; 16], 0.12);
     }
     let (dis_seen, _) = ens.epistemic_disagreement(&seen);
     let (dis_ood, _) = ens.epistemic_disagreement(&ood);
-    let ok = !sharp.should_escalate
-        && ambig.should_escalate
-        && a1 < a0
-        && dis_ood > dis_seen * 3.0;
+    let ok = !sharp.should_escalate && ambig.should_escalate && a1 < a0 && dis_ood > dis_seen * 3.0;
     ScenarioResult {
         id: "S56".into(),
         title: "共形预测集与ACI自适应漂移校准及集成分歧区分认知与偶然不确定性".into(),
@@ -4265,9 +4275,18 @@ fn s57_fsrs_mem0_merge_and_titans_momentum_memory() -> ScenarioResult {
     let merged_ok = mem.traces.len() == 1 && mem.merged_writes >= 1;
     let s_before = mem.traces[0].stability_hours;
     let r_24h = fsrs_retrievability(&mem.traces[0], DAYTIME_MS + 24 * 3_600_000);
-    let _ = mem.recall(&ctx, "服务器磁盘占满92%是怎么回事", DAYTIME_MS + 24 * 3_600_000, 1);
+    let _ = mem.recall(
+        &ctx,
+        "服务器磁盘占满92%是怎么回事",
+        DAYTIME_MS + 24 * 3_600_000,
+        1,
+    );
     let s_after = mem.traces[0].stability_hours;
-    let ok = merged_ok && r_24h > 0.50 && r_24h < 1.0 && s_after > s_before && mem.surprise_momentum > 0.3;
+    let ok = merged_ok
+        && r_24h > 0.50
+        && r_24h < 1.0
+        && s_after > s_before
+        && mem.surprise_momentum > 0.3;
     ScenarioResult {
         id: "S57".into(),
         title: "海马体FSRS幂律遗忘曲线与Mem0语义合并写入及Titans动量惊讶巩固".into(),
@@ -4322,27 +4341,70 @@ fn s59_third_party_mention_speaking_share_and_inner_thoughts() -> ScenarioResult
     };
 
     // 1) 第三人称提及不应触发接话窗口
-    let msgs_tp = vec![
-        CrowdMessage {
-            seq: 1,
-            speaker_id: "u1".into(),
-            speaker_name: "老王".into(),
-            text: "我刚才问过芸汐，她说服务器磁盘还挺稳的".into(),
-            mentioned_self: true,
-            quoted_self: false,
-            is_self: false,
-            at_ms: DAYTIME_MS,
-        },
-    ];
+    let msgs_tp = vec![CrowdMessage {
+        seq: 1,
+        speaker_id: "u1".into(),
+        speaker_name: "老王".into(),
+        text: "我刚才问过芸汐，她说服务器磁盘还挺稳的".into(),
+        mentioned_self: true,
+        quoted_self: false,
+        is_self: false,
+        at_ms: DAYTIME_MS,
+    }];
     let atmo_tp = SocialCrowdAnalyzer::analyze(&msgs_tp, DAYTIME_MS + 1_000, &[]);
 
     // 2) 发言份额过高触发 Time-to-Talk 节流
     let msgs_share = vec![
-        CrowdMessage { seq: 1, speaker_id: "u1".into(), speaker_name: "甲".into(), text: "今天天气不错".into(), mentioned_self: false, quoted_self: false, is_self: false, at_ms: DAYTIME_MS },
-        CrowdMessage { seq: 2, speaker_id: "self".into(), speaker_name: "芸汐".into(), text: "是呀".into(), mentioned_self: false, quoted_self: false, is_self: true, at_ms: DAYTIME_MS + 2_000 },
-        CrowdMessage { seq: 3, speaker_id: "u2".into(), speaker_name: "乙".into(), text: "周末去哪玩".into(), mentioned_self: false, quoted_self: false, is_self: false, at_ms: DAYTIME_MS + 4_000 },
-        CrowdMessage { seq: 4, speaker_id: "self".into(), speaker_name: "芸汐".into(), text: "我也想去".into(), mentioned_self: false, quoted_self: false, is_self: true, at_ms: DAYTIME_MS + 6_000 },
-        CrowdMessage { seq: 5, speaker_id: "u3".into(), speaker_name: "丙".into(), text: "吃火锅去吧".into(), mentioned_self: false, quoted_self: false, is_self: false, at_ms: DAYTIME_MS + 8_000 },
+        CrowdMessage {
+            seq: 1,
+            speaker_id: "u1".into(),
+            speaker_name: "甲".into(),
+            text: "今天天气不错".into(),
+            mentioned_self: false,
+            quoted_self: false,
+            is_self: false,
+            at_ms: DAYTIME_MS,
+        },
+        CrowdMessage {
+            seq: 2,
+            speaker_id: "self".into(),
+            speaker_name: "芸汐".into(),
+            text: "是呀".into(),
+            mentioned_self: false,
+            quoted_self: false,
+            is_self: true,
+            at_ms: DAYTIME_MS + 2_000,
+        },
+        CrowdMessage {
+            seq: 3,
+            speaker_id: "u2".into(),
+            speaker_name: "乙".into(),
+            text: "周末去哪玩".into(),
+            mentioned_self: false,
+            quoted_self: false,
+            is_self: false,
+            at_ms: DAYTIME_MS + 4_000,
+        },
+        CrowdMessage {
+            seq: 4,
+            speaker_id: "self".into(),
+            speaker_name: "芸汐".into(),
+            text: "我也想去".into(),
+            mentioned_self: false,
+            quoted_self: false,
+            is_self: true,
+            at_ms: DAYTIME_MS + 6_000,
+        },
+        CrowdMessage {
+            seq: 5,
+            speaker_id: "u3".into(),
+            speaker_name: "丙".into(),
+            text: "吃火锅去吧".into(),
+            mentioned_self: false,
+            quoted_self: false,
+            is_self: false,
+            at_ms: DAYTIME_MS + 8_000,
+        },
     ];
     let atmo_share = SocialCrowdAnalyzer::analyze(&msgs_share, DAYTIME_MS + 10_000, &[]);
 
@@ -4368,7 +4430,8 @@ fn s59_third_party_mention_speaking_share_and_inner_thoughts() -> ScenarioResult
         && m_ans == 0.0;
     ScenarioResult {
         id: "S59".into(),
-        title: "读空气四分类识别第三人称提及、Time-to-Talk发言份额节流与InnerThoughts动机衰减".into(),
+        title: "读空气四分类识别第三人称提及、Time-to-Talk发言份额节流与InnerThoughts动机衰减"
+            .into(),
         passed: ok,
         detail: format!(
             "addr={:?}, throttled={} (share={:.2}), mot={:.2}->{:.2}/ans={:.2}",

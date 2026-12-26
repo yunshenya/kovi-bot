@@ -31,8 +31,7 @@ pub const TOM_MLP_IN: usize = TOM_D_MODEL + TOM_CTX_DIM; // 24
 pub const TOM_MLP_HIDDEN: usize = 24;
 pub const TOM_OUT_DIM: usize = 4; // [busy_prob, subtext_masking, patience_reserve, space_need]
 
-pub const TOM_NET_PARAM_COUNT: usize =
-    (TOM_D_MODEL * TOM_TURN_IN_DIM + TOM_D_MODEL) // w_enc, b_enc = 176
+pub const TOM_NET_PARAM_COUNT: usize = (TOM_D_MODEL * TOM_TURN_IN_DIM + TOM_D_MODEL) // w_enc, b_enc = 176
     + TRANSFORMER_BLOCK_PARAM_COUNT // temporal_transformer = 2,176
     + TOM_D_MODEL // q_probe = 16
     + TOM_D_MODEL // null_token = 16
@@ -456,10 +455,9 @@ impl NeuralTheoryOfMindNet {
         let masking = probs[1].clamp(0.0, 1.0);
         let patience = probs[2].clamp(0.0, 1.0);
         let space = probs[3].clamp(0.0, 1.0);
-        let gran_scale = (1.0 - 0.25 * busy - 0.22 * space + 0.14 * (patience - 0.5))
-            .clamp(0.65, 1.15);
-        let init_bias =
-            (0.20 * space + 0.14 * busy - 0.08 * (patience - 0.5)).clamp(-0.06, 0.28);
+        let gran_scale =
+            (1.0 - 0.25 * busy - 0.22 * space + 0.14 * (patience - 0.5)).clamp(0.65, 1.15);
+        let init_bias = (0.20 * space + 0.14 * busy - 0.08 * (patience - 0.5)).clamp(-0.06, 0.28);
         MentalStateBelief {
             busy_prob: busy,
             subtext_masking: masking,
@@ -583,9 +581,9 @@ impl NeuralTheoryOfMindNet {
         null_t.copy_from_slice(&self.null_token);
         tokens.push(null_t);
         if n_turns > 0 {
-            let cache = self
-                .temporal_transformer
-                .forward_with_cache(&raw_tokens, false, true, true);
+            let cache =
+                self.temporal_transformer
+                    .forward_with_cache(&raw_tokens, false, true, true);
             for h in &cache.h2 {
                 tokens.push(*h);
             }
@@ -860,9 +858,11 @@ impl NeuralTheoryOfMindNet {
 
         // 6. 反向传播穿过因果 TransformerEncoderBlock → w_enc / b_enc
         if let Some(cache) = tb_cache {
-            let dx_raw = self
-                .temporal_transformer
-                .backward_from_sequence_grad(&cache, &d_tokens[1..], &mut g.tb);
+            let dx_raw = self.temporal_transformer.backward_from_sequence_grad(
+                &cache,
+                &d_tokens[1..],
+                &mut g.tb,
+            );
             for (i, x) in sample.turns.iter().enumerate() {
                 for r in 0..TOM_D_MODEL {
                     let dpre = dx_raw[i][r] * silu_deriv(pre_enc[i][r]);
@@ -888,12 +888,7 @@ impl NeuralTheoryOfMindNet {
             / (samples.len() as f64)
     }
 
-    pub fn train_epoch(
-        &mut self,
-        samples: &[TomTrainSample],
-        lr: f64,
-        weight_decay: f64,
-    ) -> f64 {
+    pub fn train_epoch(&mut self, samples: &[TomTrainSample], lr: f64, weight_decay: f64) -> f64 {
         if samples.is_empty() {
             return 0.0;
         }
@@ -1028,7 +1023,15 @@ pub fn bootstrap_tom_dataset() -> Vec<TomTrainSample> {
             0.4,
             [0.10, 0.12, 0.86, 0.12],
         ),
-        mk_sample(vec![], vec![], 0.25, 0.0, false, 0.2, [0.22, 0.12, 0.80, 0.22]),
+        mk_sample(
+            vec![],
+            vec![],
+            0.25,
+            0.0,
+            false,
+            0.2,
+            [0.22, 0.12, 0.80, 0.22],
+        ),
         mk_sample(
             vec![build_tom_turn_features(
                 14, 15.0, 20.0, 0.30, 0.25, 0.55, true, 0.15, 0.0,

@@ -621,9 +621,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     } else {
                         // 同一发言人在反射待发前紧接着补发第二句（如“芸汐”+“帮我看下磁盘”），
                         // 顺延一小段防抖窗把连发消息自然合为一次思考与一次回复。
-                        st.pending_due_at_ms = Some(
-                            occurred_at_ms + self.cfg.scheduler.reflex_delay_ms.max(600),
-                        );
+                        st.pending_due_at_ms =
+                            Some(occurred_at_ms + self.cfg.scheduler.reflex_delay_ms.max(600));
                     }
                 }
             }
@@ -1402,12 +1401,13 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
 
             // 一次性触发的目标在成功发出回复、被安全护栏拒收或已连续静默推进 4 次后自动收束，
             // 彻底避免旧 `IdleOpenGoal` 每 30 分钟无限循环反复空转调用 LLM。
-            let goal_trigger_done = matches!(
-                prep.trigger,
-                TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
-            ) && (matches!(outcome.accepted_external, ExternalAction::Say { .. })
-                || outcome.rejection.is_some()
-                || st.quiet_streak >= 4);
+            let goal_trigger_done =
+                matches!(
+                    prep.trigger,
+                    TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+                ) && (matches!(outcome.accepted_external, ExternalAction::Say { .. })
+                    || outcome.rejection.is_some()
+                    || st.quiet_streak >= 4);
             if goal_trigger_done {
                 st.open_goal = None;
             }

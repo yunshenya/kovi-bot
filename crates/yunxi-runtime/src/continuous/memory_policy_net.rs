@@ -35,8 +35,7 @@ pub const MP_MLP_HIDDEN: usize = 24;
 pub const MP_ACTION_SLOTS: usize = 5; // [Speak, StayQuiet, SendVoice, UseTool, ProactiveOutreach]
 pub const MP_OUT_DIM: usize = PROSODY_HIDDEN * 2 + MP_ACTION_SLOTS + 2; // 16 + 16 + 5 + 2 = 39
 
-pub const MEMORY_POLICY_PARAM_COUNT: usize =
-    (MP_D_MODEL * MP_QUERY_IN + MP_D_MODEL) // w_q_in, b_q_in = 272
+pub const MEMORY_POLICY_PARAM_COUNT: usize = (MP_D_MODEL * MP_QUERY_IN + MP_D_MODEL) // w_q_in, b_q_in = 272
     + (MP_D_MODEL * MP_MEM_IN + MP_D_MODEL) // w_mem_in, b_mem_in = 432
     + MP_D_MODEL // null_token = 16
     + 3 * (MP_D_MODEL * MP_D_MODEL) // w_k, w_v, w_o = 768
@@ -155,7 +154,10 @@ pub fn build_policy_query_16(
 }
 
 /// 从关系图式提取 4 维连续关系特征 `[familiarity, playfulness, trust, care]`。
-pub fn rel_traits_from_profile(profile: Option<&RelationalSchemaProfile>, fallback_fam: f64) -> [f64; 4] {
+pub fn rel_traits_from_profile(
+    profile: Option<&RelationalSchemaProfile>,
+    fallback_fam: f64,
+) -> [f64; 4] {
     match profile {
         Some(p) => [
             p.familiarity_score.clamp(0.0, 1.0),
@@ -626,7 +628,12 @@ impl NeuralMemoryPolicyModulator {
         let avg_rel = if k_used == 0 {
             0.0
         } else {
-            policy_traces.iter().take(k_used).map(|(_, r)| *r).sum::<f64>() / (k_used as f64)
+            policy_traces
+                .iter()
+                .take(k_used)
+                .map(|(_, r)| *r)
+                .sum::<f64>()
+                / (k_used as f64)
         };
         let query_16 = build_policy_query_16(state_10, rel_traits, k_used, avg_rel);
         let cache = self.forward_with_cache(&query_16, rel_traits, &mem_tokens);
@@ -691,7 +698,8 @@ impl NeuralMemoryPolicyModulator {
         }
         // 若历史 Speak 收到明显负反馈，自动反向增强 StayQuiet 偏置（反之亦然）
         if episodic_q_deltas[0] < -0.15 {
-            episodic_q_deltas[1] = (episodic_q_deltas[1] + (-episodic_q_deltas[0]) * 0.45).clamp(-1.0, 1.0);
+            episodic_q_deltas[1] =
+                (episodic_q_deltas[1] + (-episodic_q_deltas[0]) * 0.45).clamp(-1.0, 1.0);
         }
 
         let mut action_biases = [0.0_f64; MP_ACTION_SLOTS];
@@ -903,7 +911,11 @@ impl NeuralMemoryPolicyModulator {
         if samples.is_empty() {
             return 0.0;
         }
-        samples.iter().map(|s| self.loss_and_grads(s).0).sum::<f64>() / (samples.len() as f64)
+        samples
+            .iter()
+            .map(|s| self.loss_and_grads(s).0)
+            .sum::<f64>()
+            / (samples.len() as f64)
     }
 
     pub fn train_epoch(
@@ -959,7 +971,15 @@ impl NeuralMemoryPolicyModulator {
     ) {
         let rel_traits = rel_traits_from_profile(rel_profile, fallback_fam);
         let tok = encode_policy_memory_token(trace, 1.0);
-        let sample = build_sample_from_episodic_trace(state_10, rel_traits, tok, trace.action_kind, outcome_reward, trace.emotional_valence, trace.emotional_arousal);
+        let sample = build_sample_from_episodic_trace(
+            state_10,
+            rel_traits,
+            tok,
+            trace.action_kind,
+            outcome_reward,
+            trace.emotional_valence,
+            trace.emotional_arousal,
+        );
         let _ = self.train_epoch(std::slice::from_ref(&sample), 0.015, 2e-4);
         if self.online_samples.len() >= MAX_ONLINE_SAMPLES {
             self.online_samples.remove(0);
@@ -1092,7 +1112,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_late,
         [0.80, 0.55, 0.75, 0.75],
-        mk_tok(11, -0.55, 0.45, EpisodicActionKind::SendVoice, -0.95, true, 1.0),
+        mk_tok(
+            11,
+            -0.55,
+            0.45,
+            EpisodicActionKind::SendVoice,
+            -0.95,
+            true,
+            1.0,
+        ),
         EpisodicActionKind::SendVoice,
         -0.95,
         -0.55,
@@ -1102,7 +1130,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_active,
         [0.88, 0.82, 0.85, 0.78],
-        mk_tok(12, 0.85, 0.78, EpisodicActionKind::SendVoice, 0.90, true, 1.0),
+        mk_tok(
+            12,
+            0.85,
+            0.78,
+            EpisodicActionKind::SendVoice,
+            0.90,
+            true,
+            1.0,
+        ),
         EpisodicActionKind::SendVoice,
         0.90,
         0.85,
@@ -1132,7 +1168,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_active,
         [0.85, 0.65, 0.80, 0.65],
-        mk_tok(15, -0.40, 0.40, EpisodicActionKind::UseTool, -0.85, true, 1.0),
+        mk_tok(
+            15,
+            -0.40,
+            0.40,
+            EpisodicActionKind::UseTool,
+            -0.85,
+            true,
+            1.0,
+        ),
         EpisodicActionKind::UseTool,
         -0.85,
         -0.40,
@@ -1142,7 +1186,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_active,
         [0.86, 0.72, 0.84, 0.88],
-        mk_tok(16, 0.80, 0.62, EpisodicActionKind::ProactiveOutreach, 0.90, true, 1.0),
+        mk_tok(
+            16,
+            0.80,
+            0.62,
+            EpisodicActionKind::ProactiveOutreach,
+            0.90,
+            true,
+            1.0,
+        ),
         EpisodicActionKind::ProactiveOutreach,
         0.90,
         0.80,
@@ -1152,7 +1204,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_late,
         [0.65, 0.45, 0.60, 0.60],
-        mk_tok(17, -0.50, 0.30, EpisodicActionKind::ProactiveOutreach, -0.90, true, 1.0),
+        mk_tok(
+            17,
+            -0.50,
+            0.30,
+            EpisodicActionKind::ProactiveOutreach,
+            -0.90,
+            true,
+            1.0,
+        ),
         EpisodicActionKind::ProactiveOutreach,
         -0.90,
         -0.50,
@@ -1162,7 +1222,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_late,
         [0.82, 0.60, 0.85, 0.80],
-        mk_tok(18, 0.35, 0.20, EpisodicActionKind::StayQuiet, 0.75, true, 0.95),
+        mk_tok(
+            18,
+            0.35,
+            0.20,
+            EpisodicActionKind::StayQuiet,
+            0.75,
+            true,
+            0.95,
+        ),
         EpisodicActionKind::StayQuiet,
         0.75,
         0.35,
@@ -1172,7 +1240,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_active,
         [0.85, 0.55, 0.82, 0.92],
-        mk_tok(19, -0.75, 0.65, EpisodicActionKind::PassiveFact, 0.0, false, 1.0),
+        mk_tok(
+            19,
+            -0.75,
+            0.65,
+            EpisodicActionKind::PassiveFact,
+            0.0,
+            false,
+            1.0,
+        ),
         EpisodicActionKind::PassiveFact,
         0.0,
         -0.75,
@@ -1182,7 +1258,15 @@ pub fn bootstrap_memory_policy_dataset() -> Vec<MemoryPolicySample> {
     samples.push(build_sample_from_episodic_trace(
         &dm_active,
         [0.88, 0.85, 0.85, 0.78],
-        mk_tok(20, 0.85, 0.75, EpisodicActionKind::PassiveFact, 0.0, false, 1.0),
+        mk_tok(
+            20,
+            0.85,
+            0.75,
+            EpisodicActionKind::PassiveFact,
+            0.0,
+            false,
+            1.0,
+        ),
         EpisodicActionKind::PassiveFact,
         0.0,
         0.85,

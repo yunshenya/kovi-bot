@@ -932,7 +932,10 @@ pub fn arbitrate_with_conformal(
     epistemic_disagreement: f64,
     high_epistemic: bool,
     sampler: &mut AuditSampler,
-) -> (ArbitrationDecision, super::conformal::ConformalPredictionSet) {
+) -> (
+    ArbitrationDecision,
+    super::conformal::ConformalPredictionSet,
+) {
     let pred_set = calibrator.predict_set(&output.probs);
     let (top_action, _) = output.top_action();
 
