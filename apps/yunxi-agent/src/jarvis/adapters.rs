@@ -150,6 +150,8 @@ fn parse_onebot(v: &Value) -> Result<NormalizedInbound, String> {
                 trimmed.to_string()
             } else {
                 v.get("raw_message")
+                    // 纯图的 raw_message 含 CQ 图片链接或临时凭据，不能当正文送入模型和恢复日志。
+                    .filter(|_| !seg_has_image)
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()

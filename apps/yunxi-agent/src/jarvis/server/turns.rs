@@ -62,10 +62,18 @@ pub(super) enum InputMedia {
     Voice(MediaAttachment, Option<String>),
 }
 
+pub(super) const EXPIRED_IMAGE: &str = "[服务重启，原图已失效，无法识别画面]\n";
+
+struct PendingImage {
+    event_id: String,
+    data: String,
+    line_seq: u64,
+}
+
 #[derive(Default)]
 pub(super) struct PendingMedia {
     sender: String,
-    images: Vec<(String, String)>,
+    images: Vec<PendingImage>,
     voice: bool,
     note: Option<String>,
 }
@@ -85,6 +93,7 @@ pub(super) struct Receipt {
     pub delivery_pending: bool,
     pub pace_ms: Option<u64>,
     pub delivery_failed: bool,
+    pub(super) action_checkpointed: bool,
     pub sample: Option<u64>,
     pub reply: Option<String>,
     pub reply_id: Option<String>,
@@ -160,7 +169,12 @@ impl JarvisInner {
                 if pending.images.len() >= 2 {
                     pending.images.remove(0);
                 }
-                pending.images.push((event_id.to_owned(), data));
+                pending.images.push(PendingImage {
+                    event_id: event_id.to_owned(),
+                    data,
+                    // observe_input 在同一把锁内紧接着写入这一行。
+                    line_seq: self.agent.spaces[&SpaceId(rid.clone())].next_seq,
+                });
                 att
             }
             InputMedia::Voice(att, note) => {
@@ -170,6 +184,21 @@ impl JarvisInner {
             }
         };
         vec![attachment]
+    }
+
+    // 附件只在内存中排队。仅改写快照中的对应行，不污染本次进程还能看见的原图。
+    pub(super) fn snapshot_with_expired_media(&self, now_ms: i64) -> AgentSnapshot {
+        let mut snapshot = self.agent.export_snapshot(now_ms);
+        for (room, media) in &self.pending_media {
+            if let Some(space) = snapshot.spaces.get_mut(&SpaceId(room.clone())) {
+                for line in &mut space.recent_lines {
+                    if !line.is_self && media.images.iter().any(|img| img.line_seq == line.seq) {
+                        line.text.insert_str(0, EXPIRED_IMAGE);
+                    }
+                }
+            }
+        }
+        snapshot
     }
 
     fn take_turn(&mut self, prep: PreparedThought) -> Turn {
@@ -195,10 +224,7 @@ impl JarvisInner {
                     .map(|m| DialogueTurn {
                         is_self: m.role == "yunxi",
                         speaker: m.sender_name.clone(),
-                        image_index: media
-                            .images
-                            .iter()
-                            .position(|(event_id, _)| event_id == &m.id),
+                        image_index: media.images.iter().position(|image| image.event_id == m.id),
                         text: m.text.clone(),
                     })
                     .collect()
@@ -207,7 +233,7 @@ impl JarvisInner {
         Turn {
             seq: self.cancel_seq(rid),
             dialogue,
-            images: media.images.into_iter().map(|(_, data)| data).collect(),
+            images: media.images.into_iter().map(|image| image.data).collect(),
             voice: media.voice,
             note: media.note,
             prep,

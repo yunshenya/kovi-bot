@@ -792,8 +792,16 @@ impl JarvisAppState {
             snapshot_write_failed: Arc::default(),
             ingress_order: Arc::default(),
         };
+        state.recover_inputs()?;
         state.recover_erasure()?;
         state.recover_deliveries()?;
+        // 先执行同样处于恢复中的擦除，不能把刚回放的待删正文写回快照。
+        if state.has_uncheckpointed_input() {
+            let guard = state.inner.try_lock().map_err(std::io::Error::other)?;
+            state
+                .persist_cancel_for_api(&guard, now_epoch_ms())
+                .map_err(|_| std::io::Error::other("入站恢复快照写入失败"))?;
+        }
         Ok(state)
     }
 
@@ -877,6 +885,15 @@ impl JarvisAppState {
             return Some(rec);
         }
 
+        // 受理日志或上一次快照都可能仍把本轮记为待处理。首次写入前先提交认领，
+        // 避免工具已落盘而重启又调一次。只读调用不要求额外快照。
+        if fence.is_some()
+            && !receipt.action_checkpointed
+            && (is_high_consequence_tool(&tool) || requires_approval_when_tainted(&tool))
+        {
+            self.persist_cancel_for_api(&guard, now_ms).ok()?;
+            receipt.action_checkpointed = true;
+        }
         if is_high_consequence_tool(&tool)
             || (!tainted_sources.is_empty() && requires_approval_when_tainted(&tool))
         {
@@ -3005,6 +3022,152 @@ impl JarvisAppState {
             .await
     }
 
+    /// 在线受理和断电恢复共用观察路径。恢复期不调用模型、工具或发布 SSE。
+    fn observe_input(
+        guard: &mut JarvisInner,
+        inbound: &NormalizedInbound,
+        media: Option<InputMedia>,
+        event_id: String,
+        base: i64,
+        sync_requested: bool,
+        expired_image: bool,
+    ) -> SpaceId {
+        let has_media = media.is_some() || expired_image;
+        let space_id = guard.ensure_room(
+            &inbound.room_id,
+            &inbound.room_title,
+            &inbound.platform_tag,
+            inbound.platform_kind,
+            inbound.is_group,
+            inbound.member_count,
+        );
+        if inbound.sender_role == "owner" {
+            guard.last_owner_active_ms = base;
+        }
+        let is_dm = !inbound.is_group || inbound.room_id == CONSOLE_SPACE_ID;
+        if is_dm {
+            // 私聊中收到用户新消息时，顺手递增中止序号：若上一轮还在慢慢逐条连发（如 10 句连发到第 4 句），
+            // 用户中途插话或叫停（如“停/别发了”）会立刻咽回剩下未发的气泡，像真人一样随时被打断！
+            guard.advance_cancel(&inbound.room_id);
+        }
+        guard.last_preference_id.remove(&space_id);
+        let pending_atts = guard.receive_media(inbound, media, &event_id);
+        guard.record_room_message(ChatRecord {
+            id: event_id,
+            at_ms: base,
+            room_id: inbound.room_id.clone(),
+            role: inbound.sender_role.clone(),
+            sender_name: inbound.sender_name.clone(),
+            layer: None,
+            text: if expired_image {
+                format!("{}{}", turns::EXPIRED_IMAGE, inbound.text)
+            } else {
+                inbound.text.clone()
+            },
+            attachments: pending_atts,
+        });
+        if let Some((hp, food, danger)) = inbound.mc_danger {
+            if is_dm {
+                record_dm_user_interaction(guard, &inbound.room_id, &inbound.text, base, false);
+            }
+            guard.agent.observe(PerceptionEvent::McTick {
+                space_id: space_id.clone(),
+                hp,
+                food,
+                danger,
+                summary: inbound.text.clone(),
+                goal_progress: None,
+                occurred_at_ms: base,
+            });
+        } else {
+            let principal = JarvisInner::build_principal(
+                inbound.platform_kind,
+                &inbound.sender_id,
+                &inbound.sender_name,
+                &inbound.sender_role,
+            );
+            guard.agent.observe(PerceptionEvent::Message {
+                space_id: space_id.clone(),
+                principal,
+                text: inbound.text.clone(),
+                mentioned_self: inbound.mentioned_self,
+                quoted_self: inbound.quoted_self,
+                has_media,
+                occurred_at_ms: base,
+            });
+
+            // 第 14 个纯 Rust 神经网络（VAP / Semantic EOU）：结合 50 万词表语义与个性化打字节奏，
+            // 未获许可时只预测，允许正文训练才维护跨句画像和自监督样本。
+            let (merged_unread, same_streak) = guard.agent.spaces[&space_id].pending_message();
+            let merged_unread = if merged_unread.is_empty() {
+                &inbound.text
+            } else {
+                &merged_unread
+            };
+            let eou_pred = if guard.allows_text_training(&inbound.room_id) {
+                guard.neural_suite.turn_eou.observe_and_predict(
+                    &turns::rhythm_key(&inbound.room_id, &inbound.sender_id),
+                    &inbound.text,
+                    merged_unread,
+                    same_streak.max(1),
+                    base,
+                )
+            } else {
+                guard.neural_suite.turn_eou.predict_only(
+                    &inbound.text,
+                    merged_unread,
+                    same_streak.max(1),
+                    base,
+                )
+            };
+            if is_dm {
+                record_dm_user_interaction(
+                    guard,
+                    &inbound.room_id,
+                    &inbound.text,
+                    base,
+                    eou_pred.p_complete < 0.45,
+                );
+            }
+            guard.last_turn_eou = Some(eou_pred.clone());
+
+            let old_due = guard.agent.spaces[&space_id].pending_due_at_ms;
+            // 真实挂钟异步模式（settle=false）：把神经网络连续输出的自适应等待时长直接作用到调度器！
+            if !sync_requested && let Some(st) = guard.agent.spaces.get_mut(&space_id) {
+                let neural_due = base + eou_pred.predicted_wait_ms as i64;
+                let is_reflex = st
+                    .pending_trigger
+                    .as_ref()
+                    .is_some_and(TriggerReason::is_direct_reflex);
+                if is_reflex {
+                    st.pending_due_at_ms = Some(neural_due);
+                } else if let Some(existing) = st.pending_due_at_ms {
+                    st.pending_due_at_ms = Some(existing.max(neural_due));
+                }
+            }
+            guard.activity.schedule(
+                !sync_requested && guard.agent.spaces[&space_id].pending_due_at_ms != old_due,
+            );
+        }
+        // 原始输入决定止话、关系和节奏。恢复提示只给上下文看，不作为对方说过的话训练。
+        if expired_image
+            && !guard.agent.halted
+            && let Some(line) = guard
+                .agent
+                .spaces
+                .get_mut(&space_id)
+                .and_then(|s| s.recent_lines.back_mut())
+        {
+            line.text.insert_str(0, turns::EXPIRED_IMAGE);
+        }
+        // 明确止话或拒收时，下一条同人的消息也不能取走已经结案的附件。
+        if guard.agent.spaces[&space_id].pending_due_at_ms.is_none() {
+            guard.clear_pending_media(&inbound.room_id);
+        }
+
+        space_id
+    }
+
     async fn ingest_locked(
         &self,
         mut guard: tokio::sync::MutexGuard<'_, JarvisInner>,
@@ -3013,42 +3176,21 @@ impl JarvisAppState {
         media: Option<InputMedia>,
         admission: ingress::Admission,
     ) -> Value {
-        let has_media = media.is_some();
         let batch = {
             let Some(event_id) = guard.admit(&inbound.room_id, admission) else {
                 return json!({"ok":true,"cancelled":true,"room_id":inbound.room_id,"queued":false});
             };
             let base = guard.clock(now_epoch_ms());
-            let space_id = guard.ensure_room(
-                &inbound.room_id,
-                &inbound.room_title,
-                &inbound.platform_tag,
-                inbound.platform_kind,
-                inbound.is_group,
-                inbound.member_count,
-            );
             let sync_requested = settle_advance_ms != 0;
-            if inbound.sender_role == "owner" {
-                guard.last_owner_active_ms = base;
-            }
-            let is_dm = !inbound.is_group || inbound.room_id == CONSOLE_SPACE_ID;
-            if is_dm {
-                // 私聊中收到用户新消息时，顺手递增中止序号：若上一轮还在慢慢逐条连发（如 10 句连发到第 4 句），
-                // 用户中途插话或叫停（如“停/别发了”）会立刻咽回剩下未发的气泡，像真人一样随时被打断！
-                guard.advance_cancel(&inbound.room_id);
-            }
-            guard.last_preference_id.remove(&space_id);
-            let pending_atts = guard.receive_media(&inbound, media, &event_id);
-            guard.record_room_message(ChatRecord {
-                id: event_id,
-                at_ms: base,
-                room_id: inbound.room_id.clone(),
-                role: inbound.sender_role.clone(),
-                sender_name: inbound.sender_name.clone(),
-                layer: None,
-                text: inbound.text.clone(),
-                attachments: pending_atts,
-            });
+            let space_id = Self::observe_input(
+                &mut guard,
+                &inbound,
+                media,
+                event_id,
+                base,
+                sync_requested,
+                false,
+            );
             self.emit_sse(&SseEventPayload {
                 kind: "peer_msg".into(),
                 room_id: inbound.room_id.clone(),
@@ -3059,101 +3201,6 @@ impl JarvisAppState {
                 at_ms: base,
             });
 
-            if let Some((hp, food, danger)) = inbound.mc_danger {
-                if is_dm {
-                    record_dm_user_interaction(
-                        &mut guard,
-                        &inbound.room_id,
-                        &inbound.text,
-                        base,
-                        false,
-                    );
-                }
-                guard.agent.observe(PerceptionEvent::McTick {
-                    space_id: space_id.clone(),
-                    hp,
-                    food,
-                    danger,
-                    summary: inbound.text.clone(),
-                    goal_progress: None,
-                    occurred_at_ms: base,
-                });
-            } else {
-                let principal = JarvisInner::build_principal(
-                    inbound.platform_kind,
-                    &inbound.sender_id,
-                    &inbound.sender_name,
-                    &inbound.sender_role,
-                );
-                guard.agent.observe(PerceptionEvent::Message {
-                    space_id: space_id.clone(),
-                    principal,
-                    text: inbound.text.clone(),
-                    mentioned_self: inbound.mentioned_self,
-                    quoted_self: inbound.quoted_self,
-                    has_media,
-                    occurred_at_ms: base,
-                });
-
-                // 第 14 个纯 Rust 神经网络（VAP / Semantic EOU）：结合 50 万词表语义与个性化打字节奏，
-                // 未获许可时只预测，允许正文训练才维护跨句画像和自监督样本。
-                let (merged_unread, same_streak) = guard.agent.spaces[&space_id].pending_message();
-                let merged_unread = if merged_unread.is_empty() {
-                    &inbound.text
-                } else {
-                    &merged_unread
-                };
-                let eou_pred = if guard.allows_text_training(&inbound.room_id) {
-                    guard.neural_suite.turn_eou.observe_and_predict(
-                        &turns::rhythm_key(&inbound.room_id, &inbound.sender_id),
-                        &inbound.text,
-                        merged_unread,
-                        same_streak.max(1),
-                        base,
-                    )
-                } else {
-                    guard.neural_suite.turn_eou.predict_only(
-                        &inbound.text,
-                        merged_unread,
-                        same_streak.max(1),
-                        base,
-                    )
-                };
-                if is_dm {
-                    record_dm_user_interaction(
-                        &mut guard,
-                        &inbound.room_id,
-                        &inbound.text,
-                        base,
-                        eou_pred.p_complete < 0.45,
-                    );
-                }
-                guard.last_turn_eou = Some(eou_pred.clone());
-
-                let old_due = guard.agent.spaces[&space_id].pending_due_at_ms;
-                // 真实挂钟异步模式（settle=false）：把神经网络连续输出的自适应等待时长直接作用到调度器！
-                if settle_advance_ms == 0
-                    && let Some(st) = guard.agent.spaces.get_mut(&space_id)
-                {
-                    let neural_due = base + eou_pred.predicted_wait_ms as i64;
-                    let is_reflex = st
-                        .pending_trigger
-                        .as_ref()
-                        .is_some_and(TriggerReason::is_direct_reflex);
-                    if is_reflex {
-                        st.pending_due_at_ms = Some(neural_due);
-                    } else if let Some(existing) = st.pending_due_at_ms {
-                        st.pending_due_at_ms = Some(existing.max(neural_due));
-                    }
-                }
-                guard.activity.schedule(
-                    !sync_requested && guard.agent.spaces[&space_id].pending_due_at_ms != old_due,
-                );
-            }
-            // 明确止话或拒收时，下一条同人的消息也不能取走已经结案的附件。
-            if guard.agent.spaces[&space_id].pending_due_at_ms.is_none() {
-                guard.clear_pending_media(&inbound.room_id);
-            }
             // 同步请求只结束自己这一轮的攒窗。配额、止话、待补全和其他房间的到期时刻仍由调度器决定。
             sync_requested.then(|| self.prepare_now(&mut guard, &space_id, base))
         };
@@ -5669,14 +5716,7 @@ async fn api_platform_webhook(
     let mut inbound =
         parse_platform_webhook(&platform, &payload).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let origin = ingress::Origin::parse(&payload);
-    if !origin.account.is_empty() {
-        inbound.sender_id = format!(
-            "{}:{}:{}",
-            origin.account.len(),
-            origin.account,
-            inbound.sender_id
-        );
-    }
+    origin.bind_sender(&mut inbound);
     let media_key = payload
         .get("message")
         .filter(|_| super::onebot_image::first_image_segment(&payload).is_some())
@@ -5729,8 +5769,26 @@ async fn api_platform_webhook(
         };
         InputMedia::Image(attachment, image.data_url)
     });
+    let guard = state.inner.lock().await;
+    if guard.accepting(&inbound.room_id, &admission) {
+        state
+            .journal_input(&guard, &inbound, &admission, media.is_some())
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::FileTooLarge {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "入站事件超过恢复上限".into());
+                }
+                state
+                    .snapshot_write_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[yunxi-jarvis] 保存入站事件失败 {err}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "入站事件未确认".to_string(),
+                )
+            })?;
+    }
     let out = state
-        .ingest_reserved(inbound, settle_ms, media, admission)
+        .ingest_locked(guard, inbound, settle_ms, media, admission)
         .await;
     Ok(Json(out))
 }

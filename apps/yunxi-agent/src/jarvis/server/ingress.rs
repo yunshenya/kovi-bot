@@ -4,6 +4,8 @@ use super::*;
 use std::sync::{Mutex as StdMutex, Weak};
 use tokio::sync::OwnedMutexGuard;
 
+mod journal;
+
 const STABLE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const FALLBACK_TTL_MS: i64 = 5_000;
 const MAX_KEYS: usize = 8_192;
@@ -27,6 +29,16 @@ impl Origin {
         Self {
             message_id: id(message_id),
             ..Default::default()
+        }
+    }
+    pub(super) fn bind_sender(&self, inbound: &mut NormalizedInbound) {
+        if !self.account.is_empty() {
+            inbound.sender_id = format!(
+                "{}:{}:{}",
+                self.account.len(),
+                self.account,
+                inbound.sender_id
+            );
         }
     }
     pub fn parse(payload: &Value) -> Self {
@@ -93,8 +105,8 @@ impl Inbox {
             .any(|entry| &entry.hash == key && entry.until > now)
     }
 
-    pub fn accept(&mut self, room: &str, admission: Admission, now: i64) -> String {
-        let ttl = if admission.origin.message_id.is_some() {
+    fn accept(&mut self, room: &str, origin: Origin, hash: [u8; 32], now: i64) -> String {
+        let ttl = if origin.message_id.is_some() {
             STABLE_TTL_MS
         } else {
             FALLBACK_TTL_MS
@@ -104,10 +116,10 @@ impl Inbox {
             self.seen.pop_front();
         }
         self.seen.push_back(Seen {
-            hash: admission.hash,
+            hash,
             until: now.saturating_add(ttl),
         });
-        self.targets.insert(room.into(), admission.origin);
+        self.targets.insert(room.into(), origin);
         self.next_id()
     }
 }
@@ -145,7 +157,10 @@ impl JarvisInner {
         if !self.accepting(room, &admission) {
             return None;
         }
-        Some(self.inbox.accept(room, admission, now_epoch_ms()))
+        Some(
+            self.inbox
+                .accept(room, admission.origin, admission.hash, now_epoch_ms()),
+        )
     }
 }
 impl JarvisAppState {

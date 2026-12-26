@@ -199,7 +199,7 @@ impl JarvisAppState {
         let dir = &self.state_dir;
         recover(dir)?;
         let runtime = serde_json::to_vec_pretty(&RuntimeFile {
-            agent: guard.agent.export_snapshot(now_ms),
+            agent: guard.snapshot_with_expired_media(now_ms),
             inbox: &guard.inbox,
             outbox: &guard.outbox,
             room_index: &guard.rooms,
@@ -212,7 +212,8 @@ impl JarvisAppState {
             guard.persona.save(&dir.join("persona.json"))?;
         }
         stage_pair(dir, [&runtime, &neural])?;
-        publish(dir)
+        publish(dir)?;
+        self.clear_input_journal()
     }
 
     pub(super) fn persist_for_api(

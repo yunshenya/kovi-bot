@@ -142,19 +142,37 @@ class Bridge(unittest.TestCase):
         finally:
             conn.close()
 
+    def boot_brain(self):
+        agent = self.start("yunxi-agent", "jarvis", "--bind", f"{HOST}:{self.brain}",
+                           "--state-dir", "state", "--config-dir", ".", "--poll-secs", "3600")
+        self.expect(lambda: self.api("outbox")["protocol"] == 2, "brain not ready", 90)
+        return agent
+
+    def test_immediate_exit_after_accepting_input_preserves_message_id(self):
+        # 重启前不再访问任何 API，避免后续创建房间、领取任务等写入掩盖丢单。
+        agent = self.boot_brain()
+        webhook = "adapters/onebot/webhook"
+        packet = dict(message_type="private", user_id=209, self_id=905, message_id=-7001,
+                      plain="别回我", settle=False)
+        result = self.api(webhook, packet)
+        agent.kill()
+        agent.wait(timeout=10)
+        self.assertTrue(result["queued"])
+        self.assertFalse(result["scheduled"])
+        self.boot_brain()
+        duplicate = self.api(webhook, dict(packet, plain="重投不应修改原始发言"))
+        self.assertTrue(duplicate.get("duplicate"), "accepted input lost on immediate restart")
+        self.assertFalse(duplicate["queued"])
+        self.assertTrue(self.api(webhook, dict(packet, message_id=-7002))["queued"])
+        self.assertIn("qq:private:209", {r["meta"]["id"] for r in self.api("rooms")["rooms"]})
+
     def test_crash_between_claim_and_receipt_never_reissues_or_loses_neighbor(self):
         # 不启动 QQ 客户端。并发调用真实 HTTP 接口，SIGKILL 仅发给本夹具创建的进程。
-        def boot():
-            agent = self.start("yunxi-agent", "jarvis", "--bind", f"{HOST}:{self.brain}",
-                               "--state-dir", "state", "--config-dir", ".", "--poll-secs", "3600")
-            self.expect(lambda: self.api("outbox")["protocol"] == 2, "brain not ready", 90)
-            return agent
-
         def burst(path, body):
             with ThreadPoolExecutor(max_workers=16) as pool:
                 return list(pool.map(lambda _: self.api(path, body), range(16)))
 
-        agent = boot()
+        agent = self.boot_brain()
         webhook = "adapters/onebot/webhook"
         packet = dict(message_type="private", user_id=494, self_id=905, message_id=-43011,
                       plain="别回我", settle=False)
@@ -185,7 +203,7 @@ class Bridge(unittest.TestCase):
         agent.kill()
         agent.wait(timeout=10)
 
-        agent = boot()
+        agent = self.boot_brain()
         self.assertEqual(row()["status"], "unknown", "lost uncertainty on restart")
         self.assertTrue(self.api(webhook, packet)["duplicate"])
         self.assertFalse(any(burst("outbox/claim", claim)))
@@ -203,7 +221,7 @@ class Bridge(unittest.TestCase):
         agent.kill()
         agent.wait(timeout=10)
 
-        boot()
+        self.boot_brain()
         self.assertTrue(fired())
         self.assertEqual(row()["status"], "confirmed")
         self.assertEqual(row()["attempt"], 1)
