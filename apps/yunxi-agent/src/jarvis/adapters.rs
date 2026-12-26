@@ -180,7 +180,7 @@ fn parse_onebot(v: &Value) -> Result<NormalizedInbound, String> {
             if v.get("is_owner").and_then(Value::as_bool).unwrap_or(false) {
                 "owner".into()
             } else {
-                "familiar".into()
+                "peer".into()
             }
         });
 

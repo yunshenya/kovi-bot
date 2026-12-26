@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 同房预处理按进入顺序执行。锁在排期后立即释放，不跨模型调用。
+use super::*;
+use std::sync::{Mutex as StdMutex, Weak};
+use tokio::sync::OwnedMutexGuard;
+
+const STABLE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const FALLBACK_TTL_MS: i64 = 5_000;
+const MAX_KEYS: usize = 8_192;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Origin {
+    pub account: String,
+    pub message_id: Option<String>,
+}
+
+fn id(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        n @ Value::Number(_) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+impl Origin {
+    pub fn parse(payload: &Value) -> Self {
+        let account = id(payload.get("self_id"))
+            .or_else(|| id(payload.get("bot_id")))
+            .unwrap_or_default();
+        let message_id = [
+            "/message_id",
+            "/event/message/message_id",
+            "/msgId",
+            "/MsgId",
+            "/id",
+            "/event_id",
+        ]
+        .into_iter()
+        .find_map(|path| id(payload.pointer(path)));
+        Self {
+            account,
+            message_id,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Seen {
+    hash: [u8; 32],
+    until: i64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Inbox {
+    sequence: u64,
+    seen: VecDeque<Seen>,
+    pub targets: BTreeMap<String, Origin>,
+}
+
+pub(super) struct Admission {
+    _position: OwnedMutexGuard<()>,
+    epoch: u64,
+    origin: Origin,
+    hash: [u8; 32],
+}
+
+impl Inbox {
+    pub fn next_id(&mut self) -> String {
+        self.sequence = self.sequence.saturating_add(1);
+        format!("event-{}", self.sequence)
+    }
+
+    fn contains(&self, key: &[u8; 32], now: i64) -> bool {
+        self.seen
+            .iter()
+            .any(|entry| &entry.hash == key && entry.until > now)
+    }
+
+    pub fn accept(&mut self, room: &str, admission: Admission, now: i64) -> String {
+        let ttl = if admission.origin.message_id.is_some() {
+            STABLE_TTL_MS
+        } else {
+            FALLBACK_TTL_MS
+        };
+        self.seen.retain(|entry| entry.until > now);
+        if self.seen.len() >= MAX_KEYS {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(Seen {
+            hash: admission.hash,
+            until: now.saturating_add(ttl),
+        });
+        self.targets.insert(room.into(), admission.origin);
+        self.next_id()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct IngressOrder {
+    lanes: StdMutex<BTreeMap<String, Weak<Mutex<()>>>>,
+}
+impl IngressOrder {
+    async fn enter(&self, room: &str) -> OwnedMutexGuard<()> {
+        let lane = {
+            let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+            lanes.retain(|_, v| v.strong_count() > 0);
+            let entry = lanes.entry(room.into()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lane = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lane);
+                lane
+            })
+        };
+        lane.lock_owned().await
+    }
+}
+impl JarvisInner {
+    pub fn ingress_epoch(&self, room: &str) -> u64 {
+        self.ingress_epochs.get(room).copied().unwrap_or_default()
+    }
+    pub fn invalidate_ingress(&mut self, room: &str) {
+        *self.ingress_epochs.entry(room.to_string()).or_default() += 1;
+    }
+    pub(super) fn admit(&mut self, room: &str, admission: Admission) -> Option<String> {
+        if self.ingress_epoch(room) != admission.epoch {
+            return None;
+        }
+        Some(self.inbox.accept(room, admission, now_epoch_ms()))
+    }
+}
+impl JarvisAppState {
+    pub(super) async fn reserve_input(
+        &self,
+        msg: &NormalizedInbound,
+        origin: Origin,
+        media_key: &str,
+    ) -> Result<Admission, Value> {
+        let room = &msg.room_id;
+        let epoch = self.inner.lock().await.ingress_epoch(room);
+        let position = self.ingress_order.enter(room).await;
+        // 稳定 ID 不依赖显示名、正文或附件下载结果。无 ID 时才计算短期内容指纹。
+        let fallback = origin.message_id.is_none().then_some((
+            &msg.sender_id,
+            &msg.text,
+            msg.mentioned_self,
+            msg.quoted_self,
+            media_key,
+        ));
+        let bytes = serde_json::to_vec(&(
+            &msg.platform_tag,
+            &origin.account,
+            room,
+            &origin.message_id,
+            fallback,
+        ))
+        .expect("string tuple");
+        let hash = Sha256::digest(bytes).into();
+        let mut guard = self.inner.lock().await;
+        if epoch != guard.ingress_epoch(room) {
+            return Err(json!({"ok":true, "room_id":room,"cancelled":true,"queued":false}));
+        }
+        if guard.inbox.contains(&hash, now_epoch_ms()) {
+            guard.agent.metrics.dedup_dropped += 1;
+            return Err(json!({"ok":true, "room_id":room,"duplicate":true,"queued":false}));
+        }
+        Ok(Admission {
+            _position: position,
+            epoch,
+            origin,
+            hash,
+        })
+    }
+}

@@ -187,6 +187,7 @@ fn parse_bot_conf_llm(path: &Path) -> Option<LlmConfig> {
 /// 真实历史对话消息（直接按 native role 喂给语言模型，无需拼情境卡小作文）。
 #[derive(Clone, Debug)]
 pub struct DialogueTurn {
+    pub image_index: Option<usize>,
     pub is_self: bool,
     pub speaker: String,
     pub text: String,
@@ -390,14 +391,14 @@ pub async fn decide_jarvis_turn(
                 if is_latest_turn {
                     appended_latest = true;
                 }
-                if is_latest_turn && use_vision_wire {
-                    let mut parts = vec![json!({ "type": "text", "text": content })];
-                    for img_url in ctx.image_data_urls.iter().take(3) {
-                        parts.push(json!({
-                            "type": "image_url",
-                            "image_url": { "url": img_url }
-                        }));
-                    }
+                if use_vision_wire
+                    && !is_goal_due
+                    && let Some(img_url) = turn.image_index.and_then(|i| ctx.image_data_urls.get(i))
+                {
+                    let parts = vec![
+                        json!({ "type": "text", "text": content }),
+                        json!({"type":"image_url","image_url":{"url":img_url}}),
+                    ];
                     messages.push(json!({ "role": "user", "content": parts }));
                 } else {
                     messages.push(json!({ "role": "user", "content": content }));

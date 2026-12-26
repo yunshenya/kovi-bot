@@ -4,6 +4,7 @@
 pub mod adapters;
 pub mod llm;
 pub mod multimodal;
+mod onebot_image;
 pub mod persona;
 pub mod sensors;
 pub mod server;

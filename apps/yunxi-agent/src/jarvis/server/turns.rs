@@ -65,7 +65,7 @@ pub(super) enum InputMedia {
 #[derive(Default)]
 pub(super) struct PendingMedia {
     sender: String,
-    images: Vec<String>,
+    images: Vec<(String, String)>,
     voice: bool,
     note: Option<String>,
 }
@@ -115,6 +115,7 @@ impl JarvisInner {
         &mut self,
         inbound: &NormalizedInbound,
         media: Option<InputMedia>,
+        event_id: &str,
     ) -> Vec<MediaAttachment> {
         let rid = &inbound.room_id;
         if self
@@ -139,7 +140,7 @@ impl JarvisInner {
                 if pending.images.len() >= 2 {
                     pending.images.remove(0);
                 }
-                pending.images.push(data);
+                pending.images.push((event_id.to_owned(), data));
                 att
             }
             InputMedia::Voice(att, note) => {
@@ -153,20 +154,6 @@ impl JarvisInner {
 
     fn take_turn(&mut self, prep: PreparedThought) -> Turn {
         let rid = &prep.space_id.0;
-        let dialogue = self
-            .room_messages
-            .get(rid)
-            .map(|dq| {
-                dq.iter()
-                    .skip(dq.len().saturating_sub(8))
-                    .map(|m| DialogueTurn {
-                        is_self: m.role == "yunxi",
-                        speaker: m.sender_name.clone(),
-                        text: m.text.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let media =
             self.pending_media
                 .remove(rid)
@@ -179,10 +166,28 @@ impl JarvisInner {
                     })
                 })
                 .unwrap_or_default();
+        let dialogue = self
+            .room_messages
+            .get(rid)
+            .map(|dq| {
+                dq.iter()
+                    .skip(dq.len().saturating_sub(8))
+                    .map(|m| DialogueTurn {
+                        is_self: m.role == "yunxi",
+                        speaker: m.sender_name.clone(),
+                        image_index: media
+                            .images
+                            .iter()
+                            .position(|(event_id, _)| event_id == &m.id),
+                        text: m.text.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Turn {
             seq: self.cancel_seq(rid),
             dialogue,
-            images: media.images,
+            images: media.images.into_iter().map(|(_, data)| data).collect(),
             voice: media.voice,
             note: media.note,
             prep,
@@ -211,6 +216,7 @@ impl JarvisInner {
     }
 
     pub(super) fn cancel_turn(&mut self, rid: &str) -> u64 {
+        self.invalidate_ingress(rid);
         let next = self.advance_cancel(rid);
         let space = SpaceId(rid.to_owned());
         if let Some(st) = self.agent.spaces.get_mut(&space) {
@@ -410,6 +416,7 @@ impl JarvisAppState {
             ExternalAction::Say { text, .. } => {
                 receipt.reply = Some(text.clone());
                 guard.record_room_message(ChatRecord {
+                    id: String::new(),
                     at_ms: entry.at_ms,
                     room_id: rid.clone(),
                     role: "yunxi".into(),
@@ -514,6 +521,7 @@ impl JarvisAppState {
                 receipt.reaction = Some(detail.clone());
                 let react_text = format!("[轻点表情 {detail}]");
                 guard.record_room_message(ChatRecord {
+                    id: String::new(),
                     at_ms: entry.at_ms,
                     room_id: rid.clone(),
                     role: "yunxi".into(),
@@ -595,6 +603,7 @@ impl JarvisAppState {
                 };
                 let (m_label, m_note, _, _, _) = guard.live_mood_snapshot(emit_ms);
                 guard.record_room_message(ChatRecord {
+                    id: String::new(),
                     at_ms: emit_ms,
                     room_id: rid.clone(),
                     role: "yunxi".into(),

@@ -1245,3 +1245,5 @@ async fn dismissed_or_budget_limited_images_do_not_follow_the_next_turn() {
     );
     assert_eq!(g.room_messages[rid].len(), 2);
 }
+
+mod ingress;

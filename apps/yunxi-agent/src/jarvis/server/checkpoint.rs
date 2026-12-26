@@ -22,6 +22,22 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T
     }
 }
 
+/// 扩展与运行时写入同一文件，同一提交标记覆盖去重状态与排队消息。
+#[derive(Default, Deserialize)]
+pub(super) struct SavedService {
+    #[serde(default)]
+    pub inbox: ingress::Inbox,
+}
+#[derive(Serialize)]
+struct RuntimeFile<'a> {
+    #[serde(flatten)]
+    agent: AgentSnapshot,
+    inbox: &'a ingress::Inbox,
+}
+pub(super) fn read_service(dir: &Path) -> io::Result<SavedService> {
+    Ok(read_json(&dir.join(FILES[0]))?.unwrap_or_default())
+}
+
 pub(super) fn load(dir: &Path) -> io::Result<(Option<AgentSnapshot>, Option<NeuralBrainSuite>)> {
     recover(dir)?;
     Ok((
@@ -133,7 +149,10 @@ impl JarvisAppState {
     ) -> io::Result<()> {
         let dir = &self.state_dir;
         recover(dir)?;
-        let runtime = serde_json::to_vec_pretty(&guard.agent.export_snapshot(now_ms))?;
+        let runtime = serde_json::to_vec_pretty(&RuntimeFile {
+            agent: guard.agent.export_snapshot(now_ms),
+            inbox: &guard.inbox,
+        })?;
         let neural = serde_json::to_vec_pretty(&guard.neural_suite)?;
         if include_auxiliary {
             guard.reminders.save(&dir.join("reminders.json"))?;

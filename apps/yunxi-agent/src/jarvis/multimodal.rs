@@ -488,7 +488,22 @@ pub fn analyze_and_normalize_image(
     if raw_bytes.is_empty() || raw_bytes.len() > MAX_IMAGE_BYTES {
         return Err("图片字节为空或超过 6 MiB 上限".into());
     }
-    let img = image::load_from_memory(raw_bytes)
+    let mut reader = image::ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|_| "无法识别图片格式")?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)
+    ) {
+        return Err("图片格式不受支持".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader
+        .decode()
         .map_err(|e| format!("无法解码图片（支持 JPEG/PNG/WebP/GIF）: {e}"))?;
     let (orig_w, orig_h) = img.dimensions();
     if orig_w == 0 || orig_h == 0 {
@@ -1434,6 +1449,12 @@ mod tests {
             .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn vision_rejects_an_oversized_png_before_resizing() {
+        let image = make_solid_png(10, 20, 30, 4097, 1);
+        assert!(analyze_and_normalize_image(&image, None, 1024).is_err());
     }
 
     #[test]

@@ -333,6 +333,7 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
     let payload = json!({
         "message_type": "group",
         "self_id": event.self_id,
+        "message_id": event.message_id,
         "group_id": event.group_id,
         "group_name": group_name,
         "member_count": member_count,
@@ -382,6 +383,7 @@ pub(crate) async fn on_private_message(
     let payload = json!({
         "message_type": "private",
         "self_id": event.self_id,
+        "message_id": event.message_id,
         "user_id": event.user_id,
         "sender_name": display_name,
         "is_owner": is_owner,
@@ -458,6 +460,7 @@ fn classify_outbound_event(ev: &JarvisSseEvent) -> OutboundAction {
     let text = ev.text.trim();
     match ev.kind.as_str() {
         "reply" => {
+            let text = crate::qq_text::render(text);
             if text.is_empty() {
                 return OutboundAction::Ignore;
             }
@@ -468,21 +471,16 @@ fn classify_outbound_event(ev: &JarvisSseEvent) -> OutboundAction {
             {
                 OutboundAction::GroupText {
                     group_id: gid,
-                    text: text.to_string(),
+                    text,
                 }
             } else if let Some(uid) = ev
                 .room_id
                 .strip_prefix("qq:private:")
                 .and_then(|s| s.parse::<i64>().ok())
             {
-                OutboundAction::PrivateText {
-                    user_id: uid,
-                    text: text.to_string(),
-                }
+                OutboundAction::PrivateText { user_id: uid, text }
             } else if ev.room_id == CONSOLE_SPACE_ID && ev.signal_kind == "proactive" {
-                OutboundAction::OwnerProactive {
-                    text: text.to_string(),
-                }
+                OutboundAction::OwnerProactive { text }
             } else {
                 OutboundAction::Ignore
             }
@@ -674,6 +672,64 @@ mod tests {
         assert_eq!(reaction_to_qq_emoji_id("🎉"), "127881");
         assert_eq!(reaction_to_qq_emoji_id("👌 轻点头"), "128076");
         assert_eq!(reaction_to_qq_emoji_id("其他"), "128077");
+    }
+
+    #[test]
+    fn qq_outbound_renders_markdown_in_each_bubble() {
+        let reply = |room: &str, signal: &str, text: &str| {
+            classify_outbound_event(&JarvisSseEvent {
+                kind: "reply".into(),
+                room_id: room.into(),
+                signal_kind: signal.into(),
+                text: text.into(),
+            })
+        };
+        assert_eq!(
+            reply("qq:private:42", "bubble", "1. **红色圆形**"),
+            OutboundAction::PrivateText {
+                user_id: 42,
+                text: "红色圆形".into(),
+            }
+        );
+        assert_eq!(
+            reply("qq:private:42", "bubble", "3. **绿色三角形**\n挺简单的～"),
+            OutboundAction::PrivateText {
+                user_id: 42,
+                text: "绿色三角形\n挺简单的～".into(),
+            }
+        );
+        assert_eq!(
+            reply(
+                "qq:group:43",
+                "",
+                "## 状态 ##\n- *正常*\n- [文档](https://example.com/a_(b))"
+            ),
+            OutboundAction::GroupText {
+                group_id: 43,
+                text: "状态\n正常\n文档（https://example.com/a_(b)）".into(),
+            }
+        );
+        assert_eq!(
+            reply(
+                CONSOLE_SPACE_ID,
+                "proactive",
+                "已运行：`systemctl status a_b`\n```text\n  2 ** 3 = 8\n```"
+            ),
+            OutboundAction::OwnerProactive {
+                text: "已运行：systemctl status a_b\n  2 ** 3 = 8".into(),
+            }
+        );
+        assert_eq!(
+            reply("qq:private:42", "bubble", "***"),
+            OutboundAction::Ignore
+        );
+        assert_eq!(
+            reply("qq:private:42", "", "访问 #话题，foo_bar，2 * 3，10.5 元"),
+            OutboundAction::PrivateText {
+                user_id: 42,
+                text: "访问 #话题，foo_bar，2 * 3，10.5 元".into(),
+            }
+        );
     }
 
     #[test]

@@ -77,6 +77,7 @@ use super::tools::{
 use super::ui::JARVIS_INDEX_HTML;
 
 mod checkpoint;
+mod ingress;
 mod training;
 mod turns;
 use turns::{Batch, InputMedia, PendingMedia, Receipt, Receipts, Turn, TurnFence};
@@ -117,6 +118,8 @@ impl Default for JarvisConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatRecord {
+    #[serde(default)]
+    pub id: String,
     pub at_ms: i64,
     pub room_id: String,
     pub role: String,
@@ -227,6 +230,8 @@ fn describe_live_mood(
 }
 
 pub struct JarvisInner {
+    inbox: ingress::Inbox,
+    ingress_epochs: BTreeMap<String, u64>,
     pub agent: ContinuousAgent<IntactJepaHabitPolicy>,
     pub open_brain: OpenWorldBrain,
     pub neural_suite: NeuralBrainSuite,
@@ -321,7 +326,10 @@ impl JarvisInner {
         space_id
     }
 
-    fn record_room_message(&mut self, rec: ChatRecord) {
+    fn record_room_message(&mut self, mut rec: ChatRecord) {
+        if rec.id.is_empty() {
+            rec.id = self.inbox.next_id();
+        }
         let entry = self.room_messages.entry(rec.room_id.clone()).or_default();
         if entry.len() >= MAX_CHAT_HISTORY {
             entry.pop_front();
@@ -407,13 +415,10 @@ impl JarvisInner {
     }
 
     fn build_principal(
-        &mut self,
-        space_id: &SpaceId,
         platform: PlatformKind,
         sender_id: &str,
         sender_name: &str,
         role_str: &str,
-        now_ms: i64,
     ) -> Principal {
         let role = match role_str {
             "owner" => PrincipalRole::Owner,
@@ -421,22 +426,6 @@ impl JarvisInner {
             _ => PrincipalRole::Peer,
         };
         let pid = PrincipalId(format!("p:{sender_id}"));
-        if role_str == "familiar" {
-            let rel = self
-                .agent
-                .relationships
-                .get_or_create(pid.clone(), now_ms - 600_000);
-            if rel.exchanges_decayed < 6.0 {
-                for k in 0..8 {
-                    rel.record_reciprocal_exchange(
-                        space_id,
-                        false,
-                        0.14,
-                        now_ms - 500_000 + k * 20_000,
-                    );
-                }
-            }
-        }
         Principal {
             id: pid,
             role,
@@ -454,6 +443,7 @@ impl JarvisInner {
 
 #[derive(Clone)]
 pub struct JarvisAppState {
+    ingress_order: Arc<ingress::IngressOrder>,
     pub inner: Arc<Mutex<JarvisInner>>,
     pub auth_token: Arc<String>,
     pub llm_cfg: Arc<LlmConfig>,
@@ -483,6 +473,8 @@ impl JarvisAppState {
             .map_err(|e| format!("init social INTACT-JEPA policy failed: {e}"))?;
 
         let mut cont_cfg = ContinuousConfig {
+            // 服务入口在排期前已按事件 ID 去重，不能再按相同文本拦截不同 ID。
+            dedup_window_ms: 0,
             distillation_source: DistillationSource::LiveAuthorized,
             distillation_consent: training::load(cfg.config_dir.as_deref())?,
             ..Default::default()
@@ -633,6 +625,8 @@ impl JarvisAppState {
         let (sse_tx, _) = broadcast::channel(256);
 
         let mut inner = JarvisInner {
+            inbox: checkpoint::read_service(&cfg.state_dir)?.inbox,
+            ingress_epochs: BTreeMap::new(),
             agent,
             open_brain,
             neural_suite,
@@ -723,6 +717,7 @@ impl JarvisAppState {
             sse_tx,
             shutdown_tx,
             snapshot_write_failed: Arc::default(),
+            ingress_order: Arc::default(),
         })
     }
 
@@ -1232,6 +1227,7 @@ impl JarvisAppState {
                                     };
                                     {
                                         guard.record_room_message(ChatRecord {
+                                            id: String::new(),
                                             at_ms: now_ms,
                                             room_id: room_id.to_string(),
                                             role: "yunxi".into(),
@@ -1336,6 +1332,7 @@ impl JarvisAppState {
                                     };
                                     {
                                         guard.record_room_message(ChatRecord {
+                                            id: String::new(),
                                             at_ms: now_ms,
                                             room_id: room_id.to_string(),
                                             role: "yunxi".into(),
@@ -1639,8 +1636,9 @@ impl JarvisAppState {
             let allow_owner_tools = is_owner_turn;
             let (live_mood_label, live_status_note, ..) =
                 self.inner.lock().await.live_mood_snapshot(now_ms);
-            let voice_enabled =
-                self.multimodal_cfg.has_voice_output() && space_kind == SpaceKind::DirectMessage;
+            let voice_enabled = self.multimodal_cfg.has_voice_output()
+                && space_kind == SpaceKind::DirectMessage
+                && prep.space.platform != PlatformKind::Qq;
             let living_facts = {
                 let Some(guard) = self.lock_turn(&fence).await else {
                     continue 'turns;
@@ -3169,9 +3167,35 @@ impl JarvisAppState {
         settle_advance_ms: i64,
         media: Option<InputMedia>,
     ) -> Value {
+        let media_key = match &media {
+            Some(InputMedia::Image(_, data)) => data.as_str(),
+            Some(InputMedia::Voice(att, _)) => att.media_url.as_deref().unwrap_or(&att.summary),
+            None => "",
+        };
+        let admission = match self
+            .reserve_input(&inbound, ingress::Origin::default(), media_key)
+            .await
+        {
+            Ok(a) => a,
+            Err(result) => return result,
+        };
+        self.ingest_reserved(inbound, settle_advance_ms, media, admission)
+            .await
+    }
+
+    async fn ingest_reserved(
+        &self,
+        inbound: NormalizedInbound,
+        settle_advance_ms: i64,
+        media: Option<InputMedia>,
+        admission: ingress::Admission,
+    ) -> Value {
         let has_media = media.is_some();
         let batch = {
             let mut guard = self.inner.lock().await;
+            let Some(event_id) = guard.admit(&inbound.room_id, admission) else {
+                return json!({"ok":true,"cancelled":true,"room_id":inbound.room_id,"queued":false});
+            };
             let base = now_epoch_ms() + guard.sim_clock_offset_ms;
             let space_id = guard.ensure_room(
                 &inbound.room_id,
@@ -3192,8 +3216,9 @@ impl JarvisAppState {
                 guard.advance_cancel(&inbound.room_id);
             }
             guard.last_preference_id.remove(&space_id);
-            let pending_atts = guard.receive_media(&inbound, media);
+            let pending_atts = guard.receive_media(&inbound, media, &event_id);
             guard.record_room_message(ChatRecord {
+                id: event_id,
                 at_ms: base,
                 room_id: inbound.room_id.clone(),
                 role: inbound.sender_role.clone(),
@@ -3232,13 +3257,11 @@ impl JarvisAppState {
                     occurred_at_ms: base,
                 });
             } else {
-                let principal = guard.build_principal(
-                    &space_id,
+                let principal = JarvisInner::build_principal(
                     inbound.platform_kind,
                     &inbound.sender_id,
                     &inbound.sender_name,
                     &inbound.sender_role,
-                    base,
                 );
                 guard.agent.observe(PerceptionEvent::Message {
                     space_id: space_id.clone(),
@@ -5607,6 +5630,7 @@ async fn api_multimodal_camera_frame(
         });
         let mut guard = state.inner.lock().await;
         guard.record_room_message(ChatRecord {
+            id: String::new(),
             at_ms: now_ms,
             room_id: room_id.clone(),
             role: "yunxi".into(),
@@ -5747,6 +5771,24 @@ async fn api_platform_webhook(
     verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
     let mut inbound =
         parse_platform_webhook(&platform, &payload).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let origin = ingress::Origin::parse(&payload);
+    if !origin.account.is_empty() {
+        inbound.sender_id = format!(
+            "{}:{}:{}",
+            origin.account.len(),
+            origin.account,
+            inbound.sender_id
+        );
+    }
+    let media_key = payload
+        .get("message")
+        .filter(|_| super::onebot_image::first_image_segment(&payload).is_some())
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let admission = match state.reserve_input(&inbound, origin, &media_key).await {
+        Ok(a) => a,
+        Err(result) => return Ok(Json(result)),
+    };
     {
         let guard = state.inner.lock().await;
         if guard.persona.is_direct_address(&inbound.text) {
@@ -5758,7 +5800,41 @@ async fn api_platform_webhook(
     } else {
         -1
     };
-    let out = state.ingest_normalized_message(inbound, settle_ms).await;
+    let mut image = None;
+    if inbound.platform_kind == PlatformKind::Qq
+        && let Some(segment) = super::onebot_image::first_image_segment(&payload)
+    {
+        if state.multimodal_cfg.vision.is_none() {
+            inbound
+                .text
+                .push_str("\n[当前没有可用的视觉模型，无法判断图片内容]");
+        } else {
+            match super::onebot_image::download(segment).await {
+                Ok(normalized) => {
+                    eprintln!("[jarvis] OneBot 图片已校验，送入视觉队列");
+                    image = Some(normalized);
+                }
+                Err(reason) => {
+                    eprintln!("[jarvis] OneBot 图片读取失败: {reason}");
+                    inbound.text.push_str("\n[收到图片，但无法读取画面]");
+                }
+            }
+        }
+    }
+    let media = image.map(|image| {
+        let attachment = MediaAttachment {
+            kind: "image".into(),
+            media_url: None,
+            mime_type: "image/jpeg".into(),
+            summary: image.features.visual_summary,
+            width: Some(image.features.width),
+            height: Some(image.features.height),
+        };
+        InputMedia::Image(attachment, image.data_url)
+    });
+    let out = state
+        .ingest_reserved(inbound, settle_ms, media, admission)
+        .await;
     Ok(Json(out))
 }
 
@@ -6805,6 +6881,7 @@ async fn api_chat(
         guard.last_turn_eou = Some(eou);
         guard.last_preference_id.remove(&space_id);
         guard.record_room_message(ChatRecord {
+            id: String::new(),
             at_ms: now_ms,
             room_id: CONSOLE_SPACE_ID.into(),
             role: "owner".into(),

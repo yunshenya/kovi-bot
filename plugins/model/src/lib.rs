@@ -5,6 +5,7 @@
 //! `yunxi-jarvis` 统一大脑，并保留本地 `/healthz` 探活与 `/` → `/jarvis/` 跳转。
 
 mod jarvis_bridge;
+mod qq_text;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
