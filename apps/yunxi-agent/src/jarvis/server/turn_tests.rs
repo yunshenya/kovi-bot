@@ -67,6 +67,10 @@ impl Fixture {
                 async move {
                     let query = body["messages"].to_string();
                     m.requests.lock().await.push(body);
+                    if query.contains("摄像头画面刚出现明显变化"){
+                        m.started.notify_one();
+                        m.release.notified().await;
+                    }
                     if query.contains("只读复评") {
                         return Json(json!({"choices":[{"message":{"role":"assistant","content":"need_speak_or_understand"},"finish_reason":"stop"}]}));
                     }

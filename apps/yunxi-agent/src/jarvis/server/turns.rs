@@ -544,6 +544,7 @@ impl JarvisAppState {
                     .map(|s| s.last_belief.subtext_masking)
                     .unwrap_or(0.15);
                 // 复用短句和重采样也以本轮实际发出的文本为准。
+                guard.activity.observe(Observed::Naturalness);
                 let nat_s = guard
                     .neural_suite
                     .naturalness
@@ -660,7 +661,7 @@ impl JarvisAppState {
                         .room_schemas
                         .get(rid)
                         .map(|s| s.familiarity_score.clamp(0.0, 1.0))
-                        .unwrap_or(0.65);
+                        .unwrap_or_default();
                     let x_cb = build_cerebellar_timing_features(
                         paced_ms,
                         prosody.typing_pace,
@@ -692,7 +693,7 @@ impl JarvisAppState {
                     room_id: rid.clone(),
                     role: "yunxi".into(),
                     sender_name: "芸汐".into(),
-                    layer: Some("Layer2Deliberation".into()),
+                    layer: Some("Bubble".into()),
                     text: bubble.clone(),
                     attachments: Vec::new(),
                 });

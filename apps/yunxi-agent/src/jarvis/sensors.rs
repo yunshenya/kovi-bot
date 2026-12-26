@@ -56,6 +56,9 @@ pub struct ReminderItem {
     pub created_at_ms: i64,
     pub fired: bool,
     pub fired_at_ms: Option<i64>,
+    /// 平台明确拒绝只记失败，保留可见记录，绝不回到自动待发送队列。
+    #[serde(default)]
+    pub delivery_failed_at_ms: Option<i64>,
 }
 
 /// 传感器产生的世界变化事件（只有真正越界/恢复/到期才生成）。
@@ -369,6 +372,7 @@ impl ReminderStore {
             created_at_ms: now_ms,
             fired: false,
             fired_at_ms: None,
+            delivery_failed_at_ms: None,
         };
         self.items.push(item.clone());
         item
@@ -382,9 +386,9 @@ impl ReminderStore {
 
     /// 扫描不改变完成状态。普通提醒只有平台确认后才更新 fired。
     pub fn due(&self, now_ms: i64) -> impl Iterator<Item = &ReminderItem> {
-        self.items
-            .iter()
-            .filter(move |item| !item.fired && item.due_at_ms <= now_ms)
+        self.items.iter().filter(move |item| {
+            !item.fired && item.delivery_failed_at_ms.is_none() && item.due_at_ms <= now_ms
+        })
     }
 }
 

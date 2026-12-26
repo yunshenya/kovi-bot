@@ -134,3 +134,106 @@ async fn interrupted_room_erasure_finishes_before_serving() {
             .contains("crash-recovery")
     );
 }
+
+#[tokio::test]
+async fn erasure_during_camera_review_fences_late_frames_and_keeps_peer_baselines() {
+    use crate::jarvis::multimodal::VisionEndpointConfig;
+    use base64::Engine;
+    let mut f = Fixture::new().await;
+    f.state.multimodal_cfg = Arc::new(MultimodalConfig {
+        vision: Some(VisionEndpointConfig {
+            chat_url: f.state.llm_cfg.chat_url.clone().unwrap(),
+            model_name: "vision".into(),
+            api_key: "fixture".into(),
+            source: "test".into(),
+            timeout_secs: 10,
+        }),
+        ..Default::default()
+    });
+    let rid = "room:camera";
+    let frame = |room: &str, pixel: u8| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let pic = image::RgbImage::from_pixel(12, 12, image::Rgb([pixel; 3]));
+        pic.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        api_multimodal_camera_frame(
+            State(f.state.clone()),
+            headers(),
+            Json(CameraFrameRequest {
+                room_id: Some(room.into()),
+                image_base64: base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
+                auto_react: Some(true),
+            }),
+        )
+    };
+    assert_eq!(frame(rid, 0).await.unwrap().0["triggered"], false);
+    assert_eq!(frame("peer", 255).await.unwrap().0["triggered"], false);
+    let pending = tokio::spawn(frame(rid, 255));
+    tokio::time::timeout(Duration::from_secs(8), f.model.started.notified())
+        .await
+        .unwrap();
+    let _ = api_purge_room_memory(State(f.state.clone()), headers(), AxumPath(rid.into()))
+        .await
+        .unwrap();
+    f.model.release.notify_one();
+    assert_eq!(pending.await.unwrap().unwrap().0["cancelled"], true);
+    let g = f.state.inner.lock().await;
+    assert!(!g.room_messages.contains_key(rid));
+    assert!(g.cameras.contains_key("peer") && !g.cameras.contains_key(rid));
+    assert!(
+        !g.open_brain
+            .environments
+            .contains_key(&format!("camera:{rid}"))
+    );
+    assert!(
+        g.neural_suite
+            .hopfield
+            .traces
+            .iter()
+            .all(|t| !t.key_tag.contains("cam-"))
+    );
+    assert_eq!(
+        std::fs::read_dir(f.state.state_dir.join("media"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn colon_prefixed_peer_never_supplies_memory_sparks_labels_or_traits() {
+    let f = Fixture::new().await;
+    let mut g = f.state.inner.lock().await;
+    let now = now_epoch_ms();
+    let room = "qq:private:407";
+    let other = format!("{room}:peer");
+    let _ = g.neural_suite.hopfield.store_memory(
+        format!("room:{other}:chat-1"),
+        "我下周要去旅行",
+        &[0.; 16],
+        1.,
+        now,
+    );
+    assert!(
+        collect_room_sparks(&g, &other, now)
+            .iter()
+            .any(|s| s.key_tag.contains(":peer:"))
+    );
+    assert!(
+        collect_room_sparks(&g, room, now)
+            .iter()
+            .all(|s| !s.key_tag.contains(":peer:"))
+    );
+    let traces = g.neural_suite.hopfield.traces.clone();
+    let stats = g
+        .neural_suite
+        .relational_schema
+        .consolidate_room_from_traces(room, &traces, now);
+    assert_eq!(stats.memory_count, 0);
+    assert!(
+        g.neural_suite
+            .hopfield
+            .backfill_room_outcome(room, -1., 0., 0., 60000, now)
+            .is_none()
+    );
+    assert_eq!(g.neural_suite.hopfield.purge_room(room), 0);
+}

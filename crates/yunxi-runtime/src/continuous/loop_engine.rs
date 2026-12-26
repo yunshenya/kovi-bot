@@ -245,6 +245,12 @@ pub struct DeliveryEvidence {
     sample: Option<DeliverySample>,
 }
 
+impl DeliveryEvidence {
+    pub fn revoke_sample(&mut self) -> bool {
+        self.sample.take().is_some()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DeliverySample {
     feature_vector: [f32; HABIT_FEATURE_DIM],
@@ -386,15 +392,17 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
         &mut self,
         entry: &LoopTraceEntry,
         evidence: Option<DeliveryEvidence>,
+        current: bool,
     ) -> Option<u64> {
         let space = &entry.space_id;
         let st = self.spaces.get_mut(space)?;
         let now = entry.at_ms;
         let layer1 = entry.decision_layer == DecisionLayer::Layer1Habit;
         let direct = entry.trigger.is_direct_reflex();
-        let current = evidence
-            .as_ref()
-            .is_none_or(|e| e.version == st.event_version);
+        let current = current
+            && evidence
+                .as_ref()
+                .is_none_or(|e| e.version == st.event_version);
         match &entry.outcome.accepted_external {
             ExternalAction::Say { text, .. } => {
                 self.metrics.external_speaks += 1;

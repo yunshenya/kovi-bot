@@ -348,3 +348,21 @@ async fn inventory_only_counts_loaded_networks_and_measured_service_calls() {
     assert_eq!(main["total_neural_params"], status["total_neural_params"]);
     assert!(main["jepa"]["last_surprise"].is_null() && main["jepa"]["last_familiarity"].is_null());
 }
+
+#[tokio::test]
+async fn broken_comparison_never_blocks_or_replaces_the_serving_model() {
+    let f = Fixture::new().await;
+    let dir = &f.state.state_dir;
+    let path = dir.join("jepa-weights.json");
+    let current = std::fs::read(&path).unwrap();
+    let broken = dir.join("jepa-candidate.json");
+    std::fs::write(&broken, b"{").unwrap();
+    let s = JarvisAppState::initialize(&config(dir)).unwrap();
+    assert!(s.inner.lock().await.candidate_unavailable);
+    assert_eq!(
+        api_train_jepa(State(s), headers()).await.unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read(broken).unwrap(), b"{");
+    assert_eq!(std::fs::read(path).unwrap(), current);
+}

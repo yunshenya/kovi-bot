@@ -61,6 +61,13 @@ struct Row {
     reminder: Option<String>,
     source_room: String,
     pending: Pending,
+    /// 已持久确认的提醒才可回收。重启时必须重新对照独立的提醒文件。
+    #[serde(skip)]
+    reminder_synced: bool,
+    #[serde(default)]
+    superseded: bool,
+    #[serde(default)]
+    event_version: Option<u64>,
 }
 
 impl Row {
@@ -68,6 +75,9 @@ impl Row {
         Self {
             source_room: action.room_id.clone(),
             action,
+            reminder_synced: false,
+            superseded: false,
+            event_version: None,
             status: Status::Planned,
             created_ms: now,
             changed_ms: now,
@@ -85,11 +95,46 @@ impl Row {
             Status::Planned | Status::Submitted | Status::Unknown
         )
     }
+    fn revoke_training(
+        &mut self,
+        consent: &yunxi_runtime::continuous::DistillationConsent,
+    ) -> bool {
+        let sid = SpaceId(self.action.room_id.clone());
+        let p = &mut self.pending;
+        let mut changed = false;
+        if !consent.allowed_live_spaces.contains(&sid)
+            && let Some(ev) = &mut p.evidence
+        {
+            changed |= ev.revoke_sample();
+        }
+        if !consent.allows_content(&sid) {
+            changed |= p.feedback.take().is_some();
+            changed |= p.episode.take().is_some();
+        }
+        if !consent.allows_text_training(&sid) {
+            changed |= p.rejected.take().is_some();
+        }
+        if !consent.allows_online(&sid)
+            && let Some(plan) = &mut p.initiative
+            && plan.training_allowed
+        {
+            plan.training_allowed = false;
+            changed = true;
+        }
+        changed
+    }
     fn cancel(&mut self) {
         if self.status == Status::Planned {
             self.status = Status::Cancelled;
             self.changed_ms = now_epoch_ms();
             self.clear_payload();
+        } else if self.unresolved() {
+            // 已提交的动作仍可补回执，不能再拿它的反馈覆盖新轮次。
+            self.superseded = true;
+            self.pending = Pending {
+                entry: self.pending.entry.take(),
+                ..Default::default()
+            };
         }
     }
     fn clear_payload(&mut self) {
@@ -106,6 +151,21 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
+    fn details(row: &Row) -> Value {
+        json!({"id":row.action.id,"room_id":row.action.room_id,"attempt":row.action.attempt,"kind":row.action.kind,
+            "created_ms":row.created_ms,"changed_ms":row.changed_ms,"status":row.status,"platform_message_id":row.platform_message_id,
+            "reminder_id":row.reminder,"detail":row.detail,"superseded":row.superseded,"account":row.action.account})
+    }
+
+    pub fn issues(&self) -> Vec<Value> {
+        self.rows
+            .iter()
+            .rev()
+            .filter(|r| r.status == Status::Unknown)
+            .map(Self::details)
+            .collect()
+    }
+
     pub fn accept_reviews(&mut self, reminders: &mut ReminderStore, now: i64) {
         for item in &mut reminders.items {
             if !item.fired && item.due_at_ms <= now && is_review(item) {
@@ -136,6 +196,7 @@ impl Outbox {
         for row in &mut self.rows {
             if row.reminder.as_deref() == Some(id) {
                 row.cancel();
+                row.reminder_synced = true;
             }
         }
     }
@@ -143,7 +204,7 @@ impl Outbox {
         while self.rows.len() + n > MAX_ROWS {
             let Some(ix) = self.rows.iter().position(|r| {
                 !r.unresolved()
-                    && r.reminder.is_none()
+                    && (r.reminder.is_none() || r.reminder_synced)
                     && !self
                         .rows
                         .iter()
@@ -217,7 +278,10 @@ impl JarvisAppState {
         let changed = g.outbox.expire(now, true);
         let mut repaired = false;
         let JarvisInner {
-            outbox, reminders, ..
+            outbox,
+            reminders,
+            agent,
+            ..
         } = &mut *g;
         for item in &mut reminders.items {
             if let Some(&when) = outbox.reviewed.get(&item.id)
@@ -229,17 +293,22 @@ impl JarvisAppState {
             }
         }
         for row in &mut outbox.rows {
+            repaired |= row.revoke_training(&agent.cfg.distillation_consent);
             if let Some(id) = &row.reminder {
                 if let Some(item) = reminders.items.iter_mut().find(|r| r.id == *id) {
                     if row.status == Status::Confirmed && !item.fired {
                         item.fired = true;
                         item.fired_at_ms = Some(row.changed_ms);
                         repaired = true;
+                    } else if row.status == Status::Failed && item.delivery_failed_at_ms.is_none() {
+                        item.delivery_failed_at_ms = Some(row.changed_ms);
+                        repaired = true;
                     }
-                } else if row.status == Status::Planned {
+                } else if row.unresolved() && !row.superseded {
                     row.cancel();
                     repaired = true;
                 }
+                row.reminder_synced = !row.unresolved();
             }
         }
         if changed || repaired {
@@ -373,6 +442,11 @@ impl JarvisAppState {
             );
             if i == 0 {
                 row.pending = std::mem::take(&mut pending);
+                row.event_version = g
+                    .agent
+                    .spaces
+                    .get(&entry.space_id)
+                    .map(|st| st.event_version);
                 r.reply_id = Some(id.clone());
             } else {
                 row.parent = parent.take();
@@ -418,7 +492,7 @@ impl JarvisAppState {
         let Some(mut entry) = entry else {
             // 追加气泡和原文提醒沿用首条的决策，不重复生成监督标签。
             g.record_room_message(ChatRecord {
-                id: action.id,
+                id: action.id.clone(),
                 at_ms: now,
                 room_id: rid.clone(),
                 role: "yunxi".into(),
@@ -434,22 +508,55 @@ impl JarvisAppState {
                 text: action.text.clone(),
                 attachments: vec![],
             });
-            self.emit_sse(&SseEventPayload {
-                kind: "reply".into(),
-                room_id: rid.clone(),
-                sender_name: "芸汐".into(),
-                layer: "outbox".into(),
-                signal_kind: action.signal_kind,
-                text: action.text,
-                at_ms: now,
-            });
+            self.emit_wire(
+                &SseEventPayload {
+                    kind: "reply".into(),
+                    room_id: rid.clone(),
+                    sender_name: "芸汐".into(),
+                    layer: "outbox".into(),
+                    signal_kind: action.signal_kind,
+                    text: action.text,
+                    at_ms: now,
+                },
+                Some(&action.id),
+            );
             return;
         };
         let now = g.clock(now);
         entry.at_ms = now;
         let mut receipt = Receipt::default();
         receipt.reply_id = Some(action.id.clone());
-        receipt.sample = g.agent.confirm_delivery(&entry, evidence);
+        let current = !row.superseded
+            && row.event_version.is_none_or(|v| {
+                g.agent
+                    .spaces
+                    .get(&entry.space_id)
+                    .is_some_and(|s| s.event_version == v)
+            });
+        receipt.sample = g.agent.confirm_delivery(&entry, evidence, current);
+        if !current {
+            // 对账确认历史事实，不再对着新消息做 ACC、主动跟进、纠正归属或训练。
+            g.record_room_message(ChatRecord {
+                id: action.id.clone(),
+                at_ms: now,
+                room_id: rid.clone(),
+                role: "yunxi".into(),
+                sender_name: "芸汐".into(),
+                layer: Some("LateReceipt".into()),
+                text: action.text,
+                attachments: vec![],
+            });
+            self.emit_sse(&SseEventPayload {
+                kind: "receipt".into(),
+                room_id: rid.clone(),
+                sender_name: "芸汐".into(),
+                layer: "outbox".into(),
+                signal_kind: "late".into(),
+                text: String::new(),
+                at_ms: now,
+            });
+            return;
+        }
         if let Some(mut tracker) = initiative {
             tracker.delivery_id = Some(action.id.clone());
             tracker.training_allowed &= g.allows_online(rid);
@@ -559,7 +666,7 @@ pub(super) async fn report(
     if req.status == Status::Confirmed && req.platform_message_id.is_none_or(|id| id == 0) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let is_reminder = row.reminder.is_some();
+    let reminder = row.reminder.clone();
     if row.status == req.status && row.platform_message_id == req.platform_message_id {
         // 幂等重报也要重试可能中断的本地落盘。
     } else {
@@ -583,10 +690,16 @@ pub(super) async fn report(
     }
     // 先保存发件箱和所有学习效果，启动时以确认记录修复独立的提醒文件。
     state.persist_cancel_for_api(&g, now)?;
-    if is_reminder {
+    if let Some(id) = reminder {
+        if req.status == Status::Failed
+            && let Some(item) = g.reminders.items.iter_mut().find(|r| r.id == id)
+        {
+            item.delivery_failed_at_ms.get_or_insert(now);
+        }
         g.reminders
             .save(&state.state_dir.join("reminders.json"))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        g.outbox.rows[ix].reminder_synced = !g.outbox.rows[ix].unresolved();
     }
     Ok(Json(json!({"ok":true,"status":req.status})))
 }
@@ -601,10 +714,37 @@ pub(super) async fn list(
     if g.outbox.expire(now, false) {
         state.persist_cancel_for_api(&g, now)?;
     }
-    let rows:Vec<Value>=g.outbox.rows.iter().rev().map(|row|json!({
-        "id":row.action.id,"room_id":row.action.room_id,"attempt":row.action.attempt,"kind":row.action.kind,
-        "created_ms":row.created_ms,"changed_ms":row.changed_ms,"status":row.status,"platform_message_id":row.platform_message_id,
-        "reminder_id":row.reminder,"detail":row.detail
-    })).collect();
+    let rows: Vec<Value> = g.outbox.rows.iter().rev().map(Outbox::details).collect();
     Ok(Json(json!({"protocol":DELIVERY_PROTOCOL,"items":rows})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_queue_evicts_only_durably_settled_reminders() {
+        let mut out = Outbox::default();
+        let action = Delivery {
+            id: "first".into(),
+            attempt: 1,
+            room_id: CONSOLE_SPACE_ID.into(),
+            kind: "reply".into(),
+            text: "".into(),
+            signal_kind: "reminder".into(),
+            target_message_id: None,
+            account: String::new(),
+        };
+        let mut row = Row::planned(action, 0);
+        row.reminder = Some("first".into());
+        row.status = Status::Confirmed;
+        out.rows.push_back(row.clone());
+        row.status = Status::Unknown;
+        row.action.id = "other".into();
+        out.rows.resize(MAX_ROWS, row);
+        assert!(!out.reserve(1));
+        out.rows[0].reminder_synced = true;
+        assert!(out.reserve(1));
+        assert_eq!(out.rows.len(), MAX_ROWS - 1);
+        assert!(out.rows.iter().all(|r| r.status == Status::Unknown));
+    }
 }

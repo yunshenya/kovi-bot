@@ -192,6 +192,10 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       <ul class="list" id="approvalList" style="margin-top:8px;"></ul>
     </div>
     <div class="card">
+      <h2>投递结果待核对</h2>
+      <ul class="list" id="unknownDeliveries"></ul>
+    </div>
+    <div class="card">
       <h2>宿主机巡检 &amp; 定时提醒</h2>
       <div class="kv" id="hostBox"></div>
       <ul class="list" id="remList"></ul>
@@ -691,12 +695,18 @@ async function refreshAll() {
   }
   document.getElementById('hostBox').innerHTML = `
     <span class="k">CPU / 内存 / 磁盘</span><span>${s.host.cpu_percent.toFixed(0)}% / ${s.host.mem_used_percent.toFixed(0)}% / ${s.host.disk_max_used_percent.toFixed(0)}%</span>`;
+  renderUnknown(s.unknown_deliveries || []);
   const reml = document.getElementById('remList');
   reml.innerHTML = '';
   for (const rem of s.reminders) {
     const li = document.createElement('li');
     const sp = document.createElement('span');
-    sp.textContent = (rem.fired ? '[已响] ' : '[待响] ') + rem.title;
+    const review = rem.review ?? rem.title.startsWith('[自主复查] ');
+    const state = rem.fired ? (review ? '已交大脑' : '平台已接收')
+      : rem.delivery_failed_at_ms != null ? '投递失败'
+      : (s.unknown_deliveries || []).some(x => x.reminder_id === rem.id) ? '结果未知'
+      : rem.due_at_ms <= Date.now() ? '到期未确认' : '未到期';
+    sp.textContent = '[' + state + '] ' + rem.title;
     const btn = document.createElement('button');
     btn.className = 'secondary';
     btn.textContent = '删';
@@ -794,6 +804,42 @@ async function createRoom() {
   changeRoom(id);
   refreshAll();
 }
+function renderUnknown(rows) {
+  const list = document.getElementById('unknownDeliveries');
+  list.textContent = rows.length ? '' : '暂无待对账记录';
+  for (const row of rows) {
+    const li = document.createElement('li');
+    const info = document.createElement('span');
+    info.textContent = [row.room_id, row.id, row.reminder_id, new Date(row.created_ms).toLocaleString(), row.detail].filter(Boolean).join(' · ');
+    const ok = document.createElement('button');
+    ok.textContent = '已查到回执';
+    ok.onclick = () => reconcile(row, true);
+    const fail = document.createElement('button');
+    fail.className = 'secondary';
+    fail.textContent = '已证实失败';
+    fail.onclick = () => reconcile(row, false);
+    li.append(info, ok, fail);
+    list.appendChild(li);
+  }
+}
+async function reconcile(row, received) {
+  if (row.status !== 'unknown') return;
+  let mid = null;
+  if (received) {
+    const raw = prompt('请输入已核对的非零平台消息 ID。只有平台接收记录才能用于确认。');
+    if (raw == null) return;
+    if (!/^-?[1-9]\d*$/.test(raw.trim()) || Number(raw) < -2147483648 || Number(raw) > 2147483647) {
+      alert('平台消息 ID 不合法，保留结果未知'); return;
+    }
+    mid = Number(raw);
+  }
+  const conclusion = received ? '平台已接收，消息 ID ' + mid : '已证实失败，不再投递';
+  if (!confirm('人工核对 ' + row.room_id + ' / ' + row.id + ' 为“' + conclusion + '”？此操作只登记结果，不发送消息。')) return;
+  const res = await fetch('/api/jarvis/outbox/report', {method:'POST',headers:headers(),
+    body:JSON.stringify({id:row.id,attempt:row.attempt,status:received?'confirmed':'failed',platform_message_id:mid,detail:'控制台人工核对'})});
+  if (!res.ok) alert('结果未保存，请刷新核对');
+  refreshAll();
+}
 async function addReminder() {
   const title = document.getElementById('remTitle').value.trim();
   const in_seconds = parseInt(document.getElementById('remSecs').value, 10) || 60;
@@ -830,7 +876,8 @@ async function triggerSleep() {
   refreshAll();
 }
 async function sendCorrection() {
-  const target = [...(roomsCache[currentRoom]?.messages || [])].reverse().find(m => m.role === 'yunxi' && !m.text.startsWith('[轻点表情'));
+  const room = roomsCache[currentRoom];
+  const target = room?.messages?.find(m => m.role === 'yunxi' && m.id === room.feedback_id);
   if (!target?.id) { alert('本房间没有可纠正的回复'); return; }
   const res = await fetch('/api/jarvis/correction', { method: 'POST', headers: headers(), body: JSON.stringify({ room_id: currentRoom, reply_id: target.id, reason: '主人通过控制台纠正本房间回复' }) });
   if (!res.ok || !(await res.json()).matched) alert('回复已过期或已处理，未生成纠正样本');

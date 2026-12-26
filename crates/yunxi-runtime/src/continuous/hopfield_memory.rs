@@ -298,6 +298,16 @@ impl Default for HopfieldMemoryNet {
     }
 }
 
+impl MemoryTrace {
+    /// 末段才是记忆键。房间 ID 可以含冒号，所以不能按任意前缀比较。
+    pub fn belongs_to_room(&self, room: &str) -> bool {
+        self.key_tag
+            .strip_prefix("room:")
+            .and_then(|s| s.rsplit_once(':'))
+            .is_some_and(|(rid, _)| rid == room)
+    }
+}
+
 /// 为 Mem0 写入去重提取严格隔离作用域：`room:<room_id>:<item>` 仅与同一房间去重，`self:*` 独立成域，绝不跨用户合并记忆。
 fn memory_isolation_scope(key_tag: &str) -> &str {
     if key_tag.starts_with("room:")
@@ -577,20 +587,19 @@ impl HopfieldMemoryNet {
         max_age_ms: i64,
         now_ms: i64,
     ) -> Option<MemoryTrace> {
-        let prefix = format!("room:{room_id}:");
         let idx = self
             .traces
             .iter()
             .enumerate()
             .rev()
             .find(|(_, t)| {
-                t.key_tag.starts_with(&prefix)
+                t.belongs_to_room(room_id)
                     && t.action_kind != EpisodicActionKind::PassiveFact
                     && (now_ms - t.created_at_ms).abs() <= max_age_ms
             })
             .or_else(|| {
                 self.traces.iter().enumerate().rev().find(|(_, t)| {
-                    t.key_tag.starts_with(&prefix) && (now_ms - t.created_at_ms).abs() <= max_age_ms
+                    t.belongs_to_room(room_id) && (now_ms - t.created_at_ms).abs() <= max_age_ms
                 })
             })
             .map(|(i, _)| i)?;
@@ -656,10 +665,8 @@ impl HopfieldMemoryNet {
 
     /// 清除指定房间的全部隔离记忆痕（用于账号注销或测试数据清理）。
     pub fn purge_room(&mut self, room_id: &str) -> usize {
-        let scope = format!("room:{room_id}");
         let before = self.traces.len();
-        self.traces
-            .retain(|t| memory_isolation_scope(&t.key_tag) != scope);
+        self.traces.retain(|t| !t.belongs_to_room(room_id));
         before.saturating_sub(self.traces.len())
     }
 

@@ -283,6 +283,7 @@ pub struct JarvisInner {
     pub last_jepa_surprise: Option<f64>,
     pub last_jepa_report: Option<IntactJepaReport>,
     pub candidate_report: Option<IntactJepaReport>,
+    candidate_unavailable: bool,
     pub history: VecDeque<ChatRecord>,
     pub last_owner_active_ms: i64,
     /// 只在进程内持有可用于反馈的本房间提交 ID。旧快照中的数据不能补领许可。
@@ -290,7 +291,7 @@ pub struct JarvisInner {
     last_learning_episode: BTreeMap<SpaceId, String>,
     #[cfg(test)]
     pub sim_clock_offset_ms: i64,
-    pub camera_state: CameraLiveState,
+    pub cameras: BTreeMap<String, CameraLiveState>,
     pending_media: BTreeMap<String, PendingMedia>,
     /// 每个发言人近期身份盘问/套提示词计数（10 分钟窗口，用于连续追问时直接冷处理闭嘴）。
     pub recent_identity_probes: BTreeMap<String, (u32, i64)>,
@@ -679,6 +680,11 @@ impl JarvisAppState {
         let (sse_tx, _) = broadcast::channel(256);
 
         let service = checkpoint::read_service(&cfg.state_dir)?;
+        // 对照产物无权阻止当前已校验模型启动。保留异常文件供诊断，禁止盲目覆盖。
+        let candidate = read_candidate_report(dir, agent.habit_policy.model.weights().checksum);
+        if let Err(error) = &candidate {
+            eprintln!("[yunxi-jarvis] 对照候选不可用，继续使用当前模型: {error}");
+        }
         let mut inner = JarvisInner {
             inbox: service.inbox,
             outbox: service.outbox,
@@ -722,14 +728,15 @@ impl JarvisAppState {
             last_world_obs: None,
             last_jepa_surprise: None,
             last_jepa_report: initial_report,
-            candidate_report: read_candidate_report(&cfg.state_dir)?,
+            candidate_unavailable: candidate.is_err(),
+            candidate_report: candidate.unwrap_or_default(),
             history: VecDeque::new(),
             last_owner_active_ms: 0,
             last_preference_id: BTreeMap::new(),
             last_learning_episode: BTreeMap::new(),
             #[cfg(test)]
             sim_clock_offset_ms: 0,
-            camera_state: CameraLiveState::default(),
+            cameras: BTreeMap::new(),
             pending_media: BTreeMap::new(),
             recent_identity_probes: BTreeMap::new(),
             room_cancel_seq: BTreeMap::new(),
@@ -4027,7 +4034,6 @@ fn collect_room_sparks(
     now_ms: i64,
 ) -> Vec<MemorySparkCandidate> {
     let is_owner_room = room_id == CONSOLE_SPACE_ID;
-    let room_prefix = format!("room:{room_id}:");
     // 优先合入 #21 前瞻记忆时间细胞已进入高斯激活窗口的待回访火花
     let mut sparks: Vec<MemorySparkCandidate> = guard
         .neural_suite
@@ -4039,12 +4045,12 @@ fn collect_room_sparks(
             continue;
         }
         let allowed = if is_owner_room {
-            trace.key_tag.starts_with(&room_prefix)
+            trace.belongs_to_room(room_id)
                 || (!trace.key_tag.starts_with("room:")
                     && !trace.key_tag.starts_with("curiosity-")
                     && !trace.key_tag.starts_with("cam-"))
         } else {
-            trace.key_tag.starts_with(&room_prefix) || trace.key_tag.starts_with("self:")
+            trace.belongs_to_room(room_id) || trace.key_tag.starts_with("self:")
         };
         if !allowed {
             continue;
@@ -4441,6 +4447,7 @@ async fn api_status(
         "host": guard.host_metrics,
         "urls": urls,
         "reminders": guard.reminders.items,
+        "unknown_deliveries":guard.outbox.issues(),
         "rooms": guard.rooms.values().collect::<Vec<_>>(),
         "lobby_atmosphere": lobby_atmo,
         "brain_log": guard.brain_log,
@@ -4463,13 +4470,14 @@ async fn api_status(
             "last_familiarity":Value::Null,
             "observation_schema":guard.agent.habit_policy.model.weights().observation_schema,
             "candidate":guard.candidate_report,
+            "candidate_unavailable":guard.candidate_unavailable,
             "last_independent_acceptance":Value::Null,
             "social_counterfactual_enabled": guard.agent.habit_policy.awkward_latent.is_some(),
             "last_report": guard.last_jepa_report,
         },
         "open_world_brain": guard.open_brain.status(),
         "multimodal": state.multimodal_cfg.capabilities(),
-        "camera": guard.camera_state,
+        "camera": guard.cameras.get(q.room_id.as_deref().unwrap_or(CONSOLE_SPACE_ID)).cloned().unwrap_or_default(),
         "persona": guard.persona,
         "neural_suite": guard.neural_suite.status(),
         "last_hopfield_recall": guard.last_hopfield_recall,
@@ -4523,6 +4531,7 @@ async fn api_list_rooms(
                 .skip(after.map_or(0, |i| i + 1))
                 .collect();
             json!({"meta":r,"count":total,"atmosphere":guard.room_atmosphere(&r.id,now_ms),
+                "feedback_id":guard.inbox.feedback.get(&r.id).map(|t|&t.id),
                 "messages":slice,"reset":after.is_none()})
         })
         .collect();
@@ -5378,9 +5387,18 @@ async fn api_multimodal_camera_frame(
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let now_ms = now_epoch_ms();
 
+    let epoch = state.inner.lock().await.ingress_epoch(&room_id);
+    let _position = state.ingress_order.enter(&room_id).await;
+    let cancelled = || Json(json!({"ok":true,"cancelled":true,"triggered":false}));
     let prev_grid = {
         let guard = state.inner.lock().await;
-        guard.camera_state.prev_grid_64.clone()
+        if guard.ingress_epoch(&room_id) != epoch {
+            return Ok(cancelled());
+        }
+        guard
+            .cameras
+            .get(&room_id)
+            .and_then(|c| c.prev_grid_64.clone())
     };
     let norm = analyze_and_normalize_image(&raw_bytes, prev_grid.as_deref(), 640)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -5391,11 +5409,21 @@ async fn api_multimodal_camera_frame(
     // 毫秒级大脑感知：喂入 Set-Attention 与 OpenWorldBrain 决定“静观”还是“关注/开口”
     let (triggered, decision_label, jepa_surprise, cool_down_ok) = {
         let mut guard = state.inner.lock().await;
-        guard.camera_state.frames_received = guard.camera_state.frames_received.saturating_add(1);
-        guard.camera_state.last_frame_at_ms = now_ms;
-        guard.camera_state.last_motion_score = motion;
-        guard.camera_state.last_visual_summary = norm.features.visual_summary.clone();
-        guard.camera_state.prev_grid_64 = Some(norm.features.grid_64.clone());
+        if guard.ingress_epoch(&room_id) != epoch {
+            return Ok(cancelled());
+        }
+        let camera = guard.cameras.entry(room_id.clone()).or_default();
+        camera.frames_received = camera.frames_received.saturating_add(1);
+        camera.last_frame_at_ms = now_ms;
+        camera.last_motion_score = motion;
+        camera.last_visual_summary = norm.features.visual_summary.clone();
+        camera.prev_grid_64 = Some(norm.features.grid_64.clone());
+        let cool_down_ok = now_ms.saturating_sub(camera.last_trigger_at_ms) >= 12_000;
+        let is_salient = motion >= 0.14 && cool_down_ok;
+        if is_salient {
+            camera.salient_triggers = camera.salient_triggers.saturating_add(1);
+            camera.last_trigger_at_ms = now_ms;
+        }
 
         let sig = vision_to_actor_signal(
             "camera:live",
@@ -5429,14 +5457,9 @@ async fn api_multimodal_camera_frame(
             ],
         };
         let brain_dec = guard.open_brain.perceive_and_decide(&open_obs, None);
-        let cool_down_ok = now_ms.saturating_sub(guard.camera_state.last_trigger_at_ms) >= 12_000;
-        let is_salient = motion >= 0.14 && cool_down_ok;
         if is_salient {
-            guard.camera_state.salient_triggers =
-                guard.camera_state.salient_triggers.saturating_add(1);
-            guard.camera_state.last_trigger_at_ms = now_ms;
             guard.neural_suite.hopfield.store_memory(
-                format!("cam-{now_ms}"),
+                format!("room:{room_id}:cam-{now_ms}"),
                 format!("实时摄像头显著变化：{}", norm.features.visual_summary),
                 &ctx16,
                 (0.4 + motion * 2.0).clamp(0.3, 1.5),
@@ -5455,9 +5478,6 @@ async fn api_multimodal_camera_frame(
     let mut vlm_observation: Option<String> = None;
     let mut saved_url: Option<String> = None;
     if triggered && auto_react {
-        if let Ok(fname) = state.media_store.save_jpeg("cam", now_ms, &norm.jpeg_bytes) {
-            saved_url = Some(format!("/api/jarvis/media/{fname}"));
-        }
         if let Some(ref vcfg) = state.multimodal_cfg.vision {
             vlm_observation = describe_image_with_vlm(
                 &state.usage,
@@ -5476,6 +5496,14 @@ async fn api_multimodal_camera_frame(
             )
         });
         let mut guard = state.inner.lock().await;
+        if guard.ingress_epoch(&room_id) != epoch {
+            return Ok(cancelled());
+        }
+        let fname = state
+            .media_store
+            .save_jpeg("cam", now_ms, &norm.jpeg_bytes)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        saved_url = Some(format!("/api/jarvis/media/{fname}"));
         guard.record_room_message(ChatRecord {
             id: String::new(),
             at_ms: now_ms,
@@ -5498,6 +5526,7 @@ async fn api_multimodal_camera_frame(
                 })
                 .unwrap_or_default(),
         });
+        state.persist_cancel_for_api(&guard, now_ms)?;
         state.emit_sse(&SseEventPayload {
             kind: "vision_notice".into(),
             room_id,
@@ -6708,6 +6737,9 @@ async fn api_train_jepa(
     verify_auth(&headers, None, &state.auth_token)?;
     let (base_checksum, version) = {
         let g = state.inner.lock().await;
+        if g.candidate_unavailable {
+            return Err(StatusCode::CONFLICT);
+        }
         let weights = g.agent.habit_policy.model.weights();
         (weights.checksum, weights.model_version)
     };
@@ -6748,14 +6780,16 @@ struct SocialCandidate {
 
 fn read_candidate_report(
     dir: &Path,
+    base: u64,
 ) -> Result<Option<IntactJepaReport>, Box<dyn std::error::Error>> {
     let Some(saved) = checkpoint::read_json::<SocialCandidate>(&dir.join("jepa-candidate.json"))?
     else {
         return Ok(None);
     };
     saved.weights.validate()?;
-    if saved.weights.observation_schema
-        != yunxi_runtime::continuous::jepa::ObservationSchema::SocialV2
+    if saved.base_checksum != base
+        || saved.weights.observation_schema
+            != yunxi_runtime::continuous::jepa::ObservationSchema::SocialV2
         || saved.report.weights_checksum != saved.weights.checksum
         || !saved.report.candidate_only
     {

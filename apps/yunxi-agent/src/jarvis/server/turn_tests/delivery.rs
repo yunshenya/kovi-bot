@@ -308,3 +308,131 @@ async fn reminder_preserves_user_text_and_requires_owner_receipt() {
     drop(g);
     assert!(claim(&state, headers(), "qq", "905").await.is_none());
 }
+
+#[tokio::test]
+async fn late_unknown_receipt_cannot_steal_newer_learning_or_correction() {
+    let room = "qq:private:802";
+    let f = Fixture::with_training(Some(all_permissions(room))).await;
+    let s = &f.state;
+    let _ = submit(s, dm(802, "bluebird 怎么样？", true)).await;
+    let earlier = claim(s, headers(), "qq", "905").await.unwrap();
+    let _ = report(s, headers(), &earlier, Status::Unknown, None)
+        .await
+        .unwrap();
+    let _ = submit(s, dm(802, "换成 yellowdog 呢？", true)).await;
+    let later = claim(s, headers(), "qq", "905").await.unwrap();
+    let _ = report(s, headers(), &later, Status::Confirmed, Some(802))
+        .await
+        .unwrap();
+    let old = s.inner.lock().await.inbox.feedback[room].clone();
+    assert_eq!(old.id, later.id);
+    let _ = report(s, headers(), &earlier, Status::Confirmed, Some(801))
+        .await
+        .unwrap();
+    let q = TokenQuery {
+        token: None,
+        room_id: Some(room.into()),
+        after: None,
+    };
+    let list = api_list_rooms(State(s.clone()), headers(), Query(q))
+        .await
+        .unwrap()
+        .0;
+    let row = list["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["meta"]["id"] == room)
+        .unwrap();
+    assert_eq!(row["feedback_id"], later.id);
+    let g = s.inner.lock().await;
+    assert_eq!(g.agent.metrics.external_speaks, 2);
+    assert_eq!(g.neural_suite.pref_buffer.records.len(), 1);
+    assert_eq!(g.inbox.feedback[room].sample, old.sample);
+    assert_eq!(
+        g.room_messages[room].back().unwrap().layer.as_deref(),
+        Some("LateReceipt")
+    );
+}
+
+#[tokio::test]
+async fn revoked_pending_learning_is_removed_from_checkpoint_before_reconciliation() {
+    let room = "qq:private:806";
+    let f = Fixture::with_training(Some(all_permissions(room))).await;
+    let s = &f.state;
+    let _ = submit(s, dm(806, "bluebird 怎么样？", true)).await;
+    let action = claim(s, headers(), "qq", "905").await.unwrap();
+    let dir = s.state_dir.as_ref();
+    let pending = || {
+        serde_json::from_slice::<Value>(&std::fs::read(dir.join("jarvis-snapshot.json")).unwrap())
+            .unwrap()["outbox"]["rows"][0]["pending"]
+            .clone()
+    };
+    assert!(pending()["feedback"].is_object() && pending()["evidence"]["sample"].is_object());
+    std::fs::write(dir.join("jarvis-training.json"), b"{}").unwrap();
+    let reloaded = JarvisAppState::initialize(&config(dir)).unwrap();
+    assert!(
+        pending()["feedback"].is_null()
+            && pending()["episode"].is_null()
+            && pending()["evidence"]["sample"].is_null()
+    );
+    let q = TokenQuery {
+        token: None,
+        room_id: None,
+        after: None,
+    };
+    let unknown = api_status(State(reloaded.clone()), headers(), Query(q))
+        .await
+        .unwrap()
+        .0["unknown_deliveries"]
+        .clone();
+    assert_eq!(unknown[0]["id"], action.id);
+    assert!(unknown[0].get("text").is_none());
+    let _ = report(&reloaded, headers(), &action, Status::Confirmed, Some(33))
+        .await
+        .unwrap();
+    assert!(
+        reloaded
+            .inner
+            .lock()
+            .await
+            .neural_suite
+            .pref_buffer
+            .records
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn failed_reminder_is_not_reissued_after_recovery_or_history_eviction() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let now = now_epoch_ms();
+    let item = api_add_reminder(
+        State(s.clone()),
+        headers(),
+        Json(AddReminderRequest {
+            title: "到期不自动重发".into(),
+            due_at_ms: Some(now),
+            in_seconds: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    s.enqueue_due(&mut *s.inner.lock().await, now);
+    let action = claim(s, headers(), "qq", "905").await.unwrap();
+    let before = std::fs::read(s.state_dir.join("reminders.json")).unwrap();
+    let _ = report(s, headers(), &action, Status::Failed, None)
+        .await
+        .unwrap();
+    std::fs::write(s.state_dir.join("reminders.json"), before).unwrap();
+    let recovered = JarvisAppState::initialize(&config(&s.state_dir)).unwrap();
+    let mut g = recovered.inner.lock().await;
+    let saved = g.reminders.items.iter().find(|r| r.id == item.id).unwrap();
+    assert!(!saved.fired && saved.delivery_failed_at_ms.is_some());
+    g.outbox = Default::default();
+    recovered.enqueue_due(&mut g, now);
+    drop(g);
+    assert!(claim(&recovered, headers(), "qq", "905").await.is_none());
+}

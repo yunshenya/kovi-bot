@@ -624,10 +624,9 @@ impl NeuralRelationalSchemaNet {
         all_traces: &[MemoryTrace],
         now_ms: i64,
     ) -> RelationalSchemaProfile {
-        let prefix = format!("room:{room_id}:");
         let mut room_traces: Vec<&MemoryTrace> = all_traces
             .iter()
-            .filter(|t| t.key_tag.starts_with(&prefix))
+            .filter(|t| t.belongs_to_room(room_id))
             .collect();
         room_traces.sort_by(|a, b| {
             let sa = a.stability_hours * (1.0 + a.recall_count as f64 * 0.4) * a.strength;

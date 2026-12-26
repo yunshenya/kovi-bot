@@ -71,4 +71,28 @@ emit('A','r4','stale audio');
 run("changeRoom('B')");
 await new Promise(setImmediate);
 assert.deepEqual(spoken,['A one','A two','audio'],'room switch stops outstanding speech');
-console.log('PASS selected room, same-ms, voice + SSE, coalescing, cursor, late response, room switch');
+const reports=[];
+let answer='0', approve=true;
+Object.assign(here,{
+  prompt:()=>answer,confirm:()=>approve,alert(){},
+  fetch:async(url,options)=>{
+    if(url.endsWith('/report')||url.endsWith('/correction'))reports.push([url,JSON.parse(options.body)]);
+    return response({matched:true});
+  }
+});
+run("refreshAll=()=>{};currentRoom='B';roomsCache.B={feedback_id:'primary',messages:[{role:'yunxi',id:'primary',text:'one'},{role:'yunxi',id:'other',text:'two'}]}");
+await run('sendCorrection()');
+assert.equal(reports[0][1].reply_id,'primary','correction follows exact eligible id');
+const reconcile=()=>run("reconcile({room_id:'qq:private:5',id:'old',attempt:2,status:'unknown'},true)");
+await reconcile();
+answer='-178';
+approve=false;
+await reconcile();
+assert.equal(reports.length,1,'invalid id and unconfirmed decisions do nothing');
+approve=true;
+await reconcile();
+assert.deepEqual(reports[1],['/api/jarvis/outbox/report',{id:'old',attempt:2,status:'confirmed',platform_message_id:-178,detail:'控制台人工核对'}]);
+await run("reconcile({room_id:'qq:private:5',id:'old',attempt:2,status:'unknown'},false)");
+assert.equal(reports[2][1].status,'failed');
+assert.equal(reports[2][1].platform_message_id,null);
+console.log('PASS selected room, same-ms, voice + SSE, coalescing, cursor, late response, room switch, correction and manual receipts');

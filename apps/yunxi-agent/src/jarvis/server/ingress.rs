@@ -117,7 +117,7 @@ pub(super) struct IngressOrder {
     lanes: StdMutex<BTreeMap<String, Weak<Mutex<()>>>>,
 }
 impl IngressOrder {
-    async fn enter(&self, room: &str) -> OwnedMutexGuard<()> {
+    pub(super) async fn enter(&self, room: &str) -> OwnedMutexGuard<()> {
         let lane = {
             let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
             lanes.retain(|_, v| v.strong_count() > 0);

@@ -34,6 +34,10 @@ impl JarvisInner {
         self.last_global_workspace = None;
         self.neural_suite.global_workspace.last_broadcast = None;
         self.open_brain.environments.remove(rid);
+        self.cameras.remove(rid);
+        self.open_brain
+            .environments
+            .remove(&format!("camera:{rid}"));
         self.recent_identity_probes
             .retain(|k, _| !k.starts_with(&format!("{rid}:p:")));
         self.reminders
