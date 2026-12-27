@@ -9,6 +9,7 @@ use yunxi_runtime::continuous::{NATURALNESS_IN_DIM, loop_engine::DeliveryEvidenc
 
 const SUBMITTED_TIMEOUT_MS: i64 = 60_000;
 const MAX_ROWS: usize = 1024;
+pub(super) const LATE_RECEIPT: &str = "LateReceipt";
 pub(super) type InitiativePlan = yunxi_runtime::continuous::PendingOutreachTracker;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -459,13 +460,13 @@ impl JarvisAppState {
                 },
                 now,
             );
+            row.event_version = g
+                .agent
+                .spaces
+                .get(&entry.space_id)
+                .map(|st| st.event_version);
             if i == 0 {
                 row.pending = std::mem::take(&mut pending);
-                row.event_version = g
-                    .agent
-                    .spaces
-                    .get(&entry.space_id)
-                    .map(|st| st.event_version);
                 r.reply_id = Some(id.clone());
             } else {
                 row.parent = parent.take();
@@ -508,7 +509,42 @@ impl JarvisAppState {
             rem.fired = true;
             rem.fired_at_ms = Some(now);
         }
-        let Some(mut entry) = entry else {
+        let current = !row.superseded
+            && row.event_version.is_none_or(|v| {
+                g.agent
+                    .spaces
+                    .get(&SpaceId(rid.clone()))
+                    .is_some_and(|s| s.event_version == v)
+            });
+        let mut entry = entry;
+        let sample = entry.as_mut().and_then(|e| {
+            e.at_ms = g.clock(now);
+            g.agent.confirm_delivery(e, evidence, current)
+        });
+        if !current {
+            // 对账确认历史事实，不再对着新消息做 ACC、主动跟进、纠正归属或训练。
+            g.record_room_message(ChatRecord {
+                id: action.id.clone(),
+                at_ms: now,
+                room_id: rid.clone(),
+                role: "yunxi".into(),
+                sender_name: "芸汐".into(),
+                layer: Some(LATE_RECEIPT.into()),
+                text: action.text,
+                attachments: vec![],
+            });
+            self.emit_sse(&SseEventPayload {
+                kind: "receipt".into(),
+                room_id: rid.clone(),
+                sender_name: "芸汐".into(),
+                layer: "outbox".into(),
+                signal_kind: "late".into(),
+                text: String::new(),
+                at_ms: now,
+            });
+            return;
+        }
+        let Some(entry) = entry else {
             // 追加气泡和原文提醒沿用首条的决策，不重复生成监督标签。
             g.record_room_message(ChatRecord {
                 id: action.id.clone(),
@@ -541,41 +577,10 @@ impl JarvisAppState {
             );
             return;
         };
-        let now = g.clock(now);
-        entry.at_ms = now;
+        let now = entry.at_ms;
         let mut receipt = Receipt::default();
         receipt.reply_id = Some(action.id.clone());
-        let current = !row.superseded
-            && row.event_version.is_none_or(|v| {
-                g.agent
-                    .spaces
-                    .get(&entry.space_id)
-                    .is_some_and(|s| s.event_version == v)
-            });
-        receipt.sample = g.agent.confirm_delivery(&entry, evidence, current);
-        if !current {
-            // 对账确认历史事实，不再对着新消息做 ACC、主动跟进、纠正归属或训练。
-            g.record_room_message(ChatRecord {
-                id: action.id.clone(),
-                at_ms: now,
-                room_id: rid.clone(),
-                role: "yunxi".into(),
-                sender_name: "芸汐".into(),
-                layer: Some("LateReceipt".into()),
-                text: action.text,
-                attachments: vec![],
-            });
-            self.emit_sse(&SseEventPayload {
-                kind: "receipt".into(),
-                room_id: rid.clone(),
-                sender_name: "芸汐".into(),
-                layer: "outbox".into(),
-                signal_kind: "late".into(),
-                text: String::new(),
-                at_ms: now,
-            });
-            return;
-        }
+        receipt.sample = sample;
         if let Some(mut tracker) = initiative {
             tracker.delivery_id = Some(action.id.clone());
             tracker.training_allowed &= g.allows_online(rid);

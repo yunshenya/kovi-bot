@@ -239,12 +239,34 @@ impl JarvisInner {
                     })
                 })
                 .unwrap_or_default();
-        let dialogue = self
+        // 模型接口要合并连续 user 消息。私聊末尾只能拼本轮未读片段，
+        // 否则超时、工具已提交或迟到确认的旧指令会重新变成待执行输入。
+        let mut unread_tail = (prep.space.kind == SpaceKind::DirectMessage
+            && !matches!(
+                prep.trigger,
+                TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
+            ))
+        .then(|| self.agent.spaces[&prep.space_id].unread_lines().len());
+        let mut dialogue: Vec<_> = self
             .room_messages
             .get(rid)
             .map(|dq| {
+                // 迟到的历史回执在控制台可查，不能截断当前输入或让客户端再拼一份正文。
                 dq.iter()
-                    .skip(dq.len().saturating_sub(8))
+                    .rev()
+                    .filter(|m| m.layer.as_deref() != Some(outbox::LATE_RECEIPT))
+                    .filter(|m| {
+                        if m.role == "yunxi" {
+                            unread_tail = None;
+                        } else if let Some(left) = &mut unread_tail {
+                            if *left == 0 {
+                                return false;
+                            }
+                            *left -= 1;
+                        }
+                        true
+                    })
+                    .take(8)
                     .map(|m| DialogueTurn {
                         is_self: m.role == "yunxi",
                         speaker: m.sender_name.clone(),
@@ -254,6 +276,7 @@ impl JarvisInner {
                     .collect()
             })
             .unwrap_or_default();
+        dialogue.reverse();
         Turn {
             seq: self.cancel_seq(rid),
             dialogue,

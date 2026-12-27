@@ -203,15 +203,9 @@ async fn failed_claim_retry_revocation_and_erasure_do_not_leak() {
     assert_eq!(items(&state).await, json!([]));
 }
 
-#[tokio::test]
-async fn planned_reaction_has_immutable_target_and_cancel_blocks_trailing_bubbles() {
+fn example_reaction(sid: &SpaceId) -> LoopTraceEntry {
     use yunxi_runtime::continuous::{DecisionLayer, DispatchOutcome, ReactKind};
-    let f = Fixture::new().await;
-    let room = "qq:group:303";
-    let input = json!({"message_type":"group","self_id":905,"group_id":303,"message_id":171,"user_id":3,"plain":"考试通过了！","settle":false});
-    let _ = submit(&f.state, input.clone()).await;
-    let sid = SpaceId(room.into());
-    let mut entry = LoopTraceEntry {
+    LoopTraceEntry {
         space_id: sid.clone(),
         at_ms: now_epoch_ms(),
         decision_layer: DecisionLayer::Layer1Habit,
@@ -230,7 +224,17 @@ async fn planned_reaction_has_immutable_target_and_cancel_blocks_trailing_bubble
                 detail: "🎉".into(),
             },
         },
-    };
+    }
+}
+
+#[tokio::test]
+async fn planned_reaction_has_immutable_target_and_cancel_blocks_trailing_bubbles() {
+    let f = Fixture::new().await;
+    let room = "qq:group:303";
+    let input = json!({"message_type":"group","self_id":905,"group_id":303,"message_id":171,"user_id":3,"plain":"考试通过了！","settle":false});
+    let _ = submit(&f.state, input.clone()).await;
+    let sid = SpaceId(room.into());
+    let mut entry = example_reaction(&sid);
     {
         let mut g = f.state.inner.lock().await;
         f.state
@@ -523,4 +527,129 @@ async fn bridge_challenge_needs_current_pair_and_live_subscriber() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn late_receipt_cannot_hide_a_queued_question_or_append_a_second_copy() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let room = SpaceId("qq:private:831".into());
+    let _ = submit(s, dm(831, "bluebird 今天怎么样？", true)).await;
+    let earlier = claim(s, headers(), "qq", "905").await.unwrap();
+    let question = "小狐狸最近开心吗？";
+    assert_eq!(submit(s, dm(831, question, false)).await["queued"], true);
+    let _ = report(s, headers(), &earlier, Status::Confirmed, Some(8311))
+        .await
+        .unwrap();
+    {
+        let mut g = s.inner.lock().await;
+        assert_eq!(
+            g.room_messages[&room.0].back().unwrap().layer.as_deref(),
+            Some("LateReceipt")
+        );
+        assert_eq!(
+            g.agent.spaces[&room].pending_message().0,
+            question,
+            "旧回执截断等待派工的输入"
+        );
+        let now = g.clock(now_epoch_ms());
+        g.close_debounce(&room, now);
+    }
+    s.dispatch_due().await;
+    s.wait_for_workers().await;
+    acknowledge(s, headers(), "qq").await;
+    let requests = f.model.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap().matches(question).count())
+            .sum::<usize>(),
+        1,
+        "连续 user 合并后的内嵌问题和单独追加的问题必须合计一次"
+    );
+    assert!(
+        messages.iter().all(|m| m["role"] != "assistant"),
+        "不能把历史回执伪装成新发言"
+    );
+    assert_eq!(messages.last().unwrap()["content"], question);
+    drop(requests);
+    let g = s.inner.lock().await;
+    assert_eq!(g.agent.metrics.external_speaks, 2);
+    assert!(
+        g.brain_log
+            .iter()
+            .any(|entry| entry.room_id == room.0 && entry.trigger_summary == question)
+    );
+}
+
+#[tokio::test]
+async fn late_group_reaction_and_trailing_bubble_are_history_only() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    for (id, bubble) in [(330, false), (331, true)] {
+        let room = SpaceId(format!("qq:group:{id}"));
+        let input = |mid, text| {
+            json!({"message_type":"group","self_id":905,"group_id":id,
+            "message_id":mid,"user_id":3,"plain":text,"settle":false})
+        };
+        let _ = submit(s, input(1701, "考试通过了！")).await;
+        {
+            let mut g = s.inner.lock().await;
+            let st = g.agent.spaces.get_mut(&room).unwrap();
+            st.advance_watermark();
+            st.pending_due_at_ms = None;
+            let mut entry = example_reaction(&room);
+            let mut receipt = Receipt::default();
+            if bubble {
+                entry.outcome.accepted_external = ExternalAction::Say {
+                    space_id: room.clone(),
+                    text: "开头".into(),
+                    reply_to: None,
+                };
+                receipt.pace_ms = Some(250);
+                receipt.extras.push("结尾".into());
+            }
+            s.publish_entry(&mut g, &mut receipt, &entry);
+        }
+        let mut action = claim(s, headers(), "qq", "905").await.unwrap();
+        if bubble {
+            let _ = report(s, headers(), &action, Status::Confirmed, Some(71))
+                .await
+                .unwrap();
+            action = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(a) = claim(s, headers(), "qq", "905").await {
+                        break a;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(action.text, "结尾");
+        }
+        let question = "你今天怎么样？";
+        let _ = submit(s, input(1702, question)).await;
+        let _ = report(
+            s,
+            headers(),
+            &action,
+            Status::Confirmed,
+            Some(if bubble { 72 } else { 1701 }),
+        )
+        .await
+        .unwrap();
+        let g = s.inner.lock().await;
+        assert_eq!(
+            g.room_messages[&room.0].back().unwrap().layer.as_deref(),
+            Some("LateReceipt")
+        );
+        assert_eq!(g.agent.spaces[&room].pending_message().0, question);
+    }
+    let g = s.inner.lock().await;
+    assert_eq!(g.agent.metrics.external_reacts, 1);
+    assert_eq!(g.agent.metrics.external_speaks, 1);
 }

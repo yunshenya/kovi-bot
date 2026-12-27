@@ -277,7 +277,14 @@ async fn deadline_leaves_newer_input_in_the_same_room_for_one_follow_up() {
     s.wait_for_workers().await;
     delivery::acknowledge(s, headers(), "qq").await;
     s.dispatch_due().await;
-    assert_eq!(f.model.requests.lock().await.len(), 2);
+    {
+        let requests = f.model.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+            "请只处理这一条新问题好吗？"
+        );
+    }
     let g = s.inner.lock().await;
     assert_eq!(
         g.brain_log

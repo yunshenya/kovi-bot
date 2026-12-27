@@ -468,8 +468,9 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 if layer1 {
                     self.metrics.layer1_cached_acks += 1;
                 }
-                st.push_line("芸汐".into(), true, text.clone(), now);
+                // 历史对账仍记入送达统计，不能当成当前对话末尾的一条新发言。
                 if current {
+                    st.push_line("芸汐".into(), true, text.clone(), now);
                     st.quiet_streak = 0;
                     if let Some(ev) = evidence.as_ref() {
                         st.waiting_reply_from = ev.actor.clone();
@@ -513,7 +514,9 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 if layer1 {
                     self.metrics.layer1_reacts += 1;
                 }
-                st.push_line("芸汐".into(), true, format!("[互动:{detail}]"), now);
+                if current {
+                    st.push_line("芸汐".into(), true, format!("[互动:{detail}]"), now);
+                }
             }
             _ => return None,
         }
