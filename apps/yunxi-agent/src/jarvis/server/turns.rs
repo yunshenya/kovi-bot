@@ -393,24 +393,40 @@ impl JarvisAppState {
         signals: &[WorldSignal],
         now_ms: i64,
     ) {
-        if signals.is_empty() {
+        let space_id = guard.console_space.id.clone();
+        // 传感器是差量，下一次扫描可能为空。忙碌时只合并变化，不复制每两秒重复出现的复查。
+        let pending = &mut guard.work.sensors;
+        let changes = signals.iter().filter(|s| s.kind != "review_due");
+        let kinds: std::collections::BTreeSet<_> =
+            changes.clone().map(|s| s.kind.as_str()).collect();
+        pending.retain(|old| !kinds.contains(old.kind.as_str()));
+        pending.extend(changes.cloned());
+        let reviews = signals.iter().filter(|s| s.kind == "review_due");
+        let review_cutoff = reviews.clone().map(|s| s.occurred_at_ms).max();
+        if (pending.is_empty() && review_cutoff.is_none())
+            || guard.agent.halted
+            || guard.work.full()
+            || guard.room_occupied(&space_id)
+        {
             return;
         }
-        let space_id = guard.console_space.id.clone();
-        let summary = signals
+        let summary = guard
+            .work
+            .sensors
             .iter()
+            .chain(reviews)
             .map(|s| s.summary.as_str())
             .collect::<Vec<_>>()
             .join("；");
+        guard.work.sensors.clear();
         guard.agent.observe(PerceptionEvent::GoalDue {
             space_id,
             goal_summary: summary,
             occurred_at_ms: now_ms,
         });
-        if signals.iter().any(|s| s.kind == "review_due") {
-            guard
-                .outbox
-                .accept_reviews(&mut guard.reminders, now_epoch_ms());
+        if let Some(cutoff) = review_cutoff {
+            // 只确认本次扫描实际取到的复查，不能吞掉探测 URL 期间刚到期的下一条。
+            guard.outbox.accept_reviews(&mut guard.reminders, cutoff);
             if self.persist_cancel_for_api(guard, now_ms).is_err() {
                 return;
             }

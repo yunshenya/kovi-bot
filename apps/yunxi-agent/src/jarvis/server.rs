@@ -2040,6 +2040,10 @@ impl JarvisAppState {
                     reports.push(json!({"room_id":rid,"triggered":false,"deferred_reason":"已有尚未确认的主动消息"}));
                     continue;
                 }
+                if guard.room_occupied(&SpaceId(rid.clone())) {
+                    reports.push(json!({"room_id":rid,"triggered":false,"deferred_reason":"房间已有待处理的轮次"}));
+                    continue;
+                }
                 if !bypass_silence_gap && sleep_hold_prob >= 0.76 {
                     reports.push(json!({
                         "room_id": rid,

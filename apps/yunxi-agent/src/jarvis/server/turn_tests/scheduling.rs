@@ -511,3 +511,158 @@ async fn manual_initiative_reports_queued_until_a_worker_and_receipt_are_availab
         assert_eq!(task.await.unwrap()["cancelled"], true);
     }
 }
+
+async fn queue_web(s: &JarvisAppState, room: &str) -> SpaceId {
+    let data = json!({"role":"owner","sender_name":"主人","message_id":"owner-first",
+        "is_group":false,"text":"你觉得 bluebird 好吗？","settle":false});
+    let response = api_room_message(
+        State(s.clone()),
+        headers(),
+        AxumPath(room.into()),
+        Json(serde_json::from_value(data).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(response["scheduled"], true);
+    SpaceId(room.into())
+}
+
+#[tokio::test]
+async fn queued_owner_precedes_reviews_and_sensor_changes_without_losing_either() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let room = queue_web(s, CONSOLE_SPACE_ID).await;
+    let now = now_epoch_ms();
+    let due = {
+        let mut g = s.inner.lock().await;
+        g.reminders.add("检查订阅变化".into(), now, now);
+        g.reminders.items.last_mut().unwrap().review = Some(true);
+        let st = &g.agent.spaces[&room];
+        assert!(
+            st.pending_trigger
+                .as_ref()
+                .is_some_and(TriggerReason::is_direct_reflex)
+        );
+        st.pending_due_at_ms.unwrap()
+    };
+    s.poll_reminders().await;
+    {
+        let mut g = s.inner.lock().await;
+        assert!(
+            !g.reminders.items[0].fired,
+            "主人排队期间不能提前消费自主复查"
+        );
+        let now = g.clock(now_epoch_ms());
+        for summary in ["CPU 忙", "CPU 已恢复"] {
+            s.prepare_signals(
+                &mut g,
+                &[WorldSignal {
+                    kind: "host_cpu".into(),
+                    summary: summary.into(),
+                    urgent: true,
+                    occurred_at_ms: now,
+                }],
+                now,
+            );
+        }
+        let st = &g.agent.spaces[&room];
+        assert!(
+            st.pending_trigger
+                .as_ref()
+                .is_some_and(TriggerReason::is_direct_reflex)
+        );
+        assert_eq!(st.pending_due_at_ms, Some(due));
+        assert_eq!(st.pending_message().0, "你觉得 bluebird 好吗？");
+        g.close_debounce(&room, now);
+    }
+    f.model.pause.fetch_add(1, Ordering::Relaxed);
+    s.dispatch_due().await;
+    timeout(WAIT, f.model.started.notified()).await.unwrap();
+    s.poll_reminders().await;
+    assert!(
+        !s.inner.lock().await.reminders.items[0].fired,
+        "主人推理期间仍应保留自主复查"
+    );
+    f.model.release.notify_one();
+    s.wait_for_workers().await;
+    {
+        let requests = f.model.requests.lock().await;
+        assert_eq!(requests.len(), 1);
+        let messages = requests[0]["messages"].to_string();
+        assert!(messages.contains("bluebird") && !messages.contains("检查订阅变化"));
+    }
+    s.poll_reminders().await;
+    let g = s.inner.lock().await;
+    assert!(g.reminders.items[0].fired);
+    let Some(TriggerReason::GoalDue(text)) = &g.agent.spaces[&room].pending_trigger else {
+        panic!("空闲后应接回自主复查和传感器变化")
+    };
+    assert_eq!(text.matches("检查订阅变化").count(), 1);
+    assert!(text.contains("CPU 已恢复") && !text.contains("CPU 忙"));
+}
+
+#[tokio::test]
+async fn initiative_cannot_replace_a_queued_direct_message() {
+    let rid = "room:yunshen-app:dm-77";
+    let f = Fixture::with_training(Some(all_permissions(rid))).await;
+    let s = &f.state;
+    let room = queue_web(s, rid).await;
+    let reports = s
+        .run_spontaneous_initiative(Some(rid), true, Some(0.0), 1.)
+        .await
+        .unwrap();
+    assert_eq!(reports[0]["triggered"], false);
+    assert_eq!(reports[0]["deferred_reason"], "房间已有待处理的轮次");
+    let g = s.inner.lock().await;
+    assert!(
+        g.agent.spaces[&room]
+            .pending_trigger
+            .as_ref()
+            .is_some_and(TriggerReason::is_direct_reflex)
+    );
+    assert!(!g.initiative_plans.contains_key(rid));
+}
+
+#[tokio::test]
+async fn reviews_wait_for_capacity_and_accept_only_the_observed_batch() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let mut holds = Vec::new();
+    for id in 610..614 {
+        holds.push(held(&f, id).await);
+    }
+    let scanned = now_epoch_ms() - 1_000;
+    {
+        let mut g = s.inner.lock().await;
+        for (text, due) in [("首轮检查", scanned), ("稍后到期", scanned + 1)] {
+            g.reminders.add(text.into(), due, scanned);
+            g.reminders.items.last_mut().unwrap().review = Some(true);
+        }
+    }
+    s.poll_reminders().await;
+    assert!(
+        s.inner
+            .lock()
+            .await
+            .reminders
+            .items
+            .iter()
+            .all(|r| !r.fired)
+    );
+    for (id, h) in (610..614).zip(holds) {
+        cancel(s, &format!("qq:private:{id}")).await;
+        assert_eq!(h.await.unwrap()["cancelled"], true);
+    }
+    let mut g = s.inner.lock().await;
+    // 模拟上一次慢探测结束，发生时间比入锁时间早。两条都已到点，只有第一条进入了这批输入。
+    let signals = s.enqueue_due(&mut g, scanned);
+    assert_eq!(signals.len(), 1);
+    let now = g.clock(now_epoch_ms());
+    s.prepare_signals(&mut g, &signals, now);
+    assert!(g.reminders.items[0].fired);
+    assert!(!g.reminders.items[1].fired);
+    assert!(
+        matches!(&g.agent.spaces[&g.console_space.id].pending_trigger, Some(TriggerReason::GoalDue(summary)) if summary == "首轮检查")
+    );
+}

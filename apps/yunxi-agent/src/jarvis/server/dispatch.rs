@@ -36,6 +36,8 @@ impl Shared {
 pub(super) struct Work {
     // 接收端只归本轮所有。正常返回、显式取消或 panic 都会关闭，下一次派工回收。
     active: BTreeMap<SpaceId, watch::Sender<bool>>,
+    // 每种传感器只保留最近一次有变化的扫描。复查仍由提醒表持有。
+    pub(super) sensors: Vec<WorldSignal>,
     peak: usize,
     deferred: u64,
     timeouts: u64,
@@ -48,6 +50,14 @@ impl Work {
         if let Some(tx) = self.active.get(&SpaceId(rid.into())) {
             tx.send_replace(true);
         }
+    }
+
+    fn running(&self) -> usize {
+        self.active.values().filter(|tx| !tx.is_closed()).count()
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.running() >= MAX_ACTIVE
     }
 
     fn reap(&mut self) {
@@ -86,6 +96,16 @@ impl Settlement {
 }
 
 impl JarvisInner {
+    /// 自主目标不能改写尚未领取的对话、复查或正在处理的输入。
+    /// 远期的空闲追问没有输入，不应永久挡住新的信号。
+    pub(super) fn room_occupied(&self, id: &SpaceId) -> bool {
+        self.work.active.get(id).is_some_and(|tx| !tx.is_closed())
+            || self.agent.spaces.get(id).is_some_and(|st| {
+                st.pending_due_at_ms.is_some()
+                    && !matches!(st.pending_trigger, Some(TriggerReason::IdleOpenGoal))
+            })
+    }
+
     /// 事件流只提示刷新。以同一把锁下的当前工单和未读行判定，旧轮结束不能清空下一轮的排队提示。
     pub(super) fn room_turn_state(&self, room: &str) -> &'static str {
         let id = SpaceId(room.into());
@@ -143,7 +163,7 @@ impl JarvisAppState {
             .filter_map(|st| st.pending_due_at_ms);
         let due = pending.clone().filter(|at| *at <= now);
         json!({
-            "active": work.active.values().filter(|tx| !tx.is_closed()).count(),
+            "active": work.running(),
             "active_limit": MAX_ACTIVE,
             "peak_active": work.peak,
             "ready_window": READY_WINDOW,
