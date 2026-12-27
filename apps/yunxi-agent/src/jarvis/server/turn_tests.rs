@@ -13,6 +13,7 @@ fn headers() -> HeaderMap {
 
 #[derive(Default)]
 struct MockModel {
+    pause: AtomicU64,
     started: Notify,
     release: Notify,
     requests: Mutex<Vec<Value>>,
@@ -67,6 +68,11 @@ impl Fixture {
                 async move {
                     let query = body["messages"].to_string();
                     m.requests.lock().await.push(body);
+                    if m.pause.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+                        || (query.contains("超时后不要重做") && query.contains("note-mock-id")) {
+                        m.started.notify_one();
+                        m.release.notified().await;
+                    }
                     if query.contains("摄像头画面刚出现明显变化"){
                         m.started.notify_one();
                         m.release.notified().await;
@@ -155,6 +161,7 @@ fn config(dir: &Path) -> JarvisConfig {
 
 pub(super) mod delivery;
 mod learning;
+mod scheduling;
 mod social;
 
 async fn send(state: &JarvisAppState, payload: Value) -> Value {
@@ -195,6 +202,8 @@ async fn batch_owns_inputs_replies_and_memory() {
             .unwrap()
             .pending_due_at_ms = Some(0);
     }
+    f.state.dispatch_due().await;
+    f.state.wait_for_workers().await;
     let reply = send(&f.state, dm(202, b, true)).await;
     assert_eq!(reply["reply"], "这是二号的回应。", "同步回执只能来自 202");
     assert_eq!(reply["brain_decision"]["room_id"], "qq:private:202");
@@ -1018,7 +1027,10 @@ async fn console_receipt_excludes_other_rooms_tools_and_reply() {
         .get_mut(&SpaceId("qq:private:101".into()))
         .unwrap()
         .pending_due_at_ms = Some(0);
-    f.model.release.notify_one();
+    f.state.dispatch_due().await;
+    tokio::time::timeout(Duration::from_secs(5), f.model.started.notified())
+        .await
+        .unwrap();
     let res = api_chat(
         State(f.state.clone()),
         headers(),
@@ -1031,6 +1043,8 @@ async fn console_receipt_excludes_other_rooms_tools_and_reply() {
     .unwrap()
     .0;
     assert_eq!(res["reply"], "这是二号的回应。");
+    f.model.release.notify_one();
+    f.state.wait_for_workers().await;
     delivery::acknowledge(&f.state, headers(), "qq").await;
     assert_eq!(res["traces"], 1);
     assert_eq!(res["tool_calls"], json!([]));

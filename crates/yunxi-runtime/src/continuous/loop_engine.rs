@@ -1112,6 +1112,20 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             .collect()
     }
 
+    /// 调用方已为这个房间预留执行容量。未到期或停机时不消费触发器、消息和配额。
+    pub fn prepare_due_space<E: CognitiveExecutor>(
+        &mut self,
+        space_id: &SpaceId,
+        now_ms: i64,
+        executor: &E,
+    ) -> Option<DueOutcome> {
+        if self.halted || self.spaces.get(space_id)?.pending_due_at_ms? > now_ms {
+            return None;
+        }
+        self.self_state.prune_notes(now_ms);
+        Some(self.evaluate_due_space(space_id, now_ms, executor))
+    }
+
     fn evaluate_due_space<E: CognitiveExecutor>(
         &mut self,
         space_id: &SpaceId,

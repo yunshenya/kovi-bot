@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 先检查容量再从房间取工单。排队只占用各空间原有的一个到期时间，
+//! 不为等待者分配任务、继续复制附件或提前消耗模型预算。
+use super::*;
+use std::collections::BTreeSet;
+use std::time::Instant;
+use tokio::sync::{MutexGuard, Notify};
+use yunxi_runtime::continuous::latency::LatencyHistogram;
+
+const MAX_ACTIVE: usize = 4;
+const READY_WINDOW: usize = 16;
+
+/// 在获取同一把锁时计量，包含入口、推理、传感器、定时器及后台 API。
+pub(super) struct Shared(Mutex<JarvisInner>);
+
+impl Shared {
+    pub(super) fn new(inner: JarvisInner) -> Self {
+        Self(Mutex::new(inner))
+    }
+    pub(super) async fn lock(&self) -> MutexGuard<'_, JarvisInner> {
+        let start = Instant::now();
+        let mut g = self.0.lock().await;
+        g.work
+            .lock_wait
+            .record_us(start.elapsed().as_micros() as u64);
+        g
+    }
+    pub(super) fn try_lock(
+        &self,
+    ) -> Result<MutexGuard<'_, JarvisInner>, tokio::sync::TryLockError> {
+        self.0.try_lock()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Work {
+    // 接收端只归本轮所有。正常返回、显式取消或 panic 都会关闭，下一次派工回收。
+    active: BTreeMap<SpaceId, watch::Sender<bool>>,
+    peak: usize,
+    deferred: u64,
+    timeouts: u64,
+    lock_wait: LatencyHistogram,
+    schedule_lag: LatencyHistogram,
+}
+
+impl Work {
+    pub(super) fn cancel(&self, rid: &str) {
+        if let Some(tx) = self.active.get(&SpaceId(rid.into())) {
+            tx.send_replace(true);
+        }
+    }
+
+    fn reap(&mut self) {
+        self.active.retain(|_, tx| !tx.is_closed());
+    }
+}
+
+struct WakeOnDrop(Arc<Notify>);
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+// 按声明顺序先释放房间，再通知调度器，避免满载时漏掉唯一一次补位。
+struct Slot {
+    cancel: watch::Receiver<bool>,
+    _wake: WakeOnDrop,
+}
+
+pub(super) enum Settlement {
+    Ready(Box<Receipt>),
+    Running(tokio::task::JoinHandle<Receipt>),
+}
+
+impl Settlement {
+    pub(super) async fn wait(self) -> Receipt {
+        match self {
+            Self::Ready(receipt) => *receipt,
+            Self::Running(task) => task.await.unwrap_or_else(|error| {
+                eprintln!("[yunxi-jarvis] 推理任务异常，停止本轮，不重发动作: {error}");
+                Receipt::failed()
+            }),
+        }
+    }
+}
+
+impl JarvisAppState {
+    pub(super) fn runtime_load(&self, g: &JarvisInner, now: i64) -> Value {
+        let work = &g.work;
+        let pending = g
+            .agent
+            .spaces
+            .values()
+            .filter_map(|st| st.pending_due_at_ms);
+        let due = pending.clone().filter(|at| *at <= now);
+        json!({
+            "active": work.active.values().filter(|tx| !tx.is_closed()).count(),
+            "active_limit": MAX_ACTIVE,
+            "peak_active": work.peak,
+            "ready_window": READY_WINDOW,
+            "pending_rooms": pending.count(),
+            "due_rooms": due.clone().count(),
+            "oldest_due_ms": due.min().map(|at| now.saturating_sub(at)),
+            "deferred_sync": work.deferred,
+            "turn_deadline_ms": self.turn_timeout.as_millis() as u64,
+            "timeouts": work.timeouts,
+            "trace_len": g.agent.trace.len(),
+            "first_reply":g.agent.metrics.reflex_latency.summary(),
+            "schedule_lag": work.schedule_lag.summary(),
+            "lock_wait": work.lock_wait.summary(),
+            "outbox":g.outbox.load(),
+        })
+    }
+
+    pub(super) fn prepare_now(&self, g: &mut JarvisInner, id: &SpaceId, now: i64) -> Settlement {
+        g.close_debounce(id, now);
+        self.dispatch_room(g, id, now)
+    }
+
+    fn dispatch_room(&self, g: &mut JarvisInner, id: &SpaceId, now: i64) -> Settlement {
+        let mut receipt = Box::<Receipt>::default();
+        let Some(due) = g.agent.spaces.get(id).and_then(|s| s.pending_due_at_ms) else {
+            return Settlement::Ready(receipt);
+        };
+        g.work.reap();
+        if g.work.active.contains_key(id)
+            || g.work.active.len() >= MAX_ACTIVE
+            || *self.shutdown_tx.borrow()
+        {
+            g.work.deferred = g.work.deferred.saturating_add(1);
+            receipt.queued = true;
+            return Settlement::Ready(receipt);
+        }
+
+        let start = tokio::time::Instant::now();
+        let lag = now.saturating_sub(due).max(0) as u64;
+        g.work.schedule_lag.record_us(lag.saturating_mul(1_000));
+        let Some(turn) = self.prepare_turn(g, id, now, &mut receipt) else {
+            receipt.queued = g
+                .agent
+                .spaces
+                .get(id)
+                .is_some_and(|s| s.pending_due_at_ms.is_some());
+            return Settlement::Ready(receipt);
+        };
+
+        let (tx, cancel) = watch::channel(false);
+        let slot = Slot {
+            cancel,
+            _wake: WakeOnDrop(self.ready.clone()),
+        };
+        g.work.active.insert(id.clone(), tx);
+        g.work.peak = g.work.peak.max(g.work.active.len());
+        let brief = format_world_brief(g);
+        let state = self.clone();
+        // 即使同步请求断开，已经接收的工单仍由服务管理，结果走持久发件箱和 SSE。
+        Settlement::Running(tokio::spawn(async move {
+            state.run_owned(turn, now, brief, slot, start).await
+        }))
+    }
+
+    async fn run_owned(
+        &self,
+        turn: Turn,
+        now: i64,
+        brief: String,
+        mut slot: Slot,
+        start: tokio::time::Instant,
+    ) -> Receipt {
+        let mut receipt = Receipt::default();
+        let fence = TurnFence::new(&turn.prep, turn.seq);
+        let mut shutdown = self.shutdown_tx.subscribe();
+        // 只丢弃未完成的 future。已经发出的动作、工具记录和提交后的回执都不能撤回或重做。
+        let expired = tokio::select! {
+            biased;
+            _ = slot.cancel.changed() => { receipt.cancelled = true; false }
+            _ = shutdown.wait_for(|stop| *stop) => { receipt.cancelled = true; false }
+            _ = tokio::time::sleep_until(start + self.turn_timeout) => true,
+            () = self.execute_turn(turn, &mut receipt, now, brief) => false,
+        };
+        if expired {
+            self.expire_turn(&fence, &slot, &mut receipt).await;
+        } else if !receipt.cancelled
+            && receipt.brain.is_none()
+            && receipt.traces == 0
+            && !receipt.delivery_pending
+            && self.lock_turn(&fence).await.is_none()
+        {
+            receipt.cancelled = true;
+        }
+        receipt
+    }
+
+    async fn expire_turn(&self, fence: &TurnFence, slot: &Slot, receipt: &mut Receipt) {
+        let mut g = self.inner.lock().await;
+        g.work.timeouts = g.work.timeouts.saturating_add(1);
+        receipt.timed_out = true;
+        if *slot.cancel.borrow() {
+            receipt.cancelled = true;
+            return;
+        }
+        fence.consume_input(&mut g);
+        if !fence.current(&g) {
+            // 新轮仍可派工，不覆盖其触发器、决策或停播状态。
+            receipt.cancelled = true;
+            receipt.delivery_failed = self.persist_cancel_for_api(&g, now_epoch_ms()).is_err();
+            return;
+        }
+        let rid = &fence.space.0;
+        let now = g.clock(now_epoch_ms());
+        g.initiative_plans.remove(rid);
+        g.record_decision(
+            receipt,
+            BrainDecisionEntry {
+                at_ms: now,
+                room_id: rid.clone(),
+                trigger_summary: String::new(),
+                decision: "整轮推理超时".into(),
+                layer: "Scheduler".into(),
+                speak_net_gain: None,
+                crowd_summary: String::new(),
+                reason: "已停止未完成的推理，等待新输入，已提交动作继续对账".into(),
+            },
+        );
+        self.emit_sse(&SseEventPayload {
+            kind: "typing_stop".into(),
+            room_id: rid.clone(),
+            sender_name: "芸汐".into(),
+            layer: "Scheduler".into(),
+            signal_kind: "timeout".into(),
+            text: String::new(),
+            at_ms: now,
+        });
+        if self.persist_cancel_for_api(&g, now_epoch_ms()).is_err() {
+            receipt.delivery_failed = true;
+        }
+    }
+
+    /// 按到期时间选择一个有界窗口。窗口外或忙碌房间仍保留原标记，下一轮继续。
+    pub(super) async fn dispatch_due(&self) {
+        let mut g = self.inner.lock().await;
+        if g.agent.halted || *self.shutdown_tx.borrow() {
+            return;
+        }
+        g.work.reap();
+        if g.work.active.len() >= MAX_ACTIVE {
+            return;
+        }
+        let now = g.clock(now_epoch_ms());
+        let JarvisInner { work, agent, .. } = &mut *g;
+        let mut window = BTreeSet::new();
+        for (id, st) in &mut agent.spaces {
+            let Some(due) = st.pending_due_at_ms.filter(|t| *t <= now) else {
+                continue;
+            };
+            if work.active.contains_key(id) {
+                continue;
+            }
+            if matches!(st.pending_trigger, Some(TriggerReason::IdleOpenGoal))
+                && st.unread_lines().is_empty()
+                && (st.unanswered_outreach_streak >= 1 || st.open_goal.is_none())
+            {
+                st.pending_due_at_ms = None;
+                st.pending_trigger = None;
+                st.open_goal = None;
+                continue;
+            }
+            window.insert((due, id));
+            if window.len() > READY_WINDOW {
+                window.pop_last();
+            }
+        }
+        let ready: Vec<_> = window.into_iter().map(|(_, id)| id.clone()).collect();
+        let full = ready.len() == READY_WINDOW;
+        for id in ready {
+            if g.work.active.len() >= MAX_ACTIVE {
+                return;
+            }
+            drop(self.dispatch_room(&mut g, &id, now));
+        }
+        if full {
+            self.ready.notify_one();
+        }
+    }
+
+    pub(super) async fn wait_for_workers(&self) {
+        let workers: Vec<_> = self
+            .inner
+            .lock()
+            .await
+            .work
+            .active
+            .values()
+            .cloned()
+            .collect();
+        for worker in workers {
+            worker.closed().await;
+        }
+    }
+}

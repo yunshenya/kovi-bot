@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! 使用真实入站、派工、事件流、出站及重启路径。回环模型按通知停住，避免用固定睡眠推断并发。
+use super::*;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(6);
+
+async fn load(s: &JarvisAppState) -> Value {
+    let q = TokenQuery {
+        token: None,
+        room_id: None,
+        after: None,
+    };
+    api_status(State(s.clone()), headers(), Query(q))
+        .await
+        .unwrap()
+        .0["runtime_load"]
+        .take()
+}
+
+async fn held(f: &Fixture, uid: u64) -> tokio::task::JoinHandle<Value> {
+    f.model.pause.fetch_add(1, Ordering::Relaxed);
+    let s = f.state.clone();
+    let handle = tokio::spawn(async move {
+        submit(
+            &s,
+            dm(uid, &format!("你喜欢 bluebird{uid} 这个名字吗？"), true),
+        )
+        .await
+    });
+    timeout(WAIT, f.model.started.notified())
+        .await
+        .expect("没有发起独立推理");
+    handle
+}
+
+async fn event(rx: &mut broadcast::Receiver<String>, room: &str, kind: &str) -> Value {
+    timeout(WAIT, async {
+        loop {
+            let val: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            if val["room_id"] == room && val["kind"] == kind {
+                return val;
+            }
+        }
+    })
+    .await
+    .expect("未收到指定房间事件")
+}
+
+#[tokio::test]
+async fn same_room_coalesces_while_other_rooms_reply_and_client_disconnects() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let slow = held(&f, 411).await;
+    let mut rx = s.sse_tx.subscribe();
+    // 客户端断开不能先释放工单，更不能创建第二个同房 worker。
+    slow.abort();
+    assert!(slow.await.unwrap_err().is_cancelled());
+    assert_eq!(load(s).await["active"], 1);
+    for text in ["再说一件事", "你觉得怎么样？"] {
+        let queued = timeout(WAIT, submit(s, dm(411, text, true))).await.unwrap();
+        assert_eq!(queued["queued"], true);
+        assert_eq!(queued["scheduled"], true);
+        assert_eq!(queued["stayed_silent"], false);
+        assert!(queued["reply"].is_null());
+    }
+    s.dispatch_due().await;
+    assert_eq!(f.model.requests.lock().await.len(), 1);
+    let fast = timeout(WAIT, send(s, dm(412, "你觉得 yellowdog 好听吗？", true)))
+        .await
+        .unwrap();
+    assert_eq!(fast["reply"], "这是二号的回应。");
+    let stats = load(s).await;
+    assert_eq!(stats["peak_active"], 2);
+    assert_eq!(stats["pending_rooms"], 1);
+    assert_eq!(stats["deferred_sync"], 2);
+    assert_eq!(stats["first_reply"]["count"], 1);
+    assert!(stats["lock_wait"]["count"].as_u64().unwrap() > 1);
+
+    let bg = s.clone();
+    let pump = tokio::spawn(async move { bg.pump().await });
+    f.model.release.notify_one();
+    event(&mut rx, "qq:private:411", "delivery_ready").await;
+    delivery::acknowledge(s, headers(), "qq").await;
+    assert_eq!(
+        event(&mut rx, "qq:private:411", "reply").await["text"],
+        "这是一号的回应。"
+    );
+    pump.abort();
+    let _ = pump.await;
+    s.wait_for_workers().await;
+    let requests = f.model.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    let merged = requests[2]["messages"].to_string();
+    assert!(merged.contains("再说一件事") && merged.contains("你觉得怎么样？"));
+    let g = s.inner.lock().await;
+    assert!(
+        g.agent.spaces[&SpaceId("qq:private:411".into())]
+            .unread_lines()
+            .is_empty()
+    );
+    assert_eq!(
+        g.room_messages["qq:private:411"]
+            .iter()
+            .filter(|l| l.role == "yunxi")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn saturation_keeps_pending_inputs_and_reminders_until_capacity_returns() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let mut holds = Vec::new();
+    for uid in 420..424 {
+        holds.push(held(&f, uid).await);
+    }
+    let mut rx = s.sse_tx.subscribe();
+    let fifth = timeout(WAIT, submit(s, dm(424, "yellowdog 还好吗？", true)))
+        .await
+        .unwrap();
+    assert_eq!(fifth["queued"], true, "第五个请求必须交给后台");
+    let console = timeout(
+        WAIT,
+        api_chat(
+            State(s.clone()),
+            headers(),
+            Json(ChatRequest {
+                message_id: Some(json!(20251)),
+                text: "聊聊你喜欢的水果吧？".into(),
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .0;
+    assert_eq!(console["queued"], true);
+    assert_eq!(console["traces"], 0);
+    s.dispatch_due().await;
+    assert_eq!(f.model.requests.lock().await.len(), 4);
+    let now = now_epoch_ms();
+    s.inner
+        .lock()
+        .await
+        .reminders
+        .add("准点提醒".into(), now, now);
+    timeout(WAIT, s.poll_reminders()).await.unwrap();
+    let stats = load(s).await;
+    assert_eq!(stats["outbox"]["planned"], 1);
+    assert_eq!(stats["active"], 4);
+    assert_eq!(stats["due_rooms"], 2);
+    assert_eq!(stats["schedule_lag"]["count"], 4);
+    delivery::acknowledge(s, headers(), "qq").await;
+    assert!(s.inner.lock().await.reminders.items[0].fired);
+    let bg = s.clone();
+    let pump = tokio::spawn(async move { bg.pump().await });
+    cancel(s, "qq:private:420").await;
+    let cancelled = timeout(WAIT, holds.remove(0)).await.unwrap().unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+    event(&mut rx, "qq:private:424", "delivery_ready").await;
+    timeout(WAIT, async {
+        loop {
+            if load(s).await["active"] == 3 && load(s).await["pending_rooms"] == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let stats = load(s).await;
+    assert_eq!(stats["peak_active"], 4);
+    assert_eq!(stats["schedule_lag"]["count"], 6);
+    assert_eq!(f.model.requests.lock().await.len(), 6);
+    pump.abort();
+    let _ = pump.await;
+    f.model.release.notify_waiters();
+    for h in holds {
+        assert_eq!(h.await.unwrap()["delivery_pending"], true);
+    }
+    delivery::acknowledge(s, headers(), "qq").await;
+    assert_eq!(load(s).await["active"], 0);
+}
+
+#[tokio::test]
+async fn deadline_after_a_tool_preserves_the_claim_and_does_not_restart_the_turn() {
+    let mut f = Fixture::new().await;
+    f.state.turn_timeout = Duration::from_secs(2);
+    let s = &f.state;
+    let _ = submit(s, dm(440, "bluebird 你喜欢这个名字吗？", true)).await;
+    let action = delivery::claim(s, headers(), "qq", "905").await.unwrap();
+    let mut input = dm(441, "帮忙停在这里，超时后不要重做，可以记下来吗？", true);
+    input["is_owner"] = json!(true);
+    input["message_id"] = json!(4411);
+    let mut rx = s.sse_tx.subscribe();
+    let run = s.clone();
+    let message = input.clone();
+    let job = tokio::spawn(async move { submit(&run, message).await });
+    timeout(WAIT, f.model.started.notified()).await.unwrap();
+    f.model.release.notify_one();
+    timeout(WAIT, f.model.started.notified())
+        .await
+        .expect("第二次生成前应已写完工具记录");
+    let reply = timeout(WAIT, job).await.expect("没有整轮上限").unwrap();
+    assert_eq!(reply["timed_out"], true);
+    assert_eq!(reply["queued"], false);
+    assert_eq!(reply["stayed_silent"], false);
+    assert_eq!(reply["brain_decision"]["layer"], "Scheduler");
+    let stop = event(&mut rx, "qq:private:441", "typing_stop").await;
+    assert_eq!(stop["signal_kind"], "timeout");
+    f.model.release.notify_one();
+    s.dispatch_due().await;
+    let stats = load(s).await;
+    assert_eq!(stats["timeouts"], 1);
+    assert_eq!(stats["active"], 0);
+    assert_eq!(stats["outbox"]["submitted"], 1);
+    assert_eq!(action.room_id, "qq:private:440");
+    {
+        let g = s.inner.lock().await;
+        assert_eq!(
+            g.tool_log
+                .iter()
+                .filter(|item| item.tool == "save_note")
+                .count(),
+            1
+        );
+        assert_eq!(g.notes.notes["mock"].content, "late-note");
+        assert!(
+            g.agent.spaces[&SpaceId("qq:private:441".into())]
+                .unread_lines()
+                .is_empty()
+        );
+    }
+    assert_eq!(f.model.requests.lock().await.len(), 3);
+    let recovered = JarvisAppState::initialize(&config(&s.state_dir)).unwrap();
+    assert_eq!(submit(&recovered, input).await["duplicate"], true);
+    recovered.dispatch_due().await;
+    let stats = load(&recovered).await;
+    assert_eq!(stats["pending_rooms"], 0);
+    assert_eq!(stats["active"], 0);
+    assert_eq!(stats["outbox"]["unknown"], 1);
+    assert!(
+        delivery::claim(&recovered, headers(), "qq", "905")
+            .await
+            .is_none()
+    );
+    let g = recovered.inner.lock().await;
+    assert_eq!(g.notes.notes["mock"].content, "late-note");
+    assert!(
+        g.agent.spaces[&SpaceId("qq:private:441".into())]
+            .unread_lines()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn deadline_leaves_newer_input_in_the_same_room_for_one_follow_up() {
+    let mut f = Fixture::new().await;
+    f.state.turn_timeout = Duration::from_secs(2);
+    let s = &f.state;
+    let stale = held(&f, 450).await;
+    let res = submit(s, dm(450, "请只处理这一条新问题好吗？", true)).await;
+    assert_eq!(res["queued"], true);
+    let old = timeout(WAIT, stale).await.unwrap().unwrap();
+    assert_eq!(old["timed_out"], true);
+    assert_eq!(old["cancelled"], true);
+    let room = SpaceId("qq:private:450".into());
+    {
+        let g = s.inner.lock().await;
+        let space = &g.agent.spaces[&room];
+        assert!(space.pending_due_at_ms.is_some());
+        assert_eq!(space.pending_message().0, "请只处理这一条新问题好吗？");
+    }
+    s.dispatch_due().await;
+    s.wait_for_workers().await;
+    delivery::acknowledge(s, headers(), "qq").await;
+    s.dispatch_due().await;
+    assert_eq!(f.model.requests.lock().await.len(), 2);
+    let g = s.inner.lock().await;
+    assert_eq!(
+        g.brain_log
+            .iter()
+            .find(|item| item.room_id == room.0)
+            .unwrap()
+            .trigger_summary,
+        "请只处理这一条新问题好吗？"
+    );
+}
+
+#[tokio::test]
+async fn oldest_due_rooms_win_beyond_the_ready_window_without_claiming_other_inputs() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    for uid in 500..520 {
+        assert_eq!(
+            submit(s, dm(uid, "最近过得怎么样？", false)).await["queued"],
+            true
+        );
+        let mut g = s.inner.lock().await;
+        let now = g.clock(now_epoch_ms());
+        g.agent
+            .spaces
+            .get_mut(&SpaceId(format!("qq:private:{uid}")))
+            .unwrap()
+            .pending_due_at_ms = Some(now - (uid as i64 - 499) * 2_000);
+    }
+    // 一次派工只允许四个到期时间最早的房间进模型，后十六个仍能原样认领。
+    f.model.pause.store(4, Ordering::Relaxed);
+    s.dispatch_due().await;
+    {
+        let g = s.inner.lock().await;
+        for uid in 500..520 {
+            let space = &g.agent.spaces[&SpaceId(format!("qq:private:{uid}"))];
+            assert_eq!(
+                space.pending_due_at_ms.is_some(),
+                uid < 516,
+                "错误领取 {uid}"
+            );
+            if uid < 516 {
+                assert!(space.pending_trigger.is_some());
+            }
+        }
+    }
+    let stats = load(s).await;
+    assert_eq!(stats["ready_window"], 16);
+    assert_eq!(stats["due_rooms"], 16);
+    assert!(stats["schedule_lag"]["max_us"].as_u64().unwrap() >= 40_000_000);
+    s.shutdown_tx.send_replace(true);
+    timeout(WAIT, s.wait_for_workers()).await.unwrap();
+    assert_eq!(load(s).await["active"], 0);
+    assert_eq!(load(s).await["pending_rooms"], 16);
+}
+
+#[tokio::test]
+async fn slow_sensor_cannot_postpone_a_due_message_or_owner_reminder() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    {
+        let mut g = s.inner.lock().await;
+        g.last_weather_fetch_ms = now_epoch_ms();
+        g.watch_services.clear();
+        g.watch_urls = vec![format!("http://{}/hold", sink.local_addr().unwrap())];
+    }
+    let supervisor = s.start_background(3600);
+    let (_held, _) = timeout(WAIT, sink.accept())
+        .await
+        .expect("探测应立即启动")
+        .unwrap();
+    let mut rx = s.sse_tx.subscribe();
+    assert_eq!(
+        submit(s, dm(551, "yellowdog 说得对吗？", false)).await["queued"],
+        true
+    );
+    {
+        let mut g = s.inner.lock().await;
+        let now = now_epoch_ms();
+        g.reminders.add("独立的准点提醒".into(), now, now);
+        g.agent
+            .spaces
+            .get_mut(&SpaceId("qq:private:551".into()))
+            .unwrap()
+            .pending_due_at_ms = Some(0);
+    }
+    // 观察真实 400 ms / 2 s 两个定时器，两个事件都必须出现在 5 s 探测超时之前。
+    timeout(Duration::from_secs(4), async {
+        let mut rooms = std::collections::BTreeSet::new();
+        while rooms.len() < 2 {
+            let ev: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            if ev["kind"] == "delivery_ready" {
+                rooms.insert(ev["room_id"].as_str().unwrap().to_owned());
+            }
+        }
+        assert!(rooms.contains(CONSOLE_SPACE_ID) && rooms.contains("qq:private:551"));
+    })
+    .await
+    .expect("传感器占用了提醒或推理调度");
+    assert!(s.inner.lock().await.url_statuses.is_empty());
+    s.shutdown_tx.send_replace(true);
+    timeout(WAIT, supervisor).await.unwrap().unwrap().unwrap();
+    s.wait_for_workers().await;
+    assert_eq!(load(s).await["outbox"]["planned"], 2);
+}
+
+#[tokio::test]
+async fn a_tool_already_applied_is_not_part_of_the_queued_command() {
+    let f = Fixture::new().await;
+    let s = &f.state;
+    let mut input = dm(557, "帮忙停在这里，超时后不要重做，记下来吗？", true);
+    input["is_owner"] = json!(true);
+    let worker = s.clone();
+    let job = tokio::spawn(async move { submit(&worker, input).await });
+    timeout(WAIT, f.model.started.notified()).await.unwrap();
+    f.model.release.notify_one();
+    timeout(WAIT, f.model.started.notified()).await.unwrap();
+    let text = "你现在喜欢什么水果？";
+    let mut next = dm(557, text, true);
+    next["is_owner"] = json!(true);
+    assert_eq!(submit(s, next).await["queued"], true);
+    f.model.release.notify_one();
+    let result = job.await.unwrap();
+    assert!(result["reply"].is_null());
+    assert_eq!(result["cancelled"], true);
+    let g = s.inner.lock().await;
+    assert_eq!(g.notes.notes["mock"].content, "late-note");
+    assert_eq!(
+        g.agent.spaces[&SpaceId("qq:private:557".into())]
+            .pending_message()
+            .0,
+        text
+    );
+}

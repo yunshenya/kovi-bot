@@ -4,7 +4,7 @@ use yunxi_contracts::delivery::{
     DELIVERY_PROTOCOL, Delivery, DeliveryReport, DeliveryState as Status,
 };
 
-async fn claim(
+pub(super) async fn claim(
     state: &JarvisAppState,
     h: HeaderMap,
     channel: &str,

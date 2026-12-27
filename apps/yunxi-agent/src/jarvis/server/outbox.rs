@@ -157,6 +157,16 @@ impl Outbox {
             "reminder_id":row.reminder,"detail":row.detail,"superseded":row.superseded,"account":row.action.account})
     }
 
+    pub(super) fn load(&self) -> Value {
+        let count = |status| self.rows.iter().filter(|r| r.status == status).count();
+        json!({
+            "planned": count(Status::Planned),
+            "submitted": count(Status::Submitted),
+            "unknown": count(Status::Unknown),
+            "capacity": MAX_ROWS
+        })
+    }
+
     pub fn issues(&self) -> Vec<Value> {
         self.rows
             .iter()

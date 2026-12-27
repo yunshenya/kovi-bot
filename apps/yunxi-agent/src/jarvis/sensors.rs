@@ -201,6 +201,22 @@ impl HostAlertTracker {
 
 /// 宿主机实时指标采样（跨平台安全；Linux 上同时查询指定的 systemd unit）。
 pub async fn collect_host_metrics(watch_services: &[String], now_ms: i64) -> HostMetrics {
+    // 刷新磁盘列表可能阻塞在挂载点。主循环和同线程的请求仍要能被轮询。
+    let mut host = match tokio::task::spawn_blocking(move || sample_host(now_ms)).await {
+        Ok(sample) => sample,
+        Err(e) => {
+            eprintln!("[yunxi-jarvis] 宿主机采样任务退出: {e}");
+            HostMetrics::default()
+        }
+    };
+    for unit in watch_services {
+        let status = probe_systemd_unit(unit).await;
+        host.services.insert(unit.clone(), status);
+    }
+    host
+}
+
+fn sample_host(now_ms: i64) -> HostMetrics {
     let (cpu_percent, mem_used_percent) = match System::new() {
         Ok(mut sys) => {
             sys.refresh_cpu_usage();
@@ -231,19 +247,13 @@ pub async fn collect_host_metrics(watch_services: &[String], now_ms: i64) -> Hos
         }
     }
 
-    let mut services = BTreeMap::new();
-    for unit in watch_services {
-        let status = probe_systemd_unit(unit).await;
-        services.insert(unit.clone(), status);
-    }
-
     HostMetrics {
         collected_at_ms: now_ms,
         cpu_percent,
         mem_used_percent,
         disk_max_used_percent,
         load_avg_1m,
-        services,
+        services: BTreeMap::new(),
     }
 }
 
@@ -251,11 +261,11 @@ async fn probe_systemd_unit(unit: &str) -> String {
     if !cfg!(target_os = "linux") {
         return "unsupported-os".into();
     }
-    let out = tokio::process::Command::new("systemctl")
-        .arg("is-active")
-        .arg(unit)
-        .output()
-        .await;
+    let mut probe = tokio::process::Command::new("systemctl");
+    probe.kill_on_drop(true).arg("is-active").arg(unit);
+    let Ok(out) = tokio::time::timeout(Duration::from_secs(5), probe.output()).await else {
+        return "unavailable".into();
+    };
     match out {
         Ok(o) => {
             let s = String::from_utf8_lossy(&o.stdout).trim().to_string();

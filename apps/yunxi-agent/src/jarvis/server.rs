@@ -75,7 +75,9 @@ use super::tools::{
 use super::ui::JARVIS_INDEX_HTML;
 
 mod audit;
+mod background;
 mod checkpoint;
+mod dispatch;
 mod inventory;
 use inventory::Observed;
 mod ingress;
@@ -86,7 +88,7 @@ use storage::Stored;
 mod erasure;
 mod training;
 mod turns;
-use turns::{Batch, InputMedia, PendingMedia, Receipt, Receipts, Turn, TurnFence};
+use turns::{InputMedia, PendingMedia, Receipt, Turn, TurnFence};
 
 const CONSOLE_SPACE_ID: &str = "space:jarvis:console";
 const LOBBY_ROOM_ID: &str = "room:crowd-lobby";
@@ -235,6 +237,7 @@ fn describe_live_mood(
 }
 
 pub struct JarvisInner {
+    work: dispatch::Work,
     inbox: ingress::Inbox,
     outbox: outbox::Outbox,
     initiative_plans: BTreeMap<String, outbox::InitiativePlan>,
@@ -474,7 +477,9 @@ impl JarvisInner {
 #[derive(Clone)]
 pub struct JarvisAppState {
     ingress_order: Arc<ingress::IngressOrder>,
-    pub inner: Arc<Mutex<JarvisInner>>,
+    inner: Arc<dispatch::Shared>,
+    ready: Arc<tokio::sync::Notify>,
+    turn_timeout: Duration,
     pub auth_token: Arc<String>,
     revision: Arc<String>,
     pub llm_cfg: Arc<LlmConfig>,
@@ -688,6 +693,7 @@ impl JarvisAppState {
             eprintln!("[yunxi-jarvis] 对照候选不可用，继续使用当前模型: {error}");
         }
         let mut inner = JarvisInner {
+            work: dispatch::Work::default(),
             inbox: service.inbox,
             outbox: service.outbox,
             initiative_plans: BTreeMap::new(),
@@ -778,7 +784,11 @@ impl JarvisAppState {
 
         let (shutdown_tx, _) = watch::channel(false);
         let state = Self {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(dispatch::Shared::new(inner)),
+            ready: Arc::default(),
+            turn_timeout: Duration::from_secs(
+                llm_cfg.timeout_secs.saturating_mul(2).clamp(30, 120),
+            ),
             auth_token: Arc::new(auth_token),
             revision: Arc::new(yunxi_contracts::delivery::deployment_revision()),
             llm_cfg: Arc::new(llm_cfg),
@@ -888,10 +898,11 @@ impl JarvisAppState {
 
         // 受理日志或上一次快照都可能仍把本轮记为待处理。首次写入前先提交认领，
         // 避免工具已落盘而重启又调一次。只读调用不要求额外快照。
-        if fence.is_some()
+        if let Some(turn) = fence
             && !receipt.action_checkpointed
             && (is_high_consequence_tool(&tool) || requires_approval_when_tainted(&tool))
         {
+            turn.consume_input(&mut guard);
             self.persist_cancel_for_api(&guard, now_ms).ok()?;
             receipt.action_checkpointed = true;
         }
@@ -1402,22 +1413,6 @@ impl JarvisAppState {
         self.emit_wire(&wire, None);
     }
 
-    /// 每批按空间保存结果，所有同步入口只消费自己认领的房间。
-    async fn run_batch(&self, batch: Batch) -> Receipts {
-        let Batch {
-            now_ms,
-            turns,
-            mut receipts,
-            world_brief,
-        } = batch;
-        for turn in turns {
-            let receipt = receipts.entry(turn.prep.space_id.0.clone()).or_default();
-            self.execute_turn(turn, receipt, now_ms, world_brief.clone())
-                .await;
-        }
-        receipts
-    }
-
     /// 统一处理来自 Web 多人群房或 Discord/飞书/钉钉/企微/MC 适配器的消息。
     pub async fn ingest_normalized_message(
         &self,
@@ -1616,7 +1611,7 @@ impl JarvisAppState {
         media: Option<InputMedia>,
         admission: ingress::Admission,
     ) -> Value {
-        let batch = {
+        let pending = {
             let Some(event_id) = guard.admit(&inbound.room_id, admission) else {
                 return json!({"ok":true,"cancelled":true,"room_id":inbound.room_id,"queued":false});
             };
@@ -1650,14 +1645,14 @@ impl JarvisAppState {
             .get(&SpaceId(inbound.room_id.clone()))
             .is_some_and(|s| s.pending_due_at_ms.is_some());
         drop(guard);
-        let receipt = if let Some(batch) = batch {
-            self.run_batch(batch)
-                .await
-                .remove(&inbound.room_id)
-                .unwrap_or_default()
+        let receipt = if let Some(pending) = pending {
+            pending.wait().await
         } else {
             Receipt::default()
         };
+        let queued_response = settle_advance_ms == 0 || queued || receipt.queued;
+        let timed_out = receipt.timed_out;
+        let cancelled = receipt.cancelled;
         let Receipt {
             reply,
             reply_id,
@@ -1683,7 +1678,9 @@ impl JarvisAppState {
         json!({
             "ok": !delivery_failed,
             "delivery_pending":delivery_pending,
-            "queued":settle_advance_ms==0 || queued,
+            "queued":queued_response,
+            "timed_out":timed_out,
+            "cancelled":cancelled,
             "scheduled":queued,
             "room_id": inbound.room_id,
             "reply": reply,
@@ -1691,7 +1688,7 @@ impl JarvisAppState {
             "reply_id": reply_id,
             "voice_bubbles": voice_bubbles,
             "reaction": reaction,
-            "stayed_silent": reply.is_none() && reaction.is_none() && voice_bubbles.is_empty(),
+            "stayed_silent": !queued_response && !timed_out && !cancelled && !delivery_pending && reply.is_none() && reaction.is_none() && voice_bubbles.is_empty(),
             "mood_label": mood_label,
             "status_note": status_note,
             "atmosphere": atmosphere,
@@ -1725,7 +1722,7 @@ impl JarvisAppState {
         )
         .await;
 
-        let batch = {
+        {
             let mut guard = self.inner.lock().await;
             let mut signals = guard.host_tracker.evaluate_diff(&host, &thresholds);
             signals.extend(url_signals);
@@ -1785,10 +1782,8 @@ impl JarvisAppState {
                     at_ms: sig.occurred_at_ms,
                 });
             }
-            self.prepare_signals(&mut guard, &signals, now_ms)
-        };
-        if let Some(batch) = batch {
-            self.run_batch(batch).await;
+            let eval_now = guard.clock(now_epoch_ms());
+            self.prepare_signals(&mut guard, &signals, eval_now);
         }
 
         // 每 30 分钟（或首次启动时）采集成都新都实时气象并推进 #22 液态生物节律 ODE
@@ -1995,7 +1990,7 @@ impl JarvisAppState {
         dt_hours: f64,
     ) -> Result<Vec<Value>, StatusCode> {
         let now_ms = now_epoch_ms();
-        let (batch, reports) = {
+        let (triggered, pending, mut reports) = {
             let mut guard = self.inner.lock().await;
             let eval_now = guard.clock(now_ms);
 
@@ -2186,6 +2181,7 @@ impl JarvisAppState {
                 );
                 guard.last_initiative_eval = Some(eval.clone());
 
+                let mut planned = false;
                 if eval.should_initiate
                     && dmn_mem_mod.proactive_outreach_bias() > -0.55
                     && let Some(spark_idx) = eval.best_spark_idx
@@ -2260,22 +2256,36 @@ impl JarvisAppState {
                         reason: eval.rationale.clone(),
                     });
                     to_trigger = true;
+                    planned = true;
                 }
 
                 reports.push(json!({
                     "room_id": rid,
-                    "triggered": eval.should_initiate,
+                    "triggered": planned,
                     "evaluation": eval,
                 }));
             }
-            let batch = to_trigger.then(|| self.prepare_batch(&mut guard, eval_now));
-            (batch, reports)
+            if to_trigger {
+                self.persist_for_api(&guard, now_epoch_ms())?;
+            }
+            // 显式检查与同步发消息走同一派工入口。周期扫描只唤醒调度器。
+            let pending = target_room
+                .filter(|_| to_trigger)
+                .map(|rid| self.prepare_now(&mut guard, &SpaceId(rid.to_owned()), eval_now));
+            (to_trigger, pending, reports)
         };
-
-        if let Some(batch) = batch {
-            self.run_batch(batch).await;
-            let guard = self.inner.lock().await;
-            self.persist_for_api(&guard, now_epoch_ms())?;
+        if let Some(pending) = pending {
+            let receipt = pending.wait().await;
+            if receipt.delivery_failed {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            if let Some(first) = reports.first_mut() {
+                first["queued"] = json!(receipt.queued);
+                first["timed_out"] = json!(receipt.timed_out);
+                first["cancelled"] = json!(receipt.cancelled);
+            }
+        } else if triggered {
+            self.ready.notify_one();
         }
 
         Ok(reports)
@@ -2752,126 +2762,29 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
         state.llm_cfg.is_live_enabled(),
     );
 
-    let bg_state = state.clone();
-    let poll_secs = cfg.poll_interval_secs.max(3);
-    let bg_handle = tokio::spawn(async move {
-        bg_state.poll_world_once().await;
-        let mut loop_tick = tokio::time::interval(Duration::from_millis(400));
-        let mut sensor_tick = tokio::time::interval(Duration::from_secs(poll_secs));
-        let mut reminder_tick = tokio::time::interval(Duration::from_secs(2));
-        let mut snap_tick = tokio::time::interval(Duration::from_secs(60));
-        let mut sleep_tick = tokio::time::interval(Duration::from_secs(900));
-        let mut initiative_tick = tokio::time::interval(Duration::from_secs(1_080));
-        loop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        sensor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        reminder_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        snap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        sleep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        initiative_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // 跳过启动瞬间立刻触发的首次 sleep_tick 与 initiative_tick
-        sleep_tick.tick().await;
-        initiative_tick.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = loop_tick.tick() => {
-                    // 真实挂钟连续环驱动：自动结算异步入队的攒窗消息与 WaitMore 到期房间，彻底摆脱一问一答
-                    let batch = {
-                        let mut guard = bg_state.inner.lock().await;
-                        let eval_now = guard.clock(now_epoch_ms());
-                        // 先清理已失效或已触及未回退避的 `IdleOpenGoal`，彻底杜绝 30 分钟无限空转白烧 LLM Token
-                        for st in guard.agent.spaces.values_mut() {
-                            if st.pending_due_at_ms.is_some_and(|due| due <= eval_now)
-                                && matches!(st.pending_trigger, Some(TriggerReason::IdleOpenGoal))
-                                && st.unread_lines().is_empty()
-                                && (st.unanswered_outreach_streak >= 1 || st.open_goal.is_none())
-                            {
-                                st.pending_due_at_ms = None;
-                                st.pending_trigger = None;
-                                st.open_goal = None;
-                            }
-                        }
-                        guard.agent.spaces.values()
-                            .any(|st| st.pending_due_at_ms.is_some_and(|due| due <= eval_now))
-                            .then(|| bg_state.prepare_batch(&mut guard, eval_now))
-                    };
-                    if let Some(batch) = batch {
-                        bg_state.run_batch(batch).await;
-                    }
-                }
-                _ = sensor_tick.tick() => {
-                    bg_state.poll_world_once().await;
-                }
-                _ = reminder_tick.tick() => {
-                    let wall_now_ms = now_epoch_ms();
-                    let batch = {
-                        let mut guard = bg_state.inner.lock().await;
-                        let eval_now = guard.clock(wall_now_ms);
-                        let due=bg_state.enqueue_due(&mut guard,wall_now_ms);
-                        bg_state.prepare_signals(&mut guard, &due, eval_now)
-                    };
-                    if let Some(batch) = batch {
-                        bg_state.run_batch(batch).await;
-                    }
-                }
-                _ = snap_tick.tick() => {
-                    let guard = bg_state.inner.lock().await;
-                    if bg_state.persist_snapshot_and_reminders(&guard, now_epoch_ms()).is_err() {
-                        continue;
-                    }
-                }
-                _ = sleep_tick.tick() => {
-                    let now_ms = now_epoch_ms();
-                    let report = {
-                        let mut guard = bg_state.inner.lock().await;
-                        let idle_ms = now_ms.saturating_sub(guard.last_owner_active_ms);
-                        if idle_ms >= 300_000 {
-                            let rep = guard.sleep(now_ms);
-                            bg_state.persist_snapshot_and_reminders(&guard, now_ms).ok().map(|()| rep)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(rep) = report {
-                        bg_state.emit_sse(&SseEventPayload {
-                            kind: "sleep".into(),
-                            room_id: CONSOLE_SPACE_ID.into(),
-                            sender_name: "睡眠巩固".into(),
-                            layer: "SleepConsolidation".into(),
-                            signal_kind: format!("cycle-{}", rep.cycle_index),
-                            text: rep.summary,
-                            at_ms: now_ms,
-                        });
-                    }
-                }
-                _ = initiative_tick.tick() => {
-                    // #20 DMN 默想自发社交心跳（每 18 分钟低频醒一次，绝大多数时刻空槽胜出 0 Token；
-                    // 仅当真实记忆/动态火花胜出且通过 Layer 0 + Hawkes 泊松 + JEPA 反事实预演才自然开口）
-                    let _ = bg_state
-                        .run_spontaneous_initiative(None, false, None, 0.30)
-                        .await;
-                }
-            }
-        }
-    });
+    let bg_handle = state.start_background(cfg.poll_interval_secs.max(3));
 
     let shutdown_state = state.clone();
-    axum::serve(listener, router)
+    let served = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            eprintln!("[yunxi-jarvis] 收到退出信号，主动关闭 SSE 长连接并落盘连续态快照与提醒...");
-            let _ = shutdown_state.shutdown_tx.send(true);
+            let mut stop = shutdown_state.shutdown_tx.subscribe();
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {
+                    eprintln!("[yunxi-jarvis] 收到退出信号，关闭 SSE 并保存快照与提醒");
+                    shutdown_state.shutdown_tx.send_replace(true);
+                }
+                _ = stop.wait_for(|x| *x) => {}
+            }
         })
-        .await?;
+        .await;
 
-    bg_handle.abort();
-    if let Err(e) = bg_handle.await
-        && !e.is_cancelled()
-    {
-        return Err(e.into());
-    }
+    state.shutdown_tx.send_replace(true);
+    let background = bg_handle.await;
+    state.wait_for_workers().await;
     let guard = state.inner.lock().await;
     state.persist_snapshot_and_reminders(&guard, now_epoch_ms())?;
+    background??;
+    served?;
     Ok(())
 }
 
@@ -2928,6 +2841,7 @@ async fn api_status(
     let mut status = json!({
         "mode": "jarvis-headless-no-qq",
         "model_http":state.usage.summary(),
+        "runtime_load":state.runtime_load(&guard,now_ms),
         "read_only_audit":{"sampled":guard.agent.metrics.rule4_audit_samples,
             "reviewed":guard.agent.audit_stats.total_samples,"agreement":guard.agent.audit_stats.agreement_rate(),
             "per_hour":audit::LIMIT,"scope":"process","max_parallel":1},
@@ -3218,6 +3132,9 @@ async fn api_room_initiative_check(
         "ok": true,
         "room_id": room_id,
         "triggered": first.get("triggered").and_then(Value::as_bool).unwrap_or(false),
+        "queued": first["queued"] == true,
+        "timed_out": first["timed_out"] == true,
+        "cancelled": first["cancelled"] == true,
         "evaluation": first.get("evaluation").cloned().unwrap_or(Value::Null),
     })))
 }
@@ -5150,7 +5067,7 @@ async fn api_chat(
         Err(result) => return Ok(Json(result)),
     };
     let now_ms = now_epoch_ms();
-    let batch = {
+    let pending = {
         let mut guard = state.inner.lock().await;
         let Some(event_id) = guard.admit(CONSOLE_SPACE_ID, admission) else {
             return Ok(Json(json!({"ok":true,"cancelled":true,"queued":false})));
@@ -5194,15 +5111,14 @@ async fn api_chat(
         });
         state.prepare_now(&mut guard, &SpaceId(CONSOLE_SPACE_ID.into()), now_ms)
     };
-    let receipt = state
-        .run_batch(batch)
-        .await
-        .remove(CONSOLE_SPACE_ID)
-        .unwrap_or_default();
+    let receipt = pending.wait().await;
     let guard = state.inner.lock().await;
     state.persist_for_api(&guard, now_epoch_ms())?;
     Ok(Json(json!({
-        "ok": true,
+        "ok": !receipt.delivery_failed,
+        "queued": receipt.queued,
+        "timed_out": receipt.timed_out,
+        "cancelled": receipt.cancelled,
         "reply": receipt.reply,
         "reply_id":receipt.reply_id,
         "traces": receipt.traces,

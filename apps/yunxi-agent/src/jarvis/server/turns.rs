@@ -10,6 +10,7 @@ pub(super) struct TurnFence {
     seq: u64,
     version: u64,
     generation: u64,
+    through_seq: u64,
     kind: SpaceKind,
     actor: Option<(PrincipalId, PrincipalRole)>,
     direct: bool,
@@ -22,6 +23,7 @@ impl TurnFence {
             seq,
             version: prep.started_event_version,
             generation: prep.generation,
+            through_seq: prep.through_seq,
             kind: prep.space.kind,
             actor: prep.last_actor.as_ref().map(|a| (a.id.clone(), a.role)),
             direct: prep.trigger.is_direct_reflex(),
@@ -39,6 +41,18 @@ impl TurnFence {
                     && st.last_actor.as_ref().map(|a| (&a.id, a.role))
                         == self.actor.as_ref().map(|(id, role)| (id, *role))
             })
+    }
+
+    /// 已经交给有副作用的工具，或已经超时的输入，不能随下一句重新合成一条指令。
+    /// 显式取消/擦除由调用方先检查。保留本轮开始后新到的未读行。
+    pub(super) fn consume_input(&self, guard: &mut JarvisInner) {
+        if guard.agent.generation == self.generation
+            && let Some(st) = guard.agent.spaces.get_mut(&self.space)
+            && st.event_version >= self.version
+            && st.next_seq > self.through_seq
+        {
+            st.seen_watermark = st.seen_watermark.max(self.through_seq);
+        }
     }
 
     pub(super) fn is_direct_message(&self) -> bool {
@@ -89,6 +103,9 @@ pub(super) struct Turn {
 
 #[derive(Default)]
 pub(super) struct Receipt {
+    pub queued: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
     pub pending: outbox::Pending,
     pub delivery_pending: bool,
     pub pace_ms: Option<u64>,
@@ -107,13 +124,20 @@ pub(super) struct Receipt {
     pub traces: usize,
 }
 
-pub(super) type Receipts = BTreeMap<String, Receipt>;
+impl Receipt {
+    pub(super) fn failed() -> Self {
+        Self {
+            delivery_failed: true,
+            ..Self::default()
+        }
+    }
+}
 
+#[cfg(test)]
+#[derive(Default)]
 pub(super) struct Batch {
-    pub now_ms: i64,
     pub turns: Vec<Turn>,
-    pub receipts: Receipts,
-    pub world_brief: String,
+    pub receipts: BTreeMap<String, Receipt>,
 }
 
 impl JarvisInner {
@@ -265,6 +289,7 @@ impl JarvisInner {
 
     pub(super) fn cancel_turn(&mut self, rid: &str) -> u64 {
         self.invalidate_ingress(rid);
+        self.work.cancel(rid);
         let next = self.advance_cancel(rid);
         let space = SpaceId(rid.to_owned());
         if let Some(st) = self.agent.spaces.get_mut(&space) {
@@ -344,9 +369,9 @@ impl JarvisAppState {
         guard: &mut JarvisInner,
         signals: &[WorldSignal],
         now_ms: i64,
-    ) -> Option<Batch> {
+    ) {
         if signals.is_empty() {
-            return None;
+            return;
         }
         let space_id = guard.console_space.id.clone();
         let summary = signals
@@ -364,93 +389,108 @@ impl JarvisAppState {
                 .outbox
                 .accept_reviews(&mut guard.reminders, now_epoch_ms());
             if self.persist_cancel_for_api(guard, now_ms).is_err() {
-                return None;
+                return;
             }
         }
-        Some(self.prepare_now(guard, &SpaceId(CONSOLE_SPACE_ID.into()), now_ms))
+        let room = SpaceId(CONSOLE_SPACE_ID.into());
+        guard.close_debounce(&room, now_ms);
+        self.ready.notify_one();
     }
 
-    pub(super) fn prepare_now(&self, g: &mut JarvisInner, scope: &SpaceId, now: i64) -> Batch {
-        g.close_debounce(scope, now);
-        self.prepare_batch(g, now)
-    }
-
-    /// 同步入口在入队的锁内取走本轮结果，不能让后台 tick 抢先认领该次输入。
-    pub(super) fn prepare_batch(&self, guard: &mut JarvisInner, now_ms: i64) -> Batch {
-        let outcomes = guard
-            .agent
-            .prepare_due_turns(now_ms, &InMemoryCognitiveExecutor::default());
-        let mut batch = Batch {
-            now_ms,
-            turns: Vec::new(),
-            receipts: BTreeMap::new(),
-            world_brief: format_world_brief(guard),
-        };
-        for (space, outcome) in outcomes {
-            if matches!(
-                outcome,
-                DueOutcome::Layer1Executed(_) | DueOutcome::Glance { waiting: false, .. }
-            ) {
-                guard.complete_rhythm(&space);
+    /// 只从已获执行位的房间取输入。排队时不移动触发器、附件或预算。
+    pub(super) fn prepare_turn(
+        &self,
+        guard: &mut JarvisInner,
+        space: &SpaceId,
+        now_ms: i64,
+        receipt: &mut Receipt,
+    ) -> Option<Turn> {
+        let outcome =
+            guard
+                .agent
+                .prepare_due_space(space, now_ms, &InMemoryCognitiveExecutor::default())?;
+        let mut turn = None;
+        if matches!(
+            outcome,
+            DueOutcome::Layer1Executed(_) | DueOutcome::Glance { waiting: false, .. }
+        ) {
+            guard.complete_rhythm(space);
+        }
+        match outcome {
+            DueOutcome::None => {
+                // 预算用尽会结案，最小思考间隔则只是顺延。只保留仍在排队的附件。
+                if guard
+                    .agent
+                    .spaces
+                    .get(space)
+                    .is_none_or(|st| st.pending_due_at_ms.is_none())
+                {
+                    guard.clear_pending_media(&space.0);
+                }
             }
-            match outcome {
-                DueOutcome::None => {
-                    // 预算用尽会结案，最小思考间隔则只是顺延。只保留仍在排队的附件。
-                    if guard
-                        .agent
-                        .spaces
-                        .get(&space)
-                        .is_none_or(|st| st.pending_due_at_ms.is_none())
-                    {
-                        guard.clear_pending_media(&space.0);
+            DueOutcome::Layer1Executed(e) => {
+                let rid = &space.0;
+                guard.clear_pending_media(rid);
+                self.publish_entry(guard, receipt, &e);
+            }
+            DueOutcome::Escalate(prep) => turn = Some(guard.take_turn(*prep)),
+            DueOutcome::Glance {
+                text,
+                waiting,
+                rationale,
+            } => {
+                let rid = &space.0;
+                if !waiting {
+                    guard.clear_pending_media(rid);
+                }
+                let entry = BrainDecisionEntry {
+                    at_ms: now_ms,
+                    room_id: rid.clone(),
+                    trigger_summary: text.chars().take(32).collect(),
+                    decision: if waiting {
+                        "先等几秒（碎句未完）"
+                    } else {
+                        "安静闭嘴（0 token）"
                     }
-                }
-                DueOutcome::Layer1Executed(e) => {
-                    let rid = space.0;
-                    guard.clear_pending_media(&rid);
-                    self.publish_entry(guard, batch.receipts.entry(rid).or_default(), &e);
-                }
-                DueOutcome::Escalate(prep) => batch.turns.push(guard.take_turn(*prep)),
-                DueOutcome::Glance {
-                    text,
-                    waiting,
-                    rationale,
-                } => {
-                    let rid = space.0;
-                    if !waiting {
-                        guard.clear_pending_media(&rid);
-                    }
-                    let entry = BrainDecisionEntry {
-                        at_ms: now_ms,
-                        room_id: rid.clone(),
-                        trigger_summary: text.chars().take(32).collect(),
-                        decision: if waiting {
-                            "先等几秒（碎句未完）"
-                        } else {
-                            "安静闭嘴（0 token）"
-                        }
-                        .into(),
-                        layer: "Layer1Habit".into(),
-                        speak_net_gain: None,
-                        crowd_summary: guard.room_atmosphere(&rid, now_ms).focus_thread_summary,
-                        reason: rationale,
-                    };
-                    self.emit_sse(&SseEventPayload {
-                        kind: "brain".into(),
-                        room_id: rid.clone(),
-                        sender_name: "芸汐脑内".into(),
-                        layer: entry.layer.clone(),
-                        signal_kind: entry.decision.clone(),
-                        text: format!("{}（{}）", entry.reason, entry.crowd_summary),
-                        at_ms: now_ms,
-                    });
-                    guard.record_decision(batch.receipts.entry(rid).or_default(), entry);
-                }
+                    .into(),
+                    layer: "Layer1Habit".into(),
+                    speak_net_gain: None,
+                    crowd_summary: guard.room_atmosphere(rid, now_ms).focus_thread_summary,
+                    reason: rationale,
+                };
+                self.emit_sse(&SseEventPayload {
+                    kind: "brain".into(),
+                    room_id: rid.clone(),
+                    sender_name: "芸汐脑内".into(),
+                    layer: entry.layer.clone(),
+                    signal_kind: entry.decision.clone(),
+                    text: format!("{}（{}）", entry.reason, entry.crowd_summary),
+                    at_ms: now_ms,
+                });
+                guard.record_decision(receipt, entry);
             }
         }
         // 业务提交和事件发布已经结束。复评不等待网络，也不持有业务锁调用模型。
         for sample in guard.agent.take_audits() {
             self.submit_audit(guard, sample);
+        }
+        turn
+    }
+
+    /// 低层用例在持锁状态下检查尚未发给推理器的输入。
+    #[cfg(test)]
+    pub(super) fn prepare_batch(&self, g: &mut JarvisInner, now: i64) -> Batch {
+        let mut batch = Batch::default();
+        for id in g.agent.spaces.keys().cloned().collect::<Vec<_>>() {
+            if g.agent.spaces[&id]
+                .pending_due_at_ms
+                .is_some_and(|due| due <= now)
+            {
+                let receipt = batch.receipts.entry(id.0.clone()).or_default();
+                if let Some(turn) = self.prepare_turn(g, &id, now, receipt) {
+                    batch.turns.push(turn);
+                }
+            }
         }
         batch
     }
