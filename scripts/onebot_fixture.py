@@ -35,6 +35,7 @@ class OneBot(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.token = token
         self.sent = []
+        self.hold_replies = {}
         self.online = False
         self.pending = None
         self.connected = threading.Event()
@@ -88,8 +89,24 @@ class Handler(BaseHTTPRequestHandler):
             self.server.connected.set()
             self.server.stopping.wait(timeout=150)
         else:
+            # 单独扣住指定收件人的回执。其它帧和平台探活仍在同一连接处理。
+            write_lock = threading.Lock()
+
+            def respond(reply, release=None):
+                if release and not release.wait(20):
+                    return
+                with write_lock:
+                    if not self.server.stopping.is_set():
+                        send_json(self.wfile, reply)
+
             try:
                 while request := read_json(self.rfile):
-                    send_json(self.wfile, self.server.reply(request))
+                    reply = self.server.reply(request)
+                    uid = request.get("params", {}).get("user_id")
+                    hold = self.server.hold_replies.get(uid)
+                    if hold and request["action"] == "send_private_msg" and not hold.is_set():
+                        threading.Thread(target=respond, args=(reply, hold), daemon=True).start()
+                    else:
+                        respond(reply)
             except ConnectionError:
                 return

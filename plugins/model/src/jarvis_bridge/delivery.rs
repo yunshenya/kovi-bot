@@ -115,7 +115,7 @@ fn resolve(action: &Delivery, response: Option<ApiReturn>) -> DeliveryReport {
 }
 
 async fn send_once(
-    permit: mpsc::Permit<'_, ApiAndOneshot>,
+    permit: mpsc::OwnedPermit<ApiAndOneshot>,
     owner: Option<i64>,
     a: &Delivery,
     timeout: Duration,
@@ -164,14 +164,18 @@ async fn submit_report(cfg: &BridgeConfig, r: &DeliveryReport) -> Result<(), Str
     ))
 }
 
+// 先在本地预留 OneBot 队列，再向持久发件箱领取。每份授权只进一个任务。
+const MAX_IN_FLIGHT: usize = 4;
+
 async fn drain(
     cfg: &BridgeConfig,
     api: &mpsc::Sender<ApiAndOneshot>,
     health: &Health,
     owner: Option<i64>,
+    flights: &mut tokio::task::JoinSet<Result<(), String>>,
 ) -> Result<(), String> {
-    for _ in 0..16 {
-        let permit = tokio::time::timeout(ONEBOT_HELPER_TIMEOUT, api.reserve())
+    while flights.len() < MAX_IN_FLIGHT {
+        let permit = tokio::time::timeout(ONEBOT_HELPER_TIMEOUT, api.clone().reserve_owned())
             .await
             .map_err(|_| "发送队列繁忙")?
             .map_err(|_| "发送队列已关闭")?;
@@ -195,14 +199,31 @@ async fn drain(
         if !action.account.is_empty() && action.account != account {
             return Err("动作账号不匹配".into());
         }
-        let report = send_once(permit, owner, &action, Duration::from_secs(15)).await;
-        submit_report(cfg, &report).await?;
-        if report.status != Status::Confirmed {
-            warn!(
-                "[jarvis-bridge] 动作 {} 结果 {:?} {}",
-                action.id, report.status, report.detail
-            );
-        }
+        let cfg = cfg.clone();
+        let health = health.clone();
+        flights.spawn(async move {
+            // 领取的 HTTP 往返中可能已经掉线或切换账号，旧授权不能交给另一账号。
+            let report = if health.ready() && health.account() == Some(id) {
+                send_once(permit, owner, &action, Duration::from_secs(15)).await
+            } else {
+                drop(permit);
+                DeliveryReport {
+                    id: action.id,
+                    attempt: action.attempt,
+                    status: Status::Failed,
+                    platform_message_id: None,
+                    detail: "领取后账号或连接已变化，未发送".into(),
+                }
+            };
+            submit_report(&cfg, &report).await?;
+            if report.status != Status::Confirmed {
+                warn!(
+                    "[jarvis-bridge] 动作 {} 结果 {:?} {}",
+                    report.id, report.status, report.detail
+                );
+            }
+            Ok(())
+        });
     }
     Ok(())
 }
@@ -363,12 +384,20 @@ pub(crate) fn spawn_dispatcher(bot: Option<Arc<RuntimeBot>>, health: Health) {
         }
     });
     tokio::spawn(async move {
+        let mut flights = tokio::task::JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _=tick.tick()=>{},
-                item=wake.recv()=>if item.is_none(){return;},
+                item=wake.recv()=>if item.is_none(){break;},
+                completed=flights.join_next(), if !flights.is_empty()=> {
+                    match completed {
+                        Some(Ok(Err(e)))=>warn!("[jarvis-bridge] 回执未完成 {e}"),
+                        Some(Err(e))=>warn!("[jarvis-bridge] 投递任务异常，等待对账 {e}"),
+                        _=>{}
+                    }
+                }
             }
             if !health.ready() {
                 continue;
@@ -376,8 +405,22 @@ pub(crate) fn spawn_dispatcher(bot: Option<Arc<RuntimeBot>>, health: Health) {
             let Some(cfg) = resolve_config() else {
                 continue;
             };
-            if let Err(e) = drain(&cfg, &bot.api_tx, &health, bot.get_main_admin().ok()).await {
+            if let Err(e) = drain(
+                &cfg,
+                &bot.api_tx,
+                &health,
+                bot.get_main_admin().ok(),
+                &mut flights,
+            )
+            .await
+            {
                 warn!("[jarvis-bridge] 发件箱同步失败 {e}");
+            }
+        }
+        // 唤醒源退出时也要收齐已授权任务的回执。
+        while let Some(result) = flights.join_next().await {
+            if !matches!(result, Ok(Ok(()))) {
+                warn!("[jarvis-bridge] 收尾时投递未完成，需对账 {result:?}");
             }
         }
     });
@@ -496,7 +539,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         for dropped in [true, false] {
             let a = action();
-            let permit = tx.reserve().await.unwrap();
+            let permit = tx.clone().reserve_owned().await.unwrap();
             let submit = send_once(permit, None, &a, Duration::from_millis(25));
             let observe = async {
                 let (req, reply) = rx.recv().await.unwrap();

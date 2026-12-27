@@ -231,7 +231,7 @@ class Bridge(unittest.TestCase):
         self.assertNotIn("qq:private:494", rooms)
         self.assertIn("qq:private:495", rooms, "neighbor missing after restart")
 
-    def test_real_bridge_offline_receipt_conflict_and_dedup(self):
+    def platform(self):
         from onebot_fixture import OneBot
         server = OneBot(TOKEN)
         self.addCleanup(server.server_close)
@@ -245,6 +245,43 @@ class Bridge(unittest.TestCase):
             '[model]\nenable_on_startup = true\naccess_control = true\nlist_mode = "BlackList"\n'
             '[model.access_list]\nfriends = []\ngroups = []\n')
 
+        return server
+
+    def test_slow_onebot_receipt_occupies_one_of_four_slots(self):
+        server = self.platform()
+        for uid in range(510, 514):
+            event = threading.Event()
+            server.hold_replies[uid] = event
+            self.addCleanup(event.set)
+        self.boot_brain()
+        for uid in range(510, 516):
+            status = self.api("adapters/onebot/webhook",
+                              dict(message_type="private", user_id=uid, self_id=905, is_owner=True,
+                                   message_id=-uid, plain=f"请告诉我小橘{uid}叫什么名字？", settle=True))
+            self.assertTrue(status.get("delivery_pending"), status)
+        server.online = True
+        self.start("kovi-bot")
+        self.expect(lambda: read(self.health, "/healthz")[0] == 200, "bridge not ready")
+        self.expect(lambda: len(server.sent) >= 4, "a slow receipt blocked other rooms", 7)
+
+        def rows():
+            return {r["room_id"]: r["status"] for r in self.api("outbox")["items"]}
+
+        # 正常满载期间再跨一次真实的轮询周期。即使没有 SSE，也不能超领。
+        time.sleep(2.2)
+        self.assertEqual(len(server.sent), 4, "over-claimed while all slots were busy")
+        self.assertCountEqual(rows().values(), ["submitted"] * 4 + ["planned"] * 2)
+        server.hold_replies[513].set()
+        self.expect(lambda: len(server.sent) == 6 and list(rows().values()).count("confirmed") == 3,
+                    "available slot did not drain independent rooms", 5)
+        self.assertEqual(rows()["qq:private:510"], "submitted")
+        for event in server.hold_replies.values():
+            event.set()
+        self.expect(lambda: list(rows().values()).count("confirmed") == 6, "missing receipts", 7)
+        self.assertCountEqual([p["params"]["user_id"] for p in server.sent], range(510, 516))
+
+    def test_real_bridge_offline_receipt_conflict_and_dedup(self):
+        server = self.platform()
         api = self.api
 
         def status():

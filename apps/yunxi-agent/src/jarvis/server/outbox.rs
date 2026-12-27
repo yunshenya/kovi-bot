@@ -236,6 +236,13 @@ impl Outbox {
         changed
     }
     fn next(&self, req: &Claim, now: i64) -> Option<usize> {
+        // 同房同时最多一个发送授权。等待平台确认或气泡间隔的队头不能被本房后续动作越过。
+        let mut blocked = self
+            .rows
+            .iter()
+            .filter(|r| r.status == Status::Submitted)
+            .map(|r| r.action.room_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
         self.rows.iter().position(|row| {
             let action = &row.action;
             let channel = if action.room_id.starts_with("room:yunshen-app:dm-") {
@@ -247,6 +254,7 @@ impl Outbox {
                 && req.channel == channel
                 && (action.room_id != CONSOLE_SPACE_ID || req.owner_ready)
                 && (action.account.is_empty() || action.account == req.account)
+                && blocked.insert(action.room_id.as_str())
                 && row.parent.as_ref().is_none_or(|id| {
                     self.rows.iter().any(|prev| {
                         &prev.action.id == id
@@ -730,6 +738,53 @@ pub(super) async fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_submitted_action_or_paced_bubble_only_blocks_its_own_room() {
+        let req = Claim {
+            protocol: DELIVERY_PROTOCOL,
+            channel: "qq".into(),
+            account: "905".into(),
+            owner_ready: true,
+        };
+        let mut out = Outbox::default();
+        for (id, room) in [
+            ("a", "qq:private:42"),
+            ("child", "qq:private:42"),
+            ("later", "qq:private:42"),
+            ("b", "qq:private:43"),
+        ] {
+            out.rows.push_back(Row::planned(
+                Delivery {
+                    id: id.into(),
+                    attempt: 0,
+                    room_id: room.into(),
+                    kind: "reply".into(),
+                    text: "ok".into(),
+                    signal_kind: String::new(),
+                    target_message_id: None,
+                    account: "905".into(),
+                },
+                100,
+            ));
+        }
+        out.rows[0].status = Status::Submitted;
+        assert_eq!(out.next(&req, 200), Some(3), "同房授权未结束，不得再领取");
+        out.rows[0].status = Status::Confirmed;
+        out.rows[1].parent = Some("a".into());
+        out.rows[1].pace_ms = 500;
+        assert_eq!(out.next(&req, 599), Some(3), "不能越过等待间隔的前一条");
+        assert_eq!(out.next(&req, 600), Some(1));
+        out.rows[1].status = Status::Unknown;
+        assert_eq!(
+            out.next(&req, 650),
+            Some(2),
+            "不重发未知项，新独立动作仍可执行"
+        );
+        out.rows[2].status = Status::Submitted;
+        out.rows[3].status = Status::Confirmed;
+        assert_eq!(out.next(&req, 700), None);
+    }
+
     #[test]
     fn full_queue_evicts_only_durably_settled_reminders() {
         let mut out = Outbox::default();
