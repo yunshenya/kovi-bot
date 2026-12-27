@@ -198,12 +198,26 @@ jobs:
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::learning::http_attempts_and_executed_tools_are_measurements_not_policy_probabilities -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::delivery::bridge_challenge_needs_current_pair_and_live_subscriber \
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::delivery::bridge_challenge_needs_current_pair_and_live_subscriber -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::scheduling::same_room_coalesces_while_other_rooms_reply_and_client_disconnects \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::scheduling::same_room_coalesces_while_other_rooms_reply_and_client_disconnects -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::scheduling::saturation_keeps_pending_inputs_and_reminders_until_capacity_returns \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::scheduling::saturation_keeps_pending_inputs_and_reminders_until_capacity_returns -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::scheduling::deadline_after_a_tool_preserves_the_claim_and_does_not_restart_the_turn \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::scheduling::deadline_after_a_tool_preserves_the_claim_and_does_not_restart_the_turn -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::delivery::late_receipt_cannot_hide_a_queued_question_or_append_a_second_copy \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::delivery::late_receipt_cannot_hide_a_queued_question_or_append_a_second_copy -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::snapshots::background_write_preserves_newer_journal_and_auxiliary_changes \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::snapshots::background_write_preserves_newer_journal_and_auxiliary_changes -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::training_worker::sleep_rejects_changed_model_samples_consent_and_erasure \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::training_worker::sleep_rejects_changed_model_samples_consent_and_erasure -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis_bridge::delivery::tests::complete_utf8_lines_survive_every_chunk_boundary \
             cargo test -p model --lib --locked jarvis_bridge::delivery::tests::complete_utf8_lines_survive_every_chunk_boundary -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis_bridge::delivery::tests::requires_consistent_platform_evidence \
             cargo test -p model --lib --locked jarvis_bridge::delivery::tests::requires_consistent_platform_evidence -- --exact
           ./scripts/ci-assert-tests-ran.sh health::tests::qq_readiness_needs_fresh_platform_and_returned_sse_probe \
             cargo test -p model --lib --locked health::tests::qq_readiness_needs_fresh_platform_and_returned_sse_probe -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::replay_suite::tests::sustained_reflexes_keep_recent_traces_and_exact_recent_samples \
+            cargo test -p yunxi-runtime --lib --locked continuous::replay_suite::tests::sustained_reflexes_keep_recent_traces_and_exact_recent_samples -- --exact
           ./scripts/ci-assert-tests-ran.sh continuous::habit_net::tests::holdout_never_changes_temperature_weights_or_active_policy \
             cargo test -p yunxi-runtime --lib --locked continuous::habit_net::tests::holdout_never_changes_temperature_weights_or_active_policy -- --exact
           ./scripts/ci-assert-tests-ran.sh continuous::jepa::tests::reject_mixed_domains_bad_shapes_and_host_policy_installation \
