@@ -212,6 +212,8 @@ jobs:
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::training_worker::sleep_rejects_changed_model_samples_consent_and_erasure -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis::server::tests::test_spontaneous_dmn_initiative_context_sync_and_online_feedback \
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::tests::test_spontaneous_dmn_initiative_context_sync_and_online_feedback -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::web_recovery::queued_web_and_voice_survive_restart_without_replaying_duplicates \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::web_recovery::queued_web_and_voice_survive_restart_without_replaying_duplicates -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis_bridge::delivery::tests::complete_utf8_lines_survive_every_chunk_boundary \
             cargo test -p model --lib --locked jarvis_bridge::delivery::tests::complete_utf8_lines_survive_every_chunk_boundary -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis_bridge::delivery::tests::requires_consistent_platform_evidence \

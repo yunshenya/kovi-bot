@@ -591,7 +591,9 @@ async fn recovery_marks_only_lost_images_and_never_keeps_raw_segments() {
         assert_eq!(msg.text, "[图片]");
         let entry = f.state.reserve_input(&msg, origin, "").await.unwrap();
         let guard = f.state.inner.lock().await;
-        f.state.journal_input(&guard, &msg, &entry, true).unwrap();
+        f.state
+            .journal_input(&guard, &msg, &entry, true, None)
+            .unwrap();
         let media = InputMedia::Image(
             MediaAttachment {
                 kind: "image".into(),

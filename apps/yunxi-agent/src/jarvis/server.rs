@@ -3234,7 +3234,7 @@ async fn api_room_message(
     Json(req): Json<RoomMessageRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
-    let mut text = req.text.trim().to_string();
+    let text = req.text.trim().to_string();
     let has_image = req
         .image_base64
         .as_deref()
@@ -3307,6 +3307,56 @@ async fn api_room_message(
     if !guard.accepting(&room_id, &admission) {
         return Ok(Json(json!({"ok":true,"cancelled":true,"queued":false})));
     }
+    let (is_group, member_count, title, mentioned) = {
+        let is_console_dm = room_id == CONSOLE_SPACE_ID;
+        let m_self = req.mentioned_self.unwrap_or_else(|| {
+            is_console_dm
+                || req.is_group == Some(false)
+                || guard.persona.is_direct_address(&text)
+                || has_image
+        });
+        if let Some(m) = guard.rooms.get(&room_id) {
+            (m.is_group, m.member_count, m.title.clone(), m_self)
+        } else if is_console_dm || req.is_group == Some(false) {
+            let t = req
+                .room_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if is_console_dm {
+                    "主人私聊"
+                } else {
+                    room_id.as_str()
+                })
+                .to_string();
+            (false, 2, t, true)
+        } else {
+            let t = req
+                .room_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(room_id.as_str())
+                .to_string();
+            (true, 24, t, m_self)
+        }
+    };
+    let settle_ms = if req.settle.unwrap_or(true) { -1 } else { 0 };
+    let mut inbound = NormalizedInbound {
+        platform_tag,
+        platform_kind: PlatformKind::Workshop,
+        room_id: room_id.clone(),
+        room_title: title,
+        is_group,
+        member_count,
+        sender_id,
+        sender_name: sender_name.clone(),
+        sender_role: role,
+        text,
+        mentioned_self: mentioned,
+        quoted_self: false,
+        mc_danger: None,
+    };
     if let Some((norm, vlm_caption, now_ms)) = normalized {
         let filename = state
             .media_store
@@ -3319,6 +3369,19 @@ async fn api_room_message(
             None => norm.features.visual_summary.clone(),
         };
 
+        let text = std::mem::take(&mut inbound.text);
+        inbound.text = if text.is_empty() {
+            format!("[发送了一张图片：{visual_desc}]")
+        } else {
+            format!("{text}\n[附图视觉信息：{visual_desc}]")
+        };
+        if let Err(code) = state.journal_input(&guard, &inbound, &admission, true, Some(&filename))
+        {
+            if let Err(err) = state.media_store.remove_safe(&filename) {
+                eprintln!("[yunxi-jarvis] 回收未受理的图片失败 {err}");
+            }
+            return Err(code);
+        }
         let att = MediaAttachment {
             kind: "image".into(),
             media_url: Some(media_url.clone()),
@@ -3372,11 +3435,6 @@ async fn api_room_message(
             mm_out
         };
 
-        if text.is_empty() {
-            text = format!("[发送了一张图片：{visual_desc}]");
-        } else {
-            text = format!("{text}\n[附图视觉信息：{visual_desc}]");
-        }
         vision_meta = Some(json!({
             "media_url": media_url,
             "features": norm.features,
@@ -3384,58 +3442,10 @@ async fn api_room_message(
             "vlm_caption": vlm_caption,
             "multimodal_affect": mm_vision_out,
         }));
+    } else {
+        state.journal_input(&guard, &inbound, &admission, false, None)?;
     }
 
-    let (is_group, member_count, title, mentioned) = {
-        let is_console_dm = room_id == CONSOLE_SPACE_ID;
-        let m_self = req.mentioned_self.unwrap_or_else(|| {
-            is_console_dm
-                || req.is_group == Some(false)
-                || guard.persona.is_direct_address(&text)
-                || has_image
-        });
-        if let Some(m) = guard.rooms.get(&room_id) {
-            (m.is_group, m.member_count, m.title.clone(), m_self)
-        } else if is_console_dm || req.is_group == Some(false) {
-            let t = req
-                .room_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if is_console_dm {
-                    "主人私聊"
-                } else {
-                    room_id.as_str()
-                })
-                .to_string();
-            (false, 2, t, true)
-        } else {
-            let t = req
-                .room_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(room_id.as_str())
-                .to_string();
-            (true, 24, t, m_self)
-        }
-    };
-    let settle_ms = if req.settle.unwrap_or(true) { -1 } else { 0 };
-    let inbound = NormalizedInbound {
-        platform_tag,
-        platform_kind: PlatformKind::Workshop,
-        room_id,
-        room_title: title,
-        is_group,
-        member_count,
-        sender_id,
-        sender_name,
-        sender_role: role,
-        text,
-        mentioned_self: mentioned,
-        quoted_self: false,
-        mc_danger: None,
-    };
     let mut out = state
         .ingest_locked(guard, inbound, settle_ms, media, admission)
         .await;
@@ -3628,8 +3638,37 @@ async fn api_multimodal_audio(
     if !guard.accepting(&room_id, &admission) {
         return Ok(Json(json!({"ok":true,"cancelled":true,"queued":false})));
     }
-    let (is_group, member_count, title, mentioned, suggested_tts_rate, mm_audio_affect) = {
-        let m_self = guard.persona.is_direct_address(&transcript);
+    let m_self = guard.persona.is_direct_address(&transcript);
+    let (is_group, member_count, title, mentioned) = {
+        if let Some(m) = guard.rooms.get(&room_id) {
+            (
+                m.is_group,
+                m.member_count,
+                m.title.clone(),
+                m_self || !m.is_group,
+            )
+        } else {
+            (false, 2, room_id.clone(), true)
+        }
+    };
+
+    let inbound = NormalizedInbound {
+        platform_tag,
+        platform_kind: PlatformKind::Workshop,
+        room_id: room_id.clone(),
+        room_title: title,
+        is_group,
+        member_count,
+        sender_id,
+        sender_name: sender_name.clone(),
+        sender_role: role,
+        text: transcript.clone(),
+        mentioned_self: mentioned,
+        quoted_self: false,
+        mc_danger: None,
+    };
+    state.journal_input(&guard, &inbound, &admission, false, None)?;
+    let (suggested_tts_rate, mm_audio_affect) = {
         let sig = audio_to_actor_signal(
             format!("audio:{sender_name}"),
             format!("{sender_name}(语音)"),
@@ -3677,34 +3716,7 @@ async fn api_multimodal_audio(
         let fused_arousal =
             0.5 * guard.neural_suite.critic.affect.arousal + 0.5 * mm_out.fused_arousal;
         let rate = (0.94 + fused_arousal * 0.22).clamp(0.90, 1.20);
-        if let Some(m) = guard.rooms.get(&room_id) {
-            (
-                m.is_group,
-                m.member_count,
-                m.title.clone(),
-                m_self || !m.is_group,
-                rate,
-                mm_out,
-            )
-        } else {
-            (false, 2, room_id.clone(), true, rate, mm_out)
-        }
-    };
-
-    let inbound = NormalizedInbound {
-        platform_tag,
-        platform_kind: PlatformKind::Workshop,
-        room_id,
-        room_title: title,
-        is_group,
-        member_count,
-        sender_id,
-        sender_name,
-        sender_role: role,
-        text: transcript.clone(),
-        mentioned_self: mentioned,
-        quoted_self: false,
-        mc_danger: None,
+        (rate, mm_out)
     };
     let audio_settle_ms = if req.settle == Some(false) { 0 } else { -1 };
     let audio = MediaAttachment {
@@ -4137,20 +4149,14 @@ async fn api_platform_webhook(
     let guard = state.inner.lock().await;
     if guard.accepting(&inbound.room_id, &admission) {
         state
-            .journal_input(&guard, &inbound, &admission, media.is_some())
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::FileTooLarge {
-                    return (StatusCode::PAYLOAD_TOO_LARGE, "入站事件超过恢复上限".into());
-                }
-                state.snapshots.advance();
-                state
-                    .snapshot_write_failed
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("[yunxi-jarvis] 保存入站事件失败 {err}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "入站事件未确认".to_string(),
-                )
+            .journal_input(&guard, &inbound, &admission, media.is_some(), None)
+            .map_err(|code| {
+                let reason = if code == StatusCode::PAYLOAD_TOO_LARGE {
+                    "入站事件超过恢复上限"
+                } else {
+                    "入站事件未确认"
+                };
+                (code, reason.to_string())
             })?;
     }
     let out = state

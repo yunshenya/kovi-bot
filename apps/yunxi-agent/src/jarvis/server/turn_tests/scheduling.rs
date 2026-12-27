@@ -38,7 +38,7 @@ async fn room_state(s: &JarvisAppState, rid: &str) -> Value {
     rooms.iter().find(|r| r["meta"]["id"] == rid).unwrap()["turn_state"].clone()
 }
 
-async fn held(f: &Fixture, uid: u64) -> tokio::task::JoinHandle<Value> {
+pub(super) async fn held(f: &Fixture, uid: u64) -> tokio::task::JoinHandle<Value> {
     f.model.pause.fetch_add(1, Ordering::Relaxed);
     let s = f.state.clone();
     let handle = tokio::spawn(async move {
