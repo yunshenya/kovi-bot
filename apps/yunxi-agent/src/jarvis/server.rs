@@ -2948,6 +2948,7 @@ async fn api_list_rooms(
                 .skip(after.map_or(0, |i| i + 1))
                 .collect();
             json!({"meta":r,"count":total,"atmosphere":guard.room_atmosphere(&r.id,now_ms),
+                "turn_state":guard.room_turn_state(&r.id),
                 "feedback_id":guard.inbox.feedback.get(&r.id).map(|t|&t.id),
                 "messages":slice,"reset":after.is_none()})
         })

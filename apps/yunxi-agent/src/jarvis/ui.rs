@@ -132,6 +132,7 @@ pub const JARVIS_INDEX_HTML: &str = r#"<!doctype html>
       <div>
         <strong id="roomTitle">30人大群大厅（实战读空气）</strong>
         <div class="atmo-line" id="atmoLine">空气检测就绪</div>
+        <div class="atmo-line" id="turnStatus" role="status" aria-live="polite"></div>
       </div>
       <div style="display:flex;gap:6px;">
         <button class="accent" onclick="simulateCrowd()">模拟 30 人高频乱聊</button>
@@ -372,7 +373,10 @@ async function toggleVoiceInput() {
   let finalTranscript = '';
   let audioB64 = null;
   const recordingRoom = currentRoom, recordingId = messageId();
+  const recordingToken = token;
   const sendVoicePayload = async () => {
+    if (token !== recordingToken) return;
+    const version = roomVersion;
     if (!finalTranscript.trim() && !audioB64) return;
     const sender_name = document.getElementById('senderName').value.trim() || '主人';
     const role = document.getElementById('senderRole').value;
@@ -386,6 +390,8 @@ async function toggleVoiceInput() {
     });
     if (res.ok) {
       const out = await res.json();
+      if (recordingToken !== token) return;
+      if (out.queued && version === roomVersion && recordingRoom === currentRoom) showTurnState('queued');
       enqueueSpeech({ room_id: recordingRoom, event_id: out.reply_id, kind: 'reply', text: out.reply, suggested_tts_rate: out.suggested_tts_rate });
     }
     refreshAll();
@@ -497,10 +503,19 @@ function saveToken() {
   connectSse();
   refreshAll();
 }
+function showTurnState(state) {
+  const label = state === 'queued' ? '已排队，稍后在这里显示结果'
+    : state === 'running' ? '正在处理本房间的消息'
+    : state === 'timeout' ? '本轮推理已超时，等待新消息。已提交的动作仍会核对。'
+    : '';
+  const node = document.getElementById('turnStatus');
+  if (node.textContent !== label) node.textContent = label;
+}
 function renderFeed() {
   const feed = document.getElementById('feed');
   feed.innerHTML = '';
   const data = roomsCache[currentRoom];
+  showTurnState(data?.turn_state);
   if (!data) return;
   document.getElementById('roomTitle').textContent = `${data.meta.title} (${data.meta.platform} · ${data.meta.member_count}人)`;
   document.getElementById('atmoLine').textContent = '空气：' + (data.atmosphere?.focus_thread_summary || '安静');
@@ -569,13 +584,26 @@ function renderBrain(items) {
 }
 function connectSse() {
   if (es) es.close();
+  es = null;
   const dot = document.getElementById('sseDot');
   const txt = document.getElementById('sseText');
   if (!token) { dot.className = 'dot err'; txt.textContent = '请填 Token'; return; }
-  es = new EventSource('/api/jarvis/events?token=' + encodeURIComponent(token));
-  es.onopen = () => { dot.className = 'dot ok'; txt.textContent = 'SSE 在线'; };
-  es.onerror = () => { dot.className = 'dot err'; txt.textContent = '重连中'; };
-  es.onmessage = (ev) => {
+  const stream = new EventSource('/api/jarvis/events?token=' + encodeURIComponent(token));
+  es = stream;
+  stream.onopen = () => {
+    if (stream !== es) return;
+    dot.className = 'dot ok';
+    txt.textContent = 'SSE 在线';
+    // 断线期间可能已结算。沿用房间游标追赶，不能重发上一条输入。
+    scheduleRoomRefresh();
+  };
+  stream.onerror = () => {
+    if (stream !== es) return;
+    dot.className = 'dot err';
+    txt.textContent = '重连中';
+  };
+  stream.onmessage = (ev) => {
+    if (stream !== es) return;
     try {
       const p = JSON.parse(ev.data);
       if (p.kind === "bridge_probe") return;
@@ -782,10 +810,14 @@ async function sendRoomMsg(ev) {
   clearPendingImage();
   const sender_name = document.getElementById('senderName').value.trim() || '群友';
   const role = document.getElementById('senderRole').value;
-  await fetch('/api/jarvis/rooms/' + encodeURIComponent(currentRoom) + '/messages', {
+  const room = currentRoom, version = roomVersion;
+  const res = await fetch('/api/jarvis/rooms/' + encodeURIComponent(room) + '/messages', {
     method: 'POST', headers: headers(),
     body: JSON.stringify({ message_id: messageId(), sender_name, role, text, image_base64 })
   });
+  if (res.ok && (await res.json()).queued && room === currentRoom && version === roomVersion) {
+    showTurnState('queued');
+  }
   refreshAll();
 }
 async function simulateCrowd() {

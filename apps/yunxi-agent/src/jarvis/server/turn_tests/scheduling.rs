@@ -18,6 +18,26 @@ async fn load(s: &JarvisAppState) -> Value {
         .take()
 }
 
+async fn room_state(s: &JarvisAppState, rid: &str) -> Value {
+    let q = TokenQuery {
+        token: None,
+        room_id: Some(rid.into()),
+        after: None,
+    };
+    let body = api_list_rooms(State(s.clone()), headers(), Query(q))
+        .await
+        .unwrap()
+        .0;
+    let rooms = body["rooms"].as_array().unwrap();
+    assert!(
+        rooms
+            .iter()
+            .filter(|r| r["meta"]["id"] != rid)
+            .all(|r| r.get("turn_state").is_none())
+    );
+    rooms.iter().find(|r| r["meta"]["id"] == rid).unwrap()["turn_state"].clone()
+}
+
 async fn held(f: &Fixture, uid: u64) -> tokio::task::JoinHandle<Value> {
     f.model.pause.fetch_add(1, Ordering::Relaxed);
     let s = f.state.clone();
@@ -52,6 +72,7 @@ async fn same_room_coalesces_while_other_rooms_reply_and_client_disconnects() {
     let f = Fixture::new().await;
     let s = &f.state;
     let slow = held(&f, 411).await;
+    assert_eq!(room_state(s, "qq:private:411").await, "running");
     let mut rx = s.sse_tx.subscribe();
     // 客户端断开不能先释放工单，更不能创建第二个同房 worker。
     slow.abort();
@@ -73,6 +94,8 @@ async fn same_room_coalesces_while_other_rooms_reply_and_client_disconnects() {
     let stats = load(s).await;
     assert_eq!(stats["peak_active"], 2);
     assert_eq!(stats["pending_rooms"], 1);
+    assert_eq!(room_state(s, "qq:private:411").await, "queued");
+    assert_eq!(room_state(s, "qq:private:412").await, "idle");
     assert_eq!(stats["deferred_sync"], 2);
     assert_eq!(stats["first_reply"]["count"], 1);
     assert!(stats["lock_wait"]["count"].as_u64().unwrap() > 1);
@@ -81,6 +104,9 @@ async fn same_room_coalesces_while_other_rooms_reply_and_client_disconnects() {
     let pump = tokio::spawn(async move { bg.pump().await });
     f.model.release.notify_one();
     event(&mut rx, "qq:private:411", "delivery_ready").await;
+    let done = event(&mut rx, "qq:private:411", "turn_settled").await;
+    assert_eq!(done["signal_kind"], "refresh");
+    assert_eq!(room_state(s, "qq:private:411").await, "idle");
     delivery::acknowledge(s, headers(), "qq").await;
     assert_eq!(
         event(&mut rx, "qq:private:411", "reply").await["text"],
@@ -210,6 +236,7 @@ async fn deadline_after_a_tool_preserves_the_claim_and_does_not_restart_the_turn
     assert_eq!(reply["brain_decision"]["layer"], "Scheduler");
     let stop = event(&mut rx, "qq:private:441", "typing_stop").await;
     assert_eq!(stop["signal_kind"], "timeout");
+    assert_eq!(room_state(s, "qq:private:441").await, "timeout");
     f.model.release.notify_one();
     s.dispatch_due().await;
     let stats = load(s).await;

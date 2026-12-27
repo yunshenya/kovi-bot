@@ -85,7 +85,55 @@ impl Settlement {
     }
 }
 
+impl JarvisInner {
+    /// 事件流只提示刷新。以同一把锁下的当前工单和未读行判定，旧轮结束不能清空下一轮的排队提示。
+    pub(super) fn room_turn_state(&self, room: &str) -> &'static str {
+        let id = SpaceId(room.into());
+        if self.agent.spaces.get(&id).is_some_and(|st| {
+            st.pending_due_at_ms.is_some()
+                && st
+                    .recent_lines
+                    .iter()
+                    .any(|line| !line.is_self && line.seq > st.seen_watermark)
+        }) {
+            return "queued";
+        }
+        if self.work.active.get(&id).is_some_and(|tx| !tx.is_closed()) {
+            return "running";
+        }
+        if self
+            .brain_log
+            .iter()
+            .rev()
+            .find(|item| item.room_id == room)
+            .is_some_and(|item| {
+                item.layer == "Scheduler"
+                    && self
+                        .room_messages
+                        .get(room)
+                        .and_then(|messages| messages.back())
+                        .is_none_or(|m| m.at_ms <= item.at_ms)
+            })
+        {
+            return "timeout";
+        }
+        "idle"
+    }
+}
+
 impl JarvisAppState {
+    fn emit_settled(&self, room: &SpaceId) {
+        self.emit_sse(&SseEventPayload {
+            kind: "turn_settled".into(),
+            room_id: room.0.clone(),
+            sender_name: "芸汐".into(),
+            layer: "Scheduler".into(),
+            signal_kind: "refresh".into(),
+            text: String::new(),
+            at_ms: now_epoch_ms(),
+        });
+    }
+
     pub(super) fn runtime_load(&self, g: &JarvisInner, now: i64) -> Value {
         let work = &g.work;
         let pending = g
@@ -144,6 +192,9 @@ impl JarvisAppState {
                 .spaces
                 .get(id)
                 .is_some_and(|s| s.pending_due_at_ms.is_some());
+            if !receipt.queued {
+                self.emit_settled(id);
+            }
             return Settlement::Ready(receipt);
         };
 
@@ -190,6 +241,12 @@ impl JarvisAppState {
             && self.lock_turn(&fence).await.is_none()
         {
             receipt.cancelled = true;
+        }
+        // 通知发出时，订阅者已经可以读到当前状态。取消和擦除由发起方通知。
+        let notify = !receipt.cancelled && !*slot.cancel.borrow();
+        drop(slot);
+        if notify {
+            self.emit_settled(&fence.space);
         }
         receipt
     }

@@ -71,6 +71,89 @@ emit('A','r4','stale audio');
 run("changeRoom('B')");
 await new Promise(setImmediate);
 assert.deepEqual(spoken,['A one','A two','audio'],'room switch stops outstanding speech');
+// 对接发消息、SSE 和房间游标。结算只刷新状态，同一事件不成为第二次发送或播报。
+const label=()=>document.getElementById('turnStatus').textContent;
+const state=(id,value)=>{
+  const snapshot=rooms(id);
+  snapshot.rooms[0].turn_state=value;
+  return snapshot;
+};
+const refreshEvent=async(value)=>{
+  const timer=timers.get(run('refreshTimer'));
+  assert.ok(timer,'SSE schedules a refresh');
+  const done=timer.fn();
+  assert.equal(pending.length,1);
+  pending.shift()(state('B',value));
+  await done;
+};
+const originalFetch=here.fetch;
+let submissions=0;
+here.fetch=async(url,opts)=>{
+  if(url.endsWith('/messages')){
+    assert.equal(url,'/api/jarvis/rooms/B/messages');
+    assert.ok(JSON.parse(opts.body).message_id);
+    submissions++;
+    return response({queued:true});
+  }
+  return originalFetch(url,opts);
+};
+document.getElementById('chatInput').value='再说一件事';
+await run('sendRoomMsg({preventDefault(){}})');
+assert.match(label(),/已排队/,'HTTP reports the queue immediately');
+pending.shift()(state('B','queued'));
+await new Promise(setImmediate);
+const settled=()=>run('es').onmessage({data:JSON.stringify({room_id:'B',kind:'turn_settled',event_id:'done'})});
+settled();
+await refreshEvent('queued');
+assert.match(label(),/已排队/,'older completion cannot clear the next input');
+settled();
+await refreshEvent('running');
+assert.match(label(),/正在处理/);
+const previousStream=run('es');
+run('connectSse()');
+previousStream.onmessage({data:JSON.stringify({room_id:'B',kind:'reply',event_id:'old',text:'旧连接'})});
+await run('playback');
+assert.equal(run('refreshTimer'),null,'ignore closed stream');
+run('es.onopen()');
+await refreshEvent('timeout');
+assert.match(label(),/超时/,'reconnect catches a missed timeout');
+settled();
+await refreshEvent('idle');
+assert.equal(label(),'','finish clears the selected room only');
+assert.equal(submissions,1,'never resubmit queued messages');
+assert.deepEqual(spoken,['A one','A two','audio'],'state notifications never produce speech');
+// HTTP 有可能晚于此轮真正的结算事件，不能重新挂起已经完成的提示。
+let completePost;
+here.fetch=(url,opts)=>url.endsWith('/messages')
+  ? new Promise(resolve=>{completePost=resolve}) : originalFetch(url,opts);
+document.getElementById('chatInput').value='慢回执';
+const latePost=run('sendRoomMsg({preventDefault(){}})');
+settled();
+await refreshEvent('idle');
+completePost(response({queued:true}));
+await latePost;
+assert.equal(label(),'','late POST did not replace the settled state');
+pending.shift()(state('B','idle'));
+await new Promise(setImmediate);
+let audioRequests=0;
+here.fetch=async(url,opts)=>{
+  if(!url.endsWith('/audio'))return originalFetch(url,opts);
+  audioRequests++;
+  return response({queued:true});
+};
+const finishRecording=()=>run("speechRec.onresult({results:[[{transcript:'语音排队'}]]});speechRec.onend()");
+await run('toggleVoiceInput()');
+finishRecording();
+await new Promise(setImmediate);
+assert.match(label(),/已排队/,'voice reports the same queue');
+pending.shift()(state('B','queued'));
+await new Promise(setImmediate);
+await run('toggleVoiceInput()');
+run("token='changed'");
+finishRecording();
+await new Promise(setImmediate);
+assert.equal(audioRequests,1,'do not attach a recording to a new credential');
+console.log('PASS queued room, completion, stale stream, reconnect and timeout');
 const reports=[];
 let answer='0', approve=true;
 Object.assign(here,{
