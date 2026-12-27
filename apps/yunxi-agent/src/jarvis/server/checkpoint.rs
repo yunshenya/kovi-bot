@@ -6,6 +6,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::sync::atomic::Ordering;
 
+mod writer;
+pub(super) use writer::Writer;
+
 const FILES: [&str; 2] = ["jarvis-snapshot.json", "neural-suite.json"];
 const JOURNAL: &str = "jarvis-checkpoint.pending";
 
@@ -33,13 +36,62 @@ pub(super) struct SavedService {
     pub room_index: BTreeMap<String, RoomMeta>,
 }
 #[derive(Serialize)]
-struct RuntimeFile<'a> {
+struct RuntimeFile {
     #[serde(flatten)]
     agent: AgentSnapshot,
-    inbox: &'a ingress::Inbox,
-    outbox: &'a outbox::Outbox,
-    room_index: &'a BTreeMap<String, RoomMeta>,
+    inbox: ingress::Inbox,
+    outbox: outbox::Outbox,
+    room_index: BTreeMap<String, RoomMeta>,
 }
+
+struct Auxiliary {
+    reminders: ReminderStore,
+    notes: NoteStore,
+    approvals: ApprovalStore,
+    persona: PersonaConfig,
+}
+
+struct Checkpoint {
+    runtime: RuntimeFile,
+    neural: NeuralBrainSuite,
+    auxiliary: Option<Auxiliary>,
+}
+
+impl Checkpoint {
+    fn capture(g: &JarvisInner, now: i64, include_auxiliary: bool) -> Box<Self> {
+        Box::new(Self {
+            runtime: RuntimeFile {
+                agent: g.snapshot_with_expired_media(now),
+                inbox: g.inbox.clone(),
+                outbox: g.outbox.clone(),
+                room_index: g.rooms.clone(),
+            },
+            neural: g.neural_suite.clone(),
+            auxiliary: include_auxiliary.then(|| Auxiliary {
+                reminders: g.reminders.clone(),
+                notes: g.notes.clone(),
+                approvals: g.approvals.clone(),
+                persona: g.persona.clone(),
+            }),
+        })
+    }
+
+    fn save(&self, dir: &Path) -> io::Result<usize> {
+        recover(dir)?;
+        let runtime = serde_json::to_vec(&self.runtime)?;
+        let neural = serde_json::to_vec(&self.neural)?;
+        if let Some(aux) = &self.auxiliary {
+            aux.reminders.save(&dir.join("reminders.json"))?;
+            aux.notes.save(&dir.join("notes.json"))?;
+            aux.approvals.save(&dir.join("approvals.json"))?;
+            aux.persona.save(&dir.join("persona.json"))?;
+        }
+        stage_pair(dir, [&runtime, &neural])?;
+        publish(dir)?;
+        Ok(runtime.len() + neural.len())
+    }
+}
+
 pub(super) fn read_service(dir: &Path) -> io::Result<SavedService> {
     Ok(read_json(&dir.join(FILES[0]))?.unwrap_or_default())
 }
@@ -156,7 +208,7 @@ impl JarvisInner {
 }
 
 impl JarvisAppState {
-    /// 由持有 inner 锁的单一写入者调用。配置和提醒仍使用各自的原子文件。
+    /// 持有业务锁直至写线程确认。关机、擦除等提交点还须同步独立配置和提醒。
     pub(super) fn persist_snapshot_and_reminders(
         &self,
         guard: &JarvisInner,
@@ -181,39 +233,58 @@ impl JarvisAppState {
         now_ms: i64,
         include_auxiliary: bool,
     ) -> io::Result<()> {
-        let result = self.write_checkpoint(guard, now_ms, include_auxiliary);
+        self.snapshots.advance();
+        let snapshot = Checkpoint::capture(guard, now_ms, include_auxiliary);
+        let result = self
+            .snapshots
+            .barrier(snapshot)
+            .and_then(|_| self.clear_input_journal());
+        self.finish_write(result)
+    }
+
+    fn finish_write(&self, result: io::Result<()>) -> io::Result<()> {
         self.snapshot_write_failed
             .store(result.is_err(), Ordering::Relaxed);
         if let Err(err) = &result {
-            eprintln!("[yunxi-jarvis] 保存运行状态失败，保留上次快照或待恢复提交: {err}");
+            eprintln!("[yunxi-jarvis] 保存运行状态失败: {err}");
         }
         result
     }
 
-    fn write_checkpoint(
-        &self,
-        guard: &JarvisInner,
-        now_ms: i64,
-        include_auxiliary: bool,
-    ) -> io::Result<()> {
-        let dir = &self.state_dir;
-        recover(dir)?;
-        let runtime = serde_json::to_vec_pretty(&RuntimeFile {
-            agent: guard.snapshot_with_expired_media(now_ms),
-            inbox: &guard.inbox,
-            outbox: &guard.outbox,
-            room_index: &guard.rooms,
-        })?;
-        let neural = serde_json::to_vec_pretty(&guard.neural_suite)?;
-        if include_auxiliary {
-            guard.reminders.save(&dir.join("reminders.json"))?;
-            guard.notes.save(&dir.join("notes.json"))?;
-            guard.approvals.save(&dir.join("approvals.json"))?;
-            guard.persona.save(&dir.join("persona.json"))?;
+    /// 周期快照只写主文件对。独立配置在业务变更点原子保存，不能用旧副本回刷。
+    /// 接收新消息或处理取消时无需等待这个 future，也不会先清掉尚未覆盖的入站日志。
+    pub(super) async fn save_latest(&self) -> io::Result<()> {
+        let permit = self.snapshots.background.clone().lock_owned().await;
+        let (revision, through, rx) = {
+            let g = self.inner.lock().await;
+            let snapshot = Checkpoint::capture(&g, now_epoch_ms(), false);
+            let revision = self.snapshots.advance();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let failed = self.snapshot_write_failed.clone();
+            if let Err(err) = self.snapshots.submit(snapshot, move |result| {
+                // 即使等待方已经断开，失败也必须影响就绪探针。成功仅由最新完成者确认。
+                if result.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                drop(permit);
+                let _ = tx.send(result);
+            }) {
+                return self.finish_write(Err(err));
+            }
+            (revision, g.inbox.sequence(), rx)
+        };
+        let result = rx.await.unwrap_or_else(|_| Err(writer::stopped()));
+        let g = self.inner.lock().await;
+        if !self.snapshots.current(revision) {
+            // 新的持久提交或入站错误有权决定健康状态和日志边界。
+            return result;
         }
-        stage_pair(dir, [&runtime, &neural])?;
-        publish(dir)?;
-        self.clear_input_journal()
+        self.finish_write(result.and_then(|_| {
+            if g.inbox.sequence() == through {
+                self.clear_input_journal()?;
+            }
+            Ok(())
+        }))
     }
 
     pub(super) fn persist_for_api(

@@ -162,6 +162,7 @@ fn config(dir: &Path) -> JarvisConfig {
 pub(super) mod delivery;
 mod learning;
 mod scheduling;
+mod snapshots;
 mod social;
 
 async fn send(state: &JarvisAppState, payload: Value) -> Value {

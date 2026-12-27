@@ -110,6 +110,7 @@ impl JarvisAppState {
             "schedule_lag": work.schedule_lag.summary(),
             "lock_wait": work.lock_wait.summary(),
             "outbox":g.outbox.load(),
+            "snapshots": self.snapshots.load(),
         })
     }
 

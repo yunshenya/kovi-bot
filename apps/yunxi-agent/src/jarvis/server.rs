@@ -491,6 +491,7 @@ pub struct JarvisAppState {
     pub state_dir: Arc<PathBuf>,
     pub sse_tx: broadcast::Sender<String>,
     pub shutdown_tx: watch::Sender<bool>,
+    snapshots: Arc<checkpoint::Writer>,
     snapshot_write_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -800,6 +801,7 @@ impl JarvisAppState {
             state_dir: Arc::new(cfg.state_dir.clone()),
             sse_tx,
             shutdown_tx,
+            snapshots: checkpoint::Writer::start(cfg.state_dir.clone())?,
             snapshot_write_failed: Arc::default(),
             ingress_order: Arc::default(),
         };
@@ -4134,6 +4136,7 @@ async fn api_platform_webhook(
                 if err.kind() == std::io::ErrorKind::FileTooLarge {
                     return (StatusCode::PAYLOAD_TOO_LARGE, "入站事件超过恢复上限".into());
                 }
+                state.snapshots.advance();
                 state
                     .snapshot_write_failed
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5112,8 +5115,7 @@ async fn api_chat(
         state.prepare_now(&mut guard, &SpaceId(CONSOLE_SPACE_ID.into()), now_ms)
     };
     let receipt = pending.wait().await;
-    let guard = state.inner.lock().await;
-    state.persist_for_api(&guard, now_epoch_ms())?;
+    state.save_latest().await.map_err(storage::http_error)?;
     Ok(Json(json!({
         "ok": !receipt.delivery_failed,
         "queued": receipt.queued,

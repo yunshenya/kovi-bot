@@ -44,8 +44,7 @@ impl JarvisAppState {
     }
 
     async fn periodic_snapshot(&self) {
-        let guard = self.inner.lock().await;
-        if let Err(e) = self.persist_snapshot_and_reminders(&guard, now_epoch_ms()) {
+        if let Err(e) = self.save_latest().await {
             eprintln!("[yunxi-jarvis] 周期快照写入失败: {e}");
         }
     }

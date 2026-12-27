@@ -62,7 +62,7 @@ impl Origin {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Seen {
     hash: [u8; 32],
     until: i64,
@@ -75,7 +75,7 @@ pub(super) struct FeedbackTarget {
     pub sample: Option<u64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Inbox {
     #[serde(default)]
     pub media: BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -94,6 +94,10 @@ pub(super) struct Admission {
 }
 
 impl Inbox {
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub fn next_id(&mut self) -> String {
         self.sequence = self.sequence.saturating_add(1);
         format!("event-{}", self.sequence)
