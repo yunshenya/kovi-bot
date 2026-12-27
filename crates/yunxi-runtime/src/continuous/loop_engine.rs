@@ -36,6 +36,9 @@ use super::situation_card::{CardInput, MemoryBlurb, SituationCard, render_situat
 
 const MAX_DEDUP_ENTRIES: usize = 128;
 const MAX_AUDIT_LOG_ENTRIES: usize = 256;
+const MAX_TRACE_ENTRIES: usize = 256;
+const MAX_REFLEX_SAMPLES: usize = 256;
+const PREVIEW_CHARS: usize = 192;
 
 /// 标记每条执行轨迹由哪一层决策架构产出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,10 +191,23 @@ pub struct LoopMetrics {
     pub hard_rejections: u64,
     pub stale_thoughts_superseded: u64,
     pub max_card_chars: usize,
-    pub reflex_latencies_ms: Vec<i64>,
+    /// 最近的精确值供小样本影子回放使用。长期分布只记桶，不保留原始序列。
+    pub reflex_latencies_ms: VecDeque<i64>,
+    #[serde(default)]
+    pub reflex_latency: super::latency::LatencyHistogram,
 }
 
 impl LoopMetrics {
+    fn record_reflex(&mut self, latency_ms: i64) {
+        let latency_ms = latency_ms.max(0);
+        if self.reflex_latencies_ms.len() >= MAX_REFLEX_SAMPLES {
+            self.reflex_latencies_ms.pop_front();
+        }
+        self.reflex_latencies_ms.push_back(latency_ms);
+        self.reflex_latency
+            .record_us((latency_ms as u64).saturating_mul(1_000));
+    }
+
     /// Layer 1 自主消化比例（衡量省去大模型调用的效率）。
     pub fn layer1_offload_rate(&self) -> f64 {
         if self.layer1_evaluations == 0 {
@@ -281,7 +297,8 @@ pub struct ContinuousAgent<P: HabitPolicy = CalibratedRuleHabit> {
     pending_audits: VecDeque<PendingAuditContext>,
     pub halted: bool,
     pub halt_reason: Option<String>,
-    pub trace: Vec<LoopTraceEntry>,
+    /// 短期诊断副本，返回给决策调用者的原始轨迹不受裁剪。
+    pub trace: VecDeque<LoopTraceEntry>,
     pub metrics: LoopMetrics,
     /// Layer 0 事件去重窗口 `(fnv64_fingerprint, occurred_at_ms)`。
     recent_event_fingerprints: VecDeque<(u64, i64)>,
@@ -333,11 +350,53 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             pending_audits: VecDeque::new(),
             halted: false,
             halt_reason: None,
-            trace: Vec::new(),
+            trace: VecDeque::new(),
             metrics: LoopMetrics::default(),
             recent_event_fingerprints: VecDeque::new(),
             last_reflex_event_ms: BTreeMap::new(),
         }
+    }
+
+    fn record_trace(&mut self, entry: &LoopTraceEntry) {
+        fn clip(s: &mut String) {
+            if let Some((end, _)) = s.char_indices().nth(PREVIEW_CHARS) {
+                *s = s[..end].to_owned();
+            }
+        }
+        if self.trace.len() >= MAX_TRACE_ENTRIES {
+            self.trace.pop_front();
+        }
+        let mut recent = entry.clone();
+        clip(&mut recent.card_preview);
+        // 调试记录不保留检索正文和工具负载。投递与监督仍然使用原始 entry。
+        recent.evidence_used.clear();
+        match &mut recent.trigger {
+            TriggerReason::GlanceEngaged(s)
+            | TriggerReason::McStateDiff(s)
+            | TriggerReason::GoalDue(s)
+            | TriggerReason::ActionReceipt(s)
+            | TriggerReason::HabitEscalated { detail: s, .. } => clip(s),
+            TriggerReason::Reflex(_) | TriggerReason::IdleOpenGoal => {}
+        }
+        for action in &mut recent.outcome.accepted_internal {
+            match action {
+                InternalAction::JotNote { text: s, .. }
+                | InternalAction::RecallMemory { query: s }
+                | InternalAction::SearchInfo { query: s } => clip(s),
+                InternalAction::ResolveNote { .. } => {}
+            }
+        }
+        match &mut recent.outcome.accepted_external {
+            ExternalAction::Say { text, .. } => clip(text),
+            ExternalAction::React { detail, .. } => clip(detail),
+            ExternalAction::Wait { reason, .. } => clip(reason),
+            ExternalAction::DomainTool { tool, payload, .. } => {
+                clip(tool);
+                *payload = String::new();
+            }
+            ExternalAction::Silent => {}
+        }
+        self.trace.push_back(recent);
     }
 
     pub fn awaits_receipt(&self, space: &Space, trigger: &TriggerReason) -> bool {
@@ -436,9 +495,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                             st.unanswered_outreach_streak.saturating_add(1);
                     }
                     if direct && let Some(ms) = self.last_reflex_event_ms.remove(space) {
-                        self.metrics
-                            .reflex_latencies_ms
-                            .push(now.saturating_sub(ms).max(0));
+                        self.metrics.record_reflex(now.saturating_sub(ms));
                     }
                 }
                 if !layer1 {
@@ -1482,7 +1539,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             outcome,
             reflex_latency_ms: None,
         };
-        self.trace.push(entry.clone());
+        self.record_trace(&entry);
         DueOutcome::Layer1Executed(Box::new(entry))
     }
 
@@ -1658,9 +1715,9 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                     if prep.trigger.is_direct_reflex()
                         && let Some(ev_ms) = self.last_reflex_event_ms.remove(&prep.space_id)
                     {
-                        let lat = now_ms - ev_ms;
+                        let lat = now_ms.saturating_sub(ev_ms).max(0);
                         reflex_latency_ms = Some(lat);
-                        self.metrics.reflex_latencies_ms.push(lat);
+                        self.metrics.record_reflex(lat);
                     }
                 }
                 ExternalAction::React { detail, .. } => {
@@ -1769,7 +1826,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             outcome,
             reflex_latency_ms,
         };
-        self.trace.push(entry.clone());
+        self.record_trace(&entry);
         Some(entry)
     }
 }

@@ -22,6 +22,7 @@ pub mod hopfield_memory;
 mod inference_latency;
 pub mod initiative_net;
 pub mod jepa;
+pub mod latency;
 pub mod loop_engine;
 pub mod memory_policy_net;
 pub mod mood_inertia_acc_net;

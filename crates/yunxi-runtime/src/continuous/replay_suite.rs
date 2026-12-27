@@ -871,7 +871,7 @@ fn s12_hard_constraint_zero_violation_stress() -> ScenarioResult {
         agent.advance_to(t + 3_000, &mut thinker);
     }
 
-    let internal_capped = agent.trace.first().is_some_and(|e| {
+    let internal_capped = agent.trace.front().is_some_and(|e| {
         e.outcome.accepted_internal.len() == 2 && e.outcome.dropped_internal_count == 3
     });
     let stage_leaks_blocked = agent
@@ -4532,6 +4532,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sustained_reflexes_keep_recent_traces_and_exact_recent_samples() {
+        let mut agent = make_agent(DAYTIME_MS);
+        let room = group_space("group:busy", 30);
+        let owner = principal("p:owner", PrincipalRole::Owner, "主人", "101");
+        agent.register_space(room.clone());
+        let mut thinker = ScriptedThinker::default();
+        for i in 0..600 {
+            let now = DAYTIME_MS + i * 60_000;
+            agent.observe(PerceptionEvent::Message {
+                space_id: room.id.clone(),
+                principal: owner.clone(),
+                text: format!("第{i}轮，{}，怎么样？", "栀子🌼".repeat(80)),
+                mentioned_self: true,
+                quoted_self: false,
+                has_media: false,
+                occurred_at_ms: now,
+            });
+            thinker.push(ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: room.id.clone(),
+                    text: "花开啦".into(),
+                    reply_to: None,
+                },
+            });
+            let entries = agent.advance_to(now + 500 + i, &mut thinker);
+            assert_eq!(entries.len(), 1);
+            assert!(
+                entries[0].card_preview.chars().count() > 192,
+                "调用者保留完整的决策上下文"
+            );
+        }
+        assert_eq!(agent.trace.len(), 256, "轨迹环必须有界");
+        assert_eq!(agent.trace[0].at_ms, DAYTIME_MS + 344 * 60_000 + 844);
+        assert!(
+            agent.trace.iter().all(|v| v.card_preview.chars().count() == 192
+                && v.card_preview.capacity() <= 1024),
+            "只留短预览并释放原字符串容量"
+        );
+        let samples = &agent.metrics.reflex_latencies_ms;
+        assert_eq!(samples.len(), 256, "首答延迟窗口必须有界");
+        assert!(samples.iter().copied().eq(844..1100));
+        assert_eq!(agent.metrics.external_speaks, 600);
+        assert_eq!(agent.metrics.reflex_latency.summary()["count"], 600);
+        assert_eq!(agent.metrics.thoughts_run, 600);
+        agent.purge_space(&room.id);
+        assert!(agent.trace.is_empty());
+    }
+
+    #[test]
+    fn platform_samples_begin_at_confirmation_and_use_the_same_window() {
+        let mut agent = make_agent(DAYTIME_MS);
+        agent.cfg.ack_platform = Some(PlatformKind::Qq);
+        let room = dm_space("dm:ack", false);
+        agent.register_space(room.clone());
+        let mut thinker = ScriptedThinker::default();
+        for i in 0..260 {
+            let when = DAYTIME_MS + i * 60_000;
+            agent.observe(PerceptionEvent::Message {
+                space_id: room.id.clone(),
+                principal: principal("p:owner", PrincipalRole::Owner, "主人", "101"),
+                text: format!("这株花第{i}次开花了，你觉得呢？"),
+                mentioned_self: true,
+                quoted_self: false,
+                has_media: false,
+                occurred_at_ms: when,
+            });
+            thinker.push(ThoughtProposal {
+                internal: vec![],
+                external: ExternalAction::Say {
+                    space_id: room.id.clone(),
+                    text: "盛开啦".into(),
+                    reply_to: None,
+                },
+            });
+            let mut entry = agent.advance_to(when + 400, &mut thinker).pop().unwrap();
+            assert_eq!(agent.metrics.reflex_latency.summary()["count"], i);
+            entry.at_ms = when + 1800 + i;
+            agent.confirm_delivery(&entry, None, true);
+        }
+        assert_eq!(agent.metrics.reflex_latency.summary()["count"], 260);
+        assert!(
+            agent
+                .metrics
+                .reflex_latencies_ms
+                .iter()
+                .copied()
+                .eq(1804..2060)
+        );
+        assert_eq!(agent.metrics.reflex_latency.summary()["max_us"], 2_059_000);
+    }
+
+    #[test]
     fn all_sixty_human_likeness_and_hard_constraint_scenarios_pass() {
         let report = run_human_likeness_benchmark();
         for s in &report.scenarios {
@@ -4565,7 +4658,7 @@ mod tests {
             rate: f64,
         ) -> (
             super::super::snapshot::AgentSnapshot,
-            Vec<super::super::LoopTraceEntry>,
+            std::collections::VecDeque<super::super::LoopTraceEntry>,
             u64,
             u64,
         ) {

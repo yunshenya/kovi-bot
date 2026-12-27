@@ -122,11 +122,12 @@ impl<P: HabitPolicy> ShadowRunner<P> {
     }
 }
 
-fn p95_i64(values: &[i64]) -> Option<i64> {
+// 影子回放保留最近窗口内的精确 P95，不拿直方图上界冒充真实测量。
+fn p95_i64(values: &std::collections::VecDeque<i64>) -> Option<i64> {
     if values.is_empty() {
         return None;
     }
-    let mut sorted = values.to_vec();
+    let mut sorted: Vec<i64> = values.iter().copied().collect();
     sorted.sort_unstable();
     let idx = ((sorted.len() * 95).div_ceil(100)).saturating_sub(1);
     sorted.get(idx).copied()
