@@ -446,3 +446,68 @@ async fn a_tool_already_applied_is_not_part_of_the_queued_command() {
         text
     );
 }
+
+#[tokio::test]
+async fn manual_initiative_reports_queued_until_a_worker_and_receipt_are_available() {
+    let room = "room:yunshen-app:dm-77";
+    let f = Fixture::with_training(Some(all_permissions(room))).await;
+    let s = &f.state;
+    let mut holds = Vec::new();
+    for uid in 590..594 {
+        holds.push(held(&f, uid).await);
+    }
+    let context = json!({"tag":"post-101","text":"今晚发烧头晕还有明天的项目汇报，太累了",
+        "salience":1.25,"warmth":0.5,"unfinished":true});
+    let _ = api_room_observe_context(
+        State(s.clone()),
+        headers(),
+        AxumPath(room.into()),
+        Json(serde_json::from_value(context).unwrap()),
+    )
+    .await
+    .unwrap();
+    let check = api_room_initiative_check(
+        State(s.clone()),
+        headers(),
+        AxumPath(room.into()),
+        Some(Json(InitiativeCheckRequest {
+            bypass_silence_gap: Some(true),
+            sample_u: Some(0.05),
+            dt_hours: Some(1.),
+        })),
+    );
+    let out = timeout(WAIT, check).await.unwrap().unwrap().0;
+    assert_eq!(out["triggered"], true, "{out}");
+    assert_eq!(out["queued"], true);
+    assert_eq!(out["timed_out"], false);
+    assert_eq!(load(s).await["active"], 4);
+    assert_eq!(f.model.requests.lock().await.len(), 4);
+    let mut rx = s.sse_tx.subscribe();
+    cancel(s, "qq:private:590").await;
+    assert_eq!(holds.remove(0).await.unwrap()["cancelled"], true);
+    s.dispatch_due().await;
+    event(&mut rx, room, "delivery_ready").await;
+    assert_eq!(
+        s.inner
+            .lock()
+            .await
+            .neural_suite
+            .initiative
+            .total_initiations,
+        0
+    );
+    delivery::acknowledge(s, headers(), "yunshen-app").await;
+    assert_eq!(
+        s.inner
+            .lock()
+            .await
+            .neural_suite
+            .initiative
+            .total_initiations,
+        1
+    );
+    for (uid, task) in (591..594).zip(holds) {
+        cancel(s, &format!("qq:private:{uid}")).await;
+        assert_eq!(task.await.unwrap()["cancelled"], true);
+    }
+}
