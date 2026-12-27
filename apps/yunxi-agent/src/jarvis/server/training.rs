@@ -2,7 +2,7 @@
 //! 在线学习的许可只取自本机配置。消息载荷、旧快照、认证令牌都不是训练许可。
 use super::*;
 use std::io;
-use yunxi_runtime::continuous::{DistillationConsent, SleepConsolidationReport};
+use yunxi_runtime::continuous::DistillationConsent;
 
 pub(super) fn load(dir: Option<&Path>) -> io::Result<DistillationConsent> {
     let mut consent = DistillationConsent::default();
@@ -157,11 +157,6 @@ impl JarvisInner {
             .cfg
             .distillation_consent
             .allows_text_training(&SpaceId(rid.to_owned()))
-    }
-
-    pub(super) fn sleep(&mut self, now_ms: i64) -> SleepConsolidationReport {
-        self.neural_suite
-            .run_live_sleep_consolidation(&self.agent.cfg.distillation_consent, now_ms)
     }
 
     pub(super) fn exportable_preferences(&self) -> PreferenceDistillBuffer {

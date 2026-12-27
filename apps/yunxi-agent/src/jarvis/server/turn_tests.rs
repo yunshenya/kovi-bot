@@ -164,6 +164,7 @@ mod learning;
 mod scheduling;
 mod snapshots;
 mod social;
+mod training_worker;
 
 async fn send(state: &JarvisAppState, payload: Value) -> Value {
     let result = submit(state, payload).await;
@@ -653,7 +654,9 @@ async fn unknown_and_revoked_samples_survive_without_replay_or_export() {
             0.0,
             0.0,
         );
-        let report = g.sleep(now);
+        drop(g);
+        let report = f.state.consolidate(now, false).await.unwrap();
+        let g = f.state.inner.lock().await;
         let used = |name: &str| {
             report
                 .modules
@@ -663,7 +666,6 @@ async fn unknown_and_revoked_samples_survive_without_replay_or_export() {
         };
         assert_eq!(used("neural_naturalness_critic"), 2);
         assert_eq!(used("neural_tool_router"), 1);
-        f.state.persist_for_api(&g, now).unwrap();
         g.neural_suite.pref_buffer.total_logged
     };
     let exports = |state: JarvisAppState| async move {
@@ -698,13 +700,9 @@ async fn unknown_and_revoked_samples_survive_without_replay_or_export() {
     assert_eq!(summary["total_records"], 0);
     assert_eq!(summary["dpo_pairs_count"], 0);
     assert!(dpo.is_empty() && kto.is_empty() && prop.is_empty());
-    let mut g = restored.inner.lock().await;
-    assert!(
-        g.sleep(now + 2000)
-            .modules
-            .iter()
-            .all(|m| m.samples_used == 0)
-    );
+    let report = restored.consolidate(now + 2000, false).await.unwrap();
+    let g = restored.inner.lock().await;
+    assert!(report.modules.iter().all(|m| m.samples_used == 0));
     assert_eq!(g.neural_suite.pref_buffer.total_logged, original_count);
     assert_eq!(g.neural_suite.pref_buffer.records.len(), 3);
     assert_eq!(g.neural_suite.tool_router.distill_buffer.len(), 2);

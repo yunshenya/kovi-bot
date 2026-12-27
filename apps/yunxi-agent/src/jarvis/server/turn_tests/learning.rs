@@ -165,8 +165,19 @@ async fn sleep_candidates_survive_restart_without_altering_serving_models() {
             now,
         );
         let before = serde_json::to_vec(&g.neural_suite.tool_router.weights).unwrap();
-        let report = g.sleep(now);
-        assert!(report.modules.iter().all(|m| !m.promoted));
+        drop(g);
+        let report = api_neural_sleep(State(f.state.clone()), headers())
+            .await
+            .unwrap()
+            .0;
+        assert!(
+            report["report"]["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["promoted"] == false)
+        );
+        let g = f.state.inner.lock().await;
         let candidates = g.neural_suite.sleep_candidates.as_ref().unwrap();
         assert!(candidates.router.is_some());
         assert_eq!(
@@ -175,7 +186,6 @@ async fn sleep_candidates_survive_restart_without_altering_serving_models() {
         );
         let expected = serde_json::to_vec(candidates).unwrap();
         assert!(!String::from_utf8_lossy(&expected).contains("宿主机内存情况"));
-        f.state.persist_for_api(&g, now).unwrap();
         (before, expected)
     };
     let restored = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();

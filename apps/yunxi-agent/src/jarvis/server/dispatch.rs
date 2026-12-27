@@ -111,6 +111,7 @@ impl JarvisAppState {
             "lock_wait": work.lock_wait.summary(),
             "outbox":g.outbox.load(),
             "snapshots": self.snapshots.load(),
+            "training": self.trainer.load(),
         })
     }
 

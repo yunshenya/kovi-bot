@@ -78,6 +78,7 @@ mod audit;
 mod background;
 mod checkpoint;
 mod dispatch;
+mod fitting;
 mod inventory;
 use inventory::Observed;
 mod ingress;
@@ -238,6 +239,7 @@ fn describe_live_mood(
 
 pub struct JarvisInner {
     work: dispatch::Work,
+    erasures: u64,
     inbox: ingress::Inbox,
     outbox: outbox::Outbox,
     initiative_plans: BTreeMap<String, outbox::InitiativePlan>,
@@ -492,6 +494,7 @@ pub struct JarvisAppState {
     pub sse_tx: broadcast::Sender<String>,
     pub shutdown_tx: watch::Sender<bool>,
     snapshots: Arc<checkpoint::Writer>,
+    trainer: Arc<fitting::Trainer>,
     snapshot_write_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -695,6 +698,7 @@ impl JarvisAppState {
         }
         let mut inner = JarvisInner {
             work: dispatch::Work::default(),
+            erasures: 0,
             inbox: service.inbox,
             outbox: service.outbox,
             initiative_plans: BTreeMap::new(),
@@ -802,6 +806,7 @@ impl JarvisAppState {
             sse_tx,
             shutdown_tx,
             snapshots: checkpoint::Writer::start(cfg.state_dir.clone())?,
+            trainer: Arc::default(),
             snapshot_write_failed: Arc::default(),
             ingress_order: Arc::default(),
         };
@@ -4299,7 +4304,7 @@ async fn api_brain_feedback(
     Json(req): Json<OpenFeedbackRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
-    let (recorded, adaptation) = {
+    let (recorded, should_adapt) = {
         let mut guard = state.inner.lock().await;
         let valid = guard
             .open_brain
@@ -4315,16 +4320,24 @@ async fn api_brain_feedback(
             && guard
                 .open_brain
                 .observe_outcome(&req.next_observation, req.feedback);
-        let adapt = if rec
+        let adapt = rec
             && req.auto_adapt.unwrap_or(false)
             && guard.open_brain.online_transitions.len()
-                >= guard.open_brain.min_transitions_to_adapt
-        {
-            Some(guard.open_brain.adapt_online())
-        } else {
-            None
-        };
+                >= guard.open_brain.min_transitions_to_adapt;
         (rec, adapt)
+    };
+    let adaptation = if should_adapt {
+        match state.fit_open_brain(true).await {
+            Ok(report) => Some(report),
+            Err(StatusCode::CONFLICT) => None,
+            Err(err) => {
+                // 反馈已经提交，自动对照失败不应要求客户端重发反馈。
+                eprintln!("[yunxi-jarvis] 自动适配未完成: {err}");
+                None
+            }
+        }
+    } else {
+        None
     };
     Ok(Json(json!({
         "ok": true,
@@ -4338,11 +4351,7 @@ async fn api_brain_adapt(
     headers: HeaderMap,
 ) -> Result<Json<OnlineAdaptationOutcome>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
-    let outcome = {
-        let mut guard = state.inner.lock().await;
-        guard.open_brain.adapt_online()
-    };
-    Ok(Json(outcome))
+    state.fit_open_brain(false).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -4886,12 +4895,7 @@ async fn api_neural_sleep(
 ) -> Result<Json<Value>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
     let now_ms = now_epoch_ms();
-    let report = {
-        let mut guard = state.inner.lock().await;
-        let rep = guard.sleep(now_ms);
-        state.persist_for_api(&guard, now_ms)?;
-        rep
-    };
+    let report = state.consolidate(now_ms, false).await?;
     state.emit_sse(&SseEventPayload {
         kind: "sleep".into(),
         room_id: CONSOLE_SPACE_ID.into(),
@@ -5205,39 +5209,7 @@ async fn api_train_jepa(
     headers: HeaderMap,
 ) -> Result<Json<IntactJepaReport>, StatusCode> {
     verify_auth(&headers, None, &state.auth_token)?;
-    let (base_checksum, version) = {
-        let g = state.inner.lock().await;
-        if g.candidate_unavailable {
-            return Err(StatusCode::CONFLICT);
-        }
-        let weights = g.agent.habit_policy.model.weights();
-        (weights.checksum, weights.model_version)
-    };
-    let (model, report) = tokio::task::spawn_blocking(move || {
-        let rows = generate_social_crowd_transitions(240, 2026_1218);
-        let cfg = IntactJepaTrainConfig {
-            model_version: version.saturating_add(1),
-            ..Default::default()
-        };
-        IntactJepaTrainer::train(&rows, &cfg)
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut guard = state.inner.lock().await;
-    if guard.agent.habit_policy.model.weights().checksum != base_checksum {
-        return Err(StatusCode::CONFLICT);
-    }
-    let candidate = SocialCandidate {
-        base_checksum,
-        created_at_ms: now_epoch_ms(),
-        report: report.clone(),
-        weights: model.weights().clone(),
-    };
-    storage::save_json(&state.state_dir.join("jepa-candidate.json"), &candidate)
-        .map_err(storage::http_error)?;
-    guard.candidate_report = Some(report.clone());
-    Ok(Json(report))
+    state.fit_social().await.map(Json)
 }
 
 #[derive(Serialize, Deserialize)]

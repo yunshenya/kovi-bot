@@ -90,6 +90,20 @@ impl Writer {
         rx.recv().map_err(|_| stopped())?
     }
 
+    pub(in crate::jarvis::server) fn save_candidate(
+        &self,
+        candidate: SocialCandidate,
+    ) -> io::Result<()> {
+        let (tx, rx) = channel::sync_channel(1);
+        self.send(Box::new(move |dir| {
+            let _ = tx.send(storage::save_json(
+                &dir.join("jepa-candidate.json"),
+                &candidate,
+            ));
+        }))?;
+        rx.recv().map_err(|_| stopped())?
+    }
+
     pub(in crate::jarvis::server) fn load(&self) -> Value {
         let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         json!({

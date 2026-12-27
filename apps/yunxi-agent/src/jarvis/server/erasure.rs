@@ -15,6 +15,8 @@ struct Erasure {
 
 impl JarvisInner {
     fn erase_room(&mut self, rid: &str) -> Value {
+        // 即使擦除前后缓冲长度和模型版本一致，旧副本也不可回写。
+        self.erasures = self.erasures.wrapping_add(1);
         self.cancel_turn(rid);
         let sid = SpaceId(rid.to_owned());
         self.outbox.erase_room(rid);

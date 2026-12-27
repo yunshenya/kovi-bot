@@ -51,16 +51,13 @@ impl JarvisAppState {
 
     async fn sleep_if_idle(&self) {
         let now = now_epoch_ms();
-        let report = {
-            let mut guard = self.inner.lock().await;
-            if now.saturating_sub(guard.last_owner_active_ms) < 300_000 {
+        let report = match self.consolidate(now, true).await {
+            Ok(report) => report,
+            Err(StatusCode::CONFLICT) => return,
+            Err(err) => {
+                eprintln!("[yunxi-jarvis] 定时睡眠巩固失败: {err}");
                 return;
             }
-            let report = guard.sleep(now);
-            if self.persist_snapshot_and_reminders(&guard, now).is_err() {
-                return;
-            }
-            report
         };
         self.emit_sse(&SseEventPayload {
             kind: "sleep".into(),
