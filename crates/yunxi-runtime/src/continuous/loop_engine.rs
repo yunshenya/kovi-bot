@@ -1173,7 +1173,14 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             } else {
                 (1.0, 0.0)
             };
-            let min_gap = (self.cfg.scheduler.min_think_gap_ms as f64 * gap_mult) as i64;
+            let mut min_gap = (self.cfg.scheduler.min_think_gap_ms as f64 * gap_mult) as i64;
+            // 只在双方已接上话时采用私聊攒窗。主动目标、未确认的答复和群聊保留原间隔。
+            if explicit_trigger.is_none()
+                && let Some(last) = st.last_think_at_ms
+                && super::peer_dm::PeerTurn::read(st).is_some_and(|turn| turn.answered_since(last))
+            {
+                min_gap = min_gap.min(self.cfg.scheduler.quiet_debounce_ms);
+            }
             if let Some(last) = st.last_think_at_ms
                 && now_ms - last < min_gap
             {

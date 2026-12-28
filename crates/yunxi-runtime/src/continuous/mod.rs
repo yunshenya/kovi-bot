@@ -32,6 +32,7 @@ pub mod neural_router;
 pub mod online_opt;
 pub mod open_action_jepa;
 pub mod open_world_brain;
+mod peer_dm;
 pub mod prospective_net;
 pub mod relational_schema_net;
 pub mod replay_suite;

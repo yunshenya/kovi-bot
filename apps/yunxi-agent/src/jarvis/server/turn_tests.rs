@@ -175,6 +175,7 @@ pub(super) mod delivery;
 mod expression;
 mod learning;
 mod pacing;
+mod peer_dm;
 mod scheduling;
 mod snapshots;
 mod social;

@@ -123,53 +123,76 @@ impl TurnCompletionPrediction {
     }
 }
 
+fn utterance_body(text: &str) -> &str {
+    text.trim()
+        .trim_end_matches(['。', '.', '！', '!', '？', '?', '~', '～'])
+        .trim_end()
+}
+
+fn last_clause(body: &str) -> &str {
+    body.rsplit(['，', ',', '。', '！', '!', '？', '?', '；', ';', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+}
+
+const PAUSE_CUES: &[&str] = &[
+    "还没说完",
+    "没打完",
+    "没发完",
+    "先别回",
+    "先别答",
+    "等我一下",
+    "先听我说完",
+    "等我说完",
+    "下条再说",
+];
+
+fn unfinished_clause(last: &str) -> bool {
+    matches!(
+        last,
+        "我想说"
+            | "我想问"
+            | "我想问一下"
+            | "我想说的是"
+            | "至于"
+            | "我还想"
+            | "我觉得"
+            | "如果"
+            | "假如"
+            | "因为"
+    )
+}
+
+/// 放弃快速排期只需弱信号。继续等下一条需要明确的半句或独立的暂停请求，
+/// 转述里的“等我一下”和“然后呢？”这类追问不能因此被吞掉。
+pub(super) fn holds_floor(text: &str) -> bool {
+    let last = last_clause(utterance_body(text));
+    let stem = wait_stem(last);
+    let request = ["请你", "麻烦你", "可以", "你", "我", "请", "先"]
+        .iter()
+        .find_map(|p| stem.strip_prefix(p))
+        .unwrap_or(stem);
+    PAUSE_CUES.contains(&stem)
+        || PAUSE_CUES.contains(&request)
+        || WAIT_REQUESTS.contains(&stem)
+        || WAIT_REQUESTS.contains(&request)
+        || (!text.trim_end().ends_with(['?', '？']) && unfinished_clause(last))
+}
+
 /// 只认明确结束的问句和带宾语的请求。转述、半句话和邀请对方等候时交还原模型。
 fn clear_request_end(text: &str) -> bool {
     use super::scheduler::SemanticRuleGlance;
     let text = text.trim();
-    let body = text
-        .trim_end_matches(['。', '.', '！', '!', '？', '?', '~', '～'])
-        .trim_end();
-    if body.is_empty()
+    let body = utterance_body(text);
+    let last = last_clause(body);
+    if last.is_empty()
         || SemanticRuleGlance::looks_dangling(text)
         || SemanticRuleGlance::looks_dangling(body)
         || super::social_perception_net::explicit_stop_request(text)
-        || [
-            "还没说完",
-            "没打完",
-            "没发完",
-            "先别回",
-            "先别答",
-            "等我一下",
-            "先听我说完",
-            "等我说完",
-            "下条再说",
-        ]
-        .iter()
-        .any(|s| body.contains(s))
-    {
-        return false;
-    }
-    let last = body
-        .rsplit(['，', ',', '。', '！', '!', '？', '?', '；', ';', '\n'])
-        .next()
-        .unwrap_or_default()
-        .trim();
-    if last.is_empty()
-        || matches!(
-            last,
-            "我想说"
-                | "我想问"
-                | "我想问一下"
-                | "我想说的是"
-                | "至于"
-                | "然后呢"
-                | "我还想"
-                | "我觉得"
-                | "如果"
-                | "假如"
-                | "因为"
-        )
+        || PAUSE_CUES.iter().any(|s| body.contains(s))
+        || unfinished_clause(last)
+        || last == "然后呢"
         || asks_to_wait(last)
     {
         return false;
@@ -257,38 +280,41 @@ fn answer_format_end(tail: &str) -> Option<bool> {
     )
 }
 
-// 问号也可能是在争取继续说话的时间。只剥掉句尾语气词，避免把
-// “怎么让程序等一下再执行？”之类询问等待方法的完整问题一起挡住。
-fn asks_to_wait(last: &str) -> bool {
+const WAIT_REQUESTS: &[&str] = &[
+    "等一下",
+    "等等",
+    "等会儿",
+    "等一会",
+    "稍候",
+    "稍候片刻",
+    "稍等",
+    "等我发完",
+    "等我讲完",
+    "听我讲完",
+    "让我讲完",
+    "让我说完",
+    "让我把话说完",
+    "别急着回答",
+    "先别说话",
+];
+
+fn wait_stem(last: &str) -> &str {
     let stem = last.trim_end_matches(['吗', '么', '吧', '呢', '呀', '啊']);
     let stem = ["好不好", "行不行", "可以", "好", "行"]
         .iter()
         .find_map(|part| stem.strip_suffix(part))
         .unwrap_or(stem);
-    let stem = ["再回答", "再回复", "再答", "再回"]
+    ["再回答", "再回复", "再答", "再回"]
         .iter()
         .find_map(|part| stem.strip_suffix(part))
-        .unwrap_or(stem);
-    if [
-        "等一下",
-        "等等",
-        "等会儿",
-        "等一会",
-        "稍候",
-        "稍候片刻",
-        "稍等",
-        "等我发完",
-        "等我讲完",
-        "听我讲完",
-        "让我讲完",
-        "让我说完",
-        "让我把话说完",
-        "别急着回答",
-        "先别说话",
-    ]
-    .iter()
-    .any(|p| stem.ends_with(p))
-    {
+        .unwrap_or(stem)
+}
+
+// 问号也可能是在争取继续说话的时间。只剥掉句尾语气词，避免把
+// “怎么让程序等一下再执行？”之类询问等待方法的完整问题一起挡住。
+fn asks_to_wait(last: &str) -> bool {
+    let stem = wait_stem(last);
+    if WAIT_REQUESTS.iter().any(|p| stem.ends_with(p)) {
         return true;
     }
     stem.split_once('问').is_some_and(|(_, rest)| {
