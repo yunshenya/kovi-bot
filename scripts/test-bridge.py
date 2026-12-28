@@ -231,7 +231,7 @@ class Bridge(unittest.TestCase):
         self.assertNotIn("qq:private:494", rooms)
         self.assertIn("qq:private:495", rooms, "neighbor missing after restart")
 
-    def platform(self):
+    def platform(self, *, mode="BlackList", friends=(), groups=(), access_control=True):
         from onebot_fixture import OneBot
         server = OneBot(TOKEN)
         self.addCleanup(server.server_close)
@@ -242,10 +242,63 @@ class Bridge(unittest.TestCase):
             '[config]\nmain_admin = 492\nadmins = []\ndebug = false\n'
             f'[server]\nhost = "{HOST}"\nport = {server.server_port}\naccess_token = "{TOKEN}"\nsecure = false\n')
         (self.root / "kovi.plugin.toml").write_text(
-            '[model]\nenable_on_startup = true\naccess_control = true\nlist_mode = "BlackList"\n'
-            '[model.access_list]\nfriends = []\ngroups = []\n')
+            f'[model]\nenable_on_startup = true\naccess_control = {json.dumps(access_control)}\n'
+            f'list_mode = "{mode}"\n'
+            f'[model.access_list]\nfriends = {json.dumps(friends)}\ngroups = {json.dumps(groups)}\n')
 
         return server
+
+    def boot_qq(self, **access):
+        qq = self.platform(**access)
+        qq.online = True
+        self.boot_brain()
+        self.start("kovi-bot")
+        self.expect(lambda: read(self.health, "/healthz")[0] == 200, "bridge not ready")
+        return qq
+
+    def qq_incoming(self):
+        return [(r["meta"]["id"], m["role"], m["text"])
+                for r in self.api("rooms")["rooms"] if r["meta"]["platform"] == "qq"
+                for m in r["messages"] if m["role"] != "yunxi"]
+
+    def test_qq_accepts_friends_and_groups_without_leaking_temporary_chats(self):
+        # 继承旧白名单时，原条目不能变成黑名单，新增好友和群也应通过。
+        qq = self.boot_qq(mode="WhiteList", friends=[492], groups=[717])
+        # 非零 retcode 携带的好友数据不可信。主人无需依赖名单查询。
+        qq.friend_retcode = 1
+        qq.private("查询失败时的私聊", 810)
+        self.expect(lambda: qq.friend_queries > 0, "friend lookup missing", 5)
+        qq.message("主人私聊", 811, 492)
+        owner = ("qq:private:492", "owner", "主人私聊")
+        self.expect(lambda: owner in self.qq_incoming(), "owner blocked during lookup failure", 5)
+
+        qq.friend_retcode = 0
+        qq.message("标为好友的陌生人", 812, 405)
+        # 部分临时私信携带来源群号，Kovi 会把它分发到群消息回调。
+        qq.message("临时会话", 813, 404, sub_type="group")
+        qq.message("带群号的临时会话", 814, 404, sub_type="group", group_id=717, temp_source=0)
+        qq.message("机器人私聊回声", 815, 905)
+        group = dict(message_type="group", sub_type="normal", group_id=717)
+        qq.message("机器人群聊回声", 816, 905, **group)
+        qq.private("好友私聊", 817)
+        qq.message("非好友的群消息", 818, 405, **group)
+        qq.message("新群消息", 819, 405, message_type="group", sub_type="normal", group_id=718)
+        expected = [owner, ("qq:private:404", "peer", "好友私聊"),
+                    ("qq:group:717", "peer", "非好友的群消息"), ("qq:group:718", "peer", "新群消息")]
+        self.expect(lambda: set(expected).issubset(self.qq_incoming()), "friend or group message missing", 5)
+        self.assertCountEqual(self.qq_incoming(), expected)
+
+    def test_qq_honors_nonempty_blacklist(self):
+        # 即使旧开关关闭，显式黑名单仍需生效。
+        qq = self.boot_qq(friends=[404], groups=[717], access_control=False)
+        qq.private("已屏蔽好友", 820)
+        qq.message("已屏蔽群", 821, 405, message_type="group", sub_type="normal", group_id=717)
+        qq.message("其他好友", 822, 406)
+        qq.message("其他群", 823, 405, message_type="group", sub_type="normal", group_id=718)
+        expected = [("qq:private:406", "peer", "其他好友"), ("qq:group:718", "peer", "其他群")]
+        self.expect(lambda: set(expected).issubset(self.qq_incoming()), "unlisted friend or group blocked", 5)
+        self.assertCountEqual(self.qq_incoming(), expected)
+        self.assertEqual(qq.friend_queries, 1, "blocked private message passed Kovi filtering")
 
     def test_slow_onebot_receipt_occupies_one_of_four_slots(self):
         server = self.platform()
