@@ -185,10 +185,11 @@ fn parse_bot_conf_llm(path: &Path) -> Option<LlmConfig> {
     })
 }
 
-/// 真实历史对话消息（直接按 native role 喂给语言模型，无需拼情境卡小作文）。
-#[derive(Clone, Debug)]
+pub(super) const DIALOGUE_WINDOW: usize = 8;
+
+/// 图片只随所属的输入事件传递，不能从独立的图片数组重配或重复追加。
 pub struct DialogueTurn {
-    pub image_index: Option<usize>,
+    pub image_data_url: Option<std::sync::Arc<str>>,
     pub is_self: bool,
     pub speaker: String,
     pub text: String,
@@ -214,8 +215,6 @@ pub struct ReplyContext<'a> {
     pub channel_capability_fact: Option<&'a str>,
     /// 若群聊空气处于强克制态（双人互聊/已抢答/第三人称提及/份额节流/刚被冷落），非直呼复评直接静默。
     pub crowd_restraint_reason: Option<&'a str>,
-    /// 本轮附带的图片 data URL（`data:image/jpeg;base64,...`），非空且配置了视觉模型时走多模态 `image_url` 协议。
-    pub image_data_urls: &'a [String],
     /// 可选独立多模态视觉模型端点（自动探测 `JARVIS_VISION_*` 或 `supports_vision=true` 的 profile）。
     pub vision_cfg: Option<&'a VisionEndpointConfig>,
 }
@@ -319,7 +318,13 @@ pub async fn decide_jarvis_turn(
     }
 
     // 若本轮附带图片且配置了视觉模型，自动双模型路由至多模态视觉端点；否则走主文本模型（绝不给纯文本模型硬塞 image_url）
-    let use_vision_wire = !ctx.image_data_urls.is_empty() && ctx.vision_cfg.is_some();
+    let history_slice =
+        &ctx.recent_dialogue[ctx.recent_dialogue.len().saturating_sub(DIALOGUE_WINDOW)..];
+    let use_vision_wire = !is_goal_due
+        && ctx.vision_cfg.is_some()
+        && history_slice
+            .iter()
+            .any(|m| !m.is_self && m.image_data_url.is_some());
     let target_endpoint: Option<(&str, &str, &str, u64)> = if use_vision_wire {
         ctx.vision_cfg.map(|v| {
             (
@@ -375,11 +380,6 @@ pub async fn decide_jarvis_turn(
         }
 
         // 按真实对话流喂入最近几轮（最多 8 条）
-        let history_slice = if ctx.recent_dialogue.len() > 8 {
-            &ctx.recent_dialogue[ctx.recent_dialogue.len() - 8..]
-        } else {
-            ctx.recent_dialogue
-        };
         let mut appended_latest = false;
         let last_hist_idx = history_slice.len().saturating_sub(1);
         for (idx, turn) in history_slice.iter().enumerate() {
@@ -396,10 +396,7 @@ pub async fn decide_jarvis_turn(
                 if is_latest_turn {
                     appended_latest = true;
                 }
-                if use_vision_wire
-                    && !is_goal_due
-                    && let Some(img_url) = turn.image_index.and_then(|i| ctx.image_data_urls.get(i))
-                {
+                if use_vision_wire && let Some(img_url) = turn.image_data_url.as_deref() {
                     let parts = vec![
                         json!({ "type": "text", "text": content }),
                         json!({"type":"image_url","image_url":{"url":img_url}}),
@@ -410,22 +407,8 @@ pub async fn decide_jarvis_turn(
                 }
             }
         }
-        if !appended_latest && (!ctx.user_or_event_text.trim().is_empty() || use_vision_wire) {
-            if use_vision_wire {
-                let txt = if ctx.user_or_event_text.trim().is_empty() {
-                    "请看看这张图片".to_string()
-                } else {
-                    ctx.user_or_event_text.trim().to_string()
-                };
-                let mut parts = vec![json!({ "type": "text", "text": txt })];
-                for img_url in ctx.image_data_urls.iter().take(3) {
-                    parts.push(json!({
-                        "type": "image_url",
-                        "image_url": { "url": img_url }
-                    }));
-                }
-                messages.push(json!({ "role": "user", "content": parts }));
-            } else if is_goal_due {
+        if !appended_latest && !ctx.user_or_event_text.trim().is_empty() {
+            if is_goal_due {
                 messages.push(json!({
                     "role": "user",
                     "content": "（内部主动发起信号：现在由你先给对方发一句自然短消息）"

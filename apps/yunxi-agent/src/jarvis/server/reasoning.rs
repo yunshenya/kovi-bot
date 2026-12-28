@@ -15,7 +15,6 @@ impl JarvisAppState {
             mut prep,
             seq: cancel_seq_before,
             dialogue: recent_dialogue,
-            images: turn_images,
             voice: input_was_voice,
             note: multimodal_note,
         } = turn;
@@ -91,6 +90,7 @@ impl JarvisAppState {
             let Some(mut guard) = self.lock_turn(&fence).await else {
                 return;
             };
+            guard.clear_pending_media(&room_id_str);
             let res = guard.agent.commit_prepared_thought(
                 prep,
                 yunxi_runtime::continuous::ThoughtProposal {
@@ -927,7 +927,6 @@ impl JarvisAppState {
                     tool_tier,
                     channel_capability_fact: channel_capability_fact.as_deref(),
                     crowd_restraint_reason,
-                    image_data_urls: &turn_images,
                     vision_cfg: self.multimodal_cfg.vision.as_ref(),
                 },
                 &rounds,
@@ -1023,7 +1022,6 @@ impl JarvisAppState {
                     tool_tier: ToolAccessTier::None,
                     channel_capability_fact: channel_capability_fact.as_deref(),
                     crowd_restraint_reason,
-                    image_data_urls: &turn_images,
                     vision_cfg: self.multimodal_cfg.vision.as_ref(),
                 },
                 &rounds,
@@ -1054,7 +1052,6 @@ impl JarvisAppState {
                             tool_tier: ToolAccessTier::None,
                             channel_capability_fact: channel_capability_fact.as_deref(),
                             crowd_restraint_reason,
-                            image_data_urls: &turn_images,
                             vision_cfg: self.multimodal_cfg.vision.as_ref(),
                         },
                     )
@@ -1124,7 +1121,6 @@ impl JarvisAppState {
                         tool_tier: ToolAccessTier::None,
                         channel_capability_fact: None,
                         crowd_restraint_reason: None,
-                        image_data_urls: &[],
                         vision_cfg: None,
                     },
                 )
@@ -1261,7 +1257,6 @@ impl JarvisAppState {
                         tool_tier: ToolAccessTier::None,
                         channel_capability_fact: None,
                         crowd_restraint_reason: None,
-                        image_data_urls: &[],
                         vision_cfg: None,
                     },
                 )
@@ -1362,6 +1357,8 @@ impl JarvisAppState {
             });
             let stale_before = guard.agent.metrics.stale_thoughts_superseded;
             receipt.pending.evidence = guard.agent.delivery_evidence(&prep, &plan.proposal);
+            // 与围栏校验、提交和出箱快照同锁。迟到或未知的平台回执不会重新触发识图。
+            guard.clear_pending_media(&room_id_str);
             let res =
                 guard
                     .agent

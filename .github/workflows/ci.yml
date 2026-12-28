@@ -230,6 +230,10 @@ jobs:
             cargo test -p yunxi-runtime --lib --locked continuous::jepa::tests::reject_mixed_domains_bad_shapes_and_host_policy_installation -- --exact
           ./scripts/ci-assert-tests-ran.sh continuous::replay_suite::tests::audit_disagreement_changes_only_diagnostics_even_across_subsequent_turns \
             cargo test -p yunxi-runtime --lib --locked continuous::replay_suite::tests::audit_disagreement_changes_only_diagnostics_even_across_subsequent_turns -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::vision::follow_up_during_vision_keeps_the_unread_image_and_only_one_reply \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::follow_up_during_vision_keeps_the_unread_image_and_only_one_reply -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::vision::binding_revoked_mid_request_blocks_publish_and_releases_the_image \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::binding_revoked_mid_request_blocks_publish_and_releases_the_image -- --exact
 
       - name: Run memory citation self-test (fixture)
         env:

@@ -449,17 +449,23 @@ impl JarvisInner {
         SocialCrowdAnalyzer::analyze(&msgs, now_ms, self.agent.habit_policy.affinity_cues())
     }
 
+    const INBOUND_BINDING_VERSION: u32 = 1;
+
+    fn inbound_role(role: &str) -> PrincipalRole {
+        match role {
+            "owner" => PrincipalRole::Owner,
+            "admin" => PrincipalRole::Admin,
+            _ => PrincipalRole::Peer,
+        }
+    }
+
     fn build_principal(
         platform: PlatformKind,
         sender_id: &str,
         sender_name: &str,
         role_str: &str,
     ) -> Principal {
-        let role = match role_str {
-            "owner" => PrincipalRole::Owner,
-            "admin" => PrincipalRole::Admin,
-            _ => PrincipalRole::Peer,
-        };
+        let role = Self::inbound_role(role_str);
         let pid = PrincipalId(format!("p:{sender_id}"));
         Principal {
             id: pid,
@@ -468,7 +474,7 @@ impl JarvisInner {
             bindings: vec![AccountBinding {
                 platform,
                 external_id: sender_id.to_string(),
-                binding_version: 1,
+                binding_version: Self::INBOUND_BINDING_VERSION,
                 verified: true,
                 revoked_at: None,
             }],
@@ -1493,7 +1499,7 @@ impl JarvisAppState {
             guard.advance_cancel(&inbound.room_id);
         }
         guard.last_preference_id.remove(&space_id);
-        let pending_atts = guard.receive_media(inbound, media, &event_id);
+        let pending_atts = guard.receive_media(inbound, media, &event_id, base);
         guard.record_room_message(ChatRecord {
             id: event_id,
             at_ms: base,

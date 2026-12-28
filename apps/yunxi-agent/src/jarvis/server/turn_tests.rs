@@ -165,6 +165,7 @@ mod scheduling;
 mod snapshots;
 mod social;
 mod training_worker;
+mod vision;
 mod web_recovery;
 
 async fn send(state: &JarvisAppState, payload: Value) -> Value {

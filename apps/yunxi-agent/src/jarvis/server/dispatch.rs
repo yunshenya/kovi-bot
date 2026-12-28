@@ -319,6 +319,8 @@ impl JarvisAppState {
     /// 按到期时间选择一个有界窗口。窗口外或忙碌房间仍保留原标记，下一轮继续。
     pub(super) async fn dispatch_due(&self) {
         let mut g = self.inner.lock().await;
+        let now = g.clock(now_epoch_ms());
+        g.expire_images(now);
         if g.agent.halted || *self.shutdown_tx.borrow() {
             return;
         }
@@ -326,7 +328,6 @@ impl JarvisAppState {
         if g.work.active.len() >= MAX_ACTIVE {
             return;
         }
-        let now = g.clock(now_epoch_ms());
         let JarvisInner { work, agent, .. } = &mut *g;
         let mut window = BTreeSet::new();
         for (id, st) in &mut agent.spaces {

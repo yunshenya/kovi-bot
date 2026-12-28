@@ -12,7 +12,7 @@ pub(super) struct TurnFence {
     generation: u64,
     through_seq: u64,
     kind: SpaceKind,
-    actor: Option<(PrincipalId, PrincipalRole)>,
+    actor: Option<Principal>,
     direct: bool,
 }
 
@@ -25,7 +25,7 @@ impl TurnFence {
             generation: prep.generation,
             through_seq: prep.through_seq,
             kind: prep.space.kind,
-            actor: prep.last_actor.as_ref().map(|a| (a.id.clone(), a.role)),
+            actor: prep.last_actor.clone(),
             direct: prep.trigger.is_direct_reflex(),
         }
     }
@@ -38,8 +38,7 @@ impl TurnFence {
             && guard.agent.spaces.get(&self.space).is_some_and(|st| {
                 st.event_version == self.version
                     && st.space.kind == self.kind
-                    && st.last_actor.as_ref().map(|a| (&a.id, a.role))
-                        == self.actor.as_ref().map(|(id, role)| (id, *role))
+                    && st.last_actor == self.actor
             })
     }
 
@@ -52,6 +51,7 @@ impl TurnFence {
             && st.next_seq > self.through_seq
         {
             st.seen_watermark = st.seen_watermark.max(self.through_seq);
+            guard.release_images_through(&self.space.0, self.through_seq);
         }
     }
 
@@ -66,7 +66,7 @@ impl TurnFence {
                     && self
                         .actor
                         .as_ref()
-                        .is_some_and(|(_, r)| *r == PrincipalRole::Owner))
+                        .is_some_and(|a| a.role == PrincipalRole::Owner))
     }
 }
 
@@ -77,26 +77,44 @@ pub(super) enum InputMedia {
 }
 
 pub(super) const EXPIRED_IMAGE: &str = "[服务重启，原图已失效，无法识别画面]\n";
+// 和最大整轮超时一致。插话、重排期和重复读取都不延长原图寿命。
+const IMAGE_TTL_MS: i64 = 120_000;
+const MAX_PENDING_IMAGES: usize = 2;
 
 struct PendingImage {
     event_id: String,
-    data: String,
+    data: Arc<str>,
     line_seq: u64,
+    expires_at_ms: i64,
 }
 
 #[derive(Default)]
 pub(super) struct PendingMedia {
     sender: String,
+    role: String,
+    generation: u64,
     images: Vec<PendingImage>,
     voice: bool,
     note: Option<String>,
+}
+
+impl PendingMedia {
+    fn owned_by(&self, actor: Option<&Principal>, platform: PlatformKind) -> bool {
+        actor.is_some_and(|a| {
+            a.role == JarvisInner::inbound_role(&self.role)
+                && a.bindings.iter().any(|b| {
+                    b.external_id == self.sender
+                        && b.platform == platform
+                        && b.is_active_for(JarvisInner::INBOUND_BINDING_VERSION)
+                })
+        })
+    }
 }
 
 pub(super) struct Turn {
     pub prep: PreparedThought,
     pub seq: u64,
     pub dialogue: Vec<DialogueTurn>,
-    pub images: Vec<String>,
     pub voice: bool,
     pub note: Option<String>,
 }
@@ -169,13 +187,16 @@ impl JarvisInner {
         inbound: &NormalizedInbound,
         media: Option<InputMedia>,
         event_id: &str,
+        now_ms: i64,
     ) -> Vec<MediaAttachment> {
         let rid = &inbound.room_id;
-        if self
-            .pending_media
-            .get(rid)
-            .is_some_and(|m| m.sender != inbound.sender_id)
-        {
+        if self.pending_media.get(rid).is_some_and(|m| {
+            let space = &self.agent.spaces[&SpaceId(rid.clone())];
+            m.sender != inbound.sender_id
+                || m.role != inbound.sender_role
+                || m.generation != self.agent.generation
+                || !m.owned_by(space.last_actor.as_ref(), inbound.platform_kind)
+        }) {
             self.clear_pending_media(rid);
         }
         let Some(media) = media else {
@@ -186,16 +207,19 @@ impl JarvisInner {
             .entry(rid.clone())
             .or_insert_with(|| PendingMedia {
                 sender: inbound.sender_id.clone(),
+                role: inbound.sender_role.clone(),
+                generation: self.agent.generation,
                 ..Default::default()
             });
         let attachment = match media {
             InputMedia::Image(att, data) => {
-                if pending.images.len() >= 2 {
+                if pending.images.len() >= MAX_PENDING_IMAGES {
                     pending.images.remove(0);
                 }
                 pending.images.push(PendingImage {
                     event_id: event_id.to_owned(),
-                    data,
+                    data: data.into(),
+                    expires_at_ms: now_ms.saturating_add(IMAGE_TTL_MS),
                     // observe_input 在同一把锁内紧接着写入这一行。
                     line_seq: self.agent.spaces[&SpaceId(rid.clone())].next_seq,
                 });
@@ -225,20 +249,59 @@ impl JarvisInner {
         snapshot
     }
 
+    /// 同一房间中，旧轮超时不能清除插话刚带来的新图。
+    fn release_images_through(&mut self, rid: &str, through: u64) {
+        if let Some(media) = self.pending_media.get_mut(rid) {
+            media.images.retain(|i| i.line_seq > through);
+            if media.images.is_empty() && !media.voice {
+                self.clear_pending_media(rid);
+            }
+        }
+    }
+
+    pub(super) fn expire_images(&mut self, now_ms: i64) {
+        self.pending_media.retain(|rid, media| {
+            if media.generation != self.agent.generation
+                || !self
+                    .agent
+                    .spaces
+                    .get(&SpaceId(rid.clone()))
+                    .is_some_and(|st| media.owned_by(st.last_actor.as_ref(), st.space.platform))
+            {
+                return false;
+            }
+            media.images.retain(|i| i.expires_at_ms > now_ms);
+            media.voice || !media.images.is_empty()
+        });
+    }
+
     fn take_turn(&mut self, prep: PreparedThought) -> Turn {
         let rid = &prep.space_id.0;
-        let media =
-            self.pending_media
-                .remove(rid)
-                .filter(|m| {
-                    !matches!(
-                        prep.trigger,
-                        TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
-                    ) && prep.last_actor.as_ref().is_some_and(|actor| {
-                        actor.bindings.iter().any(|b| b.external_id == m.sender)
-                    })
+        let space = &self.agent.spaces[&prep.space_id];
+        let mut media = self
+            .pending_media
+            .remove(rid)
+            .filter(|m| {
+                matches!(
+                    prep.trigger,
+                    TriggerReason::Reflex(_)
+                        | TriggerReason::GlanceEngaged(_)
+                        | TriggerReason::HabitEscalated { .. }
+                ) && m.generation == prep.generation
+                    && m.owned_by(prep.last_actor.as_ref(), prep.space.platform)
+            })
+            .unwrap_or_default();
+        // 工单只借用原图，不在认领时结案。失效工单不得吞掉下一轮仍然未读的图片。
+        media.images.retain(|i| {
+            i.expires_at_ms > prep.started_at_ms
+                && i.line_seq > space.seen_watermark
+                && i.line_seq <= prep.through_seq
+                && space.recent_lines.iter().any(|l| {
+                    !l.is_self
+                        && l.seq == i.line_seq
+                        && l.speaker_id.as_ref() == prep.last_actor.as_ref().map(|a| &a.id)
                 })
-                .unwrap_or_default();
+        });
         // 模型接口要合并连续 user 消息。私聊末尾只能拼本轮未读片段，
         // 否则超时、工具已提交或迟到确认的旧指令会重新变成待执行输入。
         let mut unread_tail = (prep.space.kind == SpaceKind::DirectMessage
@@ -246,7 +309,9 @@ impl JarvisInner {
                 prep.trigger,
                 TriggerReason::GoalDue(_) | TriggerReason::IdleOpenGoal
             ))
-        .then(|| self.agent.spaces[&prep.space_id].unread_lines().len());
+        .then(|| space.unread_lines().len());
+        // 输入窗口固定为八条。先给本轮还在使用的图片及原说明留位，按原顺序补齐最新文字。
+        let mut plain_left = super::super::llm::DIALOGUE_WINDOW.saturating_sub(media.images.len());
         let mut dialogue: Vec<_> = self
             .room_messages
             .get(rid)
@@ -266,23 +331,33 @@ impl JarvisInner {
                         }
                         true
                     })
-                    .take(8)
-                    .map(|m| DialogueTurn {
-                        is_self: m.role == "yunxi",
-                        speaker: m.sender_name.clone(),
-                        image_index: media.images.iter().position(|image| image.event_id == m.id),
-                        text: m.text.clone(),
+                    .filter_map(|m| {
+                        let image = media.images.iter().find(|i| i.event_id == m.id);
+                        if image.is_none() {
+                            plain_left = plain_left.checked_sub(1)?;
+                        }
+                        Some(DialogueTurn {
+                            is_self: m.role == "yunxi",
+                            speaker: m.sender_name.clone(),
+                            image_data_url: image.map(|i| i.data.clone()),
+                            text: m.text.clone(),
+                        })
                     })
+                    .take(super::super::llm::DIALOGUE_WINDOW)
                     .collect()
             })
             .unwrap_or_default();
         dialogue.reverse();
+        let voice = std::mem::take(&mut media.voice);
+        let note = media.note.take();
+        if !media.images.is_empty() {
+            self.pending_media.insert(rid.clone(), media);
+        }
         Turn {
             seq: self.cancel_seq(rid),
             dialogue,
-            images: media.images.into_iter().map(|image| image.data).collect(),
-            voice: media.voice,
-            note: media.note,
+            voice,
+            note,
             prep,
         }
     }
