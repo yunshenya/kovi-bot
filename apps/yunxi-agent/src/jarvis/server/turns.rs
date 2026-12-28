@@ -111,6 +111,14 @@ impl PendingMedia {
     }
 }
 
+#[derive(Serialize)]
+pub(super) struct PacingReadout {
+    #[serde(flatten)]
+    pacing: yunxi_runtime::continuous::turn_completion_net::TurnPacing,
+    synchronous: bool,
+    scheduled_wait_ms: Option<u64>,
+}
+
 pub(super) struct Turn {
     pub prep: PreparedThought,
     pub seq: u64,
@@ -163,6 +171,48 @@ impl JarvisInner {
         #[cfg(test)]
         let wall = wall.saturating_add(self.sim_clock_offset_ms);
         wall
+    }
+
+    pub(super) fn apply_pacing(
+        &mut self,
+        scope: &SpaceId,
+        now: i64,
+        sync: bool,
+        prediction: yunxi_runtime::continuous::TurnCompletionPrediction,
+        pacing: yunxi_runtime::continuous::turn_completion_net::TurnPacing,
+    ) {
+        let Some(st) = self.agent.spaces.get_mut(scope) else {
+            return;
+        };
+        let previous = st.pending_due_at_ms;
+        // 只调整已有消息的聚合时间，不重建止话/拒收已清空的排期，也不改变触发器和预算。
+        if !sync && let Some(existing) = previous {
+            let due = now.saturating_add(pacing.wait_ms as i64);
+            let direct = st
+                .pending_trigger
+                .as_ref()
+                .is_some_and(TriggerReason::is_direct_reflex);
+            st.pending_due_at_ms = Some(
+                if direct || (pacing.complete_direct_message && st.pending_trigger.is_none()) {
+                    due
+                } else {
+                    existing.max(due)
+                },
+            );
+        }
+        self.activity.schedule(st.pending_due_at_ms != previous);
+        self.last_turn_pacing = Some(PacingReadout {
+            pacing,
+            synchronous: sync,
+            scheduled_wait_ms: st.pending_due_at_ms.map(|due| {
+                if sync {
+                    0
+                } else {
+                    due.saturating_sub(now).max(0) as u64
+                }
+            }),
+        });
+        self.last_turn_eou = Some(prediction);
     }
 
     pub(super) fn close_debounce(&mut self, scope: &SpaceId, now: i64) {

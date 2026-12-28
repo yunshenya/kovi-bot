@@ -694,6 +694,13 @@ async function refreshAll() {
   const prosTxt = s.last_prosody
     ? `tokens=${s.last_prosody.max_tokens} · temp=${s.last_prosody.temperature.toFixed(2)} · 意愿=${(s.last_prosody.speak_willingness*100).toFixed(0)}%`
     : '待发声';
+  const predicted = s.last_turn_eou?.predicted_wait_ms;
+  const pacing = s.last_turn_pacing;
+  const planned = pacing?.scheduled_wait_ms;
+  const waitTxt = typeof predicted !== 'number' ? '待预测'
+    : `模型预测 ${predicted} ms` + (pacing
+      ? (typeof planned === 'number' ? ` · 计划等待 ${planned} ms` : ' · 未排期')
+      : '');
   const assessment = s.last_naturalness_assessment;
   const natTxt = (assessment?.abstained
     ? `未判定（原分 ${ratio(assessment.raw)}，去除数字及字母加分后 ${ratio(assessment.without_density_bonus)}）`
@@ -711,6 +718,7 @@ async function refreshAll() {
     <span class="k">共形诊断 / 决策记录</span><span>α=${conf.current_alpha_t?.toFixed(2) ?? '未知'} · 覆盖=${ratio(conf.empirical_coverage)} · 埋点 ${ns.propensity_logged ?? 0} 条</span>
     <span class="k">可塑性 / ReDo 休眠比</span><span>休眠 ${dormantPct}% · 已回收 ${ns.total_recycled_neurons ?? 0} 个神经元</span>
     <span class="k">神经表达物理控制</span><span>${prosTxt}</span>
+    <span class="k">话轮等待（全局最近一次）</span><span>${waitTxt}</span>
     <span class="k">自然度观察 / 反馈记录</span><span>${natTxt}</span>
     <span class="k">海马体 Hopfield 记忆</span><span>${ns.hopfield_memories ?? 0} 条 · 召回 ${ns.hopfield_recalls ?? 0} 次 (v${ns.hopfield_version ?? 1})</span>
     <span class="k">多巴胺价值 / 好奇心</span><span>V=${(ns.critic_value ?? 0).toFixed(2)} · 好奇心=${(ns.critic_curiosity ?? 0).toFixed(2)} · 效价=${aff.valence.toFixed(2)}</span>

@@ -244,6 +244,10 @@ jobs:
             cargo test -p yunxi-runtime --lib --locked continuous::neural_expression::tests::number_density_cannot_decide_naturalness_or_change_the_reply -- --exact
           ./scripts/ci-assert-tests-ran.sh continuous::neural_expression::tests::old_automatic_labels_stay_out_of_training_and_export_after_upgrade \
             cargo test -p yunxi-runtime --lib --locked continuous::neural_expression::tests::old_automatic_labels_stay_out_of_training_and_export_after_upgrade -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::pacing::complete_dm_caps_the_real_deadline_but_keeps_the_raw_prediction \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::pacing::complete_dm_caps_the_real_deadline_but_keeps_the_raw_prediction -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::turn_completion_net::tests::only_a_single_finished_dm_can_cap_a_slow_prediction \
+            cargo test -p yunxi-runtime --lib --locked continuous::turn_completion_net::tests::only_a_single_finished_dm_can_cap_a_slow_prediction -- --exact
 
       - name: Run memory citation self-test (fixture)
         env:

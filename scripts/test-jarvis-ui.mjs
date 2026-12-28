@@ -179,6 +179,16 @@ assert.match(await dashboard({last_naturalness: 0.71}), /71%（仅观察）/);
 assert.match(await dashboard({}), /待发声/);
 console.log('PASS naturalness abstention, observations and missing fields');
 
+const prediction = {last_turn_eou: {predicted_wait_ms: 2713}};
+const withDelay = scheduled_wait_ms => dashboard({
+  ...prediction, last_turn_pacing: {scheduled_wait_ms},
+});
+assert.match(await withDelay(700), /模型预测 2713 ms · 计划等待 700 ms/);
+assert.match(await withDelay(0), /计划等待 0 ms/);
+assert.match(await withDelay(null), /模型预测 2713 ms · 未排期/);
+assert.doesNotMatch(await dashboard(prediction), /计划等待|未排期/);
+console.log('PASS raw turn prediction, scheduled delay, immediate and cancelled turns');
+
 const reports=[];
 let answer='0', approve=true;
 Object.assign(here,{

@@ -166,6 +166,7 @@ fn config(dir: &Path) -> JarvisConfig {
 pub(super) mod delivery;
 mod expression;
 mod learning;
+mod pacing;
 mod scheduling;
 mod snapshots;
 mod social;

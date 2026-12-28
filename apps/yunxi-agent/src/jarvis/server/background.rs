@@ -25,13 +25,12 @@ fn clock(period: Duration, immediate: bool) -> Interval {
 
 impl JarvisAppState {
     pub(super) async fn pump(&self) {
-        let mut tick = clock(Duration::from_millis(400), true);
         loop {
+            let delay = self.dispatch_due().await;
             tokio::select! {
-                _ = tick.tick() => {},
+                _ = tokio::time::sleep(delay) => {},
                 _ = self.ready.notified() => {},
             }
-            self.dispatch_due().await;
         }
     }
 

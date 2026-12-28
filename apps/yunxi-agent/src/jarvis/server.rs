@@ -257,6 +257,7 @@ pub struct JarvisInner {
     pub last_prosody: Option<yunxi_runtime::continuous::ProsodyControl>,
     last_naturalness: Option<yunxi_runtime::continuous::neural_expression::NaturalnessAssessment>,
     pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
+    last_turn_pacing: Option<turns::PacingReadout>,
     pub last_initiative_eval: Option<InitiativeEvaluation>,
     pub last_memory_modulation: Option<MemoryPolicyModulation>,
     pub last_cerebellar_timing: Option<CerebellarTimingSampleOutput>,
@@ -722,6 +723,7 @@ impl JarvisAppState {
             last_prosody: None,
             last_naturalness: None,
             last_turn_eou: None,
+            last_turn_pacing: None,
             last_initiative_eval: None,
             last_memory_modulation: None,
             last_cerebellar_timing: None,
@@ -1569,34 +1571,17 @@ impl JarvisAppState {
                     base,
                 )
             };
+            let pacing = eou_pred.pacing(&inbound.text, is_dm, same_streak);
             if is_dm {
                 record_dm_user_interaction(
                     guard,
                     &inbound.room_id,
                     &inbound.text,
                     base,
-                    eou_pred.p_complete < 0.45,
+                    pacing.eou_incomplete,
                 );
             }
-            guard.last_turn_eou = Some(eou_pred.clone());
-
-            let old_due = guard.agent.spaces[&space_id].pending_due_at_ms;
-            // 真实挂钟异步模式（settle=false）：把神经网络连续输出的自适应等待时长直接作用到调度器！
-            if !sync_requested && let Some(st) = guard.agent.spaces.get_mut(&space_id) {
-                let neural_due = base + eou_pred.predicted_wait_ms as i64;
-                let is_reflex = st
-                    .pending_trigger
-                    .as_ref()
-                    .is_some_and(TriggerReason::is_direct_reflex);
-                if is_reflex {
-                    st.pending_due_at_ms = Some(neural_due);
-                } else if let Some(existing) = st.pending_due_at_ms {
-                    st.pending_due_at_ms = Some(existing.max(neural_due));
-                }
-            }
-            guard.activity.schedule(
-                !sync_requested && guard.agent.spaces[&space_id].pending_due_at_ms != old_due,
-            );
+            guard.apply_pacing(&space_id, base, sync_requested, eou_pred, pacing);
         }
         // 原始输入决定止话、关系和节奏。恢复提示只给上下文看，不作为对方说过的话训练。
         if expired_image
@@ -1659,6 +1644,9 @@ impl JarvisAppState {
             .get(&SpaceId(inbound.room_id.clone()))
             .is_some_and(|s| s.pending_due_at_ms.is_some());
         drop(guard);
+        if queued && pending.is_none() {
+            self.ready.notify_one();
+        }
         let receipt = if let Some(pending) = pending {
             pending.wait().await
         } else {
@@ -2850,6 +2838,7 @@ impl JarvisInner {
         status["last_naturalness"] = json!(self.last_naturalness.map(|n| n.score));
         status["last_naturalness_assessment"] = json!(self.last_naturalness);
         status["last_turn_eou"] = json!(self.last_turn_eou);
+        status["last_turn_pacing"] = json!(self.last_turn_pacing);
         status["last_initiative_eval"] = json!(self.last_initiative_eval);
         status["last_memory_modulation"] = json!(self.last_memory_modulation);
         status["last_cerebellar_timing"] = json!(self.last_cerebellar_timing);
@@ -5105,14 +5094,19 @@ async fn api_chat(
             .neural_suite
             .turn_eou
             .predict_only(&text, &text, 1, now_ms);
+        let streak = guard
+            .agent
+            .spaces
+            .get(&space_id)
+            .map_or(1, |s| s.unread_lines().len() + 1);
+        let pacing = eou.pacing(&text, true, streak);
         record_dm_user_interaction(
             &mut guard,
             CONSOLE_SPACE_ID,
             &text,
             now_ms,
-            eou.p_complete < 0.45,
+            pacing.eou_incomplete,
         );
-        guard.last_turn_eou = Some(eou);
         guard.last_preference_id.remove(&space_id);
         guard.record_room_message(ChatRecord {
             id: event_id,
@@ -5125,7 +5119,7 @@ async fn api_chat(
             attachments: Vec::new(),
         });
         guard.agent.observe(PerceptionEvent::Message {
-            space_id,
+            space_id: space_id.clone(),
             principal: owner,
             text: text.clone(),
             mentioned_self: true,
@@ -5133,7 +5127,8 @@ async fn api_chat(
             has_media: false,
             occurred_at_ms: now_ms,
         });
-        state.prepare_now(&mut guard, &SpaceId(CONSOLE_SPACE_ID.into()), now_ms)
+        guard.apply_pacing(&space_id, now_ms, true, eou, pacing);
+        state.prepare_now(&mut guard, &space_id, now_ms)
     };
     let receipt = pending.wait().await;
     state.save_latest().await.map_err(storage::http_error)?;

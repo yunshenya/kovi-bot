@@ -93,6 +93,204 @@ pub struct TurnCompletionPrediction {
     pub online_updated: bool,
 }
 
+/// 原始预测留给诊断和自监督。排期与时间线使用本次输入的同一份决策。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct TurnPacing {
+    pub complete_direct_message: bool,
+    pub wait_ms: u64,
+    pub eou_incomplete: bool,
+}
+
+impl TurnCompletionPrediction {
+    pub fn pacing(
+        &self,
+        text: &str,
+        direct_message: bool,
+        same_speaker_streak: usize,
+    ) -> TurnPacing {
+        // 预留约 100 ms 供唤醒和领工。网络本来更快时，不人为拖慢。
+        const COMPLETE_DM_WAIT_MS: u64 = 700;
+        let complete = direct_message && same_speaker_streak == 1 && clear_request_end(text);
+        TurnPacing {
+            complete_direct_message: complete,
+            wait_ms: if complete {
+                self.predicted_wait_ms.min(COMPLETE_DM_WAIT_MS)
+            } else {
+                self.predicted_wait_ms
+            },
+            eou_incomplete: !complete && self.p_complete < 0.45,
+        }
+    }
+}
+
+/// 只认明确结束的问句和带宾语的请求。转述、半句话和邀请对方等候时交还原模型。
+fn clear_request_end(text: &str) -> bool {
+    use super::scheduler::SemanticRuleGlance;
+    let text = text.trim();
+    let body = text
+        .trim_end_matches(['。', '.', '！', '!', '？', '?', '~', '～'])
+        .trim_end();
+    if body.is_empty()
+        || SemanticRuleGlance::looks_dangling(text)
+        || SemanticRuleGlance::looks_dangling(body)
+        || super::social_perception_net::explicit_stop_request(text)
+        || [
+            "还没说完",
+            "没打完",
+            "没发完",
+            "先别回",
+            "先别答",
+            "等我一下",
+            "先听我说完",
+            "等我说完",
+            "下条再说",
+        ]
+        .iter()
+        .any(|s| body.contains(s))
+    {
+        return false;
+    }
+    let last = body
+        .rsplit(['，', ',', '。', '！', '!', '？', '?', '；', ';', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if last.is_empty()
+        || matches!(
+            last,
+            "我想说"
+                | "我想问"
+                | "我想问一下"
+                | "我想说的是"
+                | "至于"
+                | "然后呢"
+                | "我还想"
+                | "我觉得"
+                | "如果"
+                | "假如"
+                | "因为"
+        )
+        || asks_to_wait(last)
+    {
+        return false;
+    }
+    if text.ends_with(['?', '？'])
+        || (last.ends_with('吗') && last != "吗")
+        || [
+            "这是什么",
+            "那是什么",
+            "这是哪",
+            "那是哪",
+            "现在几点",
+            "你觉得呢",
+            "你怎么看",
+        ]
+        .iter()
+        .any(|p| last.starts_with(p))
+    {
+        return true;
+    }
+    // 问号后可能还有对回答方式的短要求。不能只因前面有问号就截掉后续碎句。
+    if body.contains(['?', '？'])
+        && ["一句话", "用一句话", "简单", "简短", "只说", "直接回答"]
+            .iter()
+            .any(|p| last.starts_with(p))
+        && ["就好", "即可", "就行", "回答", "概括", "名字"]
+            .iter()
+            .any(|p| last.ends_with(p))
+    {
+        return true;
+    }
+    complete_imperative(last)
+}
+
+// 问号也可能是在争取继续说话的时间。只剥掉句尾语气词，避免把
+// “怎么让程序等一下再执行？”之类询问等待方法的完整问题一起挡住。
+fn asks_to_wait(last: &str) -> bool {
+    let stem = last.trim_end_matches(['吗', '么', '吧', '呢', '呀', '啊']);
+    let stem = ["好不好", "行不行", "可以", "好", "行"]
+        .iter()
+        .find_map(|part| stem.strip_suffix(part))
+        .unwrap_or(stem);
+    let stem = ["再回答", "再回复", "再答", "再回"]
+        .iter()
+        .find_map(|part| stem.strip_suffix(part))
+        .unwrap_or(stem);
+    if [
+        "等一下",
+        "等等",
+        "等会儿",
+        "等一会",
+        "稍候",
+        "稍候片刻",
+        "稍等",
+        "等我发完",
+        "等我讲完",
+        "听我讲完",
+        "让我讲完",
+        "让我说完",
+        "让我把话说完",
+        "别急着回答",
+        "先别说话",
+    ]
+    .iter()
+    .any(|p| stem.ends_with(p))
+    {
+        return true;
+    }
+    stem.split_once('问').is_some_and(|(_, rest)| {
+        let rest = rest.strip_prefix('你').unwrap_or(rest);
+        let rest = rest.strip_prefix('一').unwrap_or(rest);
+        matches!(rest, "个问题" | "个小问题" | "点事" | "件事")
+    })
+}
+
+fn complete_imperative(last: &str) -> bool {
+    // 允许组合的礼貌前缀，如“请帮我…”。只剩动词或未补全的宾语时仍等待。
+    let polite = ["麻烦你", "请你", "请"]
+        .iter()
+        .find_map(|p| last.strip_prefix(p));
+    let action = polite.unwrap_or(last).trim_start();
+    let directed = ["帮我", "帮忙", "给我", "替我", "用一句话"]
+        .iter()
+        .find_map(|p| action.strip_prefix(p));
+    if polite.is_none()
+        && directed.is_none()
+        && !["告诉我", "解释一下", "查一下", "说说", "讲个", "翻译一下"]
+            .iter()
+            .any(|p| action.starts_with(p))
+    {
+        return false;
+    }
+    let request = directed
+        .unwrap_or(action)
+        .trim()
+        .trim_end_matches(['吧', '呀', '啊', '哦'])
+        .trim_end();
+    let request = request.strip_suffix("一下").unwrap_or(request);
+    // 有明确动作和单字宾语的短命令也可以完整。重叠词和“查下”仍然等待。
+    let mut chars = request.chars();
+    if let (Some(verb @ ('开' | '关' | '查' | '读' | '看' | '听' | '背')), Some(noun), None) =
+        (chars.next(), chars.next(), chars.next())
+    {
+        return verb != noun && !matches!(noun, '个' | '下' | '一' | '看' | '的' | '着');
+    }
+    if request.chars().count() < 3
+        || request == "告诉我"
+        || request.ends_with(['把', '和'])
+        || ["或者", "一条", "一个", "关于", "的那个"]
+            .iter()
+            .any(|s| request.ends_with(s))
+    {
+        return false;
+    }
+    // “把刚刚的”缺少宾语，“解释为什么天是蓝色的”已有完整谓语。
+    !request.ends_with('的')
+        || request
+            .rsplit_once('是')
+            .is_some_and(|(_, tail)| tail != "的")
+}
+
 fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x.clamp(-24.0, 24.0)).exp())
 }
@@ -919,6 +1117,86 @@ fn synthetic_bootstrap_trajectories() -> Vec<BurstBootstrapRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_finished_dm_can_cap_a_slow_prediction() {
+        let mut slow = TurnCompletionPrediction {
+            p_complete: 0.0045,
+            predicted_wait_ms: 2713,
+            likely_continuing: true,
+            online_updated: false,
+        };
+        for text in [
+            "雨还没停，小猫叼着一朵雏菊在书店门口等人。你猜它在等谁？",
+            "你记得小猫叫什么名字、在等谁吗？一句话就好。",
+            "这是什么节目",
+            "帮我查一下今天成都的天气。",
+            "请给我讲个小故事。",
+            "用一句话解释为什么天是蓝色的。",
+            "请帮我查一下公交车到站时间。",
+            "有时间吗",
+            "请开灯。",
+            "请帮我读诗。",
+            "怎么让程序等一下再执行？",
+            "请解释“稍等一下”的意思。",
+            "Could you explain this in one sentence?",
+        ] {
+            let dm = slow.pacing(text, true, 1);
+            assert!(dm.complete_direct_message && !dm.eou_incomplete, "{text}");
+            assert_eq!(dm.wait_ms, 700);
+            for (direct, streak) in [(false, 1), (true, 2), (true, 0)] {
+                let unchanged = slow.pacing(text, direct, streak);
+                assert!(!unchanged.complete_direct_message && unchanged.eou_incomplete);
+                assert_eq!(unchanged.wait_ms, 2713);
+            }
+        }
+        assert!(slow.likely_continuing && slow.predicted_wait_ms == 2713);
+        slow.predicted_wait_ms = 480;
+        assert_eq!(slow.pacing("你在吗？", true, 1).wait_ms, 480);
+    }
+
+    #[test]
+    fn fragments_and_pause_requests_keep_the_learned_wait() {
+        let slow = TurnCompletionPrediction {
+            p_complete: 0.20,
+            predicted_wait_ms: 2388,
+            likely_continuing: true,
+            online_updated: false,
+        };
+        for msg in [
+            "我想问你一下，",
+            "对了",
+            "你知道吗？",
+            "你刚才说什么？还有……",
+            "我还没说完，能等我一下吗？",
+            "你知道那个……",
+            "请帮我",
+            "帮我查一下",
+            "帮我把刚刚的",
+            "请帮我查一下",
+            "麻烦你帮我看看",
+            "请告诉我",
+            "我能问个问题吗？",
+            "我可以问你一个问题吗？",
+            "能先问你点事吗？",
+            "请帮我查下",
+            "我还有一句没发，可以等一下吗？",
+            "等我发完再回答好吗？",
+            "麻烦你听我讲完。",
+            "先别说话行吗？",
+            "请稍候片刻。",
+            "先别答，后面还有。",
+            "[图片]",
+            "？",
+            "她问我“你吃饭了吗？”",
+            "不用回我。",
+        ] {
+            let pacing = slow.pacing(msg, true, 1);
+            assert!(!pacing.complete_direct_message, "{msg}");
+            assert!(pacing.eou_incomplete);
+            assert_eq!(pacing.wait_ms, 2388);
+        }
+    }
 
     #[test]
     fn turn_eou_analytical_gradients_match_finite_differences() {

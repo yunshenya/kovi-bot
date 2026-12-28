@@ -317,24 +317,37 @@ impl JarvisAppState {
     }
 
     /// 按到期时间选择一个有界窗口。窗口外或忙碌房间仍保留原标记，下一轮继续。
-    pub(super) async fn dispatch_due(&self) {
+    pub(super) async fn dispatch_due(&self) -> Duration {
         let mut g = self.inner.lock().await;
+        let start = Instant::now();
         let now = g.clock(now_epoch_ms());
+        self.dispatch_due_at(&mut g, now)
+            .saturating_sub(start.elapsed())
+    }
+
+    pub(super) fn dispatch_due_at(&self, g: &mut JarvisInner, now: i64) -> Duration {
+        const IDLE_POLL: Duration = Duration::from_millis(400);
         g.expire_images(now);
         if g.agent.halted || *self.shutdown_tx.borrow() {
-            return;
+            return IDLE_POLL;
         }
         g.work.reap();
         if g.work.active.len() >= MAX_ACTIVE {
-            return;
+            return IDLE_POLL;
         }
-        let JarvisInner { work, agent, .. } = &mut *g;
+        let JarvisInner { work, agent, .. } = g;
         let mut window = BTreeSet::new();
+        let mut next = IDLE_POLL;
         for (id, st) in &mut agent.spaces {
-            let Some(due) = st.pending_due_at_ms.filter(|t| *t <= now) else {
+            let Some(due) = st.pending_due_at_ms else {
                 continue;
             };
             if work.active.contains_key(id) {
+                continue;
+            }
+            // 一次扫描同时找出下个到期房间。忙房间由工单释放唤醒，绝不零延迟空转。
+            if due > now {
+                next = next.min(Duration::from_millis(due.saturating_sub(now) as u64));
                 continue;
             }
             if matches!(st.pending_trigger, Some(TriggerReason::IdleOpenGoal))
@@ -355,13 +368,14 @@ impl JarvisAppState {
         let full = ready.len() == READY_WINDOW;
         for id in ready {
             if g.work.active.len() >= MAX_ACTIVE {
-                return;
+                return IDLE_POLL;
             }
-            drop(self.dispatch_room(&mut g, &id, now));
+            drop(self.dispatch_room(g, &id, now));
         }
         if full {
             self.ready.notify_one();
         }
+        next
     }
 
     pub(super) async fn wait_for_workers(&self) {
