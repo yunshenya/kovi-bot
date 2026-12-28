@@ -185,6 +185,24 @@ fn is_bot_admin(bot: &RuntimeBot, user_id: i64) -> bool {
         .is_some_and(|admins| admins.contains(&user_id))
 }
 
+// NapCat 也会给非好友的普通私信标记 friend。只信当前账号的好友列表，
+// 查询失败时不把陌生人的消息交给大脑，管理员的原有私聊通道不依赖这次查询。
+async fn is_qq_friend(bot: &RuntimeBot, user_id: i64) -> bool {
+    let response = kovi::tokio::time::timeout(ONEBOT_HELPER_TIMEOUT, bot.get_friend_list()).await;
+    if let Ok(Ok(reply)) = response
+        && reply.status.eq_ignore_ascii_case("ok")
+        && reply.retcode == 0
+        && let Some(friends) = reply.data.as_array()
+    {
+        return friends.iter().any(|friend| {
+            let id = &friend["user_id"];
+            id.as_i64().or_else(|| id.as_str()?.parse().ok()) == Some(user_id)
+        });
+    }
+    warn!("[jarvis-bridge] 无法核实 QQ 好友关系，跳过本条私聊");
+    false
+}
+
 /// 从 Kovi `Message` 中提取 OneBot v11 段数组、是否显式 `@self` 与首个引用消息 ID。
 fn extract_message_meta(message: &kovi::Message, self_id: i64) -> (Vec<Value>, bool, Option<i32>) {
     let self_str = self_id.to_string();
@@ -308,6 +326,13 @@ pub(crate) fn reaction_to_qq_emoji_id(reaction: &str) -> &'static str {
 
 /// 群聊上行：以 `settle: false` 异步投递至 `yunxi-jarvis` 真实时钟连续环，不阻塞等回复。
 pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event::GroupMsgEvent) {
+    // Kovi 按 group_id 分流，NapCat 的群临时私信也带群号。不能把私信送入群上下文。
+    if event.post_type != kovi::event::PostType::Message
+        || event.message_type != "group"
+        || event.user_id == event.self_id
+    {
+        return;
+    }
     let _lane = enter_room(event.self_id, true, event.group_id).await;
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过群消息");
@@ -367,6 +392,13 @@ pub(crate) async fn on_private_message(
     bot: &Arc<RuntimeBot>,
     event: &kovi::event::PrivateMsgEvent,
 ) {
+    if event.post_type != kovi::event::PostType::Message
+        || event.message_type != "private"
+        || event.sub_type != "friend"
+        || event.user_id == event.self_id
+    {
+        return;
+    }
     let _lane = enter_room(event.self_id, false, event.user_id).await;
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过私聊消息");
@@ -385,8 +417,11 @@ pub(crate) async fn on_private_message(
         return;
     }
 
-    let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
     let is_owner = is_bot_admin(bot, event.user_id);
+    if !is_owner && !is_qq_friend(bot, event.user_id).await {
+        return;
+    }
+    let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
 
     let payload = json!({
         "message_type": "private",

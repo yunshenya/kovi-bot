@@ -36,6 +36,8 @@ class OneBot(ThreadingHTTPServer):
         self.token = token
         self.sent = []
         self.hold_replies = {}
+        self.friend_retcode = 0
+        self.friend_queries = 0
         self.online = False
         self.pending = None
         self.connected = threading.Event()
@@ -43,10 +45,13 @@ class OneBot(ThreadingHTTPServer):
         self.stopping = threading.Event()
 
     def private(self, text, mid):
-        event = dict(time=int(time.time()), post_type="message", message_type="private",
-                     self_id=905, message_id=mid, user_id=404, sub_type="friend", font=0,
-                     raw_message=text, sender=dict(user_id=404, nickname="测试"),
-                     message=[{"type": "text", "data": {"text": text}}])
+        self.message(text, mid, 404)
+
+    def message(self, text, mid, uid, *, message_type="private", sub_type="friend", **fields):
+        event = dict(time=int(time.time()), post_type="message", message_type=message_type,
+                     self_id=905, message_id=mid, user_id=uid, sub_type=sub_type, font=0,
+                     raw_message=text, sender=dict(user_id=uid, nickname="测试"),
+                     message=[{"type": "text", "data": {"text": text}}], **fields)
         send_json(self.pending, event)
 
     def reply(self, req):
@@ -57,6 +62,11 @@ class OneBot(ThreadingHTTPServer):
         elif action == "get_login_info":
             data = dict(user_id=905, nickname="测试机器人")
             self.login_seen.set()
+        elif action == "get_friend_list":
+            # NapCat 的好友列表也可能包含机器人自己。
+            data = [dict(user_id=404), dict(user_id=905)]
+            retcode = self.friend_retcode
+            self.friend_queries += 1
         elif action.startswith("send_"):
             self.sent.append(req)
             data = dict(message_id=7000 + len(self.sent))

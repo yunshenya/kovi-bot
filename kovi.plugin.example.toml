@@ -1,6 +1,6 @@
 [model]
 enable_on_startup = true
-# 黑名单：名单里的好友和群进不来；空名单 = 全部放行。
+# 空黑名单开放所有群和好友私聊。桥接层另行核实好友关系，保留管理员私聊，拒绝群临时私信。
 # 由 Kovi 插件访问控制读取以下名单。部署前确认账户、模式与允许的收发范围。
 access_control = true
 list_mode = "BlackList"

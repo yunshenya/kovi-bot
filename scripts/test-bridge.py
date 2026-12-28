@@ -247,6 +247,41 @@ class Bridge(unittest.TestCase):
 
         return server
 
+    def test_qq_accepts_friends_and_groups_without_leaking_temporary_chats(self):
+        qq = self.platform()
+        qq.online = True
+        self.boot_brain()
+        self.start("kovi-bot")
+        self.expect(lambda: read(self.health, "/healthz")[0] == 200, "bridge not ready")
+
+        def incoming():
+            return [(r["meta"]["id"], m["role"], m["text"])
+                    for r in self.api("rooms")["rooms"] if r["meta"]["platform"] == "qq"
+                    for m in r["messages"] if m["role"] != "yunxi"]
+
+        # 非零 retcode 携带的好友数据不可信。主人无需依赖名单查询。
+        qq.friend_retcode = 1
+        qq.private("查询失败时的私聊", 810)
+        self.expect(lambda: qq.friend_queries > 0, "friend lookup missing", 5)
+        qq.message("主人私聊", 811, 492)
+        owner = ("qq:private:492", "owner", "主人私聊")
+        self.expect(lambda: owner in incoming(), "owner blocked during lookup failure", 5)
+
+        qq.friend_retcode = 0
+        qq.message("标为好友的陌生人", 812, 405)
+        # 部分临时私信携带来源群号，Kovi 会把它分发到群消息回调。
+        qq.message("临时会话", 813, 404, sub_type="group")
+        qq.message("带群号的临时会话", 814, 404, sub_type="group", group_id=717, temp_source=0)
+        qq.message("机器人私聊回声", 815, 905)
+        group = dict(message_type="group", sub_type="normal", group_id=717)
+        qq.message("机器人群聊回声", 816, 905, **group)
+        qq.private("好友私聊", 817)
+        qq.message("非好友的群消息", 818, 405, **group)
+        expected = [owner, ("qq:private:404", "peer", "好友私聊"),
+                    ("qq:group:717", "peer", "非好友的群消息")]
+        self.expect(lambda: set(expected).issubset(incoming()), "friend or group message missing", 5)
+        self.assertCountEqual(incoming(), expected)
+
     def test_slow_onebot_receipt_occupies_one_of_four_slots(self):
         server = self.platform()
         for uid in range(510, 514):
