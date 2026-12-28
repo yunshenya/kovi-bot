@@ -16,12 +16,38 @@ use tracing::info;
 
 const DEFAULT_HEALTH_BIND: &str = "127.0.0.1:6098";
 
+// Kovi 在挂载时读取上一版继承的配置，缺省模式也是白名单。
+// 必须在注册任何消息回调前统一为黑名单，旧的许可项不能反过来封禁。
+fn enforce_qq_blacklist(bot: &kovi::RuntimeBot) -> Result<(), kovi::error::BotError> {
+    use kovi::bot::runtimebot::kovi_api::{AccessControlMode, SetAccessControlList};
+
+    let name = PluginBuilder::get_plugin_name();
+    let plugin = bot
+        .get_plugin_info()?
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| kovi::error::BotError::PluginNotFound(name.clone()))?;
+    if !matches!(plugin.list_mode, AccessControlMode::BlackList) {
+        for is_group in [false, true] {
+            bot.set_plugin_access_control_list(
+                &name,
+                is_group,
+                SetAccessControlList::Changes(vec![]),
+            )?;
+        }
+        bot.set_plugin_access_control_mode(&name, AccessControlMode::BlackList)?;
+        info!("已忽略旧许可名单，QQ 使用空黑名单");
+    }
+    bot.set_plugin_access_control(&name, true)
+}
+
 #[kovi::plugin]
 async fn main() {
     clear_ready_marker();
     info!("QQ 桥接壳启动: {}", jarvis_bridge::status_summary());
-    let health = health::listen(false).await.expect("无法绑定桥接探活端口");
     let bot = PluginBuilder::get_runtime_bot();
+    enforce_qq_blacklist(&bot).expect("无法启用 QQ 黑名单，停止桥接");
+    let health = health::listen(false).await.expect("无法绑定桥接探活端口");
     jarvis_bridge::spawn_dispatcher(Some(Arc::clone(&bot)), health);
     let group_bot = Arc::clone(&bot);
     let private_bot = Arc::clone(&bot);

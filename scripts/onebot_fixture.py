@@ -64,7 +64,7 @@ class OneBot(ThreadingHTTPServer):
             self.login_seen.set()
         elif action == "get_friend_list":
             # NapCat 的好友列表也可能包含机器人自己。
-            data = [dict(user_id=404), dict(user_id=905)]
+            data = [dict(user_id=404), dict(user_id=406), dict(user_id=905)]
             retcode = self.friend_retcode
             self.friend_queries += 1
         elif action.startswith("send_"):
