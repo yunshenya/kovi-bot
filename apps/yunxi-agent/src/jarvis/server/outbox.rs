@@ -5,7 +5,7 @@ use super::*;
 use yunxi_contracts::delivery::{
     DELIVERY_PROTOCOL, Delivery, DeliveryReport, DeliveryState as Status,
 };
-use yunxi_runtime::continuous::{NATURALNESS_IN_DIM, loop_engine::DeliveryEvidence};
+use yunxi_runtime::continuous::loop_engine::DeliveryEvidence;
 
 const SUBMITTED_TIMEOUT_MS: i64 = 60_000;
 const MAX_ROWS: usize = 1024;
@@ -42,7 +42,6 @@ impl Episode {
 pub(super) struct Pending {
     pub evidence: Option<DeliveryEvidence>,
     pub feedback: Option<PreferenceDistillBuffer>,
-    pub rejected: Option<[f64; NATURALNESS_IN_DIM]>,
     pub episode: Option<Episode>,
     pub episode_source: Option<(String, EpisodicActionKind)>,
     initiative: Option<InitiativePlan>,
@@ -111,9 +110,6 @@ impl Row {
         if !consent.allows_content(&sid) {
             changed |= p.feedback.take().is_some();
             changed |= p.episode.take().is_some();
-        }
-        if !consent.allows_text_training(&sid) {
-            changed |= p.rejected.take().is_some();
         }
         if !consent.allows_online(&sid)
             && let Some(plan) = &mut p.initiative
@@ -497,7 +493,6 @@ impl JarvisAppState {
         let Pending {
             evidence,
             feedback,
-            rejected,
             episode,
             episode_source,
             initiative,
@@ -608,11 +603,6 @@ impl JarvisAppState {
         if g.agent.cfg.distillation_consent.allows_content(scope) {
             if let Some(ep) = episode {
                 ep.record(g, scope, now);
-            }
-            if let Some(feat) = rejected
-                && g.allows_text_training(rid)
-            {
-                g.neural_suite.naturalness.train_step(&feat, 0., 0.15);
             }
             if let Some(buf) = feedback {
                 g.commit_preferences(scope, buf, Some(&action.text));

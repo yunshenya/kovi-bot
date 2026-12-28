@@ -17,6 +17,7 @@ struct MockModel {
     started: Notify,
     release: Notify,
     requests: Mutex<Vec<Value>>,
+    scripted: Mutex<VecDeque<String>>,
 }
 
 struct Fixture {
@@ -72,6 +73,9 @@ impl Fixture {
                         || (query.contains("超时后不要重做") && query.contains("note-mock-id")) {
                         m.started.notify_one();
                         m.release.notified().await;
+                    }
+                    if let Some(text) = m.scripted.lock().await.pop_front() {
+                        return Json(json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}));
                     }
                     if query.contains("摄像头画面刚出现明显变化"){
                         m.started.notify_one();
@@ -160,6 +164,7 @@ fn config(dir: &Path) -> JarvisConfig {
 }
 
 pub(super) mod delivery;
+mod expression;
 mod learning;
 mod scheduling;
 mod snapshots;

@@ -1001,300 +1001,92 @@ impl JarvisAppState {
             final_prosody.max_tokens = final_prosody.max_tokens.max(220);
         }
 
-        let mut plan = match final_plan {
+        // 终结轮和输出复查共用同一上下文，不再执行工具。
+        let final_ctx = ReplyContext {
+            usage: &usage,
+            space_id: &prep.space_id,
+            space_kind,
+            card: &prep.card,
+            reason: &prep.trigger,
+            world_brief: &cur_world_brief,
+            hopfield_brief: &hopfield_brief,
+            recent_dialogue: &recent_dialogue,
+            user_or_event_text: latest_text,
+            persona: &persona_snapshot,
+            prosody: final_prosody,
+            include_world_brief,
+            tool_tier: ToolAccessTier::None,
+            channel_capability_fact: channel_capability_fact.as_deref(),
+            crowd_restraint_reason,
+            vision_cfg: self.multimodal_cfg.vision.as_ref(),
+        };
+        let candidate = match final_plan {
             Some(p) => p,
-            None => match decide_jarvis_turn(
-                &self.http_client,
-                &self.llm_cfg,
-                &ReplyContext {
-                    usage: &usage,
-                    space_id: &prep.space_id,
-                    space_kind,
-                    card: &prep.card,
-                    reason: &prep.trigger,
-                    world_brief: &cur_world_brief,
-                    hopfield_brief: &hopfield_brief,
-                    recent_dialogue: &recent_dialogue,
-                    user_or_event_text: latest_text,
-                    persona: &persona_snapshot,
-                    prosody: final_prosody,
-                    include_world_brief,
-                    tool_tier: ToolAccessTier::None,
-                    channel_capability_fact: channel_capability_fact.as_deref(),
-                    crowd_restraint_reason,
-                    vision_cfg: self.multimodal_cfg.vision.as_ref(),
-                },
-                &rounds,
-            )
-            .await
+            None => match decide_jarvis_turn(&self.http_client, &self.llm_cfg, &final_ctx, &rounds)
+                .await
             {
                 LlmTurnOutcome::Final(p) => p,
                 LlmTurnOutcome::CallTools { .. } => {
                     if self.lock_turn(&fence).await.is_none() {
                         return;
                     }
-                    generate_jarvis_reply(
-                        &self.http_client,
-                        &self.llm_cfg,
-                        &ReplyContext {
-                            usage: &usage,
-                            space_id: &prep.space_id,
-                            space_kind,
-                            card: &prep.card,
-                            reason: &prep.trigger,
-                            world_brief: &cur_world_brief,
-                            hopfield_brief: &hopfield_brief,
-                            recent_dialogue: &recent_dialogue,
-                            user_or_event_text: latest_text,
-                            persona: &persona_snapshot,
-                            prosody: final_prosody,
-                            include_world_brief,
-                            tool_tier: ToolAccessTier::None,
-                            channel_capability_fact: channel_capability_fact.as_deref(),
-                            crowd_restraint_reason,
-                            vision_cfg: self.multimodal_cfg.vision.as_ref(),
-                        },
-                    )
-                    .await
+                    generate_jarvis_reply(&self.http_client, &self.llm_cfg, &final_ctx).await
                 }
             },
         };
+        let Some((mut plan, gate)) = self
+            .guard_reply(&fence, candidate, final_ctx, &rounds)
+            .await
+        else {
+            return;
+        };
 
-        // 候选反馈随本轮存活，只有通过最终提交和采集许可才能写入持久缓冲。
+        // 只接纳通过整批复查的实际发言。被拦截的候选和本地兜底都不是用户反馈。
         let mut feedback = PreferenceDistillBuffer::default();
-        let mut rejected_features = None;
-        // 输出侧出戏自曝拦截（不挑底层模型）：一旦云端模型嘴瓢吐出“我不是真人 / 系统提示词 / 底层模型”，
-        // 立即拦截不发、沉淀为 KTO/DPO 负样本并在线纠偏自然度网，随后高温度重采样一次；若仍露馅则平滑带过。
-        if let ExternalAction::Say { ref mut text, .. } = plan.proposal.external
-            && yunxi_runtime::continuous::detects_ai_self_disclosure(text)
-        {
-            let leaked_raw = text.clone();
-            let (arousal, mut resample_prosody) = {
-                let Some(guard) = self.lock_turn(&fence).await else {
-                    return;
-                };
-                rejected_features = Some(yunxi_runtime::continuous::extract_expression_features(
-                    &leaked_raw,
-                ));
-                feedback.record(
-                    latest_text.to_string(),
-                    leaked_raw.clone(),
-                    0.05,
-                    -1.0,
-                    Some("out_of_character_self_disclosure".into()),
-                    now_ms,
-                );
-                feedback.record_kto(
-                    latest_text.to_string(),
-                    leaked_raw.clone(),
-                    false,
-                    1.5,
-                    "ooc_self_disclosure_blocked",
-                    now_ms,
-                );
-                let mut p = final_prosody;
-                p.temperature = 0.95;
-                p.max_tokens = p.max_tokens.max(240);
-                (guard.neural_suite.critic.affect.arousal, p)
-            };
-            resample_prosody.speak_willingness = 1.0;
-
-            // 先尝试 1 次高温度无工具短重采样，若仍触发出戏自曝则用温和自然带过兜底
-            let mut replacement: Option<String> = None;
-            if self.llm_cfg.is_live_enabled() {
-                let retry_plan = generate_jarvis_reply(
-                    &self.http_client,
-                    &self.llm_cfg,
-                    &ReplyContext {
-                        usage: &usage,
-                        space_id: &prep.space_id,
-                        space_kind,
-                        card: &prep.card,
-                        reason: &prep.trigger,
-                        world_brief: &cur_world_brief,
-                        hopfield_brief: &hopfield_brief,
-                        recent_dialogue: &recent_dialogue,
-                        user_or_event_text: latest_text,
-                        persona: &persona_snapshot,
-                        prosody: resample_prosody,
-                        include_world_brief: false,
-                        tool_tier: ToolAccessTier::None,
-                        channel_capability_fact: None,
-                        crowd_restraint_reason: None,
-                        vision_cfg: None,
-                    },
-                )
-                .await;
-                if let ExternalAction::Say {
-                    text: retry_txt, ..
-                } = retry_plan.proposal.external
-                    && !retry_txt.trim().is_empty()
-                    && !yunxi_runtime::continuous::detects_ai_self_disclosure(&retry_txt)
-                {
-                    replacement = Some(retry_txt);
-                }
-            }
-            let chosen_text = replacement.unwrap_or_else(|| {
-                let asks_home = yunxi_runtime::continuous::hybrid_semantic_similarity(
-                    latest_text,
-                    "你住在哪里是哪个城市老家坐标现居哪边人",
-                )
-                .0 >= 0.36;
-                let seed = (now_ms as u64).wrapping_add(latest_text.len() as u64 * 17);
-                yunxi_runtime::continuous::soft_identity_deflection(
-                    probe_kind, seed, arousal, asks_home,
-                )
-                .to_string()
-            });
-            {
+        if let Some(gate) = gate {
+            if let Some(rejected) = gate.rejected_raw {
                 feedback.record_dpo_pair(
                     latest_text.to_string(),
-                    chosen_text.clone(),
-                    leaked_raw,
-                    0.88,
-                    0.05,
-                    "ooc_self_disclosure_guard",
+                    gate.output.clone(),
+                    rejected.clone(),
+                    gate.final_score,
+                    gate.raw_score,
+                    "neural_expression_gate",
                     now_ms,
                 );
-            }
-            *text = chosen_text;
-        }
-
-        // 用 385 参数神经自然度偏好网 + #17 戏精动作旁白神经检测做零提示词后门控：
-        // 剥离括号动作旁白（如“（歪头看你一眼）啊”）、内部控制标签及 Markdown 脚手架，并沉淀 DPO 负样本；
-        // 若剥离旁白后只剩空壳语气词，高温度干净重采样 1 次，仍不自然则转静默。
-        let mut drop_empty_after_ctrl = false;
-        let mut hollow_stage_rejected: Option<String> = None;
-        if let ExternalAction::Say { ref mut text, .. } = plan.proposal.external {
-            let Some(guard) = self.lock_turn(&fence).await else {
-                return;
-            };
-            guard.activity.observe(Observed::Naturalness);
-            let gate = guard.neural_suite.naturalness.gate_and_denoise(text);
-            if gate.was_denoised {
-                if let Some(rejected_raw) = gate.rejected_raw.clone() {
-                    if !gate.output.trim().is_empty() {
-                        feedback.record_dpo_pair(
-                            latest_text.to_string(),
-                            gate.output.clone(),
-                            rejected_raw.clone(),
-                            gate.final_score,
-                            gate.raw_score,
-                            "neural_expression_gate",
-                            now_ms,
-                        );
-                    } else {
-                        hollow_stage_rejected = Some(rejected_raw.clone());
-                    }
-                    feedback.record(
-                        latest_text.to_string(),
-                        rejected_raw,
-                        gate.raw_score,
-                        -0.45,
-                        None,
-                        now_ms,
-                    );
-                }
-                *text = gate.output.clone();
-            }
-            if text.trim().is_empty() {
-                drop_empty_after_ctrl = true;
-            } else {
-                let nat_reward = if gate.final_score >= 0.60 {
-                    0.35
-                } else {
-                    -0.25
-                };
                 feedback.record(
                     latest_text.to_string(),
-                    text.clone(),
-                    gate.final_score,
-                    nat_reward,
+                    rejected,
+                    gate.raw_score,
+                    -0.45,
                     None,
                     now_ms,
                 );
-                feedback.record_kto(
-                    latest_text.to_string(),
-                    text.clone(),
-                    gate.final_score >= 0.62,
-                    1.0,
-                    if gate.was_denoised {
-                        "neural_gate_denoised"
-                    } else {
-                        "neural_gate_direct"
-                    },
-                    now_ms,
-                );
             }
-        }
-        if drop_empty_after_ctrl {
-            // 若因剥离戏精旁白导致变空壳且当前是直呼/私聊场景，干净重采样 1 次（零提示词工程）
-            let mut resampled: Option<String> = None;
-            if let Some(ref rej_raw) = hollow_stage_rejected
-                && self.llm_cfg.is_live_enabled()
-                && (prep.trigger.is_direct_reflex() || !matches!(space_kind, SpaceKind::Group))
-            {
-                let mut retry_prosody = final_prosody;
-                retry_prosody.temperature = 0.88;
-                retry_prosody.max_tokens = 240;
-                retry_prosody.speak_willingness = 1.0;
-                let retry_plan = generate_jarvis_reply(
-                    &self.http_client,
-                    &self.llm_cfg,
-                    &ReplyContext {
-                        usage: &usage,
-                        space_id: &prep.space_id,
-                        space_kind,
-                        card: &prep.card,
-                        reason: &prep.trigger,
-                        world_brief: &cur_world_brief,
-                        hopfield_brief: &hopfield_brief,
-                        recent_dialogue: &recent_dialogue,
-                        user_or_event_text: latest_text,
-                        persona: &persona_snapshot,
-                        prosody: retry_prosody,
-                        include_world_brief: false,
-                        tool_tier: ToolAccessTier::None,
-                        channel_capability_fact: None,
-                        crowd_restraint_reason: None,
-                        vision_cfg: None,
-                    },
-                )
-                .await;
-                if let ExternalAction::Say {
-                    text: retry_txt, ..
-                } = retry_plan.proposal.external
-                {
-                    let clean_ctrl =
-                        yunxi_runtime::continuous::strip_llm_control_tokens(&retry_txt);
-                    let (clean_stage, had_st) =
-                        yunxi_runtime::continuous::strip_roleplay_stage_directions(&clean_ctrl);
-                    if !clean_stage.trim().is_empty()
-                        && !(had_st
-                            && yunxi_runtime::continuous::is_hollow_after_stage_strip(&clean_stage))
-                        && !yunxi_runtime::continuous::detects_ai_self_disclosure(&clean_stage)
-                    {
-                        feedback.record_dpo_pair(
-                            latest_text.to_string(),
-                            clean_stage.clone(),
-                            rej_raw.clone(),
-                            0.86,
-                            0.08,
-                            "stage_direction_neural_guard",
-                            now_ms,
-                        );
-                        resampled = Some(clean_stage);
-                    }
-                }
-            }
-            plan.proposal.external = match resampled {
-                Some(text) => ExternalAction::Say {
-                    space_id: prep.space_id.clone(),
-                    text,
-                    reply_to: None,
+            feedback.record(
+                latest_text.to_string(),
+                gate.output.clone(),
+                gate.final_score,
+                if gate.final_score >= 0.60 {
+                    0.35
+                } else {
+                    -0.25
                 },
-                None => ExternalAction::Silent,
-            };
+                None,
+                now_ms,
+            );
+            feedback.record_kto(
+                latest_text.to_string(),
+                gate.output,
+                gate.final_score >= 0.62,
+                1.0,
+                if gate.was_denoised {
+                    "neural_gate_denoised"
+                } else {
+                    "neural_gate_direct"
+                },
+                now_ms,
+            );
         }
 
         // 若本轮已通过 send_voice_message / sing_song 发出真实语音，且大模型终结轮又复读了同一句或工具回执文本，
@@ -1372,7 +1164,6 @@ impl JarvisAppState {
                     guard.complete_rhythm(&scope);
                 }
                 let consent = &guard.agent.cfg.distillation_consent;
-                let can_train_text = consent.allows_text_training(&scope);
                 let can_store_text = consent.allows_content(&scope);
                 if consent.allowed_live_spaces.contains(&scope) {
                     guard.record_tool_choices(
@@ -1413,15 +1204,7 @@ impl JarvisAppState {
                 if let ExternalAction::Say { text, .. } = &entry.outcome.accepted_external {
                     if receipt.pending.evidence.is_some() {
                         receipt.pending.feedback = can_store_text.then_some(feedback);
-                        receipt.pending.rejected = if can_train_text {
-                            rejected_features
-                        } else {
-                            None
-                        };
                     } else {
-                        if can_train_text && let Some(feat) = rejected_features {
-                            guard.neural_suite.naturalness.train_step(&feat, 0.0, 0.15);
-                        }
                         guard.commit_preferences(&scope, feedback, Some(text));
                     }
                 }
@@ -1525,17 +1308,7 @@ impl JarvisAppState {
             if let Some(entry) = res {
                 if !dropped && matches!(entry.outcome.accepted_external, ExternalAction::Say { .. })
                 {
-                    for b in plan.extra_bubbles {
-                        if yunxi_runtime::continuous::detects_ai_self_disclosure(&b) {
-                            continue;
-                        }
-                        guard.activity.observe(Observed::Naturalness);
-                        let gate = guard.neural_suite.naturalness.gate_and_denoise(&b);
-                        let extra = gate.output.trim();
-                        if !extra.is_empty() {
-                            receipt.extras.push(extra.to_owned());
-                        }
-                    }
+                    receipt.extras = plan.extra_bubbles;
                 }
                 receipt.pace_ms = plan.paced_interval_ms;
                 self.publish_entry(&mut guard, receipt, &entry);

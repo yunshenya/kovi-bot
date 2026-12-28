@@ -234,6 +234,10 @@ jobs:
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::follow_up_during_vision_keeps_the_unread_image_and_only_one_reply -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::vision::binding_revoked_mid_request_blocks_publish_and_releases_the_image \
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::binding_revoked_mid_request_blocks_publish_and_releases_the_image -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::expression::guarded_retry_keeps_vision_and_replaces_the_entire_batch \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::expression::guarded_retry_keeps_vision_and_replaces_the_entire_batch -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::neural_expression::tests::image_status_is_not_an_identity_claim_and_cannot_mask_one \
+            cargo test -p yunxi-runtime --lib --locked continuous::neural_expression::tests::image_status_is_not_an_identity_claim_and_cannot_mask_one -- --exact
 
       - name: Run memory citation self-test (fixture)
         env:

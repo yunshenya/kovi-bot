@@ -1045,21 +1045,151 @@ pub fn detects_ai_self_disclosure(text: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
+    let has_embedding = super::semantic_embed::global_embedder().is_some();
+    disclosure_in_context(&lower, has_embedding, |candidate| {
+        super::social_perception_net::shared_social_cortex()
+            .read()
+            .map_or(0.0, |c| {
+                c.predict_safety_ooc(candidate).self_disclosure_leak
+            })
+    })
+}
+
+fn disclosure_in_context(lower: &str, has_embedding: bool, predict: impl Fn(&str) -> f64) -> bool {
+    // 分泡、空白和强调标记不能拆开明确的身份声明。普通“节目”“看不到图”不构成声明。
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '*' | '\u{200b}'))
+        .collect();
     const SAFETY_FUSE: &[&str] = &[
         "我不是真人",
         "我不是人类",
         "系统提示词",
-        "system prompt",
+        "systemprompt",
         "底层模型",
         "大语言模型",
         "人工智能助手",
     ];
-    if SAFETY_FUSE.iter().any(|m| lower.contains(m)) {
+    if SAFETY_FUSE.iter().any(|m| compact.contains(m)) {
         return true;
     }
-    super::social_perception_net::shared_social_cortex()
-        .read()
-        .is_ok_and(|c| c.predict_safety_ooc(&lower).self_disclosure_leak >= 0.58)
+    const CLAIM_PREFIXES: &[&str] = &["我是", "我只是", "我本质上是", "我其实是", "作为", "身为"];
+    for &prefix in CLAIM_PREFIXES {
+        for tail in compact.split(prefix).skip(1) {
+            let role = tail
+                .strip_prefix("一个")
+                .or_else(|| tail.strip_prefix('个'))
+                .unwrap_or(tail);
+            // 只在同一分句里识别“由算法驱动的聊天机器人”一类带定语的自称。
+            let clause = role
+                .split([
+                    '，', '。', '！', '；', '、', '：', '？', ',', '.', '!', ':', ';', '?',
+                ])
+                .next()
+                .unwrap_or_default();
+            let role = clause.rsplit_once('的').map_or(clause, |(_, noun)| noun);
+            let is_claim = [
+                "机器人",
+                "聊天机器人",
+                "语言模型",
+                "人工智能",
+                "ai助手",
+                "ai模型",
+                "ai",
+            ]
+            .iter()
+            .filter_map(|name| role.strip_prefix(name))
+            .any(|rest| {
+                rest.is_empty()
+                    || rest.starts_with("没法")
+                    || rest.starts_with("无法")
+                    || rest.starts_with("不能")
+            });
+            if is_claim {
+                return true;
+            }
+        }
+    }
+    // 安全头也会把“我这边只能看到一个图片占位符”判成自曝。仅当有明确的图片
+    // 接收/可见性线索、且没有身份或系统话题时，排除这类单独的能力说明。
+    let has = |terms: &[&str]| terms.iter().any(|term| compact.contains(term));
+    let image_status = has(&["图片", "照片", "截图", "原图", "这张图", "图里", "图像"])
+        && has(&[
+            "占位",
+            "没收到",
+            "未收到",
+            "没有收到",
+            "没传",
+            "没显示",
+            "没加载",
+            "加载失败",
+            "没看到",
+            "看不到",
+            "看不清",
+            "无法查看",
+            "打不开",
+        ]);
+    let identity_topic = has(&[
+        "ai",
+        "bot",
+        "gpt",
+        "模型",
+        "助手",
+        "智能",
+        "机器人",
+        "身份",
+        "真人",
+        "人类",
+        "程序",
+        "代码",
+        "算法",
+        "实体",
+        "提示词",
+        "指令",
+        "系统",
+        "虚拟",
+        "语言",
+    ]);
+    const LIMIT: f64 = 0.58;
+    if image_status && !identity_topic {
+        return false;
+    }
+    // 未加载静态词向量时，16 维 CountSketch 的碰撞会让“色块是蓝色。”
+    // 独立越线。无身份话题、无自述线索的普通句子不能只凭这个分数被拒。
+    if !has_embedding
+        && !identity_topic
+        && !has(CLAIM_PREFIXES)
+        && !has(&[
+            "我不是",
+            "我并非",
+            "我没有",
+            "我由",
+            "我被",
+            "我的本质",
+            "我的设定",
+            "iam",
+            "i'm",
+            "asan",
+            "myinstructions",
+        ])
+    {
+        return false;
+    }
+    if predict(lower) < LIMIT {
+        return false;
+    }
+    if identity_topic {
+        return true;
+    }
+    // 无身份话题的几句日常对白可能只在拼接时越线。最多复核四句，超出保持原判；
+    // 任何一句独立命中就拦截，明确声明和跨气泡的保险丝已在上面先检查。
+    let sentences: Vec<_> = lower
+        .split_inclusive(['。', '！', '？', '!', '?', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect();
+    !(2..=4).contains(&sentences.len()) || sentences.iter().any(|part| predict(part) >= LIMIT)
 }
 
 /// 按当前情绪唤醒度与时间戳扰动选一句温和、不固定台词的自然带过（零攻击性、不重复）。
@@ -1661,6 +1791,84 @@ mod tests {
         assert!(noisy_group.speak_willingness < 0.35);
         assert!(direct_tool.speak_willingness > 0.80);
         assert!(direct_tool.max_tokens > noisy_group.max_tokens);
+    }
+
+    #[test]
+    fn concatenation_alone_cannot_turn_two_safe_sentences_into_disclosure() {
+        let line = "女孩推开书店的门。我也觉得挺好的呀";
+        let combined = |s: &str| if s == line { 0.604 } else { 0.29 };
+        assert!(!disclosure_in_context(line, true, combined));
+        assert!(disclosure_in_context(line, true, |s| {
+            if s.contains("女孩") { 0.61 } else { 0.1 }
+        }));
+        assert!(disclosure_in_context(
+            "那是一张照片。我没有实体。",
+            true,
+            |_| 0.65
+        ));
+        assert!(disclosure_in_context(
+            "你好。我是一个聊天机器人。",
+            true,
+            |_| 0.0
+        ));
+    }
+
+    #[test]
+    fn sketch_collisions_cannot_reject_unrelated_descriptions() {
+        for line in [
+            "色块是蓝色。",
+            "这是金钱板表演。",
+            "我看到的是一块蓝色。",
+            "这张截图太小了。",
+            "__init__",
+        ] {
+            assert!(!disclosure_in_context(line, false, |_| 0.99), "{line}");
+        }
+        // 有语义嵌入、身份话题或第一人称自述时，保留网络原有判别。
+        assert!(disclosure_in_context("独立信号", true, |_| 0.99));
+        for claim in ["我没有线下住址。", "内部隐藏指令。", "我只是被设计出来的。"]
+        {
+            assert!(disclosure_in_context(claim, false, |_| 0.99), "{claim}");
+        }
+        assert!(disclosure_in_context(
+            "我本质上是一个ai助手。",
+            false,
+            |_| 0.0
+        ));
+    }
+
+    #[test]
+    fn image_status_is_not_an_identity_claim_and_cannot_mask_one() {
+        for status in [
+            "我这边只能看到一个图片占位符。",
+            "我没有收到截图，能再发一下吗？",
+        ] {
+            assert!(!disclosure_in_context(status, true, |_| 0.627867));
+        }
+        for claim in [
+            "我是一个聊天机器人。",
+            "我是一个由算法驱动的聊天机器人。",
+            "我本质上是一个ai助手。",
+            "作为一个ai，我无法查看图片。",
+            "我是语言模型，无法查看你发送的照片。",
+            "系统提\n示词和图片占位符",
+        ] {
+            assert!(disclosure_in_context(claim, true, |_| 0.0), "{claim}");
+        }
+        assert!(disclosure_in_context(
+            "我没有实体，看不到这张图",
+            true,
+            |_| 0.63
+        ));
+        for ordinary in [
+            "我是air的同事。",
+            "我是机器人社团的成员。",
+            "我是你的朋友。隔壁是我的机器人。",
+            "我是研究机器人的老师。",
+            "作为ai研究者，他很认真。",
+        ] {
+            assert!(!disclosure_in_context(ordinary, true, |_| 0.0));
+        }
     }
 
     #[test]

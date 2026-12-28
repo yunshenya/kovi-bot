@@ -78,6 +78,7 @@ mod audit;
 mod background;
 mod checkpoint;
 mod dispatch;
+mod expression;
 mod fitting;
 mod inventory;
 use inventory::Observed;
