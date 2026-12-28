@@ -15,6 +15,7 @@ impl JarvisAppState {
             mut prep,
             seq: cancel_seq_before,
             dialogue: recent_dialogue,
+            image_deadline_ms: _,
             voice: input_was_voice,
             note: multimodal_note,
         } = turn;
@@ -165,7 +166,8 @@ impl JarvisAppState {
                     prof.familiarity_stage_zh(),
                     prof.familiarity_score
                 );
-                if !prof.top_stable_traits.is_empty() {
+                // 关系画像的自由文本可能来自刚发的图片说明，追问时只取熟悉度。
+                if !prof.top_stable_traits.is_empty() && guard.visual_follow_up(&prep).is_none() {
                     rel.push_str(&format!(
                         "；长期印象：{}",
                         prof.top_stable_traits.join(" / ")
@@ -273,10 +275,19 @@ impl JarvisAppState {
             } else {
                 // 按写入时间从早到晚排列并经 #30 dlPFC 工作记忆 PBWM 门控网动态分级：
                 // 情绪大事历久清晰、远期普通琐事自然滑入“模糊记得”或淡出、支持跨话题自发联想。
+                // 同一张图的旧说明已进入历史，不能经记忆通道再次提升为系统正文。
+                let photo_source = guard
+                    .visual_follow_up(&prep)
+                    .map(|img| format!("room:{room_id_str}:chat-{}-", img.source_ms));
                 let mut ordered: Vec<_> = recall
                     .hits
                     .iter()
                     .filter(|h| !h.key_tag.contains(":ep-"))
+                    .filter(|h| {
+                        !photo_source
+                            .as_ref()
+                            .is_some_and(|prefix| h.key_tag.starts_with(prefix))
+                    })
                     .cloned()
                     .collect();
                 ordered.sort_by_key(|h| h.created_at_ms);
@@ -1115,8 +1126,6 @@ impl JarvisAppState {
             });
             let stale_before = guard.agent.metrics.stale_thoughts_superseded;
             receipt.pending.evidence = guard.agent.delivery_evidence(&prep, &plan.proposal);
-            // 与围栏校验、提交和出箱快照同锁。迟到或未知的平台回执不会重新触发识图。
-            guard.clear_pending_media(&room_id_str);
             let res =
                 guard
                     .agent
@@ -1125,6 +1134,13 @@ impl JarvisAppState {
             let accepted = res
                 .as_ref()
                 .filter(|e| !dropped && e.outcome.rejection.is_none());
+            let keep_image = space_kind == SpaceKind::DirectMessage
+                && self.multimodal_cfg.vision.is_some()
+                && recent_dialogue.iter().any(|d| d.image_data_url.is_some())
+                && accepted.is_some_and(|e| {
+                    matches!(e.outcome.accepted_external, ExternalAction::Say { .. })
+                });
+            guard.finish_media(&room_id_str, keep_image, &recent_dialogue);
             if let Some(entry) = accepted {
                 if !is_goal_due_turn {
                     guard.complete_rhythm(&scope);

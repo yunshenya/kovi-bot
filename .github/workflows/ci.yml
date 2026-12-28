@@ -248,6 +248,12 @@ jobs:
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::pacing::complete_dm_caps_the_real_deadline_but_keeps_the_raw_prediction -- --exact
           ./scripts/ci-assert-tests-ran.sh continuous::turn_completion_net::tests::only_a_single_finished_dm_can_cap_a_slow_prediction \
             cargo test -p yunxi-runtime --lib --locked continuous::turn_completion_net::tests::only_a_single_finished_dm_can_cap_a_slow_prediction -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::vision::platform_recall_targets_only_the_bound_image_even_during_a_followup \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::platform_recall_targets_only_the_bound_image_even_during_a_followup -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::vision::settled_photo_follows_the_question_before_or_after_platform_confirmation \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::settled_photo_follows_the_question_before_or_after_platform_confirmation -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::vision::a_read_image_must_match_the_original_person_binding_and_generation \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::a_read_image_must_match_the_original_person_binding_and_generation -- --exact
 
       - name: Run memory citation self-test (fixture)
         env:

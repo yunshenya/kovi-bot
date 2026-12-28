@@ -142,7 +142,7 @@ impl JarvisInner {
 }
 
 impl JarvisAppState {
-    fn emit_settled(&self, room: &SpaceId) {
+    pub(super) fn emit_settled(&self, room: &SpaceId) {
         self.emit_sse(&SseEventPayload {
             kind: "turn_settled".into(),
             room_id: room.0.clone(),
@@ -243,13 +243,21 @@ impl JarvisAppState {
     ) -> Receipt {
         let mut receipt = Receipt::default();
         let fence = TurnFence::new(&turn.prep, turn.seq);
+        // 缓存到期也要结束正在持有原图的请求，不能让重试再延长一轮。
+        let timeout = turn
+            .image_deadline_ms
+            .map_or(self.turn_timeout, |deadline| {
+                self.turn_timeout.min(Duration::from_millis(
+                    deadline.saturating_sub(now).max(0) as u64
+                ))
+            });
         let mut shutdown = self.shutdown_tx.subscribe();
         // 只丢弃未完成的 future。已经发出的动作、工具记录和提交后的回执都不能撤回或重做。
         let expired = tokio::select! {
             biased;
             _ = slot.cancel.changed() => { receipt.cancelled = true; false }
             _ = shutdown.wait_for(|stop| *stop) => { receipt.cancelled = true; false }
-            _ = tokio::time::sleep_until(start + self.turn_timeout) => true,
+            _ = tokio::time::sleep_until(start + timeout) => true,
             () = self.execute_turn(turn, &mut receipt, now, brief) => false,
         };
         if expired {
@@ -327,17 +335,19 @@ impl JarvisAppState {
 
     pub(super) fn dispatch_due_at(&self, g: &mut JarvisInner, now: i64) -> Duration {
         const IDLE_POLL: Duration = Duration::from_millis(400);
-        g.expire_images(now);
+        let poll = g.expire_images(now).map_or(IDLE_POLL, |t| {
+            IDLE_POLL.min(Duration::from_millis(t.saturating_sub(now) as u64))
+        });
         if g.agent.halted || *self.shutdown_tx.borrow() {
-            return IDLE_POLL;
+            return poll;
         }
         g.work.reap();
         if g.work.active.len() >= MAX_ACTIVE {
-            return IDLE_POLL;
+            return poll;
         }
         let JarvisInner { work, agent, .. } = g;
         let mut window = BTreeSet::new();
-        let mut next = IDLE_POLL;
+        let mut next = poll;
         for (id, st) in &mut agent.spaces {
             let Some(due) = st.pending_due_at_ms else {
                 continue;
@@ -368,7 +378,7 @@ impl JarvisAppState {
         let full = ready.len() == READY_WINDOW;
         for id in ready {
             if g.work.active.len() >= MAX_ACTIVE {
-                return IDLE_POLL;
+                return poll;
             }
             drop(self.dispatch_room(g, &id, now));
         }

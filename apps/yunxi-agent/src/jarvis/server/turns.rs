@@ -83,6 +83,7 @@ const MAX_PENDING_IMAGES: usize = 2;
 
 struct PendingImage {
     event_id: String,
+    source: Option<ingress::Origin>,
     data: Arc<str>,
     line_seq: u64,
     expires_at_ms: i64,
@@ -123,6 +124,7 @@ pub(super) struct Turn {
     pub prep: PreparedThought,
     pub seq: u64,
     pub dialogue: Vec<DialogueTurn>,
+    pub image_deadline_ms: Option<i64>,
     pub voice: bool,
     pub note: Option<String>,
 }
@@ -238,8 +240,19 @@ impl JarvisInner {
         media: Option<InputMedia>,
         event_id: &str,
         now_ms: i64,
+        received_at_ms: i64,
     ) -> Vec<MediaAttachment> {
         let rid = &inbound.room_id;
+        let was_following = self.recent_images.contains_key(rid);
+        let had_pending = self.pending_media.contains_key(rid);
+        if visual::changed_topic(&inbound.text) {
+            self.clear_pending_media(rid);
+        }
+        if matches!(media, Some(InputMedia::Image(..))) {
+            self.recent_images.remove(rid);
+        } else {
+            self.request_recent_image(inbound, event_id, now_ms);
+        }
         if self.pending_media.get(rid).is_some_and(|m| {
             let space = &self.agent.spaces[&SpaceId(rid.clone())];
             m.sender != inbound.sender_id
@@ -248,6 +261,12 @@ impl JarvisInner {
                 || !m.owned_by(space.last_actor.as_ref(), inbound.platform_kind)
         }) {
             self.clear_pending_media(rid);
+        }
+        if was_following && !self.recent_images.contains_key(rid)
+            || had_pending && !self.pending_media.contains_key(rid)
+        {
+            // 撤销未读图或已读图时，同步终止仍持有该图的模型请求和重试。
+            self.work.cancel(rid);
         }
         let Some(media) = media else {
             return Vec::new();
@@ -268,8 +287,19 @@ impl JarvisInner {
                 }
                 pending.images.push(PendingImage {
                     event_id: event_id.to_owned(),
+                    source: self
+                        .inbox
+                        .targets
+                        .get(rid)
+                        .filter(|o| {
+                            inbound.platform_kind == PlatformKind::Qq
+                                && !inbound.is_group
+                                && !o.account.is_empty()
+                                && o.message_id.is_some()
+                        })
+                        .cloned(),
                     data: data.into(),
-                    expires_at_ms: now_ms.saturating_add(IMAGE_TTL_MS),
+                    expires_at_ms: received_at_ms.min(now_ms).saturating_add(IMAGE_TTL_MS),
                     // observe_input 在同一把锁内紧接着写入这一行。
                     line_seq: self.agent.spaces[&SpaceId(rid.clone())].next_seq,
                 });
@@ -301,6 +331,13 @@ impl JarvisInner {
 
     /// 同一房间中，旧轮超时不能清除插话刚带来的新图。
     fn release_images_through(&mut self, rid: &str, through: u64) {
+        if self
+            .recent_images
+            .get(rid)
+            .is_some_and(|i| !i.newer_than(through))
+        {
+            self.recent_images.remove(rid);
+        }
         if let Some(media) = self.pending_media.get_mut(rid) {
             media.images.retain(|i| i.line_seq > through);
             if media.images.is_empty() && !media.voice {
@@ -309,7 +346,9 @@ impl JarvisInner {
         }
     }
 
-    pub(super) fn expire_images(&mut self, now_ms: i64) {
+    /// 返回最早的剩余截止时间，执行位满时也不能延后清图。
+    pub(super) fn expire_images(&mut self, now_ms: i64) -> Option<i64> {
+        self.expire_recent_images(now_ms);
         self.pending_media.retain(|rid, media| {
             if media.generation != self.agent.generation
                 || !self
@@ -323,21 +362,32 @@ impl JarvisInner {
             media.images.retain(|i| i.expires_at_ms > now_ms);
             media.voice || !media.images.is_empty()
         });
+        self.recent_images
+            .values()
+            .map(|i| i.expires_at_ms)
+            .chain(
+                self.pending_media
+                    .values()
+                    .flat_map(|m| m.images.iter().map(|i| i.expires_at_ms)),
+            )
+            .min()
     }
 
     fn take_turn(&mut self, prep: PreparedThought) -> Turn {
         let rid = &prep.space_id.0;
         let space = &self.agent.spaces[&prep.space_id];
+        let user_turn = matches!(
+            prep.trigger,
+            TriggerReason::Reflex(_)
+                | TriggerReason::GlanceEngaged(_)
+                | TriggerReason::HabitEscalated { .. }
+        );
         let mut media = self
             .pending_media
             .remove(rid)
             .filter(|m| {
-                matches!(
-                    prep.trigger,
-                    TriggerReason::Reflex(_)
-                        | TriggerReason::GlanceEngaged(_)
-                        | TriggerReason::HabitEscalated { .. }
-                ) && m.generation == prep.generation
+                user_turn
+                    && m.generation == prep.generation
                     && m.owned_by(prep.last_actor.as_ref(), prep.space.platform)
             })
             .unwrap_or_default();
@@ -352,6 +402,12 @@ impl JarvisInner {
                         && l.speaker_id.as_ref() == prep.last_actor.as_ref().map(|a| &a.id)
                 })
         });
+        let follow_up = if user_turn && media.images.is_empty() {
+            self.visual_follow_up(&prep)
+        } else {
+            None
+        };
+        let mut image_deadline_ms: Option<i64> = None;
         // 模型接口要合并连续 user 消息。私聊末尾只能拼本轮未读片段，
         // 否则超时、工具已提交或迟到确认的旧指令会重新变成待执行输入。
         let mut unread_tail = (prep.space.kind == SpaceKind::DirectMessage
@@ -382,14 +438,28 @@ impl JarvisInner {
                         true
                     })
                     .filter_map(|m| {
-                        let image = media.images.iter().find(|i| i.event_id == m.id);
+                        // 已读图只附给新追问，绝不把原图说明重新拼成未读指令。
+                        let image = media
+                            .images
+                            .iter()
+                            .find(|i| i.event_id == m.id)
+                            .map(|image| (&image.data, image.expires_at_ms))
+                            .or_else(|| {
+                                follow_up
+                                    .filter(|i| i.requested_by(&m.id))
+                                    .map(|i| (&i.data, i.expires_at_ms))
+                            });
                         if image.is_none() {
                             plain_left = plain_left.checked_sub(1)?;
                         }
                         Some(DialogueTurn {
                             is_self: m.role == "yunxi",
                             speaker: m.sender_name.clone(),
-                            image_data_url: image.map(|i| i.data.clone()),
+                            image_data_url: image.map(|(data, expires)| {
+                                image_deadline_ms =
+                                    Some(image_deadline_ms.map_or(expires, |t| t.min(expires)));
+                                data.clone()
+                            }),
                             text: m.text.clone(),
                         })
                     })
@@ -406,6 +476,7 @@ impl JarvisInner {
         Turn {
             seq: self.cancel_seq(rid),
             dialogue,
+            image_deadline_ms,
             voice,
             note,
             prep,
@@ -437,6 +508,10 @@ impl JarvisInner {
 
     pub(super) fn cancel_turn(&mut self, rid: &str) -> u64 {
         self.invalidate_ingress(rid);
+        self.cancel_accepted(rid)
+    }
+
+    fn cancel_accepted(&mut self, rid: &str) -> u64 {
         self.work.cancel(rid);
         let next = self.advance_cancel(rid);
         let space = SpaceId(rid.to_owned());
@@ -461,6 +536,72 @@ impl JarvisInner {
 
     pub(super) fn clear_pending_media(&mut self, rid: &str) {
         self.pending_media.remove(rid);
+        self.recent_images.remove(rid);
+    }
+
+    /// 仅撤销同账号、同私聊、同平台消息的图片。后续入站的排队凭据仍然有效。
+    pub(super) fn withdraw_image(&mut self, rid: &str, target: &ingress::Origin) -> bool {
+        if self.recent_images.get(rid).is_some_and(|img| {
+            img.source.as_ref() == Some(target)
+                || img.has_request() && self.inbox.targets.get(rid) == Some(target)
+        }) {
+            self.cancel_accepted(rid);
+            return true;
+        }
+        let Some(batch) = self.pending_media.get_mut(rid) else {
+            return false;
+        };
+        let Some(index) = batch
+            .images
+            .iter()
+            .position(|img| img.source.as_ref() == Some(target))
+        else {
+            return false;
+        };
+        let withdrawn = batch.images.remove(index);
+        if batch.images.is_empty() && !batch.voice {
+            self.pending_media.remove(rid);
+            if self
+                .room_messages
+                .get(rid)
+                .and_then(|q| q.back())
+                .is_some_and(|m| m.id == withdrawn.event_id)
+            {
+                self.cancel_accepted(rid);
+                return true;
+            }
+        }
+        // 同批还有别的图片或后来输入时，保留其原排期，不能把撤回当成整房清空。
+        self.work.cancel(rid);
+        self.advance_cancel(rid);
+        true
+    }
+
+    /// 只有本轮已通过围栏且确实送入视觉模型的最近一张私聊图可以留给追问。
+    pub(super) fn finish_media(&mut self, rid: &str, keep: bool, dialogue: &[DialogueTurn]) {
+        let now = self.clock(now_epoch_ms());
+        if !keep {
+            self.clear_pending_media(rid);
+            return;
+        }
+        if let Some(mut pending) = self.pending_media.remove(rid)
+            && let Some(img) = pending.images.pop()
+            && img.expires_at_ms > now
+            && dialogue.iter().any(|m| {
+                m.image_data_url
+                    .as_ref()
+                    .is_some_and(|data| Arc::ptr_eq(data, &img.data))
+            })
+        {
+            self.remember_image(
+                rid,
+                &pending.sender,
+                &img.event_id,
+                img.source,
+                img.data,
+                img.expires_at_ms,
+            );
+        }
     }
 }
 

@@ -410,6 +410,31 @@ pub(crate) async fn on_private_message(
     }
 }
 
+// 撤回与原图共用同房 FIFO。通知不能变成聊天输入，也不向大脑转发原始通知里的其他字段。
+pub(crate) async fn on_private_recall(event: &kovi::NoticeEvent) {
+    if event.notice_type != "friend_recall" {
+        return;
+    }
+    let Some(user) = event.original_json["user_id"].as_i64().filter(|n| *n > 0) else {
+        return;
+    };
+    let Some(message) = event.original_json["message_id"].as_i64() else {
+        return;
+    };
+    let _lane = enter_room(event.self_id, false, user).await;
+    let Some(cfg) = resolve_config() else {
+        warn!("[jarvis-bridge] 未配置鉴权，无法转交私聊撤回");
+        return;
+    };
+    let payload = json!({
+        "post_type":"notice", "notice_type":"friend_recall",
+        "self_id":event.self_id, "user_id":user, "message_id":message
+    });
+    if let Err(err) = enqueue_to_jarvis(&cfg, &payload).await {
+        warn!("[jarvis-bridge] 转交私聊撤回失败: {err}");
+    }
+}
+
 async fn enqueue_to_jarvis(cfg: &BridgeConfig, payload: &Value) -> Result<(), String> {
     let endpoint = format!("{}/api/jarvis/adapters/onebot/webhook", cfg.url);
     let resp = http_client()

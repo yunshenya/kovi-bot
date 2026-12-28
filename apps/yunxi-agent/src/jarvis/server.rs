@@ -90,6 +90,7 @@ use storage::Stored;
 mod erasure;
 mod training;
 mod turns;
+mod visual;
 use turns::{InputMedia, PendingMedia, Receipt, Turn, TurnFence};
 
 const CONSOLE_SPACE_ID: &str = "space:jarvis:console";
@@ -301,6 +302,7 @@ pub struct JarvisInner {
     pub sim_clock_offset_ms: i64,
     pub cameras: BTreeMap<String, CameraLiveState>,
     pending_media: BTreeMap<String, PendingMedia>,
+    recent_images: BTreeMap<String, visual::RecentImage>,
     /// 每个发言人近期身份盘问/套提示词计数（10 分钟窗口，用于连续追问时直接冷处理闭嘴）。
     pub recent_identity_probes: BTreeMap<String, (u32, i64)>,
     /// 每房间主动中止序号（客户端调用 `/rooms/{id}/cancel` 时递增，用于立即停掉在途思考或未发完碎句气泡）。
@@ -760,6 +762,7 @@ impl JarvisAppState {
             sim_clock_offset_ms: 0,
             cameras: BTreeMap::new(),
             pending_media: BTreeMap::new(),
+            recent_images: BTreeMap::new(),
             recent_identity_probes: BTreeMap::new(),
             room_cancel_seq: BTreeMap::new(),
             room_multimodal_affect: BTreeMap::new(),
@@ -1477,7 +1480,7 @@ impl JarvisAppState {
     fn observe_input(
         guard: &mut JarvisInner,
         inbound: &NormalizedInbound,
-        media: Option<InputMedia>,
+        media: Option<(InputMedia, i64)>,
         event_id: String,
         base: i64,
         sync_requested: bool,
@@ -1502,7 +1505,9 @@ impl JarvisAppState {
             guard.advance_cancel(&inbound.room_id);
         }
         guard.last_preference_id.remove(&space_id);
-        let pending_atts = guard.receive_media(inbound, media, &event_id, base);
+        let (input, received) = media.unzip();
+        let pending_atts =
+            guard.receive_media(inbound, input, &event_id, base, received.unwrap_or(base));
         guard.record_room_message(ChatRecord {
             id: event_id,
             at_ms: base,
@@ -1611,6 +1616,7 @@ impl JarvisAppState {
         admission: ingress::Admission,
     ) -> Value {
         let pending = {
+            let received = admission.received_at_ms;
             let Some(event_id) = guard.admit(&inbound.room_id, admission) else {
                 return json!({"ok":true,"cancelled":true,"room_id":inbound.room_id,"queued":false});
             };
@@ -1619,7 +1625,7 @@ impl JarvisAppState {
             let space_id = Self::observe_input(
                 &mut guard,
                 &inbound,
-                media,
+                media.map(|m| (m, received)),
                 event_id,
                 base,
                 sync_requested,
@@ -2787,7 +2793,8 @@ pub async fn serve_jarvis(cfg: JarvisConfig) -> Result<(), Box<dyn std::error::E
     state.shutdown_tx.send_replace(true);
     let background = bg_handle.await;
     state.wait_for_workers().await;
-    let guard = state.inner.lock().await;
+    let mut guard = state.inner.lock().await;
+    guard.recent_images.clear();
     state.persist_snapshot_and_reminders(&guard, now_epoch_ms())?;
     background??;
     served?;
@@ -4098,6 +4105,28 @@ async fn api_platform_webhook(
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     verify_auth(&headers, None, &state.auth_token).map_err(|s| (s, "unauthorized".to_string()))?;
+    if matches!(platform.as_str(), "onebot" | "qq") && payload["post_type"] == "notice" {
+        let user = payload["user_id"].as_i64().filter(|n| *n > 0);
+        let origin = ingress::Origin::parse(&payload);
+        let Some(user) = user.filter(|_| {
+            payload["notice_type"] == "friend_recall"
+                && payload["group_id"].is_null()
+                && payload["self_id"].as_i64().is_some_and(|n| n > 0)
+                && payload["message_id"].is_i64()
+        }) else {
+            return Err((StatusCode::BAD_REQUEST, "invalid private recall".into()));
+        };
+        let rid = format!("qq:private:{user}");
+        let _position = state.ingress_order.enter(&rid).await;
+        let mut guard = state.inner.lock().await;
+        if guard.withdraw_image(&rid, &origin) {
+            state
+                .persist_cancel_for_api(&guard, now_epoch_ms())
+                .map_err(|status| (status, "cannot persist cancellation".into()))?;
+            state.emit_settled(&SpaceId(rid));
+        }
+        return Ok(Json(json!({"ok":true,"queued":false})));
+    }
     let mut inbound =
         parse_platform_webhook(&platform, &payload).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let origin = ingress::Origin::parse(&payload);

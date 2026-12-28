@@ -329,6 +329,58 @@ class Bridge(unittest.TestCase):
         self.assertEqual(state_for(second)["status"], "unknown")
         self.assertIsNone(bridge.poll(), self.logs())
 
+    def test_private_recall_follows_original_ingress_and_drops_unrelated_notice_fields(self):
+        from onebot_fixture import send_json
+        qq = self.platform()
+        received, release, listening = (threading.Event() for _ in range(3))
+        calls = []
+
+        class Receiver(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                listening.set()
+                self.send_error(503)
+
+            def do_POST(self):
+                if (self.path != "/api/jarvis/adapters/onebot/webhook"
+                        or self.headers.get("Authorization") != f"Bearer {TOKEN}"):
+                    self.send_error(403)
+                    return
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append(body)
+                if body.get("message_id") == -71 and body.get("message_type") == "private":
+                    received.set()
+                    release.wait(8)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        with ThreadingHTTPServer((HOST, self.brain), Receiver) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                self.start("kovi-bot")
+                self.assertTrue(qq.connected.wait(12), self.logs())
+                self.assertTrue(listening.wait(6), self.logs())
+                qq.private("蓝色方块", -71)
+                self.assertTrue(received.wait(5), self.logs())
+                notice = dict(post_type="notice", notice_type="friend_recall",
+                              user_id=404, self_id=905, message_id=-71)
+                send_json(qq.pending, dict(notice, time=int(time.time()), notice_type="group_recall",
+                                           group_id=13))
+                send_json(qq.pending, dict(notice, time=int(time.time()), comment="unrelated"))
+                time.sleep(.15)
+                qq.private("接下来呢", -72)
+                self.assertEqual(len(calls), 1, "recall bypassed an in-flight message")
+                release.set()
+                self.expect(lambda: len(calls) >= 3, "recall or next message missing", 6)
+                self.assertEqual([c["message_id"] for c in calls], [-71, -71, -72])
+                self.assertEqual(calls[1], notice)
+            finally:
+                release.set()
+                server.shutdown()
+
     def test_unrelated_probe_cannot_grant_readiness(self):
         # 模拟只有 SSE 连接、HTTP 回执正确却没有收到自身 nonce 的故障。
         sent, finish = threading.Event(), threading.Event()

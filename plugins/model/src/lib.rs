@@ -38,6 +38,9 @@ async fn main() {
             jarvis_bridge::on_private_message(&bot, &event).await;
         }
     });
+    PluginBuilder::on_notice(|event| async move {
+        jarvis_bridge::on_private_recall(&event).await;
+    });
 
     info!("桥接监听已启动，等待鉴权、下行回环和 OneBot 在线确认");
 }

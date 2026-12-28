@@ -14,14 +14,18 @@ enum Block {
 
 type Accepted = (SocialReplyPlan, Option<ExpressionGateResult>);
 
-fn screen(critic: &NeuralNaturalnessCritic, mut plan: SocialReplyPlan) -> Result<Accepted, Block> {
+fn screen(
+    critic: &NeuralNaturalnessCritic,
+    mut plan: SocialReplyPlan,
+    vision: bool,
+) -> Result<Accepted, Block> {
     let ExternalAction::Say { text, .. } = &mut plan.proposal.external else {
         return Ok((plan, None));
     };
     let mut raw = String::new();
     let mut cleaned = String::new();
     let mut first = None;
-    for bubble in std::iter::once(text).chain(&mut plan.extra_bubbles) {
+    for bubble in std::iter::once(&mut *text).chain(&mut plan.extra_bubbles) {
         if detects_ai_self_disclosure(bubble) {
             return Err(Block::Disclosure);
         }
@@ -42,6 +46,23 @@ fn screen(critic: &NeuralNaturalnessCritic, mut plan: SocialReplyPlan) -> Result
             || (cleaned != raw && detects_ai_self_disclosure(&cleaned)))
     {
         return Err(Block::Disclosure);
+    }
+    // 新输入可取消未发的后续气泡。图像列表的引子必须和答案一起发出。
+    // 先逐条复查，再合并，避免原本空白或被拦截的尾句混入首条。
+    if vision && !plan.extra_bubbles.is_empty() && visual::is_intro(text) {
+        for line in plan.extra_bubbles.drain(..) {
+            text.push('\n');
+            text.push_str(&line);
+        }
+        let merged = critic.gate_and_denoise(text);
+        if merged.output.is_empty() {
+            return Err(Block::Empty);
+        }
+        if detects_ai_self_disclosure(&merged.output) {
+            return Err(Block::Disclosure);
+        }
+        *text = merged.output.clone();
+        first = Some(merged);
     }
     Ok((plan, first))
 }
@@ -85,6 +106,7 @@ impl JarvisAppState {
         &self,
         fence: &TurnFence,
         plan: SocialReplyPlan,
+        vision: bool,
     ) -> Option<Result<Accepted, Block>> {
         let critic = {
             let guard = self.lock_turn(fence).await?;
@@ -95,7 +117,7 @@ impl JarvisAppState {
             guard.neural_suite.naturalness.clone()
         };
         // 推理不占用房间锁。出箱前仍须通过本轮的最终围栏。
-        Some(screen(&critic, plan))
+        Some(screen(&critic, plan, vision))
     }
 
     pub(super) async fn guard_reply(
@@ -105,16 +127,16 @@ impl JarvisAppState {
         mut ctx: ReplyContext<'_>,
         rounds: &[ToolRoundFeedback],
     ) -> Option<Accepted> {
-        let block = match self.screen_turn(fence, plan).await? {
-            Ok(accepted) => return Some(accepted),
-            Err(block) => block,
-        };
-        // 重试沿用图文和已完成的工具回执，不开放新工具，不接受被拦截方案的任何片段。
         let has_vision = ctx.vision_cfg.is_some()
             && ctx
                 .recent_dialogue
                 .iter()
                 .any(|d| d.image_data_url.is_some());
+        let block = match self.screen_turn(fence, plan, has_vision).await? {
+            Ok(accepted) => return Some(accepted),
+            Err(block) => block,
+        };
+        // 重试沿用图文和已完成的工具回执，不开放新工具，不接受被拦截方案的任何片段。
         if (self.llm_cfg.is_live_enabled() || has_vision)
             && (ctx.space_kind != SpaceKind::Group || ctx.reason.is_direct_reflex())
         {
@@ -128,7 +150,8 @@ impl JarvisAppState {
             ctx.prosody.speak_willingness = 1.0;
             if let LlmTurnOutcome::Final(retry) =
                 decide_jarvis_turn(&self.http_client, &self.llm_cfg, &ctx, rounds).await
-                && let Ok((mut accepted, Some(gate))) = self.screen_turn(fence, retry).await?
+                && let Ok((mut accepted, Some(gate))) =
+                    self.screen_turn(fence, retry, has_vision).await?
             {
                 accepted.rationale = format!("整批重采样通过，{}", accepted.rationale);
                 return Some((accepted, Some(gate)));

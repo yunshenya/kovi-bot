@@ -24,7 +24,7 @@ pub(super) async fn claim(
     .unwrap()
     .0
 }
-async fn report(
+pub(super) async fn report(
     state: &JarvisAppState,
     h: HeaderMap,
     a: &Delivery,
@@ -66,7 +66,7 @@ pub(in crate::jarvis::server) async fn acknowledge(
     panic!("unexpected unbounded delivery loop");
 }
 
-async fn items(state: &JarvisAppState) -> Value {
+pub(super) async fn items(state: &JarvisAppState) -> Value {
     outbox::list(State(state.clone()), headers())
         .await
         .unwrap()

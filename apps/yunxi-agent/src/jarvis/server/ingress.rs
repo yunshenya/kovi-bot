@@ -10,7 +10,7 @@ const STABLE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const FALLBACK_TTL_MS: i64 = 5_000;
 const MAX_KEYS: usize = 8_192;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Origin {
     pub account: String,
     pub message_id: Option<String>,
@@ -87,6 +87,8 @@ pub(super) struct Inbox {
 }
 
 pub(super) struct Admission {
+    // 先记入站时刻。等待同房次序、下载和归一化也占用图片的保留时间。
+    pub(super) received_at_ms: i64,
     _position: OwnedMutexGuard<()>,
     epoch: u64,
     origin: Origin,
@@ -196,7 +198,11 @@ impl JarvisAppState {
         origin: Origin,
         fingerprint: impl Serialize,
     ) -> Result<Admission, Value> {
-        let epoch = self.inner.lock().await.ingress_epoch(room);
+        let arrival = now_epoch_ms();
+        let (epoch, received_at_ms) = {
+            let guard = self.inner.lock().await;
+            (guard.ingress_epoch(room), guard.clock(arrival))
+        };
         let position = self.ingress_order.enter(room).await;
         let fallback = origin.message_id.is_none().then_some(fingerprint);
         let bytes = serde_json::to_vec(&(
@@ -217,6 +223,7 @@ impl JarvisAppState {
             return Err(json!({"ok":true, "room_id":room,"duplicate":true,"queued":false}));
         }
         Ok(Admission {
+            received_at_ms,
             _position: position,
             epoch,
             origin,
