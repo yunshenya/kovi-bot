@@ -256,6 +256,10 @@ jobs:
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::vision::a_read_image_must_match_the_original_person_binding_and_generation -- --exact
           ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::pacing::format_after_a_question_caps_the_room_deadline_only_until_new_input \
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::pacing::format_after_a_question_caps_the_room_deadline_only_until_new_input -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::budget::complex_turn_preserves_the_receipt_and_never_repeats_a_tool_on_retry \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::budget::complex_turn_preserves_the_receipt_and_never_repeats_a_tool_on_retry -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::budget::empty_length_and_retry_cost_survive_both_status_paths \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::budget::empty_length_and_retry_cost_survive_both_status_paths -- --exact
 
       - name: Run memory citation self-test (fixture)
         env:

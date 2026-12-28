@@ -18,6 +18,7 @@ struct MockModel {
     release: Notify,
     requests: Mutex<Vec<Value>>,
     scripted: Mutex<VecDeque<String>>,
+    responses: Mutex<VecDeque<(StatusCode, Value)>>,
 }
 
 struct Fixture {
@@ -74,15 +75,21 @@ impl Fixture {
                         m.started.notify_one();
                         m.release.notified().await;
                     }
+                    let scripted_response = m.responses.lock().await.pop_front();
+                    if let Some((status, value)) = scripted_response {
+                        // 给毫秒级重试时长一个非零的观测值。
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        return (status, Json(value)).into_response();
+                    }
                     if let Some(text) = m.scripted.lock().await.pop_front() {
-                        return Json(json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}));
+                        return Json(json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}]})).into_response();
                     }
                     if query.contains("摄像头画面刚出现明显变化"){
                         m.started.notify_one();
                         m.release.notified().await;
                     }
                     if query.contains("只读复评") {
-                        return Json(json!({"choices":[{"message":{"role":"assistant","content":"need_speak_or_understand"},"finish_reason":"stop"}]}));
+                        return Json(json!({"choices":[{"message":{"role":"assistant","content":"need_speak_or_understand"},"finish_reason":"stop"}]})).into_response();
                     }
                     if query.contains("ledger_probe") {
                         let sequence=m.requests.lock().await.len();
@@ -93,7 +100,7 @@ impl Fixture {
                                 "id":"ledger-call","type":"function","function":{"name":"read_notes","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
                             _=>json!({"choices":[{"message":{"role":"assistant","content":"存好啦。"},"finish_reason":"stop"}],
                                 "usage":{"input_tokens":32,"output_tokens":3}})
-                        });
+                        }).into_response();
                     }
                     let text = if query.contains("好耶！") {
                         "恭喜小橘呀！"
@@ -115,7 +122,7 @@ impl Fixture {
                             }]
                         });
                     }
-                    Json(json!({"choices": [{"message": msg, "finish_reason": "stop"}]}))
+                    Json(json!({"choices": [{"message": msg, "finish_reason": "stop"}]})).into_response()
                 }
             }),
         );
@@ -163,6 +170,7 @@ fn config(dir: &Path) -> JarvisConfig {
     }
 }
 
+mod budget;
 pub(super) mod delivery;
 mod expression;
 mod learning;

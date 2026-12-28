@@ -812,6 +812,7 @@ impl JarvisAppState {
         // 神经工具路由网高置信度只读预取：仅在允许工具调用（主人通道）且路由未明确判为纯闲聊时，
         // 预取真实只读体检/日志/笔记查询（绝不误执行 wait_context / schedule_self 等非只读/虚拟动作），省掉一轮 LLM 往返！
         let prefetch_tool: Option<(String, Value)> = if allow_owner_tools
+            && !recent_dialogue.iter().any(|d| d.image_data_url.is_some())
             && self.llm_cfg.is_live_enabled()
             && !closed_says_no_tool
             && mem_modulation.use_tool_bias() > -0.45
@@ -885,6 +886,7 @@ impl JarvisAppState {
                 cur_world_brief = format_world_brief(&guard);
             }
             rounds.push(ToolRoundFeedback {
+                prefetched: true,
                 reasoning_content: String::new(),
                 invocations: vec![(prefetch, prompt_output)],
             });
@@ -983,6 +985,7 @@ impl JarvisAppState {
                         }
                     }
                     rounds.push(ToolRoundFeedback {
+                        prefetched: false,
                         reasoning_content,
                         invocations: round_pairs,
                     });

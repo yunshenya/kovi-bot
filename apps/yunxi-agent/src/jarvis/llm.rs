@@ -5,11 +5,13 @@
 //! - **神经网络驱动参数**：`max_tokens`、`temperature` 与群聊开口意愿直接由 227 参数 `NeuralProsodyNet` 计算下发；
 //! - **纯事实上下文**：只传入真实对话历史、海马体联想到的真实往事与工具执行回执，绝不靠提示词催眠扮演。
 
+mod budget;
 use super::multimodal::VisionEndpointConfig;
 use super::persona::PersonaConfig;
 use super::tools::{ToolAccessTier, ToolCallRequest, openai_tools_schema_for_tier};
 use super::usage::{Meter, TurnUsage};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use budget::Budget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +32,8 @@ pub struct NativeToolInvocation {
 /// 已经执行完的一轮原生工具回执（按标准 `assistant(tool_calls)` + `role:"tool"` 回传模型，兼容 thinking 模式的 `reasoning_content`）。
 #[derive(Clone, Debug)]
 pub struct ToolRoundFeedback {
+    /// 只读预取不是先前的模型请求，不能把首轮改成工具续轮。
+    pub prefetched: bool,
     pub reasoning_content: String,
     pub invocations: Vec<(NativeToolInvocation, String)>,
 }
@@ -456,30 +460,14 @@ pub async fn decide_jarvis_turn(
             }
         }
 
-        // 针对思考模型（如 deepseek-v4-flash / deepseek-reasoner）避免 reasoning_content 吃光 max_tokens：
-        // - 无需调工具的普通对话/重采样轮次显式关闭 thinking（零思考开销、低延迟且 ProsodyNet 的 token 预算 100% 给正文）；
-        // - 允许工具调用的轮次保留充足预算（>= 768），防止思考挤爆 tool_calls JSON 或把正文截成空串。
-        let allow_tools_wire = ctx.tool_tier.allows_any() && !use_vision_wire;
-        let is_deepseek = model_name.to_ascii_lowercase().contains("deepseek")
-            || url.to_ascii_lowercase().contains("deepseek");
-        let disable_thinking = is_deepseek && !allow_tools_wire;
-        let effective_max_tokens = if allow_tools_wire {
-            ctx.prosody.max_tokens.max(768)
-        } else if disable_thinking {
-            ctx.prosody.max_tokens.max(240)
-        } else {
-            ctx.prosody.max_tokens.max(512)
-        };
+        let followup = prior_rounds.iter().any(|r| !r.prefetched);
+        let mut budget = Budget::for_turn(ctx, model_name, url, use_vision_wire, followup);
         let mut body = json!({
             "model": model_name,
             "messages": messages,
-            "max_tokens": effective_max_tokens,
             "temperature": ctx.prosody.temperature
         });
-        if disable_thinking {
-            body["thinking"] = json!({ "type": "disabled" });
-        }
-        if allow_tools_wire {
+        if ctx.tool_tier.allows_any() && !use_vision_wire {
             let tools_schema = openai_tools_schema_for_tier(ctx.tool_tier);
             if !tools_schema.is_empty() {
                 body["tools"] = json!(tools_schema);
@@ -487,102 +475,83 @@ pub async fn decide_jarvis_turn(
             }
         }
 
-        let mut last_fail_reason = String::new();
+        let purpose = if use_vision_wire {
+            "vision_chat"
+        } else if followup {
+            "tool_followup"
+        } else {
+            "chat"
+        };
+        let mut last_fail_reason = "";
         for attempt in 0..2 {
-            let req_body = if attempt == 0 {
-                body.clone()
-            } else {
-                // 线上首次因长度截断/空正文/临时波动失败时，自动放大预算并关闭思考重试 1 次，
-                // 避免在 Live 模式下静默落入离线兜底「嗯，听到了。」
-                let mut retry_body = body.clone();
-                retry_body["max_tokens"] = json!(1024);
-                if is_deepseek {
-                    retry_body["thinking"] = json!({ "type": "disabled" });
+            if attempt > 0 {
+                budget = budget.retry(last_fail_reason, followup);
+                // 续轮已有执行回执，失败重试仅总结结果，绝不重放工具或接受重采样的新动作。
+                if followup && let Some(map) = body.as_object_mut() {
+                    map.remove("tools");
+                    map.remove("tool_choice");
                 }
-                retry_body
-            };
-            let mut counter = ctx.usage.attempt(if use_vision_wire {
-                "vision_chat"
-            } else if prior_rounds.is_empty() {
-                "chat"
-            } else {
-                "tool_followup"
-            });
-            match counter
+            }
+            budget.apply(&mut body);
+            let mut counter = ctx.usage.attempt(purpose);
+            counter.chat_request(budget.max_tokens, budget.thinking, attempt > 0);
+            let response = counter
                 .send(
                     client
                         .post(url)
                         .bearer_auth(api_key)
                         .timeout(Duration::from_secs(timeout_secs))
-                        .json(&req_body),
+                        .json(&body),
                 )
-                .await
-            {
+                .await;
+            last_fail_reason = match response {
                 Ok(val) => {
-                    let finish_reason = val
+                    let message = val.pointer("/choices/0/message");
+                    // 先看上游是否已截断，不能执行半批调用，最后一次也不能把半句话送进发件箱。
+                    if val
                         .pointer("/choices/0/finish_reason")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let reasoning_tokens = val
-                        .pointer("/usage/completion_tokens_details/reasoning_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    if let Some(msg) = val.pointer("/choices/0/message")
-                        && let Some(outcome) = parse_native_openai_message(
-                            msg,
+                        == Some("length")
+                    {
+                        "truncated"
+                    } else if let Some(outcome) = message.and_then(|m| {
+                        parse_native_openai_message(
+                            m,
                             ctx.space_id,
-                            allow_tools_wire,
+                            body.get("tools").is_some(),
                             &ctx.prosody,
                         )
-                    {
-                        // 若首次因 max_tokens 被截断成半截字（finish_reason=="length"）且仍是文本回复，再重试 1 次拿完整句
-                        if attempt == 0
-                            && finish_reason == "length"
-                            && matches!(outcome, LlmTurnOutcome::Final(_))
-                        {
-                            eprintln!(
-                                "[yunxi-jarvis][llm] warn: model={model_name} effective_max_tokens={effective_max_tokens} reasoning_tokens={reasoning_tokens} length_truncated, retrying"
-                            );
-                            counter.finish("truncated");
-                            last_fail_reason =
-                                format!("length_truncated(reasoning_tokens={reasoning_tokens})");
-                            continue;
-                        }
-                        counter.finish(if finish_reason == "length" {
-                            "truncated"
-                        } else {
-                            "ok"
-                        });
+                    }) {
+                        counter.finish("ok");
                         return outcome;
-                    }
-                    counter.finish("empty");
-                    last_fail_reason = format!(
-                        "empty_content(finish={finish_reason}, reasoning_tokens={reasoning_tokens})"
-                    );
-                    eprintln!(
-                        "[yunxi-jarvis][llm] warn: attempt={attempt} model={model_name} finish={finish_reason} reasoning_tokens={reasoning_tokens} empty_or_unparsed"
-                    );
-                }
-                Err(kind) => {
-                    last_fail_reason = kind.to_owned();
-                    eprintln!(
-                        "[yunxi-jarvis][llm] attempt={attempt} model={model_name} result={kind}"
-                    );
-                    if kind == "http_400"
-                        && is_deepseek
-                        && attempt == 0
-                        && let Some(map) = body.as_object_mut()
+                    } else if message
+                        .and_then(|m| m.get("tool_calls"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
                     {
-                        map.remove("thinking");
+                        "invalid_tools"
+                    } else {
+                        "empty"
                     }
                 }
-            }
+                Err(kind) => kind,
+            };
+            // 传输、HTTP 与解析失败已在 send 边界结算，finish 幂等。
+            counter.finish(last_fail_reason);
+            eprintln!(
+                "[yunxi-jarvis][llm] model={model_name} purpose={purpose} retry={} thinking={:?} max_tokens={} result={last_fail_reason}",
+                attempt > 0,
+                budget.thinking,
+                budget.max_tokens
+            );
         }
+
         eprintln!(
             "[yunxi-jarvis][llm] error: model={model_name} room={} reason={last_fail_reason} (falling back without fake '嗯，听到了。')",
             ctx.space_id.0
         );
-        if let Some(last_round) = prior_rounds.last() {
+        // 模型从未选择过工具时，不能把预取的笔记或主机信息当成回复送出。
+        if let Some(last_round) = prior_rounds.iter().rev().find(|r| !r.prefetched) {
             let summary = last_round
                 .invocations
                 .iter()
@@ -668,18 +637,25 @@ pub fn parse_native_openai_message(
         && let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array)
         && !tc_arr.is_empty()
     {
+        // 服务器每轮最多接受三个动作，不截取超限批次的前缀。
+        if tc_arr.len() > 3 {
+            return None;
+        }
         let mut invocations = Vec::new();
-        for (idx, tc) in tc_arr.iter().take(3).enumerate() {
-            let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) else {
-                continue;
-            };
+        for (idx, tc) in tc_arr.iter().enumerate() {
+            // 同批有一个参数残缺就整批拒收，不能先执行前面的动作或补成空对象。
+            let name = tc.pointer("/function/name")?.as_str()?.trim();
+            if name.is_empty() || tc.get("type").is_some_and(|t| t != "function") {
+                return None;
+            }
             let args_val = match tc.pointer("/function/arguments") {
-                Some(Value::String(s)) => {
-                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
-                }
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok()?,
                 Some(v @ Value::Object(_)) => v.clone(),
-                _ => json!({}),
+                _ => return None,
             };
+            if !args_val.is_object() {
+                return None;
+            }
             // 原生 ID 的前缀没有特殊含义。仅缺失 ID 时，按位置和实际参数生成可重试的 ID。
             let call_id = tc
                 .get("id")
@@ -687,14 +663,14 @@ pub fn parse_native_openai_message(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| {
-                    let key = format!("{}\n{args_val}", name.trim());
+                    let key = format!("{name}\n{args_val}");
                     let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(key));
                     format!("call_auto_{idx}_{digest}")
                 });
             invocations.push(NativeToolInvocation {
                 call_id,
                 request: ToolCallRequest {
-                    tool: name.trim().to_string(),
+                    tool: name.to_string(),
                     args: args_val,
                 },
             });

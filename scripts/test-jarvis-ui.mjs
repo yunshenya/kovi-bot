@@ -179,6 +179,21 @@ assert.match(await dashboard({last_naturalness: 0.71}), /71%（仅观察）/);
 assert.match(await dashboard({}), /待发声/);
 console.log('PASS naturalness abstention, observations and missing fields');
 
+const measured = await dashboard({
+  model_http: {totals: {
+    attempts: 12, reply_attempts: 10, empty_content: 2, truncated: 3,
+    reasoning_tokens: 1200, reasoning_checked: 4, reasoning_exhausted: 1,
+    retries: 3, retry_succeeded: 2, retry_duration_ms: 73,
+  }},
+});
+assert.ok(measured.includes('空正文 20.0%（2/10） · 长度截断 3 次'));
+assert.ok(measured.includes('1200 token · 耗尽输出额度 25.0%（1/4）'));
+assert.ok(measured.includes('3 次 · 恢复 2 次 · 累计 73 ms'));
+const absent = await dashboard({model_http: {totals: {reasoning_checked: 0, reasoning_exhausted: 0}}});
+assert.ok(absent.includes('耗尽输出额度 暂无可核对样本'));
+assert.doesNotMatch(absent, /NaN%|Infinity%/);
+console.log('PASS distinct reply, reasoning, retry and unavailable denominators');
+
 const prediction = {last_turn_eou: {predicted_wait_ms: 2713}};
 const withDelay = scheduled_wait_ms => dashboard({
   ...prediction, last_turn_pacing: {scheduled_wait_ms},

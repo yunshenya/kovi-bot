@@ -12,6 +12,62 @@ use std::sync::{
 const HOUR: i64 = 3_600_000;
 
 #[derive(Default, Serialize)]
+struct ChatAttempt {
+    max_tokens: u32,
+    thinking: Option<bool>,
+    retry: bool,
+    truncated: bool,
+    // 正常工具调用可以没有正文，非聊天请求和无有效响应的失败也不参与空正文率。
+    empty_content: Option<bool>,
+    reasoning_tokens: Option<u64>,
+    reasoning_exhausted: Option<bool>,
+}
+
+impl ChatAttempt {
+    fn observe(&mut self, value: &Value, output_tokens: Option<u64>) {
+        self.truncated = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            == Some("length");
+        self.reasoning_tokens = [
+            "/usage/completion_tokens_details/reasoning_tokens",
+            "/usage/output_tokens_details/reasoning_tokens",
+        ]
+        .iter()
+        .find_map(|path| value.pointer(path).and_then(Value::as_u64));
+        let Some(message) = value
+            .pointer("/choices/0/message")
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        if message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            return;
+        }
+        let empty = message
+            .get("content")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty());
+        self.empty_content = Some(empty);
+        // 只凭 length 不能断定推理耗光了额度。缺失或互相矛盾的用量不进入分母。
+        if let (Some(reasoning), Some(output)) = (self.reasoning_tokens, output_tokens)
+            && reasoning <= output
+        {
+            self.reasoning_exhausted = Some(
+                empty
+                    && self.truncated
+                    && output >= u64::from(self.max_tokens)
+                    && reasoning == output,
+            );
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
 struct Counters {
     attempts: u64,
     completed: u64,
@@ -21,6 +77,15 @@ struct Counters {
     output_tokens: Option<u64>,
     missing_input: u64,
     missing_output: u64,
+    reply_attempts: u64,
+    empty_content: u64,
+    truncated: u64,
+    reasoning_tokens: Option<u64>,
+    reasoning_checked: u64,
+    reasoning_exhausted: u64,
+    retries: u64,
+    retry_succeeded: u64,
+    retry_duration_ms: u64,
 }
 
 impl Counters {
@@ -48,6 +113,29 @@ impl Counters {
             &mut self.missing_output,
             event.output_tokens,
         );
+        if let Some(chat) = &event.chat {
+            if let Some(empty) = chat.empty_content {
+                self.reply_attempts += 1;
+                self.empty_content += u64::from(empty);
+            }
+            self.truncated += u64::from(chat.truncated);
+            if let Some(tokens) = chat.reasoning_tokens {
+                self.reasoning_tokens = Some(
+                    self.reasoning_tokens
+                        .unwrap_or_default()
+                        .saturating_add(tokens),
+                );
+            }
+            if let Some(exhausted) = chat.reasoning_exhausted {
+                self.reasoning_checked += 1;
+                self.reasoning_exhausted += u64::from(exhausted);
+            }
+            if chat.retry {
+                self.retries += 1;
+                self.retry_succeeded += u64::from(event.outcome == "ok");
+                self.retry_duration_ms = self.retry_duration_ms.saturating_add(event.duration_ms);
+            }
+        }
     }
     fn merge(&mut self, other: &Self) {
         self.attempts += other.attempts;
@@ -56,6 +144,20 @@ impl Counters {
         self.abandoned += other.abandoned;
         self.missing_input += other.missing_input;
         self.missing_output += other.missing_output;
+        self.reply_attempts += other.reply_attempts;
+        self.empty_content += other.empty_content;
+        self.truncated += other.truncated;
+        self.reasoning_checked += other.reasoning_checked;
+        self.reasoning_exhausted += other.reasoning_exhausted;
+        self.retries += other.retries;
+        self.retry_succeeded += other.retry_succeeded;
+        self.retry_duration_ms = self
+            .retry_duration_ms
+            .saturating_add(other.retry_duration_ms);
+        if let Some(n) = other.reasoning_tokens {
+            self.reasoning_tokens =
+                Some(self.reasoning_tokens.unwrap_or_default().saturating_add(n));
+        }
         if let Some(n) = other.input_tokens {
             self.input_tokens = Some(self.input_tokens.unwrap_or_default().saturating_add(n));
         }
@@ -71,7 +173,9 @@ struct Event {
     call: u64,
     attempt: u64,
     at_ms: i64,
-    duration_ms: i64,
+    duration_ms: u64,
+    #[serde(flatten)]
+    chat: Option<ChatAttempt>,
     purpose: &'static str,
     outcome: &'static str,
     http_status: Option<u16>,
@@ -156,12 +260,14 @@ impl TurnUsage {
         Attempt {
             meter: self.meter.clone(),
             responses: self.responses.clone(),
+            started: std::time::Instant::now(),
             event: Some(Event {
                 turn: self.turn,
                 call: self.meter.sequence.fetch_add(1, Ordering::Relaxed) + 1,
                 attempt: self.count.fetch_add(1, Ordering::Relaxed) + 1,
                 at_ms: now_epoch_ms(),
                 duration_ms: 0,
+                chat: None,
                 purpose,
                 outcome: "cancelled",
                 http_status: None,
@@ -173,12 +279,23 @@ impl TurnUsage {
 }
 
 pub struct Attempt {
+    started: std::time::Instant,
     meter: Meter,
     responses: Arc<AtomicU64>,
     event: Option<Event>,
 }
 
 impl Attempt {
+    /// 仅标注本次 HTTP 是否为重试。同一工单的新工具续轮、整批重采样都不算网络重试。
+    pub(super) fn chat_request(&mut self, max_tokens: u32, thinking: Option<bool>, retry: bool) {
+        self.event.as_mut().expect("attempt not sent").chat = Some(ChatAttempt {
+            max_tokens,
+            thinking,
+            retry,
+            ..Default::default()
+        });
+    }
+
     pub fn finish(&mut self, kind: &'static str) {
         let Some(mut record) = self.event.take() else {
             return;
@@ -188,7 +305,7 @@ impl Attempt {
         if kind == "ok" {
             self.responses.fetch_add(1, Ordering::Relaxed);
         }
-        record.duration_ms = (now - record.at_ms).max(0);
+        record.duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut ledger = self.meter.ledger.lock().unwrap_or_else(|p| p.into_inner());
         ledger.prune(now);
         ledger
@@ -230,6 +347,9 @@ impl Attempt {
                 "http_error"
             });
         }
+        if let (Ok(value), Some(chat)) = (&decoded, &mut event.chat) {
+            chat.observe(value, event.output_tokens);
+        }
         decoded.map_err(|_| {
             self.finish("decode");
             "decode"
@@ -240,5 +360,35 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         self.finish("cancelled");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_is_not_proof_that_reasoning_used_the_entire_budget() {
+        for (text, finish, reasoning, output, expected) in [
+            ("", "length", Some(768), Some(768), Some(true)),
+            ("一半", "length", Some(768), Some(768), Some(false)),
+            ("", "stop", Some(768), Some(768), Some(false)),
+            ("", "length", Some(740), Some(768), Some(false)),
+            ("", "length", Some(15), Some(15), Some(false)),
+            ("", "length", Some(768), Some(760), None),
+            ("", "length", None, Some(768), None),
+            ("", "length", Some(768), None, None),
+        ] {
+            let mut chat = ChatAttempt {
+                max_tokens: 768,
+                ..Default::default()
+            };
+            chat.observe(
+                &json!({"choices":[{"message":{"content":text},"finish_reason":finish}],
+                "usage":{"completion_tokens_details":{"reasoning_tokens":reasoning}}}),
+                output,
+            );
+            assert_eq!(chat.reasoning_exhausted, expected);
+        }
     }
 }

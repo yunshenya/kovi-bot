@@ -682,6 +682,8 @@ async function refreshAll() {
     <span class="k">语音合成 (TTS)</span><span>${mm.tts_mode || 'browser_speech_synthesis'}</span>
     <span class="k">摄像头累计帧 / 唤醒</span><span>${cam.frames_received ?? 0} 帧 · 显著唤醒 ${cam.salient_triggers ?? 0} 次</span>`;
   const cost = s.model_http?.totals || {};
+  const incidence = (n, total) => Number.isFinite(n) && total > 0
+    ? `${(n * 100 / total).toFixed(1)}%（${n}/${total}）` : '暂无可核对样本';
   const ratio = x => typeof x === 'number' ? (x * 100).toFixed(1) + '%' : '未知';
   const ns = s.neural_suite || {};
   const aff = ns.critic_affect || { valence: 0, arousal: 0, energy: 0, curiosity_reserve: 0 };
@@ -713,6 +715,9 @@ async function refreshAll() {
     <span class="k">服务模型 / 参数</span><span>${s.total_neural_networks ?? "未知"} 个 / ${s.total_neural_params?.toLocaleString() ?? "未知"} 参数</span>
     <span class="k">模型调用（进程内近 24 小时）</span><span>尝试 ${cost.attempts ?? '未知'} 次 · 失败 ${cost.failed ?? '未知'} 次 · 取消 ${cost.abandoned ?? '未知'} 次</span>
     <span class="k">已报告 token</span><span>输入 ${cost.input_tokens ?? '未知'}（缺 ${cost.missing_input ?? '未知'} 次）· 输出 ${cost.output_tokens ?? '未知'}（缺 ${cost.missing_output ?? '未知'} 次）</span>
+    <span class="k">聊天回复</span><span>空正文 ${incidence(cost.empty_content, cost.reply_attempts)} · 长度截断 ${cost.truncated ?? '未知'} 次</span>
+    <span class="k">已报告推理用量</span><span>${cost.reasoning_tokens ?? '未知'} token · 耗尽输出额度 ${incidence(cost.reasoning_exhausted, cost.reasoning_checked)}</span>
+    <span class="k">模型请求重试</span><span>${cost.retries ?? '未知'} 次 · 恢复 ${cost.retry_succeeded ?? '未知'} 次 · 累计 ${cost.retry_duration_ms ?? '未知'} ms</span>
     <span class="k">只读复评</span><span>${s.read_only_audit?.reviewed ?? '未知'} 次 · 模型一致率 ${ratio(s.read_only_audit?.agreement)}</span>
     <span class="k">多语言静态词向量</span><span>${sem.backend} · ${sem.output_dim}d (${sem.dtype})</span>
     <span class="k">共形诊断 / 决策记录</span><span>α=${conf.current_alpha_t?.toFixed(2) ?? '未知'} · 覆盖=${ratio(conf.empirical_coverage)} · 埋点 ${ns.propensity_logged ?? 0} 条</span>
