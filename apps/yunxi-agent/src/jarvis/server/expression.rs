@@ -6,6 +6,38 @@ use yunxi_runtime::continuous::{
     ExpressionGateResult, NeuralNaturalnessCritic, ThoughtProposal, detects_ai_self_disclosure,
 };
 
+use yunxi_runtime::continuous::neural_expression::NaturalnessVerdict;
+
+/// 按在役版本统计已确认的发言首条。只在当前进程保存数量与最近一次分类。
+#[derive(Default, Serialize)]
+pub(super) struct ComparisonStats {
+    version: u64,
+    confirmed: u64,
+    serving_decided: u64,
+    comparison_decided: u64,
+    last: Option<NaturalnessVerdict>,
+}
+
+impl ComparisonStats {
+    pub(super) fn record(
+        &mut self,
+        version: u64,
+        serving_abstained: bool,
+        verdict: NaturalnessVerdict,
+    ) {
+        if version != self.version {
+            *self = Self {
+                version,
+                ..Self::default()
+            };
+        }
+        self.confirmed += 1;
+        self.serving_decided += u64::from(!serving_abstained);
+        self.comparison_decided += u64::from(verdict.label().is_some());
+        self.last = Some(verdict);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Block {
     Disclosure,

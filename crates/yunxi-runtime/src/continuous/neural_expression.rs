@@ -9,7 +9,9 @@
 //!      （长度、列表、换行、标点和字符熵）评估表达形式。对数字密度敏感时弃判。
 //!   3. `PreferenceDistillBuffer` 区分观察记录和明确纠错，自动评分不能自行生成偏好标签。
 
+mod comparison;
 use super::habit::DistillationConsent;
+pub use comparison::NaturalnessVerdict;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use yunxi_contracts::identity::SpaceId;
@@ -655,7 +657,7 @@ impl NeuralProsodyNet {
     }
 }
 
-/// 385 参数纯 Rust 神经自然度/风格偏好评判网（14 -> 24 SiLU -> 1 Sigmoid）。
+/// 457 参数纯 Rust 神经自然度/风格偏好评判网（17 -> 24 SiLU -> 1 Sigmoid）。
 /// 零硬编码违禁词表：从纯排版与统计结构区分“真实自然口语”与“机械模板/长篇大论”。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NeuralNaturalnessCritic {
@@ -745,8 +747,16 @@ impl NeuralNaturalnessCritic {
         self.w1.len() + self.b1.len() + self.w2.len() + 1
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn forward_cache(
+        &self,
+        x: &[f64; NATURALNESS_IN_DIM],
+    ) -> ([f64; NATURALNESS_HIDDEN], [f64; NATURALNESS_HIDDEN], f64) {
+        let (pre1, h1, logit) = self.forward_logit(x);
+        (pre1, h1, sigmoid(logit))
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_logit(
         &self,
         x: &[f64; NATURALNESS_IN_DIM],
     ) -> ([f64; NATURALNESS_HIDDEN], [f64; NATURALNESS_HIDDEN], f64) {
@@ -767,7 +777,7 @@ impl NeuralNaturalnessCritic {
         for j in 0..NATURALNESS_HIDDEN {
             sum2 += self.w2[j] * h1[j];
         }
-        (pre1, h1, sigmoid(sum2))
+        (pre1, h1, sum2)
     }
 
     /// 确保权重维度与当前 `NATURALNESS_IN_DIM` 对齐（从旧 14 维 JSON 升级时无缝迁移）。

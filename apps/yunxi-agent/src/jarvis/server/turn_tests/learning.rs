@@ -453,3 +453,72 @@ async fn broken_comparison_never_blocks_or_replaces_the_serving_model() {
     assert_eq!(std::fs::read(broken).unwrap(), b"{");
     assert_eq!(std::fs::read(path).unwrap(), current);
 }
+
+#[tokio::test]
+async fn independent_style_readout_only_counts_confirmed_replies_and_never_trains() {
+    let room = "qq:private:743";
+    let f = Fixture::with_training(Some(all_permissions(room))).await;
+    let s = &f.state;
+    for (epoch, text, verdict, total) in [
+        (33, "街上好冷，咱们回家吧。", "natural", 1),
+        (33, "请确认请确认请确认请确认", "unnatural", 2),
+        (34, "街上好冷，咱们回家吧。", "natural", 1),
+    ] {
+        let net = {
+            let mut g = s.inner.lock().await;
+            let c = &mut g.neural_suite.naturalness;
+            c.model_version = epoch;
+            c.w1.fill(0.);
+            c.w2.fill(0.);
+            c.b1.fill(0.);
+            c.w1[9] = 40.;
+            c.w1[8] = 6.;
+            c.w1[7] = 4.;
+            c.w1[13] = -35.;
+            c.w1[14] = 60.;
+            c.w1[15] = -35.;
+            c.w2[0] = 1.;
+            c.b2 = -50.;
+            c.clone()
+        };
+        let before = api_neural_status(State(s.clone()), headers())
+            .await
+            .unwrap()
+            .0;
+        f.model.scripted.lock().await.push_back(text.into());
+        let result = submit(
+            s,
+            dm(743, &format!("第{epoch}组第{total}题，怎么说？"), true),
+        )
+        .await;
+        assert_eq!(result["delivery_pending"], true);
+        let waiting = api_neural_status(State(s.clone()), headers())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            before["naturalness_comparison"],
+            waiting["naturalness_comparison"]
+        );
+        delivery::acknowledge(s, headers(), "qq").await;
+        let status = api_neural_status(State(s.clone()), headers())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(status["last_naturalness"], 0.5);
+        assert_eq!(status["last_naturalness_assessment"]["abstained"], true);
+        assert_eq!(
+            status["naturalness_comparison"],
+            json!({
+                "version":epoch,"confirmed":total,"serving_decided":0,"comparison_decided":total,"last":verdict
+            })
+        );
+        let g = s.inner.lock().await;
+        assert_eq!(g.room_messages[room].back().unwrap().text, text);
+        assert_eq!(g.neural_suite.naturalness, net);
+        let p = &g.neural_suite.pref_buffer;
+        assert_eq!(p.records.back().unwrap().reward, 0.);
+        assert!(p.kto_samples.is_empty() && p.dpo_pairs.is_empty());
+        assert!(g.exportable_preferences().records.is_empty());
+    }
+}

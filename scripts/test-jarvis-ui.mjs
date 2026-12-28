@@ -185,14 +185,18 @@ const measured = await dashboard({
     reasoning_tokens: 1200, reasoning_checked: 4, reasoning_exhausted: 1,
     retries: 3, retry_succeeded: 2, retry_duration_ms: 73,
   }},
+  naturalness_comparison: {version: 52, confirmed: 5, serving_decided: 1,
+    comparison_decided: 4, last: 'unnatural'},
 });
 assert.ok(measured.includes('空正文 20.0%（2/10） · 长度截断 3 次'));
 assert.ok(measured.includes('1200 token · 耗尽输出额度 25.0%（1/4）'));
 assert.ok(measured.includes('3 次 · 恢复 2 次 · 累计 73 ms'));
+assert.ok(measured.includes('v52 · 在役覆盖 20.0%（1/5） · 对照覆盖 80.0%（4/5） · 最近对照 偏生硬'));
 const absent = await dashboard({model_http: {totals: {reasoning_checked: 0, reasoning_exhausted: 0}}});
 assert.ok(absent.includes('耗尽输出额度 暂无可核对样本'));
+assert.ok(absent.includes('暂无已确认发言'));
 assert.doesNotMatch(absent, /NaN%|Infinity%/);
-console.log('PASS distinct reply, reasoning, retry and unavailable denominators');
+console.log('PASS distinct reply, reasoning, retry and diagnostic coverage denominators');
 
 const prediction = {last_turn_eou: {predicted_wait_ms: 2713}};
 const withDelay = scheduled_wait_ms => dashboard({

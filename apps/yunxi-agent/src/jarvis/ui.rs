@@ -704,6 +704,13 @@ async function refreshAll() {
       ? (typeof planned === 'number' ? ` · 计划等待 ${planned} ms` : ' · 未排期')
       : '');
   const assessment = s.last_naturalness_assessment;
+  const comparison = s.naturalness_comparison;
+  const verdict = {natural:'偏自然', unnatural:'偏生硬', uncertain:'信号不一致',
+    insufficient_contrast:'标定句区分不足', unsupported:'超出对照范围'};
+  const comparisonTxt = comparison?.confirmed
+    ? `v${comparison.version} · 在役覆盖 ${incidence(comparison.serving_decided, comparison.confirmed)}`
+      + ` · 对照覆盖 ${incidence(comparison.comparison_decided, comparison.confirmed)}`
+      + ` · 最近对照 ${verdict[comparison.last] ?? '未判定'}` : '暂无已确认发言';
   const natTxt = (assessment?.abstained
     ? `未判定（原分 ${ratio(assessment.raw)}，去除数字及字母加分后 ${ratio(assessment.without_density_bonus)}）`
     : (typeof s.last_naturalness === 'number' ? `${(s.last_naturalness*100).toFixed(0)}%（仅观察）` : '待发声'))
@@ -725,6 +732,7 @@ async function refreshAll() {
     <span class="k">神经表达物理控制</span><span>${prosTxt}</span>
     <span class="k">话轮等待（全局最近一次）</span><span>${waitTxt}</span>
     <span class="k">自然度观察 / 反馈记录</span><span>${natTxt}</span>
+    <span class="k">已确认首句（对照不参与学习）</span><span>${comparisonTxt}</span>
     <span class="k">海马体 Hopfield 记忆</span><span>${ns.hopfield_memories ?? 0} 条 · 召回 ${ns.hopfield_recalls ?? 0} 次 (v${ns.hopfield_version ?? 1})</span>
     <span class="k">多巴胺价值 / 好奇心</span><span>V=${(ns.critic_value ?? 0).toFixed(2)} · 好奇心=${(ns.critic_curiosity ?? 0).toFixed(2)} · 效价=${aff.valence.toFixed(2)}</span>
     <span class="k">Set-Attention 焦点</span><span>${attnTxt}</span>

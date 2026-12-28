@@ -257,6 +257,7 @@ pub struct JarvisInner {
     pub last_open_route: Option<OpenToolRoutePrediction>,
     pub last_prosody: Option<yunxi_runtime::continuous::ProsodyControl>,
     last_naturalness: Option<yunxi_runtime::continuous::neural_expression::NaturalnessAssessment>,
+    naturalness_comparison: expression::ComparisonStats,
     pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
     last_turn_pacing: Option<turns::PacingReadout>,
     pub last_initiative_eval: Option<InitiativeEvaluation>,
@@ -724,6 +725,7 @@ impl JarvisAppState {
             last_open_route: None,
             last_prosody: None,
             last_naturalness: None,
+            naturalness_comparison: Default::default(),
             last_turn_eou: None,
             last_turn_pacing: None,
             last_initiative_eval: None,
@@ -2844,6 +2846,7 @@ impl JarvisInner {
         status["last_prosody"] = json!(self.last_prosody);
         status["last_naturalness"] = json!(self.last_naturalness.map(|n| n.score));
         status["last_naturalness_assessment"] = json!(self.last_naturalness);
+        status["naturalness_comparison"] = json!(self.naturalness_comparison);
         status["last_turn_eou"] = json!(self.last_turn_eou);
         status["last_turn_pacing"] = json!(self.last_turn_pacing);
         status["last_initiative_eval"] = json!(self.last_initiative_eval);

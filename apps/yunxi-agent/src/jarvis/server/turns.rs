@@ -916,8 +916,15 @@ impl JarvisAppState {
                     .unwrap_or(0.15);
                 // 复用短句和重采样也以本轮实际发出的文本为准。
                 guard.activity.observe(Observed::Naturalness);
-                let assessment = guard.neural_suite.naturalness.assess_text(text);
+                let critic = &guard.neural_suite.naturalness;
+                let assessment = critic.assess_text(text);
                 guard.last_naturalness = Some(assessment);
+                // 对照结论只给诊断，冲突评估与反馈仍严格沿用原通道。
+                guard.naturalness_comparison.record(
+                    critic.model_version,
+                    assessment.abstained,
+                    critic.compare_naturalness(text),
+                );
                 let acc_is_grp = guard.rooms.get(&rid).map(|r| r.is_group).unwrap_or(false);
                 let acc_en = guard.agent.self_state.energy_at(entry.at_ms);
                 let val_mis = (tom_sub * 0.6 + (1.0 - sem_align) * 0.4).clamp(0.0, 1.0);
