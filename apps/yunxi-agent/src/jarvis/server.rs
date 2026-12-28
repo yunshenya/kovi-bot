@@ -6010,7 +6010,17 @@ mod tests {
         assert_eq!(rej["ticket"]["status"], "rejected");
 
         // 11. WP-M 开放世界脑 -> 云端内置执行器自动派发 + 反馈回灌闭环
-        let _ = client
+        // 桌面预设的 search_web 与本次注册的 inspect_host 画像相同，同分会先选联网搜索。
+        // 本用例验证本地体检的真实派发，移除夹具中的联网候选，避免依赖公网响应。
+        state
+            .inner
+            .lock()
+            .await
+            .open_brain
+            .manifest
+            .affordances
+            .retain(|a| a.id != "search_web");
+        client
             .post(format!("{base}/api/jarvis/brain/affordances"))
             .bearer_auth(token)
             .json(&json!({
@@ -6025,6 +6035,8 @@ mod tests {
             }))
             .send()
             .await
+            .unwrap()
+            .error_for_status()
             .unwrap();
         let act_out: Value = client
             .post(format!("{base}/api/jarvis/brain/act"))
@@ -6064,6 +6076,8 @@ mod tests {
             .unwrap();
         assert_eq!(act_out["ok"], true);
         assert_eq!(act_out["dispatched_to"], "cloud_builtin_executor");
+        assert_eq!(act_out["command"]["affordance_id"], "inspect_host");
+        assert_eq!(act_out["execution"]["tool"], "inspect_host");
         assert_eq!(act_out["execution"]["status"], "ok");
         assert_eq!(act_out["feedback_recorded"], false);
         assert!(act_out["command"]["decision_id"].is_string());
