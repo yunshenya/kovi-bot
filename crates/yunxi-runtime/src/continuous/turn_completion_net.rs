@@ -174,6 +174,17 @@ fn clear_request_end(text: &str) -> bool {
     {
         return false;
     }
+    // 将回答格式与真正的提问分别检查。不能把“请只说物品和”当成独立的完整命令。
+    if let Some((question, tail)) = body.rsplit_once(['?', '？'])
+        && let Some(complete) = answer_format_end(tail.trim())
+    {
+        let question = question.trim();
+        return complete
+            && !question.is_empty()
+            && !SemanticRuleGlance::looks_dangling(question)
+            && !asks_to_wait(question)
+            && !super::social_perception_net::explicit_stop_request(question);
+    }
     if text.ends_with(['?', '？'])
         || (last.ends_with('吗') && last != "吗")
         || [
@@ -190,18 +201,60 @@ fn clear_request_end(text: &str) -> bool {
     {
         return true;
     }
-    // 问号后可能还有对回答方式的短要求。不能只因前面有问号就截掉后续碎句。
-    if body.contains(['?', '？'])
-        && ["一句话", "用一句话", "简单", "简短", "只说", "直接回答"]
-            .iter()
-            .any(|p| last.starts_with(p))
-        && ["就好", "即可", "就行", "回答", "概括", "名字"]
-            .iter()
-            .any(|p| last.ends_with(p))
-    {
-        return true;
-    }
     complete_imperative(last)
+}
+
+fn strip_polite_prefix(s: &str) -> Option<&str> {
+    ["麻烦你", "请你", "请"]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))
+}
+
+// None 表示不是回答格式，仍走普通请求判断。Some(false) 表示格式本身还没说完。
+fn answer_format_end(tail: &str) -> Option<bool> {
+    let t = strip_polite_prefix(tail)
+        .map(|s| s.trim_start_matches(['，', ',', ' ']))
+        .unwrap_or(tail);
+    let closed = ["就好", "即可", "就行"]
+        .iter()
+        .find_map(|end| t.strip_suffix(end));
+    let body = closed.unwrap_or(t).trim_end();
+    if let Some(fields) = ["只说", "只答", "只回答", "仅说"]
+        .iter()
+        .find_map(|p| body.strip_prefix(p))
+    {
+        // 只接受短字段或字段列表，分隔符后必须还有内容。
+        return Some(
+            fields.chars().count() <= 24
+                && fields
+                    .split(['和', '与', '、', '及'])
+                    .map(str::trim)
+                    .all(|field| {
+                        (1..=10).contains(&field.chars().count())
+                            && field.chars().all(char::is_alphanumeric)
+                            && !field.ends_with([
+                                '的', '把', '或', '还', '要', '再', '在', '先', '第', '给', '跟',
+                                '去',
+                            ])
+                            && ![
+                                "或者", "关于", "一个", "一下", "那个", "这个", "还有", "然后",
+                                "比如", "因为", "如果",
+                            ]
+                            .iter()
+                            .any(|end| field.ends_with(end))
+                    }),
+        );
+    }
+    let instruction = ["用一句话", "一句话", "简单", "简短", "直接"]
+        .iter()
+        .find_map(|p| body.strip_prefix(p))?
+        .trim_start();
+    Some(
+        matches!(
+            instruction,
+            "回答" | "概括" | "说明" | "回复" | "说" | "说一下"
+        ) || (closed.is_some() && instruction.is_empty()),
+    )
 }
 
 // 问号也可能是在争取继续说话的时间。只剥掉句尾语气词，避免把
@@ -247,9 +300,7 @@ fn asks_to_wait(last: &str) -> bool {
 
 fn complete_imperative(last: &str) -> bool {
     // 允许组合的礼貌前缀，如“请帮我…”。只剩动词或未补全的宾语时仍等待。
-    let polite = ["麻烦你", "请你", "请"]
-        .iter()
-        .find_map(|p| last.strip_prefix(p));
+    let polite = strip_polite_prefix(last);
     let action = polite.unwrap_or(last).trim_start();
     let directed = ["帮我", "帮忙", "给我", "替我", "用一句话"]
         .iter()
@@ -1153,6 +1204,72 @@ mod tests {
         assert!(slow.likely_continuing && slow.predicted_wait_ms == 2713);
         slow.predicted_wait_ms = 480;
         assert_eq!(slow.pacing("你在吗？", true, 1).wait_ms, 480);
+    }
+
+    #[test]
+    fn finished_question_accepts_polite_format_and_short_answer_fields() {
+        let mut raw = TurnCompletionPrediction {
+            p_complete: 0.53,
+            predicted_wait_ms: 1777,
+            likely_continuing: false,
+            online_updated: false,
+        };
+        for t in [
+            "如果有家小花店，窗边放什么？请用一句话回答",
+            "你会选哪种花？请你用一句话回答。",
+            "你会选哪种花? 麻烦你，简单概括！",
+            "明天去哪儿？请简短回答即可。",
+            "这是什么动物？只说名字和颜色",
+            "哪个最便宜？请只说型号与价格",
+            "刚才图里是什么？只说物品和颜色。",
+            "你选中谁了？只说名字",
+            "什么时候见面？只说日期、地点和时间就好。",
+        ] {
+            let actual = raw.pacing(t, true, 1);
+            assert!(
+                actual.complete_direct_message && !actual.eou_incomplete,
+                "{t}"
+            );
+            assert_eq!(actual.wait_ms, 700, "{t}");
+            for (dm, n) in [(false, 1), (true, 2), (true, 0)] {
+                assert_eq!(raw.pacing(t, dm, n).wait_ms, 1777, "{t}");
+            }
+        }
+        raw.predicted_wait_ms = 440;
+        assert_eq!(raw.pacing("什么花？请用一句话回答", true, 1).wait_ms, 440);
+    }
+
+    #[test]
+    fn a_format_suffix_cannot_complete_a_pause_or_an_unfinished_request() {
+        let raw = TurnCompletionPrediction {
+            p_complete: 0.1,
+            predicted_wait_ms: 2555,
+            likely_continuing: true,
+            online_updated: false,
+        };
+        for t in [
+            "？请用一句话回答",
+            "请用一句话回答",
+            "能等一下吗？请用一句话回答",
+            "你知道吗？只说物品和颜色",
+            "你猜？请用一句话",
+            "还有谁？先别回，等我一下",
+            "问题是？只说",
+            "谁来了？只说名字和",
+            "这段话什么意思？请只说关于",
+            "是哪位？只说你看到的",
+            "你知道吗？先别答，只说名字就好",
+            "什么名字？下一条还没发完，只说名字",
+            "她问“说什么？”只说名字",
+            "你看到了什么？请只说物品和颜色然后",
+            "你会选什么？只说名字、",
+            "你看到了什么？只说物品和颜色，等一下",
+            "你会选什么？只说物品和颜色或者",
+        ] {
+            let pace = raw.pacing(t, true, 1);
+            assert!(!pace.complete_direct_message && pace.eou_incomplete, "{t}");
+            assert_eq!(pace.wait_ms, 2555);
+        }
     }
 
     #[test]

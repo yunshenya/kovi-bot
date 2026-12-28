@@ -125,3 +125,49 @@ async fn fragments_group_questions_and_synchronous_settlement_keep_their_contrac
     assert_eq!(wait(&g, "qq:group:784"), Some(3200));
     assert_eq!(f.model.requests.lock().await.len(), 1);
 }
+
+#[tokio::test]
+async fn format_after_a_question_caps_the_room_deadline_only_until_new_input() {
+    let f = slow().await;
+    let s = &f.state;
+    for (id, text) in [
+        (786, "花店的窗边放什么？请用一句话回答。"),
+        (787, "图上有什么？只说物品和颜色"),
+    ] {
+        let mut msg = dm(id, text, false);
+        msg["is_owner"] = json!(true);
+        assert_eq!(submit(s, msg).await["queued"], true);
+        let room = format!("qq:private:{id}");
+        let g = s.inner.lock().await;
+        assert_eq!(wait(&g, &room), Some(700), "{text}");
+        assert!(
+            !g.neural_suite.initiative.rooms[&room]
+                .timeline
+                .last()
+                .unwrap()
+                .unfinished
+        );
+        assert_eq!(g.last_turn_eou.as_ref().unwrap().predicted_wait_ms, 3200);
+    }
+    submit(s, dm(787, "还有一个要求？请简短回答", false)).await;
+    {
+        let mut g = s.inner.lock().await;
+        assert_eq!(wait(&g, "qq:private:787"), Some(3200));
+        let room = "qq:private:786";
+        let due = g.agent.spaces[&SpaceId(room.into())]
+            .pending_due_at_ms
+            .unwrap();
+        s.dispatch_due_at(&mut g, due - 1);
+        assert_eq!(g.room_turn_state(room), "queued");
+        s.dispatch_due_at(&mut g, due);
+        assert_eq!(g.room_turn_state(room), "running");
+        assert_eq!(g.room_turn_state("qq:private:787"), "queued");
+    }
+    s.wait_for_workers().await;
+    let sent = f.model.requests.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["messages"].as_array().unwrap().last().unwrap()["content"],
+        "花店的窗边放什么？请用一句话回答。"
+    );
+}
