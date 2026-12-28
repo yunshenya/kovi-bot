@@ -163,6 +163,9 @@ pub struct RecentLine {
     pub speaker_id: Option<yunxi_contracts::identity::PrincipalId>,
     pub is_self: bool,
     pub text: String,
+    /// 只记录入站时是否带附件。旧快照缺失该观测时按纯文字处理。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_media: bool,
     #[serde(default)]
     pub mentioned_self: bool,
     #[serde(default)]
@@ -256,6 +259,7 @@ impl SpaceRuntimeState {
             speaker_id: None,
             is_self,
             text,
+            has_media: false,
             mentioned_self,
             quoted_self,
         });

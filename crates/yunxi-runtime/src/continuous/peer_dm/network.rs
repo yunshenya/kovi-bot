@@ -7,7 +7,7 @@ use safetensors::{Dtype, SafeTensors};
 use std::sync::OnceLock;
 
 const CHARS: usize = 32;
-const META: usize = 10;
+const META: usize = 11;
 const WEIGHTS: &[u8] = include_bytes!("policy.safetensors");
 
 type Hidden = [f64; D];
@@ -19,6 +19,7 @@ pub(super) struct Turn<'a> {
     pub unread: bool,
     #[cfg_attr(test, serde(rename = "gap"))]
     pub gap_ms: i64,
+    pub has_media: bool,
 }
 
 pub(super) struct Network([Member; 3]);
@@ -162,6 +163,7 @@ impl Member {
             f64::from(text.ends_with(['?', '？'])),
             f64::from(text.ends_with(['，', ',', '：', ':'])),
             f64::from(text.ends_with('…') || text.ends_with("...")),
+            f64::from(turn.has_media),
         ];
         std::array::from_fn(|d| {
             0.5 * summary[d] + self.bias[d] + dot(&self.metadata[d * META..][..META], &meta)
@@ -204,7 +206,7 @@ mod tests {
         }
         let net = Network::shared().expect("valid embedded weights");
         let cases: Vec<Row<'_>> = serde_json::from_str(include_str!("reference.json")).unwrap();
-        assert_eq!(cases.len(), 9);
+        assert_eq!(cases.len(), 15);
         for (i, row) in cases.iter().enumerate() {
             let actual = net.logits(&row.turns, row.idle);
             for (a, b) in actual.iter().zip(row.logits) {

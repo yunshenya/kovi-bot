@@ -1128,6 +1128,7 @@ impl JarvisAppState {
                     .map(|c| c.speak_net_gain)
             });
             let stale_before = guard.agent.metrics.stale_thoughts_superseded;
+            let private_turn_reason = prep.private_turn_reason.take();
             receipt.pending.evidence = guard.agent.delivery_evidence(&prep, &plan.proposal);
             let res =
                 guard
@@ -1219,7 +1220,10 @@ impl JarvisAppState {
                     layer: "Layer2Deliberation".into(),
                     speak_net_gain: cf_gain,
                     crowd_summary: crowd_sum.clone(),
-                    reason: plan.rationale.clone(),
+                    reason: match private_turn_reason {
+                        Some(reason) => format!("{reason} → {}", plan.rationale),
+                        None => plan.rationale.clone(),
+                    },
                 },
             );
             // 将本轮真实行为写入海马体情景记忆痕（带当前躯体情绪与动作类别，等待后续用户反馈自动回填 reward）

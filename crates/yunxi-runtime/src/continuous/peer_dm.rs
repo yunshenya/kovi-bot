@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! QQ 好友的私聊交接。身份、已确认的发送和配额仍由运行时判定。
+//! QQ 主人和普通好友共用的私聊交接。身份、已确认的发送和配额仍由运行时判定。
 //! 模型只在留白、继续听和请求理解之间分配概率，不直接取得发送或工具权限。
 mod network;
 
@@ -8,12 +8,12 @@ use super::scheduler::{RecentLine, SpaceRuntimeState};
 use network::{Network, Turn};
 use yunxi_contracts::identity::{PlatformKind, PrincipalRole, SpaceKind};
 
-pub(super) struct PeerTurn<'a> {
+pub(super) struct PrivateTurn<'a> {
     state: &'a SpaceRuntimeState,
     last: &'a RecentLine,
 }
 
-impl<'a> PeerTurn<'a> {
+impl<'a> PrivateTurn<'a> {
     pub(super) fn read(state: &'a SpaceRuntimeState) -> Option<Self> {
         if state.space.kind != SpaceKind::DirectMessage || state.space.platform != PlatformKind::Qq
         {
@@ -21,7 +21,7 @@ impl<'a> PeerTurn<'a> {
         }
         let actor = state.last_actor.as_ref()?;
         let last = state.recent_lines.back()?;
-        if actor.role != PrincipalRole::Peer
+        if !matches!(actor.role, PrincipalRole::Peer | PrincipalRole::Owner)
             || last.is_self
             || last.speaker_id.as_ref() != Some(&actor.id)
             || last.seq <= state.seen_watermark
@@ -71,6 +71,7 @@ impl<'a> PeerTurn<'a> {
                     me: line.is_self,
                     unread: !line.is_self && line.seq > self.state.seen_watermark,
                     gap_ms: line.occurred_at_ms.saturating_sub(prev),
+                    has_media: line.has_media,
                 }
             })
             .collect()
@@ -105,7 +106,7 @@ impl<'a> PeerTurn<'a> {
         sorted.sort_unstable_by(|a, b| b.total_cmp(a));
         output.familiarity = output.familiarity.min(sorted[0] - sorted[1]);
         output.rationale = format!(
-            "好友私聊 Transformer（{messages} 句，留白 {:.2}，等待 {:.2}，理解 {:.2}）",
+            "私聊 Transformer（{messages} 句，留白 {:.2}，等待 {:.2}，理解 {:.2}）",
             output.probs[0], output.probs[1], output.probs[5]
         );
         output

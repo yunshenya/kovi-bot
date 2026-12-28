@@ -428,6 +428,15 @@ impl HabitPolicy for IntactJepaHabitPolicy {
         &self.affinity_cues
     }
 
+    fn private_turn(
+        &self,
+        features: &HabitFeatures,
+        space: &SpaceRuntimeState,
+        now_ms: i64,
+    ) -> Option<HabitOutput> {
+        super::peer_dm::PrivateTurn::read(space)?.evaluate(features, now_ms)
+    }
+
     fn evaluate(
         &self,
         f: &HabitFeatures,
@@ -444,9 +453,7 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                 "INTACT-JEPA：无未读观测，保持沉默",
             );
         }
-        if let Some(output) =
-            super::peer_dm::PeerTurn::read(space_state).and_then(|turn| turn.evaluate(f, now_ms))
-        {
+        if let Some(output) = self.private_turn(f, space_state, now_ms) {
             return output;
         }
         let familiarity = f.estimate_familiarity();

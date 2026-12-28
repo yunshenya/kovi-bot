@@ -556,6 +556,16 @@ fn argmax(probs: &[f64; HABIT_ACTION_COUNT]) -> (HabitAction, f64) {
 pub trait HabitPolicy {
     fn affinity_cues(&self) -> &[String];
 
+    /// 有专用私聊模型的策略可在直达反射前判断是否还要接话。未支持时保持原反射。
+    fn private_turn(
+        &self,
+        _features: &HabitFeatures,
+        _space: &SpaceRuntimeState,
+        _now_ms: i64,
+    ) -> Option<HabitOutput> {
+        None
+    }
+
     fn evaluate(
         &self,
         features: &HabitFeatures,

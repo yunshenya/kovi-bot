@@ -11,7 +11,7 @@ from torch import nn
 
 from data import CHARS, DEADLINE, DEV, TRAIN, WINDOW, dialogues
 
-DIM, HEADS, META = 16, 4, 10
+DIM, HEADS, META = 16, 4, 11
 SEEDS = (2718, 3141, 5772)
 TRAIN_ROUNDS = 480
 
@@ -49,6 +49,7 @@ def encode(samples, vocab):
                 float(text.endswith(("?", "？"))),
                 float(text.endswith(("，", ",", "：", ":"))),
                 float(text.endswith(("…", "..."))),
+                float(line.has_media),
             ])
         ids.append([texts[line.text] for line in history] + [0] * (WINDOW - n))
         positions.append(n - 1)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 普通好友不会附带 @ 或主人标记。经过 OneBot 入口、实际排期、回环模型和发送确认。
+//! 主人和好友都走 OneBot 入口、实际排期、回环模型和发送确认，不依靠 @ 触发。
 use super::*;
 
 const ROOM: &str = "qq:private:404";
@@ -12,11 +12,111 @@ async fn fixture() -> Fixture {
 }
 
 async fn incoming(f: &Fixture, id: i32, text: &str) -> Value {
-    let event = json!({
+    message_as(f, id, text, false).await
+}
+
+async fn message_as(f: &Fixture, id: i32, text: &str, owner: bool) -> Value {
+    let mut event = json!({
         "message_type":"private", "sub_type":"friend", "self_id":905, "user_id":404,
         "message_id":id, "message":[{"type":"text","data":{"text":text}}], "settle":false
     });
+    if owner {
+        event["is_owner"] = json!(true);
+    }
     submit(&f.state, event).await
+}
+
+#[tokio::test]
+async fn owner_and_friend_close_once_then_reopen_with_the_original_permissions() {
+    for owner in [true, false] {
+        let f = fixture().await;
+        f.model
+            .scripted
+            .lock()
+            .await
+            .extend(["晚安，做个好梦呀。".into(), "我也还醒着呢。".into()]);
+        message_as(&f, 1, "晚安", owner).await;
+        advance(&f, 3_100).await;
+        {
+            let g = f.state.inner.lock().await;
+            let first = g.brain_log.back().unwrap();
+            assert_eq!(first.layer, "Layer2Deliberation");
+            assert!(
+                first.reason.contains("私聊 Transformer"),
+                "主人={owner} {}",
+                first.reason
+            );
+            assert_eq!(
+                g.agent.trace.back().unwrap().trigger.is_direct_reflex(),
+                owner
+            );
+        }
+        for id in 2..=9 {
+            // 每次有不同的 QQ 消息 ID。经历整窗换出后也不该重新把它当作首次问候。
+            message_as(&f, id, "晚安", owner).await;
+            advance(&f, 5_400).await;
+            let g = f.state.inner.lock().await;
+            let st = &g.agent.spaces[&SpaceId(ROOM.into())];
+            let last = g.brain_log.back().unwrap();
+            assert_eq!(
+                last.layer, "Layer1Habit",
+                "主人={owner} 第{id}句 {}",
+                last.reason
+            );
+            assert!(last.reason.contains("私聊 Transformer"));
+            assert!(st.unread_lines().is_empty() && st.pending_due_at_ms.is_none());
+            assert_eq!(st.thinks_last_hour(), 1);
+        }
+        assert_eq!(delivery::items(&f.state).await.as_array().unwrap().len(), 1);
+        assert_eq!(f.model.requests.lock().await.len(), 1);
+        message_as(&f, 10, "我又睡不着了，你还醒着吗？", owner).await;
+        advance(&f, 3_100).await;
+        let items = delivery::items(&f.state).await;
+        let items = items.as_array().unwrap();
+        assert_eq!(items.len(), 2, "主人={owner}");
+        assert!(items.iter().all(|item| item["status"] == "confirmed"));
+        let requests = f.model.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let has_owner_tools = request["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "save_note")
+            });
+            assert_eq!(has_owner_tools, owner);
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_keeps_direct_trigger_and_an_explicit_stop_cancels_it() {
+    let f = fixture().await;
+    message_as(&f, 1, "等我把这段话说完", true).await;
+    advance(&f, 3_100).await;
+    {
+        let g = f.state.inner.lock().await;
+        let st = &g.agent.spaces[&SpaceId(ROOM.into())];
+        assert_eq!(st.unread_lines().len(), 1);
+        assert!(
+            st.pending_trigger
+                .as_ref()
+                .is_some_and(TriggerReason::is_direct_reflex)
+        );
+        assert!(
+            g.brain_log
+                .back()
+                .unwrap()
+                .reason
+                .contains("私聊 Transformer")
+        );
+    }
+    message_as(&f, 2, "不用回复了", true).await;
+    advance(&f, 22_000).await;
+    assert!(f.model.requests.lock().await.is_empty());
+    let g = f.state.inner.lock().await;
+    let st = &g.agent.spaces[&SpaceId(ROOM.into())];
+    assert!(st.pending_trigger.is_none() && st.pending_due_at_ms.is_none());
+    assert!(st.unread_lines().is_empty());
 }
 
 // 只推进测试时钟，不强制关闭攒窗，也不把推迟到 15 秒以后的工单当成本轮已运行。
@@ -52,7 +152,7 @@ async fn ordinary_greeting_reaches_the_right_friend_without_owner_rights() {
     assert!(matches!(
         &g.agent.trace.back().unwrap().trigger,
         TriggerReason::HabitEscalated { rule: 1, detail }
-            if detail.contains("好友私聊 Transformer")
+            if detail.contains("私聊 Transformer")
     ));
     assert_eq!(st.recent_lines.back().unwrap().text, "嗨，今天过得怎么样？");
     assert_eq!(st.thinks_last_hour(), 1);

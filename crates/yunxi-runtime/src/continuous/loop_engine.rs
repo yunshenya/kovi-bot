@@ -249,6 +249,9 @@ pub struct PreparedThought {
     #[serde(default)]
     pub turn_sequence: Vec<[f32; TURN_TOKEN_DIM]>,
     pub layer1_probs: Option<[f64; HABIT_ACTION_COUNT]>,
+    /// 仅用于记录本轮私聊的判断。不能替代原始的身份和触发器。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_turn_reason: Option<String>,
     pub cue_tag: Option<String>,
 }
 
@@ -740,6 +743,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                 }
                 if let Some(line) = st.recent_lines.back_mut() {
                     line.speaker_id = Some(principal.id.clone());
+                    line.has_media = has_media;
                 }
                 st.event_version = st.event_version.saturating_add(1);
                 st.note_peer(principal.clone());
@@ -1177,7 +1181,8 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             // 只在双方已接上话时采用私聊攒窗。主动目标、未确认的答复和群聊保留原间隔。
             if explicit_trigger.is_none()
                 && let Some(last) = st.last_think_at_ms
-                && super::peer_dm::PeerTurn::read(st).is_some_and(|turn| turn.answered_since(last))
+                && super::peer_dm::PrivateTurn::read(st)
+                    .is_some_and(|turn| turn.answered_since(last))
             {
                 min_gap = min_gap.min(self.cfg.scheduler.quiet_debounce_ms);
             }
@@ -1198,19 +1203,28 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             .window_has_reactable_cheer
             .then(|| "cheer".to_string());
 
-        // 若没有显式反射/目标触发，则运行 Layer 1 基底节习惯网 + 带波动率/失效感知的 4 条仲裁规则。
+        // 私聊直达仍保留身份、排期与授权。共享网络只能决定留白、继续等或交还原触发器。
+        // 目标、群聊反射和无可用私聊模型的直达消息不经过普通习惯策略。
+        let direct_turn = if is_reflex {
+            self.habit_policy.private_turn(&features, st, now_ms)
+        } else {
+            None
+        };
         let mut layer1_probs = None;
+        let mut private_turn_reason = None;
         let mut cue_tag = default_cue_tag;
-        let trigger = match explicit_trigger {
-            Some(t) => t,
-            None => {
-                let output = self.habit_policy.evaluate(
-                    &features,
-                    st,
-                    &self.self_state,
-                    &self.relationships,
-                    now_ms,
-                );
+        let trigger = match (explicit_trigger, direct_turn) {
+            (Some(t), None) => t,
+            (direct, estimate) => {
+                let output = estimate.unwrap_or_else(|| {
+                    self.habit_policy.evaluate(
+                        &features,
+                        st,
+                        &self.self_state,
+                        &self.relationships,
+                        now_ms,
+                    )
+                });
                 layer1_probs = Some(output.probs);
                 if output.cue_tag.is_some() {
                     cue_tag = output.cue_tag.clone();
@@ -1244,8 +1258,9 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                             habit_familiarity: output.familiarity,
                             feature_vector: features.dense_vector,
                         });
-                        let result = self
-                            .execute_layer1_autonomous(space_id, action, output, now_ms, executor);
+                        let result = self.execute_layer1_autonomous(
+                            space_id, action, output, now_ms, executor, direct,
+                        );
                         if let Some(job) = audit
                             && !matches!(&result, DueOutcome::None)
                             && !matches!(&result,DueOutcome::Layer1Executed(e) if e.outcome.rejection.is_some())
@@ -1280,10 +1295,15 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                                 3
                             }
                         };
-                        TriggerReason::HabitEscalated {
+                        if st.space.kind == SpaceKind::DirectMessage
+                            && st.space.platform == PlatformKind::Qq
+                        {
+                            private_turn_reason = Some(output.rationale.clone());
+                        }
+                        direct.unwrap_or_else(|| TriggerReason::HabitEscalated {
                             rule: rule_num,
                             detail: format!("{}（{}）", reason.label(), output.rationale),
-                        }
+                        })
                     }
                 }
             }
@@ -1335,6 +1355,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
             feature_vector: features.dense_vector,
             turn_sequence: features.turn_sequence,
             layer1_probs,
+            private_turn_reason,
             cue_tag,
         }))
     }
@@ -1347,6 +1368,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
         output: HabitOutput,
         now_ms: i64,
         executor: &E,
+        resume: Option<TriggerReason>,
     ) -> DueOutcome {
         match action {
             HabitAction::Silent => {
@@ -1385,7 +1407,7 @@ impl<P: HabitPolicy> ContinuousAgent<P> {
                         .saturating_add(output.wait_ms.clamp(2_000, 30_000) as i64)
                         .min(deadline),
                 );
-                st.pending_trigger = None;
+                st.pending_trigger = resume;
                 DueOutcome::Glance {
                     text: st.pending_message().0,
                     waiting: true,

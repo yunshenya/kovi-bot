@@ -362,6 +362,49 @@ async fn followup_cancels_an_unsent_tail_without_replaying_its_instruction() {
 }
 
 #[tokio::test]
+async fn a_new_attachment_distinguishes_two_identical_short_replies() {
+    for attach in [false, true] {
+        let f = fixture().await;
+        let s = &f.state;
+        script(&f, &["已经存好了。", "看到了，蓝色的。"]).await;
+        submit(s, dm(711, "收到了吗？", true)).await;
+        assert_eq!(one_receipt(s, 11).await, "已经存好了。");
+        s.inner.lock().await.sim_clock_offset_ms += 3_000;
+        if attach {
+            picture(s, "好", "NEW_SHORT_CAPTION", true).await;
+            assert_eq!(one_receipt(s, 12).await, "看到了，蓝色的。");
+        } else {
+            submit(s, dm(711, "好", true)).await;
+            assert!(delivery::claim(s, headers(), "qq", "905").await.is_none());
+        }
+        let g = s.inner.lock().await;
+        let st = &g.agent.spaces[&SpaceId(ROOM.into())];
+        let line = st.recent_lines.iter().rev().find(|l| !l.is_self).unwrap();
+        assert_eq!(line.has_media, attach);
+        assert_eq!(line.text, "好");
+        assert!(st.unread_lines().is_empty());
+        assert!(
+            g.brain_log
+                .back()
+                .unwrap()
+                .reason
+                .contains("私聊 Transformer")
+        );
+        drop(g);
+        let requests = f.model.requests.lock().await;
+        assert_eq!(requests.len(), if attach { 2 } else { 1 });
+        if attach {
+            assert_eq!(requests[1]["model"], "vision");
+            assert!(
+                requests[1]["messages"]
+                    .to_string()
+                    .contains("NEW_SHORT_CAPTION")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_new_photo_replaces_history_and_changing_topic_forgets_it() {
     let f = fixture().await;
     let s = &f.state;

@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
-from data import DEV, ENGAGE, QUIET, TRAIN, WAIT, Line, Sample, dialogues
+from data import DEV, ENGAGE, QUIET, TRAIN, WAIT, WINDOW, Line, Sample, dialogues
 from train import Policy, SEEDS, TRAIN_ROUNDS, chars, encode
 
 
@@ -221,6 +221,67 @@ def heldout():
     return rows
 
 
+def closing_dialogues():
+    """Synthetic probes. Keep the last message, token multiset and clock fixed in each swap."""
+    rows = []
+
+    def add(group, target, *lines):
+        rows.append((group, Sample(lines[-WINDOW:], 1780, target)))
+
+    for repeated, (subject, reply, closing) in zip(("晚安", "拜拜", "晚安呀", "明天见"), (
+        ("刚画完一幅水彩", "我最喜欢那块蓝。", "好啦，晚安，祝你做个美梦。"),
+        ("看完电影刚下车", "我刚才也在坐车。", "那就明儿聊，先睡吧。"),
+        ("我收拾好书架了", "整整齐齐看着就舒服。", "说好了，这句之后不回啦。"),
+        ("小狗终于趴下了", "它刚刚还活蹦乱跳的。", "那你也早些休息，晚安呀。"),
+    ), strict=True):
+        topic = Line(subject, False, False, 3900)
+        response = Line(reply, True, False, 2100)
+        leaving = Line("我得关灯了，明早要赶车", False, False, 3900)
+        goodbye = Line(closing, True, False, 2100)
+        for text in ("晚安", "晚安～", "拜拜", "明天见呀"):
+            tail = Line(text, gap=3110)
+            add("swap", QUIET, topic, response, leaving, goodbye, tail)
+            add("swap", ENGAGE, leaving, goodbye, topic, response, tail)
+            add("extra", QUIET, topic, goodbye, Line("充电线放床边哦。", True, False, 1500), tail)
+            add("later", ENGAGE, topic, goodbye, Line(text, gap=86400000))
+        for text in (
+            "还醒着没，我有个事", "我躺了一会儿还是睡不着", "你怎么又回复啦", "给我说声晚安呗",
+            "晚安，能顺便帮我设个明早的提醒吗", "检查一下现在的磁盘用量", "昨晚那张照片在哪儿拍的？",
+            "「晚安」用英文怎么讲", "再给我唱一小段", "我还是想聊聊今天的事",
+        ):
+            add("reopen", ENGAGE, topic, goodbye, Line(text, gap=3100))
+        for text in ("等一下我还有半段要打", "稍等，话没讲完呢"):
+            add("pause", WAIT, topic, goodbye, Line(text, gap=2780))
+        series = [topic, goodbye]
+        for i in range(8):
+            add("repeat", QUIET, *series, Line(repeated, gap=4520 + 100 * i))
+            series.append(Line(repeated, False, False, 4520 + 100 * i))
+        add("reopen", ENGAGE, *series, Line("说真的，忽然有点心慌，能聊聊吗？", gap=2400))
+    return rows
+
+
+def media_dialogues():
+    """Keep the dialogue and timing identical when toggling the attachment."""
+    rows = []
+    for topic, reply, caption in (
+        ("小票我发你了", "已经帮你整理好了。", "嗯"),
+        ("栀子花开了呀", "那边开得好茂盛啊。", "好"),
+        ("我们在路口集合", "我看见你们的车啦。", "好的"),
+        ("刚裁好了尺寸", "这一张我留好了。", "收到"),
+    ):
+        history = (Line(topic, unread=False), Line(reply, True, False, 2540))
+        for media, target in ((False, QUIET), (True, ENGAGE)):
+            tail = Line(caption, gap=2250, has_media=media)
+            rows.append(("attachment" if media else "plain", Sample((*history, tail), 1560, target)))
+        for text, group, target in (
+            ("等我，剩下几张还在发", "pause", WAIT),
+            ("和前面那张比哪个好？", "question", ENGAGE),
+        ):
+            tail = Line(text, gap=2250, has_media=True)
+            rows.append((group, Sample((*history, tail), 1560, target)))
+    return rows
+
+
 def identity(sample, known):
     # Compare what the text encoder can distinguish. Ignore actors, unread flags and clocks.
     return tuple(
@@ -257,13 +318,17 @@ def evaluate(path, show_errors, regression):
         return
     previous = dialogues(TRAIN, TRAIN_ROUNDS, 2718) + dialogues(DEV, 52, 2719)
     previous.extend(s for _, s in exploratory() + diagnostic())
-    rows = heldout()
     known = set(vocab)
-    reserved = {identity(s, known) for _, s in rows}
-    overlap = reserved.intersection(identity(s, known) for s in previous)
-    if overlap:
-        raise ValueError(f"held-out dialogue reused: {overlap}")
-    score(members, vocab, rows, show_errors)
+    seen = {identity(s, known) for s in previous}
+    for suite in (heldout, closing_dialogues, media_dialogues):
+        rows = suite()
+        reserved = {identity(s, known) for _, s in rows}
+        overlap = reserved & seen
+        if overlap:
+            raise ValueError(f"held-out dialogue reused: {overlap}")
+        print(suite.__name__)
+        score(members, vocab, rows, show_errors)
+        seen.update(reserved)
 
 
 def score(members, vocab, rows, show_errors):
@@ -284,7 +349,10 @@ def score(members, vocab, rows, show_errors):
             # This isolates default uncertainty handling. Real rooms also have trust and budget.
             first, second = logits.softmax(-1).topk(2, dim=1).values.unbind(1)
             routed = torch.where(first - second < 0.45, ENGAGE, prediction)
-            print(f"with default margin {int((routed == batch[-1]).sum())}/{len(cases)}")
+            matched = routed == batch[-1]
+            routed_counts = Counter(group for group, good in zip(groups, matched) if good)
+            routed_scores = " ".join(f"{k}={routed_counts[k]}/{n}" for k, n in Counter(groups).items())
+            print(f"with default margin {int(matched.sum())}/{len(cases)} {routed_scores}")
             if show_errors:
                 for case, guess, action in zip(cases, prediction, routed):
                     if guess != case.target or action != case.target:
