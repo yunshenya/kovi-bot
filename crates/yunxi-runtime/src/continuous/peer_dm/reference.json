@@ -1,0 +1,11 @@
+[
+{"turns": [{"text": "你好呀", "me": false, "unread": true, "gap": 0}], "idle": 2250, "logits": [-2.8026139736175537, -2.4795358180999756, 3.533334732055664]},
+{"turns": [{"text": "早", "me": false, "unread": false, "gap": 0}, {"text": "要不要听下去？", "me": true, "unread": false, "gap": 2300}, {"text": "嗯嗯", "me": false, "unread": true, "gap": 640}], "idle": 3300, "logits": [-0.9197766184806824, -3.2430906295776367, 2.568451404571533]},
+{"turns": [{"text": "早", "me": false, "unread": false, "gap": 0}, {"text": "我已经到家了。", "me": true, "unread": false, "gap": 2300}, {"text": "嗯嗯", "me": false, "unread": true, "gap": 640}], "idle": 3300, "logits": [4.352433681488037, -2.2419683933258057, -2.0938994884490967]},
+{"turns": [{"text": "你在吗？", "me": false, "unread": false, "gap": 0}, {"text": "在呀，怎么啦？", "me": true, "unread": false, "gap": 2300}, {"text": "在不在？", "me": false, "unread": true, "gap": 780}], "idle": 3300, "logits": [4.3043107986450195, -2.448713541030884, -1.8704437017440796]},
+{"turns": [{"text": "你在吗？", "me": false, "unread": false, "gap": 0}, {"text": "在呀，怎么啦？", "me": true, "unread": false, "gap": 2300}, {"text": "在不在？", "me": false, "unread": true, "gap": 6000}], "idle": 3300, "logits": [-2.950373888015747, -2.9007394313812256, 3.88995099067688]},
+{"turns": [{"text": "Hello", "me": false, "unread": false, "gap": 0}, {"text": "现在有空哦", "me": true, "unread": false, "gap": 2300}, {"text": "🙂", "me": false, "unread": true, "gap": -1}], "idle": 3300, "logits": [1.9633054733276367, -2.3113560676574707, -0.383635550737381]},
+{"turns": [{"text": "今天不太舒服……", "me": false, "unread": true, "gap": 0}], "idle": 18800, "logits": [-2.8606388568878174, -2.6802501678466797, 3.8650758266448975]},
+{"turns": [{"text": "我其实想问你一件事，我自己想了很久，还是决定跟你说说，我有一点点担心……", "me": false, "unread": true, "gap": 0}], "idle": 2650, "logits": [-2.08293080329895, 4.443464756011963, -1.2191228866577148]},
+{"turns": [{"text": "", "me": false, "unread": true, "gap": 0}, {"text": "头一次来，请多指教", "me": false, "unread": true, "gap": 200}], "idle": 900, "logits": [-2.6658589839935303, -2.773676872253418, 3.6896274089813232]}
+]

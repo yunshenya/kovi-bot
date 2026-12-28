@@ -19,7 +19,6 @@ use super::habit::{
     AuditSampler, CalibratedRuleHabit, ConsequenceLevel, HABIT_ACTION_COUNT, HABIT_FEATURE_DIM,
     HabitAction, HabitFeatures, HabitOutput, HabitPolicy,
 };
-use super::peer_dm::{Cue, PeerTurn};
 use super::scheduler::SpaceRuntimeState;
 use super::self_state::GlobalSelfState;
 
@@ -435,7 +434,7 @@ impl HabitPolicy for IntactJepaHabitPolicy {
         space_state: &SpaceRuntimeState,
         _self_state: &GlobalSelfState,
         _relationships: &RelationshipStore,
-        _now_ms: i64,
+        now_ms: i64,
     ) -> HabitOutput {
         if f.unread_count == 0 {
             return HabitOutput::from_logits(
@@ -445,11 +444,15 @@ impl HabitPolicy for IntactJepaHabitPolicy {
                 "INTACT-JEPA：无未读观测，保持沉默",
             );
         }
+        if let Some(output) =
+            super::peer_dm::PeerTurn::read(space_state).and_then(|turn| turn.evaluate(f, now_ms))
+        {
+            return output;
+        }
         let familiarity = f.estimate_familiarity();
-        let cue = PeerTurn::read(space_state).and_then(|turn| turn.cue(f));
 
         // 群聊与私聊通用：尾句明显没说完（碎句/停顿），先等几秒不抢话。
-        if f.latest_looks_dangling || matches!(cue, Some(Cue::Listen)) {
+        if f.latest_looks_dangling {
             let mut out = HabitOutput::from_logits(
                 [-1.5, 4.6, -3.0, -2.5, -4.0, -1.8],
                 familiarity,
@@ -458,26 +461,6 @@ impl HabitPolicy for IntactJepaHabitPolicy {
             );
             out.wait_ms = 8_000;
             return out;
-        }
-
-        match cue {
-            Some(Cue::Engage(reason)) => {
-                return HabitOutput::from_logits(
-                    [-2., -3., -4., -3., -4., 5.],
-                    familiarity,
-                    None,
-                    reason,
-                );
-            }
-            Some(Cue::Quiet(reason)) => {
-                return HabitOutput::from_logits(
-                    [5., -2., -4., -3., -4., -3.],
-                    familiarity,
-                    None,
-                    reason,
-                );
-            }
-            _ => {}
         }
 
         // 多人群聊强社交空气抑制：双人互聊/已被抢答/刚被冷落/纯水群词 → 毫秒级果断闭嘴，不浪费 LLM。

@@ -49,7 +49,11 @@ async fn ordinary_greeting_reaches_the_right_friend_without_owner_rights() {
     let g = f.state.inner.lock().await;
     let st = &g.agent.spaces[&SpaceId(ROOM.into())];
     assert_eq!(st.last_actor.as_ref().unwrap().role, PrincipalRole::Peer);
-    assert!(!g.agent.trace.back().unwrap().trigger.is_direct_reflex());
+    assert!(matches!(
+        &g.agent.trace.back().unwrap().trigger,
+        TriggerReason::HabitEscalated { rule: 1, detail }
+            if detail.contains("好友私聊 Transformer")
+    ));
     assert_eq!(st.recent_lines.back().unwrap().text, "嗨，今天过得怎么样？");
     assert_eq!(st.thinks_last_hour(), 1);
     drop(g);

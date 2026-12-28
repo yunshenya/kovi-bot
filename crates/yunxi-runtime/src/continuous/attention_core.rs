@@ -402,8 +402,29 @@ impl TransformerEncoderBlock {
         causal: bool,
         use_last_token_pool: bool,
     ) -> TransformerForwardCache {
-        let t_len = tokens.len().max(1);
-        let mut x_in = Vec::with_capacity(t_len);
+        self.forward_pass::<false>(tokens, add_sinusoidal_pe, causal, use_last_token_pool)
+    }
+
+    /// 推理只读末位置时，所有位置仍贡献 K、V，但只计算最后的 Q 和前馈层。
+    /// 反传和需要中间位置的下游仍调用完整的 forward_with_cache。
+    pub(super) fn encode_causal_last(
+        &self,
+        tokens: &[[f64; ATTN_D_MODEL]],
+        add_sinusoidal_pe: bool,
+    ) -> [f64; ATTN_D_MODEL] {
+        self.forward_pass::<true>(tokens, add_sinusoidal_pe, true, true)
+            .pooled
+    }
+
+    fn forward_pass<const LAST_ONLY: bool>(
+        &self,
+        tokens: &[[f64; ATTN_D_MODEL]],
+        add_sinusoidal_pe: bool,
+        causal: bool,
+        use_last_token_pool: bool,
+    ) -> TransformerForwardCache {
+        let context_len = tokens.len().max(1);
+        let mut x_in = Vec::with_capacity(context_len);
         if tokens.is_empty() {
             x_in.push([0.0_f64; ATTN_D_MODEL]);
         } else {
@@ -419,18 +440,27 @@ impl TransformerEncoderBlock {
             }
         }
 
-        let q: Vec<[f64; ATTN_D_MODEL]> = x_in.iter().map(|x| mat_vec_16(&self.w_q, x)).collect();
         let k: Vec<[f64; ATTN_D_MODEL]> = x_in.iter().map(|x| mat_vec_16(&self.w_k, x)).collect();
         let v: Vec<[f64; ATTN_D_MODEL]> = x_in.iter().map(|x| mat_vec_16(&self.w_v, x)).collect();
+        if LAST_ONLY {
+            x_in[0] = x_in[context_len - 1];
+            x_in.truncate(1);
+        }
+        let t_len = x_in.len();
+        let q: Vec<[f64; ATTN_D_MODEL]> = x_in.iter().map(|x| mat_vec_16(&self.w_q, x)).collect();
 
         let scale = 1.0 / (ATTN_D_HEAD as f64).sqrt();
-        let mut attn_weights = vec![vec![vec![0.0_f64; t_len]; t_len]; ATTN_N_HEADS];
+        let mut attn_weights = vec![vec![vec![0.0_f64; context_len]; t_len]; ATTN_N_HEADS];
         let mut concat = vec![[0.0_f64; ATTN_D_MODEL]; t_len];
 
         for h in 0..ATTN_N_HEADS {
             let off = h * ATTN_D_HEAD;
             for i in 0..t_len {
-                let j_limit = if causal { i + 1 } else { t_len };
+                let j_limit = if causal {
+                    context_len - t_len + i + 1
+                } else {
+                    context_len
+                };
                 let mut scores = vec![0.0_f64; j_limit];
                 let mut max_s = f64::NEG_INFINITY;
                 for (j, sc) in scores.iter_mut().enumerate() {
@@ -1461,6 +1491,24 @@ mod tests {
             check_param!(ln2_g, [0usize, 6, 15]);
             check_param!(ln2_b, [0usize, 11, 15]);
             check_param!(pool_q, [0usize, 5, 15]);
+        }
+    }
+
+    #[test]
+    fn last_query_preserves_the_entire_causal_prefix() {
+        let block = TransformerEncoderBlock::init_seeded(571);
+        let mut seed = 143;
+        let tokens: Vec<_> = (0..32)
+            .map(|_| std::array::from_fn(|_| next_rand_signed(&mut seed)))
+            .collect();
+        for n in [0, 1, 2, 8, 17, 32] {
+            for position in [false, true] {
+                let prefix = &tokens[..n];
+                let expected = block
+                    .forward_with_cache(prefix, position, true, true)
+                    .pooled;
+                assert_eq!(block.encode_causal_last(prefix, position), expected);
+            }
         }
     }
 
