@@ -382,10 +382,9 @@ class Bridge(unittest.TestCase):
         self.assertEqual(state_for(second)["status"], "unknown")
         self.assertIsNone(bridge.poll(), self.logs())
 
-    def test_private_recall_follows_original_ingress_and_drops_unrelated_notice_fields(self):
-        from onebot_fixture import send_json
-        qq = self.platform()
-        received, release, listening = (threading.Event() for _ in range(3))
+    @contextlib.contextmanager
+    def capture_qq_ingress(self, qq, on_receive=None):
+        listening = threading.Event()
         calls = []
 
         class Receiver(BaseHTTPRequestHandler):
@@ -403,9 +402,8 @@ class Bridge(unittest.TestCase):
                     return
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 calls.append(body)
-                if body.get("message_id") == -71 and body.get("message_type") == "private":
-                    received.set()
-                    release.wait(8)
+                if on_receive:
+                    on_receive(body)
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"{}")
@@ -416,6 +414,53 @@ class Bridge(unittest.TestCase):
                 self.start("kovi-bot")
                 self.assertTrue(qq.connected.wait(12), self.logs())
                 self.assertTrue(listening.wait(6), self.logs())
+                yield calls
+            finally:
+                server.shutdown()
+
+    def test_qq_skips_contentless_segments_but_keeps_text_images_and_mentions(self):
+        # 直接核对 webhook 收到了什么，防止只消除 400 日志，或把原始 CQ 码当成正文。
+        qq = self.platform()
+        group = dict(message_type="group", sub_type="normal", group_id=717)
+        face = dict(type="face", data={"id": "14"})
+        mention = dict(type="at", data={"qq": "905"})
+        reply = dict(type="reply", data={"id": "31"})
+        image = dict(type="image", data={"file": "picture.jpg"})
+        text = dict(type="text", data={"text": " 收到了😊 "})
+        with self.capture_qq_ingress(qq) as calls:
+            qq.message("[CQ:face,id=14]", 831, 404, segments=[face], **group)
+            qq.message(" ", 832, 404, segments=[reply, mention, dict(type="text", data={"text": "　"})], **group)
+            qq.message("[CQ:face,id=14]", 833, 404, segments=[face])
+            qq.message("[CQ:image,file=picture.jpg]", 834, 404, segments=[image], **group)
+            qq.message("", 835, 404, segments=[mention, face, text], **group)
+            qq.message("", 836, 404, segments=[face, image])
+            qq.private("接下来呢", 837)
+            expected = {834, 835, 836, 837}
+            self.expect(lambda: expected.issubset(c["message_id"] for c in calls),
+                        "missing image or text after empty segments", 6)
+        self.assertCountEqual([c["message_id"] for c in calls], expected)
+        by_id = {c["message_id"]: c for c in calls}
+        self.assertEqual(by_id[834]["message"], [image])
+        self.assertEqual(by_id[834]["plain"], "")
+        self.assertEqual(by_id[835]["plain"], "收到了😊")
+        self.assertTrue(by_id[835]["mentioned_self"])
+        self.assertEqual(by_id[835]["message"], [mention, face, text])
+        self.assertEqual(by_id[836]["message"], [face, image])
+        self.assertEqual(by_id[837]["plain"], "接下来呢")
+        self.assertEqual(qq.friend_queries, 2, "empty event triggered a friend lookup")
+
+    def test_private_recall_follows_original_ingress_and_drops_unrelated_notice_fields(self):
+        from onebot_fixture import send_json
+        qq = self.platform()
+        received, release = threading.Event(), threading.Event()
+
+        def hold_original(body):
+            if body.get("message_id") == -71 and body.get("message_type") == "private":
+                received.set()
+                release.wait(8)
+
+        with self.capture_qq_ingress(qq, hold_original) as calls:
+            try:
                 qq.private("蓝色方块", -71)
                 self.assertTrue(received.wait(5), self.logs())
                 notice = dict(post_type="notice", notice_type="friend_recall",
@@ -432,7 +477,6 @@ class Bridge(unittest.TestCase):
                 self.assertEqual(calls[1], notice)
             finally:
                 release.set()
-                server.shutdown()
 
     def test_unrelated_probe_cannot_grant_readiness(self):
         # 模拟只有 SSE 连接、HTTP 回执正确却没有收到自身 nonce 的故障。

@@ -47,11 +47,13 @@ class OneBot(ThreadingHTTPServer):
     def private(self, text, mid):
         self.message(text, mid, 404)
 
-    def message(self, text, mid, uid, *, message_type="private", sub_type="friend", **fields):
+    def message(self, text, mid, uid, *, message_type="private", sub_type="friend", segments=None, **fields):
+        if segments is None:
+            segments = [{"type": "text", "data": {"text": text}}]
         event = dict(time=int(time.time()), post_type="message", message_type=message_type,
                      self_id=905, message_id=mid, user_id=uid, sub_type=sub_type, font=0,
                      raw_message=text, sender=dict(user_id=uid, nickname="测试"),
-                     message=[{"type": "text", "data": {"text": text}}], **fields)
+                     message=segments, **fields)
         send_json(self.pending, event)
 
     def reply(self, req):

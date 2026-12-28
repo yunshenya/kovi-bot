@@ -203,6 +203,13 @@ async fn is_qq_friend(bot: &RuntimeBot, user_id: i64) -> bool {
     false
 }
 
+/// Kovi 的 borrow_text 已合并所有 text 段。与 parse_onebot 对齐，只有图片可以没有正文。
+/// 纯图保留空串和原始段，交给大脑处理图片。不要用含链接的 raw_message 补正文。
+fn inbound_plain<'a>(text: Option<&'a str>, message: &kovi::Message) -> Option<&'a str> {
+    let plain = text.unwrap_or_default().trim();
+    (!plain.is_empty() || message.iter().any(|seg| seg.type_ == "image")).then_some(plain)
+}
+
 /// 从 Kovi `Message` 中提取 OneBot v11 段数组、是否显式 `@self` 与首个引用消息 ID。
 fn extract_message_meta(message: &kovi::Message, self_id: i64) -> (Vec<Value>, bool, Option<i32>) {
     let self_str = self_id.to_string();
@@ -333,6 +340,9 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
     {
         return;
     }
+    let Some(plain) = inbound_plain(event.borrow_text(), &event.message) else {
+        return;
+    };
     let _lane = enter_room(event.self_id, true, event.group_id).await;
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过群消息");
@@ -352,12 +362,7 @@ pub(crate) async fn on_group_message(bot: &Arc<RuntimeBot>, event: &kovi::event:
         })
         .unwrap_or_else(|| event.user_id.to_string());
 
-    let plain = event.borrow_text().unwrap_or_default().trim().to_string();
     let (segments, at_self, reply_msg_id) = extract_message_meta(&event.message, event.self_id);
-    if plain.is_empty() && segments.is_empty() {
-        return;
-    }
-
     let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
     let (group_name, member_count) = resolve_group_meta(bot, event.group_id).await;
     let is_owner = is_bot_admin(bot, event.user_id);
@@ -399,6 +404,9 @@ pub(crate) async fn on_private_message(
     {
         return;
     }
+    let Some(plain) = inbound_plain(event.borrow_text(), &event.message) else {
+        return;
+    };
     let _lane = enter_room(event.self_id, false, event.user_id).await;
     let Some(cfg) = resolve_config() else {
         warn!("[jarvis-bridge] 未找到 jarvis.token，跳过私聊消息");
@@ -411,16 +419,11 @@ pub(crate) async fn on_private_message(
         .and_then(usable_member_name)
         .unwrap_or_else(|| event.user_id.to_string());
 
-    let plain = event.borrow_text().unwrap_or_default().trim().to_string();
-    let (segments, at_self, reply_msg_id) = extract_message_meta(&event.message, event.self_id);
-    if plain.is_empty() && segments.is_empty() {
-        return;
-    }
-
     let is_owner = is_bot_admin(bot, event.user_id);
     if !is_owner && !is_qq_friend(bot, event.user_id).await {
         return;
     }
+    let (segments, at_self, reply_msg_id) = extract_message_meta(&event.message, event.self_id);
     let quoted_self = resolve_quoted_self(bot, reply_msg_id, event.self_id).await;
 
     let payload = json!({
@@ -598,6 +601,29 @@ fn classify_outbound_event(ev: &JarvisSseEvent) -> OutboundAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbound_plain_requires_text_or_an_image() {
+        let metadata = kovi::Message::from_value(json!([
+            {"type": "reply", "data": {"id": "17"}},
+            {"type": "at", "data": {"qq": "905"}},
+            {"type": "face", "data": {"id": "14"}},
+            {"type": "json", "data": {"data": "card"}},
+        ]))
+        .unwrap();
+        assert_eq!(inbound_plain(None, &kovi::Message::new()), None);
+        assert_eq!(inbound_plain(None, &metadata), None);
+        assert_eq!(inbound_plain(Some(" \n　"), &metadata), None);
+        assert_eq!(inbound_plain(Some("  哈哈😊 "), &metadata), Some("哈哈😊"));
+
+        let photo = kovi::Message::from_value(json!([
+            {"type": "face", "data": {"id": "14"}},
+            {"type": "image", "data": {"file": "example.jpg"}},
+        ]))
+        .unwrap();
+        assert_eq!(inbound_plain(None, &photo), Some(""));
+        assert_eq!(inbound_plain(Some(" 看这个 "), &photo), Some("看这个"));
+    }
 
     #[test]
     fn resolves_bridge_config_and_cleans_member_names() {
