@@ -154,6 +154,31 @@ finishRecording();
 await new Promise(setImmediate);
 assert.equal(audioRequests,1,'do not attach a recording to a new credential');
 console.log('PASS queued room, completion, stale stream, reconnect and timeout');
+// Render the real dashboard with a status response, without any live connections.
+async function dashboard(fields) {
+  here.fetch = async url => {
+    if (url.includes('/rooms?')) return response(rooms('B'));
+    assert.ok(url.includes('/status?'));
+    return response({
+      llm: {}, metrics: {}, reminders: [], neural_suite: {dpo_records_count: 2},
+      host: {cpu_percent: 0, mem_used_percent: 0, disk_max_used_percent: 0},
+      ...fields,
+    });
+  };
+  await run('refreshAll()');
+  return document.getElementById('jepaBox').innerHTML;
+}
+const abstained = await dashboard({
+  last_naturalness: 0.5,
+  last_naturalness_assessment: {raw: 0.98, without_density_bonus: 0.01, abstained: true},
+});
+assert.match(abstained, /未判定（原分 98\.0%，去除数字及字母加分后 1\.0%）/);
+assert.match(abstained, /观察及纠错记录 2 条/);
+assert.doesNotMatch(abstained, /50%（仅观察）|DPO样本/);
+assert.match(await dashboard({last_naturalness: 0.71}), /71%（仅观察）/);
+assert.match(await dashboard({}), /待发声/);
+console.log('PASS naturalness abstention, observations and missing fields');
+
 const reports=[];
 let answer='0', approve=true;
 Object.assign(here,{

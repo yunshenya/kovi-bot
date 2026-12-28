@@ -2,6 +2,83 @@
 use super::*;
 
 #[tokio::test]
+async fn confirmed_scores_are_observations_until_a_real_correction() {
+    let room = "qq:private:742";
+    let f = Fixture::with_training(Some(all_permissions(room))).await;
+    let s = &f.state;
+    for (i, (bias, raw, shown)) in [
+        (-12., "那只猫叼着一朵花。", "那只猫叼着一朵花。"),
+        (12., "**还剩** `5.4%`。", "还剩 5.4%。"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let baseline = {
+            let mut g = s.inner.lock().await;
+            let critic = &mut g.neural_suite.naturalness;
+            critic.w2.fill(0.);
+            critic.b2 = bias;
+            critic.clone()
+        };
+        f.model.scripted.lock().await.push_back(raw.into());
+        let _ = submit(s, dm(742, &format!("第{i}个问题，结果怎么样？"), true)).await;
+        let snapshot: Value = serde_json::from_slice(
+            &std::fs::read(s.state_dir.join("jarvis-snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        let feedback = &snapshot["outbox"]["rows"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["pending"]["feedback"];
+        assert_eq!(feedback["records"][0]["kind"], "observed");
+        assert_eq!(feedback["kto_samples"], json!([]));
+        assert_eq!(feedback["dpo_pairs"], json!([]));
+        delivery::acknowledge(s, headers(), "qq").await;
+        let status = api_neural_status(State(s.clone()), headers())
+            .await
+            .unwrap()
+            .0;
+        let expected = baseline.assess_text(shown);
+        assert_eq!(status["last_naturalness_assessment"], json!(expected));
+        assert_eq!(status["last_naturalness"], json!(expected.score));
+        {
+            let g = s.inner.lock().await;
+            assert_eq!(g.room_messages[room].back().unwrap().text, shown);
+            let p = &g.neural_suite.pref_buffer;
+            assert_eq!(p.records.len(), i * 2 + 1);
+            assert_eq!(p.records.back().unwrap().reward, 0.);
+            assert_eq!(p.kto_samples.len(), i);
+            assert_eq!(g.exportable_preferences().records.len(), i);
+        }
+        correct(s, room).await;
+        let g = s.inner.lock().await;
+        let labels = g.exportable_preferences();
+        assert_eq!(labels.records.len(), i + 1);
+        assert_eq!(labels.kto_samples.len(), i + 1);
+        assert!(
+            labels
+                .kto_samples
+                .iter()
+                .all(|row| !row.label && row.source == "owner_corrected")
+        );
+        assert_eq!(labels.records.back().unwrap().response, shown);
+        assert_eq!(
+            g.neural_suite.naturalness, baseline,
+            "纠错不能直接改动在役权重"
+        );
+    }
+    let report = s.consolidate(now_epoch_ms(), false).await.unwrap();
+    let module = report
+        .modules
+        .iter()
+        .find(|m| m.module == "neural_naturalness_critic")
+        .unwrap();
+    assert_eq!(module.samples_used, 2, "只训练已纠正的两条记录");
+    assert!(!module.promoted);
+}
+
+#[tokio::test]
 async fn retraining_writes_only_a_verified_social_candidate() {
     let f = Fixture::new().await;
     let path = f.state.state_dir.join("jepa-weights.json");

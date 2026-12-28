@@ -238,6 +238,12 @@ jobs:
             cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::expression::guarded_retry_keeps_vision_and_replaces_the_entire_batch -- --exact
           ./scripts/ci-assert-tests-ran.sh continuous::neural_expression::tests::image_status_is_not_an_identity_claim_and_cannot_mask_one \
             cargo test -p yunxi-runtime --lib --locked continuous::neural_expression::tests::image_status_is_not_an_identity_claim_and_cannot_mask_one -- --exact
+          ./scripts/ci-assert-tests-ran.sh jarvis::server::turn_tests::learning::confirmed_scores_are_observations_until_a_real_correction \
+            cargo test -p yunxi-agent --bin yunxi-agent --locked jarvis::server::turn_tests::learning::confirmed_scores_are_observations_until_a_real_correction -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::neural_expression::tests::number_density_cannot_decide_naturalness_or_change_the_reply \
+            cargo test -p yunxi-runtime --lib --locked continuous::neural_expression::tests::number_density_cannot_decide_naturalness_or_change_the_reply -- --exact
+          ./scripts/ci-assert-tests-ran.sh continuous::neural_expression::tests::old_automatic_labels_stay_out_of_training_and_export_after_upgrade \
+            cargo test -p yunxi-runtime --lib --locked continuous::neural_expression::tests::old_automatic_labels_stay_out_of_training_and_export_after_upgrade -- --exact
 
       - name: Run memory citation self-test (fixture)
         env:

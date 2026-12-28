@@ -1044,47 +1044,13 @@ impl JarvisAppState {
         // 只接纳通过整批复查的实际发言。被拦截的候选和本地兜底都不是用户反馈。
         let mut feedback = PreferenceDistillBuffer::default();
         if let Some(gate) = gate {
-            if let Some(rejected) = gate.rejected_raw {
-                feedback.record_dpo_pair(
-                    latest_text.to_string(),
-                    gate.output.clone(),
-                    rejected.clone(),
-                    gate.final_score,
-                    gate.raw_score,
-                    "neural_expression_gate",
-                    now_ms,
-                );
-                feedback.record(
-                    latest_text.to_string(),
-                    rejected,
-                    gate.raw_score,
-                    -0.45,
-                    None,
-                    now_ms,
-                );
-            }
+            // 仅保留已确认回复的纠错锚点。自动评分与格式清理都不生成正负偏好。
             feedback.record(
                 latest_text.to_string(),
-                gate.output.clone(),
-                gate.final_score,
-                if gate.final_score >= 0.60 {
-                    0.35
-                } else {
-                    -0.25
-                },
-                None,
-                now_ms,
-            );
-            feedback.record_kto(
-                latest_text.to_string(),
                 gate.output,
-                gate.final_score >= 0.62,
-                1.0,
-                if gate.was_denoised {
-                    "neural_gate_denoised"
-                } else {
-                    "neural_gate_direct"
-                },
+                gate.final_score,
+                0.0,
+                None,
                 now_ms,
             );
         }

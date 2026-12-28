@@ -4,6 +4,15 @@ use super::*;
 
 async fn run(original: &str, retry: &str) -> Fixture {
     let f = vision::fixture().await;
+    f.state
+        .inner
+        .lock()
+        .await
+        .agent
+        .cfg
+        .distillation_consent
+        .allowed_content_spaces
+        .insert(SpaceId("qq:private:711".into()));
     f.model
         .scripted
         .lock()
@@ -60,6 +69,11 @@ async fn guarded_retry_keeps_vision_and_replaces_the_entire_batch() {
     )
     .await;
     check_delivery(&f, &["他手里拿着竹板。", "旁边还有一面小鼓。"]).await;
+    let g = f.state.inner.lock().await;
+    let rows = &g.neural_suite.pref_buffer.records;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].response, "他手里拿着竹板。");
+    assert_eq!(rows[0].kind, "observed");
 }
 
 #[tokio::test]
@@ -84,6 +98,9 @@ async fn invalid_retry_has_one_image_specific_fallback_and_no_stale_tail() {
     )
     .await;
     check_delivery(&f, &["这张图里的细节我还没看清，能发一张局部放大图吗？"]).await;
+    let g = f.state.inner.lock().await;
+    assert!(g.neural_suite.pref_buffer.records.is_empty());
+    assert!(g.inbox.feedback["qq:private:711"].preference.is_none());
 }
 
 #[tokio::test]

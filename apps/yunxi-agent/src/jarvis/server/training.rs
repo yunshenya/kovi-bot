@@ -207,11 +207,16 @@ impl JarvisInner {
         else {
             return;
         };
-        if consent.allows_online(space) {
-            let feat = yunxi_runtime::continuous::extract_expression_features(&row.response);
-            self.neural_suite.naturalness.train_step(&feat, 0.0, 0.12);
-        }
+        // 明确纠错可用于获准的候选训练。当前权重仍须独立验收才能替换。
         let mut pending = PreferenceDistillBuffer::default();
+        pending.record_kto(
+            row.prompt.clone(),
+            row.response.clone(),
+            false,
+            1.0,
+            "owner_corrected",
+            now_ms,
+        );
         pending.record(
             row.prompt.clone(),
             row.response.clone(),

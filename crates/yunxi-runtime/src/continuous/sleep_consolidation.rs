@@ -1303,9 +1303,9 @@ impl NeuralBrainSuite {
                         .is_some_and(|id| c.allows_text_training(id))
                 })
             })
-            .map(|r| {
-                let y = if r.kind == "sft_positive" { 1.0 } else { 0.0 };
-                (extract_expression_features(&r.response), y)
+            .filter_map(|r| {
+                r.training_target()
+                    .map(|target| (extract_expression_features(&r.response), target))
             })
             .collect();
         if pref_pairs.len() >= 2 {

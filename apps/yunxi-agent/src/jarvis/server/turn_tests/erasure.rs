@@ -44,6 +44,7 @@ async fn room_erasure_covers_snapshots_samples_history_media_and_peers() {
     let other_pic = f.state.media_store.save_jpeg("chat", 5, b"bb").unwrap();
     assert_ne!(pic, other_pic);
     let _ = send(&f.state, dm(930, secret, true)).await;
+    correct(&f.state, room).await;
     let _ = send(&f.state, dm(931, "独立保留", false)).await;
     {
         let mut g = f.state.inner.lock().await;

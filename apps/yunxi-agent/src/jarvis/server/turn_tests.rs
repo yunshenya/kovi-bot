@@ -586,6 +586,9 @@ async fn live_grants_are_separate_and_corrections_are_room_local() {
     );
     let pref = &g.neural_suite.pref_buffer;
     assert_eq!(pref.kto_samples.len(), 1);
+    assert!(!pref.kto_samples[0].label);
+    assert_eq!(pref.kto_samples[0].source, "owner_corrected");
+    assert_eq!(pref.records[0].kind, "observed");
     assert_eq!(pref.records.len(), 2);
     assert!(
         pref.records
@@ -625,6 +628,15 @@ async fn unknown_and_revoked_samples_survive_without_replay_or_export() {
     let original_count = {
         let mut g = f.state.inner.lock().await;
         let mut pairs = PreferenceDistillBuffer::default();
+        // 与真实纠错一起达到候选巩固需要的两条监督记录。普通观察和旧样本都不计数。
+        pairs.record(
+            "approved-prompt".into(),
+            "错字".into(),
+            0.0,
+            -0.9,
+            Some("修正错字".into()),
+            now,
+        );
         pairs.record_dpo_pair(
             "approved-prompt".into(),
             "yes".into(),
@@ -711,7 +723,7 @@ async fn unknown_and_revoked_samples_survive_without_replay_or_export() {
     let g = restored.inner.lock().await;
     assert!(report.modules.iter().all(|m| m.samples_used == 0));
     assert_eq!(g.neural_suite.pref_buffer.total_logged, original_count);
-    assert_eq!(g.neural_suite.pref_buffer.records.len(), 3);
+    assert_eq!(g.neural_suite.pref_buffer.records.len(), 4);
     assert_eq!(g.neural_suite.tool_router.distill_buffer.len(), 2);
     std::fs::write(path, br#"{"allow_typo":true}"#).unwrap();
     assert!(JarvisAppState::initialize(&config(&f.state.state_dir)).is_err());

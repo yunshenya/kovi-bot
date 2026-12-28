@@ -139,7 +139,9 @@ async fn delivery_survives_disconnect_and_unknown_is_never_resent() {
     assert_eq!(g.room_messages[rid].len(), 1);
     assert_eq!(g.room_messages[rid][0].id, action.id);
     assert_eq!(g.neural_suite.pref_buffer.records.len(), 1);
-    assert_eq!(g.neural_suite.pref_buffer.kto_samples.len(), 1);
+    assert_eq!(g.neural_suite.pref_buffer.records[0].kind, "observed");
+    assert_eq!(g.neural_suite.pref_buffer.records[0].reward, 0.0);
+    assert!(g.neural_suite.pref_buffer.kto_samples.is_empty());
     assert_eq!(g.agent.distillation.latest_by_space.len(), 1);
     drop(g);
     let state = JarvisAppState::initialize(&config(&f.state.state_dir)).unwrap();
@@ -147,7 +149,9 @@ async fn delivery_survives_disconnect_and_unknown_is_never_resent() {
     assert_eq!(items(&state).await[0]["platform_message_id"], 901);
     let g = state.inner.lock().await;
     assert_eq!(g.neural_suite.pref_buffer.records.len(), 1);
-    assert_eq!(g.neural_suite.pref_buffer.kto_samples.len(), 1);
+    assert_eq!(g.neural_suite.pref_buffer.records[0].kind, "observed");
+    assert_eq!(g.neural_suite.pref_buffer.records[0].reward, 0.0);
+    assert!(g.neural_suite.pref_buffer.kto_samples.is_empty());
 }
 
 #[tokio::test]

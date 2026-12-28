@@ -255,7 +255,7 @@ pub struct JarvisInner {
     pub last_route_prediction: Option<ToolRoutePrediction>,
     pub last_open_route: Option<OpenToolRoutePrediction>,
     pub last_prosody: Option<yunxi_runtime::continuous::ProsodyControl>,
-    pub last_naturalness: Option<f64>,
+    last_naturalness: Option<yunxi_runtime::continuous::neural_expression::NaturalnessAssessment>,
     pub last_turn_eou: Option<yunxi_runtime::continuous::TurnCompletionPrediction>,
     pub last_initiative_eval: Option<InitiativeEvaluation>,
     pub last_memory_modulation: Option<MemoryPolicyModulation>,
@@ -2839,6 +2839,24 @@ fn verify_auth(
     }
 }
 
+impl JarvisInner {
+    // 状态页与神经网络接口共用观察读数。仅传数值与判定，不传原文。
+    fn append_neural_observations(&self, status: &mut Value) {
+        status["last_hopfield_recall"] = json!(self.last_hopfield_recall);
+        status["last_set_attention"] = json!(self.last_set_attention);
+        status["last_route_prediction"] = json!(self.last_route_prediction);
+        status["last_open_route"] = json!(self.last_open_route);
+        status["last_prosody"] = json!(self.last_prosody);
+        status["last_naturalness"] = json!(self.last_naturalness.map(|n| n.score));
+        status["last_naturalness_assessment"] = json!(self.last_naturalness);
+        status["last_turn_eou"] = json!(self.last_turn_eou);
+        status["last_initiative_eval"] = json!(self.last_initiative_eval);
+        status["last_memory_modulation"] = json!(self.last_memory_modulation);
+        status["last_cerebellar_timing"] = json!(self.last_cerebellar_timing);
+        status["last_tom_belief"] = json!(self.last_tom_belief);
+    }
+}
+
 async fn api_status(
     State(state): State<JarvisAppState>,
     headers: HeaderMap,
@@ -2905,17 +2923,6 @@ async fn api_status(
         "camera": guard.cameras.get(q.room_id.as_deref().unwrap_or(CONSOLE_SPACE_ID)).cloned().unwrap_or_default(),
         "persona": guard.persona,
         "neural_suite": guard.neural_suite.status(),
-        "last_hopfield_recall": guard.last_hopfield_recall,
-        "last_set_attention": guard.last_set_attention,
-        "last_route_prediction": guard.last_route_prediction,
-        "last_open_route": guard.last_open_route,
-        "last_prosody": guard.last_prosody,
-        "last_naturalness": guard.last_naturalness,
-        "last_turn_eou": guard.last_turn_eou,
-        "last_initiative_eval": guard.last_initiative_eval,
-        "last_memory_modulation": guard.last_memory_modulation,
-        "last_cerebellar_timing": guard.last_cerebellar_timing,
-        "last_tom_belief": guard.last_tom_belief,
         "last_global_workspace": workspace.map(|(active,_)|active),
         "workspace_comparison": workspace.map(|(_,advice)|advice),
         "total_neural_networks":inventory.len(),
@@ -2926,6 +2933,7 @@ async fn api_status(
         "approvals":guard.approvals.tickets.iter().map(storage::describe).collect::<Vec<_>>(),
         "history":guard.room_messages.get(q.room_id.as_deref().unwrap_or(CONSOLE_SPACE_ID)).into_iter().flatten().collect::<Vec<_>>(),
     });
+    guard.append_neural_observations(&mut status);
     status["revision"] = json!(state.revision.as_str());
     status["delivery_protocol"] = json!(yunxi_contracts::delivery::DELIVERY_PROTOCOL);
     Ok(Json(status))
@@ -4487,7 +4495,7 @@ async fn api_neural_status(
         .iter()
         .map(|(name, row)| (name, row.params))
         .collect::<BTreeMap<_, _>>();
-    Ok(Json(json!({
+    let mut status = json!({
         "total_neural_networks":inventory.len(),
         "total_neural_params":params.values().sum::<usize>(),
         "networks":params,
@@ -4501,19 +4509,10 @@ async fn api_neural_status(
         "workspace_online_labels":guard.neural_suite.global_workspace.online_samples.len(),
         "model_http":state.usage.summary(),
         "suite": suite,
-        "last_hopfield_recall": guard.last_hopfield_recall,
-        "last_set_attention": guard.last_set_attention,
-        "last_route_prediction": guard.last_route_prediction,
-        "last_open_route": guard.last_open_route,
-        "last_prosody": guard.last_prosody,
-        "last_naturalness": guard.last_naturalness,
-        "last_turn_eou": guard.last_turn_eou,
-        "last_initiative_eval": guard.last_initiative_eval,
-        "last_memory_modulation": guard.last_memory_modulation,
-        "last_cerebellar_timing": guard.last_cerebellar_timing,
-        "last_tom_belief": guard.last_tom_belief,
         "last_global_workspace": guard.last_global_workspace,
-    })))
+    });
+    guard.append_neural_observations(&mut status);
+    Ok(Json(status))
 }
 
 async fn api_life_status(
@@ -5722,6 +5721,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(corr["habit_invalidations"], 1);
+        assert_eq!(corr["matched"], false);
 
         let jepa_rep: IntactJepaReport = client
             .post(format!("{base}/api/jarvis/jepa/train"))
@@ -6102,7 +6102,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dpo_res["ok"], true);
-        assert!(dpo_res["total_records"].as_u64().unwrap() >= 1);
+        // 普通回答和未指定目标的“群里少插嘴”都不是已标注样本。
+        assert_eq!(dpo_res["total_records"], 0);
+        assert_eq!(dpo_res["records"], json!([]));
+        assert_eq!(dpo_res["dpo_pairs"], json!([]));
+
+        // 指向最近一条真实回复的纠错只导出这条负例，不补造正例或配对。
+        // 工具回执含动态编号，有时会触发表达兜底，不能拿它作固定的纠错对象。
+        let target: Value = client
+            .post(format!("{base}/api/jarvis/chat"))
+            .bearer_auth(token)
+            .json(&json!({ "text": "下午好呀" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(target["reply"].as_str().is_some_and(|s| !s.is_empty()));
+        let matched: Value = client
+            .post(format!("{base}/api/jarvis/correction"))
+            .bearer_auth(token)
+            .json(&json!({
+                "reply_id": target["reply_id"].as_str().unwrap(),
+                "reason": "这句问候太生硬了"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(matched["matched"], true);
+        let labeled: Value = client
+            .get(format!("{base}/api/jarvis/neural/export-dpo"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(labeled["total_records"], 1);
+        assert_eq!(labeled["records"][0]["kind"], "owner_corrected");
+        assert_eq!(labeled["records"][0]["response"], target["reply"]);
+        assert_eq!(labeled["dpo_pairs"], json!([]));
 
         // WP-O 双塔开放工具路由（可路由到动态注册的物理动作 dim_ambient_lights）+ 动态人设热更新
         let open_rt: Value = client
@@ -6180,6 +6224,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kto_resp.status(), StatusCode::OK);
+        let kto: Value = serde_json::from_str(&kto_resp.text().await.unwrap()).unwrap();
+        assert_eq!(kto["label"], false);
+        assert_eq!(kto["source"], "owner_corrected");
+        assert_eq!(kto["completion"], target["reply"]);
         let prop_resp = client
             .get(format!("{base}/api/jarvis/neural/export-propensity.jsonl"))
             .bearer_auth(token)

@@ -6,13 +6,12 @@
 //!   1. `NeuralProsodyNet`（227 参数）：直接从大脑真实物理态（精力、多巴胺效价/唤醒度/好奇心、群聊流速、亲密度）
 //!      输出采样物理参数 `(max_tokens, temperature, speak_willingness)`；
 //!   2. `NeuralNaturalnessCritic`（385 参数）：不靠硬编码“禁止说收到主人”词表，而是从纯文本结构与信息分布
-//!      （长度、编号/列表结构密度、换行密度、冒号密度、字符熵、子句节奏）评估“活人自然度”，并从主人反馈在线演化；
-//!   3. `PreferenceDistillBuffer`：把真实交互、自然度评分与主人纠正自动沉淀为标准 SFT / DPO 微调样本流，
-//!      让表达性格最终能够直接长进本地/开源模型权重里，彻底告别提示词工程。
+//!      （长度、列表、换行、标点和字符熵）评估表达形式。对数字密度敏感时弃判。
+//!   3. `PreferenceDistillBuffer` 区分观察记录和明确纠错，自动评分不能自行生成偏好标签。
 
 use super::habit::DistillationConsent;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use yunxi_contracts::identity::SpaceId;
 
 pub const PROSODY_IN_DIM: usize = 10;
@@ -22,6 +21,18 @@ pub const PROSODY_PARAM_COUNT: usize = (PROSODY_HIDDEN * PROSODY_IN_DIM + PROSOD
     + (PROSODY_OUT_DIM * PROSODY_HIDDEN + PROSODY_OUT_DIM); // 176 + 85 = 261
 
 pub const NATURALNESS_IN_DIM: usize = 17;
+const SPECIFICITY: usize = 14;
+
+/// `raw` 保留网络读数。`score` 是敏感性复查后的观察值，弃判时对下游传中性值。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct NaturalnessAssessment {
+    pub raw: f64,
+    /// 同一句在第 15 维去掉数字与 ASCII 奖励后的对照分，保留原长度项。
+    pub without_density_bonus: f64,
+    pub score: f64,
+    pub abstained: bool,
+}
+
 pub const NATURALNESS_HIDDEN: usize = 24;
 pub const NATURALNESS_PARAM_COUNT: usize =
     (NATURALNESS_HIDDEN * NATURALNESS_IN_DIM + NATURALNESS_HIDDEN) + (NATURALNESS_HIDDEN + 1); // 432 + 25 = 457
@@ -766,79 +777,64 @@ impl NeuralNaturalnessCritic {
         }
     }
 
-    pub fn score_text(&self, text: &str) -> f64 {
-        let x = extract_expression_features(text);
-        self.forward_cache(&x).2
+    /// 固定其余 16 维，检查具体性输入在归一化范围内变化时，判断是否仍然一致。
+    /// 这一维把数字和拉丁字母当作信息量。只取各次预测共同支持的置信度；
+    /// 采样跨过中点就弃判。保留原权重与原分，绝不把观察值当监督标签。
+    pub fn assess_text(&self, text: &str) -> NaturalnessAssessment {
+        let mut x = extract_expression_features(text);
+        let raw = self.forward_cache(&x).2;
+        x[SPECIFICITY] = length_contribution(text.trim().chars().count());
+        let without_density_bonus = self.forward_cache(&x).2;
+        let (mut low, mut high) = (
+            raw.min(without_density_bonus),
+            raw.max(without_density_bonus),
+        );
+        for density in [0., 0.25, 0.5, 0.75, 1.] {
+            x[SPECIFICITY] = density;
+            let score = self.forward_cache(&x).2;
+            low = low.min(score);
+            high = high.max(score);
+        }
+        let abstained = low <= 0.5 && high >= 0.5;
+        NaturalnessAssessment {
+            raw,
+            without_density_bonus,
+            score: 0.5_f64.clamp(low, high),
+            abstained,
+        }
     }
 
-    /// 零提示词神经表达后门控：
-    /// 1. 优先用 `#17 NeuralSafetyOocNet`（TokenMicroTransformer + 256 维原型）剥离戏精/二次元括号动作旁白
-    ///    （如“（歪头看你一眼）啊”）以及商业模型泄露的内部控制标签（`<｜｜DSML｜｜ calls>`）；
-    /// 2. 若自然度评判网判定商业模型吐出了 Markdown/分点报告模板，本地剥离脚手架并产出 DPO 成对样本。
-    pub fn gate_and_denoise(&self, raw: &str) -> ExpressionGateResult {
-        let stripped_ctrl = strip_llm_control_tokens(raw);
-        let (stage_cleaned, had_stage_dir) = strip_roleplay_stage_directions(&stripped_ctrl);
-        let raw_trimmed = stage_cleaned.trim().to_string();
-        let ctrl_or_stage_stripped = had_stage_dir || stripped_ctrl.trim() != raw.trim();
+    pub fn score_text(&self, text: &str) -> f64 {
+        self.assess_text(text).score
+    }
 
-        if raw_trimmed.is_empty() || (had_stage_dir && is_hollow_after_stage_strip(&raw_trimmed)) {
-            return ExpressionGateResult {
-                output: String::new(),
-                final_score: 0.0,
-                raw_score: 0.0,
-                was_denoised: true,
-                rejected_raw: Some(raw.trim().to_string()),
-            };
-        }
-        let raw_score = self.score_text(&raw_trimmed);
-        if raw_score >= 0.72 {
-            return ExpressionGateResult {
-                output: raw_trimmed,
-                final_score: raw_score,
-                raw_score: if ctrl_or_stage_stripped {
-                    0.15
-                } else {
-                    raw_score
-                },
-                was_denoised: ctrl_or_stage_stripped,
-                rejected_raw: ctrl_or_stage_stripped.then(|| raw.trim().to_string()),
-            };
-        }
-        let cleaned = strip_markdown_scaffolding(&raw_trimmed);
-        if cleaned.is_empty() || cleaned == raw_trimmed {
-            return ExpressionGateResult {
-                output: raw_trimmed,
-                final_score: raw_score,
-                raw_score: if ctrl_or_stage_stripped {
-                    0.15
-                } else {
-                    raw_score
-                },
-                was_denoised: ctrl_or_stage_stripped,
-                rejected_raw: ctrl_or_stage_stripped.then(|| raw.trim().to_string()),
-            };
-        }
-        let cleaned_score = self.score_text(&cleaned);
-        if cleaned_score > raw_score + 0.08 || ctrl_or_stage_stripped {
-            ExpressionGateResult {
-                output: cleaned,
-                final_score: cleaned_score,
-                raw_score: if ctrl_or_stage_stripped {
-                    0.15
-                } else {
-                    raw_score
-                },
-                was_denoised: true,
-                rejected_raw: Some(raw.trim().to_string()),
-            }
+    /// 控制标记、动作旁白和格式脚手架有各自的结构判据。自动评分只作观察，
+    /// 不能单独拒收一条消息，也不能因为数字多而跳过清理。
+    pub fn gate_and_denoise(&self, raw: &str) -> ExpressionGateResult {
+        let raw = raw.trim();
+        let stripped = strip_llm_control_tokens(raw);
+        let (text, had_stage) = strip_roleplay_stage_directions(&stripped);
+        let text = text.trim();
+        let output = if text.is_empty() || (had_stage && is_hollow_after_stage_strip(text)) {
+            String::new()
         } else {
-            ExpressionGateResult {
-                output: raw_trimmed,
-                final_score: raw_score,
-                raw_score,
-                was_denoised: false,
-                rejected_raw: None,
-            }
+            clean_markdown_lines(text)
+        };
+        let changed = output != raw;
+        let raw_score = self.score_text(raw);
+        let final_score = if output.is_empty() {
+            0.0
+        } else if changed {
+            self.score_text(&output)
+        } else {
+            raw_score
+        };
+        ExpressionGateResult {
+            output,
+            final_score,
+            raw_score,
+            was_denoised: changed,
+            rejected_raw: changed.then(|| raw.to_owned()),
         }
     }
 
@@ -889,10 +885,21 @@ impl NeuralNaturalnessCritic {
     }
 }
 
-/// 提取 14 维纯排版与统计自然度特征（零违禁词表）。
+fn length_contribution(n: usize) -> f64 {
+    (n.saturating_sub(8) as f64 * 0.12 / 14.0).min(1.0)
+}
+
+/// 提取 17 维排版与统计特征，索引 `SPECIFICITY` 与在役网络的列序一致。
 pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
     let trimmed = text.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
+    // 只归一化特征输入。保留原文（含编号、路名、金额）在输出和观察记录中的写法。
+    let chars: Vec<char> = trimmed
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            _ => c,
+        })
+        .collect();
     let n = chars.len();
     if n == 0 {
         return [0.0; NATURALNESS_IN_DIM];
@@ -908,9 +915,7 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
                 || t.starts_with("* ")
                 || t.starts_with("• ")
                 || t.starts_with('#')
-                || (t.len() >= 2
-                    && t.chars().next().is_some_and(|c| c.is_ascii_digit())
-                    && matches!(t.chars().nth(1), Some('.' | ')' | '、')))
+                || list_item_body(t).is_some()
         })
         .count();
     let markdown_markers = trimmed.matches("**").count()
@@ -923,7 +928,7 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
     let questions = chars.iter().filter(|&&c| c == '?' || c == '？').count();
     let commas = chars.iter().filter(|&&c| c == ',' || c == '，').count();
 
-    let mut freq: HashMap<char, usize> = HashMap::new();
+    let mut freq: BTreeMap<char, usize> = BTreeMap::new();
     for &c in &chars {
         *freq.entry(c).or_insert(0) += 1;
     }
@@ -946,11 +951,9 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
         .iter()
         .filter(|&&c| c.is_ascii_alphabetic() || c == '%' || c == '/')
         .count();
-    let specificity_density = ((digit_chars as f64 * 1.4
-        + ascii_ident_chars as f64 * 0.4
-        + (n.saturating_sub(8) as f64) * 0.12)
-        / 14.0)
-        .clamp(0.0, 1.0);
+    let specificity_density = ((digit_chars as f64 * 1.4 + ascii_ident_chars as f64 * 0.4) / 14.0
+        + length_contribution(n))
+    .clamp(0.0, 1.0);
     let dangling_pointer = if trimmed.ends_with('👇')
         || trimmed.ends_with('↓')
         || trimmed.ends_with(':')
@@ -962,7 +965,7 @@ pub fn extract_expression_features(text: &str) -> [f64; NATURALNESS_IN_DIM] {
     } else {
         0.0
     };
-    let empty_shell_signal = if dangling_pointer > 0.5 && digit_chars == 0 && n <= 36 {
+    let empty_shell_signal = if dangling_pointer > 0.5 && n <= 36 {
         1.0
     } else {
         0.0
@@ -1364,47 +1367,84 @@ pub fn is_hollow_after_stage_strip(text: &str) -> bool {
 pub fn strip_markdown_scaffolding(raw: &str) -> String {
     let no_ctrl = strip_llm_control_tokens(raw);
     let (no_stage, _) = strip_roleplay_stage_directions(&no_ctrl);
-    let mut parts: Vec<String> = Vec::new();
-    for line in no_stage.lines() {
-        let mut s = line.trim().to_string();
-        if s.is_empty() || s.starts_with("```") {
+    clean_markdown_lines(&no_stage)
+}
+
+fn list_item_body(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit() || ('０'..='９').contains(&c));
+    if rest.len() == line.len() {
+        return None;
+    }
+    rest.strip_prefix(". ")
+        .or_else(|| rest.strip_prefix(") "))
+        .or_else(|| rest.strip_prefix('、'))
+}
+
+// 只剥离明确的结构；金额、小数、话题标签、运算符及代码正文必须原样保留。
+fn clean_markdown_lines(text: &str) -> String {
+    let mut parts = Vec::new();
+    let mut changed = false;
+    let mut fenced = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            changed = true;
             continue;
         }
-        while s.starts_with('#') {
-            s = s.trim_start_matches('#').trim_start().to_string();
+        if fenced {
+            parts.push(line.to_owned());
+            continue;
         }
-        for prefix in ["- ", "* ", "• "] {
-            if let Some(rest) = s.strip_prefix(prefix) {
-                s = rest.trim_start().to_string();
+        let heading = trimmed.trim_start_matches('#');
+        let body = if heading.len() < trimmed.len() && heading.starts_with(' ') {
+            heading.trim_start()
+        } else {
+            trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+                .or_else(|| list_item_body(trimmed))
+                .unwrap_or(trimmed)
+                .trim_start()
+        };
+        let mut plain = String::new();
+        let mut rest = body;
+        while !rest.is_empty() {
+            if let Some((marker, marked, tail)) = ["`", "**", "__"].into_iter().find_map(|marker| {
+                let (inner, tail) = rest.strip_prefix(marker)?.split_once(marker)?;
+                (!inner.is_empty() && inner.trim() == inner).then_some((marker, inner, tail))
+            }) {
+                // 保留 __init__ 一类标识符，以及 x**y**2 这种连续乘方。
+                let identifier = marker == "__"
+                    && marked
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let power = marker == "**"
+                    && plain.ends_with(|c: char| c.is_ascii_alphanumeric())
+                    && tail.starts_with(|c: char| c.is_ascii_alphanumeric());
+                if identifier || power {
+                    plain.push_str(&rest[..rest.len() - tail.len()]);
+                } else {
+                    plain.push_str(marked);
+                }
+                rest = tail;
+            } else {
+                let c = rest.chars().next().unwrap();
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
             }
         }
-        // 剥离行首 `1. ` / `2) ` / `1、` 编号
-        let bytes = s.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_digit() {
-            let mut idx = 1;
-            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                idx += 1;
-            }
-            if let Some(rest) = s.get(idx..)
-                && let Some(after) = rest
-                    .strip_prefix(". ")
-                    .or_else(|| rest.strip_prefix(") "))
-                    .or_else(|| rest.strip_prefix('、'))
-            {
-                s = after.trim_start().to_string();
-            }
-        }
-        s = s
-            .replace("**", "")
-            .replace("__", "")
-            .replace('`', "")
-            .trim()
-            .to_string();
-        if !s.is_empty() {
-            parts.push(s);
+        changed |= plain != trimmed;
+        if !plain.is_empty() {
+            parts.push(plain);
         }
     }
-    parts.join("，")
+    if changed {
+        parts.join("\n")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// 标准 DPO 成对偏好三元组（直接兼容 TRL / Unsloth / LLaMA-Factory LoRA 微调）。
@@ -1435,9 +1475,47 @@ pub struct PreferenceTraceRecord {
     pub response: String,
     pub naturalness_score: f64,
     pub reward: f64,
-    /// `"sft_positive"` | `"dpo_rejected"` | `"owner_corrected"`
+    /// 实时记录为 "observed" 或 "owner_corrected"。旧正负标签只供离线实验。
     pub kind: String,
     pub correction_note: Option<String>,
+}
+
+impl PreferenceTraceRecord {
+    // 旧版曾把身份头的单次拒绝写作“主人纠正”，不能把它当成真实反馈。
+    fn explicit_correction(&self) -> bool {
+        self.kind == "owner_corrected"
+            && self
+                .correction_note
+                .as_deref()
+                .is_some_and(|note| note != "out_of_character_self_disclosure")
+    }
+
+    pub(super) fn training_target(&self) -> Option<f64> {
+        if self.explicit_correction() {
+            Some(0.0)
+        } else if self.live_space.is_none() {
+            // 独立的合成实验有显式正负标签，线上巩固还会要求逐行许可和归属。
+            match self.kind.as_str() {
+                "sft_positive" => Some(1.0),
+                "dpo_rejected" => Some(0.0),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+fn automatic_gate(source: &str) -> bool {
+    matches!(
+        source,
+        "neural_gate_direct"
+            | "neural_gate_denoised"
+            | "neural_expression_gate"
+            | "ooc_self_disclosure_blocked"
+            | "ooc_self_disclosure_guard"
+            | "stage_direction_neural_guard"
+    )
 }
 
 /// 标准 KTO 非成对偏好记录（Ethayarajh et al., ICML 2024, arXiv:2402.01306）：
@@ -1483,16 +1561,30 @@ impl PreferenceDistillBuffer {
             return;
         }
         for mut row in pending.records {
+            // 还包括升级前已经提交、升级后才收到平台确认的发件箱。
+            if !row.explicit_correction() {
+                row.kind = "observed".into();
+                row.reward = 0.0;
+                row.correction_note = None;
+            }
             row.live_space = Some(space.clone());
             row.id = self.next_id("pref", row.at_ms);
             push_bounded(&mut self.records, row);
         }
-        for mut row in pending.dpo_pairs {
+        for mut row in pending
+            .dpo_pairs
+            .into_iter()
+            .filter(|p| !automatic_gate(&p.source))
+        {
             row.live_space = Some(space.clone());
             row.id = self.next_id("dpo", row.at_ms);
             push_bounded(&mut self.dpo_pairs, row);
         }
-        for mut row in pending.kto_samples {
+        for mut row in pending
+            .kto_samples
+            .into_iter()
+            .filter(|s| !automatic_gate(&s.source))
+        {
             row.live_space = Some(space.clone());
             row.id = self.next_id("kto", row.at_ms);
             push_bounded(&mut self.kto_samples, row);
@@ -1506,17 +1598,29 @@ impl PreferenceDistillBuffer {
                 .is_some_and(|s| consent.allows_content(s) && consent.allows_export(s))
         };
         let mut out = Self::default();
-        for row in self.records.iter().filter(|r| allowed(&r.live_space)) {
+        for row in self
+            .records
+            .iter()
+            .filter(|r| allowed(&r.live_space) && r.explicit_correction())
+        {
             let mut row = row.clone();
             row.live_space = None;
             out.records.push_back(row);
         }
-        for row in self.dpo_pairs.iter().filter(|r| allowed(&r.live_space)) {
+        for row in self
+            .dpo_pairs
+            .iter()
+            .filter(|r| allowed(&r.live_space) && !automatic_gate(&r.source))
+        {
             let mut row = row.clone();
             row.live_space = None;
             out.dpo_pairs.push_back(row);
         }
-        for row in self.kto_samples.iter().filter(|r| allowed(&r.live_space)) {
+        for row in self
+            .kto_samples
+            .iter()
+            .filter(|r| allowed(&r.live_space) && !automatic_gate(&r.source))
+        {
             let mut row = row.clone();
             row.live_space = None;
             out.kto_samples.push_back(row);
@@ -1540,7 +1644,9 @@ impl PreferenceDistillBuffer {
     ) {
         let kind = if correction_note.is_some() {
             "owner_corrected"
-        } else if naturalness_score >= 0.60 && reward >= 0.0 {
+        } else if reward == 0.0 {
+            "observed"
+        } else if reward > 0.0 {
             "sft_positive"
         } else {
             "dpo_rejected"
@@ -1619,7 +1725,11 @@ impl PreferenceDistillBuffer {
     /// 导出标准 TRL `KTOTrainer` 兼容 JSONL（`{"prompt":..., "completion":..., "label": true/false}`）。
     pub fn export_kto_jsonl(&self) -> String {
         let mut lines = Vec::new();
-        for s in &self.kto_samples {
+        for s in self
+            .kto_samples
+            .iter()
+            .filter(|s| !automatic_gate(&s.source))
+        {
             if let Ok(line) = serde_json::to_string(&serde_json::json!({
                 "prompt": s.prompt,
                 "completion": s.completion,
@@ -1631,7 +1741,7 @@ impl PreferenceDistillBuffer {
             }
         }
         // 同时将成对 DPO 样本展开为正负 KTO 样本，提高小样本利用率
-        for p in &self.dpo_pairs {
+        for p in self.dpo_pairs.iter().filter(|p| !automatic_gate(&p.source)) {
             if let Ok(l1) = serde_json::to_string(&serde_json::json!({
                 "prompt": p.prompt,
                 "completion": p.chosen,
@@ -1771,6 +1881,140 @@ mod tests {
         m.w1[9] -= h;
         let num = (p.loss_and_grads(&cx, 1.0).0 - m.loss_and_grads(&cx, 1.0).0) / (2.0 * h);
         assert!((cgw1[9] - num).abs() < 1e-5);
+    }
+
+    #[test]
+    fn old_automatic_labels_stay_out_of_training_and_export_after_upgrade() {
+        let room = SpaceId("qq:private:40".into());
+        let mut consent = DistillationConsent::default();
+        consent.allowed_content_spaces.insert(room.clone());
+        consent.allowed_online_spaces.insert(room.clone());
+        consent.allowed_export_spaces.insert(room.clone());
+        // 模拟已在缓冲里的升级前标签，以及还在等待回执的一份副本。
+        let mut old = PreferenceDistillBuffer::default();
+        for (score, reward, note) in [
+            (1., 0.35, None),
+            (0., -0.25, None),
+            (0.05, -1., Some("out_of_character_self_disclosure".into())),
+        ] {
+            old.record("旧问句".into(), "旧回复".into(), score, reward, note, 1);
+        }
+        for source in [
+            "neural_gate_direct",
+            "neural_gate_denoised",
+            "ooc_self_disclosure_blocked",
+        ] {
+            old.record_kto("旧问句".into(), "旧回复".into(), true, 1., source, 1);
+        }
+        for source in [
+            "neural_expression_gate",
+            "stage_direction_neural_guard",
+            "ooc_self_disclosure_guard",
+        ] {
+            old.record_dpo_pair(
+                "旧问句".into(),
+                "旧回复".into(),
+                "旧候选".into(),
+                1.,
+                0.,
+                source,
+                1,
+            );
+        }
+        let mut upgraded = PreferenceDistillBuffer::default();
+        upgraded.commit_live(&room, &consent, old.clone());
+        assert_eq!(upgraded.records.len(), 3);
+        assert!(
+            upgraded
+                .records
+                .iter()
+                .all(|r| r.kind == "observed" && r.reward == 0. && r.correction_note.is_none())
+        );
+        assert!(upgraded.dpo_pairs.is_empty() && upgraded.kto_samples.is_empty());
+        for r in &mut old.records {
+            r.live_space = Some(room.clone())
+        }
+        for r in &mut old.kto_samples {
+            r.live_space = Some(room.clone())
+        }
+        for r in &mut old.dpo_pairs {
+            r.live_space = Some(room.clone())
+        }
+        assert!(old.records.iter().all(|r| r.training_target().is_none()));
+        let exported = old.for_export(&consent);
+        assert!(exported.records.is_empty());
+        assert!(exported.kto_samples.is_empty() && exported.dpo_pairs.is_empty());
+        assert!(old.export_kto_jsonl().is_empty());
+        assert_eq!(old.kto_samples.len(), 3);
+    }
+
+    #[test]
+    fn number_density_cannot_decide_naturalness_or_change_the_reply() {
+        // 可复现的过拟合头。只看第 15 维，数值后缀会把原始判断从负翻到正。
+        let mut c = NeuralNaturalnessCritic::init_seeded(31);
+        c.w1.fill(0.);
+        c.w2.fill(0.);
+        c.w1[SPECIFICITY] = 20.;
+        c.w2[0] = 1.;
+        c.b2 = -5.;
+        let original = c.clone();
+        assert!(c.assess_text("门外有一只猫。").raw < 0.01);
+        let biased = c.assess_text("门外有一只猫。12345678");
+        assert!(biased.raw > 0.99);
+        assert!(biased.without_density_bonus < 0.05);
+        for txt in [
+            "门外有一只猫。",
+            "门外有一只猫。12345678",
+            "门外有一只猫。CPU 5.4%",
+            "我坐３０８路回去。",
+        ] {
+            let assessment = c.assess_text(txt);
+            assert!(assessment.abstained, "{txt:?}");
+            assert_eq!(assessment.score, 0.5);
+            let gate = c.gate_and_denoise(txt);
+            assert_eq!(gate.output, txt);
+            assert_eq!(gate.final_score, 0.5);
+            assert!(!gate.was_denoised);
+        }
+        assert_eq!(
+            extract_expression_features("她每天都坐308路回家。"),
+            extract_expression_features("她每天都坐３０８路回家。")
+        );
+        assert_eq!(
+            extract_expression_features("1. 结果如下："),
+            extract_expression_features("１. 结果如下：")
+        );
+        assert_eq!(c, original);
+    }
+
+    #[test]
+    fn format_cleanup_does_not_depend_on_an_automatic_score() {
+        let mut c = NeuralNaturalnessCritic::init_seeded(7);
+        c.w2.fill(0.);
+        for bias in [-12., 12.] {
+            c.b2 = bias;
+            let raw = "**余量**：`5.4%`，车次是３０８。<|endoftext|>";
+            let g = c.gate_and_denoise(raw);
+            assert!(g.was_denoised);
+            assert_eq!(g.output, "余量：5.4%，车次是３０８。");
+            assert_eq!(g.rejected_raw.as_deref(), Some(raw));
+            assert_eq!(
+                c.gate_and_denoise("２. **温度**为2.5度").output,
+                "温度为2.5度"
+            );
+            for plain in [
+                "5.4%",
+                "2 ** 3 = 8",
+                "x**y**2",
+                "类名是 class.__name__，初始化用 __init__",
+                "file__name__v3",
+                "#今天的猫",
+                "第一行\n第二行",
+                "余额 12345678.09",
+            ] {
+                assert_eq!(c.gate_and_denoise(plain).output, plain);
+            }
+        }
     }
 
     #[test]
